@@ -591,13 +591,6 @@ fn turning_local_only_on_with_a_remote_endpoint_is_rejected() {
     assert!(matches!(err, ConfigError::NotLoopback { .. }), "{err:?}");
     assert_eq!(c, before);
 
-    // Withdrawing consent turns local-only on too, so it is held to the same rule.
-    let err = c
-        .set_key("privacy.cloud_consent", json!(false))
-        .unwrap_err();
-    assert!(matches!(err, ConfigError::NotLoopback { .. }), "{err:?}");
-    assert_eq!(c, before);
-
     // Fix the endpoint first, then it goes through.
     c.set_key(
         "models.quick_endpoint",
@@ -605,6 +598,29 @@ fn turning_local_only_on_with_a_remote_endpoint_is_rejected() {
     )
     .unwrap();
     c.set_key("privacy.local_only", json!(true)).unwrap();
+}
+
+#[test]
+fn withdrawing_consent_always_works_and_resets_remote_endpoints() {
+    // Withdrawing consent is a privacy action: it must never be refused. It turns
+    // local-only back on and points every remote endpoint back at its loopback default.
+    let defaults = Config::default();
+    let mut c = Config::default();
+    c.set_key("privacy.cloud_consent", json!(true)).unwrap();
+    c.set_key("privacy.local_only", json!(false)).unwrap();
+    c.set_key("models.quick_endpoint", json!(REMOTE)).unwrap();
+    c.set_key("models.ollama_url", json!("http://gpu-box.lan:11434"))
+        .unwrap();
+    let local_picker = c.models.picker_endpoint.clone();
+
+    c.set_key("privacy.cloud_consent", json!(false)).unwrap();
+
+    assert!(c.privacy.local_only);
+    assert!(!c.privacy.cloud_consent);
+    assert_eq!(c.models.quick_endpoint, defaults.models.quick_endpoint);
+    assert_eq!(c.models.ollama_url, defaults.models.ollama_url);
+    // A loopback endpoint the user chose is kept.
+    assert_eq!(c.models.picker_endpoint, local_picker);
 }
 
 #[test]

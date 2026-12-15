@@ -414,9 +414,9 @@ impl Config {
     /// local-only mode back on.
     ///
     /// While local-only mode is on, the three endpoints must be loopback. Turning local-only
-    /// on (directly, or by withdrawing consent) while one is remote is **rejected** with
-    /// [`ConfigError::NotLoopback`]; nothing is reset behind the user's back. Point the
-    /// endpoint back at loopback first.
+    /// on directly while one is remote is **rejected** with [`ConfigError::NotLoopback`].
+    /// Withdrawing cloud consent is a privacy action and is never refused: it turns
+    /// local-only on and resets every remote endpoint to its loopback default.
     pub fn set_key(&mut self, key: &str, value: Value) -> Result<(), ConfigError> {
         let (section, leaf) = split_key(key).ok_or_else(|| ConfigError::UnknownKey(key.into()))?;
         let mut json = self.to_json();
@@ -432,6 +432,13 @@ impl Config {
         *slot = value;
         if withdraws_consent {
             json["privacy"]["local_only"] = Value::Bool(true);
+            let defaults = Config::default().to_json();
+            for leaf in ["picker_endpoint", "quick_endpoint", "ollama_url"] {
+                let local = json["models"][leaf].as_str().is_some_and(is_loopback_url);
+                if !local {
+                    json["models"][leaf] = defaults["models"][leaf].clone();
+                }
+            }
         }
         let next: Config = serde_json::from_value(json).map_err(|e| ConfigError::Invalid {
             key: key.into(),
