@@ -881,6 +881,74 @@ async fn undo_goes_to_the_agent_the_user_last_looked_at() {
     );
 }
 
+/// The sessions `set_value` went out in, in order.
+fn set_value_sessions(d: &FakeDriver) -> Vec<String> {
+    d.calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::SetValue { session, .. } => Some(session),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Re-review N5 (Minor 10): "undo that" for agent B runs under B's own session and token,
+/// never A's. B typed twice in Mail; the user turned to B. B's undo goes out in B's session,
+/// and Stop for B during it ends B's undo alone: its next put-back never goes out, and the
+/// turn (agent A) is not stopped.
+#[tokio::test(start_paused = true)]
+async fn undo_for_b_runs_under_bs_own_session_and_token() {
+    let decider = picker(&[
+        rule("update totals", "Update totals", "click"),
+        rule("reply", "Reply", "click"),
+        rule("write", "Body", "type"),
+    ]);
+    let p = pilot_harness(driver(), false, decider, fast(), None);
+    let m = p.pilot.agents().clone();
+    type_in(
+        &p,
+        "update totals in Numbers, then click reply in Mail, then write that see you, then write that soon",
+    )
+    .await;
+    idle(&p).await;
+    let typed_by: Vec<String> = p
+        .fake
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::TypeText { session, .. } => Some(session),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(typed_by, vec!["wingsuit-B", "wingsuit-B"], "B typed twice");
+    assert!(set_value_sessions(&p.fake).is_empty());
+    // The user turns to B, then undoes; each put-back is slow.
+    activity(&p, MAIL, ActivityKind::MouseDown).await;
+    p.fake.set_latency_for("set_value", ms(1000));
+    type_in(&p, "undo that").await;
+    until(|| set_value_sessions(&p.fake).len() == 1).await;
+    assert_eq!(set_value_sessions(&p.fake), vec!["wingsuit-B"], "B's session");
+    assert_eq!(m.live(), vec!["A".to_string(), "B".to_string()]);
+    send(
+        &p,
+        PilotEvent::Stop {
+            agent: Some("B".into()),
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    tokio::time::sleep(ms(1)).await;
+    // Only B's token: the turn goes on.
+    assert_eq!(m.live(), vec!["A".to_string()]);
+    idle(&p).await;
+    assert_eq!(
+        set_value_sessions(&p.fake),
+        vec!["wingsuit-B"],
+        "the second put-back never went out, and nothing went out as A"
+    );
+    assert!(bars_of(&p).iter().all(|b| b.text != copy::STOPPED));
+}
+
 fn tagged(text: &str, id: &str) -> PilotEvent {
     PilotEvent::Typed {
         text: text.into(),
