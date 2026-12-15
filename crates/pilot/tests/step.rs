@@ -732,11 +732,35 @@ async fn decide_timeout_waits_on_picker() {
     );
     let start = Instant::now();
     let out = run(&h, &intent("click reply", Phase::EndOfTurn)).await;
+    // Slow is not dead: a Kev paging its weights back in after idling is still running.
+    let text = "Kev is slow to answer right now. Try again.";
+    assert_eq!(out, StepOutcome::Waiting(text.into()));
+    assert_eq!(start.elapsed(), ms(1500));
+    assert!(actions(&h.driver).is_empty());
+    let bar = bars(&h).last().cloned().unwrap();
+    assert_eq!(bar.kind, BarKind::Waiting);
+    assert_eq!(bar.text, text);
+}
+
+/// The quick answers came back, so the picker is up: a pick that failed is a slow one.
+#[tokio::test(start_paused = true)]
+async fn a_failed_pick_with_quick_answers_says_slow() {
+    let s = pick("Reply", 0.9, "click");
+    let h = harness_with(
+        FakeDecider::new(move |req| {
+            if req.questions.contains_key("element") {
+                Err(DecideError::Timeout)
+            } else {
+                respond(s, req)
+            }
+        }),
+        PilotConfig::default(),
+    );
+    let out = run(&h, &intent("click reply", Phase::EndOfTurn)).await;
     assert_eq!(
         out,
-        StepOutcome::Waiting("Kev isn't running. Run wingsuit models up.".into())
+        StepOutcome::Waiting("Kev is slow to answer right now. Try again.".into())
     );
-    assert_eq!(start.elapsed(), ms(1500));
     assert!(actions(&h.driver).is_empty());
 }
 

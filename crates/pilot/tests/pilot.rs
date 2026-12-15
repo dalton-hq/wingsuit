@@ -893,6 +893,27 @@ async fn not_for_me_ignored_in_always_mode() {
     assert_eq!(clicks(&h), vec!["Reply"]);
 }
 
+/// A picker that answers too late to the "for me?" gate is slow, not missing.
+#[tokio::test(start_paused = true)]
+async fn a_slow_for_me_says_slow_not_missing() {
+    let h = harness_full(
+        brain(),
+        always(),
+        Duration::from_secs(10),
+        vec![mail(), notes(), vault(false)],
+    );
+    say(&h, 1, "undo that").await;
+    idle(&h).await;
+    let bar = bars(&h).last().cloned().unwrap();
+    assert_eq!(bar.kind, BarKind::Waiting);
+    assert!(
+        bar.text
+            .ends_with("Kev is slow to answer right now. Try again."),
+        "{:?}",
+        bar.text
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn hold_and_tap_modes_skip_for_me() {
     let quiet = Brain {

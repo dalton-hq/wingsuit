@@ -1428,18 +1428,19 @@ async fn decide(
         () = timeout => Err(DecideError::Timeout),
         r = ctx.router.decide(input) => r,
     };
-    let missing = || {
-        let text = copy::missing(&ctx.cfg.picker_name, MODELS_UP);
+    let waiting = |text: String| {
         show_waiting(ctx, &text);
         StepOutcome::Waiting(text)
     };
+    let name = &ctx.cfg.picker_name;
     match res {
         Ok(d) => match d.pick {
             Some(pick) => Ok((pick, d.quick.risk)),
-            // The router keeps the quick answers when only the pick failed.
-            None => Err(missing()),
+            // The router keeps the quick answers when only the pick failed: the picker is up.
+            None => Err(waiting(copy::picker_slow(name))),
         },
-        Err(DecideError::Unavailable(_) | DecideError::Timeout) => Err(missing()),
+        Err(DecideError::Timeout) => Err(waiting(copy::picker_slow(name))),
+        Err(DecideError::Unavailable(_)) => Err(waiting(copy::missing(name, MODELS_UP))),
         Err(DecideError::Cancelled) => Err(StepOutcome::Cancelled),
         Err(e) => Err(StepOutcome::Failed(format!("{}: {e}", ctx.cfg.picker_name))),
     }

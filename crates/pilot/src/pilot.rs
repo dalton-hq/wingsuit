@@ -2687,8 +2687,12 @@ impl Turn {
                 false
             }
             Err(None) => false,
-            Err(Some(_)) => {
-                let text = copy::missing(&self.cfg.picker_name, MODELS_UP);
+            Err(Some(e)) => {
+                let name = &self.cfg.picker_name;
+                let text = match e {
+                    DecideError::Timeout => copy::picker_slow(name),
+                    _ => copy::missing(name, MODELS_UP),
+                };
                 self.ui.send(CoreMsg::Bar(bar_waiting(self.name(), &text)));
                 false
             }
