@@ -1,5 +1,6 @@
 //! Core server: config, shell socket, sidecars, bench and evals.
 
+pub mod bench;
 pub mod config;
 pub mod eval;
 pub mod link;
