@@ -50,6 +50,12 @@ enum WindowLookup {
         return nil
     }
 
+    /// The pid that owns window `n`, from the window list.
+    static func owner(of n: UInt32) -> Int32? {
+        let info = CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(n)) as? [[String: Any]]
+        return info?.first?[kCGWindowOwnerPID as String] as? Int32
+    }
+
     /// The front-most normal window under `point` (global, top-left) and its owner.
     static func window(at point: CGPoint) -> WindowRef? {
         for w in onScreenWindows() {
@@ -167,8 +173,23 @@ final class InputTap {
             keyWindowCache = (pid, n, tNs)
             return WindowRef(pid: pid, windowId: n)
         }
-        let n = UInt32(truncatingIfNeeded: event.getIntegerValueField(.mouseEventWindowUnderMousePointer))
-        if n != 0, pid > 0 { return WindowRef(pid: pid, windowId: n) }
-        return WindowLookup.window(at: event.location)
+        let n = UInt32(truncatingIfNeeded:
+            event.getIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent))
+        let point = event.location
+        return TakeoverWindow.resolve(targetPid: pid, underPointer: n, owner: WindowLookup.owner(of:),
+                                      fallback: { WindowLookup.window(at: point) })
+    }
+}
+
+/// The window a mouse-down lands in, for takeover. Pure but for the injected lookups.
+///
+/// The event's window can be one that does not take the click, such as Wingsuit's own click-through
+/// overlay while an agent acts. A window counts only when its owner (from the window list) is the
+/// app the event goes to; otherwise the window is looked up by point among normal windows.
+enum TakeoverWindow {
+    static func resolve(targetPid: Int32, underPointer n: UInt32, owner: (UInt32) -> Int32?,
+                        fallback: () -> WindowRef?) -> WindowRef? {
+        if n != 0, targetPid > 0, owner(n) == targetPid { return WindowRef(pid: targetPid, windowId: n) }
+        return fallback()
     }
 }

@@ -665,6 +665,7 @@ async fn risky_send_waits_for_countdown_then_clicks() {
     assert_eq!(
         confirms(&h)[0],
         Mark::Confirm {
+            agent: "A".into(),
             rect: frame_of("Send"),
             title: copy::confirm_title("send", Some("it"), 3000),
             subtitle: copy::CONFIRM_SUBTITLE.into(),
@@ -747,6 +748,7 @@ async fn low_confidence_asks_with_badges_then_uses_answer() {
     until(|| !badges(&h).is_empty()).await;
 
     let Mark::Badges {
+        agent,
         badges: shown,
         question,
         hint,
@@ -755,6 +757,7 @@ async fn low_confidence_asks_with_badges_then_uses_answer() {
     else {
         unreachable!()
     };
+    assert_eq!(agent, "A", "the badges name the agent the answer goes to");
     assert_eq!(shown.len(), 4);
     for (i, b) in shown.iter().enumerate() {
         let c = &list.items[i];

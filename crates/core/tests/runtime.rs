@@ -347,9 +347,15 @@ async fn audio_turn_end_drives_pilot() {
     let finalize = shell
         .recv_until(|m| matches!(m, CoreMsg::SttFinalize { .. }), T)
         .await;
+    let Some(CoreMsg::SttFinalize {
+        utterance,
+        through_ns,
+    }) = finalize
+    else {
+        panic!("no stt.finalize: {finalize:?}");
+    };
     assert_eq!(
-        finalize,
-        Some(CoreMsg::SttFinalize { utterance: 7 }),
+        utterance, 7,
         "the shell is asked to finalize the utterance it is transcribing"
     );
     assert!(
@@ -361,6 +367,18 @@ async fn audio_turn_end_drives_pilot() {
     assert!(names.iter().any(|n| n == "turn.end"), "{names:?}");
     assert!(names.iter().any(|n| n == "vad.speech_start"), "{names:?}");
     assert!(names.iter().any(|n| n == "stt.final"), "{names:?}");
+    let turn_end = r
+        .sink
+        .spans()
+        .into_iter()
+        .find(|s| s.name == "turn.end")
+        .unwrap();
+    assert_eq!(
+        Some(through_ns),
+        turn_end.attrs["audio_t_ns"].as_u64(),
+        "stt.finalize carries the turn end's audio time"
+    );
+    assert!(through_ns > t0, "an audio time, not zero");
     rt.shutdown().await;
 }
 
@@ -558,6 +576,68 @@ async fn no_credential_lookup_before_consent() {
         lookups.load(Ordering::SeqCst),
         1,
         "consent does the full lookup"
+    );
+    rt.shutdown().await;
+}
+
+/// "Stay local" is remembered: the core asks once, and a decline holds across a reconnect and
+/// a relaunch (the config keeps `privacy.cloud_consent_asked`).
+#[tokio::test]
+async fn no_consent_request_after_a_decline() {
+    let env = env().await;
+    let creds = || {
+        CredentialChoice::Env(HashMap::from([(
+            "ANTHROPIC_API_KEY".to_string(),
+            "sk-test-not-real".to_string(),
+        )]))
+    };
+    let is_consent = |m: &CoreMsg| matches!(m, CoreMsg::ConsentRequest { .. });
+    let quiet = Duration::from_millis(300);
+
+    let mut r = rig(Some(env.socket()), EarsChoice::Off);
+    r.opts.credentials = creds();
+    let rt = Runtime::start(Config::default(), r.opts).await.unwrap();
+    let mut shell = connect(&env).await;
+    let first = shell.recv_until(is_settings, T).await.unwrap();
+    let CoreMsg::Settings { settings } = first else {
+        unreachable!()
+    };
+    assert_eq!(settings["privacy"]["cloud_consent_asked"], false);
+    assert!(shell.recv_until(is_consent, T).await.is_some());
+
+    shell
+        .send(ShellMsg::UiConsent { cloud: false })
+        .await
+        .unwrap();
+    let echo = shell.recv_until(is_settings, T).await.unwrap();
+    let CoreMsg::Settings { settings } = echo else {
+        unreachable!()
+    };
+    assert_eq!(settings["privacy"]["cloud_consent"], false);
+    assert_eq!(settings["privacy"]["cloud_consent_asked"], true);
+    let saved = Config::load_or(&env.config_path(), Config::default()).unwrap();
+    assert!(saved.privacy.cloud_consent_asked && !saved.privacy.cloud_consent);
+
+    // A reconnect: no new request.
+    drop(shell);
+    let mut shell = connect(&env).await;
+    shell.recv_until(is_settings, T).await.unwrap();
+    assert!(
+        shell.recv_until(is_consent, quiet).await.is_none(),
+        "a decline is not asked again on reconnect"
+    );
+    drop(shell);
+    rt.shutdown().await;
+
+    // A relaunch with the saved config: still no request.
+    let mut r = rig(Some(env.socket()), EarsChoice::Off);
+    r.opts.credentials = creds();
+    let rt = Runtime::start(saved, r.opts).await.unwrap();
+    let mut shell = connect(&env).await;
+    shell.recv_until(is_settings, T).await.unwrap();
+    assert!(
+        shell.recv_until(is_consent, quiet).await.is_none(),
+        "a decline is not asked again after a relaunch"
     );
     rt.shutdown().await;
 }

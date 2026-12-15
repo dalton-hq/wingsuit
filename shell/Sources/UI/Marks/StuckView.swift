@@ -8,8 +8,11 @@ struct StuckCard: View {
     var subtitle: String
     var onShowMe: () -> Void = {}
     var onSkip: () -> Void = {}
+    /// false in its click panel: the overlay draws the shadow there, so the panel is the card's size.
+    var shadow = true
 
     static let height: CGFloat = 58
+    static let cornerRadius: CGFloat = 12
 
     static func size(title: String, subtitle: String) -> CGSize {
         let text = max(TextMetrics.width(title, weight: .semibold), TextMetrics.width(subtitle))
@@ -40,7 +43,8 @@ struct StuckCard: View {
         .padding(.leading, 16)
         .padding(.trailing, 11)
         .frame(height: StuckCard.height)
-        .background(RoundedRectangle(cornerRadius: 12).fill(Theme.pill).shadow(color: Theme.shadow, radius: 10, y: 4))
+        .background(RoundedRectangle(cornerRadius: StuckCard.cornerRadius).fill(Theme.pill)
+            .shadow(color: shadow ? Theme.shadow : .clear, radius: 10, y: 4))
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Theme.line, lineWidth: 1))
     }
 }

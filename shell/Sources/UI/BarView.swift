@@ -20,11 +20,25 @@ enum BarText {
         return (question, choices)
     }
 
-    /// The core's `bar_waiting` puts the hint after the "?" in `detail` ("Which column?" / "1 or 2").
-    /// Without a detail, the text is split as above.
-    static func waitingParts(_ text: String, detail: String?) -> (question: String, choices: String) {
-        if let detail, !detail.isEmpty { return (text, detail) }
-        return waitingParts(text)
+    /// The Waiting bar: the core's `bar_waiting` sends the question in `text` and the hint in `detail`
+    /// ("Which column?" / "1 or 2"). Without a detail the text is the whole question: a system note
+    /// may hold a "?" that is not a question.
+    static func waitingLine(_ state: BarState) -> (question: String, hint: String) {
+        (state.text, state.detail ?? "")
+    }
+}
+
+/// The button at the bar's right end. A confirm always has its sand Stop, whatever `button` says.
+enum BarTrailing: Equatable {
+    case sandStop, resume, roundStop
+
+    static func of(kind: BarKind, button: BarButton?) -> BarTrailing? {
+        switch (kind, button) {
+        case (.confirm, _): return .sandStop
+        case (_, .resume?): return .resume
+        case (_, .stop?), (.agents, nil): return .roundStop
+        default: return nil
+        }
     }
 }
 
@@ -46,6 +60,8 @@ extension EnvironmentValues {
 
 struct BarView: View {
     var state: BarState
+    /// The confirm ring's countdown (`barCountdown`); nil draws it still.
+    var countdown: Countdown? = nil
     var onTap: () -> Void = {}
     var onButton: (BarButton) -> Void = { _ in }
 
@@ -71,12 +87,13 @@ struct BarView: View {
         .frame(height: Theme.barHeight)
         .contentShape(Capsule())
         .onTapGesture { onTap() }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(state.text.isEmpty ? "Wingsuit" : state.text)
+        // .contain, not .combine: Stop and Resume stay their own VoiceOver elements.
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Wingsuit")
     }
 
     private var hasTrailingButton: Bool {
-        state.button != nil || state.kind == .agents
+        BarTrailing.of(kind: state.kind, button: state.button) != nil
     }
 
     private var border: Color {
@@ -115,15 +132,16 @@ struct BarView: View {
                 trailingButton
             case .waiting:
                 Circle().strokeBorder(Theme.faint, lineWidth: 1.5).frame(width: 9, height: 9)
-                let parts = BarText.waitingParts(state.text, detail: state.detail)
+                let line = BarText.waitingLine(state)
                 HStack(spacing: 7) {
-                    label(parts.question, weight: .semibold)
+                    label(line.question, weight: .semibold)
                     // The hint is lighter: regular weight, muted (PDF page 2, "1 or 2").
-                    if !parts.choices.isEmpty { label(parts.choices, color: Theme.muted).layoutPriority(1) }
+                    if !line.hint.isEmpty { label(line.hint, color: Theme.muted).layoutPriority(1) }
                 }
             case .confirm:
-                CountdownRing(totalMs: state.countdownMs ?? 3000).frame(width: 17, height: 17)
-                    .id(state.text)  // a new confirm restarts the ring
+                // The ring restarts on each show of the confirm mark (`barCountdown`), not on new text.
+                CountdownRing(totalMs: countdown?.totalMs ?? state.countdownMs ?? 3000, startNs: countdown?.startNs)
+                    .frame(width: 17, height: 17)
                 label(state.text)
                 trailingButton
             case .paused:
@@ -146,14 +164,14 @@ struct BarView: View {
     }
 
     @ViewBuilder private var trailingButton: some View {
-        switch (state.kind, state.button) {
-        case (.confirm, _):
+        switch BarTrailing.of(kind: state.kind, button: state.button) {
+        case .sandStop?:
             PillButton(title: "Stop", fill: Theme.sand, ink: Theme.sandInk) { onButton(.stop) }
-        case (_, .resume?):
+        case .resume?:
             PillButton(title: "Resume", fill: Theme.sageWash, ink: Theme.sageInk) { onButton(.resume) }
-        case (_, .stop?), (.agents, nil):
+        case .roundStop?:
             StopButton { onButton(.stop) }
-        default:
+        case nil:
             EmptyView()
         }
     }
@@ -226,16 +244,20 @@ struct Spinner: View {
     }
 }
 
-/// The confirm countdown: the sand arc empties over `totalMs`.
+/// The confirm countdown: the sand arc empties over `totalMs` from `startNs` (the confirm mark's show,
+/// CLOCK_UPTIME_RAW), so a redraw starts it over. Without a start it is drawn still.
+///
+/// Reduce Motion does not stop it, unlike the waveform and the spinner: the ring carries information
+/// (how long is left to say stop), and it empties steadily without any bounce or flashing.
 struct CountdownRing: View {
     var totalMs: UInt32
+    var startNs: UInt64?
     @Environment(\.motion) private var motion
-    @State private var start = Date()
 
     var body: some View {
-        if motion {
-            TimelineView(.animation) { ctx in
-                ring(remaining: 1 - min(1, ctx.date.timeIntervalSince(start) * 1000 / Double(max(totalMs, 1))))
+        if motion, let startNs {
+            TimelineView(.animation) { _ in
+                ring(remaining: Countdown(totalMs: totalMs, startNs: startNs).remaining(atNs: nowNs()))
             }
         } else {
             ring(remaining: 0.75)

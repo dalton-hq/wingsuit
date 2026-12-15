@@ -136,6 +136,32 @@ struct ListenSession {
 /// Whether opening the mic may go ahead. The microphone prompt only ever follows the user's own
 /// action (⌥Space, the panel's mic, Setup), never launch or a settings snapshot, and macOS shows it
 /// once at most.
+/// Where a listening session's effects land, run strictly in the order the session lists them.
+struct ListenSink {
+    var openMic: (_ userInitiated: Bool) -> Void
+    /// Closes the mic; its tail is flushed to the transcriber before this returns.
+    var closeMic: () -> Void
+    var finalize: () -> Void
+    var send: (HotkeyAction, UInt64) -> Void
+
+    /// Runs `effects` in order. True when one opened the mic.
+    @discardableResult
+    static func run(_ effects: [ListenSession.Effect], tNs: UInt64, userInitiated: Bool, on sink: ListenSink) -> Bool {
+        var opened = false
+        for effect in effects {
+            switch effect {
+            case .openMic:
+                sink.openMic(userInitiated)
+                opened = true
+            case .closeMic: sink.closeMic()
+            case .finalize: sink.finalize()
+            case let .send(action): sink.send(action, tNs)
+            }
+        }
+        return opened
+    }
+}
+
 enum MicGate {
     enum Decision: Equatable {
         case open
@@ -206,6 +232,8 @@ final class AppController: NSObject {
     private var settingsWindow: SettingsWindow?
     private let setupStore = SetupStore()
     private var setupWindow: SetupWindow?
+    /// ⌥Space could not be registered: the setup window says so too.
+    private var hotkeyTaken = false
 
     private let mic = MicCapture()
     private let transcriber = Transcriber()
@@ -217,6 +245,8 @@ final class AppController: NSObject {
     private var expiryTimer: Timer?
     private var quietTimer: Timer?
     private var shownConsent: String?
+    /// A connection problem only the user can fix (a core of another version): it stays on the bar.
+    private var linkProblem: BarState?
 
     func start() {
         buildStatusItem()
@@ -232,6 +262,10 @@ final class AppController: NSObject {
         }
         overlay = OverlayController(send: { [weak self] in self?.sendFromUI($0) })
         panel = PanelWindow(send: { [weak self] in self?.sendFromUI($0) })
+        panel.onWindowGone = { [weak self] in
+            self?.state.bar = WindowJump.goneBar
+            self?.render()
+        }
         consent = ConsentWindow(send: { [weak self] msg in
             self?.state.consent = nil
             self?.shownConsent = nil
@@ -239,12 +273,12 @@ final class AppController: NSObject {
         })
         settingsModel = SettingsModel(send: { [weak self] in self?.send($0) })
 
-        connection.onState = { [weak self] up in self?.connectionChanged(up) }
+        connection.onState = { [weak self] in self?.connectionChanged($0) }
         connection.onMessage = { [weak self] in self?.handle($0) }
 
         mic.onChunk = { [connection, transcriber] tNs, samples in
             connection.sendAudio(tNs: tNs, samples: samples)
-            transcriber.feed(samples)
+            transcriber.feed(samples, tNs: tNs)
         }
         transcriber.onPartial = { [weak self] utterance, text in
             guard let self else { return }
@@ -268,7 +302,10 @@ final class AppController: NSObject {
             guard let self else { return }
             apply(session.hotkey(action, tNs: t), tNs: t, userInitiated: true)
         }
-        hotkeys.start()
+        if let bar = HotkeyNotice.bar(registered: hotkeys.start()) {
+            hotkeyTaken = true
+            state.bar = bar
+        }
 
         inputTap.onKeyDown = { [weak self] keycode, isRepeat, t in
             self?.hotkeys.keyDown(keycode: keycode, isRepeat: isRepeat, tNs: t)
@@ -309,9 +346,8 @@ final class AppController: NSObject {
             let window = SetupWindow(store: setupStore, send: { [weak self] in self?.send($0) },
                                      onConsent: { [weak self] cloud in self?.answerConsent(cloud) })
             setupWindow = window
-            if let consent = state.settings["privacy.cloud_consent"]?.boolValue {
-                window.feed(.settings(cloudConsent: consent))
-            }
+            if let event = SetupActions.settingsEvent(state.settings) { window.feed(event) }
+            if hotkeyTaken { window.feed(.hotkeyTaken) }
         }
         if let text = state.consent { takeConsent(text) }
         setupWindow?.present()
@@ -348,9 +384,7 @@ final class AppController: NSObject {
         case let .doctor(checks):
             setup.feed(.doctor(checks, nowNs: nowNs()))
         case .settings:
-            if let consent = state.settings["privacy.cloud_consent"]?.boolValue {
-                setup.feed(.settings(cloudConsent: consent))
-            }
+            if let event = SetupActions.settingsEvent(state.settings) { setup.feed(event) }
         case let .consentRequest(text):
             takeConsent(text)
         default:
@@ -365,8 +399,16 @@ final class AppController: NSObject {
 
     // MARK: Core
 
-    private func send(_ msg: ShellMsg) {
-        connection.send(msg)
+    /// Sends to the core. A message the user made that can't go out (the core isn't connected) says so
+    /// on the bar; a stop is held for the next connection instead (CoreConnection).
+    @discardableResult
+    private func send(_ msg: ShellMsg) -> Bool {
+        let delivered = connection.send(msg)
+        if linkProblem == nil, let notice = ConnectionNotice.bar(after: msg, delivered: delivered) {
+            state.bar = notice
+            render()
+        }
+        return delivered
     }
 
     /// Messages from the bar, overlay and panel. The panel's mic button is a tap of ⌥Space.
@@ -379,12 +421,21 @@ final class AppController: NSObject {
         send(msg)
     }
 
-    private func connectionChanged(_ up: Bool) {
-        log.info(up ? "core connected" : "core disconnected")
-        if !up {
-            state.connected = false
-            render()
+    private func connectionChanged(_ link: CoreConnection.State) {
+        log.info("core link: \(link)")
+        switch link {
+        case .connected:
+            launcher.coreConnected()
+            linkProblem = nil
+            if ConnectionNotice.isNotice(state.bar) { state.bar = BarState(kind: .idle, text: "") }
+        case .disconnected:
+            disconnected(&state)  // nothing the core drew is current any more
+        case .mismatch, .failed:
+            disconnected(&state)
+            linkProblem = ConnectionNotice.bar(for: link)
+            if let linkProblem { state.bar = linkProblem }
         }
+        render()
     }
 
     private func handle(_ msg: CoreMsg) {
@@ -397,8 +448,8 @@ final class AppController: NSObject {
             OCR.recognize(request: request, pngPath: pngPath, origin: origin) { [weak self] reply in
                 self?.send(reply)
             }
-        case let .sttFinalize(utterance):
-            transcriber.finalize(utterance: utterance)
+        case let .sttFinalize(utterance, throughNs):
+            transcriber.finalize(throughNs: throughNs, utterance: utterance)
         case .settings:
             let mode = ListenMode(setting: state.settings["general.listen_mode"])
             // Always on from a snapshot opens the mic only if it is already granted: no prompt here.
@@ -413,23 +464,21 @@ final class AppController: NSObject {
     // MARK: Listening
 
     private func apply(_ effects: [ListenSession.Effect], tNs: UInt64, userInitiated: Bool) {
-        var opened = false
-        for effect in effects {
-            switch effect {
-            case .openMic:
-                openMic(userInitiated: userInitiated)
-                opened = true
-            case .closeMic: mic.stop()  // flushes the last chunk to the transcriber before finalize
-            case .finalize: transcriber.finalize()
-            case let .send(action): send(.hotkey(action: action, tNs: tNs))
-            }
-        }
+        let opened = ListenSink.run(effects, tNs: tNs, userInitiated: userInitiated, on: listenSink)
         // The session already counted the mic as open (always on before the mic was granted): the
         // user's press is the moment to try again.
         if userInitiated, !opened, session.micOpen, !mic.isRunning { openMic(userInitiated: true) }
         updateQuietTimer()
         updateStatusTitle()
     }
+
+    /// Where listening effects land. The mic closes (flushing its tail to the transcriber) before a
+    /// finalize, because the session lists them in that order and `ListenSink.run` keeps it.
+    private lazy var listenSink = ListenSink(
+        openMic: { [weak self] in self?.openMic(userInitiated: $0) },
+        closeMic: { [weak self] in self?.mic.stop() },
+        finalize: { [weak self] in self?.transcriber.finalize() },
+        send: { [weak self] action, t in self?.send(.hotkey(action: action, tNs: t)) })
 
     private func openMic(userInitiated: Bool) {
         switch MicGate.decide(MicCapture.permission, userInitiated: userInitiated) {
@@ -468,9 +517,9 @@ final class AppController: NSObject {
     // MARK: UI
 
     private func render() {
-        bar.show(state.bar)
+        bar.show(state.bar, countdown: barCountdown(state))
         overlay.update(state)
-        panel.update(state.panel)
+        panel.update(state.panel, countdowns: confirmCountdowns(state))
         settingsModel.update(from: state)
         if let text = state.consent, text != shownConsent {
             shownConsent = text

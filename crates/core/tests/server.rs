@@ -139,14 +139,20 @@ async fn json_and_audio_frames_both_ways() {
         countdown_ms: None,
     });
     link.send(bar.clone());
-    link.send(CoreMsg::SttFinalize { utterance: 1 });
+    link.send(CoreMsg::SttFinalize {
+        utterance: 1,
+        through_ns: 9,
+    });
     let ui: &dyn UiOut = &link;
     ui.send(speak("Done"));
 
     assert_eq!(shell.recv_until(not_hello, T).await, Some(bar.clone()));
     assert_eq!(
         shell.recv_timeout(T).await,
-        Some(CoreMsg::SttFinalize { utterance: 1 })
+        Some(CoreMsg::SttFinalize {
+            utterance: 1,
+            through_ns: 9,
+        })
     );
     assert_eq!(shell.recv_timeout(T).await, Some(speak("Done")));
     assert_eq!(
@@ -154,7 +160,10 @@ async fn json_and_audio_frames_both_ways() {
         vec![
             core_hello(),
             bar,
-            CoreMsg::SttFinalize { utterance: 1 },
+            CoreMsg::SttFinalize {
+                utterance: 1,
+                through_ns: 9,
+            },
             speak("Done")
         ]
     );

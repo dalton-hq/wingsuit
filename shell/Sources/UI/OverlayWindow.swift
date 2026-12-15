@@ -95,10 +95,10 @@ enum OverlayLayout {
                width: size.width, height: size.height)
     }
 
-    /// A card's panel: the card plus room for its soft shadow. Badges have no shadow and get no margin,
-    /// so their panels never cover more of the target than the disc itself.
+    /// A card's panel is the card itself, so only the card takes clicks: the soft shadow around it is
+    /// drawn by the click-through layer underneath (`CardShadow`), never by the panel.
     static func panelFrame(card: CGRect) -> CGRect {
-        card.insetBy(dx: -Theme.shadowMargin, dy: -Theme.shadowMargin)
+        card
     }
 
     /// Every clickable piece of the live marks, keyed `<mark id>.badge.<n>`, `<id>.confirm` or `<id>.stuck`,
@@ -108,15 +108,17 @@ enum OverlayLayout {
         var out: [String: (frame: CGRect, piece: InteractivePiece)] = [:]
         for (id, live) in marks {
             switch live.mark {
-            case let .badges(badges, question, _, _):
+            case let .badges(agent, badges, _, _, _):
                 for badge in badges {
-                    out["\(id).badge.\(badge.n)"] = (badgeFrame(for: badge.rect.cgRect), .badge(n: badge.n, question: question))
+                    out["\(id).badge.\(badge.n)"] = (badgeFrame(for: badge.rect.cgRect),
+                                                     .badge(n: badge.n, agent: agent, markId: id))
                 }
-            case let .confirm(rect, title, subtitle, countdownMs):
+            case let .confirm(agent, rect, title, subtitle, countdownMs):
                 let screen = screenFrameTL(containing: rect.cgRect, screens: screens)
                 let frame = sideCardFrame(target: rect.cgRect, size: ConfirmCard.size(title: title, subtitle: subtitle),
                                           screen: screen)
-                out["\(id).confirm"] = (frame, .confirm(title: title, subtitle: subtitle, countdownMs: countdownMs))
+                out["\(id).confirm"] = (frame, .confirm(agent: agent, title: title, subtitle: subtitle,
+                                                        countdown: Countdown(totalMs: countdownMs, startNs: live.shownAtNs)))
             case let .stuck(agent, anchor, title, subtitle):
                 let screen = screenFrameTL(containing: anchor?.cgRect, screens: screens)
                 let frame = StuckCard.frame(anchor: anchor?.cgRect, title: title, subtitle: subtitle, screen: screen)
@@ -133,10 +135,12 @@ enum OverlayLayout {
     }
 }
 
-/// One clickable piece of an interactive mark, hosted in its own small panel.
+/// One clickable piece of an interactive mark, hosted in its own small panel. Each carries the agent of
+/// its mark, so a click reaches that agent whatever the panel or bar show.
 enum InteractivePiece: Equatable {
-    case badge(n: UInt32, question: String)
-    case confirm(title: String, subtitle: String, countdownMs: UInt32)
+    case badge(n: UInt32, agent: String, markId: UInt64)
+    /// `countdown` starts at the mark's last show, so a redraw under the same id starts it over.
+    case confirm(agent: String, title: String, subtitle: String, countdown: Countdown)
     case stuck(agent: String, title: String, subtitle: String)
 }
 
@@ -188,24 +192,42 @@ func wiggleOffset(state: AgentState, glide: Glide, nowNs: UInt64) -> CGFloat {
 // MARK: - Click actions (pure, so they are testable)
 
 enum OverlayActions {
-    /// A badge tap answers with the badge number. The mark carries the question text only, so the
-    /// agent and question id come from the panel: the card asking that question, or the only open one.
-    static func badgeAnswer(badge n: UInt32, question: String, panel: PanelState?) -> ShellMsg? {
-        let asking = panel?.agents.filter { $0.question != nil } ?? []
-        let card = asking.first { $0.question?.text == question } ?? (asking.count == 1 ? asking[0] : nil)
-        guard let card, let q = card.question else { return nil }
-        return .uiAnswer(agent: card.agent, question: q.id, choice: n)
-    }
-
-    /// Stop on the confirm toast stops the agent that is confirming, or everything when unknown.
-    static func confirmStop(_ state: UIState, tNs: UInt64) -> ShellMsg {
-        let agent = state.panel?.agents.first { $0.state == .confirm }?.agent
-            ?? state.bar.agents.first { $0.state == .confirm }?.agent
-        return .uiStop(agent: agent, tNs: tNs)
+    /// The click on a badge or a confirm toast's Stop, from the mark alone: a badge answers its mark's
+    /// agent with its number (the question id is the mark id; the core goes by the agent), and Stop
+    /// stops the mark's agent. The stuck card has two buttons, see `stuck`.
+    static func message(for piece: InteractivePiece, tNs: UInt64) -> ShellMsg? {
+        switch piece {
+        case let .badge(n, agent, markId): return .uiAnswer(agent: agent, question: markId, choice: n)
+        case let .confirm(agent, _, _, _): return .uiStop(agent: agent, tNs: tNs)
+        case .stuck: return nil
+        }
     }
 
     static func stuck(agent: String, reply: StuckReply) -> ShellMsg {
         .uiStuck(agent: agent, reply: reply)
+    }
+}
+
+/// How marks come and go.
+enum OverlayMotion {
+    /// A ghost cursor is drawn just before an action lands, so it appears at full opacity at once:
+    /// a fade-in would leave it half visible when the click lands. Every other mark fades in.
+    static func fadesIn(_ mark: Mark) -> Bool {
+        if case .ghostCursor = mark { return false }
+        return true
+    }
+
+    static func transition(for mark: Mark) -> AnyTransition {
+        fadesIn(mark) ? .opacity : .asymmetric(insertion: .identity, removal: .opacity)
+    }
+}
+
+/// The soft shadow of an interactive card, drawn on the click-through layer under the card's panel.
+struct CardShadow: View {
+    var cornerRadius: CGFloat
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: cornerRadius).fill(Theme.pill).shadow(color: Theme.shadow, radius: 10, y: 4)
     }
 }
 
@@ -251,8 +273,8 @@ struct OverlayRootView: View {
             ForEach(model.marks.keys.sorted(), id: \.self) { id in
                 if let live = model.marks[id] {
                     MarkView(mark: live.mark, glide: model.glides[id], space: space, interactiveInPanels: true,
-                             settleTick: model.settleTick)
-                        .transition(.opacity)
+                             settleTick: model.settleTick, shownAtNs: live.shownAtNs)
+                        .transition(OverlayMotion.transition(for: live.mark))
                 }
             }
         }
@@ -269,6 +291,8 @@ struct MarkView: View {
     var space: MarkSpace
     var interactiveInPanels = false
     var settleTick = 0
+    /// When the core last drew this mark (a confirm's countdown starts there).
+    var shownAtNs: UInt64? = nil
     var actions = MarkActions()
 
     var body: some View {
@@ -286,23 +310,29 @@ struct MarkView: View {
             HighlightMark(target: space.local(rect), caption: caption, screen: space.bounds)
         case let .steps(steps):
             StepsMark(steps: steps, space: space)
-        case let .badges(badges, question, hint, anchor):
+        case let .badges(_, badges, question, hint, anchor):
             BadgesMark(badges: badges, question: question, hint: hint, anchor: space.local(anchor), space: space,
                        drawBadges: !interactiveInPanels, onBadge: actions.badge)
-        case let .confirm(rect, title, subtitle, countdownMs):
-            if !interactiveInPanels {
-                let frame = OverlayLayout.sideCardFrame(target: space.local(rect),
-                                                        size: ConfirmCard.size(title: title, subtitle: subtitle),
-                                                        screen: space.bounds)
-                ConfirmCard(title: title, subtitle: subtitle, countdownMs: countdownMs, onStop: actions.stop)
+        case let .confirm(_, rect, title, subtitle, countdownMs):
+            let frame = OverlayLayout.sideCardFrame(target: space.local(rect),
+                                                    size: ConfirmCard.size(title: title, subtitle: subtitle),
+                                                    screen: space.bounds)
+            if interactiveInPanels {
+                CardShadow(cornerRadius: ConfirmCard.cornerRadius).placed(in: frame)  // the panel draws the card
+            } else {
+                ConfirmCard(title: title, subtitle: subtitle, countdownMs: countdownMs, startNs: shownAtNs,
+                            onStop: actions.stop)
                     .placed(in: frame)
             }
         case let .stuck(agent, anchor, title, subtitle):
-            if !interactiveInPanels {
+            let frame = StuckCard.frame(anchor: anchor.map(space.local), title: title, subtitle: subtitle,
+                                        screen: space.bounds)
+            if interactiveInPanels {
+                CardShadow(cornerRadius: StuckCard.cornerRadius).placed(in: frame)  // the panel draws the card
+            } else {
                 StuckCard(title: title, subtitle: subtitle,
                           onShowMe: { actions.stuck(agent, .showMe) }, onSkip: { actions.stuck(agent, .skip) })
-                    .placed(in: StuckCard.frame(anchor: anchor.map(space.local), title: title, subtitle: subtitle,
-                                                screen: space.bounds))
+                    .placed(in: frame)
             }
         case let .note(anchor, text):
             NoteMark(anchor: space.local(anchor), text: text, screen: space.bounds)
@@ -446,7 +476,7 @@ final class OverlayController {
             panels[key] = nil
         }
         for (key, (cardTL, piece)) in pieces {
-            let (frameTL, view) = panelContent(piece, card: cardTL, panel: state.panel)
+            let (frameTL, view) = panelContent(piece, card: cardTL)
             let frame = toAppKit(Rect(x: frameTL.minX, y: frameTL.minY, w: frameTL.width, h: frameTL.height),
                                  screens: screens)
             if let panel = panels[key] {
@@ -460,24 +490,23 @@ final class OverlayController {
     }
 
     /// The panel frame (global top-left) and view for one clickable piece.
-    private func panelContent(_ piece: InteractivePiece, card: CGRect, panel: PanelState?) -> (CGRect, AnyView) {
+    private func panelContent(_ piece: InteractivePiece, card: CGRect) -> (CGRect, AnyView) {
+        let click = { [weak self] in
+            if let msg = OverlayActions.message(for: piece, tNs: nowNs()) { self?.send(msg) }
+        }
         switch piece {
-        case let .badge(n, question):
-            let msg = OverlayActions.badgeAnswer(badge: n, question: question, panel: panel)
-            return (card, AnyView(BadgeCircle(n: n) { [weak self] in
-                if let msg { self?.send(msg) }
-            }))
-        case let .confirm(title, subtitle, countdownMs):
-            let view = ConfirmCard(title: title, subtitle: subtitle, countdownMs: countdownMs) { [weak self] in
-                guard let self else { return }
-                self.send(OverlayActions.confirmStop(self.lastState, tNs: nowNs()))
-            }
-            return (OverlayLayout.panelFrame(card: card), AnyView(view.padding(Theme.shadowMargin)))
+        case let .badge(n, _, _):
+            return (card, AnyView(BadgeCircle(n: n, onTap: click)))
+        case let .confirm(_, title, subtitle, countdown):
+            let view = ConfirmCard(title: title, subtitle: subtitle, countdownMs: countdown.totalMs,
+                                   startNs: countdown.startNs, shadow: false, onStop: click)
+            return (OverlayLayout.panelFrame(card: card), AnyView(view))
         case let .stuck(agent, title, subtitle):
             let view = StuckCard(title: title, subtitle: subtitle,
                                  onShowMe: { [weak self] in self?.send(OverlayActions.stuck(agent: agent, reply: .showMe)) },
-                                 onSkip: { [weak self] in self?.send(OverlayActions.stuck(agent: agent, reply: .skip)) })
-            return (OverlayLayout.panelFrame(card: card), AnyView(view.padding(Theme.shadowMargin)))
+                                 onSkip: { [weak self] in self?.send(OverlayActions.stuck(agent: agent, reply: .skip)) },
+                                 shadow: false)
+            return (OverlayLayout.panelFrame(card: card), AnyView(view))
         }
     }
 }

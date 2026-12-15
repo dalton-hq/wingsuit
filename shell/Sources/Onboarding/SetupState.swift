@@ -40,10 +40,15 @@ struct SetupState: Equatable {
     var signedIn: Bool?
     /// `privacy.cloud_consent` from the latest `settings.snapshot`.
     var cloudConsent: Bool?
+    /// `privacy.cloud_consent_asked`: the user answered, in this process or an earlier one. With no
+    /// consent, that answer was "Stay local", which the core remembers across relaunches.
+    var consentAsked = false
     /// The pending `consent.request` text.
     var consentText: String?
     /// The answer to the current consent request, once given here (nil: not answered).
     var consentAnswer: Bool?
+    /// ⌥Space could not be registered: another app holds it.
+    var hotkeyTaken = false
     /// Every required row was green once. Kept in UserDefaults as `setup.completed`.
     var completed = false
 
@@ -56,13 +61,15 @@ enum SetupEvent: Equatable {
     case opened(nowNs: UInt64)
     case polled(PermissionSnapshot, nowNs: UInt64)
     case doctor([DoctorCheckMsg], nowNs: UInt64)
-    case settings(cloudConsent: Bool)
+    case settings(cloudConsent: Bool, asked: Bool = false)
     case consentRequested(String)
     case grantTapped(SetupItem)
     case checkAgainTapped
     case consentTapped(cloud: Bool)
     case relaunchTapped
     case doneTapped
+    /// ⌥Space could not be registered.
+    case hotkeyTaken
 }
 
 /// What the window does. None of them brings the window forward: only the user does that (first launch
@@ -102,6 +109,11 @@ enum SetupCopy {
     static let usingClaude = "Using Claude for hard steps"
     static let stayingLocal = "Staying local"
     static let relaunch = "Relaunch Wingsuit"
+
+    /// A notice under the intro, when something outside the list stops Wingsuit from hearing you.
+    static func notice(_ s: SetupState) -> String? {
+        s.hotkeyTaken ? HotkeyNotice.taken : nil
+    }
     static let done = "Done"
 
     static func title(_ item: SetupItem) -> String {
@@ -172,8 +184,9 @@ func reduce(_ s: inout SetupState, _ e: SetupEvent) -> [SetupEffect] {
         s.lastDoctorNs = max(s.lastDoctorNs, now)
         // A warning (`ok` with a fix) is the doctor's "no credentials": not signed in.
         s.signedIn = checks.first { $0.id == "anthropic" }.map { $0.ok && $0.fix == nil }
-    case let .settings(cloudConsent):
+    case let .settings(cloudConsent, asked):
         s.cloudConsent = cloudConsent
+        s.consentAsked = asked
     case let .consentRequested(text):
         s.consentText = text
         s.consentAnswer = nil
@@ -182,7 +195,9 @@ func reduce(_ s: inout SetupState, _ e: SetupEvent) -> [SetupEffect] {
     case .checkAgainTapped:
         out.append(.sendDoctorRequest)
     case let .consentTapped(cloud):
-        if s.consentAnswer == nil {
+        // One answer per request, but Use Claude after Stay local is a change of mind.
+        let current = s.consentAnswer ?? (stayingLocal(s) ? false : nil)
+        if current == nil || (current == false && cloud) {
             s.consentAnswer = cloud
             out.append(.sendConsent(cloud))
         }
@@ -190,6 +205,8 @@ func reduce(_ s: inout SetupState, _ e: SetupEvent) -> [SetupEffect] {
         out.append(.relaunch)
     case .doneTapped:
         out.append(.close)
+    case .hotkeyTaken:
+        s.hotkeyTaken = true
     }
     if !s.completed && allRequiredGreen(s) {
         s.completed = true
@@ -293,9 +310,10 @@ private func claude(_ r: inout SetupRow, _ s: SetupState) {
     if s.cloudConsent == true || s.consentAnswer == true {
         r.dot = .green
         r.detail = SetupCopy.usingClaude
-    } else if s.consentAnswer == false {
+    } else if stayingLocal(s) {
         r.dot = .green
         r.detail = SetupCopy.stayingLocal
+        r.button = ConsentCopy.useClaude  // the user can change their mind here
     } else {
         r.dot = .amber
         r.detail = ConsentCopy.shown(s.consentText ?? "")
@@ -305,6 +323,14 @@ private func claude(_ r: inout SetupRow, _ s: SetupState) {
 }
 
 // MARK: - Queries
+
+/// "Stay local" was answered: here, or earlier and remembered by the core (no consent, asked), with no
+/// newer request pending.
+private func stayingLocal(_ s: SetupState) -> Bool {
+    if s.cloudConsent == true { return false }
+    if let answer = s.consentAnswer { return !answer }
+    return s.consentText == nil && s.consentAsked
+}
 
 /// Input Monitoring and Screen Recording take effect only after a relaunch: offer one when either was
 /// requested here and still reads off.

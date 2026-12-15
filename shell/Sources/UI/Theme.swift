@@ -53,8 +53,8 @@ enum Theme {
     /// The waiting border, a touch darker than `line`.
     static let lineStrong = Color(hex: 0xC6CACC)
     /// The Stop button's round well and its square.
-    static let stopWell = Color(hex: 0xEEF1F2)
-    static let stopGlyph = Color(hex: 0x575E68)
+    static let stopWell = Color(hex: 0xF0F3F4)
+    static let stopGlyph = Color(hex: 0x59606B)
     /// The page behind cards (panel and settings backgrounds).
     static let paper = Color(hex: 0xF6F6F4)
     /// Drop shadow under floating pills and cards.

@@ -3,7 +3,8 @@
   "settings": {
     "privacy": {
       "local_only": true,
-      "cloud_consent": false
+      "cloud_consent": false,
+      "cloud_consent_asked": false
     },
     "safety": {
       "countdown_ms": 3000,

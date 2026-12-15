@@ -183,6 +183,137 @@ func hotkeyTests() {
         expect(ActivityFilter.shouldReport(targetPid: 7, ownPid: 42, ownPanelIsKey: false), "someone else's window")
     }
 
+    // MARK: Hotkeys wrapper (injected clock and timer)
+
+    /// A timer that fires only when the test says so.
+    final class FakeTimers {
+        var scheduled: [(delay: Double, body: () -> Void, cancelled: Bool)] = []
+        func schedule(_ delay: Double, _ body: @escaping () -> Void) -> () -> Void {
+            scheduled.append((delay, body, false))
+            let i = scheduled.count - 1
+            return { [unowned self] in self.scheduled[i].cancelled = true }
+        }
+        var live: [Int] { scheduled.indices.filter { !scheduled[$0].cancelled } }
+    }
+
+    test("a fresh press opens the mic at the press time and arms the hold timer from one clock read") {
+        var now: UInt64 = 1_100 * ms
+        var reads = 0
+        let timers = FakeTimers()
+        let h = Hotkeys(clock: { reads += 1; return now }, schedule: timers.schedule)
+        var presses: [UInt64] = []
+        h.onPress = { presses.append($0) }
+        h.press(1_000 * ms)
+        expectEqual(presses, [1_000 * ms])
+        expectEqual(timers.live.count, 1)
+        expectEqual(timers.scheduled[0].delay, 0.15, accuracy: 1e-9, "250 ms deadline, 100 ms already gone")
+        expectEqual(reads, 1, "the clock is read once")
+        // The deadline already passed while onPress ran: no trap, the timer fires at once.
+        now = 1_400 * ms
+        reads = 0
+        let late = Hotkeys(clock: { reads += 1; return now }, schedule: timers.schedule)
+        late.press(1_000 * ms)
+        expectEqual(timers.scheduled.last!.delay, 0.0, accuracy: 0, "a passed deadline fires now")
+        expectEqual(reads, 1, "the clock is read once")
+    }
+
+    test("ptt down carries the press time; ptt up and toggle carry their own") {
+        var now: UInt64 = 0
+        let timers = FakeTimers()
+        let h = Hotkeys(clock: { now }, schedule: timers.schedule)
+        var actions: [HotkeyAction] = []
+        var times: [UInt64] = []
+        h.onAction = { actions.append($0); times.append($1) }
+        h.press(1_000 * ms)
+        now = 1_260 * ms
+        timers.scheduled[0].body()  // the hold timer fires at 1.26 s
+        expectEqual(actions, [.pttDown])
+        expectEqual(times, [1_000 * ms], "ptt_down is stamped with the press")
+        h.release(2_000 * ms)
+        expectEqual(actions, [.pttDown, .pttUp])
+        expectEqual(times.last, 2_000 * ms)
+        expect(timers.scheduled[0].cancelled, "release disarms the hold timer")
+        h.press(3_000 * ms)
+        h.release(3_100 * ms)
+        expectEqual(actions.last, .toggle)
+        expectEqual(times.last, 3_100 * ms, "toggle carries the release time")
+        expect(timers.scheduled[1].cancelled, "a decided press cancels its hold timer")
+    }
+
+    test("a repeat press while held does not reopen the mic or rearm the timer") {
+        let timers = FakeTimers()
+        let h = Hotkeys(clock: { 0 }, schedule: timers.schedule)
+        var presses = 0
+        h.onPress = { _ in presses += 1 }
+        h.press(0)
+        h.press(100 * ms)
+        h.press(200 * ms)
+        expectEqual(presses, 1)
+        expectEqual(timers.scheduled.count, 1)
+    }
+
+    // MARK: Listening effects run in order
+
+    test("release closes the mic, which flushes its tail, before the finalize") {
+        var log: [String] = []
+        let sink = ListenSink(
+            openMic: { _ in log.append("open") },
+            closeMic: { log.append("close"); log.append("flush tail") },
+            finalize: { log.append("finalize") },
+            send: { action, _ in log.append("send \(action)") })
+        var session = ListenSession(mode: .hold)
+        _ = ListenSink.run(session.pressed(tNs: 0), tNs: 0, userInitiated: true, on: sink)
+        _ = ListenSink.run(session.hotkey(.pttDown, tNs: 0), tNs: 0, userInitiated: true, on: sink)
+        log = []
+        let opened = ListenSink.run(session.hotkey(.pttUp, tNs: 500 * ms), tNs: 500 * ms, userInitiated: true, on: sink)
+        expect(!opened, "release opens nothing")
+        let close = log.firstIndex(of: "close"), flush = log.firstIndex(of: "flush tail"),
+            fin = log.firstIndex(of: "finalize")
+        expect(close != nil && fin != nil && flush! < fin!, "close and flush before finalize: \(log)")
+        expect(log.contains("send pttUp"), "the core hears ptt_up: \(log)")
+    }
+
+    test("the run reports when the mic was opened") {
+        let sink = ListenSink(openMic: { _ in }, closeMic: {}, finalize: {}, send: { _, _ in })
+        var session = ListenSession(mode: .hold)
+        expect(ListenSink.run(session.pressed(tNs: 0), tNs: 0, userInitiated: true, on: sink), "a press opens the mic")
+    }
+
+    // MARK: Takeover window
+
+    test("a mouse-down over Wingsuit's overlay names the app window below, not the overlay") {
+        let own: Int32 = 50, app: Int32 = 77
+        let owners: [UInt32: Int32] = [900: own, 12: app]
+        let below = WindowRef(pid: app, windowId: 12)
+        var fellBack = false
+        let win = TakeoverWindow.resolve(targetPid: app, underPointer: 900, owner: { owners[$0] },
+                                         fallback: { fellBack = true; return below })
+        expectEqual(win, below)
+        expect(fellBack, "the owner pid did not match: look the window up by point")
+    }
+
+    test("a mouse-down on the target's own window keeps the event's window") {
+        let win = TakeoverWindow.resolve(targetPid: 77, underPointer: 12, owner: { $0 == 12 ? 77 : nil },
+                                         fallback: { nil })
+        expectEqual(win, WindowRef(pid: 77, windowId: 12))
+        let none = TakeoverWindow.resolve(targetPid: 77, underPointer: 0, owner: { _ in 77 },
+                                          fallback: { WindowRef(pid: 77, windowId: 3) })
+        expectEqual(none, WindowRef(pid: 77, windowId: 3), "no window in the event: by point")
+        let unknown = TakeoverWindow.resolve(targetPid: 77, underPointer: 12, owner: { _ in nil },
+                                             fallback: { WindowRef(pid: 77, windowId: 4) })
+        expectEqual(unknown, WindowRef(pid: 77, windowId: 4), "owner unknown: by point")
+    }
+
+    // MARK: ⌥Space taken
+
+    test("a failed ⌥Space registration shows on the bar") {
+        expectEqual(HotkeyNotice.bar(registered: true), nil)
+        let bar = HotkeyNotice.bar(registered: false)
+        expectEqual(bar?.text, "⌥Space is taken by another app. Change it in Settings.")
+        expectEqual(bar?.kind, .waiting)
+        expect(!ConnectionNotice.isNotice(bar!), "a reconnect does not take it down")
+    }
+
     // MARK: Bar buttons
 
     test("bar buttons map to stop, confirm stop and resume") {

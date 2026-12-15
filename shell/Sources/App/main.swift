@@ -25,14 +25,15 @@ final class WingsuitApp: NSObject, NSApplicationDelegate {
         }
         if let i = args.firstIndex(of: "--transcribe-file") {
             guard i + 1 < args.count else {
-                FileHandle.standardError.write(Data("usage: Wingsuit --transcribe-file <wav> [--realtime]\n".utf8))
+                FileHandle.standardError.write(Data(
+                    "usage: Wingsuit --transcribe-file <wav> [--realtime] [--no-install] [--finalize-at <ms>]\n".utf8))
                 exit(2)
             }
             let path = args[i + 1]
-            let realtime = args.contains("--realtime")
+            let options = FileTranscriber.Options(arguments: Array(args[(i + 2)...]))
             NSApplication.shared.setActivationPolicy(.prohibited)
             Task.detached {
-                let code = await FileTranscriber.run(path: path, realtime: realtime)
+                let code = await FileTranscriber.run(path: path, options: options)
                 exit(code)
             }
             dispatchMain()

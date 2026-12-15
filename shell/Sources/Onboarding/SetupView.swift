@@ -18,6 +18,12 @@ enum SetupActions {
         }
     }
 
+    /// The setup window's view of a settings snapshot (flattened keys). nil before the first snapshot.
+    static func settingsEvent(_ settings: [String: JSONValue]) -> SetupEvent? {
+        guard let consent = settings["privacy.cloud_consent"]?.boolValue else { return nil }
+        return .settings(cloudConsent: consent, asked: settings["privacy.cloud_consent_asked"]?.boolValue ?? false)
+    }
+
     /// After setup was completed once, a permission that is off again is named on the bar instead of
     /// reopening the window. Not asked yet (the mic before its first use) is not "off".
     static func missingNote(_ perms: PermissionSnapshot) -> BarState? {
@@ -74,7 +80,12 @@ struct SetupView: View {
             Text(SetupCopy.intro).font(.system(size: 13)).foregroundStyle(Theme.muted)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.top, 3)
-                .padding(.bottom, 14)
+                .padding(.bottom, SetupCopy.notice(state) == nil ? 14 : 6)
+            if let notice = SetupCopy.notice(state) {
+                Text(notice).font(.system(size: 13, weight: .medium)).foregroundStyle(Theme.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.bottom, 14)
+            }
             VStack(spacing: 6) {
                 ForEach(rows(state), id: \.item) { row in
                     SetupRowView(row: row, onEvent: onEvent)

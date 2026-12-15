@@ -117,27 +117,40 @@ func overlayGeometryTests() {
         expectEqual(GhostCursorView.tagText(agent: "C", label: ""), "C")
     }
 
-    test("a badge tap answers the agent whose question it is") {
-        let panel = PanelState(youSaid: "", agents: [
-            AgentCard(agent: "A", app: "Mail", win: nil, title: "", state: .working, steps: [], question: nil),
-            AgentCard(agent: "B", app: "Numbers", win: nil, title: "", state: .waiting, steps: [],
-                      question: PanelQuestion(id: 3, text: "Which column should I update?", options: ["Revenue", "Costs"])),
-        ], footer: "")
-        expectEqual(OverlayActions.badgeAnswer(badge: 2, question: "Which column should I update?", panel: panel),
-                    .uiAnswer(agent: "B", question: 3, choice: 2))
-        // An unknown question text falls back to the only open question.
-        expectEqual(OverlayActions.badgeAnswer(badge: 1, question: "Which one?", panel: panel),
-                    .uiAnswer(agent: "B", question: 3, choice: 1))
-        expectEqual(OverlayActions.badgeAnswer(badge: 1, question: "Which one?", panel: nil), nil)
+    test("a badge tap answers the mark's agent, from the core's real badges") {
+        // The fixture is a Mark::Badges as the pilot emits it. The pilot's panel cards never carry a
+        // question (status.rs), so the answer must come from the mark alone.
+        let draw = try ProtoCoding.decode(CoreMsg.self, from: Data(contentsOf: repoRoot
+            .appendingPathComponent("proto/fixtures/core/overlay.draw-badges.json")))
+        var s = UIState()
+        reduce(&s, .panel(PanelState(youSaid: "", agents: [
+            AgentCard(agent: "A", app: "Numbers", win: nil, title: "", state: .waiting, steps: [], question: nil),
+        ], footer: "")), nowNs: 0)
+        reduce(&s, draw, nowNs: 0)
+        let pieces = OverlayLayout.interactivePieces(s.marks, screens: [main1440])
+        guard let piece = pieces["106.badge.2"]?.piece else {
+            return expect(false, "no badge 2 piece: \(pieces.keys.sorted())")
+        }
+        expectEqual(OverlayActions.message(for: piece, tNs: 9), .uiAnswer(agent: "A", question: 106, choice: 2))
     }
 
-    test("Stop on confirm stops the agent that is confirming") {
+    test("Stop on a confirm toast stops the mark's agent") {
+        let b = Mark.confirm(agent: "B", rect: Rect(x: 300, y: 400, w: 60, h: 24), title: "Sending in 3 s",
+                             subtitle: "Say stop to cancel", countdownMs: 3000)
         var s = UIState()
-        s.bar = BarState(kind: .confirm, text: "Sending in 3 s",
-                         agents: [AgentDot(agent: "B", state: .working), AgentDot(agent: "A", state: .confirm)])
-        expectEqual(OverlayActions.confirmStop(s, tNs: 7), .uiStop(agent: "A", tNs: 7))
-        s.bar = BarState(kind: .idle, text: "")
-        expectEqual(OverlayActions.confirmStop(s, tNs: 7), .uiStop(agent: nil, tNs: 7))  // unknown: stop all
+        // Agent A is also confirming, first in the bar and the panel: Stop on B's toast still stops B.
+        s.bar = BarState(kind: .confirm, text: "Sending in 3 s", agents: [AgentDot(agent: "A", state: .confirm)])
+        reduce(&s, .overlayDraw(id: 4, mark: b, ttlMs: nil), nowNs: 0)
+        guard let piece = OverlayLayout.interactivePieces(s.marks, screens: [main1440])["4.confirm"]?.piece else {
+            return expect(false, "no confirm piece")
+        }
+        expectEqual(OverlayActions.message(for: piece, tNs: 7), .uiStop(agent: "B", tNs: 7))
+    }
+
+    test("a ghost cursor appears at full opacity at once; other marks fade in") {
+        expect(!OverlayMotion.fadesIn(.ghostCursor(agent: "A", x: 1, y: 2, label: "", state: .working)), "cursor")
+        expect(OverlayMotion.fadesIn(.circle(rect: Rect(x: 0, y: 0, w: 1, h: 1))), "circle fades")
+        expect(OverlayMotion.fadesIn(.note(anchor: Rect(x: 0, y: 0, w: 1, h: 1), text: "n")), "note fades")
     }
 
     test("stuck buttons send ui.stuck") {
@@ -163,9 +176,9 @@ func overlayGeometryTests() {
         let save = Rect(x: 100, y: 200, w: 80, h: 30)
         let saveAs = Rect(x: 200, y: 200, w: 90, h: 30)
         let marks: [UInt64: LiveMark] = [
-            1: live(.badges(badges: [Badge(n: 1, rect: save), Badge(n: 2, rect: saveAs)], question: "Which one?",
+            1: live(.badges(agent: "A", badges: [Badge(n: 1, rect: save), Badge(n: 2, rect: saveAs)], question: "Which one?",
                             hint: "Say 1 or 2, or click it", anchor: Rect(x: 100, y: 200, w: 190, h: 30))),
-            2: live(.confirm(rect: Rect(x: 300, y: 400, w: 60, h: 24), title: "Sending in 3 s",
+            2: live(.confirm(agent: "A", rect: Rect(x: 300, y: 400, w: 60, h: 24), title: "Sending in 3 s",
                              subtitle: "Say stop to cancel", countdownMs: 3000)),
             3: live(.stuck(agent: "A", anchor: nil, title: "I tried twice and can't find Save.",
                            subtitle: "Point at it, or tell me where it is.")),
@@ -190,10 +203,15 @@ func overlayGeometryTests() {
         expectEqual(screenFrameTL(containing: nil, screens: [main1440, second]), screenTL)
     }
 
-    test("interactive panels leave room for the card's shadow") {
+    test("an interactive panel takes clicks on its card only; the shadow is drawn click-through") {
         let card = CGRect(x: 100, y: 100, width: 200, height: 52)
-        let panel = OverlayLayout.panelFrame(card: card)
-        expectEqual(panel, card.insetBy(dx: -Theme.shadowMargin, dy: -Theme.shadowMargin))
+        expectEqual(OverlayLayout.panelFrame(card: card), card)
+        // The click-through layer draws the shadow of each confirm and stuck card, under its panel.
+        let confirm = LiveMark(mark: .confirm(agent: "A", rect: Rect(x: 300, y: 400, w: 60, h: 24),
+                                              title: "Sending in 3 s", subtitle: "Say stop to cancel",
+                                              countdownMs: 3000), expiresAtNs: nil)
+        let pieces = OverlayLayout.interactivePieces([2: confirm], screens: [main1440])
+        expectEqual(pieces["2.confirm"]?.frame.size, ConfirmCard.size(title: "Sending in 3 s"))
     }
 
     test("the arrow runs from its note card to the field, right of it when there is room") {

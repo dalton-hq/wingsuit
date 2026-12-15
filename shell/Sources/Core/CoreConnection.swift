@@ -21,21 +21,101 @@ enum CoreConnectionError: Error, Equatable {
     case pathTooLong(Int)
 }
 
+/// The one-slot outbox for `ui.stop` while the core is unreachable. A stop is never lost: it goes out
+/// right after the next good hello. Repeat stops collapse into one (the first press's time). Stops for
+/// different agents collapse into stop-all, because stopping more is safe and stopping less is not.
+struct StopOutbox {
+    private var held: (agent: String?, tNs: UInt64)?
+
+    mutating func hold(agent: String?, tNs: UInt64) {
+        guard let h = held else {
+            held = (agent, tNs)
+            return
+        }
+        held = (h.agent == agent ? h.agent : nil, h.tNs)
+    }
+
+    mutating func take() -> ShellMsg? {
+        defer { held = nil }
+        return held.map { .uiStop(agent: $0.agent, tNs: $0.tNs) }
+    }
+}
+
+/// Frames waiting for the socket, capped in bytes. Over the cap an audio frame is dropped; a control
+/// frame makes room by dropping queued audio, oldest first (control frames are small and few).
+struct WriteBuffer {
+    let cap: Int
+    private var frames: [(data: Data, audio: Bool)] = []
+    private(set) var bytes = 0
+
+    init(cap: Int) {
+        self.cap = cap
+    }
+
+    /// false: the frame was dropped.
+    mutating func push(_ data: Data, audio: Bool) -> Bool {
+        if audio {
+            guard bytes + data.count <= cap else { return false }
+        } else {
+            while bytes + data.count > cap, let i = frames.firstIndex(where: \.audio) {
+                bytes -= frames[i].data.count
+                frames.remove(at: i)
+            }
+        }
+        frames.append((data, audio))
+        bytes += data.count
+        return true
+    }
+
+    mutating func pop() -> Data? {
+        guard !frames.isEmpty else { return nil }
+        let first = frames.removeFirst()
+        bytes -= first.data.count
+        return first.data
+    }
+
+    mutating func removeAll() {
+        frames.removeAll()
+        bytes = 0
+    }
+}
+
 final class CoreConnection {
+    enum State: Equatable {
+        /// The core's hello arrived with our protocol version.
+        case connected
+        /// A connection that was up dropped. Retrying.
+        case disconnected
+        /// The core speaks another protocol version. No retry: reinstalling fixes it, retrying never does.
+        case mismatch(coreProtocol: UInt32)
+        /// connect() can't run at all (a socket path too long for `sun_path`).
+        case failed(CoreConnectionError)
+    }
+
+    /// The write queue's cap. Audio is 32 KB/s, so this is about 30 s of audio when the core stops reading.
+    static let writeCap = 1 << 20
+
     let socketPath: String
     let appVersion: String
-    /// Every decoded core message, on `callbackQueue` (main by default).
+    /// Every decoded core message (including the core's hello), on `callbackQueue` (main by default).
     var onMessage: (CoreMsg) -> Void = { _ in }
-    /// true when connected (after hello is sent), false when the connection drops.
-    var onState: (Bool) -> Void = { _ in }
+    /// Connection state changes, on `callbackQueue`.
+    var onState: (State) -> Void = { _ in }
     var callbackQueue: DispatchQueue = .main
     /// How long to wait between connection attempts.
     var retryInterval: TimeInterval = 0.5
 
     private let log = Log("core")
     private let lock = NSLock()
+    // Everything below is guarded by `lock`.
     private var fd: Int32 = -1
+    /// The core's hello arrived on `fd`: control messages may go out.
+    private var ready = false
     private var running = false
+    private var loopCount = 0
+    private var outbox = StopOutbox()
+    private var buffer = WriteBuffer(cap: CoreConnection.writeCap)
+
     private let wake = DispatchSemaphore(value: 0)
     private let writeQueue = DispatchQueue(label: "dev.wingsuit.core.write")
 
@@ -53,23 +133,35 @@ final class CoreConnection {
         if path.utf8.count > max { throw CoreConnectionError.pathTooLong(path.utf8.count) }
     }
 
+    /// The core's hello arrived and the connection is still up.
     var isConnected: Bool {
         lock.lock(); defer { lock.unlock() }
-        return fd >= 0
+        return ready
+    }
+
+    /// How many connection loops are alive (0 or 1).
+    var loops: Int {
+        lock.lock(); defer { lock.unlock() }
+        return loopCount
     }
 
     /// Starts connecting in the background, retrying every `retryInterval` until the core answers,
-    /// and again whenever the connection drops. Calling it twice does nothing.
+    /// and again whenever the connection drops. Calling it twice does nothing; after `close()` it
+    /// reuses a loop that hasn't exited yet, so there is only ever one.
     func connect() {
         do {
             try CoreConnection.validate(socketPath: socketPath)
-        } catch {
+        } catch let error as CoreConnectionError {
             log.error("socket path too long (\(socketPath.utf8.count) bytes): \(socketPath)")
+            deliverState(.failed(error))
+            return
+        } catch {
             return
         }
         lock.lock()
-        if running { lock.unlock(); return }
         running = true
+        guard loopCount == 0 else { lock.unlock(); return }
+        loopCount = 1
         lock.unlock()
         let thread = Thread { [weak self] in self?.run() }
         thread.name = "dev.wingsuit.core.read"
@@ -80,37 +172,62 @@ final class CoreConnection {
     func close() {
         lock.lock()
         running = false
-        let open = fd
+        if fd >= 0 { shutdown(fd, SHUT_RDWR) }  // under the lock: fd can't be closed and reused meanwhile
         lock.unlock()
-        if open >= 0 { shutdown(open, SHUT_RDWR) }
         wake.signal()
     }
 
-    func send(_ msg: ShellMsg) {
+    /// Sends a control message. true when it is on its way: written, or a `ui.stop` held for the next
+    /// connection. false when it was dropped because the core isn't connected (or it can't be encoded).
+    @discardableResult
+    func send(_ msg: ShellMsg) -> Bool {
         let frame: Data
         do {
             frame = try tryEncodeFrame(.json(try ProtoCoding.encode(msg)))
         } catch {
             log.error("dropping \(msg.typeName): \(error)")
-            return
+            return false
         }
-        write(frame)
+        lock.lock()
+        if !ready {
+            if case let .uiStop(agent, tNs) = msg {
+                outbox.hold(agent: agent, tNs: tNs)
+                lock.unlock()
+                log.notice("core not connected: holding ui.stop for the next connection")
+                return true
+            }
+            lock.unlock()
+            return false
+        }
+        let queued = buffer.push(frame, audio: false)
+        lock.unlock()
+        if queued { drain() }
+        return queued
     }
 
-    func sendAudio(tNs: UInt64, samples: [Int16]) {
-        guard let frame = try? tryEncodeFrame(.audio(tNs: tNs, samples: samples)) else { return }
-        write(frame)
+    /// Sends audio. Dropped (false) while disconnected or when the write queue is full, like a dropped
+    /// mic frame.
+    @discardableResult
+    func sendAudio(tNs: UInt64, samples: [Int16]) -> Bool {
+        guard let frame = try? tryEncodeFrame(.audio(tNs: tNs, samples: samples)) else { return false }
+        lock.lock()
+        let queued = ready && buffer.push(frame, audio: true)
+        lock.unlock()
+        if queued { drain() }
+        return queued
     }
 
     // MARK: - Internals
 
-    private var isRunning: Bool {
-        lock.lock(); defer { lock.unlock() }
-        return running
-    }
-
     private func run() {
-        while isRunning {
+        while true {
+            lock.lock()
+            guard running else {
+                loopCount = 0
+                lock.unlock()
+                return
+            }
+            lock.unlock()
             let sock = CoreConnection.openSocket(path: socketPath)
             guard sock >= 0 else {
                 _ = wake.wait(timeout: .now() + retryInterval)
@@ -122,68 +239,129 @@ final class CoreConnection {
             lock.unlock()
             if !stillRunning {
                 Darwin.close(sock)
-                break
+                continue
             }
-            log.info("connected to \(socketPath)")
-            send(.hello(protocol: protocolVersion, appVersion: appVersion))
-            deliverState(true)
-            readLoop(sock)
+            log.info("socket open at \(socketPath)")
+            // Our hello goes first; nothing else goes out until the core's hello arrives.
+            if let hello = try? tryEncodeFrame(.json(ProtoCoding.encode(ShellMsg.hello(protocol: protocolVersion,
+                                                                                         appVersion: appVersion)))) {
+                writeQueue.async { CoreConnection.writeAll(sock, hello) }
+            }
+            let outcome = readLoop(sock)
             lock.lock()
+            let wasReady = ready
+            ready = false
             fd = -1
+            buffer.removeAll()
+            if case .mismatch = outcome { running = false }
             lock.unlock()
             // Close on the write queue, so no pending write lands on a reused descriptor number.
             writeQueue.sync { _ = Darwin.close(sock) }
-            log.info("disconnected from \(socketPath)")
-            deliverState(false)
-            if isRunning { _ = wake.wait(timeout: .now() + retryInterval) }
+            switch outcome {
+            case let .mismatch(core):
+                log.error("core speaks protocol \(core), this app \(protocolVersion): not retrying")
+                deliverState(.mismatch(coreProtocol: core))
+            case .dropped:
+                log.info("disconnected from \(socketPath)")
+                if wasReady { deliverState(.disconnected) }
+                if isRunning { _ = wake.wait(timeout: .now() + retryInterval) }
+            }
         }
     }
 
-    private func readLoop(_ sock: Int32) {
+    private var isRunning: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return running
+    }
+
+    private enum ReadOutcome {
+        case dropped
+        case mismatch(UInt32)
+    }
+
+    /// Reads until the connection ends. The first frame must be the core's hello with our protocol.
+    private func readLoop(_ sock: Int32) -> ReadOutcome {
         var decoder = FrameDecoder()
         var buf = [UInt8](repeating: 0, count: 64 * 1024)
+        var greeted = false
         while true {
             let n = buf.withUnsafeMutableBytes { read(sock, $0.baseAddress, $0.count) }
             if n < 0 && errno == EINTR { continue }
-            if n <= 0 { return }
+            if n <= 0 { return .dropped }
             decoder.push(Data(buf[0..<n]))
             do {
                 while let frame = try decoder.next() {
                     guard case let .json(data) = frame else { continue }  // the core sends no audio
+                    let msg: CoreMsg
                     do {
-                        let msg = try ProtoCoding.decode(CoreMsg.self, from: data)
-                        callbackQueue.async { [weak self] in self?.onMessage(msg) }
+                        msg = try ProtoCoding.decode(CoreMsg.self, from: data)
                     } catch {
-                        log.error("bad core message: \(error)")
+                        log.error("skipping a core message this app doesn't know: \(error)")
+                        continue
                     }
+                    if !greeted {
+                        guard case let .hello(proto, coreVersion) = msg else {
+                            log.error("the core's first message was \(msg.typeName), not hello")
+                            return .dropped
+                        }
+                        guard proto == protocolVersion else { return .mismatch(proto) }
+                        greeted = true
+                        log.info("connected to core \(coreVersion)")
+                        becomeReady(sock)
+                    }
+                    callbackQueue.async { [weak self] in self?.onMessage(msg) }
                 }
             } catch {
                 log.error("frame stream out of sync: \(error)")
-                return
+                return .dropped
             }
         }
     }
 
-    private func deliverState(_ up: Bool) {
-        callbackQueue.async { [weak self] in self?.onState(up) }
+    /// The core's hello arrived: control messages may go out, a held stop first.
+    private func becomeReady(_ sock: Int32) {
+        lock.lock()
+        guard fd == sock else { lock.unlock(); return }
+        ready = true
+        var flushed = false
+        if let stop = outbox.take(), let frame = try? tryEncodeFrame(.json(ProtoCoding.encode(stop))) {
+            flushed = buffer.push(frame, audio: false)
+        }
+        lock.unlock()
+        deliverState(.connected)
+        if flushed { drain() }
     }
 
-    private func write(_ frame: Data) {
+    private func deliverState(_ state: State) {
+        callbackQueue.async { [weak self] in self?.onState(state) }
+    }
+
+    /// Writes everything queued, in order, on the write queue.
+    private func drain() {
         writeQueue.async { [weak self] in
             guard let self else { return }
-            self.lock.lock()
-            let sock = self.fd
-            self.lock.unlock()
-            guard sock >= 0 else { return }  // not connected: drop, like a dropped mic frame
-            frame.withUnsafeBytes { raw in
-                var offset = 0
-                while offset < raw.count {
-                    let n = Darwin.write(sock, raw.baseAddress! + offset, raw.count - offset)
-                    if n < 0 && errno == EINTR { continue }
-                    if n <= 0 { return }  // the reader sees the drop and reconnects
-                    offset += n
-                }
+            while true {
+                self.lock.lock()
+                let sock = self.fd
+                let next = sock >= 0 ? self.buffer.pop() : nil
+                self.lock.unlock()
+                guard let frame = next else { return }
+                if !CoreConnection.writeAll(sock, frame) { return }  // the reader sees the drop
             }
+        }
+    }
+
+    @discardableResult
+    private static func writeAll(_ sock: Int32, _ frame: Data) -> Bool {
+        frame.withUnsafeBytes { raw in
+            var offset = 0
+            while offset < raw.count {
+                let n = Darwin.write(sock, raw.baseAddress! + offset, raw.count - offset)
+                if n < 0 && errno == EINTR { continue }
+                if n <= 0 { return false }
+                offset += n
+            }
+            return true
         }
     }
 
@@ -211,11 +389,64 @@ final class CoreConnection {
     }
 }
 
-/// Starts the bundled core (`Contents/MacOS/wingsuit-core run --socket <path>`) when no core answers.
+/// What the bar says about the connection. One line each.
+enum ConnectionNotice {
+    static let notConnected = "Not connected to the core"
+    static let mismatch = "Wingsuit core is a different version. Reinstall."
+    static let pathTooLong = "Wingsuit can't open its core socket: the path is too long."
+
+    /// After a send: the notice for a message the user made that was dropped. Background traffic
+    /// (transcripts, activity, OCR, doctor requests) is dropped quietly.
+    static func bar(after msg: ShellMsg, delivered: Bool) -> BarState? {
+        guard !delivered else { return nil }
+        switch msg {
+        case .uiAnswer, .uiConsent, .userTyped, .uiResume, .uiStuck, .settingsSet, .hotkey, .uiStop:
+            return BarState(kind: .waiting, text: notConnected)
+        case .hello, .transcriptPartial, .transcriptFinal, .userActivity, .ocrResult, .doctorRequest:
+            return nil
+        }
+    }
+
+    /// The bar for a connection state that needs the user. nil: nothing to say.
+    static func bar(for state: CoreConnection.State) -> BarState? {
+        switch state {
+        case .connected, .disconnected: return nil
+        case .mismatch: return BarState(kind: .waiting, text: mismatch)
+        case .failed: return BarState(kind: .waiting, text: pathTooLong)
+        }
+    }
+
+    /// True for a bar this enum put up, so a reconnect can take it down.
+    static func isNotice(_ bar: BarState) -> Bool {
+        bar.kind == .waiting && bar.detail == nil && [notConnected, mismatch, pathTooLong].contains(bar.text)
+    }
+}
+
+/// Relaunch delays for a core the app launched and that died: 1, 2, 4 … 30 s. Reset once the core is
+/// connected again.
+struct Backoff {
+    static let maxSeconds: TimeInterval = 30
+    private var attempt = 0
+
+    mutating func next() -> TimeInterval {
+        defer { attempt += 1 }
+        return min(Self.maxSeconds, pow(2, Double(min(attempt, 16))))
+    }
+
+    mutating func reset() {
+        attempt = 0
+    }
+}
+
+/// Starts the bundled core (`Contents/MacOS/wingsuit-core run --socket <path>`) when no core answers,
+/// and relaunches it with backoff if it dies. A core started from a terminal is never relaunched.
 /// The core is a child process, so it runs on Wingsuit.app's permission grants.
 final class CoreLauncher {
     private let log = Log("core")
     private var process: Process?
+    private var backoff = Backoff()
+    private var stopping = false
+    private var relaunch: DispatchWorkItem?
 
     static func arguments(socketPath: String) -> [String] {
         ["run", "--socket", socketPath]
@@ -226,6 +457,13 @@ final class CoreLauncher {
         executable.deletingLastPathComponent().appendingPathComponent("wingsuit-core")
     }
 
+    /// Creates the socket's directory, private to the user (0700). Throws when it can't.
+    static func prepareSocketDirectory(for socketPath: String) throws {
+        let dir = (socketPath as NSString).deletingLastPathComponent
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+    }
+
     /// After `delay` seconds, launches the core unless `connection` is up by then.
     func launchIfNoCore(_ connection: CoreConnection, after delay: TimeInterval = 1.0) {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
@@ -234,19 +472,32 @@ final class CoreLauncher {
         }
     }
 
+    /// The core this app launched is connected: the next death starts the backoff over.
+    func coreConnected() {
+        backoff.reset()
+    }
+
     func launch(socketPath: String) {
-        guard process?.isRunning != true else { return }
+        guard !stopping, process?.isRunning != true else { return }
+        guard (try? CoreConnection.validate(socketPath: socketPath)) != nil else { return }
         guard let exe = Bundle.main.executableURL else { return }
         let core = CoreLauncher.coreURL(nextTo: exe)
         guard FileManager.default.isExecutableFile(atPath: core.path) else {
             log.notice("no bundled core at \(core.path); start one with `wingsuit run`")
             return
         }
-        try? FileManager.default.createDirectory(
-            atPath: (socketPath as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        do {
+            try CoreLauncher.prepareSocketDirectory(for: socketPath)
+        } catch {
+            log.error("could not create the socket directory: \(error)")
+            return
+        }
         let p = Process()
         p.executableURL = core
         p.arguments = CoreLauncher.arguments(socketPath: socketPath)
+        p.terminationHandler = { [weak self] dead in
+            DispatchQueue.main.async { self?.died(dead, socketPath: socketPath) }
+        }
         do {
             try p.run()
             process = p
@@ -256,8 +507,20 @@ final class CoreLauncher {
         }
     }
 
-    /// Stops a core this app launched (not one started from a terminal).
+    private func died(_ dead: Process, socketPath: String) {
+        guard dead === process, !stopping else { return }
+        let delay = backoff.next()
+        log.error("core exited (status \(dead.terminationStatus)); relaunching in \(Int(delay)) s")
+        let work = DispatchWorkItem { [weak self] in self?.launch(socketPath: socketPath) }
+        relaunch?.cancel()
+        relaunch = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    /// Stops a core this app launched (not one started from a terminal), and any pending relaunch.
     func terminate() {
+        stopping = true
+        relaunch?.cancel()
         guard let p = process, p.isRunning else { return }
         p.terminate()
     }

@@ -20,6 +20,12 @@ enum SettingsControl: String, CaseIterable {
     case mailTestAddress, customInstructions
 }
 
+extension SettingsControl {
+    /// Core config keys with no control. `privacy.cloud_consent_asked` records that the consent
+    /// question was answered; the consent card, Setup and the General checkbox set it through the core.
+    static let coreOnlyKeys: Set<String> = ["privacy.cloud_consent_asked"]
+}
+
 /// The core config key a control edits (wingsuit-core `config::KEYS`).
 func settingsKey(for control: SettingsControl) -> String {
     switch control {
@@ -108,11 +114,12 @@ extension SettingsControl {
         case .endOfTurn:
             return .choice(options([("Smart Turn v3 · on device", "smart_turn_v3")]))
         case .quickEndpoint:
-            return .choice(options([("Laya · on device · CPU", SettingsOptions.layaEndpoint),
-                                    ("Kev · the picker's server", SettingsOptions.kevEndpoint)]))
+            return kind(with: [:])
         case .llmPlan:
+            // models.llm_plan is always the Anthropic model of the plan pair (core convert.rs). Local plans
+            // are privacy.local_only (General), which picks models.local_plan; no on-device entry here.
             return .choice(options([("Claude Opus 5.5", "claude-opus-5-5"), ("Claude Fable 5.2", "claude-fable-5-2"),
-                                    ("Claude Haiku 5.5", "claude-haiku-5-5"), ("Qwen 3.5 9B · on device", "qwen3.5:9b")]))
+                                    ("Claude Haiku 5.5", "claude-haiku-5-5")]))
         case .barCorner:
             return .choice(options([("Bottom center", "bottom_center"), ("Bottom left", "bottom_left"),
                                     ("Bottom right", "bottom_right"), ("Top left", "top_left"),
@@ -150,6 +157,19 @@ extension SettingsControl {
         case .customInstructions:
             return .longText
         }
+    }
+}
+
+extension SettingsControl {
+    /// The control's kind with the current settings: the quick-questions dropdown's second entry is
+    /// the configured picker endpoint, not a hard-coded port.
+    func kind(with values: [String: JSONValue]) -> ControlKind {
+        guard self == .quickEndpoint else { return kind }
+        let picker = values[settingsKey(for: .pickerEndpoint)]?.stringValue ?? SettingsOptions.kevEndpoint
+        return .choice([
+            SettingsOption(label: "Laya · on device · CPU", value: .string(SettingsOptions.layaEndpoint)),
+            SettingsOption(label: SettingsOptions.pickerServerLabel(picker), value: .string(picker)),
+        ])
     }
 }
 
@@ -198,8 +218,7 @@ enum SettingsSection: String, CaseIterable {
                 ]),
                 SettingsGroup(heading: "Privacy", rows: [
                     row("Local only", "Nothing leaves this Mac", .localOnly),
-                    row("Use Claude for hard steps", "Text, and for deep think a screenshot of the agent's window",
-                        .cloudConsent),
+                    row(ConsentCopy.question, ConsentCopy.details, .cloudConsent),
                 ]),
                 SettingsGroup(heading: "Evals", rows: [
                     row("Mail test address", "Where the live mail evals send. Stays in your config", .mailTestAddress),
@@ -271,6 +290,13 @@ enum SettingsOptions {
     static let kevEndpoint = "http://127.0.0.1:8080/v1/systemone"
     static let layaEndpoint = "http://127.0.0.1:8081/v1/systemone"
 
+    /// "Kev · the picker's server · 127.0.0.1:8080": the quick-questions entry that reuses the picker.
+    static func pickerServerLabel(_ endpoint: String) -> String {
+        let url = URL(string: endpoint)
+        let host = url?.host.map { h in url?.port.map { "\(h):\($0)" } ?? h } ?? endpoint
+        return "Kev · the picker's server · \(host)"
+    }
+
     /// Confidence sliders move in 0.05 steps between 0 and 1.
     static func snapThreshold(_ v: Double) -> Double {
         let snapped = (min(max(v, 0), 1) * 20).rounded() / 20
@@ -328,10 +354,30 @@ enum Blackout {
         return bundleId.split(separator: ".").last.map(String.init) ?? bundleId
     }
 
+    /// Installed names, looked up once per bundle id (a LaunchServices call each).
+    static let names = AppNameCache(lookup: Blackout.installedName)
+
     /// The installed app's display name, read without launching anything.
     static func installedName(_ bundleId: String) -> String? {
         guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) else { return nil }
         return FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
+    }
+}
+
+/// Remembers one lookup per key, misses included. Main thread only (SwiftUI bodies).
+final class AppNameCache {
+    private let lookup: (String) -> String?
+    private var cache: [String: String?] = [:]
+
+    init(lookup: @escaping (String) -> String?) {
+        self.lookup = lookup
+    }
+
+    func name(_ bundleId: String) -> String? {
+        if let hit = cache[bundleId] { return hit }
+        let found = lookup(bundleId)
+        cache[bundleId] = found
+        return found
     }
 }
 
@@ -503,7 +549,7 @@ struct SettingsControlView: View {
 
     var body: some View {
         let value = model.value(control)
-        switch control.kind {
+        switch control.kind(with: model.values) {
         case let .checkbox(label):
             let locked = control == .localOnly && value?.boolValue == true
                 && !SettingsOptions.canTurnOffLocalOnly(model.values)
@@ -641,8 +687,10 @@ final class ClosureMenu: NSObject {
             menu.addItem(mi)
             target.actions.append(item.1)
         }
-        menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
-        _ = target  // kept alive until the menu closes (popUp is modal)
+        // The items' target is weak: keep it alive until the menu closes (popUp is modal).
+        withExtendedLifetime(target) {
+            _ = menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+        }
     }
 
     @objc private func run(_ sender: NSMenuItem) { actions[sender.tag]() }
@@ -767,7 +815,7 @@ struct AppChips: View {
         FlowLayout(spacing: 10) {
             ForEach(ids, id: \.self) { id in
                 HStack(spacing: 7) {
-                    Text(Blackout.label(bundleId: id, appName: Blackout.installedName(id)))
+                    Text(Blackout.label(bundleId: id, appName: Blackout.names.name(id)))
                         .font(.system(size: 14)).foregroundStyle(Theme.ink).fixedSize()
                     Button { onRemove(id) } label: {
                         Image(systemName: "xmark").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.faint)

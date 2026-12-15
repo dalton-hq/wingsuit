@@ -132,6 +132,9 @@ final class OptionSpaceHotkey {
 
 /// ⌥Space hold/tap and Esc Esc, on the main thread.
 final class Hotkeys {
+    /// Schedules `body` after `seconds` on the main thread; the result cancels it.
+    typealias Schedule = (_ seconds: Double, _ body: @escaping () -> Void) -> () -> Void
+
     /// ⌥Space went down (before hold or tap is known): open the mic now so the first word is kept.
     var onPress: (UInt64) -> Void = { _ in }
     /// A recognized action. `ptt_down` carries the time the key went down, the others their own time.
@@ -139,17 +142,30 @@ final class Hotkeys {
 
     private var recognizer = HotkeyRecognizer()
     private let optionSpace = OptionSpaceHotkey()
-    private var holdTimer: Timer?
+    private let clock: () -> UInt64
+    private let schedule: Schedule
+    private var cancelHold: (() -> Void)?
 
+    /// `clock` and `schedule` are the real clock and a main run-loop timer, except in tests.
+    init(clock: @escaping () -> UInt64 = nowNs,
+         schedule: @escaping Schedule = { seconds, body in
+             let t = mainTimer(after: seconds, repeats: false, body)
+             return { t.invalidate() }
+         }) {
+        self.clock = clock
+        self.schedule = schedule
+    }
+
+    /// Registers ⌥Space. False when another app holds it (`HotkeyNotice` says so).
     @discardableResult
     func start() -> Bool {
         optionSpace.onPress = { [weak self] t in self?.press(t) }
-        optionSpace.onRelease = { [weak self] t in self?.feed(.optionSpaceUp(tNs: t), at: t) }
+        optionSpace.onRelease = { [weak self] t in self?.release(t) }
         return optionSpace.register()
     }
 
     func stop() {
-        holdTimer?.invalidate()
+        disarm()
         optionSpace.unregister()
     }
 
@@ -158,29 +174,48 @@ final class Hotkeys {
         feed(.keyDown(keycode: keycode, isRepeat: isRepeat, tNs: tNs), at: tNs)
     }
 
-    private func press(_ t: UInt64) {
+    /// ⌥Space went down at `t`. A repeat while held changes nothing.
+    func press(_ t: UInt64) {
         let fresh = recognizer.pressedAtNs == nil
         feed(.optionSpaceDown(tNs: t), at: t)
         guard fresh else { return }
         onPress(t)
         if let deadline = recognizer.holdDeadlineNs {
-            holdTimer?.invalidate()
-            let delay = Double(deadline > nowNs() ? deadline - nowNs() : 0) / 1e9
-            holdTimer = mainTimer(after: delay, repeats: false) { [weak self] in
-                self?.feed(.tick(tNs: nowNs()), at: nil)
+            disarm()
+            let now = clock()  // once: onPress may have blocked past the deadline
+            let delay = Double(deadline > now ? deadline - now : 0) / 1e9
+            cancelHold = schedule(delay) { [weak self] in
+                guard let self else { return }
+                feed(.tick(tNs: clock()), at: nil)
             }
         }
+    }
+
+    /// ⌥Space came up at `t`.
+    func release(_ t: UInt64) {
+        feed(.optionSpaceUp(tNs: t), at: t)
+    }
+
+    private func disarm() {
+        cancelHold?()
+        cancelHold = nil
     }
 
     private func feed(_ e: KeyEvent, at t: UInt64?) {
         let pressedAt = recognizer.pressedAtNs
         for action in recognizer.feed(e) {
-            let when = action == .pttDown ? (pressedAt ?? t ?? nowNs()) : (t ?? nowNs())
+            let when = action == .pttDown ? (pressedAt ?? t ?? clock()) : (t ?? clock())
             onAction(action, when)
         }
-        if recognizer.pressedAtNs == nil {
-            holdTimer?.invalidate()
-            holdTimer = nil
-        }
+        if recognizer.pressedAtNs == nil { disarm() }
+    }
+}
+
+/// What the user sees when ⌥Space could not be registered.
+enum HotkeyNotice {
+    static let taken = "⌥Space is taken by another app. Change it in Settings."
+
+    static func bar(registered: Bool) -> BarState? {
+        registered ? nil : BarState(kind: .waiting, text: taken)
     }
 }

@@ -322,8 +322,10 @@ enum Mark: Codable, Equatable {
     case arrowNote(target: Rect, text: String)
     case highlight(rect: Rect, caption: String?)
     case steps(steps: [Step])
-    case badges(badges: [Badge], question: String, hint: String, anchor: Rect)
-    case confirm(rect: Rect, title: String, subtitle: String, countdownMs: UInt32)
+    /// `agent` is the agent asking: a badge click answers it.
+    case badges(agent: String, badges: [Badge], question: String, hint: String, anchor: Rect)
+    /// `agent` is the agent counting down: the toast's Stop stops it.
+    case confirm(agent: String, rect: Rect, title: String, subtitle: String, countdownMs: UInt32)
     case stuck(agent: String, anchor: Rect?, title: String, subtitle: String)
     case note(anchor: Rect, text: String)
 
@@ -366,12 +368,14 @@ enum Mark: Codable, Equatable {
         case "steps":
             self = .steps(steps: try c.decode([Step].self, forKey: "steps"))
         case "badges":
-            self = .badges(badges: try c.decode([Badge].self, forKey: "badges"),
+            self = .badges(agent: try c.decode(String.self, forKey: "agent"),
+                           badges: try c.decode([Badge].self, forKey: "badges"),
                            question: try c.decode(String.self, forKey: "question"),
                            hint: try c.decode(String.self, forKey: "hint"),
                            anchor: try c.decode(Rect.self, forKey: "anchor"))
         case "confirm":
-            self = .confirm(rect: try c.decode(Rect.self, forKey: "rect"),
+            self = .confirm(agent: try c.decode(String.self, forKey: "agent"),
+                            rect: try c.decode(Rect.self, forKey: "rect"),
                             title: try c.decode(String.self, forKey: "title"),
                             subtitle: try c.decode(String.self, forKey: "subtitle"),
                             countdownMs: try c.decode(UInt32.self, forKey: "countdown_ms"))
@@ -408,12 +412,14 @@ enum Mark: Codable, Equatable {
             try c.encodeNullable(caption, forKey: "caption")
         case let .steps(steps):
             try c.encode(steps, forKey: "steps")
-        case let .badges(badges, question, hint, anchor):
+        case let .badges(agent, badges, question, hint, anchor):
+            try c.encode(agent, forKey: "agent")
             try c.encode(badges, forKey: "badges")
             try c.encode(question, forKey: "question")
             try c.encode(hint, forKey: "hint")
             try c.encode(anchor, forKey: "anchor")
-        case let .confirm(rect, title, subtitle, countdownMs):
+        case let .confirm(agent, rect, title, subtitle, countdownMs):
+            try c.encode(agent, forKey: "agent")
             try c.encode(rect, forKey: "rect")
             try c.encode(title, forKey: "title")
             try c.encode(subtitle, forKey: "subtitle")
@@ -593,7 +599,9 @@ enum CoreMsg: Codable, Equatable {
     case latency(rows: [LatencyRow])
     case consentRequest(text: String)
     /// Finalize the transcript of `utterance` now: the core detected the end of the turn.
-    case sttFinalize(utterance: UInt64)
+    /// Finalize the open utterance if its first sample was captured at or before `throughNs` (the
+    /// turn end's audio time). `utterance` is for logs only.
+    case sttFinalize(utterance: UInt64, throughNs: UInt64)
     /// The doctor's checks, answering `doctor.request`.
     case doctor(checks: [DoctorCheckMsg])
 
@@ -649,7 +657,8 @@ enum CoreMsg: Codable, Equatable {
         case "consent.request":
             self = .consentRequest(text: try c.decode(String.self, forKey: "text"))
         case "stt.finalize":
-            self = .sttFinalize(utterance: try c.decode(UInt64.self, forKey: "utterance"))
+            self = .sttFinalize(utterance: try c.decode(UInt64.self, forKey: "utterance"),
+                                throughNs: try c.decode(UInt64.self, forKey: "through_ns"))
         case "doctor.report":
             self = .doctor(checks: try c.decode([DoctorCheckMsg].self, forKey: "checks"))
         default:
@@ -686,8 +695,9 @@ enum CoreMsg: Codable, Equatable {
             try c.encode(rows, forKey: "rows")
         case let .consentRequest(text):
             try c.encode(text, forKey: "text")
-        case let .sttFinalize(utterance):
+        case let .sttFinalize(utterance, throughNs):
             try c.encode(utterance, forKey: "utterance")
+            try c.encode(throughNs, forKey: "through_ns")
         case let .doctor(checks):
             try c.encode(checks, forKey: "checks")
         }

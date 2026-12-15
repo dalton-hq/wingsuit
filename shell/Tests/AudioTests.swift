@@ -172,7 +172,6 @@ func audioTests() {
         guard let onset else { expect(false, "no onset found"); return }
         let error = Int64(onset) - Int64(t0 + 500 * ms)
         expect(abs(error) <= 1_000_000, "onset stamped \(Double(error) / 1e6) ms from the truth")
-        print("      (onset stamped \(Double(error) / 1e6) ms from the truth)")
     }
 
     // MARK: Transcript assembly
@@ -211,14 +210,91 @@ func audioTests() {
         expectEqual(a.result(text: "next", isFinal: false, endSec: 1.4), .partial(utterance: 2, text: "next"))
     }
 
-    test("stt.finalize applies to the current utterance, not to one already closed") {
+    test("a new analyzer's timeline starts over, but utterance numbers go on") {
         var a = TranscriptAssembler()
-        expect(a.acceptsFinalize(utterance: 1), "current")
-        expect(a.acceptsFinalize(utterance: 3), "the core counted further: finalize what we have")
-        _ = a.result(text: "hi", isFinal: false, endSec: 0.2)
-        _ = a.finish(boundarySec: 0.3)
-        expect(!a.acceptsFinalize(utterance: 1), "utterance 1 is already final (released ⌥Space)")
-        expect(a.acceptsFinalize(utterance: 2), "current")
+        _ = a.result(text: "open notes", isFinal: false, endSec: 120)
+        expectEqual(a.finish(boundarySec: 121), .final(utterance: 1, text: "open notes"))
+        _ = a.result(text: "and wr", isFinal: false, endSec: 122)
+        a.newTimeline()  // the analyzer failed and a fresh one starts at 0 s
+        expectEqual(a.result(text: "hello", isFinal: false, endSec: 0.5), .partial(utterance: 2, text: "hello"))
+        expectEqual(a.finish(boundarySec: 0.6), .final(utterance: 2, text: "hello"))
+    }
+
+    // MARK: Finalize by time (stt.finalize carries the turn end's capture time)
+
+    // Chunks of 32 ms captured back to back from 10 s, fed to an analyzer at 16 kHz.
+    func timeline(chunks: Int, from t0: UInt64 = 10_000 * ms) -> AudioTimeline {
+        var tl = AudioTimeline()
+        for k in 0..<chunks { tl.append(captureNs: t0 + UInt64(k) * 32 * ms, frames: 512, rate: 16_000) }
+        return tl
+    }
+
+    test("the audio timeline maps capture time to analyzer seconds across a gap") {
+        var tl = timeline(chunks: 10)  // 10.000–10.320 s captured, 0–0.32 s analyzed
+        expectEqual(tl.spans.count, 1, "back-to-back chunks merge")
+        tl.append(captureNs: 20_000 * ms, frames: 512, rate: 16_000)  // the mic reopened 10 s later
+        expectEqual(tl.spans.count, 2)
+        expectEqual(tl.endSec, 0.352, accuracy: 1e-9)
+        expectEqual(tl.seconds(atCaptureNs: 10_100 * ms), 0.1, accuracy: 1e-9)
+        expectEqual(tl.seconds(atCaptureNs: 15_000 * ms), 0.32, accuracy: 1e-9, "a gap maps to the next span")
+        expectEqual(tl.seconds(atCaptureNs: 20_016 * ms), 0.336, accuracy: 1e-9)
+        expectEqual(tl.seconds(atCaptureNs: 99_000 * ms), 0.352, accuracy: 1e-9, "past the end: the end")
+        expectEqual(tl.captureNs(atSec: 0.1), 10_100 * ms)
+        expectEqual(tl.captureNs(atSec: 0.32), 20_000 * ms, "the first sample at or after")
+        expect(tl.captureNs(atSec: 0.352) == nil, "nothing fed after the end")
+        tl.prune(before: 0.32)
+        expectEqual(tl.spans.count, 1, "spans wholly before the boundary go")
+        expectEqual(tl.seconds(atCaptureNs: 20_016 * ms), 0.336, accuracy: 1e-9)
+    }
+
+    test("a turn end before the next utterance's first partial finalizes that utterance") {
+        // Always on: utterance 1 was finalized through 0.32 s; utterance 2 is being spoken but no
+        // partial has arrived, so the core's stt.finalize still names utterance 1.
+        var p = FinalizePlanner()
+        p.timeline = timeline(chunks: 40)  // 10.000–11.280 s
+        let first = p.release()
+        expectEqual(first ?? -1, 1.28, accuracy: 1e-9)
+        p.finished(sec: 1.28)
+        for k in 40..<80 { p.timeline.append(captureNs: 10_000 * ms + UInt64(k) * 32 * ms, frames: 512, rate: 16_000) }
+        // The turn end at 12.000 s capture time: after utterance 2's first sample (11.280 s).
+        let through = p.turnEnd(throughNs: 12_000 * ms)
+        expectEqual(through ?? -1, 2.0, accuracy: 1e-9, "finalize through the turn end's audio time")
+    }
+
+    test("a turn end for audio a ⌥Space release already finalized is dropped") {
+        var p = FinalizePlanner()
+        p.timeline = timeline(chunks: 40)
+        _ = p.release()
+        p.finished(sec: 1.28)
+        // Hold mode: the mic closed at release; nothing new was fed.
+        expect(p.turnEnd(throughNs: 11_200 * ms) == nil, "hold: nothing open")
+        // Always on: silence keeps flowing after the release, but the turn end is before it.
+        for k in 40..<50 { p.timeline.append(captureNs: 10_000 * ms + UInt64(k) * 32 * ms, frames: 512, rate: 16_000) }
+        expect(p.turnEnd(throughNs: 11_200 * ms) == nil, "always on: the turn end is in closed audio")
+    }
+
+    test("a turn end while a release's finalize is in flight joins it") {
+        var p = FinalizePlanner()
+        p.timeline = timeline(chunks: 40)
+        expect(p.release() != nil, "release starts a finalize")
+        expect(p.turnEnd(throughNs: 11_200 * ms) == nil, "the turn end is inside the finalize in flight")
+        expect(p.release() == nil, "nothing new fed: no second finalize")
+        p.finished(sec: 1.28)
+        expect(p.release() == nil, "still nothing new")
+    }
+
+    test("a turn end in a capture gap finalizes through the audio before the gap") {
+        var p = FinalizePlanner()
+        p.timeline = timeline(chunks: 10)  // 10.000–10.320 s
+        p.timeline.append(captureNs: 20_000 * ms, frames: 512, rate: 16_000)
+        let through = p.turnEnd(throughNs: 15_000 * ms)
+        expectEqual(through ?? -1, 0.32, accuracy: 1e-9)
+    }
+
+    test("nothing fed means nothing to finalize") {
+        var p = FinalizePlanner()
+        expect(p.release() == nil, "release")
+        expect(p.turnEnd(throughNs: 1) == nil, "turn end")
     }
 
     test("finalize gives up on a stalled analyzer after its timeout") {
@@ -239,7 +315,12 @@ func audioTests() {
         let (failed, _) = run(500 * ms) { throw TranscriberError.noModel }
         expect(!failed, "a failed finalize is not ok")
         // A body that never returns (it ignores cancellation) must not hold the caller.
-        let (stalled, took) = run(50 * ms) { while true { try? await Task.sleep(nanoseconds: 1_000 * ms) } }
+        // A body that ignores cancellation; it stops once the test is done with it.
+        let stop = Locked(false)
+        let (stalled, took) = run(50 * ms) {
+            while !stop.with({ $0 }) { try? await Task.sleep(nanoseconds: 10 * ms) }
+        }
+        stop.with { $0 = true }
         expect(!stalled, "stalled")
         expect(took < 400, "returned after \(took) ms")
     }
@@ -257,6 +338,19 @@ func audioTests() {
     test("transcribe-file paces chunk k at start plus (k+1) x 32 ms in realtime") {
         expectEqual(FileTranscriber.deadlineNs(chunk: 0, startNs: 1_000), 1_000 + 32 * ms)
         expectEqual(FileTranscriber.deadlineNs(chunk: 9, startNs: 1_000), 1_000 + 320 * ms)
+    }
+
+    test("transcribe-file reads its options") {
+        expectEqual(FileTranscriber.Options(arguments: []), FileTranscriber.Options())
+        let o = FileTranscriber.Options(arguments: ["--realtime", "--finalize-at", "2400", "--no-install",
+                                                    "--finalize-at", "900"])
+        expectEqual(o, FileTranscriber.Options(realtime: true, install: false, finalizeAtMs: [900, 2400]))
+    }
+
+    test("transcribe-file sends a turn end after the chunk that reaches its time") {
+        expectEqual(FileTranscriber.finalizeChunk(atMs: 32), 0)
+        expectEqual(FileTranscriber.finalizeChunk(atMs: 33), 1)
+        expectEqual(FileTranscriber.finalizeChunk(atMs: 2400), 74)
     }
 
     // MARK: OCR

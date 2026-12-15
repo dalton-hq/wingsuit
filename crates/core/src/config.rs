@@ -59,6 +59,7 @@ pub const KEYS: &[&str] = &[
     "safety.blackout",
     "privacy.local_only",
     "privacy.cloud_consent",
+    "privacy.cloud_consent_asked",
     "bar.corner",
     "bar.cursor_speed_ms",
     "bar.mark_ttl_ms",
@@ -235,6 +236,9 @@ pub struct Privacy {
     /// Nothing leaves loopback. Stays on until the user consents to the cloud.
     pub local_only: bool,
     pub cloud_consent: bool,
+    /// The user answered the consent question, either way. The core asks on connect
+    /// only while this is false, so "Stay local" is remembered across relaunches.
+    pub cloud_consent_asked: bool,
 }
 
 impl Default for Privacy {
@@ -242,6 +246,7 @@ impl Default for Privacy {
         Self {
             local_only: true,
             cloud_consent: false,
+            cloud_consent_asked: false,
         }
     }
 }
