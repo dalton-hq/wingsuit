@@ -8,7 +8,9 @@
 //!
 //! A pause (barge-in, or the user taking the window back) holds the step before its commit
 //! point too: at the start, after the cursor glide, and during a confirm countdown, which then
-//! starts over in full on resume. Nothing after the commit point waits on the gate.
+//! starts over in full on resume. Nothing after the commit point waits on the gate. A step
+//! that was held redraws its ghost cursor (same mark id, fresh TTL) before it goes on, so the
+//! cursor is on screen when the action lands.
 //!
 //! Nothing here activates an app or moves the user's cursor: the ghost cursor is an overlay mark.
 
@@ -117,6 +119,17 @@ const SCROLL_LINES: i32 = 5;
 const REFIND_RADIUS: f64 = 8.0;
 /// How alike the spoken name and an app's name must be for "open X" to mean that app.
 const APP_SIMILARITY: f64 = 0.8;
+/// A spoken name shorter than this (in chars) matches an app only exactly.
+const APP_FUZZY_MIN_CHARS: usize = 4;
+/// Vendor words an app's short name drops: "Google Chrome" is also "Chrome" (pinned).
+const APP_VENDORS: [&str; 6] = [
+    "google",
+    "microsoft",
+    "adobe",
+    "apple",
+    "mozilla",
+    "jetbrains",
+];
 /// The mark recorded when the opt-in training log cannot be written.
 const TRAINING_LOG_ERROR: &str = "training_log.error";
 /// How often the countdown checks in.
@@ -284,7 +297,10 @@ async fn step(
             .then(|| risk::category(&target.label, keys).unwrap_or(RiskCategory::Other))
             .filter(|cat| ctx.cfg.needs_confirm(*cat));
         let mut confirm_id = None;
+        // Whether the step was held by a pause: the cursor's TTL may have run out meanwhile.
+        let mut held = false;
         loop {
+            held |= ctx.gate.is_paused();
             tokio::select! {
                 biased;
                 () = ctx.cancel.cancelled() => {
@@ -293,11 +309,18 @@ async fn step(
                 }
                 () = ctx.gate.wait() => {}
             }
+            if std::mem::take(&mut held) {
+                // In place, with a fresh TTL; the confirm (if any) is redrawn by its restart.
+                draw_cursor(ctx, cursor, win, intent, &target, action);
+            }
             if let Some(cat) = confirm {
                 match soft_confirm(ctx, win, intent, &target, action, cat, &mut confirm_id).await {
                     Confirmed::Proceed => {}
                     Confirmed::Cancelled => return cancelled(ctx, &[cursor]),
-                    Confirmed::Paused => continue,
+                    Confirmed::Paused => {
+                        held = true;
+                        continue;
+                    }
                 }
             }
             // 10. Commit point. The last cancellation (and pause) check before the driver call.
@@ -337,7 +360,10 @@ async fn step(
                         Ok(snap) => snap,
                         Err(e) => break Err(e),
                     };
-                    let refound = (stale == 1).then(|| refind(&snap, &current)).flatten();
+                    let refound = match seen.snapshot() {
+                        Some(before) if stale == 1 => refind(before, &snap, &current),
+                        _ => None,
+                    };
                     let list = build_list(ctx, &snap, intent);
                     seen = Seen::Window { snap, list };
                     match refound {
@@ -479,33 +505,35 @@ fn app_line(n: u32, app: &str) -> String {
     format!("{n}. {APP_ROLE} \"{app}\"")
 }
 
-/// The same element in a fresh snapshot, found by role and label. Labels are not unique (a
-/// "Delete" on every row), and a stale element means the UI just re-rendered, so a match is
-/// taken only when it is the only one, or when its centre is within [`REFIND_RADIUS`] of the
-/// old centre (the nearest wins). Anything else is `None`: the step asks rather than act on
-/// another row after the commit point.
-fn refind(snap: &WindowSnapshot, old: &Target) -> Option<Target> {
-    let matches: Vec<&Element> = snap
-        .elements
-        .iter()
-        .filter(|e| e.role == old.role && e.label == old.label)
-        .collect();
-    let found = match matches.as_slice() {
-        [one] => *one,
-        _ => {
-            let (ox, oy) = old.frame?.center();
-            matches
-                .into_iter()
-                .map(|e| {
-                    let (x, y) = e.frame.center();
-                    (e, (x - ox).hypot(y - oy))
-                })
-                .filter(|(_, d)| *d <= REFIND_RADIUS)
-                .min_by(|a, b| a.1.total_cmp(&b.1))?
-                .0
-        }
-    };
-    Some(Target::element(old.n, snap.info.win, found))
+/// The same element in a fresh snapshot, taken only when the stale element came from a
+/// re-read, never a re-layout. Labels are not unique (a "Delete" on every row), so the
+/// `(role, label)` matches of `before` (the snapshot `old` came from) and `after` are paired
+/// in document order (`idx`): there must be as many of each, and every fresh centre must be
+/// within [`REFIND_RADIUS`] of its old one. Then `old`'s partner is taken. Anything else (a
+/// row inserted, removed or moved, a lone match that moved) is `None`: the step asks rather
+/// than act on another row after the commit point.
+fn refind(before: &WindowSnapshot, after: &WindowSnapshot, old: &Target) -> Option<Target> {
+    let token = &old.element.as_ref()?.token;
+    fn matches<'s>(snap: &'s WindowSnapshot, old: &Target) -> Vec<&'s Element> {
+        let mut m: Vec<&Element> = snap
+            .elements
+            .iter()
+            .filter(|e| e.role == old.role && e.label == old.label)
+            .collect();
+        m.sort_by_key(|e| e.idx);
+        m
+    }
+    let (was, now) = (matches(before, old), matches(after, old));
+    let reread = was.len() == now.len()
+        && was.iter().zip(&now).all(|(a, b)| {
+            let ((ax, ay), (bx, by)) = (a.frame.center(), b.frame.center());
+            (ax - bx).hypot(ay - by) <= REFIND_RADIUS
+        });
+    if !reread {
+        return None;
+    }
+    let i = was.iter().position(|e| &e.token == token)?;
+    Some(Target::element(old.n, after.info.win, now[i]))
 }
 
 /// The words after "open", "launch" or "switch to"; with only an `Open` hint, all of them.
@@ -530,18 +558,14 @@ fn app_words(intent: &Intent) -> Option<String> {
     }
 }
 
-/// Whether `said` as a whole names one of `apps`. A leading "the", "my", "a" or "an" and a
-/// trailing "app", "application" or "window" are dropped; what is left must be the app's name
-/// (any case) or at least [`APP_SIMILARITY`] alike to it ("safri" → Safari). An app's name
-/// inside a longer phrase is not that app: "open the attachment preview" stays in the window.
+/// Whether `said` as a whole names one of `apps`. Stopwords ("the", "my", …) are gone already
+/// (`words`), and a trailing "app", "application" or "window" is dropped. What is left must be
+/// the app's name or its short name (any case), or fuzzily alike to one of them
+/// ([`fuzzy_names`]). An app's name inside a longer phrase is not that app ("open the
+/// attachment preview" stays in the window), and neither is a word inside a longer app name
+/// ("open the code" is not Visual Studio Code).
 fn names_an_app(apps: &[String], said: &str) -> bool {
     let mut bare = words(said);
-    if bare
-        .first()
-        .is_some_and(|w| matches!(w.as_str(), "the" | "my" | "a" | "an"))
-    {
-        bare.remove(0);
-    }
     if bare
         .last()
         .is_some_and(|w| matches!(w.as_str(), "app" | "application" | "window"))
@@ -549,10 +573,33 @@ fn names_an_app(apps: &[String], said: &str) -> bool {
         bare.pop();
     }
     let bare = bare.join(" ");
+    if bare.is_empty() {
+        return false;
+    }
     apps.iter().any(|app| {
-        let name = words(app).join(" ");
-        !name.is_empty() && (bare == name || similarity(&bare, &name) >= APP_SIMILARITY)
+        let name = words(app);
+        let short = match name.as_slice() {
+            [vendor, rest @ ..] if !rest.is_empty() && APP_VENDORS.contains(&vendor.as_str()) => {
+                Some(rest.join(" "))
+            }
+            _ => None,
+        };
+        [Some(name.join(" ")), short]
+            .into_iter()
+            .flatten()
+            .filter(|n| !n.is_empty())
+            .any(|n| bare == n || fuzzy_names(&bare, &n))
     })
+}
+
+/// A near miss ("safri" → Safari): at least [`APP_SIMILARITY`] alike, but never when one is a
+/// prefix of the other (a singular noun is not the app with its plural name: "message" is not
+/// Messages, "photo" is not Photo Booth), and never for fewer than [`APP_FUZZY_MIN_CHARS`].
+fn fuzzy_names(said: &str, name: &str) -> bool {
+    said.chars().count() >= APP_FUZZY_MIN_CHARS
+        && !said.starts_with(name)
+        && !name.starts_with(said)
+        && similarity(said, name) >= APP_SIMILARITY
 }
 
 /// 1 − (edit distance ÷ the longer length), over chars. Empty text is like nothing.
@@ -592,12 +639,16 @@ async fn app_running(ctx: &AgentCtx, app: &str) -> bool {
         .is_ok_and(|ws| ws.iter().any(|w| w.app_name.eq_ignore_ascii_case(app)))
 }
 
-/// The scroll for these words: "up" scrolls up; anything else scrolls down.
+/// The scroll for these words: the first whole word "up" or "down" decides ("scroll down to
+/// the sign up button" scrolls down); with neither, it scrolls down.
 fn scroll_lines(text: &str) -> i32 {
-    let up = text
+    let first = text
         .split(|c: char| !c.is_alphanumeric())
-        .any(|w| w.eq_ignore_ascii_case("up"));
-    if up { SCROLL_LINES } else { -SCROLL_LINES }
+        .find(|w| w.eq_ignore_ascii_case("up") || w.eq_ignore_ascii_case("down"));
+    match first {
+        Some(w) if w.eq_ignore_ascii_case("up") => SCROLL_LINES,
+        _ => -SCROLL_LINES,
+    }
 }
 
 async fn observe(ctx: &AgentCtx, win: &WindowInfo, intent: &Intent) -> Result<Seen, DriverError> {
@@ -801,6 +852,7 @@ fn bar_point(win: &WindowInfo) -> (f64, f64) {
     (win.frame.x + win.frame.w / 2.0, win.frame.y + win.frame.h)
 }
 
+/// Draws the ghost cursor under a new mark id and returns the id.
 fn show_cursor(
     ctx: &AgentCtx,
     win: &WindowInfo,
@@ -808,13 +860,26 @@ fn show_cursor(
     target: &Target,
     action: ActionKind,
 ) -> u64 {
+    let id = ctx.ids.next();
+    draw_cursor(ctx, id, win, intent, target, action);
+    id
+}
+
+/// Draws (or redraws in place) the ghost cursor under mark `id`, with a fresh TTL.
+fn draw_cursor(
+    ctx: &AgentCtx,
+    id: u64,
+    win: &WindowInfo,
+    intent: &Intent,
+    target: &Target,
+    action: ActionKind,
+) {
     let (x, y) = target.frame.map_or_else(|| bar_point(win), |f| f.center());
     // A shortcut shows the keys it presses ("⌘T"), not the element it was aimed at.
     let shown = match (action, intent.keys.as_deref()) {
         (ActionKind::Shortcut, Some(keys)) => copy::keys_label(keys),
         _ => target.label.clone(),
     };
-    let id = ctx.ids.next();
     ctx.ui.send(CoreMsg::OverlayDraw {
         id,
         mark: Mark::GhostCursor {
@@ -832,7 +897,6 @@ fn show_cursor(
         Some(&ctx.name),
         json!({"mark": "ghost_cursor", "action": action, "label": target.label, "n": target.n}),
     );
-    id
 }
 
 /// The plain verb for an action: "click", "type", …

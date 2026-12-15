@@ -1313,6 +1313,120 @@ async fn stale_retry_never_lands_on_the_other_row() {
     assert_eq!(clicks(&h.driver), vec!["s1:10".to_string()]);
 }
 
+// -- fix round 2: re-find only across a re-read, never a re-layout
+
+/// Mail with a "Delete" button per row, in the order given: `(idx, token, y)`. `idx` is the
+/// document order.
+fn delete_rows(rows: &[(u32, &str, f64)]) -> WindowSnapshot {
+    let mut snap = mail();
+    snap.elements.extend(rows.iter().map(|&(idx, token, y)| {
+        let mut e = el(idx, "AXButton", "Delete", r(300.0, y));
+        e.token = token.into();
+        e
+    }));
+    snap
+}
+
+/// `before` is on screen; it re-renders as `after` while the picker decides, so the picked
+/// token ("s1:10", the first row) is stale at the click.
+fn rerender(before: WindowSnapshot, after: WindowSnapshot) -> H {
+    let driver = mail_driver();
+    driver.add_window(before);
+    let d = driver.clone();
+    let s = pick("Delete", 0.9, "click");
+    let decider = FakeDecider::new(move |req| {
+        d.add_window(after.clone());
+        respond(s, req)
+    });
+    harness_on(driver, decider, PilotConfig::default())
+}
+
+/// The step asks on the fresh list and never clicks again: the only click is the stale one.
+async fn asks_without_a_retry(h: &H, why: &str) {
+    let task = spawn(
+        h,
+        mail_win(),
+        intent("delete the first one", Phase::EndOfTurn),
+    );
+    until(|| !badges(h).is_empty() || task.is_finished()).await;
+    assert!(!badges(h).is_empty(), "{why}: no question");
+    assert_eq!(clicks(&h.driver), vec!["s1:10".to_string()], "{why}");
+    h.tx.send(AgentInput::Skip).await.unwrap();
+    assert_eq!(
+        task.await.unwrap(),
+        StepOutcome::Asked { answered: false },
+        "{why}"
+    );
+    assert_eq!(clicks(&h.driver), vec!["s1:10".to_string()], "{why}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_retry_asks_when_the_list_shifts_by_one_row() {
+    let two = || delete_rows(&[(10, "s1:10", 100.0), (11, "s1:11", 140.0)]);
+    for (why, after) in [
+        (
+            // Row B now sits at A's old centre, and A is one row lower.
+            "rows swapped",
+            delete_rows(&[(21, "s2:21", 100.0), (20, "s2:20", 140.0)]),
+        ),
+        (
+            // A new row above: it sits at A's old centre; A and B are one row lower.
+            "row inserted above",
+            delete_rows(&[
+                (20, "s2:20", 100.0),
+                (21, "s2:21", 140.0),
+                (22, "s2:22", 180.0),
+            ]),
+        ),
+        (
+            // Row A is gone; B moved up into its place.
+            "target row removed",
+            delete_rows(&[(20, "s2:20", 100.0)]),
+        ),
+    ] {
+        let h = rerender(two(), after);
+        asks_without_a_retry(&h, why).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_retry_asks_when_the_lone_match_moved() {
+    let h = rerender(
+        delete_rows(&[(10, "s1:10", 100.0)]),
+        delete_rows(&[(20, "s2:20", 300.0)]),
+    );
+    asks_without_a_retry(&h, "moved 200 pt").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_retry_follows_jitter_on_every_row() {
+    // Both rows moved 3 pt: a re-read, so the original target's partner is clicked.
+    let h = rerender(
+        delete_rows(&[(10, "s1:10", 100.0), (11, "s1:11", 140.0)]),
+        delete_rows(&[(20, "s2:20", 103.0), (21, "s2:21", 143.0)]),
+    );
+    let out = run(&h, &intent("delete the first one", Phase::EndOfTurn)).await;
+    assert!(matches!(out, StepOutcome::Done { .. }), "{out:?}");
+    assert_eq!(
+        clicks(&h.driver),
+        vec!["s1:10".to_string(), "s2:20".to_string()]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_retry_of_a_lone_match_follows_it_within_the_radius() {
+    let h = rerender(
+        delete_rows(&[(10, "s1:10", 100.0)]),
+        delete_rows(&[(20, "s2:20", 104.0)]),
+    );
+    let out = run(&h, &intent("delete it", Phase::EndOfTurn)).await;
+    assert!(matches!(out, StepOutcome::Done { .. }), "{out:?}");
+    assert_eq!(
+        clicks(&h.driver),
+        vec!["s1:10".to_string(), "s2:20".to_string()]
+    );
+}
+
 fn scrolls(driver: &FakeDriver) -> Vec<i32> {
     driver
         .calls()
@@ -1332,6 +1446,9 @@ async fn scroll_direction_comes_from_the_words() {
         ("scroll down", -5),
         ("scroll the reply", -5),
         ("scroll to the upload", -5),
+        // The first of "up" or "down" wins.
+        ("scroll down to the sign up button", -5),
+        ("scroll up to the download link", 5),
     ] {
         let h = harness(pick("Your reply", 0.9, "scroll"));
         let mut i = intent(text, Phase::EndOfTurn);
@@ -1379,6 +1496,30 @@ fn mail_with_tabs() -> Arc<FakeDriver> {
     driver
 }
 
+/// `mail_with_tabs`, with apps whose names are common nouns, plurals and vendor names.
+fn many_apps() -> Arc<FakeDriver> {
+    let driver = mail_with_tabs();
+    driver.set_apps(
+        [
+            "Mail",
+            "Notes",
+            "Safari",
+            "Preview",
+            "Messages",
+            "Photos",
+            "Reminders",
+            "Photo Booth",
+            "Visual Studio Code",
+            "Google Chrome",
+            "Microsoft Word",
+            "Firefox",
+        ]
+        .map(String::from)
+        .to_vec(),
+    );
+    driver
+}
+
 #[tokio::test(start_paused = true)]
 async fn open_a_new_tab_reaches_the_window() {
     // Kev answers "open" for an on-screen element: that clicks it, never `open_app`.
@@ -1417,9 +1558,16 @@ async fn open_words_without_an_app_take_the_window_path() {
         // An app's name inside a longer phrase is not that app.
         "open the attachment preview",
         "open notes from yesterday",
+        // A singular noun is not the app with its plural name.
+        "open the message",
+        "open the photo",
+        "open the note",
+        "open the reminder",
+        // A word inside a longer app name is not that app (Photo Booth, Visual Studio Code).
+        "open the code",
     ] {
         let h = harness_on(
-            mail_with_tabs(),
+            many_apps(),
             decider(pick("Inbox", 0.9, "click")),
             PilotConfig {
                 dry_run: true,
@@ -1452,9 +1600,13 @@ async fn open_an_app_by_name_takes_the_app_path() {
         ("open safri", "Safari"),
         ("switch to the Notes window", "Notes"),
         ("open my Safari", "Safari"),
+        // A multi-word app by its short name: the name without its vendor word.
+        ("open chrome", "Google Chrome"),
+        ("open word", "Microsoft Word"),
+        ("launch the Firefox app", "Firefox"),
     ] {
         let h = harness_on(
-            mail_with_tabs(),
+            many_apps(),
             decider(pick(app, 0.9, "open")),
             PilotConfig::default(),
         );
@@ -1705,6 +1857,66 @@ async fn pause_during_glide_holds_before_the_commit_point() {
     assert!(matches!(out, StepOutcome::Done { .. }), "{out:?}");
     assert_eq!(start.elapsed(), ms(2000), "fires on resume");
     assert_eq!(clicks(&h.driver), vec![token_of("Reply")]);
+}
+
+// -- fix round 2: the cursor is on screen when the action lands
+
+/// `(id, ttl)` of every ghost cursor drawn.
+fn cursor_draws(h: &H) -> Vec<(u64, Option<u32>)> {
+    draws(h)
+        .into_iter()
+        .filter(|(_, m, _)| matches!(m, Mark::GhostCursor { .. }))
+        .map(|(id, _, ttl)| (id, ttl))
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn pause_after_the_glide_redraws_the_cursor_before_the_click() {
+    let h = harness(pick("Reply", 0.9, "click"));
+    let task = spawn(&h, mail_win(), intent("click reply", Phase::EndOfTurn));
+    tokio::time::sleep(ms(100)).await;
+    h.ctx.gate.pause();
+    tokio::time::sleep(ms(5000)).await;
+    assert_eq!(cursor_draws(&h).len(), 1, "no redraw while paused");
+    h.ctx.gate.resume();
+    let out = task.await.unwrap();
+    assert!(matches!(out, StepOutcome::Done { .. }), "{out:?}");
+    let draws = cursor_draws(&h);
+    assert_eq!(draws.len(), 2, "drawn, then drawn again on resume");
+    assert_eq!(draws[0].0, draws[1].0, "redrawn in place");
+    assert_eq!(draws[1].1, Some(4000), "a fresh TTL");
+    assert_eq!(
+        *h.ui.clicks_at_cursor.lock().unwrap(),
+        vec![0, 0],
+        "both before the click"
+    );
+    assert_eq!(clicks(&h.driver), vec![token_of("Reply")]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn pause_during_countdown_redraws_the_cursor_and_the_confirm() {
+    let h = harness(pick("Send", 0.9, "click"));
+    let task = spawn(&h, mail_win(), intent("send it", Phase::EndOfTurn));
+    tokio::time::sleep(ms(180 + 1500)).await;
+    h.ctx.gate.pause();
+    tokio::time::sleep(ms(5000)).await;
+    h.ctx.gate.resume();
+    let out = task.await.unwrap();
+    assert!(matches!(out, StepOutcome::Done { .. }), "{out:?}");
+    // Cursor, confirm; then, on resume, the cursor again and the confirm again, in place.
+    let shown: Vec<(&str, u64)> = draws(&h)
+        .into_iter()
+        .filter_map(|(id, m, _)| match m {
+            Mark::GhostCursor { .. } => Some(("cursor", id)),
+            Mark::Confirm { .. } => Some(("confirm", id)),
+            _ => None,
+        })
+        .collect();
+    let kinds: Vec<&str> = shown.iter().map(|(k, _)| *k).collect();
+    assert_eq!(kinds, vec!["cursor", "confirm", "cursor", "confirm"]);
+    assert_eq!(shown[0].1, shown[2].1);
+    assert_eq!(shown[1].1, shown[3].1);
+    assert_eq!(*h.ui.clicks_at_cursor.lock().unwrap(), vec![0, 0]);
 }
 
 // -- Shortcut cursor label
