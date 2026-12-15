@@ -67,7 +67,7 @@ use crate::plan;
 use crate::risk::{self, RiskCategory};
 use crate::rollback::{UndoEntry, UndoKind};
 use crate::skills::{Selector, SkillStep, fingerprint};
-use crate::ui::{bar_confirm, bar_idle, bar_waiting};
+use crate::ui::{bar_confirm, bar_idle, bar_thinking, bar_waiting};
 use crate::verify;
 use crate::vision;
 
@@ -195,6 +195,10 @@ const TRAINING_LOG_ERROR: &str = "training_log.error";
 const COUNTDOWN_TICK: Duration = Duration::from_millis(100);
 /// The fix shown when the picker does not answer.
 pub(crate) const MODELS_UP: &str = "Run wingsuit models up.";
+
+/// How many decide timeouts a step waits for a slow picker before it gives up. The HTTP
+/// client's own timeout is longer (see `wingsuit_core::runtime::http_decider_for`).
+pub const DECIDE_PATIENCE: u32 = 5;
 /// The role given to app candidates.
 const APP_ROLE: &str = "app";
 /// Labels in the decide state are cut to this many characters.
@@ -1430,12 +1434,33 @@ async fn decide(
         options: &options,
         screen_text: &screen,
     };
-    let timeout = sleep(Duration::from_millis(u64::from(ctx.cfg.decide_timeout_ms)));
+    // Past the decide timeout Kev is slow, not gone: it finishes every request it took, so
+    // waiting beats a re-ask that queues behind it. The bar says so; the step gives up at
+    // DECIDE_PATIENCE times the timeout.
+    let soft = Duration::from_millis(u64::from(ctx.cfg.decide_timeout_ms));
+    let decided = ctx.router.decide(input);
+    tokio::pin!(decided);
     let res = tokio::select! {
         biased;
         () = ctx.cancel.cancelled() => return Err(StepOutcome::Cancelled),
-        () = timeout => Err(DecideError::Timeout),
-        r = ctx.router.decide(input) => r,
+        r = &mut decided => Some(r),
+        () = sleep(soft) => None,
+    };
+    let res = match res {
+        Some(r) => r,
+        None => {
+            ctx.ui
+                .send(CoreMsg::Bar(bar_thinking(&copy::picker_still_working(
+                    &ctx.cfg.picker_name,
+                ))));
+            let rest = soft * (DECIDE_PATIENCE - 1);
+            tokio::select! {
+                biased;
+                () = ctx.cancel.cancelled() => return Err(StepOutcome::Cancelled),
+                r = &mut decided => r,
+                () = sleep(rest) => Err(DecideError::Timeout),
+            }
+        }
     };
     let waiting = |text: String| {
         show_waiting(ctx, &text);

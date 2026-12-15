@@ -608,7 +608,9 @@ fn check_endpoints(cfg: &Config) -> Result<()> {
 /// An HTTP decider for `url` asking `model`, with the config's timeout and `KEV_API_KEY`.
 /// It checks nothing: the caller has already held `url` to local-only mode.
 pub(crate) fn http_decider_for(cfg: &Config, url: Url, model: &str) -> Arc<dyn Decider> {
-    let timeout = Duration::from_millis(u64::from(cfg.models.decide_timeout_ms) * 2);
+    // Longer than the step's patience, so the step decides when to give up, not the client.
+    let patience = u64::from(wingsuit_pilot::step::DECIDE_PATIENCE + 1);
+    let timeout = Duration::from_millis(u64::from(cfg.models.decide_timeout_ms) * patience);
     let key = std::env::var("KEV_API_KEY").ok().filter(|k| !k.is_empty());
     Arc::new(HttpDecider::new(url, model.to_string(), timeout, key))
 }

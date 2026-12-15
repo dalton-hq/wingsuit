@@ -732,14 +732,39 @@ async fn decide_timeout_waits_on_picker() {
     );
     let start = Instant::now();
     let out = run(&h, &intent("click reply", Phase::EndOfTurn)).await;
-    // Slow is not dead: a Kev paging its weights back in after idling is still running.
+    // Slow is not dead: a Kev paging its weights back in after idling is still running. It
+    // gets five times the decide timeout before the step gives up.
     let text = "Kev is slow to answer right now. Try again.";
     assert_eq!(out, StepOutcome::Waiting(text.into()));
-    assert_eq!(start.elapsed(), ms(1500));
+    assert_eq!(start.elapsed(), ms(7500));
     assert!(actions(&h.driver).is_empty());
-    let bar = bars(&h).last().cloned().unwrap();
+    let all = bars(&h);
+    assert!(
+        all.iter().any(|b| b.kind == BarKind::Thinking
+            && b.text == "Kev is slow right now. Still working on it."),
+        "past the decide timeout the bar says it is still working: {all:?}"
+    );
+    let bar = all.last().cloned().unwrap();
     assert_eq!(bar.kind, BarKind::Waiting);
     assert_eq!(bar.text, text);
+}
+
+/// A Kev slower than the decide timeout but inside the patience still acts: the user never
+/// re-asks for something Kev was about to answer.
+#[tokio::test(start_paused = true)]
+async fn a_slow_picker_inside_the_patience_still_acts() {
+    let h = harness_with(
+        decider(pick("Reply", 0.9, "click")).with_delay(Duration::from_secs(3)),
+        PilotConfig::default(),
+    );
+    let start = Instant::now();
+    let out = run(&h, &intent("click reply", Phase::EndOfTurn)).await;
+    assert!(
+        !matches!(out, StepOutcome::Waiting(_)),
+        "a 3 s answer is used, not dropped: {out:?}"
+    );
+    assert!(start.elapsed() >= ms(3000));
+    assert_eq!(actions(&h.driver).len(), 1, "it clicked Reply");
 }
 
 /// The quick answers came back, so the picker is up: a pick that failed is a slow one.

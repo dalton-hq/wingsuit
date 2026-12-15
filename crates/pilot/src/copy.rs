@@ -262,6 +262,11 @@ pub fn picker_slow(name: &str) -> String {
     format!("{name} is slow to answer right now. Try again.")
 }
 
+/// The bar while a slow picker is still answering: past the decide timeout, inside the patience.
+pub fn picker_still_working(name: &str) -> String {
+    format!("{name} is slow right now. Still working on it.")
+}
+
 /// What follows the app's name in [`borrow`].
 const BORROW_TAIL: &str = " needs the screen for a moment. Say yes or tap Resume.";
 
