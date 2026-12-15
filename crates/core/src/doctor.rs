@@ -1,0 +1,587 @@
+//! `wingsuit doctor`: is everything Wingsuit needs installed, running and allowed?
+//!
+//! Read-only. It starts a private cua-driver daemon on its own socket (never the running
+//! core's), asks it `health_report {}` and `check_permissions {}` exactly as written (no
+//! `prompt`, no `probe_direct_capture`), then stops it. Nothing here can raise a macOS
+//! permission or keychain dialog. Model servers are only asked for health, and a non-loopback
+//! endpoint is never contacted while local-only mode is on.
+//!
+//! A check with `ok` true and a `fix` is a **warning**: worth knowing, not a failure.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use serde::Serialize;
+use serde_json::{Value, json};
+use url::Url;
+use wingsuit_decide::{DecideError, HttpDecider};
+use wingsuit_ears::models::{ort_dylib_path, silero_path, smart_turn_path};
+use wingsuit_hands::cua::{CuaMcpDriver, PINNED_VERSION, find_binary};
+use wingsuit_llm::credentials::Credential;
+
+use crate::config::{Config, KEV_ENDPOINT, is_loopback_url};
+use crate::paths;
+use crate::runtime::CredentialChoice;
+
+/// The doctor's own cua-driver socket, so it never touches a running core's daemon.
+pub const DOCTOR_SOCKET: &str = "cua-doctor.sock";
+/// Wingsuit.app's bundle id: the identity whose grants count.
+pub const APP_BUNDLE_ID: &str = "dev.wingsuit.app";
+/// How long one model server has to answer.
+pub const HTTP_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long the whole cua-driver check may take.
+const CUA_TIMEOUT: Duration = Duration::from_secs(25);
+
+pub const FIX_INSTALL_CUA: &str = "Run ./install.sh to install cua-driver 0.76.3.";
+pub const FIX_MODELS_UP: &str = "Run wingsuit models up to start Kev.";
+pub const FIX_FETCH: &str = "Run wingsuit models fetch.";
+pub const FIX_GRANTS: &str = "Open Wingsuit.app and grant Accessibility and Screen Recording when it asks (docs/onboarding.md).";
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Check {
+    pub name: String,
+    pub ok: bool,
+    pub detail: String,
+    pub fix: Option<String>,
+}
+
+impl Check {
+    pub fn pass(name: &str, detail: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            ok: true,
+            detail: detail.into(),
+            fix: None,
+        }
+    }
+
+    pub fn fail(name: &str, detail: impl Into<String>, fix: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            ok: false,
+            detail: detail.into(),
+            fix: Some(fix.into()),
+        }
+    }
+
+    pub fn warn(name: &str, detail: impl Into<String>, fix: impl Into<String>) -> Self {
+        Self {
+            ok: true,
+            ..Self::fail(name, detail, fix)
+        }
+    }
+
+    /// Passed, but with something worth doing.
+    pub fn is_warning(&self) -> bool {
+        self.ok && self.fix.is_some()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DoctorReport {
+    pub checks: Vec<Check>,
+}
+
+impl DoctorReport {
+    /// True when no check failed (warnings are fine).
+    pub fn ok(&self) -> bool {
+        self.checks.iter().all(|c| c.ok)
+    }
+
+    /// One line per check (`ok`, `warn` or `FAIL`, the name, the detail), each fix under its
+    /// check, and a summary.
+    pub fn render(&self) -> String {
+        let mut out = String::new();
+        for c in &self.checks {
+            let tag = match (c.ok, c.is_warning()) {
+                (false, _) => "FAIL",
+                (true, true) => "warn",
+                (true, false) => "ok",
+            };
+            out.push_str(&format!("{tag:<6}{:<15}{}\n", c.name, c.detail));
+            if let Some(fix) = &c.fix {
+                out.push_str(&format!("{:<21}fix: {fix}\n", ""));
+            }
+        }
+        let failed = self.checks.iter().filter(|c| !c.ok).count();
+        let warned = self.checks.iter().filter(|c| c.is_warning()).count();
+        out.push('\n');
+        out.push_str(&match (failed, warned) {
+            (0, 0) => "All checks passed.".to_string(),
+            (0, w) => format!("All checks passed, {w} warning(s)."),
+            (f, w) => format!("{f} check(s) failed, {w} warning(s)."),
+        });
+        out.push('\n');
+        out
+    }
+
+    /// `{"ok": bool, "checks": [{name, ok, detail, fix}]}`.
+    pub fn to_json(&self) -> Value {
+        json!({"ok": self.ok(), "checks": self.checks})
+    }
+}
+
+/// Every check, with real credentials (`ANTHROPIC_API_KEY`, else `ant`).
+pub async fn run(cfg: &Config) -> DoctorReport {
+    run_with(cfg, &CredentialChoice::Resolve).await
+}
+
+/// [`run`] with the credentials from `creds`. Checks, in order: cua-driver, permissions,
+/// picker, picker model, quick, ollama, onnx runtime, speech models, anthropic, Wingsuit.app.
+pub async fn run_with(cfg: &Config, creds: &CredentialChoice) -> DoctorReport {
+    let mut checks = Vec::new();
+    let (driver, perms) = cua_checks().await;
+    checks.push(driver);
+    checks.push(perms);
+    let picker = picker_check(cfg).await;
+    let picker_ok = picker.ok;
+    checks.push(picker);
+    checks.push(picker_model_check(cfg));
+    checks.push(quick_check(cfg, picker_ok).await);
+    checks.push(ollama_check(cfg).await);
+    checks.push(onnx_check());
+    checks.push(speech_models_check());
+    checks.push(anthropic_check(cfg, creds.resolve().await));
+    checks.push(app_check());
+    DoctorReport { checks }
+}
+
+// ---------------------------------------------------------------- cua-driver
+
+/// `$CUA_DRIVER_BINARY` when set, and then only that path (so a test pointing it at nothing
+/// never falls back to an installed driver); otherwise the usual search.
+pub fn cua_binary() -> Option<PathBuf> {
+    match std::env::var_os("CUA_DRIVER_BINARY").filter(|v| !v.is_empty()) {
+        Some(p) => Some(PathBuf::from(p)).filter(|p| p.is_file()),
+        None => find_binary(),
+    }
+}
+
+async fn cua_checks() -> (Check, Check) {
+    let not_checked = |why: &str| {
+        Check::fail(
+            "permissions",
+            format!("not checked: {why}"),
+            format!("{FIX_INSTALL_CUA} Then: {FIX_GRANTS}"),
+        )
+    };
+    let Some(binary) = cua_binary() else {
+        return (
+            Check::fail("cua-driver", "not found", FIX_INSTALL_CUA),
+            not_checked("cua-driver is not installed"),
+        );
+    };
+    let socket = paths::home().join(DOCTOR_SOCKET);
+    let run = async {
+        let driver = match CuaMcpDriver::start(binary.clone(), socket).await {
+            Ok(d) => d,
+            Err(e) => {
+                return (
+                    Check::fail(
+                        "cua-driver",
+                        format!("{} did not start: {e}", binary.display()),
+                        FIX_INSTALL_CUA,
+                    ),
+                    not_checked("cua-driver did not start"),
+                );
+            }
+        };
+        let checks = match driver.health().await {
+            Ok(report) => {
+                let overall = report
+                    .get("overall")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                let driver_check = Check::pass(
+                    "cua-driver",
+                    format!(
+                        "{PINNED_VERSION} at {}; embedded daemon answers health_report ({overall})",
+                        binary.display()
+                    ),
+                );
+                let perms = match driver.permissions().await {
+                    Ok(v) => permissions_check(&v),
+                    Err(e) => Check::fail("permissions", format!("check failed: {e}"), FIX_GRANTS),
+                };
+                (driver_check, perms)
+            }
+            // A wrong version is refused before anything is sent; its text says which.
+            Err(e) => (
+                Check::fail("cua-driver", e.to_string(), FIX_INSTALL_CUA),
+                not_checked("cua-driver did not answer"),
+            ),
+        };
+        driver.shutdown().await;
+        checks
+    };
+    match tokio::time::timeout(CUA_TIMEOUT, run).await {
+        Ok(checks) => checks,
+        Err(_) => (
+            Check::fail("cua-driver", "did not answer in time", FIX_INSTALL_CUA),
+            not_checked("cua-driver did not answer"),
+        ),
+    }
+}
+
+/// Reads `check_permissions {}`'s structured result. Passes when the grants are the host's
+/// (`source.attribution == "host"`, i.e. embedded) and both are granted. Grants that belong
+/// to some other app than Wingsuit.app (a terminal running the doctor) pass with a warning.
+pub fn permissions_check(v: &Value) -> Check {
+    let attribution = v
+        .pointer("/source/attribution")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let responsible = v
+        .pointer("/source/responsible_bundle_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let granted = |key: &str| v.get(key).and_then(Value::as_bool) == Some(true);
+    let word = |b: bool| if b { "granted" } else { "missing" };
+    let (ax, sr) = (granted("accessibility"), granted("screen_recording"));
+    let whose = if responsible.is_empty() {
+        "the host app".to_string()
+    } else {
+        responsible.to_string()
+    };
+    let detail = format!(
+        "Accessibility {}, Screen Recording {} (grants of {whose}, attribution {attribution})",
+        word(ax),
+        word(sr)
+    );
+    if attribution != "host" {
+        return Check::fail(
+            "permissions",
+            detail,
+            "cua-driver is not running embedded, so these are not Wingsuit.app's grants. Reinstall with ./install.sh.",
+        );
+    }
+    if !(ax && sr) {
+        return Check::fail("permissions", detail, FIX_GRANTS);
+    }
+    if !responsible.is_empty() && responsible != APP_BUNDLE_ID {
+        return Check::warn(
+            "permissions",
+            detail,
+            "These are not Wingsuit.app's grants. Grant Wingsuit.app Accessibility and Screen Recording too (docs/onboarding.md).",
+        );
+    }
+    Check::pass("permissions", detail)
+}
+
+// ---------------------------------------------------------------- model servers
+
+/// `host:port` of a URL, never its path, query or user info.
+fn where_(raw: &str) -> String {
+    match Url::parse(raw) {
+        Ok(u) => match (u.host_str(), u.port_or_known_default()) {
+            (Some(h), Some(p)) => format!("{h}:{p}"),
+            (Some(h), None) => h.to_string(),
+            _ => "(no host)".into(),
+        },
+        Err(_) => "(not a URL)".into(),
+    }
+}
+
+fn decide_error(e: &DecideError) -> String {
+    match e {
+        DecideError::Unavailable(_) | DecideError::Http(_) => "nothing answers".into(),
+        DecideError::Timeout => "timed out".into(),
+        DecideError::Status(code, _) => format!("answered status {code}"),
+        other => other.to_string(),
+    }
+}
+
+/// `Ok` when the `/v1/systemone` server at `raw` is healthy. Refuses, without sending
+/// anything, a non-loopback URL in local-only mode.
+pub async fn systemone_health(cfg: &Config, raw: &str, model: &str) -> Result<(), String> {
+    if cfg.privacy.local_only && !is_loopback_url(raw) {
+        return Err("is not loopback while local-only mode is on; not contacted".into());
+    }
+    let url = Url::parse(raw).map_err(|_| "is not a URL".to_string())?;
+    let key = std::env::var("KEV_API_KEY").ok().filter(|k| !k.is_empty());
+    HttpDecider::new(url, model.to_string(), HTTP_TIMEOUT, key)
+        .health()
+        .await
+        .map_err(|e| decide_error(&e))
+}
+
+pub async fn picker_check(cfg: &Config) -> Check {
+    let m = &cfg.models;
+    let at = where_(&m.picker_endpoint);
+    match systemone_health(cfg, &m.picker_endpoint, &m.picker_model).await {
+        Ok(()) => Check::pass("picker", format!("{} answers at {at}", m.picker_model)),
+        Err(why) => Check::fail("picker", format!("{at} {why}"), FIX_MODELS_UP),
+    }
+}
+
+/// Ruling: the picker should be Kev on its default port. Anything else warns.
+fn picker_model_check(cfg: &Config) -> Check {
+    let m = &cfg.models;
+    let kev_default = KEV_ENDPOINT.trim_end_matches("/v1/systemone");
+    if m.picker_endpoint.starts_with(kev_default) {
+        Check::pass(
+            "picker model",
+            format!("Kev ({}) on {}", m.picker_model, where_(KEV_ENDPOINT)),
+        )
+    } else {
+        Check::warn(
+            "picker model",
+            format!(
+                "the picker is at {}, not Kev's default {}; Wingsuit's thresholds are tuned for Kev",
+                where_(&m.picker_endpoint),
+                where_(KEV_ENDPOINT)
+            ),
+            format!("Set models.picker_endpoint to {KEV_ENDPOINT}, then run wingsuit models up."),
+        )
+    }
+}
+
+/// Optional: a failure here only warns, because the picker answers quick questions too.
+pub async fn quick_check(cfg: &Config, picker_ok: bool) -> Check {
+    let m = &cfg.models;
+    if m.quick_endpoint == m.picker_endpoint {
+        return if picker_ok {
+            Check::pass("quick", "same server as the picker")
+        } else {
+            Check::warn(
+                "quick",
+                "same server as the picker, which is not answering",
+                FIX_MODELS_UP,
+            )
+        };
+    }
+    let at = where_(&m.quick_endpoint);
+    match systemone_health(cfg, &m.quick_endpoint, &m.quick_model).await {
+        Ok(()) => Check::pass("quick", format!("{} answers at {at}", m.quick_model)),
+        Err(why) => Check::warn(
+            "quick",
+            format!("{at} {why}; the picker will answer quick questions"),
+            "Optional: run wingsuit models up (Laya on port 8081 needs Docker).",
+        ),
+    }
+}
+
+/// The local LLM models the config names, without duplicates, in role order.
+fn local_models(cfg: &Config) -> Vec<String> {
+    let m = &cfg.models;
+    let mut out: Vec<String> = Vec::new();
+    for model in [&m.local_compose, &m.local_plan, &m.local_deep] {
+        if !out.contains(model) {
+            out.push(model.clone());
+        }
+    }
+    out
+}
+
+/// True when Ollama's `/api/tags` lists `model` (a bare name means `:latest`).
+pub fn ollama_has(tags: &Value, model: &str) -> bool {
+    let want_latest = (!model.contains(':')).then(|| format!("{model}:latest"));
+    tags.get("models")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .flat_map(|m| [m.get("name"), m.get("model")])
+        .flatten()
+        .filter_map(Value::as_str)
+        .any(|n| n == model || want_latest.as_deref() == Some(n))
+}
+
+pub async fn ollama_check(cfg: &Config) -> Check {
+    let raw = &cfg.models.ollama_url;
+    let at = where_(raw);
+    // Ollama is always local, whatever the privacy mode.
+    if !is_loopback_url(raw) {
+        return Check::fail(
+            "ollama",
+            format!("{at} is not loopback; not contacted"),
+            "Set models.ollama_url to http://127.0.0.1:11434.",
+        );
+    }
+    let Ok(base) = Url::parse(raw) else {
+        return Check::fail(
+            "ollama",
+            "models.ollama_url is not a URL",
+            "Set models.ollama_url to http://127.0.0.1:11434.",
+        );
+    };
+    let Ok(url) = base.join("api/tags") else {
+        return Check::fail(
+            "ollama",
+            "models.ollama_url is not a URL",
+            "Set models.ollama_url to http://127.0.0.1:11434.",
+        );
+    };
+    let start = "Start Ollama (ollama serve), or install it from ollama.com.";
+    let http = match reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(HTTP_TIMEOUT)
+        .build()
+    {
+        Ok(h) => h,
+        Err(e) => return Check::fail("ollama", e.to_string(), start),
+    };
+    let tags: Value = match http.get(url).send().await {
+        Ok(resp) if resp.status().is_success() => match resp.json().await {
+            Ok(v) => v,
+            Err(_) => {
+                return Check::fail(
+                    "ollama",
+                    format!("{at} sent something that is not Ollama's /api/tags"),
+                    start,
+                );
+            }
+        },
+        Ok(resp) => {
+            return Check::fail(
+                "ollama",
+                format!("{at} answered status {}", resp.status().as_u16()),
+                start,
+            );
+        }
+        Err(_) => return Check::fail("ollama", format!("nothing answers at {at}"), start),
+    };
+    let missing: Vec<String> = local_models(cfg)
+        .into_iter()
+        .filter(|m| !ollama_has(&tags, m))
+        .collect();
+    if missing.is_empty() {
+        Check::pass(
+            "ollama",
+            format!("{at} has {}", local_models(cfg).join(", ")),
+        )
+    } else {
+        let pulls: Vec<String> = missing.iter().map(|m| format!("ollama pull {m}")).collect();
+        Check::fail(
+            "ollama",
+            format!("{at} is missing {}", missing.join(", ")),
+            format!("Run: {}", pulls.join("; ")),
+        )
+    }
+}
+
+// ---------------------------------------------------------------- files
+
+fn onnx_check() -> Check {
+    let dylib = ort_dylib_path();
+    if dylib.is_file() {
+        Check::pass("onnx runtime", dylib.display().to_string())
+    } else {
+        Check::fail(
+            "onnx runtime",
+            format!("not found at {}", dylib.display()),
+            "Run brew install onnxruntime (or make setup), or set ORT_DYLIB_PATH.",
+        )
+    }
+}
+
+fn speech_models_check() -> Check {
+    let files = [silero_path(), smart_turn_path()];
+    let missing: Vec<String> = files
+        .iter()
+        .filter(|p| !p.is_file())
+        .map(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        })
+        .collect();
+    let dir = paths::models_cache();
+    if missing.is_empty() {
+        Check::pass(
+            "speech models",
+            format!("Silero VAD and Smart Turn in {}", dir.display()),
+        )
+    } else {
+        Check::fail(
+            "speech models",
+            format!("missing {} in {}", missing.join(", "), dir.display()),
+            FIX_FETCH,
+        )
+    }
+}
+
+/// Optional: without credentials every LLM step runs locally.
+fn anthropic_check(cfg: &Config, cred: Option<Credential>) -> Check {
+    let consent = if cfg.privacy.cloud_consent && !cfg.privacy.local_only {
+        "cloud consent given"
+    } else {
+        "not used until you consent"
+    };
+    match cred {
+        Some(Credential::ApiKey(_)) => Check::pass(
+            "anthropic",
+            format!("API key from ANTHROPIC_API_KEY; {consent}"),
+        ),
+        Some(Credential::Bearer(_)) => {
+            Check::pass("anthropic", format!("signed in with ant; {consent}"))
+        }
+        None => Check::warn(
+            "anthropic",
+            "no credentials; every LLM step runs locally",
+            "Optional: run ant auth login, or set ANTHROPIC_API_KEY.",
+        ),
+    }
+}
+
+/// Where `install.sh` puts the app.
+pub fn app_locations() -> Vec<PathBuf> {
+    let mut v = vec![PathBuf::from("/Applications/Wingsuit.app")];
+    if let Some(home) = std::env::var_os("HOME") {
+        v.push(PathBuf::from(home).join("Applications/Wingsuit.app"));
+    }
+    v
+}
+
+fn app_check() -> Check {
+    match app_locations().into_iter().find(|p| p.is_dir()) {
+        Some(p) => Check::pass("Wingsuit.app", p.display().to_string()),
+        None => Check::fail(
+            "Wingsuit.app",
+            "not in /Applications or ~/Applications",
+            "Run ./install.sh to build and install Wingsuit.app.",
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn where_shows_only_host_and_port() {
+        assert_eq!(
+            where_("http://user:pw@10.0.0.1:8080/v1/x?k=1"),
+            "10.0.0.1:8080"
+        );
+        assert_eq!(where_("https://example.com/v1"), "example.com:443");
+        assert_eq!(where_("nope"), "(not a URL)");
+    }
+
+    #[test]
+    fn ollama_tags_match_bare_names_as_latest() {
+        let tags = json!({"models": [{"name": "qwen3.5:9b"}, {"name": "llama4:latest"}]});
+        assert!(ollama_has(&tags, "qwen3.5:9b"));
+        assert!(ollama_has(&tags, "llama4"));
+        assert!(!ollama_has(&tags, "qwen3.5:4b"));
+        assert!(!ollama_has(&json!({}), "x"));
+    }
+
+    #[test]
+    fn local_models_dedupe_in_role_order() {
+        let cfg = Config::default();
+        assert_eq!(
+            local_models(&cfg),
+            ["qwen3.5:9b", "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M"]
+        );
+    }
+
+    #[tokio::test]
+    async fn local_only_never_contacts_a_remote_endpoint() {
+        let cfg = Config::default();
+        let err = systemone_health(&cfg, "http://192.0.2.1:8080/v1/systemone", "m")
+            .await
+            .unwrap_err();
+        assert!(err.contains("not contacted"), "{err}");
+    }
+}

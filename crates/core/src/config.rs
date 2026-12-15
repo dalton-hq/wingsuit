@@ -515,7 +515,7 @@ impl Config {
 ///
 /// Stricter than the parser on purpose: no backslash, whitespace or control characters
 /// (which parsers drop or reinterpret), and no user info in the URL.
-fn is_loopback_url(raw: &str) -> bool {
+pub fn is_loopback_url(raw: &str) -> bool {
     if raw
         .chars()
         .any(|c| c == '\\' || c.is_whitespace() || c.is_control())

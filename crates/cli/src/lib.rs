@@ -1,0 +1,469 @@
+//! The `wingsuit` command line: one enum variant per subcommand, each with its own handler.
+//! `bench`, `eval` and `mcp` join [`Cmd`] in later tasks.
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use clap::{Args, Parser, Subcommand};
+use serde_json::Value;
+use tokio::sync::mpsc;
+use wingsuit_core::config::{Config, ConfigError};
+use wingsuit_core::convert::{self, OutcomeLine};
+use wingsuit_core::doctor::{self, DoctorReport};
+use wingsuit_core::link::Inbound;
+use wingsuit_core::runtime::{EarsChoice, RunOpts, Runtime};
+use wingsuit_core::{paths, sidecars, sources};
+use wingsuit_pilot::config::PilotConfig;
+use wingsuit_pilot::events::PilotEvent;
+use wingsuit_pilot::step::StepOutcome;
+use wingsuit_proto::clock::now_ns;
+use wingsuit_proto::messages::ShellMsg;
+use wingsuit_trace::{metrics, report, sqlite};
+
+/// How long `run` waits for the pilot to finish after headless input runs out.
+const DRAIN: Duration = Duration::from_secs(120);
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "wingsuit",
+    version,
+    about = "Wingsuit: a voice pilot for macOS"
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub cmd: Cmd,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Cmd {
+    /// Run the core: serve the shell, or run headless from files.
+    Run(RunArgs),
+    /// Do one request from text, headless, and print what each step did.
+    Do(DoArgs),
+    /// Check that everything Wingsuit needs is installed, running and allowed.
+    Doctor(DoctorArgs),
+    /// Start, stop or check the model servers, or download the speech models.
+    Models {
+        #[command(subcommand)]
+        cmd: ModelsCmd,
+    },
+    /// Read or change settings.
+    Config {
+        #[command(subcommand)]
+        cmd: ConfigCmd,
+    },
+    /// Latency traces.
+    Traces {
+        #[command(subcommand)]
+        cmd: TracesCmd,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct RunArgs {
+    /// The shell socket (default: ~/Library/Application Support/Wingsuit/core.sock).
+    #[arg(long, conflicts_with = "headless")]
+    pub socket: Option<PathBuf>,
+    /// No shell socket: input comes only from --audio and --transcript.
+    #[arg(long)]
+    pub headless: bool,
+    /// 16 kHz mono PCM16 WAV to play as the microphone.
+    #[arg(long)]
+    pub audio: Option<PathBuf>,
+    /// Transcript JSONL (as `Wingsuit --transcribe-file` prints it) to play as the shell's.
+    #[arg(long)]
+    pub transcript: Option<PathBuf>,
+    /// Play the files at recording speed instead of as fast as possible.
+    #[arg(long)]
+    pub realtime: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct DoArgs {
+    /// What you would have said.
+    pub text: String,
+    /// Decide and show, but never act.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// One JSON object per step.
+    #[arg(long)]
+    pub json: bool,
+    /// Give up after this many seconds.
+    #[arg(long, default_value_t = 120)]
+    pub timeout_s: u64,
+}
+
+#[derive(Debug, Args)]
+pub struct DoctorArgs {
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum ModelsCmd {
+    /// Start Kev (and Laya when the quick endpoint is on port 8081), then warm the picker up.
+    Up,
+    /// Stop them.
+    Down,
+    /// Are the picker, the quick server and Ollama answering?
+    Status,
+    /// Download the speech models (Silero VAD, Smart Turn).
+    Fetch,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum ConfigCmd {
+    /// Print the settings file's path.
+    Path,
+    /// Print one setting.
+    Get { key: String },
+    /// Change one setting. Numbers, booleans and lists are JSON; anything else is text.
+    Set { key: String, value: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum TracesCmd {
+    /// List the recorded runs.
+    Runs,
+    /// p50/p95 latencies for one run (the latest by default).
+    Report {
+        #[arg(long)]
+        run: Option<String>,
+        #[arg(long)]
+        json: bool,
+        /// Also write a self-contained HTML dashboard here.
+        #[arg(long)]
+        html: Option<PathBuf>,
+    },
+}
+
+/// Runs a parsed command line.
+pub async fn run(cli: Cli) -> Result<ExitCode> {
+    match cli.cmd {
+        Cmd::Run(a) => run_core(a).await,
+        Cmd::Do(a) => do_text(a).await,
+        Cmd::Doctor(a) => doctor_cmd(a).await,
+        Cmd::Models { cmd } => models(cmd).await,
+        Cmd::Config { cmd } => config(cmd),
+        Cmd::Traces { cmd } => traces(cmd),
+    }
+}
+
+fn load_config() -> Result<Config> {
+    let path = paths::config_path();
+    Config::load_or_default(&path).with_context(|| format!("reading {}", path.display()))
+}
+
+fn exit(ok: bool) -> ExitCode {
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+// ---------------------------------------------------------------- run
+
+async fn run_core(a: RunArgs) -> Result<ExitCode> {
+    let cfg = load_config()?;
+    let socket = (!a.headless).then(|| a.socket.clone().unwrap_or_else(paths::socket_path));
+    // Headless with only a transcript has no audio to hear: the finals end the turns.
+    let ears = if a.headless && a.audio.is_none() {
+        EarsChoice::Off
+    } else {
+        EarsChoice::Models
+    };
+    let rt = Runtime::start(
+        cfg,
+        RunOpts {
+            socket,
+            ears,
+            ..RunOpts::default()
+        },
+    )
+    .await?;
+
+    let base = now_ns();
+    let (audio_tx, mut audio_rx) = mpsc::channel(64);
+    let (msg_tx, mut msg_rx) = mpsc::channel(64);
+    let has_files = a.audio.is_some() || a.transcript.is_some();
+    if let Some(wav) = &a.audio {
+        let chunks = sources::read_wav_chunks(wav, base)?;
+        tokio::spawn(sources::play_audio(chunks, a.realtime, audio_tx));
+    } else {
+        drop(audio_tx);
+    }
+    if let Some(jsonl) = &a.transcript {
+        let lines = sources::read_transcript(jsonl)?;
+        tokio::spawn(sources::play_transcript(lines, base, a.realtime, msg_tx));
+    } else {
+        drop(msg_tx);
+    }
+
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let (mut audio_done, mut msgs_done) = (false, false);
+    loop {
+        if has_files && a.headless && audio_done && msgs_done {
+            rt.pilot().idle(DRAIN).await;
+            break;
+        }
+        tokio::select! {
+            chunk = audio_rx.recv(), if !audio_done => match chunk {
+                Some(c) => rt.push_shell(Inbound::Audio(c)).await,
+                None => audio_done = true,
+            },
+            msg = msg_rx.recv(), if !msgs_done => match msg {
+                Some(m) => rt.push_shell(Inbound::Msg(m)).await,
+                None => msgs_done = true,
+            },
+            _ = tokio::signal::ctrl_c() => break,
+            _ = term.recv() => break,
+        }
+    }
+    rt.shutdown().await;
+    Ok(ExitCode::SUCCESS)
+}
+
+// ---------------------------------------------------------------- do
+
+async fn do_text(a: DoArgs) -> Result<ExitCode> {
+    let cfg = load_config()?;
+    let pilot_cfg = PilotConfig {
+        dry_run: a.dry_run,
+        ..convert::pilot_config(&cfg)
+    };
+    let rt = Runtime::start(
+        cfg,
+        RunOpts {
+            socket: None,
+            ears: EarsChoice::Off,
+            ..RunOpts::default()
+        },
+    )
+    .await?;
+    let _ = rt
+        .pilot()
+        .tx
+        .send(PilotEvent::Config(Arc::new(pilot_cfg)))
+        .await;
+    rt.push_shell(Inbound::Msg(ShellMsg::UserTyped {
+        text: a.text.clone(),
+        t_ns: now_ns(),
+    }))
+    .await;
+
+    let limit = Duration::from_secs(a.timeout_s);
+    let started = tokio::time::Instant::now();
+    let mut status = rt.pilot().status.clone();
+    let text = a.text.clone();
+    let taken = tokio::time::timeout(
+        limit,
+        status.wait_for(|s| s.busy || !s.outcomes.is_empty() || s.you_said == text),
+    )
+    .await
+    .is_ok();
+    let finished = taken
+        && rt
+            .pilot()
+            .idle(limit.saturating_sub(started.elapsed()))
+            .await;
+    let outcomes = rt.pilot().status.borrow().outcomes.clone();
+    rt.shutdown().await;
+
+    for (task, outcome) in &outcomes {
+        if a.json {
+            println!("{}", convert::outcome_json(task, outcome));
+        } else {
+            println!("{}", human_line(task, outcome));
+        }
+    }
+    if !finished {
+        eprintln!("wingsuit: gave up after {} s", a.timeout_s);
+        return Ok(ExitCode::from(2));
+    }
+    Ok(exit(
+        !outcomes.is_empty() && outcomes.iter().all(|(_, o)| convert::outcome_ok(o)),
+    ))
+}
+
+/// "done      click reply: click Reply".
+fn human_line(task: &str, outcome: &StepOutcome) -> String {
+    let line = OutcomeLine::new(task, outcome);
+    let what = match (&line.action, &line.label, &line.reason) {
+        (Some(action), Some(label), _) => format!(": {action} {label}"),
+        (_, _, Some(reason)) => format!(": {reason}"),
+        _ => String::new(),
+    };
+    format!("{:<10}{task}{what}", line.outcome)
+}
+
+// ---------------------------------------------------------------- doctor, models
+
+async fn doctor_cmd(a: DoctorArgs) -> Result<ExitCode> {
+    let cfg = load_config()?;
+    let report = doctor::run(&cfg).await;
+    if a.json {
+        println!("{}", serde_json::to_string_pretty(&report.to_json())?);
+    } else {
+        print!("{}", report.render());
+    }
+    Ok(exit(report.ok()))
+}
+
+async fn models(cmd: ModelsCmd) -> Result<ExitCode> {
+    let cfg = load_config()?;
+    match cmd {
+        ModelsCmd::Up => {
+            for line in sidecars::up(&cfg).await? {
+                println!("{line}");
+            }
+        }
+        ModelsCmd::Down => {
+            for line in sidecars::down(&cfg).await? {
+                println!("{line}");
+            }
+        }
+        ModelsCmd::Status => {
+            let report = DoctorReport {
+                checks: sidecars::status(&cfg).await,
+            };
+            print!("{}", report.render());
+            return Ok(exit(report.ok()));
+        }
+        ModelsCmd::Fetch => sidecars::fetch().await?,
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+// ---------------------------------------------------------------- config
+
+fn config(cmd: ConfigCmd) -> Result<ExitCode> {
+    let path = paths::config_path();
+    match cmd {
+        ConfigCmd::Path => println!("{}", path.display()),
+        ConfigCmd::Get { key } => {
+            let cfg = load_config()?;
+            let value = cfg
+                .get_key(&key)
+                .ok_or_else(|| ConfigError::UnknownKey(key.clone()))?;
+            println!("{}", show(&value));
+        }
+        ConfigCmd::Set { key, value } => {
+            let mut cfg = load_config()?;
+            set_from_text(&mut cfg, &key, &value)?;
+            cfg.save(&path)
+                .with_context(|| format!("writing {}", path.display()))?;
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// JSON when `raw` parses as JSON and the setting takes that type; text otherwise.
+fn set_from_text(cfg: &mut Config, key: &str, raw: &str) -> Result<(), ConfigError> {
+    match serde_json::from_str::<Value>(raw) {
+        Ok(v) if !v.is_string() => match cfg.set_key(key, v) {
+            Err(ConfigError::WrongType {
+                expected: "string", ..
+            }) => cfg.set_key(key, Value::String(raw.to_string())),
+            other => other,
+        },
+        Ok(v) => cfg.set_key(key, v),
+        Err(_) => cfg.set_key(key, Value::String(raw.to_string())),
+    }
+}
+
+/// Text bare, everything else as JSON.
+fn show(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+// ---------------------------------------------------------------- traces
+
+fn traces(cmd: TracesCmd) -> Result<ExitCode> {
+    let db = paths::traces_db();
+    if !db.is_file() {
+        bail!("no traces yet ({} does not exist)", db.display());
+    }
+    match cmd {
+        TracesCmd::Runs => {
+            for (run, n) in sqlite::runs(&db)? {
+                println!("{run}\t{n} spans");
+            }
+        }
+        TracesCmd::Report { run, json, html } => {
+            let run = match run {
+                Some(r) => r,
+                None => sqlite::runs(&db)?
+                    .pop()
+                    .map(|(r, _)| r)
+                    .context("no runs recorded yet")?,
+            };
+            let spans = sqlite::load(&db, Some(&run))?;
+            if spans.is_empty() {
+                bail!("no spans for run {run}");
+            }
+            let rows = metrics::compute(&spans);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report::to_json(&rows))?);
+            } else {
+                println!("{}", report::table(&rows));
+            }
+            if let Some(out) = html {
+                write_html(&out, &run, &rows)?;
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn write_html(out: &Path, run: &str, rows: &[metrics::MetricRow]) -> Result<()> {
+    let page = report::dashboard_html("Wingsuit latency", rows, &format!("run {run}"));
+    std::fs::write(out, page).with_context(|| format!("writing {}", out.display()))?;
+    eprintln!("wrote {}", out.display());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wingsuit_proto::screen::ActionKind;
+
+    #[test]
+    fn set_from_text_reads_json_then_text() {
+        let mut cfg = Config::default();
+        set_from_text(&mut cfg, "safety.countdown_ms", "2000").unwrap();
+        assert_eq!(cfg.safety.countdown_ms, 2000);
+        set_from_text(&mut cfg, "safety.blackout", r#"["com.x"]"#).unwrap();
+        assert_eq!(cfg.safety.blackout, ["com.x"]);
+        set_from_text(&mut cfg, "instructions.custom", "true").unwrap();
+        assert_eq!(cfg.instructions.custom, "true");
+        set_from_text(&mut cfg, "instructions.custom", "\"quoted\"").unwrap();
+        assert_eq!(cfg.instructions.custom, "quoted");
+        assert!(set_from_text(&mut cfg, "safety.countdown_ms", "soon").is_err());
+    }
+
+    #[test]
+    fn human_lines() {
+        let done = StepOutcome::Done {
+            action: ActionKind::Click,
+            label: "Reply".into(),
+            n: 1,
+            changed: true,
+        };
+        assert_eq!(
+            human_line("click reply", &done),
+            "done      click reply: click Reply"
+        );
+        assert_eq!(
+            human_line("x", &StepOutcome::Failed("no Reply".into())),
+            "failed    x: no Reply"
+        );
+        assert_eq!(human_line("x", &StepOutcome::Cancelled), "cancelled x");
+    }
+}
