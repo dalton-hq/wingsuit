@@ -1,0 +1,518 @@
+//! The user's settings: `config.toml`, owned by the core.
+//!
+//! The shell edits settings through `settings.set { key, value }` with the dotted keys in
+//! [`KEYS`], and shows them from [`Config::to_json`] (`settings.snapshot`). Every field has
+//! a default, and the defaults for the decision model and speech-to-text follow the Mac's RAM.
+
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use thiserror::Error;
+
+use crate::sysinfo::total_ram_bytes;
+
+/// Macs with at least this much RAM get Kev-4B and Voxtral by default.
+pub const BIG_MAC_RAM: u64 = 32 << 30;
+pub const KEV_SMALL: &str = "jaredpalmer/kev-0.8b";
+pub const KEV_LARGE: &str = "jaredpalmer/kev-4b";
+/// Kev's `/v1/systemone` server. Quick questions go here too unless the user opts into
+/// Laya on 8081 (`docs/reference/systemone.md` §8).
+pub const KEV_ENDPOINT: &str = "http://127.0.0.1:8080/v1/systemone";
+/// The countdowns the settings UI offers.
+pub const COUNTDOWNS_MS: [u32; 3] = [2000, 3000, 5000];
+
+/// Every settable key, in the order of the settings table.
+pub const KEYS: &[&str] = &[
+    "general.listen_mode",
+    "general.speak_confirms",
+    "general.training_log",
+    "models.stt",
+    "models.end_of_turn",
+    "models.picker_endpoint",
+    "models.picker_model",
+    "models.quick_endpoint",
+    "models.quick_model",
+    "models.decide_timeout_ms",
+    "models.ollama_url",
+    "models.llm_compose",
+    "models.llm_plan",
+    "models.llm_deep",
+    "models.local_compose",
+    "models.local_plan",
+    "models.local_deep",
+    "safety.safe_threshold",
+    "safety.state_threshold",
+    "safety.ask_threshold",
+    "safety.risky_score",
+    "safety.countdown_ms",
+    "safety.confirm_send",
+    "safety.confirm_delete",
+    "safety.confirm_pay",
+    "safety.confirm_post",
+    "safety.capture_only_leased",
+    "safety.blackout",
+    "privacy.local_only",
+    "privacy.cloud_consent",
+    "bar.corner",
+    "bar.cursor_speed_ms",
+    "bar.mark_ttl_ms",
+    "agents.max_agents",
+    "agents.loop_limit",
+    "evals.mail_test_address",
+    "instructions.custom",
+];
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("unknown setting `{0}`")]
+    UnknownKey(String),
+    #[error("setting `{key}` takes a {expected}")]
+    WrongType { key: String, expected: &'static str },
+    #[error("setting `{key}`: {reason}")]
+    Invalid { key: String, reason: String },
+    #[error("config file is not valid TOML: {0}")]
+    Parse(String),
+    #[error("config file: {0}")]
+    Io(#[from] io::Error),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub general: General,
+    pub models: Models,
+    pub safety: Safety,
+    pub privacy: Privacy,
+    pub bar: Bar,
+    pub agents: Agents,
+    pub evals: Evals,
+    pub instructions: Instructions,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListenMode {
+    /// Hold ⌥Space to talk.
+    Hold,
+    /// Tap ⌥Space to start and stop.
+    Tap,
+    /// Always listening.
+    Always,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SttEngine {
+    /// Apple's transcriber in the shell.
+    Apple,
+    /// Voxtral Realtime through `voxtral.c`.
+    Voxtral,
+}
+
+/// Where the bar sits: bottom center or one of the four corners.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Corner {
+    BottomCenter,
+    BottomLeft,
+    BottomRight,
+    TopLeft,
+    TopRight,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct General {
+    pub listen_mode: ListenMode,
+    pub speak_confirms: bool,
+    pub training_log: bool,
+}
+
+impl Default for General {
+    fn default() -> Self {
+        Self {
+            listen_mode: ListenMode::Hold,
+            speak_confirms: false,
+            training_log: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Models {
+    pub stt: SttEngine,
+    pub end_of_turn: String,
+    pub picker_endpoint: String,
+    pub picker_model: String,
+    pub quick_endpoint: String,
+    pub quick_model: String,
+    pub decide_timeout_ms: u32,
+    pub ollama_url: String,
+    pub llm_compose: String,
+    pub llm_plan: String,
+    pub llm_deep: String,
+    pub local_compose: String,
+    pub local_plan: String,
+    pub local_deep: String,
+}
+
+/// The small-Mac models; [`Config::defaults_for_ram`] upgrades them on big Macs.
+impl Default for Models {
+    fn default() -> Self {
+        Self {
+            stt: SttEngine::Apple,
+            end_of_turn: "smart_turn_v3".into(),
+            picker_endpoint: KEV_ENDPOINT.into(),
+            picker_model: KEV_SMALL.into(),
+            quick_endpoint: KEV_ENDPOINT.into(),
+            quick_model: KEV_SMALL.into(),
+            decide_timeout_ms: 1500,
+            ollama_url: "http://127.0.0.1:11434".into(),
+            llm_compose: "claude-haiku-5-5".into(),
+            llm_plan: "claude-opus-5-5".into(),
+            llm_deep: "claude-fable-5-2".into(),
+            local_compose: "qwen3.5:9b".into(),
+            local_plan: "qwen3.5:9b".into(),
+            local_deep: "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Safety {
+    pub safe_threshold: f64,
+    pub state_threshold: f64,
+    pub ask_threshold: f64,
+    /// Model risk scores at or above this (1–5) count as risky.
+    pub risky_score: u8,
+    pub countdown_ms: u32,
+    pub confirm_send: bool,
+    pub confirm_delete: bool,
+    pub confirm_pay: bool,
+    pub confirm_post: bool,
+    pub capture_only_leased: bool,
+    /// Bundle ids that are never captured or sent anywhere.
+    pub blackout: Vec<String>,
+}
+
+impl Default for Safety {
+    fn default() -> Self {
+        Self {
+            safe_threshold: 0.8,
+            state_threshold: 0.7,
+            ask_threshold: 0.45,
+            risky_score: 4,
+            countdown_ms: 3000,
+            confirm_send: true,
+            confirm_delete: true,
+            confirm_pay: true,
+            confirm_post: true,
+            capture_only_leased: true,
+            blackout: wingsuit_eyes::blackout::Blackout::default_ids(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Privacy {
+    /// Nothing leaves loopback. Stays on until the user consents to the cloud.
+    pub local_only: bool,
+    pub cloud_consent: bool,
+}
+
+impl Default for Privacy {
+    fn default() -> Self {
+        Self {
+            local_only: true,
+            cloud_consent: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Bar {
+    pub corner: Corner,
+    pub cursor_speed_ms: u32,
+    pub mark_ttl_ms: u32,
+}
+
+impl Default for Bar {
+    fn default() -> Self {
+        Self {
+            corner: Corner::BottomCenter,
+            cursor_speed_ms: 180,
+            mark_ttl_ms: 4000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Agents {
+    pub max_agents: u32,
+    pub loop_limit: u32,
+}
+
+impl Default for Agents {
+    fn default() -> Self {
+        Self {
+            max_agents: 4,
+            loop_limit: 3,
+        }
+    }
+}
+
+/// Settings for the live eval suites. The test address only ever lives in the user's own
+/// config file, so `Debug` does not print it.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Evals {
+    pub mail_test_address: String,
+}
+
+impl fmt::Debug for Evals {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let shown = if self.mail_test_address.is_empty() {
+            ""
+        } else {
+            "<redacted>"
+        };
+        f.debug_struct("Evals")
+            .field("mail_test_address", &shown)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Instructions {
+    /// The user's own instructions for the LLM.
+    pub custom: String,
+}
+
+/// The small-Mac defaults: safe on any machine.
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            general: General::default(),
+            models: Models::default(),
+            safety: Safety::default(),
+            privacy: Privacy::default(),
+            bar: Bar::default(),
+            agents: Agents::default(),
+            evals: Evals::default(),
+            instructions: Instructions::default(),
+        }
+    }
+}
+
+impl Config {
+    /// The defaults for a Mac with `bytes` of RAM: Kev-4B and Voxtral from 32 GiB up,
+    /// Kev-0.8B and Apple's transcriber below.
+    pub fn defaults_for_ram(bytes: u64) -> Config {
+        let mut c = Config::default();
+        if bytes >= BIG_MAC_RAM {
+            c.models.picker_model = KEV_LARGE.into();
+            c.models.quick_model = KEV_LARGE.into();
+            c.models.stt = SttEngine::Voxtral;
+        }
+        c
+    }
+
+    /// Loads `path`. A missing file gives the defaults for this Mac's RAM; keys the file
+    /// leaves out take those defaults too.
+    pub fn load_or_default(path: &Path) -> Result<Config, ConfigError> {
+        Self::load_or(path, Self::defaults_for_ram(total_ram_bytes()))
+    }
+
+    /// Loads `path` over `defaults`: a missing file gives `defaults`, and keys the file
+    /// leaves out keep their value from `defaults`. Unknown keys in the file are ignored.
+    pub fn load_or(path: &Path, defaults: Config) -> Result<Config, ConfigError> {
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(defaults),
+            Err(e) => return Err(e.into()),
+        };
+        let file: toml::Table =
+            toml::from_str(&text).map_err(|e| ConfigError::Parse(e.to_string()))?;
+        let file = serde_json::to_value(file).map_err(|e| ConfigError::Parse(e.to_string()))?;
+        let mut merged = defaults.to_json();
+        merge(&mut merged, file);
+        let config: Config = serde_json::from_value(merged).map_err(|e| ConfigError::Invalid {
+            key: "config.toml".into(),
+            reason: e.to_string(),
+        })?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Writes `path` atomically (a temp file in the same directory, then a rename), mode
+    /// 0600, creating the directory if needed.
+    pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
+        self.validate()?;
+        let text = toml::to_string_pretty(self).map_err(|e| ConfigError::Parse(e.to_string()))?;
+        let dir = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        fs::create_dir_all(dir)?;
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "config.toml".into());
+        let tmp = dir.join(format!(
+            ".{name}.{}.{}.tmp",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let written = (|| {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            f.write_all(text.as_bytes())?;
+            f.sync_all()?;
+            fs::rename(&tmp, path)
+        })();
+        if written.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        Ok(written?)
+    }
+
+    /// The value of a dotted key, or `None` when `key` is not in [`KEYS`].
+    pub fn get_key(&self, key: &str) -> Option<Value> {
+        let (section, leaf) = split_key(key)?;
+        self.to_json().get(section)?.get(leaf).cloned()
+    }
+
+    /// Sets a dotted key. Rejects unknown keys, wrong JSON types and out-of-range values,
+    /// and leaves the config unchanged when it does. Withdrawing cloud consent also turns
+    /// local-only mode back on.
+    pub fn set_key(&mut self, key: &str, value: Value) -> Result<(), ConfigError> {
+        let (section, leaf) = split_key(key).ok_or_else(|| ConfigError::UnknownKey(key.into()))?;
+        let mut json = self.to_json();
+        let slot = &mut json[section][leaf];
+        let expected = json_kind(slot);
+        if json_kind(&value) != expected {
+            return Err(ConfigError::WrongType {
+                key: key.into(),
+                expected,
+            });
+        }
+        let withdraws_consent = key == "privacy.cloud_consent" && value == Value::Bool(false);
+        *slot = value;
+        if withdraws_consent {
+            json["privacy"]["local_only"] = Value::Bool(true);
+        }
+        let next: Config = serde_json::from_value(json).map_err(|e| ConfigError::Invalid {
+            key: key.into(),
+            reason: e.to_string(),
+        })?;
+        next.validate()?;
+        *self = next;
+        Ok(())
+    }
+
+    /// Every setting as nested JSON (`{"general": {"listen_mode": "hold", …}, …}`), for
+    /// `settings.snapshot`. Its leaves are exactly [`KEYS`].
+    pub fn to_json(&self) -> Value {
+        serde_json::to_value(self).expect("config is plain data and always serializes")
+    }
+
+    /// Checks the ranges the type system can't: thresholds, countdown, risk score, agent
+    /// limits, and that local-only mode is on unless the user consented to the cloud.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let s = &self.safety;
+        for (key, v) in [
+            ("safety.safe_threshold", s.safe_threshold),
+            ("safety.state_threshold", s.state_threshold),
+            ("safety.ask_threshold", s.ask_threshold),
+        ] {
+            if !(0.0..=1.0).contains(&v) {
+                return Err(invalid(key, format!("{v} is not between 0 and 1")));
+            }
+        }
+        if !COUNTDOWNS_MS.contains(&s.countdown_ms) {
+            return Err(invalid(
+                "safety.countdown_ms",
+                format!("{} is not one of 2000, 3000, 5000", s.countdown_ms),
+            ));
+        }
+        if !(1..=5).contains(&s.risky_score) {
+            return Err(invalid(
+                "safety.risky_score",
+                format!("{} is not between 1 and 5", s.risky_score),
+            ));
+        }
+        if self.agents.max_agents == 0 {
+            return Err(invalid("agents.max_agents", "must be at least 1".into()));
+        }
+        if self.agents.loop_limit == 0 {
+            return Err(invalid("agents.loop_limit", "must be at least 1".into()));
+        }
+        if !self.privacy.local_only && !self.privacy.cloud_consent {
+            return Err(invalid(
+                "privacy.local_only",
+                "stays on until the user consents to the cloud".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn invalid(key: &str, reason: String) -> ConfigError {
+    ConfigError::Invalid {
+        key: key.into(),
+        reason,
+    }
+}
+
+/// `("section", "leaf")` for a key in [`KEYS`].
+fn split_key(key: &str) -> Option<(&str, &str)> {
+    if !KEYS.contains(&key) {
+        return None;
+    }
+    key.split_once('.')
+}
+
+fn json_kind(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "list",
+        Value::Object(_) => "table",
+    }
+}
+
+/// Overlays `over` onto `base`, recursing into objects present in both.
+fn merge(base: &mut Value, over: Value) {
+    match (base, over) {
+        (Value::Object(base), Value::Object(over)) => {
+            for (k, v) in over {
+                match base.get_mut(&k) {
+                    Some(slot) => merge(slot, v),
+                    None => {
+                        base.insert(k, v);
+                    }
+                }
+            }
+        }
+        (slot, v) => *slot = v,
+    }
+}
