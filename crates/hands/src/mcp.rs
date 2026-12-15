@@ -6,6 +6,7 @@
 //! notifications and server-to-client requests are ignored.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -100,9 +101,9 @@ impl McpClient {
     /// Spawn `program args…` with `env` added to ours, speak MCP over its
     /// stdio, and drain (never parse) its stderr. The child is killed when the
     /// client is dropped.
-    pub async fn spawn(
+    pub async fn spawn<A: AsRef<OsStr>>(
         program: &Path,
-        args: &[&str],
+        args: impl IntoIterator<Item = A>,
         env: &[(&str, &str)],
     ) -> Result<Self, DriverError> {
         let mut child = Command::new(program)

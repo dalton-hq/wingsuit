@@ -155,17 +155,36 @@ pub fn check_result(result: &Value) -> Result<Value, DriverError> {
     Ok(structured.cloned().unwrap_or_else(|| result.clone()))
 }
 
-/// Drops lines that name windows the driver attributed to the action (often
-/// other apps the user opened) and the "window changes not observed" note.
+/// The action's own sentence. Only the first paragraph of the summary is kept
+/// (the text before the first blank line): everything the driver appends about
+/// windows, foreground changes or dialogs in other apps comes after a blank
+/// line, and its wording changes between releases, so it is dropped by
+/// position and not by matching text. Inside that paragraph, lines that name
+/// windows (🪟, ⏭, "window(s)") are still dropped.
 fn clean_detail(summary: &str) -> String {
     summary
         .lines()
         .map(str::trim)
-        .filter(|l| {
-            !l.is_empty() && !l.starts_with('🪟') && !l.starts_with('⏭') && !l.contains("window(s)")
-        })
+        .skip_while(|l| l.is_empty())
+        .take_while(|l| !l.is_empty())
+        .filter(|l| !l.starts_with('🪟') && !l.starts_with('⏭') && !l.contains("window(s)"))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// `serverInfo.version` must be exactly [`PINNED_VERSION`].
+fn check_version(server_info: &Value) -> Result<(), DriverError> {
+    let found = server_info
+        .get("version")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if found == PINNED_VERSION {
+        return Ok(());
+    }
+    Err(DriverError::UnsupportedVersion {
+        found: found.to_string(),
+        expected: PINNED_VERSION.to_string(),
+    })
 }
 
 /// An ActionResult's `structuredContent` as an [`ActionOutcome`]. Only
@@ -466,6 +485,37 @@ fn looks_like_bundle_id(app: &str) -> bool {
 
 // ------------------------------------------------------------------ the driver
 
+/// The most recent capture of one window in one session: the image the
+/// driver maps `click` pixels against.
+#[derive(Clone)]
+struct Capture {
+    id: String,
+    /// The window's bounds (screen points) when it was captured.
+    bounds: Rect,
+    /// Pixels per point: `screenshot_width / bounds.w`. It is per capture, because it
+    /// depends on the window's display and on `max_image_dimension`.
+    scale: f64,
+}
+
+/// A `get_window_state` result's capture: its id, bounds and pixel ratio.
+/// `None` when the result carries no screenshot.
+fn parse_capture(structured: &Value) -> Option<Capture> {
+    let id = structured
+        .get("capture_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())?;
+    let width = structured
+        .get("screenshot_width")
+        .and_then(Value::as_f64)
+        .filter(|w| *w > 0.0)?;
+    let bounds = bounds(Some(structured.get("window_bounds")?));
+    (bounds.w > 0.0).then(|| Capture {
+        id: id.to_string(),
+        bounds,
+        scale: width / bounds.w,
+    })
+}
+
 struct Daemon {
     child: Child,
     binary: PathBuf,
@@ -492,20 +542,19 @@ pub struct CuaMcpDriver {
     control: tokio::sync::Mutex<Option<Arc<McpClient>>>,
     sessions: tokio::sync::Mutex<HashMap<String, Arc<McpClient>>>,
     apps: Mutex<Apps>,
-    scale: Mutex<Option<f64>>,
+    captures: Mutex<HashMap<(String, WindowRef), Capture>>,
 }
 
 impl CuaMcpDriver {
     /// Spawn the embedded daemon on `socket` and connect proxies to it.
     pub async fn start(binary: PathBuf, socket: PathBuf) -> Result<Self, DriverError> {
-        let socket_str = socket
+        let socket_len = socket
             .to_str()
             .ok_or_else(|| DriverError::Io("socket path is not UTF-8".into()))?
-            .to_string();
-        if socket_str.len() > MAX_SOCKET_PATH {
+            .len();
+        if socket_len > MAX_SOCKET_PATH {
             return Err(DriverError::Io(format!(
-                "socket path is {} bytes; the limit is {MAX_SOCKET_PATH}",
-                socket_str.len()
+                "socket path is {socket_len} bytes; the limit is {MAX_SOCKET_PATH}"
             )));
         }
         if let Some(dir) = socket.parent() {
@@ -543,17 +592,11 @@ impl CuaMcpDriver {
         }
 
         let proxy_binary = binary.clone();
+        let proxy_socket = socket.clone();
         let mut driver = Self::with_connector(move || {
             let binary = proxy_binary.clone();
-            let socket = socket_str.clone();
-            Box::pin(async move {
-                McpClient::spawn(
-                    &binary,
-                    &["mcp", "--embedded", "--socket", &socket],
-                    &EMBEDDED_ENV,
-                )
-                .await
-            })
+            let args = proxy_args(&proxy_socket);
+            Box::pin(async move { McpClient::spawn(&binary, args, &EMBEDDED_ENV).await })
         });
         driver.daemon = Some(Daemon {
             child,
@@ -582,7 +625,7 @@ impl CuaMcpDriver {
             control: tokio::sync::Mutex::new(None),
             sessions: tokio::sync::Mutex::new(HashMap::new()),
             apps: Mutex::new(Apps::default()),
-            scale: Mutex::new(None),
+            captures: Mutex::new(HashMap::new()),
         }
     }
 
@@ -622,12 +665,21 @@ impl CuaMcpDriver {
         let _ = std::fs::remove_file(&daemon.socket);
     }
 
+    /// Opens a connection and refuses it unless the server is cua-driver
+    /// [`PINNED_VERSION`]: other releases can change closed schemas and
+    /// coordinate rules. Nothing is sent over a refused connection.
+    async fn connect(&self) -> Result<McpClient, DriverError> {
+        let client = (self.connector)().await?;
+        check_version(client.server_info())?;
+        Ok(client)
+    }
+
     async fn control(&self) -> Result<Arc<McpClient>, DriverError> {
         let mut slot = self.control.lock().await;
         if let Some(c) = slot.as_ref() {
             return Ok(c.clone());
         }
-        let c = Arc::new((self.connector)().await?);
+        let c = Arc::new(self.connect().await?);
         *slot = Some(c.clone());
         Ok(c)
     }
@@ -638,7 +690,7 @@ impl CuaMcpDriver {
         if let Some(c) = map.get(label) {
             return Ok(c.clone());
         }
-        let c = Arc::new((self.connector)().await?);
+        let c = Arc::new(self.connect().await?);
         check_result(
             &c.call_tool("start_session", json!({"session": label}))
                 .await?,
@@ -762,18 +814,39 @@ impl CuaMcpDriver {
         }
     }
 
-    async fn screen_scale(&self) -> Result<f64, DriverError> {
-        if let Some(scale) = *self.scale.lock().unwrap_or_else(|e| e.into_inner()) {
-            return Ok(scale);
-        }
-        let structured = self.call(None, "get_screen_size", json!({})).await?;
-        let scale = structured
-            .get("scale_factor")
-            .and_then(Value::as_f64)
-            .filter(|s| *s > 0.0)
-            .ok_or_else(|| DriverError::Protocol("get_screen_size without scale_factor".into()))?;
-        *self.scale.lock().unwrap_or_else(|e| e.into_inner()) = Some(scale);
-        Ok(scale)
+    /// A native-size, pixels-only capture of the window (`max_image_dimension: 0`,
+    /// so the image the vision model sees and the space `click` pixels are
+    /// measured in agree; tokens from the last tree read stay valid). Remembers
+    /// the capture for [`Self::click_point`], or forgets the old one when the
+    /// result carries no usable capture.
+    async fn take_capture(
+        &self,
+        session: &str,
+        win: WindowRef,
+    ) -> Result<(Value, Option<Capture>), DriverError> {
+        let result = self
+            .raw(
+                Some(session),
+                "get_window_state",
+                json!({
+                    "pid": win.pid,
+                    "window_id": win.window_id,
+                    "include_accessibility_tree": false,
+                    "include_screenshot": true,
+                    "screenshot_format": "png",
+                    "max_image_dimension": 0,
+                    "session": session,
+                }),
+            )
+            .await?;
+        let structured = check_result(&result)?;
+        let capture = parse_capture(&structured);
+        let mut captures = self.captures.lock().unwrap_or_else(|e| e.into_inner());
+        match &capture {
+            Some(c) => captures.insert((session.to_string(), win), c.clone()),
+            None => captures.remove(&(session.to_string(), win)),
+        };
+        Ok((result, capture))
     }
 
     async fn window_on(&self, session: &str, win: WindowRef) -> Result<WindowInfo, DriverError> {
@@ -865,16 +938,38 @@ impl Driver for CuaMcpDriver {
         x: f64,
         y: f64,
     ) -> Result<ActionOutcome, DriverError> {
-        // cua-driver takes window-screenshot pixels: origin at the window's
-        // top-left, at the display's backing scale.
+        // cua-driver takes pixels of a window capture: origin at the window's
+        // top-left, in that capture's own scale. The scale is per capture
+        // (the window's display, the image size), never the main display's.
+        // Reuse this window's last capture while its bounds are unchanged;
+        // otherwise take a fresh one, and name it in the click so the driver
+        // maps the point against the same image.
         let window = self.window_on(session, win).await?;
-        let scale = self.screen_scale().await?;
-        let px = (x - window.frame.x) * scale;
-        let py = (y - window.frame.y) * scale;
+        let known = self
+            .captures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(session.to_string(), win))
+            .filter(|c| c.bounds == window.frame)
+            .cloned();
+        let capture = match known {
+            Some(c) => c,
+            None => self.take_capture(session, win).await?.1.ok_or_else(|| {
+                DriverError::Protocol(
+                    "capture without capture_id, screenshot_width or window_bounds".into(),
+                )
+            })?,
+        };
         self.act(
             session,
             "click",
-            json!({"pid": win.pid, "window_id": win.window_id, "x": px, "y": py}),
+            json!({
+                "pid": win.pid,
+                "window_id": win.window_id,
+                "x": (x - capture.bounds.x) * capture.scale,
+                "y": (y - capture.bounds.y) * capture.scale,
+                "capture_id": capture.id,
+            }),
         )
         .await
     }
@@ -988,26 +1083,15 @@ impl Driver for CuaMcpDriver {
     }
 
     async fn capture_png(&self, session: &str, win: WindowRef) -> Result<Vec<u8>, DriverError> {
-        // Pixels only: tokens from the last tree read stay valid.
-        let result = self
-            .raw(
-                Some(session),
-                "get_window_state",
-                json!({
-                    "pid": win.pid,
-                    "window_id": win.window_id,
-                    "include_accessibility_tree": false,
-                    "include_screenshot": true,
-                    "screenshot_format": "png",
-                    "session": session,
-                }),
-            )
-            .await?;
-        check_result(&result)?;
+        let (result, _) = self.take_capture(session, win).await?;
         image_from_result(&result)
     }
 
     async fn end_session(&self, session: &str) -> Result<(), DriverError> {
+        self.captures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(s, _), _| s != session);
         let Some(client) = self.sessions.lock().await.remove(session) else {
             return Ok(());
         };

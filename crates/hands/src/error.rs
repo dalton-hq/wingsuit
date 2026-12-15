@@ -27,6 +27,11 @@ pub enum DriverError {
     /// for a reason that is a bug on our side.
     #[error("driver protocol: {0}")]
     Protocol(String),
+    /// The cua-driver binary is not the version Wingsuit is built and tested
+    /// against. Its schemas and coordinate rules can differ, so it is refused.
+    /// `found` is empty when the server reported no version.
+    #[error("cua-driver version {found:?} is not supported; Wingsuit needs exactly {expected}")]
+    UnsupportedVersion { found: String, expected: String },
     /// The driver did not answer in time.
     #[error("driver timed out")]
     Timeout,

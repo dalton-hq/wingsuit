@@ -71,9 +71,13 @@ async fn live_textedit_background_type() {
     let scratch = Scratch(dir.join(format!("{stem}.txt")));
     std::fs::write(&scratch.0, b"").unwrap();
 
-    // Test-setup exception: `open -a` activates TextEdit. Everything after
-    // this goes through the driver and must not change the frontmost app.
+    // Test-setup exception: `open -g` launches TextEdit and opens the file
+    // without activating it, so TextEdit stays behind whatever the user has in
+    // front. Everything after this goes through the driver and must not
+    // change the frontmost app. (Plain `open -a` would activate TextEdit and
+    // make that check unable to fail.)
     let status = Command::new("open")
+        .arg("-g")
         .arg("-a")
         .arg("TextEdit")
         .arg(&scratch.0)
@@ -84,6 +88,11 @@ async fn live_textedit_background_type() {
     let driver = CuaMcpDriver::direct(binary);
     let window = find_window(&driver, &stem).await;
     let front_before = frontmost();
+    assert_ne!(
+        front_before, "TextEdit",
+        "TextEdit is frontmost before the driver acted (it was already in front, or `open -g` activated it): \
+         the focus check could not fail. Put another app in front and rerun."
+    );
 
     let before = driver
         .snapshot(SESSION, window.win)

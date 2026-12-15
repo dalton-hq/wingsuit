@@ -209,6 +209,34 @@ fn window_names_dropped_from_detail() {
     }
 }
 
+#[test]
+fn detail_is_only_the_first_paragraph() {
+    // Prose after the first blank line (a foreground change, a dialog in
+    // another app, a window list) never reaches `detail`, whatever it says.
+    let mut sc = structured("click_axpress_unverifiable.json");
+    sc["summary"] = json!(
+        "Sent, effect not verified: Performed AXPress on [7] AXButton \"\".\n\n\
+         Foreground changed: Safari came to the front.\n\n\
+         A dialog appeared in Messages: \"Secret chat\"."
+    );
+    let out = cua::parse_action(&sc);
+    assert_eq!(
+        out.detail,
+        "Sent, effect not verified: Performed AXPress on [7] AXButton \"\"."
+    );
+    for leak in ["Safari", "Messages", "Secret", "Foreground"] {
+        assert!(!out.detail.contains(leak), "{leak}: {}", out.detail);
+    }
+
+    // Leading blank lines and CRLF paragraph breaks are handled the same way.
+    sc["summary"] = json!("\n  Typed 3 chars.\r\n\r\nSlack: new message from Alice");
+    assert_eq!(cua::parse_action(&sc).detail, "Typed 3 chars.");
+
+    // The line filter still applies inside the first paragraph.
+    sc["summary"] = json!("Done.\n🪟 Action opened new window(s): Mail.\nSecond line.");
+    assert_eq!(cua::parse_action(&sc).detail, "Done.\nSecond line.");
+}
+
 // ---------------------------------------------------------------- errors
 
 #[test]
@@ -370,6 +398,75 @@ fn embedded_daemon_and_proxy_args() {
     );
 }
 
+/// `CuaMcpDriver::start` builds the daemon's and every proxy's command line
+/// through `daemon_args` / `proxy_args`, so the tests of those two helpers
+/// check what really runs. Uses a stand-in shell script for the binary: it
+/// logs its arguments and environment, "creates" the socket for `serve`, and
+/// exits for `mcp`. No cua-driver is started.
+#[tokio::test]
+async fn start_runs_daemon_and_proxy_with_the_documented_args() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("wsh-start-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let log = dir.join("args.log");
+    let bin = dir.join("fake-cua-driver");
+    fs::write(
+        &bin,
+        format!(
+            "#!/bin/sh\n\
+             echo \"$*\" >> '{log}'\n\
+             echo \"env $CUA_DRIVER_EMBEDDED $CUA_DRIVER_HOST_BUNDLE_ID $CUA_DRIVER_RS_TELEMETRY_ENABLED\" >> '{log}'\n\
+             if [ \"$1\" = serve ]; then\n\
+               for a; do last=$a; done\n\
+               : > \"$last\"\n\
+               exec sleep 30\n\
+             fi\n",
+            log = log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let socket = dir.join("run/cua.sock");
+
+    let d = CuaMcpDriver::start(bin.clone(), socket.clone())
+        .await
+        .unwrap();
+    // The first call opens a proxy; the stand-in exits without speaking MCP.
+    assert!(d.permissions().await.is_err());
+    drop(d);
+
+    let join = |args: Vec<OsString>| {
+        args.iter()
+            .map(|a| a.to_str().unwrap())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let logged = fs::read_to_string(&log).unwrap();
+    let lines: Vec<&str> = logged.lines().collect();
+    let daemon = join(cua::daemon_args(&socket));
+    let proxy = join(cua::proxy_args(&socket));
+    assert!(
+        lines.contains(&daemon.as_str()),
+        "daemon args {daemon:?} in {lines:?}"
+    );
+    assert!(
+        lines.contains(&proxy.as_str()),
+        "proxy args {proxy:?} in {lines:?}"
+    );
+    // Both processes got the embedded environment.
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| **l == "env 1 dev.wingsuit.app 0")
+            .count(),
+        2,
+        "{lines:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn decodes_inline_png() {
     let png = cua::image_from_result(&result("get_window_state_capture_inline.json")).unwrap();
@@ -386,7 +483,9 @@ type Log = Arc<Mutex<Vec<(usize, Value)>>>;
 
 #[derive(Clone)]
 struct FakeCua {
-    replies: Arc<HashMap<String, Value>>,
+    replies: Arc<Mutex<HashMap<String, Value>>>,
+    /// The `initialize` result; tests change `serverInfo.version`.
+    init: Arc<Mutex<Value>>,
     log: Log,
     conns: Arc<AtomicUsize>,
 }
@@ -417,7 +516,8 @@ impl FakeCua {
             replies.insert(tool.to_string(), result(file));
         }
         Self {
-            replies: Arc::new(replies),
+            replies: Arc::new(Mutex::new(replies)),
+            init: Arc::new(Mutex::new(result("initialize.json"))),
             log: Arc::default(),
             conns: Arc::default(),
         }
@@ -440,15 +540,16 @@ impl FakeCua {
     async fn serve(self, conn: usize, io: tokio::io::DuplexStream) {
         let (r, mut w) = tokio::io::split(io);
         let mut lines = BufReader::new(r).lines();
-        let init = result("initialize.json");
         while let Ok(Some(line)) = lines.next_line().await {
             let msg: Value = serde_json::from_str(&line).unwrap();
             self.log.lock().unwrap().push((conn, msg.clone()));
             let Some(id) = msg.get("id") else { continue };
             let res = match msg["method"].as_str() {
-                Some("initialize") => init.clone(),
+                Some("initialize") => self.init.lock().unwrap().clone(),
                 Some("tools/call") => self
                     .replies
+                    .lock()
+                    .unwrap()
                     .get(msg["params"]["name"].as_str().unwrap())
                     .cloned()
                     .unwrap_or(json!({"content": [], "structuredContent": {}})),
@@ -461,6 +562,24 @@ impl FakeCua {
                 break;
             }
         }
+    }
+
+    /// Replaces the `tools/call` result for `tool` from now on.
+    fn set(&self, tool: &str, result: Value) {
+        self.replies.lock().unwrap().insert(tool.into(), result);
+    }
+
+    /// Makes the server report `version` in `serverInfo` from now on.
+    fn set_server_version(&self, version: &str) {
+        self.init.lock().unwrap()["serverInfo"]["version"] = json!(version);
+    }
+
+    /// How many tools/call requests for `tool` the server has seen.
+    fn count(&self, tool: &str) -> usize {
+        self.tool_calls()
+            .iter()
+            .filter(|(_, t, _)| t == tool)
+            .count()
     }
 
     /// `(connection, tool, arguments)` for every tools/call so far.
@@ -545,7 +664,12 @@ async fn action_args_background_and_no_wait() {
     assert!(set.get("delivery_mode").is_none());
     assert!(set.get("foreground_fallback").is_none());
 
-    // Points are converted from screen points to window-screenshot pixels (2x).
+    // Points are converted from screen points to window-screenshot pixels of
+    // that window's own capture (2x here), and name that capture.
+    fake.set(
+        "get_window_state",
+        capture_reply(1312.0, TEXTEDIT_BOUNDS, "cap-1"),
+    );
     d.click_point("A", TEXTEDIT, 205.0, 134.0).await.unwrap();
     let point = fake.last_args("click");
     assert_background_no_wait(&point, "click_point");
@@ -553,11 +677,189 @@ async fn action_args_background_and_no_wait() {
     assert_eq!(point["y"], 84.0);
     assert_eq!(point["pid"], 58107);
     assert_eq!(point["window_id"], 94013);
+    assert_eq!(point["capture_id"], "cap-1");
 
     for (_, tool, args) in fake.tool_calls() {
         assert!(args.get("foreground_fallback").is_none(), "{tool}");
         assert_ne!(args["delivery_mode"], "foreground", "{tool}");
     }
+}
+
+/// TextEdit's fixture window: (x, y, width, height) in screen points.
+const TEXTEDIT_BOUNDS: (f64, f64, f64, f64) = (195.0, 92.0, 656.0, 422.0);
+
+/// A `get_window_state` capture result for TextEdit: the inline-capture
+/// fixture with its pixel width, capture id and window bounds replaced.
+fn capture_reply(width: f64, bounds: (f64, f64, f64, f64), capture_id: &str) -> Value {
+    let mut r = result("get_window_state_capture_inline.json");
+    let sc = &mut r["structuredContent"];
+    sc["screenshot_width"] = json!(width);
+    sc["capture_id"] = json!(capture_id);
+    sc["window_bounds"] =
+        json!({"x": bounds.0, "y": bounds.1, "width": bounds.2, "height": bounds.3});
+    r
+}
+
+/// A `list_windows` result for TextEdit with the given bounds.
+fn windows_reply(bounds: (f64, f64, f64, f64)) -> Value {
+    let mut r = result("list_windows_pid.json");
+    r["structuredContent"]["windows"][0]["bounds"] =
+        json!({"x": bounds.0, "y": bounds.1, "width": bounds.2, "height": bounds.3});
+    r
+}
+
+fn assert_close(got: &Value, want: f64) {
+    let got = got
+        .as_f64()
+        .unwrap_or_else(|| panic!("not a number: {got}"));
+    assert!((got - want).abs() < 1e-9, "{got} != {want}");
+}
+
+#[tokio::test]
+async fn click_point_scale_is_per_window() {
+    // The same screen point lands on different pixels in a 1x window, a 2x
+    // window and a downscaled capture, because each capture is its own pixel space.
+    for (width, want_x, want_y) in [
+        (656.0, 10.0, 42.0),
+        (1312.0, 20.0, 84.0),
+        (400.0, 10.0 * 400.0 / 656.0, 42.0 * 400.0 / 656.0),
+    ] {
+        let fake = FakeCua::new(&[]);
+        fake.set(
+            "get_window_state",
+            capture_reply(width, TEXTEDIT_BOUNDS, "cap-7"),
+        );
+        let d = fake.driver();
+        d.click_point("A", TEXTEDIT, 205.0, 134.0).await.unwrap();
+
+        let click = fake.last_args("click");
+        assert_close(&click["x"], want_x);
+        assert_close(&click["y"], want_y);
+        assert_eq!(click["capture_id"], "cap-7", "width {width}");
+        assert_background_no_wait(&click, "click_point");
+
+        // The capture is native-size and pixels only; the main display's scale is never asked.
+        let capture = fake.last_args("get_window_state");
+        assert_eq!(capture["max_image_dimension"], 0, "width {width}");
+        assert_eq!(capture["include_accessibility_tree"], false);
+        assert_eq!(capture["include_screenshot"], true);
+        assert_eq!(fake.count("get_screen_size"), 0);
+    }
+}
+
+#[tokio::test]
+async fn click_point_reuses_the_capture_until_the_window_moves() {
+    let fake = FakeCua::new(&[]);
+    fake.set(
+        "get_window_state",
+        capture_reply(1312.0, TEXTEDIT_BOUNDS, "cap-1"),
+    );
+    let d = fake.driver();
+
+    d.click_point("A", TEXTEDIT, 205.0, 134.0).await.unwrap();
+    d.click_point("A", TEXTEDIT, 215.0, 144.0).await.unwrap();
+    assert_eq!(
+        fake.count("get_window_state"),
+        1,
+        "one capture serves both clicks"
+    );
+    assert_eq!(fake.last_args("click")["capture_id"], "cap-1");
+    assert_close(&fake.last_args("click")["x"], 40.0);
+
+    // Another session has its own captures.
+    d.click_point("B", TEXTEDIT, 205.0, 134.0).await.unwrap();
+    assert_eq!(fake.count("get_window_state"), 2);
+
+    // The window moved and was resized: its bounds changed, so click_point
+    // captures again and converts against the new image (now 1x).
+    let moved = (300.0, 200.0, 500.0, 400.0);
+    fake.set("list_windows", windows_reply(moved));
+    fake.set("get_window_state", capture_reply(500.0, moved, "cap-2"));
+    d.click_point("A", TEXTEDIT, 310.0, 230.0).await.unwrap();
+    assert_eq!(
+        fake.count("get_window_state"),
+        3,
+        "a changed bound re-captures"
+    );
+    let click = fake.last_args("click");
+    assert_eq!(click["capture_id"], "cap-2");
+    assert_close(&click["x"], 10.0);
+    assert_close(&click["y"], 30.0);
+    // ...and the new capture is reused from then on.
+    d.click_point("A", TEXTEDIT, 320.0, 240.0).await.unwrap();
+    assert_eq!(fake.count("get_window_state"), 3);
+
+    // Ending the session forgets its captures.
+    d.end_session("A").await.unwrap();
+    d.click_point("A", TEXTEDIT, 320.0, 240.0).await.unwrap();
+    assert_eq!(fake.count("get_window_state"), 4);
+}
+
+#[tokio::test]
+async fn click_point_uses_the_latest_capture_png() {
+    // capture_png pins the native image, and what the vision model saw is
+    // what click_point's coordinates are measured against.
+    let fake = FakeCua::new(&[]);
+    fake.set(
+        "get_window_state",
+        capture_reply(1312.0, TEXTEDIT_BOUNDS, "cap-png"),
+    );
+    let d = fake.driver();
+    d.capture_png("A", TEXTEDIT).await.unwrap();
+    assert_eq!(fake.last_args("get_window_state")["max_image_dimension"], 0);
+
+    d.click_point("A", TEXTEDIT, 205.0, 134.0).await.unwrap();
+    assert_eq!(fake.count("get_window_state"), 1, "no second capture");
+    assert_eq!(fake.last_args("click")["capture_id"], "cap-png");
+    assert_close(&fake.last_args("click")["x"], 20.0);
+}
+
+#[tokio::test]
+async fn click_point_without_a_usable_capture_does_not_click() {
+    // The elements fixture has no capture_id or screenshot size.
+    let fake = FakeCua::new(&[]);
+    let d = fake.driver();
+    assert!(matches!(
+        d.click_point("A", TEXTEDIT, 205.0, 134.0).await,
+        Err(DriverError::Protocol(_))
+    ));
+    assert_eq!(fake.count("click"), 0);
+}
+
+#[tokio::test]
+async fn unsupported_driver_version_is_refused() {
+    let fake = FakeCua::new(&[]);
+    fake.set_server_version("0.77.1");
+    let d = fake.driver();
+    let want = DriverError::UnsupportedVersion {
+        found: "0.77.1".into(),
+        expected: "0.76.3".into(),
+    };
+    // Control and session connections are both checked, before any tool call.
+    assert_eq!(d.permissions().await, Err(want.clone()));
+    assert_eq!(d.snapshot("A", TEXTEDIT).await, Err(want.clone()));
+    assert!(
+        fake.tool_calls().is_empty(),
+        "no tool is called on a refused version"
+    );
+    let text = want.to_string();
+    assert!(text.contains("0.77.1") && text.contains("0.76.3"), "{text}");
+
+    // A server that reports no version is refused too.
+    let fake = FakeCua::new(&[]);
+    fake.init.lock().unwrap()["serverInfo"] = json!({"name": "cua-driver"});
+    let got = fake.driver().permissions().await;
+    assert!(
+        matches!(&got, Err(DriverError::UnsupportedVersion { expected, .. }) if expected == "0.76.3"),
+        "{got:?}"
+    );
+
+    // The pinned version works.
+    let fake = FakeCua::new(&[]);
+    assert_eq!(
+        fake.driver().permissions().await.unwrap()["accessibility"],
+        true
+    );
 }
 
 #[tokio::test]
