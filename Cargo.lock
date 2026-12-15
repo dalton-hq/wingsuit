@@ -2431,7 +2431,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "wingsuit-proto",
- "wingsuit-trace",
 ]
 
 [[package]]
@@ -2447,8 +2446,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "url",
- "wingsuit-proto",
- "wingsuit-trace",
  "wiremock",
 ]
 

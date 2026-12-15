@@ -7,8 +7,6 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-wingsuit-proto.workspace = true
-wingsuit-trace.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 reqwest.workspace = true
