@@ -45,6 +45,7 @@ use wingsuit_trace::span::{MemorySink, Span, SpanSink};
 use wingsuit_trace::sqlite::SqliteSink;
 
 use super::cutin::{default_max_silence_ns, early_cut_in_rate_with};
+use super::ends::true_ends;
 use super::truth::{Truth, truth_marks};
 use crate::config::Config;
 use crate::convert::llm_config;
@@ -65,6 +66,8 @@ pub const PAD_MARGIN_MS: u64 = 500;
 pub const APP_BINARY: &str = "shell/build/Wingsuit.app/Contents/MacOS/Wingsuit";
 /// The early cut-in target, in percent.
 pub const EARLY_CUT_IN_TARGET_PCT: f64 = 5.0;
+/// The end-of-turn target (spec §12), in ms.
+pub const END_OF_TURN_TARGET_MS: f64 = 500.0;
 
 /// How long one typed request may take before the bench stops it (a confirm countdown is
 /// 2–5 s, a live decide well under 1 s).
@@ -461,10 +464,13 @@ pub struct BenchReport {
 }
 
 /// The report for a bench run's spans:
-/// - `latency`: [`metrics::compute`], then `typed_click`. The `decision` row is dropped when
-///   the run decided with the instant fake (its 0 ms says nothing about a model).
+/// - `latency`: [`metrics::compute`], `end_of_turn_true`, then `typed_click`. The `decision`
+///   row is dropped when the run decided with the instant fake (its 0 ms says nothing about a
+///   model). `end_of_turn_true` times only the real turn ends ([`true_ends`]): fillers, which wait
+///   for the forced end by design, are left out.
 /// - `rates`: `early_cut_in`, the percentage of utterances with truth that the turn model
-///   ended too early (target 5%), at the `max_silence_ms` the run recorded.
+///   ended too early (target 5%), at the `max_silence_ms` the run recorded; and
+///   `forced_true_end`, the percentage of real turn ends that only the forced end decided.
 pub fn bench_report(spans: &[Span]) -> BenchReport {
     let meta = spans.iter().find(|s| s.name == RUN_MARK).map(|s| &s.attrs);
     let mut notes = Vec::new();
@@ -476,6 +482,17 @@ pub fn bench_report(spans: &[Span]) -> BenchReport {
              and the picker up)"
                 .to_string(),
         );
+    }
+    let ends = true_ends(spans);
+    if !ends.is_empty() {
+        let ms: Vec<f64> = ends.iter().map(|e| e.latency_ms).collect();
+        latency.push(MetricRow {
+            metric: "end_of_turn_true".into(),
+            n: ms.len(),
+            p50_ms: percentile(&ms, 50.0),
+            p95_ms: percentile(&ms, 95.0),
+            target_ms: Some(END_OF_TURN_TARGET_MS),
+        });
     }
     let click = typed_click(spans);
     if !click.is_empty() {
@@ -505,6 +522,16 @@ pub fn bench_report(spans: &[Span]) -> BenchReport {
             count: early,
             pct: early as f64 * 100.0 / total as f64,
             target_pct: Some(EARLY_CUT_IN_TARGET_PCT),
+        });
+    }
+    if !ends.is_empty() {
+        let forced = ends.iter().filter(|e| e.forced).count();
+        rates.push(RateRow {
+            metric: "forced_true_end".into(),
+            n: ends.len(),
+            count: forced,
+            pct: forced as f64 * 100.0 / ends.len() as f64,
+            target_pct: None,
         });
     }
     BenchReport {

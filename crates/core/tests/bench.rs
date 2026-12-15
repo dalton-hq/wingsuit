@@ -755,12 +755,18 @@ fn report_json_carries_the_unit_of_every_row() {
     spans.push(span(run::TYPED_MARK, 0, 0, json!({})));
     let v = bench_report(&spans).to_json();
     let rates = v["rates"].as_array().expect("a rates array");
-    assert_eq!(rates.len(), 1);
-    assert_eq!(rates[0]["metric"], "early_cut_in");
-    assert_eq!(rates[0]["unit"], "pct");
-    assert_eq!(rates[0]["pct"], 25.0);
-    assert_eq!(rates[0]["target_pct"], 5.0);
-    assert!(rates[0].get("p50_ms").is_none(), "{v}");
+    let cut = rates
+        .iter()
+        .find(|r| r["metric"] == "early_cut_in")
+        .expect("early_cut_in");
+    assert_eq!(cut["pct"], 25.0);
+    assert_eq!(cut["target_pct"], 5.0);
+    assert!(
+        rates
+            .iter()
+            .all(|r| r["unit"] == "pct" && r.get("p50_ms").is_none()),
+        "every rate row says pct: {v}"
+    );
     let latency = v["latency"].as_array().expect("a latency array");
     assert!(
         latency.iter().all(|r| r["unit"] == "ms"),
@@ -905,4 +911,97 @@ fn latest_bench_run_skips_other_runs() {
     ];
     assert_eq!(latest_bench_run(&runs).as_deref(), Some("bench-1000"));
     assert_eq!(latest_bench_run(&[("run-1".into(), 1)]), None);
+}
+
+// ---------------------------------------------------------------- true turn ends
+
+use wingsuit_core::bench::{TrueEnd, true_ends};
+
+fn forced_end(ms: u64) -> Span {
+    turn_end_with(ms, json!({ "forced": true }))
+}
+
+#[test]
+fn true_ends_time_the_first_turn_end_after_each_real_end() {
+    // Pause at 1300..2000, true end at 2800. The cut-in at 1600 is not the
+    // decision on the true end; the turn end at 3000 is, 200 ms late.
+    let s = spec(&[("a", 700), ("b", 0)], &[1]);
+    let mut spans = marks(&s, &[1000, 800], 0);
+    spans.push(turn_end(1600));
+    spans.push(turn_end(3000));
+    spans.push(turn_end(3500));
+    assert_eq!(
+        true_ends(&spans),
+        vec![TrueEnd {
+            latency_ms: 200.0,
+            forced: false
+        }]
+    );
+}
+
+#[test]
+fn true_ends_use_the_decision_time_and_flag_forced_ends() {
+    // The span start is when the decision was available (audio + inference);
+    // a forced end is flagged.
+    let s = spec(&[("go back", 0)], &[0]); // final end at 800
+    let mut spans = marks(&s, &[500], 0);
+    let mut end = forced_end(2_310);
+    end.attrs["audio_t_ns"] = json!(2_304 * MS);
+    spans.push(end);
+    assert_eq!(
+        true_ends(&spans),
+        vec![TrueEnd {
+            latency_ms: 1_510.0,
+            forced: true
+        }]
+    );
+}
+
+#[test]
+fn true_ends_accept_the_100ms_tolerance_and_skip_fillers_and_other_files() {
+    // 90 ms before the true end counts as deciding it.
+    let s = spec(&[("go back", 0)], &[0]);
+    let mut spans = marks(&s, &[500], 0); // final end at 800
+    spans.push(turn_end(710));
+    assert_eq!(true_ends(&spans)[0].latency_ms, -90.0);
+
+    // A filler has no true end; a turn end in the next file does not decide
+    // this file's end.
+    let filler = spec(&[("scroll down and", 1200)], &[]);
+    let mut spans = marks(&filler, &[900], 0);
+    spans.extend(marks(&s, &[500], 5_000)); // final end at 5_800
+    spans.push(turn_end(2_700));
+    spans.extend(marks(&s, &[500], 10_000));
+    spans.push(turn_end(10_900)); // the third file's end
+    let got = true_ends(&spans);
+    assert_eq!(
+        got,
+        vec![TrueEnd {
+            latency_ms: 100.0,
+            forced: false
+        }],
+        "only the third file's end is decided"
+    );
+}
+
+#[test]
+fn report_has_true_end_latency_and_forced_true_end_rate() {
+    let a = spec(&[("a", 0)], &[0]);
+    let mut spans = marks(&a, &[500], 0); // ends at 800
+    spans.extend(marks(&a, &[500], 5_000)); // ends at 5_800
+    spans.push(turn_end(1_100));
+    spans.push(forced_end(7_300));
+    let report = bench_report(&spans);
+    let r = row(&report.latency, "end_of_turn_true").expect("an end_of_turn_true row");
+    assert_eq!(r.n, 2);
+    assert_eq!(r.p50_ms, 300.0);
+    assert_eq!(r.p95_ms, 1_500.0);
+    assert_eq!(r.target_ms, Some(500.0));
+    let forced = report
+        .rates
+        .iter()
+        .find(|r| r.metric == "forced_true_end")
+        .expect("a forced_true_end rate");
+    assert_eq!((forced.n, forced.count, forced.pct), (2, 1, 50.0));
+    assert_eq!(forced.target_pct, None);
 }
