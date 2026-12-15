@@ -59,6 +59,9 @@ pub struct PilotConfig {
     /// unseen. A tagged task is also refused its risky steps whenever no shell is attached at
     /// the moment it starts (`PilotEvent::Shell`).
     pub headless: bool,
+    /// The user's own instructions for the LLM (`instructions.custom`). They follow each role's
+    /// stable prompt.
+    pub instructions: String,
 }
 
 impl Default for PilotConfig {
@@ -81,6 +84,7 @@ impl Default for PilotConfig {
             speak_confirms: false,
             training_log: None,
             headless: false,
+            instructions: String::new(),
         }
     }
 }

@@ -1512,6 +1512,7 @@ async fn task_rig_with(driver: Arc<FakeDriver>) -> TaskRig {
             driver: DriverChoice::Fake(driver),
             deciders: Some((picker.clone(), picker)),
             llm: Some(llm),
+            llm_clients: None,
             trace: TraceChoice::Memory(sink.clone()),
             ears: EarsChoice::Off,
             credentials: CredentialChoice::Env(Default::default()),

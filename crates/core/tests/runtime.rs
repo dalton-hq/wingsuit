@@ -14,7 +14,7 @@ use std::time::Duration;
 use wingsuit_core::config::Config;
 use wingsuit_core::link::Inbound;
 use wingsuit_core::runtime::{
-    CredentialChoice, DriverChoice, EarsChoice, RunOpts, Runtime, TraceChoice,
+    CredentialChoice, DriverChoice, EarsChoice, LlmClients, RunOpts, Runtime, TraceChoice,
 };
 use wingsuit_core::testing::FakeShell;
 use wingsuit_decide::{
@@ -28,6 +28,15 @@ use wingsuit_proto::frame::AudioChunk;
 use wingsuit_proto::messages::{BarKind, CoreMsg, Mark, ShellMsg, TaskOverrides};
 use wingsuit_proto::screen::{Element, Rect, WindowInfo, WindowRef, WindowSnapshot};
 use wingsuit_trace::MemorySink;
+
+/// Refusing LLM clients: no fallback path may reach a real Ollama on loopback.
+fn no_llm() -> Option<LlmClients> {
+    let refuse = || Arc::new(wingsuit_llm::fake::FakeLlm::new(Vec::new()));
+    Some(LlmClients {
+        anthropic: refuse(),
+        ollama: refuse(),
+    })
+}
 
 const T: Duration = Duration::from_secs(5);
 
@@ -191,6 +200,7 @@ fn rig(socket: Option<PathBuf>, ears: EarsChoice) -> Rig {
         driver: DriverChoice::Fake(driver.clone()),
         deciders: Some((decider.clone(), decider)),
         llm: None,
+        llm_clients: no_llm(),
         trace: TraceChoice::Memory(sink.clone()),
         ears,
         credentials: CredentialChoice::Env(HashMap::new()),
@@ -861,5 +871,119 @@ async fn in_memory_run_keeps_no_skills() {
     let r = rig(None, EarsChoice::Off);
     let rt = Runtime::start(Config::default(), r.opts).await.unwrap();
     assert!(!env.home.path().join("skills.db").exists());
+    rt.shutdown().await;
+}
+
+// ---------------------------------------------------------------- the LLM router (Task 36)
+
+const NOTES: WindowRef = WindowRef {
+    pid: 5,
+    window_id: 50,
+};
+
+/// A notes window: one text area, focused.
+fn notes() -> WindowSnapshot {
+    let mut body = el(0, "AXTextArea", "Body", 20.0);
+    body.focused = true;
+    body.value = Some(String::new());
+    WindowSnapshot {
+        info: WindowInfo {
+            win: NOTES,
+            app_name: "Notes".into(),
+            bundle_id: "com.apple.Notes".into(),
+            title: "Lunch".into(),
+            frame: Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 800.0,
+                h: 600.0,
+            },
+            on_screen: true,
+            focused: true,
+        },
+        elements: vec![body],
+        t_ns: 1,
+    }
+}
+
+fn models(llm: &wingsuit_llm::fake::FakeLlm) -> Vec<String> {
+    llm.requests().into_iter().map(|(m, _)| m).collect()
+}
+
+/// Consent, its withdrawal and local-only mode reach the next step's compose without a
+/// restart: the core publishes a new router and the pilot takes it for the next request.
+#[tokio::test]
+async fn llm_router_swaps_while_running() {
+    use wingsuit_llm::fake::FakeLlm;
+    use wingsuit_llm::{LlmResponse, StopReason};
+    let ok = || {
+        Ok(LlmResponse {
+            text: "Noon works".into(),
+            stop: StopReason::EndTurn,
+            input_tokens: 1,
+            output_tokens: 1,
+        })
+    };
+    let _env = env().await;
+    let mut r = rig(None, EarsChoice::Off);
+    let driver = Arc::new(FakeDriver::default());
+    driver.add_window(notes());
+    r.opts.driver = DriverChoice::Fake(driver.clone());
+    r.opts.credentials = CredentialChoice::Env(HashMap::from([(
+        "ANTHROPIC_API_KEY".to_string(),
+        "sk-test-not-real".to_string(),
+    )]));
+    let cloud = Arc::new(FakeLlm::new(vec![ok(), ok()]));
+    let local = Arc::new(FakeLlm::new(vec![ok(), ok(), ok()]));
+    r.opts.llm_clients = Some(LlmClients {
+        anthropic: cloud.clone(),
+        ollama: local.clone(),
+    });
+    let rt = Runtime::start(Config::default(), r.opts).await.unwrap();
+    let write = || async {
+        rt.push_shell(Inbound::Msg(ShellMsg::UserTyped {
+            text: "write a note about lunch".into(),
+            t_ns: now_ns(),
+        }))
+        .await;
+        assert!(rt.pilot().idle(T).await);
+    };
+    let say = |msg: ShellMsg| async { rt.push_shell(Inbound::Msg(msg)).await };
+
+    // Local-only by default.
+    write().await;
+    assert_eq!(models(&local), ["qwen3.5:9b"]);
+    assert!(cloud.requests().is_empty());
+
+    // Consent while running: the next compose is Claude's, with no restart.
+    say(ShellMsg::UiConsent { cloud: true }).await;
+    write().await;
+    assert_eq!(models(&cloud), ["claude-haiku-5-5"]);
+
+    // Withdrawn: local again.
+    say(ShellMsg::UiConsent { cloud: false }).await;
+    write().await;
+    assert_eq!(models(&local), ["qwen3.5:9b", "qwen3.5:9b"]);
+    assert_eq!(cloud.requests().len(), 1);
+
+    // Consent again, then local-only mode: local again.
+    say(ShellMsg::UiConsent { cloud: true }).await;
+    write().await;
+    assert_eq!(models(&cloud), ["claude-haiku-5-5", "claude-haiku-5-5"]);
+    say(ShellMsg::SettingsSet {
+        key: "privacy.local_only".into(),
+        value: serde_json::json!(true),
+    })
+    .await;
+    write().await;
+    assert_eq!(models(&local).len(), 3);
+    assert_eq!(cloud.requests().len(), 2);
+    // Every compose typed into the notes body.
+    let typed = driver
+        .calls()
+        .into_iter()
+        .filter(|c| matches!(c, DriverCall::TypeText { .. }))
+        .count();
+    assert!(typed >= 5, "{typed}");
     rt.shutdown().await;
 }

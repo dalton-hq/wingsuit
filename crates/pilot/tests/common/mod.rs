@@ -17,6 +17,8 @@ use wingsuit_decide::{
 };
 use wingsuit_hands::fake::{DriverCall, FakeDriver};
 use wingsuit_hands::{ActionOutcome, Driver, DriverError, Effect, ElementRef};
+use wingsuit_llm::router::{LlmConfig, LlmRouter};
+use wingsuit_llm::{LlmClient, LlmError, LlmEvent, LlmRequest, LlmResponse, StopReason};
 use wingsuit_pilot::agent::{AgentCtx, AgentInput};
 use wingsuit_pilot::config::PilotConfig;
 use wingsuit_pilot::events::PilotEvent;
@@ -24,6 +26,7 @@ use wingsuit_pilot::pilot::{Pilot, PilotDeps, PilotHandle};
 use wingsuit_pilot::skills::SkillStore;
 use wingsuit_pilot::status::PilotStatus;
 use wingsuit_pilot::ui::{RecordingUi, UiOut};
+use wingsuit_pilot::vision::Ocr;
 use wingsuit_proto::clock::now_ns;
 use wingsuit_proto::messages::{BarState, CoreMsg, Mark};
 use wingsuit_proto::screen::{Element, Rect, WindowInfo, WindowRef, WindowSnapshot};
@@ -185,13 +188,15 @@ fn choice(criteria: &wingsuit_decide::wire::Criteria, best: &str, p: f32) -> Ans
     }
 }
 
-/// How the scripted picker answers the quick questions.
+/// How the scripted picker answers.
 #[derive(Clone, Copy)]
 pub struct Tune {
     /// The `for_me` yes probability.
     pub for_me: f32,
     /// The `risk` level index (the risk score is the index + 1).
     pub risk_level: usize,
+    /// The confidence of the element answer.
+    pub p: f32,
 }
 
 impl Default for Tune {
@@ -199,6 +204,7 @@ impl Default for Tune {
         Self {
             for_me: 0.9,
             risk_level: 1,
+            p: 0.9,
         }
     }
 }
@@ -229,7 +235,7 @@ fn respond_tuned(
                             .map(|(k, _)| k.clone())
                     })
                     .unwrap_or_else(|| criteria.keys().next().unwrap().clone());
-                choice(criteria, &best, 0.9)
+                choice(criteria, &best, tune.p)
             }
             ("action", Question::Choice { criteria, .. }) => {
                 choice(criteria, rule.map_or("click", |r| r.action), 0.95)
@@ -258,6 +264,21 @@ fn respond_tuned(
 pub fn picker(rules: &[Rule]) -> FakeDecider {
     let rules = rules.to_vec();
     FakeDecider::new(move |req| respond(&rules, req))
+}
+
+/// Like [`picker`], but the element answer has only `p` confidence.
+pub fn unsure_picker(rules: &[Rule], p: f32) -> FakeDecider {
+    let rules = rules.to_vec();
+    FakeDecider::new(move |req| {
+        respond_tuned(
+            &rules,
+            Tune {
+                p,
+                ..Tune::default()
+            },
+            req,
+        )
+    })
 }
 
 /// A picker with its own quick answers: `for_me` and the risk level.
@@ -522,6 +543,19 @@ pub struct OrderUi {
     pub rec: RecordingUi,
     pub driver: Arc<FakeDriver>,
     pub actions_at_cursor: Mutex<Vec<usize>>,
+    /// How many driver calls of any kind had happened when each ghost cursor was drawn.
+    pub calls_at_cursor: Mutex<Vec<usize>>,
+}
+
+impl OrderUi {
+    pub fn new(driver: Arc<FakeDriver>) -> Self {
+        Self {
+            rec: RecordingUi::default(),
+            driver,
+            actions_at_cursor: Mutex::new(Vec::new()),
+            calls_at_cursor: Mutex::new(Vec::new()),
+        }
+    }
 }
 
 impl UiOut for OrderUi {
@@ -533,6 +567,8 @@ impl UiOut for OrderUi {
         {
             let n = clicks(&self.driver).len() + set_values(&self.driver).len();
             self.actions_at_cursor.lock().unwrap().push(n);
+            let all = self.driver.calls().len();
+            self.calls_at_cursor.lock().unwrap().push(all);
         }
         self.rec.send(msg);
     }
@@ -607,11 +643,7 @@ pub fn step_harness_with(
         decider.clone(),
         tracer.clone(),
     ));
-    let ui = Arc::new(OrderUi {
-        rec: RecordingUi::default(),
-        driver: fake.clone(),
-        actions_at_cursor: Mutex::new(Vec::new()),
-    });
+    let ui = Arc::new(OrderUi::new(fake.clone()));
     let (ctx, tx) = AgentCtx::new(
         "A",
         driver,
@@ -620,6 +652,60 @@ pub fn step_harness_with(
         tracer,
         Arc::new(cfg),
     );
+    S {
+        fake,
+        decider,
+        ui,
+        sink,
+        ctx: Arc::new(ctx),
+        tx,
+    }
+}
+
+/// A step harness whose agent has an LLM router and an OCR engine.
+pub fn llm_step_harness(
+    fake: Arc<FakeDriver>,
+    decider: FakeDecider,
+    cfg: PilotConfig,
+    llm: Option<Arc<LlmRouter>>,
+    ocr: Option<Arc<dyn Ocr>>,
+) -> S {
+    llm_step_harness_with(fake, false, decider, cfg, llm, ocr)
+}
+
+/// [`llm_step_harness`]; with `axpress`, clicks report `unverifiable` like a real AXPress.
+pub fn llm_step_harness_with(
+    fake: Arc<FakeDriver>,
+    axpress: bool,
+    decider: FakeDecider,
+    cfg: PilotConfig,
+    llm: Option<Arc<LlmRouter>>,
+    ocr: Option<Arc<dyn Ocr>>,
+) -> S {
+    let decider = Arc::new(decider);
+    let sink = Arc::new(MemorySink::new());
+    let tracer = Tracer::new("test", sink.clone());
+    let router = Arc::new(Router::new(
+        decider.clone(),
+        decider.clone(),
+        tracer.clone(),
+    ));
+    let ui = Arc::new(OrderUi::new(fake.clone()));
+    let driver: Arc<dyn Driver> = if axpress {
+        Arc::new(AxPress(fake.clone()))
+    } else {
+        fake.clone()
+    };
+    let (mut ctx, tx) = AgentCtx::new(
+        "A",
+        driver,
+        router,
+        ui.clone() as Arc<dyn UiOut>,
+        tracer,
+        Arc::new(cfg),
+    );
+    ctx.llm = llm;
+    ctx.ocr = ocr;
     S {
         fake,
         decider,
@@ -690,11 +776,7 @@ pub fn pilot_harness_with(
         decider.clone(),
         tracer.clone(),
     ));
-    let ui = Arc::new(OrderUi {
-        rec: RecordingUi::default(),
-        driver: fake.clone(),
-        actions_at_cursor: Mutex::new(Vec::new()),
-    });
+    let ui = Arc::new(OrderUi::new(fake.clone()));
     let pilot = Pilot::spawn(PilotDeps {
         driver,
         router,
@@ -702,6 +784,7 @@ pub fn pilot_harness_with(
         tracer,
         cfg: Arc::new(cfg),
         llm: None,
+        ocr: None,
         skills: skills.clone(),
     });
     P {
@@ -800,4 +883,156 @@ pub fn status(p: &P) -> PilotStatus {
 
 pub fn store(dir: &tempfile::TempDir) -> Arc<SkillStore> {
     Arc::new(SkillStore::open(&dir.path().join("skills.db")).unwrap())
+}
+
+/// Like [`pilot_harness`], with an LLM router the test can swap while the pilot runs.
+pub fn llm_pilot_harness(
+    fake: Arc<FakeDriver>,
+    decider: FakeDecider,
+    cfg: PilotConfig,
+    llm: tokio::sync::watch::Receiver<Arc<LlmRouter>>,
+) -> P {
+    let decider = Arc::new(decider);
+    let sink = Arc::new(MemorySink::new());
+    let tracer = Tracer::new("test", sink.clone());
+    let router = Arc::new(Router::new(
+        decider.clone(),
+        decider.clone(),
+        tracer.clone(),
+    ));
+    let ui = Arc::new(OrderUi::new(fake.clone()));
+    let pilot = Pilot::spawn(PilotDeps {
+        driver: fake.clone() as Arc<dyn Driver>,
+        router,
+        ui: ui.clone() as Arc<dyn UiOut>,
+        tracer,
+        cfg: Arc::new(cfg),
+        llm: Some(llm),
+        ocr: None,
+        skills: None,
+    });
+    P {
+        fake,
+        decider,
+        ui,
+        sink,
+        pilot,
+        skills: None,
+    }
+}
+
+// ---------------------------------------------------------------- language models
+
+/// A router over a cloud and a local client. `use_cloud` is the user's consent.
+pub fn llm_router(
+    cloud: Arc<dyn LlmClient>,
+    local: Arc<dyn LlmClient>,
+    use_cloud: bool,
+) -> Arc<LlmRouter> {
+    Arc::new(LlmRouter::new(
+        LlmConfig::default(),
+        Some(cloud),
+        local,
+        use_cloud,
+    ))
+}
+
+pub fn end_turn(text: &str) -> Result<LlmResponse, LlmError> {
+    Ok(LlmResponse {
+        text: text.into(),
+        stop: StopReason::EndTurn,
+        input_tokens: 10,
+        output_tokens: 5,
+    })
+}
+
+/// One scripted streamed answer: these deltas, `gap` apart, then `end`.
+pub struct Script {
+    pub deltas: Vec<&'static str>,
+    pub gap: Duration,
+    pub end: Result<StopReason, LlmError>,
+}
+
+/// An `LlmClient` that streams exactly the scripted deltas (the `FakeLlm` cuts every 4 chars).
+/// It records every `(model, request)`. With no script left, every call is an error.
+#[derive(Default)]
+pub struct DeltaLlm {
+    scripts: Mutex<std::collections::VecDeque<Script>>,
+    requests: Mutex<Vec<(String, LlmRequest)>>,
+}
+
+impl DeltaLlm {
+    pub fn new(scripts: Vec<Script>) -> Self {
+        Self {
+            scripts: Mutex::new(scripts.into()),
+            requests: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn requests(&self) -> Vec<(String, LlmRequest)> {
+        self.requests.lock().unwrap().clone()
+    }
+
+    pub fn models(&self) -> Vec<String> {
+        self.requests().into_iter().map(|(m, _)| m).collect()
+    }
+}
+
+#[async_trait]
+impl LlmClient for DeltaLlm {
+    async fn complete(&self, model: &str, req: &LlmRequest) -> Result<LlmResponse, LlmError> {
+        let (tx, mut rx) = mpsc::channel(64);
+        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        let out = self.stream(model, req, tx).await;
+        let _ = drain.await;
+        out
+    }
+
+    async fn stream(
+        &self,
+        model: &str,
+        req: &LlmRequest,
+        tx: mpsc::Sender<LlmEvent>,
+    ) -> Result<LlmResponse, LlmError> {
+        self.requests
+            .lock()
+            .unwrap()
+            .push((model.to_string(), req.clone()));
+        let script = self.scripts.lock().unwrap().pop_front();
+        let Some(script) = script else {
+            return Err(LlmError::Http("DeltaLlm: no script left".into()));
+        };
+        let mut text = String::new();
+        for d in &script.deltas {
+            if !script.gap.is_zero() {
+                tokio::time::sleep(script.gap).await;
+            }
+            text.push_str(d);
+            tx.send(LlmEvent::TextDelta(d.to_string()))
+                .await
+                .map_err(|_| LlmError::Http("stream consumer dropped".into()))?;
+        }
+        match script.end {
+            Ok(StopReason::Refusal(why)) => Err(LlmError::Refused(why)),
+            Ok(stop) => Ok(LlmResponse {
+                text,
+                stop,
+                input_tokens: 10,
+                output_tokens: 5,
+            }),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn provider(&self) -> &'static str {
+        "delta"
+    }
+}
+
+pub fn script(deltas: &[&'static str]) -> Script {
+    Script {
+        deltas: deltas.to_vec(),
+        gap: Duration::ZERO,
+        end: Ok(StopReason::EndTurn),
+    }
 }

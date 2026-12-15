@@ -26,6 +26,14 @@
 //! A step can also replay a recorded skill step: the element is found by (role, label, path)
 //! with no model call, and everything after that is the same pipeline, commit rules and all.
 //!
+//! **LLM paths** (when the agent has a router). An unsure pick (`0.2 ≤ conf < ask`) gets a
+//! second opinion from the Plan role, taken only within the top 3 (`fallback`). A compose
+//! request ("write a note about lunch") streams the Compose role's words into a text field
+//! (`compose`); any other role asks. A window with fewer than three actionable elements falls
+//! back to vision: OCR, then the Deep role's point (`vision`). Before the Stuck card, one Deep
+//! call may point at what to try instead. Every one of these goes through the same commit
+//! rules, ghost cursor, countdown and stop as any other action.
+//!
 //! Nothing here activates an app or moves the user's cursor: the ghost cursor is an overlay mark.
 
 use std::collections::BTreeMap;
@@ -38,7 +46,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::time::{Instant, sleep};
 use wingsuit_decide::{DecideError, DecideInput};
-use wingsuit_eyes::candidates::{self, CandidateList};
+use wingsuit_eyes::candidates::{self, Candidate, CandidateList};
+use wingsuit_eyes::ocr::elements_from_ocr;
 use wingsuit_eyes::roles::short_role;
 use wingsuit_eyes::text::words;
 use wingsuit_hands::{DriverError, Effect, ElementRef};
@@ -48,15 +57,18 @@ use wingsuit_proto::screen::{ActionKind, Element, Rect, WindowInfo, WindowRef, W
 use wingsuit_trace::names;
 
 use crate::agent::{AgentCtx, AgentInput};
-use crate::commit::{self, ActionClass, Phase, Verdict};
+use crate::commit::{self, ActionClass, Phase, Verdict, is_text_role};
+use crate::compose::{self, COMPOSE_FAILED, Field};
 use crate::confirm::{ConfirmOutcome, countdown};
 use crate::copy;
+use crate::fallback::{self, DeepAnswer, LLM_PICK_CONF, LLM_PICK_MIN};
 use crate::loopdet::LoopVerdict;
 use crate::risk::{self, RiskCategory};
 use crate::rollback::{UndoEntry, UndoKind};
 use crate::skills::{Selector, SkillStep, fingerprint};
 use crate::ui::{bar_confirm, bar_idle, bar_waiting};
 use crate::verify;
+use crate::vision;
 
 /// What one step is asked to do.
 #[derive(Debug, Clone, PartialEq)]
@@ -169,6 +181,16 @@ pub const SHOW_ME: &str = "stuck.show_me";
 const STUCK_SHOWN: &str = "stuck.shown";
 /// Failed checks before the Stuck card: the first try and one retry.
 const MAX_TRIES: u8 = 2;
+/// Fewer actionable elements than this, and the step looks at the pixels instead.
+const VISION_BELOW: usize = 3;
+/// The confidence a Deep-role answer (a vision point, or deep think's pick) is taken at.
+const DEEP_CONF: f32 = 0.75;
+/// The role given to a point that only pixels located.
+const POINT_ROLE: &str = "point";
+/// Traced when a step falls back to vision: `{"via": "ocr" | "deep"}`.
+const VISION_MARK: &str = "vision.fallback";
+/// Traced when deep think answers before the Stuck card.
+const DEEP_THINK: &str = "stuck.deep_think";
 
 /// Runs one step in `win` for `intent`. See the module docs for the order and the commit point.
 pub async fn run_step(ctx: &AgentCtx, win: &WindowInfo, intent: &Intent) -> StepOutcome {
@@ -228,6 +250,21 @@ enum Halt {
     Mismatch,
     /// The same action met the same screen once too often.
     Looped,
+    /// What deep think pointed at is not in the window any more.
+    Lost,
+}
+
+/// What deep think said to try instead, for one more attempt.
+struct Forced {
+    action: ActionKind,
+    aim: Aim,
+}
+
+enum Aim {
+    /// An element of the window, found again by (role, label, path).
+    Element(Selector),
+    /// A point in global screen points.
+    Point(f64, f64),
 }
 
 /// What an attempt did, filled in as it goes.
@@ -251,6 +288,8 @@ struct Landed {
     class: Option<ActionClass>,
     /// The action that landed showed a confirm first.
     confirmed: bool,
+    /// The action the attempt chose.
+    action: Option<ActionKind>,
 }
 
 /// The step: attempts, the one retry after a failed check, loops and the Stuck card.
@@ -262,10 +301,22 @@ async fn run(
 ) -> Stepped {
     let mut failed = 0u8;
     let mut first_fp = None;
+    let mut forced: Option<Forced> = None;
+    let mut deep_tried = false;
     loop {
         let mut row = None;
         let mut landed = Landed::default();
-        let out = attempt(ctx, win, intent, skill, &mut row, &mut landed).await;
+        let force = forced.take();
+        let out = attempt(
+            ctx,
+            win,
+            intent,
+            skill,
+            force.as_ref(),
+            &mut row,
+            &mut landed,
+        )
+        .await;
         first_fp = first_fp.or(landed.fingerprint);
         let replayed = skill.is_some();
         let stuck_now = match landed.halt {
@@ -274,7 +325,7 @@ async fn run(
                 skill = None;
                 continue;
             }
-            Some(Halt::Looped) => true,
+            Some(Halt::Looped | Halt::Lost) => true,
             None if matches!(out, StepOutcome::Done { .. })
                 && landed.retry
                 && landed.passed == Some(false) =>
@@ -290,6 +341,16 @@ async fn run(
             }
             None => false,
         };
+        // Before the card: one Deep-role call may point at what to try instead.
+        if stuck_now && !deep_tried {
+            deep_tried = true;
+            if let Some(f) = deep_think(ctx, win, intent, &landed).await {
+                log_row(ctx, intent, row, &out).await;
+                forced = Some(f);
+                skill = None;
+                continue;
+            }
+        }
         let out = if stuck_now {
             stuck(ctx, win, intent, &landed, &mut row).await
         } else {
@@ -359,9 +420,16 @@ async fn attempt(
     win: &WindowInfo,
     intent: &Intent,
     skill: Option<&SkillStep>,
+    forced: Option<&Forced>,
     row: &mut Option<Row>,
     landed: &mut Landed,
 ) -> StepOutcome {
+    // Composed text needs the whole request: never mid-sentence.
+    let compose = wants_compose(ctx, intent);
+    if compose && intent.phase == Phase::MidSentence {
+        return StepOutcome::Deferred;
+    }
+
     // 1. The pause gate. Stop also ends a paused wait.
     tokio::select! {
         biased;
@@ -381,38 +449,95 @@ async fn attempt(
 
     // 3. Snapshot and list (or the app list, for "open X"; a skill step is always in the
     // window).
-    let mut seen = match observe(ctx, win, intent, skill.is_none()).await {
+    let mut seen = match observe(ctx, win, intent, skill.is_none() && forced.is_none()).await {
         Ok(seen) => seen,
         Err(e) => return StepOutcome::Failed(e.to_string()),
     };
     landed.fingerprint = seen.snapshot().map(fingerprint);
+    // Too little in the accessibility tree: look at the pixels.
+    if skill.is_none()
+        && forced.is_none()
+        && wants_vision(ctx, intent, compose)
+        && let Seen::Window { snap, .. } = &seen
+        && snap
+            .elements
+            .iter()
+            .filter(|e| candidates::actionable(e))
+            .count()
+            < VISION_BELOW
+    {
+        let snap = snap.clone();
+        match vision_fallback(ctx, win, intent, &snap).await {
+            Ok(Some(v)) => seen = v,
+            Ok(None) => {}
+            Err(out) => return out,
+        }
+    }
 
     // 4. Decide, or take the skill's element.
-    let (action, mut n, mut conf, risk_score, mut chosen) = match skill {
-        None => {
+    let (action, mut n, mut conf, risk_score, mut chosen) = match (skill, forced) {
+        // Deep think's answer: no model call, the same commit rules after it.
+        (None, Some(f)) => match forced_target(&seen, intent, f) {
+            Some(target) => (f.action, Some(target.n), DEEP_CONF, 0, Some(target)),
+            None => {
+                landed.halt = Some(Halt::Lost);
+                return StepOutcome::Deferred;
+            }
+        },
+        // Only pixels found it: the Deep role's point, clicked.
+        (None, None) if matches!(seen, Seen::Point { .. }) => {
+            *row = Some(Row::new(
+                intent,
+                &seen,
+                Some(1),
+                DEEP_CONF,
+                ActionKind::Click,
+            ));
+            (ActionKind::Click, Some(1), DEEP_CONF, 0, None)
+        }
+        (None, None) => {
             let (pick, risk_score) = match decide(ctx, win, intent, &seen).await {
                 Ok(d) => d,
                 Err(out) => return out,
             };
             let action = match seen {
                 Seen::Apps(_) => ActionKind::Open,
+                // Composed text goes into a field.
+                Seen::Window { .. } if compose => ActionKind::Type,
                 // "Open" aimed at something in the window ("open the attachment") clicks it;
                 // only the app path launches apps.
                 Seen::Window { .. } => match screen_action(pick.action) {
                     ActionKind::Open => ActionKind::Click,
                     a => a,
                 },
+                // Text the OCR read is only ever clicked.
+                Seen::Ocr { .. } | Seen::Point { .. } => ActionKind::Click,
             };
             // On the app path the action is fixed by the words, so only the element answer
-            // counts.
-            let conf = match seen {
-                Seen::Apps(_) => pick.element_conf,
-                Seen::Window { .. } => pick.element_conf.min(pick.action_conf),
+            // counts; so it is for compose and OCR text, whose action is fixed too.
+            let mut conf = match seen {
+                Seen::Window { .. } if !compose => pick.element_conf.min(pick.action_conf),
+                _ => pick.element_conf,
             };
-            *row = Some(Row::new(intent, &seen, pick.element_n, conf, action));
-            (action, pick.element_n, conf, risk_score, None)
+            let mut n = pick.element_n;
+            // Unsure: a second opinion from the Plan role, taken only within the top 3.
+            if let (Some(llm), Seen::Window { list, .. }) = (&ctx.llm, &seen)
+                && (LLM_PICK_MIN..ctx.cfg.thresholds.ask).contains(&conf)
+            {
+                let picked = tokio::select! {
+                    biased;
+                    () = ctx.cancel.cancelled() => return StepOutcome::Cancelled,
+                    p = fallback::llm_pick_with(llm, &intent.text, list, &ctx.cfg.instructions) => p,
+                };
+                if let Some(m) = picked {
+                    n = Some(m);
+                    conf = LLM_PICK_CONF;
+                }
+            }
+            *row = Some(Row::new(intent, &seen, n, conf, action));
+            (action, n, conf, risk_score, None)
         }
-        Some(skill) => match replay_target(&seen, intent, skill) {
+        (Some(skill), _) => match replay_target(&seen, intent, skill) {
             // No model gave a risk score: the rule floor alone decides what is risky.
             Some(target) => (skill.action, Some(target.n), 1.0, 0, Some(target)),
             None => {
@@ -421,6 +546,8 @@ async fn attempt(
             }
         },
     };
+
+    landed.action = Some(action);
 
     let t = ctx.cfg.thresholds;
     let mut asked = false;
@@ -447,6 +574,14 @@ async fn attempt(
         let Some(target) = target else {
             return StepOutcome::Failed("the answer matches no candidate".into());
         };
+        // Composed text goes only into a text field: anything else asks.
+        if compose && !is_text_role(&target.role) {
+            if asked {
+                return StepOutcome::Asked { answered: true };
+            }
+            must_ask = true;
+            continue;
+        }
 
         // 6. Commit rules. A shortcut's keys come from the words, never the element's label, and
         // the risk floor sees them.
@@ -459,7 +594,7 @@ async fn attempt(
             &target.label,
             keys,
             risk_score,
-            intent.dictation.is_some(),
+            intent.dictation.is_some() || compose,
             &t,
         );
         // A replay has no model to score its risk: what the step was when it was recorded is
@@ -624,6 +759,40 @@ async fn attempt(
         // (a new row at the top of a fixed list), and the action must not land on another row.
         let may_refind = class == ActionClass::Safe && confirm_id.is_none();
 
+        // Composed text: the words stream in behind the cursor, already on screen.
+        if compose && let Some(el) = target.element.clone() {
+            let field = Field {
+                before: seen
+                    .snapshot()
+                    .and_then(|s| s.elements.iter().find(|e| e.token == el.token))
+                    .and_then(|e| e.value.clone()),
+                bundle_id: win.bundle_id.clone(),
+                sel: target.selector().unwrap_or_else(|| Selector {
+                    role: target.role.clone(),
+                    label: target.label.clone(),
+                    path: String::new(),
+                }),
+                frame: target.frame.unwrap_or_default(),
+                target: el,
+            };
+            let context = compose_context(win, seen.snapshot(), &target);
+            let res = compose::compose_with(ctx, &field, &intent.text, &context, cursor).await;
+            landed.role = Some(target.role.clone());
+            landed.sel = target.selector();
+            landed.aimed = Some((target.label.clone(), target.frame));
+            landed.before = seen.snapshot().cloned();
+            return match res {
+                Ok(typed) => StepOutcome::Done {
+                    action,
+                    label: target.label,
+                    n: target.n,
+                    changed: typed > 0,
+                },
+                Err(_) if ctx.cancel.is_cancelled() => cancelled(ctx, &[cursor]),
+                Err(_) => StepOutcome::Failed(COMPOSE_FAILED.to_string()),
+            };
+        }
+
         // 11–12. Act; one re-snapshot and retry on a stale element, then ask.
         let mut current = target;
         let acted = loop {
@@ -745,6 +914,20 @@ enum Seen {
         list: CandidateList,
     },
     Apps(Vec<(u32, String)>),
+    /// Text the OCR read in a window whose accessibility tree is nearly empty: `ocr` holds the
+    /// boxes as pseudo-elements, `snap` the window as the driver sees it.
+    Ocr {
+        snap: WindowSnapshot,
+        ocr: WindowSnapshot,
+        list: CandidateList,
+    },
+    /// A point only the Deep role could find, in global screen points.
+    Point {
+        snap: WindowSnapshot,
+        label: String,
+        x: f64,
+        y: f64,
+    },
 }
 
 /// The thing an action is aimed at.
@@ -758,6 +941,8 @@ struct Target {
     element: Option<ElementRef>,
     /// The element's place in the tree. `None` for apps.
     path: Option<String>,
+    /// Where to click when there is no element to click: OCR text, or a Deep-role point.
+    point: Option<(f64, f64)>,
 }
 
 impl Target {
@@ -769,6 +954,20 @@ impl Target {
             frame: Some(el.frame),
             element: Some(ElementRef::from_element(win, el)),
             path: Some(el.path.clone()),
+            point: None,
+        }
+    }
+
+    /// Something only pixels located: clicked at its centre.
+    fn pixels(n: u32, label: &str, role: &str, frame: Rect) -> Self {
+        Self {
+            n,
+            label: label.to_string(),
+            role: role.to_string(),
+            frame: Some(frame),
+            element: None,
+            path: None,
+            point: Some(frame.center()),
         }
     }
 
@@ -785,7 +984,9 @@ impl Target {
 impl Seen {
     fn snapshot(&self) -> Option<&WindowSnapshot> {
         match self {
-            Seen::Window { snap, .. } => Some(snap),
+            Seen::Window { snap, .. } | Seen::Ocr { snap, .. } | Seen::Point { snap, .. } => {
+                Some(snap)
+            }
             Seen::Apps(_) => None,
         }
     }
@@ -793,27 +994,34 @@ impl Seen {
     /// The numbered lines, best first.
     fn lines(&self) -> Vec<String> {
         match self {
-            Seen::Window { list, .. } => list.items.iter().map(|c| c.line.clone()).collect(),
+            Seen::Window { list, .. } | Seen::Ocr { list, .. } => {
+                list.items.iter().map(|c| c.line.clone()).collect()
+            }
             Seen::Apps(apps) => apps.iter().map(|(n, a)| app_line(*n, a)).collect(),
+            Seen::Point { label, .. } => vec![point_line(label)],
         }
     }
 
     /// `{n: line}`: the `element` question's options.
     fn options(&self) -> BTreeMap<String, String> {
         match self {
-            Seen::Window { list, .. } => list.options(),
+            Seen::Window { list, .. } | Seen::Ocr { list, .. } => list.options(),
             Seen::Apps(apps) => apps
                 .iter()
                 .map(|(n, a)| (n.to_string(), app_line(*n, a)))
                 .collect(),
+            Seen::Point { label, .. } => BTreeMap::from([("1".to_string(), point_line(label))]),
         }
     }
 
     /// Candidate numbers, best first.
     fn numbers(&self) -> Vec<u32> {
         match self {
-            Seen::Window { list, .. } => list.items.iter().map(|c| c.n).collect(),
+            Seen::Window { list, .. } | Seen::Ocr { list, .. } => {
+                list.items.iter().map(|c| c.n).collect()
+            }
             Seen::Apps(apps) => apps.iter().map(|(n, _)| *n).collect(),
+            Seen::Point { .. } => vec![1],
         }
     }
 
@@ -824,6 +1032,20 @@ impl Seen {
                 let el = snap.elements.iter().find(|e| e.idx == c.element_idx)?;
                 Some(Target::element(n, snap.info.win, el))
             }
+            Seen::Ocr { ocr, list, .. } => {
+                let c = list.by_n(n)?;
+                let el = ocr.elements.iter().find(|e| e.idx == c.element_idx)?;
+                Some(Target::pixels(n, &el.label, &el.role, el.frame))
+            }
+            Seen::Point { label, x, y, .. } => (n == 1).then(|| {
+                let at = Rect {
+                    x: *x,
+                    y: *y,
+                    w: 0.0,
+                    h: 0.0,
+                };
+                Target::pixels(1, label, POINT_ROLE, at)
+            }),
             Seen::Apps(apps) => apps.iter().find(|(m, _)| *m == n).map(|(_, a)| Target {
                 n,
                 label: a.clone(),
@@ -831,6 +1053,7 @@ impl Seen {
                 frame: None,
                 element: None,
                 path: None,
+                point: None,
             }),
         }
     }
@@ -838,6 +1061,10 @@ impl Seen {
 
 fn app_line(n: u32, app: &str) -> String {
     format!("{n}. {APP_ROLE} \"{app}\"")
+}
+
+fn point_line(label: &str) -> String {
+    format!("1. {POINT_ROLE} \"{label}\"")
 }
 
 /// The same element in a fresh snapshot, taken only when the stale element came from a
@@ -1437,6 +1664,11 @@ async fn act(
             None => Err(DriverError::NotFound(copy::NO_SHORTCUT.to_string())),
         },
         (ActionKind::Click | ActionKind::Select, Some(el)) => d.click(s, el).await.map(Some),
+        // Only pixels located it: click the point the ghost cursor showed.
+        (ActionKind::Click | ActionKind::Select, None) if target.point.is_some() => {
+            let (x, y) = target.point.unwrap_or_default();
+            d.click_point(s, win.win, x, y).await.map(Some)
+        }
         // With no words to type, typing means "put the caret there": the user dictates next.
         (ActionKind::Type, Some(el)) => match intent.dictation.as_deref() {
             Some(text) => d.type_text(s, el, text).await.map(Some),
@@ -1752,6 +1984,244 @@ fn row_number(row: &Row, el: &Element) -> Option<u32> {
         .find(|line| line.contains(&quoted))
         .and_then(|line| line.split('.').next())
         .and_then(|n| n.trim().parse().ok())
+}
+
+// ---------------------------------------------------------------- LLM paths
+
+/// A compose request ("write a note about lunch") for an agent with an LLM: no words of the
+/// user's own to type and no shortcut.
+fn wants_compose(ctx: &AgentCtx, intent: &Intent) -> bool {
+    ctx.llm.is_some()
+        && intent.dictation.is_none()
+        && intent.keys.is_none()
+        && compose::is_compose(&intent.text)
+}
+
+/// Whether a thin accessibility tree may send this step to the pixels: only at the end of the
+/// turn (a Deep call takes seconds), with OCR or an LLM to read them, and only for a click
+/// (typing, scrolling, a shortcut or "open X" need no pixels).
+fn wants_vision(ctx: &AgentCtx, intent: &Intent, compose: bool) -> bool {
+    intent.phase == Phase::EndOfTurn
+        && (ctx.ocr.is_some() || ctx.llm.is_some())
+        && !compose
+        && intent.dictation.is_none()
+        && intent.keys.is_none()
+        && matches!(
+            intent.hint,
+            None | Some(ActionKind::Click) | Some(ActionKind::Select)
+        )
+}
+
+/// The vision fallback: the window's pixels (only when this agent may take them), the OCR's
+/// text with the same questions, and with no text match the Deep role's point. `Ok(None)`
+/// leaves the step on the accessibility tree. A stop ends it.
+async fn vision_fallback(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    intent: &Intent,
+    snap: &WindowSnapshot,
+) -> Result<Option<Seen>, StepOutcome> {
+    // Never a blackout app, and with `capture_only_leased` only a window this agent leases.
+    if !verify::may_capture(ctx, win) {
+        return Ok(None);
+    }
+    let png = tokio::select! {
+        biased;
+        () = ctx.cancel.cancelled() => return Err(cancelled(ctx, &[])),
+        png = verify::capture(ctx, win) => png,
+    };
+    let Some(png) = png else {
+        return Ok(None);
+    };
+    let frame = snap.info.frame;
+    if let Some(ocr) = ctx.ocr.clone() {
+        let boxes = tokio::select! {
+            biased;
+            () = ctx.cancel.cancelled() => return Err(cancelled(ctx, &[])),
+            b = ocr.recognize(&png, frame) => b,
+        };
+        if let Ok(boxes) = boxes
+            && let Some(seen) = ocr_seen(ctx, snap, &boxes, intent)
+        {
+            trace_vision(ctx, intent, "ocr");
+            return Ok(Some(seen));
+        }
+    }
+    let Some(llm) = ctx.llm.clone() else {
+        return Ok(None);
+    };
+    let point = tokio::select! {
+        biased;
+        () = ctx.cancel.cancelled() => return Err(cancelled(ctx, &[])),
+        p = vision::deep_point(ctx, &llm, frame, &intent.text, &png) => p,
+    };
+    Ok(point.map(|(x, y)| {
+        trace_vision(ctx, intent, "deep");
+        Seen::Point {
+            snap: snap.clone(),
+            label: intent.text.trim().to_string(),
+            x,
+            y,
+        }
+    }))
+}
+
+fn trace_vision(ctx: &AgentCtx, intent: &Intent, via: &str) {
+    ctx.tracer.mark(
+        VISION_MARK,
+        Some(intent.utterance),
+        Some(&ctx.name),
+        json!({"via": via}),
+    );
+}
+
+/// The OCR's boxes as candidates, best match first. `None` when no box matches the words.
+fn ocr_seen(
+    ctx: &AgentCtx,
+    snap: &WindowSnapshot,
+    boxes: &[wingsuit_proto::messages::TextBox],
+    intent: &Intent,
+) -> Option<Seen> {
+    let elements = elements_from_ocr(boxes);
+    let said = words(&intent.text);
+    let mut scored: Vec<(&Element, f32)> = elements
+        .iter()
+        .map(|e| (e, candidates::score(e, &said, None)))
+        .collect();
+    if !scored.iter().any(|(_, s)| *s > 0.0) {
+        return None;
+    }
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let items = scored
+        .into_iter()
+        .take(ctx.cfg.max_pick)
+        .enumerate()
+        .map(|(i, (e, score))| {
+            let n = i as u32 + 1;
+            Candidate {
+                n,
+                element_idx: e.idx,
+                score,
+                line: candidates::line(n, e),
+            }
+        })
+        .collect();
+    let list = CandidateList {
+        win: snap.info.win,
+        items,
+    };
+    let ocr = WindowSnapshot {
+        info: snap.info.clone(),
+        elements,
+        t_ns: snap.t_ns,
+    };
+    Some(Seen::Ocr {
+        snap: snap.clone(),
+        ocr,
+        list,
+    })
+}
+
+/// Where composed text goes, for the Compose role: the window and the field.
+fn compose_context(win: &WindowInfo, snap: Option<&WindowSnapshot>, target: &Target) -> String {
+    let mut s = screen_text(win, snap);
+    s.push_str(&format!(
+        "\nField: {} \"{}\"",
+        short_role(&target.role),
+        target.label
+    ));
+    let value = target
+        .element
+        .as_ref()
+        .and_then(|el| snap?.elements.iter().find(|e| e.token == el.token))
+        .and_then(|e| e.value.as_deref())
+        .filter(|v| !v.trim().is_empty());
+    if let Some(v) = value {
+        s.push_str(&format!("\nIt already holds: \"{v}\""));
+    }
+    s
+}
+
+/// The target deep think named, in the window as it is now.
+fn forced_target(seen: &Seen, intent: &Intent, f: &Forced) -> Option<Target> {
+    match &f.aim {
+        Aim::Element(sel) => {
+            let Seen::Window { snap, list } = seen else {
+                return None;
+            };
+            let el = sel.find_unique(snap)?;
+            let n = list
+                .items
+                .iter()
+                .find(|c| c.element_idx == el.idx)
+                .map_or(0, |c| c.n);
+            Some(Target::element(n, snap.info.win, el))
+        }
+        Aim::Point(x, y) => {
+            let at = Rect {
+                x: *x,
+                y: *y,
+                w: 0.0,
+                h: 0.0,
+            };
+            Some(Target::pixels(1, intent.text.trim(), POINT_ROLE, at))
+        }
+    }
+}
+
+/// Deep think before the Stuck card: one Deep-role call with the window's screenshot (when this
+/// agent may take it) and the numbered list. `None` (show the card) without an LLM, mid-
+/// sentence, for a blackout app, when it finds nothing, or when it names what already failed:
+/// that would only repeat it.
+async fn deep_think(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    intent: &Intent,
+    landed: &Landed,
+) -> Option<Forced> {
+    let llm = ctx.llm.clone()?;
+    if intent.phase != Phase::EndOfTurn || !ctx.cfg.blackout_list().allows(&win.bundle_id) {
+        return None;
+    }
+    let before = landed.before.as_ref()?;
+    let action = landed.action?;
+    let (label, frame) = landed.aimed.clone().unwrap_or_default();
+    let list = candidates::build(before, &intent.text, intent.hint, ctx.cfg.max_pick);
+    let lines: Vec<String> = list.items.iter().map(|c| c.line.clone()).collect();
+    let tried = format!(
+        "{} \"{label}\" did not do it: the window did not change as it should.",
+        action_verb(action)
+    );
+    let answer = tokio::select! {
+        biased;
+        () = ctx.cancel.cancelled() => return None,
+        a = async {
+            let png = verify::capture(ctx, win).await;
+            fallback::deep_on_stuck(
+                ctx, &llm, before.info.frame, &intent.text, &tried, &lines, png,
+            )
+            .await
+        } => a?,
+    };
+    ctx.tracer.mark(
+        DEEP_THINK,
+        Some(intent.utterance),
+        Some(&ctx.name),
+        json!({"answer": format!("{answer:?}")}),
+    );
+    let aim = match answer {
+        DeepAnswer::Element(n) => {
+            let c = list.by_n(n)?;
+            let el = before.elements.iter().find(|e| e.idx == c.element_idx)?;
+            (el.label != label).then(|| Aim::Element(Selector::of(el)))?
+        }
+        DeepAnswer::Point(x, y) => {
+            let again = frame.is_some_and(|f| f.contains(x, y));
+            let clicks = matches!(action, ActionKind::Click | ActionKind::Select);
+            (clicks && !again).then_some(Aim::Point(x, y))?
+        }
+    };
+    Some(Forced { action, aim })
 }
 
 // ---------------------------------------------------------------- ui helpers

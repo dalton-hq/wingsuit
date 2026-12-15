@@ -93,6 +93,12 @@ impl LlmRouter {
         }
     }
 
+    /// Whether roles with a cloud model run in the cloud: consent given, local-only off, and an
+    /// Anthropic client present.
+    pub fn uses_cloud(&self) -> bool {
+        self.use_cloud && self.anthropic.is_some()
+    }
+
     /// The local model unless `use_cloud` is true **and** an Anthropic client exists. The local
     /// pair always goes to the Ollama client, whatever its `provider` says, so declining cloud
     /// consent can never reach the cloud client.

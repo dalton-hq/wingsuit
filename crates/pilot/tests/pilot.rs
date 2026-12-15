@@ -332,6 +332,7 @@ fn harness_full(b: Brain, cfg: PilotConfig, delay: Duration, windows: Vec<Window
         tracer,
         cfg: Arc::new(cfg),
         llm: None,
+        ocr: None,
         skills: None,
     });
     H {

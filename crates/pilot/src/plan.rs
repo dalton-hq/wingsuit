@@ -1,9 +1,20 @@
 //! From spans to tasks: each command with the words it types, in the order said, plus the
 //! pinned keyboard shortcuts a command can mean.
 
+use serde_json::{Value, json};
+use wingsuit_llm::router::{LlmRole, LlmRouter};
+use wingsuit_llm::{Effort, LlmRequest, Part, StopReason};
 use wingsuit_proto::screen::ActionKind;
 
-use crate::spans::{Span, SpanLabel};
+use crate::fallback::{parse_json, system_prompt};
+use crate::spans::{COMMAND_VERBS, Span, SpanLabel, segment};
+use crate::vision::user;
+
+/// The Plan role's stable instructions for splitting a request (≥ 512 tokens, so the prompt
+/// cache applies).
+pub const PLAN_PROMPT: &str = include_str!("prompts/plan.md");
+/// Output budget of a split.
+const SPLIT_MAX_TOKENS: u32 = 2048;
 
 /// One thing to do, in one window.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -223,4 +234,111 @@ pub fn shortcut_for(text: &str) -> Option<&'static str> {
         })
         .max_by_key(|(phrase, _)| phrase.len())
         .map(|(_, keys)| *keys)
+}
+
+// ---------------------------------------------------------------- the LLM split
+
+/// Words after which a command verb names a thing ("click the reply button"), not a command.
+const OBJECT_LEADS: &[&str] = &["the", "a", "an", "this", "that", "my", "its"];
+
+/// Whether a request needs the LLM to split it: the rule split found one task, yet the words
+/// hold two or more command verbs ("save the draft before you send it"). A verb right after
+/// another verb or after an article is the first one's object ("click reply", "press the send
+/// button"), so it does not count.
+pub fn needs_llm_split(tasks: &[TaskSpec], text: &str) -> bool {
+    if tasks.len() != 1 {
+        return false;
+    }
+    let words: Vec<String> = text
+        .split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase()
+        })
+        .collect();
+    let is_verb = |w: &str| COMMAND_VERBS.contains(&w);
+    let verbs = words
+        .iter()
+        .enumerate()
+        .filter(|(i, w)| {
+            is_verb(w)
+                && !i.checked_sub(1).is_some_and(|p| {
+                    is_verb(&words[p]) || OBJECT_LEADS.contains(&words[p].as_str())
+                })
+        })
+        .count();
+    verbs >= 2
+}
+
+/// `{steps: [{app: string | null, instruction: string}]}`, with no reasoning fields.
+pub fn split_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "steps": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "app": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                        "instruction": {"type": "string"}
+                    },
+                    "required": ["app", "instruction"],
+                    "additionalProperties": false
+                }
+            }
+        },
+        "required": ["steps"],
+        "additionalProperties": false
+    })
+}
+
+/// The Plan role's split of `text` into tasks, in order. Each instruction goes through the rule
+/// split again, so words to type keep their exact form; the LLM's app, when it names one, is
+/// the task's app. Empty when the call fails or the answer does not parse: the rule split
+/// stands then.
+pub async fn split_with_llm(llm: &LlmRouter, text: &str) -> Vec<TaskSpec> {
+    split_with_llm_and(llm, text, "").await
+}
+
+/// [`split_with_llm`] with the user's own instructions after the stable prompt.
+pub(crate) async fn split_with_llm_and(llm: &LlmRouter, text: &str, custom: &str) -> Vec<TaskSpec> {
+    let (client, model) = llm.pick(LlmRole::Plan);
+    let req = LlmRequest {
+        system: system_prompt(PLAN_PROMPT, custom),
+        messages: user(vec![Part::Text(format!("<transcript>{text}</transcript>"))]),
+        max_tokens: SPLIT_MAX_TOKENS,
+        effort: Some(Effort::Low),
+        json_schema: Some(split_schema()),
+    };
+    let Ok(res) = client.complete(&model, &req).await else {
+        return Vec::new();
+    };
+    if res.stop != StopReason::EndTurn {
+        return Vec::new();
+    }
+    let Some(steps) =
+        parse_json(&res.text).and_then(|v| v.get("steps").and_then(Value::as_array).cloned())
+    else {
+        return Vec::new();
+    };
+    let mut tasks = Vec::new();
+    for step in steps {
+        let Some(instruction) = step.get("instruction").and_then(Value::as_str) else {
+            return Vec::new();
+        };
+        let app = step
+            .get("app")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .map(str::to_string);
+        for mut task in split(&segment(instruction.trim())) {
+            if app.is_some() {
+                task.app_hint = app.clone();
+            }
+            tasks.push(task);
+        }
+    }
+    tasks
 }

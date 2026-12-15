@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 use url::Url;
 use wingsuit_decide::{
@@ -42,11 +42,13 @@ use wingsuit_pilot::skills::SkillStore;
 use wingsuit_pilot::status::PilotStatus;
 use wingsuit_pilot::step::StepOutcome;
 use wingsuit_pilot::ui::UiOut;
+use wingsuit_pilot::vision::Ocr;
 use wingsuit_proto::clock::now_ns;
 use wingsuit_proto::frame::AudioChunk;
 use wingsuit_proto::messages::{
-    AgentMsg, AgentUpdate, BarKind, BarState, CoreMsg, ShellMsg, TaskOverrides, TaskState,
+    AgentMsg, AgentUpdate, BarKind, BarState, CoreMsg, ShellMsg, TaskOverrides, TaskState, TextBox,
 };
+use wingsuit_proto::screen::Rect;
 use wingsuit_trace::{MemorySink, SqliteSink, Tracer, names};
 
 use crate::config::{Config, ConfigError, is_loopback_url};
@@ -154,6 +156,10 @@ pub struct RunOpts {
     pub deciders: Option<(Arc<dyn Decider>, Arc<dyn Decider>)>,
     /// `None` builds the router from the config and the credentials.
     pub llm: Option<Arc<LlmRouter>>,
+    /// The clients the config-built router uses in place of the real HTTP ones (tests). The
+    /// router is still rebuilt on settings changes, and Anthropic still sits behind the cloud
+    /// gate, consent and a credential. Ignored when `llm` is set.
+    pub llm_clients: Option<LlmClients>,
     pub trace: TraceChoice,
     pub ears: EarsChoice,
     pub credentials: CredentialChoice,
@@ -171,12 +177,20 @@ impl Default for RunOpts {
             driver: DriverChoice::Cua,
             deciders: None,
             llm: None,
+            llm_clients: None,
             trace: TraceChoice::Sqlite,
             ears: EarsChoice::Models,
             credentials: CredentialChoice::Resolve,
             headless: false,
         }
     }
+}
+
+/// Stand-ins for the real LLM clients (see [`RunOpts::llm_clients`]).
+#[derive(Clone)]
+pub struct LlmClients {
+    pub anthropic: Arc<dyn LlmClient>,
+    pub ollama: Arc<dyn LlmClient>,
 }
 
 /// What a submitted task did.
@@ -198,7 +212,8 @@ pub struct Runtime {
     server: Option<JoinHandle<()>>,
     cua: Option<Arc<CuaMcpDriver>>,
     tracer: Tracer,
-    llm: Arc<RwLock<Arc<LlmRouter>>>,
+    llm: Arc<watch::Sender<Arc<LlmRouter>>>,
+    ocr: Option<Arc<ShellOcr>>,
     next_task: AtomicU64,
 }
 
@@ -226,9 +241,10 @@ impl Runtime {
         let cred = opts.credentials.resolve_if_allowed(&cfg).await;
         let cred_present = cred.is_some() || opts.credentials.present();
         let gate = Arc::new(AtomicBool::new(cloud_allowed(&cfg)));
+        let clients = opts.llm_clients.clone();
         let llm = match opts.llm {
             Some(llm) => llm,
-            None => build_llm(&cfg, cred.clone(), &gate)?,
+            None => build_llm(&cfg, cred.clone(), &gate, clients.as_ref())?,
         };
 
         let (quick, pick, swaps) = match opts.deciders {
@@ -301,6 +317,13 @@ impl Runtime {
             None
         };
         let router = Arc::new(Router::new(quick, pick, tracer.clone()));
+        // Published again on every rebuild: each step takes the router current when it starts.
+        let (llm, llm_rx) = watch::channel(llm);
+        // OCR goes through the shell, so only a core that serves one has it.
+        let ocr = opts
+            .socket
+            .is_some()
+            .then(|| Arc::new(ShellOcr::new(link.clone())));
         let pilot = Pilot::spawn(PilotDeps {
             driver,
             router,
@@ -310,7 +333,8 @@ impl Runtime {
                 headless: opts.headless,
                 ..pilot_config(&cfg)
             }),
-            llm: Some(llm.clone()),
+            llm: Some(llm_rx),
+            ocr: ocr.clone().map(|o| o as Arc<dyn Ocr>),
             skills,
         });
         // A core that serves a shell starts with none attached: until one connects, an agent's
@@ -320,7 +344,7 @@ impl Runtime {
             let _ = pilot.tx.send(PilotEvent::Shell { attached: false }).await;
         }
 
-        let llm = Arc::new(RwLock::new(llm));
+        let llm = Arc::new(llm);
         let (push, push_rx) = mpsc::channel(PUSH_CAPACITY);
         let core = Core {
             cfg,
@@ -337,6 +361,8 @@ impl Runtime {
             cred_present,
             gate,
             llm: llm.clone(),
+            clients,
+            ocr: ocr.clone(),
             swaps,
             seen: BTreeSet::new(),
             shell_utterance: None,
@@ -355,6 +381,7 @@ impl Runtime {
             cua,
             tracer,
             llm,
+            ocr,
             next_task: AtomicU64::new(0),
         })
     }
@@ -372,10 +399,15 @@ impl Runtime {
         &self.tracer
     }
 
-    /// The LLM router as of the latest settings. The pilot keeps the one it started with,
-    /// whose cloud client closes when consent is withdrawn.
+    /// The LLM router as of the latest settings. A step already running keeps the one it
+    /// started with, whose cloud client closes when consent is withdrawn.
     pub fn llm(&self) -> Arc<LlmRouter> {
-        self.llm.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.llm.borrow().clone()
+    }
+
+    /// The shell's OCR, when this core serves a shell.
+    pub fn ocr(&self) -> Option<Arc<ShellOcr>> {
+        self.ocr.clone()
     }
 
     /// Hands the core an event as if the shell had sent it (headless sources: files, `do`).
@@ -557,16 +589,26 @@ fn build_llm(
     cfg: &Config,
     cred: Option<Credential>,
     gate: &Arc<AtomicBool>,
+    clients: Option<&LlmClients>,
 ) -> Result<Arc<LlmRouter>> {
     let ollama_url =
         Url::parse(&cfg.models.ollama_url).context("models.ollama_url is not a URL")?;
-    let ollama: Arc<dyn LlmClient> = Arc::new(OllamaClient::new(ollama_url, None));
+    let ollama: Arc<dyn LlmClient> = match clients {
+        Some(c) => c.ollama.clone(),
+        None => Arc::new(OllamaClient::new(ollama_url, None)),
+    };
     let use_cloud = cloud_allowed(cfg);
     let anthropic = match cred {
         Some(cred) if use_cloud => {
-            let base = Url::parse(ANTHROPIC_API).expect("constant URL");
+            let inner: Arc<dyn LlmClient> = match clients {
+                Some(c) => c.anthropic.clone(),
+                None => {
+                    let base = Url::parse(ANTHROPIC_API).expect("constant URL");
+                    Arc::new(AnthropicClient::new(base, cred, false))
+                }
+            };
             Some(Arc::new(CloudGate {
-                inner: Arc::new(AnthropicClient::new(base, cred, false)),
+                inner,
                 open: gate.clone(),
             }) as Arc<dyn LlmClient>)
         }
@@ -627,7 +669,11 @@ struct Core {
     cred_present: bool,
     /// Open while the cloud is allowed.
     gate: Arc<AtomicBool>,
-    llm: Arc<RwLock<Arc<LlmRouter>>>,
+    llm: Arc<watch::Sender<Arc<LlmRouter>>>,
+    /// See [`RunOpts::llm_clients`]; kept for rebuilds.
+    clients: Option<LlmClients>,
+    /// Takes the shell's `ocr.result` replies.
+    ocr: Option<Arc<ShellOcr>>,
     /// The config-built deciders, swapped when their settings change.
     swaps: Option<(Arc<SwapDecider>, Arc<SwapDecider>)>,
     /// Utterances that had their first partial.
@@ -924,7 +970,13 @@ impl Core {
             ShellMsg::UiConsent { cloud } => return self.consent(cloud).await,
             ShellMsg::SettingsSet { key, value } => return self.set(&key, value).await,
             // The server answers hello; OCR results have no reader yet.
-            ShellMsg::Hello { .. } | ShellMsg::OcrResult { .. } => return,
+            ShellMsg::OcrResult { request, boxes } => {
+                if let Some(ocr) = &self.ocr {
+                    ocr.deliver(request, boxes);
+                }
+                return;
+            }
+            ShellMsg::Hello { .. } => return,
             ShellMsg::DoctorRequest {} => return self.doctor(),
         };
         self.tell_pilot(ev).await;
@@ -1023,8 +1075,10 @@ impl Core {
         }
         let cfg = &self.cfg;
         if prev.models != cfg.models || prev.privacy != cfg.privacy {
-            match build_llm(cfg, self.cred.clone(), &self.gate) {
-                Ok(llm) => *self.llm.write().unwrap_or_else(|e| e.into_inner()) = llm,
+            match build_llm(cfg, self.cred.clone(), &self.gate, self.clients.as_ref()) {
+                Ok(llm) => {
+                    self.llm.send_replace(llm);
+                }
                 Err(e) => tracing::warn!("keeping the previous LLM router: {e:#}"),
             }
             if let Some((quick, pick)) = &self.swaps {
@@ -1160,6 +1214,116 @@ impl Decider for Refuse {
 
     fn name(&self) -> &str {
         "unavailable"
+    }
+}
+
+// ---------------------------------------------------------------- OCR
+
+/// How long a recognition waits for the shell's `ocr.result`.
+pub const OCR_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// OCR through the shell's Vision framework: the PNG goes to a private temp file (mode 0600),
+/// the shell gets `ocr.request` with its path and answers `ocr.result`. The file is removed
+/// after the reply, after [`OCR_TIMEOUT`] and on any error.
+pub struct ShellOcr {
+    link: ShellLink,
+    dir: PathBuf,
+    next: AtomicU64,
+    pending: Mutex<HashMap<u64, oneshot::Sender<Vec<TextBox>>>>,
+}
+
+impl ShellOcr {
+    /// Writes its files under `$TMPDIR`.
+    pub fn new(link: ShellLink) -> ShellOcr {
+        ShellOcr::in_dir(link, std::env::temp_dir())
+    }
+
+    pub fn in_dir(link: ShellLink, dir: PathBuf) -> ShellOcr {
+        ShellOcr {
+            link,
+            dir,
+            next: AtomicU64::new(0),
+            pending: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Hands a shell reply to its waiting request. False when nothing waits for it (unknown,
+    /// answered already or timed out).
+    pub fn deliver(&self, request: u64, boxes: Vec<TextBox>) -> bool {
+        let tx = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&request);
+        tx.is_some_and(|tx| tx.send(boxes).is_ok())
+    }
+
+    fn write_private(path: &std::path::Path, png: &[u8]) -> std::io::Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        // A leftover from an earlier run would make `create_new` fail.
+        let _ = std::fs::remove_file(path);
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(png)?;
+        f.sync_all()
+    }
+}
+
+/// Removes the request's PNG and its pending entry however the wait ends (reply, timeout,
+/// error or a dropped future).
+struct OcrCleanup<'a> {
+    ocr: &'a ShellOcr,
+    request: u64,
+    path: PathBuf,
+}
+
+impl Drop for OcrCleanup<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        self.ocr
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.request);
+    }
+}
+
+#[async_trait]
+impl Ocr for ShellOcr {
+    async fn recognize(
+        &self,
+        png: &[u8],
+        origin: Rect,
+    ) -> std::result::Result<Vec<TextBox>, String> {
+        let request = self.next.fetch_add(1, Ordering::SeqCst) + 1;
+        let path = self.dir.join(format!("wingsuit-ocr-{request}.png"));
+        let cleanup = OcrCleanup {
+            ocr: self,
+            request,
+            path: path.clone(),
+        };
+        ShellOcr::write_private(&path, png).map_err(|e| format!("writing the OCR image: {e}"))?;
+        let (tx, rx) = oneshot::channel();
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(request, tx);
+        self.link.send(CoreMsg::OcrRequest {
+            request,
+            png_path: path.to_string_lossy().into_owned(),
+            origin,
+        });
+        let res = match tokio::time::timeout(OCR_TIMEOUT, rx).await {
+            Ok(Ok(boxes)) => Ok(boxes),
+            Ok(Err(_)) => Err("the OCR request was dropped".to_string()),
+            Err(_) => Err("the shell did not answer the OCR request in 2 s".to_string()),
+        };
+        drop(cleanup);
+        res
     }
 }
 

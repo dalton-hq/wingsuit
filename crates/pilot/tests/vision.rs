@@ -1,0 +1,339 @@
+//! Task 36: the vision fallback. A window with fewer than three actionable elements is
+//! captured (only when it may be: never a blackout app, only a leased window by default), read
+//! with OCR and clicked at the text's centre; with no text match the Deep role points instead.
+//! Every vision click goes through the same commit rules, ghost cursor and countdown.
+//!
+//! Hermetic: `FakeOcr`, `FakeLlm`, `FakeDriver` and `FakeDecider`, on paused time.
+
+mod common;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::*;
+use serde_json::json;
+use wingsuit_hands::fake::{DriverCall, FakeDriver};
+use wingsuit_llm::Part;
+use wingsuit_llm::fake::FakeLlm;
+use wingsuit_pilot::commit::Phase;
+use wingsuit_pilot::config::PilotConfig;
+use wingsuit_pilot::step::{Intent, StepOutcome, run_step};
+use wingsuit_pilot::vision::{FakeOcr, Ocr};
+use wingsuit_proto::messages::{Mark, TextBox};
+use wingsuit_proto::screen::{Rect, WindowInfo, WindowRef, WindowSnapshot};
+
+const WEB: WindowRef = WindowRef {
+    pid: 3,
+    window_id: 30,
+};
+
+/// A web view: one button the accessibility tree knows, and text it does not.
+fn web(bundle: &str) -> WindowSnapshot {
+    WindowSnapshot {
+        info: info(WEB, "Webmail", bundle, "Inbox", true),
+        elements: vec![el(0, "AXButton", "Menu", r(10.0, 10.0))],
+        t_ns: 1,
+    }
+}
+
+fn web_driver(bundle: &str) -> Arc<FakeDriver> {
+    let d = Arc::new(FakeDriver::default());
+    d.add_window(web(bundle));
+    d
+}
+
+fn text_box(text: &str, x: f64, y: f64) -> TextBox {
+    TextBox {
+        text: text.into(),
+        frame: Rect {
+            x,
+            y,
+            w: 70.0,
+            h: 20.0,
+        },
+        confidence: 0.95,
+    }
+}
+
+fn boxes() -> Vec<TextBox> {
+    vec![
+        text_box("Inbox", 20.0, 100.0),
+        text_box("Archive", 20.0, 140.0),
+        text_box("Send", 20.0, 180.0),
+    ]
+}
+
+fn intent(text: &str) -> Intent {
+    Intent {
+        utterance: 1,
+        text: text.into(),
+        hint: None,
+        dictation: None,
+        keys: None,
+        phase: Phase::EndOfTurn,
+    }
+}
+
+fn unleased_ok() -> PilotConfig {
+    PilotConfig {
+        capture_only_leased: false,
+        ..PilotConfig::default()
+    }
+}
+
+fn win(bundle: &str) -> WindowInfo {
+    web(bundle).info
+}
+
+fn points(d: &FakeDriver) -> Vec<(f64, f64)> {
+    d.calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::ClickPoint { x, y, .. } => Some((x, y)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn first_point_call(d: &FakeDriver) -> usize {
+    d.calls()
+        .iter()
+        .position(|c| matches!(c, DriverCall::ClickPoint { .. }))
+        .expect("a click_point")
+}
+
+#[tokio::test(start_paused = true)]
+async fn ocr_fallback_clicks_text_point() {
+    let ocr = Arc::new(FakeOcr::new(boxes()));
+    let s = llm_step_harness(
+        web_driver("com.example.webmail"),
+        picker(&[rule("archive", "Archive", "click")]),
+        unleased_ok(),
+        None,
+        Some(ocr.clone() as Arc<dyn Ocr>),
+    );
+    let out = run_step(
+        &s.ctx,
+        &win("com.example.webmail"),
+        &intent("click archive"),
+    )
+    .await;
+    assert!(
+        matches!(&out, StepOutcome::Done { label, .. } if label == "Archive"),
+        "{out:?}"
+    );
+    assert_eq!(ocr.calls(), 1);
+    assert!(captures(&s.fake) >= 1);
+    // The centre of the "Archive" box, through click_point (an OCR box has no element token).
+    assert_eq!(points(&s.fake), vec![(55.0, 150.0)]);
+    assert!(clicks(&s.fake).is_empty());
+    // The ghost cursor showed the point before the click.
+    let at = s.ui.calls_at_cursor.lock().unwrap().clone();
+    assert!(at[0] <= first_point_call(&s.fake), "{at:?}");
+    let Mark::GhostCursor { x, y, .. } = cursors(&s.ui)[0].clone() else {
+        unreachable!()
+    };
+    assert_eq!((x, y), (55.0, 150.0));
+    // The picker was asked about the OCR text.
+    let asked = s.decider.requests();
+    let element = asked
+        .iter()
+        .find_map(|r| r.questions.get("element"))
+        .expect("an element question");
+    let wingsuit_decide::Question::Choice { criteria, .. } = element else {
+        panic!()
+    };
+    assert!(criteria.iter().any(|(_, l)| l.contains("\"Archive\"")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_capture_for_blackout_or_unleased() {
+    // A blackout app: nothing captured, read, or sent; the step is blocked.
+    let ocr = Arc::new(FakeOcr::new(boxes()));
+    let llm = Arc::new(FakeLlm::new(vec![]));
+    let s = llm_step_harness(
+        web_driver("com.1password.1password"),
+        picker(&[rule("archive", "Archive", "click")]),
+        unleased_ok(),
+        Some(llm_router(llm.clone(), llm.clone(), true)),
+        Some(ocr.clone() as Arc<dyn Ocr>),
+    );
+    let out = run_step(
+        &s.ctx,
+        &win("com.1password.1password"),
+        &intent("click archive"),
+    )
+    .await;
+    assert!(matches!(out, StepOutcome::Blocked(_)), "{out:?}");
+    assert_eq!(captures(&s.fake), 0);
+    assert_eq!(ocr.calls(), 0);
+    assert!(llm.requests().is_empty());
+
+    // Not leased, with `capture_only_leased` on (the default): no pixels, no OCR, no Deep call.
+    let ocr = Arc::new(FakeOcr::new(boxes()));
+    let llm = Arc::new(FakeLlm::new(vec![]));
+    let s = llm_step_harness(
+        web_driver("com.example.webmail"),
+        picker(&[rule("archive", "Menu", "click")]),
+        PilotConfig::default(),
+        Some(llm_router(llm.clone(), llm.clone(), true)),
+        Some(ocr.clone() as Arc<dyn Ocr>),
+    );
+    let _ = run_step(
+        &s.ctx,
+        &win("com.example.webmail"),
+        &intent("click archive"),
+    )
+    .await;
+    assert_eq!(captures(&s.fake), 0);
+    assert_eq!(ocr.calls(), 0);
+    assert!(llm.requests().is_empty());
+    assert!(points(&s.fake).is_empty());
+
+    // Leased by this agent: the fallback runs.
+    let ocr = Arc::new(FakeOcr::new(boxes()));
+    let s = llm_step_harness(
+        web_driver("com.example.webmail"),
+        picker(&[rule("archive", "Archive", "click")]),
+        PilotConfig::default(),
+        None,
+        Some(ocr.clone() as Arc<dyn Ocr>),
+    );
+    s.ctx.leases.lock().unwrap().acquire("A", WEB).unwrap();
+    let _ = run_step(
+        &s.ctx,
+        &win("com.example.webmail"),
+        &intent("click archive"),
+    )
+    .await;
+    assert_eq!(ocr.calls(), 1);
+    assert_eq!(points(&s.fake), vec![(55.0, 150.0)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn vision_click_on_send_counts_down() {
+    let ocr = Arc::new(FakeOcr::new(boxes()));
+    let s = llm_step_harness(
+        web_driver("com.example.webmail"),
+        picker(&[rule("send", "Send", "click")]),
+        unleased_ok(),
+        None,
+        Some(ocr as Arc<dyn Ocr>),
+    );
+    let ctx = s.ctx.clone();
+    let task = tokio::spawn(async move {
+        run_step(&ctx, &win("com.example.webmail"), &intent("click send")).await
+    });
+    until(|| confirms(&s.ui) > 0).await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(
+        points(&s.fake).is_empty(),
+        "nothing lands during the countdown"
+    );
+    let out = task.await.unwrap();
+    assert!(matches!(out, StepOutcome::Done { .. }), "{out:?}");
+    assert_eq!(points(&s.fake), vec![(55.0, 190.0)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn holo_points_when_ocr_has_no_match() {
+    let ocr = Arc::new(FakeOcr::new(vec![text_box("Inbox", 20.0, 100.0)]));
+    let local = Arc::new(FakeLlm::new(vec![end_turn(r#"{"point_2d": [500, 250]}"#)]));
+    let cloud = Arc::new(FakeLlm::new(vec![]));
+    let s = llm_step_harness(
+        web_driver("com.example.webmail"),
+        picker(&[rule("archive", "Menu", "click")]),
+        unleased_ok(),
+        Some(llm_router(cloud.clone(), local.clone(), false)),
+        Some(ocr.clone() as Arc<dyn Ocr>),
+    );
+    let out = run_step(
+        &s.ctx,
+        &win("com.example.webmail"),
+        &intent("click archive"),
+    )
+    .await;
+    assert!(matches!(out, StepOutcome::Done { .. }), "{out:?}");
+    // 0–1000 over the 800x600 window at (0, 0).
+    assert_eq!(points(&s.fake), vec![(400.0, 150.0)]);
+    let at = s.ui.calls_at_cursor.lock().unwrap().clone();
+    assert!(at[0] <= first_point_call(&s.fake), "{at:?}");
+
+    let (model, req) = &local.requests()[0];
+    assert_eq!(model, "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M");
+    assert_eq!(req.messages.len(), 1);
+    assert!(
+        req.messages[0]
+            .parts
+            .iter()
+            .any(|p| matches!(p, Part::ImagePng(_)))
+    );
+    assert_eq!(
+        req.json_schema,
+        Some(json!({
+            "type": "object",
+            "properties": {"point_2d": {
+                "type": "array",
+                "items": {"type": "integer"},
+                "minItems": 2,
+                "maxItems": 2
+            }},
+            "required": ["point_2d"]
+        }))
+    );
+    assert!(
+        cloud.requests().is_empty(),
+        "local mode never reaches the cloud"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn claude_points_in_image_pixels_when_cloud_is_on() {
+    let ocr = Arc::new(FakeOcr::new(vec![]));
+    let cloud = Arc::new(FakeLlm::new(vec![end_turn(r#"{"x": 0, "y": 0}"#)]));
+    let local = Arc::new(FakeLlm::new(vec![]));
+    let s = llm_step_harness(
+        web_driver("com.example.webmail"),
+        picker(&[rule("archive", "Menu", "click")]),
+        unleased_ok(),
+        Some(llm_router(cloud.clone(), local.clone(), true)),
+        Some(ocr as Arc<dyn Ocr>),
+    );
+    let out = run_step(
+        &s.ctx,
+        &win("com.example.webmail"),
+        &intent("click archive"),
+    )
+    .await;
+    assert!(matches!(out, StepOutcome::Done { .. }), "{out:?}");
+    // The fake's capture is 1x1 px: pixel (0, 0) is the window's top-left corner.
+    assert_eq!(points(&s.fake), vec![(0.0, 0.0)]);
+    let (model, req) = &cloud.requests()[0];
+    assert_eq!(model, "claude-fable-5-2");
+    assert_eq!(req.messages.len(), 1, "single turn");
+    let text = req.messages[0]
+        .parts
+        .iter()
+        .find_map(|p| match p {
+            Part::Text(t) => Some(t.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(text.contains("1x1 px"), "{text}");
+    assert!(local.requests().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn rich_windows_skip_the_vision_fallback() {
+    let ocr = Arc::new(FakeOcr::new(boxes()));
+    let s = llm_step_harness(
+        mail_driver(),
+        picker(&[rule("save", "Save", "click")]),
+        unleased_ok(),
+        None,
+        Some(ocr.clone() as Arc<dyn Ocr>),
+    );
+    let _ = run_step(&s.ctx, &mail_win(), &intent("save")).await;
+    assert_eq!(ocr.calls(), 0);
+    assert_eq!(clicks(&s.fake), vec![token_of("Save")]);
+}

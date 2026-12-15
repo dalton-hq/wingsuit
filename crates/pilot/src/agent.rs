@@ -8,6 +8,7 @@ use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 use wingsuit_decide::Router;
 use wingsuit_hands::Driver;
+use wingsuit_llm::router::LlmRouter;
 use wingsuit_trace::Tracer;
 
 use crate::config::PilotConfig;
@@ -16,6 +17,7 @@ use crate::lease::LeaseTable;
 use crate::loopdet::LoopDetector;
 use crate::rollback::UndoLog;
 use crate::ui::{MarkIds, UiOut};
+use crate::vision::Ocr;
 
 /// What the user tells a running agent.
 #[derive(Debug, Clone, PartialEq)]
@@ -62,11 +64,16 @@ pub struct AgentCtx {
     pub undo: Arc<Mutex<UndoLog>>,
     /// The same action on the same screen, again and again: a loop.
     pub loops: std::sync::Mutex<LoopDetector>,
+    /// The LLM router this agent's step started with (`None`: no LLM paths). A router swapped
+    /// in while the step runs applies from the next request on.
+    pub llm: Option<Arc<LlmRouter>>,
+    /// Text recognition for windows whose accessibility tree is nearly empty.
+    pub ocr: Option<Arc<dyn Ocr>>,
 }
 
 impl AgentCtx {
     /// A new agent with a fresh cancel token, pause gate, mark-id counter, driver session, lease
-    /// table, undo log and loop detector.
+    /// table, undo log and loop detector, and no LLM or OCR.
     /// The fields are public: a controller that shares a gate, ids or a parent token across
     /// agents sets them after construction. Returns the sender for [`AgentInput`]s.
     pub fn new(
@@ -96,6 +103,8 @@ impl AgentCtx {
             leases: Arc::default(),
             undo: Arc::default(),
             loops: std::sync::Mutex::new(LoopDetector::new(loop_limit)),
+            llm: None,
+            ocr: None,
         };
         (ctx, tx)
     }

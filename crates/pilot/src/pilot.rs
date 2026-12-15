@@ -62,6 +62,7 @@ use crate::step::{
     Intent, MODELS_UP, StepOutcome, Stepped, glide_ms, replay_step, run_step_detailed,
 };
 use crate::ui::{MarkIds, UiOut, bar_acting, bar_idle, bar_listening, bar_thinking, bar_waiting};
+use crate::vision::Ocr;
 
 /// The one agent until many agents arrive (Task 38).
 const AGENT: &str = "A";
@@ -104,15 +105,19 @@ const FAR: Duration = Duration::from_secs(3600);
 
 // ---------------------------------------------------------------- public face
 
-/// What the pilot needs. `llm` is held for the LLM paths (Task 36). `skills` is the skills
-/// database; without one nothing is recorded or replayed.
+/// What the pilot needs. `llm` is the LLM router for composed text, unsure picks, plan
+/// splits and deep think; the core swaps it while the pilot runs (consent, local-only mode,
+/// model settings), and each request takes the one current when it starts. `ocr` reads windows
+/// with a thin accessibility tree. `skills` is the skills database; without one nothing is
+/// recorded or replayed.
 pub struct PilotDeps {
     pub driver: Arc<dyn Driver>,
     pub router: Arc<Router>,
     pub ui: Arc<dyn UiOut>,
     pub tracer: Tracer,
     pub cfg: Arc<PilotConfig>,
-    pub llm: Option<Arc<LlmRouter>>,
+    pub llm: Option<watch::Receiver<Arc<LlmRouter>>>,
+    pub ocr: Option<Arc<dyn Ocr>>,
     pub skills: Option<Arc<SkillStore>>,
 }
 
@@ -161,7 +166,8 @@ impl Pilot {
             ui,
             tracer,
             cfg,
-            llm: _,
+            llm,
+            ocr,
             skills,
         } = deps;
         let (tx, rx) = mpsc::channel(EVENTS);
@@ -193,6 +199,8 @@ impl Pilot {
             skills,
             recorded: Mutex::new(None),
             shell: AtomicBool::new(true),
+            llm,
+            ocr,
         });
         let (internal_tx, internal_rx) = mpsc::unbounded_channel();
         let controller = Controller {
@@ -308,6 +316,9 @@ struct Shared {
     recorded: Mutex<Option<(u64, i64)>>,
     /// A shell is attached to show the overlay and take a Stop (`PilotEvent::Shell`).
     shell: AtomicBool,
+    /// The current LLM router (`None`: no LLM paths).
+    llm: Option<watch::Receiver<Arc<LlmRouter>>>,
+    ocr: Option<Arc<dyn Ocr>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -315,6 +326,11 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Shared {
+    /// The LLM router as it is now. A request takes it once, when it starts.
+    fn llm(&self) -> Option<Arc<LlmRouter>> {
+        self.llm.as_ref().map(|rx| rx.borrow().clone())
+    }
+
     fn bar(&self, bar: BarState) {
         self.ui.send(CoreMsg::Bar(bar));
     }
@@ -575,6 +591,7 @@ fn agent_ctx(
     ctx.ids = shared.ids.clone();
     ctx.undo = shared.undo.clone();
     ctx.leases = shared.leases.clone();
+    ctx.ocr = shared.ocr.clone();
     (ctx, tx)
 }
 
@@ -1481,6 +1498,8 @@ impl Turn {
         if !wait_all(&after, self.cancel()).await {
             return;
         }
+        // The router as it is now: this request keeps it even if it is swapped meanwhile.
+        self.ctx.llm = self.shared.llm();
         if let Some(task) = &self.task {
             self.shared.task_running(task);
             // No shell to show it: an agent's risky step is refused, never counted down unseen.
@@ -1506,6 +1525,21 @@ impl Turn {
         // 3. Segment and plan. Skip what already fired mid-sentence.
         let mut work = plan_work(&segment(&self.text));
         let fired = lock(&self.shared.fired).remove(&self.utterance);
+        // One task from the rules, yet two or more command verbs: the LLM splits it.
+        if fired.is_none()
+            && let Some(llm) = self.ctx.llm.clone()
+            && let [Work::Task(only)] = work.as_slice()
+            && plan::needs_llm_split(std::slice::from_ref(only), &self.text)
+        {
+            let split = tokio::select! {
+                biased;
+                () = self.cancel().cancelled() => return,
+                t = plan::split_with_llm_and(&llm, &self.text, &self.cfg.instructions) => t,
+            };
+            if split.len() > 1 {
+                work = split.into_iter().map(Work::Task).collect();
+            }
+        }
         if fired.is_none() {
             // A new undo task, unless a mid-sentence fire of this utterance started it.
             self.ctx.undo.lock().await.begin_task();
