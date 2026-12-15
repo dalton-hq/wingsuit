@@ -713,7 +713,7 @@ final class CoreLauncher {
         guard launch == generation else { return }
         process = nil
         if status == LaunchPlan.alreadyRunningStatus {
-            log.notice("core exited: another core already serves the socket; not launching again")
+            log.notice("core exited \(status): another core already serves the socket")
         } else {
             log.error("core exited (status \(status))")
         }
