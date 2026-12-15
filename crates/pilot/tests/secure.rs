@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use common::*;
 use serde_json::json;
+use wingsuit_decide::fake::FakeDecider;
 use wingsuit_hands::ElementRef;
 use wingsuit_hands::fake::FakeDriver;
 use wingsuit_llm::fake::FakeLlm;
@@ -454,4 +455,410 @@ async fn a_lone_dictation_never_reaches_deep_think() {
     assert!(!cloud.requests().is_empty(), "deep think was asked");
     assert!(!sent(&cloud).contains(SECRET), "{}", sent(&cloud));
     assert!(!sent(&local).contains(SECRET), "{}", sent(&local));
+}
+
+// ---------------------------------------------------------------- a password inside a command
+
+const PIN: &str = "4321";
+const CODE: &str = "123";
+
+/// A sign-in form: the secure password and security code fields, plain PIN and passcode
+/// fields (a web form's PIN box is often no secure field), and Continue and Pay buttons.
+fn form() -> WindowSnapshot {
+    let mut m = login();
+    let mut code = el(10, "AXTextField", "Security code", r(20.0, 280.0));
+    code.secure = true;
+    // Empty and readable: what is typed into them reads back, so the step verifies.
+    let mut pin = el(9, "AXTextField", "PIN", r(20.0, 240.0));
+    pin.value = Some(String::new());
+    let mut passcode = el(11, "AXTextField", "Passcode", r(20.0, 320.0));
+    passcode.value = Some(String::new());
+    m.elements.extend([
+        el(7, "AXButton", "Continue", r(20.0, 160.0)),
+        el(8, "AXButton", "Pay", r(120.0, 160.0)),
+        pin,
+        code,
+        passcode,
+    ]);
+    m
+}
+
+fn form_rules() -> Vec<Rule> {
+    vec![
+        rule("PIN field", "PIN", "type"),
+        rule("security code field", "Security code", "type"),
+        rule("passcode field", "Passcode", "type"),
+        rule("password field", "Password", "type"),
+        rule("continue", "Continue", "click"),
+        rule("pay", "Pay", "click"),
+    ]
+}
+
+/// Everything a request leaves behind: what the picker, the Plan and Deep roles (cloud and
+/// local), the trace, the training log and the skills database got.
+struct Seen {
+    p: P,
+    cloud: Arc<FakeLlm>,
+    local: Arc<FakeLlm>,
+    log: std::path::PathBuf,
+    dir: tempfile::TempDir,
+}
+
+impl Seen {
+    fn all(&self) -> Vec<(&'static str, String)> {
+        let raw = std::fs::read(self.dir.path().join("skills.db")).unwrap_or_default();
+        vec![
+            ("picker", format!("{:?}", self.p.decider.requests())),
+            ("cloud", sent(&self.cloud)),
+            ("local", sent(&self.local)),
+            ("trace", format!("{:?}", self.p.sink.spans())),
+            (
+                "training log",
+                std::fs::read_to_string(&self.log).unwrap_or_default(),
+            ),
+            ("skills", String::from_utf8_lossy(&raw).into_owned()),
+        ]
+    }
+
+    /// `secret` is in none of them, as a whole token ("123" is not in a timestamp).
+    fn never(&self, said: &str, secret: &str) {
+        for (path, got) in self.all() {
+            let found = got
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|t| t == secret);
+            assert!(!found, "{said}: {secret} reached the {path}: {got}");
+        }
+    }
+}
+
+/// A pilot over [`form`] with cloud consent (an unsure pick asks the Plan role), the training
+/// log, the skills store and a trace.
+fn form_pilot(decider: FakeDecider, cfg: PilotConfig) -> Seen {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("training.jsonl");
+    let cfg = PilotConfig {
+        training_log: Some(log.clone()),
+        ..cfg
+    };
+    let fake = Arc::new(FakeDriver::default());
+    fake.add_window(form());
+    let cloud = Arc::new(FakeLlm::new(vec![]));
+    let local = Arc::new(FakeLlm::new(vec![]));
+    let (tx, rx) = tokio::sync::watch::channel(llm_router(cloud.clone(), local.clone(), true));
+    std::mem::forget(tx);
+    let p = llm_pilot_harness_with(
+        fake.clone(),
+        Arc::new(Bullets(fake.clone())),
+        decider,
+        cfg,
+        rx,
+        Some(store(&dir)),
+    );
+    Seen {
+        p,
+        cloud,
+        local,
+        log,
+        dir,
+    }
+}
+
+/// Fix round 3, Important 1: a value said for a secret field inside a command is taken out of
+/// its words. It is typed once into the field and reaches no picker or model request (cloud or
+/// local), trace, training-log row or skill. The secret task logs no row and the request is
+/// never learned, even when the field is no secure one.
+#[tokio::test(start_paused = true)]
+async fn a_secret_inside_a_command_reaches_nothing_but_its_field() {
+    for (said, secret, field) in [
+        (
+            "set the password to hunter2 before you click continue",
+            SECRET,
+            "m:6",
+        ),
+        ("set my PIN to 4321", PIN, "m:9"),
+        ("fill in the security code 123 then click pay", CODE, "m:10"),
+        ("type hunter2 into the password field", SECRET, "m:6"),
+        ("my passcode is 4321", PIN, "m:11"),
+    ] {
+        for unsure in [false, true] {
+            let decider = if unsure {
+                unsure_picker(&form_rules(), 0.3)
+            } else {
+                picker(&form_rules())
+            };
+            let cfg = PilotConfig {
+                headless: true,
+                ..PilotConfig::default()
+            };
+            let s = form_pilot(decider, cfg);
+            type_in(&s.p, said).await;
+            idle(&s.p).await;
+            s.never(said, secret);
+            if !unsure {
+                assert_eq!(
+                    typed(&s.p.fake),
+                    vec![(field.to_string(), secret.to_string())],
+                    "{said}"
+                );
+                let skills = s.p.skills.as_ref().unwrap();
+                assert!(
+                    !skills.has("com.apple.mail", said).unwrap(),
+                    "{said}: learned"
+                );
+                let rows = std::fs::read_to_string(&s.log).unwrap_or_default();
+                assert!(!rows.contains("type into the"), "{said}: {rows}");
+            }
+        }
+    }
+}
+
+/// The same in Always mode, said aloud: the "for me?" gate gets the request without the value,
+/// and nothing of it fires mid-sentence.
+#[tokio::test(start_paused = true)]
+async fn a_secret_inside_a_command_never_reaches_the_quick_gate() {
+    let cfg = PilotConfig {
+        listen_mode: wingsuit_pilot::config::ListenMode::Always,
+        ..PilotConfig::default()
+    };
+    let s = form_pilot(picker(&form_rules()), cfg);
+    let said = "set my PIN to 4321";
+    for words in ["set my PIN", "set my PIN to", "set my PIN to 43", said] {
+        send(
+            &s.p,
+            PilotEvent::Partial {
+                utterance: 1,
+                text: words.into(),
+                t_ns: now_ns(),
+            },
+        )
+        .await;
+        tokio::task::yield_now().await;
+    }
+    send(
+        &s.p,
+        PilotEvent::Final {
+            utterance: 1,
+            text: said.into(),
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    send(
+        &s.p,
+        PilotEvent::TurnEnd {
+            t_ns: now_ns(),
+            forced: false,
+        },
+    )
+    .await;
+    idle(&s.p).await;
+    s.never(said, PIN);
+    assert_eq!(typed(&s.p.fake), vec![("m:9".to_string(), PIN.to_string())]);
+}
+
+/// A value for a secret field that no rule can take out: the request never runs, no model
+/// sees it, the step ends `Failed`, and the bar says to say the password alone.
+#[tokio::test(start_paused = true)]
+async fn a_secret_no_rule_takes_out_fails_closed() {
+    let said = "use hunter2 as the password, hmm, the other one";
+    let s = form_pilot(picker(&form_rules()), PilotConfig::default());
+    type_task(&s.p, "t1", said, None).await;
+    idle(&s.p).await;
+    s.never(said, SECRET);
+    assert!(s.p.decider.requests().is_empty(), "the picker was asked");
+    assert!(typed(&s.p.fake).is_empty() && clicks(&s.p.fake).is_empty());
+    let outcomes = task_outcomes(&s.p, "t1");
+    assert_eq!(
+        outcomes.last().map(|(_, o)| o.clone()),
+        Some(StepOutcome::Failed(
+            wingsuit_pilot::copy::SAY_SECRET_ALONE.to_string()
+        )),
+        "{outcomes:?}"
+    );
+    assert!(!format!("{outcomes:?}").contains(SECRET), "{outcomes:?}");
+    let bars = format!("{:?}", bars(&s.p.ui));
+    assert!(
+        bars.contains(wingsuit_pilot::copy::SAY_SECRET_ALONE),
+        "{bars}"
+    );
+    assert_eq!(
+        wingsuit_pilot::copy::SAY_SECRET_ALONE,
+        "Click the password field first, then say just the password."
+    );
+}
+
+/// A plain reference to a secret field, with no value, still runs and clicks it.
+#[tokio::test(start_paused = true)]
+async fn clicking_the_password_field_still_works() {
+    let s = form_pilot(
+        picker(&[rule("password", "Password", "click")]),
+        PilotConfig::default(),
+    );
+    type_in(&s.p, "click the password field").await;
+    idle(&s.p).await;
+    assert_eq!(clicks(&s.p.fake), vec!["m:6".to_string()]);
+}
+
+// ---------------------------------------------------------------- the quick gate
+
+/// Fix round 3, Minor 1: in Always mode, words said with no command before them while a
+/// password field has the focus go to the "for me?" gate blank. They are still typed into it.
+#[tokio::test(start_paused = true)]
+async fn a_lone_dictation_into_a_focused_password_field_never_reaches_the_gate() {
+    let mut snap = form();
+    for e in &mut snap.elements {
+        e.focused = e.label == "Password";
+    }
+    let fake = Arc::new(FakeDriver::default());
+    fake.add_window(snap);
+    let cfg = PilotConfig {
+        listen_mode: wingsuit_pilot::config::ListenMode::Always,
+        ..PilotConfig::default()
+    };
+    let p = pilot_harness_with(
+        fake.clone(),
+        Arc::new(Bullets(fake.clone())),
+        picker(&[rule("password", "Password", "type")]),
+        cfg,
+        None,
+    );
+    say(&p, 1, SECRET).await;
+    idle(&p).await;
+    let sent = format!("{:?}", p.decider.requests());
+    assert!(
+        p.decider
+            .requests()
+            .iter()
+            .any(|r| r.questions.contains_key("for_me")),
+        "the gate was asked"
+    );
+    assert!(!sent.contains(SECRET), "{sent}");
+    assert_eq!(
+        typed(&p.fake),
+        vec![("m:6".to_string(), SECRET.to_string())]
+    );
+}
+
+/// Fix round 3, Minor 3: a how-to question whose quick failed is a command, not words to type:
+/// nothing is typed into the focused field.
+#[tokio::test(start_paused = true)]
+async fn a_how_to_question_whose_quick_failed_types_nothing() {
+    let p = pilot_harness(
+        mail_driver(),
+        false,
+        // Told only "type into the focused text field", the picker would type into the body.
+        quick_down(
+            "how do I reply?",
+            &[
+                rule("reply", "Reply", "click"),
+                rule("focused text field", "Body", "type"),
+            ],
+        ),
+        PilotConfig::default(),
+        None,
+    );
+    type_in(&p, "how do I reply?").await;
+    idle(&p).await;
+    assert!(typed(&p.fake).is_empty(), "{:?}", typed(&p.fake));
+    let sent = format!("{:?}", p.decider.requests());
+    assert!(!sent.contains("type into the focused text field"), "{sent}");
+}
+
+/// Said aloud, a held command never fires mid-sentence: nothing is clicked, even the field it
+/// names, and no request holds the words.
+#[tokio::test(start_paused = true)]
+async fn a_held_secret_never_fires_mid_sentence() {
+    let said = "set my new password to hunter2";
+    let s = form_pilot(
+        picker(&[rule("password", "Password", "click")]),
+        PilotConfig::default(),
+    );
+    for _ in 0..3 {
+        send(
+            &s.p,
+            PilotEvent::Partial {
+                utterance: 1,
+                text: said.into(),
+                t_ns: now_ns(),
+            },
+        )
+        .await;
+        tokio::task::yield_now().await;
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    send(
+        &s.p,
+        PilotEvent::Final {
+            utterance: 1,
+            text: said.into(),
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    send(
+        &s.p,
+        PilotEvent::TurnEnd {
+            t_ns: now_ns(),
+            forced: false,
+        },
+    )
+    .await;
+    idle(&s.p).await;
+    s.never(said, SECRET);
+    assert!(clicks(&s.p.fake).is_empty(), "{:?}", clicks(&s.p.fake));
+    assert!(typed(&s.p.fake).is_empty());
+    let bars = format!("{:?}", bars(&s.p.ui));
+    assert!(
+        bars.contains(wingsuit_pilot::copy::SAY_SECRET_ALONE),
+        "{bars}"
+    );
+}
+
+// ---------------------------------------------------------------- the Stuck card's label
+
+/// Fix round 3, Minor 2: deep think's answer for a lone dictation (or a secret task) is gone
+/// on the next attempt (`Halt::Lost`), so the Stuck card has no element to name. It names
+/// "that field", never the step's words, which may be a password: not on the card's
+/// `stuck.shown` mark, the bar or the outcome.
+#[tokio::test(start_paused = true)]
+async fn a_lost_secret_step_never_labels_the_stuck_card_with_its_words() {
+    for text in [SECRET, "type into the password field"] {
+        let cloud = Arc::new(FakeLlm::new(vec![end_turn(r#"{"n": 2}"#)]));
+        let local = Arc::new(FakeLlm::new(vec![]));
+        let cfg = PilotConfig {
+            headless: true,
+            capture_only_leased: false,
+            ..PilotConfig::default()
+        };
+        let fake = mail_driver();
+        let mut s = step_harness_with(
+            fake.clone(),
+            Arc::new(Vanishing {
+                deaf: Deaf(fake.clone()),
+                keep: "Body",
+                captured: std::sync::Mutex::new(false),
+            }),
+            picker(&[rule("Body", "Body", "type")]),
+            cfg,
+        );
+        Arc::get_mut(&mut s.ctx).unwrap().llm =
+            Some(llm_router(cloud.clone(), local.clone(), true));
+        let out = within(run_step(&s.ctx, &mail_win(), &type_into(text, SECRET))).await;
+        assert!(
+            !marks_named(&s.sink, "stuck.deep_think").is_empty(),
+            "{text}: deep think answered"
+        );
+        let shown = marks_named(&s.sink, "stuck.shown");
+        assert!(
+            format!("{shown:?}").contains(wingsuit_pilot::copy::THAT_FIELD),
+            "{text}: {shown:?}"
+        );
+        for span in s.sink.spans() {
+            let all = format!("{span:?}");
+            assert!(!all.contains(SECRET), "{text}: {}: {all}", span.name);
+        }
+        assert!(!format!("{out:?}").contains(SECRET), "{text}: {out:?}");
+        let bars = format!("{:?}", bars(&s.ui));
+        assert!(!bars.contains(SECRET), "{text}: {bars}");
+    }
 }

@@ -481,46 +481,30 @@ async fn an_unreadable_field_is_typed_once() {
     assert!(stucks(&s.ui).is_empty());
 }
 
-/// The same for a secure field: the password is never typed twice. Candidates never offer a
-/// secure field, so the step that reaches it here is a replayed skill step (found by its
-/// selector).
+/// The same for a secure field: the password is never typed twice. The driver reports it as
+/// a text field marked secure, and the picker offers it like any field. (Words that hold a
+/// password are never a skill, so no replay reaches it.)
 #[tokio::test(start_paused = true)]
 async fn an_unreadable_secure_field_is_typed_once() {
     let fake = std::sync::Arc::new(wingsuit_hands::fake::FakeDriver::default());
     let mut m = mail();
-    let mut pw = el(6, "AXSecureTextField", "Password", r(20.0, 120.0));
+    let mut pw = el(6, "AXTextField", "Password", r(20.0, 120.0));
+    pw.secure = true;
     pw.value = Some("••".into());
     m.elements.push(pw);
     fake.add_window(m.clone());
     let dir = tempfile::tempdir().unwrap();
-    let skills = store(&dir);
-    skills
-        .record(
-            "com.apple.mail",
-            "write in the password that hunter2",
-            wingsuit_pilot::skills::fingerprint(&m),
-            &[wingsuit_pilot::skills::SkillStep {
-                action: ActionKind::Type,
-                role: "AXSecureTextField".into(),
-                label: "Password".into(),
-                path: "0/6".into(),
-                text: true,
-                class: None,
-                confirmed: false,
-            }],
-        )
-        .unwrap();
     let p = pilot_harness_with(
         fake.clone(),
         std::sync::Arc::new(blind(&fake, "Password")),
-        picker(&[rule("password", "Body", "type")]),
+        picker(&[rule("password", "Password", "type")]),
         PilotConfig::default(),
-        Some(skills),
+        Some(store(&dir)),
     );
     type_in(&p, "write in the password that hunter2").await;
     idle(&p).await;
     assert_eq!(typed(&p.fake), vec![("m:6".to_string(), "hunter2".into())]);
-    assert_eq!(picks(&p.decider), 0, "never decided again");
+    assert_eq!(picks(&p.decider), 1, "never decided again");
     assert!(stucks(&p.ui).is_empty());
 }
 

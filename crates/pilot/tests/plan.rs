@@ -1,7 +1,7 @@
 //! The plan: spans → tasks, the pinned shortcut table, and the keystrokes behind a voice edit.
 
 use wingsuit_pilot::dictation::keystrokes;
-use wingsuit_pilot::plan::{TaskSpec, shortcut_for, split};
+use wingsuit_pilot::plan::{Secret, TaskSpec, names_secret, needs_llm_split, shortcut_for, split};
 use wingsuit_pilot::spans::{Span, SpanLabel, segment};
 
 fn span(label: SpanLabel, text: &str) -> Span {
@@ -16,6 +16,7 @@ fn task(text: &str, dictation: Option<&str>, app_hint: Option<&str>) -> TaskSpec
         text: text.into(),
         dictation: dictation.map(str::to_string),
         app_hint: app_hint.map(str::to_string),
+        secret: Secret::None,
     }
 }
 
@@ -251,4 +252,217 @@ fn type_with_its_words_types_them() {
     assert_eq!(got("type the message thanks"), want("type", Some("thanks")));
     // Other verbs are unchanged: "write to Dana" names who, not what.
     assert_eq!(got("write to Dana"), want("write to Dana", None));
+}
+
+// ---------------------------------------------------------------- secrets said in a command
+
+fn secret(text: &str, dictation: Option<&str>, secret: Secret) -> TaskSpec {
+    TaskSpec {
+        secret,
+        ..task(text, dictation, None)
+    }
+}
+
+/// Fix round 3, Important 1: a value said for a secret field is taken out of the command's
+/// words by rule. It becomes the task's dictation, and the text only names the field, so no
+/// model, trace, log or skill sees it. A trailing clause is its own task.
+#[test]
+fn a_secret_said_in_a_command_is_taken_out_of_its_words() {
+    let cases: Vec<(&str, Vec<TaskSpec>)> = vec![
+        (
+            "set the password to hunter2 before you click continue",
+            vec![
+                secret(
+                    "type into the password field",
+                    Some("hunter2"),
+                    Secret::Taken,
+                ),
+                task("click continue", None, None),
+            ],
+        ),
+        (
+            "set the password to hunter2 after you click continue",
+            vec![
+                task("click continue", None, None),
+                secret(
+                    "type into the password field",
+                    Some("hunter2"),
+                    Secret::Taken,
+                ),
+            ],
+        ),
+        (
+            "set my PIN to 4321",
+            vec![secret(
+                "type into the PIN field",
+                Some("4321"),
+                Secret::Taken,
+            )],
+        ),
+        (
+            "Set my PIN to 4321.",
+            vec![secret(
+                "type into the PIN field",
+                Some("4321"),
+                Secret::Taken,
+            )],
+        ),
+        (
+            "change your passcode as 9876",
+            vec![secret(
+                "type into the passcode field",
+                Some("9876"),
+                Secret::Taken,
+            )],
+        ),
+        (
+            "put the password field with open sesame",
+            vec![secret(
+                "type into the password field",
+                Some("open sesame"),
+                Secret::Taken,
+            )],
+        ),
+        // No binding word: the words after the field are the value.
+        (
+            "fill in the security code 123 then click pay",
+            vec![
+                secret(
+                    "type into the security code field",
+                    Some("123"),
+                    Secret::Taken,
+                ),
+                task("click pay", None, None),
+            ],
+        ),
+        (
+            "enter the CVV 456",
+            vec![secret(
+                "type into the CVV field",
+                Some("456"),
+                Secret::Taken,
+            )],
+        ),
+        (
+            "type hunter2 into the password field",
+            vec![secret(
+                "type into the password field",
+                Some("hunter2"),
+                Secret::Taken,
+            )],
+        ),
+        (
+            "enter hunter2 in my passphrase",
+            vec![secret(
+                "type into the passphrase field",
+                Some("hunter2"),
+                Secret::Taken,
+            )],
+        ),
+        // Words a marker gives a command that names a secret field are a secret too.
+        (
+            "write in the password that hunter2",
+            vec![TaskSpec {
+                app_hint: Some("the password".into()),
+                ..secret("write in the password", Some("hunter2"), Secret::Taken)
+            }],
+        ),
+        // Words said with no command before them.
+        (
+            "my passcode is 4321",
+            vec![secret(
+                "type into the passcode field",
+                Some("4321"),
+                Secret::Taken,
+            )],
+        ),
+        (
+            "the password is hunter2",
+            vec![secret(
+                "type into the password field",
+                Some("hunter2"),
+                Secret::Taken,
+            )],
+        ),
+    ];
+    for (said, want) in cases {
+        assert_eq!(split(&segment(said)), want, "{said}");
+    }
+}
+
+/// A command whose words may hold a value for a secret field that no rule takes out never
+/// runs: the task is held, and its text only names the field.
+#[test]
+fn a_secret_no_rule_takes_out_is_held() {
+    for said in [
+        "use hunter2 as the password, hmm, the other one",
+        "click continue with hunter2 as the PIN",
+        "set the password field to",
+        "set my new password to hunter2",
+    ] {
+        let tasks = split(&segment(said));
+        assert!(
+            tasks.iter().any(|t| t.secret == Secret::Held),
+            "{said}: {tasks:?}"
+        );
+        for t in &tasks {
+            if t.secret == Secret::Held {
+                assert_eq!(t.dictation, None, "{said}");
+                assert!(
+                    !t.text.contains("hunter2") && !t.text.contains("123"),
+                    "{said}: {t:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Plain references to a secret field, with no value, run as they always did.
+#[test]
+fn a_secret_field_named_without_a_value_runs_as_said() {
+    for said in [
+        "click the password field",
+        "show password",
+        "forgot password",
+        "click in the password field",
+        "log in with my password",
+        "enter the password and continue",
+        "enter your PIN",
+    ] {
+        let tasks = split(&segment(said));
+        assert_eq!(tasks.len(), 1, "{said}: {tasks:?}");
+        assert_eq!(tasks[0].secret, Secret::None, "{said}");
+        assert_eq!(tasks[0].text, said, "{said}");
+    }
+}
+
+/// Fix round 3, Minor 4: "pin" is a secret field only as the noun: after "the", "my", "your"
+/// or "a", or before "code" or "number". "pin this tab" pins a tab.
+#[test]
+fn pin_is_a_secret_only_as_the_noun() {
+    for yes in [
+        "set my PIN to 4321",
+        "the pin is wrong",
+        "enter your pin",
+        "type a PIN",
+        "pin code please",
+        "what is the pin number",
+    ] {
+        assert!(names_secret(yes), "{yes}");
+    }
+    for no in [
+        "pin this tab",
+        "pin this tab, then close the others and open Mail",
+        "save the pinned note",
+        "unpin it",
+    ] {
+        assert!(!names_secret(no), "{no}");
+    }
+    let said = "pin this tab, then close the others and open Mail";
+    let tasks = split(&segment(said));
+    assert_eq!(tasks.len(), 3, "{tasks:?}");
+    assert!(tasks.iter().all(|t| t.secret == Secret::None), "{tasks:?}");
+    // A one-task request with "pin" as a verb still goes to the LLM split.
+    let said = "save the note and pin this tab before you close the others";
+    assert!(needs_llm_split(&[task(said, None, None)], said), "{said}");
 }

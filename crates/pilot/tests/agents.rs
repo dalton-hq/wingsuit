@@ -215,6 +215,7 @@ fn task(text: &str, app: Option<&str>) -> TaskSpec {
         text: text.into(),
         dictation: None,
         app_hint: app.map(str::to_string),
+        ..TaskSpec::default()
     }
 }
 

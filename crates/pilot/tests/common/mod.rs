@@ -288,6 +288,18 @@ pub fn picker_tuned(rules: &[Rule], tune: Tune) -> FakeDecider {
     FakeDecider::new(move |req| respond_tuned(&rules, tune, req))
 }
 
+/// Like [`picker`], but a quick bundle (no `element` question) about `said` times out.
+pub fn quick_down(said: &'static str, rules: &[Rule]) -> FakeDecider {
+    let rules = rules.to_vec();
+    FakeDecider::new(move |req| {
+        if !req.questions.contains_key("element") && req.state.contains(said) {
+            Err(DecideError::Timeout)
+        } else {
+            respond(&rules, req)
+        }
+    })
+}
+
 /// Pick requests (bundles with an `element` question) the picker got.
 pub fn picks(decider: &FakeDecider) -> usize {
     decider
@@ -634,6 +646,90 @@ impl Driver for Deaf {
     }
     async fn end_session(&self, session: &str) -> Result<(), DriverError> {
         self.0.end_session(session).await
+    }
+}
+
+/// Like [`Deaf`] (typing lands nowhere), but once a screenshot is taken (deep think takes one
+/// before it answers) every element but the one labelled `keep` is gone from the window: deep
+/// think's answer is no longer there on the next attempt (`Halt::Lost`).
+pub struct Vanishing {
+    pub deaf: Deaf,
+    pub keep: &'static str,
+    pub captured: Mutex<bool>,
+}
+
+#[async_trait]
+impl Driver for Vanishing {
+    async fn list_windows(&self) -> Result<Vec<WindowInfo>, DriverError> {
+        self.deaf.list_windows().await
+    }
+    async fn list_apps(&self) -> Result<Vec<String>, DriverError> {
+        self.deaf.list_apps().await
+    }
+    async fn snapshot(&self, session: &str, win: WindowRef) -> Result<WindowSnapshot, DriverError> {
+        let mut snap = self.deaf.snapshot(session, win).await?;
+        if *self.captured.lock().unwrap() {
+            snap.elements.retain(|e| e.label == self.keep);
+        }
+        Ok(snap)
+    }
+    async fn click(
+        &self,
+        session: &str,
+        target: &ElementRef,
+    ) -> Result<ActionOutcome, DriverError> {
+        self.deaf.click(session, target).await
+    }
+    async fn click_point(
+        &self,
+        session: &str,
+        win: WindowRef,
+        x: f64,
+        y: f64,
+    ) -> Result<ActionOutcome, DriverError> {
+        self.deaf.click_point(session, win, x, y).await
+    }
+    async fn type_text(
+        &self,
+        session: &str,
+        target: &ElementRef,
+        text: &str,
+    ) -> Result<ActionOutcome, DriverError> {
+        self.deaf.type_text(session, target, text).await
+    }
+    async fn press_keys(
+        &self,
+        session: &str,
+        win: WindowRef,
+        keys: &str,
+    ) -> Result<ActionOutcome, DriverError> {
+        self.deaf.press_keys(session, win, keys).await
+    }
+    async fn scroll(
+        &self,
+        session: &str,
+        target: &ElementRef,
+        dy: i32,
+    ) -> Result<ActionOutcome, DriverError> {
+        self.deaf.scroll(session, target, dy).await
+    }
+    async fn set_value(
+        &self,
+        session: &str,
+        target: &ElementRef,
+        value: &str,
+    ) -> Result<ActionOutcome, DriverError> {
+        self.deaf.set_value(session, target, value).await
+    }
+    async fn open_app(&self, session: &str, app: &str) -> Result<WindowInfo, DriverError> {
+        self.deaf.open_app(session, app).await
+    }
+    async fn capture_png(&self, session: &str, win: WindowRef) -> Result<Vec<u8>, DriverError> {
+        *self.captured.lock().unwrap() = true;
+        self.deaf.capture_png(session, win).await
+    }
+    async fn end_session(&self, session: &str) -> Result<(), DriverError> {
+        self.deaf.end_session(session).await
     }
 }
 
@@ -1066,6 +1162,18 @@ pub fn llm_pilot_harness(
     cfg: PilotConfig,
     llm: tokio::sync::watch::Receiver<Arc<LlmRouter>>,
 ) -> P {
+    llm_pilot_harness_with(fake.clone(), fake, decider, cfg, llm, None)
+}
+
+/// [`llm_pilot_harness`] that drives `driver` (which wraps `fake`), with a skills store.
+pub fn llm_pilot_harness_with(
+    fake: Arc<FakeDriver>,
+    driver: Arc<dyn Driver>,
+    decider: FakeDecider,
+    cfg: PilotConfig,
+    llm: tokio::sync::watch::Receiver<Arc<LlmRouter>>,
+    skills: Option<Arc<SkillStore>>,
+) -> P {
     let decider = Arc::new(decider);
     let sink = Arc::new(MemorySink::new());
     let tracer = Tracer::new("test", sink.clone());
@@ -1076,14 +1184,14 @@ pub fn llm_pilot_harness(
     ));
     let ui = Arc::new(OrderUi::new(fake.clone()));
     let pilot = Pilot::spawn(PilotDeps {
-        driver: fake.clone() as Arc<dyn Driver>,
+        driver,
         router,
         ui: ui.clone() as Arc<dyn UiOut>,
         tracer,
         cfg: Arc::new(cfg),
         llm: Some(llm),
         ocr: None,
-        skills: None,
+        skills: skills.clone(),
     });
     P {
         fake,
@@ -1091,7 +1199,7 @@ pub fn llm_pilot_harness(
         ui,
         sink,
         pilot,
-        skills: None,
+        skills,
     }
 }
 

@@ -56,7 +56,7 @@ use crate::copy;
 use crate::dictation::{keystrokes, parse_edit, try_apply};
 use crate::events::{PilotEvent, TaskTag};
 use crate::gate::PauseGate;
-use crate::plan::{self, TaskSpec, command_key, shortcut_for};
+use crate::plan::{self, Secret, TaskSpec, command_key, shortcut_for};
 use crate::rollback::{Scope, UndoEntry, UndoKind, undo_scope};
 use crate::skills::{
     SKILLS_ERROR, Selector, Skill, SkillError, SkillStep, SkillStore, app_key, fingerprint,
@@ -2273,9 +2273,40 @@ impl Turn {
             self.undo(scope).await;
             return;
         }
+        // 3. Segment and plan, before any model hears the words. Skip what already fired
+        // mid-sentence.
+        let mut work = plan_work(&segment(&self.text));
+        // A value for a password field that no rule could take out of the words: nothing of
+        // the request runs or goes to a model.
+        if let Some(held) = work.iter().find_map(|w| match w {
+            Work::Task(t) if t.secret == Secret::Held => Some(t.text.clone()),
+            _ => None,
+        }) {
+            lock(&self.shared.fired).remove(&self.utterance);
+            let out = StepOutcome::Failed(copy::SAY_SECRET_ALONE.to_string());
+            self.shared.push_outcome(self.task.as_deref(), &held, &out);
+            self.finish(Some(&out));
+            return;
+        }
+        // A value taken out of the words for a password field: the words as said hold it, so
+        // they are never learned, and the quick gate hears the tasks instead.
+        let secret = work
+            .iter()
+            .any(|w| matches!(w, Work::Task(t) if t.secret != Secret::None));
+        let told = secret.then(|| {
+            work.iter()
+                .filter_map(|w| match w {
+                    Work::Task(t) => Some(t.text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(", then ")
+        });
         // A how-to question about the current app is shown, not acted on (teach mode). Only
-        // the user's own requests are taught: an agent's task has no one to click.
-        let asked = if self.task.is_none() && teach::is_how_to(&self.text) {
+        // the user's own requests are taught: an agent's task has no one to click. Its words
+        // are a question, never a lone dictation (see below), so the check hears them as said.
+        let how_to = self.task.is_none() && teach::is_how_to(&self.text);
+        let asked = if how_to && !secret {
             match self.teach_or_quick().await {
                 Some(q) => q,
                 None => return,
@@ -2283,11 +2314,9 @@ impl Turn {
         } else {
             None
         };
-        // 3. Segment and plan. Skip what already fired mid-sentence.
-        let mut work = plan_work(&segment(&self.text));
         // A how-to question that was not taught runs as a command: its words are not
-        // dictation, so the picker may read them.
-        if asked.is_some() {
+        // dictation, so the picker may read them. That holds when its quick failed too.
+        if how_to {
             for w in &mut work {
                 if let Work::Task(t) = w
                     && t.dictation.as_deref() == Some(t.text.as_str())
@@ -2363,12 +2392,13 @@ impl Turn {
         let quick = if asked.is_some() {
             asked
         } else if self.gated {
+            let heard = self.heard(&work, told.as_deref(), &windows).await;
             match quick(
                 &self.shared,
                 &self.cfg,
                 self.cancel(),
                 self.utterance,
-                &self.text,
+                &heard,
                 &windows,
             )
             .await
@@ -2408,8 +2438,9 @@ impl Turn {
             }
         }
 
-        // A skill for these words on this screen replays without the decider.
-        let replay = if plain {
+        // A skill for these words on this screen replays without the decider. Words that held
+        // a password are never one.
+        let replay = if plain && !secret {
             self.find_skill(&work, &windows, quick.as_ref()).await
         } else {
             None
@@ -2485,7 +2516,7 @@ impl Turn {
                 break;
             }
         }
-        if plain {
+        if plain && !secret {
             self.learn(n, &learned, replay.as_ref(), undo_task);
         }
         self.finish(last.as_ref());
@@ -2577,6 +2608,35 @@ impl Turn {
             json!({"op": op, "error": e.to_string()}),
         );
         fallback
+    }
+
+    /// The words the quick gate hears for this request. Words that held a password are heard
+    /// as `told`: their tasks, which only name the field. Words said with no command before
+    /// them, while the focused field is a password field (or the focused window is never
+    /// looked at), are heard blank: the gate decides from the rest.
+    async fn heard(&self, work: &[Work], told: Option<&str>, windows: &[WindowInfo]) -> String {
+        if let Some(told) = told {
+            return told.to_string();
+        }
+        let lone = matches!(work, [Work::Task(t)]
+            if t.dictation.as_deref() == Some(t.text.as_str()));
+        let Some(win) = windows.iter().find(|w| w.focused).filter(|_| lone) else {
+            return self.text.clone();
+        };
+        if !self.cfg.blackout_list().allows(&win.bundle_id) {
+            return String::new();
+        }
+        match snapshot(&self.shared, &self.ctx, win.win, self.utterance).await {
+            Ok(snap)
+                if snap
+                    .elements
+                    .iter()
+                    .any(|e| e.focused && verify::is_secure(e)) =>
+            {
+                String::new()
+            }
+            _ => self.text.clone(),
+        }
     }
 
     /// A how-to question: taught when the quick `kind` says question at 0.6 or more. `None`
@@ -2782,6 +2842,7 @@ impl Turn {
                 text: step.note.clone(),
                 dictation: None,
                 app_hint: None,
+                secret: plan::Secret::None,
             };
             let (out, _) = self
                 .task(&spec, i, n, &windows, None, Some(win), &mut None, None)
@@ -3363,12 +3424,9 @@ impl Turn {
         if !self.checkpoint().await {
             return None;
         }
-        // Only a shell that leaves from now on ends the ask; one that left during the pause is
-        // caught here, since no change would ever come for it.
+        // A shell that left during the pause: nobody can answer the ask. One that leaves while
+        // it is up ends it (`detached`).
         let mut shell = self.ctx.shell.clone();
-        if let Some(rx) = shell.as_mut() {
-            rx.mark_unchanged();
-        }
         if !self.shared.shell_attached() {
             return Some(self.nobody_to_lend(&win.app_name));
         }
@@ -3983,6 +4041,7 @@ fn after_fire(f: &Fired, words: String) -> Work {
         text: words.clone(),
         dictation: Some(words.clone()),
         app_hint: None,
+        secret: plan::Secret::None,
     };
     match &f.outcome {
         StepOutcome::Done {
@@ -4270,20 +4329,22 @@ fn as_command(text: &str) -> TaskSpec {
         text: text.to_string(),
         dictation: None,
         app_hint: None,
+        secret: plan::Secret::None,
     })
 }
 
 /// The first command span's text, without a dangling connector.
+/// `None` when it says a value for a password field: nothing of it fires mid-sentence, and the
+/// turn end plans it.
 fn first_command(text: &str) -> Option<String> {
-    segment(text)
+    let span = segment(text)
         .into_iter()
-        .find(|s| s.label == SpanLabel::Command)
-        .map(|s| {
-            plan::split(std::slice::from_ref(&s))
-                .into_iter()
-                .next()
-                .map_or(s.text, |t| t.text)
-        })
+        .find(|s| s.label == SpanLabel::Command)?;
+    match plan::split(std::slice::from_ref(&span)).into_iter().next() {
+        Some(t) if t.secret != Secret::None => None,
+        Some(t) => Some(t.text),
+        None => Some(span.text),
+    }
 }
 
 fn is_stop(text: &str) -> bool {

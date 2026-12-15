@@ -63,6 +63,7 @@ use crate::confirm::{ConfirmOutcome, countdown};
 use crate::copy;
 use crate::fallback::{self, DeepAnswer, LLM_PICK_CONF, LLM_PICK_MIN};
 use crate::loopdet::LoopVerdict;
+use crate::plan;
 use crate::risk::{self, RiskCategory};
 use crate::rollback::{UndoEntry, UndoKind};
 use crate::skills::{Selector, SkillStep, fingerprint};
@@ -97,6 +98,14 @@ impl Intent {
             Some(words) if words.trim() == self.text.trim() => DICTATION_ONLY,
             _ => &self.text,
         }
+    }
+
+    /// Whether the step types a value said for a secret field: its text names one (a
+    /// password, PIN, security code, …) and it has words to type. The planner took the value
+    /// out of the words ([`plan::Secret::Taken`]), so it is secret from the start, before any
+    /// field is read: no training-log row, and its request is never learned.
+    pub fn secret(&self) -> bool {
+        self.dictation.is_some() && plan::names_secret(&self.text)
     }
 }
 
@@ -342,7 +351,7 @@ async fn run(
     let mut first_fp = None;
     let mut forced: Option<Forced> = None;
     let mut deep_tried = false;
-    let mut secret = false;
+    let mut secret = intent.secret();
     loop {
         let mut row = None;
         let mut landed = Landed::default();
@@ -2034,10 +2043,14 @@ async fn stuck(
     if intent.phase == Phase::MidSentence {
         return StepOutcome::Deferred;
     }
-    let (label, anchor) = landed
-        .aimed
-        .clone()
-        .unwrap_or_else(|| (intent.text.clone(), None));
+    // The words of a lone dictation or a secret task may be a password: never the label.
+    let (label, anchor) = landed.aimed.clone().unwrap_or_else(|| {
+        if intent.secret() || intent.for_models() != intent.text {
+            (copy::THAT_FIELD.to_string(), None)
+        } else {
+            (intent.text.clone(), None)
+        }
+    });
     let title = copy::stuck_title(&label);
     // No shell to show the card or take its answer: never wait on it.
     if nobody_there(ctx) {

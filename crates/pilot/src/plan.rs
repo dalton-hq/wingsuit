@@ -16,8 +16,23 @@ pub const PLAN_PROMPT: &str = include_str!("prompts/plan.md");
 /// Output budget of a split.
 const SPLIT_MAX_TOKENS: u32 = 2048;
 
+/// What a task's words said about a secret field: a password, passcode, passphrase, PIN,
+/// security code, CVV or CVC ([`names_secret`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Secret {
+    /// No value was said for one.
+    #[default]
+    None,
+    /// A value was said for one and taken out of the words by rule: it is the task's
+    /// `dictation`, and the text only names the field ("type into the password field").
+    Taken,
+    /// The words may hold a value for one that no rule could take out. The task never runs,
+    /// and its text only names the field.
+    Held,
+}
+
 /// One thing to do, in one window.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TaskSpec {
     /// The command as said, without a dangling "and" or "then". Words said with no command
     /// before them are their own task: the words themselves.
@@ -26,11 +41,18 @@ pub struct TaskSpec {
     pub dictation: Option<String>,
     /// The app the command names: "open Notes", "launch Safari", "switch to Mail", "… in Mail".
     pub app_hint: Option<String>,
+    /// What the words said about a secret field.
+    pub secret: Secret,
 }
 
 /// Each Command span takes the Dictation span right after it as its text to type. A Dictation
 /// span with no command before it is typed where the user is. Edits are not tasks: they change
 /// text already typed.
+///
+/// A value said for a secret field ([`names_secret`]) is taken out of the words by rule
+/// ([`Secret`]): "set my PIN to 4321" types "4321" into the PIN field, and no model, trace, log
+/// or skill sees it. Such words are cut at "before you" or "after you" first, so a trailing
+/// clause is its own task and never part of the value.
 pub fn split(spans: &[Span]) -> Vec<TaskSpec> {
     let mut tasks = Vec::new();
     let mut spans = spans.iter().peekable();
@@ -42,25 +64,220 @@ pub fn split(spans: &[Span]) -> Vec<TaskSpec> {
                 let mut dictation = spans
                     .next_if(|next| next.label == SpanLabel::Dictation)
                     .map(|d| d.text.clone());
+                if dictation.is_none() {
+                    if let Some(cut) = cut_clause(&text) {
+                        tasks.extend(cut);
+                        continue;
+                    }
+                    if let Some(task) = secret_task(&text) {
+                        tasks.push(task);
+                        continue;
+                    }
+                }
                 if dictation.is_none()
                     && let Some((command, words)) = type_words(&text)
                 {
                     (text, dictation) = (command, Some(words));
                 }
+                // Words to type into a field the command names as secret: a secret too.
+                let secret = if dictation.is_some() && names_secret(&text) {
+                    Secret::Taken
+                } else {
+                    Secret::None
+                };
                 tasks.push(TaskSpec {
                     app_hint: app_hint(&text),
                     text,
                     dictation,
+                    secret,
                 });
             }
-            SpanLabel::Dictation => tasks.push(TaskSpec {
-                text: span.text.clone(),
-                dictation: Some(span.text.clone()),
-                app_hint: None,
-            }),
+            SpanLabel::Dictation => {
+                if let Some(cut) = cut_clause(&span.text) {
+                    tasks.extend(cut);
+                } else if let Some(task) = secret_task(&span.text) {
+                    tasks.push(task);
+                } else {
+                    tasks.push(TaskSpec {
+                        text: span.text.clone(),
+                        dictation: Some(span.text.clone()),
+                        app_hint: None,
+                        secret: Secret::None,
+                    });
+                }
+            }
         }
     }
     tasks
+}
+
+// ---------------------------------------------------------------- secret fields
+
+/// Words before "pin" that make it the noun ("my PIN"), not the verb ("pin this tab").
+const PIN_LEADS: [&str; 4] = ["the", "my", "your", "a"];
+/// Words after "pin" that make it the noun ("PIN code").
+const PIN_TAILS: [&str; 2] = ["code", "number"];
+/// Determiners a rule allows before a secret field: "set *my* PIN to …".
+const SECRET_DETS: [&str; 3] = ["the", "my", "your"];
+/// Words after a secret field that still name it: "the password *field*".
+const SECRET_PLACES: [&str; 2] = ["field", "box"];
+/// "set|change|fill in|fill|enter|put|update [the|my|your] <secret> [field] to|as|with VALUE".
+const SET_LEADS: [&[&str]; 7] = [
+    &["set"],
+    &["change"],
+    &["fill", "in"],
+    &["fill"],
+    &["enter"],
+    &["put"],
+    &["update"],
+];
+/// "fill in|enter|type|input [the|my|your] <secret> [field] VALUE", with no binding word.
+const DIRECT_LEADS: [&[&str]; 4] = [&["fill", "in"], &["enter"], &["type"], &["input"]];
+/// "type|enter|put|input VALUE in|into [the|my|your] <secret> [field]".
+const TYPE_LEADS: [&str; 4] = ["type", "enter", "put", "input"];
+/// Words that, right after a secret field, bind a value to it: "password *to* …".
+const BIND_AFTER: [&str; 4] = ["to", "as", "is", "with"];
+/// Words that, right before a secret field, bind a value said before them: "hunter2 *as* the
+/// password".
+const BIND_BEFORE: [&str; 4] = ["in", "into", "as", "with"];
+/// Words right after a secret field that are no value: "enter the password *and* continue".
+const NOT_A_VALUE: [&str; 9] = [
+    "and", "then", "before", "after", "please", "now", "here", "again", "so",
+];
+/// Words before a binding word that are no value: "log *in* with my password".
+const NO_VALUE_WORDS: [&str; 9] = [
+    "in", "on", "up", "down", "back", "out", "here", "there", "please",
+];
+/// Verbs a request may open with before a binding word, besides [`COMMAND_VERBS`]: "*use*
+/// hunter2 as the password" holds a value, "*log* in with my password" does not.
+const MORE_VERBS: [&str; 7] = ["enter", "put", "use", "log", "sign", "tap", "input"];
+
+fn bare(word: &str) -> String {
+    word.trim_matches(|c: char| !c.is_alphanumeric())
+        .to_lowercase()
+}
+
+/// The end (exclusive) of a secret field's noun that starts at word `i`, if one does. The
+/// nouns are password, passcode, passphrase, PIN, security code, CVV and CVC, as whole words in
+/// any case. "pin" counts only as the noun: after "the", "my", "your" or "a", or before "code"
+/// or "number".
+fn secret_at(words: &[String], i: usize) -> Option<usize> {
+    let next = words.get(i + 1).map(String::as_str);
+    match words[i].as_str() {
+        "password" | "passcode" | "passphrase" | "cvv" | "cvc" => Some(i + 1),
+        "security" if next == Some("code") => Some(i + 2),
+        "pin" if next.is_some_and(|n| PIN_TAILS.contains(&n)) => Some(i + 2),
+        "pin" if i > 0 && PIN_LEADS.contains(&words[i - 1].as_str()) => Some(i + 1),
+        _ => None,
+    }
+}
+
+/// Whether the words name a secret field: a password, passcode, passphrase, PIN, security
+/// code, CVV or CVC, as whole words in any case ("pin" only as the noun).
+pub fn names_secret(text: &str) -> bool {
+    let words: Vec<String> = text.split_whitespace().map(bare).collect();
+    (0..words.len()).any(|i| secret_at(&words, i).is_some())
+}
+
+/// Words that name a secret field, cut at "before you" or "after you" into their two tasks,
+/// in the order they are to be done. `None` for words that name no secret field (the LLM split
+/// orders those) or have no such clause.
+fn cut_clause(text: &str) -> Option<Vec<TaskSpec>> {
+    if !names_secret(text) {
+        return None;
+    }
+    let lower = text.to_lowercase();
+    let (at, sep, tail_first) = [(" before you ", false), (" after you ", true)]
+        .into_iter()
+        .filter_map(|(sep, tail_first)| lower.find(sep).map(|at| (at, sep, tail_first)))
+        .min_by_key(|(at, ..)| *at)?;
+    let head = split(&segment(text[..at].trim()));
+    let tail = split(&segment(text[at + sep.len()..].trim()));
+    Some(if tail_first {
+        tail.into_iter().chain(head).collect()
+    } else {
+        head.into_iter().chain(tail).collect()
+    })
+}
+
+/// The task for words that may say a value for a secret field: the value taken out
+/// ([`Secret::Taken`]), or the task held when no rule can take it out ([`Secret::Held`]).
+/// Either way the text only names the field. `None` when they say no value for one: "click the
+/// password field", "show password", "forgot password".
+///
+/// The rules, matched on the whole task:
+/// - "set|change|fill in|fill|enter|put|update [the|my|your] <secret> [field] to|as|with VALUE";
+/// - "fill in|enter|type|input [the|my|your] <secret> [field] VALUE";
+/// - "type|enter|put|input VALUE in|into [the|my|your] <secret> [field]";
+/// - "[the|my|your] <secret> [field] is VALUE".
+///
+/// VALUE runs to the end of the task, without a final period, comma or semicolon. A binding
+/// word ("to", "as", "is", "with" right after the field, or "in", "into", "as", "with" right
+/// before it after a value) that no rule matches holds the task.
+fn secret_task(text: &str) -> Option<TaskSpec> {
+    let said: Vec<&str> = text.split_whitespace().collect();
+    let words: Vec<String> = said.iter().map(|w| bare(w)).collect();
+    let n = words.len();
+    let (start, end) = (0..n).find_map(|i| secret_at(&words, i).map(|e| (i, e)))?;
+    let noun = said[start..end]
+        .iter()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    // The field's phrase: [det] noun [field].
+    let head = if start > 0 && SECRET_DETS.contains(&words[start - 1].as_str()) {
+        start - 1
+    } else {
+        start
+    };
+    let after = if end < n && SECRET_PLACES.contains(&words[end].as_str()) {
+        end + 1
+    } else {
+        end
+    };
+    let is = |i: usize, set: &[&str]| i < n && set.contains(&words[i].as_str());
+    let led = |leads: &[&[&str]]| leads.iter().any(|lead| words[..head] == **lead);
+    let value = |words: &[&str]| {
+        let v = words.join(" ");
+        let v = v.trim_end_matches(['.', ',', ';']).trim();
+        (!v.is_empty()).then(|| v.to_string())
+    };
+    let taken = if led(&SET_LEADS) && is(after, &["to", "as", "with"]) {
+        value(&said[after + 1..])
+    } else if led(&DIRECT_LEADS) && after < n && !is(after, &NOT_A_VALUE) && !is(after, &BIND_AFTER)
+    {
+        value(&said[after..])
+    } else if head == 0 && is(after, &["is"]) {
+        value(&said[after + 1..])
+    } else if after == n && head >= 3 && is(head - 1, &["in", "into"]) && is(0, &TYPE_LEADS) {
+        value(&said[1..head - 1])
+    } else {
+        None
+    };
+    let field = format!("type into the {noun} field");
+    if let Some(value) = taken {
+        return Some(TaskSpec {
+            text: field,
+            dictation: Some(value),
+            app_hint: None,
+            secret: Secret::Taken,
+        });
+    }
+    // A binding word right after the field, or one right before it with a value before that.
+    let bound_after = is(after, &BIND_AFTER);
+    let bound_before = head >= 1
+        && is(head - 1, &BIND_BEFORE)
+        && words[..head - 1].iter().enumerate().any(|(i, w)| {
+            let verb =
+                i == 0 && (COMMAND_VERBS.contains(&w.as_str()) || MORE_VERBS.contains(&w.as_str()));
+            !verb && !NO_VALUE_WORDS.contains(&w.as_str())
+        });
+    (bound_after || bound_before).then_some(TaskSpec {
+        text: field,
+        dictation: None,
+        app_hint: None,
+        secret: Secret::Held,
+    })
 }
 
 /// Last words of a place to type into: "in the name *box*", "into the *body*".
@@ -243,41 +460,19 @@ pub fn shortcut_for(text: &str) -> Option<&'static str> {
 /// Words after which a command verb names a thing ("click the reply button"), not a command.
 const OBJECT_LEADS: &[&str] = &["the", "a", "an", "this", "that", "my", "its"];
 
-/// Secret fields, as whole words. A request that names one may hold the secret itself, so it
-/// is never sent whole to a model for a split: the rule split stands.
-const SECRET_FIELDS: [&str; 7] = [
-    "password",
-    "passcode",
-    "passphrase",
-    "pin",
-    "security code",
-    "cvv",
-    "cvc",
-];
-
 /// Whether a request needs the LLM to split it: the rule split found one task, yet the words
 /// hold two or more command verbs ("save the draft before you send it"). A verb right after
 /// another verb or after an article is the first one's object ("click reply", "press the send
-/// button"), so it does not count. A request that names a secret field ([`SECRET_FIELDS`])
-/// never does.
+/// button"), so it does not count. A request that names a secret field ([`names_secret`])
+/// never does: it may hold the secret itself, so it is never sent whole to a model.
 pub fn needs_llm_split(tasks: &[TaskSpec], text: &str) -> bool {
     if tasks.len() != 1 {
         return false;
     }
-    let words: Vec<String> = text
-        .split_whitespace()
-        .map(|w| {
-            w.trim_matches(|c: char| !c.is_alphanumeric())
-                .to_lowercase()
-        })
-        .collect();
-    let padded = format!(" {} ", words.join(" "));
-    if SECRET_FIELDS
-        .iter()
-        .any(|f| padded.contains(&format!(" {f} ")))
-    {
+    if names_secret(text) {
         return false;
     }
+    let words: Vec<String> = text.split_whitespace().map(bare).collect();
     let is_verb = |w: &str| COMMAND_VERBS.contains(&w);
     let verbs = words
         .iter()
