@@ -1478,7 +1478,7 @@ impl Controller {
             }
             _ => (p.utterance, String::new()),
         };
-        self.request(utterance, text, p.t_ns, Source::Voice, None);
+        self.request(utterance, text, p.t_ns, Source::Voice);
     }
 
     fn typed(&mut self, text: String, t_ns: u64, task: Option<TaskTag>) {
@@ -1499,7 +1499,7 @@ impl Controller {
         if !is_stop(&text) && !is_resume(&text) && !is_just_do_it(&text) {
             self.ack(Some(u), &text);
         }
-        self.request(Some(u), text, t_ns, Source::Typed, None);
+        self.request(Some(u), text, t_ns, Source::Typed);
     }
 
     /// An agent's task (`wingsuit do`, `wingsuit mcp`): queued like any request, but it never
@@ -1580,15 +1580,9 @@ impl Controller {
         }
     }
 
-    /// Stop and resume words, or a new request. True when a turn was started for it.
-    fn request(
-        &mut self,
-        utterance: Option<u64>,
-        text: String,
-        t_ns: u64,
-        source: Source,
-        task: Option<TaskTag>,
-    ) -> bool {
+    /// The user's stop and resume words, or a new request of theirs. True when a turn was
+    /// started for it. Agents' tasks never come here (`tagged`).
+    fn request(&mut self, utterance: Option<u64>, text: String, t_ns: u64, source: Source) -> bool {
         let text = text.trim().to_string();
         if is_stop(&text) {
             self.stop(t_ns, utterance);
@@ -1652,7 +1646,7 @@ impl Controller {
         for agent in borrowers {
             self.to_agent(&agent, AgentInput::Skip);
         }
-        self.spawn_turn(u, text, source, task);
+        self.spawn_turn(u, text, source, None);
         true
     }
 
