@@ -471,11 +471,14 @@ enum ShellMsg: Codable, Equatable {
     case doctorRequest
     /// The user is about to ask through the panel; the core may warm the picker up.
     case uiIntent(kind: UiIntentKind, tNs: UInt64)
+    /// The mic closed (the talk key let go, a hands-free session over). Sent after the last audio
+    /// chunk: the core ends the open turn once it has heard it.
+    case micClosed(tNs: UInt64)
 
     static let allTypeNames = [
         "hello", "transcript.partial", "transcript.final", "user.typed", "hotkey", "user.activity", "ui.answer",
         "ui.stop", "ui.resume", "ui.stuck", "ui.consent", "settings.set", "ocr.result", "doctor.request",
-        "ui.intent",
+        "ui.intent", "mic.closed",
     ]
 
     var typeName: String {
@@ -495,6 +498,7 @@ enum ShellMsg: Codable, Equatable {
         case .ocrResult: return "ocr.result"
         case .doctorRequest: return "doctor.request"
         case .uiIntent: return "ui.intent"
+        case .micClosed: return "mic.closed"
         }
     }
 
@@ -550,6 +554,8 @@ enum ShellMsg: Codable, Equatable {
         case "ui.intent":
             self = .uiIntent(kind: try c.decode(UiIntentKind.self, forKey: "kind"),
                              tNs: try c.decode(UInt64.self, forKey: "t_ns"))
+        case "mic.closed":
+            self = .micClosed(tNs: try c.decode(UInt64.self, forKey: "t_ns"))
         default:
             throw DecodingError.dataCorruptedError(forKey: "type", in: c, debugDescription: "unknown shell message \(type)")
         }
@@ -602,6 +608,8 @@ enum ShellMsg: Codable, Equatable {
             break
         case let .uiIntent(kind, tNs):
             try c.encode(kind, forKey: "kind")
+            try c.encode(tNs, forKey: "t_ns")
+        case let .micClosed(tNs):
             try c.encode(tNs, forKey: "t_ns")
         }
     }

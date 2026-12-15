@@ -79,6 +79,12 @@ pub enum ShellMsg {
     /// field). The core may warm the picker up; nothing else follows from it.
     #[serde(rename = "ui.intent")]
     UiIntent { kind: UiIntentKind, t_ns: u64 },
+    /// The mic closed: the talk key was let go, or a hands-free session ended. Sent after the
+    /// last audio chunk (the flushed tail), so the core ends the open turn once the ears have
+    /// heard all of it. `ptt_up` comes before the tail and cannot end the turn itself. Not sent
+    /// while the mic stays open (always on). `t_ns` is when the mic closed.
+    #[serde(rename = "mic.closed")]
+    MicClosed { t_ns: u64 },
 }
 
 /// What a `ui.intent` says the user just did.

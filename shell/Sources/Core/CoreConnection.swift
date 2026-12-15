@@ -416,14 +416,15 @@ enum ConnectionNotice {
     static let pathTooLong = "Wingsuit can't open its core socket: the path is too long."
 
     /// After a send: the notice for a message the user made that was dropped. Background traffic
-    /// (transcripts, activity, OCR, doctor requests, intents) and anything the app sent on its own
+    /// (transcripts, activity, OCR, doctor requests, intents, mic.closed) and anything the app sent on its own
     /// (`userInitiated` false: a hands-free timeout's toggle) are dropped quietly.
     static func bar(after msg: ShellMsg, delivered: Bool, userInitiated: Bool) -> BarState? {
         guard !delivered, userInitiated else { return nil }
         switch msg {
         case .uiAnswer, .uiConsent, .userTyped, .uiResume, .uiStuck, .settingsSet, .hotkey, .uiStop:
             return BarState(kind: .waiting, text: notConnected)
-        case .hello, .transcriptPartial, .transcriptFinal, .userActivity, .ocrResult, .doctorRequest, .uiIntent:
+        case .hello, .transcriptPartial, .transcriptFinal, .userActivity, .ocrResult, .doctorRequest, .uiIntent,
+             .micClosed:
             return nil
         }
     }

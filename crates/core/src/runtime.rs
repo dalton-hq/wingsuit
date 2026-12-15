@@ -700,6 +700,8 @@ const EARS_STOP: Duration = Duration::from_secs(2);
 /// To the ears thread, in arrival order.
 enum ToEars {
     Audio(AudioChunk),
+    /// The mic closed (`mic.closed`): the open turn ends, after every chunk sent before it.
+    EndOfAudio,
     /// Answered once every chunk sent before it was heard.
     Settle(oneshot::Sender<()>),
     /// Start Voxtral beside the ears (see `stt`).
@@ -766,6 +768,14 @@ impl EarsThread {
                             ears.set_busy(status.borrow().busy);
                             stt.audio(&chunk);
                             let events = ears.push(&chunk);
+                            stt.heard(&events);
+                            (!events.is_empty()).then(|| Heard::Events {
+                                events,
+                                utterance: ears.utterance(),
+                            })
+                        }
+                        Some(ToEars::EndOfAudio) => {
+                            let events = ears.end_of_audio();
                             stt.heard(&events);
                             (!events.is_empty()).then(|| Heard::Events {
                                 events,
@@ -1101,6 +1111,18 @@ impl Core {
         }
     }
 
+    /// The mic closed after its last chunk: the ears end the open turn once they have heard
+    /// that chunk (they get this in order behind the audio). With no ears the final transcript
+    /// is the turn end, so there is nothing to do.
+    fn mic_closed(&mut self) {
+        let Some(ears) = self.ears.as_ref() else {
+            return;
+        };
+        if ears.tx.send(ToEars::EndOfAudio).is_err() {
+            self.lose_ears();
+        }
+    }
+
     async fn heard(&mut self, heard: Heard) {
         let (events, ears_utterance) = match heard {
             Heard::Events { events, utterance } => (events, utterance),
@@ -1228,6 +1250,7 @@ impl Core {
             }
             ShellMsg::Hello { .. } => return,
             ShellMsg::DoctorRequest {} => return self.doctor(),
+            ShellMsg::MicClosed { .. } => return self.mic_closed(),
             ShellMsg::UiIntent { kind, .. } => {
                 return self.warm(match kind {
                     UiIntentKind::PanelOpen => "panel_open",

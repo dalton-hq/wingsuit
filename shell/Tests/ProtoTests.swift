@@ -124,6 +124,12 @@ func protoTests() {
         let typing = jsonDict(try ProtoCoding.encode(ShellMsg.uiIntent(kind: .panelTyping, tNs: 5)))
         expect(typing == ["type": "ui.intent", "kind": "panel_typing", "t_ns": 5] as NSDictionary,
                "\(String(describing: typing))")
+        let closed = try ProtoCoding.decode(
+            ShellMsg.self, from: Data(contentsOf: fixturesDir.appendingPathComponent("shell/mic.closed.json")))
+        expectEqual(closed, .micClosed(tNs: 47_641_000_000))
+        let closedWire = jsonDict(try ProtoCoding.encode(ShellMsg.micClosed(tNs: 5)))
+        expect(closedWire == ["type": "mic.closed", "t_ns": 5] as NSDictionary,
+               "\(String(describing: closedWire))")
     }
 
     test("none encodes as explicit null") {
@@ -942,6 +948,8 @@ private func coreConnectionTests() {
         expectEqual(ConnectionNotice.bar(after: .doctorRequest, delivered: false, userInitiated: true), nil)
         // A warm-up hint is background traffic too: opening the panel while the core is away says nothing.
         expectEqual(ConnectionNotice.bar(after: .uiIntent(kind: .panelOpen, tNs: 1), delivered: false, userInitiated: true), nil)
+        // So is the end-of-audio marker: the mic closing while the core is away says nothing.
+        expectEqual(ConnectionNotice.bar(after: .micClosed(tNs: 1), delivered: false, userInitiated: true), nil)
         // What the user didn't make says nothing, even a hotkey message (a hands-free timeout's toggle).
         expectEqual(ConnectionNotice.bar(after: .hotkey(action: .toggle, tNs: 1), delivered: false, userInitiated: true),
                     notice)

@@ -18,6 +18,9 @@
 //!   look sees the new silence too. Once the silence since the last voiced
 //!   frame reaches `max_silence_ms`, emit a forced [`EarEvent::TurnEnd`] and go
 //!   to Idle.
+//! - **End of audio** ([`Ears::end_of_audio`], the mic closed). Speech or Pause
+//!   ends the turn at once ([`EarEvent::TurnEnd`], not forced, no look); Idle
+//!   emits nothing.
 //!
 //! All times come from the chunks (`CLOCK_UPTIME_RAW` ns): a frame's time is
 //! the time of its first sample, its chunk's `t_ns` plus 62 500 ns per
@@ -278,6 +281,36 @@ impl Ears {
         events
     }
 
+    /// The audio stopped for good: the mic closed (the talk key was let go, or a hands-free
+    /// session ended). Call it after the last chunk. An open turn (Speech or Pause) ends now
+    /// with a [`EarEvent::TurnEnd`] at the end of the last whole frame: the user said they were
+    /// done, so the turn model is not asked again and no second look or `max_silence_ms` is
+    /// waited for. `prob` is the turn model's last answer for this utterance (0 when it never
+    /// looked), and `forced` is false. In Idle nothing is emitted: no speech, or the turn
+    /// already ended. A partial frame and an unfinished voiced run are dropped, as at a gap.
+    pub fn end_of_audio(&mut self) -> Vec<EarEvent> {
+        let mut events = vec![];
+        let end = self
+            .expected_t_ns
+            .map(|t| t.saturating_sub(self.pending.len() as u64 * SAMPLE_NS))
+            .unwrap_or(self.last_voiced_end);
+        self.on_gap();
+        if self.state != State::Idle {
+            if self.state == State::Speech {
+                self.looks.clear();
+            }
+            self.end_turn(
+                end,
+                self.last_prob,
+                false,
+                true,
+                Duration::ZERO,
+                &mut events,
+            );
+        }
+        events
+    }
+
     /// Whether the agent is acting or speaking. Speech that starts while busy
     /// also emits [`EarEvent::BargeIn`].
     pub fn set_busy(&mut self, busy: bool) {
@@ -471,7 +504,7 @@ impl Ears {
     /// while the pause has looks left; otherwise waits for `max_silence_ms`.
     fn decide(&mut self, end: u64, prob: f32, infer: Duration, events: &mut Vec<EarEvent>) {
         if prob >= self.cfg.turn_threshold {
-            self.end_turn(end, prob, false, infer, events);
+            self.end_turn(end, prob, false, false, infer, events);
             return;
         }
         let unsure = prob >= self.cfg.recheck_threshold;
@@ -484,18 +517,20 @@ impl Ears {
     fn check_max_silence(&mut self, end: u64, events: &mut Vec<EarEvent>) {
         if self.silence(end) >= ms_to_ns(self.cfg.max_silence_ms) {
             // The decision is the silence running out: no inference was waited on.
-            self.end_turn(end, self.last_prob, true, Duration::ZERO, events);
+            self.end_turn(end, self.last_prob, true, false, Duration::ZERO, events);
         }
     }
 
     /// Ends the turn. `t_ns` is the audio time of the deciding frame; `infer`
     /// is how long the decision waited on the turn model. The span is stamped
     /// when the decision was available (`t_ns + infer`); the event is not.
+    /// `released` marks the end of the audio ([`Ears::end_of_audio`]) on the span.
     fn end_turn(
         &mut self,
         t_ns: u64,
         prob: f32,
         forced: bool,
+        released: bool,
         infer: Duration,
         events: &mut Vec<EarEvent>,
     ) {
@@ -515,6 +550,9 @@ impl Ears {
         });
         if self.last_model_error {
             attrs["model_error"] = json!(true);
+        }
+        if released {
+            attrs["released"] = json!(true);
         }
         let decided_ns = t_ns.saturating_add(u64::try_from(infer.as_nanos()).unwrap_or(u64::MAX));
         self.tracer.mark_at(
