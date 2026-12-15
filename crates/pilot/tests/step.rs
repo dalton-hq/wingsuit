@@ -44,6 +44,7 @@ fn el(idx: u32, role: &str, label: &str, frame: Rect) -> Element {
         enabled: true,
         focused: false,
         path: format!("0/{idx}"),
+        secure: false,
     }
 }
 

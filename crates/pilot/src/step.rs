@@ -57,7 +57,7 @@ use wingsuit_proto::screen::{ActionKind, Element, Rect, WindowInfo, WindowRef, W
 use wingsuit_trace::names;
 
 use crate::agent::{AgentCtx, AgentInput};
-use crate::commit::{self, ActionClass, Phase, Verdict, is_text_role};
+use crate::commit::{self, ActionClass, Phase, Verdict};
 use crate::compose::{self, COMPOSE_FAILED, Field};
 use crate::confirm::{ConfirmOutcome, countdown};
 use crate::copy;
@@ -219,6 +219,8 @@ pub(crate) struct Stepped {
     /// A risky or confirmed action whose check failed: the bar's "can't tell" text. It was
     /// never tried again.
     pub cant_tell: Option<String>,
+    /// The step aimed the user's words at a password field: its request is never learned.
+    pub secret: bool,
 }
 
 /// [`run_step`], with the landed element's role and the opened app's window.
@@ -290,6 +292,9 @@ struct Landed {
     confirmed: bool,
     /// The action the attempt chose.
     action: Option<ActionKind>,
+    /// The attempt aimed the user's words at a password field: nothing of it may be logged or
+    /// learned.
+    secret: bool,
 }
 
 /// The step: attempts, the one retry after a failed check, loops and the Stuck card.
@@ -303,6 +308,7 @@ async fn run(
     let mut first_fp = None;
     let mut forced: Option<Forced> = None;
     let mut deep_tried = false;
+    let mut secret = false;
     loop {
         let mut row = None;
         let mut landed = Landed::default();
@@ -318,6 +324,12 @@ async fn run(
         )
         .await;
         first_fp = first_fp.or(landed.fingerprint);
+        // Words aimed at a password field: the training log never gets the row (the words are
+        // in its transcript).
+        secret |= landed.secret;
+        if secret {
+            row = None;
+        }
         let replayed = skill.is_some();
         let stuck_now = match landed.halt {
             Some(Halt::Mismatch) => {
@@ -386,6 +398,7 @@ async fn run(
             class: landed.class,
             confirmed: landed.confirmed,
             cant_tell,
+            secret,
         };
     }
 }
@@ -574,8 +587,10 @@ async fn attempt(
         let Some(target) = target else {
             return StepOutcome::Failed("the answer matches no candidate".into());
         };
-        // Composed text goes only into a text field: anything else asks.
-        if compose && !is_text_role(&target.role) {
+        landed.secret |= target.secure && action == ActionKind::Type && intent.dictation.is_some();
+        // Composed text goes only into a text field, never a password field: anything else
+        // asks.
+        if compose && !compose::takes_text(&target.role, target.secure) {
             if asked {
                 return StepOutcome::Asked { answered: true };
             }
@@ -836,7 +851,9 @@ async fn attempt(
                 landed.before = seen.snapshot().cloned();
                 // Never repeat what may already have landed for good: a risky action, or one the
                 // user confirmed (a second Send behind a second countdown).
+                // Nor a password: typed twice, it is wrong.
                 landed.retry = current.element.is_some()
+                    && !current.secure
                     && class != ActionClass::Risky
                     && verdict != Verdict::FireAfterConfirm
                     && (matches!(action, ActionKind::Click | ActionKind::Select)
@@ -943,6 +960,8 @@ struct Target {
     path: Option<String>,
     /// Where to click when there is no element to click: OCR text, or a Deep-role point.
     point: Option<(f64, f64)>,
+    /// A password field ([`verify::is_secure`]).
+    secure: bool,
 }
 
 impl Target {
@@ -955,6 +974,7 @@ impl Target {
             element: Some(ElementRef::from_element(win, el)),
             path: Some(el.path.clone()),
             point: None,
+            secure: verify::is_secure(el),
         }
     }
 
@@ -968,6 +988,7 @@ impl Target {
             element: None,
             path: None,
             point: Some(frame.center()),
+            secure: false,
         }
     }
 
@@ -1054,6 +1075,7 @@ impl Seen {
                 element: None,
                 path: None,
                 point: None,
+                secure: false,
             }),
         }
     }
@@ -1791,7 +1813,7 @@ fn typed_in(
     text: &str,
 ) -> Option<bool> {
     let (was, now) = field_values(before, Some(after), target);
-    verify::typed(was, now, text, verify::is_secure_role(&target.role))
+    verify::typed(was, now, text, target.secure)
 }
 
 /// The value `target` held before the action and holds after it, each when it can be read.
@@ -1823,9 +1845,9 @@ fn field_values<'a>(
 }
 
 /// Logs what the action changed, for rollback: typed text with the field's value from before
-/// and the value the agent left, both as read (never guessed: a value that could not be read
-/// makes it something that cannot be undone); a state change or a risky action as something
-/// that cannot be undone. Safe actions (a scroll, a tab, a field focus) change nothing worth
+/// and the value the agent left, both as read (never guessed: a value that could not be read,
+/// or a password field's, makes it something that cannot be undone); a state change or a risky
+/// action as something that cannot be undone. Safe actions (a scroll, a tab, a field focus) change nothing worth
 /// undoing.
 #[allow(clippy::too_many_arguments)]
 async fn record_undo(
@@ -1839,6 +1861,11 @@ async fn record_undo(
     target: &Target,
 ) {
     let kind = match (action, &target.element, target.selector()) {
+        // A password field reads back bullets: its value is never read for undo, and never
+        // written back.
+        (ActionKind::Type, Some(_), _) if intent.dictation.is_some() && target.secure => {
+            UndoKind::Irreversible(target.label.clone())
+        }
         (ActionKind::Type, Some(el), Some(sel)) if intent.dictation.is_some() => {
             match before.map(|b| field_values(b, after, target)) {
                 Some((Some(was), Some(now))) => UndoKind::ValueChange {

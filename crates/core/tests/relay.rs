@@ -62,6 +62,7 @@ fn el(idx: u32, label: &str, x: f64) -> Element {
         enabled: true,
         focused: false,
         path: format!("0/{idx}"),
+        secure: false,
     }
 }
 

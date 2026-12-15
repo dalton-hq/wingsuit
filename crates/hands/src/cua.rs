@@ -335,6 +335,13 @@ fn element_label(e: &Value) -> String {
         .to_string()
 }
 
+/// A password field: the driver's declared `is_password`, or the undeclared subrole
+/// `AXSecureTextField` (macOS reports such a field with the role `AXTextField`).
+fn is_password(e: &Value) -> bool {
+    e.get("is_password").and_then(Value::as_bool) == Some(true)
+        || e.get("subrole").and_then(Value::as_str) == Some("AXSecureTextField")
+}
+
 /// `get_window_state`'s `structuredContent` (elements format) as a snapshot.
 /// `idx` is the document order. Observations (rows without a token) are not
 /// elements and are left out. Unknown fields are ignored.
@@ -387,6 +394,7 @@ pub fn parse_window_state(structured: &Value) -> Result<WindowSnapshot, DriverEr
             enabled: e.get("enabled").and_then(Value::as_bool).unwrap_or(true),
             focused: e.get("focused").and_then(Value::as_bool).unwrap_or(false),
             path: path_of(e),
+            secure: is_password(e),
         })
         .collect();
 

@@ -36,6 +36,7 @@ fn snapshot() -> WindowSnapshot {
                 enabled: true,
                 focused: false,
                 path: "0.1".into(),
+                secure: false,
             },
             Element {
                 idx: 1,
@@ -52,6 +53,7 @@ fn snapshot() -> WindowSnapshot {
                 enabled: true,
                 focused: true,
                 path: "0.2".into(),
+                secure: false,
             },
         ],
         t_ns: 1_000,
@@ -133,4 +135,19 @@ fn clock_monotonic() {
     let b = now_ns();
     assert!(a > 0);
     assert!(b >= a);
+}
+
+/// `secure` is left out of the JSON when false, and old JSON without it still parses.
+#[test]
+fn secure_flag_is_optional_on_the_wire() {
+    let snap = snapshot();
+    let json = serde_json::to_value(&snap.elements[0]).unwrap();
+    assert!(json.get("secure").is_none(), "{json}");
+    let back: Element = serde_json::from_value(json).unwrap();
+    assert!(!back.secure);
+    let mut pw = snap.elements[1].clone();
+    pw.secure = true;
+    let json = serde_json::to_value(&pw).unwrap();
+    assert_eq!(json["secure"], serde_json::json!(true));
+    assert_eq!(serde_json::from_value::<Element>(json).unwrap(), pw);
 }

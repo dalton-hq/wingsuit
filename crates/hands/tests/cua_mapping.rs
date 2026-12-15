@@ -92,6 +92,31 @@ fn window_state_fixture_to_snapshot() {
     assert_eq!(snap.elements[7].path, "AXMenuBar/AXMenuBarItem");
 }
 
+/// A password field: macOS says `AXTextField` with subrole `AXSecureTextField`, and cua-driver
+/// declares `is_password`. The role stays as sent; the element is marked secure.
+#[test]
+fn password_rows_are_marked_secure() {
+    let mut sc = structured("get_window_state_elements.json");
+    sc["elements"][1] = json!({
+        "element_index": 1, "element_token": "s00000003:1", "role": "AXTextField",
+        "subrole": "AXSecureTextField", "is_password": true, "label": "Password",
+        "depth": 1, "parent_index": 0, "frame": {"x": 1.0, "y": 2.0, "w": 3.0, "h": 4.0}
+    });
+    // Either signal alone is enough.
+    sc["elements"][2]["is_password"] = json!(true);
+    sc["elements"][3]["subrole"] = json!("AXSecureTextField");
+    let snap = cua::parse_window_state(&sc).unwrap();
+    let pw = &snap.elements[1];
+    assert_eq!(
+        pw.role, "AXTextField",
+        "the role is kept as the driver sent it"
+    );
+    assert!(pw.secure);
+    assert!(snap.elements[2].secure);
+    assert!(snap.elements[3].secure);
+    assert!(!snap.elements[4].secure, "an ordinary row is not secure");
+}
+
 #[test]
 fn window_state_values_parse() {
     // The `both` read carries the text area's value.

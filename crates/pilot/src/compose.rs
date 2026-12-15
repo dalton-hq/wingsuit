@@ -24,12 +24,14 @@ use wingsuit_proto::screen::Rect;
 use wingsuit_trace::names;
 
 use crate::agent::AgentCtx;
+use crate::commit::is_text_role;
 use crate::copy;
 use crate::fallback::system_prompt;
 use crate::rollback::{UndoEntry, UndoKind};
 use crate::skills::Selector;
 use crate::spans::QUOTE_MARKERS;
 use crate::ui::bar_waiting;
+use crate::verify;
 use crate::vision::user;
 
 /// The Compose role's stable instructions (≥ 512 tokens, so the prompt cache applies).
@@ -69,6 +71,12 @@ pub fn is_compose(command: &str) -> bool {
     PHRASES.iter().any(has) && !QUOTE_MARKERS.iter().any(has)
 }
 
+/// Whether composed text may go into an element: a text field, area or search field, never a
+/// password field.
+pub(crate) fn takes_text(role: &str, secure: bool) -> bool {
+    is_text_role(role) && !secure
+}
+
 /// The field composed text goes into, as read before the first word.
 pub(crate) struct Field {
     pub target: ElementRef,
@@ -83,7 +91,8 @@ pub(crate) struct Field {
 
 /// Streams the Compose role's text for `instruction` (with `context`: where it goes) into
 /// `target`. Returns the characters typed. On a stop it returns what was typed so far; on a
-/// failure the field is back to its value from before and the error comes back.
+/// failure the field is back to its value from before and the error comes back. A target that
+/// takes no text (a button, a password field) is refused before any model is asked.
 pub async fn compose_into(
     ctx: &AgentCtx,
     target: &ElementRef,
@@ -108,6 +117,12 @@ pub async fn compose_into(
         .iter()
         .find(|e| e.token == target.token)
         .ok_or_else(|| LlmError::Parse("the field is gone".into()))?;
+    if !takes_text(&el.role, verify::is_secure(el)) {
+        return Err(LlmError::Parse(format!(
+            "composed text goes only into a text field, not {}",
+            el.role
+        )));
+    }
     let field = Field {
         target: ElementRef::from_element(snap.info.win, el),
         sel: Selector::of(el),

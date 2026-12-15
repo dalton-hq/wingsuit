@@ -62,6 +62,7 @@ use crate::step::{
     Intent, MODELS_UP, StepOutcome, Stepped, glide_ms, replay_step, run_step_detailed,
 };
 use crate::ui::{MarkIds, UiOut, bar_acting, bar_idle, bar_listening, bar_thinking, bar_waiting};
+use crate::verify;
 use crate::vision::Ocr;
 
 /// The one agent until many agents arrive (Task 38).
@@ -2036,10 +2037,15 @@ impl Turn {
     }
 
     /// After typing the user's words: a note under the field, and the words kept for edits.
+    /// Words typed into a password field are never kept.
     async fn dictated(&self, win: &WindowInfo, label: &str, words: &str) {
         if let Ok(snap) = snapshot(&self.shared, &self.ctx, win.win, self.utterance).await
             && let Some(field) = find_field(&snap, label)
         {
+            if verify::is_secure(field) {
+                *lock(&self.shared.dictated) = None;
+                return;
+            }
             self.ui.send(CoreMsg::OverlayDraw {
                 id: self.shared.ids.next(),
                 mark: Mark::Note {
@@ -2237,9 +2243,11 @@ impl Turn {
             keyed.stop = Some(KeyStop::Cancelled);
             return keyed;
         }
+        let mut secure = false;
         let field = match snapshot(&self.shared, &self.ctx, win.win, self.utterance).await {
             Ok(snap) => find_field(&snap, label)
                 .map(|f| {
+                    secure = verify::is_secure(f);
                     let was = before.unwrap_or_else(|| f.value.clone());
                     (
                         ElementRef::from_element(snap.info.win, f),
@@ -2305,6 +2313,8 @@ impl Turn {
                             .and_then(|e| e.value.clone())
                     });
                 let kind = match (was, now) {
+                    // A password field reads back bullets: never written back.
+                    _ if secure => UndoKind::Irreversible(label.to_string()),
                     (Some(before), Some(after)) => UndoKind::ValueChange {
                         target: field.clone(),
                         sel,
@@ -2424,7 +2434,8 @@ impl Learned {
         let sel = stepped.sel.clone()?;
         Some(Self {
             app: app_key(win),
-            allowed: cfg.blackout_list().allows(&win.bundle_id),
+            // Words typed into a password field are in the request's text: never stored.
+            allowed: cfg.blackout_list().allows(&win.bundle_id) && !stepped.secret,
             step: SkillStep {
                 action: *action,
                 role: sel.role,
