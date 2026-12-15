@@ -44,6 +44,19 @@ fn t(i: usize) -> u64 {
     T0 + i as u64 * FRAME_NS
 }
 
+/// The state machine's mechanics, pinned apart from the tuned defaults: one
+/// look at 200 ms of silence, complete at 0.5, no second looks.
+fn classic() -> TurnConfig {
+    TurnConfig {
+        pause_ms: 200,
+        turn_threshold: 0.5,
+        recheck_threshold: 0.5,
+        recheck_ms: 0,
+        max_rechecks: 0,
+        ..TurnConfig::default()
+    }
+}
+
 fn ears_with(vad: Vec<f32>, turn: Vec<f32>, cfg: TurnConfig) -> (Ears, Arc<MemorySink>) {
     let sink = Arc::new(MemorySink::new());
     let tracer = Tracer::new("test", sink.clone());
@@ -57,7 +70,7 @@ fn ears_with(vad: Vec<f32>, turn: Vec<f32>, cfg: TurnConfig) -> (Ears, Arc<Memor
 }
 
 fn ears(vad: Vec<f32>, turn: Vec<f32>) -> Ears {
-    ears_with(vad, turn, TurnConfig::default()).0
+    ears_with(vad, turn, classic()).0
 }
 
 /// A 512-sample chunk for frame `i`, every sample set to `i + 1` so tests can
@@ -87,13 +100,55 @@ fn events(tagged: &[(usize, EarEvent)]) -> Vec<EarEvent> {
 
 #[test]
 fn turn_config_defaults() {
+    // Tuned on the bench's tune split (turn-tuning-report.md): first look at
+    // 300 ms of silence, sure at 0.7, and one second look 96 ms later while
+    // unsure (0.3..0.7).
     let cfg = TurnConfig::default();
     assert_eq!(cfg.vad_threshold, 0.5);
     assert_eq!(cfg.min_speech_ms, 250);
-    assert_eq!(cfg.pause_ms, 200);
-    assert_eq!(cfg.turn_threshold, 0.5);
+    assert_eq!(cfg.pause_ms, 300);
+    assert_eq!(cfg.turn_threshold, 0.7);
+    assert_eq!(cfg.recheck_threshold, 0.3);
+    assert_eq!(cfg.recheck_ms, 96);
+    assert_eq!(cfg.max_rechecks, 1);
     assert_eq!(cfg.max_silence_ms, 1500);
     assert_eq!(cfg.max_turn_audio_s, 8.0);
+}
+
+#[test]
+fn the_default_config_looks_again_when_unsure() {
+    // 0.5 is unsure at the defaults: looks at 320 ms of silence (frame 29),
+    // then once more at 416 ms (frame 32), which is sure.
+    let (mut e, lens) = counted(
+        script(&[voiced(20), silent(1)]),
+        vec![0.5, 0.75],
+        TurnConfig::default(),
+    );
+    let got = feed(&mut e, 0, 80);
+    assert_eq!(
+        got.last(),
+        Some(&(
+            32,
+            EarEvent::TurnEnd {
+                t_ns: t(33),
+                prob: 0.75,
+                forced: false
+            }
+        ))
+    );
+    assert_eq!(lens.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn the_default_second_look_lands_inside_the_end_of_turn_budget() {
+    // The first second look must decide within 500 ms of silence with room
+    // for Smart Turn's inference (p95 about 60 ms on this Mac): an unsure
+    // voice ends there, so it sets that voice's end-of-turn p50.
+    let cfg = TurnConfig::default();
+    let frame_ms = 32;
+    let first = cfg.pause_ms.div_ceil(frame_ms) * frame_ms;
+    let second = (first + cfg.recheck_ms).div_ceil(frame_ms) * frame_ms;
+    assert!(second + 60 < 500, "second look at {second} ms of silence");
 }
 
 #[test]
@@ -313,11 +368,7 @@ fn utterance_increments() {
 
 #[test]
 fn traces_speech_end_and_turn_end() {
-    let (mut e, sink) = ears_with(
-        script(&[voiced(20), silent(1)]),
-        vec![0.9],
-        TurnConfig::default(),
-    );
+    let (mut e, sink) = ears_with(script(&[voiced(20), silent(1)]), vec![0.9], classic());
     feed(&mut e, 0, 40);
 
     let spans = sink.spans();
@@ -351,11 +402,7 @@ fn traces_speech_end_and_turn_end() {
 
 #[test]
 fn forced_turn_end_is_traced_as_forced() {
-    let (mut e, sink) = ears_with(
-        script(&[voiced(20), silent(1)]),
-        vec![0.1],
-        TurnConfig::default(),
-    );
+    let (mut e, sink) = ears_with(script(&[voiced(20), silent(1)]), vec![0.1], classic());
     feed(&mut e, 0, 80);
     let turns: Vec<_> = sink
         .spans()
@@ -475,10 +522,7 @@ fn turn_model_sees_pre_speech_audio() {
     // 10 silent frames (5120 samples) come before the utterance. The turn
     // model gets the last 200 ms of them (3200 samples) ahead of the speech,
     // and the trailing pause is part of the utterance too.
-    let (mut e, seen) = recording(
-        script(&[silent(10), voiced(20), silent(1)]),
-        TurnConfig::default(),
-    );
+    let (mut e, seen) = recording(script(&[silent(10), voiced(20), silent(1)]), classic());
     feed(&mut e, 0, 50);
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 1);
@@ -498,10 +542,7 @@ fn turn_model_sees_pre_speech_audio() {
 #[test]
 fn short_pre_speech_is_all_kept() {
     // Only 5 frames (2560 samples) of lead-in exist; all of them are used.
-    let (mut e, seen) = recording(
-        script(&[silent(5), voiced(20), silent(1)]),
-        TurnConfig::default(),
-    );
+    let (mut e, seen) = recording(script(&[silent(5), voiced(20), silent(1)]), classic());
     feed(&mut e, 0, 40);
     let seen = seen.lock().unwrap();
     let audio = &seen[0];
@@ -515,7 +556,7 @@ fn blip_before_speech_is_pre_speech_audio() {
     // The blip is within the 200 ms before the speech, so it is kept.
     let (mut e, seen) = recording(
         script(&[voiced(3), silent(2), voiced(20), silent(1)]),
-        TurnConfig::default(),
+        classic(),
     );
     feed(&mut e, 0, 50);
     let seen = seen.lock().unwrap();
@@ -529,7 +570,7 @@ fn blip_before_speech_is_pre_speech_audio() {
 fn turn_model_audio_is_capped_at_max_turn_audio_s() {
     let cfg = TurnConfig {
         max_turn_audio_s: 1.0,
-        ..TurnConfig::default()
+        ..classic()
     };
     // 3.2 s of speech, then a pause.
     let (mut e, seen) = recording(script(&[voiced(100), silent(1)]), cfg);
@@ -548,7 +589,7 @@ fn turn_model_audio_is_capped_at_max_turn_audio_s() {
 fn next_utterance_starts_with_fresh_audio() {
     let (mut e, seen) = recording(
         script(&[voiced(20), silent(30), voiced(10), silent(1)]),
-        TurnConfig::default(),
+        classic(),
     );
     feed(&mut e, 0, 80);
     let seen = seen.lock().unwrap();
@@ -585,7 +626,7 @@ fn vad_error_counts_as_silence() {
     let mut e = Ears::new(
         Box::new(FailingVad),
         Box::new(ScriptedTurn::new(vec![0.9])),
-        TurnConfig::default(),
+        classic(),
         Tracer::noop(),
     );
     assert_eq!(events(&feed(&mut e, 0, 40)), vec![]);
@@ -597,7 +638,7 @@ fn turn_model_error_waits_for_max_silence() {
     let mut e = Ears::new(
         Box::new(ScriptedVad::new(script(&[voiced(20), silent(1)]))),
         Box::new(FailingTurn),
-        TurnConfig::default(),
+        classic(),
         Tracer::noop(),
     );
     assert_eq!(
@@ -619,7 +660,7 @@ fn custom_thresholds_are_honored() {
     // A VAD at 0.6 is speech at the default 0.5 but not at 0.7.
     let cfg = TurnConfig {
         vad_threshold: 0.7,
-        ..TurnConfig::default()
+        ..classic()
     };
     let (mut e, _) = ears_with(vec![0.6], vec![0.9], cfg);
     assert_eq!(events(&feed(&mut e, 0, 30)), vec![]);
@@ -627,7 +668,7 @@ fn custom_thresholds_are_honored() {
     // Turn prob 0.6 completes at the default 0.5 but not at 0.7.
     let cfg = TurnConfig {
         turn_threshold: 0.7,
-        ..TurnConfig::default()
+        ..classic()
     };
     let (mut e, _) = ears_with(script(&[voiced(20), silent(1)]), vec![0.6], cfg);
     let got = events(&feed(&mut e, 0, 40));
@@ -665,7 +706,7 @@ fn vad_errors_are_counted() {
     let mut e = Ears::new(
         Box::new(FailingVad),
         Box::new(ScriptedTurn::new(vec![0.9])),
-        TurnConfig::default(),
+        classic(),
         Tracer::noop(),
     );
     assert_eq!((e.vad_errors(), e.turn_errors()), (0, 0));
@@ -690,7 +731,7 @@ fn vad_errors_count_every_failed_frame_across_streaks() {
             calls: 0,
         }),
         Box::new(ScriptedTurn::new(vec![0.9])),
-        TurnConfig::default(),
+        classic(),
         Tracer::noop(),
     );
     let got = events(&feed(&mut e, 0, 60));
@@ -704,7 +745,7 @@ fn turn_model_errors_are_counted_and_flagged_on_the_span() {
     let mut e = Ears::new(
         Box::new(ScriptedVad::new(script(&[voiced(20), silent(1)]))),
         Box::new(FailingTurn),
-        TurnConfig::default(),
+        classic(),
         Tracer::new("test", sink.clone()),
     );
     feed(&mut e, 0, 80);
@@ -750,7 +791,7 @@ fn model_error_flag_follows_the_deciding_call() {
             silent(1),
         ]))),
         Box::new(FailOnce { failed: false }),
-        TurnConfig::default(),
+        classic(),
         Tracer::new("test", sink.clone()),
     );
     feed(&mut e, 0, 80);
@@ -784,7 +825,7 @@ fn turn_end_span_includes_inference_time() {
         Box::new(SlowTurn {
             delay: Duration::from_millis(20),
         }),
-        TurnConfig::default(),
+        classic(),
         Tracer::new("test", sink.clone()),
     );
     let got = feed(&mut e, 0, 40);
@@ -834,7 +875,7 @@ fn counting(vad: Vec<f32>) -> (Ears, Arc<AtomicUsize>) {
             resets: resets.clone(),
         }),
         Box::new(ScriptedTurn::new(vec![0.9])),
-        TurnConfig::default(),
+        classic(),
         Tracer::noop(),
     );
     (ears, resets)
@@ -947,7 +988,7 @@ fn huge_max_turn_audio_s_does_not_allocate_or_grow_without_bound() {
     // never looks further back than 8 s, so the buffer is capped there.
     let cfg = TurnConfig {
         max_turn_audio_s: 1e9,
-        ..TurnConfig::default()
+        ..classic()
     };
     let (mut e, seen) = recording(script(&[voiced(400), silent(1)]), cfg);
     feed(&mut e, 0, 420);
@@ -962,7 +1003,7 @@ fn nan_and_negative_max_turn_audio_s_give_an_empty_buffer() {
     for bad in [f32::NAN, -1.0] {
         let cfg = TurnConfig {
             max_turn_audio_s: bad,
-            ..TurnConfig::default()
+            ..classic()
         };
         let (mut e, seen) = recording(script(&[voiced(20), silent(1)]), cfg);
         feed(&mut e, 0, 40);
@@ -982,7 +1023,7 @@ fn second_look(rechecks: u32) -> TurnConfig {
         recheck_threshold: 0.5,
         recheck_ms: 160,
         max_rechecks: rechecks,
-        ..TurnConfig::default()
+        ..classic()
     }
 }
 
@@ -1214,11 +1255,7 @@ fn the_looks_are_traced() {
 
 #[test]
 fn a_forced_end_traces_its_looks_and_silence() {
-    let (mut e, sink) = ears_with(
-        script(&[voiced(20), silent(1)]),
-        vec![0.1],
-        TurnConfig::default(),
-    );
+    let (mut e, sink) = ears_with(script(&[voiced(20), silent(1)]), vec![0.1], classic());
     feed(&mut e, 0, 80);
     let turn = sink
         .spans()

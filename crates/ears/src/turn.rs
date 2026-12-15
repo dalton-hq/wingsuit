@@ -106,16 +106,22 @@ pub struct TurnConfig {
     pub max_turn_audio_s: f32,
 }
 
+/// Tuned on the synthetic bench's tune split (`turn-tuning-report.md`). The
+/// first look at 300 ms of silence skips the short pauses inside a sentence.
+/// Smart Turn says "complete" at most pauses in that speech, real mid-turn
+/// pauses included, so a sure answer needs 0.7; an unsure one (0.3..0.7) gets
+/// one more look 96 ms later, which lands at 416 ms of silence and so still
+/// decides inside the 500 ms end-of-turn budget.
 impl Default for TurnConfig {
     fn default() -> Self {
         Self {
             vad_threshold: 0.5,
             min_speech_ms: 250,
-            pause_ms: 200,
-            turn_threshold: 0.5,
-            recheck_threshold: 0.5,
-            recheck_ms: 0,
-            max_rechecks: 0,
+            pause_ms: 300,
+            turn_threshold: 0.7,
+            recheck_threshold: 0.3,
+            recheck_ms: 96,
+            max_rechecks: 1,
             max_silence_ms: 1500,
             max_turn_audio_s: 8.0,
         }
