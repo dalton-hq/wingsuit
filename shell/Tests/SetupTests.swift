@@ -637,4 +637,31 @@ func setupTests() {
         _ = reduce(&s, .polled(none, nowNs: 120_000_000_000))
         expectEqual(row(s, .cuaDriver).detail, "Checking…")
     }
+
+    test("an answer in the core's settings takes the consent card down for good") {
+        // Answered elsewhere (Settings › General, `wingsuit config set`) while the card is up.
+        var r = ConsentRoute()
+        expectEqual(r.requested("Q"), [.showCard("Q")])
+        let carried = SetupEvent.settings(cloudConsent: true, asked: true)
+        expectEqual(r.settings(carried), [.hideCard])
+        expectEqual(r.pending, nil)
+        expectEqual(r.setupOpened(settings: nil), [])
+        expectEqual(r.setupClosed(), [], "it does not come back")
+
+        // While Setup is open, the window gets the snapshot and closing it shows no card.
+        var open = ConsentRoute()
+        _ = open.setupOpened(settings: nil)
+        _ = open.requested("Q")
+        expectEqual(open.settings(carried), [.feedSetup(carried)])
+        expectEqual(open.setupClosed(), [])
+
+        // A snapshot without the answer leaves the question up.
+        var unanswered = ConsentRoute()
+        _ = unanswered.requested("Q")
+        expectEqual(unanswered.settings(.settings(cloudConsent: false, asked: false)), [])
+        expectEqual(unanswered.pending, "Q")
+
+        // A later request (a reset config) shows the card again.
+        expectEqual(r.requested("Q"), [.showCard("Q")])
+    }
 }
