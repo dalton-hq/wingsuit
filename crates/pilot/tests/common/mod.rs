@@ -288,6 +288,18 @@ pub fn picker_tuned(rules: &[Rule], tune: Tune) -> FakeDecider {
     FakeDecider::new(move |req| respond_tuned(&rules, tune, req))
 }
 
+/// Like [`picker`], but a quick bundle (no `element` question) about `said` times out.
+pub fn quick_down(said: &'static str, rules: &[Rule]) -> FakeDecider {
+    let rules = rules.to_vec();
+    FakeDecider::new(move |req| {
+        if !req.questions.contains_key("element") && req.state.contains(said) {
+            Err(DecideError::Timeout)
+        } else {
+            respond(&rules, req)
+        }
+    })
+}
+
 /// Pick requests (bundles with an `element` question) the picker got.
 pub fn picks(decider: &FakeDecider) -> usize {
     decider
@@ -1066,6 +1078,18 @@ pub fn llm_pilot_harness(
     cfg: PilotConfig,
     llm: tokio::sync::watch::Receiver<Arc<LlmRouter>>,
 ) -> P {
+    llm_pilot_harness_with(fake.clone(), fake, decider, cfg, llm, None)
+}
+
+/// [`llm_pilot_harness`] that drives `driver` (which wraps `fake`), with a skills store.
+pub fn llm_pilot_harness_with(
+    fake: Arc<FakeDriver>,
+    driver: Arc<dyn Driver>,
+    decider: FakeDecider,
+    cfg: PilotConfig,
+    llm: tokio::sync::watch::Receiver<Arc<LlmRouter>>,
+    skills: Option<Arc<SkillStore>>,
+) -> P {
     let decider = Arc::new(decider);
     let sink = Arc::new(MemorySink::new());
     let tracer = Tracer::new("test", sink.clone());
@@ -1076,14 +1100,14 @@ pub fn llm_pilot_harness(
     ));
     let ui = Arc::new(OrderUi::new(fake.clone()));
     let pilot = Pilot::spawn(PilotDeps {
-        driver: fake.clone() as Arc<dyn Driver>,
+        driver,
         router,
         ui: ui.clone() as Arc<dyn UiOut>,
         tracer,
         cfg: Arc::new(cfg),
         llm: Some(llm),
         ocr: None,
-        skills: None,
+        skills: skills.clone(),
     });
     P {
         fake,
@@ -1091,7 +1115,7 @@ pub fn llm_pilot_harness(
         ui,
         sink,
         pilot,
-        skills: None,
+        skills,
     }
 }
 

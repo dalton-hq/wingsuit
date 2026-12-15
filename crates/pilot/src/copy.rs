@@ -17,6 +17,9 @@ pub const HEADLESS_ASK: &str = "Open Wingsuit to pick which one.";
 /// An agent's task that is only a stop or resume word: those are the user's to say.
 pub const SAY_IT_YOURSELF: &str = "Say that to Wingsuit yourself.";
 pub const NOTHING_TO_UNDO: &str = "Nothing to undo.";
+/// A password said inside a command in a way no rule could take out of its words: nothing of
+/// it ran or went anywhere.
+pub const SAY_SECRET_ALONE: &str = "Click the password field first, then say just the password.";
 /// Composing failed after some words went into a field whose value could not be read: nothing
 /// can put it back, so it is not tried again.
 pub const COMPOSE_PARTIAL: &str =
