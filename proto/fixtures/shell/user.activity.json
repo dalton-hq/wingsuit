@@ -1,0 +1,11 @@
+{
+  "type": "user.activity",
+  "win": {
+    "pid": 412,
+    "window_id": 9001
+  },
+  "kind": "mouse_down",
+  "x": 842.0,
+  "y": 124.0,
+  "t_ns": 55120000000
+}

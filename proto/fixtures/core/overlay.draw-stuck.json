@@ -1,0 +1,12 @@
+{
+  "type": "overlay.draw",
+  "id": 108,
+  "mark": {
+    "kind": "stuck",
+    "agent": "A",
+    "anchor": null,
+    "title": "I'm stuck",
+    "subtitle": "I can't find the Send button"
+  },
+  "ttl_ms": null
+}

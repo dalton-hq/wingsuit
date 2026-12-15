@@ -1,0 +1,13 @@
+{
+  "type": "overlay.draw",
+  "id": 101,
+  "mark": {
+    "kind": "ghost_cursor",
+    "agent": "A",
+    "x": 842.0,
+    "y": 124.0,
+    "label": "replying",
+    "state": "working"
+  },
+  "ttl_ms": null
+}

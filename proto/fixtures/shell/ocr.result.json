@@ -1,0 +1,26 @@
+{
+  "type": "ocr.result",
+  "request": 12,
+  "boxes": [
+    {
+      "text": "Revenue",
+      "frame": {
+        "x": 420.0,
+        "y": 180.0,
+        "w": 120.0,
+        "h": 28.0
+      },
+      "confidence": 0.98
+    },
+    {
+      "text": "Costs",
+      "frame": {
+        "x": 540.0,
+        "y": 180.0,
+        "w": 120.0,
+        "h": 28.0
+      },
+      "confidence": 0.95
+    }
+  ]
+}

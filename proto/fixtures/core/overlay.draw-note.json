@@ -1,0 +1,15 @@
+{
+  "type": "overlay.draw",
+  "id": 109,
+  "mark": {
+    "kind": "note",
+    "anchor": {
+      "x": 400.0,
+      "y": 150.0,
+      "w": 320.0,
+      "h": 28.0
+    },
+    "text": "Updating Q4 totals"
+  },
+  "ttl_ms": 4000
+}

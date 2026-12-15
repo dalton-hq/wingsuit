@@ -1,0 +1,5 @@
+{
+  "type": "settings.set",
+  "key": "safety.countdown_ms",
+  "value": 3000
+}
