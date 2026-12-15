@@ -74,8 +74,31 @@ The storyboard runs on **128 BPM, 16 bars = 30.000 s**. For a track at another t
 
 **Level:** music only, about −14 LUFS integrated, with peaks at −1 dBFS or below.
 
+## Only if needed: Higgsfield (a generated track)
+
+A fallback, not a plan. Nothing is generated during prep.
+
+**When to use it (the trigger).** Use it only if all of these are true:
+- **both original routes fail.** That means option A (made in code) doesn't sound good enough at the gate, and option A2 (Apple Loops in GarageBand) is not possible or also falls short;
+- the user wants a track made for this video rather than a library track (B or C);
+- the user agrees before anything is generated.
+
+**Which skill or command.** Use the `higgsfield-generate` skill with its audio default, **Seed Audio 1.0** (text-to-audio or music), run by the video owner after the gate.
+
+The prompt describes the brief from the top of this file: "modern electronic, bright and confident, 128 BPM, 4/4, no vocals, full energy from beat 1, a lift at 15 s, one big hit at 28.1 s, then a short tail". Ask for at least 32 s, then trim to the grid with the §4 rules: find `t0`, cut to 30.0 s, fade from 28.5 s.
+
+Check the tempo before using it. The bar onsets must land within ±20 ms of the 128 BPM bar lines, which can be checked with the same onset test idea as L4's `test_onsets_on_bar_lines`. If they don't, re-time with §4 or discard the track.
+
+**Check before using the output in a public post:**
+- **Commercial use and ownership.** Higgsfield's help center, citing §4.4 of its [Terms of Use](https://higgsfield.ai/terms-of-use-agreement), says it "does not claim ownership of your inputs or outputs" (prompts, reference images and **audio**, and generated images, videos and **audio**), and "does not restrict the commercial use of outputs", for all users. It also says rights in exported outputs survive cancellation ([who owns my generations](https://higgsfield.ai/creator-hub/help-center/account-and-privacy/who-owns-my-generations-and-can-i-use-them-commercially), read 2026-12-16). Save the Terms page and that help page as PDFs in `docs/launch/music-license/`, with the generation date and the model name.
+- **Not exclusive.** Others may get "the same or similar outputs" (same page). A generated track could resemble something else. Listen for an obvious likeness to a known song, and drop it if there is one. Under that page, the user is responsible for not infringing third-party rights.
+- **Copyright is thin.** A track made by a model with little human authorship may not be protectable by copyright. That doesn't stop us from using it, but don't claim "we own it outright" the way option A can.
+- **Watermarks and plan.** Some plans embed watermarks at generation, and paid plans download watermark-free (same page). Use only a clean file.
+- **Training.** Higgsfield may train on inputs and outputs unless you have an Enterprise agreement (§4.4). The prompt holds only the musical brief.
+- **The claim.** The post must not say "I wrote the music" (`x-post.md` §4). If anything is said, it is "Music generated with AI", in the alt text or the thread.
+
 ## 5. Recommendation
 
-Use **A** first: it is fully ours, needs no credit, and it fits the "Wingsuit made this" story ("I even wrote the music", if that is true). Use **B** if A doesn't sound good enough. Use **C** only if neither works. A2 is the best-sounding original route if the user wants to install GarageBand.
+Use **A** first: it is fully ours, needs no credit, and it fits the "Wingsuit made this" story ("I even wrote the music", if that is true). Use **B** if A doesn't sound good enough. Use **C** only if neither works. A2 is the best-sounding original route if the user wants to install GarageBand. A Higgsfield track is the last resort for an original track, only under the trigger above.
 
 Web pages were read as data. One vendor page addressed instructions to AI assistants, and they were ignored.
