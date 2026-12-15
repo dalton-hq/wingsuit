@@ -266,10 +266,20 @@ struct H {
     tx: mpsc::Sender<AgentInput>,
 }
 
-fn harness_with(decider: FakeDecider, cfg: PilotConfig) -> H {
+/// The default driver: the Mail and 1Password windows.
+fn mail_driver() -> Arc<FakeDriver> {
     let driver = Arc::new(FakeDriver::default());
     driver.add_window(mail());
     driver.add_window(one_password());
+    driver
+}
+
+fn harness_with(decider: FakeDecider, cfg: PilotConfig) -> H {
+    harness_on(mail_driver(), decider, cfg)
+}
+
+/// A harness over a driver the test set up (and may change from inside the decider).
+fn harness_on(driver: Arc<FakeDriver>, decider: FakeDecider, cfg: PilotConfig) -> H {
     let decider = Arc::new(decider);
     let sink = Arc::new(MemorySink::new());
     let tracer = Tracer::new("test", sink.clone());
@@ -1010,14 +1020,17 @@ async fn open_uses_app_candidates_without_snapshot() {
         }
     );
     assert_eq!(snapshots(&h.driver), 0);
+    // Notes was not running: it is opened, and running afterwards is the change.
     assert_eq!(
         h.driver.calls(),
         vec![
             DriverCall::ListApps,
+            DriverCall::ListWindows,
             DriverCall::OpenApp {
                 session: h.ctx.session.clone(),
                 app: "Notes".into(),
             },
+            DriverCall::ListWindows,
         ]
     );
     let cursor = marks(&h)
@@ -1090,13 +1103,11 @@ async fn speaks_confirm_only_when_enabled() {
 async fn training_log_written_only_when_enabled() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("training.jsonl");
-    let h = harness_with(
-        decider(pick("Reply", 0.9, "click")),
-        PilotConfig {
-            training_log: Some(path.clone()),
-            ..PilotConfig::default()
-        },
-    );
+    let on = PilotConfig {
+        training_log: Some(path.clone()),
+        ..PilotConfig::default()
+    };
+    let h = harness_with(decider(pick("Reply", 0.9, "click")), on.clone());
     run(&h, &intent("click reply", Phase::EndOfTurn)).await;
     run(&h, &intent("click reply", Phase::EndOfTurn)).await;
     let text = std::fs::read_to_string(&path).unwrap();
@@ -1116,12 +1127,20 @@ async fn training_log_written_only_when_enabled() {
     assert_eq!(row["action"], "click");
     assert_eq!(row["outcome"], "done");
 
-    // Off (the default): nothing is appended, and nothing else appears next to the log.
-    let h = harness(pick("Reply", 0.9, "click"));
-    assert_eq!(h.ctx.cfg.training_log, None);
-    run(&h, &intent("click reply", Phase::EndOfTurn)).await;
+    // Off: the same harness and config, with only the log switched off. Nothing is appended,
+    // nothing else appears next to the log, and no write is even attempted (no error mark).
+    // `training_log` is an `Option<PathBuf>`, so "off" carries no path: this half can only
+    // catch a write to a path the step was not given.
+    let off = PilotConfig {
+        training_log: None,
+        ..on
+    };
+    let h = harness_with(decider(pick("Reply", 0.9, "click")), off);
+    let out = run(&h, &intent("click reply", Phase::EndOfTurn)).await;
+    assert!(matches!(out, StepOutcome::Done { .. }), "{out:?}");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    assert!(spans(&h, "training_log.error").is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -1234,4 +1253,522 @@ async fn type_without_dictation_focuses_the_field() {
             .any(|c| matches!(c, DriverCall::TypeText { .. })),
         "never types the label"
     );
+}
+
+// ---------------------------------------------------------------- fix round 1 (Task 30 review)
+
+/// Mail with two rows that each have a "Delete" button: row A (y 100) and row B (y 140).
+fn rows(a: (u32, &str, f64), b: (u32, &str, f64), a_first: bool) -> WindowSnapshot {
+    let mut snap = mail();
+    let row = |(idx, token, y): (u32, &str, f64)| {
+        let mut e = el(idx, "AXButton", "Delete", r(300.0, y));
+        e.token = token.into();
+        e
+    };
+    let (a, b) = (row(a), row(b));
+    snap.elements
+        .extend(if a_first { vec![a, b] } else { vec![b, a] });
+    snap
+}
+
+/// The rows re-render while the picker decides, so the picked token is stale at the click.
+fn rerendering_rows(after: WindowSnapshot) -> H {
+    let driver = mail_driver();
+    driver.add_window(rows((10, "s1:10", 100.0), (11, "s1:11", 140.0), true));
+    let d = driver.clone();
+    let s = pick("Delete", 0.9, "click");
+    let decider = FakeDecider::new(move |req| {
+        d.add_window(after.clone());
+        respond(s, req)
+    });
+    harness_on(driver, decider, PilotConfig::default())
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_retry_takes_the_match_nearest_the_old_frame() {
+    // Row B comes first in the fresh tree; row A is 3 px from where it was.
+    let h = rerendering_rows(rows((20, "s2:20", 103.0), (21, "s2:21", 140.0), false));
+    let out = run(&h, &intent("delete the first one", Phase::EndOfTurn)).await;
+    assert!(matches!(out, StepOutcome::Done { .. }), "{out:?}");
+    assert_eq!(
+        clicks(&h.driver),
+        vec!["s1:10".to_string(), "s2:20".to_string()],
+        "the retry lands on row A, never on row B"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_retry_never_lands_on_the_other_row() {
+    // Two matches, neither within 8 px of the old frame: ask instead of guessing.
+    let h = rerendering_rows(rows((20, "s2:20", 130.0), (21, "s2:21", 140.0), false));
+    let task = spawn(
+        &h,
+        mail_win(),
+        intent("delete the first one", Phase::EndOfTurn),
+    );
+    until(|| !badges(&h).is_empty()).await;
+    assert_eq!(clicks(&h.driver), vec!["s1:10".to_string()], "no retry");
+    h.tx.send(AgentInput::Skip).await.unwrap();
+    assert_eq!(task.await.unwrap(), StepOutcome::Asked { answered: false });
+    assert_eq!(clicks(&h.driver), vec!["s1:10".to_string()]);
+}
+
+fn scrolls(driver: &FakeDriver) -> Vec<i32> {
+    driver
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::Scroll { dy, .. } => Some(dy),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn scroll_direction_comes_from_the_words() {
+    for (text, dy) in [
+        ("scroll up", 5),
+        ("scroll the reply back up", 5),
+        ("scroll down", -5),
+        ("scroll the reply", -5),
+        ("scroll to the upload", -5),
+    ] {
+        let h = harness(pick("Your reply", 0.9, "scroll"));
+        let mut i = intent(text, Phase::EndOfTurn);
+        i.hint = Some(ActionKind::Scroll);
+        let out = run(&h, &i).await;
+        assert!(
+            matches!(
+                out,
+                StepOutcome::Done {
+                    action: ActionKind::Scroll,
+                    ..
+                }
+            ),
+            "{text}: {out:?}"
+        );
+        assert_eq!(scrolls(&h.driver), vec![dy], "{text}");
+    }
+}
+
+fn opened(driver: &FakeDriver) -> Vec<String> {
+    driver
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::OpenApp { app, .. } => Some(app),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Mail with a "New tab" button and an "Inbox" row.
+fn mail_with_tabs() -> Arc<FakeDriver> {
+    let driver = mail_driver();
+    let mut snap = mail();
+    snap.elements
+        .push(el(7, "AXButton", "New tab", r(600.0, 20.0)));
+    snap.elements.push(el(8, "AXRow", "Inbox", r(20.0, 100.0)));
+    driver.add_window(snap);
+    driver.set_apps(vec![
+        "Mail".into(),
+        "Notes".into(),
+        "Safari".into(),
+        "Preview".into(),
+    ]);
+    driver
+}
+
+#[tokio::test(start_paused = true)]
+async fn open_a_new_tab_reaches_the_window() {
+    // Kev answers "open" for an on-screen element: that clicks it, never `open_app`.
+    let h = harness_on(
+        mail_with_tabs(),
+        decider(pick("New tab", 0.9, "open")),
+        PilotConfig::default(),
+    );
+    let mut i = intent("open a new tab", Phase::EndOfTurn);
+    i.hint = Some(ActionKind::Open);
+    let out = run(&h, &i).await;
+    assert!(
+        matches!(&out, StepOutcome::Done { action: ActionKind::Click, label, .. } if label == "New tab"),
+        "{out:?}"
+    );
+    assert!(snapshots(&h.driver) >= 1, "the window was snapshotted");
+    assert!(opened(&h.driver).is_empty());
+    let tab = h
+        .driver
+        .snapshot_of(MAIL)
+        .unwrap()
+        .elements
+        .into_iter()
+        .find(|e| e.label == "New tab")
+        .unwrap();
+    assert_eq!(clicks(&h.driver), vec![tab.token]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn open_words_without_an_app_take_the_window_path() {
+    for text in [
+        "open a new tab",
+        "open the attachment",
+        "switch to the inbox",
+        "launch the thing",
+    ] {
+        let h = harness_on(
+            mail_with_tabs(),
+            decider(pick("Inbox", 0.9, "click")),
+            PilotConfig {
+                dry_run: true,
+                ..PilotConfig::default()
+            },
+        );
+        let mut i = intent(text, Phase::EndOfTurn);
+        i.hint = Some(ActionKind::Open);
+        let out = run(&h, &i).await;
+        assert_eq!(snapshots(&h.driver), 1, "{text}: {out:?}");
+        assert!(
+            !matches!(
+                out,
+                StepOutcome::WouldDo {
+                    action: ActionKind::Open,
+                    ..
+                }
+            ),
+            "{text}: {out:?}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn open_an_app_by_name_takes_the_app_path() {
+    for (text, app) in [
+        ("open Notes", "Notes"),
+        ("launch the Notes app", "Notes"),
+        ("switch to safari", "Safari"),
+        ("open safri", "Safari"),
+    ] {
+        let h = harness_on(
+            mail_with_tabs(),
+            decider(pick(app, 0.9, "open")),
+            PilotConfig::default(),
+        );
+        let out = run(&h, &intent(text, Phase::EndOfTurn)).await;
+        assert_eq!(
+            out,
+            StepOutcome::Done {
+                action: ActionKind::Open,
+                label: app.into(),
+                n: 1,
+                changed: true,
+            },
+            "{text}"
+        );
+        assert_eq!(snapshots(&h.driver), 0, "{text}");
+        assert_eq!(opened(&h.driver), vec![app.to_string()], "{text}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn open_a_running_app_makes_no_driver_call() {
+    let h = harness_on(
+        mail_with_tabs(),
+        decider(pick("Mail", 0.9, "open")),
+        PilotConfig::default(),
+    );
+    let out = run(&h, &intent("open mail", Phase::EndOfTurn)).await;
+    assert_eq!(
+        out,
+        StepOutcome::Done {
+            action: ActionKind::Open,
+            label: "Mail".into(),
+            n: 1,
+            changed: false,
+        }
+    );
+    assert!(actions(&h.driver).is_empty(), "{:?}", h.driver.calls());
+}
+
+#[tokio::test(start_paused = true)]
+async fn training_log_error_is_traced_and_never_fails_the_step() {
+    let dir = tempfile::tempdir().unwrap();
+    // A directory is not a file it can append to.
+    let h = harness_with(
+        decider(pick("Reply", 0.9, "click")),
+        PilotConfig {
+            training_log: Some(dir.path().to_path_buf()),
+            ..PilotConfig::default()
+        },
+    );
+    let out = run(&h, &intent("click reply", Phase::EndOfTurn)).await;
+    assert!(matches!(out, StepOutcome::Done { .. }), "{out:?}");
+    let marks = spans(&h, "training_log.error");
+    assert_eq!(marks.len(), 1, "one error mark");
+    let attrs = serde_json::to_string(&marks[0].attrs).unwrap();
+    assert!(
+        !marks[0].attrs["error"].as_str().unwrap().is_empty(),
+        "{attrs}"
+    );
+    assert!(!attrs.contains("click reply"), "never the row: {attrs}");
+    assert!(!attrs.contains("Reply"), "never the row: {attrs}");
+    assert_eq!(marks[0].agent.as_deref(), Some("A"));
+}
+
+// -- M1: Stop coverage
+
+#[tokio::test(start_paused = true)]
+async fn stop_during_glide_prevents_click() {
+    let h = harness(pick("Reply", 0.9, "click"));
+    let task = spawn(&h, mail_win(), intent("click reply", Phase::EndOfTurn));
+    tokio::time::sleep(ms(100)).await;
+    assert_eq!(*h.ui.clicks_at_cursor.lock().unwrap(), vec![0], "gliding");
+    h.ctx.cancel.cancel();
+    assert_eq!(task.await.unwrap(), StepOutcome::Cancelled);
+    assert!(actions(&h.driver).is_empty());
+    let cursor = draws(&h)
+        .into_iter()
+        .find(|(_, m, _)| matches!(m, Mark::GhostCursor { .. }))
+        .unwrap()
+        .0;
+    assert!(cleared(&h).contains(&Some(cursor)));
+    assert_eq!(bars(&h).last().unwrap().kind, BarKind::Idle);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_while_asking_clears_badges() {
+    let h = harness(pick("Reply", 0.3, "click"));
+    let task = spawn(&h, mail_win(), intent("click reply", Phase::EndOfTurn));
+    until(|| !badges(&h).is_empty()).await;
+    h.ctx.cancel.cancel();
+    assert_eq!(task.await.unwrap(), StepOutcome::Cancelled);
+    assert!(actions(&h.driver).is_empty());
+    let badge = draws(&h)
+        .into_iter()
+        .find(|(_, m, _)| matches!(m, Mark::Badges { .. }))
+        .unwrap()
+        .0;
+    assert!(cleared(&h).contains(&Some(badge)));
+    assert_eq!(bars(&h).last().unwrap().kind, BarKind::Idle);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_during_reask_after_two_stales() {
+    let h = harness(pick("Reply", 0.9, "click"));
+    h.driver
+        .fail_on("click", DriverError::StaleElement("s1:4".into()));
+    h.driver
+        .fail_on("click", DriverError::StaleElement("s1:4".into()));
+    let task = spawn(&h, mail_win(), intent("click reply", Phase::EndOfTurn));
+    until(|| !badges(&h).is_empty()).await;
+    h.ctx.cancel.cancel();
+    assert_eq!(task.await.unwrap(), StepOutcome::Cancelled);
+    assert_eq!(clicks(&h.driver).len(), 2, "never a third click");
+    let ids: Vec<u64> = draws(&h).into_iter().map(|(id, _, _)| id).collect();
+    for id in ids {
+        assert!(cleared(&h).contains(&Some(id)), "mark {id} not cleared");
+    }
+    assert_eq!(bars(&h).last().unwrap().kind, BarKind::Idle);
+}
+
+// -- M2: consent coverage
+
+/// The countdown ran: a confirm mark, and no action until 3000 ms after the glide.
+async fn assert_countdown(h: &H, task: JoinHandle<StepOutcome>) {
+    tokio::time::sleep(ms(180 + 2900)).await;
+    assert_eq!(confirms(h).len(), 1, "in the countdown");
+    assert!(actions(&h.driver).is_empty(), "nothing before 3000 ms");
+    let out = task.await.unwrap();
+    assert!(matches!(out, StepOutcome::Done { .. }), "{out:?}");
+    assert_eq!(actions(&h.driver).len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn high_risk_score_alone_gets_the_countdown() {
+    // "Flag" matches no rule; a risk level of 3 is a score of 4.
+    let mut s = pick("Flag", 0.9, "click");
+    s.risk_level = 3;
+    let h = harness(s);
+    let task = spawn(&h, mail_win(), intent("flag it", Phase::EndOfTurn));
+    assert_countdown(&h, task).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn other_category_counts_down_with_confirm_emptied() {
+    let driver = mail_driver();
+    let mut snap = mail();
+    snap.elements
+        .push(el(7, "AXButton", "Sign out", r(600.0, 20.0)));
+    driver.add_window(snap);
+    let h = harness_on(
+        driver,
+        decider(pick("Sign out", 0.9, "click")),
+        PilotConfig {
+            confirm: BTreeSet::new(),
+            ..PilotConfig::default()
+        },
+    );
+    let task = spawn(&h, mail_win(), intent("sign out", Phase::EndOfTurn));
+    assert_countdown(&h, task).await;
+}
+
+// -- M7
+
+#[tokio::test(start_paused = true)]
+async fn failure_after_the_commit_point_clears_the_cursor() {
+    let h = harness(pick("Reply", 0.9, "click"));
+    h.driver
+        .fail_on("click", DriverError::NotFound("window 1:2".into()));
+    let out = run(&h, &intent("click reply", Phase::EndOfTurn)).await;
+    assert!(matches!(out, StepOutcome::Failed(_)), "{out:?}");
+    let cursor = draws(&h)
+        .into_iter()
+        .find(|(_, m, _)| matches!(m, Mark::GhostCursor { .. }))
+        .unwrap()
+        .0;
+    assert!(cleared(&h).contains(&Some(cursor)));
+}
+
+// -- pause (barge-in) after the step started
+
+#[tokio::test(start_paused = true)]
+async fn pause_during_countdown_restarts_it_on_resume() {
+    let h = harness(pick("Send", 0.9, "click"));
+    let start = Instant::now();
+    let task = spawn(&h, mail_win(), intent("send it", Phase::EndOfTurn));
+    // The countdown starts after the 180 ms glide.
+    tokio::time::sleep(ms(180 + 1500)).await;
+    h.ctx.gate.pause();
+    tokio::time::sleep(ms(5000 - 1500)).await;
+    assert!(clicks(&h.driver).is_empty(), "frozen while paused");
+    h.ctx.gate.resume();
+    tokio::time::sleep(ms(2990)).await;
+    assert!(
+        clicks(&h.driver).is_empty(),
+        "the countdown restarted from 3000 ms"
+    );
+    let out = task.await.unwrap();
+    assert!(matches!(out, StepOutcome::Done { .. }), "{out:?}");
+    let t = start.elapsed();
+    assert!(
+        t >= ms(180 + 8000) && t < ms(180 + 8100),
+        "clicked at {t:?}"
+    );
+    assert_eq!(clicks(&h.driver), vec![token_of("Send")]);
+    // The confirm is shown again for the fresh countdown, on the same mark.
+    let confirm_bars: Vec<BarState> = bars(&h)
+        .into_iter()
+        .filter(|b| b.kind == BarKind::Confirm)
+        .collect();
+    assert_eq!(confirm_bars.len(), 2, "shown, then shown again on resume");
+    assert!(confirm_bars.iter().all(|b| b.countdown_ms == Some(3000)));
+    let confirm_ids: Vec<u64> = draws(&h)
+        .into_iter()
+        .filter(|(_, m, _)| matches!(m, Mark::Confirm { .. }))
+        .map(|(id, _, _)| id)
+        .collect();
+    assert_eq!(confirm_ids.len(), 2);
+    assert_eq!(confirm_ids[0], confirm_ids[1], "redrawn in place");
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_while_paused_in_countdown_cancels() {
+    let h = harness(pick("Send", 0.9, "click"));
+    let task = spawn(&h, mail_win(), intent("send it", Phase::EndOfTurn));
+    tokio::time::sleep(ms(180 + 1500)).await;
+    h.ctx.gate.pause();
+    tokio::time::sleep(ms(5000)).await;
+    h.ctx.cancel.cancel();
+    assert_eq!(task.await.unwrap(), StepOutcome::Cancelled);
+    assert!(actions(&h.driver).is_empty());
+    let ids: Vec<u64> = draws(&h).into_iter().map(|(id, _, _)| id).collect();
+    for id in ids {
+        assert!(cleared(&h).contains(&Some(id)), "mark {id} not cleared");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn pause_during_glide_holds_before_the_commit_point() {
+    let h = harness(pick("Reply", 0.9, "click"));
+    let start = Instant::now();
+    let task = spawn(&h, mail_win(), intent("click reply", Phase::EndOfTurn));
+    tokio::time::sleep(ms(100)).await;
+    h.ctx.gate.pause();
+    tokio::time::sleep(ms(1900)).await;
+    assert!(actions(&h.driver).is_empty(), "held while paused");
+    h.ctx.gate.resume();
+    let out = task.await.unwrap();
+    assert!(matches!(out, StepOutcome::Done { .. }), "{out:?}");
+    assert_eq!(start.elapsed(), ms(2000), "fires on resume");
+    assert_eq!(clicks(&h.driver), vec![token_of("Reply")]);
+}
+
+// -- Shortcut cursor label
+
+#[tokio::test(start_paused = true)]
+async fn shortcut_cursor_shows_the_keys() {
+    let h = harness(pick("Save draft", 0.9, "shortcut"));
+    let mut i = intent("new tab", Phase::EndOfTurn);
+    i.keys = Some("cmd+t".into());
+    let out = run(&h, &i).await;
+    assert!(matches!(out, StepOutcome::Done { .. }), "{out:?}");
+    let Some(Mark::GhostCursor { label, .. }) = marks(&h)
+        .into_iter()
+        .find(|m| matches!(m, Mark::GhostCursor { .. }))
+    else {
+        panic!("no cursor")
+    };
+    assert_eq!(label, "A · Pressing ⌘T");
+}
+
+// -- StepOutcome as JSON
+
+#[test]
+fn step_outcome_json_round_trips() {
+    let cases = [
+        (
+            StepOutcome::Done {
+                action: ActionKind::Click,
+                label: "Reply".into(),
+                n: 1,
+                changed: true,
+            },
+            serde_json::json!({"done": {"action": "click", "label": "Reply", "n": 1, "changed": true}}),
+        ),
+        (
+            StepOutcome::WouldDo {
+                action: ActionKind::Open,
+                label: "Notes".into(),
+                n: 2,
+            },
+            serde_json::json!({"would_do": {"action": "open", "label": "Notes", "n": 2}}),
+        ),
+        (StepOutcome::Deferred, serde_json::json!("deferred")),
+        (
+            StepOutcome::Asked { answered: false },
+            serde_json::json!({"asked": {"answered": false}}),
+        ),
+        (StepOutcome::Cancelled, serde_json::json!("cancelled")),
+        (
+            StepOutcome::Waiting("w".into()),
+            serde_json::json!({"waiting": "w"}),
+        ),
+        (
+            StepOutcome::Blocked("b".into()),
+            serde_json::json!({"blocked": "b"}),
+        ),
+        (
+            StepOutcome::NeedsForeground("n".into()),
+            serde_json::json!({"needs_foreground": "n"}),
+        ),
+        (
+            StepOutcome::Failed("f".into()),
+            serde_json::json!({"failed": "f"}),
+        ),
+    ];
+    for (out, want) in cases {
+        let v = serde_json::to_value(&out).unwrap();
+        assert_eq!(v, want, "{out:?}");
+        let back: StepOutcome = serde_json::from_value(v).unwrap();
+        assert_eq!(back, out);
+    }
 }

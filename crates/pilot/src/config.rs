@@ -46,7 +46,7 @@ pub struct PilotConfig {
     /// Bundle ids that are never captured or sent anywhere.
     pub blackout: Vec<String>,
     pub listen_mode: ListenMode,
-    /// Decide and show, but never act.
+    /// Decide, but never show or act: the step returns `WouldDo` before the ghost cursor.
     pub dry_run: bool,
     /// The picker's name, as the user sees it ("Kev isn't running").
     pub picker_name: String,

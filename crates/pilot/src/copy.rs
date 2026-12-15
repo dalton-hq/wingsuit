@@ -170,3 +170,22 @@ pub fn spoken_confirm(verb: &str, object: Option<&str>) -> String {
 pub fn footer(speech: &str, picker: &str, llm: &str) -> String {
     format!("Speech: {speech}, on device · Picker: {picker} on /v1/systemone · LLM: {llm}")
 }
+
+/// A shortcut as the Mac menus show it: `cmd+t` → `⌘T`, `ctrl+cmd+f` → `⌃⌘F`. Modifiers
+/// keep the order they were given in; the key is uppercased.
+pub fn keys_label(keys: &str) -> String {
+    let mut out = String::new();
+    for part in keys.split('+').map(str::trim).filter(|p| !p.is_empty()) {
+        match part.to_lowercase().as_str() {
+            "cmd" | "command" | "⌘" => out.push('⌘'),
+            "shift" | "⇧" => out.push('⇧'),
+            "option" | "opt" | "alt" | "⌥" => out.push('⌥'),
+            "ctrl" | "control" | "⌃" => out.push('⌃'),
+            key => out.push_str(&key.to_uppercase()),
+        }
+    }
+    if keys.ends_with("++") {
+        out.push('+');
+    }
+    out
+}

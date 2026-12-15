@@ -6,6 +6,10 @@
 //! second stale element: nothing landed, so the step asks again, and that question, like every
 //! wait before the commit point, can be stopped.
 //!
+//! A pause (barge-in, or the user taking the window back) holds the step before its commit
+//! point too: at the start, after the cursor glide, and during a confirm countdown, which then
+//! starts over in full on resume. Nothing after the commit point waits on the gate.
+//!
 //! Nothing here activates an app or moves the user's cursor: the ghost cursor is an overlay mark.
 
 use std::collections::BTreeMap;
@@ -14,13 +18,14 @@ use std::io::Write as _;
 use std::path::Path;
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::time::sleep;
 use wingsuit_decide::{DecideError, DecideInput};
 use wingsuit_eyes::candidates::{self, CandidateList};
 use wingsuit_eyes::diff::diff;
 use wingsuit_eyes::roles::short_role;
+use wingsuit_eyes::text::words;
 use wingsuit_hands::{DriverError, ElementRef};
 use wingsuit_proto::clock::now_ns;
 use wingsuit_proto::messages::{AgentState, Badge, CoreMsg, Mark};
@@ -49,7 +54,10 @@ pub struct Intent {
     pub phase: Phase,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// What a step did. As JSON it is externally tagged in snake case: `{"done": {…}}`,
+/// `{"waiting": "…"}`, `"cancelled"`; the tag is [`StepOutcome::kind`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum StepOutcome {
     /// The action landed. `changed` is whether the window visibly changed afterwards.
     Done {
@@ -103,8 +111,14 @@ const APP_OPTIONS: usize = 20;
 const MAX_BADGES: usize = 4;
 /// The fastest cursor setting: a brief flash instead of a glide.
 const FLASH_MS: u64 = 50;
-/// A scroll moves this many lines (negative scrolls down).
-const SCROLL_LINES: i32 = -5;
+/// A scroll moves this many lines: positive scrolls up, negative down (`Driver::scroll`).
+const SCROLL_LINES: i32 = 5;
+/// How far (points) a re-rendered element's centre may move and still be the same element.
+const REFIND_RADIUS: f64 = 8.0;
+/// How alike the spoken name and an app's name must be for "open X" to mean that app.
+const APP_SIMILARITY: f64 = 0.8;
+/// The mark recorded when the opt-in training log cannot be written.
+const TRAINING_LOG_ERROR: &str = "training_log.error";
 /// How often the countdown checks in.
 const COUNTDOWN_TICK: Duration = Duration::from_millis(100);
 /// The fix shown when the picker does not answer.
@@ -119,8 +133,16 @@ pub async fn run_step(ctx: &AgentCtx, win: &WindowInfo, intent: &Intent) -> Step
     let mut row = None;
     let out = step(ctx, win, intent, &mut row).await;
     if let (Some(path), Some(row)) = (&ctx.cfg.training_log, row) {
-        // Best effort: the opt-in training log never fails a step.
-        let _ = append_row(path, &row.finish(&out));
+        // The opt-in training log never fails a step, but a failed write is traced (without
+        // the row) so a user who opted in can see why nothing is collected.
+        if let Err(e) = append_row(path, &row.finish(&out)).await {
+            ctx.tracer.mark(
+                TRAINING_LOG_ERROR,
+                Some(intent.utterance),
+                Some(&ctx.name),
+                json!({"error": e}),
+            );
+        }
     }
     out
 }
@@ -161,7 +183,12 @@ async fn step(
     };
     let action = match seen {
         Seen::Apps(_) => ActionKind::Open,
-        Seen::Window { .. } => screen_action(pick.action),
+        // "Open" aimed at something in the window ("open the attachment") clicks it; only the
+        // app path launches apps.
+        Seen::Window { .. } => match screen_action(pick.action) {
+            ActionKind::Open => ActionKind::Click,
+            a => a,
+        },
     };
     let mut n = pick.element_n;
     // On the app path the action is fixed by the words, so only the element answer counts.
@@ -249,27 +276,60 @@ async fn step(
             () = sleep(Duration::from_millis(glide)) => {}
         }
 
-        // 9. Soft confirm for risky actions in a checked category.
-        if verdict == Verdict::FireAfterConfirm {
-            let cat = risk::category(&target.label, keys).unwrap_or(RiskCategory::Other);
-            if ctx.cfg.needs_confirm(cat)
-                && soft_confirm(ctx, win, intent, &target, action, cat).await
-                    == ConfirmOutcome::Cancelled
-            {
+        // 9. Soft confirm for risky actions in a checked category. A pause (barge-in, or the
+        // user taking the window back) holds the step here, before the commit point; a pause
+        // during the countdown freezes it, and it starts over in full on resume because the
+        // user's attention was elsewhere.
+        let confirm = (verdict == Verdict::FireAfterConfirm)
+            .then(|| risk::category(&target.label, keys).unwrap_or(RiskCategory::Other))
+            .filter(|cat| ctx.cfg.needs_confirm(*cat));
+        let mut confirm_id = None;
+        loop {
+            tokio::select! {
+                biased;
+                () = ctx.cancel.cancelled() => {
+                    let ids: Vec<u64> = [Some(cursor), confirm_id].into_iter().flatten().collect();
+                    return cancelled(ctx, &ids);
+                }
+                () = ctx.gate.wait() => {}
+            }
+            if let Some(cat) = confirm {
+                match soft_confirm(ctx, win, intent, &target, action, cat, &mut confirm_id).await {
+                    Confirmed::Proceed => {}
+                    Confirmed::Cancelled => return cancelled(ctx, &[cursor]),
+                    Confirmed::Paused => continue,
+                }
+            }
+            // 10. Commit point. The last cancellation (and pause) check before the driver call.
+            if ctx.cancel.is_cancelled() {
                 return cancelled(ctx, &[cursor]);
             }
+            if !ctx.gate.is_paused() {
+                break;
+            }
         }
+        // From here on the driver call is issued and allowed to finish: nothing below waits on
+        // the cancel token or the pause gate.
 
-        // 10. Commit point. The last cancellation check before the driver call.
-        if ctx.cancel.is_cancelled() {
-            return cancelled(ctx, &[cursor]);
-        }
-        // From here on the driver call is issued and allowed to finish.
+        // An app that is already running needs no launch (and is no change); a read only.
+        let was_running = match action {
+            ActionKind::Open => Some(app_running(ctx, &target.label).await),
+            _ => None,
+        };
 
         // 11–12. Act; one re-snapshot and retry on a stale element, then ask.
         let mut current = target;
         let acted = loop {
-            match act(ctx, win, intent, action, &current).await {
+            match act(
+                ctx,
+                win,
+                intent,
+                action,
+                &current,
+                was_running == Some(true),
+            )
+            .await
+            {
                 Ok(()) => break Ok(()),
                 Err(DriverError::StaleElement(_)) if stale < 2 => {
                     stale += 1;
@@ -291,7 +351,15 @@ async fn step(
         match acted {
             Ok(()) => {
                 // 13. Check what changed.
-                let changed = verify(ctx, win, intent, seen.snapshot()).await;
+                let check = match (seen.snapshot(), was_running) {
+                    (Some(before), _) => Check::Window(before),
+                    (None, Some(was_running)) => Check::App {
+                        name: &current.label,
+                        was_running,
+                    },
+                    (None, None) => Check::Nothing,
+                };
+                let changed = verify(ctx, win, intent, check).await;
                 return StepOutcome::Done {
                     action,
                     label: current.label,
@@ -312,7 +380,10 @@ async fn step(
                 show_waiting(ctx, &text);
                 return StepOutcome::NeedsForeground(text);
             }
-            Err(e) => return StepOutcome::Failed(e.to_string()),
+            Err(e) => {
+                clear(ctx, &[cursor]);
+                return StepOutcome::Failed(e.to_string());
+            }
         }
     }
 }
@@ -408,31 +479,124 @@ fn app_line(n: u32, app: &str) -> String {
     format!("{n}. {APP_ROLE} \"{app}\"")
 }
 
-/// The same element in a fresh snapshot, found by role and label.
+/// The same element in a fresh snapshot, found by role and label. Labels are not unique (a
+/// "Delete" on every row), and a stale element means the UI just re-rendered, so a match is
+/// taken only when it is the only one, or when its centre is within [`REFIND_RADIUS`] of the
+/// old centre (the nearest wins). Anything else is `None`: the step asks rather than act on
+/// another row after the commit point.
 fn refind(snap: &WindowSnapshot, old: &Target) -> Option<Target> {
-    snap.elements
+    let matches: Vec<&Element> = snap
+        .elements
         .iter()
-        .find(|e| e.role == old.role && e.label == old.label)
-        .map(|e| Target::element(old.n, snap.info.win, e))
+        .filter(|e| e.role == old.role && e.label == old.label)
+        .collect();
+    let found = match matches.as_slice() {
+        [one] => *one,
+        _ => {
+            let (ox, oy) = old.frame?.center();
+            matches
+                .into_iter()
+                .map(|e| {
+                    let (x, y) = e.frame.center();
+                    (e, (x - ox).hypot(y - oy))
+                })
+                .filter(|(_, d)| *d <= REFIND_RADIUS)
+                .min_by(|a, b| a.1.total_cmp(&b.1))?
+                .0
+        }
+    };
+    Some(Target::element(old.n, snap.info.win, found))
 }
 
-/// "open X", "launch X", "switch to X", or an `Open` hint.
-fn wants_app(intent: &Intent) -> bool {
-    if intent.hint == Some(ActionKind::Open) {
-        return true;
-    }
+/// The words after "open", "launch" or "switch to"; with only an `Open` hint, all of them.
+/// `None` when neither applies.
+fn app_words(intent: &Intent) -> Option<String> {
     let text = intent.text.trim().to_lowercase();
-    let first = text
-        .split_whitespace()
+    let mut it = text.split_whitespace();
+    let first = it
         .next()
         .unwrap_or("")
         .trim_matches(|c: char| !c.is_alphanumeric());
-    matches!(first, "open" | "launch") || text.starts_with("switch to ")
+    let rest = |n: usize| {
+        text.split_whitespace()
+            .skip(n)
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    match first {
+        "open" | "launch" => Some(rest(1)),
+        "switch" if it.next() == Some("to") => Some(rest(2)),
+        _ => (intent.hint == Some(ActionKind::Open)).then_some(text),
+    }
+}
+
+/// Whether `said` names one of `apps`: the app's words appear whole (any case), or the words
+/// as a whole are at least [`APP_SIMILARITY`] alike to its name ("safri" → Safari).
+fn names_an_app(apps: &[String], said: &str) -> bool {
+    let said = words(said);
+    let mut bare = said.clone();
+    if bare
+        .last()
+        .is_some_and(|w| matches!(w.as_str(), "app" | "application"))
+    {
+        bare.pop();
+    }
+    let bare = bare.join(" ");
+    apps.iter().any(|app| {
+        let name = words(app);
+        !name.is_empty()
+            && (said.windows(name.len()).any(|w| w == name.as_slice())
+                || similarity(&bare, &name.join(" ")) >= APP_SIMILARITY)
+    })
+}
+
+/// 1 − (edit distance ÷ the longer length), over chars. Empty text is like nothing.
+fn similarity(a: &str, b: &str) -> f64 {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let longest = a.len().max(b.len());
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.iter().enumerate() {
+        let mut cur = vec![i + 1; b.len() + 1];
+        for (j, cb) in b.iter().enumerate() {
+            let sub = prev[j] + usize::from(ca != cb);
+            cur[j + 1] = sub.min(prev[j + 1] + 1).min(cur[j] + 1);
+        }
+        prev = cur;
+    }
+    1.0 - prev[b.len()] as f64 / longest as f64
+}
+
+/// The app list for "open X": only when the words ask to open, launch or switch to something
+/// (or the hint is `Open`) and what follows names an app. "open a new tab" and "switch to the
+/// inbox" stay in the window. A failed app lookup also stays in the window.
+async fn app_list(ctx: &AgentCtx, intent: &Intent) -> Option<Vec<String>> {
+    let said = app_words(intent)?;
+    let apps = ctx.driver.list_apps().await.ok()?;
+    names_an_app(&apps, &said).then_some(apps)
+}
+
+/// Whether `app` has a window: running, as far as the pilot can tell.
+async fn app_running(ctx: &AgentCtx, app: &str) -> bool {
+    ctx.driver
+        .list_windows()
+        .await
+        .is_ok_and(|ws| ws.iter().any(|w| w.app_name.eq_ignore_ascii_case(app)))
+}
+
+/// The scroll for these words: "up" scrolls up; anything else scrolls down.
+fn scroll_lines(text: &str) -> i32 {
+    let up = text
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| w.eq_ignore_ascii_case("up"));
+    if up { SCROLL_LINES } else { -SCROLL_LINES }
 }
 
 async fn observe(ctx: &AgentCtx, win: &WindowInfo, intent: &Intent) -> Result<Seen, DriverError> {
-    if wants_app(intent) {
-        let apps = ctx.driver.list_apps().await?;
+    if let Some(apps) = app_list(ctx, intent).await {
         let span = ctx.tracer.start(names::CANDIDATES);
         let ranked = candidates::app_candidates(&apps, &intent.text, APP_OPTIONS);
         span.utterance(intent.utterance)
@@ -640,6 +804,11 @@ fn show_cursor(
     action: ActionKind,
 ) -> u64 {
     let (x, y) = target.frame.map_or_else(|| bar_point(win), |f| f.center());
+    // A shortcut shows the keys it presses ("⌘T"), not the element it was aimed at.
+    let shown = match (action, intent.keys.as_deref()) {
+        (ActionKind::Shortcut, Some(keys)) => copy::keys_label(keys),
+        _ => target.label.clone(),
+    };
     let id = ctx.ids.next();
     ctx.ui.send(CoreMsg::OverlayDraw {
         id,
@@ -647,7 +816,7 @@ fn show_cursor(
             agent: ctx.name.clone(),
             x,
             y,
-            label: format!("{} · {}", ctx.name, copy::step_text(action, &target.label)),
+            label: format!("{} · {}", ctx.name, copy::step_text(action, &shown)),
             state: AgentState::Working,
         },
         ttl_ms: Some(ctx.cfg.mark_ttl_ms),
@@ -706,7 +875,17 @@ fn confirm_words(
     (verb.to_string(), (!object.is_empty()).then_some(object))
 }
 
-/// Confirm mark, confirm bar, optional speech, then the countdown on a child token.
+/// How a soft confirm ended.
+enum Confirmed {
+    Proceed,
+    Cancelled,
+    /// The gate paused mid-countdown. The mark stays up (its id is kept) for the restart.
+    Paused,
+}
+
+/// Confirm mark, confirm bar, optional speech, then the countdown on a child token. `mark` is
+/// the confirm mark's id, kept across a pause so the restart redraws it in place; the speech
+/// is said once.
 async fn soft_confirm(
     ctx: &AgentCtx,
     win: &WindowInfo,
@@ -714,7 +893,8 @@ async fn soft_confirm(
     target: &Target,
     action: ActionKind,
     cat: RiskCategory,
-) -> ConfirmOutcome {
+    mark: &mut Option<u64>,
+) -> Confirmed {
     let (verb, object) = confirm_words(cat, action, &target.label, &intent.text);
     let ms = ctx.cfg.countdown_ms;
     let title = copy::confirm_title(&verb, object.as_deref(), ms);
@@ -727,7 +907,8 @@ async fn soft_confirm(
             h: 0.0,
         }
     });
-    let id = ctx.ids.next();
+    let first = mark.is_none();
+    let id = *mark.get_or_insert_with(|| ctx.ids.next());
     ctx.ui.send(CoreMsg::OverlayDraw {
         id,
         mark: Mark::Confirm {
@@ -746,30 +927,40 @@ async fn soft_confirm(
         Some(&ctx.name),
         json!({"category": cat, "label": target.label, "countdown_ms": ms}),
     );
-    if ctx.cfg.speak_confirms {
+    if ctx.cfg.speak_confirms && first {
         ctx.ui.send(CoreMsg::Speak {
             text: copy::spoken_confirm(&verb, object.as_deref()),
         });
     }
-    let out = countdown(
-        Duration::from_millis(u64::from(ms)),
-        COUNTDOWN_TICK,
-        ctx.cancel.child_token(),
-        |_| {},
-    )
-    .await;
+    // A pause wins a tie with the countdown's end: the action never lands while paused.
+    let out = tokio::select! {
+        biased;
+        () = ctx.gate.wait_paused() => return Confirmed::Paused,
+        out = countdown(
+            Duration::from_millis(u64::from(ms)),
+            COUNTDOWN_TICK,
+            ctx.cancel.child_token(),
+            |_| {},
+        ) => out,
+    };
     clear(ctx, &[id]);
-    out
+    match out {
+        ConfirmOutcome::Proceed => Confirmed::Proceed,
+        ConfirmOutcome::Cancelled => Confirmed::Cancelled,
+    }
 }
 
 // ---------------------------------------------------------------- act and check
 
+/// Issues the driver call. `running` (Open only) skips the launch of an app that is already
+/// running: `open_app` never activates anything, so there is nothing left to do.
 async fn act(
     ctx: &AgentCtx,
     win: &WindowInfo,
     intent: &Intent,
     action: ActionKind,
     target: &Target,
+    running: bool,
 ) -> Result<(), DriverError> {
     let mut span = ctx
         .tracer
@@ -782,7 +973,11 @@ async fn act(
         .attr("agent", json!(ctx.name));
     let s = ctx.session.as_str();
     let d = &ctx.driver;
+    if running {
+        span = span.attr("already_running", json!(true));
+    }
     let res = match (action, &target.element) {
+        (ActionKind::Open, _) if running => Ok(None),
         (ActionKind::Open, _) => d.open_app(s, &target.label).await.map(|_| None),
         (ActionKind::Shortcut, _) => match intent.keys.as_deref() {
             Some(keys) => d.press_keys(s, win.win, keys).await.map(Some),
@@ -794,7 +989,9 @@ async fn act(
             Some(text) => d.type_text(s, el, text).await.map(Some),
             None => d.click(s, el).await.map(Some),
         },
-        (ActionKind::Scroll, Some(el)) => d.scroll(s, el, SCROLL_LINES).await.map(Some),
+        (ActionKind::Scroll, Some(el)) => {
+            d.scroll(s, el, scroll_lines(&intent.text)).await.map(Some)
+        }
         _ => Err(DriverError::NotFound(format!(
             "no {} target",
             action_verb(action)
@@ -822,25 +1019,35 @@ async fn act(
     res
 }
 
-/// Re-snapshots and reports whether anything meaningful changed. Opening an app takes no
-/// snapshot: `open_app` returning its window is the check.
-async fn verify(
-    ctx: &AgentCtx,
-    win: &WindowInfo,
-    intent: &Intent,
-    before: Option<&WindowSnapshot>,
-) -> bool {
+/// What the check after an action compares.
+enum Check<'a> {
+    /// The window before the action: re-snapshot and diff.
+    Window(&'a WindowSnapshot),
+    /// An app open: changed only if it runs now and did not before.
+    App {
+        name: &'a str,
+        was_running: bool,
+    },
+    Nothing,
+}
+
+/// Reports whether anything meaningful changed.
+async fn verify(ctx: &AgentCtx, win: &WindowInfo, intent: &Intent, check: Check<'_>) -> bool {
     let span = ctx
         .tracer
         .start(names::VERIFY)
         .utterance(intent.utterance)
         .agent(&ctx.name);
-    let changed = match before {
-        Some(before) => match snapshot(ctx, win.win, intent).await {
+    let changed = match check {
+        Check::Window(before) => match snapshot(ctx, win.win, intent).await {
             Ok(after) => diff(before, &after).is_meaningful(),
             Err(_) => false,
         },
-        None => true,
+        Check::App {
+            was_running: true, ..
+        } => false,
+        Check::App { name, .. } => app_running(ctx, name).await,
+        Check::Nothing => false,
     };
     span.attr("changed", json!(changed)).end();
     changed
@@ -918,12 +1125,20 @@ impl Row {
     }
 }
 
-fn append_row(path: &Path, row: &RowOut<'_>) -> std::io::Result<()> {
-    let mut line = serde_json::to_string(row)?;
+/// Appends the row as one JSON line, off the async worker so a slow volume never stalls the
+/// agent. The error text never holds the row.
+async fn append_row(path: &Path, row: &RowOut<'_>) -> Result<(), String> {
+    let mut line = serde_json::to_string(row).map_err(|e| e.to_string())?;
     line.push('\n');
-    OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?
-        .write_all(line.as_bytes())
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?
+            .write_all(line.as_bytes())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
 }
