@@ -93,7 +93,7 @@ async fn the_doctor_checks_voxtral_only_when_it_is_the_engine() {
         "voxtral",
         "right after the speech models: {ids:?}"
     );
-    // The model is missing whatever is on PATH, so this is a warning here.
+    // Nothing is installed in the temp models dir, so this is a warning here.
     let c = find(&report, "voxtral").unwrap();
     assert!(c.is_warning(), "{c:?}");
     assert!(report.render().contains("voxtral"));
