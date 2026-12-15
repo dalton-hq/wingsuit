@@ -40,9 +40,11 @@ pub const PROMPT: &str = include_str!("prompts/compose.md");
 pub const WRITING: &str = "Writing";
 /// On the bar when composing failed twice.
 pub const COMPOSE_FAILED: &str = "I couldn't write that. Say it yourself or try again.";
-/// Phrases that ask for composed text (pinned).
-const PHRASES: [&str; 7] = [
+/// Phrases that ask for composed text (pinned), as whole words. "an" reads as "a", so "write a"
+/// is in "write an email" and "write me a" in "write me an intro".
+const PHRASES: [&str; 8] = [
     "write a",
+    "write me a",
     "draft",
     "compose",
     "reply with",
@@ -55,8 +57,10 @@ const MAX_TOKENS: u32 = 2048;
 /// Deltas that may queue before the model waits for the typing.
 const DELTAS: usize = 64;
 
-/// Whether a command asks for composed text: it holds one of the compose phrases and no quote
-/// marker (with a marker, the user's own words follow and are typed as said).
+/// Whether a command asks for composed text: it contains one of the compose phrases and no
+/// quote marker (with a marker, the user's own words follow and are typed as said). Both are
+/// matched as whole words, with "an" read as "a": "write an apology" contains "write a", but
+/// "click Drafts" does not contain "draft".
 pub fn is_compose(command: &str) -> bool {
     let words: Vec<String> = command
         .split_whitespace()
@@ -68,7 +72,14 @@ pub fn is_compose(command: &str) -> bool {
         .collect();
     let padded = format!(" {} ", words.join(" "));
     let has = |phrase: &&str| padded.contains(&format!(" {phrase} "));
-    PHRASES.iter().any(has) && !QUOTE_MARKERS.iter().any(has)
+    // "an" is "a" for the phrases ("write an email"); the markers are matched as said.
+    let articles: Vec<&str> = words
+        .iter()
+        .map(|w| if w == "an" { "a" } else { w.as_str() })
+        .collect();
+    let plain = format!(" {} ", articles.join(" "));
+    let contains = |phrase: &&str| plain.contains(&format!(" {phrase} "));
+    PHRASES.iter().any(contains) && !QUOTE_MARKERS.iter().any(has)
 }
 
 /// Whether composed text may go into an element: a text field, area or search field, never a

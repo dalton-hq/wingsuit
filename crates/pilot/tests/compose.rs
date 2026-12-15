@@ -70,6 +70,13 @@ fn is_compose_rules() {
         "write a reply",
         "leave a note about the deadline",
         "Write A short thank-you",
+        // T36 Important 1: the phrase is contained, not a whole word.
+        "write an email to Sam about Friday",
+        "write an apology to Dana",
+        "write me a short bio",
+        "write me an intro for the talk",
+        "draft an answer to the landlord",
+        "write a reply",
     ] {
         assert!(is_compose(yes), "{yes}");
     }
@@ -83,6 +90,14 @@ fn is_compose_rules() {
         "type hello",
         "open notes",
         "rewrite",
+        "rewrite all of it",
+        // A phrase is whole words: Mail's Drafts mailbox is no compose request.
+        "click drafts",
+        "open the composer",
+        "write about it later",
+        // A quote marker still wins: the user's own words follow.
+        "write an email saying I'm late",
+        "write me a note that says hi",
     ] {
         assert!(!is_compose(no), "{no}");
     }
