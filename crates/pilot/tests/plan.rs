@@ -398,7 +398,8 @@ fn a_secret_no_rule_takes_out_is_held() {
         "use hunter2 as the password, hmm, the other one",
         "click continue with hunter2 as the PIN",
         "set the password field to",
-        "set my new password to hunter2",
+        // Round 3 held "set my new password to hunter2"; round 4 takes it (verb "set").
+        "tap the password field hunter2",
     ] {
         let tasks = split(&segment(said));
         assert!(
@@ -465,4 +466,124 @@ fn pin_is_a_secret_only_as_the_noun() {
     // A one-task request with "pin" as a verb still goes to the LLM split.
     let said = "save the note and pin this tab before you close the others";
     assert!(needs_llm_split(&[task(said, None, None)], said), "{said}");
+}
+
+// ---------------------------------------------------------------- fix round 4: by the noun
+
+/// Fix round 4, Important 1: a value said right after a secret noun ([det] noun [field words]
+/// [to|is|as|:|=|with] VALUE) is taken out whenever the request has a verb of entering or
+/// changing, wherever that verb is. The text left only names the field, and trailing
+/// politeness and punctuation are no part of the value (Minor 1).
+#[test]
+fn a_value_said_right_after_a_secret_noun_is_taken_out() {
+    let cases = [
+        ("set password hunter2", "password", "hunter2"),
+        ("set the password hunter2", "password", "hunter2"),
+        ("fill the password hunter2", "password", "hunter2"),
+        ("update my PIN 4321", "PIN", "4321"),
+        ("type into the PIN field 4321", "PIN", "4321"),
+        ("set the password to hunter2, please", "password", "hunter2"),
+        (
+            "set the password to hunter2. Thanks!",
+            "password",
+            "hunter2",
+        ),
+        ("change my passcode to 9876 thank you", "passcode", "9876"),
+        ("set my new password to hunter2", "password", "hunter2"),
+        ("paste the password hunter2", "password", "hunter2"),
+        ("use password hunter2", "password", "hunter2"),
+        (
+            "write the passphrase open sesame",
+            "passphrase",
+            "open sesame",
+        ),
+        ("put the password input hunter2", "password", "hunter2"),
+        ("input the OTP 554433", "OTP", "554433"),
+        (
+            "enter the verification code 8812",
+            "verification code",
+            "8812",
+        ),
+        ("change the one-time code to 1122", "one-time code", "1122"),
+        ("enter the one time code 1122", "one time code", "1122"),
+        ("enter the 2FA code 3344", "2FA code", "3344"),
+        ("fill in the CVC box with 999", "CVC", "999"),
+        ("set the SSN: 123-45-6789", "SSN", "123-45-6789"),
+        ("set the password = hunter2", "password", "hunter2"),
+        ("can you set the password hunter2", "password", "hunter2"),
+        ("please set the password hunter2", "password", "hunter2"),
+    ];
+    for (said, noun, value) in cases {
+        let tasks = split(&segment(said));
+        assert_eq!(
+            tasks,
+            vec![secret(
+                &format!("type into the {noun} field"),
+                Some(value),
+                Secret::Taken
+            )],
+            "{said}"
+        );
+    }
+}
+
+/// Fix round 4, Important 1: words after a secret noun in a request with no verb of entering
+/// or changing are held, and so is a value no rule can read. Nothing is typed, and the text
+/// left holds no part of the words.
+#[test]
+fn a_value_after_a_secret_noun_with_no_entering_verb_is_held() {
+    for (said, words) in [
+        ("log in with my password hunter2", "hunter2"),
+        ("the security code for this card is 123", "123"),
+        ("click the CVV 456", "456"),
+        // No value at all: a statement about the field, never typed into it.
+        ("the password is wrong", "wrong"),
+        // A preposition after an entering verb: the value can't be told from the words.
+        ("enter the password for my bank", "bank"),
+        ("set the password to please", "please"),
+    ] {
+        let tasks = split(&segment(said));
+        assert_eq!(tasks.len(), 1, "{said}: {tasks:?}");
+        assert_eq!(tasks[0].secret, Secret::Held, "{said}: {tasks:?}");
+        assert_eq!(tasks[0].dictation, None, "{said}");
+        assert!(!format!("{tasks:?}").contains(words), "{said}: {tasks:?}");
+    }
+}
+
+/// Fix round 4: the false positives stay safe. A secret noun followed by words that are no
+/// value (a connector, "reveal", a compound like "password manager", a place) runs as said,
+/// and nothing is typed into a secret field.
+#[test]
+fn words_after_a_secret_noun_that_are_no_value_run_as_said() {
+    for said in [
+        "click the password field to reveal it",
+        "open the password manager",
+        "click the password field in the login form",
+        "show the password reset page",
+        "I forgot my password and need a reset",
+    ] {
+        let tasks = split(&segment(said));
+        assert_eq!(tasks.len(), 1, "{said}: {tasks:?}");
+        assert_eq!(tasks[0].secret, Secret::None, "{said}: {tasks:?}");
+        assert_eq!(tasks[0].text, said, "{said}");
+    }
+}
+
+/// Fix round 4: the new secret nouns are secret nouns everywhere (the step, the LLM split).
+#[test]
+fn the_secret_nouns_include_codes_and_ids() {
+    for yes in [
+        "the verification code",
+        "my one-time code",
+        "the one time code",
+        "the OTP",
+        "the 2FA code",
+        "my SSN",
+        "the CVC",
+    ] {
+        assert!(names_secret(yes), "{yes}");
+    }
+    for no in ["the code", "one time only", "verification", "2FA"] {
+        assert!(!names_secret(no), "{no}");
+    }
 }

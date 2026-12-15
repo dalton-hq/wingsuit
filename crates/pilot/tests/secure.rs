@@ -579,6 +579,14 @@ async fn a_secret_inside_a_command_reaches_nothing_but_its_field() {
         ("fill in the security code 123 then click pay", CODE, "m:10"),
         ("type hunter2 into the password field", SECRET, "m:6"),
         ("my passcode is 4321", PIN, "m:11"),
+        // Fix round 4, Important 1: a value said right after the noun, by any entering verb.
+        ("set password hunter2", SECRET, "m:6"),
+        ("set the password hunter2", SECRET, "m:6"),
+        ("fill the password hunter2", SECRET, "m:6"),
+        ("update my PIN 4321", PIN, "m:9"),
+        ("type into the PIN field 4321", PIN, "m:9"),
+        // Minor 1: trailing politeness is no part of the value.
+        ("set the password to hunter2, please", SECRET, "m:6"),
     ] {
         for unsure in [false, true] {
             let decider = if unsure {
@@ -768,7 +776,9 @@ async fn a_how_to_question_whose_quick_failed_types_nothing() {
 /// names, and no request holds the words.
 #[tokio::test(start_paused = true)]
 async fn a_held_secret_never_fires_mid_sentence() {
-    let said = "set my new password to hunter2";
+    // No verb of entering: held. (Round 3 used "set my new password to hunter2", which round 4
+    // takes out by the verb "set".)
+    let said = "log in with my password hunter2";
     let s = form_pilot(
         picker(&[rule("password", "Password", "click")]),
         PilotConfig::default(),
