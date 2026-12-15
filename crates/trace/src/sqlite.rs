@@ -4,8 +4,9 @@ use crate::TraceError;
 use crate::span::{Span, SpanSink};
 use rusqlite::{Connection, params};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 const SCHEMA: &str = "
@@ -27,10 +28,37 @@ enum Msg {
     Shutdown,
 }
 
+/// Write failures, shared between the sink and its writer thread.
+#[derive(Default)]
+struct Stats {
+    dropped: AtomicU64,
+    last_error: Mutex<Option<String>>,
+}
+
+impl Stats {
+    /// Count `n` lost spans and keep the error. The first failure is logged.
+    fn fail(&self, n: u64, err: impl std::fmt::Display) {
+        if n == 0 {
+            return;
+        }
+        let before = self.dropped.fetch_add(n, Ordering::Relaxed);
+        let msg = err.to_string();
+        if before == 0 {
+            eprintln!("wingsuit-trace: dropping spans, sqlite write failed: {msg}");
+        }
+        *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
+    }
+}
+
 /// Writes spans to SQLite from a background thread. `record` never blocks on I/O.
+///
+/// Tracing never fails the pipeline: a span that cannot be written is dropped,
+/// but never silently. It is counted in [`SqliteSink::dropped`], the error is
+/// kept in [`SqliteSink::last_error`], and the first failure is logged to stderr.
 pub struct SqliteSink {
     tx: Mutex<Sender<Msg>>,
     handle: Mutex<Option<JoinHandle<()>>>,
+    stats: Arc<Stats>,
 }
 
 impl SqliteSink {
@@ -40,16 +68,33 @@ impl SqliteSink {
         let _: String = conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
         conn.execute_batch(SCHEMA)?;
         let (tx, rx) = channel::<Msg>();
+        let stats = Arc::new(Stats::default());
+        let writer_stats = stats.clone();
         let handle = std::thread::Builder::new()
             .name("wingsuit-trace-sqlite".into())
-            .spawn(move || writer_loop(conn, rx))
+            .spawn(move || writer_loop(conn, rx, &writer_stats))
             .map_err(|e| {
                 TraceError::Sqlite(rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
             })?;
         Ok(Self {
             tx: Mutex::new(tx),
             handle: Mutex::new(Some(handle)),
+            stats,
         })
+    }
+
+    /// Spans recorded but never written (write errors or a dead writer).
+    pub fn dropped(&self) -> u64 {
+        self.stats.dropped.load(Ordering::Relaxed)
+    }
+
+    /// The most recent write error, if any span was dropped.
+    pub fn last_error(&self) -> Option<String> {
+        self.stats
+            .last_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn send(&self, msg: Msg) -> bool {
@@ -61,19 +106,31 @@ impl SqliteSink {
     }
 }
 
-fn writer_loop(mut conn: Connection, rx: std::sync::mpsc::Receiver<Msg>) {
+fn writer_loop(mut conn: Connection, rx: std::sync::mpsc::Receiver<Msg>, stats: &Stats) {
     loop {
         let Ok(first) = rx.recv() else { return };
         let mut batch = vec![first];
         batch.extend(rx.try_iter());
+        let spans = batch.iter().filter(|m| matches!(m, Msg::Span(_))).count() as u64;
 
-        if let Ok(tx) = conn.transaction() {
-            for msg in &batch {
-                if let Msg::Span(s) = msg {
-                    let _ = insert(&tx, s);
+        if spans > 0 {
+            match conn.transaction() {
+                Ok(tx) => {
+                    let mut written = 0;
+                    for msg in &batch {
+                        if let Msg::Span(s) = msg {
+                            match insert(&tx, s) {
+                                Ok(()) => written += 1,
+                                Err(e) => stats.fail(1, e),
+                            }
+                        }
+                    }
+                    if let Err(e) = tx.commit() {
+                        stats.fail(written, e);
+                    }
                 }
+                Err(e) => stats.fail(spans, e),
             }
-            let _ = tx.commit();
         }
 
         let mut shutdown = false;
@@ -111,7 +168,9 @@ fn insert(conn: &Connection, s: &Span) -> rusqlite::Result<()> {
 
 impl SpanSink for SqliteSink {
     fn record(&self, span: Span) {
-        self.send(Msg::Span(span));
+        if !self.send(Msg::Span(span)) {
+            self.stats.fail(1, "writer thread is gone");
+        }
     }
 
     fn flush(&self) {

@@ -20,7 +20,8 @@ pub struct Span {
 /// Destination for finished spans.
 pub trait SpanSink: Send + Sync {
     fn record(&self, span: Span);
-    /// Block until everything recorded so far is durable.
+    /// Block until everything recorded so far has been written, or counted as
+    /// dropped by sinks that report write failures (see `SqliteSink::dropped`).
     fn flush(&self) {}
 }
 

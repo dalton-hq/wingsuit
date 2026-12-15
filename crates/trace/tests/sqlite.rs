@@ -54,3 +54,26 @@ fn open_bad_path_errors() {
     let path = dir.path().join("no/such/dir/t.db");
     assert!(SqliteSink::open(&path).is_err());
 }
+
+#[test]
+fn write_failures_are_counted_not_hidden() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.db");
+    let sink = SqliteSink::open(&path).unwrap();
+    assert_eq!(sink.dropped(), 0);
+    assert_eq!(sink.last_error(), None);
+
+    // Break the store underneath the writer: inserts now fail.
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("DROP TABLE spans;")
+        .unwrap();
+
+    sink.record(span("r", "a", 1, 2, None));
+    sink.record(span("r", "b", 3, 4, None));
+    sink.flush();
+
+    assert_eq!(sink.dropped(), 2);
+    let err = sink.last_error().expect("an error is kept");
+    assert!(err.contains("spans"), "error names the problem: {err}");
+}
