@@ -1170,8 +1170,9 @@ async fn background_unsupported_needs_foreground() {
         1,
         "never retried in the foreground"
     );
-    let bar = bars(&h).last().cloned().unwrap();
-    assert_eq!(bar.text, copy::borrow("Mail"));
+    // The step never asks itself: the pilot does, once the agent is not paused (review 38,
+    // Critical 2).
+    assert!(bars(&h).iter().all(|b| b.text != copy::borrow("Mail")));
 }
 
 #[tokio::test(start_paused = true)]

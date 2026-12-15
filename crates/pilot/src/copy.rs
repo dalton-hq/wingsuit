@@ -243,6 +243,11 @@ pub fn borrow(app: &str) -> String {
     format!("{app}{BORROW_TAIL}")
 }
 
+/// The app refused the borrowed retry too: "Mail didn't take it, even in front."
+pub fn still_refused(app: &str) -> String {
+    format!("{app} didn't take it, even in front.")
+}
+
 /// `text` is a [`borrow`] ask.
 pub fn is_borrow(text: &str) -> bool {
     text.ends_with(BORROW_TAIL)

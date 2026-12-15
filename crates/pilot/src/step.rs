@@ -911,9 +911,8 @@ async fn attempt(
             }
             Err(DriverError::BackgroundUnsupported(_)) => {
                 clear(ctx, &[cursor]);
-                let text = copy::borrow(&win.app_name);
-                show_waiting(ctx, &text);
-                return StepOutcome::NeedsForeground(text);
+                // The pilot asks to borrow the screen, once the agent is not paused.
+                return StepOutcome::NeedsForeground(copy::borrow(&win.app_name));
             }
             Err(e) => {
                 clear(ctx, &[cursor]);

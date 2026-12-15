@@ -1137,3 +1137,157 @@ async fn a_grouped_task_of_another_agent_runs_in_its_app() {
         .unwrap();
     assert_eq!(b.app, "Numbers");
 }
+
+// ---------------------------------------------------------------- review 38: borrow
+
+fn ask_shown(p: &P, app: &str) -> usize {
+    let text = copy::borrow(app);
+    bars_of(p).iter().filter(|b| b.text == text).count()
+}
+
+/// Critical 2, the takeover case: the user's hand in A's window while A's background click is
+/// in flight pauses A. The ask is not shown while A is paused, and the Resume tap on the
+/// paused bar only resumes A. Only a yes to the ask, once shown, lends the screen.
+#[tokio::test(start_paused = true)]
+async fn a_resume_for_a_takeover_pause_is_never_a_borrow_yes() {
+    let fake = driver();
+    fake.needs_foreground("click");
+    fake.set_latency_for("click", ms(500));
+    let p = harness_cfg(fake, fast());
+    type_in(&p, "click flag").await;
+    until(|| clicked_labels(&p).len() == 1).await;
+    activity(&p, MAIL, ActivityKind::MouseDown).await;
+    until(|| agent_state(&p, "A") == Some(AgentState::Paused)).await;
+    tokio::time::sleep(ms(1000)).await;
+    assert_eq!(ask_shown(&p, "Mail"), 0, "never asked while paused");
+    send(&p, PilotEvent::Resume { agent: "A".into() }).await;
+    until(|| ask_shown(&p, "Mail") == 1).await;
+    tokio::time::sleep(ms(1000)).await;
+    assert!(
+        foreground_calls(&p.fake).is_empty(),
+        "the Resume was for the pause, not a yes"
+    );
+    // Now a tap on the shown ask is the yes.
+    send(&p, PilotEvent::Resume { agent: "A".into() }).await;
+    idle(&p).await;
+    assert_eq!(foreground_calls(&p.fake), vec![true, false]);
+}
+
+/// Critical 2, the barge-in case: the user talks over A while its click is in flight, then
+/// says "keep going". That lifts the pause as usual; it is not a yes to an ask never shown.
+#[tokio::test(start_paused = true)]
+async fn keep_going_after_a_barge_in_is_never_a_borrow_yes() {
+    let fake = driver();
+    fake.needs_foreground("click");
+    fake.set_latency_for("click", ms(500));
+    let p = harness_cfg(fake, fast());
+    type_in(&p, "click flag").await;
+    until(|| clicked_labels(&p).len() == 1).await;
+    send(&p, PilotEvent::BargeIn { t_ns: now_ns() }).await;
+    tokio::time::sleep(ms(1000)).await;
+    assert_eq!(ask_shown(&p, "Mail"), 0);
+    type_in(&p, "keep going").await;
+    until(|| ask_shown(&p, "Mail") == 1).await;
+    tokio::time::sleep(ms(1000)).await;
+    assert!(foreground_calls(&p.fake).is_empty());
+    assert_ne!(
+        agent_state(&p, "A"),
+        Some(AgentState::Paused),
+        "the pause lifted"
+    );
+    type_in(&p, "yes").await;
+    idle(&p).await;
+    assert_eq!(foreground_calls(&p.fake), vec![true, false]);
+}
+
+/// Minor 2: a double yes (a tap and a "yes") approves one borrow, never the next one.
+#[tokio::test(start_paused = true)]
+async fn a_double_yes_does_not_approve_the_next_borrow() {
+    let fake = driver();
+    fake.needs_foreground("click");
+    let p = harness_cfg(fake, fast());
+    type_in(&p, "click flag, then reply to dana").await;
+    until(|| ask_shown(&p, "Mail") == 1).await;
+    send(&p, PilotEvent::Resume { agent: "A".into() }).await;
+    type_in(&p, "yes").await;
+    until(|| ask_shown(&p, "Mail") == 2).await;
+    tokio::time::sleep(ms(2000)).await;
+    assert_eq!(
+        foreground_calls(&p.fake),
+        vec![true, false],
+        "the second ask waits for its own yes"
+    );
+    assert_eq!(clicked_labels(&p), vec!["Flag", "Flag", "Reply"]);
+    send(
+        &p,
+        PilotEvent::Hotkey {
+            action: HotkeyAction::EscEsc,
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    idle(&p).await;
+    assert_eq!(foreground_calls(&p.fake), vec![true, false]);
+}
+
+/// Minor 4: a borrowed retry the app refuses again ends plainly, and the agent is not left
+/// listed as asking: a later "keep going" is not swallowed.
+#[tokio::test(start_paused = true)]
+async fn a_refused_retry_leaves_no_ask_behind() {
+    let fake = driver();
+    let refused = || wingsuit_hands::DriverError::BackgroundUnsupported("click".into());
+    fake.fail_on("click", refused());
+    fake.fail_on("click", refused());
+    let p = harness_cfg(fake, fast());
+    type_in(&p, "click flag").await;
+    until(|| ask_shown(&p, "Mail") == 1).await;
+    type_in(&p, "yes").await;
+    idle(&p).await;
+    assert_eq!(foreground_calls(&p.fake), vec![true, false]);
+    assert_eq!(ask_shown(&p, "Mail"), 1, "asked once, never again unasked");
+    let want = StepOutcome::Failed(copy::still_refused("Mail"));
+    assert_eq!(
+        copy::still_refused("Mail"),
+        "Mail didn't take it, even in front."
+    );
+    assert!(
+        status(&p).outcomes.iter().any(|(_, o)| *o == want),
+        "{:?}",
+        status(&p).outcomes
+    );
+    let before = bars_of(&p).len();
+    type_in(&p, "keep going").await;
+    idle(&p).await;
+    let after = bars_of(&p);
+    assert!(after.len() > before, "the words were not swallowed");
+    assert_eq!(after.last().unwrap().kind, BarKind::Idle);
+}
+
+/// Minor 8: the ask is a bar the shell draws with a Resume button: the paused shape, with the
+/// ask's own words and the asking agent's dot.
+#[tokio::test(start_paused = true)]
+async fn the_borrow_ask_has_a_resume_button() {
+    let fake = driver();
+    fake.needs_foreground("click");
+    let p = harness_cfg(fake, fast());
+    type_in(&p, "click flag").await;
+    until(|| ask_shown(&p, "Mail") == 1).await;
+    let ask = bars_of(&p)
+        .into_iter()
+        .find(|b| b.text == copy::borrow("Mail"))
+        .unwrap();
+    assert_eq!(ask.kind, BarKind::Paused);
+    assert_eq!(
+        ask.button,
+        Some(wingsuit_proto::messages::BarButton::Resume)
+    );
+    let dots: Vec<(&str, AgentState)> = ask
+        .agents
+        .iter()
+        .map(|d| (d.agent.as_str(), d.state))
+        .collect();
+    assert_eq!(dots, vec![("A", AgentState::Paused)]);
+    send(&p, PilotEvent::Resume { agent: "A".into() }).await;
+    idle(&p).await;
+    assert_eq!(foreground_calls(&p.fake), vec![true, false]);
+}

@@ -392,6 +392,14 @@ impl AgentManager {
         was
     }
 
+    /// Agent `name` waits at its gate: held by the user's hand, or paused by a barge-in.
+    pub fn is_paused(&self, name: &str) -> bool {
+        lock(&self.inner)
+            .live
+            .iter()
+            .any(|l| l.name == name && !l.cancel.is_cancelled() && (l.held || l.gate.is_paused()))
+    }
+
     pub fn is_held(&self, name: &str) -> bool {
         lock(&self.inner)
             .live

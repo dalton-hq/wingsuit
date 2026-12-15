@@ -643,8 +643,6 @@ struct AgentUi {
     name: String,
     cancel: CancellationToken,
     gate: PauseGate,
-    /// Someone answers this agent (not a probe).
-    listens: bool,
     /// The step line being worked on. `None` for probes, which show a line only once they land.
     line: Mutex<Option<LineRef>>,
     group: Mutex<Option<Arc<Group>>>,
@@ -657,19 +655,12 @@ struct AgentUi {
 }
 
 impl AgentUi {
-    fn new(
-        shared: Arc<Shared>,
-        name: &str,
-        cancel: CancellationToken,
-        gate: PauseGate,
-        listens: bool,
-    ) -> Self {
+    fn new(shared: Arc<Shared>, name: &str, cancel: CancellationToken, gate: PauseGate) -> Self {
         Self {
             shared,
             name: name.to_string(),
             cancel,
             gate,
-            listens,
             line: Mutex::new(None),
             group: Mutex::new(None),
             cursor: Mutex::new(None),
@@ -768,7 +759,11 @@ impl AgentUi {
                     self.summary(group);
                     true
                 }
-                BarKind::Waiting => {
+                // A question, or the ask to borrow the screen (the paused shape, for its Resume
+                // button).
+                BarKind::Waiting | BarKind::Paused
+                    if bar.kind == BarKind::Waiting || copy::is_borrow(&bar.text) =>
+                {
                     let doing = copy::WAITING_FOR_YOU.to_string();
                     group.set(&self.name, Some(doing), Some(AgentState::Waiting));
                     *lock(&self.asked) = Some(bar.clone());
@@ -837,14 +832,6 @@ impl UiOut for AgentUi {
                 if self.cancel.is_cancelled() {
                     return;
                 }
-                // From the moment the ask is up, a yes (or a new request's no) is this
-                // agent's, before the step has even returned (`Turn::borrow`).
-                if self.listens && copy::is_borrow(&bar.text) {
-                    let mut borrowing = lock(&self.shared.borrowing);
-                    if !borrowing.contains(&self.name) {
-                        borrowing.push(self.name.clone());
-                    }
-                }
                 if group.is_none() {
                     *lock(&self.shared.last_bar) = Some(bar.clone());
                 }
@@ -910,7 +897,6 @@ fn seat(
         name,
         cancel.clone(),
         reg.gate.clone(),
-        listens,
     ));
     ctx.ui = ui.clone() as Arc<dyn UiOut>;
     ctx.session = session_of(name);
@@ -1464,9 +1450,9 @@ impl Controller {
             return false;
         }
         if text.is_empty() || is_resume(&text) {
-            // A yes to an agent that asked to borrow the screen.
-            let borrower = lock(&self.shared.borrowing).first().cloned();
-            if let Some(agent) = borrower.filter(|_| is_resume(&text)) {
+            // A yes to the ask to borrow the screen on the bar now. A resume word meant for a
+            // pause is never one: an agent that is paused has no ask up.
+            if let Some(agent) = self.shown_borrower().filter(|_| is_resume(&text)) {
                 self.to_agent(&agent, AgentInput::Yes);
                 return false;
             }
@@ -1507,7 +1493,7 @@ impl Controller {
             self.shared.new_request(&text);
         }
         // A new request is a no to borrowing the screen.
-        let borrowers = lock(&self.shared.borrowing).clone();
+        let borrowers = std::mem::take(&mut *lock(&self.shared.borrowing));
         for agent in borrowers {
             self.to_agent(&agent, AgentInput::Skip);
         }
@@ -1629,10 +1615,11 @@ impl Controller {
         }
     }
 
-    /// Resume tapped for one agent: a yes when it asked to borrow the screen; otherwise it
-    /// goes on after the user's hand in its window, or after a barge-in.
+    /// Resume tapped for one agent: a yes when its ask to borrow the screen is the one on the
+    /// bar; otherwise it goes on after the user's hand in its window, or after a barge-in. A
+    /// tap on a paused bar is never a yes: a paused agent has no ask up.
     fn resume_agent(&mut self, agent: &str) {
-        if lock(&self.shared.borrowing).iter().any(|n| n == agent) {
+        if self.shown_borrower().as_deref() == Some(agent) {
             self.to_agent(agent, AgentInput::Yes);
             return;
         }
@@ -1643,6 +1630,18 @@ impl Controller {
         } else if agent == AGENT || self.shared.agents.is_live(agent) {
             self.resume(true);
         }
+    }
+
+    /// The agent whose ask to borrow the screen is on the bar now: listed, and neither paused
+    /// nor held, with no barge-in going on.
+    fn shown_borrower(&self) -> Option<String> {
+        if self.barged {
+            return None;
+        }
+        let borrowing = lock(&self.shared.borrowing).clone();
+        borrowing
+            .into_iter()
+            .find(|a| !self.shared.agents.is_paused(a))
     }
 
     fn restore_bar(&self) {
@@ -2980,16 +2979,25 @@ impl Turn {
         }
     }
 
-    /// The app refused input in the background (`borrow` is on the bar). Waits for the user's
-    /// yes (said, typed, or Resume tapped), then runs the step once more with foreground
-    /// delivery allowed for this agent's session alone, and gives the screen back whatever
-    /// happens, a Stop included. Never without a yes: a new request, Skip or Stop is a no, and
-    /// nothing times out into a yes. `None` when declined.
+    /// The app refused input in the background. Once the agent is not paused, asks to borrow
+    /// the screen (a bar with Resume) and waits for the user's yes (said, typed, or Resume
+    /// tapped on that ask), then runs the step once more with foreground delivery allowed for
+    /// this agent's session alone, and gives the screen back whatever happens, a Stop
+    /// included. Never without a yes to an ask that was shown: a new request, Skip or Stop is a
+    /// no, nothing times out into a yes, and nothing sent before the ask answers it. `None`
+    /// when declined.
     async fn borrow(&self, win: &WindowInfo, intent: &Intent) -> Option<Stepped> {
         let name = self.name().to_string();
+        // A pause first: the ask goes up only once the user has let the agent go on.
+        if !self.checkpoint().await {
+            return None;
+        }
         let yes = {
             let mut inbox = self.ctx.inbox.lock().await;
-            // Listed when the ask went up (`AgentUi`); listed here in case it was not shown.
+            // A second yes to an earlier ask never approves this one.
+            while inbox.try_recv().is_ok() {}
+            let ask = copy::borrow(&win.app_name);
+            self.ui.send(CoreMsg::Bar(bar_paused(&name, &ask)));
             {
                 let mut borrowing = lock(&self.shared.borrowing);
                 if !borrowing.contains(&name) {
@@ -3001,7 +3009,7 @@ impl Turn {
                     biased;
                     () = self.cancel().cancelled() => break false,
                     input = inbox.recv() => match input {
-                        Some(AgentInput::Yes | AgentInput::Resume) => break true,
+                        Some(AgentInput::Yes) => break true,
                         Some(AgentInput::Skip) | None => break false,
                         Some(_) => {}
                     },
@@ -3023,8 +3031,14 @@ impl Turn {
             session,
             armed: true,
         };
-        let stepped = run_step_detailed(&self.ctx, win, intent).await;
+        let mut stepped = run_step_detailed(&self.ctx, win, intent).await;
         lent.give_back().await;
+        // Refused in front too: said plainly, and never asked again unasked.
+        if matches!(stepped.out, StepOutcome::NeedsForeground(_)) {
+            let text = copy::still_refused(&win.app_name);
+            self.ui.send(CoreMsg::Bar(bar_waiting(&name, &text)));
+            stepped.out = StepOutcome::Failed(text);
+        }
         Some(stepped)
     }
 
