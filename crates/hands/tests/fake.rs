@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use wingsuit_hands::driver::{Driver, Effect, ElementRef};
 use wingsuit_hands::error::DriverError;
-use wingsuit_hands::fake::{DriverCall, FakeDriver};
+use wingsuit_hands::fake::{DriverCall, FakeDriver, OnOpen};
 use wingsuit_proto::screen::{Element, Rect, WindowInfo, WindowRef, WindowSnapshot};
 
 const WIN: WindowRef = WindowRef {
@@ -301,4 +301,67 @@ fn click_effect_may_call_back_into_the_fake() {
         "Groceries (sheet open)"
     );
     assert_eq!(fake.snapshot_of(SHEET).unwrap().info.title, "Sheet");
+}
+
+#[tokio::test]
+async fn open_app_window_can_show_up_late() {
+    let (fake, _) = fake_with_notes();
+    let mut mail = notes_window();
+    mail.info.win = WindowRef {
+        pid: 50,
+        window_id: 9,
+    };
+    mail.info.app_name = "Mail".into();
+    fake.on_open(
+        "Mail",
+        OnOpen::Later {
+            snapshot: mail.clone(),
+            after: Duration::from_millis(40),
+        },
+    );
+    // A cold launch returns before the app's first window exists.
+    let info = fake.open_app("A", "Mail").await.unwrap();
+    assert_eq!(info.app_name, "Mail");
+    assert!(!info.on_screen);
+    let apps = |ws: Vec<WindowInfo>| ws.into_iter().map(|w| w.app_name).collect::<Vec<_>>();
+    assert_eq!(apps(fake.list_windows().await.unwrap()), vec!["Notes"]);
+    // Opening it again does not make a second one.
+    fake.open_app("A", "Mail").await.unwrap();
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let mut listed = apps(fake.list_windows().await.unwrap());
+    listed.sort();
+    assert_eq!(listed, vec!["Mail", "Notes"]);
+    assert_eq!(fake.snapshot_of(mail.info.win), Some(mail));
+}
+
+#[tokio::test]
+async fn open_app_window_can_never_show_up() {
+    let (fake, _) = fake_with_notes();
+    fake.on_open("Mail", OnOpen::Never);
+    let info = fake.open_app("A", "Mail").await.unwrap();
+    assert_eq!(info.app_name, "Mail");
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(fake.list_windows().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn refuse_nth_is_not_delivered_once() {
+    let (fake, snap) = fake_with_notes();
+    fake.refuse_nth("press_keys", 2);
+    assert!(fake.press_keys("A", WIN, "delete").await.unwrap().ok);
+    // Clicks do not count toward the press_keys refusal.
+    assert!(fake.click("A", &eref(&snap, 1)).await.unwrap().ok);
+    let refused = fake.press_keys("A", WIN, "delete").await.unwrap();
+    assert!(!refused.ok);
+    assert!(fake.press_keys("A", WIN, "delete").await.unwrap().ok);
+
+    // A refused type_text leaves the field as it was.
+    fake.refuse_nth("type_text", 1);
+    let body = eref(&snap, 0);
+    assert!(!fake.type_text("A", &body, " and eggs").await.unwrap().ok);
+    assert_eq!(
+        fake.snapshot_of(WIN).unwrap().elements[0].value.as_deref(),
+        Some("milk")
+    );
 }

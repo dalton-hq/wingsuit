@@ -35,7 +35,7 @@ use wingsuit_proto::messages::{
     StuckReply,
 };
 use wingsuit_proto::screen::{ActionKind, Element, WindowInfo, WindowRef, WindowSnapshot};
-use wingsuit_trace::{Tracer, names};
+use wingsuit_trace::{SpanGuard, Tracer, names};
 
 use crate::agent::{AgentCtx, AgentInput};
 use crate::commit::Phase;
@@ -79,6 +79,11 @@ const RESUME_WORDS: [&str; 6] = [
 const TYPED_UTTERANCES: u64 = 1 << 48;
 /// The key a voice edit backs up with.
 const DELETE_KEY: &str = "delete";
+/// How long a step waits for the window of an app an earlier step opened. A cold launch
+/// returns before the app's first window exists (`cua-driver-mcp.md` §6, `launch_app` cold).
+const OPEN_WAIT: Duration = Duration::from_secs(5);
+/// How often that wait lists the windows again.
+const OPEN_POLL: Duration = Duration::from_millis(250);
 /// How often `idle` looks again.
 const IDLE_TICK: Duration = Duration::from_millis(1);
 /// A wait that never ends in practice.
@@ -199,6 +204,8 @@ struct Fired {
     /// `command_key` of the span it ran.
     key: String,
     outcome: StepOutcome,
+    /// The window it acted in.
+    win: WindowInfo,
 }
 
 /// The last words typed from the user's dictation, and where.
@@ -236,7 +243,8 @@ struct Shared {
     ids: Arc<MarkIds>,
     status: watch::Sender<PilotStatus>,
     board: Mutex<Board>,
-    /// Mid-sentence fires, by utterance. At most one each.
+    /// Mid-sentence fires, by utterance. At most one each. An entry stays until that
+    /// utterance's turn has read it, or the turn is gone (see `Controller::prune_fired`).
     fired: Mutex<HashMap<u64, Fired>>,
     dictated: Mutex<Option<Dictated>>,
     /// The last bar an agent asked for, shown again when it resumes.
@@ -451,6 +459,8 @@ enum Kind {
 struct Running {
     id: u64,
     kind: Kind,
+    /// The utterance it works for.
+    utterance: u64,
     /// For probes: the `command_key` it is trying.
     key: Option<String>,
     cancel: CancellationToken,
@@ -465,8 +475,18 @@ enum TurnState {
     Open,
     /// The turn ended; waiting for the final.
     Ending,
+    /// Stopped while the user was still talking: the rest of it is dropped, and its turn end
+    /// runs nothing.
+    Stopped,
     /// Handled.
     Done,
+}
+
+impl TurnState {
+    /// Nothing more of this utterance is acted on.
+    fn closed(self) -> bool {
+        matches!(self, Self::Stopped | Self::Done)
+    }
 }
 
 struct Utt {
@@ -587,6 +607,10 @@ impl Controller {
                 utterance, text, ..
             } => self.final_text(utterance, text),
             PilotEvent::SpeechStart { .. } => {
+                // A new utterance: a stopped one's turn end is behind us.
+                if let Some(utt) = self.utt.as_mut().filter(|u| u.state == TurnState::Stopped) {
+                    utt.state = TurnState::Done;
+                }
                 if !self.agents_busy() {
                     self.shared.bar(bar_listening(""));
                 }
@@ -661,7 +685,22 @@ impl Controller {
         if !self.agents_busy() {
             self.shared.new_request("");
         }
-        lock(&self.shared.fired).retain(|k, _| *k == u);
+        self.prune_fired(u);
+    }
+
+    /// Drops the fires no turn will read: those of utterances that are neither `current`,
+    /// waiting for their final, nor in a turn that is queued or running. A turn reads (and
+    /// removes) its own entry once the probes before it have returned.
+    fn prune_fired(&self, current: u64) {
+        let mut live = vec![current];
+        live.extend(self.pending.as_ref().and_then(|p| p.utterance));
+        live.extend(
+            self.running
+                .iter()
+                .filter(|r| r.kind == Kind::Turn)
+                .map(|r| r.utterance),
+        );
+        lock(&self.shared.fired).retain(|k, _| live.contains(k));
     }
 
     fn partial(&mut self, u: u64, text: String) {
@@ -669,7 +708,7 @@ impl Controller {
         let barged = self.barged;
         let busy = self.agents_busy();
         let Some(utt) = self.utt.as_mut() else { return };
-        if utt.state == TurnState::Done {
+        if utt.state.closed() {
             return;
         }
         utt.partial = text.clone();
@@ -703,7 +742,7 @@ impl Controller {
     fn final_text(&mut self, u: u64, text: String) {
         self.enter_utterance(u);
         let Some(utt) = self.utt.as_mut() else { return };
-        if utt.state == TurnState::Done {
+        if utt.state.closed() {
             return;
         }
         utt.final_text = Some(text.clone());
@@ -719,6 +758,11 @@ impl Controller {
 
     fn turn_end(&mut self, t_ns: u64) {
         if self.pending.is_some() {
+            return;
+        }
+        // The turn end of an utterance the user stopped: discarded. "Stopped" stays up.
+        if let Some(utt) = self.utt.as_mut().filter(|u| u.state == TurnState::Stopped) {
+            utt.state = TurnState::Done;
             return;
         }
         let (utterance, text, has_final) = match self.utt.as_mut() {
@@ -838,6 +882,11 @@ impl Controller {
         {
             utt.state = TurnState::Done;
         }
+        // Stop is absolute: the utterance being spoken is closed too. Its later partials never
+        // probe, and its turn end runs nothing.
+        if let Some(utt) = self.utt.as_mut().filter(|u| u.state == TurnState::Open) {
+            utt.state = TurnState::Stopped;
+        }
         self.root.cancel();
         self.root = CancellationToken::new();
         self.barged = false;
@@ -930,6 +979,7 @@ impl Controller {
     fn launch<F>(
         &mut self,
         kind: Kind,
+        utterance: u64,
         key: Option<String>,
         cancel: CancellationToken,
         inbox: Option<mpsc::Sender<AgentInput>>,
@@ -953,6 +1003,7 @@ impl Controller {
         self.running.push(Running {
             id,
             kind,
+            utterance,
             key,
             cancel,
             finished,
@@ -970,9 +1021,14 @@ impl Controller {
             text,
             key: key.clone(),
         };
-        self.launch(Kind::Probe, Some(key), cancel, None, move |after| {
-            probe.run(after)
-        });
+        self.launch(
+            Kind::Probe,
+            utterance,
+            Some(key),
+            cancel,
+            None,
+            move |after| probe.run(after),
+        );
     }
 
     fn spawn_turn(&mut self, utterance: u64, text: String, source: Source) {
@@ -992,9 +1048,14 @@ impl Controller {
             text,
             gated: source == Source::Voice && self.cfg.listen_mode == ListenMode::Always,
         };
-        self.launch(Kind::Turn, None, cancel, Some(inbox), move |after| {
-            turn.run(after)
-        });
+        self.launch(
+            Kind::Turn,
+            utterance,
+            None,
+            cancel,
+            Some(inbox),
+            move |after| turn.run(after),
+        );
     }
 }
 
@@ -1048,7 +1109,8 @@ impl Probe {
         } else {
             None
         };
-        let Some(win) = target_window(&windows, &spec, quick.as_ref(), None, &self.cfg) else {
+        let Where::Win(win) = target_window(&windows, &spec, quick.as_ref(), None, &self.cfg)
+        else {
             return;
         };
         let ui = Arc::new(AgentUi {
@@ -1072,6 +1134,7 @@ impl Probe {
                 Fired {
                     key: self.key.clone(),
                     outcome: out.clone(),
+                    win: win.clone(),
                 },
             );
             self.shared.card(&win);
@@ -1106,6 +1169,12 @@ enum Work {
     Task(TaskSpec),
     /// A voice edit of the last dictation.
     Edit(String),
+    /// Words to type into the field a mid-sentence step already chose.
+    Dictate {
+        win: WindowInfo,
+        label: String,
+        words: String,
+    },
 }
 
 impl Turn {
@@ -1120,14 +1189,20 @@ impl Turn {
         }
         // 3. Segment and plan. Skip what already fired mid-sentence.
         let mut work = plan_work(&segment(&self.text));
-        let fired = lock(&self.shared.fired).get(&self.utterance).cloned();
+        let fired = lock(&self.shared.fired).remove(&self.utterance);
         let mut context_app = None;
-        if let Some(f) = &fired {
-            if let Some(Work::Task(t)) = work.first()
-                && command_key(&t.text) == f.key
-            {
-                work.remove(0);
+        if let Some(f) = fired
+            && let Some(Work::Task(t)) = work.first()
+            && command_key(&t.text) == f.key
+        {
+            // The fire covers its own command only: the words said after it still go in.
+            let Work::Task(t) = work.remove(0) else {
+                unreachable!("matched above")
+            };
+            if let Some(words) = t.dictation {
+                work.insert(0, after_fire(&f, words));
             }
+            // Later steps work in the app the fire opened, since the final kept that fire.
             if let StepOutcome::Done {
                 action: ActionKind::Open,
                 label,
@@ -1186,6 +1261,15 @@ impl Turn {
                 break;
             }
             let spec = match item {
+                Work::Dictate { win, label, words } => {
+                    let out = self.dictate(&win, &label, &words, i, n).await;
+                    let go_on = matches!(out, StepOutcome::Done { .. });
+                    last = Some(out);
+                    if go_on {
+                        continue;
+                    }
+                    break;
+                }
                 Work::Edit(text) => match self.edit(&text, i, n).await {
                     Some(out) => {
                         let go_on = matches!(out, StepOutcome::Done { .. });
@@ -1260,15 +1344,28 @@ impl Turn {
         self.ui
             .send(CoreMsg::Bar(bar_acting(AGENT, &spec.text, i + 1, n)));
 
-        let Some(win) = target_window(windows, spec, quick, context_app.as_deref(), &self.cfg)
-        else {
-            let out = StepOutcome::Waiting(copy::WHICH_WINDOW.to_string());
-            self.ui
-                .send(CoreMsg::Bar(bar_waiting(AGENT, copy::WHICH_WINDOW)));
-            self.shared
-                .set_line(line, StepStatus::Question, None, Some(AgentState::Waiting));
-            self.shared.push_outcome(&spec.text, &out);
-            return out;
+        let found = match target_window(windows, spec, quick, context_app.as_deref(), &self.cfg) {
+            Where::Win(win) => Ok(win),
+            Where::Nowhere => {
+                self.ui
+                    .send(CoreMsg::Bar(bar_waiting(AGENT, copy::WHICH_WINDOW)));
+                Err(StepOutcome::Waiting(copy::WHICH_WINDOW.to_string()))
+            }
+            // Never the focused window instead: that would type into the wrong app.
+            Where::Opened(app) => self.opened_window(&app).await,
+        };
+        let win = match found {
+            Ok(win) => win,
+            Err(out) => {
+                let (status, state) = match out {
+                    StepOutcome::Waiting(_) => (StepStatus::Question, Some(AgentState::Waiting)),
+                    _ => (StepStatus::Failed, None),
+                };
+                self.shared.set_line(line, status, None, state);
+                self.ui.set_line(None);
+                self.shared.push_outcome(&spec.text, &out);
+                return out;
+            }
         };
         self.shared.card(&win);
         let intent = Intent {
@@ -1353,12 +1450,7 @@ impl Turn {
     }
 
     async fn apply_edit(&self, last: &Dictated, after: &str) -> StepOutcome {
-        tokio::select! {
-            biased;
-            () = self.cancel().cancelled() => return StepOutcome::Cancelled,
-            () = self.shared.gate.wait() => {}
-        }
-        if self.cancel().is_cancelled() {
+        if !self.checkpoint().await {
             return StepOutcome::Cancelled;
         }
         if !self.cfg.blackout_list().allows(&last.win.bundle_id) {
@@ -1367,51 +1459,236 @@ impl Turn {
             return StepOutcome::Blocked(text);
         }
         let (back, typed) = keystrokes(&last.text, after);
-        let s = self.shared.session.as_str();
-        let d = &self.shared.driver;
-        let span = self
-            .shared
+        let span = self.action_span(&last.label).attr("deletes", json!(back));
+        let keyed = self.keys(&last.win, &last.label, back, &typed).await;
+        // The buffer is what the field holds now: only the keys that landed count.
+        let now = if keyed.typed {
+            after.to_string()
+        } else {
+            drop_last_chars(&last.text, keyed.deletes)
+        };
+        if let Some(d) = lock(&self.shared.dictated).as_mut() {
+            d.text = now;
+        }
+        end_span(span, &keyed);
+        keyed.end(&last.label)
+    }
+
+    /// Types the words said after a mid-sentence step into the field that step chose. Like an
+    /// edit, it asks no model: the field is already known.
+    async fn dictate(
+        &self,
+        win: &WindowInfo,
+        label: &str,
+        words: &str,
+        i: usize,
+        n: usize,
+    ) -> StepOutcome {
+        let line = self.shared.push_line(words, StepStatus::Active);
+        self.ui.set_line(Some(line));
+        self.ui
+            .send(CoreMsg::Bar(bar_acting(AGENT, words, i + 1, n)));
+        self.shared.card(win);
+        let out = if !self.checkpoint().await {
+            StepOutcome::Cancelled
+        } else if !self.cfg.blackout_list().allows(&win.bundle_id) {
+            let text = copy::blackout(&win.app_name);
+            self.ui.send(CoreMsg::Bar(bar_waiting(AGENT, &text)));
+            StepOutcome::Blocked(text)
+        } else {
+            let span = self.action_span(label);
+            let keyed = self.keys(win, label, 0, words).await;
+            end_span(span, &keyed);
+            keyed.end(label)
+        };
+        let (status, text) = match &out {
+            StepOutcome::Done { action, .. } => {
+                self.dictated(win, label, words).await;
+                (StepStatus::Done, Some(copy::step_text(*action, label)))
+            }
+            _ => (StepStatus::Failed, None),
+        };
+        self.shared.set_line(line, status, text, None);
+        self.ui.set_line(None);
+        self.shared.push_outcome(words, &out);
+        out
+    }
+
+    /// The `driver.action` span of an edit or a dictation.
+    fn action_span(&self, label: &str) -> SpanGuard {
+        self.shared
             .tracer
             .start(names::DRIVER_ACTION)
             .utterance(self.utterance)
             .agent(AGENT)
             .attr("action", json!("type"))
-            .attr("label", json!(last.label))
+            .attr("label", json!(label))
             .attr("agent", json!(AGENT))
-            .attr("deletes", json!(back));
-        // Past this point the keys are sent and allowed to finish.
-        let res: Result<(), DriverError> = async {
-            for _ in 0..back {
-                d.press_keys(s, last.win.win, DELETE_KEY).await?;
-            }
-            if !typed.is_empty() {
-                let snap = snapshot(&self.shared, &self.ctx, last.win.win, self.utterance).await?;
-                let field = find_field(&snap, &last.label)
-                    .ok_or_else(|| DriverError::NotFound(last.label.clone()))?;
-                d.type_text(s, &ElementRef::from_element(snap.info.win, field), &typed)
-                    .await?;
-            }
-            Ok(())
+    }
+
+    /// Stop and the pause gate get their say. False when stopped.
+    async fn checkpoint(&self) -> bool {
+        tokio::select! {
+            biased;
+            () = self.cancel().cancelled() => return false,
+            () = self.shared.gate.wait() => {}
         }
-        .await;
-        match res {
-            Ok(()) => {
-                span.end();
-                if let Some(d) = lock(&self.shared.dictated).as_mut() {
-                    d.text = after.to_string();
+        !self.cancel().is_cancelled()
+    }
+
+    /// Sends `back` deletes, then types `typed` into the field labelled `label`: one driver call
+    /// each. Before every call Stop and the pause gate get their say, so a stop lands between
+    /// two keys, and a key the app did not take ends the run.
+    async fn keys(&self, win: &WindowInfo, label: &str, back: usize, typed: &str) -> Keyed {
+        let s = self.shared.session.as_str();
+        let d = &self.shared.driver;
+        let mut keyed = Keyed {
+            deletes: 0,
+            typed: false,
+            stop: None,
+        };
+        let refused = || KeyStop::Failed(copy::keys_not_delivered(&win.app_name));
+        for _ in 0..back {
+            if !self.checkpoint().await {
+                keyed.stop = Some(KeyStop::Cancelled);
+                return keyed;
+            }
+            match d.press_keys(s, win.win, DELETE_KEY).await {
+                Ok(o) if o.ok => keyed.deletes += 1,
+                Ok(_) => {
+                    keyed.stop = Some(refused());
+                    return keyed;
                 }
-                StepOutcome::Done {
-                    action: ActionKind::Type,
-                    label: last.label.clone(),
-                    n: 0,
-                    changed: true,
+                Err(e) => {
+                    keyed.stop = Some(KeyStop::Failed(e.to_string()));
+                    return keyed;
                 }
             }
+        }
+        if typed.is_empty() {
+            return keyed;
+        }
+        if !self.checkpoint().await {
+            keyed.stop = Some(KeyStop::Cancelled);
+            return keyed;
+        }
+        let field = match snapshot(&self.shared, &self.ctx, win.win, self.utterance).await {
+            Ok(snap) => find_field(&snap, label)
+                .map(|f| ElementRef::from_element(snap.info.win, f))
+                .ok_or_else(|| DriverError::NotFound(label.to_string())),
+            Err(e) => Err(e),
+        };
+        let field = match field {
+            Ok(f) => f,
             Err(e) => {
-                span.attr("error", json!(e.to_string())).end();
-                StepOutcome::Failed(e.to_string())
+                keyed.stop = Some(KeyStop::Failed(e.to_string()));
+                return keyed;
+            }
+        };
+        // The snapshot took a round trip: look once more before the words go in.
+        if !self.checkpoint().await {
+            keyed.stop = Some(KeyStop::Cancelled);
+            return keyed;
+        }
+        match d.type_text(s, &field, typed).await {
+            Ok(o) if o.ok => keyed.typed = true,
+            Ok(_) => keyed.stop = Some(refused()),
+            Err(e) => keyed.stop = Some(KeyStop::Failed(e.to_string())),
+        }
+        keyed
+    }
+
+    /// Waits for a window of `app`, which an earlier step of this request opened. Polls the
+    /// windows (stop ends the wait at once) for up to `OPEN_WAIT`.
+    async fn opened_window(&self, app: &str) -> Result<WindowInfo, StepOutcome> {
+        let deadline = Instant::now() + OPEN_WAIT;
+        loop {
+            tokio::select! {
+                biased;
+                () = self.cancel().cancelled() => return Err(StepOutcome::Cancelled),
+                () = sleep(OPEN_POLL) => {}
+            }
+            match list_windows(&self.shared, self.cancel()).await {
+                Ok(windows) => {
+                    if let Some(w) = front_window(&windows, app) {
+                        return Ok(w.clone());
+                    }
+                }
+                Err(None) => return Err(StepOutcome::Cancelled),
+                // A failed listing is one more try.
+                Err(Some(_)) => {}
+            }
+            if Instant::now() >= deadline {
+                return Err(StepOutcome::Failed(copy::opened_no_window(app)));
             }
         }
+    }
+}
+
+/// Why a run of keys ended early.
+enum KeyStop {
+    Cancelled,
+    Failed(String),
+}
+
+/// What a run of keys did.
+struct Keyed {
+    /// Deletes that landed.
+    deletes: usize,
+    /// The text went in.
+    typed: bool,
+    stop: Option<KeyStop>,
+}
+
+impl Keyed {
+    fn end(self, label: &str) -> StepOutcome {
+        match self.stop {
+            None => StepOutcome::Done {
+                action: ActionKind::Type,
+                label: label.to_string(),
+                n: 0,
+                changed: true,
+            },
+            Some(KeyStop::Cancelled) => StepOutcome::Cancelled,
+            Some(KeyStop::Failed(text)) => StepOutcome::Failed(text),
+        }
+    }
+}
+
+fn end_span(span: SpanGuard, keyed: &Keyed) {
+    let span = span.attr("landed", json!(keyed.deletes));
+    match &keyed.stop {
+        None => span.end(),
+        Some(KeyStop::Cancelled) => span.attr("cancelled", json!(true)).end(),
+        Some(KeyStop::Failed(e)) => span.attr("error", json!(e)).end(),
+    }
+}
+
+/// `text` without its last `n` characters.
+fn drop_last_chars(text: &str, n: usize) -> String {
+    let keep = text.chars().count().saturating_sub(n);
+    text.chars().take(keep).collect()
+}
+
+/// What is left of a task whose command already fired mid-sentence: its words. They go into
+/// the field the fire chose, or, when it chose none (it opened an app, or scrolled), where a
+/// lone dictation goes.
+fn after_fire(f: &Fired, words: String) -> Work {
+    match &f.outcome {
+        StepOutcome::Done {
+            action: ActionKind::Click | ActionKind::Select | ActionKind::Type,
+            label,
+            ..
+        } => Work::Dictate {
+            win: f.win.clone(),
+            label: label.clone(),
+            words,
+        },
+        _ => Work::Task(TaskSpec {
+            text: words.clone(),
+            dictation: Some(words),
+            app_hint: None,
+        }),
     }
 }
 
@@ -1515,40 +1792,62 @@ fn ignored(q: &QuickAnswers) -> bool {
     q.for_me < FOR_ME_MIN || (q.kind == SpeechKind::Chatter && q.kind_conf >= CHATTER_MIN)
 }
 
+/// Where a task runs.
+enum Where {
+    Win(WindowInfo),
+    /// The app an earlier step opened has no window yet: wait for one.
+    Opened(String),
+    /// No window fits.
+    Nowhere,
+}
+
 /// Where a task runs:
 /// 1. the front window of the running app its words name (matched through `app_candidates`);
-/// 2. the front window of the app an earlier step of this request opened;
+/// 2. the front window of the app an earlier step of this request opened, once it has one;
 /// 3. the window a quick `window` answer names at 0.6 or more;
 /// 4. the focused, on-screen window that is not blacked out.
 ///
-/// A named app on the blackout list still wins: the step then says it does not look there.
+/// A named or opened app never falls through to the focused window: that would act in the
+/// wrong app. A named app on the blackout list still wins: the step then says it does not look
+/// there.
 fn target_window(
     windows: &[WindowInfo],
     spec: &TaskSpec,
     quick: Option<&QuickAnswers>,
     context_app: Option<&str>,
     cfg: &PilotConfig,
-) -> Option<WindowInfo> {
+) -> Where {
     let blackout = cfg.blackout_list();
     let allowed = |w: &&WindowInfo| w.on_screen && blackout.allows(&w.bundle_id);
     if let Some(app) = spec
         .app_hint
         .as_deref()
         .and_then(|hint| named_app(windows, hint))
-        && let Some(w) = front_window(windows, &app)
     {
-        return Some(w.clone());
+        return match front_window(windows, &app) {
+            Some(w) => Where::Win(w.clone()),
+            None if context_app == Some(app.as_str()) => Where::Opened(app),
+            None => Where::Nowhere,
+        };
     }
-    if let Some(w) = context_app.and_then(|app| front_window(windows, app)) {
-        return Some(w.clone());
+    if let Some(app) = context_app {
+        return match front_window(windows, app) {
+            Some(w) => Where::Win(w.clone()),
+            None => Where::Opened(app.to_string()),
+        };
     }
     if let Some((title, p)) = quick.and_then(|q| q.window.as_ref())
         && *p >= WINDOW_MIN
         && let Some(w) = windows.iter().filter(allowed).find(|w| w.title == *title)
     {
-        return Some(w.clone());
+        return Where::Win(w.clone());
     }
-    windows.iter().filter(allowed).find(|w| w.focused).cloned()
+    windows
+        .iter()
+        .filter(allowed)
+        .find(|w| w.focused)
+        .cloned()
+        .map_or(Where::Nowhere, Where::Win)
 }
 
 /// The running app `hint` names, if any. An empty name leads the list, so an app only wins
@@ -1564,13 +1863,15 @@ fn named_app(windows: &[WindowInfo], hint: &str) -> Option<String> {
     (!best.is_empty()).then_some(best)
 }
 
-/// An app's front window: its focused one, else its first on-screen one, else any.
+/// An app's front window: its focused one, else its first on-screen one. Never an off-screen
+/// window: cua lists off-screen helpers for running apps (`cua-driver-mcp.md` §3).
 fn front_window<'a>(windows: &'a [WindowInfo], app: &str) -> Option<&'a WindowInfo> {
-    let mine = || windows.iter().filter(move |w| w.app_name == app);
-    mine()
-        .find(|w| w.focused && w.on_screen)
-        .or_else(|| mine().find(|w| w.on_screen))
-        .or_else(|| mine().next())
+    let mine = || {
+        windows
+            .iter()
+            .filter(move |w| w.app_name == app && w.on_screen)
+    };
+    mine().find(|w| w.focused).or_else(|| mine().next())
 }
 
 /// Tasks and edits in the order said.

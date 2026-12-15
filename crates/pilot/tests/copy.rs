@@ -166,3 +166,15 @@ fn keys_label_uses_mac_symbols() {
     assert_eq!(keys_label("control+="), "⌃=");
     assert_eq!(keys_label("return"), "RETURN");
 }
+
+#[test]
+fn fix_round_copy() {
+    assert_eq!(
+        keys_not_delivered("Mail"),
+        "Mail didn't take a key, so I stopped the edit."
+    );
+    assert_eq!(
+        opened_no_window("Notes"),
+        "Notes opened but has no window yet."
+    );
+}
