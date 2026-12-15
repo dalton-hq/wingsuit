@@ -12,6 +12,8 @@ pub const TURN_END: &str = "turn.end";
 pub const ACK_SHOWN: &str = "ack.shown";
 /// One duration span: starts at the spec's `decide.request`, ends at `decide.response`.
 pub const DECIDE: &str = "decide";
+/// A step decided by a rule, with no model call: `rule` names it (`app_name`).
+pub const DECIDE_RULE: &str = "decide.rule";
 /// A warm-up bundle sent to the picker on intent ended; `ok`, `ms` and `cause` say how.
 pub const PICKER_WARM: &str = "picker.warm";
 pub const CANDIDATES: &str = "candidates.built";

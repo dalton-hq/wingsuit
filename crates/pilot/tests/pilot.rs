@@ -533,6 +533,14 @@ fn opens(h: &H) -> Vec<String> {
         .collect()
 }
 
+/// Whether a step has asked for the app list.
+fn listed_apps(h: &H) -> bool {
+    h.driver
+        .calls()
+        .iter()
+        .any(|c| matches!(c, DriverCall::ListApps))
+}
+
 /// Clicked element labels, in order.
 fn clicks(h: &H) -> Vec<String> {
     h.driver
@@ -655,9 +663,11 @@ async fn retracted_partial_does_not_fire() {
         ms(500),
         vec![mail(), notes()],
     );
+    // "open notes" needs no picker (the app is named): the probe is held in a slow app list.
+    h.driver.set_latency_for("list_apps", ms(500));
     partial(&h, 1, "open notes").await;
     partial(&h, 1, "open notes").await;
-    until(|| !h.decider.requests().is_empty()).await;
+    until(|| listed_apps(&h)).await;
     partial(&h, 1, "open nothing yet").await;
     tokio::time::sleep(Duration::from_secs(5)).await;
     idle(&h).await;
@@ -1344,10 +1354,12 @@ async fn stop_mid_utterance_closes_the_utterance() {
             ms(500),
             vec![mail(), notes()],
         );
+        // "open notes" needs no picker (the app is named): the probe is held in a slow app
+        // list when the user stops.
+        h.driver.set_latency_for("list_apps", ms(500));
         partial(&h, 1, "open notes").await;
         partial(&h, 1, "open notes").await;
-        // The probe is mid-decide when the user stops.
-        until(|| !h.decider.requests().is_empty()).await;
+        until(|| listed_apps(&h)).await;
         send(&h, stop.clone()).await;
         until(|| !spans(&h, names::STOP_ALL_DONE).is_empty()).await;
         let at_stop = h.driver.calls().len();
