@@ -1467,3 +1467,71 @@ async fn a_yes_goes_to_the_ask_on_the_bar() {
     assert_eq!(got.len(), 4, "{got:?}");
     assert_eq!(got[2], (format!("wingsuit-{second}"), true));
 }
+
+// ---------------------------------------------------------------- review 38: undo which one
+
+/// Important 3: "Undo which one, A or B?" takes a bare answer: the agent's letter, "agent B",
+/// or the app it worked in. The answer undoes that agent's changes and never runs as a command.
+#[tokio::test(start_paused = true)]
+async fn undo_which_one_takes_a_bare_name() {
+    for answer in ["B", "agent B", "the Numbers one"] {
+        let p = harness();
+        type_in(&p, TWO_APPS).await;
+        idle(&p).await;
+        type_in(&p, "undo that").await;
+        idle(&p).await;
+        let which = copy::undo_which(&["A".to_string(), "B".to_string()]);
+        assert!(bars_of(&p).iter().any(|b| b.text == which));
+        let before = p.fake.calls().len();
+        type_in(&p, answer).await;
+        idle(&p).await;
+        let after = p.fake.calls()[before..].to_vec();
+        assert!(
+            after.iter().all(|c| !matches!(
+                c,
+                DriverCall::ListWindows | DriverCall::Snapshot { .. } | DriverCall::Click { .. }
+            )),
+            "{answer:?} ran as a command: {after:?}"
+        );
+        assert!(
+            bars_of(&p)
+                .iter()
+                .all(|b| !(b.kind == BarKind::Acting && b.text == answer)),
+            "{answer:?}"
+        );
+        // B's click cannot be put back, and it says so: B's log was undone.
+        let want = StepOutcome::Failed(copy::couldnt_undo("Update totals"));
+        assert!(
+            status(&p).outcomes.iter().any(|(_, o)| *o == want),
+            "{answer:?}: {:?}",
+            status(&p).outcomes
+        );
+    }
+}
+
+/// Important 3: anything else cancels the question and runs as usual.
+#[tokio::test(start_paused = true)]
+async fn anything_else_cancels_the_undo_question() {
+    let p = harness();
+    type_in(&p, TWO_APPS).await;
+    idle(&p).await;
+    type_in(&p, "undo that").await;
+    idle(&p).await;
+    type_in(&p, "click flag").await;
+    idle(&p).await;
+    assert_eq!(clicked_labels(&p).last().map(String::as_str), Some("Flag"));
+    // The question is gone: "B" now runs as a request like any words, never as an undo.
+    type_in(&p, "B").await;
+    tokio::time::sleep(ms(2000)).await;
+    let undone = StepOutcome::Failed(copy::couldnt_undo("Update totals"));
+    assert!(status(&p).outcomes.iter().all(|(_, o)| *o != undone));
+    send(
+        &p,
+        PilotEvent::Hotkey {
+            action: HotkeyAction::EscEsc,
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    idle(&p).await;
+}

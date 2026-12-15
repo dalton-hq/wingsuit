@@ -198,6 +198,8 @@ impl Pilot {
             last_bar: Mutex::new(None),
             group: Mutex::new(None),
             last_agents: Mutex::new(Vec::new()),
+            last_apps: Mutex::new(Vec::new()),
+            undo_ask: Mutex::new(None),
             addressed: Mutex::new(None),
             borrowing: Mutex::new(Vec::new()),
             skills,
@@ -315,6 +317,10 @@ struct Shared {
     /// The agents the last request ran on, when it ran on more than one: "undo that" means the
     /// one the user last addressed, else it asks which.
     last_agents: Mutex<Vec<String>>,
+    /// The app each of those agents worked in, for "the Numbers one".
+    last_apps: Mutex<Vec<(String, String)>>,
+    /// "Undo which one, A or B?" is up: the user's next words may answer it.
+    undo_ask: Mutex<Option<UndoAsk>>,
     /// The agent the user last answered, resumed or touched the window of.
     addressed: Mutex<Option<String>>,
     /// Agents waiting for a yes to borrow the screen, oldest first.
@@ -334,6 +340,30 @@ struct Shared {
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// "Undo which one, A or B?", waiting for its answer.
+struct UndoAsk {
+    /// The undo words asked about ("undo everything"): they run for the agent named.
+    text: String,
+    /// The agents it asked about, each with the app it worked in.
+    agents: Vec<(String, String)>,
+}
+
+impl UndoAsk {
+    /// The agent `text` names: its letter ("B", "agent B") or its app ("the Numbers one").
+    fn answer(&self, text: &str) -> Option<String> {
+        let w = words(text);
+        let w = w.strip_prefix("the ").unwrap_or(&w);
+        let w = w.strip_suffix(" one").unwrap_or(w);
+        let w = w.strip_prefix("agent ").unwrap_or(w);
+        self.agents
+            .iter()
+            .find(|(name, app)| {
+                w == name.to_lowercase() || (!app.is_empty() && w == app.to_lowercase())
+            })
+            .map(|(name, _)| name.clone())
+    }
 }
 
 /// A lesson (teach mode), from the moment the turn decides to teach until it ends.
@@ -1554,6 +1584,16 @@ impl Controller {
             self.stop(t_ns, utterance);
             return false;
         }
+        // "Undo which one, A or B?" is up: a bare agent name (or its app) answers it and is
+        // never run as a command. Anything else drops the question and runs as usual.
+        let asked = lock(&self.shared.undo_ask).take();
+        if let (Some(ask), Some(u)) = (asked, utterance)
+            && let Some(agent) = ask.answer(&text)
+        {
+            self.addressed(&agent);
+            self.spawn_turn(u, ask.text, Source::Typed, None);
+            return true;
+        }
         if text.is_empty() || is_resume(&text) {
             // A yes to the ask to borrow the screen on the bar now. A resume word meant for a
             // pause is never one: an agent that is paused has no ask up.
@@ -1638,6 +1678,7 @@ impl Controller {
         self.shared.agents.stop_all();
         self.barged = false;
         lock(&self.shared.borrowing).clear();
+        *lock(&self.shared.undo_ask) = None;
         *lock(&self.shared.last_bar) = None;
         self.shared.ui.send(CoreMsg::OverlayClear { id: None });
         self.shared.bar(BarState {
@@ -2624,11 +2665,12 @@ impl Turn {
             .clone()
             .filter(|a| many.contains(a));
         if let Some(agent) = addressed.clone().filter(|a| a != self.name()) {
+            // Under its own token: Stop for that agent stops its undo, not this turn.
             let (mut ctx, _ui, seat_id) = seat(
                 &self.shared,
                 &agent,
                 self.cfg.clone(),
-                self.cancel().clone(),
+                self.cancel().child_token(),
                 false,
             );
             // Its changes, put back in its own session; the bar and the panel stay this turn's.
@@ -2639,6 +2681,21 @@ impl Turn {
         }
         if many.len() > 1 && addressed.is_none() {
             let text = copy::undo_which(&many);
+            let apps = lock(&self.shared.last_apps).clone();
+            let agents = many
+                .iter()
+                .map(|n| {
+                    let app = apps
+                        .iter()
+                        .find(|(a, _)| a == n)
+                        .map(|(_, app)| app.clone());
+                    (n.clone(), app.unwrap_or_default())
+                })
+                .collect();
+            *lock(&self.shared.undo_ask) = Some(UndoAsk {
+                text: self.text.clone(),
+                agents,
+            });
             let line = self
                 .shared
                 .push_line(self.name(), &self.text, StepStatus::Question);
@@ -2708,7 +2765,8 @@ impl Turn {
             let out = StepOutcome::Failed(copy::couldnt_undo(label));
             self.shared.push_outcome(task_id, &self.text, &out);
         }
-        if self.cancel().is_cancelled() {
+        // Stopped: this turn, or (undoing for another agent) that agent alone.
+        if self.cancel().is_cancelled() || ctx.cancel.is_cancelled() {
             return;
         }
         for label in &report.would_undo {
@@ -3018,6 +3076,10 @@ impl Turn {
             }
         }
         *lock(&self.shared.group) = None;
+        *lock(&self.shared.last_apps) = names
+            .iter()
+            .map(|n| (n.clone(), self.shared.agent_app(n)))
+            .collect();
         // A stop-all: "Stopped" stays up.
         if ends.iter().all(|e| e.stopped) {
             return;
