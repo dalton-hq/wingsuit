@@ -1,0 +1,660 @@
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+use tokio::sync::mpsc;
+use url::Url;
+use wingsuit_llm::anthropic::{AnthropicClient, Timeouts};
+use wingsuit_llm::credentials::{Credential, resolve_with};
+use wingsuit_llm::{
+    Effort, LlmClient, LlmError, LlmEvent, LlmMessage, LlmRequest, Part, Role, StopReason,
+};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const HAIKU: &str = "claude-haiku-5-5";
+const OPUS: &str = "claude-opus-5-5";
+const FABLE: &str = "claude-fable-5-2";
+
+fn fixture(name: &str) -> Vec<u8> {
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docs/reference/llm-fixtures/anthropic-synthetic")
+        .join(name);
+    std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+}
+
+fn json_fixture(name: &str) -> Value {
+    serde_json::from_slice(&fixture(name)).unwrap()
+}
+
+fn user(text: &str) -> LlmMessage {
+    LlmMessage {
+        role: Role::User,
+        parts: vec![Part::Text(text.into())],
+    }
+}
+
+fn req() -> LlmRequest {
+    LlmRequest {
+        system: "You write text that Wingsuit types.".into(),
+        messages: vec![user("reply that I'm in")],
+        max_tokens: 2048,
+        effort: Some(Effort::Low),
+        json_schema: None,
+    }
+}
+
+fn client(server: &MockServer) -> AnthropicClient {
+    AnthropicClient::new(
+        Url::parse(&server.uri()).unwrap(),
+        Credential::ApiKey("sk-test-key".into()),
+        true, // local_only: the mock is on loopback, so this also proves loopback is allowed
+    )
+}
+
+async fn mount_json(server: &MockServer, body: Value) {
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .mount(server)
+        .await;
+}
+
+async fn mount_sse(server: &MockServer, file: &str) {
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(fixture(file), "text/event-stream"))
+        .mount(server)
+        .await;
+}
+
+async fn last_request(server: &MockServer) -> wiremock::Request {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .pop()
+        .expect("a request")
+}
+
+fn body_of(r: &wiremock::Request) -> Value {
+    serde_json::from_slice(&r.body).unwrap()
+}
+
+fn header<'a>(r: &'a wiremock::Request, name: &str) -> Option<&'a str> {
+    r.headers.get(name).map(|v| v.to_str().unwrap())
+}
+
+#[tokio::test]
+async fn request_body_matches_reference() {
+    for (model, fixture_name, effort, fallbacks) in [
+        (HAIKU, "msg-haiku-composed-text.json", Effort::Low, false),
+        (OPUS, "msg-opus-plan-structured.json", Effort::Low, true),
+        (FABLE, "msg-fable-click-point.json", Effort::High, true),
+    ] {
+        let server = MockServer::start().await;
+        mount_json(&server, json_fixture(fixture_name)).await;
+        let mut r = req();
+        r.effort = Some(effort);
+        client(&server).complete(model, &r).await.unwrap();
+
+        let got = last_request(&server).await;
+        assert_eq!(got.url.path(), "/v1/messages");
+        assert_eq!(
+            header(&got, "anthropic-version"),
+            Some("2026-10-21"),
+            "{model}"
+        );
+        assert_eq!(header(&got, "x-api-key"), Some("sk-test-key"), "{model}");
+        assert_eq!(
+            header(&got, "authorization"),
+            None,
+            "{model}: exactly one credential header"
+        );
+        assert!(
+            header(&got, "content-type")
+                .unwrap()
+                .starts_with("application/json")
+        );
+
+        let b = body_of(&got);
+        assert_eq!(b["model"], model);
+        assert_eq!(b["max_tokens"], 2048);
+        assert!(b.get("stream").is_none(), "complete() must not stream");
+        assert_eq!(b["system"][0]["type"], "text");
+        assert_eq!(
+            b["system"][0]["text"],
+            "You write text that Wingsuit types."
+        );
+        assert_eq!(
+            b["system"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        assert_eq!(
+            b["output_config"]["effort"],
+            match effort {
+                Effort::Low => "low",
+                Effort::Medium => "medium",
+                Effort::High => "high",
+            }
+        );
+        assert!(b["output_config"].get("format").is_none());
+        // Adaptive thinking only: never `disabled`, never a budget.
+        assert_eq!(b["thinking"], json!({"type": "adaptive"}), "{model}");
+        // Sampling parameters are a 400 on this API version, on every model.
+        for k in ["temperature", "top_p", "top_k", "tool_choice", "tools"] {
+            assert!(b.get(k).is_none(), "{model} must not send {k}");
+        }
+        assert!(!String::from_utf8_lossy(&got.body).contains("budget_tokens"));
+        // Single user turn.
+        assert_eq!(
+            b["messages"],
+            json!([{"role": "user", "content": [{"type": "text", "text": "reply that I'm in"}]}])
+        );
+
+        if fallbacks {
+            assert_eq!(b["fallbacks"], "default", "{model}");
+            assert_eq!(
+                header(&got, "anthropic-beta"),
+                Some("server-side-fallback-2026-07-01"),
+                "{model}"
+            );
+        } else {
+            assert!(
+                b.get("fallbacks").is_none(),
+                "{model} (Haiku) must not send fallbacks"
+            );
+            assert_eq!(
+                header(&got, "anthropic-beta"),
+                None,
+                "{model} (Haiku) must not send the beta header"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn effort_and_format_share_output_config_and_none_omits_it() {
+    let schema = json!({
+        "type": "object",
+        "properties": {"pick": {"type": "integer"}, "user_message": {"type": "string"}},
+        "required": ["pick", "user_message"],
+        "additionalProperties": false
+    });
+    let server = MockServer::start().await;
+    mount_json(&server, json_fixture("msg-opus-plan-structured.json")).await;
+    let mut r = req();
+    r.json_schema = Some(schema.clone());
+    client(&server).complete(OPUS, &r).await.unwrap();
+    let b = body_of(&last_request(&server).await);
+    assert_eq!(b["output_config"]["effort"], "low");
+    assert_eq!(
+        b["output_config"]["format"],
+        json!({"type": "json_schema", "schema": schema})
+    );
+
+    r.effort = None;
+    r.json_schema = None;
+    client(&server).complete(HAIKU, &r).await.unwrap();
+    let b = body_of(&last_request(&server).await);
+    assert!(b.get("output_config").is_none(), "{b}");
+}
+
+#[tokio::test]
+async fn images_are_base64_png_blocks_with_oversized_error() {
+    let server = MockServer::start().await;
+    mount_json(&server, json_fixture("msg-fable-click-point.json")).await;
+    let mut r = req();
+    r.messages = vec![LlmMessage {
+        role: Role::User,
+        parts: vec![
+            Part::ImagePng(vec![0x89, 0x50, 0x4e, 0x47]),
+            Part::Text("<goal>Save</goal>".into()),
+        ],
+    }];
+    client(&server).complete(FABLE, &r).await.unwrap();
+    let b = body_of(&last_request(&server).await);
+    let content = &b["messages"][0]["content"];
+    assert_eq!(
+        content[0],
+        json!({
+            "type": "image",
+            "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw=="},
+            "transformations": {"oversized_image": "error"}
+        })
+    );
+    assert_eq!(
+        content[1],
+        json!({"type": "text", "text": "<goal>Save</goal>"})
+    );
+}
+
+#[tokio::test]
+async fn base64_padding_cases() {
+    let server = MockServer::start().await;
+    mount_json(&server, json_fixture("msg-fable-click-point.json")).await;
+    for (bytes, want) in [
+        (vec![], ""),
+        (vec![0xff], "/w=="),
+        (vec![0xff, 0xff], "//8="),
+        (vec![0xff, 0xff, 0xff], "////"),
+        (b"Man".to_vec(), "TWFu"),
+        (b"Ma".to_vec(), "TWE="),
+        (b"M".to_vec(), "TQ=="),
+    ] {
+        let mut r = req();
+        r.messages = vec![LlmMessage {
+            role: Role::User,
+            parts: vec![Part::ImagePng(bytes)],
+        }];
+        client(&server).complete(FABLE, &r).await.unwrap();
+        let b = body_of(&last_request(&server).await);
+        assert_eq!(b["messages"][0]["content"][0]["source"]["data"], want);
+    }
+}
+
+#[tokio::test]
+async fn invalid_requests_are_rejected_before_the_network() {
+    let server = MockServer::start().await;
+    mount_json(&server, json_fixture("msg-haiku-composed-text.json")).await;
+    let c = client(&server);
+
+    // Assistant prefill is a 400 on every Wingsuit model.
+    let mut r = req();
+    r.messages.push(LlmMessage {
+        role: Role::Assistant,
+        parts: vec![Part::Text("{".into())],
+    });
+    assert!(matches!(
+        c.complete(HAIKU, &r).await,
+        Err(LlmError::Parse(_))
+    ));
+
+    // No messages at all.
+    let mut r = req();
+    r.messages.clear();
+    assert!(matches!(
+        c.complete(HAIKU, &r).await,
+        Err(LlmError::Parse(_))
+    ));
+
+    // reasoning_extraction trap: reasoning-style fields in a schema, at any depth.
+    for key in ["reasoning", "rationale", "thinking", "trace", "Reasoning"] {
+        let mut r = req();
+        r.json_schema = Some(json!({
+            "type": "object",
+            "properties": {"outer": {"type": "object", "properties": {key: {"type": "string"}}}},
+            "additionalProperties": false
+        }));
+        assert!(
+            matches!(c.complete(OPUS, &r).await, Err(LlmError::Parse(_))),
+            "{key}"
+        );
+    }
+    // `user_message` / `explanation` of the answer are fine.
+    let mut r = req();
+    r.json_schema = Some(
+        json!({"type":"object","properties":{"explanation":{"type":"string"}},"additionalProperties":false}),
+    );
+    assert!(c.complete(OPUS, &r).await.is_ok());
+
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        1,
+        "only the valid request went out"
+    );
+}
+
+#[tokio::test]
+async fn complete_parses_text_blocks_by_type_and_usage() {
+    let server = MockServer::start().await;
+    mount_json(&server, json_fixture("msg-opus-plan-structured.json")).await;
+    let res = client(&server).complete(OPUS, &req()).await.unwrap();
+    // content[0] is an empty thinking block; the answer is read by type.
+    assert!(
+        res.text.starts_with(r#"{"subtasks":[{"id":"A""#),
+        "{}",
+        res.text
+    );
+    assert_eq!(res.stop, StopReason::EndTurn);
+    assert_eq!(res.input_tokens, 204 + 1480);
+    assert_eq!(res.output_tokens, 131);
+    assert_eq!(client(&server).provider(), "anthropic");
+}
+
+#[tokio::test]
+async fn stream_emits_deltas_and_final_text() {
+    let server = MockServer::start().await;
+    mount_sse(&server, "sse-haiku-composed-text.sse").await;
+    let (tx, mut rx) = mpsc::channel(16);
+    let res = client(&server).stream(HAIKU, &req(), tx).await.unwrap();
+
+    let b = body_of(&last_request(&server).await);
+    assert_eq!(b["stream"], true);
+    assert_eq!(b["fallbacks"], Value::Null, "Haiku: no fallbacks");
+
+    let mut deltas = Vec::new();
+    while let Some(LlmEvent::TextDelta(d)) = rx.recv().await {
+        deltas.push(d);
+    }
+    assert_eq!(deltas, vec!["Count me in", " for Friday", "!"]);
+    assert_eq!(res.text, "Count me in for Friday!");
+    assert_eq!(res.stop, StopReason::EndTurn);
+    assert_eq!(res.output_tokens, 57);
+}
+
+#[tokio::test]
+async fn stream_structured_output_for_opus_sends_fallback_header() {
+    let server = MockServer::start().await;
+    mount_sse(&server, "sse-opus-plan-structured-output.sse").await;
+    let (tx, mut rx) = mpsc::channel(64);
+    let res = client(&server).stream(OPUS, &req(), tx).await.unwrap();
+    let got = last_request(&server).await;
+    assert_eq!(
+        header(&got, "anthropic-beta"),
+        Some("server-side-fallback-2026-07-01")
+    );
+    rx.close();
+    let v: Value = serde_json::from_str(&res.text).expect("concatenated deltas parse as JSON");
+    assert_eq!(v["subtasks"][1]["depends_on"], json!(["A"]));
+}
+
+#[tokio::test]
+async fn refusal_maps_to_refused() {
+    // Non-streaming, before any output.
+    let server = MockServer::start().await;
+    mount_json(&server, json_fixture("msg-refusal.json")).await;
+    let err = client(&server).complete(FABLE, &req()).await.unwrap_err();
+    assert_eq!(
+        err,
+        LlmError::Refused(Some(
+            "This request was declined because it could enable cyber harm.".into()
+        ))
+    );
+
+    // Streaming, mid-stream: the partial text was already delivered, then Refused.
+    let server = MockServer::start().await;
+    mount_sse(&server, "sse-refusal-mid-stream.sse").await;
+    let (tx, mut rx) = mpsc::channel(16);
+    let err = client(&server).stream(HAIKU, &req(), tx).await.unwrap_err();
+    assert_eq!(err, LlmError::Refused(None));
+    assert_eq!(
+        rx.recv().await,
+        Some(LlmEvent::TextDelta("Sure, here is the".into()))
+    );
+    assert_eq!(rx.recv().await, None);
+
+    // Streaming, before output.
+    let server = MockServer::start().await;
+    mount_sse(&server, "sse-refusal-before-output.sse").await;
+    let (tx, mut rx) = mpsc::channel(16);
+    let err = client(&server).stream(FABLE, &req(), tx).await.unwrap_err();
+    assert!(matches!(err, LlmError::Refused(Some(_))));
+    assert_eq!(rx.recv().await, None);
+}
+
+#[tokio::test]
+async fn error_event_after_http_200_is_an_error() {
+    let server = MockServer::start().await;
+    mount_sse(&server, "sse-error-overloaded-mid-stream.sse").await;
+    let (tx, mut rx) = mpsc::channel(16);
+    let err = client(&server).stream(HAIKU, &req(), tx).await.unwrap_err();
+    assert!(matches!(err, LlmError::Status(529, _)), "{err:?}");
+    assert_eq!(
+        rx.recv().await,
+        Some(LlmEvent::TextDelta("Running about ten".into()))
+    );
+}
+
+#[tokio::test]
+async fn max_tokens_is_a_response_not_an_error() {
+    let server = MockServer::start().await;
+    mount_sse(&server, "sse-max-tokens-after-thinking.sse").await;
+    let (tx, _rx) = mpsc::channel(16);
+    let res = client(&server).stream(HAIKU, &req(), tx).await.unwrap();
+    assert_eq!(res.stop, StopReason::MaxTokens);
+    assert_eq!(res.text, "");
+}
+
+#[tokio::test]
+async fn http_errors_map_to_status_with_error_type() {
+    for (file, code, needle) in [
+        (
+            "errors/401-authentication.json",
+            401u16,
+            "authentication_error",
+        ),
+        ("errors/429-rate-limit.json", 429, "rate_limit_error"),
+        ("errors/529-overloaded.json", 529, "overloaded_error"),
+        ("errors/400-prefill.json", 400, "invalid_request_error"),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(code).set_body_raw(fixture(file), "application/json"),
+            )
+            .mount(&server)
+            .await;
+        let err = client(&server).complete(HAIKU, &req()).await.unwrap_err();
+        match err {
+            LlmError::Status(c, msg) => {
+                assert_eq!(c, code);
+                assert!(msg.contains(needle), "{msg}");
+            }
+            other => panic!("{file}: {other:?}"),
+        }
+    }
+    // A non-JSON error body still maps to Status.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(502).set_body_string("bad gateway"))
+        .mount(&server)
+        .await;
+    let err = client(&server).complete(HAIKU, &req()).await.unwrap_err();
+    assert_eq!(err, LlmError::Status(502, "bad gateway".into()));
+}
+
+#[tokio::test]
+async fn invalid_success_body_is_parse_error() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("not json"))
+        .mount(&server)
+        .await;
+    assert!(matches!(
+        client(&server).complete(HAIKU, &req()).await,
+        Err(LlmError::Parse(_))
+    ));
+}
+
+#[tokio::test]
+async fn local_only_client_refuses_before_network() {
+    let server = MockServer::start().await;
+    mount_json(&server, json_fixture("msg-haiku-composed-text.json")).await;
+    // 0.0.0.0 is not loopback, but connecting to it reaches the mock on this machine, so the policy
+    // check is the only thing standing between this client and the server.
+    let port = server.address().port();
+    let base = Url::parse(&format!("http://0.0.0.0:{port}")).unwrap();
+
+    let local = AnthropicClient::new(base.clone(), Credential::ApiKey("k".into()), true);
+    let err = local.complete(HAIKU, &req()).await.unwrap_err();
+    assert!(matches!(err, LlmError::Blocked(_)), "{err:?}");
+    let (tx, _rx) = mpsc::channel(4);
+    let err = local.stream(HAIKU, &req(), tx).await.unwrap_err();
+    assert!(matches!(err, LlmError::Blocked(_)), "{err:?}");
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        0,
+        "zero requests reached the mock"
+    );
+
+    // Control: the same URL is reachable when cloud is allowed.
+    let cloud = AnthropicClient::new(base, Credential::ApiKey("k".into()), false);
+    cloud.complete(HAIKU, &req()).await.unwrap();
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn local_only_does_not_follow_redirects_off_loopback() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(307)
+                .insert_header("location", "https://api.anthropic.com/v1/messages"),
+        )
+        .mount(&server)
+        .await;
+    let err = client(&server).complete(HAIKU, &req()).await.unwrap_err();
+    assert!(matches!(err, LlmError::Status(307, _)), "{err:?}");
+}
+
+#[tokio::test]
+async fn bearer_credential_uses_authorization_header() {
+    let server = MockServer::start().await;
+    mount_json(&server, json_fixture("msg-haiku-composed-text.json")).await;
+    let c = AnthropicClient::new(
+        Url::parse(&server.uri()).unwrap(),
+        Credential::Bearer("tok-123".into()),
+        true,
+    );
+    c.complete(HAIKU, &req()).await.unwrap();
+    let got = last_request(&server).await;
+    assert_eq!(header(&got, "authorization"), Some("Bearer tok-123"));
+    assert_eq!(header(&got, "x-api-key"), None);
+    assert_eq!(header(&got, "anthropic-version"), Some("2026-10-21"));
+}
+
+#[tokio::test]
+async fn base_url_path_prefix_is_kept() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/proxy/v1/messages"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json_fixture("msg-haiku-composed-text.json")),
+        )
+        .mount(&server)
+        .await;
+    let base = Url::parse(&format!("{}/proxy", server.uri())).unwrap();
+    let c = AnthropicClient::new(base, Credential::ApiKey("k".into()), true);
+    assert!(c.complete(HAIKU, &req()).await.is_ok());
+}
+
+#[tokio::test]
+async fn slow_server_maps_to_timeout() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json_fixture("msg-haiku-composed-text.json"))
+                .set_delay(Duration::from_millis(1500)),
+        )
+        .mount(&server)
+        .await;
+    let c = client(&server).with_timeouts(Timeouts {
+        connect: Duration::from_secs(5),
+        idle: Duration::from_millis(200),
+        total: Duration::from_millis(300),
+    });
+    assert_eq!(
+        c.complete(HAIKU, &req()).await.unwrap_err(),
+        LlmError::Timeout
+    );
+    let (tx, _rx) = mpsc::channel(4);
+    assert_eq!(
+        c.stream(HAIKU, &req(), tx).await.unwrap_err(),
+        LlmError::Timeout
+    );
+}
+
+#[tokio::test]
+async fn dropped_receiver_stops_the_stream() {
+    let server = MockServer::start().await;
+    mount_sse(&server, "sse-haiku-composed-text.sse").await;
+    let (tx, rx) = mpsc::channel(1);
+    drop(rx);
+    let err = client(&server).stream(HAIKU, &req(), tx).await.unwrap_err();
+    assert!(matches!(err, LlmError::Http(_)), "{err:?}");
+}
+
+// ---- credentials -------------------------------------------------------------------------
+
+fn env_with(key: Option<&'static str>) -> impl Fn(&str) -> Option<String> {
+    move |name| {
+        assert_eq!(
+            name, "ANTHROPIC_API_KEY",
+            "only the API key variable is consulted"
+        );
+        key.map(String::from)
+    }
+}
+
+#[test]
+fn api_key_wins_and_ant_is_not_run() {
+    let calls = AtomicUsize::new(0);
+    let run = |_: &str, _: &[&str]| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Some("profile-token".to_string())
+    };
+    let cred = resolve_with(env_with(Some("sk-abc")), run);
+    assert_eq!(cred, Some(Credential::ApiKey("sk-abc".into())));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "ant must not run when a key is set"
+    );
+}
+
+#[test]
+fn falls_back_to_ant_access_token() {
+    let seen = std::sync::Mutex::new(Vec::new());
+    let run = |prog: &str, args: &[&str]| {
+        seen.lock().unwrap().push((
+            prog.to_string(),
+            args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        ));
+        Some("  tok-xyz\n".to_string())
+    };
+    let cred = resolve_with(env_with(None), run);
+    assert_eq!(cred, Some(Credential::Bearer("tok-xyz".into())));
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].0, "ant");
+    assert_eq!(
+        seen[0].1,
+        vec!["auth", "print-credentials", "--access-token"]
+    );
+}
+
+#[test]
+fn blank_key_is_ignored_and_missing_everything_is_none() {
+    let run_none = |_: &str, _: &[&str]| None;
+    assert_eq!(
+        resolve_with(env_with(Some("   ")), |_: &str, _: &[&str]| Some(
+            "t".to_string()
+        )),
+        Some(Credential::Bearer("t".into()))
+    );
+    assert_eq!(resolve_with(env_with(None), run_none), None);
+    assert_eq!(
+        resolve_with(env_with(None), |_: &str, _: &[&str]| Some("\n".to_string())),
+        None
+    );
+}
+
+#[test]
+fn credential_debug_never_prints_the_secret() {
+    for c in [
+        Credential::ApiKey("sk-super-secret".into()),
+        Credential::Bearer("tok-super-secret".into()),
+    ] {
+        let s = format!("{c:?}");
+        assert!(!s.contains("secret"), "{s}");
+    }
+}
+
+#[tokio::test]
+async fn no_credentials_error_is_distinct() {
+    // Callers map `resolve() == None` to this error; make sure it renders usefully.
+    let e = LlmError::NoCredentials;
+    assert!(e.to_string().to_lowercase().contains("credential"));
+}
