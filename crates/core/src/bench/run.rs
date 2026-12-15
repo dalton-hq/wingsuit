@@ -5,8 +5,14 @@
 //!
 //! **Timeline.** The WAVs are played in id order, one after another on one audio clock that
 //! starts at `now_ns()`. Each WAV gets its own `base_ns` (its first sample) and is followed by
-//! [`PAD_MS`] of silence, longer than the ears' longest wait (`max_silence_ms`), so a turn
+//! [`pad_ms`] of silence, longer than the ears' longest wait (`max_silence_ms`), so a turn
 //! always ends inside its own WAV's window and never bleeds into the next one.
+//!
+//! **Two clocks.** The audio clock runs ahead of the wall clock when the audio is not played
+//! in real time (about 5 minutes of audio is pushed in seconds), and the typed phase is stamped
+//! by the wall clock, so typed-phase spans can fall inside the audio timeline. Every metric
+//! joins per utterance (or, for `typed_click`, between typed marks), so they never mix; a
+//! metric that joins by a time window would have to separate the two phases first.
 //!
 //! **Hermetic parts.** The driver is always a [`FakeDriver`] with no latency and the LLM
 //! router always refuses (the bench measures turn taking and decisions, not LLM calls). The
@@ -17,12 +23,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
+use serde::Serialize;
 use serde_json::json;
 use tokio::sync::mpsc;
 use wingsuit_decide::{
     Answer, Criteria, DecideError, Decider, FakeDecider, Question, SystemOneRequest,
     SystemOneResponse,
 };
+use wingsuit_ears::TurnConfig;
 use wingsuit_hands::fake::FakeDriver;
 use wingsuit_llm::fake::FakeLlm;
 use wingsuit_llm::router::LlmRouter;
@@ -32,10 +40,11 @@ use wingsuit_proto::messages::{HotkeyAction, ShellMsg};
 use wingsuit_proto::screen::{Element, Rect, WindowInfo, WindowRef, WindowSnapshot};
 use wingsuit_trace::metrics::{self, MetricRow, percentile};
 use wingsuit_trace::names;
+use wingsuit_trace::report;
 use wingsuit_trace::span::{MemorySink, Span, SpanSink};
 use wingsuit_trace::sqlite::SqliteSink;
 
-use super::cutin::early_cut_in_rate;
+use super::cutin::{default_max_silence_ns, early_cut_in_rate_with};
 use super::truth::{Truth, truth_marks};
 use crate::config::Config;
 use crate::convert::llm_config;
@@ -50,8 +59,8 @@ pub const RUN_PREFIX: &str = "bench-";
 pub const TYPED_MARK: &str = "bench.typed";
 /// One per run: how it was made (`attrs.stt`, `decide`, `realtime`, `files`).
 pub const RUN_MARK: &str = "bench.run";
-/// Silence played after each WAV: more than the ears' `max_silence_ms` (1500).
-pub const PAD_MS: u64 = 2_000;
+/// How far past the ears' `max_silence_ms` the silence after each WAV runs.
+pub const PAD_MARGIN_MS: u64 = 500;
 /// The app's file transcriber, relative to the checkout.
 pub const APP_BINARY: &str = "shell/build/Wingsuit.app/Contents/MacOS/Wingsuit";
 /// The early cut-in target, in percent.
@@ -84,6 +93,17 @@ impl SttChoice {
     }
 }
 
+/// Silence played after each WAV: the ears' `max_silence_ms` plus [`PAD_MARGIN_MS`], so a turn
+/// always ends inside its own WAV's window whatever the ears are tuned to.
+pub fn pad_ms() -> u64 {
+    max_silence_ms() + PAD_MARGIN_MS
+}
+
+/// The ears' `max_silence_ms`: the runtime always runs [`TurnConfig::default`].
+fn max_silence_ms() -> u64 {
+    u64::from(TurnConfig::default().max_silence_ms)
+}
+
 pub struct BenchOpts {
     /// A directory of `{id}.wav` and `{id}.truth.json` pairs (`wingsuit bench gen-audio`).
     pub dir: PathBuf,
@@ -93,6 +113,9 @@ pub struct BenchOpts {
     /// Decide with the config's live picker instead of an instant fake.
     pub decide: bool,
     pub ears: EarsChoice,
+    /// The file transcriber for [`SttChoice::AppleFile`]; `None` is the checkout's
+    /// [`APP_BINARY`].
+    pub transcriber: Option<PathBuf>,
 }
 
 /// Silero VAD and Smart Turn are in the models cache (`wingsuit models fetch`).
@@ -152,7 +175,10 @@ pub async fn bench_run(opts: BenchOpts) -> Result<String> {
     let transcripts = match opts.stt {
         SttChoice::None => Vec::new(),
         SttChoice::AppleFile => {
-            let app = sidecars::repo_root().join(APP_BINARY);
+            let app = opts
+                .transcriber
+                .clone()
+                .unwrap_or_else(|| sidecars::repo_root().join(APP_BINARY));
             ensure!(
                 app.is_file(),
                 "{} is missing; build it with make app, or use --stt none",
@@ -166,7 +192,11 @@ pub async fn bench_run(opts: BenchOpts) -> Result<String> {
         }
     };
 
-    let cfg = Config::load_or_default(&paths::config_path()).context("config")?;
+    let mut cfg = Config::load_or_default(&paths::config_path()).context("config")?;
+    // The ghost cursor's glide is part of every click. Pin it to the built-in default so the
+    // user's own setting never moves the bench's numbers.
+    let cursor_speed_ms = Config::default().bar.cursor_speed_ms;
+    cfg.bar.cursor_speed_ms = cursor_speed_ms;
     let sink = Arc::new(MemorySink::new());
     let driver = Arc::new(FakeDriver::default());
     driver.add_window(bench_window());
@@ -203,7 +233,7 @@ pub async fn bench_run(opts: BenchOpts) -> Result<String> {
     let mut t = now_ns();
     for f in &fixtures {
         let wav = sources::read_wav_chunks(&f.wav, t)?;
-        let end = t + wav.len() as u64 * CHUNK_NS + PAD_MS * NS_PER_MS;
+        let end = t + wav.len() as u64 * CHUNK_NS + pad_ms() * NS_PER_MS;
         chunks.extend(wav);
         let mut at = chunks.last().map_or(t, |c| c.t_ns + CHUNK_NS);
         while at < end {
@@ -270,6 +300,8 @@ pub async fn bench_run(opts: BenchOpts) -> Result<String> {
             "decide": opts.decide,
             "realtime": opts.realtime,
             "files": fixtures.len(),
+            "max_silence_ms": max_silence_ms(),
+            "cursor_speed_ms": cursor_speed_ms,
         }),
     ));
     spans.extend(marks);
@@ -399,33 +431,189 @@ fn instant(name: &str, t_ns: u64, attrs: serde_json::Value) -> Span {
 
 // ---------------------------------------------------------------- report
 
-/// The latency rows ([`metrics::compute`]), then `typed_click`, then `early_cut_in`: the
-/// percentage of utterances with truth that the turn model ended too early, in the p50 and
-/// p95 columns (target 5).
-pub fn report_rows(spans: &[Span]) -> Vec<MetricRow> {
-    let mut rows = metrics::compute(spans);
+/// A rate in percent, never a latency: it has its own table, JSON section and dashboard
+/// table, so no reader takes it for milliseconds.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RateRow {
+    pub metric: String,
+    /// How many cases were judged.
+    pub n: usize,
+    /// How many of them counted.
+    pub count: usize,
+    /// `count` out of `n`, in percent.
+    pub pct: f64,
+    /// The target, in percent: at or below it is good.
+    pub target_pct: Option<f64>,
+}
+
+/// A bench run's report: latencies in ms, rates in percent, and notes on what the numbers do
+/// not show.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BenchReport {
+    pub latency: Vec<MetricRow>,
+    pub rates: Vec<RateRow>,
+    pub notes: Vec<String>,
+}
+
+/// The report for a bench run's spans:
+/// - `latency`: [`metrics::compute`], then `typed_click`. The `decision` row is dropped when
+///   the run decided with the instant fake (its 0 ms says nothing about a model).
+/// - `rates`: `early_cut_in`, the percentage of utterances with truth that the turn model
+///   ended too early (target 5%), at the `max_silence_ms` the run recorded.
+pub fn bench_report(spans: &[Span]) -> BenchReport {
+    let meta = spans.iter().find(|s| s.name == RUN_MARK).map(|s| &s.attrs);
+    let mut notes = Vec::new();
+    let mut latency = metrics::compute(spans);
+    if meta.is_some_and(|m| m["decide"] == json!(false)) {
+        latency.retain(|r| r.metric != "decision");
+        notes.push(
+            "decision: not measured; the run decided with the instant fake (run with --decide \
+             and the picker up)"
+                .to_string(),
+        );
+    }
     let click = typed_click(spans);
     if !click.is_empty() {
-        rows.push(MetricRow {
+        latency.push(MetricRow {
             metric: "typed_click".into(),
             n: click.len(),
             p50_ms: percentile(&click, 50.0),
             p95_ms: percentile(&click, 95.0),
             target_ms: None,
         });
+        if let Some(glide) = meta.and_then(|m| m["cursor_speed_ms"].as_u64()) {
+            notes.push(format!(
+                "typed_click includes the {glide} ms ghost-cursor glide (bar.cursor_speed_ms, \
+                 pinned to the default)"
+            ));
+        }
     }
-    let (early, total) = early_cut_in_rate(spans);
+    let max_silence_ns = meta
+        .and_then(|m| m["max_silence_ms"].as_u64())
+        .map_or_else(default_max_silence_ns, |ms| ms * NS_PER_MS);
+    let mut rates = Vec::new();
+    let (early, total) = early_cut_in_rate_with(spans, max_silence_ns);
     if total > 0 {
-        let pct = early as f64 * 100.0 / total as f64;
-        rows.push(MetricRow {
+        rates.push(RateRow {
             metric: "early_cut_in".into(),
             n: total,
-            p50_ms: pct,
-            p95_ms: pct,
-            target_ms: Some(EARLY_CUT_IN_TARGET_PCT),
+            count: early,
+            pct: early as f64 * 100.0 / total as f64,
+            target_pct: Some(EARLY_CUT_IN_TARGET_PCT),
         });
     }
-    rows
+    BenchReport {
+        latency,
+        rates,
+        notes,
+    }
+}
+
+impl BenchReport {
+    /// The latency table, then the rates under their own `pct` header, then the notes.
+    pub fn table(&self) -> String {
+        use std::fmt::Write;
+        let mut out = report::table(&self.latency);
+        if !self.rates.is_empty() {
+            let width = self
+                .rates
+                .iter()
+                .map(|r| r.metric.len())
+                .max()
+                .unwrap_or(0)
+                .max("rate".len());
+            let _ = writeln!(
+                out,
+                "\n{:<width$}  {:>5}  {:>5}  {:>8}  {:>10}",
+                "rate", "n", "count", "pct", "target_pct"
+            );
+            for r in &self.rates {
+                let target = r.target_pct.map_or_else(|| "-".into(), pct);
+                let _ = writeln!(
+                    out,
+                    "{:<width$}  {:>5}  {:>5}  {:>8}  {:>10}",
+                    r.metric,
+                    r.n,
+                    r.count,
+                    pct(r.pct),
+                    target
+                );
+            }
+        }
+        for note in &self.notes {
+            let _ = writeln!(out, "note: {note}");
+        }
+        out
+    }
+
+    /// `{"latency": [...], "rates": [...], "notes": [...]}`. Every row carries its `unit`:
+    /// `ms` for latencies, `pct` for rates.
+    pub fn to_json(&self) -> serde_json::Value {
+        let mut latency = report::to_json(&self.latency);
+        for row in latency.as_array_mut().into_iter().flatten() {
+            row["unit"] = json!("ms");
+        }
+        let rates: Vec<serde_json::Value> = self
+            .rates
+            .iter()
+            .map(|r| {
+                let mut v = serde_json::to_value(r).unwrap_or_default();
+                v["unit"] = json!("pct");
+                v
+            })
+            .collect();
+        json!({"latency": latency, "rates": rates, "notes": self.notes})
+    }
+
+    /// The latency dashboard ([`report::dashboard_html`]) with a second table for the rates,
+    /// headed in percent, and the notes. A rate above its target is red.
+    pub fn dashboard_html(&self, title: &str, generated_at: &str) -> String {
+        use std::fmt::Write;
+        let page = report::dashboard_html(title, &self.latency, generated_at);
+        let mut extra = String::new();
+        if !self.rates.is_empty() {
+            extra.push_str(
+                "<h2>Rates</h2>\n<table>\n<thead><tr><th>rate</th><th>n</th><th>count</th>\
+                 <th>value (%)</th><th>target (%)</th></tr></thead>\n<tbody>\n",
+            );
+            for r in &self.rates {
+                let class = match r.target_pct {
+                    Some(t) if r.pct > t => " class=\"bad\"",
+                    Some(_) => " class=\"good\"",
+                    None => "",
+                };
+                let target = r.target_pct.map_or_else(|| "-".into(), pct);
+                let _ = writeln!(
+                    extra,
+                    "<tr><td>{}</td><td>{}</td><td>{}</td><td{class}>{}</td><td>{}</td></tr>",
+                    esc(&r.metric),
+                    r.n,
+                    r.count,
+                    pct(r.pct),
+                    target
+                );
+            }
+            extra.push_str("</tbody>\n</table>\n");
+        }
+        for note in &self.notes {
+            let _ = writeln!(extra, "<p class=\"meta\">{}</p>", esc(note));
+        }
+        match page.rfind("</body>") {
+            Some(at) => format!("{}{extra}{}", &page[..at], &page[at..]),
+            None => page + &extra,
+        }
+    }
+}
+
+fn pct(v: f64) -> String {
+    format!("{v:.1}%")
+}
+
+fn esc(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
 }
 
 /// Milliseconds from each [`TYPED_MARK`] to the first `driver.action` that starts after it

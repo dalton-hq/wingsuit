@@ -9,7 +9,7 @@ pub mod r#gen;
 pub mod run;
 pub mod truth;
 
-pub use cutin::early_cut_in_rate;
+pub use cutin::{early_cut_in_rate, early_cut_in_rate_with};
 pub use r#gen::{concat_with_silence, gen_audio};
-pub use run::{BenchOpts, SttChoice, bench_run, report_rows};
+pub use run::{BenchOpts, BenchReport, RateRow, SttChoice, bench_report, bench_run};
 pub use truth::{SegTruth, Spec, SpecSegment, Truth, load_specs, truth_marks};

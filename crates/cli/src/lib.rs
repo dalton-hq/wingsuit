@@ -532,7 +532,13 @@ fn traces(cmd: TracesCmd) -> Result<ExitCode> {
 }
 
 fn write_html(out: &Path, run: &str, rows: &[metrics::MetricRow]) -> Result<()> {
-    let page = report::dashboard_html("Wingsuit latency", rows, &format!("run {run}"));
+    write_page(
+        out,
+        &report::dashboard_html("Wingsuit latency", rows, &format!("run {run}")),
+    )
+}
+
+fn write_page(out: &Path, page: &str) -> Result<()> {
     if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
@@ -589,11 +595,12 @@ async fn bench_cmd(cmd: BenchCmd) -> Result<ExitCode> {
                 realtime,
                 decide,
                 ears: EarsChoice::Models,
+                transcriber: None,
             })
             .await?;
             println!("{run}");
             let spans = sqlite::load(&paths::traces_db(), Some(&run))?;
-            println!("{}", report::table(&bench::report_rows(&spans)));
+            print!("{}", bench::bench_report(&spans).table());
         }
         BenchCmd::Report {
             run, json, html, ..
@@ -611,15 +618,18 @@ async fn bench_cmd(cmd: BenchCmd) -> Result<ExitCode> {
             if spans.is_empty() {
                 bail!("no spans for run {run}");
             }
-            let rows = bench::report_rows(&spans);
+            let report = bench::bench_report(&spans);
             if json {
-                println!("{}", serde_json::to_string_pretty(&report::to_json(&rows))?);
+                println!("{}", serde_json::to_string_pretty(&report.to_json())?);
             } else {
                 println!("run {run}");
-                println!("{}", report::table(&rows));
+                print!("{}", report.table());
             }
             if let Some(out) = html {
-                write_html(&out, &run, &rows)?;
+                write_page(
+                    &out,
+                    &report.dashboard_html("Wingsuit latency", &format!("run {run}")),
+                )?;
             }
         }
     }

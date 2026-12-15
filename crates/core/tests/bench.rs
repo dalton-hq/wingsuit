@@ -4,8 +4,8 @@
 use serde_json::json;
 use std::path::PathBuf;
 use wingsuit_core::bench::{
-    Spec, SpecSegment, Truth, concat_with_silence, early_cut_in_rate, gen_audio, load_specs,
-    truth_marks,
+    Spec, SpecSegment, Truth, concat_with_silence, early_cut_in_rate, early_cut_in_rate_with,
+    gen_audio, load_specs, truth_marks,
 };
 use wingsuit_trace::names;
 use wingsuit_trace::span::Span;
@@ -186,14 +186,67 @@ fn cut_in_counts_an_utterance_once_however_many_early_ends() {
     assert_eq!(early_cut_in_rate(&spans), (1, 1));
 }
 
+fn turn_end_with(ms: u64, attrs: serde_json::Value) -> Span {
+    span(names::TURN_END, ms, ms, attrs)
+}
+
 #[test]
-fn cut_in_filler_never_ends_so_any_turn_end_in_its_silence_is_early() {
+fn cut_in_filler_counts_only_a_model_end_before_the_forced_end() {
+    // The speaker trails off after "scroll down and" (speech ends at 1200) and never
+    // finishes, so the pause runs through the tail.
     let s = spec(&[("scroll down and", 1200)], &[]);
+
+    // The ears' forced end at max_silence_ms is the turn ending on time, not a cut-in.
     let mut spans = marks(&s, &[900], 0);
-    spans.push(turn_end(1200 + 1500)); // inside the pause
+    spans.push(turn_end_with(1200 + 1500, json!({"forced": true})));
+    assert_eq!(early_cut_in_rate(&spans), (0, 1));
+
+    // Without the attr, an end at max_silence_ms of silence counts as forced too.
+    let mut spans = marks(&s, &[900], 0);
+    spans.push(turn_end(1200 + 1500));
+    assert_eq!(early_cut_in_rate(&spans), (0, 1));
+
+    // Smart Turn ending the turn inside the pause, before the forced end, is early.
+    let mut spans = marks(&s, &[900], 0);
+    spans.push(turn_end_with(1200 + 600, json!({"forced": false})));
     assert_eq!(early_cut_in_rate(&spans), (1, 1));
-    // no turn end at all: the model correctly waited
+
+    // No turn end at all: the model correctly waited.
     assert_eq!(early_cut_in_rate(&marks(&s, &[900], 0)), (0, 1));
+}
+
+#[test]
+fn cut_in_skips_forced_ends_inside_a_pause() {
+    // A mid-turn pause (1300..3500) longer than max_silence_ms: the forced end at 2800 is
+    // the ears doing what they were told, whatever the truth says.
+    let s = spec(&[("open the sheet and", 2200), ("update it", 0)], &[1]);
+    let mut spans = marks(&s, &[1000, 800], 0);
+    spans.push(turn_end_with(
+        2_800,
+        json!({"forced": true, "audio_t_ns": 2_800 * MS}),
+    ));
+    assert_eq!(early_cut_in_rate(&spans), (0, 1));
+}
+
+#[test]
+fn cut_in_model_end_after_max_silence_is_not_early() {
+    // Not forced, but it fired after max_silence_ms of silence: not a cut-in.
+    let s = spec(&[("open the sheet and", 2200), ("update it", 0)], &[1]);
+    let mut spans = marks(&s, &[1000, 800], 0);
+    spans.push(turn_end_with(1300 + 1600, json!({"forced": false})));
+    assert_eq!(early_cut_in_rate(&spans), (0, 1));
+    // The limit is the caller's: with 2 s of max silence the same end is early.
+    assert_eq!(early_cut_in_rate_with(&spans, 2_000 * MS), (1, 1));
+}
+
+#[test]
+fn cut_in_silence_restarts_when_the_speaker_resumes() {
+    // Speech 300..1300, pause 1300..2000, speech 2000..4800 (end of turn). A model end at
+    // 4000 is mid-speech: 800 ms before the end and far from the last pause, still early.
+    let s = spec(&[("a", 700), ("b", 0)], &[1]);
+    let mut spans = marks(&s, &[1000, 2800], 0);
+    spans.push(turn_end_with(4_000, json!({"forced": false})));
+    assert_eq!(early_cut_in_rate(&spans), (1, 1));
 }
 
 #[test]
@@ -308,7 +361,7 @@ fn gen_audio_with_say() {
 
 use std::path::Path;
 use wingsuit_core::bench::run::{
-    self, BenchOpts, SttChoice, bench_run, latest_bench_run, report_rows, transcript_marks,
+    self, BenchOpts, SttChoice, bench_report, bench_run, latest_bench_run, transcript_marks,
 };
 use wingsuit_core::runtime::EarsChoice;
 use wingsuit_core::sources::TranscriptLine;
@@ -358,6 +411,11 @@ async fn bench_run_scripted_produces_end_of_turn_rows() {
     unsafe { std::env::set_var("WINGSUIT_HOME", home.path()) };
     let fixtures = tempfile::tempdir().unwrap();
     fixture(fixtures.path(), "a1", "click the reply button", 800);
+    std::fs::write(
+        home.path().join("config.toml"),
+        "[bar]\ncursor_speed_ms = 0\n",
+    )
+    .unwrap();
 
     // 300 ms of silence is frames 0..=9; the tone is voiced for 25 frames; then silence.
     // The turn model says "done" at the first pause.
@@ -373,6 +431,7 @@ async fn bench_run_scripted_produces_end_of_turn_rows() {
             Box::new(ScriptedVad::new(vad)),
             Box::new(ScriptedTurn::new(vec![1.0])),
         ),
+        transcriber: None,
     })
     .await
     .unwrap();
@@ -381,15 +440,17 @@ async fn bench_run_scripted_produces_end_of_turn_rows() {
     let db = home.path().join("traces.db");
     let spans = wingsuit_trace::sqlite::load(&db, Some(&run_id)).unwrap();
     assert!(spans.iter().all(|s| s.run == run_id));
-    let rows = report_rows(&spans);
+    let report = bench_report(&spans);
+    let rows = &report.latency;
 
-    let eot = row(&rows, "end_of_turn").expect("an end_of_turn row");
+    let eot = row(rows, "end_of_turn").expect("an end_of_turn row");
     assert_eq!(eot.n, 1, "{rows:?}");
     assert!(eot.p50_ms >= 0.0 && eot.p50_ms < 500.0, "{eot:?}");
 
-    let cut = row(&rows, "early_cut_in").expect("an early_cut_in row");
-    assert_eq!((cut.n, cut.p50_ms, cut.target_ms), (1, 0.0, Some(5.0)));
-    assert_eq!(rows.last().unwrap().metric, "early_cut_in", "appended last");
+    let cut = &report.rates[0];
+    assert_eq!(cut.metric, "early_cut_in");
+    assert_eq!((cut.n, cut.count, cut.pct), (1, 0, 0.0));
+    assert_eq!(cut.target_pct, Some(5.0));
 
     // The truth is tied to the ears' utterance for that WAV.
     let fin = spans
@@ -410,7 +471,7 @@ async fn bench_run_scripted_produces_end_of_turn_rows() {
         .collect::<Vec<_>>();
     assert_eq!(typed.len(), 1);
     assert_eq!(typed[0].attrs["text"], json!("click the reply button"));
-    let click = row(&rows, "typed_click").expect("a typed_click row");
+    let click = row(rows, "typed_click").expect("a typed_click row");
     assert_eq!(click.n, 1);
     assert!(spans.iter().any(|s| s.name == names::DRIVER_ACTION));
     // How the run was made is on record.
@@ -421,6 +482,10 @@ async fn bench_run_scripted_produces_end_of_turn_rows() {
     assert_eq!(meta.attrs["stt"], json!("none"));
     assert_eq!(meta.attrs["decide"], json!(false));
     assert_eq!(meta.attrs["files"], json!(1));
+    assert_eq!(meta.attrs["max_silence_ms"], json!(1500));
+    // The glide is pinned to the built-in default whatever the user's config says (this
+    // home's config sets 0), so typed_click is comparable across machines.
+    assert_eq!(meta.attrs["cursor_speed_ms"], json!(180));
 }
 
 #[tokio::test]
@@ -438,6 +503,7 @@ async fn bench_run_lays_wavs_out_in_time_order_with_their_own_base() {
         realtime: false,
         decide: false,
         ears: EarsChoice::Off,
+        transcriber: None,
     })
     .await
     .unwrap();
@@ -478,10 +544,157 @@ async fn bench_run_refuses_an_empty_dir() {
         realtime: false,
         decide: false,
         ears: EarsChoice::Off,
+        transcriber: None,
     })
     .await
     .unwrap_err();
     assert!(err.to_string().contains("gen-audio"), "{err:#}");
+}
+
+/// Writes `{id}.wav` from tone segments separated by silences, and its truth.
+fn two_part_fixture(dir: &Path, id: &str, seg_ms: [u64; 2], pause_ms: u32) -> Truth {
+    let mut s = spec(&[("open the sheet and", pause_ms), ("update it", 0)], &[1]);
+    s.id = id.into();
+    let truth = Truth::from_durations(&s, &seg_ms);
+    let tone = |ms: u64| -> Vec<i16> {
+        (0..ms * 16)
+            .map(|i| if i % 32 < 16 { 8_000 } else { -8_000 })
+            .collect()
+    };
+    let samples = concat_with_silence(&[tone(seg_ms[0]), tone(seg_ms[1])], &[pause_ms, 0]);
+    let wav = hound::WavSpec {
+        channels: 1,
+        sample_rate: 16_000,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut w = hound::WavWriter::create(dir.join(format!("{id}.wav")), wav).unwrap();
+    for x in samples {
+        w.write_sample(x).unwrap();
+    }
+    w.finalize().unwrap();
+    std::fs::write(
+        dir.join(format!("{id}.truth.json")),
+        serde_json::to_string(&truth).unwrap(),
+    )
+    .unwrap();
+    truth
+}
+
+#[tokio::test]
+async fn bench_run_ties_truth_to_each_utterance_of_a_split_wav() {
+    let _env = ENV.lock().await;
+    let home = tempfile::tempdir().unwrap();
+    // SAFETY: every test that touches the environment holds `ENV`.
+    unsafe { std::env::set_var("WINGSUIT_HOME", home.path()) };
+    let fixtures = tempfile::tempdir().unwrap();
+    // speech 300..1100 (frames 9..34), pause 1100..1900, speech 1900..2700 (frames 59..84)
+    two_part_fixture(fixtures.path(), "s1", [800, 800], 800);
+    let mut vad = vec![0.0; 10];
+    vad.extend([0.9; 25]);
+    vad.extend([0.0; 25]);
+    vad.extend([0.9; 25]);
+    vad.push(0.0);
+    // Smart Turn says "done" at the mid-turn pause: the WAV splits into two utterances.
+    let run_id = bench_run(BenchOpts {
+        dir: fixtures.path().to_path_buf(),
+        stt: SttChoice::None,
+        realtime: false,
+        decide: false,
+        ears: EarsChoice::Scripted(
+            Box::new(ScriptedVad::new(vad)),
+            Box::new(ScriptedTurn::new(vec![1.0])),
+        ),
+        transcriber: None,
+    })
+    .await
+    .unwrap();
+    let spans =
+        wingsuit_trace::sqlite::load(&home.path().join("traces.db"), Some(&run_id)).unwrap();
+    let starts: Vec<&Span> = spans
+        .iter()
+        .filter(|s| s.name == names::VAD_SPEECH_START)
+        .collect();
+    assert_eq!(starts.len(), 2, "two utterances in one WAV");
+    let truth = |fin: bool| {
+        spans
+            .iter()
+            .find(|s| s.name == names::TRUTH_UTTERANCE_END && s.attrs["final"] == json!(fin))
+            .unwrap()
+    };
+    assert_eq!(truth(false).utterance, starts[0].utterance, "the pause");
+    assert_eq!(truth(true).utterance, starts[1].utterance, "the true end");
+    assert_eq!(bench_report(&spans).rates[0].count, 1, "a cut-in");
+}
+
+#[tokio::test]
+async fn bench_run_turns_the_transcriber_output_into_stt_spans_on_the_wav_utterance() {
+    let _env = ENV.lock().await;
+    let home = tempfile::tempdir().unwrap();
+    // SAFETY: every test that touches the environment holds `ENV`.
+    unsafe { std::env::set_var("WINGSUIT_HOME", home.path()) };
+    let fixtures = tempfile::tempdir().unwrap();
+    fixture(fixtures.path(), "t1", "go back", 800);
+    // A stand-in for `Wingsuit --transcribe-file`: prints JSONL and touches nothing.
+    let bin = fixtures.path().join("transcriber.sh");
+    std::fs::write(
+        &bin,
+        "#!/bin/sh\n\
+         printf '%s\\n' '{\"t_ms\":500,\"text\":\"go\",\"final\":false}' \
+                     '{\"t_ms\":1200,\"text\":\"go back\",\"final\":true}'\n",
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+    std::fs::set_permissions(&bin, perms).unwrap();
+    let mut vad = vec![0.0; 10];
+    vad.extend([0.9; 25]);
+    vad.push(0.0);
+    let run_id = bench_run(BenchOpts {
+        dir: fixtures.path().to_path_buf(),
+        stt: SttChoice::AppleFile,
+        realtime: false,
+        decide: false,
+        ears: EarsChoice::Scripted(
+            Box::new(ScriptedVad::new(vad)),
+            Box::new(ScriptedTurn::new(vec![1.0])),
+        ),
+        transcriber: Some(bin),
+    })
+    .await
+    .unwrap();
+    let spans =
+        wingsuit_trace::sqlite::load(&home.path().join("traces.db"), Some(&run_id)).unwrap();
+    let start = spans
+        .iter()
+        .find(|s| s.name == names::VAD_SPEECH_START)
+        .unwrap();
+    let stt: Vec<&Span> = spans
+        .iter()
+        .filter(|s| s.name.starts_with("stt."))
+        .collect();
+    assert_eq!(stt.len(), 3, "first_partial, partial, final: {stt:?}");
+    assert!(
+        stt.iter().all(|s| s.utterance == start.utterance),
+        "{stt:?}"
+    );
+    let base = spans
+        .iter()
+        .find(|s| s.name == names::TRUTH_UTTERANCE_END)
+        .unwrap()
+        .attrs["base_ns"]
+        .as_u64()
+        .unwrap();
+    let fp = stt
+        .iter()
+        .find(|s| s.name == names::STT_FIRST_PARTIAL)
+        .unwrap();
+    assert_eq!(fp.start_ns, base + 500 * MS);
+    let report = bench_report(&spans);
+    assert!(
+        row(&report.latency, "first_partial").is_some(),
+        "{report:?}"
+    );
 }
 
 #[test]
@@ -502,8 +715,8 @@ fn cut_in_times_turn_end_by_audio_time() {
     assert_eq!(early_cut_in_rate(&spans), (0, 1));
 }
 
-#[test]
-fn report_appends_early_cut_in_as_a_percentage() {
+/// Four one-segment WAVs, one of them cut 300 ms early: 25%.
+fn quarter_early() -> Vec<Span> {
     let a = spec(&[("a", 0)], &[0]);
     let mut spans = marks(&a, &[500], 0); // ends at 800
     spans.extend(marks(&a, &[500], 5_000)); // ends at 5_800
@@ -513,14 +726,119 @@ fn report_appends_early_cut_in_as_a_percentage() {
     spans.push(turn_end(5_500)); // 300 ms early
     spans.push(turn_end(10_850));
     spans.push(turn_end(15_810));
-    let rows = report_rows(&spans);
-    let cut = rows.last().unwrap();
-    assert_eq!(cut.metric, "early_cut_in");
-    assert_eq!(cut.n, 4);
-    assert_eq!((cut.p50_ms, cut.p95_ms), (25.0, 25.0));
-    assert_eq!(cut.target_ms, Some(5.0));
-    // no truth, no row
-    assert!(row(&report_rows(&[turn_end(1)]), "early_cut_in").is_none());
+    spans
+}
+
+#[test]
+fn report_puts_early_cut_in_in_its_own_percent_section() {
+    let report = bench_report(&quarter_early());
+    assert!(
+        row(&report.latency, "early_cut_in").is_none(),
+        "a rate is never a latency row: {:?}",
+        report.latency
+    );
+    let cut = report
+        .rates
+        .iter()
+        .find(|r| r.metric == "early_cut_in")
+        .expect("an early_cut_in rate");
+    assert_eq!((cut.n, cut.count), (4, 1));
+    assert_eq!(cut.pct, 25.0);
+    assert_eq!(cut.target_pct, Some(5.0));
+    // no truth, no rate
+    assert!(bench_report(&[turn_end(1)]).rates.is_empty());
+}
+
+#[test]
+fn report_json_carries_the_unit_of_every_row() {
+    let mut spans = quarter_early();
+    spans.push(span(run::TYPED_MARK, 0, 0, json!({})));
+    let v = bench_report(&spans).to_json();
+    let rates = v["rates"].as_array().expect("a rates array");
+    assert_eq!(rates.len(), 1);
+    assert_eq!(rates[0]["metric"], "early_cut_in");
+    assert_eq!(rates[0]["unit"], "pct");
+    assert_eq!(rates[0]["pct"], 25.0);
+    assert_eq!(rates[0]["target_pct"], 5.0);
+    assert!(rates[0].get("p50_ms").is_none(), "{v}");
+    let latency = v["latency"].as_array().expect("a latency array");
+    assert!(
+        latency.iter().all(|r| r["unit"] == "ms"),
+        "every latency row says ms: {v}"
+    );
+    assert!(latency.iter().all(|r| r["metric"] != "early_cut_in"), "{v}");
+}
+
+#[test]
+fn report_table_and_dashboard_show_the_rate_as_a_percentage() {
+    let report = bench_report(&quarter_early());
+    let table = report.table();
+    let line = table
+        .lines()
+        .find(|l| l.starts_with("early_cut_in"))
+        .expect("an early_cut_in line");
+    assert!(line.contains("25.0%") && line.contains("5.0%"), "{table}");
+    let header = table
+        .lines()
+        .take_while(|l| !l.starts_with("early_cut_in"))
+        .last()
+        .unwrap();
+    assert!(
+        header.contains("pct") && !header.contains("_ms"),
+        "the rate has its own header: {table}"
+    );
+
+    let html = report.dashboard_html("Wingsuit latency", "run r");
+    let rate_table = &html[html.find("(%)").expect("a percent header")..];
+    assert!(rate_table.contains("early_cut_in"), "{html}");
+    assert!(rate_table.contains("25.0%"), "{html}");
+    let ms_table = &html[..html.find("(%)").unwrap()];
+    assert!(
+        !ms_table.contains("early_cut_in"),
+        "not in the ms table: {html}"
+    );
+    assert!(
+        rate_table.contains("class=\"bad\""),
+        "25% misses the 5% target"
+    );
+}
+
+#[test]
+fn report_drops_the_decision_row_when_the_decider_was_the_instant_fake() {
+    let decide = |ms: u64| span(names::DECIDE, ms, ms, json!({}));
+    let meta = |decide: bool| {
+        span(
+            run::RUN_MARK,
+            0,
+            0,
+            json!({"stt": "none", "decide": decide, "realtime": false, "files": 1}),
+        )
+    };
+    let report = bench_report(&[meta(false), decide(10), decide(20)]);
+    assert!(row(&report.latency, "decision").is_none(), "{report:?}");
+    assert!(
+        report.notes.iter().any(|n| n.contains("decision")),
+        "{:?}",
+        report.notes
+    );
+    // a live decider's row stays
+    let report = bench_report(&[meta(true), decide(10), decide(20)]);
+    assert!(row(&report.latency, "decision").is_some(), "{report:?}");
+    // and the table prints the notes
+    let report = bench_report(&[meta(false), decide(10)]);
+    assert!(report.table().contains("decision"), "{}", report.table());
+}
+
+#[test]
+fn report_uses_the_max_silence_the_run_recorded() {
+    // A model end 1600 ms into a pause: past the default 1500 ms (not early), inside a run
+    // that recorded 2000 ms (early).
+    let s = spec(&[("open the sheet and", 2200), ("update it", 0)], &[1]);
+    let mut spans = marks(&s, &[1000, 800], 0);
+    spans.push(turn_end_with(1300 + 1600, json!({"forced": false})));
+    assert_eq!(bench_report(&spans).rates[0].count, 0);
+    spans.push(span(run::RUN_MARK, 0, 0, json!({"max_silence_ms": 2000})));
+    assert_eq!(bench_report(&spans).rates[0].count, 1);
 }
 
 #[test]
@@ -535,7 +853,7 @@ fn typed_click_runs_from_the_typed_mark_to_the_first_action_after_it() {
         typed(3_000),
         action(3_010),
     ];
-    let rows = report_rows(&spans);
+    let rows = bench_report(&spans).latency;
     let click = row(&rows, "typed_click").unwrap();
     assert_eq!(click.n, 2);
     assert_eq!((click.p50_ms, click.p95_ms), (10.0, 40.0));

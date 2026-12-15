@@ -1,11 +1,22 @@
 //! Early cut-in rate: how often the turn model declared the turn over while the ground
 //! truth says the speaker was still going.
 
+use wingsuit_ears::TurnConfig;
 use wingsuit_trace::names;
 use wingsuit_trace::span::Span;
 
 /// A `turn.end` this close to (or after) the true end is on time. 100 ms.
 pub const TOLERANCE_NS: u64 = 100_000_000;
+
+/// The ears' `max_silence_ms` (the runtime always runs [`TurnConfig::default`]), in ns.
+pub fn default_max_silence_ns() -> u64 {
+    u64::from(TurnConfig::default().max_silence_ms) * 1_000_000
+}
+
+/// [`early_cut_in_rate_with`] at the ears' default `max_silence_ms`.
+pub fn early_cut_in_rate(spans: &[Span]) -> (usize, usize) {
+    early_cut_in_rate_with(spans, default_max_silence_ns())
+}
 
 /// `(early, total)` over the utterances that have ground truth.
 ///
@@ -15,21 +26,50 @@ pub const TOLERANCE_NS: u64 = 100_000_000;
 /// and `{final: false}` spans covering mid-turn pauses. The spans' `utterance` field is
 /// ignored. A `turn.end` belongs to the utterance whose WAV started last before it, so a WAV
 /// that produces several `turn.end` spans is judged as one. `total` is the number of such
-/// utterances; `early` counts those with at least one early `turn.end`. A `turn.end` is
-/// early if it:
-/// - lies inside a mid-turn pause, or
-/// - is more than 100 ms before the next true turn end.
+/// utterances; `early` counts those with at least one early `turn.end`.
+///
+/// A `turn.end` is early only when both hold:
+/// - the turn model ended the turn: it is not a forced end (`attrs.forced`), and it came
+///   less than `max_silence_ns` of silence after the last voiced audio in the truth (a span
+///   without the attr that waited that long is taken as forced);
+/// - the truth says the speaker is still going: it lies inside a mid-turn pause, or more
+///   than 100 ms before the next true turn end.
+///
+/// So a filler that trails off is early only when Smart Turn ends it before the forced end.
 ///
 /// A `turn.end` is placed at the audio it decided on (`attrs.audio_t_ns`, which the ears
 /// record), not at the decision time (that adds the turn model's inference time); spans
 /// without the attr fall back to their start. A `turn.end` before every utterance's start is
 /// ignored.
-pub fn early_cut_in_rate(spans: &[Span]) -> (usize, usize) {
+pub fn early_cut_in_rate_with(spans: &[Span], max_silence_ns: u64) -> (usize, usize) {
     #[derive(Default)]
     struct Group {
         first_ns: u64,
         finals: Vec<u64>,
         pauses: Vec<(u64, u64)>,
+    }
+    impl Group {
+        /// Silence in the truth at `t`: since the last voiced audio, or 0 mid-speech.
+        fn silence_at(&self, t: u64) -> u64 {
+            // Speech stops at a pause's start or a turn end, and resumes at a pause's end.
+            let stopped = self
+                .pauses
+                .iter()
+                .map(|&(a, _)| a)
+                .chain(self.finals.iter().copied())
+                .filter(|&x| x <= t)
+                .max();
+            let resumed = self
+                .pauses
+                .iter()
+                .map(|&(_, b)| b)
+                .filter(|&x| x <= t)
+                .max();
+            match (stopped, resumed) {
+                (Some(s), r) if r.is_none_or(|r| r <= s) => t - s,
+                _ => 0,
+            }
+        }
     }
     let mut groups: Vec<(u64, Group)> = Vec::new(); // (WAV base_ns, marks)
     for s in spans
@@ -38,12 +78,11 @@ pub fn early_cut_in_rate(spans: &[Span]) -> (usize, usize) {
     {
         // the WAV's own start when the mark says so, else the mark itself
         let base = s.attrs["base_ns"].as_u64().unwrap_or(s.start_ns);
-        let key = base;
-        let idx = match groups.iter().position(|(k, _)| *k == key) {
+        let idx = match groups.iter().position(|(k, _)| *k == base) {
             Some(i) => i,
             None => {
                 groups.push((
-                    key,
+                    base,
                     Group {
                         first_ns: s.start_ns,
                         ..Group::default()
@@ -70,6 +109,11 @@ pub fn early_cut_in_rate(spans: &[Span]) -> (usize, usize) {
             continue;
         };
         let g = &groups[i].1;
+        let forced =
+            end.attrs["forced"].as_bool() == Some(true) || g.silence_at(t) >= max_silence_ns;
+        if forced {
+            continue;
+        }
         let in_pause = g.pauses.iter().any(|&(a, b)| a <= t && t < b);
         let next_final = g.finals.iter().copied().filter(|&f| f >= t).min();
         let too_soon = next_final.is_some_and(|f| f - t > TOLERANCE_NS);
