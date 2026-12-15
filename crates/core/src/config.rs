@@ -508,30 +508,35 @@ impl Config {
     }
 }
 
-/// True when `url` is `scheme://[user@]host[:port][/…]` with `host` being `127.0.0.1`,
-/// `::1` or `localhost` (any case). Anything it can't read as that is not loopback.
-fn is_loopback_url(url: &str) -> bool {
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return false;
-    };
-    if scheme.is_empty() {
+/// True when `url` is an `http` or `https` URL whose host is loopback (`localhost`, an
+/// IPv4 loopback address or `::1`), as parsed by the `url` crate: the same parser the
+/// HTTP clients use, so a string they would send elsewhere can never pass here.
+/// Anything that doesn't parse, or has another scheme, is not loopback.
+///
+/// Stricter than the parser on purpose: no backslash, whitespace or control characters
+/// (which parsers drop or reinterpret), and no user info in the URL.
+fn is_loopback_url(raw: &str) -> bool {
+    if raw
+        .chars()
+        .any(|c| c == '\\' || c.is_whitespace() || c.is_control())
+    {
         return false;
     }
-    // The authority ends at the first `/`, `?` or `#`; the host follows the last `@`.
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
-        match bracketed.split_once(']') {
-            Some((host, after)) if after.is_empty() || after.starts_with(':') => host,
-            _ => return false,
-        }
-    } else {
-        host_port.split(':').next().unwrap_or("")
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
     };
-    matches!(
-        host.to_ascii_lowercase().as_str(),
-        "127.0.0.1" | "::1" | "localhost"
-    )
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return false;
+    }
+    match parsed.host() {
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
 }
 
 /// `path:line:column: invalid TOML syntax`: where the error is, never what is there.

@@ -557,6 +557,12 @@ fn local_only_rejects_lookalike_hosts() {
         "127.0.0.1:8080",
         "",
         "http://",
+        // `url` (the client's parser) reads the host of these as evil.example.com.
+        "http://evil.example.com\\@localhost/",
+        "http://evil.example.com\\@127.0.0.1:8080/",
+        "http://evil.example.com\\@[::1]/",
+        "http://evil.example.com\t@localhost/",
+        "ftp://localhost/",
     ] {
         assert!(
             matches!(

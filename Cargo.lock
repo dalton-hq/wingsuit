@@ -2358,6 +2358,7 @@ dependencies = [
  "tokio-util",
  "toml",
  "tracing",
+ "url",
  "wingsuit-decide",
  "wingsuit-ears",
  "wingsuit-eyes",
