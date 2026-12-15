@@ -89,3 +89,26 @@ func expectEqual(_ a: Double, _ b: Double, accuracy: Double, _ msg: String = "",
         Harness.current.append(Failure(message: "\(msg.isEmpty ? "" : msg + ": ")expected \(a) ≈ \(b)", file: file, line: line))
     }
 }
+
+/// SplitMix64: a seeded generator, so a random test that fails can be replayed with its seed.
+struct SeededGenerator: RandomNumberGenerator {
+    private var state: UInt64
+
+    init(seed: UInt64) {
+        state = seed
+    }
+
+    mutating func next() -> UInt64 {
+        state &+= 0x9E37_79B9_7F4A_7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+        return z ^ (z >> 31)
+    }
+}
+
+/// The seed for a random test: `SHELL_TEST_SEED` when set, else a fresh one. Print it on failure.
+func testSeed() -> UInt64 {
+    if let s = ProcessInfo.processInfo.environment["SHELL_TEST_SEED"], let seed = UInt64(s) { return seed }
+    return UInt64.random(in: 0...UInt64.max)
+}

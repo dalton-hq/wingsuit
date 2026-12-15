@@ -156,6 +156,10 @@ pub enum CoreMsg {
 
 /// One doctor check. `id` is stable (`cua_driver`, `cua_permissions`, `picker`, ...); `name`
 /// is for people. `required: false` means a failure never blocks setup.
+///
+/// Three outcomes: a pass is `ok: true` with no `fix`; a failure is `ok: false` with a `fix`;
+/// a **warning** is `ok: true` plus a `fix` (it never fails `wingsuit doctor`). For example,
+/// `anthropic` with no credentials is a warning, and the setup window reads it as signed out.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DoctorCheckMsg {
     pub id: String,

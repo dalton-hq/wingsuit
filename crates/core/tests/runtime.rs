@@ -818,6 +818,11 @@ async fn doctor_request_gets_report() {
     assert!(!by("cua_permissions").ok);
     let anthropic = by("anthropic");
     assert!(!anthropic.required, "{anthropic:?}");
+    // No credentials is a warning: `ok: true` plus a fix (the setup window reads it as signed out).
+    assert!(
+        anthropic.ok && anthropic.fix.is_some(),
+        "no credentials is a warning: {anthropic:?}"
+    );
     rt.shutdown().await;
 }
 

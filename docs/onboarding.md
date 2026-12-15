@@ -105,13 +105,17 @@ These anchors were checked against this Mac's System Settings (macOS 26.5).
 
 **Not needed by Wingsuit.app: Full Disk Access, Automation for any app, or an admin password.** The only Automation prompts are for developers running `make eval`: see [Only for `make eval`](#only-for-make-eval).
 
-Relaunch once at the end, even if macOS didn't offer to, because the embedded cua-driver reads its grants only at start. After the relaunch, every row in the Setup window is green, and the window doesn't open on its own again. It stays available as **Setup…** in the menu-bar menu.
+Only these **Grant** buttons ask macOS. Pressing ⌥Space (or the panel's mic) before the Microphone is granted never raises a prompt: the bar says "Microphone is off" and points to **Setup…**.
+
+Relaunch once at the end, even if macOS didn't offer to, because the embedded cua-driver reads its grants only at start. The Setup window offers **Relaunch Wingsuit** when Input Monitoring or Screen Recording is still off after you asked, and when Accessibility turned on while the window was open. The new copy starts only after the old one has quit. If the old core is still shutting down, the new copy keeps trying to start its own until one answers. After the relaunch, every row in the Setup window is green, and the window doesn't open on its own again. It stays available as **Setup…** in the menu-bar menu.
 
 ## 6. Claude consent (once, only if you signed in)
 
 When Wingsuit first finds your Claude sign-in, it asks once:
 
 > Use Claude for hard steps? Text and, for deep think, screenshots of the window an agent is working in will be sent.
+
+It asks in the Setup window's Claude row while that window is open, and otherwise in a card above the bar. If you close Setup without answering, the card comes back.
 
 - **Use Claude** turns on the cloud roles.
 - **Stay local** keeps everything on this Mac. You can change this later in Settings › Models and safety.

@@ -6,8 +6,8 @@ import AppKit
 // → transcript messages; the event tap → user.activity; ocr.request → Vision; speak → speech.
 //
 // Nothing here asks for a permission. The mic opens only when the microphone is already authorized
-// and the tap starts only when Input Monitoring is. The setup window (Onboarding/, Task 43) asks, from
-// its own buttons: it opens on first launch and from Setup… in the menu.
+// and the tap starts only when Input Monitoring is. Only the setup window's Grant buttons ask macOS
+// (Onboarding/PermissionProbe.swift): it opens on first launch and from Setup… in the menu.
 
 // MARK: - Listening modes (spec §7.4), pure
 
@@ -133,9 +133,6 @@ struct ListenSession {
     }
 }
 
-/// Whether opening the mic may go ahead. The microphone prompt only ever follows the user's own
-/// action (⌥Space, the panel's mic, Setup), never launch or a settings snapshot, and macOS shows it
-/// once at most.
 /// Where a listening session's effects land, run strictly in the order the session lists them.
 struct ListenSink {
     var openMic: (_ userInitiated: Bool) -> Void
@@ -162,22 +159,21 @@ struct ListenSink {
     }
 }
 
+/// Whether opening the mic may go ahead. It never asks macOS: the microphone prompt comes only from
+/// the Grant button in Setup (SetupState's `.requestMicrophone`).
 enum MicGate {
     enum Decision: Equatable {
         case open
-        /// Ask macOS (its one-time prompt), then open on the user's next press.
-        case ask
-        /// Denied or restricted: macOS will not ask again; setup says where to turn it on.
-        case showSetup
+        /// Not granted (not asked yet, denied or restricted) and the user pressed: put this on the bar.
+        /// It names the Microphone and points to Setup….
+        case note(BarState)
+        /// Not granted, and nobody pressed (launch, a settings snapshot): stay quiet.
         case wait
     }
 
     static func decide(_ permission: AVAuthorizationStatus, userInitiated: Bool) -> Decision {
-        switch permission {
-        case .authorized: return .open
-        case .notDetermined: return userInitiated ? .ask : .wait
-        default: return userInitiated ? .showSetup : .wait
-        }
+        if permission == .authorized { return .open }
+        return userInitiated ? .note(SetupActions.offNote(.microphone)) : .wait
     }
 }
 
@@ -244,7 +240,10 @@ final class AppController: NSObject {
 
     private var expiryTimer: Timer?
     private var quietTimer: Timer?
-    private var shownConsent: String?
+    /// Who shows the pending consent request: the bar's card or the setup window.
+    private var consentRoute = ConsentRoute()
+    /// The core connection dropped (or can't work) and is not back: the setup window says so.
+    private var coreDown = false
     /// A connection problem only the user can fix (a core of another version): it stays on the bar.
     private var linkProblem: BarState?
 
@@ -267,9 +266,8 @@ final class AppController: NSObject {
             self?.render()
         }
         consent = ConsentWindow(send: { [weak self] msg in
-            self?.state.consent = nil
-            self?.shownConsent = nil
-            self?.send(msg)
+            guard let self else { return }
+            if case let .uiConsent(cloud) = msg { answerConsent(cloud) } else { send(msg) }
         })
         settingsModel = SettingsModel(send: { [weak self] in self?.send($0) })
 
@@ -342,51 +340,53 @@ final class AppController: NSObject {
     /// The setup window, in front. Only on first launch and from Setup… in the menu: both are the
     /// user's own action. Core messages only update it (`routeToSetup`).
     @objc func showSetup() {
-        if setupWindow == nil {
-            let window = SetupWindow(store: setupStore, send: { [weak self] in self?.send($0) },
-                                     onConsent: { [weak self] cloud in self?.answerConsent(cloud) })
+        let window: SetupWindow
+        if let setupWindow {
+            window = setupWindow
+        } else {
+            window = SetupWindow(store: setupStore, send: { [weak self] in self?.send($0) },
+                                 onConsent: { [weak self] cloud in self?.answerConsent(cloud) })
+            window.onClose = { [weak self] in
+                guard let self else { return }
+                route(consentRoute.setupClosed())
+            }
             setupWindow = window
-            if let event = SetupActions.settingsEvent(state.settings) { window.feed(event) }
             if hotkeyTaken { window.feed(.hotkeyTaken) }
         }
-        if let text = state.consent { takeConsent(text) }
-        setupWindow?.present()
+        // Everything it shows is current before `present()` (where it asks the doctor): the settings
+        // with the consent, an answer given on the card, the pending question, the core link.
+        route(consentRoute.setupOpened(settings: SetupActions.settingsEvent(state.settings)))
+        if window.model.state.linkDown != coreDown { window.feed(.link(up: !coreDown, nowNs: nowNs())) }
+        window.present()
     }
 
-    /// ⌥Space with the microphone not yet asked: macOS's one-time prompt, then the user's next press
-    /// opens the mic.
-    private func askMicrophone() {
-        guard MicCapture.permission == .notDetermined else { return }
-        AVCaptureDevice.requestAccess(for: .audio) { [log] granted in
-            log.notice(granted ? "microphone granted: press ⌥Space again" : "microphone denied")
-        }
-    }
-
-    /// A pending consent request goes to the open setup window instead of the consent card.
-    private func takeConsent(_ text: String) {
-        shownConsent = text
-        consent.orderOut(nil)
-        setupWindow?.feed(.consentRequested(text))
-    }
-
-    /// The setup window's Use Claude / Stay local.
+    /// Use Claude / Stay local, from the card or the setup window.
     private func answerConsent(_ cloud: Bool) {
         state.consent = nil
-        shownConsent = nil
-        consent.orderOut(nil)
+        route(consentRoute.answered(cloud: cloud))
         send(ConsentActions.answer(useClaude: cloud))
     }
 
-    /// Core messages the open setup window cares about. Never brings it forward.
+    /// Runs ConsentRoute's effects. Never brings a window forward: the card is a non-activating panel.
+    private func route(_ effects: [ConsentRoute.Effect]) {
+        for effect in effects {
+            switch effect {
+            case let .showCard(text): consent.show(text: text, barFrame: bar.frame, screen: bar.screen)
+            case .hideCard: consent.orderOut(nil)
+            case let .feedSetup(event): setupWindow?.feed(event)
+            }
+        }
+    }
+
+    /// Core messages the setup window and the consent card care about. Never brings anything forward.
     private func routeToSetup(_ msg: CoreMsg) {
-        guard let setup = setupWindow, setup.isOpen else { return }
         switch msg {
         case let .doctor(checks):
-            setup.feed(.doctor(checks, nowNs: nowNs()))
+            if let setup = setupWindow, setup.isOpen { setup.feed(.doctor(checks, nowNs: nowNs())) }
         case .settings:
-            if let event = SetupActions.settingsEvent(state.settings) { setup.feed(event) }
+            if let event = SetupActions.settingsEvent(state.settings) { route(consentRoute.settings(event)) }
         case let .consentRequest(text):
-            takeConsent(text)
+            route(consentRoute.requested(text))
         default:
             break
         }
@@ -423,9 +423,11 @@ final class AppController: NSObject {
 
     private func connectionChanged(_ link: CoreConnection.State) {
         log.info("core link: \(link)")
+        launcher.linkChanged(link)
+        coreDown = link != .connected
+        if let setup = setupWindow, setup.isOpen { setup.feed(.link(up: !coreDown, nowNs: nowNs())) }
         switch link {
         case .connected:
-            launcher.coreConnected()
             linkProblem = nil
             if ConnectionNotice.isNotice(state.bar) { state.bar = BarState(kind: .idle, text: "") }
         case .disconnected:
@@ -487,14 +489,10 @@ final class AppController: NSObject {
             if transcriber.currentStatus != .ready {
                 Task { [transcriber] in await transcriber.warm() }
             }
-        case .ask:
-            askMicrophone()
-        case .showSetup:
-            // Denied: macOS won't ask again. Say where to turn it on; don't raise a window over the user.
-            if let note = SetupActions.missingNote(PermissionProbe.snapshot()) {
-                state.bar = note
-                render()
-            }
+        case let .note(note):
+            // Say where to turn it on; never ask macOS here, and never raise a window over the user.
+            state.bar = note
+            render()
         case .wait:
             log.notice("microphone not authorized (\(MicCapture.permission.rawValue)); waiting for setup")
         }
@@ -521,10 +519,6 @@ final class AppController: NSObject {
         overlay.update(state)
         panel.update(state.panel, countdowns: confirmCountdowns(state))
         settingsModel.update(from: state)
-        if let text = state.consent, text != shownConsent {
-            shownConsent = text
-            consent.show(text: text, barFrame: bar.frame, screen: bar.screen)
-        }
         updateStatusTitle()
         scheduleExpiry()
     }

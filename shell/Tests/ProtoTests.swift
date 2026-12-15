@@ -107,6 +107,8 @@ func protoTests() {
         expectEqual(checks.map(\.id), ["cua_driver", "anthropic"])
         expectEqual(checks[0].fix, nil)
         expectEqual(checks[1].required, false)
+        // No credentials is a warning, as the core sends it: ok, with a fix.
+        expectEqual(checks[1].ok, true)
         expectEqual(checks[1].fix, "Optional: run ant auth login, or set ANTHROPIC_API_KEY.")
         let request = try ProtoCoding.decode(
             ShellMsg.self, from: Data(contentsOf: fixturesDir.appendingPathComponent("shell/doctor.request.json")))
@@ -241,6 +243,58 @@ func protoTests() {
 
 /// A Unix socket server standing in for the core. It accepts clients one after another, records the
 /// frames of the current one, greets each with `hello` (the core's handshake) and can send frames.
+/// A core connection as the launcher sees it.
+private final class FakeLink: CoreLink {
+    var isConnected = false
+    let socketPath = "/fake/core.sock"
+}
+
+/// A launched core: the test decides when it exits.
+private final class FakeCore: CoreProcess {
+    private let onExit: (Int32) -> Void
+    private(set) var isRunning = true
+    private(set) var terminated = false
+
+    init(onExit: @escaping (Int32) -> Void) {
+        self.onExit = onExit
+    }
+
+    func terminate() {
+        terminated = true
+    }
+
+    func exit(status: Int32) {
+        isRunning = false
+        onExit(status)
+    }
+}
+
+/// Scheduled work the test runs by hand, earliest first.
+private final class FakeClock {
+    private var queue: [(at: TimeInterval, id: Int, work: () -> Void)] = []
+    private var now: TimeInterval = 0
+    private var nextId = 0
+    private(set) var delays: [TimeInterval] = []
+    var pending: Int { queue.count }
+
+    func schedule(_ delay: TimeInterval, _ work: @escaping () -> Void) -> () -> Void {
+        nextId += 1
+        let id = nextId
+        delays.append(delay)
+        queue.append((now + delay, id, work))
+        return { [weak self] in self?.queue.removeAll { $0.id == id } }
+    }
+
+    func runNext() {
+        guard let i = queue.indices.min(by: { queue[$0].at < queue[$1].at }) else {
+            return expect(false, "nothing scheduled")
+        }
+        let item = queue.remove(at: i)
+        now = item.at
+        item.work()
+    }
+}
+
 private final class TestCoreServer {
     let path: String
     /// The core's greeting; nil sends nothing on accept.
@@ -574,6 +628,68 @@ private func coreConnectionTests() {
         expectEqual((0..<8).map { _ in backoff.next() }, [1, 2, 4, 8, 16, 30, 30, 30])
         backoff.reset()
         expectEqual(backoff.next(), 1)
+    }
+
+    test("a relaunch races a dying core, and a later retry connects") {
+        let link = FakeLink()
+        let clock = FakeClock()
+        var cores: [FakeCore] = []
+        let launcher = CoreLauncher(spawn: { path, onExit in
+            expectEqual(path, link.socketPath)
+            let core = FakeCore(onExit: onExit)
+            cores.append(core)
+            return core
+        }, schedule: clock.schedule)
+
+        // The old copy's core still answers when the new copy looks: nothing is launched.
+        link.isConnected = true
+        launcher.launchIfNoCore(link)
+        clock.runNext()
+        expectEqual(cores.count, 0)
+
+        // It exits and the socket drops: retry, whoever launched it.
+        link.isConnected = false
+        launcher.linkChanged(.disconnected)
+        clock.runNext()
+        expectEqual(cores.count, 1)
+        // That core loses the race for the old core's lock and exits AlreadyRunning: retry later.
+        cores[0].exit(status: 1)
+        clock.runNext()
+        expectEqual(cores.count, 2)
+        // No core answers yet, but this one is still starting: it is left alone.
+        clock.runNext()
+        expectEqual(cores.count, 2)
+        link.isConnected = true
+        launcher.linkChanged(.connected)
+        expectEqual(clock.pending, 0, "connected: no retry left")
+        // 1 s after launch, then the backoff: the exit found a retry waiting and took no step of it.
+        expectEqual(clock.delays, [1, 1, 2, 4, 8])
+
+        // A later drop starts the backoff over.
+        link.isConnected = false
+        launcher.linkChanged(.disconnected)
+        expectEqual(clock.delays.last, 1)
+        // Quitting stops the core and every retry.
+        launcher.terminate()
+        expectEqual(clock.pending, 0)
+        expect(cores[1].terminated, "the app's core is stopped")
+        launcher.linkChanged(.disconnected)
+        cores[1].exit(status: 0)
+        expectEqual(clock.pending, 0)
+    }
+
+    test("a core of another version stops the launch retries") {
+        let link = FakeLink()
+        let clock = FakeClock()
+        var spawned = 0
+        let launcher = CoreLauncher(spawn: { _, onExit in
+            spawned += 1
+            return FakeCore(onExit: onExit)
+        }, schedule: clock.schedule)
+        launcher.launchIfNoCore(link)
+        launcher.linkChanged(.mismatch(coreProtocol: 2))
+        expectEqual(clock.pending, 0)
+        expectEqual(spawned, 0)
     }
 
     test("the socket directory is created 0700, and a failure is reported") {

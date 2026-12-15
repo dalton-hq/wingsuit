@@ -422,8 +422,7 @@ enum ConnectionNotice {
     }
 }
 
-/// Relaunch delays for a core the app launched and that died: 1, 2, 4 … 30 s. Reset once the core is
-/// connected again.
+/// Retry delays for launching the core: 1, 2, 4 … 30 s. Reset once a core is connected.
 struct Backoff {
     static let maxSeconds: TimeInterval = 30
     private var attempt = 0
@@ -438,15 +437,51 @@ struct Backoff {
     }
 }
 
-/// Starts the bundled core (`Contents/MacOS/wingsuit-core run --socket <path>`) when no core answers,
-/// and relaunches it with backoff if it dies. A core started from a terminal is never relaunched.
+/// The connection as the launcher sees it.
+protocol CoreLink: AnyObject {
+    var isConnected: Bool { get }
+    var socketPath: String { get }
+}
+
+extension CoreConnection: CoreLink {}
+
+/// A core process the launcher started.
+protocol CoreProcess: AnyObject {
+    var isRunning: Bool { get }
+    func terminate()
+}
+
+extension Process: CoreProcess {}
+
+/// Starts the bundled core (`Contents/MacOS/wingsuit-core run --socket <path>`) whenever no core
+/// answers, and keeps trying with backoff until one does: after launch, when the connection drops
+/// (whoever started that core), and when a core it started exits. A core that exits because another
+/// still holds the lock (`AlreadyRunning`, for example the old copy's core during a relaunch) is
+/// retried later like any other. A core of another version stops the retries: reinstalling fixes it.
 /// The core is a child process, so it runs on Wingsuit.app's permission grants.
 final class CoreLauncher {
+    /// Starts a core on `socketPath`; `onExit` gets its status (on the main queue). nil: it could not.
+    typealias Spawn = (_ socketPath: String, _ onExit: @escaping (Int32) -> Void) -> CoreProcess?
+    /// Runs `work` after `delay` seconds; the returned closure cancels it.
+    typealias Schedule = (_ delay: TimeInterval, _ work: @escaping () -> Void) -> () -> Void
+
     private let log = Log("core")
-    private var process: Process?
+    private let spawn: Spawn
+    private let schedule: Schedule
+    private weak var link: CoreLink?
+    private var process: CoreProcess?
+    /// Which launch `process` is, so a stale exit is ignored.
+    private var generation = 0
     private var backoff = Backoff()
     private var stopping = false
-    private var relaunch: DispatchWorkItem?
+    /// A core of another version answers, or the socket can't work: launching more won't help.
+    private var halted = false
+    private var cancelPending: (() -> Void)?
+
+    init(spawn: @escaping Spawn = CoreLauncher.spawnBundledCore, schedule: @escaping Schedule = CoreLauncher.onMain) {
+        self.spawn = spawn
+        self.schedule = schedule
+    }
 
     static func arguments(socketPath: String) -> [String] {
         ["run", "--socket", socketPath]
@@ -464,64 +499,106 @@ final class CoreLauncher {
                                                 attributes: [.posixPermissions: 0o700])
     }
 
-    /// After `delay` seconds, launches the core unless `connection` is up by then.
-    func launchIfNoCore(_ connection: CoreConnection, after delay: TimeInterval = 1.0) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self, !connection.isConnected else { return }
-            self.launch(socketPath: connection.socketPath)
+    /// After `delay` seconds, launches the core unless `link` is up by then, and keeps trying.
+    func launchIfNoCore(_ link: CoreLink, after delay: TimeInterval = 1.0) {
+        self.link = link
+        retry(after: delay)
+    }
+
+    /// The connection changed: connected stops the retries and starts the backoff over; a drop retries.
+    func linkChanged(_ state: CoreConnection.State) {
+        switch state {
+        case .connected:
+            halted = false
+            backoff.reset()
+            cancelRetry()
+        case .disconnected:
+            retry(after: backoff.next())
+        case .mismatch, .failed:
+            halted = true
+            cancelRetry()
         }
     }
 
-    /// The core this app launched is connected: the next death starts the backoff over.
-    func coreConnected() {
-        backoff.reset()
+    /// Stops a core this app launched (not one started from a terminal), and every retry.
+    func terminate() {
+        stopping = true
+        cancelRetry()
+        guard let p = process, p.isRunning else { return }
+        p.terminate()
     }
 
-    func launch(socketPath: String) {
-        guard !stopping, process?.isRunning != true else { return }
-        guard (try? CoreConnection.validate(socketPath: socketPath)) != nil else { return }
-        guard let exe = Bundle.main.executableURL else { return }
+    /// Schedules one attempt, unless one is already waiting. The delay is taken (and the backoff
+    /// advanced) only when one is scheduled.
+    private func retry(after delay: @autoclosure () -> TimeInterval) {
+        guard !stopping, !halted, link != nil, cancelPending == nil else { return }
+        cancelPending = schedule(delay()) { [weak self] in
+            guard let self else { return }
+            cancelPending = nil
+            attempt()
+        }
+    }
+
+    private func cancelRetry() {
+        cancelPending?()
+        cancelPending = nil
+    }
+
+    /// No core answers: launch one unless ours is still starting, then look again later.
+    private func attempt() {
+        guard !stopping, !halted, let link, !link.isConnected else { return }
+        if process?.isRunning != true {
+            generation += 1
+            let launch = generation
+            process = spawn(link.socketPath) { [weak self] status in self?.exited(launch, status: status) }
+        }
+        retry(after: backoff.next())
+    }
+
+    private func exited(_ launch: Int, status: Int32) {
+        guard launch == generation, !stopping else { return }
+        process = nil
+        log.error("core exited (status \(status)); trying again")
+        retry(after: backoff.next())
+    }
+
+    /// `DispatchQueue.main.asyncAfter`, cancellable.
+    static func onMain(_ delay: TimeInterval, _ work: @escaping () -> Void) -> () -> Void {
+        let item = DispatchWorkItem(block: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+        return { item.cancel() }
+    }
+
+    /// The real spawn: the bundled core next to the app's executable.
+    static func spawnBundledCore(socketPath: String, onExit: @escaping (Int32) -> Void) -> CoreProcess? {
+        let log = Log("core")
+        guard (try? CoreConnection.validate(socketPath: socketPath)) != nil else { return nil }
+        guard let exe = Bundle.main.executableURL else { return nil }
         let core = CoreLauncher.coreURL(nextTo: exe)
         guard FileManager.default.isExecutableFile(atPath: core.path) else {
             log.notice("no bundled core at \(core.path); start one with `wingsuit run`")
-            return
+            return nil
         }
         do {
             try CoreLauncher.prepareSocketDirectory(for: socketPath)
         } catch {
             log.error("could not create the socket directory: \(error)")
-            return
+            return nil
         }
         let p = Process()
         p.executableURL = core
         p.arguments = CoreLauncher.arguments(socketPath: socketPath)
-        p.terminationHandler = { [weak self] dead in
-            DispatchQueue.main.async { self?.died(dead, socketPath: socketPath) }
+        p.terminationHandler = { dead in
+            let status = dead.terminationStatus
+            DispatchQueue.main.async { onExit(status) }
         }
         do {
             try p.run()
-            process = p
             log.info("launched core pid \(p.processIdentifier)")
+            return p
         } catch {
             log.error("could not launch core: \(error)")
+            return nil
         }
-    }
-
-    private func died(_ dead: Process, socketPath: String) {
-        guard dead === process, !stopping else { return }
-        let delay = backoff.next()
-        log.error("core exited (status \(dead.terminationStatus)); relaunching in \(Int(delay)) s")
-        let work = DispatchWorkItem { [weak self] in self?.launch(socketPath: socketPath) }
-        relaunch?.cancel()
-        relaunch = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
-    }
-
-    /// Stops a core this app launched (not one started from a terminal), and any pending relaunch.
-    func terminate() {
-        stopping = true
-        relaunch?.cancel()
-        guard let p = process, p.isRunning else { return }
-        p.terminate()
     }
 }

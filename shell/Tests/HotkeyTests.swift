@@ -152,15 +152,16 @@ func hotkeyTests() {
         expectEqual(ListenMode(setting: nil), .hold)
     }
 
-    test("the mic opens only when granted, and asks only when the user pressed") {
+    test("the mic opens only when granted, and never asks macOS itself") {
         expectEqual(MicGate.decide(.authorized, userInitiated: false), .open)
         expectEqual(MicGate.decide(.authorized, userInitiated: true), .open)
-        // Never asked: ask once, but only for the user's own ⌥Space or Setup, never at launch.
-        expectEqual(MicGate.decide(.notDetermined, userInitiated: true), .ask)
-        expectEqual(MicGate.decide(.notDetermined, userInitiated: false), .wait)
-        // Denied: macOS will not ask again; setup shows where to turn it on.
-        expectEqual(MicGate.decide(.denied, userInitiated: true), .showSetup)
-        expectEqual(MicGate.decide(.restricted, userInitiated: false), .wait)
+        // Not asked yet, denied or restricted: the user's own press gets the bar note naming the
+        // Microphone and pointing to Setup…. Only a Grant tap in Setup asks macOS (SetupTests).
+        let note = BarState(kind: .waiting, text: "Microphone is off", detail: "Open Setup… in the Wingsuit menu")
+        for status in [AVAuthorizationStatus.notDetermined, .denied, .restricted] {
+            expectEqual(MicGate.decide(status, userInitiated: true), .note(note), "\(status.rawValue), pressed")
+            expectEqual(MicGate.decide(status, userInitiated: false), .wait, "\(status.rawValue), not pressed")
+        }
     }
 
     // MARK: ActivityThrottle
