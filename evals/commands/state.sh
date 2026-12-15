@@ -476,7 +476,8 @@ AS
 }
 
 # Wait for the Q4 import that setup opened: the one never-saved Q4 whose id is not in the
-# numbers-before record. Prints its id.
+# numbers-before record and whose first table starts with Q4.csv's header row (so an unsaved Q4
+# of yours that Numbers reopens late is never taken for the import). Prints its id.
 numbers_find_ours() {
   keep="$(record_get numbers-before)" || return 1
   osascript - "$keep" <<'AS'
@@ -492,9 +493,21 @@ on run argv
             set d to document id i
             set n to name of d
             set f to file of d
+            set isNew to false
             considering case
-              if n is "Q4" and f is missing value and keep does not contain i then set end of found to i
+              if n is "Q4" and f is missing value and keep does not contain i then set isNew to true
             end considering
+            if isNew then
+              set hdr to ""
+              try
+                tell table 1 of sheet 1 of d
+                  set hdr to ((value of cell "A1") as text) & "," & ((value of cell "B1") as text) & "," & ((value of cell "C1") as text)
+                end tell
+              end try
+              considering case
+                if hdr is "Month,Revenue,Costs" then set end of found to i
+              end considering
+            end if
           end try
         end repeat
         if (count of found) is 1 then return item 1 of found

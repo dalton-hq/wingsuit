@@ -1746,3 +1746,21 @@ fn numbers_restore_closes_only_the_recorded_import() {
         "numbers_launch_settled() starts Numbers in the background, never activating it"
     );
 }
+
+/// Setup adopts a new unsaved Q4 as its import only if it holds the fixture's header row, so an
+/// unsaved Q4 of yours that Numbers reopens late can't be mistaken for the import and edited.
+#[test]
+fn numbers_import_is_identified_by_the_fixture_header() {
+    let header = read_repo("evals/tasks/fixtures/Q4.csv")
+        .lines()
+        .next()
+        .expect("Q4.csv has a header row")
+        .trim()
+        .to_string();
+    let find = function_body(&read_repo("evals/commands/state.sh"), "numbers_find_ours")
+        .expect("state.sh: numbers_find_ours() is missing");
+    assert!(
+        find.contains(&format!("\"{header}\"")),
+        "numbers_find_ours() must require the fixture header `{header}`"
+    );
+}
