@@ -1728,12 +1728,10 @@ fn numbers_restore_closes_only_the_recorded_import() {
         close.contains("numbers_find_ours 1"),
         "with no recorded id, numbers_close_new_q4() adopts the task's import through numbers_find_ours (one try)"
     );
-    for banned in ["does not contain i"] {
-        assert!(
-            !close.contains(banned),
-            "numbers_close_new_q4() must not pick documents by exclusion (`{banned}`)"
-        );
-    }
+    assert!(
+        !close.contains("does not contain i"),
+        "numbers_close_new_q4() must not pick documents by exclusion"
+    );
     let arm = state_arm(&text, "setup:numbers-before").join("\n");
     let settle = arm
         .find("numbers_launch_settled")
