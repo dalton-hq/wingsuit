@@ -1,0 +1,516 @@
+//! Voxtral Realtime through `voxtral.c`, as a streaming subprocess.
+//!
+//! `voxtral -d <model> --stdin -I <interval> --silent` reads raw s16le 16 kHz mono PCM on
+//! stdin (the core's [`AudioChunk`] format) and prints tokens to stdout as it decodes them,
+//! word by word, with no utterance boundaries and no newlines. Everything here returns at once:
+//! a writer thread feeds stdin through a bounded queue (a full queue drops audio rather than
+//! wait), and a reader thread hands stdout back through a channel.
+//!
+//! **Utterances.** The core says when a turn ended ([`Stt::end_utterance`]); the words for the
+//! end of the utterance arrive after that, because `voxtral.c` decodes about one interval
+//! behind the audio. So the end does three things:
+//! - it writes [`VoxtralOpts::pad`] of silence, which makes `voxtral.c` encode and decode the
+//!   tail at once instead of waiting for more speech (its CLI has no flush);
+//! - it keeps the utterance open while the tail comes in;
+//! - the [`SttEvent::Final`] comes once `quiet` has passed since the last token, never before
+//!   `settle` after the end and never after `deadline` ([`Transcript`] pins the rule).
+//!
+//! Words that come after the Final start the next utterance; they are never added to a closed
+//! one. An utterance with no words ends without a Final and keeps its number, as the shell's
+//! transcriber does.
+
+use std::ffi::OsString;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
+use std::time::{Duration, Instant};
+
+use wingsuit_proto::clock::now_ns;
+use wingsuit_proto::frame::AudioChunk;
+
+use crate::EarsError;
+use crate::stt::{Stt, SttEvent};
+
+/// 16 kHz mono s16le: bytes per second of audio.
+const BYTES_PER_SEC: u64 = 16_000 * 2;
+/// Audio chunks queued for the writer before new ones are dropped (about 8 s of 32 ms chunks).
+const AUDIO_QUEUE: usize = 256;
+/// How long dropping the engine waits for `voxtral.c` to exit on its own before killing it.
+const EXIT_GRACE: Duration = Duration::from_millis(500);
+
+/// How `voxtral.c` is run and when an utterance's final comes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VoxtralOpts {
+    /// `-I`: how much new audio `voxtral.c` gathers before it encodes. 1.0–2.0 s suits real
+    /// time; below 0.5 s most of the GPU time is per-call overhead.
+    pub interval_s: f32,
+    /// The least time from the end of an utterance to its final: the tail is still being
+    /// encoded and decoded.
+    pub settle: Duration,
+    /// After the end, the final waits until no token has come for this long.
+    pub quiet: Duration,
+    /// The most time from the end of an utterance to its final.
+    pub deadline: Duration,
+    /// Silence written at the end of an utterance, so the tail is decoded without waiting for
+    /// more speech: one interval, plus the decoder's delay window, plus a margin.
+    pub pad: Duration,
+    /// The first utterance's number.
+    pub first_utterance: u64,
+}
+
+impl Default for VoxtralOpts {
+    fn default() -> Self {
+        Self {
+            interval_s: 1.0,
+            settle: Duration::from_millis(400),
+            quiet: Duration::from_millis(200),
+            deadline: Duration::from_millis(1200),
+            pad: Duration::from_millis(1600),
+            first_utterance: 1,
+        }
+    }
+}
+
+// ---------------------------------------------------------------- the text
+
+/// Turns `voxtral.c`'s token stream into utterances. Pure: every call takes its time.
+///
+/// Text accumulates into the open utterance; [`tick`](Self::tick) reports it as a partial when
+/// it changed. After [`end`](Self::end) the utterance is closing: tokens still join it until
+/// its final is due, at `max(end + settle, last token + quiet)`, capped at `end + deadline`.
+/// A token that arrives once the final was due closes the utterance first and starts the next.
+#[derive(Debug, Clone)]
+pub struct Transcript {
+    settle_ns: u64,
+    quiet_ns: u64,
+    deadline_ns: u64,
+    utterance: u64,
+    /// The open utterance's tokens, as printed.
+    raw: String,
+    /// The last partial sent for the open utterance.
+    sent: String,
+    /// When the latest token came.
+    last_ns: u64,
+    closing: Option<Closing>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Closing {
+    /// When the utterance ended.
+    since: u64,
+    /// The latest token since then.
+    last: Option<u64>,
+}
+
+fn nanos(d: Duration) -> u64 {
+    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+}
+
+impl Transcript {
+    pub fn new(opts: &VoxtralOpts) -> Self {
+        Self {
+            settle_ns: nanos(opts.settle),
+            quiet_ns: nanos(opts.quiet),
+            deadline_ns: nanos(opts.deadline),
+            utterance: opts.first_utterance,
+            raw: String::new(),
+            sent: String::new(),
+            last_ns: 0,
+            closing: None,
+        }
+    }
+
+    /// The open utterance's number.
+    pub fn utterance(&self) -> u64 {
+        self.utterance
+    }
+
+    /// A piece of output that arrived at `t_ns`. Returns the previous utterance's final when
+    /// it was due by then.
+    pub fn text(&mut self, piece: &str, t_ns: u64) -> Vec<SttEvent> {
+        let mut out = Vec::new();
+        self.close_if_due(t_ns, &mut out);
+        if !piece.is_empty() {
+            self.raw.push_str(piece);
+            self.last_ns = t_ns;
+            if let Some(c) = self.closing.as_mut() {
+                c.last = Some(t_ns);
+            }
+        }
+        out
+    }
+
+    /// The turn ended at `t_ns`. A second end while the utterance is closing changes nothing.
+    pub fn end(&mut self, t_ns: u64) {
+        if self.closing.is_none() {
+            self.closing = Some(Closing {
+                since: t_ns,
+                last: None,
+            });
+        }
+    }
+
+    /// What is due at `now_ns`: the open utterance's partial if its text changed, and its final
+    /// if that is due.
+    pub fn tick(&mut self, now_ns: u64) -> Vec<SttEvent> {
+        let mut out = Vec::new();
+        self.partial(&mut out);
+        self.close_if_due(now_ns, &mut out);
+        out
+    }
+
+    /// When the closing utterance's final is due.
+    fn due(&self) -> Option<u64> {
+        let c = self.closing?;
+        let settled = c.since.saturating_add(self.settle_ns);
+        let quiet = c.last.map_or(0, |l| l.saturating_add(self.quiet_ns));
+        Some(
+            settled
+                .max(quiet)
+                .min(c.since.saturating_add(self.deadline_ns)),
+        )
+    }
+
+    fn close_if_due(&mut self, now_ns: u64, out: &mut Vec<SttEvent>) {
+        let Some(due) = self.due().filter(|&d| d <= now_ns) else {
+            return;
+        };
+        self.partial(out);
+        let text = tidy(&self.raw);
+        self.closing = None;
+        self.raw.clear();
+        self.sent.clear();
+        if !text.is_empty() {
+            out.push(SttEvent::Final {
+                utterance: self.utterance,
+                text,
+                t_ns: due,
+            });
+            self.utterance += 1;
+        }
+    }
+
+    fn partial(&mut self, out: &mut Vec<SttEvent>) {
+        let text = tidy(&self.raw);
+        if !text.is_empty() && text != self.sent {
+            self.sent = text.clone();
+            out.push(SttEvent::Partial {
+                utterance: self.utterance,
+                text,
+                t_ns: self.last_ns,
+            });
+        }
+    }
+}
+
+/// Tokens carry their own leading spaces; newlines (one comes at the end of input) and runs of
+/// spaces become one space, and the ends are trimmed.
+fn tidy(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+// ---------------------------------------------------------------- the subprocess
+
+/// From the reader and writer threads.
+enum Out {
+    /// Text printed on stdout, and when it arrived.
+    Text(String, u64),
+    /// Stdout closed: the process is gone.
+    Closed,
+    /// Writing audio failed.
+    WriteFailed(String),
+}
+
+/// `voxtral.c` running as a subprocess, behind [`Stt`].
+pub struct VoxtralStt {
+    child: Child,
+    /// To the writer thread; `None` once the engine is shutting down.
+    audio: Option<SyncSender<Vec<u8>>>,
+    out: Receiver<Out>,
+    transcript: Transcript,
+    pad_bytes: usize,
+    /// Audio went out since the last end of utterance.
+    heard_since_end: bool,
+    failed: Option<String>,
+    /// Chunks dropped because the writer had fallen behind.
+    dropped: u64,
+}
+
+impl VoxtralStt {
+    /// Silence written before any audio: 10 ms. `voxtral --stdin` takes input that starts
+    /// with `RIFF` for a WAV file, and raw audio could happen to start with those bytes.
+    pub const LEAD_SAMPLES: usize = 160;
+
+    /// Starts `binary` on the model directory `model` with the default options.
+    pub fn spawn(binary: &Path, model: &Path) -> Result<Self, EarsError> {
+        Self::spawn_with(binary, model, VoxtralOpts::default())
+    }
+
+    /// Starts `binary` on `model`. Fails when the model directory is missing or the binary
+    /// will not start; a process that starts and then dies is reported by
+    /// [`Stt::failure`].
+    pub fn spawn_with(binary: &Path, model: &Path, opts: VoxtralOpts) -> Result<Self, EarsError> {
+        if !model.is_dir() {
+            return Err(EarsError::ModelMissing(model.to_path_buf()));
+        }
+        let mut child = Command::new(binary)
+            .args(Self::args(model, &opts))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| EarsError::Stt(format!("starting {}: {e}", binary.display())))?;
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(EarsError::Stt("voxtral has no stdin or stdout".into()));
+        };
+        let (out_tx, out) = mpsc::channel();
+        let (audio, audio_rx) = mpsc::sync_channel::<Vec<u8>>(AUDIO_QUEUE);
+        let threads = spawn_writer(stdin, audio_rx, out_tx.clone())
+            .and_then(|()| spawn_reader(stdout, out_tx));
+        if let Err(e) = threads {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(EarsError::Stt(format!("starting the voxtral threads: {e}")));
+        }
+        let _ = audio.try_send(vec![0; Self::LEAD_SAMPLES * 2]);
+        let pad_bytes = u64::try_from(opts.pad.as_millis()).unwrap_or(0) * BYTES_PER_SEC / 1000;
+        Ok(Self {
+            child,
+            audio: Some(audio),
+            out,
+            transcript: Transcript::new(&opts),
+            pad_bytes: usize::try_from(pad_bytes).unwrap_or(0) & !1,
+            heard_since_end: false,
+            failed: None,
+            dropped: 0,
+        })
+    }
+
+    /// The command line after the binary: `-d <model> --stdin -I <interval> --silent`.
+    pub fn args(model: &Path, opts: &VoxtralOpts) -> Vec<OsString> {
+        vec![
+            "-d".into(),
+            model.as_os_str().to_owned(),
+            "--stdin".into(),
+            "-I".into(),
+            opts.interval_s.to_string().into(),
+            "--silent".into(),
+        ]
+    }
+
+    /// Audio chunks dropped so far because `voxtral.c` fell behind.
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+
+    fn send(&mut self, bytes: Vec<u8>) {
+        let Some(audio) = &self.audio else { return };
+        match audio.try_send(bytes) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => self.dropped += 1,
+            // The writer is gone; it said why through `out`.
+            Err(TrySendError::Disconnected(_)) => {}
+        }
+    }
+
+    /// Takes everything the threads sent and whatever is due now.
+    fn collect(&mut self) -> Vec<SttEvent> {
+        let mut events = Vec::new();
+        loop {
+            match self.out.try_recv() {
+                Ok(Out::Text(text, t_ns)) => events.extend(self.transcript.text(&text, t_ns)),
+                Ok(Out::WriteFailed(e)) => self.fail(format!("writing audio to voxtral: {e}")),
+                Ok(Out::Closed) | Err(mpsc::TryRecvError::Disconnected) => {
+                    let status = match self.child.try_wait() {
+                        Ok(Some(status)) => format!(" ({status})"),
+                        _ => String::new(),
+                    };
+                    self.fail(format!("voxtral exited{status}"));
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+            }
+        }
+        if self.failed.is_none() {
+            events.extend(self.transcript.tick(now_ns()));
+        }
+        events
+    }
+
+    fn fail(&mut self, why: String) {
+        if self.failed.is_none() {
+            self.failed = Some(why);
+            self.audio = None;
+        }
+    }
+}
+
+impl std::fmt::Debug for VoxtralStt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VoxtralStt")
+            .field("pid", &self.child.id())
+            .field("utterance", &self.transcript.utterance())
+            .field("failed", &self.failed)
+            .field("dropped", &self.dropped)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Stt for VoxtralStt {
+    fn push(&mut self, chunk: &AudioChunk) -> Vec<SttEvent> {
+        if self.failed.is_some() {
+            return Vec::new();
+        }
+        if !chunk.samples.is_empty() {
+            let bytes = chunk.samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+            self.send(bytes);
+            self.heard_since_end = true;
+        }
+        self.collect()
+    }
+
+    fn end_utterance(&mut self) {
+        if self.failed.is_some() || !std::mem::take(&mut self.heard_since_end) {
+            return;
+        }
+        if self.pad_bytes > 0 {
+            self.send(vec![0; self.pad_bytes]);
+        }
+        self.transcript.end(now_ns());
+    }
+
+    fn poll(&mut self) -> Vec<SttEvent> {
+        if self.failed.is_some() {
+            return Vec::new();
+        }
+        self.collect()
+    }
+
+    fn failure(&mut self) -> Option<String> {
+        self.failed.clone()
+    }
+}
+
+impl Drop for VoxtralStt {
+    /// Closes stdin (`voxtral.c` then finishes and exits), waits a moment, then kills it.
+    fn drop(&mut self) {
+        self.audio = None;
+        let start = Instant::now();
+        while start.elapsed() < EXIT_GRACE {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn spawn_writer(
+    mut stdin: std::process::ChildStdin,
+    audio: Receiver<Vec<u8>>,
+    out: Sender<Out>,
+) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("wingsuit-voxtral-in".into())
+        .spawn(move || {
+            // Ends when the engine drops its sender (after the queue is written) or a write
+            // fails; stdin closes with it.
+            while let Ok(bytes) = audio.recv() {
+                if let Err(e) = stdin.write_all(&bytes) {
+                    let _ = out.send(Out::WriteFailed(e.to_string()));
+                    return;
+                }
+            }
+        })
+        .map(|_| ())
+}
+
+fn spawn_reader(mut stdout: std::process::ChildStdout, out: Sender<Out>) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("wingsuit-voxtral-out".into())
+        .spawn(move || {
+            let mut buf = [0u8; 4096];
+            let mut utf8 = Utf8Carry::default();
+            loop {
+                match stdout.read(&mut buf) {
+                    Ok(0) | Err(_) => {
+                        let _ = out.send(Out::Closed);
+                        return;
+                    }
+                    Ok(n) => {
+                        let text = utf8.push(&buf[..n]);
+                        if !text.is_empty() && out.send(Out::Text(text, now_ns())).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        })
+        .map(|_| ())
+}
+
+/// Decodes UTF-8 that may arrive split across reads: an incomplete character at the end waits
+/// for the next read; invalid bytes become U+FFFD.
+#[derive(Debug, Default)]
+struct Utf8Carry {
+    pending: Vec<u8>,
+}
+
+impl Utf8Carry {
+    fn push(&mut self, bytes: &[u8]) -> String {
+        self.pending.extend_from_slice(bytes);
+        let mut text = String::new();
+        let mut rest: &[u8] = &self.pending;
+        loop {
+            match std::str::from_utf8(rest) {
+                Ok(s) => {
+                    text.push_str(s);
+                    rest = &[];
+                    break;
+                }
+                Err(e) => {
+                    let (good, after) = rest.split_at(e.valid_up_to());
+                    text.push_str(std::str::from_utf8(good).unwrap_or_default());
+                    match e.error_len() {
+                        Some(bad) => {
+                            text.push(char::REPLACEMENT_CHARACTER);
+                            rest = &after[bad..];
+                        }
+                        None => {
+                            rest = after;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        self.pending = rest.to_vec();
+        text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf8_split_across_reads_waits_for_the_rest() {
+        let mut c = Utf8Carry::default();
+        assert_eq!(c.push(b"caf\xc3"), "caf");
+        assert_eq!(c.push(b"\xa9 ok"), "\u{e9} ok");
+        assert_eq!(c.push(b"\xff!"), "\u{fffd}!");
+        assert!(c.pending.is_empty());
+    }
+
+    #[test]
+    fn default_pad_covers_one_interval_and_the_delay_window() {
+        let o = VoxtralOpts::default();
+        assert!(o.pad.as_secs_f32() >= o.interval_s + 0.48, "{o:?}");
+        assert!(o.settle >= o.quiet && o.deadline > o.settle, "{o:?}");
+    }
+}

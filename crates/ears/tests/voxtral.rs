@@ -1,0 +1,482 @@
+//! Task 44: Voxtral Realtime behind the `Stt` trait.
+//!
+//! Hermetic: `voxtral.c` is never run. A fake subprocess (a shell script written into the
+//! test's tempdir) stands in for it: it records its arguments and its stdin and prints a
+//! captured token stream, word by word, as `voxtral --stdin --silent` does. The one test that
+//! needs the real binary and the 8.9 GB model is `#[ignore]`.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use wingsuit_ears::EarsError;
+use wingsuit_ears::models;
+use wingsuit_ears::stt::{Stt, SttEvent};
+use wingsuit_ears::voxtral::{Transcript, VoxtralOpts, VoxtralStt};
+use wingsuit_proto::frame::AudioChunk;
+
+mod common;
+
+const MS: u64 = 1_000_000;
+
+/// A fake `voxtral` in `dir`: it writes its arguments to `args.txt`, then runs `body`
+/// (POSIX sh), then copies stdin to `stdin.raw` until the pipe closes.
+fn fake_voxtral(dir: &Path, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("voxtral");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{args}'\n{body}\ncat > '{stdin}'\n",
+        args = dir.join("args.txt").display(),
+        stdin = dir.join("stdin.raw").display(),
+    );
+    std::fs::write(&path, script).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+/// A model directory (its contents never matter to the fake).
+fn model_dir(dir: &Path) -> PathBuf {
+    let model = dir.join("model");
+    std::fs::create_dir_all(&model).unwrap();
+    model
+}
+
+/// Short timings, so the tests run quickly but still well apart from the script's pauses.
+fn quick_opts() -> VoxtralOpts {
+    VoxtralOpts {
+        settle: Duration::from_millis(150),
+        quiet: Duration::from_millis(100),
+        deadline: Duration::from_millis(800),
+        pad: Duration::from_millis(20),
+        ..VoxtralOpts::default()
+    }
+}
+
+fn chunk(t_ns: u64) -> AudioChunk {
+    AudioChunk {
+        t_ns,
+        samples: (0..512).map(|i| i as i16 - 256).collect(),
+    }
+}
+
+/// Polls `stt` until `done` says so or `limit` runs out; returns every event seen.
+fn poll_until(
+    stt: &mut dyn Stt,
+    limit: Duration,
+    done: impl Fn(&[SttEvent]) -> bool,
+) -> Vec<SttEvent> {
+    let start = Instant::now();
+    let mut all = Vec::new();
+    while start.elapsed() < limit {
+        all.extend(stt.poll());
+        if done(&all) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    all
+}
+
+fn has_final(events: &[SttEvent]) -> bool {
+    events.iter().any(|e| matches!(e, SttEvent::Final { .. }))
+}
+
+fn partials(events: &[SttEvent]) -> Vec<(u64, String)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            SttEvent::Partial {
+                utterance, text, ..
+            } => Some((*utterance, text.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn finals(events: &[SttEvent]) -> Vec<(u64, String)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            SttEvent::Final {
+                utterance, text, ..
+            } => Some((*utterance, text.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------- the subprocess
+
+#[test]
+fn parses_incremental_output() {
+    let dir = tempfile::tempdir().unwrap();
+    // A captured stream: tokens carry their own leading spaces, and the é of "café" comes
+    // split across two writes (UTF-8 bytes C3 A9).
+    let bin = fake_voxtral(
+        dir.path(),
+        r"printf ' Open'; sleep 0.03
+printf ' the'; sleep 0.03
+printf ' caf\303'; sleep 0.03
+printf '\251 menu'; sleep 0.03
+printf '.'",
+    );
+    let model = model_dir(dir.path());
+    let mut stt = VoxtralStt::spawn_with(&bin, &model, quick_opts()).unwrap();
+    let pushed = stt.push(&chunk(1_000 * MS));
+    let mut events = pushed;
+    events.extend(poll_until(&mut stt, Duration::from_secs(5), |ev| {
+        partials(ev)
+            .last()
+            .is_some_and(|(_, t)| t == "Open the café menu.")
+    }));
+    stt.end_utterance();
+    events.extend(poll_until(&mut stt, Duration::from_secs(5), has_final));
+
+    let ps = partials(&events);
+    assert!(!ps.is_empty(), "partials while it speaks: {events:?}");
+    for (u, _) in &ps {
+        assert_eq!(*u, 1, "utterances count from 1");
+    }
+    // Each partial carries the whole utterance so far: every one extends the one before.
+    for w in ps.windows(2) {
+        assert!(
+            w[1].1.starts_with(w[0].1.trim_end_matches('.')),
+            "partials grow: {ps:?}"
+        );
+    }
+    assert_eq!(ps.last().unwrap().1, "Open the café menu.");
+    assert_eq!(finals(&events), [(1, "Open the café menu.".to_string())]);
+
+    drop(stt);
+    // The command line `voxtral.c` is run with.
+    let args = std::fs::read_to_string(dir.path().join("args.txt")).unwrap();
+    let args: Vec<&str> = args.lines().collect();
+    assert_eq!(
+        args,
+        [
+            "-d",
+            model.to_str().unwrap(),
+            "--stdin",
+            "-I",
+            "1",
+            "--silent"
+        ]
+    );
+    // Its stdin: raw s16le, 16 kHz mono. A little silence goes first, so the stream can
+    // never start with a RIFF header and be taken for a WAV file; then the chunk, then the
+    // end-of-utterance padding (silence).
+    let raw = std::fs::read(dir.path().join("stdin.raw")).unwrap();
+    let lead = VoxtralStt::LEAD_SAMPLES * 2;
+    assert!(raw[..lead].iter().all(|&b| b == 0), "leading silence");
+    let want: Vec<u8> = chunk(0)
+        .samples
+        .iter()
+        .flat_map(|s| s.to_le_bytes())
+        .collect();
+    assert_eq!(&raw[lead..lead + want.len()], &want[..], "the chunk, s16le");
+    let pad = &raw[lead + want.len()..];
+    assert_eq!(pad.len(), 16_000 * 2 * 20 / 1000, "20 ms of padding");
+    assert!(pad.iter().all(|&b| b == 0), "the padding is silence");
+}
+
+#[test]
+fn utterances_increment_on_final() {
+    let dir = tempfile::tempdir().unwrap();
+    // The first utterance's words, a pause, then the next one's.
+    let bin = fake_voxtral(
+        dir.path(),
+        "printf ' One two.'; sleep 1; printf ' Three'; sleep 0.03; printf ' four.'",
+    );
+    let model = model_dir(dir.path());
+    let opts = VoxtralOpts {
+        first_utterance: 7,
+        ..quick_opts()
+    };
+    let mut stt = VoxtralStt::spawn_with(&bin, &model, opts).unwrap();
+    stt.push(&chunk(1_000 * MS));
+    let first = poll_until(&mut stt, Duration::from_secs(5), |ev| {
+        !partials(ev).is_empty()
+    });
+    assert_eq!(partials(&first).last().unwrap().0, 7, "{first:?}");
+    stt.end_utterance();
+    let closed = poll_until(&mut stt, Duration::from_secs(5), has_final);
+    assert_eq!(finals(&closed), [(7, "One two.".to_string())]);
+
+    // Words after the Final belong to the next utterance, never to the closed one.
+    stt.push(&chunk(2_000 * MS));
+    let next = poll_until(&mut stt, Duration::from_secs(5), |ev| {
+        partials(ev).last().is_some_and(|(_, t)| t == "Three four.")
+    });
+    for (u, t) in partials(&next) {
+        assert_eq!(u, 8, "{t}");
+        assert!(!t.contains("One"), "{t}");
+    }
+    stt.end_utterance();
+    let closed = poll_until(&mut stt, Duration::from_secs(5), has_final);
+    assert_eq!(finals(&closed), [(8, "Three four.".to_string())]);
+}
+
+#[test]
+fn an_end_with_no_audio_since_the_last_is_a_no_op() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = fake_voxtral(dir.path(), "printf ' Hi.'");
+    let model = model_dir(dir.path());
+    let mut stt = VoxtralStt::spawn_with(&bin, &model, quick_opts()).unwrap();
+    // Nothing heard yet: no padding goes out.
+    stt.end_utterance();
+    stt.push(&chunk(1_000 * MS));
+    poll_until(&mut stt, Duration::from_secs(5), |ev| {
+        !partials(ev).is_empty()
+    });
+    stt.end_utterance();
+    // A second end (push-to-talk released, then the turn end) adds nothing.
+    stt.end_utterance();
+    let closed = poll_until(&mut stt, Duration::from_secs(5), has_final);
+    assert_eq!(finals(&closed), [(1, "Hi.".to_string())]);
+    drop(stt);
+    let raw = std::fs::read(dir.path().join("stdin.raw")).unwrap();
+    let want = VoxtralStt::LEAD_SAMPLES * 2 + 512 * 2 + 16_000 * 2 * 20 / 1000;
+    assert_eq!(raw.len(), want, "one chunk and one padding");
+}
+
+#[test]
+fn spawn_refuses_a_missing_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = fake_voxtral(dir.path(), "");
+    let err = VoxtralStt::spawn(&bin, &dir.path().join("no-model")).unwrap_err();
+    assert!(matches!(err, EarsError::ModelMissing(_)), "{err:?}");
+}
+
+#[test]
+fn spawn_refuses_a_missing_binary() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = model_dir(dir.path());
+    let err = VoxtralStt::spawn(&dir.path().join("no-voxtral"), &model).unwrap_err();
+    assert!(matches!(err, EarsError::Stt(_)), "{err:?}");
+}
+
+#[test]
+fn a_subprocess_that_dies_is_reported_once_and_never_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    // It reads nothing and exits at once: every write afterwards meets a closed pipe.
+    let path = dir.path().join("voxtral");
+    std::fs::write(&path, "#!/bin/sh\nprintf ' Half'\nexit 3\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let model = model_dir(dir.path());
+    let mut stt = VoxtralStt::spawn_with(&path, &model, quick_opts()).unwrap();
+    let start = Instant::now();
+    let mut failure = None;
+    while start.elapsed() < Duration::from_secs(5) && failure.is_none() {
+        // Far more audio than a pipe holds: a blocking write would hang here.
+        for k in 0..50 {
+            stt.push(&chunk(k * 32 * MS));
+        }
+        stt.poll();
+        failure = stt.failure();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let failure = failure.expect("the death is reported");
+    assert!(failure.contains("voxtral"), "{failure}");
+    assert!(start.elapsed() < Duration::from_secs(5));
+    // Dead: nothing more comes out, and pushing is still harmless.
+    assert!(stt.push(&chunk(0)).is_empty());
+    stt.end_utterance();
+    assert!(stt.poll().is_empty());
+}
+
+// ---------------------------------------------------------------- when the Final comes
+
+/// The policy, pinned: after `end`, the Final comes once `quiet` has passed since the last
+/// token, but never before `settle` (the tail of the utterance is still being decoded) and
+/// never after `deadline`.
+fn policy() -> VoxtralOpts {
+    VoxtralOpts {
+        settle: Duration::from_millis(400),
+        quiet: Duration::from_millis(200),
+        deadline: Duration::from_millis(1200),
+        ..VoxtralOpts::default()
+    }
+}
+
+#[test]
+fn final_waits_for_settle_then_quiet() {
+    let mut t = Transcript::new(&policy());
+    assert!(
+        t.text(" Click", 1_000 * MS).is_empty(),
+        "no partial until a tick"
+    );
+    let ev = t.tick(1_010 * MS);
+    assert_eq!(partials(&ev), [(1, "Click".to_string())]);
+    t.end(1_100 * MS);
+    // The tail arrives after the end: it is part of this utterance.
+    t.text(" reply", 1_350 * MS);
+    let ev = t.tick(1_360 * MS);
+    assert_eq!(partials(&ev), [(1, "Click reply".to_string())]);
+    // 200 ms of quiet after the tail is 1_550; settle (1_100 + 400) is 1_500.
+    assert!(finals(&t.tick(1_549 * MS)).is_empty());
+    let ev = t.tick(1_550 * MS);
+    assert_eq!(finals(&ev), [(1, "Click reply".to_string())]);
+    let SttEvent::Final { t_ns, .. } = ev.last().unwrap() else {
+        unreachable!()
+    };
+    assert_eq!(*t_ns, 1_550 * MS, "the Final is stamped when it came due");
+    assert_eq!(t.utterance(), 2);
+}
+
+#[test]
+fn final_comes_at_settle_when_nothing_more_arrives() {
+    let mut t = Transcript::new(&policy());
+    t.text(" Stop.", 1_000 * MS);
+    t.end(1_050 * MS);
+    assert!(finals(&t.tick(1_449 * MS)).is_empty());
+    assert_eq!(
+        finals(&t.tick(1_450 * MS)),
+        [(1, "Stop.".to_string())],
+        "settle after the end: 400 ms"
+    );
+}
+
+#[test]
+fn final_never_waits_past_the_deadline() {
+    let mut t = Transcript::new(&policy());
+    t.text(" Keep", 1_000 * MS);
+    t.end(1_000 * MS);
+    // Tokens keep coming every 150 ms (the last at 2_050): never 200 ms of quiet.
+    let mut at = 1_000;
+    while at < 2_000 {
+        at += 150;
+        t.text(" going", at * MS);
+    }
+    assert!(finals(&t.tick(2_199 * MS)).is_empty());
+    let ev = t.tick(2_200 * MS);
+    assert_eq!(finals(&ev).len(), 1, "{ev:?}");
+    assert_eq!(finals(&ev)[0].0, 1);
+}
+
+#[test]
+fn text_after_the_final_is_due_goes_to_the_next_utterance() {
+    let mut t = Transcript::new(&policy());
+    t.text(" Open mail.", 1_000 * MS);
+    t.end(1_000 * MS);
+    // Nothing for 600 ms, then the next utterance's words, before any tick: the Final was
+    // due at 1_400, so it goes out first, and the words start utterance 2.
+    let ev = t.text(" Reply", 1_600 * MS);
+    assert_eq!(finals(&ev), [(1, "Open mail.".to_string())]);
+    let ev = t.tick(1_610 * MS);
+    assert_eq!(partials(&ev), [(2, "Reply".to_string())]);
+}
+
+#[test]
+fn an_utterance_with_no_words_ends_without_a_final_and_keeps_its_number() {
+    let mut t = Transcript::new(&policy());
+    t.end(1_000 * MS);
+    assert!(t.tick(5_000 * MS).is_empty());
+    assert_eq!(t.utterance(), 1);
+    t.text(" Late", 5_100 * MS);
+    assert_eq!(partials(&t.tick(5_100 * MS)), [(1, "Late".to_string())]);
+}
+
+#[test]
+fn a_second_end_while_closing_keeps_the_first() {
+    let mut t = Transcript::new(&policy());
+    t.text(" Go.", 1_000 * MS);
+    t.end(1_000 * MS);
+    t.end(1_300 * MS);
+    assert_eq!(finals(&t.tick(1_400 * MS)), [(1, "Go.".to_string())]);
+}
+
+#[test]
+fn whitespace_and_newlines_are_tidied() {
+    let mut t = Transcript::new(&policy());
+    t.text("  Hello,", 1_000 * MS);
+    t.text("\n world ", 1_001 * MS);
+    assert_eq!(
+        partials(&t.tick(1_002 * MS)),
+        [(1, "Hello, world".to_string())]
+    );
+    // Only a change makes a partial.
+    t.text("  ", 1_003 * MS);
+    assert!(partials(&t.tick(1_004 * MS)).is_empty());
+}
+
+// ---------------------------------------------------------------- paths
+
+#[test]
+fn voxtral_paths_live_in_the_models_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let models = dir.path();
+    assert_eq!(
+        models::voxtral_model_in(models),
+        models.join("voxtral").join("model")
+    );
+    // Nothing installed, and nothing on PATH: no binary.
+    let empty = tempfile::tempdir().unwrap();
+    assert_eq!(
+        models::voxtral_binary_in(models, Some(empty.path().as_os_str())),
+        None
+    );
+    // One on PATH is found...
+    let on_path = fake_voxtral(empty.path(), "");
+    assert_eq!(
+        models::voxtral_binary_in(models, Some(empty.path().as_os_str())),
+        Some(on_path)
+    );
+    // ...but the one in the models dir comes first.
+    std::fs::create_dir_all(models.join("voxtral")).unwrap();
+    let ours = fake_voxtral(&models.join("voxtral"), "");
+    assert_eq!(
+        models::voxtral_binary_in(models, Some(empty.path().as_os_str())),
+        Some(ours)
+    );
+    // A file that is not executable is not a binary.
+    let plain = tempfile::tempdir().unwrap();
+    std::fs::write(plain.path().join("voxtral"), "").unwrap();
+    assert_eq!(
+        models::voxtral_binary_in(plain.path(), Some(plain.path().as_os_str())),
+        None
+    );
+    // The defaults resolve against the models dir the ONNX models use.
+    assert_eq!(
+        models::voxtral_model(),
+        models::voxtral_model_in(&models::model_dir())
+    );
+}
+
+// ---------------------------------------------------------------- live
+
+/// The real `voxtral.c` and the 8.9 GB model (`scripts/fetch-voxtral.sh`). Feeds a fixture in
+/// real time and reports how long the first partial took.
+#[test]
+#[ignore = "needs voxtral.c and the 8.9 GB Voxtral Realtime model (scripts/fetch-voxtral.sh)"]
+fn live_voxtral_first_partial() {
+    let model = models::voxtral_model();
+    let Some(bin) = models::voxtral_binary() else {
+        panic!("voxtral.c not found: run scripts/fetch-voxtral.sh");
+    };
+    assert!(model.is_dir(), "no model at {}", model.display());
+    let audio = common::read_wav("dana.wav");
+    let pcm: Vec<i16> = audio.iter().map(|s| (s * 32768.0) as i16).collect();
+    let mut stt = VoxtralStt::spawn(&bin, &model).unwrap();
+    let start = Instant::now();
+    let mut first = None;
+    let mut all = Vec::new();
+    for (k, c) in pcm.chunks(512).enumerate() {
+        let ev = stt.push(&AudioChunk {
+            t_ns: k as u64 * 32 * MS,
+            samples: c.to_vec(),
+        });
+        if first.is_none() && !partials(&ev).is_empty() {
+            first = Some(start.elapsed());
+        }
+        all.extend(ev);
+        std::thread::sleep(Duration::from_millis(32));
+    }
+    stt.end_utterance();
+    all.extend(poll_until(&mut stt, Duration::from_secs(10), has_final));
+    if first.is_none() && !partials(&all).is_empty() {
+        first = Some(start.elapsed());
+    }
+    eprintln!("first partial after {first:?}; events: {all:?}");
+    assert!(first.is_some(), "no partial: {all:?}");
+    assert!(has_final(&all), "no final: {all:?}");
+}

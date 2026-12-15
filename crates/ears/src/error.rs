@@ -20,6 +20,9 @@ pub enum EarsError {
     /// The model returned something we did not expect.
     #[error("unexpected model output: {0}")]
     BadOutput(String),
+    /// A speech-to-text engine could not start (its binary is missing or would not run).
+    #[error("speech to text: {0}")]
+    Stt(String),
 }
 
 impl From<ort::Error<ort::session::builder::SessionBuilder>> for EarsError {

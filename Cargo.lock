@@ -2404,6 +2404,7 @@ dependencies = [
  "rustfft",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
  "wingsuit-proto",
  "wingsuit-trace",

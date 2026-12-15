@@ -1,5 +1,6 @@
 //! Model file locations and the process-wide ONNX Runtime environment.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -44,6 +45,44 @@ pub fn smart_turn_path() -> PathBuf {
 /// Path of the Smart Turn fp32 model (only present after `fetch-models.sh --fp32`).
 pub fn smart_turn_fp32_path() -> PathBuf {
     model_dir().join(SMART_TURN_FP32_FILE)
+}
+
+/// Voxtral Realtime's directory in the models cache (`scripts/fetch-voxtral.sh`).
+pub const VOXTRAL_DIR: &str = "voxtral";
+/// The `voxtral.c` binary's name, in [`VOXTRAL_DIR`] or on `PATH`.
+pub const VOXTRAL_BINARY: &str = "voxtral";
+
+/// The Voxtral Realtime model directory under the models cache `models`: `voxtral/model`.
+pub fn voxtral_model_in(models: &Path) -> PathBuf {
+    models.join(VOXTRAL_DIR).join("model")
+}
+
+/// The `voxtral.c` binary: `voxtral/voxtral` under `models` first, then `voxtral` in the
+/// directories of `path_var` (a `PATH` value). Only an executable file counts.
+pub fn voxtral_binary_in(models: &Path, path_var: Option<&OsStr>) -> Option<PathBuf> {
+    let ours = models.join(VOXTRAL_DIR).join(VOXTRAL_BINARY);
+    if is_executable(&ours) {
+        return Some(ours);
+    }
+    std::env::split_paths(path_var?)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.join(VOXTRAL_BINARY))
+        .find(|p| is_executable(p))
+}
+
+/// [`voxtral_model_in`] the models cache ([`model_dir`]).
+pub fn voxtral_model() -> PathBuf {
+    voxtral_model_in(&model_dir())
+}
+
+/// [`voxtral_binary_in`] the models cache, then this process's `PATH`.
+pub fn voxtral_binary() -> Option<PathBuf> {
+    voxtral_binary_in(&model_dir(), std::env::var_os("PATH").as_deref())
+}
+
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
 /// The ONNX Runtime dylib: `$ORT_DYLIB_PATH` if set, else Homebrew's.
