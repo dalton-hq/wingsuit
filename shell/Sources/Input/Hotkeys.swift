@@ -221,10 +221,10 @@ enum HotkeyNotice {
 }
 
 /// Keeps the ⌥Space notice in front of the user: it stands in for an idle bar until the user has
-/// seen it once with the core connected, or opens Setup (which shows it too). A core `bar.state` or a
-/// disconnect replaces it, and it comes back on the next idle bar. Seen means it stayed on screen for
-/// `seenAfterNs` while the core was connected; it is never pulled from under the user, only not shown
-/// again once something else replaces it.
+/// seen it once with the core connected, or opens Setup (which shows it too). Anything else on the bar
+/// replaces it, and it comes back on the next idle bar. Seen means it stayed on screen for
+/// `seenAfterNs` while the core was connected; it is never pulled from under the user (a disconnect
+/// leaves it up), only not shown again once something else replaces it.
 struct HotkeyNoticeShelf {
     static let seenAfterNs: UInt64 = 4_000_000_000
 
@@ -232,6 +232,8 @@ struct HotkeyNoticeShelf {
     private(set) var pending: Bool
     /// On screen with the core connected since then.
     private var shownSinceNs: UInt64?
+    /// Such a stretch lasted `seenAfterNs`: the next replacement is the last.
+    private var seen = false
 
     init(registered: Bool) {
         notice = HotkeyNotice.bar(registered: registered)
@@ -247,12 +249,14 @@ struct HotkeyNoticeShelf {
     /// `bar` (as given to `shown`) was drawn at `nowNs`.
     mutating func drew(_ bar: BarState, connected: Bool, nowNs: UInt64) {
         guard pending else { return }
-        if connected, shown(bar) != bar {
+        let onScreen = shown(bar) != bar
+        if connected && onScreen {
             if shownSinceNs == nil { shownSinceNs = nowNs }
         } else if let since = shownSinceNs {
-            if nowNs >= since &+ Self.seenAfterNs { pending = false }
+            if nowNs >= since &+ Self.seenAfterNs { seen = true }
             shownSinceNs = nil
         }
+        if seen && !onScreen { pending = false }
     }
 
     mutating func setupOpened() {

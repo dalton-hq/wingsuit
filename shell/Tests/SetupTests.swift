@@ -570,12 +570,10 @@ func setupTests() {
         _ = reduce(&fresh, .polled(none, nowNs: 7_000_000_000))
         expectEqual(row(fresh, .cuaDriver).detail, "Wingsuit's core isn't running.")
         expectEqual(reduce(&fresh, .link(up: true, nowNs: 9_000_000_000)), [.sendDoctorRequest])
-        // The wait for its report starts over.
+        // The core is up, so the row waits for its report however long the doctor takes.
         expectEqual(row(fresh, .cuaDriver).detail, "Checking…")
-        _ = reduce(&fresh, .polled(none, nowNs: 13_999_999_999))
+        _ = reduce(&fresh, .polled(none, nowNs: 60_000_000_000))
         expectEqual(row(fresh, .cuaDriver).detail, "Checking…")
-        _ = reduce(&fresh, .polled(none, nowNs: 14_000_000_000))
-        expectEqual(row(fresh, .cuaDriver).detail, "Wingsuit's core isn't running.")
     }
 
     test("a completed, all-green setup polls the doctor every 30 s, and at once on a change") {
@@ -604,5 +602,66 @@ func setupTests() {
         var before = SetupState()
         _ = reduce(&before, .polled(all, nowNs: 1))
         expect(!relaunchOffered(before), "granted before this session: no relaunch")
+    }
+
+    // MARK: Swift fix round 4 (the fix2+fix3 review's Minors)
+
+    test("a reopened setup forgets that an earlier wait was overdue") {
+        // First launch: the core is slow and the row goes overdue. Setup closes, the core connects
+        // while it is closed (the window hears nothing), and Setup… opens it again.
+        var s = SetupState()
+        _ = reduce(&s, .opened(nowNs: 1_000_000_000))
+        _ = reduce(&s, .polled(none, nowNs: 6_000_000_000))
+        expectEqual(row(s, .cuaDriver).detail, SetupCopy.coreDown)
+        // present() polls, then opens.
+        _ = reduce(&s, .polled(none, nowNs: 60_000_000_000))
+        _ = reduce(&s, .opened(nowNs: 60_000_000_000))
+        expectEqual(row(s, .cuaDriver).dot, .gray)
+        expectEqual(row(s, .cuaDriver).detail, "Checking…")
+    }
+
+    test("a connected core with a slow doctor keeps Checking…") {
+        // Connected before the window ever opened: it is told so, then it opens and asks once.
+        var s = SetupState()
+        expectEqual(reduce(&s, .link(up: true, nowNs: 1_000_000_000)), [], "the opening asks the doctor")
+        expectEqual(reduce(&s, .opened(nowNs: 1_000_000_000)), [.sendDoctorRequest])
+        _ = reduce(&s, .polled(none, nowNs: 60_000_000_000))
+        expectEqual(row(s, .cuaDriver).dot, .gray)
+        expectEqual(row(s, .cuaDriver).detail, "Checking…")
+        // The link drops with no report yet: the row says so at once.
+        _ = reduce(&s, .link(up: false, nowNs: 61_000_000_000))
+        expectEqual(row(s, .cuaDriver).dot, .red)
+        expectEqual(row(s, .cuaDriver).detail, SetupCopy.coreDown)
+        // Back, still no report.
+        expectEqual(reduce(&s, .link(up: true, nowNs: 62_000_000_000)), [.sendDoctorRequest])
+        _ = reduce(&s, .polled(none, nowNs: 120_000_000_000))
+        expectEqual(row(s, .cuaDriver).detail, "Checking…")
+    }
+
+    test("an answer in the core's settings takes the consent card down for good") {
+        // Answered elsewhere (Settings › General, `wingsuit config set`) while the card is up.
+        var r = ConsentRoute()
+        expectEqual(r.requested("Q"), [.showCard("Q")])
+        let carried = SetupEvent.settings(cloudConsent: true, asked: true)
+        expectEqual(r.settings(carried), [.hideCard])
+        expectEqual(r.pending, nil)
+        expectEqual(r.setupOpened(settings: nil), [])
+        expectEqual(r.setupClosed(), [], "it does not come back")
+
+        // While Setup is open, the window gets the snapshot and closing it shows no card.
+        var open = ConsentRoute()
+        _ = open.setupOpened(settings: nil)
+        _ = open.requested("Q")
+        expectEqual(open.settings(carried), [.feedSetup(carried)])
+        expectEqual(open.setupClosed(), [])
+
+        // A snapshot without the answer leaves the question up.
+        var unanswered = ConsentRoute()
+        _ = unanswered.requested("Q")
+        expectEqual(unanswered.settings(.settings(cloudConsent: false, asked: false)), [])
+        expectEqual(unanswered.pending, "Q")
+
+        // A later request (a reset config) shows the card again.
+        expectEqual(r.requested("Q"), [.showCard("Q")])
     }
 }

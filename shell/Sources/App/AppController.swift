@@ -246,8 +246,8 @@ final class AppController: NSObject {
     private var quietTimer: Timer?
     /// Who shows the pending consent request: the bar's card or the setup window.
     private var consentRoute = ConsentRoute()
-    /// The core connection dropped (or can't work) and is not back: the setup window says so.
-    private var coreDown = false
+    /// Whether the core is connected, for the setup window; nil until the first connection state.
+    private var coreUp: Bool?
     /// A connection problem only the user can fix (a core of another version): it stays on the bar.
     private var linkProblem: BarState?
 
@@ -359,7 +359,7 @@ final class AppController: NSObject {
         // Everything it shows is current before `present()` (where it asks the doctor): the settings
         // with the consent, an answer given on the card, the pending question, the core link.
         route(consentRoute.setupOpened(settings: SetupActions.settingsEvent(state.settings)))
-        if window.model.state.linkDown != coreDown { window.feed(.link(up: !coreDown, nowNs: nowNs())) }
+        if let coreUp { window.feed(.link(up: coreUp, nowNs: nowNs())) }
         window.present()
         if hotkeyNotice.pending {
             hotkeyNotice.setupOpened()  // the window says it too
@@ -433,8 +433,9 @@ final class AppController: NSObject {
     private func connectionChanged(_ link: CoreConnection.State) {
         log.info("core link: \(link)")
         launcher.linkChanged(link)
-        coreDown = link != .connected
-        if let setup = setupWindow, setup.isOpen { setup.feed(.link(up: !coreDown, nowNs: nowNs())) }
+        let up = link == .connected
+        coreUp = up
+        if let setup = setupWindow, setup.isOpen { setup.feed(.link(up: up, nowNs: nowNs())) }
         switch link {
         case .connected:
             linkProblem = nil

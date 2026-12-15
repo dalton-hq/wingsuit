@@ -241,8 +241,6 @@ func protoTests() {
 
 // MARK: - CoreConnection against a real Unix socket in a temp dir (no network)
 
-/// A Unix socket server standing in for the core. It accepts clients one after another, records the
-/// frames of the current one, greets each with `hello` (the core's handshake) and can send frames.
 /// A core connection as the launcher sees it.
 private final class FakeLink: CoreLink {
     var isConnected = false
@@ -295,6 +293,8 @@ private final class FakeClock {
     }
 }
 
+/// A Unix socket server standing in for the core. It accepts clients one after another, records the
+/// frames of the current one, greets each with `hello` (the core's handshake) and can send frames.
 private final class TestCoreServer {
     let path: String
     /// The core's greeting; nil sends nothing on accept.
@@ -304,6 +304,11 @@ private final class TestCoreServer {
     private let lock = NSLock()
     private var _received: [Frame] = []
     private var _accepts = 0
+    private var _threadExited = false
+    private var stopped = false
+    private let exited = DispatchSemaphore(value: 0)
+    private var isStopped: Bool { lock.lock(); defer { lock.unlock() }; return stopped }
+    var threadExited: Bool { lock.lock(); defer { lock.unlock() }; return _threadExited }
     var received: [Frame] { lock.lock(); defer { lock.unlock() }; return _received }
     var accepted: Bool { lock.lock(); defer { lock.unlock() }; return clientFd >= 0 }
     var accepts: Int { lock.lock(); defer { lock.unlock() }; return _accepts }
@@ -313,23 +318,25 @@ private final class TestCoreServer {
         self.hello = hello
         unlink(path)
         listenFd = socket(AF_UNIX, SOCK_STREAM, 0)
-        var addr = sockaddr_un()
-        addr.sun_family = sa_family_t(AF_UNIX)
-        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
-            let bytes = Array(path.utf8)
-            for (i, b) in bytes.enumerated() { raw[i] = b }
-        }
-        let size = socklen_t(MemoryLayout<sockaddr_un>.size)
-        let bound = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(listenFd, $0, size) }
-        }
+        let bound = withAddress { bind(listenFd, $0, $1) }
         guard bound == 0, listen(listenFd, 4) == 0 else { throw POSIXError(.EADDRINUSE) }
         let fd = listenFd
         Thread { [self] in
-            while true {
+            defer {
+                lock.lock(); _threadExited = true; lock.unlock()
+                exited.signal()
+            }
+            while !isStopped {
                 let client = accept(fd, nil, nil)
                 guard client >= 0 else { return }
-                lock.lock(); clientFd = client; _accepts += 1; _received = []; lock.unlock()
+                lock.lock()
+                if stopped {
+                    lock.unlock()
+                    Darwin.close(client)
+                    return
+                }
+                clientFd = client; _accepts += 1; _received = []
+                lock.unlock()
                 if let hello { try? sendRaw(encodeFrame(.json(ProtoCoding.encode(hello)))) }
                 var decoder = FrameDecoder()
                 var buf = [UInt8](repeating: 0, count: 4096)
@@ -345,6 +352,20 @@ private final class TestCoreServer {
                 Darwin.close(client)
             }
         }.start()
+    }
+
+    private func withAddress<R>(_ body: (UnsafePointer<sockaddr>, socklen_t) -> R) -> R {
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+            let bytes = Array(path.utf8)
+            for (i, b) in bytes.enumerated() { raw[i] = b }
+        }
+        return withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                body($0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
     }
 
     func send(_ msg: CoreMsg) throws {
@@ -367,13 +388,23 @@ private final class TestCoreServer {
 
     /// Drops the client, as if the core quit.
     func dropClient() {
-        lock.lock(); let fd = clientFd; lock.unlock()
-        if fd >= 0 { shutdown(fd, SHUT_RDWR) }
+        lock.lock(); defer { lock.unlock() }  // held, so the thread can't close and free the number meanwhile
+        if clientFd >= 0 { shutdown(clientFd, SHUT_RDWR) }
     }
 
+    /// Returns once the accept thread is gone. The listening descriptor is closed only then, so the
+    /// thread can never call accept on another socket that was given the same number.
     func stop() {
-        dropClient()
-        if listenFd >= 0 { shutdown(listenFd, SHUT_RDWR); Darwin.close(listenFd) }
+        guard listenFd >= 0 else { return }
+        lock.lock(); stopped = true; lock.unlock()
+        dropClient()  // wakes a read
+        let waker = socket(AF_UNIX, SOCK_STREAM, 0)  // wakes an accept
+        _ = withAddress { connect(waker, $0, $1) }
+        _ = exited.wait(timeout: .now() + 2)
+        expect(threadExited, "stop() returned with the accept thread still running")
+        Darwin.close(waker)
+        if threadExited { Darwin.close(listenFd) }  // else leak it: its number must not be reused
+        listenFd = -1
         unlink(path)
     }
 }
@@ -392,6 +423,24 @@ private func isStop(_ m: ShellMsg) -> Bool {
 }
 
 private func coreConnectionTests() {
+    test("the test core server's stop() returns only after its accept thread has exited") {
+        // Left running, the thread would call accept on whatever reuses the listening descriptor's number.
+        let idle = try TestCoreServer(path: tempSocketPath("stop-idle.sock"))
+        idle.stop()
+        expect(idle.threadExited, "waiting in accept")
+        idle.stop()  // twice is harmless
+
+        // With a client connected and silent, the thread is in read.
+        let path = tempSocketPath("stop-busy.sock")
+        let busy = try TestCoreServer(path: path)
+        let conn = CoreConnection(socketPath: path, appVersion: "1")
+        conn.connect()
+        defer { conn.close() }
+        spinMain(timeout: 3) { busy.accepted && !busy.received.isEmpty }
+        busy.stop()
+        expect(busy.threadExited, "reading from a client")
+    }
+
     test("core connection says hello and delivers core messages on main") {
         let path = tempSocketPath("a.sock")
         let server = try TestCoreServer(path: path)

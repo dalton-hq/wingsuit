@@ -6,6 +6,7 @@ import Foundation
 /// - While the setup window is open, it holds the question (its Claude row) and the bar's card is
 ///   hidden. Otherwise the card shows it.
 /// - Setup closing (its close button or Done) with the question unanswered brings the card back.
+/// - A settings snapshot that carries an answer ends the question, card and all, as in SetupState.
 /// - Every opening hands the window the current settings, then an answer given on the card that the
 ///   core's settings don't carry yet, then the pending question, so it never shows a stale row whose
 ///   Stay local could withdraw a consent just given.
@@ -43,8 +44,15 @@ struct ConsentRoute {
 
     /// A settings snapshot, as the setup window reads it.
     mutating func settings(_ event: SetupEvent) -> [Effect] {
-        if case .settings(_, asked: true) = event { answer = nil }  // the core has the answer now
-        return setupOpen ? [.feedSetup(event)] : []
+        var out: [Effect] = []
+        // The core has the answer now, wherever it was given: nothing is waiting any more.
+        if case .settings(_, asked: true) = event {
+            answer = nil
+            pending = nil
+            out = hideCard()
+        }
+        if setupOpen { out.append(.feedSetup(event)) }
+        return out
     }
 
     /// Setup… (or first launch) is about to present the window.

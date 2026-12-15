@@ -295,6 +295,26 @@ func settingsTests() {
                     1)
     }
 
+    test("a title that windows share needs the frame as well") {
+        func info(_ title: String, _ x: CGFloat, _ y: CGFloat) -> WindowMatch.Info {
+            WindowMatch.Info(title: title, frame: CGRect(x: x, y: y, width: 800, height: 600))
+        }
+        let target = info("Downloads", 100, 100)
+        // Two "Downloads" windows: only the one where the target is qualifies.
+        expectEqual(WindowMatch.best(target, in: [info("Downloads", 500, 300), info("Downloads", 110, 90)]), 1)
+        expectEqual(WindowMatch.best(target, in: [info("Downloads", 500, 300), info("Downloads", 125, 100)]), nil,
+                    "neither is within 24 pt")
+        // A title only one window has still matches on the title alone, whatever else is open.
+        expectEqual(WindowMatch.best(target, in: [info("Inbox", 500, 300), info("Downloads", 700, 400)]), 1)
+        // A frame within 24 pt still matches with no title, beside shared titles elsewhere.
+        expectEqual(WindowMatch.best(target, in: [info("Downloads", 500, 300), info("Downloads", 700, 400),
+                                                  info("", 100, 100)]), 2)
+        var raised: [Int] = []
+        let twins = [info("Downloads", 500, 300), info("Downloads", 700, 400)]
+        expect(!WindowJump.perform(target: target, candidates: twins) { raised.append($0) }, "the gone path")
+        expectEqual(raised, [])
+    }
+
     // MARK: Consent
 
     test("consent buttons send ui.consent and the copy is the spec's") {
