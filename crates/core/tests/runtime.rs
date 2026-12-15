@@ -1765,7 +1765,9 @@ async fn mic_closed_over_the_socket_finalizes_through_the_tail() {
         panic!("no stt.finalize: {finalize:?}");
     };
     assert_eq!(through_ns, t0 + 21 * 32_000_000);
-    let _ = shell.recv_until(|_| false, Duration::from_millis(200)).await;
+    let _ = shell
+        .recv_until(|_| false, Duration::from_millis(200))
+        .await;
     let finals = shell
         .received()
         .iter()

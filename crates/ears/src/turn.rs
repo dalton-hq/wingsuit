@@ -299,7 +299,14 @@ impl Ears {
             if self.state == State::Speech {
                 self.looks.clear();
             }
-            self.end_turn(end, self.last_prob, false, true, Duration::ZERO, &mut events);
+            self.end_turn(
+                end,
+                self.last_prob,
+                false,
+                true,
+                Duration::ZERO,
+                &mut events,
+            );
         }
         events
     }
