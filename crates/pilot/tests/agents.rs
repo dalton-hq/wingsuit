@@ -259,6 +259,28 @@ fn assign_groups_tasks_by_app() {
     assert_eq!(got[1].0, "B");
 }
 
+/// Review 37-38 N4: an app named in quotes groups with that app.
+#[test]
+fn assign_groups_an_app_named_in_quotes() {
+    for text in ["click Totals A in 'Numbers'", "click Totals A in “Numbers”"] {
+        // Not the app of the task before it: the app its words name.
+        let tasks = vec![task("reply to Dana in Mail", Some("Mail")), task(text, None)];
+        let groups = agents::assign(tasks, &windows(), 4);
+        let names: Vec<(String, Vec<String>)> = groups
+            .into_iter()
+            .map(|(n, ts)| (n, ts.into_iter().map(|t| t.text).collect()))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                ("A".to_string(), vec!["reply to Dana in Mail".to_string()]),
+                ("B".to_string(), vec![text.to_string()]),
+            ],
+            "{text}"
+        );
+    }
+}
+
 #[test]
 fn assign_queues_the_rest_on_the_last_agent() {
     let tasks = vec![
@@ -1474,7 +1496,7 @@ async fn a_yes_goes_to_the_ask_on_the_bar() {
 /// or the app it worked in. The answer undoes that agent's changes and never runs as a command.
 #[tokio::test(start_paused = true)]
 async fn undo_which_one_takes_a_bare_name() {
-    for answer in ["B", "agent B", "the Numbers one"] {
+    for answer in ["B", "agent B", "the Numbers one", "'B'", "“B”"] {
         let p = harness();
         type_in(&p, TWO_APPS).await;
         idle(&p).await;
