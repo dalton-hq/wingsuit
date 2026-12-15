@@ -254,6 +254,8 @@ pub async fn bench_run(opts: BenchOpts) -> Result<String> {
     while let Some(chunk) = rx.recv().await {
         rt.push_shell(Inbound::Audio(chunk)).await;
     }
+    // The ears run on their own thread: every chunk is heard before the typing starts.
+    rt.ears_settled().await;
 
     // The typed requests, one at a time.
     let mut marks = Vec::new();

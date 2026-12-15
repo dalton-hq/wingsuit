@@ -314,6 +314,7 @@ async fn run_core(a: RunArgs) -> Result<ExitCode> {
     let (mut audio_done, mut msgs_done) = (false, false);
     loop {
         if has_files && a.headless && audio_done && msgs_done {
+            rt.ears_settled().await;
             rt.pilot().idle(DRAIN).await;
             break;
         }

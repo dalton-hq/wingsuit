@@ -310,6 +310,179 @@ async fn typed_click_reply_end_to_end() {
     rt.shutdown().await;
 }
 
+/// A turn model that says it started, then holds until the test lets it go (at most 3 s).
+struct GatedTurn {
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+impl wingsuit_ears::TurnModel for GatedTurn {
+    fn end_prob(&mut self, _audio: &[f32]) -> Result<f32, wingsuit_ears::EarsError> {
+        let _ = self.entered.send(());
+        // Never longer than this, so a core that waits on it is late rather than stuck.
+        let _ = self.release.recv_timeout(Duration::from_secs(3));
+        Ok(0.9)
+    }
+}
+
+/// Turn-end inference (15–60 ms of Smart Turn per pause) runs off the core loop: while it is
+/// still going, the core answers the shell.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turn_inference_never_holds_up_the_core() {
+    let env = env().await;
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let mut script = vec![0.9; 12];
+    script.push(0.0);
+    let ears = EarsChoice::Scripted(
+        Box::new(ScriptedVad::new(script)),
+        Box::new(GatedTurn {
+            entered: entered_tx,
+            release: release_rx,
+        }),
+    );
+    let r = rig(Some(env.socket()), ears);
+    let rt = Runtime::start(Config::default(), r.opts).await.unwrap();
+    let mut shell = connect(&env).await;
+    shell.recv_until(is_settings, T).await.unwrap();
+
+    let t0 = now_ns();
+    for k in 0..30u64 {
+        shell
+            .send_audio(AudioChunk {
+                t_ns: t0 + k * 32_000_000,
+                samples: vec![0; 512],
+            })
+            .await
+            .unwrap();
+    }
+    let started = tokio::task::spawn_blocking(move || entered.recv_timeout(T))
+        .await
+        .unwrap();
+    assert!(started.is_ok(), "the pause reached the turn model");
+
+    let asked = std::time::Instant::now();
+    shell
+        .send(ShellMsg::SettingsSet {
+            key: "safety.countdown_ms".into(),
+            value: serde_json::json!(5000),
+        })
+        .await
+        .unwrap();
+    let echo = shell.recv_until(is_settings, T).await;
+    let waited = asked.elapsed();
+    let _ = release.send(());
+    assert_eq!(echo.as_ref().and_then(countdown_of), Some(5000));
+    assert!(
+        waited < Duration::from_millis(1500),
+        "the core answered while the turn model was still running, not {waited:?} later"
+    );
+    assert!(
+        shell
+            .recv_until(|m| matches!(m, CoreMsg::SttFinalize { .. }), T)
+            .await
+            .is_some(),
+        "the turn end still arrives once the model answers"
+    );
+    rt.shutdown().await;
+}
+
+/// A turn model that takes `0` to answer "done".
+struct SlowTurn(Duration);
+
+impl wingsuit_ears::TurnModel for SlowTurn {
+    fn end_prob(&mut self, _audio: &[f32]) -> Result<f32, wingsuit_ears::EarsError> {
+        std::thread::sleep(self.0);
+        Ok(0.9)
+    }
+}
+
+/// Replays push audio faster than the ears hear it: `ears_settled` returns only once every
+/// pushed chunk was heard and what the ears heard was handled.
+#[tokio::test]
+async fn ears_settled_waits_for_every_pushed_chunk() {
+    let _env = env().await;
+    let mut script = vec![0.9; 12];
+    script.push(0.0);
+    let ears = EarsChoice::Scripted(
+        Box::new(ScriptedVad::new(script)),
+        Box::new(SlowTurn(Duration::from_millis(300))),
+    );
+    let r = rig(None, ears);
+    let sink = r.sink.clone();
+    let rt = Runtime::start(Config::default(), r.opts).await.unwrap();
+    let t0 = now_ns();
+    for k in 0..30u64 {
+        rt.push_shell(Inbound::Audio(AudioChunk {
+            t_ns: t0 + k * 32_000_000,
+            samples: vec![0; 512],
+        }))
+        .await;
+    }
+    rt.ears_settled().await;
+    let names: Vec<String> = sink.spans().into_iter().map(|s| s.name).collect();
+    assert!(names.iter().any(|n| n == "turn.end"), "{names:?}");
+    rt.shutdown().await;
+}
+
+/// A turn model that says it started, then panics (a bug in the ears).
+struct PanickingTurn(std::sync::mpsc::Sender<()>);
+
+impl wingsuit_ears::TurnModel for PanickingTurn {
+    fn end_prob(&mut self, _audio: &[f32]) -> Result<f32, wingsuit_ears::EarsError> {
+        let _ = self.0.send(());
+        panic!("a bug in the turn model (expected by this test)");
+    }
+}
+
+/// If the ears thread dies, the core falls back to what it does with no ears: the final
+/// transcript ends the turn, so voice requests still run.
+#[tokio::test]
+async fn a_dead_ears_thread_falls_back_to_final_transcripts() {
+    let env = env().await;
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let mut script = vec![0.9; 12];
+    script.push(0.0);
+    let ears = EarsChoice::Scripted(
+        Box::new(ScriptedVad::new(script)),
+        Box::new(PanickingTurn(entered_tx)),
+    );
+    let r = rig(Some(env.socket()), ears);
+    let rt = Runtime::start(Config::default(), r.opts).await.unwrap();
+    let mut shell = connect(&env).await;
+    shell.recv_until(is_settings, T).await.unwrap();
+
+    let t0 = now_ns();
+    let chunk = |k: u64| AudioChunk {
+        t_ns: t0 + k * 32_000_000,
+        samples: vec![0; 512],
+    };
+    for k in 0..30u64 {
+        shell.send_audio(chunk(k)).await.unwrap();
+    }
+    let started = tokio::task::spawn_blocking(move || entered.recv_timeout(T))
+        .await
+        .unwrap();
+    assert!(started.is_ok(), "the pause reached the turn model");
+    // Let the thread unwind, then one more chunk finds it gone.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    shell.send_audio(chunk(30)).await.unwrap();
+    shell
+        .send(ShellMsg::TranscriptFinal {
+            utterance: 3,
+            text: "click reply".into(),
+            t_ns: now_ns(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        until(|| clicks(&r.driver) == ["Reply"]).await,
+        "the final transcript ended the turn: {:?}",
+        r.driver.calls()
+    );
+    rt.shutdown().await;
+}
+
 #[tokio::test]
 async fn audio_turn_end_drives_pilot() {
     let env = env().await;

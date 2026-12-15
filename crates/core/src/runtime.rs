@@ -1,9 +1,10 @@
 //! The running core: the shell socket, the ears, the decide router, the LLM router, the driver
 //! and the pilot, wired together.
 //!
-//! One loop owns everything that changes: the config, the ears and the shell's utterance
-//! numbers. It reads what the shell (or a headless source, through [`Runtime::push_shell`])
-//! sends, maps it to pilot events, and answers settings and consent itself.
+//! One loop owns everything that changes: the config and the shell's utterance numbers. It
+//! reads what the shell (or a headless source, through [`Runtime::push_shell`]) sends, maps it
+//! to pilot events, and answers settings and consent itself. The ears run on their own thread
+//! and hand back what they hear, so turn-end inference never holds the loop up.
 //!
 //! **Privacy.** In local-only mode a non-loopback picker or quick endpoint refuses to start,
 //! and the LLM router gets no Anthropic client. The Anthropic client exists only with cloud
@@ -210,7 +211,7 @@ pub struct TaskReport {
 pub struct Runtime {
     pilot: PilotHandle,
     link: ShellLink,
-    push: mpsc::Sender<Inbound>,
+    push: mpsc::Sender<Pushed>,
     core: JoinHandle<()>,
     server: Option<JoinHandle<()>>,
     cua: Option<Arc<CuaMcpDriver>>,
@@ -349,6 +350,13 @@ impl Runtime {
 
         let llm = Arc::new(llm);
         let (push, push_rx) = mpsc::channel(PUSH_CAPACITY);
+        let (ears, heard) = match ears {
+            Some(ears) => {
+                let (thread, heard) = EarsThread::spawn(ears, pilot.status.clone())?;
+                (Some(thread), Some(heard))
+            }
+            None => (None, None),
+        };
         let core = Core {
             cfg,
             config_path: home.join("config.toml"),
@@ -373,7 +381,7 @@ impl Runtime {
             doctor_task: None,
             headless: opts.headless,
         };
-        let core = tokio::spawn(core.run(inbound, push_rx));
+        let core = tokio::spawn(core.run(inbound, push_rx, heard));
 
         Ok(Runtime {
             pilot,
@@ -415,7 +423,17 @@ impl Runtime {
 
     /// Hands the core an event as if the shell had sent it (headless sources: files, `do`).
     pub async fn push_shell(&self, ev: Inbound) {
-        let _ = self.push.send(ev).await;
+        let _ = self.push.send(Pushed::Ev(ev)).await;
+    }
+
+    /// Waits until the ears have heard every chunk pushed before this call and the loop has
+    /// handled what they heard. At once when there are no ears. Replays call it before they
+    /// type or wait for idle, since the ears run on their own thread.
+    pub async fn ears_settled(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self.push.send(Pushed::SettleEars(tx)).await.is_ok() {
+            let _ = rx.await;
+        }
     }
 
     /// A fresh id for a task submitted from this process.
@@ -644,6 +662,75 @@ async fn load_ears(tracer: Tracer) -> Result<Ears> {
     .await?
 }
 
+// ---------------------------------------------------------------- the ears thread
+
+/// To the ears thread, in arrival order.
+enum ToEars {
+    Audio(AudioChunk),
+    /// Answered once every chunk sent before it was heard.
+    Settle(oneshot::Sender<()>),
+}
+
+/// From the ears thread, in the order it heard them.
+enum Heard {
+    /// One chunk's events, and the utterance the ears were on after it.
+    Events {
+        events: Vec<EarEvent>,
+        utterance: u64,
+    },
+    /// The loop answers it once it has handled every event before it.
+    Settled(oneshot::Sender<()>),
+}
+
+/// The ears on their own thread: VAD on every chunk and Smart Turn at every pause (15–60 ms)
+/// never hold up the loop, so transcripts, stop words and agents' messages go on being
+/// handled while a turn end is worked out.
+struct EarsThread {
+    tx: std::sync::mpsc::Sender<ToEars>,
+}
+
+impl EarsThread {
+    /// Starts the thread. It ends when the loop drops this handle or the receiver.
+    fn spawn(
+        mut ears: Ears,
+        status: watch::Receiver<PilotStatus>,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<Heard>)> {
+        let (tx, rx) = std::sync::mpsc::channel::<ToEars>();
+        let (heard_tx, heard_rx) = mpsc::unbounded_channel();
+        std::thread::Builder::new()
+            .name("wingsuit-ears".into())
+            .spawn(move || {
+                while let Ok(msg) = rx.recv() {
+                    let heard = match msg {
+                        ToEars::Audio(chunk) => {
+                            ears.set_busy(status.borrow().busy);
+                            let events = ears.push(&chunk);
+                            if events.is_empty() {
+                                continue;
+                            }
+                            Heard::Events {
+                                events,
+                                utterance: ears.utterance(),
+                            }
+                        }
+                        ToEars::Settle(done) => Heard::Settled(done),
+                    };
+                    if heard_tx.send(heard).is_err() {
+                        break;
+                    }
+                }
+            })
+            .context("starting the ears thread")?;
+        Ok((EarsThread { tx }, heard_rx))
+    }
+}
+
+/// What [`Runtime::push_shell`] and [`Runtime::ears_settled`] hand the loop.
+enum Pushed {
+    Ev(Inbound),
+    SettleEars(oneshot::Sender<()>),
+}
+
 /// A bar that waits on the user, with no agent dot.
 fn system_bar(text: &str) -> CoreMsg {
     CoreMsg::Bar(BarState {
@@ -665,7 +752,8 @@ struct Core {
     pilot: mpsc::Sender<PilotEvent>,
     status: tokio::sync::watch::Receiver<PilotStatus>,
     tracer: Tracer,
-    ears: Option<Ears>,
+    /// `None` with no ears: then the final transcript stands in for the turn end.
+    ears: Option<EarsThread>,
     /// `EarsChoice::Models` and the models did not load.
     ears_missing: bool,
     /// The missing-models bar was shown for audio already.
@@ -726,39 +814,90 @@ impl Drop for DoctorReset {
     }
 }
 
-async fn recv(rx: &mut Option<mpsc::Receiver<Inbound>>) -> Option<Inbound> {
+async fn recv<T>(rx: &mut Option<mpsc::Receiver<T>>) -> Option<T> {
     match rx {
         Some(rx) => rx.recv().await,
         None => std::future::pending().await,
     }
 }
 
+async fn recv_heard(rx: &mut Option<mpsc::UnboundedReceiver<Heard>>) -> Option<Heard> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The loop's next piece of work.
+enum Next {
+    In(Inbound),
+    Heard(Heard),
+    SettleEars(oneshot::Sender<()>),
+}
+
 impl Core {
     async fn run(
         mut self,
         mut inbound: Option<mpsc::Receiver<Inbound>>,
-        push: mpsc::Receiver<Inbound>,
+        push: mpsc::Receiver<Pushed>,
+        mut heard: Option<mpsc::UnboundedReceiver<Heard>>,
     ) {
         let mut push = Some(push);
-        // Runs until both sources are gone (or the task is aborted by `shutdown`).
+        // Runs until both sources are gone (or the task is aborted by `shutdown`). The ears
+        // only answer what those sources sent, so they keep nothing alive on their own.
         while inbound.is_some() || push.is_some() {
-            let ev = tokio::select! {
+            let next = tokio::select! {
                 ev = recv(&mut inbound) => match ev {
-                    Some(ev) => ev,
+                    Some(ev) => Next::In(ev),
                     None => {
                         inbound = None;
                         continue;
                     }
                 },
                 ev = recv(&mut push) => match ev {
-                    Some(ev) => ev,
+                    Some(Pushed::Ev(ev)) => Next::In(ev),
+                    Some(Pushed::SettleEars(done)) => Next::SettleEars(done),
                     None => {
                         push = None;
                         continue;
                     }
                 },
+                h = recv_heard(&mut heard) => match h {
+                    Some(h) => Next::Heard(h),
+                    None => {
+                        // The thread is gone (it panicked): final transcripts end turns now.
+                        heard = None;
+                        self.lose_ears();
+                        continue;
+                    }
+                },
             };
-            self.handle(ev).await;
+            match next {
+                Next::In(ev) => self.handle(ev).await,
+                Next::Heard(h) => self.heard(h).await,
+                Next::SettleEars(done) => self.settle_ears(done),
+            }
+        }
+    }
+
+    /// The ears thread is gone: from now on the final transcript is the turn end.
+    fn lose_ears(&mut self) {
+        if self.ears.take().is_some() {
+            tracing::warn!("the ears stopped; final transcripts end turns from now on");
+        }
+    }
+
+    /// Answers `done` once the ears heard everything sent before it (at once with no ears).
+    fn settle_ears(&mut self, done: oneshot::Sender<()>) {
+        let Some(ears) = self.ears.as_ref() else {
+            let _ = done.send(());
+            return;
+        };
+        if let Err(std::sync::mpsc::SendError(ToEars::Settle(done))) =
+            ears.tx.send(ToEars::Settle(done))
+        {
+            self.lose_ears();
+            let _ = done.send(());
         }
     }
 
@@ -791,7 +930,7 @@ impl Core {
             Inbound::Disconnected => {
                 self.tell_pilot(PilotEvent::Shell { attached: false }).await;
             }
-            Inbound::Audio(chunk) => self.audio(&chunk).await,
+            Inbound::Audio(chunk) => self.audio(chunk),
             Inbound::Msg(msg) => self.msg(msg).await,
             Inbound::Task {
                 id,
@@ -861,17 +1000,28 @@ impl Core {
         }
     }
 
-    async fn audio(&mut self, chunk: &AudioChunk) {
-        let Some(ears) = self.ears.as_mut() else {
+    /// Hands the chunk to the ears thread; what it hears comes back through [`Core::heard`].
+    fn audio(&mut self, chunk: AudioChunk) {
+        let Some(ears) = self.ears.as_ref() else {
             if self.ears_missing && !self.missing_shown {
                 self.missing_shown = true;
                 self.link.send(system_bar(SPEECH_MODELS_MISSING));
             }
             return;
         };
-        ears.set_busy(self.status.borrow().busy);
-        let events = ears.push(chunk);
-        let ears_utterance = ears.utterance();
+        if ears.tx.send(ToEars::Audio(chunk)).is_err() {
+            self.lose_ears();
+        }
+    }
+
+    async fn heard(&mut self, heard: Heard) {
+        let (events, ears_utterance) = match heard {
+            Heard::Events { events, utterance } => (events, utterance),
+            Heard::Settled(done) => {
+                let _ = done.send(());
+                return;
+            }
+        };
         for ev in events {
             match ev {
                 EarEvent::SpeechStart { t_ns } => {
