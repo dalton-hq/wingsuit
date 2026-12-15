@@ -3,7 +3,8 @@
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 use wingsuit_decide::bundles::state_text;
 use wingsuit_decide::decision::{ActionKind, SpeechKind};
 use wingsuit_decide::router::{DecideInput, Router};
@@ -74,7 +75,10 @@ fn question_keys(req: &SystemOneRequest) -> Vec<&str> {
     req.questions.keys().map(String::as_str).collect()
 }
 
-#[tokio::test]
+/// Virtual time: the clock only moves when every task is waiting on a timer, so two 100 ms
+/// calls that overlap end at 100 ms and two that run one after the other end at 200 ms. No
+/// real time passes, so machine load cannot change the result.
+#[tokio::test(start_paused = true)]
 async fn runs_quick_and_pick_concurrently() {
     let quick = Arc::new(
         FakeDecider::new(responder(0.1))
@@ -93,10 +97,14 @@ async fn runs_quick_and_pick_concurrently() {
     let d = router.decide(input(&[], &opts)).await.unwrap();
     let took = t0.elapsed();
     assert!(took >= Duration::from_millis(100), "{took:?}");
-    assert!(took < Duration::from_millis(180), "{took:?}");
+    assert!(
+        took < Duration::from_millis(150),
+        "ran in sequence: {took:?}"
+    );
 
     assert_eq!(d.quick.for_me, 0.1);
-    assert_eq!(d.quick.kind, SpeechKind::Chatter);
+    // The fake answers the first option sent, and `kind` goes out in its pinned order.
+    assert_eq!(d.quick.kind, SpeechKind::Command);
     assert_eq!(d.quick.risk, 1);
     let p = d.pick.expect("a pick");
     assert_eq!(p.element_n, Some(3));
@@ -300,4 +308,16 @@ async fn same_decider_does_not_retry_itself() {
         Err(DecideError::Unavailable(_))
     ));
     assert_eq!(both.requests().len(), 2, "one quick, one pick, no retry");
+}
+
+#[tokio::test]
+async fn window_is_not_asked_over_ten_titles() {
+    let quick = Arc::new(FakeDecider::new(responder(0.1)));
+    let pick = Arc::new(FakeDecider::new(responder(0.9)));
+    let router = Router::new(quick.clone(), pick, Tracer::noop());
+    let titles: Vec<String> = (0..11).map(|i| format!("Window {i}")).collect();
+    let opts = options();
+    let d = router.decide(input(&titles, &opts)).await.unwrap();
+    assert_eq!(d.quick.window, None);
+    assert!(!quick.requests()[0].questions.contains_key("window"));
 }

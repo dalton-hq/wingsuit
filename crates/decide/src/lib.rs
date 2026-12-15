@@ -17,7 +17,7 @@ pub use error::DecideError;
 pub use fake::FakeDecider;
 pub use latest::LatestWins;
 pub use router::{DecideInput, Router};
-pub use wire::{Answer, NoulCriteria, Question, SystemOneRequest, SystemOneResponse};
+pub use wire::{Answer, Criteria, NoulCriteria, Question, SystemOneRequest, SystemOneResponse};
 
 use async_trait::async_trait;
 

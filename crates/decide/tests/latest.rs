@@ -69,7 +69,7 @@ async fn superseded_receiver_errors_before_the_running_future_ends() {
     assert!(matches!(got, Ok(Err(_))), "{got:?}");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn cancel_drops_queued_and_errors_receivers() {
     let lw = LatestWins::new();
     let probe = Arc::new(Probe::default());
@@ -79,7 +79,8 @@ async fn cancel_drops_queued_and_errors_receivers() {
     assert!(r1.await.is_err());
     assert!(r2.await.is_err());
 
-    // The running future finishes; the queued one never runs.
+    // The running future finishes (its 50 ms timer fires on the paused clock); the queued
+    // one never runs.
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(probe.ran(), vec![1]);
 

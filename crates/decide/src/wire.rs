@@ -5,7 +5,9 @@
 //! Verdict (§8 item 7), so callers never see `confidence`, `score` or the response `model`.
 
 use crate::DecideError;
-use serde::{Deserialize, Serialize};
+use serde::de::{MapAccess, Visitor};
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
@@ -34,7 +36,7 @@ pub enum Question {
     #[serde(rename = "choice")]
     Choice {
         instructions: String,
-        criteria: BTreeMap<String, String>,
+        criteria: Criteria,
     },
     /// Pick a level, lowest first.
     #[serde(rename = "score")]
@@ -52,6 +54,106 @@ impl Question {
             Question::Choice { .. } => "choice",
             Question::Score { .. } => "score",
         }
+    }
+}
+
+/// The options of a `choice` question, `{name: description}`, **in the order they are sent**.
+///
+/// Kev reads options in the order it receives them (`systemone.md` §3), so the order is part of
+/// the question. It serializes as a JSON object in insertion order and deserializes keeping the
+/// input order. A repeated name keeps its first position and takes the last description.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Criteria(Vec<(String, String)>);
+
+impl Criteria {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds an option, or replaces the description of one already present (keeping its place).
+    pub fn push(&mut self, name: impl Into<String>, description: impl Into<String>) {
+        let (name, description) = (name.into(), description.into());
+        match self.0.iter_mut().find(|(n, _)| *n == name) {
+            Some(slot) => slot.1 = description,
+            None => self.0.push((name, description)),
+        }
+    }
+
+    /// Option names, in order.
+    pub fn keys(&self) -> impl Iterator<Item = &String> {
+        self.0.iter().map(|(k, _)| k)
+    }
+
+    /// `(name, description)` pairs, in order.
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &String)> {
+        self.0.iter().map(|(k, v)| (k, v))
+    }
+
+    pub fn get(&self, name: &str) -> Option<&String> {
+        self.0.iter().find(|(n, _)| n == name).map(|(_, v)| v)
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl FromIterator<(String, String)> for Criteria {
+    fn from_iter<I: IntoIterator<Item = (String, String)>>(iter: I) -> Self {
+        let mut c = Criteria::new();
+        for (k, v) in iter {
+            c.push(k, v);
+        }
+        c
+    }
+}
+
+impl From<Vec<(String, String)>> for Criteria {
+    fn from(v: Vec<(String, String)>) -> Self {
+        v.into_iter().collect()
+    }
+}
+
+/// Sorted by name: only for callers that do not care about the order.
+impl From<BTreeMap<String, String>> for Criteria {
+    fn from(m: BTreeMap<String, String>) -> Self {
+        m.into_iter().collect()
+    }
+}
+
+impl Serialize for Criteria {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut map = s.serialize_map(Some(self.0.len()))?;
+        for (k, v) in &self.0 {
+            map.serialize_entry(k, v)?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for Criteria {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Criteria;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an object of option names and descriptions")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Criteria, A::Error> {
+                let mut c = Criteria::new();
+                while let Some((k, v)) = m.next_entry::<String, String>()? {
+                    c.push(k, v);
+                }
+                Ok(c)
+            }
+        }
+        d.deserialize_map(V)
     }
 }
 

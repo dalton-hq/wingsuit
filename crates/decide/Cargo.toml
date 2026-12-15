@@ -20,3 +20,5 @@ url.workspace = true
 
 [dev-dependencies]
 wiremock.workspace = true
+# `start_paused` virtual time for the concurrency tests.
+tokio = { workspace = true, features = ["test-util"] }

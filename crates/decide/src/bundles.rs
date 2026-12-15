@@ -5,7 +5,7 @@
 //! request to the longest one (`systemone.md` §8 item 4).
 
 use crate::decision::{ActionKind, SpeechKind};
-use crate::wire::Question;
+use crate::wire::{Criteria, Question};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const FOR_ME: &str = "Is the user talking to the computer assistant (giving it a command, dictating text, or asking it something), rather than to another person or to themselves?";
@@ -51,8 +51,13 @@ pub fn action_description(action: ActionKind) -> &'static str {
     }
 }
 
-/// `for_me`, `kind`, `still_talking` and `risk`, plus `window` when there are 2 or more
-/// distinct titles to choose between.
+/// The most distinct window titles a `window` question is asked about. Verdict answers a choice
+/// with more than 10 options with probability near 1.0 whether or not it is right
+/// (`systemone.md` §7), so a longer list is not asked at all.
+pub const MAX_WINDOW_TITLES: usize = 10;
+
+/// `for_me`, `kind`, `still_talking` and `risk`, plus `window` when there are 2 to
+/// [`MAX_WINDOW_TITLES`] distinct titles to choose between.
 pub fn quick_questions(window_titles: &[String]) -> BTreeMap<String, Question> {
     let mut q = BTreeMap::new();
     q.insert(
@@ -87,7 +92,7 @@ pub fn quick_questions(window_titles: &[String]) -> BTreeMap<String, Question> {
         },
     );
     let titles: BTreeSet<&String> = window_titles.iter().collect();
-    if titles.len() >= 2 {
+    if (2..=MAX_WINDOW_TITLES).contains(&titles.len()) {
         q.insert(
             "window".to_string(),
             Question::Choice {
@@ -102,6 +107,9 @@ pub fn quick_questions(window_titles: &[String]) -> BTreeMap<String, Question> {
 /// `element` (option names are the element numbers, descriptions are their lines) and
 /// `action`. `element` is left out when there are no options.
 ///
+/// Kev reads options in the order sent, so the elements go out in numeric order (`1`, `2`, ...
+/// `10`), which is how the accuracy was measured; names that are not numbers follow, sorted.
+///
 /// The numbered elements go only here, never in the state (`systemone.md` §8 item 5).
 pub fn pick_questions(options: &BTreeMap<String, String>) -> BTreeMap<String, Question> {
     let mut q = BTreeMap::new();
@@ -110,7 +118,7 @@ pub fn pick_questions(options: &BTreeMap<String, String>) -> BTreeMap<String, Qu
             "element".to_string(),
             Question::Choice {
                 instructions: ELEMENT.into(),
-                criteria: options.clone(),
+                criteria: numeric_order(options),
             },
         );
     }
@@ -125,6 +133,20 @@ pub fn pick_questions(options: &BTreeMap<String, String>) -> BTreeMap<String, Qu
         },
     );
     q
+}
+
+/// `options` with the numeric keys first, in numeric order, then the rest lexicographically.
+fn numeric_order(options: &BTreeMap<String, String>) -> Criteria {
+    let mut entries: Vec<(&String, &String)> = options.iter().collect();
+    // `options` is sorted by name, and the sort is stable, so non-numeric keys stay lexicographic.
+    entries.sort_by_key(|(k, _)| match k.parse::<u32>() {
+        Ok(n) => (0, n),
+        Err(_) => (1, 0),
+    });
+    entries
+        .into_iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
 }
 
 /// The state both bundles are asked about. `screen` holds only the app, the window and the
