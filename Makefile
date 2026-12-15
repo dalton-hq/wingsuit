@@ -3,7 +3,7 @@ SHELL := /bin/bash
 CARGO ?= $(HOME)/.cargo/bin/cargo
 export ORT_DYLIB_PATH ?= /opt/homebrew/opt/onnxruntime/lib/libonnxruntime.dylib
 
-.PHONY: all build test lint fmt deny setup setup-check setup-evals setup-evals-check evals-ready test-scripts test-signing shell shell-test app run-app
+.PHONY: all build test lint fmt deny setup setup-check setup-evals setup-evals-check evals-ready test-scripts test-signing shell shell-test app run-app snapshots
 
 # Release core first, then the app, which bundles target/release/wingsuit.
 all: build
@@ -70,6 +70,11 @@ shell-test:
 
 app:
 	$(MAKE) -C shell app
+
+# Renders every bar state, overlay mark, panel and settings page to shell/build/snapshots/*.png
+# (offscreen; no window, no activation). Compare them with docs/design/wingsuit-overlay-designs.pdf.
+snapshots:
+	$(MAKE) -C shell snapshots
 
 # Launches in the background (open -g): no activation, no stolen focus.
 run-app:

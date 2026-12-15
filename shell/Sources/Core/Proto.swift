@@ -1,0 +1,661 @@
+import Foundation
+
+// The Swift mirror of crates/proto/src/{messages.rs, screen.rs}. The Rust crate is the source of truth.
+// Wire conventions:
+// - ShellMsg / CoreMsg are internally tagged with "type", Mark with "kind".
+// - Unit enums are snake_case strings.
+// - Option fields are always present: nil encodes as an explicit null.
+// Field names are mapped with explicit coding keys (snake_case on the wire, lowerCamel in Swift).
+// Tests/ProtoTests.swift round-trips every file in proto/fixtures and every value in enums.json.
+
+let protocolVersion: UInt32 = 1
+
+/// The one JSON encoder/decoder setup for the socket.
+enum ProtoCoding {
+    static func encode<T: Encodable>(_ value: T) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        return try encoder.encode(value)
+    }
+
+    static func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+        try JSONDecoder().decode(type, from: data)
+    }
+}
+
+/// A string coding key, for the tagged enums.
+struct WireKey: CodingKey, ExpressibleByStringLiteral {
+    let stringValue: String
+    init(stringValue: String) { self.stringValue = stringValue }
+    init(stringLiteral value: String) { self.stringValue = value }
+    var intValue: Int? { nil }
+    init?(intValue: Int) { nil }
+}
+
+extension KeyedEncodingContainer {
+    /// Encodes `value`, or an explicit null when it is nil (Rust never skips `None`).
+    mutating func encodeNullable<T: Encodable>(_ value: T?, forKey key: Key) throws {
+        if let value { try encode(value, forKey: key) } else { try encodeNil(forKey: key) }
+    }
+}
+
+// MARK: - Screen types (screen.rs)
+
+/// A rectangle in global screen points, top-left origin (Accessibility / cua-driver coordinates).
+struct Rect: Codable, Equatable, Hashable {
+    var x: Double
+    var y: Double
+    var w: Double
+    var h: Double
+}
+
+/// A window, identified by owning process and window id.
+struct WindowRef: Codable, Equatable, Hashable {
+    var pid: Int32
+    var windowId: UInt32
+
+    enum CodingKeys: String, CodingKey {
+        case pid
+        case windowId = "window_id"
+    }
+}
+
+// MARK: - Arbitrary JSON (serde_json::Value)
+
+/// A JSON value. Integers stay integers on the wire, so the core's typed config accepts them.
+enum JSONValue: Codable, Equatable, Hashable {
+    case null
+    case bool(Bool)
+    case int(Int64)
+    case double(Double)
+    case string(String)
+    case array([JSONValue])
+    case object([String: JSONValue])
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if c.decodeNil() {
+            self = .null
+        } else if let b = try? c.decode(Bool.self) {
+            self = .bool(b)
+        } else if let i = try? c.decode(Int64.self) {
+            self = .int(i)
+        } else if let d = try? c.decode(Double.self) {
+            self = .double(d)
+        } else if let s = try? c.decode(String.self) {
+            self = .string(s)
+        } else if let a = try? c.decode([JSONValue].self) {
+            self = .array(a)
+        } else {
+            self = .object(try c.decode([String: JSONValue].self))
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        switch self {
+        case .null: try c.encodeNil()
+        case let .bool(b): try c.encode(b)
+        case let .int(i): try c.encode(i)
+        case let .double(d): try c.encode(d)
+        case let .string(s): try c.encode(s)
+        case let .array(a): try c.encode(a)
+        case let .object(o): try c.encode(o)
+        }
+    }
+
+    var boolValue: Bool? { if case let .bool(b) = self { return b }; return nil }
+    var stringValue: String? { if case let .string(s) = self { return s }; return nil }
+    /// The number as a Double, for ints and doubles alike.
+    var doubleValue: Double? {
+        switch self {
+        case let .int(i): return Double(i)
+        case let .double(d): return d
+        default: return nil
+        }
+    }
+    /// The number as an Int, for ints and whole doubles.
+    var intValue: Int? {
+        switch self {
+        case let .int(i): return Int(i)
+        case let .double(d) where d.rounded() == d: return Int(d)
+        default: return nil
+        }
+    }
+    var arrayValue: [JSONValue]? { if case let .array(a) = self { return a }; return nil }
+    var objectValue: [String: JSONValue]? { if case let .object(o) = self { return o }; return nil }
+}
+
+// MARK: - Unit enums
+
+enum HotkeyAction: String, Codable, CaseIterable {
+    case pttDown = "ptt_down"
+    case pttUp = "ptt_up"
+    case toggle
+    case escEsc = "esc_esc"
+}
+
+enum ActivityKind: String, Codable, CaseIterable {
+    case mouseDown = "mouse_down"
+    case keyDown = "key_down"
+    case scroll
+}
+
+enum StuckReply: String, Codable, CaseIterable {
+    case showMe = "show_me"
+    case skip
+}
+
+enum BarKind: String, Codable, CaseIterable {
+    case idle, listening, thinking, acting, agents, waiting, confirm, paused
+}
+
+enum BarButton: String, Codable, CaseIterable {
+    case stop, resume
+}
+
+enum AgentState: String, Codable, CaseIterable {
+    case working, waiting, confirm, paused, done, failed
+}
+
+enum StepStatus: String, Codable, CaseIterable {
+    case done, active, countdown, question, failed
+}
+
+// MARK: - Structs
+
+struct TextBox: Codable, Equatable {
+    var text: String
+    var frame: Rect
+    var confidence: Float
+}
+
+struct BarState: Codable, Equatable {
+    var kind: BarKind
+    var text: String
+    var detail: String?
+    var agents: [AgentDot]
+    var button: BarButton?
+    var countdownMs: UInt32?
+
+    init(kind: BarKind, text: String, detail: String? = nil, agents: [AgentDot] = [],
+         button: BarButton? = nil, countdownMs: UInt32? = nil) {
+        self.kind = kind
+        self.text = text
+        self.detail = detail
+        self.agents = agents
+        self.button = button
+        self.countdownMs = countdownMs
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case kind, text, detail, agents, button
+        case countdownMs = "countdown_ms"
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(kind, forKey: .kind)
+        try c.encode(text, forKey: .text)
+        try c.encodeNullable(detail, forKey: .detail)
+        try c.encode(agents, forKey: .agents)
+        try c.encodeNullable(button, forKey: .button)
+        try c.encodeNullable(countdownMs, forKey: .countdownMs)
+    }
+}
+
+struct AgentDot: Codable, Equatable, Hashable {
+    var agent: String
+    var state: AgentState
+}
+
+struct Step: Codable, Equatable {
+    var n: UInt32
+    var label: String
+    var rect: Rect?
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(n, forKey: .n)
+        try c.encode(label, forKey: .label)
+        try c.encodeNullable(rect, forKey: .rect)
+    }
+}
+
+struct Badge: Codable, Equatable {
+    var n: UInt32
+    var rect: Rect
+}
+
+struct PanelState: Codable, Equatable {
+    var youSaid: String
+    var agents: [AgentCard]
+    var footer: String
+
+    enum CodingKeys: String, CodingKey {
+        case youSaid = "you_said"
+        case agents, footer
+    }
+}
+
+struct AgentCard: Codable, Equatable {
+    var agent: String
+    var app: String
+    var win: WindowRef?
+    var title: String
+    var state: AgentState
+    var steps: [StepLine]
+    var question: PanelQuestion?
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(agent, forKey: .agent)
+        try c.encode(app, forKey: .app)
+        try c.encodeNullable(win, forKey: .win)
+        try c.encode(title, forKey: .title)
+        try c.encode(state, forKey: .state)
+        try c.encode(steps, forKey: .steps)
+        try c.encodeNullable(question, forKey: .question)
+    }
+}
+
+struct StepLine: Codable, Equatable {
+    var text: String
+    var status: StepStatus
+}
+
+struct PanelQuestion: Codable, Equatable {
+    var id: UInt64
+    var text: String
+    var options: [String]
+}
+
+struct LatencyRow: Codable, Equatable {
+    var metric: String
+    var n: UInt32
+    var p50Ms: Double
+    var p95Ms: Double
+    var targetMs: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case metric, n
+        case p50Ms = "p50_ms"
+        case p95Ms = "p95_ms"
+        case targetMs = "target_ms"
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(metric, forKey: .metric)
+        try c.encode(n, forKey: .n)
+        try c.encode(p50Ms, forKey: .p50Ms)
+        try c.encode(p95Ms, forKey: .p95Ms)
+        try c.encodeNullable(targetMs, forKey: .targetMs)
+    }
+}
+
+// MARK: - Mark (tag "kind")
+
+enum Mark: Codable, Equatable {
+    case ghostCursor(agent: String, x: Double, y: Double, label: String, state: AgentState)
+    case circle(rect: Rect)
+    case arrowNote(target: Rect, text: String)
+    case highlight(rect: Rect, caption: String?)
+    case steps(steps: [Step])
+    case badges(badges: [Badge], question: String, hint: String, anchor: Rect)
+    case confirm(rect: Rect, title: String, subtitle: String, countdownMs: UInt32)
+    case stuck(agent: String, anchor: Rect?, title: String, subtitle: String)
+    case note(anchor: Rect, text: String)
+
+    static let allKindNames = [
+        "ghost_cursor", "circle", "arrow_note", "highlight", "steps", "badges", "confirm", "stuck", "note",
+    ]
+
+    var kindName: String {
+        switch self {
+        case .ghostCursor: return "ghost_cursor"
+        case .circle: return "circle"
+        case .arrowNote: return "arrow_note"
+        case .highlight: return "highlight"
+        case .steps: return "steps"
+        case .badges: return "badges"
+        case .confirm: return "confirm"
+        case .stuck: return "stuck"
+        case .note: return "note"
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: WireKey.self)
+        let kind = try c.decode(String.self, forKey: "kind")
+        switch kind {
+        case "ghost_cursor":
+            self = .ghostCursor(agent: try c.decode(String.self, forKey: "agent"),
+                                x: try c.decode(Double.self, forKey: "x"),
+                                y: try c.decode(Double.self, forKey: "y"),
+                                label: try c.decode(String.self, forKey: "label"),
+                                state: try c.decode(AgentState.self, forKey: "state"))
+        case "circle":
+            self = .circle(rect: try c.decode(Rect.self, forKey: "rect"))
+        case "arrow_note":
+            self = .arrowNote(target: try c.decode(Rect.self, forKey: "target"),
+                              text: try c.decode(String.self, forKey: "text"))
+        case "highlight":
+            self = .highlight(rect: try c.decode(Rect.self, forKey: "rect"),
+                              caption: try c.decodeIfPresent(String.self, forKey: "caption"))
+        case "steps":
+            self = .steps(steps: try c.decode([Step].self, forKey: "steps"))
+        case "badges":
+            self = .badges(badges: try c.decode([Badge].self, forKey: "badges"),
+                           question: try c.decode(String.self, forKey: "question"),
+                           hint: try c.decode(String.self, forKey: "hint"),
+                           anchor: try c.decode(Rect.self, forKey: "anchor"))
+        case "confirm":
+            self = .confirm(rect: try c.decode(Rect.self, forKey: "rect"),
+                            title: try c.decode(String.self, forKey: "title"),
+                            subtitle: try c.decode(String.self, forKey: "subtitle"),
+                            countdownMs: try c.decode(UInt32.self, forKey: "countdown_ms"))
+        case "stuck":
+            self = .stuck(agent: try c.decode(String.self, forKey: "agent"),
+                          anchor: try c.decodeIfPresent(Rect.self, forKey: "anchor"),
+                          title: try c.decode(String.self, forKey: "title"),
+                          subtitle: try c.decode(String.self, forKey: "subtitle"))
+        case "note":
+            self = .note(anchor: try c.decode(Rect.self, forKey: "anchor"),
+                         text: try c.decode(String.self, forKey: "text"))
+        default:
+            throw DecodingError.dataCorruptedError(forKey: "kind", in: c, debugDescription: "unknown mark kind \(kind)")
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: WireKey.self)
+        try c.encode(kindName, forKey: "kind")
+        switch self {
+        case let .ghostCursor(agent, x, y, label, state):
+            try c.encode(agent, forKey: "agent")
+            try c.encode(x, forKey: "x")
+            try c.encode(y, forKey: "y")
+            try c.encode(label, forKey: "label")
+            try c.encode(state, forKey: "state")
+        case let .circle(rect):
+            try c.encode(rect, forKey: "rect")
+        case let .arrowNote(target, text):
+            try c.encode(target, forKey: "target")
+            try c.encode(text, forKey: "text")
+        case let .highlight(rect, caption):
+            try c.encode(rect, forKey: "rect")
+            try c.encodeNullable(caption, forKey: "caption")
+        case let .steps(steps):
+            try c.encode(steps, forKey: "steps")
+        case let .badges(badges, question, hint, anchor):
+            try c.encode(badges, forKey: "badges")
+            try c.encode(question, forKey: "question")
+            try c.encode(hint, forKey: "hint")
+            try c.encode(anchor, forKey: "anchor")
+        case let .confirm(rect, title, subtitle, countdownMs):
+            try c.encode(rect, forKey: "rect")
+            try c.encode(title, forKey: "title")
+            try c.encode(subtitle, forKey: "subtitle")
+            try c.encode(countdownMs, forKey: "countdown_ms")
+        case let .stuck(agent, anchor, title, subtitle):
+            try c.encode(agent, forKey: "agent")
+            try c.encodeNullable(anchor, forKey: "anchor")
+            try c.encode(title, forKey: "title")
+            try c.encode(subtitle, forKey: "subtitle")
+        case let .note(anchor, text):
+            try c.encode(anchor, forKey: "anchor")
+            try c.encode(text, forKey: "text")
+        }
+    }
+}
+
+// MARK: - Shell → core (tag "type")
+
+enum ShellMsg: Codable, Equatable {
+    case hello(protocol: UInt32, appVersion: String)
+    case transcriptPartial(utterance: UInt64, text: String, tNs: UInt64)
+    case transcriptFinal(utterance: UInt64, text: String, tNs: UInt64)
+    case userTyped(text: String, tNs: UInt64)
+    case hotkey(action: HotkeyAction, tNs: UInt64)
+    case userActivity(win: WindowRef, kind: ActivityKind, x: Double, y: Double, tNs: UInt64)
+    case uiAnswer(agent: String, question: UInt64, choice: UInt32)
+    /// `agent: nil` stops every agent.
+    case uiStop(agent: String?, tNs: UInt64)
+    case uiResume(agent: String)
+    case uiStuck(agent: String, reply: StuckReply)
+    case uiConsent(cloud: Bool)
+    case settingsSet(key: String, value: JSONValue)
+    case ocrResult(request: UInt64, boxes: [TextBox])
+
+    static let allTypeNames = [
+        "hello", "transcript.partial", "transcript.final", "user.typed", "hotkey", "user.activity", "ui.answer",
+        "ui.stop", "ui.resume", "ui.stuck", "ui.consent", "settings.set", "ocr.result",
+    ]
+
+    var typeName: String {
+        switch self {
+        case .hello: return "hello"
+        case .transcriptPartial: return "transcript.partial"
+        case .transcriptFinal: return "transcript.final"
+        case .userTyped: return "user.typed"
+        case .hotkey: return "hotkey"
+        case .userActivity: return "user.activity"
+        case .uiAnswer: return "ui.answer"
+        case .uiStop: return "ui.stop"
+        case .uiResume: return "ui.resume"
+        case .uiStuck: return "ui.stuck"
+        case .uiConsent: return "ui.consent"
+        case .settingsSet: return "settings.set"
+        case .ocrResult: return "ocr.result"
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: WireKey.self)
+        let type = try c.decode(String.self, forKey: "type")
+        switch type {
+        case "hello":
+            self = .hello(protocol: try c.decode(UInt32.self, forKey: "protocol"),
+                          appVersion: try c.decode(String.self, forKey: "app_version"))
+        case "transcript.partial":
+            self = .transcriptPartial(utterance: try c.decode(UInt64.self, forKey: "utterance"),
+                                      text: try c.decode(String.self, forKey: "text"),
+                                      tNs: try c.decode(UInt64.self, forKey: "t_ns"))
+        case "transcript.final":
+            self = .transcriptFinal(utterance: try c.decode(UInt64.self, forKey: "utterance"),
+                                    text: try c.decode(String.self, forKey: "text"),
+                                    tNs: try c.decode(UInt64.self, forKey: "t_ns"))
+        case "user.typed":
+            self = .userTyped(text: try c.decode(String.self, forKey: "text"),
+                              tNs: try c.decode(UInt64.self, forKey: "t_ns"))
+        case "hotkey":
+            self = .hotkey(action: try c.decode(HotkeyAction.self, forKey: "action"),
+                           tNs: try c.decode(UInt64.self, forKey: "t_ns"))
+        case "user.activity":
+            self = .userActivity(win: try c.decode(WindowRef.self, forKey: "win"),
+                                 kind: try c.decode(ActivityKind.self, forKey: "kind"),
+                                 x: try c.decode(Double.self, forKey: "x"),
+                                 y: try c.decode(Double.self, forKey: "y"),
+                                 tNs: try c.decode(UInt64.self, forKey: "t_ns"))
+        case "ui.answer":
+            self = .uiAnswer(agent: try c.decode(String.self, forKey: "agent"),
+                             question: try c.decode(UInt64.self, forKey: "question"),
+                             choice: try c.decode(UInt32.self, forKey: "choice"))
+        case "ui.stop":
+            self = .uiStop(agent: try c.decodeIfPresent(String.self, forKey: "agent"),
+                           tNs: try c.decode(UInt64.self, forKey: "t_ns"))
+        case "ui.resume":
+            self = .uiResume(agent: try c.decode(String.self, forKey: "agent"))
+        case "ui.stuck":
+            self = .uiStuck(agent: try c.decode(String.self, forKey: "agent"),
+                            reply: try c.decode(StuckReply.self, forKey: "reply"))
+        case "ui.consent":
+            self = .uiConsent(cloud: try c.decode(Bool.self, forKey: "cloud"))
+        case "settings.set":
+            self = .settingsSet(key: try c.decode(String.self, forKey: "key"),
+                                value: try c.decodeIfPresent(JSONValue.self, forKey: "value") ?? .null)
+        case "ocr.result":
+            self = .ocrResult(request: try c.decode(UInt64.self, forKey: "request"),
+                              boxes: try c.decode([TextBox].self, forKey: "boxes"))
+        default:
+            throw DecodingError.dataCorruptedError(forKey: "type", in: c, debugDescription: "unknown shell message \(type)")
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: WireKey.self)
+        try c.encode(typeName, forKey: "type")
+        switch self {
+        case let .hello(proto, appVersion):
+            try c.encode(proto, forKey: "protocol")
+            try c.encode(appVersion, forKey: "app_version")
+        case let .transcriptPartial(utterance, text, tNs), let .transcriptFinal(utterance, text, tNs):
+            try c.encode(utterance, forKey: "utterance")
+            try c.encode(text, forKey: "text")
+            try c.encode(tNs, forKey: "t_ns")
+        case let .userTyped(text, tNs):
+            try c.encode(text, forKey: "text")
+            try c.encode(tNs, forKey: "t_ns")
+        case let .hotkey(action, tNs):
+            try c.encode(action, forKey: "action")
+            try c.encode(tNs, forKey: "t_ns")
+        case let .userActivity(win, kind, x, y, tNs):
+            try c.encode(win, forKey: "win")
+            try c.encode(kind, forKey: "kind")
+            try c.encode(x, forKey: "x")
+            try c.encode(y, forKey: "y")
+            try c.encode(tNs, forKey: "t_ns")
+        case let .uiAnswer(agent, question, choice):
+            try c.encode(agent, forKey: "agent")
+            try c.encode(question, forKey: "question")
+            try c.encode(choice, forKey: "choice")
+        case let .uiStop(agent, tNs):
+            try c.encodeNullable(agent, forKey: "agent")
+            try c.encode(tNs, forKey: "t_ns")
+        case let .uiResume(agent):
+            try c.encode(agent, forKey: "agent")
+        case let .uiStuck(agent, reply):
+            try c.encode(agent, forKey: "agent")
+            try c.encode(reply, forKey: "reply")
+        case let .uiConsent(cloud):
+            try c.encode(cloud, forKey: "cloud")
+        case let .settingsSet(key, value):
+            try c.encode(key, forKey: "key")
+            try c.encode(value, forKey: "value")
+        case let .ocrResult(request, boxes):
+            try c.encode(request, forKey: "request")
+            try c.encode(boxes, forKey: "boxes")
+        }
+    }
+}
+
+// MARK: - Core → shell (tag "type")
+
+enum CoreMsg: Codable, Equatable {
+    case hello(protocol: UInt32, coreVersion: String)
+    case bar(BarState)
+    /// `ttlMs: nil` means the mark stays until cleared (or uses the shell's default for its kind).
+    case overlayDraw(id: UInt64, mark: Mark, ttlMs: UInt32?)
+    /// `id: nil` clears every mark.
+    case overlayClear(id: UInt64?)
+    case panel(PanelState)
+    case speak(text: String)
+    case ocrRequest(request: UInt64, pngPath: String, origin: Rect)
+    case settings(settings: JSONValue)
+    case latency(rows: [LatencyRow])
+    case consentRequest(text: String)
+    /// Finalize the transcript of `utterance` now: the core detected the end of the turn.
+    case sttFinalize(utterance: UInt64)
+
+    static let allTypeNames = [
+        "hello", "bar.state", "overlay.draw", "overlay.clear", "panel.update", "speak", "ocr.request",
+        "settings.snapshot", "latency.update", "consent.request", "stt.finalize",
+    ]
+
+    var typeName: String {
+        switch self {
+        case .hello: return "hello"
+        case .bar: return "bar.state"
+        case .overlayDraw: return "overlay.draw"
+        case .overlayClear: return "overlay.clear"
+        case .panel: return "panel.update"
+        case .speak: return "speak"
+        case .ocrRequest: return "ocr.request"
+        case .settings: return "settings.snapshot"
+        case .latency: return "latency.update"
+        case .consentRequest: return "consent.request"
+        case .sttFinalize: return "stt.finalize"
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: WireKey.self)
+        let type = try c.decode(String.self, forKey: "type")
+        switch type {
+        case "hello":
+            self = .hello(protocol: try c.decode(UInt32.self, forKey: "protocol"),
+                          coreVersion: try c.decode(String.self, forKey: "core_version"))
+        case "bar.state":
+            self = .bar(try BarState(from: decoder))  // newtype variant: fields sit beside "type"
+        case "overlay.draw":
+            self = .overlayDraw(id: try c.decode(UInt64.self, forKey: "id"),
+                                mark: try c.decode(Mark.self, forKey: "mark"),
+                                ttlMs: try c.decodeIfPresent(UInt32.self, forKey: "ttl_ms"))
+        case "overlay.clear":
+            self = .overlayClear(id: try c.decodeIfPresent(UInt64.self, forKey: "id"))
+        case "panel.update":
+            self = .panel(try PanelState(from: decoder))
+        case "speak":
+            self = .speak(text: try c.decode(String.self, forKey: "text"))
+        case "ocr.request":
+            self = .ocrRequest(request: try c.decode(UInt64.self, forKey: "request"),
+                               pngPath: try c.decode(String.self, forKey: "png_path"),
+                               origin: try c.decode(Rect.self, forKey: "origin"))
+        case "settings.snapshot":
+            self = .settings(settings: try c.decodeIfPresent(JSONValue.self, forKey: "settings") ?? .null)
+        case "latency.update":
+            self = .latency(rows: try c.decode([LatencyRow].self, forKey: "rows"))
+        case "consent.request":
+            self = .consentRequest(text: try c.decode(String.self, forKey: "text"))
+        case "stt.finalize":
+            self = .sttFinalize(utterance: try c.decode(UInt64.self, forKey: "utterance"))
+        default:
+            throw DecodingError.dataCorruptedError(forKey: "type", in: c, debugDescription: "unknown core message \(type)")
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: WireKey.self)
+        try c.encode(typeName, forKey: "type")
+        switch self {
+        case let .hello(proto, coreVersion):
+            try c.encode(proto, forKey: "protocol")
+            try c.encode(coreVersion, forKey: "core_version")
+        case let .bar(state):
+            try state.encode(to: encoder)
+        case let .overlayDraw(id, mark, ttlMs):
+            try c.encode(id, forKey: "id")
+            try c.encode(mark, forKey: "mark")
+            try c.encodeNullable(ttlMs, forKey: "ttl_ms")
+        case let .overlayClear(id):
+            try c.encodeNullable(id, forKey: "id")
+        case let .panel(state):
+            try state.encode(to: encoder)
+        case let .speak(text):
+            try c.encode(text, forKey: "text")
+        case let .ocrRequest(request, pngPath, origin):
+            try c.encode(request, forKey: "request")
+            try c.encode(pngPath, forKey: "png_path")
+            try c.encode(origin, forKey: "origin")
+        case let .settings(settings):
+            try c.encode(settings, forKey: "settings")
+        case let .latency(rows):
+            try c.encode(rows, forKey: "rows")
+        case let .consentRequest(text):
+            try c.encode(text, forKey: "text")
+        case let .sttFinalize(utterance):
+            try c.encode(utterance, forKey: "utterance")
+        }
+    }
+}
