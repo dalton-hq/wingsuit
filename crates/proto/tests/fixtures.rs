@@ -51,7 +51,7 @@ fn every_fixture_roundtrips() {
 
 #[test]
 fn fixture_counts() {
-    assert_eq!(files("shell").len(), 15);
+    assert_eq!(files("shell").len(), 16);
     assert_eq!(files("core").len(), 21);
     assert_eq!(files("agent").len(), 5);
     assert_eq!(files("to_agent").len(), 4);
@@ -93,6 +93,23 @@ fn stt_engine_names_the_engine() {
     assert_eq!(
         apple,
         serde_json::json!({"type": "stt.engine", "engine": "apple"})
+    );
+}
+
+/// The shell says the mic closed after the last audio chunk, so the core ends the open turn
+/// once the ears have heard the tail (`ptt-release-brief.md`).
+#[test]
+fn mic_closed_marks_the_end_of_the_audio() {
+    let text = std::fs::read(dir("shell").join("mic.closed.json")).unwrap();
+    assert_eq!(
+        decode_json::<ShellMsg>(&text).unwrap(),
+        ShellMsg::MicClosed {
+            t_ns: 47_641_000_000
+        }
+    );
+    assert_eq!(
+        serde_json::to_value(ShellMsg::MicClosed { t_ns: 5 }).unwrap(),
+        serde_json::json!({"type": "mic.closed", "t_ns": 5})
     );
 }
 

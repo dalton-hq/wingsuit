@@ -1548,3 +1548,229 @@ async fn a_refused_warm_up_only_marks() {
     );
     rt.shutdown().await;
 }
+
+// ---------------------------------------------------------------- the talk key let go
+
+/// A picker that opens Notes: it picks the candidate that names Notes.
+fn respond_open_notes(req: &SystemOneRequest) -> Result<SystemOneResponse, DecideError> {
+    let mut res = respond(req)?;
+    for (id, q) in &req.questions {
+        if let Question::Choice { criteria, .. } = q
+            && let Some((best, _)) = criteria.iter().find(|(_, line)| line.contains("Notes"))
+        {
+            res.answers.insert(id.clone(), choice(criteria, best, 0.95));
+        }
+    }
+    Ok(res)
+}
+
+/// Scripted ears with a VAD whose last value sticks and a turn model that must not decide.
+fn release_rig(vad: Vec<f32>, turn: Vec<f32>) -> Rig {
+    let mut r = rig(
+        None,
+        EarsChoice::Scripted(
+            Box::new(ScriptedVad::new(vad)),
+            Box::new(ScriptedTurn::new(turn)),
+        ),
+    );
+    r.driver.set_apps(vec!["Mail".into(), "Notes".into()]);
+    let decider = Arc::new(FakeDecider::new(respond_open_notes)) as Arc<dyn Decider>;
+    r.opts.deciders = Some((decider.clone(), decider));
+    r
+}
+
+/// The `k`-th 32 ms chunk after `t0`.
+fn chunk_at(t0: u64, k: u64) -> AudioChunk {
+    AudioChunk {
+        t_ns: t0 + k * 32_000_000,
+        samples: vec![0; 512],
+    }
+}
+
+async fn hotkey(rt: &Runtime, action: HotkeyAction) {
+    rt.push_shell(Inbound::Msg(ShellMsg::Hotkey {
+        action,
+        t_ns: now_ns(),
+    }))
+    .await;
+}
+
+fn turn_end_spans(sink: &MemorySink) -> Vec<wingsuit_trace::Span> {
+    sink.spans()
+        .into_iter()
+        .filter(|s| s.name == "turn.end")
+        .collect()
+}
+
+fn opens(driver: &FakeDriver) -> Vec<String> {
+    driver
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::OpenApp { app, .. } => Some(app),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Hold-to-talk: "open notes" right up to the release, no silence after it. The shell sends
+/// `ptt_up`, then the mic's flushed tail, then `mic.closed`. The turn ends once, after the
+/// tail, and the command runs once.
+#[tokio::test]
+async fn releasing_the_talk_key_runs_the_command_spoken_right_before_it() {
+    let _env = env().await;
+    // Voiced throughout; a turn model that would say "not done" if it were asked.
+    let r = release_rig(vec![0.9], vec![0.0]);
+    let rt = Runtime::start(Config::default(), r.opts).await.unwrap();
+    let t0 = now_ns();
+    hotkey(&rt, HotkeyAction::PttDown).await;
+    for k in 0..20 {
+        rt.push_shell(Inbound::Audio(chunk_at(t0, k))).await;
+    }
+    hotkey(&rt, HotkeyAction::PttUp).await;
+    // The mic's tail comes after ptt_up: the turn must not end on ptt_up alone.
+    rt.push_shell(Inbound::Audio(chunk_at(t0, 20))).await;
+    rt.ears_settled().await;
+    assert!(
+        turn_end_spans(&r.sink).is_empty(),
+        "ptt_up alone ends nothing"
+    );
+
+    rt.push_shell(Inbound::Msg(ShellMsg::MicClosed { t_ns: now_ns() }))
+        .await;
+    rt.push_shell(Inbound::Msg(ShellMsg::TranscriptFinal {
+        utterance: 1,
+        text: "open notes".into(),
+        t_ns: now_ns(),
+    }))
+    .await;
+    rt.ears_settled().await;
+    assert!(
+        until(|| opens(&r.driver) == ["Notes"]).await,
+        "the command runs: {:?}",
+        r.driver.calls()
+    );
+    assert!(rt.pilot().idle(T).await);
+    assert_eq!(opens(&r.driver), ["Notes"], "exactly once");
+    let ends = turn_end_spans(&r.sink);
+    assert_eq!(ends.len(), 1, "{ends:?}");
+    assert_eq!(
+        ends[0].attrs["audio_t_ns"].as_u64(),
+        Some(t0 + 21 * 32_000_000),
+        "the turn ends after the tail chunk"
+    );
+    assert_eq!(ends[0].attrs["released"], true);
+    rt.shutdown().await;
+}
+
+/// The turn already ended on silence before the release: the mic closing adds no second end.
+#[tokio::test]
+async fn the_mic_closing_after_the_turn_ended_adds_no_second_end() {
+    let _env = env().await;
+    let mut vad = vec![0.9; 12];
+    vad.push(0.0);
+    let r = release_rig(vad, vec![1.0]);
+    let rt = Runtime::start(Config::default(), r.opts).await.unwrap();
+    let t0 = now_ns();
+    for k in 0..30 {
+        rt.push_shell(Inbound::Audio(chunk_at(t0, k))).await;
+    }
+    rt.ears_settled().await;
+    assert_eq!(turn_end_spans(&r.sink).len(), 1, "ended on silence");
+    hotkey(&rt, HotkeyAction::PttUp).await;
+    rt.push_shell(Inbound::Msg(ShellMsg::MicClosed { t_ns: now_ns() }))
+        .await;
+    rt.ears_settled().await;
+    assert_eq!(turn_end_spans(&r.sink).len(), 1, "one end per turn");
+    rt.shutdown().await;
+}
+
+/// A press with nothing said: the mic closing ends nothing.
+#[tokio::test]
+async fn the_mic_closing_with_no_speech_ends_nothing() {
+    let _env = env().await;
+    let r = release_rig(vec![0.0], vec![1.0]);
+    let rt = Runtime::start(Config::default(), r.opts).await.unwrap();
+    let t0 = now_ns();
+    hotkey(&rt, HotkeyAction::PttDown).await;
+    for k in 0..10 {
+        rt.push_shell(Inbound::Audio(chunk_at(t0, k))).await;
+    }
+    hotkey(&rt, HotkeyAction::PttUp).await;
+    rt.push_shell(Inbound::Msg(ShellMsg::MicClosed { t_ns: now_ns() }))
+        .await;
+    rt.ears_settled().await;
+    assert!(turn_end_spans(&r.sink).is_empty());
+    assert!(rt.pilot().idle(T).await);
+    assert!(r.driver.calls().is_empty(), "{:?}", r.driver.calls());
+    rt.shutdown().await;
+}
+
+/// Always on: the release sends `ptt_up` but the mic stays open, so no `mic.closed` comes.
+/// The ears end the turn on silence, as before.
+#[tokio::test]
+async fn always_on_still_ends_the_turn_on_silence() {
+    let _env = env().await;
+    let mut vad = vec![0.9; 20];
+    vad.push(0.0);
+    let r = release_rig(vad, vec![1.0]);
+    let rt = Runtime::start(Config::default(), r.opts).await.unwrap();
+    let t0 = now_ns();
+    hotkey(&rt, HotkeyAction::PttDown).await;
+    for k in 0..20 {
+        rt.push_shell(Inbound::Audio(chunk_at(t0, k))).await;
+    }
+    hotkey(&rt, HotkeyAction::PttUp).await;
+    rt.ears_settled().await;
+    assert!(turn_end_spans(&r.sink).is_empty(), "still open");
+    for k in 20..40 {
+        rt.push_shell(Inbound::Audio(chunk_at(t0, k))).await;
+    }
+    rt.ears_settled().await;
+    let ends = turn_end_spans(&r.sink);
+    assert_eq!(ends.len(), 1, "{ends:?}");
+    assert_eq!(ends[0].attrs.get("released"), None, "{:?}", ends[0].attrs);
+    rt.shutdown().await;
+}
+
+/// Over the socket: `mic.closed` after the tail makes one `stt.finalize`, through the tail.
+#[tokio::test]
+async fn mic_closed_over_the_socket_finalizes_through_the_tail() {
+    let env = env().await;
+    let mut r = release_rig(vec![0.9], vec![0.0]);
+    r.opts.socket = Some(env.socket());
+    let rt = Runtime::start(Config::default(), r.opts).await.unwrap();
+    let mut shell = connect(&env).await;
+    shell.recv_until(is_settings, T).await.unwrap();
+    let t0 = now_ns();
+    for k in 0..20 {
+        shell.send_audio(chunk_at(t0, k)).await.unwrap();
+    }
+    shell
+        .send(ShellMsg::Hotkey {
+            action: HotkeyAction::PttUp,
+            t_ns: now_ns(),
+        })
+        .await
+        .unwrap();
+    shell.send_audio(chunk_at(t0, 20)).await.unwrap();
+    shell
+        .send(ShellMsg::MicClosed { t_ns: now_ns() })
+        .await
+        .unwrap();
+    let finalize = shell
+        .recv_until(|m| matches!(m, CoreMsg::SttFinalize { .. }), T)
+        .await;
+    let Some(CoreMsg::SttFinalize { through_ns, .. }) = finalize else {
+        panic!("no stt.finalize: {finalize:?}");
+    };
+    assert_eq!(through_ns, t0 + 21 * 32_000_000);
+    let _ = shell.recv_until(|_| false, Duration::from_millis(200)).await;
+    let finals = shell
+        .received()
+        .iter()
+        .filter(|m| matches!(m, CoreMsg::SttFinalize { .. }))
+        .count();
+    assert_eq!(finals, 1);
+    rt.shutdown().await;
+}
