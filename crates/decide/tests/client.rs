@@ -86,6 +86,47 @@ async fn posts_json_and_parses() {
 }
 
 #[tokio::test]
+async fn choice_options_reach_the_wire_in_the_order_sent() {
+    // Read the raw bytes: `body_json` compares `Value`s, which ignore key order.
+    let server = MockServer::start().await;
+    let names: Vec<String> = (1..=12).map(|n| n.to_string()).collect();
+    let probs: serde_json::Map<String, Value> = names
+        .iter()
+        .map(|n| (n.clone(), json!(1.0 / 12.0)))
+        .collect();
+    mount_ok(
+        &server,
+        json!({"answers": {"pick": {"type": "choice", "choice": "1", "probabilities": probs}}}),
+    )
+    .await;
+    let req = SystemOneRequest {
+        state: "s".into(),
+        model: "kev-latest".into(),
+        questions: BTreeMap::from([(
+            "pick".to_string(),
+            Question::Choice {
+                instructions: "Which one?".into(),
+                criteria: names
+                    .iter()
+                    .map(|n| (n.clone(), format!("opt {n}")))
+                    .collect(),
+            },
+        )]),
+    };
+    decider(&server, None).ask(&req).await.unwrap();
+    let got = server.received_requests().await.unwrap().pop().unwrap();
+    let text = String::from_utf8(got.body).unwrap();
+    let pos: Vec<usize> = names
+        .iter()
+        .map(|k| {
+            text.find(&format!("\"{k}\":\"opt {k}\""))
+                .unwrap_or_else(|| panic!("{k}: {text}"))
+        })
+        .collect();
+    assert!(pos.windows(2).all(|w| w[0] < w[1]), "{text}");
+}
+
+#[tokio::test]
 async fn empty_model_is_filled_from_the_decider() {
     let server = MockServer::start().await;
     mount_ok(

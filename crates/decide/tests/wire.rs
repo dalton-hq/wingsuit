@@ -478,3 +478,43 @@ fn choice_20_fixture_round_trips_in_sent_order() {
         .collect();
     assert!(pos.windows(2).all(|w| w[0] < w[1]), "{sent}");
 }
+
+#[test]
+fn a_tie_without_the_servers_choice_goes_to_the_option_sent_first() {
+    // "2" is sent before "10", but sorts after it.
+    let req = SystemOneRequest {
+        state: "s".into(),
+        model: "kev-latest".into(),
+        questions: BTreeMap::from([(
+            "pick".to_string(),
+            Question::Choice {
+                instructions: "Which one?".into(),
+                criteria: Criteria::from(vec![
+                    ("2".to_string(), "two".to_string()),
+                    ("10".to_string(), "ten".to_string()),
+                ]),
+            },
+        )]),
+    };
+    let raw = json!({"answers": {"pick": {
+        "type": "choice",
+        "probabilities": {"2": 0.5, "10": 0.5}
+    }}});
+    let parsed = parse_response(&raw, &req).unwrap();
+    match &parsed.answers["pick"] {
+        Answer::Choice { best, .. } => assert_eq!(best, "2"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn criteria_from_json_keep_first_place_for_a_repeated_name_and_allow_empty() {
+    let c: Criteria = serde_json::from_str(r#"{"b":"1","a":"2","b":"3"}"#).unwrap();
+    assert_eq!(c.keys().collect::<Vec<_>>(), ["b", "a"]);
+    assert_eq!(c.get("b").map(String::as_str), Some("3"));
+    assert_eq!(serde_json::to_string(&c).unwrap(), r#"{"b":"3","a":"2"}"#);
+
+    let empty: Criteria = serde_json::from_str("{}").unwrap();
+    assert!(empty.is_empty());
+    assert_eq!(serde_json::to_string(&empty).unwrap(), "{}");
+}

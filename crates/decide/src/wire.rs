@@ -237,17 +237,12 @@ fn parse_answer(id: &str, q: &Question, a: &Value) -> Result<Answer, DecideError
                 probs.insert(name.clone(), probability(id, raw, name)?);
             }
             let max = probs.values().copied().fold(f32::NEG_INFINITY, f32::max);
-            // Ties go to the server's own `choice`, which follows the option order it was sent.
+            // Ties go to the server's own `choice`. Without one, to the option sent first.
             let server = a.get("choice").and_then(Value::as_str);
             let best = server
                 .filter(|c| probs.get(*c) == Some(&max))
                 .map(str::to_string)
-                .or_else(|| {
-                    probs
-                        .iter()
-                        .find(|(_, p)| **p == max)
-                        .map(|(k, _)| k.clone())
-                })
+                .or_else(|| criteria.keys().find(|k| probs[*k] == max).cloned())
                 .ok_or_else(|| parse_err(format!("choice `{id}` has no options")))?;
             Ok(Answer::Choice { best, probs })
         }
