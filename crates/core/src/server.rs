@@ -5,9 +5,10 @@
 //! probe (or a wrong-version shell) never displaces a working one. A newer shell that
 //! completes the exchange replaces the old one.
 
-use std::fs::{self, Permissions};
+use std::fs::{self, File, OpenOptions, Permissions};
 use std::io;
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -46,7 +47,15 @@ pub enum ServerError {
     Io(#[from] io::Error),
 }
 
+/// The lock file that sits next to the socket (in the core's home directory).
+pub const LOCK_FILE: &str = "core.lock";
+
 /// Binds `path` (mode 0600) and serves shells on it.
+///
+/// Before it probes or removes anything it takes an exclusive `flock` on `core.lock` in the
+/// socket's directory and holds it until the server stops, so two cores starting together
+/// cannot both decide the other's socket is stale. A core that can't get the lock returns
+/// [`ServerError::AlreadyRunning`] and leaves the socket alone.
 ///
 /// Returns the link for sending to the shell, the inbound events, and the server task.
 /// The server stops, closing the shell and removing the socket file, when the inbound
@@ -58,19 +67,48 @@ pub async fn serve(
     if len >= SUN_PATH_MAX {
         return Err(ServerError::PathTooLong { len });
     }
+    let lock = take_lock(path)?;
     clear_stale(path).await?;
     let listener = match UnixListener::bind(path) {
         Ok(l) => l,
         Err(e) if e.kind() == io::ErrorKind::AddrInUse => return Err(ServerError::AlreadyRunning),
         Err(e) => return Err(e.into()),
     };
-    let socket_file = SocketFile(path.to_path_buf());
+    let socket_file = SocketFile {
+        path: path.to_path_buf(),
+        _lock: lock,
+    };
     fs::set_permissions(path, Permissions::from_mode(0o600))?;
 
     let link = ShellLink::default();
     let (inbound_tx, inbound_rx) = mpsc::channel(INBOUND_CAPACITY);
     let task = tokio::spawn(run(listener, socket_file, link.clone(), inbound_tx));
     Ok((link, inbound_rx, task))
+}
+
+/// Takes the exclusive, non-blocking `flock` on `core.lock` beside `socket`. The lock lives
+/// as long as the returned file; the kernel drops it if the process dies.
+fn take_lock(socket: &Path) -> Result<File, ServerError> {
+    let dir = match socket.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(dir.join(LOCK_FILE))?;
+    // SAFETY: `flock` on a descriptor we own for the duration of the call.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(file);
+    }
+    let err = io::Error::last_os_error();
+    if err.kind() == io::ErrorKind::WouldBlock {
+        Err(ServerError::AlreadyRunning)
+    } else {
+        Err(err.into())
+    }
 }
 
 /// Refuses a live core and removes a dead one's socket file. Never removes anything that
@@ -97,12 +135,16 @@ async fn clear_stale(path: &Path) -> Result<(), ServerError> {
     }
 }
 
-/// Removes the socket file when the server goes away, however it goes.
-struct SocketFile(PathBuf);
+/// Removes the socket file when the server goes away, however it goes, then (as a field,
+/// dropped after this runs) releases the lock, so the next core never sees a half-gone state.
+struct SocketFile {
+    path: PathBuf,
+    _lock: File,
+}
 
 impl Drop for SocketFile {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        let _ = fs::remove_file(&self.path);
     }
 }
 
