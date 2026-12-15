@@ -1650,3 +1650,287 @@ async fn stop_mid_decide_stops_within_100ms() {
     assert_eq!(actions(&h.driver.calls()), 0, "nothing landed");
     assert_eq!(bars(&h).last().unwrap().text, copy::STOPPED);
 }
+
+// ---------------------------------------------------------------- fix round 2 (Task 31 re-review)
+
+fn driver_opens(h: &H) -> Vec<String> {
+    h.driver
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::OpenApp { app, .. } => Some(app),
+            _ => None,
+        })
+        .collect()
+}
+
+fn list_windows_calls(h: &H) -> usize {
+    h.driver
+        .calls()
+        .iter()
+        .filter(|c| matches!(c, DriverCall::ListWindows))
+        .count()
+}
+
+async fn esc_esc(h: &H) {
+    send(
+        h,
+        PilotEvent::Hotkey {
+            action: HotkeyAction::EscEsc,
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+}
+
+/// Ruling 1: the turn ended before the utterance's first words, and the user stopped during
+/// the final wait. The late words belong to the stopped utterance: they never probe.
+#[tokio::test(start_paused = true)]
+async fn stop_in_final_wait_before_words() {
+    let h = harness();
+    turn_end(&h).await;
+    tokio::time::sleep(ms(50)).await;
+    esc_esc(&h).await;
+    until(|| !spans(&h, names::STOP_ALL_DONE).is_empty()).await;
+    let at_stop = h.driver.calls().len();
+    partial(&h, 1, "open notes").await;
+    partial(&h, 1, "open notes").await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    idle(&h).await;
+    let after = &h.driver.calls()[at_stop..];
+    assert!(after.is_empty(), "nothing after the stop: {after:?}");
+    assert!(opens(&h).is_empty());
+    assert_eq!(bars(&h).last().unwrap().text, copy::STOPPED);
+    // Its turn end runs nothing.
+    turn_end(&h).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    idle(&h).await;
+    assert!(h.driver.calls()[at_stop..].is_empty());
+
+    // The next utterance (after its speech start) runs.
+    send(&h, PilotEvent::SpeechStart { t_ns: now_ns() }).await;
+    say(&h, 2, "click reply").await;
+    idle(&h).await;
+    assert_eq!(clicks(&h), vec!["Reply"]);
+}
+
+/// Ruling 1: a stop in the final wait of a turn that never got words does not swallow the next
+/// utterance, which starts with its own speech start.
+#[tokio::test(start_paused = true)]
+async fn stop_before_words_keeps_the_next_utterance() {
+    let h = harness();
+    turn_end(&h).await;
+    esc_esc(&h).await;
+    until(|| !spans(&h, names::STOP_ALL_DONE).is_empty()).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    send(&h, PilotEvent::SpeechStart { t_ns: now_ns() }).await;
+    say(&h, 5, "click reply").await;
+    idle(&h).await;
+    assert_eq!(clicks(&h), vec!["Reply"]);
+}
+
+/// Mail, with "Dana" a row of the message list.
+fn mail_with_dana_row() -> WindowSnapshot {
+    let mut snap = mail();
+    let dana = snap
+        .elements
+        .iter_mut()
+        .find(|e| e.label == "Dana")
+        .unwrap();
+    dana.role = "AXRow".into();
+    snap
+}
+
+/// Ruling 2: "write to Dana that I'm late" fires a click on the "Dana" row mid-sentence. The
+/// words never go into the row: they run as a dictation step in that window.
+#[tokio::test(start_paused = true)]
+async fn fire_on_a_row_never_types_into_it() {
+    let mut b = brain();
+    b.rules.insert(0, ("write to dana", "Dana", 0.9, "click"));
+    b.rules.insert(0, ("i'm late", "Your reply", 0.9, "type"));
+    let h = harness_full(
+        b,
+        PilotConfig::default(),
+        Duration::ZERO,
+        vec![mail_with_dana_row(), notes()],
+    );
+    partial(&h, 1, "write to Dana").await;
+    partial(&h, 1, "write to Dana").await;
+    until(|| clicks(&h) == vec!["Dana"]).await;
+    partial(&h, 1, "write to Dana that I'm late").await;
+    fin(&h, 1, "write to Dana that I'm late").await;
+    turn_end(&h).await;
+    idle(&h).await;
+    assert_eq!(clicks(&h), vec!["Dana"], "the click is not repeated");
+    assert_eq!(
+        typed_texts(&h),
+        vec![("Your reply".to_string(), "I'm late".to_string())],
+        "never typed into the row"
+    );
+    assert_eq!(picks_asked(&h), vec!["write to dana", "i'm late"]);
+}
+
+/// Ruling 3: a Stop while the Open step reads whether the app runs never opens it.
+#[tokio::test(start_paused = true)]
+async fn stop_during_app_running_never_opens() {
+    let h = harness_full(
+        brain(),
+        PilotConfig::default(),
+        Duration::ZERO,
+        vec![mail()],
+    );
+    h.driver.set_latency(ms(50));
+    typed(&h, "open notes").await;
+    until(|| list_windows_calls(&h) == 2).await;
+    esc_esc(&h).await;
+    until(|| !spans(&h, names::STOP_ALL_DONE).is_empty()).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    idle(&h).await;
+    assert!(driver_opens(&h).is_empty(), "{:?}", h.driver.calls());
+    assert_eq!(bars(&h).last().unwrap().text, copy::STOPPED);
+}
+
+/// Ruling 4: "open notes" with Notes running but windowless opens it, and the next step types
+/// once its window appears.
+#[tokio::test(start_paused = true)]
+async fn open_a_running_windowless_app() {
+    let mut helper = notes();
+    helper.info.on_screen = false;
+    let h = harness_full(
+        brain(),
+        PilotConfig::default(),
+        Duration::ZERO,
+        vec![mail(), helper],
+    );
+    let driver = h.driver.clone();
+    tokio::spawn(async move {
+        until(|| {
+            driver
+                .calls()
+                .iter()
+                .any(|c| matches!(c, DriverCall::OpenApp { .. }))
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        driver.add_window(notes());
+    });
+    typed(&h, "open notes then write that hello").await;
+    idle(&h).await;
+    assert_eq!(driver_opens(&h), vec!["Notes"]);
+    assert_eq!(
+        typed_texts(&h),
+        vec![("Note body".to_string(), "hello".to_string())]
+    );
+}
+
+/// Ruling 5: the words after a fire into a text field are shown before they land: a ghost
+/// cursor at the field, after the click and before `type_text`.
+#[tokio::test(start_paused = true)]
+async fn dictation_after_a_fire_shows_the_cursor_first() {
+    let mut b = brain();
+    b.rules
+        .insert(0, ("write to dana", "Your reply", 0.9, "click"));
+    let h = harness_with(b, PilotConfig::default());
+    partial(&h, 1, "write to Dana").await;
+    partial(&h, 1, "write to Dana").await;
+    until(|| clicks(&h) == vec!["Your reply"]).await;
+    fin(&h, 1, "write to Dana that I'm late").await;
+    turn_end(&h).await;
+    idle(&h).await;
+    let calls = h.driver.calls();
+    let click = calls
+        .iter()
+        .position(|c| matches!(c, DriverCall::Click { .. }))
+        .unwrap();
+    let typing = calls
+        .iter()
+        .position(|c| matches!(c, DriverCall::TypeText { .. }))
+        .expect("typed");
+    let (cx, cy) = REPLY_AREA.center();
+    let shown = h.ui.log.lock().unwrap().iter().any(|(m, n, _)| {
+        matches!(m, CoreMsg::OverlayDraw { mark: Mark::GhostCursor { x, y, .. }, .. }
+            if *x == cx && *y == cy)
+            && *n > click
+            && *n <= typing
+    });
+    assert!(
+        shown,
+        "a cursor at the field between the click and the typing"
+    );
+    assert_eq!(
+        typed_texts(&h),
+        vec![("Your reply".to_string(), "I'm late".to_string())]
+    );
+}
+
+/// M1: a barge-in holds the wait for an opened app's window; it does not run out meanwhile.
+#[tokio::test(start_paused = true)]
+async fn barge_in_holds_the_open_wait() {
+    let h = cold_notes(OnOpen::Later {
+        snapshot: notes(),
+        after: Duration::from_secs(8),
+    });
+    typed(&h, "open notes then write that hello").await;
+    until(|| opens(&h) == vec!["Notes"]).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    send(&h, PilotEvent::BargeIn { t_ns: now_ns() }).await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert!(typed_texts(&h).is_empty(), "paused");
+    assert!(
+        !status(&h)
+            .outcomes
+            .iter()
+            .any(|(_, o)| matches!(o, StepOutcome::Failed(_))),
+        "the wait did not run out while paused: {:?}",
+        status(&h).outcomes
+    );
+    say(&h, 2, "keep going").await;
+    idle(&h).await;
+    assert_eq!(
+        typed_texts(&h),
+        vec![("Note body".to_string(), "hello".to_string())]
+    );
+}
+
+/// M2: the opened app's window is found whatever the case of its name.
+#[tokio::test(start_paused = true)]
+async fn opened_app_window_matches_its_name_in_any_case() {
+    let mut upper = notes();
+    upper.info.app_name = "NOTES".into();
+    let h = harness_full(
+        brain(),
+        PilotConfig::default(),
+        Duration::ZERO,
+        vec![mail(), upper],
+    );
+    let start = Instant::now();
+    typed(&h, "open notes then write that hello").await;
+    idle(&h).await;
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
+    assert_eq!(
+        typed_texts(&h),
+        vec![("Note body".to_string(), "hello".to_string())]
+    );
+}
+
+/// M2: the window `open_app` returned picks the next step's window, not a guess by name.
+#[tokio::test(start_paused = true)]
+async fn step_after_open_uses_the_window_open_returned() {
+    let mut late = notes();
+    late.info.app_name = "Notes Beta".into();
+    let h = cold_notes(OnOpen::Later {
+        snapshot: late,
+        after: Duration::from_secs(1),
+    });
+    typed(&h, "open notes then write that hello").await;
+    idle(&h).await;
+    assert_eq!(driver_opens(&h), vec!["Notes"]);
+    assert_eq!(
+        typed_texts(&h),
+        vec![("Note body".to_string(), "hello".to_string())]
+    );
+}

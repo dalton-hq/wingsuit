@@ -47,7 +47,7 @@ use crate::gate::PauseGate;
 use crate::plan::{self, TaskSpec, command_key, shortcut_for};
 use crate::spans::{Span, SpanLabel, segment};
 use crate::status::{AgentStatus, PilotStatus};
-use crate::step::{Intent, StepOutcome, run_step};
+use crate::step::{Intent, StepOutcome, glide_ms, run_step_detailed};
 use crate::ui::{MarkIds, UiOut, bar_acting, bar_idle, bar_listening, bar_thinking, bar_waiting};
 
 /// The one agent until many agents arrive (Task 38).
@@ -186,6 +186,7 @@ impl Pilot {
             utt: None,
             pending: None,
             typed_seq: 0,
+            stop_unadopted: false,
             barged: false,
             stopping: 0,
             show_me: false,
@@ -206,6 +207,33 @@ struct Fired {
     outcome: StepOutcome,
     /// The window it acted in.
     win: WindowInfo,
+    /// The role of the element it landed on: the words said after it go straight in only when
+    /// this is a text field.
+    role: Option<String>,
+    /// The window `open_app` returned, when it opened an app.
+    opened: Option<WindowInfo>,
+}
+
+/// An app an earlier step of this request opened, and the window `open_app` returned for it.
+#[derive(Debug, Clone)]
+struct OpenedApp {
+    /// The app's name as the step named it (the app list's label).
+    app: String,
+    win: Option<WindowInfo>,
+}
+
+impl OpenedApp {
+    fn from_step(label: &str, win: Option<WindowInfo>) -> Self {
+        Self {
+            app: label.to_string(),
+            win,
+        }
+    }
+
+    /// Whether `name` (a window's app name) is this app, in any case.
+    fn is_named(&self, name: &str) -> bool {
+        self.app.eq_ignore_ascii_case(name)
+    }
 }
 
 /// The last words typed from the user's dictation, and where.
@@ -541,6 +569,9 @@ struct Controller {
     utt: Option<Utt>,
     pending: Option<Pending>,
     typed_seq: u64,
+    /// A stop dropped a turn that ended before its utterance's first words: those words, when
+    /// they come, belong to a stopped utterance. Cleared by the next speech start.
+    stop_unadopted: bool,
     /// A barge-in paused the agents until the new turn ends.
     barged: bool,
     /// Stop-alls still waiting for their tasks to return.
@@ -607,10 +638,12 @@ impl Controller {
                 utterance, text, ..
             } => self.final_text(utterance, text),
             PilotEvent::SpeechStart { .. } => {
-                // A new utterance: a stopped one's turn end is behind us.
+                // A new utterance: a stopped one's turn end is behind us, and so are the late
+                // words of a stopped turn that never got any.
                 if let Some(utt) = self.utt.as_mut().filter(|u| u.state == TurnState::Stopped) {
                     utt.state = TurnState::Done;
                 }
+                self.stop_unadopted = false;
                 if !self.agents_busy() {
                     self.shared.bar(bar_listening(""));
                 }
@@ -680,6 +713,9 @@ impl Controller {
         if let Some(p) = self.pending.as_mut().filter(|p| p.utterance.is_none()) {
             p.utterance = Some(u);
             utt.state = TurnState::Ending;
+        } else if std::mem::take(&mut self.stop_unadopted) {
+            // The user stopped that turn before its words came: these are its words.
+            utt.state = TurnState::Stopped;
         }
         self.utt = Some(utt);
         if !self.agents_busy() {
@@ -877,10 +913,16 @@ impl Controller {
             None,
             json!({"tasks": self.running.len()}),
         );
-        if let Some(p) = self.pending.take()
-            && let Some(utt) = self.utt.as_mut().filter(|u| Some(u.id) == p.utterance)
-        {
-            utt.state = TurnState::Done;
+        if let Some(p) = self.pending.take() {
+            match p.utterance {
+                Some(u) => {
+                    if let Some(utt) = self.utt.as_mut().filter(|x| x.id == u) {
+                        utt.state = TurnState::Done;
+                    }
+                }
+                // Its words are still to come: they must not run.
+                None => self.stop_unadopted = true,
+            }
         }
         // Stop is absolute: the utterance being spoken is closed too. Its later partials never
         // probe, and its turn end runs nothing.
@@ -1127,7 +1169,8 @@ impl Probe {
             keys: shortcut_for(&spec.text).map(str::to_string),
             phase: Phase::MidSentence,
         };
-        let out = run_step(&ctx, &win, &intent).await;
+        let stepped = run_step_detailed(&ctx, &win, &intent).await;
+        let out = stepped.out;
         if let StepOutcome::Done { action, label, .. } = &out {
             lock(&self.shared.fired).insert(
                 self.utterance,
@@ -1135,6 +1178,8 @@ impl Probe {
                     key: self.key.clone(),
                     outcome: out.clone(),
                     win: win.clone(),
+                    role: stepped.role,
+                    opened: stepped.opened,
                 },
             );
             self.shared.card(&win);
@@ -1167,6 +1212,8 @@ struct Turn {
 /// One item of a request, in the order said.
 enum Work {
     Task(TaskSpec),
+    /// A task that runs in a window a mid-sentence step already chose.
+    TaskIn(TaskSpec, WindowInfo),
     /// A voice edit of the last dictation.
     Edit(String),
     /// Words to type into the field a mid-sentence step already chose.
@@ -1209,7 +1256,7 @@ impl Turn {
                 ..
             } = &f.outcome
             {
-                context_app = Some(label.clone());
+                context_app = Some(OpenedApp::from_step(label, f.opened.clone()));
             }
         }
         if work.is_empty() {
@@ -1260,7 +1307,7 @@ impl Turn {
             if self.cancel().is_cancelled() {
                 break;
             }
-            let spec = match item {
+            let (spec, pinned) = match item {
                 Work::Dictate { win, label, words } => {
                     let out = self.dictate(&win, &label, &words, i, n).await;
                     let go_on = matches!(out, StepOutcome::Done { .. });
@@ -1280,9 +1327,10 @@ impl Turn {
                         break;
                     }
                     // Not an edit of this buffer: a command.
-                    None => as_command(&text),
+                    None => (as_command(&text), None),
                 },
-                Work::Task(spec) => spec,
+                Work::Task(spec) => (spec, None),
+                Work::TaskIn(spec, win) => (spec, Some(win)),
             };
             if i > 0 {
                 match list_windows(&self.shared, self.cancel()).await {
@@ -1292,7 +1340,15 @@ impl Turn {
                 }
             }
             let out = self
-                .task(&spec, i, n, &windows, quick.as_ref(), &mut context_app)
+                .task(
+                    &spec,
+                    i,
+                    n,
+                    &windows,
+                    quick.as_ref(),
+                    pinned.as_ref(),
+                    &mut context_app,
+                )
                 .await;
             let go_on = matches!(out, StepOutcome::Done { .. } | StepOutcome::WouldDo { .. });
             last = Some(out);
@@ -1330,6 +1386,7 @@ impl Turn {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn task(
         &self,
         spec: &TaskSpec,
@@ -1337,14 +1394,24 @@ impl Turn {
         n: usize,
         windows: &[WindowInfo],
         quick: Option<&QuickAnswers>,
-        context_app: &mut Option<String>,
+        pinned: Option<&WindowInfo>,
+        context_app: &mut Option<OpenedApp>,
     ) -> StepOutcome {
         let line = self.shared.push_line(&spec.text, StepStatus::Active);
         self.ui.set_line(Some(line));
         self.ui
             .send(CoreMsg::Bar(bar_acting(AGENT, &spec.text, i + 1, n)));
 
-        let found = match target_window(windows, spec, quick, context_app.as_deref(), &self.cfg) {
+        let place = match pinned {
+            // The window a mid-sentence step chose, while it is still on screen.
+            Some(p) => windows
+                .iter()
+                .find(|w| w.win == p.win && w.on_screen)
+                .cloned()
+                .map_or(Where::Nowhere, Where::Win),
+            None => target_window(windows, spec, quick, context_app.as_ref(), &self.cfg),
+        };
+        let found = match place {
             Where::Win(win) => Ok(win),
             Where::Nowhere => {
                 self.ui
@@ -1376,13 +1443,14 @@ impl Turn {
             keys: shortcut_for(&spec.text).map(str::to_string),
             phase: Phase::EndOfTurn,
         };
-        let out = run_step(&self.ctx, &win, &intent).await;
+        let stepped = run_step_detailed(&self.ctx, &win, &intent).await;
+        let out = stepped.out;
         // 6. A step that waited mid-sentence asks now: `run_step` at the end of the turn puts
         // up the badges itself, so a `Deferred` here only marks the line as a question.
         let (status, text) = match &out {
             StepOutcome::Done { action, label, .. } => {
                 if *action == ActionKind::Open {
-                    *context_app = Some(label.clone());
+                    *context_app = Some(OpenedApp::from_step(label, stepped.opened));
                 }
                 match (&spec.dictation, *action) {
                     (Some(words), ActionKind::Type) => self.dictated(&win, label, words).await,
@@ -1460,7 +1528,7 @@ impl Turn {
         }
         let (back, typed) = keystrokes(&last.text, after);
         let span = self.action_span(&last.label).attr("deletes", json!(back));
-        let keyed = self.keys(&last.win, &last.label, back, &typed).await;
+        let keyed = self.keys(&last.win, &last.label, back, &typed, false).await;
         // The buffer is what the field holds now: only the keys that landed count.
         let now = if keyed.typed {
             after.to_string()
@@ -1497,7 +1565,7 @@ impl Turn {
             StepOutcome::Blocked(text)
         } else {
             let span = self.action_span(label);
-            let keyed = self.keys(win, label, 0, words).await;
+            let keyed = self.keys(win, label, 0, words, true).await;
             end_span(span, &keyed);
             keyed.end(label)
         };
@@ -1538,8 +1606,16 @@ impl Turn {
 
     /// Sends `back` deletes, then types `typed` into the field labelled `label`: one driver call
     /// each. Before every call Stop and the pause gate get their say, so a stop lands between
-    /// two keys, and a key the app did not take ends the run.
-    async fn keys(&self, win: &WindowInfo, label: &str, back: usize, typed: &str) -> Keyed {
+    /// two keys, and a key the app did not take ends the run. With `show`, the ghost cursor is
+    /// drawn at the field and glides before the words go in, like any step's action.
+    async fn keys(
+        &self,
+        win: &WindowInfo,
+        label: &str,
+        back: usize,
+        typed: &str,
+        show: bool,
+    ) -> Keyed {
         let s = self.shared.session.as_str();
         let d = &self.shared.driver;
         let mut keyed = Keyed {
@@ -1574,21 +1650,39 @@ impl Turn {
         }
         let field = match snapshot(&self.shared, &self.ctx, win.win, self.utterance).await {
             Ok(snap) => find_field(&snap, label)
-                .map(|f| ElementRef::from_element(snap.info.win, f))
+                .map(|f| (ElementRef::from_element(snap.info.win, f), f.frame))
                 .ok_or_else(|| DriverError::NotFound(label.to_string())),
             Err(e) => Err(e),
         };
-        let field = match field {
+        let (field, frame) = match field {
             Ok(f) => f,
             Err(e) => {
                 keyed.stop = Some(KeyStop::Failed(e.to_string()));
                 return keyed;
             }
         };
+        // Show it before it lands: the cursor at the field, then the glide.
+        let cursor = show.then(|| self.ids_next());
+        if let Some(id) = cursor {
+            self.draw_typing_cursor(id, label, frame.center());
+            tokio::select! {
+                biased;
+                () = self.cancel().cancelled() => {
+                    keyed.stop = Some(KeyStop::Cancelled);
+                    return keyed;
+                }
+                () = sleep(Duration::from_millis(glide_ms(self.cfg.cursor_speed_ms))) => {}
+            }
+        }
         // The snapshot took a round trip: look once more before the words go in.
+        let held = self.shared.gate.is_paused();
         if !self.checkpoint().await {
             keyed.stop = Some(KeyStop::Cancelled);
             return keyed;
+        }
+        if let (Some(id), true) = (cursor, held) {
+            // Held by a pause: the cursor's TTL may have run out. Redraw it in place.
+            self.draw_typing_cursor(id, label, frame.center());
         }
         match d.type_text(s, &field, typed).await {
             Ok(o) if o.ok => keyed.typed = true,
@@ -1598,19 +1692,52 @@ impl Turn {
         keyed
     }
 
+    fn ids_next(&self) -> u64 {
+        self.shared.ids.next()
+    }
+
+    /// The ghost cursor at a field the user's words are about to go into.
+    fn draw_typing_cursor(&self, id: u64, label: &str, (x, y): (f64, f64)) {
+        self.ui.send(CoreMsg::OverlayDraw {
+            id,
+            mark: Mark::GhostCursor {
+                agent: AGENT.to_string(),
+                x,
+                y,
+                label: format!("{AGENT} · {}", copy::step_text(ActionKind::Type, label)),
+                state: AgentState::Working,
+            },
+            ttl_ms: Some(self.cfg.mark_ttl_ms),
+        });
+        self.shared.tracer.mark(
+            names::OVERLAY_SHOWN,
+            Some(self.utterance),
+            Some(AGENT),
+            json!({"mark": "ghost_cursor", "action": ActionKind::Type, "label": label}),
+        );
+    }
+
     /// Waits for a window of `app`, which an earlier step of this request opened. Polls the
-    /// windows (stop ends the wait at once) for up to `OPEN_WAIT`.
-    async fn opened_window(&self, app: &str) -> Result<WindowInfo, StepOutcome> {
-        let deadline = Instant::now() + OPEN_WAIT;
+    /// windows (stop ends the wait at once) for up to `OPEN_WAIT`. A pause holds the clock: the
+    /// wait does not run out while the user talks over it.
+    async fn opened_window(&self, app: &OpenedApp) -> Result<WindowInfo, StepOutcome> {
+        let mut deadline = Instant::now() + OPEN_WAIT;
         loop {
             tokio::select! {
                 biased;
                 () = self.cancel().cancelled() => return Err(StepOutcome::Cancelled),
                 () = sleep(OPEN_POLL) => {}
             }
+            if self.shared.gate.is_paused() {
+                let held = Instant::now();
+                if !self.checkpoint().await {
+                    return Err(StepOutcome::Cancelled);
+                }
+                deadline += held.elapsed();
+            }
             match list_windows(&self.shared, self.cancel()).await {
                 Ok(windows) => {
-                    if let Some(w) = front_window(&windows, app) {
+                    if let Some(w) = opened_front_window(&windows, app) {
                         return Ok(w.clone());
                     }
                 }
@@ -1619,7 +1746,7 @@ impl Turn {
                 Err(Some(_)) => {}
             }
             if Instant::now() >= deadline {
-                return Err(StepOutcome::Failed(copy::opened_no_window(app)));
+                return Err(StepOutcome::Failed(copy::opened_no_window(&app.app)));
             }
         }
     }
@@ -1670,26 +1797,48 @@ fn drop_last_chars(text: &str, n: usize) -> String {
     text.chars().take(keep).collect()
 }
 
-/// What is left of a task whose command already fired mid-sentence: its words. They go into
-/// the field the fire chose, or, when it chose none (it opened an app, or scrolled), where a
-/// lone dictation goes.
+/// What is left of a task whose command already fired mid-sentence: its words.
+/// - The fire landed on a text field: the words go straight into it.
+/// - It landed on anything else in a window (a row, a tab): a dictation step in that window,
+///   so the picker finds the field and the commit rules and the cursor run as usual. The words
+///   never go into the row itself.
+/// - It chose no element (it opened an app, or scrolled): where a lone dictation goes.
 fn after_fire(f: &Fired, words: String) -> Work {
+    let dictation = || TaskSpec {
+        text: words.clone(),
+        dictation: Some(words.clone()),
+        app_hint: None,
+    };
     match &f.outcome {
         StepOutcome::Done {
             action: ActionKind::Click | ActionKind::Select | ActionKind::Type,
             label,
             ..
-        } => Work::Dictate {
-            win: f.win.clone(),
-            label: label.clone(),
-            words,
-        },
-        _ => Work::Task(TaskSpec {
-            text: words.clone(),
-            dictation: Some(words),
-            app_hint: None,
-        }),
+        } => {
+            if f.role.as_deref().is_some_and(is_text_role) {
+                Work::Dictate {
+                    win: f.win.clone(),
+                    label: label.clone(),
+                    words,
+                }
+            } else {
+                Work::TaskIn(dictation(), f.win.clone())
+            }
+        }
+        _ => Work::Task(dictation()),
     }
+}
+
+/// A role words can be typed into: a text field, text area or search field (`AXTextField`
+/// or `text field` spellings alike).
+fn is_text_role(role: &str) -> bool {
+    let norm: String = role
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect::<String>()
+        .to_lowercase();
+    let norm = norm.strip_prefix("ax").unwrap_or(&norm);
+    matches!(norm, "textfield" | "textarea" | "searchfield")
 }
 
 // ---------------------------------------------------------------- helpers
@@ -1796,7 +1945,7 @@ fn ignored(q: &QuickAnswers) -> bool {
 enum Where {
     Win(WindowInfo),
     /// The app an earlier step opened has no window yet: wait for one.
-    Opened(String),
+    Opened(OpenedApp),
     /// No window fits.
     Nowhere,
 }
@@ -1809,12 +1958,13 @@ enum Where {
 ///
 /// A named or opened app never falls through to the focused window: that would act in the
 /// wrong app. A named app on the blackout list still wins: the step then says it does not look
-/// there.
+/// there. The one exception is "open X" itself ("open", "launch", "switch to"): it needs no
+/// window of X, so a running X with no on-screen window resolves like an X that is not running.
 fn target_window(
     windows: &[WindowInfo],
     spec: &TaskSpec,
     quick: Option<&QuickAnswers>,
-    context_app: Option<&str>,
+    context_app: Option<&OpenedApp>,
     cfg: &PilotConfig,
 ) -> Where {
     let blackout = cfg.blackout_list();
@@ -1824,16 +1974,21 @@ fn target_window(
         .as_deref()
         .and_then(|hint| named_app(windows, hint))
     {
-        return match front_window(windows, &app) {
-            Some(w) => Where::Win(w.clone()),
-            None if context_app == Some(app.as_str()) => Where::Opened(app),
-            None => Where::Nowhere,
-        };
+        match front_window(windows, &app) {
+            Some(w) => return Where::Win(w.clone()),
+            None if is_open_form(&spec.text) => {}
+            None => {
+                return match context_app.filter(|c| c.is_named(&app)) {
+                    Some(c) => Where::Opened(c.clone()),
+                    None => Where::Nowhere,
+                };
+            }
+        }
     }
     if let Some(app) = context_app {
-        return match front_window(windows, app) {
+        return match opened_front_window(windows, app) {
             Some(w) => Where::Win(w.clone()),
-            None => Where::Opened(app.to_string()),
+            None => Where::Opened(app.clone()),
         };
     }
     if let Some((title, p)) = quick.and_then(|q| q.window.as_ref())
@@ -1863,15 +2018,40 @@ fn named_app(windows: &[WindowInfo], hint: &str) -> Option<String> {
     (!best.is_empty()).then_some(best)
 }
 
-/// An app's front window: its focused one, else its first on-screen one. Never an off-screen
-/// window: cua lists off-screen helpers for running apps (`cua-driver-mcp.md` §3).
+/// An app's front window: its focused one, else its first on-screen one, matching its name in
+/// any case. Never an off-screen window: cua lists off-screen helpers for running apps
+/// (`cua-driver-mcp.md` §3).
 fn front_window<'a>(windows: &'a [WindowInfo], app: &str) -> Option<&'a WindowInfo> {
     let mine = || {
         windows
             .iter()
-            .filter(move |w| w.app_name == app && w.on_screen)
+            .filter(move |w| w.on_screen && w.app_name.eq_ignore_ascii_case(app))
     };
     mine().find(|w| w.focused).or_else(|| mine().next())
+}
+
+/// The front window of an app a step opened. The window `open_app` returned decides: that
+/// window itself, else the process's focused or first on-screen window. Only without one (the
+/// app was already running) does the name decide.
+fn opened_front_window<'a>(windows: &'a [WindowInfo], app: &OpenedApp) -> Option<&'a WindowInfo> {
+    let by_pid = app.win.as_ref().filter(|o| o.win.pid > 0).and_then(|o| {
+        let mine = || {
+            windows
+                .iter()
+                .filter(move |w| w.on_screen && w.win.pid == o.win.pid)
+        };
+        mine()
+            .find(|w| w.win == o.win)
+            .or_else(|| mine().find(|w| w.focused))
+            .or_else(|| mine().next())
+    });
+    by_pid.or_else(|| front_window(windows, &app.app))
+}
+
+/// "open X", "launch X" or "switch to X": a task that brings an app up.
+fn is_open_form(text: &str) -> bool {
+    let w = words(text);
+    w.starts_with("open ") || w.starts_with("launch ") || w.starts_with("switch to ")
 }
 
 /// Tasks and edits in the order said.
