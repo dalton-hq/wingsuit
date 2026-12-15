@@ -204,6 +204,7 @@ impl Drop for Env {
         // SAFETY: the test still holds `ENV`.
         unsafe {
             std::env::remove_var("WINGSUIT_MODELS_DIR");
+            std::env::remove_var("WINGSUIT_HOME");
         }
     }
 }
