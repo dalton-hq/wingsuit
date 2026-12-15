@@ -19,6 +19,7 @@ use wingsuit_core::testing::FakeShell;
 use wingsuit_decide::{
     Answer, DecideError, Decider, FakeDecider, Question, SystemOneRequest, SystemOneResponse,
 };
+use wingsuit_ears::voxtral::VoxtralOpts;
 use wingsuit_ears::{ScriptedTurn, ScriptedVad};
 use wingsuit_hands::fake::{DriverCall, FakeDriver};
 use wingsuit_proto::clock::now_ns;
@@ -254,8 +255,18 @@ fn rig(socket: &Path, voiced: usize) -> Rig {
         ),
         credentials: CredentialChoice::Env(HashMap::new()),
         headless: false,
+        voxtral: wide(),
     };
     Rig { driver, sink, opts }
+}
+
+/// Voxtral's real timings, but a final deadline far past anything a loaded machine takes to
+/// run the fake: whether its words come in time is never a race here.
+fn wide() -> VoxtralOpts {
+    VoxtralOpts {
+        deadline: Duration::from_secs(30),
+        ..VoxtralOpts::default()
+    }
 }
 
 fn voxtral_config() -> Config {
@@ -407,7 +418,9 @@ async fn the_turn_end_waits_for_words_that_come_after_it() {
     // Its words come only once the end-of-utterance padding arrives: more than the 320-byte
     // lead and the 30 chunks (30 KB) of audio. That is a short command whose every word is
     // decoded after the turn end. The pilot waits only 300 ms for a final on its own.
-    env.install_voxtral("head -c 40000 > /dev/null\nprintf ' Click'; sleep 0.05; printf ' reply.'");
+    // The tail is one write: a wall-clock gap between its tokens would race the final's
+    // window under load (`a_slow_tail_still_joins_its_utterance` covers gaps, with set times).
+    env.install_voxtral("head -c 40000 > /dev/null\nprintf ' Click reply.'");
     let r = rig(&env.socket(), 12);
     let rt = Runtime::start(voxtral_config(), r.opts).await.unwrap();
     let mut shell = connect(&env).await;
@@ -430,6 +443,9 @@ async fn the_turn_end_waits_for_words_that_come_after_it() {
         "{spans:?}"
     );
     assert!(at("stt.final") < at("ack.shown"), "{spans:?}");
+    // And it acted on the whole utterance, not on its first word ("Click" alone would also
+    // click Reply here, so the words are checked too).
+    assert_eq!(rt.pilot().status.borrow().you_said, "Click reply.");
     rt.shutdown().await;
 }
 
@@ -438,7 +454,9 @@ async fn push_to_talk_release_ends_the_voxtral_utterance() {
     let env = env().await;
     env.install_voxtral("head -c 2000 > /dev/null\nprintf ' Open mail.'");
     // No speech for the VAD: only the release can end this utterance.
-    let r = rig(&env.socket(), 0);
+    let mut r = rig(&env.socket(), 0);
+    // Every word comes before the release, so the final comes at the deadline: no race.
+    r.opts.voxtral = VoxtralOpts::default();
     let rt = Runtime::start(voxtral_config(), r.opts).await.unwrap();
     let mut shell = connect(&env).await;
     shell

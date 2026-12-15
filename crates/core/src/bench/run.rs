@@ -226,6 +226,7 @@ pub async fn bench_run(opts: BenchOpts) -> Result<String> {
             credentials: CredentialChoice::Env(Default::default()),
             // A fake driver: nothing lands on the real desktop.
             headless: false,
+            voxtral: Default::default(),
         },
     )
     .await?;

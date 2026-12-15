@@ -11,7 +11,7 @@
 //! the audio, so at the turn end the last words (often all of a short command) are still
 //! coming, and the pilot waits only 300 ms for a final. So the ears thread holds the turn end
 //! (and everything the ears hear after it, in order) until Voxtral's final comes, at most
-//! [`HOLD_MAX`]: the pilot then gets the final and the turn end together and acts on the
+//! the final's deadline: the pilot then gets the final and the turn end together and acts on the
 //! whole utterance. That is the added end-of-turn latency: the final's own wait
 //! ([`VoxtralOpts`]: 0.4 s at the least, 1.5 s at the most).
 //!
@@ -38,15 +38,17 @@ use crate::config::SttEngine as SttSetting;
 /// closed while a final is still due).
 const POLL: Duration = Duration::from_millis(20);
 
-/// The longest a turn end waits for Voxtral's final: its deadline (1.5 s) and a margin. An
-/// utterance with no words has no final, so this is when its turn end goes on.
-const HOLD_MAX: Duration = Duration::from_millis(1600);
+/// How much longer than Voxtral's final deadline a turn end waits for it at most: a margin for
+/// the poll. An utterance with no words has no final, so the hold is what lets it go on.
+const HOLD_MARGIN: Duration = Duration::from_millis(100);
 
 // ---------------------------------------------------------------- the ears thread's side
 
 /// The engine on the ears thread, if one runs there.
 #[derive(Default)]
 pub(super) struct EarsStt {
+    /// How Voxtral runs; each start sets its own first utterance.
+    opts: VoxtralOpts,
     engine: Option<Box<dyn Stt>>,
     /// The engine's generation, echoed in what the thread reports.
     generation: u64,
@@ -57,6 +59,18 @@ pub(super) struct EarsStt {
 }
 
 impl EarsStt {
+    pub(super) fn new(opts: VoxtralOpts) -> Self {
+        Self {
+            opts,
+            ..Self::default()
+        }
+    }
+
+    /// The longest a turn end waits for Voxtral's final.
+    fn hold_max(&self) -> Duration {
+        self.opts.deadline + HOLD_MARGIN
+    }
+
     /// The next message. While an engine runs it waits at most [`POLL`] (`Ok(None)`), so
     /// output due without audio still goes out. `Err` when the loop is gone.
     pub(super) fn recv(&self, rx: &Receiver<ToEars>) -> Result<Option<ToEars>, ()> {
@@ -75,7 +89,11 @@ impl EarsStt {
     pub(super) fn start(&mut self, generation: u64, first_utterance: u64) {
         self.engine = None;
         self.generation = generation;
-        match start_voxtral(first_utterance) {
+        let opts = VoxtralOpts {
+            first_utterance,
+            ..self.opts.clone()
+        };
+        match start_voxtral(opts) {
             Ok(engine) => {
                 self.engine = Some(engine);
                 self.out.push(Heard::SttStarted { generation });
@@ -137,7 +155,8 @@ impl EarsStt {
             let events = e.poll();
             self.report(events);
         }
-        if self.held_since.is_some_and(|t| t.elapsed() >= HOLD_MAX) {
+        let hold_max = self.hold_max();
+        if self.held_since.is_some_and(|t| t.elapsed() >= hold_max) {
             self.release();
         }
     }
@@ -169,7 +188,7 @@ impl EarsStt {
 }
 
 /// Voxtral from the models cache: the model directory and the binary must be there.
-fn start_voxtral(first_utterance: u64) -> Result<Box<dyn Stt>, String> {
+fn start_voxtral(opts: VoxtralOpts) -> Result<Box<dyn Stt>, String> {
     let model = voxtral_model();
     if !model.is_dir() {
         return Err(format!(
@@ -179,10 +198,6 @@ fn start_voxtral(first_utterance: u64) -> Result<Box<dyn Stt>, String> {
     }
     let Some(binary) = voxtral_binary() else {
         return Err("voxtral.c is not installed (run scripts/fetch-voxtral.sh)".into());
-    };
-    let opts = VoxtralOpts {
-        first_utterance,
-        ..VoxtralOpts::default()
     };
     VoxtralStt::spawn_with(&binary, &model, opts)
         .map(|s| Box::new(s) as Box<dyn Stt>)
@@ -489,7 +504,7 @@ mod tests {
         stt.pass(turn_end());
         stt.poll();
         assert!(stt.take().is_empty());
-        stt.held_since = Some(Instant::now() - HOLD_MAX);
+        stt.held_since = Some(Instant::now() - stt.hold_max());
         stt.poll();
         assert_eq!(kinds(&stt.take()), ["turn_end"]);
     }

@@ -1518,6 +1518,7 @@ async fn task_rig_with(driver: Arc<FakeDriver>) -> TaskRig {
             ears: EarsChoice::Off,
             credentials: CredentialChoice::Env(Default::default()),
             headless: false,
+            voxtral: Default::default(),
         },
     )
     .await
