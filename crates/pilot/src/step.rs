@@ -631,7 +631,11 @@ async fn attempt(
                 landed.sel = current.selector();
                 landed.aimed = Some((current.label.clone(), current.frame));
                 landed.before = seen.snapshot().cloned();
+                // Never repeat what may already have landed for good: a risky action, or one the
+                // user confirmed (a second Send behind a second countdown).
                 landed.retry = current.element.is_some()
+                    && class != ActionClass::Risky
+                    && verdict != Verdict::FireAfterConfirm
                     && (matches!(action, ActionKind::Click | ActionKind::Select)
                         || (action == ActionKind::Type && intent.dictation.is_some()));
                 record_undo(ctx, win, intent, seen.snapshot(), class, action, &current).await;

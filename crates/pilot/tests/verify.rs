@@ -279,6 +279,28 @@ async fn failed_check_retries_once_as_a_fresh_background_step() {
     assert!(stucks(&s.ui).is_empty());
 }
 
+/// A risky action is never repeated on its own: a Send that shows no change is clicked once,
+/// never a second time behind a second countdown (it may have gone out already).
+#[tokio::test(start_paused = true)]
+async fn risky_action_is_never_retried() {
+    let s = step_harness(
+        mail_driver(),
+        true,
+        picker(&[rule("send", "Send", "click")]),
+        PilotConfig::default(),
+    );
+    let ctx = s.ctx.clone();
+    let task = tokio::spawn(async move { run_step(&ctx, &mail_win(), &intent("send it")).await });
+    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+    assert_eq!(clicks(&s.fake), vec![token_of("Send")], "clicked once");
+    assert!(stucks(&s.ui).is_empty(), "no Stuck card for a risky step");
+    let out = task.await.unwrap();
+    assert!(
+        matches!(&out, StepOutcome::Done { label, .. } if label == "Send"),
+        "{out:?}"
+    );
+}
+
 fn out_n(out: &StepOutcome) -> u32 {
     match out {
         StepOutcome::Done { n, .. } => *n,
