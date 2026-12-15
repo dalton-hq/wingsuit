@@ -119,8 +119,9 @@ enum WindowMatch {
     static let edgeTolerance: CGFloat = 24
 
     /// The index of the best candidate that is the same window: a title match (same non-empty title)
-    /// first, else a frame within `edgeTolerance` on each edge; the nearest frame breaks ties. nil when
-    /// none qualifies: some other window of the app is never taken for it.
+    /// first, else a frame within `edgeTolerance` on each edge; the nearest frame breaks ties. A title
+    /// that several candidates have says nothing about which one it is: those need the frame too. nil
+    /// when none qualifies.
     static func best(_ target: Info, in candidates: [Info]) -> Int? {
         func distance(_ a: CGRect, _ b: CGRect) -> CGFloat {
             abs(a.minX - b.minX) + abs(a.minY - b.minY) + abs(a.width - b.width) + abs(a.height - b.height)
@@ -132,8 +133,9 @@ enum WindowMatch {
                 && abs(a.minY - b.minY) <= edgeTolerance && abs(a.maxY - b.maxY) <= edgeTolerance
         }
         func score(_ c: Info) -> CGFloat { (titleMatch(c) ? 0 : 100_000) + distance(c.frame, target.frame) }
+        let titleIsUnique = candidates.filter(titleMatch).count == 1
         return candidates.indices
-            .filter { titleMatch(candidates[$0]) || frameMatch(candidates[$0]) }
+            .filter { frameMatch(candidates[$0]) || (titleIsUnique && titleMatch(candidates[$0])) }
             .min { score(candidates[$0]) < score(candidates[$1]) }
     }
 }
