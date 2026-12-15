@@ -600,12 +600,10 @@ async fn dropped_receiver_stops_the_stream() {
 // ---- credentials -------------------------------------------------------------------------
 
 fn env_with(key: Option<&'static str>) -> impl Fn(&str) -> Option<String> {
-    move |name| {
-        assert_eq!(
-            name, "ANTHROPIC_API_KEY",
-            "only the API key variable is consulted"
-        );
-        key.map(String::from)
+    move |name| match name {
+        "ANTHROPIC_API_KEY" => key.map(String::from),
+        "ANTHROPIC_AUTH_TOKEN" => None,
+        other => panic!("only the two credential variables are consulted, not {other}"),
     }
 }
 

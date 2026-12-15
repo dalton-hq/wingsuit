@@ -1,4 +1,5 @@
-//! Anthropic credential discovery: `ANTHROPIC_API_KEY`, else the `ant` CLI's profile token.
+//! Anthropic credential discovery: `ANTHROPIC_API_KEY`, else `ANTHROPIC_AUTH_TOKEN`, else the
+//! `ant` CLI's profile token (the SDKs' order).
 
 use std::io::Read;
 use std::process::{Command, Stdio};
@@ -31,7 +32,8 @@ pub fn resolve() -> Option<Credential> {
 /// `env` looks up an environment variable; `run` runs a program with arguments and returns its
 /// stdout when it exits successfully (and `None` if it is missing or fails).
 ///
-/// With both an API key and a profile, the key wins (the API does the same), and `ant` is not run.
+/// The order is the SDKs': an API key, then an auth token (sent as a bearer token), then the `ant`
+/// profile. `ant` runs only when neither variable is set.
 pub fn resolve_with<E, R>(env: E, run: R) -> Option<Credential>
 where
     E: Fn(&str) -> Option<String>,
@@ -42,6 +44,12 @@ where
         .filter(|k| !k.is_empty())
     {
         return Some(Credential::ApiKey(key));
+    }
+    if let Some(token) = env("ANTHROPIC_AUTH_TOKEN")
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+    {
+        return Some(Credential::Bearer(token));
     }
     // Always `--access-token`: with no flags `ant` prints the whole credentials JSON.
     let out = run("ant", &["auth", "print-credentials", "--access-token"])?;
@@ -121,6 +129,18 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         move |k| m.get(k).cloned()
+    }
+
+    #[test]
+    fn auth_token_resolves_as_bearer_without_running_ant() {
+        let never_run = |_: &str, _: &[&str]| -> Option<String> { panic!("ant must not run") };
+        let got = resolve_with(env(&[("ANTHROPIC_AUTH_TOKEN", " tok ")]), never_run);
+        assert!(matches!(got, Some(Credential::Bearer(t)) if t == "tok"));
+        let both = resolve_with(
+            env(&[("ANTHROPIC_API_KEY", "sk"), ("ANTHROPIC_AUTH_TOKEN", "tok")]),
+            never_run,
+        );
+        assert!(matches!(both, Some(Credential::ApiKey(k)) if k == "sk"));
     }
 
     #[test]
