@@ -1535,3 +1535,96 @@ async fn anything_else_cancels_the_undo_question() {
     .await;
     idle(&p).await;
 }
+
+// ---------------------------------------------------------------- review 38: minors
+
+/// Minor 1: only the user's hand in the window being counted down cancels the countdown. A
+/// touch in another window the agent holds pauses it instead, and the send lands on Resume.
+#[tokio::test(start_paused = true)]
+async fn only_the_countdowns_own_window_cancels_it() {
+    let cfg = PilotConfig {
+        max_agents: 1,
+        ..fast()
+    };
+    let p = harness_cfg(driver(), cfg);
+    type_in(&p, "update totals in Numbers, then send it in Mail").await;
+    until(|| confirms(&p.ui) == 1).await;
+    activity(&p, NUMBERS, ActivityKind::MouseDown).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(
+        status(&p)
+            .outcomes
+            .iter()
+            .all(|(_, o)| *o != StepOutcome::Cancelled),
+        "{:?}",
+        status(&p).outcomes
+    );
+    assert_eq!(agent_state(&p, "A"), Some(AgentState::Paused));
+    send(&p, PilotEvent::Resume { agent: "A".into() }).await;
+    idle(&p).await;
+    assert_eq!(clicked_labels(&p), vec!["Update totals", "Send"]);
+}
+
+/// Minor 5: Stop for one agent traces its own requested/done pair, tagged with that agent, so
+/// the stop-latency metric pairs it; its card never says Done.
+#[tokio::test(start_paused = true)]
+async fn stop_one_traces_its_own_pair_and_never_shows_done() {
+    let p = slow_decide();
+    type_in(&p, TWO_APPS).await;
+    tokio::time::sleep(ms(100)).await;
+    send(
+        &p,
+        PilotEvent::Stop {
+            agent: Some("B".into()),
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    idle(&p).await;
+    until(|| !marks_named(&p.sink, names::STOP_ALL_DONE).is_empty()).await;
+    let req = marks_named(&p.sink, names::STOP_ALL_REQUESTED);
+    let done = marks_named(&p.sink, names::STOP_ALL_DONE);
+    assert_eq!((req.len(), done.len()), (1, 1));
+    assert_eq!(req[0].agent.as_deref(), Some("B"));
+    assert_eq!(done[0].agent.as_deref(), Some("B"));
+    assert!(done[0].start_ns >= req[0].start_ns);
+    let rows = wingsuit_trace::metrics::compute(&p.sink.spans());
+    let stop = rows
+        .iter()
+        .find(|r| r.metric == "stop_all")
+        .expect("paired");
+    assert_eq!(stop.n, 1);
+    assert_ne!(agent_state(&p, "B"), Some(AgentState::Done));
+    assert_eq!(agent_state(&p, "A"), Some(AgentState::Done));
+}
+
+/// Minor 6: cancelling an agent's task updates every card of it, not only A's.
+#[tokio::test(start_paused = true)]
+async fn cancel_task_updates_every_card_of_it() {
+    let p = slow_decide();
+    send(&p, PilotEvent::Shell { attached: true }).await;
+    send(&p, tagged(TWO_APPS, "t1")).await;
+    until(|| status(&p).agents.len() == 2).await;
+    tokio::time::sleep(ms(100)).await;
+    send(
+        &p,
+        PilotEvent::CancelTask {
+            task: "t1".into(),
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    idle(&p).await;
+    let cards: Vec<(String, AgentState)> = status(&p)
+        .agents
+        .into_iter()
+        .map(|a| (a.name, a.state))
+        .collect();
+    assert_eq!(
+        cards,
+        vec![
+            ("A".to_string(), AgentState::Done),
+            ("B".to_string(), AgentState::Done)
+        ]
+    );
+}

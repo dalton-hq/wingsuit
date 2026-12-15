@@ -173,6 +173,8 @@ struct Live {
     countdown: Arc<Countdown>,
     /// Paused by the user's hand in its window, not by a barge-in.
     held: bool,
+    /// Cancelled once this context's work is over.
+    done: CancellationToken,
 }
 
 struct Inner {
@@ -275,6 +277,7 @@ impl AgentManager {
             inbox,
             countdown: countdown.clone(),
             held: false,
+            done: CancellationToken::new(),
         });
         Registration {
             id,
@@ -285,7 +288,16 @@ impl AgentManager {
     }
 
     pub fn unregister(&self, id: u64) {
+        self.finished(id);
         lock(&self.inner).live.retain(|l| l.id != id);
+    }
+
+    /// Context `id`'s work is over, though it stays registered (a turn whose other agents
+    /// still work).
+    pub fn finished(&self, id: u64) {
+        for l in lock(&self.inner).live.iter().filter(|l| l.id == id) {
+            l.done.cancel();
+        }
     }
 
     /// The names of the agents with a live context, in the order they first registered.
@@ -318,11 +330,16 @@ impl AgentManager {
         }
     }
 
-    /// Stops agent `name` only: every context of it.
-    pub fn stop(&self, name: &str) {
-        for l in lock(&self.inner).live.iter().filter(|l| l.name == name) {
+    /// Stops agent `name` only: every context of it. Returns tokens cancelled once each of
+    /// those contexts' work is over.
+    pub fn stop(&self, name: &str) -> Vec<CancellationToken> {
+        let inner = lock(&self.inner);
+        let mut done = Vec::new();
+        for l in inner.live.iter().filter(|l| l.name == name) {
             l.cancel.cancel();
+            done.push(l.done.clone());
         }
+        done
     }
 
     /// Stops every agent: the root is cancelled and replaced, and every pause is lifted (a
@@ -416,11 +433,12 @@ impl AgentManager {
         inner.all_paused || inner.live.iter().any(|l| l.gate.is_paused())
     }
 
-    /// Cancels agent `name`'s running countdown, if it has one. True when one was running.
-    pub fn touch(&self, name: &str) -> bool {
+    /// The user touched `win`: cancels agent `name`'s countdown running in that window, if
+    /// it has one. True when one was.
+    pub fn touch(&self, name: &str, win: WindowRef) -> bool {
         let mut hit = false;
         for l in lock(&self.inner).live.iter().filter(|l| l.name == name) {
-            hit |= l.countdown.touch();
+            hit |= l.countdown.touch(win);
         }
         hit
     }

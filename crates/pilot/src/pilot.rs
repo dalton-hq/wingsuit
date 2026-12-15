@@ -16,6 +16,8 @@
 //! log (`agents`). An agent takes a window's lease before it works there; the user's hand in a
 //! leased window cancels a countdown there or pauses that agent alone. A step the app refuses
 //! in the background borrows the screen only after the user's yes, and always gives it back.
+//! Voice edits and dictation take no lease, so the user's hand in that window does not pause
+//! them (tracked for later).
 //!
 //! **Zero stolen focus.** Nothing here activates an app or moves the user's cursor. The
 //! driver delivers everything in the background; the overlay only draws.
@@ -1249,6 +1251,9 @@ impl Controller {
                 self.addressed(&agent);
                 self.to_agent(&agent, AgentInput::Answer(choice))
             }
+            // `ui.stop` with an agent stops only that one while others work. One exception: an
+            // agent's task (`wingsuit do`, MCP) that spans apps is one task, so its sub-agents'
+            // tokens are children of the task's: Stop for its agent A stops B, C, … too.
             PilotEvent::Stop { agent, t_ns } => match agent {
                 None => self.stop(t_ns, None),
                 Some(agent) => {
@@ -1256,7 +1261,7 @@ impl Controller {
                     let mine = live.contains(&agent);
                     if mine && live.iter().any(|n| *n != agent) {
                         // The others go on.
-                        self.stop_one(&agent);
+                        self.stop_one(&agent, t_ns);
                     } else if mine || agent == AGENT {
                         self.stop(t_ns, None);
                     }
@@ -1565,7 +1570,12 @@ impl Controller {
                 .as_ref()
                 .is_some_and(|u| u.state == TurnState::Open);
         if !user_talking {
-            self.shared.agent_state(AGENT, AgentState::Done);
+            // Every agent the task runs on: their turns return early once cancelled.
+            self.shared.board(|b| {
+                for a in &mut b.status.agents {
+                    a.state = AgentState::Done;
+                }
+            });
             self.shared.bar(rest_bar(&self.cfg));
         }
     }
@@ -1703,25 +1713,41 @@ impl Controller {
         });
     }
 
-    /// Stops one agent of several: the others go on, and the bar is theirs.
-    fn stop_one(&mut self, agent: &str) {
-        self.shared.tracer.mark(
+    /// Stops one agent of several: the others go on, and the bar is theirs. Traced as a
+    /// stop-all pair tagged with the agent: `stop_all.done` once its contexts have returned.
+    /// Its card and dot say it did not finish (Failed), never Done.
+    fn stop_one(&mut self, agent: &str, t_ns: u64) {
+        let tracer = self.shared.tracer.clone();
+        tracer.mark_at(
             names::STOP_ALL_REQUESTED,
+            t_ns,
             None,
             Some(agent),
             json!({"only": agent}),
         );
-        self.shared.agents.stop(agent);
+        let done = self.shared.agents.stop(agent);
+        let name = agent.to_string();
+        tokio::spawn(async move {
+            for d in done {
+                d.cancelled().await;
+            }
+            tracer.mark(
+                names::STOP_ALL_DONE,
+                None,
+                Some(&name),
+                json!({"only": name}),
+            );
+        });
         // Its windows are free at once for the agents still working.
         self.shared.agents.release_all(agent);
         lock(&self.shared.borrowing).retain(|n| n != agent);
-        self.shared.agent_state(agent, AgentState::Done);
+        self.shared.agent_state(agent, AgentState::Failed);
         if let Some(g) = self.shared.group() {
             g.ended(agent);
             g.set(
                 agent,
                 Some(copy::STOPPED.to_lowercase()),
-                Some(AgentState::Done),
+                Some(AgentState::Failed),
             );
             self.shared.bar(g.bar());
         }
@@ -1853,7 +1879,7 @@ impl Controller {
         let Some(holder) = self.shared.agents.holder(win) else {
             return;
         };
-        if self.shared.agents.touch(&holder) || !self.shared.agents.hold(&holder) {
+        if self.shared.agents.touch(&holder, win) || !self.shared.agents.hold(&holder) {
             return;
         }
         self.shared.agent_state(&holder, AgentState::Paused);
@@ -1954,6 +1980,7 @@ impl Controller {
             text,
             task: id.clone(),
             cant_tell: Mutex::new(None),
+            seat: seat_id,
         };
         self.launch(
             Kind::Turn,
@@ -2084,6 +2111,8 @@ struct Turn {
     task: Option<String>,
     /// A risky step's "can't tell" text: the bar keeps it when the request ends.
     cant_tell: Mutex<Option<String>>,
+    /// This agent context's registration with the agent manager.
+    seat: u64,
 }
 
 /// One item of a request, in the order said.
@@ -3061,6 +3090,7 @@ impl Turn {
                 gated: false,
                 task: self.task.clone(),
                 cant_tell: Mutex::new(None),
+                seat: seat_id,
             };
             let (windows, quick) = (windows.to_vec(), quick.cloned());
             others.push(tokio::spawn(async move {
@@ -3132,6 +3162,7 @@ impl Turn {
         }
         // Its share is done: its windows are free for the agents still working.
         self.shared.agents.release_all(self.name());
+        self.shared.agents.finished(self.seat);
         self.finish(last.as_ref());
         let stopped = self.cancel().is_cancelled();
         self.ui.end(stopped, self.cfg.mark_ttl_ms);
