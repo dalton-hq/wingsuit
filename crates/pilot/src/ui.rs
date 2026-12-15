@@ -123,19 +123,27 @@ pub fn bar_acting(agent: &str, text: &str, i: usize, n: usize) -> BarState {
     }
 }
 
-/// One dot per agent and a joint summary.
+/// One dot per agent, a joint summary and Stop.
 pub fn bar_agents(dots: impl Into<Vec<AgentDot>>, summary: &str) -> BarState {
     BarState {
         agents: dots.into(),
+        button: Some(BarButton::Stop),
         ..bar(BarKind::Agents, summary)
     }
 }
 
-/// Hollow dot and the question.
+/// Hollow dot and the question. A hint after the last `?` (the "1 or 2" of
+/// `copy::waiting_bar`) goes in `detail`, drawn lighter than the question. Text with no
+/// `?`, or nothing after it, stays whole in `text`.
 pub fn bar_waiting(agent: &str, text: &str) -> BarState {
+    let (question, hint) = match text.rfind('?') {
+        Some(i) => (&text[..=i], text[i + 1..].trim()),
+        None => (text, ""),
+    };
     BarState {
         agents: dot(agent, AgentState::Waiting),
-        ..bar(BarKind::Waiting, text)
+        detail: (!hint.is_empty()).then(|| hint.to_string()),
+        ..bar(BarKind::Waiting, question)
     }
 }
 

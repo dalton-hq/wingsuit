@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use wingsuit_pilot::copy::{borrow, waiting_bar};
 use wingsuit_pilot::ui::*;
 use wingsuit_proto::messages::{AgentDot, AgentState, BarButton, BarKind, BarState, CoreMsg, Mark};
 use wingsuit_proto::screen::Rect;
@@ -47,14 +48,25 @@ fn bar_builders_match_pdf_states() {
     assert_eq!(agents.agents, dots);
     assert_eq!(
         (agents.button, agents.countdown_ms, agents.detail),
-        (None, None, None)
+        (Some(BarButton::Stop), None, None)
     );
 
     let waiting = bar_waiting("B", "Which one? 1–4");
     assert_eq!(waiting.kind, BarKind::Waiting);
-    assert_eq!(waiting.text, "Which one? 1–4");
+    assert_eq!(waiting.text, "Which one?");
+    assert_eq!(waiting.detail.as_deref(), Some("1–4"));
     assert_eq!(waiting.agents, vec![dot("B", AgentState::Waiting)]);
     assert_eq!((waiting.button, waiting.countdown_ms), (None, None));
+
+    let hint = bar_waiting("B", &waiting_bar("Which column?", 2));
+    assert_eq!(hint.text, "Which column?");
+    assert_eq!(hint.detail.as_deref(), Some("1 or 2"));
+    // No hint after the question, or no question at all: everything stays in `text`.
+    let bare = bar_waiting("B", "Which one?");
+    assert_eq!((bare.text.as_str(), bare.detail), ("Which one?", None));
+    let statement = bar_waiting("B", &borrow("Mail"));
+    assert_eq!(statement.text, borrow("Mail"));
+    assert_eq!(statement.detail, None);
 
     let confirm = bar_confirm("A", "Sending to Dana in 3 s", 3000);
     assert_eq!(confirm.kind, BarKind::Confirm);
