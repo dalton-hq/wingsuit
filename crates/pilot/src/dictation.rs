@@ -50,7 +50,9 @@ pub fn parse_edit(text: &str) -> Option<EditOp> {
         return punct_named(name).map(EditOp::InsertPunct);
     }
     match norm.as_str() {
-        "delete that" | "scratch that" => return Some(EditOp::DeleteLastSentence),
+        "delete that" | "scratch that" | "delete the last sentence" => {
+            return Some(EditOp::DeleteLastSentence);
+        }
         "delete the last word" => return Some(EditOp::DeleteLastWord),
         "new line" => return Some(EditOp::NewLine),
         "new paragraph" => return Some(EditOp::NewParagraph),

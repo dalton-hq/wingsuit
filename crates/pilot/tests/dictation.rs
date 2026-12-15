@@ -147,6 +147,10 @@ fn parse_deletes() {
         parse_edit("delete the last word"),
         Some(EditOp::DeleteLastWord)
     );
+    assert_eq!(
+        parse_edit("delete the last sentence"),
+        Some(EditOp::DeleteLastSentence)
+    );
 }
 
 #[test]

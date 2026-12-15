@@ -1,6 +1,6 @@
 //! Splits one utterance into command, dictation and edit spans.
 
-use crate::dictation::parse_edit;
+use crate::dictation::{EditOp, parse_edit};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpanLabel {
@@ -19,7 +19,7 @@ pub const COMMAND_VERBS: &[&str] = &[
     "open", "close", "click", "press", "send", "save", "delete", "update", "go", "find", "search",
     "scroll", "type", "write", "reply", "select", "choose", "switch", "show", "hide", "copy",
     "paste", "undo", "redo", "new", "create", "add", "remove", "move", "rename", "play", "pause",
-    "stop", "quit", "export", "print", "fill", "set", "change", "turn",
+    "stop", "quit", "export", "print", "fill", "set", "change", "turn", "archive", "forward",
 ];
 
 /// Words that introduce text to type, as in "write to Dana *that* I'm late".
@@ -139,6 +139,145 @@ fn find_marker(clause: &str) -> Option<(usize, usize)> {
     best
 }
 
+/// Words that, straight before an edit phrase, make the phrase part of the sentence:
+/// "you should *delete that*", "I told her to *scratch that*".
+const SENTENCE_LEADS: [&str; 30] = [
+    "to", "should", "could", "would", "can", "can't", "cannot", "will", "won't", "must", "might",
+    "may", "shall", "i", "you", "we", "they", "he", "she", "it", "not", "don't", "didn't",
+    "doesn't", "never", "i'll", "we'll", "you'll", "they'll", "let's",
+];
+
+/// Words that, straight before "new line" or "new paragraph", make it a noun phrase:
+/// "we need *a* new line of products".
+const NOUN_LEADS: [&str; 13] = [
+    "a", "an", "the", "this", "that", "our", "my", "your", "their", "his", "her", "its", "another",
+];
+
+/// One word of a dictation span: its byte range and its normalised form.
+struct Word {
+    start: usize,
+    end: usize,
+    norm: String,
+}
+
+fn words(text: &str) -> Vec<Word> {
+    let mut out = Vec::new();
+    let mut start = None;
+    for (i, c) in text
+        .char_indices()
+        .chain(std::iter::once((text.len(), ' ')))
+    {
+        match (c.is_whitespace(), start) {
+            (false, None) => start = Some(i),
+            (true, Some(s)) => {
+                let norm = text[s..i]
+                    .trim_matches(|c: char| !c.is_alphanumeric() && c != '\'')
+                    .to_lowercase();
+                out.push(Word {
+                    start: s,
+                    end: i,
+                    norm,
+                });
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// An edit that can only close a stretch of dictation ("…thanks for dinner *scratch that*").
+fn is_closing_edit(op: &EditOp) -> bool {
+    matches!(
+        op,
+        EditOp::DeleteLastSentence
+            | EditOp::DeleteLastWord
+            | EditOp::CapitalizeLastWord
+            | EditOp::ReplaceLastPunct(_)
+            | EditOp::ReplaceLastWord { .. }
+    )
+}
+
+/// An edit that can sit between two stretches of dictation ("late *new line* please start").
+fn is_inline_edit(op: &EditOp) -> bool {
+    matches!(
+        op,
+        EditOp::NewLine | EditOp::NewParagraph | EditOp::InsertPunct(_)
+    )
+}
+
+/// Finds a spoken edit that starts at word `w` of `text` and returns the word index just past
+/// it. The word before it decides whether the phrase is an edit or part of the sentence.
+fn edit_at(text: &str, ws: &[Word], w: usize) -> Option<usize> {
+    let prev = w.checked_sub(1).map(|p| ws[p].norm.as_str());
+    let leads_sentence = prev.is_some_and(|p| SENTENCE_LEADS.contains(&p));
+    // A closing edit runs to the end of the text.
+    if let Some(op) = parse_edit(&text[ws[w].start..])
+        && is_closing_edit(&op)
+        && !leads_sentence
+    {
+        let fits = match &op {
+            // "change X to Y" only edits the word just said.
+            EditOp::ReplaceLastWord { from, .. } => prev.is_some_and(|p| {
+                p == from
+                    .to_lowercase()
+                    .trim_matches(|c: char| !c.is_alphanumeric())
+            }),
+            _ => true,
+        };
+        if fits {
+            return Some(ws.len());
+        }
+    }
+    // An inline edit is two to four words: "new line", "add a question mark".
+    for len in 2..=4 {
+        let end = w + len;
+        if end > ws.len() {
+            break;
+        }
+        let Some(op) = parse_edit(&text[ws[w].start..ws[end - 1].end]) else {
+            continue;
+        };
+        let scratch = op == EditOp::DeleteLastSentence && ws[w].norm == "scratch";
+        if !(is_inline_edit(&op) || scratch) || leads_sentence {
+            continue;
+        }
+        let noun = matches!(op, EditOp::NewLine | EditOp::NewParagraph)
+            && prev.is_some_and(|p| NOUN_LEADS.contains(&p));
+        if !noun {
+            return Some(end);
+        }
+    }
+    None
+}
+
+/// Pushes a stretch of dictation, splitting out the spoken edits inside it.
+fn push_dictation(spans: &mut Vec<Span>, text: &str) {
+    let ws = words(text);
+    let (mut from, mut w) = (0, 0);
+    while w < ws.len() {
+        match edit_at(text, &ws, w) {
+            Some(end) => {
+                push(
+                    spans,
+                    SpanLabel::Dictation,
+                    &trim_dangling(&text[from..ws[w].start]),
+                );
+                let edit = &text[ws[w].start..ws[end - 1].end];
+                push(
+                    spans,
+                    SpanLabel::Edit,
+                    edit.trim_end_matches([',', ';', '.']),
+                );
+                from = ws.get(end).map_or(text.len(), |n| n.start);
+                w = end;
+            }
+            None => w += 1,
+        }
+    }
+    push(spans, SpanLabel::Dictation, &text[from..]);
+}
+
 fn push(spans: &mut Vec<Span>, label: SpanLabel, text: &str) {
     let text = text.trim();
     if !text.is_empty() {
@@ -162,12 +301,12 @@ pub fn segment(utterance: &str) -> Vec<Span> {
             match find_marker(clause) {
                 Some((start, end)) => {
                     push(&mut spans, SpanLabel::Command, &clause[..start]);
-                    push(&mut spans, SpanLabel::Dictation, &clause[end..]);
+                    push_dictation(&mut spans, &clause[end..]);
                 }
                 None => push(&mut spans, SpanLabel::Command, clause),
             }
         } else {
-            push(&mut spans, SpanLabel::Dictation, clause);
+            push_dictation(&mut spans, clause);
         }
     }
     spans

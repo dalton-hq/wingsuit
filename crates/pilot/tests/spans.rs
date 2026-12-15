@@ -21,7 +21,8 @@ fn edit(t: &str) -> Span {
 
 #[test]
 fn pinned_lists() {
-    assert_eq!(COMMAND_VERBS.len(), 40);
+    assert_eq!(COMMAND_VERBS.len(), 42);
+    assert!(COMMAND_VERBS.contains(&"archive") && COMMAND_VERBS.contains(&"forward"));
     assert!(COMMAND_VERBS.contains(&"turn") && COMMAND_VERBS.contains(&"open"));
     assert_eq!(
         QUOTE_MARKERS,
@@ -218,4 +219,146 @@ fn dictation_introducing_verbs_still_split_on_that() {
         segment("write the message I'm late"),
         vec![cmd("write"), dict("I'm late")]
     );
+}
+
+#[test]
+fn archive_and_forward_are_commands() {
+    assert_eq!(
+        segment("reply to Priya saying see you Thursday, and then archive this email"),
+        vec![
+            cmd("reply to Priya"),
+            dict("see you Thursday"),
+            cmd("archive this email")
+        ]
+    );
+    assert_eq!(segment("forward it to Sam"), vec![cmd("forward it to Sam")]);
+}
+
+#[test]
+fn an_edit_at_the_end_of_dictation_splits_off() {
+    assert_eq!(
+        segment("thanks for dinner scratch that"),
+        vec![dict("thanks for dinner"), edit("scratch that")]
+    );
+    assert_eq!(
+        segment("hi Dana make that a comma"),
+        vec![dict("hi Dana"), edit("make that a comma")]
+    );
+    assert_eq!(
+        segment("we ship on the first capitalize that"),
+        vec![dict("we ship on the first"), edit("capitalize that")]
+    );
+    assert_eq!(
+        segment("thanks again for the help delete that"),
+        vec![dict("thanks again for the help"), edit("delete that")]
+    );
+    assert_eq!(
+        segment("see you there delete the last word"),
+        vec![dict("see you there"), edit("delete the last word")]
+    );
+}
+
+#[test]
+fn layout_and_punctuation_edits_split_inside_dictation() {
+    assert_eq!(
+        segment("I'm running late new line please start without me"),
+        vec![
+            dict("I'm running late"),
+            edit("new line"),
+            dict("please start without me")
+        ]
+    );
+    assert_eq!(
+        segment("see you Friday new paragraph next week we plan the launch"),
+        vec![
+            dict("see you Friday"),
+            edit("new paragraph"),
+            dict("next week we plan the launch")
+        ]
+    );
+    assert_eq!(
+        segment("dear Sam add a colon the plan is ready"),
+        vec![
+            dict("dear Sam"),
+            edit("add a colon"),
+            dict("the plan is ready")
+        ]
+    );
+}
+
+#[test]
+fn change_x_to_y_inside_dictation_needs_x_to_be_the_last_word() {
+    assert_eq!(
+        segment("the call is on Tuesday change Tuesday to Thursday"),
+        vec![
+            dict("the call is on Tuesday"),
+            edit("change Tuesday to Thursday")
+        ]
+    );
+    assert_eq!(
+        segment("we may change plans to Friday"),
+        vec![dict("we may change plans to Friday")]
+    );
+}
+
+#[test]
+fn an_edit_after_a_quote_marker_splits_too() {
+    assert_eq!(
+        segment("write to Dana that I'm late scratch that"),
+        vec![cmd("write to Dana"), dict("I'm late"), edit("scratch that")]
+    );
+}
+
+#[test]
+fn edit_words_that_are_part_of_the_sentence_stay_dictation() {
+    for text in [
+        "you should delete that",
+        "I told her to scratch that",
+        "we need a new line of products",
+        "the new paragraph reads well",
+        "please don't capitalize that",
+        "I can make that a habit",
+    ] {
+        assert_eq!(segment(text), vec![dict(text)], "{text}");
+    }
+}
+
+#[test]
+fn the_spans_eval_rows_match() {
+    // A regression floor for `evals/spans/spans.jsonl`. New rows that fail mean: tune
+    // `segment`, or lower this floor with a ruling in the build ledger.
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../evals/spans/spans.jsonl");
+    let text = std::fs::read_to_string(path).unwrap();
+    let key = |l: SpanLabel| match l {
+        SpanLabel::Command => "command",
+        SpanLabel::Dictation => "dictation",
+        SpanLabel::Edit => "edit",
+    };
+    let (mut n, mut ok, mut misses) = (0, 0, Vec::new());
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let row: serde_json::Value = serde_json::from_str(line).unwrap();
+        let want: Vec<(String, String)> = row["spans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                (
+                    s["label"].as_str().unwrap().to_string(),
+                    s["text"].as_str().unwrap().trim().to_lowercase(),
+                )
+            })
+            .collect();
+        let utterance = row["text"].as_str().unwrap();
+        let got: Vec<(String, String)> = segment(utterance)
+            .into_iter()
+            .map(|s| (key(s.label).to_string(), s.text.trim().to_lowercase()))
+            .collect();
+        n += 1;
+        if want == got {
+            ok += 1;
+        } else {
+            misses.push(utterance.to_string());
+        }
+    }
+    assert!(ok * 100 >= n * 95, "{ok}/{n} match; misses: {misses:#?}");
 }
