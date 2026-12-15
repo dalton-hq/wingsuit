@@ -23,6 +23,19 @@ final class WingsuitApp: NSObject, NSApplicationDelegate {
                 exit(1)
             }
         }
+        if let i = args.firstIndex(of: "--app-icon") {
+            // The iconset for AppIcon.icns, from the mark's one vector source (`make -C shell icon`).
+            let out = i + 1 < args.count ? args[i + 1] : "build/AppIcon.iconset"
+            NSApplication.shared.setActivationPolicy(.prohibited)
+            do {
+                let files = try MainActor.assumeIsolated { try AppIcon.writeIconset(to: URL(fileURLWithPath: out)) }
+                for file in files { print(file.path) }
+                exit(0)
+            } catch {
+                FileHandle.standardError.write(Data("app icon failed: \(error)\n".utf8))
+                exit(1)
+            }
+        }
         if let i = args.firstIndex(of: "--transcribe-file") {
             guard i + 1 < args.count else {
                 FileHandle.standardError.write(Data(

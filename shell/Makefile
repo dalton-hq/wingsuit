@@ -5,7 +5,9 @@
 #   test     shell/build/shell-tests, run   (Sources minus App/main.swift, plus Tests/*.swift, -D TESTING)
 #   app      shell/build/Wingsuit.app, signed through scripts/sign.sh or ad-hoc
 #   run-app  launch the app in the background (no activation)
-#   snapshots render every bar state, mark, panel and settings page to build/snapshots/*.png
+#   snapshots render every bar state, mark, panel, dock, toast and settings page, dark and light,
+#            to build/snapshots/*.png
+#   icon     build/AppIcon.icns, every size rendered from the glide mark's one vector source
 #   clean
 SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
@@ -51,7 +53,7 @@ APP_MAIN     := Sources/App/main.swift
 SOURCES      := $(shell find Sources -name '*.swift' | sort)
 TEST_SOURCES := $(filter-out $(APP_MAIN),$(SOURCES)) $(sort $(wildcard Tests/*.swift))
 
-.PHONY: build test app run-app snapshots clean
+.PHONY: build test app run-app snapshots icon clean
 
 build: $(BUILD)/Wingsuit
 
@@ -79,10 +81,11 @@ $(OVERLAY):
 	  > $@
 
 # Assemble from scratch every time, then sign (sign.sh goes inside out, no --deep).
-app: $(BUILD)/Wingsuit Resources/Info.plist $(ENTITLEMENTS)
+app: $(BUILD)/Wingsuit $(BUILD)/AppIcon.icns Resources/Info.plist $(ENTITLEMENTS)
 	rm -rf $(APP)
 	mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Frameworks $(APP)/Contents/Resources
 	cp Resources/Info.plist $(APP)/Contents/Info.plist
+	cp $(BUILD)/AppIcon.icns $(APP)/Contents/Resources/AppIcon.icns
 	plutil -lint $(APP)/Contents/Info.plist
 	cp $(BUILD)/Wingsuit $(APP)/Contents/MacOS/Wingsuit
 	if [[ -f "$(CORE)" ]]; then \
@@ -107,6 +110,14 @@ run-app: app
 snapshots: $(BUILD)/Wingsuit
 	rm -rf $(BUILD)/snapshots
 	$(BUILD)/Wingsuit --snapshot $(BUILD)/snapshots
+
+# The app icon: the binary renders the iconset offscreen (no window, no activation), iconutil packs it.
+icon: $(BUILD)/AppIcon.icns
+
+$(BUILD)/AppIcon.icns: $(BUILD)/Wingsuit
+	rm -rf $(BUILD)/AppIcon.iconset
+	$(BUILD)/Wingsuit --app-icon $(BUILD)/AppIcon.iconset > /dev/null
+	iconutil -c icns $(BUILD)/AppIcon.iconset -o $@
 
 clean:
 	rm -rf $(BUILD)
