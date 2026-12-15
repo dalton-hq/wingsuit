@@ -421,3 +421,87 @@ async fn dropping_inbound_stops_server_and_removes_socket() {
         .unwrap();
     assert!(!path.exists());
 }
+
+// ---- Hardening: the core.lock flock ----
+
+/// Takes the lock the way a running core would, from outside the server.
+fn hold_lock(dir: &tempfile::TempDir) -> std::fs::File {
+    use std::os::unix::io::AsRawFd;
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.path().join("core.lock"))
+        .unwrap();
+    assert_eq!(
+        unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    f
+}
+
+#[tokio::test]
+async fn held_lock_refuses_without_touching_the_socket() {
+    let dir = short_dir();
+    let path = sock(&dir);
+    // A stale socket that the old probe-then-remove code would have deleted.
+    drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+    let _lock = hold_lock(&dir);
+
+    let err = serve(&path).await.expect_err("lock is held elsewhere");
+    assert!(matches!(err, ServerError::AlreadyRunning), "{err:?}");
+    assert!(
+        std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_socket()
+    );
+}
+
+#[tokio::test]
+async fn lock_is_released_when_the_server_stops() {
+    let dir = short_dir();
+    let path = sock(&dir);
+    let (_link, rx, task) = serve(&path).await.unwrap();
+    drop(rx);
+    timeout(T, task).await.expect("server stops").unwrap();
+    assert!(!path.exists());
+    let (_link, _rx, _task) = serve(&path).await.expect("the lock was released");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_servers_exactly_one_binds() {
+    for round in 0..20 {
+        let dir = short_dir();
+        let path = sock(&dir);
+        // Both race over the same stale socket.
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        let a = tokio::spawn({
+            let p = path.clone();
+            async move { serve(&p).await }
+        });
+        let b = tokio::spawn({
+            let p = path.clone();
+            async move { serve(&p).await }
+        });
+        let (a, b) = (
+            timeout(T, a).await.unwrap().unwrap(),
+            timeout(T, b).await.unwrap().unwrap(),
+        );
+        let (winner, loser) = match (a, b) {
+            (Ok(w), Err(e)) | (Err(e), Ok(w)) => (w, e),
+            (Ok(_), Ok(_)) => panic!("round {round}: both servers bound the same socket"),
+            (Err(a), Err(b)) => panic!("round {round}: neither bound: {a:?} / {b:?}"),
+        };
+        assert!(matches!(loser, ServerError::AlreadyRunning), "{loser:?}");
+        // The loser did not remove the winner's socket: a shell can still connect.
+        assert!(
+            std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_socket()
+        );
+        let (_link, mut rx, _task) = winner;
+        let _shell = connected_shell(&path, &mut rx).await;
+    }
+}

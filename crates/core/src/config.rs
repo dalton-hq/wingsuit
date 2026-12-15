@@ -76,8 +76,16 @@ pub enum ConfigError {
     WrongType { key: String, expected: &'static str },
     #[error("setting `{key}`: {reason}")]
     Invalid { key: String, reason: String },
+    /// The text never includes the file's contents: only its path, the position and a
+    /// generic reason (the file can hold the user's test address).
     #[error("config file is not valid TOML: {0}")]
     Parse(String),
+    /// A model endpoint that is not loopback while local-only mode is on. The URL is left
+    /// out of the message: it may carry credentials.
+    #[error(
+        "setting `{key}` must point at 127.0.0.1, ::1 or localhost while local-only mode is on"
+    )]
+    NotLoopback { key: String },
     #[error("config file: {0}")]
     Io(#[from] io::Error),
 }
@@ -343,14 +351,16 @@ impl Config {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(defaults),
             Err(e) => return Err(e.into()),
         };
-        let file: toml::Table =
-            toml::from_str(&text).map_err(|e| ConfigError::Parse(e.to_string()))?;
-        let file = serde_json::to_value(file).map_err(|e| ConfigError::Parse(e.to_string()))?;
+        let file: toml::Table = toml::from_str(&text)
+            .map_err(|e| ConfigError::Parse(redacted_parse_error(path, &text, &e)))?;
+        let file = serde_json::to_value(file)
+            .map_err(|_| ConfigError::Parse(format!("{}: unsupported value", path.display())))?;
         let mut merged = defaults.to_json();
         merge(&mut merged, file);
-        let config: Config = serde_json::from_value(merged).map_err(|e| ConfigError::Invalid {
+        // serde's message quotes the offending value, so it is not passed on.
+        let config: Config = serde_json::from_value(merged).map_err(|_| ConfigError::Invalid {
             key: "config.toml".into(),
-            reason: e.to_string(),
+            reason: "a value has the wrong type or is not one of the allowed choices".into(),
         })?;
         config.validate()?;
         Ok(config)
@@ -402,6 +412,11 @@ impl Config {
     /// Sets a dotted key. Rejects unknown keys, wrong JSON types and out-of-range values,
     /// and leaves the config unchanged when it does. Withdrawing cloud consent also turns
     /// local-only mode back on.
+    ///
+    /// While local-only mode is on, the three endpoints must be loopback. Turning local-only
+    /// on (directly, or by withdrawing consent) while one is remote is **rejected** with
+    /// [`ConfigError::NotLoopback`]; nothing is reset behind the user's back. Point the
+    /// endpoint back at loopback first.
     pub fn set_key(&mut self, key: &str, value: Value) -> Result<(), ConfigError> {
         let (section, leaf) = split_key(key).ok_or_else(|| ConfigError::UnknownKey(key.into()))?;
         let mut json = self.to_json();
@@ -470,8 +485,60 @@ impl Config {
                 "stays on until the user consents to the cloud".into(),
             ));
         }
+        if self.privacy.local_only {
+            let m = &self.models;
+            for (key, url) in [
+                ("models.picker_endpoint", &m.picker_endpoint),
+                ("models.quick_endpoint", &m.quick_endpoint),
+                ("models.ollama_url", &m.ollama_url),
+            ] {
+                if !is_loopback_url(url) {
+                    return Err(ConfigError::NotLoopback { key: key.into() });
+                }
+            }
+        }
         Ok(())
     }
+}
+
+/// True when `url` is `scheme://[user@]host[:port][/…]` with `host` being `127.0.0.1`,
+/// `::1` or `localhost` (any case). Anything it can't read as that is not loopback.
+fn is_loopback_url(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    if scheme.is_empty() {
+        return false;
+    }
+    // The authority ends at the first `/`, `?` or `#`; the host follows the last `@`.
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        match bracketed.split_once(']') {
+            Some((host, after)) if after.is_empty() || after.starts_with(':') => host,
+            _ => return false,
+        }
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "::1" | "localhost"
+    )
+}
+
+/// `path:line:column: invalid TOML syntax`: where the error is, never what is there.
+fn redacted_parse_error(path: &Path, text: &str, err: &toml::de::Error) -> String {
+    let at = err.span().map_or(0, |s| s.start).min(text.len());
+    let before = &text.as_bytes()[..at];
+    let line = before.iter().filter(|&&b| b == b'\n').count() + 1;
+    let column = at
+        - before
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |i| i + 1)
+        + 1;
+    format!("{}:{line}:{column}: invalid TOML syntax", path.display())
 }
 
 fn invalid(key: &str, reason: String) -> ConfigError {

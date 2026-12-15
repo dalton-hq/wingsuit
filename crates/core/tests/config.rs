@@ -473,3 +473,174 @@ unsafe fn restore(key: &str, value: Option<&std::ffi::OsStr>) {
         }
     }
 }
+
+// ---- Hardening: redacted parse errors, loopback-only endpoints, private home ----
+
+#[test]
+fn parse_error_does_not_leak_file_contents() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(
+        &path,
+        "[evals]\nmail_test_address = \"someone@example.invalid\"\n\nthis is = = broken someone@example.invalid\n",
+    )
+    .unwrap();
+
+    let err = Config::load_or_default(&path).expect_err("syntax error");
+    assert!(matches!(err, ConfigError::Parse(_)), "{err:?}");
+    for shown in [err.to_string(), format!("{err:?}")] {
+        assert!(!shown.contains("someone@"), "leaked the address: {shown}");
+        assert!(!shown.contains("example.invalid"), "leaked: {shown}");
+        assert!(
+            !shown.contains("broken"),
+            "echoed the offending line: {shown}"
+        );
+        // The path and the position are still reported.
+        assert!(shown.contains("config.toml"), "{shown}");
+        assert!(shown.contains("4:"), "line 4 is reported: {shown}");
+    }
+}
+
+#[test]
+fn invalid_value_error_does_not_echo_the_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "[models]\nstt = \"someone@example.invalid\"\n").unwrap();
+    let err = Config::load_or_default(&path).expect_err("unknown engine");
+    assert!(matches!(err, ConfigError::Invalid { .. }), "{err:?}");
+    for shown in [err.to_string(), format!("{err:?}")] {
+        assert!(!shown.contains("someone@"), "{shown}");
+    }
+}
+
+const REMOTE: &str = "https://models.example.com/v1/systemone";
+
+#[test]
+fn local_only_rejects_non_loopback_endpoints_in_set_key() {
+    for key in [
+        "models.picker_endpoint",
+        "models.quick_endpoint",
+        "models.ollama_url",
+    ] {
+        let mut c = Config::default();
+        assert!(c.privacy.local_only);
+        let before = c.clone();
+        assert!(
+            matches!(
+                c.set_key(key, json!(REMOTE)),
+                Err(ConfigError::NotLoopback { .. })
+            ),
+            "{key}"
+        );
+        assert_eq!(c, before, "a rejected change leaves the config as it was");
+        // Loopback hosts are fine, in any of the three spellings.
+        for ok in [
+            "http://127.0.0.1:8080/v1/systemone",
+            "http://[::1]:8080/v1/systemone",
+            "http://localhost:11434",
+            "http://LocalHost",
+        ] {
+            c.set_key(key, json!(ok)).unwrap();
+        }
+    }
+}
+
+#[test]
+fn local_only_rejects_lookalike_hosts() {
+    let mut c = Config::default();
+    for bad in [
+        "http://127.0.0.1@evil.example.com/",
+        "http://localhost.evil.example.com/",
+        "http://127.0.0.1.evil.example.com:8080/",
+        "http://evil.example.com/#127.0.0.1",
+        "http://evil.example.com/?h=localhost",
+        "127.0.0.1:8080",
+        "",
+        "http://",
+    ] {
+        assert!(
+            matches!(
+                c.set_key("models.picker_endpoint", json!(bad)),
+                Err(ConfigError::NotLoopback { .. })
+            ),
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn remote_endpoints_are_accepted_when_local_only_is_off_with_consent() {
+    let mut c = Config::default();
+    c.set_key("privacy.cloud_consent", json!(true)).unwrap();
+    c.set_key("privacy.local_only", json!(false)).unwrap();
+    c.set_key("models.picker_endpoint", json!(REMOTE)).unwrap();
+    c.set_key("models.ollama_url", json!("http://gpu-box.lan:11434"))
+        .unwrap();
+    assert_eq!(c.models.picker_endpoint, REMOTE);
+}
+
+#[test]
+fn turning_local_only_on_with_a_remote_endpoint_is_rejected() {
+    let mut c = Config::default();
+    c.set_key("privacy.cloud_consent", json!(true)).unwrap();
+    c.set_key("privacy.local_only", json!(false)).unwrap();
+    c.set_key("models.quick_endpoint", json!(REMOTE)).unwrap();
+    let before = c.clone();
+
+    let err = c.set_key("privacy.local_only", json!(true)).unwrap_err();
+    assert!(matches!(err, ConfigError::NotLoopback { .. }), "{err:?}");
+    assert_eq!(c, before);
+
+    // Withdrawing consent turns local-only on too, so it is held to the same rule.
+    let err = c
+        .set_key("privacy.cloud_consent", json!(false))
+        .unwrap_err();
+    assert!(matches!(err, ConfigError::NotLoopback { .. }), "{err:?}");
+    assert_eq!(c, before);
+
+    // Fix the endpoint first, then it goes through.
+    c.set_key(
+        "models.quick_endpoint",
+        json!("http://127.0.0.1:8081/v1/systemone"),
+    )
+    .unwrap();
+    c.set_key("privacy.local_only", json!(true)).unwrap();
+}
+
+#[test]
+fn hand_edited_remote_endpoint_is_rejected_at_load_under_local_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+
+    std::fs::write(&path, format!("[models]\nollama_url = \"{REMOTE}\"\n")).unwrap();
+    let err = Config::load_or_default(&path).expect_err("remote endpoint under local-only");
+    assert!(matches!(err, ConfigError::NotLoopback { .. }), "{err:?}");
+
+    // With consent and local-only off, the same file loads.
+    std::fs::write(
+        &path,
+        format!(
+            "[models]\nollama_url = \"{REMOTE}\"\n[privacy]\nlocal_only = false\ncloud_consent = true\n"
+        ),
+    )
+    .unwrap();
+    let c = Config::load_or_default(&path).unwrap();
+    assert_eq!(c.models.ollama_url, REMOTE);
+}
+
+#[test]
+fn ensure_dirs_in_makes_home_and_logs_private() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("a/b/Wingsuit");
+    paths::ensure_dirs_in(&home).unwrap();
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&home), 0o700);
+    assert_eq!(mode(&home.join("logs")), 0o700);
+
+    // An existing, looser home (and logs dir) is tightened.
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(home.join("logs"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    paths::ensure_dirs_in(&home).unwrap();
+    assert_eq!(mode(&home), 0o700);
+    assert_eq!(mode(&home.join("logs")), 0o700);
+}

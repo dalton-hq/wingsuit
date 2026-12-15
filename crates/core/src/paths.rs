@@ -4,8 +4,10 @@
 //! or `$WINGSUIT_HOME` when set (tests point it at a tempdir).
 
 use std::ffi::OsString;
+use std::fs::{self, DirBuilder, Permissions};
 use std::io;
-use std::path::PathBuf;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 
 /// `$WINGSUIT_HOME` if set and non-empty, else `~/Library/Application Support/Wingsuit`.
 pub fn home() -> PathBuf {
@@ -51,10 +53,21 @@ pub fn tests_dir() -> PathBuf {
     user_home().join("WingsuitTests")
 }
 
-/// Creates [`home`] and [`logs_dir`] if they are missing.
+/// Creates [`home`] and [`logs_dir`] if they are missing, both mode 0700.
 pub fn ensure_dirs() -> io::Result<()> {
-    std::fs::create_dir_all(home())?;
-    std::fs::create_dir_all(logs_dir())
+    ensure_dirs_in(&home())
+}
+
+/// [`ensure_dirs`] for a given home: creates it and its `logs` directory with mode 0700 (the
+/// config, traces and socket live here, and nobody else needs to see them), and tightens
+/// either one to 0700 if it already exists with looser permissions.
+pub fn ensure_dirs_in(home: &Path) -> io::Result<()> {
+    for dir in [home.to_path_buf(), home.join("logs")] {
+        DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+        // `create` leaves an existing directory alone, and the umask can mask the mode.
+        fs::set_permissions(&dir, Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 fn non_empty_var(key: &str) -> Option<OsString> {
