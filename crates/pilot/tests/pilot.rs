@@ -18,7 +18,7 @@ use wingsuit_pilot::copy;
 use wingsuit_pilot::events::{PilotEvent, TaskTag};
 use wingsuit_pilot::pilot::{Pilot, PilotDeps, PilotHandle};
 use wingsuit_pilot::status::{AgentStatus, PilotStatus, TaskRecord};
-use wingsuit_pilot::step::StepOutcome;
+use wingsuit_pilot::step::{DICTATION_ONLY, StepOutcome};
 use wingsuit_pilot::ui::UiOut;
 use wingsuit_proto::clock::now_ns;
 use wingsuit_proto::messages::{
@@ -204,6 +204,9 @@ fn brain() -> Brain {
             ("note body", "Note body", 0.9, "click"),
             ("scroll down", "Your reply", 0.9, "scroll"),
             ("write", "Note body|Your reply", 0.9, "type"),
+            // Words said with no command before them reach no model: only "type into the
+            // focused text field" (`step::DICTATION_ONLY`).
+            ("focused text field", "Note body|Your reply", 0.9, "type"),
         ],
     }
 }
@@ -736,7 +739,12 @@ async fn edit_applies_to_last_dictation() {
             ("Your reply".to_string(), ":".to_string()),
         ]
     );
-    assert_eq!(picks_asked(&h), vec!["dear dana,"], "an edit asks no model");
+    // An edit asks no model, and the dictation's own pick never had its words.
+    assert_eq!(
+        picks_asked(&h),
+        vec![DICTATION_ONLY],
+        "an edit asks no model"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -1799,7 +1807,8 @@ async fn fire_on_a_row_never_types_into_it() {
         vec![("Your reply".to_string(), "I'm late".to_string())],
         "never typed into the row"
     );
-    assert_eq!(picks_asked(&h), vec!["write to dana", "i'm late"]);
+    // The words after the fire are a step of their own: the picker never gets them.
+    assert_eq!(picks_asked(&h), vec!["write to dana", DICTATION_ONLY]);
 }
 
 /// Ruling 3: a Stop while the Open step reads whether the app runs never opens it.

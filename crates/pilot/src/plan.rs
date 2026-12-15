@@ -241,10 +241,23 @@ pub fn shortcut_for(text: &str) -> Option<&'static str> {
 /// Words after which a command verb names a thing ("click the reply button"), not a command.
 const OBJECT_LEADS: &[&str] = &["the", "a", "an", "this", "that", "my", "its"];
 
+/// Secret fields, as whole words. A request that names one may hold the secret itself, so it
+/// is never sent whole to a model for a split: the rule split stands.
+const SECRET_FIELDS: [&str; 7] = [
+    "password",
+    "passcode",
+    "passphrase",
+    "pin",
+    "security code",
+    "cvv",
+    "cvc",
+];
+
 /// Whether a request needs the LLM to split it: the rule split found one task, yet the words
 /// hold two or more command verbs ("save the draft before you send it"). A verb right after
 /// another verb or after an article is the first one's object ("click reply", "press the send
-/// button"), so it does not count.
+/// button"), so it does not count. A request that names a secret field ([`SECRET_FIELDS`])
+/// never does.
 pub fn needs_llm_split(tasks: &[TaskSpec], text: &str) -> bool {
     if tasks.len() != 1 {
         return false;
@@ -256,6 +269,13 @@ pub fn needs_llm_split(tasks: &[TaskSpec], text: &str) -> bool {
                 .to_lowercase()
         })
         .collect();
+    let padded = format!(" {} ", words.join(" "));
+    if SECRET_FIELDS
+        .iter()
+        .any(|f| padded.contains(&format!(" {f} ")))
+    {
+        return false;
+    }
     let is_verb = |w: &str| COMMAND_VERBS.contains(&w);
     let verbs = words
         .iter()

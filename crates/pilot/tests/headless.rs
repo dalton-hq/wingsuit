@@ -6,9 +6,11 @@
 
 mod common;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use common::*;
+use wingsuit_decide::FakeDecider;
 use wingsuit_pilot::commit::Phase;
 use wingsuit_pilot::config::PilotConfig;
 use wingsuit_pilot::copy;
@@ -111,4 +113,68 @@ async fn a_detach_ends_the_users_own_open_ask() {
         Some(StepOutcome::Blocked(copy::HEADLESS_ASK.to_string())),
         "{outcomes:?}"
     );
+}
+
+// ---------------------------------------------------------------- fix round 2, Minor 1
+
+/// A step harness whose agent watches a shell (`attached` to start with), and the sender
+/// that attaches or detaches it.
+fn watched(
+    decider: FakeDecider,
+    axpress: bool,
+    attached: bool,
+) -> (S, tokio::sync::watch::Sender<bool>) {
+    let mut s = step_harness(mail_driver(), axpress, decider, PilotConfig::default());
+    let (tx, rx) = tokio::sync::watch::channel(attached);
+    Arc::get_mut(&mut s.ctx).unwrap().shell = Some(rx);
+    (s, tx)
+}
+
+/// The shell left before the question opened (during the decide, say): no change will ever
+/// come, so the question must not wait for one. It ends at once, as a headless one does.
+#[tokio::test(start_paused = true)]
+async fn an_ask_after_the_shell_left_returns_at_once() {
+    let (s, _shell) = watched(
+        unsure_picker(&[rule("reply", "Reply", "click")], 0.3),
+        false,
+        false,
+    );
+    let out = tokio::time::timeout(
+        Duration::from_secs(1),
+        run_step(&s.ctx, &mail_win(), &intent("click the reply")),
+    )
+    .await
+    .expect("never waits for an answer");
+    assert_eq!(out, StepOutcome::Blocked(copy::HEADLESS_ASK.to_string()));
+    assert!(clicks(&s.fake).is_empty());
+    assert_eq!(badges(&s.ui), 0, "no badges nobody can see");
+}
+
+/// The Stuck card, with the shell already gone: it never waits either.
+#[tokio::test(start_paused = true)]
+async fn a_stuck_card_after_the_shell_left_returns_at_once() {
+    let (s, _shell) = watched(picker(&[rule("save", "Save", "click")]), true, false);
+    let out = tokio::time::timeout(
+        Duration::from_secs(30),
+        run_step(&s.ctx, &mail_win(), &intent("save")),
+    )
+    .await
+    .expect("never waits on the card");
+    assert_eq!(out, StepOutcome::Blocked(copy::stuck_title("Save")));
+    assert!(stucks(&s.ui).is_empty(), "no card nobody can see");
+}
+
+/// Review concern 4: a Stuck card open when the shell leaves ends the same way.
+#[tokio::test(start_paused = true)]
+async fn a_detach_during_a_stuck_card_ends_it() {
+    let (s, shell) = watched(picker(&[rule("save", "Save", "click")]), true, true);
+    let ctx = s.ctx.clone();
+    let step = tokio::spawn(async move { run_step(&ctx, &mail_win(), &intent("save")).await });
+    until(|| !stucks(&s.ui).is_empty()).await;
+    shell.send_replace(false);
+    let out = tokio::time::timeout(Duration::from_secs(1), step)
+        .await
+        .expect("the card ended")
+        .unwrap();
+    assert_eq!(out, StepOutcome::Blocked(copy::stuck_title("Save")));
 }

@@ -2185,6 +2185,17 @@ impl Turn {
         };
         // 3. Segment and plan. Skip what already fired mid-sentence.
         let mut work = plan_work(&segment(&self.text));
+        // A how-to question that was not taught runs as a command: its words are not
+        // dictation, so the picker may read them.
+        if asked.is_some() {
+            for w in &mut work {
+                if let Work::Task(t) = w
+                    && t.dictation.as_deref() == Some(t.text.as_str())
+                {
+                    t.dictation = None;
+                }
+            }
+        }
         let fired = lock(&self.shared.fired).remove(&self.utterance);
         // One task from the rules, yet two or more command verbs: the LLM splits it.
         if fired.is_none()

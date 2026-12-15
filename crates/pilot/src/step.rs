@@ -85,6 +85,21 @@ pub struct Intent {
     pub phase: Phase,
 }
 
+/// What a model is told a step of words said with no command before them is about.
+pub const DICTATION_ONLY: &str = "type into the focused text field";
+
+impl Intent {
+    /// The step's text as any model (the picker, the Plan or Deep role) may see it. When the
+    /// text is its own dictated words, they may be a password for a field not yet known: no
+    /// model gets them, and the step is picked by role and position only ([`DICTATION_ONLY`]).
+    pub fn for_models(&self) -> &str {
+        match &self.dictation {
+            Some(words) if words.trim() == self.text.trim() => DICTATION_ONLY,
+            _ => &self.text,
+        }
+    }
+}
+
 /// What a step did. As JSON it is externally tagged in snake case: `{"done": {…}}`,
 /// `{"waiting": "…"}`, `"cancelled"`; the tag is [`StepOutcome::kind`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -560,7 +575,7 @@ async fn attempt(
                 let picked = tokio::select! {
                     biased;
                     () = ctx.cancel.cancelled() => return StepOutcome::Cancelled,
-                    p = fallback::llm_pick_with(llm, &intent.text, list, &ctx.cfg.instructions) => p,
+                    p = fallback::llm_pick_with(llm, intent.for_models(), list, &ctx.cfg.instructions) => p,
                 };
                 if let Some(m) = picked {
                     // Another element: the picker's risk score was for its own pick. The new
@@ -1369,7 +1384,7 @@ fn replay_target(seen: &Seen, intent: &Intent, skill: &SkillStep) -> Option<Targ
 
 fn build_list(ctx: &AgentCtx, snap: &WindowSnapshot, intent: &Intent) -> CandidateList {
     let span = ctx.tracer.start(names::CANDIDATES);
-    let list = candidates::build(snap, &intent.text, intent.hint, ctx.cfg.max_pick);
+    let list = candidates::build(snap, intent.for_models(), intent.hint, ctx.cfg.max_pick);
     span.utterance(intent.utterance)
         .agent(&ctx.name)
         .attr("count", json!(list.items.len()))
@@ -1400,7 +1415,7 @@ async fn decide(
     let options = seen.options();
     let screen = screen_text(win, seen.snapshot());
     let input = DecideInput {
-        transcript: &intent.text,
+        transcript: intent.for_models(),
         utterance: intent.utterance,
         window_titles: &[],
         options: &options,
@@ -1452,8 +1467,9 @@ enum Answer {
 
 /// Numbered badges over the top candidates and "Which one? 1–4" on the bar, then waits for an
 /// answer. Mid-sentence it never asks (the user is still talking): it defers instead. With no
-/// shell to show the question or take its answer (headless, or the shell left while it was
-/// open) it never waits: the step ends as "no answer", blocked on the user.
+/// shell to show the question or take its answer (headless, a shell that left before it
+/// opened, or one that leaves while it is open) it never waits: the step ends as "no answer",
+/// blocked on the user.
 async fn ask(ctx: &AgentCtx, win: &WindowInfo, intent: &Intent, seen: &Seen) -> Answer {
     if intent.phase == Phase::MidSentence {
         return Answer::Ended(StepOutcome::Deferred);
@@ -1462,14 +1478,10 @@ async fn ask(ctx: &AgentCtx, win: &WindowInfo, intent: &Intent, seen: &Seen) -> 
     if numbers.is_empty() {
         return Answer::Ended(StepOutcome::Failed("nothing on screen to pick".into()));
     }
-    if ctx.cfg.headless {
+    if nobody_there(ctx) {
         return Answer::Ended(nobody_to_ask(ctx));
     }
-    // Only a shell that leaves from now on ends this question.
     let mut shell = ctx.shell.clone();
-    if let Some(rx) = shell.as_mut() {
-        rx.mark_unchanged();
-    }
     let mut inbox = ctx.inbox.lock().await;
     // Anything sent before the question was shown does not answer it.
     while inbox.try_recv().is_ok() {}
@@ -1543,9 +1555,18 @@ fn nobody_to_ask(ctx: &AgentCtx) -> StepOutcome {
     StepOutcome::Blocked(text)
 }
 
-/// Returns when the shell, attached until now, leaves. Never without a shell to watch.
+/// Nobody can answer a question or a card: headless, or the shell has already left.
+fn nobody_there(ctx: &AgentCtx) -> bool {
+    ctx.cfg.headless || ctx.shell.as_ref().is_some_and(|rx| !*rx.borrow())
+}
+
+/// Returns when the shell is gone: at once if it is already, else when it leaves. Never
+/// without a shell to watch.
 pub(crate) async fn detached(shell: &mut Option<tokio::sync::watch::Receiver<bool>>) {
     if let Some(rx) = shell {
+        if !*rx.borrow_and_update() {
+            return;
+        }
         while rx.changed().await.is_ok() {
             if !*rx.borrow_and_update() {
                 return;
@@ -2019,7 +2040,7 @@ async fn stuck(
         .unwrap_or_else(|| (intent.text.clone(), None));
     let title = copy::stuck_title(&label);
     // No shell to show the card or take its answer: never wait on it.
-    if ctx.cfg.headless {
+    if nobody_there(ctx) {
         ctx.tracer.mark(
             STUCK_SHOWN,
             Some(intent.utterance),
@@ -2052,9 +2073,16 @@ async fn stuck(
         json!({"label": label}),
     );
 
+    let mut shell = ctx.shell.clone();
     let answer = loop {
         tokio::select! {
             biased;
+            // The shell left: nobody can answer the card, so it ends as a headless one does.
+            () = detached(&mut shell) => {
+                clear(ctx, &[id]);
+                show_waiting(ctx, &title);
+                return StepOutcome::Blocked(title);
+            }
             () = ctx.cancel.cancelled() => break None,
             msg = inbox.recv() => match msg {
                 Some(AgentInput::ShowMe { x, y }) => break Some(Some((x, y))),
@@ -2184,7 +2212,7 @@ async fn vision_fallback(
     let point = tokio::select! {
         biased;
         () = ctx.cancel.cancelled() => return Err(cancelled(ctx, &[])),
-        p = vision::deep_point(ctx, &llm, frame, &intent.text, &png) => p,
+        p = vision::deep_point(ctx, &llm, frame, intent.for_models(), &png) => p,
     };
     Ok(point.map(|(x, y)| {
         trace_vision(ctx, intent, "deep");
@@ -2312,9 +2340,12 @@ fn forced_target(seen: &Seen, intent: &Intent, f: &Forced) -> Option<Target> {
                 .map_or(0, |c| c.n);
             Some(Target::element(n, snap.info.win, el))
         }
-        Aim::Point(x, y, under) => {
-            Some(Target::point(*x, *y, under.as_deref(), intent.text.trim()))
-        }
+        Aim::Point(x, y, under) => Some(Target::point(
+            *x,
+            *y,
+            under.as_deref(),
+            intent.for_models().trim(),
+        )),
     }
 }
 
@@ -2335,7 +2366,7 @@ async fn deep_think(
     let before = landed.before.as_ref()?;
     let action = landed.action?;
     let (label, frame) = landed.aimed.clone().unwrap_or_default();
-    let list = candidates::build(before, &intent.text, intent.hint, ctx.cfg.max_pick);
+    let list = candidates::build(before, intent.for_models(), intent.hint, ctx.cfg.max_pick);
     let lines: Vec<String> = list.items.iter().map(|c| c.line.clone()).collect();
     let tried = format!(
         "{} \"{label}\" did not do it: the window did not change as it should.",
@@ -2347,7 +2378,7 @@ async fn deep_think(
         a = async {
             let png = verify::capture(ctx, win).await;
             let answer = fallback::deep_on_stuck(
-                ctx, &llm, before.info.frame, &intent.text, &tried, &lines, png.clone(),
+                ctx, &llm, before.info.frame, intent.for_models(), &tried, &lines, png.clone(),
             )
             .await;
             (answer, png)

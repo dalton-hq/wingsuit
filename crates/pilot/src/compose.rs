@@ -14,8 +14,8 @@
 //!   mode never reaches the cloud, retry included. A second failure shows "I couldn't write
 //!   that."
 //! - **No retry when it cannot help.** A refusal is never retried. Neither is a failure after
-//!   words went into a field whose value could not be read: nothing can put it back, so the
-//!   bar says text was left, and the undo log records it as irreversible.
+//!   words went into a field that could not be put back (its value could not be read, or
+//!   `set_value` failed): the bar says text was left, and the undo log records the step.
 //! - **Stop stops at once.** The stream is dropped and nothing more is typed, and the step
 //!   ends as cancelled. The field is left as it is: a restore is an action, and nothing acts
 //!   after Stop. "undo that" can restore it.
@@ -47,11 +47,11 @@ pub const WRITING: &str = "Writing";
 /// On the bar when composing failed twice.
 pub const COMPOSE_FAILED: &str = "I couldn't write that. Say it yourself or try again.";
 /// Phrases that ask for composed text (pinned), as whole words. "an" reads as "a", so "write a"
-/// is in "write an email" and "write me a" in "write me an intro".
-const PHRASES: [&str; 8] = [
+/// is in "write an email" and "draft a" in "draft an answer". "write" may also have one word
+/// before its "a" ("write me a", "write Sam an email"): see [`is_compose`].
+const PHRASES: [&str; 7] = [
     "write a",
-    "write me a",
-    "draft",
+    "draft a",
     "compose",
     "reply with",
     "something about",
@@ -63,10 +63,11 @@ const MAX_TOKENS: u32 = 2048;
 /// Deltas that may queue before the model waits for the typing.
 const DELTAS: usize = 64;
 
-/// Whether a command asks for composed text: it contains one of the compose phrases and no
-/// quote marker (with a marker, the user's own words follow and are typed as said). Both are
-/// matched as whole words, with "an" read as "a": "write an apology" contains "write a", but
-/// "click Drafts" does not contain "draft".
+/// Whether a command asks for composed text: it contains one of the compose phrases, or
+/// "write" with one word between it and "a" ("write her a note"), and no quote marker (with a
+/// marker, the user's own words follow and are typed as said). All are matched as whole
+/// words, with "an" read as "a": "write an apology" contains "write a", but "click Drafts"
+/// and "delete the draft" do not contain "draft a".
 pub fn is_compose(command: &str) -> bool {
     let words: Vec<String> = command
         .split_whitespace()
@@ -85,7 +86,8 @@ pub fn is_compose(command: &str) -> bool {
         .collect();
     let plain = format!(" {} ", articles.join(" "));
     let contains = |phrase: &&str| plain.contains(&format!(" {phrase} "));
-    PHRASES.iter().any(contains) && !QUOTE_MARKERS.iter().any(has)
+    let write_x_a = articles.windows(3).any(|w| w[0] == "write" && w[2] == "a");
+    (PHRASES.iter().any(contains) || write_x_a) && !QUOTE_MARKERS.iter().any(has)
 }
 
 /// Whether composed text may go into an element: a text field, area or search field, never a
@@ -243,10 +245,10 @@ pub(crate) async fn compose_with(
         if ctx.cancel.is_cancelled() {
             return Err(failed(err));
         }
-        // Words went into a field whose value could not be read: nothing can put it back, and
+        // Words went into a field whose value could not be read, or could not be put back:
         // another model's words would only go in after them. Say so, and log it for "undo
-        // that", which can only report it.
-        if typed > 0 && field.before.is_none() {
+        // that".
+        if typed > 0 && !restore(ctx, field).await {
             log_undo(ctx, field).await;
             ctx.ui.send(CoreMsg::OverlayClear { id: Some(cursor) });
             ctx.ui
@@ -255,9 +257,6 @@ pub(crate) async fn compose_with(
                 err,
                 shown: copy::COMPOSE_PARTIAL,
             });
-        }
-        if typed > 0 {
-            restore(ctx, field).await;
         }
         last = err;
         if !retry {
@@ -374,15 +373,17 @@ async fn type_run(
     }
 }
 
-/// Puts the field back to its value from before. Best effort: the failure is already shown.
-/// A value that could not be read is never guessed.
-async fn restore(ctx: &AgentCtx, field: &Field) {
-    if let Some(before) = &field.before {
-        let _ = ctx
-            .driver
-            .set_value(&ctx.session, &field.target, before)
-            .await;
-    }
+/// Puts the field back to its value from before, and says whether it landed. A value that
+/// could not be read is never guessed: that is a restore that did not land. An error and an
+/// outcome that is not `ok` both mean it did not.
+async fn restore(ctx: &AgentCtx, field: &Field) -> bool {
+    let Some(before) = &field.before else {
+        return false;
+    };
+    ctx.driver
+        .set_value(&ctx.session, &field.target, before)
+        .await
+        .is_ok_and(|o| o.ok)
 }
 
 /// Logs the composed text for "undo that", once it is in: the value from before and the one

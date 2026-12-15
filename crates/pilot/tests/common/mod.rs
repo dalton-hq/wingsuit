@@ -558,6 +558,85 @@ impl Driver for Bullets {
     }
 }
 
+/// Delegates to a [`FakeDriver`], but `type_text` reports it delivered the words and nothing
+/// lands: the field keeps its value, so the check after typing fails.
+pub struct Deaf(pub Arc<FakeDriver>);
+
+#[async_trait]
+impl Driver for Deaf {
+    async fn list_windows(&self) -> Result<Vec<WindowInfo>, DriverError> {
+        self.0.list_windows().await
+    }
+    async fn list_apps(&self) -> Result<Vec<String>, DriverError> {
+        self.0.list_apps().await
+    }
+    async fn snapshot(&self, session: &str, win: WindowRef) -> Result<WindowSnapshot, DriverError> {
+        self.0.snapshot(session, win).await
+    }
+    async fn click(
+        &self,
+        session: &str,
+        target: &ElementRef,
+    ) -> Result<ActionOutcome, DriverError> {
+        self.0.click(session, target).await
+    }
+    async fn click_point(
+        &self,
+        session: &str,
+        win: WindowRef,
+        x: f64,
+        y: f64,
+    ) -> Result<ActionOutcome, DriverError> {
+        self.0.click_point(session, win, x, y).await
+    }
+    async fn type_text(
+        &self,
+        _session: &str,
+        _target: &ElementRef,
+        _text: &str,
+    ) -> Result<ActionOutcome, DriverError> {
+        Ok(ActionOutcome {
+            ok: true,
+            background: true,
+            effect: Effect::Unverifiable,
+            detail: "typed".into(),
+        })
+    }
+    async fn press_keys(
+        &self,
+        session: &str,
+        win: WindowRef,
+        keys: &str,
+    ) -> Result<ActionOutcome, DriverError> {
+        self.0.press_keys(session, win, keys).await
+    }
+    async fn scroll(
+        &self,
+        session: &str,
+        target: &ElementRef,
+        dy: i32,
+    ) -> Result<ActionOutcome, DriverError> {
+        self.0.scroll(session, target, dy).await
+    }
+    async fn set_value(
+        &self,
+        session: &str,
+        target: &ElementRef,
+        value: &str,
+    ) -> Result<ActionOutcome, DriverError> {
+        self.0.set_value(session, target, value).await
+    }
+    async fn open_app(&self, session: &str, app: &str) -> Result<WindowInfo, DriverError> {
+        self.0.open_app(session, app).await
+    }
+    async fn capture_png(&self, session: &str, win: WindowRef) -> Result<Vec<u8>, DriverError> {
+        self.0.capture_png(session, win).await
+    }
+    async fn end_session(&self, session: &str) -> Result<(), DriverError> {
+        self.0.end_session(session).await
+    }
+}
+
 pub fn mail_driver() -> Arc<FakeDriver> {
     let d = Arc::new(FakeDriver::default());
     d.add_window(mail());
