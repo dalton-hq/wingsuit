@@ -21,8 +21,10 @@ pub enum Frame {
     Audio(AudioChunk),
 }
 
-/// Encodes a frame, header included.
-pub fn encode(frame: &Frame) -> Vec<u8> {
+/// Encodes a frame, header included. Fails with `TooLarge` when the frame's
+/// `len` field (kind byte plus payload) would exceed `MAX_FRAME`, which the
+/// peer's decoder would reject. Senders must drop or split such messages.
+pub fn try_encode(frame: &Frame) -> Result<Vec<u8>, ProtoError> {
     let (kind, payload): (u8, Vec<u8>) = match frame {
         Frame::Json(bytes) => (KIND_JSON, bytes.clone()),
         Frame::Audio(chunk) => {
@@ -35,12 +37,23 @@ pub fn encode(frame: &Frame) -> Vec<u8> {
         }
     };
     let len = 1 + payload.len();
-    debug_assert!(len <= MAX_FRAME, "frame exceeds MAX_FRAME");
+    if len > MAX_FRAME {
+        return Err(ProtoError::TooLarge(len));
+    }
     let mut out = Vec::with_capacity(4 + len);
     out.extend_from_slice(&(len as u32).to_be_bytes());
     out.push(kind);
     out.extend_from_slice(&payload);
-    out
+    Ok(out)
+}
+
+/// Encodes a frame, header included.
+///
+/// # Panics
+/// If the frame exceeds `MAX_FRAME`. Use [`try_encode`] for data whose size is
+/// not bounded (OCR results, panel updates).
+pub fn encode(frame: &Frame) -> Vec<u8> {
+    try_encode(frame).expect("frame exceeds MAX_FRAME; use try_encode")
 }
 
 /// Incremental decoder: `push` bytes as they arrive, then drain with `next_frame`.

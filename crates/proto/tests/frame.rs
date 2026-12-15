@@ -96,3 +96,15 @@ fn odd_audio() {
     d.push(&[0u8; 11]);
     assert_eq!(d.next_frame(), Err(ProtoError::BadAudio));
 }
+
+#[test]
+fn try_encode_rejects_oversize() {
+    use wingsuit_proto::{ProtoError, frame};
+    let big = frame::Frame::Json(vec![b' '; frame::MAX_FRAME]);
+    assert_eq!(
+        frame::try_encode(&big),
+        Err(ProtoError::TooLarge(frame::MAX_FRAME + 1))
+    );
+    let ok = frame::Frame::Json(vec![b' '; frame::MAX_FRAME - 1]);
+    assert_eq!(frame::try_encode(&ok).unwrap().len(), 4 + frame::MAX_FRAME);
+}
