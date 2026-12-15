@@ -78,6 +78,9 @@ fn is_compose_rules() {
         "write me an intro for the talk",
         "draft an answer to the landlord",
         "write a reply",
+        // Fix round 2, Minor 2: one word may stand between "write" and "a".
+        "write her a note",
+        "write Sam an email",
     ] {
         assert!(is_compose(yes), "{yes}");
     }
@@ -99,6 +102,10 @@ fn is_compose_rules() {
         // A quote marker still wins: the user's own words follow.
         "write an email saying I'm late",
         "write me a note that says hi",
+        // Fix round 2, Minor 2: a draft that is already there is no compose request.
+        "delete the draft",
+        "save as draft",
+        "open the draft",
     ] {
         assert!(!is_compose(no), "{no}");
     }
