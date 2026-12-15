@@ -385,13 +385,28 @@ impl UndoAsk {
     }
 }
 
-/// A lesson (teach mode), from the moment the turn decides to teach until it ends.
+/// A lesson (teach mode), from the moment the user's how-to question is routed to teach (its
+/// turn is queued) until it ends.
 struct Lesson {
+    /// The utterance of the turn it belongs to: only that turn changes or ends it.
+    utterance: u64,
     /// The window it is shown in, once it is: the user's mouse-downs there go to it as
     /// `ShowMe`. `None` while its steps are planned.
     win: Option<WindowRef>,
     /// Its turn's token: a new request from the user ends the lesson.
     cancel: CancellationToken,
+    /// Its turn has started teaching: its inbox takes a "just do it" now.
+    started: bool,
+    /// A "just do it" came before that: the turn takes it when it starts teaching.
+    pending: bool,
+}
+
+/// Turn `utterance`'s lesson is over (or never was): a lesson of another turn stays.
+fn end_lesson(shared: &Shared, utterance: u64) {
+    let mut lesson = lock(&shared.lesson);
+    if lesson.as_ref().is_some_and(|l| l.utterance == utterance) {
+        *lesson = None;
+    }
 }
 
 impl Shared {
@@ -1679,8 +1694,7 @@ impl Controller {
         // are still planned, it waits in the lesson's inbox and the lesson acts on every step
         // once they are. With no lesson it means nothing to act on: never run as a command.
         if is_just_do_it(&text) {
-            if self.just_do_it(&text) {
-                self.to_agent(AGENT, AgentInput::JustDoIt);
+            if self.just_do_it() {
                 self.restore_bar();
             } else if self.agents_busy() {
                 self.restore_bar();
@@ -1887,9 +1901,21 @@ impl Controller {
         self.shared.agents.send(agent, input);
     }
 
-    /// "just do it" while a lesson is up.
-    fn just_do_it(&self, text: &str) -> bool {
-        is_just_do_it(text) && lock(&self.shared.lesson).is_some()
+    /// "just do it" while a lesson is up: to its turn's inbox once it teaches, else kept on
+    /// the lesson until it does. False with no lesson.
+    fn just_do_it(&self) -> bool {
+        let started = {
+            let mut lesson = lock(&self.shared.lesson);
+            let Some(l) = lesson.as_mut() else {
+                return false;
+            };
+            l.pending |= !l.started;
+            l.started
+        };
+        if started {
+            self.to_agent(AGENT, AgentInput::JustDoIt);
+        }
+        true
     }
 
     /// The user's own mouse and keys. They end the dictation an edit could change; a click
@@ -2015,6 +2041,17 @@ impl Controller {
             .map_or_else(|| self.cfg.clone(), |t| t.apply(&self.cfg));
         let (ctx, ui, seat_id) = seat(&self.shared, AGENT, cfg.clone(), cancel.clone(), true);
         let shared = self.shared.clone();
+        // The user's how-to question is a lesson from now on, even while it waits its turn: a
+        // "just do it" before it starts teaching is kept for it, and a new request ends it.
+        if task.is_none() && teach::is_how_to(&text) {
+            *lock(&self.shared.lesson) = Some(Lesson {
+                utterance,
+                win: None,
+                cancel: cancel.clone(),
+                started: false,
+                pending: false,
+            });
+        }
         let id = task.map(|t| t.id);
         // A tagged task that ends without running says it was cancelled.
         let dropped = id
@@ -2190,15 +2227,18 @@ impl Turn {
     }
 
     async fn run(self, after: Vec<CancellationToken>) {
+        let shared = self.shared.clone();
+        let utterance = self.utterance;
         // Single flight: whatever ran before (a probe, an earlier request) finishes first.
         if !wait_all(&after, self.cancel()).await {
+            end_lesson(&shared, utterance);
             return;
         }
-        let shared = self.shared.clone();
         let name = self.ctx.name.clone();
         self.go().await;
-        // Every window this request held is free again.
+        // Every window this request held is free again, and its lesson (if any) is over.
         shared.agents.release_all(&name);
+        end_lesson(&shared, utterance);
     }
 
     async fn go(mut self) {
@@ -2550,6 +2590,8 @@ impl Turn {
             return None;
         }
         if q.kind != SpeechKind::Question || q.kind_conf < QUESTION_MIN {
+            // Not taught: it runs as a command, which is no lesson.
+            end_lesson(&self.shared, self.utterance);
             return Some(Some(q));
         }
         lock(&self.shared.fired).remove(&self.utterance);
@@ -2560,12 +2602,33 @@ impl Turn {
     /// Teach mode: the steps are drawn in the window the question is about and the user does
     /// them. Nothing acts until "just do it"; the steps left then run as ordinary steps.
     async fn teach(&self, windows: &[WindowInfo], q: &QuickAnswers) {
-        *lock(&self.shared.lesson) = Some(Lesson {
-            win: None,
-            cancel: self.cancel().clone(),
-        });
+        let pending = {
+            let mut lesson = lock(&self.shared.lesson);
+            match lesson.as_mut() {
+                Some(l) if l.utterance == self.utterance => {
+                    l.started = true;
+                    std::mem::take(&mut l.pending)
+                }
+                // Another turn's lesson (this one was ended): never taken over.
+                Some(_) => false,
+                None => {
+                    *lesson = Some(Lesson {
+                        utterance: self.utterance,
+                        win: None,
+                        cancel: self.cancel().clone(),
+                        started: true,
+                        pending: false,
+                    });
+                    false
+                }
+            }
+        };
+        // A "just do it" said before the lesson started: its inbox keeps it across the drain.
+        if pending {
+            self.shared.agents.send(self.name(), AgentInput::JustDoIt);
+        }
         self.lesson(windows, q).await;
-        *lock(&self.shared.lesson) = None;
+        end_lesson(&self.shared, self.utterance);
     }
 
     async fn lesson(&self, windows: &[WindowInfo], q: &QuickAnswers) {
@@ -2638,13 +2701,16 @@ impl Turn {
             failed(StepOutcome::Failed(text));
             return;
         }
-        if let Some(lesson) = lock(&self.shared.lesson).as_mut() {
+        if let Some(lesson) = lock(&self.shared.lesson)
+            .as_mut()
+            .filter(|l| l.utterance == self.utterance)
+        {
             lesson.win = Some(win.win);
         }
         let out = teach::run(&self.ctx, &win, &steps).await;
         // The lesson is over: acting on its steps ("just do it") is an ordinary request, which
         // a new one queues behind and never ends.
-        *lock(&self.shared.lesson) = None;
+        end_lesson(&self.shared, self.utterance);
         match out {
             TeachOutcome::Finished => {
                 self.shared.set_line(&line, StepStatus::Done, None, None);
