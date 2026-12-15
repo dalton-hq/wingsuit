@@ -1,0 +1,147 @@
+{
+ "model_int8": {
+  "file": "smart-turn-v3.2-cpu.onnx",
+  "sha256": "2bb026316b14a660486a75b1733cd3fbab8c2fd0314dc9af7be49f8cca967e4f",
+  "release": "smart-turn v3.2 cpu (int8 QDQ)"
+ },
+ "threshold": 0.5,
+ "tolerances": {
+  "golden_features_to_int8_or_fp32": 0.0001,
+  "rust_features_to_fp32": 0.001,
+  "rust_features_to_int8": "0.02, and only where int8_jitter < 0.005; otherwise compare fp32"
+ },
+ "files": {
+  "q4_and.wav": {
+   "text": "open the Q4 sheet and",
+   "left_pad_samples": 103401,
+   "prob_int8": 0.92825359,
+   "int8_jitter": 0.163,
+   "prob_fp32": 0.87893367,
+   "end_of_turn_int8": true
+  },
+  "q4_and_um.wav": {
+   "text": "open the Q4 sheet and, um",
+   "left_pad_samples": 95043,
+   "prob_int8": 0.0057105124,
+   "int8_jitter": 0.000712,
+   "prob_fp32": 0.0052351654,
+   "end_of_turn_int8": false
+  },
+  "dana.wav": {
+   "text": "send the reply to Dana.",
+   "left_pad_samples": 105849,
+   "prob_int8": 0.98703671,
+   "int8_jitter": 0.0034,
+   "prob_fp32": 0.98999929,
+   "end_of_turn_int8": true
+  },
+  "turn.wav": {
+   "text": "turn.wav, whole file",
+   "left_pad_samples": 36092,
+   "prob_int8": 0.91702676,
+   "int8_jitter": 0.0276,
+   "prob_fp32": 0.97645295,
+   "end_of_turn_int8": true
+  }
+ },
+ "model_fp32": {
+  "file": "smart-turn-v3.2-gpu.onnx",
+  "sha256": "ab8dc64b88713f90b571c15b714bd1330e6c883cad8763dacf65c9376dc539be",
+  "release": "smart-turn v3.2 gpu (fp32)"
+ },
+ "golden_features": {
+  "file": "dana_features.f32",
+  "wav": "dana.wav",
+  "dtype": "float32 little-endian, no header",
+  "shape": [
+   1,
+   80,
+   800
+  ],
+  "layout": "row-major: index = mel * 800 + frame",
+  "sha256": "c24b1975a25bbf8ae20247920cfa834ccf934e0eb69350b90d7ded326a159f04",
+  "prob_int8": 0.98703671,
+  "prob_fp32": 0.98999929
+ },
+ "pipeline_turn_wav": {
+  "description": "simplified pipecat flow over turn.wav, see simulate_pipeline() in gen_golden.py",
+  "vad": {
+   "confidence": 0.7,
+   "start_secs": 0.2,
+   "stop_secs": 0.2
+  },
+  "pre_speech_ms": 500,
+  "turn_wav": {
+   "layout_samples": {
+    "lead_noise": [
+     0,
+     8000
+    ],
+    "q4_and_um": [
+     8000,
+     40957
+    ],
+    "gap_noise": [
+     40957,
+     53757
+    ],
+    "dana": [
+     53757,
+     75908
+    ],
+    "tail_noise": [
+     75908,
+     91908
+    ]
+   },
+   "noise_sigma_lsb": 16,
+   "noise_seed": 20261215
+  },
+  "events": [
+   {
+    "event": "vad_start",
+    "chunk": 21,
+    "end_sample": 11264
+   },
+   {
+    "event": "vad_stop",
+    "chunk": 85,
+    "end_sample": 44032,
+    "smart_turn_segment": [
+     64,
+     44032
+    ],
+    "smart_turn_left_pad": 84032,
+    "prob_int8": 0.00593853,
+    "int8_jitter": 0.000228,
+    "prob_fp32": 0.0054256618,
+    "end_of_turn_int8": false
+   },
+   {
+    "event": "vad_start",
+    "chunk": 111,
+    "end_sample": 57344
+   },
+   {
+    "event": "vad_stop",
+    "chunk": 153,
+    "end_sample": 78848,
+    "smart_turn_segment": [
+     64,
+     78848
+    ],
+    "smart_turn_left_pad": 49216,
+    "prob_int8": 0.22090676,
+    "int8_jitter": 0.23,
+    "prob_fp32": 0.21938074,
+    "end_of_turn_int8": false
+   }
+  ]
+ },
+ "generated_with": {
+  "onnxruntime": "1.32.0",
+  "numpy": "2.5.5",
+  "transformers": "5.27.1",
+  "python": "3.12.5"
+ }
+}
