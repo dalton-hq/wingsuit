@@ -34,7 +34,12 @@ pub fn traces_db() -> PathBuf {
 
 /// The skills database: `<home>/skills.db`.
 pub fn skills_db() -> PathBuf {
-    home().join("skills.db")
+    skills_db_in(&home())
+}
+
+/// [`skills_db`] for a given home.
+pub fn skills_db_in(home: &Path) -> PathBuf {
+    home.join("skills.db")
 }
 
 /// Sidecar and core logs: `<home>/logs`.

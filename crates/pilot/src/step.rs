@@ -158,7 +158,7 @@ const TRAINING_LOG_ERROR: &str = "training_log.error";
 /// How often the countdown checks in.
 const COUNTDOWN_TICK: Duration = Duration::from_millis(100);
 /// The fix shown when the picker does not answer.
-const MODELS_UP: &str = "Run wingsuit models up.";
+pub(crate) const MODELS_UP: &str = "Run wingsuit models up.";
 /// The role given to app candidates.
 const APP_ROLE: &str = "app";
 /// Labels in the decide state are cut to this many characters.
@@ -190,6 +190,13 @@ pub(crate) struct Stepped {
     pub fingerprint: Option<u64>,
     /// The action that landed was a replayed skill step.
     pub replayed: bool,
+    /// The commit class the landed action had.
+    pub class: Option<ActionClass>,
+    /// The landed action showed a confirm first.
+    pub confirmed: bool,
+    /// A risky or confirmed action whose check failed: the bar's "can't tell" text. It was
+    /// never tried again.
+    pub cant_tell: Option<String>,
 }
 
 /// [`run_step`], with the landed element's role and the opened app's window.
@@ -240,6 +247,10 @@ struct Landed {
     aimed: Option<(String, Option<Rect>)>,
     /// The window as the attempt saw it before acting.
     before: Option<WindowSnapshot>,
+    /// The commit class of the action that landed.
+    class: Option<ActionClass>,
+    /// The action that landed showed a confirm first.
+    confirmed: bool,
 }
 
 /// The step: attempts, the one retry after a failed check, loops and the Stuck card.
@@ -284,6 +295,20 @@ async fn run(
         } else {
             out
         };
+        // A risky or confirmed action may have landed for good even though nothing shows it:
+        // never again on its own, and no Stuck card. Say so, and leave it to the user.
+        let cant_tell = match &out {
+            StepOutcome::Done { label, .. }
+                if !stuck_now
+                    && landed.passed == Some(false)
+                    && (landed.class == Some(ActionClass::Risky) || landed.confirmed) =>
+            {
+                let text = copy::cant_tell(label);
+                show_waiting(ctx, &text);
+                Some(text)
+            }
+            _ => None,
+        };
         log_row(ctx, intent, row, &out).await;
         let verified = !stuck_now
             && failed == 0
@@ -297,6 +322,9 @@ async fn run(
             verified,
             fingerprint: first_fp,
             replayed,
+            class: landed.class,
+            confirmed: landed.confirmed,
+            cant_tell,
         };
     }
 }
@@ -434,6 +462,9 @@ async fn attempt(
             intent.dictation.is_some(),
             &t,
         );
+        // A replay has no model to score its risk: what the step was when it was recorded is
+        // its floor.
+        let class = skill.map_or(class, |sk| replay_class(class, sk));
         let verdict = commit::verdict(class, conf, intent.phase, &t);
         match verdict {
             Verdict::Wait => return StepOutcome::Deferred,
@@ -467,8 +498,11 @@ async fn attempt(
             return StepOutcome::Blocked(text);
         }
 
-        // The same action against the same screen, again: stop before it lands once more.
-        if let Some(snap) = seen.snapshot() {
+        // The same action against the same screen, again: stop before it lands once more. A
+        // scroll is exempt: scrolls seldom change the tree, and "down, down, down" is no loop.
+        if action != ActionKind::Scroll
+            && let Some(snap) = seen.snapshot()
+        {
             let key = format!("{}:{}:{}", action_verb(action), target.role, target.label);
             let verdict = ctx
                 .loops
@@ -638,7 +672,8 @@ async fn attempt(
                     && verdict != Verdict::FireAfterConfirm
                     && (matches!(action, ActionKind::Click | ActionKind::Select)
                         || (action == ActionKind::Type && intent.dictation.is_some()));
-                record_undo(ctx, win, intent, seen.snapshot(), class, action, &current).await;
+                landed.class = Some(class);
+                landed.confirmed = confirm_id.is_some();
                 // 13. Check what changed.
                 let check = match (seen.snapshot(), was_running) {
                     (Some(before), _) => Check::Window(before),
@@ -648,7 +683,7 @@ async fn attempt(
                     },
                     (None, None) => Check::Nothing,
                 };
-                let (changed, passed) = check_action(
+                let (changed, passed, after) = check_action(
                     ctx,
                     win,
                     intent,
@@ -662,6 +697,17 @@ async fn attempt(
                 )
                 .await;
                 landed.passed = passed;
+                record_undo(
+                    ctx,
+                    win,
+                    intent,
+                    seen.snapshot(),
+                    after.as_ref(),
+                    class,
+                    action,
+                    &current,
+                )
+                .await;
                 return StepOutcome::Done {
                     action,
                     label: current.label,
@@ -981,6 +1027,18 @@ async fn snapshot(
     out
 }
 
+/// A replayed step's class: never lower than what it was recorded as. A step recorded Risky, or
+/// one that showed a confirm, replays Risky and counts down; one recorded as a state change
+/// never fires as Safe. Older rows (no class) keep the class the rules give now.
+fn replay_class(class: ActionClass, skill: &SkillStep) -> ActionClass {
+    match skill.class {
+        _ if skill.confirmed => ActionClass::Risky,
+        Some(ActionClass::Risky) => ActionClass::Risky,
+        Some(ActionClass::StateChange) if class == ActionClass::Safe => ActionClass::StateChange,
+        _ => class,
+    }
+}
+
 /// The element a skill step names, in the window as it is now: exactly one element with its
 /// role, label and path, and the words the step needs (dictation for typing, keys for a
 /// shortcut). `None` is a mismatch.
@@ -990,7 +1048,7 @@ fn replay_target(seen: &Seen, intent: &Intent, skill: &SkillStep) -> Option<Targ
     };
     let fits = match skill.action {
         ActionKind::Click | ActionKind::Select | ActionKind::Scroll => true,
-        ActionKind::Type => skill.text.is_none() || intent.dictation.is_some(),
+        ActionKind::Type => !skill.text || intent.dictation.is_some(),
         ActionKind::Shortcut => intent.keys.is_some(),
         ActionKind::Open | ActionKind::Drag | ActionKind::Focus => false,
     };
@@ -1435,23 +1493,26 @@ struct Acted<'a> {
     before_png: Option<Vec<u8>>,
 }
 
-/// Whether anything meaningful changed, and whether the check passed (`None` when there is
-/// nothing it could tell). Accessibility first; pixels only when it shows nothing, the driver
-/// proved nothing, and pixels were taken before. Typed text must be in the field's value. A
-/// read-back the driver did itself (`Effect::Confirmed`) is a passed check, and a window that
-/// went away (a sent message's compose window) is a change.
+/// Whether anything meaningful changed, whether the check passed (`None` when there is
+/// nothing it could tell), and the window after the action when it was read. Accessibility
+/// first; pixels only when it shows nothing, the driver proved nothing, and pixels were taken
+/// before. Typed text must have arrived in the field's value; a value that cannot be read,
+/// before or after, passes only on the driver's own read-back and is otherwise "can't tell",
+/// never a retry. A read-back the driver did itself (`Effect::Confirmed`) is a passed check,
+/// and a window that went away (a sent message's compose window) is a change.
 async fn check_action(
     ctx: &AgentCtx,
     win: &WindowInfo,
     intent: &Intent,
     check: Check<'_>,
     acted: Acted<'_>,
-) -> (bool, Option<bool>) {
+) -> (bool, Option<bool>, Option<WindowSnapshot>) {
     let span = ctx
         .tracer
         .start(names::VERIFY)
         .utterance(intent.utterance)
         .agent(&ctx.name);
+    let mut seen_after = None;
     let (changed, passed) = match check {
         Check::Window(before) => match snapshot(ctx, win.win, intent).await {
             Ok(after) => {
@@ -1463,11 +1524,14 @@ async fn check_action(
                 {
                     v = verify::check(before, &after, Some((b, &a)));
                 }
+                let confirmed = acted.effect == Effect::Confirmed;
                 let passed = match (acted.action, intent.dictation.as_deref()) {
-                    (ActionKind::Type, Some(text)) => typed_in(before, &after, acted.target, text),
-                    _ => v.ok || acted.effect == Effect::Confirmed,
+                    (ActionKind::Type, Some(text)) => typed_in(before, &after, acted.target, text)
+                        .or_else(|| confirmed.then_some(true)),
+                    _ => Some(v.ok || confirmed),
                 };
-                (v.ok, Some(passed))
+                seen_after = Some(after);
+                (v.ok, passed)
             }
             Err(DriverError::NotFound(_)) => (true, Some(true)),
             Err(_) => (false, None),
@@ -1481,53 +1545,75 @@ async fn check_action(
     span.attr("changed", json!(changed))
         .attr("passed", json!(passed))
         .end();
-    (changed, passed)
+    (changed, passed, seen_after)
 }
 
-/// The value of `target` before and after typing `text` into it holds the text (or, in a
-/// secure field, grew by its length).
-fn typed_in(before: &WindowSnapshot, after: &WindowSnapshot, target: &Target, text: &str) -> bool {
+/// Whether typing `text` into `target` landed (`verify::typed`): `None` when its value cannot
+/// be read before or after.
+fn typed_in(
+    before: &WindowSnapshot,
+    after: &WindowSnapshot,
+    target: &Target,
+    text: &str,
+) -> Option<bool> {
+    let (was, now) = field_values(before, Some(after), target);
+    verify::typed(was, now, text, verify::is_secure_role(&target.role))
+}
+
+/// The value `target` held before the action and holds after it, each when it can be read.
+fn field_values<'a>(
+    before: &'a WindowSnapshot,
+    after: Option<&'a WindowSnapshot>,
+    target: &Target,
+) -> (Option<&'a str>, Option<&'a str>) {
     let token = target.element.as_ref().map(|e| e.token.as_str());
     let was = before
         .elements
         .iter()
         .find(|e| Some(e.token.as_str()) == token)
         .and_then(|e| e.value.as_deref());
-    let now = target
-        .selector()
-        .and_then(|sel| sel.find_unique(after))
-        .or_else(|| {
-            after
-                .elements
-                .iter()
-                .find(|e| Some(e.token.as_str()) == token)
+    let now = after
+        .and_then(|after| {
+            target
+                .selector()
+                .and_then(|sel| sel.find_unique(after))
+                .or_else(|| {
+                    after
+                        .elements
+                        .iter()
+                        .find(|e| Some(e.token.as_str()) == token)
+                })
         })
         .and_then(|e| e.value.as_deref());
-    verify::typed(was, now, text, verify::is_secure_role(&target.role))
+    (was, now)
 }
 
-/// Logs what the action changed, for rollback: typed text with the field's value from before;
-/// a state change or a risky action as something that cannot be undone. Safe actions (a
-/// scroll, a tab, a field focus) change nothing worth undoing.
+/// Logs what the action changed, for rollback: typed text with the field's value from before
+/// and the value the agent left, both as read (never guessed: a value that could not be read
+/// makes it something that cannot be undone); a state change or a risky action as something
+/// that cannot be undone. Safe actions (a scroll, a tab, a field focus) change nothing worth
+/// undoing.
+#[allow(clippy::too_many_arguments)]
 async fn record_undo(
     ctx: &AgentCtx,
     win: &WindowInfo,
     intent: &Intent,
     before: Option<&WindowSnapshot>,
+    after: Option<&WindowSnapshot>,
     class: ActionClass,
     action: ActionKind,
     target: &Target,
 ) {
     let kind = match (action, &target.element, target.selector()) {
         (ActionKind::Type, Some(el), Some(sel)) if intent.dictation.is_some() => {
-            let was = before
-                .and_then(|b| b.elements.iter().find(|e| e.token == el.token))
-                .and_then(|e| e.value.clone())
-                .unwrap_or_default();
-            UndoKind::ValueChange {
-                target: el.clone(),
-                sel,
-                before: was,
+            match before.map(|b| field_values(b, after, target)) {
+                Some((Some(was), Some(now))) => UndoKind::ValueChange {
+                    target: el.clone(),
+                    sel,
+                    before: was.to_string(),
+                    after: now.to_string(),
+                },
+                _ => UndoKind::Irreversible(target.label.clone()),
             }
         }
         // Without words, typing only put the caret in the field.
@@ -1541,8 +1627,13 @@ async fn record_undo(
         ),
         _ => UndoKind::Irreversible(target.label.clone()),
     };
+    let bundle_id = win.bundle_id.clone();
     let win = target.element.as_ref().map_or(win.win, |e| e.win);
-    ctx.undo.lock().await.push(UndoEntry { win, kind });
+    ctx.undo.lock().await.push(UndoEntry {
+        win,
+        bundle_id,
+        kind,
+    });
 }
 
 // ---------------------------------------------------------------- stuck
@@ -1565,11 +1656,22 @@ async fn stuck(
         .aimed
         .clone()
         .unwrap_or_else(|| (intent.text.clone(), None));
+    let title = copy::stuck_title(&label);
+    // No shell to show the card or take its answer: never wait on it.
+    if ctx.cfg.headless {
+        ctx.tracer.mark(
+            STUCK_SHOWN,
+            Some(intent.utterance),
+            Some(&ctx.name),
+            json!({"label": label, "headless": true}),
+        );
+        show_waiting(ctx, &title);
+        return StepOutcome::Blocked(title);
+    }
     let mut inbox = ctx.inbox.lock().await;
     // Anything sent before the card was shown does not answer it.
     while inbox.try_recv().is_ok() {}
 
-    let title = copy::stuck_title(&label);
     let id = ctx.ids.next();
     ctx.ui.send(CoreMsg::OverlayDraw {
         id,

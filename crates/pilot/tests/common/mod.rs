@@ -185,7 +185,33 @@ fn choice(criteria: &wingsuit_decide::wire::Criteria, best: &str, p: f32) -> Ans
     }
 }
 
+/// How the scripted picker answers the quick questions.
+#[derive(Clone, Copy)]
+pub struct Tune {
+    /// The `for_me` yes probability.
+    pub for_me: f32,
+    /// The `risk` level index (the risk score is the index + 1).
+    pub risk_level: usize,
+}
+
+impl Default for Tune {
+    fn default() -> Self {
+        Self {
+            for_me: 0.9,
+            risk_level: 1,
+        }
+    }
+}
+
 fn respond(rules: &[Rule], req: &SystemOneRequest) -> Result<SystemOneResponse, DecideError> {
+    respond_tuned(rules, Tune::default(), req)
+}
+
+fn respond_tuned(
+    rules: &[Rule],
+    tune: Tune,
+    req: &SystemOneRequest,
+) -> Result<SystemOneResponse, DecideError> {
     let rule = rules
         .iter()
         .find(|r| req.state.contains(r.said))
@@ -212,12 +238,12 @@ fn respond(rules: &[Rule], req: &SystemOneRequest) -> Result<SystemOneResponse, 
             (_, Question::Choice { criteria, .. }) => {
                 choice(criteria, &criteria.keys().next().unwrap().clone(), 0.9)
             }
-            ("for_me", Question::Noul { .. }) => Answer::Noul { yes: 0.9 },
+            ("for_me", Question::Noul { .. }) => Answer::Noul { yes: tune.for_me },
             (_, Question::Noul { .. }) => Answer::Noul { yes: 0.1 },
             (_, Question::Score { criteria, .. }) => Answer::Score {
-                best: 1,
+                best: tune.risk_level as u32,
                 probs: (0..criteria.len())
-                    .map(|i| if i == 1 { 0.8 } else { 0.05 })
+                    .map(|i| if i == tune.risk_level { 0.8 } else { 0.05 })
                     .collect(),
             },
         };
@@ -232,6 +258,12 @@ fn respond(rules: &[Rule], req: &SystemOneRequest) -> Result<SystemOneResponse, 
 pub fn picker(rules: &[Rule]) -> FakeDecider {
     let rules = rules.to_vec();
     FakeDecider::new(move |req| respond(&rules, req))
+}
+
+/// A picker with its own quick answers: `for_me` and the risk level.
+pub fn picker_tuned(rules: &[Rule], tune: Tune) -> FakeDecider {
+    let rules = rules.to_vec();
+    FakeDecider::new(move |req| respond_tuned(&rules, tune, req))
 }
 
 /// Pick requests (bundles with an `element` question) the picker got.
@@ -318,6 +350,95 @@ impl Driver for AxPress {
     }
     async fn end_session(&self, session: &str) -> Result<(), DriverError> {
         self.0.end_session(session).await
+    }
+}
+
+/// Delegates to a [`FakeDriver`], but the values of the fields named in `hidden` cannot be
+/// read (a secure field, or a custom or web control with no AXValue), and `type_text` reports
+/// `confirmed` only when `confirms` is set (otherwise `unverifiable`).
+pub struct Blind {
+    pub fake: Arc<FakeDriver>,
+    pub hidden: Vec<String>,
+    pub confirms: bool,
+}
+
+#[async_trait]
+impl Driver for Blind {
+    async fn list_windows(&self) -> Result<Vec<WindowInfo>, DriverError> {
+        self.fake.list_windows().await
+    }
+    async fn list_apps(&self) -> Result<Vec<String>, DriverError> {
+        self.fake.list_apps().await
+    }
+    async fn snapshot(&self, session: &str, win: WindowRef) -> Result<WindowSnapshot, DriverError> {
+        let mut snap = self.fake.snapshot(session, win).await?;
+        for e in &mut snap.elements {
+            if self.hidden.contains(&e.label) {
+                e.value = None;
+            }
+        }
+        Ok(snap)
+    }
+    async fn click(
+        &self,
+        session: &str,
+        target: &ElementRef,
+    ) -> Result<ActionOutcome, DriverError> {
+        self.fake.click(session, target).await
+    }
+    async fn click_point(
+        &self,
+        session: &str,
+        win: WindowRef,
+        x: f64,
+        y: f64,
+    ) -> Result<ActionOutcome, DriverError> {
+        self.fake.click_point(session, win, x, y).await
+    }
+    async fn type_text(
+        &self,
+        session: &str,
+        target: &ElementRef,
+        text: &str,
+    ) -> Result<ActionOutcome, DriverError> {
+        let mut o = self.fake.type_text(session, target, text).await?;
+        if !self.confirms {
+            o.effect = Effect::Unverifiable;
+        }
+        Ok(o)
+    }
+    async fn press_keys(
+        &self,
+        session: &str,
+        win: WindowRef,
+        keys: &str,
+    ) -> Result<ActionOutcome, DriverError> {
+        self.fake.press_keys(session, win, keys).await
+    }
+    async fn scroll(
+        &self,
+        session: &str,
+        target: &ElementRef,
+        dy: i32,
+    ) -> Result<ActionOutcome, DriverError> {
+        self.fake.scroll(session, target, dy).await
+    }
+    async fn set_value(
+        &self,
+        session: &str,
+        target: &ElementRef,
+        value: &str,
+    ) -> Result<ActionOutcome, DriverError> {
+        self.fake.set_value(session, target, value).await
+    }
+    async fn open_app(&self, session: &str, app: &str) -> Result<WindowInfo, DriverError> {
+        self.fake.open_app(session, app).await
+    }
+    async fn capture_png(&self, session: &str, win: WindowRef) -> Result<Vec<u8>, DriverError> {
+        self.fake.capture_png(session, win).await
+    }
+    async fn end_session(&self, session: &str) -> Result<(), DriverError> {
+        self.fake.end_session(session).await
     }
 }
 
@@ -463,6 +584,21 @@ pub fn step_harness(
     decider: FakeDecider,
     cfg: PilotConfig,
 ) -> S {
+    let driver: Arc<dyn Driver> = if axpress {
+        Arc::new(AxPress(fake.clone()))
+    } else {
+        fake.clone()
+    };
+    step_harness_with(fake, driver, decider, cfg)
+}
+
+/// A step harness that drives `driver` (which wraps `fake`).
+pub fn step_harness_with(
+    fake: Arc<FakeDriver>,
+    driver: Arc<dyn Driver>,
+    decider: FakeDecider,
+    cfg: PilotConfig,
+) -> S {
     let decider = Arc::new(decider);
     let sink = Arc::new(MemorySink::new());
     let tracer = Tracer::new("test", sink.clone());
@@ -476,11 +612,6 @@ pub fn step_harness(
         driver: fake.clone(),
         actions_at_cursor: Mutex::new(Vec::new()),
     });
-    let driver: Arc<dyn Driver> = if axpress {
-        Arc::new(AxPress(fake.clone()))
-    } else {
-        fake.clone()
-    };
     let (ctx, tx) = AgentCtx::new(
         "A",
         driver,
@@ -535,6 +666,22 @@ pub fn pilot_harness(
     cfg: PilotConfig,
     skills: Option<Arc<SkillStore>>,
 ) -> P {
+    let driver: Arc<dyn Driver> = if axpress {
+        Arc::new(AxPress(fake.clone()))
+    } else {
+        fake.clone()
+    };
+    pilot_harness_with(fake, driver, decider, cfg, skills)
+}
+
+/// A pilot harness that drives `driver` (which wraps `fake`).
+pub fn pilot_harness_with(
+    fake: Arc<FakeDriver>,
+    driver: Arc<dyn Driver>,
+    decider: FakeDecider,
+    cfg: PilotConfig,
+    skills: Option<Arc<SkillStore>>,
+) -> P {
     let decider = Arc::new(decider);
     let sink = Arc::new(MemorySink::new());
     let tracer = Tracer::new("test", sink.clone());
@@ -548,11 +695,6 @@ pub fn pilot_harness(
         driver: fake.clone(),
         actions_at_cursor: Mutex::new(Vec::new()),
     });
-    let driver: Arc<dyn Driver> = if axpress {
-        Arc::new(AxPress(fake.clone()))
-    } else {
-        fake.clone()
-    };
     let pilot = Pilot::spawn(PilotDeps {
         driver,
         router,
@@ -586,6 +728,63 @@ pub async fn type_in(p: &P, text: &str) {
         },
     )
     .await;
+}
+
+/// Types `text` as task `id`, with its own `dry_run` when given.
+pub async fn type_task(p: &P, id: &str, text: &str, dry_run: Option<bool>) {
+    send(
+        p,
+        PilotEvent::Typed {
+            text: text.into(),
+            t_ns: now_ns(),
+            task: Some(wingsuit_pilot::events::TaskTag {
+                id: id.into(),
+                overrides: wingsuit_proto::messages::TaskOverrides { dry_run },
+            }),
+        },
+    )
+    .await;
+}
+
+/// Says `text` as one utterance: a partial, its final, then the turn end.
+pub async fn say(p: &P, utterance: u64, text: &str) {
+    send(
+        p,
+        PilotEvent::Partial {
+            utterance,
+            text: text.into(),
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    tokio::task::yield_now().await;
+    send(
+        p,
+        PilotEvent::Final {
+            utterance,
+            text: text.into(),
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    send(
+        p,
+        PilotEvent::TurnEnd {
+            t_ns: now_ns(),
+            forced: false,
+        },
+    )
+    .await;
+}
+
+/// The outcomes recorded for task `id`.
+pub fn task_outcomes(p: &P, id: &str) -> Vec<(String, wingsuit_pilot::step::StepOutcome)> {
+    status(p)
+        .tasks
+        .into_iter()
+        .find(|r| r.id == id)
+        .map(|r| r.outcomes)
+        .unwrap_or_default()
 }
 
 pub async fn idle(p: &P) {

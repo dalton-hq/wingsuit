@@ -7,15 +7,25 @@
 //! snapshot, and only when exactly one element matches. The pilot never records or looks up a
 //! skill for an app on the blackout list.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use wingsuit_eyes::candidates::actionable;
 use wingsuit_eyes::text::words;
 use wingsuit_proto::clock::now_ns;
 use wingsuit_proto::screen::{ActionKind, Element, WindowInfo, WindowSnapshot};
+
+use crate::commit::ActionClass;
+
+/// Traced for every skills-database error the pilot meets (`{"op", "error"}`).
+pub const SKILLS_ERROR: &str = "skills.error";
+/// How long a call waits on another process's lock on the database (the app core and a
+/// headless `wingsuit mcp` core share it).
+const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How many actionable elements the fingerprint reads (pinned).
 const FINGERPRINT_ELEMENTS: usize = 30;
@@ -62,8 +72,33 @@ pub struct SkillStep {
     pub role: String,
     pub label: String,
     pub path: String,
-    /// The words a `Type` step typed.
-    pub text: Option<String>,
+    /// A `Type` step typed the user's words. The words themselves are never stored. Older
+    /// rows kept them (or `null`) here; any words read as `true`.
+    #[serde(default, deserialize_with = "typed_flag")]
+    pub text: bool,
+    /// The commit class the step landed with. A replay never classifies it lower: a step
+    /// recorded Risky replays Risky and counts down, though no model scores it. `None` in
+    /// older rows.
+    #[serde(default)]
+    pub class: Option<ActionClass>,
+    /// The step showed a confirm before it landed. Replays as Risky too.
+    #[serde(default)]
+    pub confirmed: bool,
+}
+
+/// `text` as stored: a flag now, the words (or `null`) in older rows.
+fn typed_flag<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        Flag(bool),
+        Words(#[allow(dead_code)] String),
+    }
+    Ok(match Option::<Stored>::deserialize(d)? {
+        Some(Stored::Flag(b)) => b,
+        Some(Stored::Words(_)) => true,
+        None => false,
+    })
 }
 
 impl SkillStep {
@@ -98,14 +133,21 @@ pub enum SkillError {
 }
 
 /// The skills database. Calls are short; one connection behind a lock serves every agent.
+///
+/// A skill whose forget failed (the database was locked by another core, say) is never
+/// replayed: its id stays in memory and the forget is tried again at the start of every later
+/// call, until it goes through.
 pub struct SkillStore {
     conn: Mutex<Connection>,
+    /// Skills to forget whose delete has not gone through yet. Never replayed.
+    unforgotten: Mutex<BTreeSet<i64>>,
 }
 
 impl SkillStore {
     /// Opens (or creates) the database at `path`.
     pub fn open(path: &Path) -> Result<Self, SkillError> {
         let conn = Connection::open(path)?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS skills(
                 id INTEGER PRIMARY KEY,
@@ -120,11 +162,40 @@ impl SkillStore {
         )?;
         Ok(Self {
             conn: Mutex::new(conn),
+            unforgotten: Mutex::default(),
         })
+    }
+
+    /// How long a call waits on another process's lock before it fails (2 s from `open`).
+    pub fn set_busy_timeout(&self, timeout: Duration) -> Result<(), SkillError> {
+        self.conn().busy_timeout(timeout)?;
+        Ok(())
     }
 
     fn conn(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn unforgotten(&self) -> MutexGuard<'_, BTreeSet<i64>> {
+        self.unforgotten.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The connection, after another try at every forget that failed before.
+    fn ready(&self) -> MutexGuard<'_, Connection> {
+        let conn = self.conn();
+        let mut pending = self.unforgotten();
+        if !pending.is_empty() {
+            pending.retain(|id| {
+                conn.execute("DELETE FROM skills WHERE id = ?1", params![id])
+                    .is_err()
+            });
+        }
+        conn
+    }
+
+    /// Whether a skill's forget has not gone through yet (it must not be replayed).
+    pub fn is_unforgotten(&self, id: i64) -> bool {
+        self.unforgotten().contains(&id)
     }
 
     /// Stores the steps of a fully checked request, replacing any skill with the same app,
@@ -138,7 +209,7 @@ impl SkillStore {
     ) -> Result<i64, SkillError> {
         let steps = serde_json::to_string(steps)?;
         let intent = intent_key(intent);
-        let conn = self.conn();
+        let conn = self.ready();
         conn.execute(
             "DELETE FROM skills WHERE app = ?1 AND intent = ?2 AND fingerprint = ?3",
             params![app, intent, fingerprint as i64],
@@ -151,10 +222,15 @@ impl SkillStore {
         Ok(conn.last_insert_rowid())
     }
 
-    /// The skill for this app, intent and starting screen. A read error is no skill.
-    pub fn find(&self, app: &str, intent: &str, fingerprint: u64) -> Option<Skill> {
+    /// The skill for this app, intent and starting screen.
+    pub fn find(
+        &self,
+        app: &str,
+        intent: &str,
+        fingerprint: u64,
+    ) -> Result<Option<Skill>, SkillError> {
         let row = self
-            .conn()
+            .ready()
             .query_row(
                 "SELECT id, app, intent, fingerprint, steps, uses, last_used FROM skills
                  WHERE app = ?1 AND intent = ?2 AND fingerprint = ?3
@@ -172,49 +248,63 @@ impl SkillStore {
                     ))
                 },
             )
-            .optional()
-            .ok()??;
-        let (id, app, intent, fp, steps, uses, last_used) = row;
-        Some(Skill {
+            .optional()?;
+        let Some((id, app, intent, fp, steps, uses, last_used)) = row else {
+            return Ok(None);
+        };
+        if self.is_unforgotten(id) {
+            return Ok(None);
+        }
+        Ok(Some(Skill {
             id,
             app,
             intent,
             fingerprint: fp as u64,
-            steps: serde_json::from_str(&steps).ok()?,
+            steps: serde_json::from_str(&steps)?,
             uses: u32::try_from(uses).unwrap_or(u32::MAX),
             last_used: last_used as u64,
-        })
+        }))
     }
 
     /// Whether any skill exists for this app and intent, whatever the screen: a cheap test
     /// before the pilot takes a snapshot to fingerprint.
-    pub fn has(&self, app: &str, intent: &str) -> bool {
-        self.conn()
-            .query_row(
-                "SELECT 1 FROM skills WHERE app = ?1 AND intent = ?2 LIMIT 1",
-                params![app, intent_key(intent)],
-                |_| Ok(()),
-            )
-            .optional()
-            .ok()
-            .flatten()
-            .is_some()
+    pub fn has(&self, app: &str, intent: &str) -> Result<bool, SkillError> {
+        let conn = self.ready();
+        let mut stmt = conn.prepare("SELECT id FROM skills WHERE app = ?1 AND intent = ?2")?;
+        let ids = stmt.query_map(params![app, intent_key(intent)], |r| r.get::<_, i64>(0))?;
+        for id in ids {
+            if !self.is_unforgotten(id?) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// One more full replay.
     pub fn touch(&self, id: i64) -> Result<(), SkillError> {
-        self.conn().execute(
+        self.ready().execute(
             "UPDATE skills SET uses = uses + 1, last_used = ?2 WHERE id = ?1",
             params![id, now_ns() as i64],
         )?;
         Ok(())
     }
 
-    /// Drops a skill (its task was rolled back).
+    /// Drops a skill (its task was rolled back). When the delete fails, the skill is still
+    /// never replayed: it is kept aside and the delete tried again on the next call.
     pub fn forget(&self, id: i64) -> Result<(), SkillError> {
-        self.conn()
-            .execute("DELETE FROM skills WHERE id = ?1", params![id])?;
-        Ok(())
+        let res = self
+            .ready()
+            .execute("DELETE FROM skills WHERE id = ?1", params![id]);
+        match res {
+            Ok(_) => {
+                self.unforgotten().remove(&id);
+                Ok(())
+            }
+            Err(e) => {
+                self.unforgotten().insert(id);
+                Err(e.into())
+            }
+        }
     }
 }
 

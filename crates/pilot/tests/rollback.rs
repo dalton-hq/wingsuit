@@ -25,14 +25,17 @@ fn type_intent(text: &str, words: &str) -> Intent {
     }
 }
 
+/// The agent changed `label` from `before` to the value the fixture holds now.
 fn value_change(label: &str, before: &str) -> UndoEntry {
     let e = element(label);
     UndoEntry {
         win: MAIL,
+        bundle_id: "com.apple.mail".into(),
         kind: UndoKind::ValueChange {
             target: ElementRef::from_element(MAIL, &e),
             sel: Selector::of(&e),
             before: before.into(),
+            after: e.value.clone().unwrap_or_default(),
         },
     }
 }
@@ -84,7 +87,8 @@ async fn typed_steps_restored_newest_first_with_set_value() {
         report,
         RollbackReport {
             undone: 2,
-            not_undone: vec![],
+            restored: vec!["Subject".into(), "Body".into()],
+            ..RollbackReport::default()
         }
     );
     assert_eq!(
@@ -153,6 +157,7 @@ async fn irreversible_reported_not_hidden() {
     log.push(value_change("Body", "Hi Dana, "));
     log.push(UndoEntry {
         win: MAIL,
+        bundle_id: "com.apple.mail".into(),
         kind: UndoKind::Irreversible("Send".into()),
     });
     let report = log.rollback(&s.ctx, Scope::Task).await;
@@ -160,7 +165,9 @@ async fn irreversible_reported_not_hidden() {
         report,
         RollbackReport {
             undone: 1,
+            restored: vec!["Body".into()],
             not_undone: vec!["Send".into()],
+            ..RollbackReport::default()
         }
     );
     assert_eq!(
@@ -210,12 +217,11 @@ async fn stale_target_is_refound_by_role_label_and_path() {
     log.push(value_change("Body", "Hi"));
     let report = log.rollback(&s.ctx, Scope::Task).await;
     assert_eq!(report.undone, 1);
+    // The field is read before the restore: the stale element is found again first, and only
+    // the fresh one is written.
     assert_eq!(
         set_values(&s.fake),
-        vec![
-            (token_of("Body"), "Hi".to_string()),
-            ("n:5".to_string(), "Hi".to_string()),
-        ]
+        vec![("n:5".to_string(), "Hi".to_string())]
     );
     assert_eq!(value_of(&s.fake, "Body").as_deref(), Some("Hi"));
 }
@@ -245,11 +251,11 @@ async fn ambiguous_refind_never_guesses() {
     assert_eq!(
         report,
         RollbackReport {
-            undone: 0,
             not_undone: vec!["Body".into()],
+            ..RollbackReport::default()
         }
     );
-    assert_eq!(set_values(&s.fake).len(), 1, "only the stale try");
+    assert!(set_values(&s.fake).is_empty(), "nothing written");
 }
 
 #[tokio::test(start_paused = true)]
@@ -438,5 +444,259 @@ async fn roll_back_covers_the_whole_last_request_only() {
         value_of(&p.fake, "Body").as_deref(),
         Some("Hi Dana, see you"),
         "an earlier request is not part of this task"
+    );
+}
+
+// ---------------------------------------------------------------- fix round 1
+
+/// Important 3a: a field whose value could not be read before the agent typed is never
+/// "restored" to a guess (the empty string): it is reported instead.
+#[tokio::test(start_paused = true)]
+async fn an_unread_before_value_is_never_guessed() {
+    let fake = std::sync::Arc::new(wingsuit_hands::fake::FakeDriver::default());
+    let mut m = mail();
+    m.elements[5].value = None;
+    fake.add_window(m);
+    let s = step_harness(fake, false, picker(&rules()), PilotConfig::default());
+    let out = run_step(
+        &s.ctx,
+        &mail_win(),
+        &type_intent("write in the body that see you", "see you"),
+    )
+    .await;
+    assert!(matches!(out, StepOutcome::Done { .. }), "{out:?}");
+    let report = s.ctx.undo.lock().await.rollback(&s.ctx, Scope::Task).await;
+    assert_eq!(report.not_undone, vec!["Body".to_string()]);
+    assert!(set_values(&s.fake).is_empty());
+    assert_eq!(value_of(&s.fake, "Body").as_deref(), Some("see you"));
+}
+
+/// Important 3c: the user changed the field after the agent's step. Undo never overwrites
+/// their edit: it reports the field instead.
+#[tokio::test(start_paused = true)]
+async fn a_field_the_user_changed_since_is_not_restored() {
+    let s = step_harness(
+        mail_driver(),
+        false,
+        picker(&rules()),
+        PilotConfig::default(),
+    );
+    run_step(
+        &s.ctx,
+        &mail_win(),
+        &type_intent("write in the body that see you", "see you"),
+    )
+    .await;
+    let mut now = s.fake.snapshot_of(MAIL).unwrap();
+    now.elements[5].value = Some("Hi Dana, see you tomorrow".into());
+    s.fake.add_window(now);
+    let report = s.ctx.undo.lock().await.rollback(&s.ctx, Scope::Task).await;
+    assert_eq!(report.not_undone, vec!["Body".to_string()]);
+    assert!(set_values(&s.fake).is_empty());
+    assert_eq!(
+        value_of(&s.fake, "Body").as_deref(),
+        Some("Hi Dana, see you tomorrow")
+    );
+}
+
+/// Important 3b: a voice edit records the field's value read before its deletes, never one
+/// rebuilt from the buffer (which assumes the caret is at the end).
+#[tokio::test(start_paused = true)]
+async fn a_voice_edit_restores_the_value_read_before_its_deletes() {
+    let p = pilot_harness(
+        mail_driver(),
+        false,
+        picker(&[rule("write", "Body", "type")]),
+        PilotConfig::default(),
+        None,
+    );
+    type_in(&p, "write that see you").await;
+    idle(&p).await;
+    // The fake's deletes change nothing, so the value before the typing is still the value
+    // before the deletes; a rebuilt one would have "you" twice.
+    type_in(&p, "change you to soon").await;
+    idle(&p).await;
+    assert_eq!(pressed(&p.fake).len(), 3, "three deletes");
+    type_in(&p, "undo that").await;
+    idle(&p).await;
+    assert_eq!(
+        set_values(&p.fake),
+        vec![(token_of("Body"), "Hi Dana, see you".to_string())]
+    );
+}
+
+/// Important 4: undo in a dry run (here a task's own `dry_run`) writes nothing and says what
+/// it would restore.
+#[tokio::test(start_paused = true)]
+async fn undo_in_a_dry_run_task_restores_nothing() {
+    let p = pilot_harness(
+        mail_driver(),
+        false,
+        picker(&[rule("write", "Body", "type")]),
+        PilotConfig::default(),
+        None,
+    );
+    type_in(&p, "write that see you").await;
+    idle(&p).await;
+    let before = p.fake.calls().len();
+    type_task(&p, "t1", "undo that", Some(true)).await;
+    idle(&p).await;
+    assert!(set_values(&p.fake).is_empty());
+    assert_eq!(p.fake.calls().len(), before, "no driver call at all");
+    assert_eq!(
+        value_of(&p.fake, "Body").as_deref(),
+        Some("Hi Dana, see you")
+    );
+    assert!(
+        task_outcomes(&p, "t1").iter().any(|(_, o)| matches!(
+            o,
+            StepOutcome::WouldDo { label, .. } if label == "Body"
+        )),
+        "{:?}",
+        task_outcomes(&p, "t1")
+    );
+    // Nothing was undone, so it is all still there to undo for real.
+    type_in(&p, "undo that").await;
+    idle(&p).await;
+    assert_eq!(value_of(&p.fake, "Body").as_deref(), Some("Hi Dana, "));
+}
+
+/// Important 5: in Always mode an overheard "undo that" asks "for me?" first; ignored, it
+/// restores nothing.
+#[tokio::test(start_paused = true)]
+async fn an_ignored_undo_in_always_mode_restores_nothing() {
+    let p = pilot_harness(
+        mail_driver(),
+        false,
+        picker_tuned(
+            &[rule("write", "Body", "type")],
+            Tune {
+                for_me: 0.1,
+                ..Tune::default()
+            },
+        ),
+        PilotConfig {
+            listen_mode: wingsuit_pilot::config::ListenMode::Always,
+            ..PilotConfig::default()
+        },
+        None,
+    );
+    // Typed input skips the gate.
+    type_in(&p, "write that see you").await;
+    idle(&p).await;
+    let asked = p.decider.requests().len();
+    say(&p, 7, "undo that").await;
+    idle(&p).await;
+    assert!(set_values(&p.fake).is_empty());
+    assert_eq!(
+        value_of(&p.fake, "Body").as_deref(),
+        Some("Hi Dana, see you")
+    );
+    assert!(
+        p.decider.requests()[asked..]
+            .iter()
+            .any(|r| r.questions.contains_key("for_me")),
+        "asked whether it was for us"
+    );
+}
+
+/// Minor 1: undo reports to its task, so `wingsuit do` and MCP see what it did.
+#[tokio::test(start_paused = true)]
+async fn undo_reports_to_its_task() {
+    let fake = mail_driver();
+    fake.on_click(&token_of("Reply"), |s| {
+        s.info.title = "Re: Re: Thursday".into()
+    });
+    let p = pilot_harness(
+        fake,
+        false,
+        picker(&[
+            rule("reply", "Reply", "click"),
+            rule("write", "Body", "type"),
+        ]),
+        PilotConfig::default(),
+        None,
+    );
+    type_in(&p, "click reply then write that see you").await;
+    idle(&p).await;
+    type_task(&p, "t2", "undo everything", None).await;
+    idle(&p).await;
+    let outs = task_outcomes(&p, "t2");
+    assert!(
+        outs.iter().any(|(_, o)| matches!(
+            o,
+            StepOutcome::Done { label, .. } if label == "Body"
+        )),
+        "{outs:?}"
+    );
+    assert!(
+        outs.iter()
+            .any(|(_, o)| *o == StepOutcome::Failed("Couldn't undo: Reply".into())),
+        "{outs:?}"
+    );
+}
+
+/// Minor 3: an entry in an app now on the blackout list gets no driver call of any kind.
+#[tokio::test(start_paused = true)]
+async fn a_blacked_out_entry_gets_no_driver_call() {
+    let s = step_harness(
+        mail_driver(),
+        false,
+        picker(&rules()),
+        PilotConfig {
+            blackout: vec!["com.apple.mail".into()],
+            ..PilotConfig::default()
+        },
+    );
+    let mut log = UndoLog::default();
+    log.push(value_change("Body", "Hi"));
+    let report = log.rollback(&s.ctx, Scope::Task).await;
+    assert_eq!(report.not_undone, vec!["Body".to_string()]);
+    assert!(s.fake.calls().is_empty(), "{:?}", s.fake.calls());
+    assert!(cursors(&s.ui).is_empty());
+}
+
+/// Minor 4: a restore on a re-found element shows the cursor there and glides before it lands.
+#[tokio::test(start_paused = true)]
+async fn a_refound_restore_glides_first() {
+    let fake = mail_driver();
+    let s = step_harness(
+        fake.clone(),
+        false,
+        picker(&rules()),
+        PilotConfig::default(),
+    );
+    // Re-rendered and moved: new tokens, Body 40 points lower.
+    let mut now = mail();
+    for e in &mut now.elements {
+        e.token = format!("n:{}", e.idx);
+    }
+    now.elements[5].frame.y += 40.0;
+    let fresh = now.elements[5].frame.center();
+    fake.add_window(now);
+    let mut log = UndoLog::default();
+    log.push(value_change("Body", "Hi"));
+    let report = log.rollback(&s.ctx, Scope::Task).await;
+    assert_eq!(report.undone, 1);
+    let at: Vec<(f64, f64)> = cursors(&s.ui)
+        .into_iter()
+        .map(|m| match m {
+            Mark::GhostCursor { x, y, .. } => (x, y),
+            _ => unreachable!(),
+        })
+        .collect();
+    assert_eq!(at, vec![fresh], "one cursor, at the re-found field");
+    let calls = s.fake.calls();
+    let times = s.fake.call_times();
+    let set = calls
+        .iter()
+        .position(|c| c.method() == "set_value")
+        .unwrap();
+    let read = calls.iter().position(|c| c.method() == "snapshot").unwrap();
+    assert!(read < set);
+    assert!(
+        times[set] - times[read] >= ms(180),
+        "glided {:?}",
+        times[set] - times[read]
     );
 }

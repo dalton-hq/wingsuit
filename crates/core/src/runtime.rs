@@ -287,10 +287,10 @@ impl Runtime {
             },
         };
 
-        // `paths::skills_db`, in this run's home. A database that will not open costs the
+        // The skills database in this run's home. A database that will not open costs the
         // skills, never the run.
         let skills = if persistent {
-            match SkillStore::open(&home.join("skills.db")) {
+            match SkillStore::open(&paths::skills_db_in(&home)) {
                 Ok(store) => Some(Arc::new(store)),
                 Err(e) => {
                     tracing::warn!("skills unavailable: {e}");

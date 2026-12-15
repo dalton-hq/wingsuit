@@ -12,7 +12,8 @@ pub enum Phase {
     EndOfTurn,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ActionClass {
     /// Reversible and non-destructive: open, focus, scroll, put the caret somewhere.
     Safe,

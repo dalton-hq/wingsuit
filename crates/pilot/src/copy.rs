@@ -146,6 +146,17 @@ pub fn couldnt_undo(label: &str) -> String {
     format!("Couldn't undo: {label}")
 }
 
+/// A risky or confirmed step whose check could not tell whether it landed. It is never tried
+/// again on its own.
+pub fn cant_tell(label: &str) -> String {
+    format!("I can't tell if {label} went through. Check it before trying again.")
+}
+
+/// A panel line for what a dry-run undo would put back.
+pub fn would_undo(label: &str) -> String {
+    format!("Would undo: {label}")
+}
+
 pub fn blackout(app: &str) -> String {
     format!("I don't look at {app}. It's on your Never look at list.")
 }

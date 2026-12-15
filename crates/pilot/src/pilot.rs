@@ -52,10 +52,14 @@ use crate::gate::PauseGate;
 use crate::lease::LeaseTable;
 use crate::plan::{self, TaskSpec, command_key, shortcut_for};
 use crate::rollback::{Scope, UndoEntry, UndoKind, UndoLog, undo_scope};
-use crate::skills::{Selector, Skill, SkillStep, SkillStore, app_key, fingerprint};
+use crate::skills::{
+    SKILLS_ERROR, Selector, Skill, SkillError, SkillStep, SkillStore, app_key, fingerprint,
+};
 use crate::spans::{Span, SpanLabel, segment};
 use crate::status::{AgentStatus, PilotStatus, TASK_HISTORY, TaskRecord};
-use crate::step::{Intent, StepOutcome, Stepped, glide_ms, replay_step, run_step_detailed};
+use crate::step::{
+    Intent, MODELS_UP, StepOutcome, Stepped, glide_ms, replay_step, run_step_detailed,
+};
 use crate::ui::{MarkIds, UiOut, bar_acting, bar_idle, bar_listening, bar_thinking, bar_waiting};
 
 /// The one agent until many agents arrive (Task 38).
@@ -1222,6 +1226,7 @@ impl Controller {
             utterance,
             text,
             task: id.clone(),
+            cant_tell: Mutex::new(None),
         };
         self.launch(
             Kind::Turn,
@@ -1347,6 +1352,8 @@ struct Turn {
     gated: bool,
     /// The tagged task this turn runs.
     task: Option<String>,
+    /// A risky step's "can't tell" text: the bar keeps it when the request ends.
+    cant_tell: Mutex<Option<String>>,
 }
 
 /// One item of a request, in the order said.
@@ -1378,8 +1385,12 @@ impl Turn {
             self.shared.task_running(task);
         }
         // Rollback phrases: caught here, before anything is planned, routed or decided. They
-        // never become a ⌘Z.
+        // never become a ⌘Z. In Always mode they are asked "for me?" first, like any words: an
+        // overheard "undo that" never rewrites a field.
         if let Some(scope) = undo_scope(&self.text) {
+            if self.gated && !self.for_me().await {
+                return;
+            }
             self.undo(scope).await;
             return;
         }
@@ -1559,13 +1570,18 @@ impl Turn {
             return None;
         }
         let app = app_key(&win);
-        if !store.has(&app, &self.text) || self.cancel().is_cancelled() {
+        let has = store
+            .has(&app, &self.text)
+            .unwrap_or_else(|e| self.skills_error("has", &e, false));
+        if !has || self.cancel().is_cancelled() {
             return None;
         }
         let snap = snapshot(&self.shared, &self.ctx, win.win, self.utterance)
             .await
             .ok()?;
-        let skill = store.find(&app, &self.text, fingerprint(&snap))?;
+        let skill = store
+            .find(&app, &self.text, fingerprint(&snap))
+            .unwrap_or_else(|e| self.skills_error("find", &e, None))?;
         (skill.steps.len() == work.len()).then_some(skill)
     }
 
@@ -1592,15 +1608,19 @@ impl Turn {
             return;
         }
         let id = match replay {
-            Some(skill) if steps.iter().all(|l| l.replayed) => {
-                store.touch(skill.id).ok().map(|()| skill.id)
-            }
+            Some(skill) if steps.iter().all(|l| l.replayed) => match store.touch(skill.id) {
+                Ok(()) => Some(skill.id),
+                Err(e) => self.skills_error("touch", &e, None),
+            },
             _ => {
                 let Some(fp) = steps[0].fingerprint else {
                     return;
                 };
                 let recorded: Vec<SkillStep> = steps.iter().map(|l| l.step.clone()).collect();
-                store.record(app, &self.text, fp, &recorded).ok()
+                store
+                    .record(app, &self.text, fp, &recorded)
+                    .map(Some)
+                    .unwrap_or_else(|e| self.skills_error("record", &e, None))
             }
         };
         if let Some(id) = id {
@@ -1608,8 +1628,52 @@ impl Turn {
         }
     }
 
+    /// A skills-database error: traced (never silent), and `fallback` goes on in its place.
+    fn skills_error<T>(&self, op: &str, e: &SkillError, fallback: T) -> T {
+        self.shared.tracer.mark(
+            SKILLS_ERROR,
+            Some(self.utterance),
+            Some(AGENT),
+            json!({"op": op, "error": e.to_string()}),
+        );
+        fallback
+    }
+
+    /// Always mode: were these words for us? Ignored, uncertain or stopped is no. A picker
+    /// that does not answer says so on the bar.
+    async fn for_me(&self) -> bool {
+        let windows = match list_windows(&self.shared, self.cancel()).await {
+            Ok(w) => w,
+            Err(None) => return false,
+            Err(Some(_)) => Vec::new(),
+        };
+        match quick(
+            &self.shared,
+            &self.cfg,
+            self.cancel(),
+            self.utterance,
+            &self.text,
+            &windows,
+        )
+        .await
+        {
+            Ok(q) if !ignored(&q) => true,
+            Ok(_) => {
+                self.ui.send(CoreMsg::Bar(rest_bar(&self.cfg)));
+                false
+            }
+            Err(None) => false,
+            Err(Some(_)) => {
+                let text = copy::missing(&self.cfg.picker_name, MODELS_UP);
+                self.ui.send(CoreMsg::Bar(bar_waiting(AGENT, &text)));
+                false
+            }
+        }
+    }
+
     /// "undo that", "undo everything", "roll back": puts back what the agent changed, newest
-    /// first, and lists what it could not.
+    /// first, and lists what it could not, on the panel and in the request's (and task's)
+    /// outcomes. In a dry run it only says what it would put back.
     async fn undo(&self, scope: Scope) {
         let line = self.shared.push_line(&self.text, StepStatus::Active);
         self.ui.set_line(Some(line));
@@ -1620,25 +1684,62 @@ impl Turn {
             let task = log.last_task();
             (log.rollback(&self.ctx, scope).await, task)
         };
-        // A task that was rolled back is not a skill.
-        if let (Some(task), Some(store)) = (task, self.shared.skills.as_ref()) {
-            let mut recorded = lock(&self.shared.recorded);
-            if let Some((t, id)) = *recorded
-                && t == task
-            {
-                let _ = store.forget(id);
-                *recorded = None;
+        // A task that was rolled back is not a skill (a dry run rolled nothing back).
+        if !self.cfg.dry_run
+            && let (Some(task), Some(store)) = (task, self.shared.skills.as_ref())
+        {
+            let forget = {
+                let mut recorded = lock(&self.shared.recorded);
+                match *recorded {
+                    Some((t, id)) if t == task => {
+                        *recorded = None;
+                        Some(id)
+                    }
+                    _ => None,
+                }
+            };
+            // A failed forget is kept aside by the store: that skill is never replayed.
+            if let Some(Err(e)) = forget.map(|id| store.forget(id)) {
+                self.skills_error("forget", &e, ());
             }
         }
         self.ui.set_line(None);
+        let task_id = self.task.as_deref();
+        for label in &report.restored {
+            let out = StepOutcome::Done {
+                action: ActionKind::Type,
+                label: label.clone(),
+                n: 0,
+                changed: true,
+            };
+            self.shared.push_outcome(task_id, &self.text, &out);
+        }
+        for label in &report.would_undo {
+            let out = StepOutcome::WouldDo {
+                action: ActionKind::Type,
+                label: label.clone(),
+                n: 0,
+            };
+            self.shared.push_outcome(task_id, &self.text, &out);
+        }
+        for label in &report.not_undone {
+            let out = StepOutcome::Failed(copy::couldnt_undo(label));
+            self.shared.push_outcome(task_id, &self.text, &out);
+        }
         if self.cancel().is_cancelled() {
             return;
+        }
+        for label in &report.would_undo {
+            self.shared
+                .push_line(&copy::would_undo(label), StepStatus::Done);
         }
         for label in &report.not_undone {
             self.shared
                 .push_line(&copy::couldnt_undo(label), StepStatus::Failed);
         }
-        if report.undone == 0 && report.not_undone.is_empty() {
+        if report.undone == 0 && report.not_undone.is_empty() && report.would_undo.is_empty() {
+            let out = StepOutcome::Failed(copy::NOTHING_TO_UNDO.to_string());
+            self.shared.push_outcome(task_id, &self.text, &out);
             self.shared.set_line(line, StepStatus::Failed, None, None);
             self.shared.agent_state(AgentState::Waiting);
             self.ui
@@ -1657,7 +1758,12 @@ impl Turn {
         match last {
             None | Some(StepOutcome::Done { .. } | StepOutcome::WouldDo { .. }) => {
                 self.shared.agent_state(AgentState::Done);
-                self.ui.send(CoreMsg::Bar(rest_bar(&self.cfg)));
+                // A risky step that may or may not have landed: the bar keeps saying so.
+                let bar = match lock(&self.cant_tell).take() {
+                    Some(text) => bar_waiting(AGENT, &text),
+                    None => rest_bar(&self.cfg),
+                };
+                self.ui.send(CoreMsg::Bar(bar));
             }
             Some(StepOutcome::Failed(text)) => {
                 self.shared.agent_state(AgentState::Failed);
@@ -1746,6 +1852,9 @@ impl Turn {
             None => run_step_detailed(&self.ctx, &win, &intent).await,
         };
         let learned = Learned::of(&stepped, &win, spec, &self.cfg);
+        if let Some(text) = &stepped.cant_tell {
+            *lock(&self.cant_tell) = Some(text.clone());
+        }
         let out = stepped.out;
         // 6. A step that waited mid-sentence asks now: `run_step` at the end of the turn puts
         // up the badges itself, so a `Deferred` here only marks the line as a question.
@@ -1834,19 +1943,26 @@ impl Turn {
             return StepOutcome::Blocked(text);
         }
         let (back, typed) = keystrokes(&last.text, after);
-        let span = self.action_span(&last.label).attr("deletes", json!(back));
-        // What the deletes take off the end of the field, for rollback.
-        let deleted: String = {
-            let keep = last.text.chars().count().saturating_sub(back);
-            last.text.chars().skip(keep).collect()
+        // For rollback, the field's value as read before the deletes: never rebuilt from the
+        // buffer (the caret need not be at the end). `Some(None)`: it could not be read.
+        let before = if back > 0 && !typed.is_empty() {
+            let read = snapshot(&self.shared, &self.ctx, last.win.win, self.utterance).await;
+            Some(
+                read.ok()
+                    .and_then(|snap| find_field(&snap, &last.label).and_then(|f| f.value.clone())),
+            )
+        } else {
+            None
         };
+        let span = self.action_span(&last.label).attr("deletes", json!(back));
         let keyed = self
-            .keys(&last.win, &last.label, back, &deleted, &typed, false)
+            .keys(&last.win, &last.label, back, before, &typed, false)
             .await;
         if typed.is_empty() && keyed.deletes > 0 {
             // Only keys went out: nothing recorded the field's value, so it cannot be put back.
             self.ctx.undo.lock().await.push(UndoEntry {
                 win: last.win.win,
+                bundle_id: last.win.bundle_id.clone(),
                 kind: UndoKind::Irreversible(last.label.clone()),
             });
         }
@@ -1887,7 +2003,7 @@ impl Turn {
             StepOutcome::Blocked(text)
         } else {
             let span = self.action_span(label);
-            let keyed = self.keys(win, label, 0, "", words, true).await;
+            let keyed = self.keys(win, label, 0, None, words, true).await;
             end_span(span, &keyed);
             keyed.end(label)
         };
@@ -1926,19 +2042,21 @@ impl Turn {
         !self.cancel().is_cancelled()
     }
 
-    /// Sends `back` deletes (taking `deleted` off the end of the field), then types `typed`
-    /// into the field labelled `label`: one driver call each. Before every call Stop and the
-    /// pause gate get their say, so a stop lands between two keys, and a key the app did not
-    /// take ends the run. With `show`, the ghost cursor is drawn at the field and glides before
-    /// the words go in, like any step's action. Typed words are logged for rollback with the
-    /// field's value from before the keys.
+    /// Sends `back` deletes, then types `typed` into the field labelled `label`: one driver
+    /// call each. Before every call Stop and the pause gate get their say, so a stop lands
+    /// between two keys, and a key the app did not take ends the run. With `show`, the ghost
+    /// cursor is drawn at the field and glides before the words go in, like any step's action.
+    /// Typed words are logged for rollback with the field's value from before the keys
+    /// (`before`, when the caller read it before its deletes; otherwise read here) and the value
+    /// they left, both as read. A value that could not be read is logged as something that
+    /// cannot be undone.
     #[allow(clippy::too_many_arguments)]
     async fn keys(
         &self,
         win: &WindowInfo,
         label: &str,
         back: usize,
-        deleted: &str,
+        before: Option<Option<String>>,
         typed: &str,
         show: bool,
     ) -> Keyed {
@@ -1977,7 +2095,7 @@ impl Turn {
         let field = match snapshot(&self.shared, &self.ctx, win.win, self.utterance).await {
             Ok(snap) => find_field(&snap, label)
                 .map(|f| {
-                    let was = format!("{}{deleted}", f.value.as_deref().unwrap_or(""));
+                    let was = before.unwrap_or_else(|| f.value.clone());
                     (
                         ElementRef::from_element(snap.info.win, f),
                         f.frame,
@@ -2030,13 +2148,30 @@ impl Turn {
         match d.type_text(s, &field, typed).await {
             Ok(o) if o.ok => {
                 keyed.typed = true;
+                // What the words left in the field, read back (after the commit point: a read).
+                let now = snapshot(&self.shared, &self.ctx, win.win, self.utterance)
+                    .await
+                    .ok()
+                    .and_then(|snap| {
+                        snap.elements
+                            .iter()
+                            .find(|e| e.token == field.token)
+                            .or_else(|| sel.find_unique(&snap))
+                            .and_then(|e| e.value.clone())
+                    });
+                let kind = match (was, now) {
+                    (Some(before), Some(after)) => UndoKind::ValueChange {
+                        target: field.clone(),
+                        sel,
+                        before,
+                        after,
+                    },
+                    _ => UndoKind::Irreversible(label.to_string()),
+                };
                 self.ctx.undo.lock().await.push(UndoEntry {
                     win: field.win,
-                    kind: UndoKind::ValueChange {
-                        target: field,
-                        sel,
-                        before: was,
-                    },
+                    bundle_id: win.bundle_id.clone(),
+                    kind,
                 });
             }
             Ok(_) => {
@@ -2150,9 +2285,9 @@ impl Learned {
                 role: sel.role,
                 label: sel.label,
                 path: sel.path,
-                text: (*action == ActionKind::Type)
-                    .then(|| spec.dictation.clone())
-                    .flatten(),
+                text: *action == ActionKind::Type && spec.dictation.is_some(),
+                class: stepped.class,
+                confirmed: stepped.confirmed,
             },
             verified: stepped.verified,
             fingerprint: stepped.fingerprint,
