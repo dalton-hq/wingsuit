@@ -81,7 +81,7 @@ func reduce(_ s: inout UIState, _ m: CoreMsg, nowNs: UInt64) {
         s.latency = rows
     case let .consentRequest(text):
         s.consent = text
-    case .speak, .ocrRequest, .sttFinalize, .doctor:
+    case .speak, .ocrRequest, .sttFinalize, .sttEngine, .doctor:
         break  // side effects only; AppController handles them
     }
 }

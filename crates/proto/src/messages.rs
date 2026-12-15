@@ -149,9 +149,24 @@ pub enum CoreMsg {
     /// is the shell's latest number the core saw, for logs only.
     #[serde(rename = "stt.finalize")]
     SttFinalize { utterance: u64, through_ns: u64 },
+    /// Which engine transcribes speech. Sent right after the handshake and whenever it
+    /// changes. The shell runs Apple's transcriber only while this says `apple`; while it says
+    /// `voxtral` the core transcribes the audio itself and ignores the shell's transcripts.
+    #[serde(rename = "stt.engine")]
+    SttEngine { engine: SttEngine },
     /// The doctor's checks, answering a `doctor.request` (the setup window shows them).
     #[serde(rename = "doctor.report")]
     Doctor { checks: Vec<DoctorCheckMsg> },
+}
+
+/// A speech-to-text engine (`stt.engine`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SttEngine {
+    /// Apple's transcriber, in the shell.
+    Apple,
+    /// Voxtral Realtime, in the core.
+    Voxtral,
 }
 
 /// One doctor check. `id` is stable (`cua_driver`, `cua_permissions`, `picker`, ...); `name`

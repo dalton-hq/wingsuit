@@ -88,6 +88,11 @@ func protoTests() {
         let finalize = try ProtoCoding.decode(
             CoreMsg.self, from: Data(contentsOf: fixturesDir.appendingPathComponent("core/stt.finalize.json")))
         expectEqual(finalize, .sttFinalize(utterance: 7, throughNs: 58_412_000_000))
+        let engine = try ProtoCoding.decode(
+            CoreMsg.self, from: Data(contentsOf: fixturesDir.appendingPathComponent("core/stt.engine.json")))
+        expectEqual(engine, .sttEngine(engine: .voxtral))
+        let apple = jsonDict(try ProtoCoding.encode(CoreMsg.sttEngine(engine: .apple)))
+        expect(apple == ["type": "stt.engine", "engine": "apple"] as NSDictionary, "\(String(describing: apple))")
         let badges = try ProtoCoding.decode(
             CoreMsg.self, from: Data(contentsOf: fixturesDir.appendingPathComponent("core/overlay.draw-badges.json")))
         guard case let .overlayDraw(_, .badges(badgesAgent, _, _, _, _), _) = badges else {
@@ -142,6 +147,7 @@ func protoTests() {
             "BarButton": enumRoundtrip(BarButton.self),
             "AgentState": enumRoundtrip(AgentState.self),
             "StepStatus": enumRoundtrip(StepStatus.self),
+            "SttEngine": enumRoundtrip(SttEngine.self),
         ]
         expectEqual(Set(enums.keys), Set(checks.keys))
         for (name, values) in enums.sorted(by: { $0.key < $1.key }) {

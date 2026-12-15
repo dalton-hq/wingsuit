@@ -83,6 +83,33 @@ struct TranscriptAssembler {
     }
 }
 
+/// Which engine transcribes, as the core's `stt.engine` says, and when Apple's transcriber starts or
+/// stops. Pure. Nothing runs until the core has said: with Voxtral the core transcribes the audio
+/// itself, so Apple's transcriber would only cost memory and CPU.
+struct SttSwitch: Equatable {
+    enum Effect: Equatable {
+        /// Warm Apple's transcriber and feed it the mic.
+        case start
+        /// Stop feeding it and let it go cold.
+        case stop
+    }
+
+    /// nil until the core says.
+    private(set) var engine: SttEngine?
+
+    var appleActive: Bool { engine == .apple }
+
+    mutating func set(_ next: SttEngine) -> Effect? {
+        let was = appleActive
+        engine = next
+        switch (was, appleActive) {
+        case (false, true): return .start
+        case (true, false): return .stop
+        default: return nil
+        }
+    }
+}
+
 /// Where captured audio sits on the analyzer's timeline. Pure.
 ///
 /// The analyzer's timeline is the audio fed, back to back, so a mic that was closed for a while leaves
