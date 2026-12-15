@@ -1,0 +1,19 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/v1/systemone",
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 405,
+    "headers": {
+      "allow": "POST",
+      "content-type": "application/json",
+      "x-typesafe-request-id": "160ce6f012014a31a6d22c82387e84d5"
+    },
+    "body": {
+      "detail": "Method Not Allowed"
+    }
+  }
+}

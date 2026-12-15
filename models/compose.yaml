@@ -1,0 +1,43 @@
+# Wingsuit model sidecars that run in Docker.
+#
+#   docker compose -f models/compose.yaml up -d laya      # start (first run downloads ~1.7 GB into ~/.cache/verdict)
+#   curl -s localhost:8081/health                         # {"status":"ok","version":"0.4.0"} once loaded
+#   docker compose -f models/compose.yaml down            # stop
+#
+# laya: convaiinnovations/laya (Apache-2.0, 421M ModernBERT) served by Verdict (github.com/sgyaqing/verdict,
+# Apache-2.0) on POST /v1/systemone. The package is the ONNX fp32 export at huggingface.co/verdict-models/laya
+# (the same repo as odecide-models/laya and decm-models/laya, which redirect to pehuen-models/laya).
+# Verdict only publishes linux/amd64 images, so on Apple Silicon this runs under Rosetta
+# (Docker Desktop > Settings > General > "Use Rosetta for x86_64/amd64 emulation" must be on).
+# The image has no curl/wget, so there is no container healthcheck: poll GET /health from the host.
+#
+# Measured on the 16 GB M2 Pro (docs/reference/systemone.md, section 5.2):
+#   - loading the graph takes 5 s
+#   - memory is 2.8-3.8 GiB
+#   - under Rosetta, one question takes 5-8 s and a 5-question bundle 20-32 s
+# That is far over the 500 ms conversation budget, so keep this service opt-in.
+# Native `laya-serve` on MPS answers in about 90 ms (section 2.3 of the same doc).
+name: wingsuit-models
+
+services:
+  laya:
+    image: sgyaqing/verdict:0.4.0-cpu
+    platform: linux/amd64
+    command:
+      - serve
+      - verdict-models/laya
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - --served-model-name
+      - laya
+    ports:
+      - "127.0.0.1:8081:8080"
+    volumes:
+      - type: bind
+        source: ${HOME}/.cache/verdict
+        target: /root/.cache/verdict
+        bind:
+          create_host_path: true
+    restart: "no"

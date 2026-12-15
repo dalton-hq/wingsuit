@@ -1,0 +1,29 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/v1/systemone",
+    "headers": {
+      "authorization": "Bearer wrong"
+    },
+    "body": {
+      "state": "hi",
+      "questions": {
+        "for_me": {
+          "type": "noul",
+          "instructions": "Is this addressed to the assistant?"
+        }
+      }
+    }
+  },
+  "response": {
+    "status": 401,
+    "headers": {
+      "www-authenticate": "Bearer",
+      "content-type": "application/json",
+      "x-typesafe-request-id": "431db317cbf74a9c9db09509e1021de2"
+    },
+    "body": {
+      "detail": "missing or invalid API key; send Authorization: Bearer <KEV_API_KEY>"
+    }
+  }
+}

@@ -1,0 +1,35 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/v1/systemone",
+    "headers": {},
+    "body": {
+      "state": "word × 70000 (elided)",
+      "questions": {
+        "for_me": {
+          "type": "noul",
+          "instructions": "Is this addressed to the assistant?"
+        }
+      }
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "model": "laya",
+      "answers": {
+        "for_me": {
+          "type": "noul",
+          "noul": 0.0493
+        }
+      },
+      "usage": {
+        "input_tokens": 70034,
+        "output_tokens": 0
+      }
+    }
+  }
+}

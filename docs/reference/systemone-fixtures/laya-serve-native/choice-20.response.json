@@ -1,0 +1,44 @@
+{
+  "status": 200,
+  "headers": {
+    "server-timing": "inference;dur=1376.01",
+    "content-type": "application/json"
+  },
+  "body": {
+    "model": "laya-rl-agent",
+    "answers": {
+      "target": {
+        "type": "choice",
+        "choice": "17",
+        "confidence": 0.3094,
+        "probabilities": {
+          "1": 0.1423,
+          "2": 0.0537,
+          "3": 0.1732,
+          "4": 0.0041,
+          "5": 0.0022,
+          "6": 0.0029,
+          "7": 0.0009,
+          "8": 0.0028,
+          "9": 0.0025,
+          "10": 0.0012,
+          "11": 0.184,
+          "12": 0.0415,
+          "13": 0.0472,
+          "14": 0.003,
+          "15": 0.0009,
+          "16": 0.0103,
+          "17": 0.2676,
+          "18": 0.0277,
+          "19": 0.0285,
+          "20": 0.0036
+        }
+      }
+    },
+    "usage": {
+      "input_tokens": 472,
+      "output_tokens": 0
+    }
+  },
+  "client_wall_ms": 1442.7
+}

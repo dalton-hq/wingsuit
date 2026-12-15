@@ -1,0 +1,20 @@
+{
+  "status": 200,
+  "headers": {
+    "content-type": "application/json"
+  },
+  "body": {
+    "model": "laya",
+    "answers": {
+      "for_me": {
+        "type": "noul",
+        "noul": 0.7173
+      }
+    },
+    "usage": {
+      "input_tokens": 340,
+      "output_tokens": 0
+    }
+  },
+  "client_wall_ms": 5017.3
+}

@@ -1,0 +1,46 @@
+{
+  "status": 200,
+  "headers": {
+    "content-type": "application/json",
+    "x-typesafe-request-id": "3e32762c6e42436ab0dcdae274522ea3",
+    "server-timing": "app;dur=198.2"
+  },
+  "body": {
+    "model": "kev-latest",
+    "answers": {
+      "target": {
+        "type": "choice",
+        "choice": "3",
+        "confidence": 0.2494,
+        "probabilities": {
+          "1": 0.0163,
+          "2": 0.0084,
+          "3": 0.2869,
+          "4": 0.0307,
+          "5": 0.0072,
+          "6": 0.0041,
+          "7": 0.0061,
+          "8": 0.0048,
+          "9": 0.0089,
+          "10": 0.0088,
+          "11": 0.0513,
+          "12": 0.0133,
+          "13": 0.0116,
+          "14": 0.0094,
+          "15": 0.0368,
+          "16": 0.2811,
+          "17": 0.1281,
+          "18": 0.038,
+          "19": 0.0184,
+          "20": 0.0297
+        }
+      }
+    },
+    "usage": {
+      "input_tokens": 618,
+      "output_tokens": 260
+    },
+    "latency_ms": 195.0
+  },
+  "client_wall_ms": 198.8
+}

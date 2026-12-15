@@ -1,0 +1,32 @@
+{
+  "state": "App: Mail — window \"Inbox – 12 unread\"\nTime: 18:12:00\nUser said: \"archive the email from Anna\"\nOn-screen elements:\n1. button \"Get Mail\" · toolbar\n2. button \"New Message\" · toolbar\n3. button \"Archive\" · toolbar\n4. button \"Delete\" · toolbar\n5. button \"Junk\" · toolbar\n6. button \"Reply\" · toolbar\n7. button \"Reply All\" · toolbar\n8. button \"Forward\" · toolbar\n9. button \"Flag\" · toolbar\n10. text field \"Search\" · toolbar\n11. row \"Inbox, 12 unread\" · sidebar\n12. row \"Drafts, 2\" · sidebar\n13. row \"Sent\" · sidebar\n14. row \"Junk\" · sidebar\n15. row \"Trash\" · sidebar\n16. row \"Archive\" · sidebar\n17. row \"Anna Chen — Q4 totals draft — 9:41 AM\" · message list\n18. row \"Ben Ortiz — Lunch on Friday? — 9:12 AM\" · message list\n19. row \"GitHub — [wingsuit] PR #42 review requested — 8:55 AM\" · message list\n20. row \"Dana Levi — Invoice 1043 from ACME — Yesterday\" · message list",
+  "model": "english",
+  "questions": {
+    "target": {
+      "type": "choice",
+      "instructions": "Which numbered element should be clicked to do what the user said?",
+      "criteria": {
+        "1": "button \"Get Mail\" · toolbar",
+        "2": "button \"New Message\" · toolbar",
+        "3": "button \"Archive\" · toolbar",
+        "4": "button \"Delete\" · toolbar",
+        "5": "button \"Junk\" · toolbar",
+        "6": "button \"Reply\" · toolbar",
+        "7": "button \"Reply All\" · toolbar",
+        "8": "button \"Forward\" · toolbar",
+        "9": "button \"Flag\" · toolbar",
+        "10": "text field \"Search\" · toolbar",
+        "11": "row \"Inbox, 12 unread\" · sidebar",
+        "12": "row \"Drafts, 2\" · sidebar",
+        "13": "row \"Sent\" · sidebar",
+        "14": "row \"Junk\" · sidebar",
+        "15": "row \"Trash\" · sidebar",
+        "16": "row \"Archive\" · sidebar",
+        "17": "row \"Anna Chen — Q4 totals draft — 9:41 AM\" · message list",
+        "18": "row \"Ben Ortiz — Lunch on Friday? — 9:12 AM\" · message list",
+        "19": "row \"GitHub — [wingsuit] PR #42 review requested — 8:55 AM\" · message list",
+        "20": "row \"Dana Levi — Invoice 1043 from ACME — Yesterday\" · message list"
+      }
+    }
+  }
+}

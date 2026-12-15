@@ -1,0 +1,58 @@
+{
+  "status": 200,
+  "headers": {
+    "content-type": "application/json"
+  },
+  "body": {
+    "model": "laya",
+    "answers": {
+      "for_me": {
+        "type": "noul",
+        "noul": 0.7159
+      },
+      "still_talking": {
+        "type": "noul",
+        "noul": 0.1981
+      },
+      "kind": {
+        "type": "choice",
+        "choice": "command",
+        "probabilities": {
+          "command": 0.7051,
+          "dictation": 0.1091,
+          "question": 0.0917,
+          "chit_chat": 0.094
+        },
+        "confidence": 0.3295
+      },
+      "risk": {
+        "type": "score",
+        "score": 1.9867,
+        "legend": {
+          "0": "harmless, read-only",
+          "1": "easily undone",
+          "2": "changes data but recoverable",
+          "3": "sends, posts or deletes something",
+          "4": "irreversible: payment, purchase or permanent deletion"
+        },
+        "probabilities": {
+          "0": 0.1303,
+          "1": 0.2449,
+          "2": 0.1883,
+          "3": 0.3806,
+          "4": 0.0558
+        },
+        "confidence": 0.097
+      },
+      "names_element": {
+        "type": "noul",
+        "noul": 0.8768
+      }
+    },
+    "usage": {
+      "input_tokens": 1702,
+      "output_tokens": 0
+    }
+  },
+  "client_wall_ms": 20398.5
+}

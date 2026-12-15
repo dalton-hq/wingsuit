@@ -1,0 +1,19 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/v1/models",
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 401,
+    "headers": {
+      "www-authenticate": "Bearer",
+      "content-type": "application/json",
+      "x-typesafe-request-id": "7d2accd723c343ea80a2ad62e0fe533d"
+    },
+    "body": {
+      "detail": "missing or invalid API key; send Authorization: Bearer <KEV_API_KEY>"
+    }
+  }
+}

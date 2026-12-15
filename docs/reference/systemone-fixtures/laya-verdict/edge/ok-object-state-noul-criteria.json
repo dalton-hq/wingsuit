@@ -1,0 +1,53 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/v1/systemone",
+    "headers": {},
+    "body": {
+      "state": {
+        "app": "Mail",
+        "transcript": "archive the email from Anna",
+        "elements": [
+          "3. button \"Archive\" · toolbar",
+          "4. button \"Delete\" · toolbar"
+        ]
+      },
+      "questions": {
+        "for_me": {
+          "type": "noul",
+          "instructions": "Is the user talking to the computer assistant?",
+          "criteria": {
+            "true": "an instruction for the computer",
+            "false": "talk to another person"
+          }
+        },
+        "one_option": {
+          "type": "choice",
+          "instructions": "Which element?",
+          "criteria": {
+            "3": "Archive"
+          }
+        },
+        "one_level": {
+          "type": "score",
+          "instructions": "Risk?",
+          "criteria": [
+            "low"
+          ]
+        }
+      }
+    }
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": {
+        "type": "invalid_request",
+        "message": "question \"one_option\": criteria must name 2..=32 options (got 1)"
+      }
+    }
+  }
+}

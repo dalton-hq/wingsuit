@@ -1,0 +1,38 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/v1/systemone",
+    "headers": {},
+    "body": {
+      "state": "Archive the email from Anna.",
+      "model": "wingsuit-quick",
+      "foo": 1,
+      "questions": {
+        "for_me": {
+          "type": "noul",
+          "instructions": "Is this addressed to the assistant?",
+          "unknown_field": true
+        }
+      }
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "model": "laya",
+      "answers": {
+        "for_me": {
+          "type": "noul",
+          "noul": 0.1089
+        }
+      },
+      "usage": {
+        "input_tokens": 39,
+        "output_tokens": 0
+      }
+    }
+  }
+}

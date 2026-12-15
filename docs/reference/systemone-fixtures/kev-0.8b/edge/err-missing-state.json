@@ -1,0 +1,42 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/v1/systemone",
+    "headers": {},
+    "body": {
+      "questions": {
+        "for_me": {
+          "type": "noul",
+          "instructions": "Is this addressed to the assistant?"
+        }
+      }
+    }
+  },
+  "response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json",
+      "x-typesafe-request-id": "02183d304e024fe3a095b88f0e0349f9"
+    },
+    "body": {
+      "detail": [
+        {
+          "type": "missing",
+          "loc": [
+            "body",
+            "state"
+          ],
+          "msg": "Field required",
+          "input": {
+            "questions": {
+              "for_me": {
+                "type": "noul",
+                "instructions": "Is this addressed to the assistant?"
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

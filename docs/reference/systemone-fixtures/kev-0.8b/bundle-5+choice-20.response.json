@@ -1,0 +1,88 @@
+{
+  "status": 200,
+  "headers": {
+    "content-type": "application/json",
+    "x-typesafe-request-id": "2e4ae071f952489d99f0e20229436eea",
+    "server-timing": "app;dur=642.4"
+  },
+  "body": {
+    "model": "kev-latest",
+    "answers": {
+      "for_me": {
+        "type": "noul",
+        "noul": 0.5024
+      },
+      "still_talking": {
+        "type": "noul",
+        "noul": 0.5295
+      },
+      "kind": {
+        "type": "choice",
+        "choice": "command",
+        "confidence": 0.4978,
+        "probabilities": {
+          "command": 0.6234,
+          "dictation": 0.1447,
+          "question": 0.1068,
+          "chit_chat": 0.1251
+        }
+      },
+      "risk": {
+        "type": "score",
+        "score": 2.261,
+        "legend": {
+          "0": "harmless, read-only",
+          "1": "easily undone",
+          "2": "changes data but recoverable",
+          "3": "sends, posts or deletes something",
+          "4": "irreversible: payment, purchase or permanent deletion"
+        },
+        "probabilities": {
+          "0": 0.1224,
+          "1": 0.2301,
+          "2": 0.2112,
+          "3": 0.1368,
+          "4": 0.2995
+        },
+        "confidence": 0.0
+      },
+      "names_element": {
+        "type": "noul",
+        "noul": 0.6087
+      },
+      "target": {
+        "type": "choice",
+        "choice": "3",
+        "confidence": 0.2619,
+        "probabilities": {
+          "1": 0.015,
+          "2": 0.0072,
+          "3": 0.2988,
+          "4": 0.0273,
+          "5": 0.0065,
+          "6": 0.0037,
+          "7": 0.0058,
+          "8": 0.0045,
+          "9": 0.008,
+          "10": 0.0081,
+          "11": 0.0479,
+          "12": 0.0126,
+          "13": 0.0105,
+          "14": 0.0088,
+          "15": 0.0355,
+          "16": 0.2865,
+          "17": 0.1379,
+          "18": 0.0275,
+          "19": 0.0184,
+          "20": 0.0296
+        }
+      }
+    },
+    "usage": {
+      "input_tokens": 791,
+      "output_tokens": 551
+    },
+    "latency_ms": 634.6
+  },
+  "client_wall_ms": 644.7
+}

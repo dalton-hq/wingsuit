@@ -1,0 +1,26 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/v1/systemone",
+    "headers": {},
+    "body": {
+      "state": "word × 70000 (elided)",
+      "questions": {
+        "for_me": {
+          "type": "noul",
+          "instructions": "Is this addressed to the assistant?"
+        }
+      }
+    }
+  },
+  "response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json",
+      "x-typesafe-request-id": "d09e24253b1d4d3eaae1d1a98203458e"
+    },
+    "body": {
+      "detail": "state is 70,002 tokens, over the 65,536-token limit (the <state> token included): shorten the document or split it across requests; or start the server with KEV_TRUNCATE_STATES=1 to read only its first 65,536 tokens (responses then say truncated: true)"
+    }
+  }
+}

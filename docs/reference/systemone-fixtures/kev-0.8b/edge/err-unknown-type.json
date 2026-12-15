@@ -1,0 +1,102 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/v1/systemone",
+    "headers": {},
+    "body": {
+      "state": "hi",
+      "questions": {
+        "c": {
+          "type": "rank",
+          "instructions": "?"
+        }
+      }
+    }
+  },
+  "response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json",
+      "x-typesafe-request-id": "1ee55ae83f574c4096ed64904b6173f8"
+    },
+    "body": {
+      "detail": [
+        {
+          "type": "literal_error",
+          "loc": [
+            "body",
+            "questions",
+            "c",
+            "Noul",
+            "type"
+          ],
+          "msg": "Input should be 'noul'",
+          "input": "rank",
+          "ctx": {
+            "expected": "'noul'"
+          }
+        },
+        {
+          "type": "literal_error",
+          "loc": [
+            "body",
+            "questions",
+            "c",
+            "function-after[_check(), Choice]",
+            "type"
+          ],
+          "msg": "Input should be 'choice'",
+          "input": "rank",
+          "ctx": {
+            "expected": "'choice'"
+          }
+        },
+        {
+          "type": "missing",
+          "loc": [
+            "body",
+            "questions",
+            "c",
+            "function-after[_check(), Choice]",
+            "criteria"
+          ],
+          "msg": "Field required",
+          "input": {
+            "type": "rank",
+            "instructions": "?"
+          }
+        },
+        {
+          "type": "literal_error",
+          "loc": [
+            "body",
+            "questions",
+            "c",
+            "Score",
+            "type"
+          ],
+          "msg": "Input should be 'score'",
+          "input": "rank",
+          "ctx": {
+            "expected": "'score'"
+          }
+        },
+        {
+          "type": "missing",
+          "loc": [
+            "body",
+            "questions",
+            "c",
+            "Score",
+            "criteria"
+          ],
+          "msg": "Field required",
+          "input": {
+            "type": "rank",
+            "instructions": "?"
+          }
+        }
+      ]
+    }
+  }
+}

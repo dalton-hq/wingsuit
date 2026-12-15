@@ -1,0 +1,23 @@
+{
+  "status": 200,
+  "headers": {
+    "content-type": "application/json",
+    "x-typesafe-request-id": "c828a6fa9c9e47dc84b41ebc264616db",
+    "server-timing": "app;dur=132.2"
+  },
+  "body": {
+    "model": "kev-latest",
+    "answers": {
+      "for_me": {
+        "type": "noul",
+        "noul": 0.5013
+      }
+    },
+    "usage": {
+      "input_tokens": 343,
+      "output_tokens": 23
+    },
+    "latency_ms": 130.8
+  },
+  "client_wall_ms": 132.8
+}

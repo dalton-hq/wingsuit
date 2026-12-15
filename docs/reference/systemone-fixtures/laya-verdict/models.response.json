@@ -1,0 +1,10 @@
+{
+  "_note": "GET /v1/models and GET /health from Verdict 0.4.0 serving verdict-models/laya with --served-model-name laya (recorded 2026-12-15). OpenAI-style list, not the TypeSafe/Kev model-card shape.",
+  "v1_models": {
+    "object": "list",
+    "data": [
+      {"id": "laya", "object": "model", "created": 1797352880, "owned_by": "verdict"}
+    ]
+  },
+  "health": {"status": "ok", "version": "0.4.0"}
+}

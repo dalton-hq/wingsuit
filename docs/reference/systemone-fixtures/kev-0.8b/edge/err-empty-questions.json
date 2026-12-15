@@ -1,0 +1,36 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/v1/systemone",
+    "headers": {},
+    "body": {
+      "state": "hi",
+      "questions": {}
+    }
+  },
+  "response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json",
+      "x-typesafe-request-id": "8783496cc073467ba8cba37a23de02f9"
+    },
+    "body": {
+      "detail": [
+        {
+          "type": "too_short",
+          "loc": [
+            "body",
+            "questions"
+          ],
+          "msg": "Dictionary should have at least 1 item after validation, not 0",
+          "input": {},
+          "ctx": {
+            "field_type": "Dictionary",
+            "min_length": 1,
+            "actual_length": 0
+          }
+        }
+      ]
+    }
+  }
+}

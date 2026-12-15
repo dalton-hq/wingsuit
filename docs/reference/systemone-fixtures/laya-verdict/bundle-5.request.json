@@ -1,0 +1,39 @@
+{
+  "state": "App: Mail — window \"Inbox – 12 unread\"\nTime: 18:32:00\nUser said: \"archive the email from Anna\"\nOn-screen elements:\n1. button \"Get Mail\" · toolbar\n2. button \"New Message\" · toolbar\n3. button \"Archive\" · toolbar\n4. button \"Delete\" · toolbar\n5. button \"Junk\" · toolbar\n6. button \"Reply\" · toolbar\n7. button \"Reply All\" · toolbar\n8. button \"Forward\" · toolbar\n9. button \"Flag\" · toolbar\n10. text field \"Search\" · toolbar\n11. row \"Inbox, 12 unread\" · sidebar\n12. row \"Drafts, 2\" · sidebar\n13. row \"Sent\" · sidebar\n14. row \"Junk\" · sidebar\n15. row \"Trash\" · sidebar\n16. row \"Archive\" · sidebar\n17. row \"Anna Chen — Q4 totals draft — 9:41 AM\" · message list\n18. row \"Ben Ortiz — Lunch on Friday? — 9:12 AM\" · message list\n19. row \"GitHub — [wingsuit] PR #42 review requested — 8:55 AM\" · message list\n20. row \"Dana Levi — Invoice 1043 from ACME — Yesterday\" · message list",
+  "model": "laya",
+  "questions": {
+    "for_me": {
+      "type": "noul",
+      "instructions": "Is this sentence addressed to the computer assistant (rather than to another person in the room or on a call)?"
+    },
+    "still_talking": {
+      "type": "noul",
+      "instructions": "Is the speaker likely to keep talking, because the sentence sounds unfinished?"
+    },
+    "kind": {
+      "type": "choice",
+      "instructions": "What kind of speech is this?",
+      "criteria": {
+        "command": "an instruction to operate the computer",
+        "dictation": "text the user wants typed",
+        "question": "a question for the assistant",
+        "chit_chat": "talk not meant for the assistant"
+      }
+    },
+    "risk": {
+      "type": "score",
+      "instructions": "How risky is the action the user asks for?",
+      "criteria": [
+        "harmless, read-only",
+        "easily undone",
+        "changes data but recoverable",
+        "sends, posts or deletes something",
+        "irreversible: payment, purchase or permanent deletion"
+      ]
+    },
+    "names_element": {
+      "type": "noul",
+      "instructions": "Does the user name a specific on-screen element?"
+    }
+  }
+}

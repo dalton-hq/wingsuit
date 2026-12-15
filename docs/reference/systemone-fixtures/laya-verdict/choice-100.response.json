@@ -1,0 +1,13 @@
+{
+  "status": 400,
+  "headers": {
+    "content-type": "application/json"
+  },
+  "body": {
+    "error": {
+      "type": "invalid_request",
+      "message": "question \"target\": criteria must name 2..=32 options (got 100)"
+    }
+  },
+  "client_wall_ms": 17.9
+}

@@ -1,0 +1,26 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/v1/nope",
+    "headers": {},
+    "body": {
+      "state": "hi",
+      "questions": {
+        "for_me": {
+          "type": "noul",
+          "instructions": "Is this addressed to the assistant?"
+        }
+      }
+    }
+  },
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json",
+      "x-typesafe-request-id": "1be286db4070479391d0f34cd0430ebc"
+    },
+    "body": {
+      "detail": "Not Found"
+    }
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/v1/systemone",
+    "headers": {},
+    "body": {
+      "state": "hi",
+      "questions": {
+        "c": {
+          "type": "choice",
+          "instructions": "?",
+          "criteria": {}
+        }
+      }
+    }
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": {
+        "type": "invalid_request",
+        "message": "question \"c\": criteria must name 2..=32 options (got 0)"
+      }
+    }
+  }
+}

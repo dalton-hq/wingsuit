@@ -1,0 +1,39 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/v1/systemone",
+    "headers": {
+      "authorization": "Bearer wingsuit-test-key"
+    },
+    "body": {
+      "state": "hi",
+      "questions": {
+        "for_me": {
+          "type": "noul",
+          "instructions": "Is this addressed to the assistant?"
+        }
+      }
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "x-typesafe-request-id": "01e14b55c53d4eeea87a4d420179176c"
+    },
+    "body": {
+      "model": "kev-latest",
+      "answers": {
+        "for_me": {
+          "type": "noul",
+          "noul": 0.3892
+        }
+      },
+      "usage": {
+        "input_tokens": 17,
+        "output_tokens": 23
+      },
+      "latency_ms": 1024.8
+    }
+  }
+}

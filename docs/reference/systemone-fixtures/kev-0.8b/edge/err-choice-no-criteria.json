@@ -1,0 +1,88 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/v1/systemone",
+    "headers": {},
+    "body": {
+      "state": "hi",
+      "questions": {
+        "c": {
+          "type": "choice",
+          "instructions": "?",
+          "criteria": {}
+        }
+      }
+    }
+  },
+  "response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json",
+      "x-typesafe-request-id": "2c2c4fda8b5542f5b49e890e658a9908"
+    },
+    "body": {
+      "detail": [
+        {
+          "type": "literal_error",
+          "loc": [
+            "body",
+            "questions",
+            "c",
+            "Noul",
+            "type"
+          ],
+          "msg": "Input should be 'noul'",
+          "input": "choice",
+          "ctx": {
+            "expected": "'noul'"
+          }
+        },
+        {
+          "type": "value_error",
+          "loc": [
+            "body",
+            "questions",
+            "c",
+            "function-after[_check(), Choice]"
+          ],
+          "msg": "Value error, criteria must have 1..255 options",
+          "input": {
+            "type": "choice",
+            "instructions": "?",
+            "criteria": {}
+          },
+          "ctx": {
+            "error": {}
+          }
+        },
+        {
+          "type": "literal_error",
+          "loc": [
+            "body",
+            "questions",
+            "c",
+            "Score",
+            "type"
+          ],
+          "msg": "Input should be 'score'",
+          "input": "choice",
+          "ctx": {
+            "expected": "'score'"
+          }
+        },
+        {
+          "type": "list_type",
+          "loc": [
+            "body",
+            "questions",
+            "c",
+            "Score",
+            "criteria"
+          ],
+          "msg": "Input should be a valid list",
+          "input": {}
+        }
+      ]
+    }
+  }
+}
