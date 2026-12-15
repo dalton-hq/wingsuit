@@ -17,10 +17,18 @@ pub enum SttEvent {
         text: String,
         t_ns: u64,
     },
-    /// The utterance's final text. The next words start the next utterance.
+    /// The utterance's final text, sent at `t_ns`. The next words start the next utterance.
     Final {
         utterance: u64,
         text: String,
+        t_ns: u64,
+    },
+    /// `count` words came after `utterance`'s final (or after it closed with none) and before
+    /// the next speech started: its slow tail. They were dropped, so they never join the next
+    /// command; only their number is reported, for the trace.
+    LateWords {
+        utterance: u64,
+        count: usize,
         t_ns: u64,
     },
 }
@@ -35,6 +43,16 @@ pub trait Stt: Send {
     /// The turn is over: close the current utterance. Its final comes from a later
     /// [`push`](Self::push) or [`poll`](Self::poll).
     fn end_utterance(&mut self);
+
+    /// The ears heard speech start. Words that come after an utterance closed and before this
+    /// are that utterance's tail, and are dropped.
+    fn speech_start(&mut self) {}
+
+    /// An utterance with speech in it has ended and its final is still to come: the turn end
+    /// is worth holding for it. False when nothing was heard since the last final.
+    fn pending(&self) -> bool {
+        false
+    }
 
     /// Whatever has been heard since the last call, without new audio (the mic may be closed
     /// while an utterance's final is still due).

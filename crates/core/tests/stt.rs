@@ -28,7 +28,9 @@ use wingsuit_proto::messages::{CoreMsg, HotkeyAction, ShellMsg, SttEngine};
 use wingsuit_proto::screen::{Element, Rect, WindowInfo, WindowRef, WindowSnapshot};
 use wingsuit_trace::MemorySink;
 
-const T: Duration = Duration::from_secs(5);
+/// The most a step may take. Generous: the fakes are processes, and a loaded machine (the whole
+/// workspace's tests at once) can take seconds to schedule them. A passing step returns at once.
+const T: Duration = Duration::from_secs(20);
 
 static ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -358,9 +360,9 @@ async fn the_shell_hears_apple_after_the_handshake_by_default() {
 #[tokio::test]
 async fn voxtral_transcribes_and_the_shell_transcript_is_ignored() {
     let env = env().await;
-    // Its words come at once, so a loaded machine can't push them past the final's deadline.
-    // (The push-to-talk test has words that wait for audio.)
-    env.install_voxtral("printf ' Click'; sleep 0.05; printf ' reply.'");
+    // Its words come once the end-of-utterance padding is in (see the next test), so they
+    // always follow the turn end and never race the final's window.
+    env.install_voxtral("head -c 40000 > /dev/null\nprintf ' Click reply.'");
     let r = rig(&env.socket(), 12);
     let rt = Runtime::start(voxtral_config(), r.opts).await.unwrap();
     let mut shell = connect(&env).await;
@@ -446,6 +448,55 @@ async fn the_turn_end_waits_for_words_that_come_after_it() {
     // And it acted on the whole utterance, not on its first word ("Click" alone would also
     // click Reply here, so the words are checked too).
     assert_eq!(rt.pilot().status.borrow().you_said, "Click reply.");
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn words_after_the_final_and_before_new_speech_are_dropped_and_marked() {
+    let env = env().await;
+    // The command's words come after the turn end, as in the test above. Then, only once the
+    // test sends more audio (after the final is out), a slow tail: no speech has started since,
+    // so it belongs to the closed utterance and must not lead the next command.
+    env.install_voxtral(
+        "head -c 40000 > /dev/null\nprintf ' Click reply.'\nhead -c 90000 > /dev/null\nprintf ' Stale words.'",
+    );
+    let r = rig(&env.socket(), 12);
+    let rt = Runtime::start(voxtral_config(), r.opts).await.unwrap();
+    let mut shell = connect(&env).await;
+    shell
+        .recv_until(|m| engine_of(m) == Some(SttEngine::Voxtral), T)
+        .await
+        .expect("voxtral");
+    send_audio(&mut shell, now_ns(), 30).await;
+    let sink = r.sink.clone();
+    assert!(
+        until(move || !spans_named(&sink, "stt.final").is_empty()).await,
+        "{:?}",
+        r.sink.spans()
+    );
+    // Silence: the ears hear no new speech, and the fake prints its tail.
+    send_audio(&mut shell, now_ns(), 150).await;
+    let sink = r.sink.clone();
+    assert!(
+        until(move || !spans_named(&sink, "stt.late_words").is_empty()).await,
+        "{:?}",
+        r.sink.spans()
+    );
+    let mark = spans_named(&r.sink, "stt.late_words").remove(0);
+    assert_eq!(mark.attrs["count"], 2, "{mark:?}");
+    assert_eq!(mark.utterance, Some(1));
+    // Only the count: the words are nowhere in the trace or the pilot.
+    assert!(!format!("{:?}", r.sink.spans()).contains("Stale"));
+    rt.ears_settled().await;
+    assert_eq!(rt.pilot().status.borrow().you_said, "Click reply.");
+    assert_eq!(
+        spans_named(&r.sink, "stt.partial")
+            .iter()
+            .filter(|s| s.utterance != Some(1))
+            .count(),
+        0,
+        "no next utterance was started by the tail"
+    );
     rt.shutdown().await;
 }
 

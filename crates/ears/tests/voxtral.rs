@@ -181,10 +181,11 @@ printf '.'",
 #[test]
 fn utterances_increment_on_final() {
     let dir = tempfile::tempdir().unwrap();
-    // The first utterance's words, a pause, then the next one's.
+    // The first utterance's words; the next one's only once the second chunk is in (the lead,
+    // a chunk and the padding are 1_984 bytes), so they never race the first one's final.
     let bin = fake_voxtral(
         dir.path(),
-        "printf ' One two.'; sleep 1; printf ' Three'; sleep 0.03; printf ' four.'",
+        "printf ' One two.'; head -c 2500 > /dev/null; printf ' Three four.'",
     );
     let model = model_dir(dir.path());
     let opts = VoxtralOpts {
@@ -201,7 +202,9 @@ fn utterances_increment_on_final() {
     let closed = poll_until(&mut stt, Duration::from_secs(5), has_final);
     assert_eq!(finals(&closed), [(7, "One two.".to_string())]);
 
-    // Words after the Final belong to the next utterance, never to the closed one.
+    // Words after the Final belong to the next utterance (the ears heard it start), never
+    // to the closed one.
+    stt.speech_start();
     stt.push(&chunk(2_000 * MS));
     let next = poll_until(&mut stt, Duration::from_secs(5), |ev| {
         partials(ev).last().is_some_and(|(_, t)| t == "Three four.")
@@ -319,7 +322,7 @@ fn final_waits_for_settle_then_quiet() {
     let SttEvent::Final { t_ns, .. } = ev.last().unwrap() else {
         unreachable!()
     };
-    assert_eq!(*t_ns, 1_550 * MS, "the Final is stamped when it came due");
+    assert_eq!(*t_ns, 1_550 * MS, "the Final is stamped when it is sent");
     assert_eq!(t.utterance(), 2);
 }
 
@@ -369,28 +372,140 @@ fn final_never_waits_past_the_deadline() {
     assert_eq!(finals(&ev)[0].0, 1);
 }
 
+fn late_words(events: &[SttEvent]) -> Vec<(u64, usize)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            SttEvent::LateWords {
+                utterance, count, ..
+            } => Some((*utterance, *count)),
+            _ => None,
+        })
+        .collect()
+}
+
 #[test]
-fn text_after_the_final_is_due_goes_to_the_next_utterance() {
+fn text_after_the_final_and_before_speech_starts_is_dropped() {
     let mut t = Transcript::new(&policy());
+    t.speech_start(900 * MS);
     t.text(" Open mail.", 1_000 * MS);
     t.end(1_000 * MS);
     t.text(" Now.", 1_100 * MS);
-    // Quiet since 1_100, then the next utterance's words, before any tick: the Final was due
-    // at 1_400 (settle), so it goes out first, and the words start utterance 2.
+    // Quiet since 1_100: the Final was due at 1_400 (settle), so it goes out first. The words
+    // after it are the closed utterance's slow tail, and no speech has started since: they
+    // are dropped, never put in front of the next command.
     let ev = t.text(" Reply", 1_600 * MS);
     assert_eq!(finals(&ev), [(1, "Open mail. Now.".to_string())]);
     let ev = t.tick(1_610 * MS);
+    assert!(partials(&ev).is_empty(), "{ev:?}");
+    // Only counted, for the trace: no words.
+    assert_eq!(late_words(&ev), [(1, 1)]);
+    t.text(" and more", 1_700 * MS);
+    assert_eq!(late_words(&t.tick(1_710 * MS)), [(1, 2)]);
+    assert!(t.tick(1_720 * MS).is_empty(), "each word is counted once");
+
+    // The ears hear speech start: what comes after it is the next utterance.
+    t.speech_start(3_000 * MS);
+    // A piece printed before the speech started, read only now, is still late.
+    t.text(" stale", 2_900 * MS);
+    t.text(" Open notes.", 3_500 * MS);
+    let ev = t.tick(3_510 * MS);
+    assert_eq!(partials(&ev), [(2, "Open notes.".to_string())]);
+    assert_eq!(late_words(&ev), [(1, 1)]);
+}
+
+#[test]
+fn speech_that_starts_while_closing_keeps_its_words() {
+    let mut t = Transcript::new(&policy());
+    t.speech_start(900 * MS);
+    t.text(" Open", 1_000 * MS);
+    t.end(1_000 * MS);
+    t.text(" mail.", 1_100 * MS);
+    // The user speaks again before the Final (always-listening mode).
+    t.speech_start(1_200 * MS);
+    let ev = t.text(" Reply", 1_600 * MS);
+    assert_eq!(finals(&ev), [(1, "Open mail.".to_string())]);
+    let ev = t.tick(1_610 * MS);
     assert_eq!(partials(&ev), [(2, "Reply".to_string())]);
+    assert!(late_words(&ev).is_empty());
+    // That speech has not been finalized: its own end waits for its final.
+    t.end(2_000 * MS);
+    assert!(t.pending());
 }
 
 #[test]
 fn an_utterance_with_no_words_ends_without_a_final_and_keeps_its_number() {
     let mut t = Transcript::new(&policy());
+    t.speech_start(900 * MS);
     t.end(1_000 * MS);
     assert!(t.tick(5_000 * MS).is_empty());
     assert_eq!(t.utterance(), 1);
+    // Words after it and before new speech are its own, too late: dropped.
+    t.text(" Cough", 5_010 * MS);
+    assert_eq!(late_words(&t.tick(5_020 * MS)), [(1, 1)]);
+    t.speech_start(5_050 * MS);
     t.text(" Late", 5_100 * MS);
     assert_eq!(partials(&t.tick(5_100 * MS)), [(1, "Late".to_string())]);
+}
+
+// ---------------------------------------------------------------- what the turn end waits for
+
+#[test]
+fn a_final_is_pending_only_for_speech_that_has_not_been_finalized() {
+    let mut t = Transcript::new(&policy());
+    assert!(!t.pending(), "nothing heard");
+    // Audio closed with no speech heard (noise, a second turn end): nothing to wait for.
+    t.end(500 * MS);
+    assert!(!t.pending());
+    t.tick(2_000 * MS);
+
+    t.speech_start(2_100 * MS);
+    assert!(!t.pending(), "speech, but the utterance is still open");
+    t.text(" Open", 2_200 * MS);
+    t.end(2_500 * MS);
+    assert!(
+        t.pending(),
+        "speech since the last final, closing, no final yet"
+    );
+    t.text(" mail.", 2_600 * MS);
+    assert_eq!(finals(&t.tick(2_900 * MS)), [(1, "Open mail.".to_string())]);
+    assert!(!t.pending(), "finalized");
+    // Another end with no new speech: nothing pending.
+    t.end(3_000 * MS);
+    assert!(!t.pending());
+    t.tick(5_000 * MS);
+
+    // Speech whose utterance closes without words (a cough) stops being pending too.
+    t.speech_start(6_000 * MS);
+    t.end(6_100 * MS);
+    assert!(t.pending());
+    assert!(t.tick(7_300 * MS).is_empty());
+    assert!(!t.pending(), "closed at the deadline, with no final");
+}
+
+#[test]
+fn the_final_is_stamped_when_it_is_sent() {
+    let mut t = Transcript::new(&policy());
+    t.text(" Stop.", 1_000 * MS);
+    t.end(1_000 * MS);
+    t.text(" now", 1_100 * MS);
+    // Due at 1_400 (settle); the poll that sends it comes later.
+    let ev = t.tick(1_480 * MS);
+    let Some(SttEvent::Final { t_ns, .. }) = ev.last() else {
+        panic!("{ev:?}")
+    };
+    assert_eq!(*t_ns, 1_480 * MS, "when it was sent, not when it was due");
+    // Sent by a token that came after it was due: stamped with that token's time.
+    t.speech_start(1_500 * MS);
+    t.text(" Go", 1_600 * MS);
+    t.end(1_600 * MS);
+    t.text(" on.", 1_700 * MS);
+    // Due at 2_000 (settle); this late token sends it.
+    let ev = t.text(" next", 2_100 * MS);
+    let Some(SttEvent::Final { t_ns, .. }) = ev.last() else {
+        panic!("{ev:?}")
+    };
+    assert_eq!(*t_ns, 2_100 * MS);
 }
 
 #[test]

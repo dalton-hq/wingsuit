@@ -17,9 +17,10 @@
 //!   comes at `deadline`, and never later ([`Transcript`] pins the rule). Waiting for a token
 //!   or the deadline keeps a slow tail (a cold GPU, an M1) out of the next utterance.
 //!
-//! Words that come after the Final start the next utterance; they are never added to a closed
-//! one. An utterance with no words ends without a Final and keeps its number, as the shell's
-//! transcriber does.
+//! Words that come after the Final are never added to the closed utterance. Before the ears
+//! hear the next speech start they are its slow tail, and are dropped (only counted, as
+//! [`SttEvent::LateWords`]); after it, they start the next utterance. An utterance with no
+//! words ends without a Final and keeps its number, as the shell's transcriber does.
 
 use std::ffi::OsString;
 use std::io::{Read, Write};
@@ -82,8 +83,14 @@ impl Default for VoxtralOpts {
 /// Text accumulates into the open utterance; [`tick`](Self::tick) reports it as a partial when
 /// it changed. After [`end`](Self::end) the utterance is closing: tokens still join it until
 /// its final is due: at `max(end + settle, last token + quiet)` once a token has followed the
-/// end, else at `end + deadline`, and never after `end + deadline`.
-/// A token that arrives once the final was due closes the utterance first and starts the next.
+/// end, else at `end + deadline`, and never after `end + deadline`. The final is stamped when
+/// it is sent (the tick or token that finds it due), so latency is measured as it was.
+///
+/// **Late words.** A token that arrives once the final was due closes the utterance first. If
+/// the ears have heard no speech start since that utterance's end (or the token was printed
+/// before the speech started), it is the closed utterance's slow tail: it is dropped and only
+/// counted ([`SttEvent::LateWords`]), so it never starts the next command. Words after the
+/// next speech start open the next utterance.
 #[derive(Debug, Clone)]
 pub struct Transcript {
     settle_ns: u64,
@@ -97,6 +104,15 @@ pub struct Transcript {
     /// When the latest token came.
     last_ns: u64,
     closing: Option<Closing>,
+    /// When the ears last heard speech start.
+    speech: Option<u64>,
+    /// When the last closed utterance ended: speech after it is not finalized yet.
+    closed_end: u64,
+    /// Tokens are dropped as late until one comes after a fresh speech start.
+    late: bool,
+    /// Late words not reported yet, and the utterance they belong to.
+    late_count: usize,
+    late_utterance: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -122,6 +138,11 @@ impl Transcript {
             sent: String::new(),
             last_ns: 0,
             closing: None,
+            speech: None,
+            closed_end: 0,
+            late: false,
+            late_count: 0,
+            late_utterance: 0,
         }
     }
 
@@ -135,6 +156,14 @@ impl Transcript {
     pub fn text(&mut self, piece: &str, t_ns: u64) -> Vec<SttEvent> {
         let mut out = Vec::new();
         self.close_if_due(t_ns, &mut out);
+        if self.late && !piece.trim().is_empty() {
+            if self.fresh_speech().is_some_and(|s| t_ns >= s) {
+                self.late = false;
+            } else {
+                self.late_count += piece.split_whitespace().count();
+                return out;
+            }
+        }
         if !piece.is_empty() {
             self.raw.push_str(piece);
             self.last_ns = t_ns;
@@ -155,13 +184,36 @@ impl Transcript {
         }
     }
 
-    /// What is due at `now_ns`: the open utterance's partial if its text changed, and its final
-    /// if that is due.
+    /// The ears heard speech start at `t_ns`.
+    pub fn speech_start(&mut self, t_ns: u64) {
+        self.speech = Some(t_ns);
+    }
+
+    /// An utterance is closing with speech in it that has not been finalized: its final (or
+    /// its close with no words) is still to come.
+    pub fn pending(&self) -> bool {
+        self.closing.is_some() && self.fresh_speech().is_some()
+    }
+
+    /// What is due at `now_ns`: the open utterance's partial if its text changed, its final if
+    /// that is due, and a count of late words dropped since the last tick.
     pub fn tick(&mut self, now_ns: u64) -> Vec<SttEvent> {
         let mut out = Vec::new();
         self.partial(&mut out);
         self.close_if_due(now_ns, &mut out);
+        if self.late_count > 0 {
+            out.push(SttEvent::LateWords {
+                utterance: self.late_utterance,
+                count: std::mem::take(&mut self.late_count),
+                t_ns: now_ns,
+            });
+        }
         out
+    }
+
+    /// The latest speech start since the last closed utterance ended.
+    fn fresh_speech(&self) -> Option<u64> {
+        self.speech.filter(|&s| s > self.closed_end)
     }
 
     /// When the closing utterance's final is due.
@@ -180,19 +232,24 @@ impl Transcript {
     }
 
     fn close_if_due(&mut self, now_ns: u64, out: &mut Vec<SttEvent>) {
-        let Some(due) = self.due().filter(|&d| d <= now_ns) else {
+        if self.due().is_none_or(|d| d > now_ns) {
+            return;
+        }
+        let Some(closing) = self.closing.take() else {
             return;
         };
         self.partial(out);
         let text = tidy(&self.raw);
-        self.closing = None;
         self.raw.clear();
         self.sent.clear();
+        self.closed_end = closing.since;
+        self.late = true;
+        self.late_utterance = self.utterance;
         if !text.is_empty() {
             out.push(SttEvent::Final {
                 utterance: self.utterance,
                 text,
-                t_ns: due,
+                t_ns: now_ns,
             });
             self.utterance += 1;
         }
@@ -387,6 +444,14 @@ impl Stt for VoxtralStt {
             self.send(vec![0; self.pad_bytes]);
         }
         self.transcript.end(now_ns());
+    }
+
+    fn speech_start(&mut self) {
+        self.transcript.speech_start(now_ns());
+    }
+
+    fn pending(&self) -> bool {
+        self.failed.is_none() && self.transcript.pending()
     }
 
     fn poll(&mut self) -> Vec<SttEvent> {

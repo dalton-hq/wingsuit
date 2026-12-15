@@ -8,6 +8,9 @@ pub const STT_PARTIAL: &str = "stt.partial";
 pub const STT_FINAL: &str = "stt.final";
 /// Voxtral could not run and Apple's transcriber took over; `reason` says why.
 pub const STT_FALLBACK: &str = "stt.fallback";
+/// Voxtral printed words after an utterance closed and before the next speech start: its slow
+/// tail, dropped. `count` says how many; the words are never traced.
+pub const STT_LATE_WORDS: &str = "stt.late_words";
 pub const TURN_END: &str = "turn.end";
 pub const ACK_SHOWN: &str = "ack.shown";
 /// One duration span: starts at the spec's `decide.request`, ends at `decide.response`.
