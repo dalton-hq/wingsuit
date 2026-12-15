@@ -900,7 +900,11 @@ async fn just_do_it_before_the_lesson_starts_is_kept() {
     let p = pilot_harness(fake, false, asker(0.9), PilotConfig::default(), None);
     type_in(&p, "how do I reply?").await;
     until(|| !p.fake.calls().is_empty()).await;
-    assert_eq!(p.fake.calls(), vec![DriverCall::ListWindows], "still listing");
+    assert_eq!(
+        p.fake.calls(),
+        vec![DriverCall::ListWindows],
+        "still listing"
+    );
     type_in(&p, "just do it").await;
     tokio::time::sleep(ms(5000)).await;
     assert_eq!(clicks(&p.fake), vec![token_of("Reply")]);

@@ -1690,13 +1690,13 @@ impl Controller {
         if self.barged {
             self.resume(false);
         }
-        // "Just do it" while a lesson is up: the lesson acts on its own steps. While its steps
-        // are still planned, it waits in the lesson's inbox and the lesson acts on every step
-        // once they are. With no lesson it means nothing to act on: never run as a command.
+        // "Just do it" while a lesson is up: the lesson acts on its own steps. Before its turn
+        // starts teaching, it is kept on the lesson; while its steps are still planned, it waits
+        // in the lesson's inbox, and the lesson acts on every step once they are. With no lesson
+        // it means nothing to act on: never run as a command.
         if is_just_do_it(&text) {
-            if self.just_do_it() {
-                self.restore_bar();
-            } else if self.agents_busy() {
+            // A lesson's turn is queued or running, so the bar goes back to it.
+            if self.just_do_it() || self.agents_busy() {
                 self.restore_bar();
             } else {
                 self.shared.bar(rest_bar(&self.cfg));
@@ -2142,7 +2142,10 @@ impl Probe {
             None
         };
         // An app that is not running: the turn end says so, nothing fires anywhere else.
-        if not_open(&self.shared, &windows, &spec, None).await.is_some() {
+        if not_open(&self.shared, &windows, &spec, None)
+            .await
+            .is_some()
+        {
             return;
         }
         let Where::Win(win) = target_window(&windows, &spec, quick.as_ref(), None, &self.cfg)

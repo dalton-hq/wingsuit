@@ -264,7 +264,10 @@ fn assign_groups_tasks_by_app() {
 fn assign_groups_an_app_named_in_quotes() {
     for text in ["click Totals A in 'Numbers'", "click Totals A in “Numbers”"] {
         // Not the app of the task before it: the app its words name.
-        let tasks = vec![task("reply to Dana in Mail", Some("Mail")), task(text, None)];
+        let tasks = vec![
+            task("reply to Dana in Mail", Some("Mail")),
+            task(text, None),
+        ];
         let groups = agents::assign(tasks, &windows(), 4);
         let names: Vec<(String, Vec<String>)> = groups
             .into_iter()
@@ -927,7 +930,11 @@ async fn undo_for_b_runs_under_bs_own_session_and_token() {
     p.fake.set_latency_for("set_value", ms(1000));
     type_in(&p, "undo that").await;
     until(|| set_value_sessions(&p.fake).len() == 1).await;
-    assert_eq!(set_value_sessions(&p.fake), vec!["wingsuit-B"], "B's session");
+    assert_eq!(
+        set_value_sessions(&p.fake),
+        vec!["wingsuit-B"],
+        "B's session"
+    );
     assert_eq!(m.live(), vec!["A".to_string(), "B".to_string()]);
     send(
         &p,
@@ -1075,10 +1082,7 @@ async fn a_lease_cycle_through_the_pilot_ends_blocked_and_stops_the_agent() {
     assert_eq!(
         outcomes,
         vec![
-            (
-                "click flag in Mail".to_string(),
-                outcomes[0].1.clone()
-            ),
+            ("click flag in Mail".to_string(), outcomes[0].1.clone()),
             (
                 "update totals in Numbers".to_string(),
                 StepOutcome::Blocked(text.clone())
@@ -1086,14 +1090,20 @@ async fn a_lease_cycle_through_the_pilot_ends_blocked_and_stops_the_agent() {
         ],
         "Blocked, not Stuck: the agent's later tasks never run"
     );
-    assert!(matches!(outcomes[0].1, StepOutcome::Done { .. }), "{outcomes:?}");
+    assert!(
+        matches!(outcomes[0].1, StepOutcome::Done { .. }),
+        "{outcomes:?}"
+    );
     assert_eq!(clicked_labels(&p), vec!["Flag"]);
     // Its windows went back: B got Mail.
     assert_eq!(b.await.unwrap(), Leased::Yes);
     assert_eq!(m.holder(MAIL).as_deref(), Some("B"));
     // The bar and the line say so.
     let last = bars_of(&p).last().cloned().unwrap();
-    assert_eq!((last.kind, last.text.as_str()), (BarKind::Waiting, text.as_str()));
+    assert_eq!(
+        (last.kind, last.text.as_str()),
+        (BarKind::Waiting, text.as_str())
+    );
     let line = status(&p)
         .agents
         .iter()
@@ -1552,7 +1562,10 @@ async fn a_yes_waiting_for_the_lend_says_whom_it_waits_for() {
     let p = harness_cfg(fake, fast());
     type_in(&p, TWO_APPS).await;
     yes_to_first_then_wait_for_second(&p).await;
-    let first = lends(&p.fake)[0].0.trim_start_matches("wingsuit-").to_string();
+    let first = lends(&p.fake)[0]
+        .0
+        .trim_start_matches("wingsuit-")
+        .to_string();
     let second = ask_on_bar(&p).unwrap();
     type_in(&p, "yes").await;
     let text = copy::waiting_for(&first);
@@ -1564,8 +1577,7 @@ async fn a_yes_waiting_for_the_lend_says_whom_it_waits_for() {
             .find(|a| a.name == second)
             .and_then(|a| a.steps.last().cloned())
     };
-    until(|| line_of(&p).is_some_and(|l| l.text == text && l.status == StepStatus::Active))
-        .await;
+    until(|| line_of(&p).is_some_and(|l| l.text == text && l.status == StepStatus::Active)).await;
     assert_eq!(lends(&p.fake).len(), 1, "still the first's turn");
     idle(&p).await;
     assert_ne!(line_of(&p).map(|l| l.text), Some(text));
@@ -1893,7 +1905,10 @@ async fn stop_one_frees_its_windows_after_its_in_flight_call() {
         (got, Instant::now())
     });
     tokio::time::sleep(ms(500)).await;
-    assert!(!c.is_finished(), "C took Numbers while B's click was landing");
+    assert!(
+        !c.is_finished(),
+        "C took Numbers while B's click was landing"
+    );
     let (got, at) = c.await.unwrap();
     assert_eq!(got, Leased::Yes);
     assert!(at >= sent + ms(900), "{:?}", at - sent);
