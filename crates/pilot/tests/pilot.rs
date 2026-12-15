@@ -200,7 +200,8 @@ fn brain() -> Brain {
             ("dear dana", "Your reply", 0.9, "type"),
             ("hello world", "Your reply", 0.9, "type"),
             ("change theme", "Flag", 0.9, "click"),
-            ("which one", "Reply", 0.3, "click"),
+            // Too unsure to guess (below 0.2): it asks.
+            ("which one", "Reply", 0.1, "click"),
             ("note body", "Note body", 0.9, "click"),
             ("scroll down", "Your reply", 0.9, "scroll"),
             ("write", "Note body|Your reply", 0.9, "type"),

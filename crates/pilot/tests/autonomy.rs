@@ -477,3 +477,162 @@ async fn a_typed_number_never_leaves_the_bar_thinking() {
     let last = p.ui.rec.bars().last().cloned().unwrap();
     assert_ne!(last.kind, wingsuit_proto::messages::BarKind::Thinking);
 }
+
+// ---------------------------------------------------------------- rulings 2 and 3: ask comes last
+
+/// The candidates for `text` in Mail, best first, by label.
+fn ranked(text: &str) -> Vec<String> {
+    let list = wingsuit_eyes::candidates::build(&mail(), text, None, 40);
+    list.items
+        .iter()
+        .map(|c| {
+            mail()
+                .elements
+                .into_iter()
+                .find(|e| e.idx == c.element_idx)
+                .unwrap()
+                .label
+        })
+        .collect()
+}
+
+/// The first candidate for `text` that is not `but`.
+fn next_after(text: &str, but: &str) -> String {
+    ranked(text).into_iter().find(|l| l != but).unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_safe_unsure_pick_is_tried_and_verified_without_an_ask() {
+    let s = step_harness(
+        mail_driver(),
+        false,
+        unsure_picker(&[rule("thing", "Reply", "click")], 0.3),
+        PilotConfig::default(),
+    );
+    let out = tokio::time::timeout(
+        ms(60_000),
+        run_step(&s.ctx, &mail_win(), &intent("click the thing")),
+    )
+    .await
+    .expect("it waited on an ask");
+    assert!(
+        matches!(&out, StepOutcome::Done { label, .. } if label == "Reply"),
+        "{out:?}"
+    );
+    assert_eq!(clicks(&s.fake), vec![token_of("Reply")]);
+    assert!(badges(&s.ui).is_empty(), "no ask");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_guess_tries_the_next_candidate() {
+    let text = "click the thing";
+    let second = next_after(text, "Reply");
+    let fake = mail_driver();
+    // Only the second guess shows anything: it opens a sheet.
+    fake.on_click(&token_of(&second), |snap| {
+        snap.elements
+            .push(el(9, "AXSheet", "Sheet", r(100.0, 300.0)));
+    });
+    let s = step_harness(
+        fake,
+        true,
+        unsure_picker(&[rule("thing", "Reply", "click")], 0.3),
+        PilotConfig::default(),
+    );
+    let out = tokio::time::timeout(ms(60_000), run_step(&s.ctx, &mail_win(), &intent(text)))
+        .await
+        .expect("it waited on an ask");
+    assert!(
+        matches!(&out, StepOutcome::Done { label, .. } if *label == second),
+        "{out:?}"
+    );
+    assert_eq!(clicks(&s.fake), vec![token_of("Reply"), token_of(&second)]);
+    assert!(badges(&s.ui).is_empty(), "no ask");
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_failed_guesses_then_it_asks() {
+    let text = "click the thing";
+    let second = next_after(text, "Reply");
+    // A real AXPress: nothing on screen changes, so no guess can be verified.
+    let s = step_harness(
+        mail_driver(),
+        true,
+        unsure_picker(&[rule("thing", "Reply", "click")], 0.3),
+        PilotConfig::default(),
+    );
+    let ctx = s.ctx.clone();
+    let task = tokio::spawn(async move { run_step(&ctx, &mail_win(), &intent(text)).await });
+    until(|| !badges(&s.ui).is_empty()).await;
+    assert_eq!(
+        clicks(&s.fake),
+        vec![token_of("Reply"), token_of(&second)],
+        "two tries before the ask"
+    );
+    s.tx.send(wingsuit_pilot::agent::AgentInput::Skip)
+        .await
+        .unwrap();
+    assert_eq!(task.await.unwrap(), StepOutcome::Asked { answered: false });
+    assert_eq!(clicks(&s.fake).len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_risky_unsure_pick_never_guesses() {
+    // A risky score, or a risky label (Send is on the rule floor): it asks, with nothing clicked.
+    for (decider, text) in [
+        (risky_unsure(), "click the thing"),
+        (
+            unsure_picker(&[rule("send", "Send", "click")], 0.3),
+            "click send",
+        ),
+    ] {
+        let s = step_harness(mail_driver(), false, decider, PilotConfig::default());
+        let ctx = s.ctx.clone();
+        let task = tokio::spawn(async move { run_step(&ctx, &mail_win(), &intent(text)).await });
+        until(|| !badges(&s.ui).is_empty()).await;
+        assert!(clicks(&s.fake).is_empty(), "{text}: no guess");
+        s.tx.send(wingsuit_pilot::agent::AgentInput::Skip)
+            .await
+            .unwrap();
+        assert_eq!(task.await.unwrap(), StepOutcome::Asked { answered: false });
+        assert!(clicks(&s.fake).is_empty(), "{text}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_llm_pick_runs_before_a_guess_or_an_ask() {
+    use serde_json::json;
+    use wingsuit_llm::fake::FakeLlm;
+    // 0.55 is above the ask threshold but below firing: the LLM still gets its say first.
+    let text = "click flag";
+    let list = wingsuit_eyes::candidates::build(&mail(), text, None, 40);
+    let flag = list
+        .items
+        .iter()
+        .find(|c| c.line.contains("\"Flag\""))
+        .unwrap()
+        .n;
+    let cloud = Arc::new(FakeLlm::new(vec![end_turn(
+        &json!({ "n": flag }).to_string(),
+    )]));
+    let s = llm_step_harness(
+        mail_driver(),
+        unsure_picker(&[rule("flag", "Save", "click")], 0.55),
+        PilotConfig::default(),
+        Some(llm_router(
+            cloud.clone(),
+            Arc::new(FakeLlm::new(vec![])),
+            true,
+        )),
+        None,
+    );
+    let out = tokio::time::timeout(ms(60_000), run_step(&s.ctx, &mail_win(), &intent(text)))
+        .await
+        .expect("it waited on an ask");
+    assert_eq!(cloud.requests().len(), 1, "the LLM pick ran");
+    assert!(
+        matches!(&out, StepOutcome::Done { label, .. } if label == "Flag"),
+        "{out:?}"
+    );
+    assert_eq!(clicks(&s.fake), vec![token_of("Flag")]);
+}

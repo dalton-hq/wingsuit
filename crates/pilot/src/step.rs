@@ -226,6 +226,12 @@ const POINT_ROLE: &str = "point";
 const VISION_MARK: &str = "vision.fallback";
 /// Traced when deep think answers before the Stuck card.
 const DEEP_THINK: &str = "stuck.deep_think";
+/// Traced when an unsure, safe pick is tried rather than asked: `{"try": 1 | 2, "conf": …}`.
+const GUESS_MARK: &str = "step.guess";
+/// The most guesses an unsure, safe step makes before it asks (pinned).
+const MAX_GUESSES: u8 = 2;
+/// Below this picker confidence the step has no guess worth trying: it asks.
+const GUESS_MIN: f32 = LLM_PICK_MIN;
 
 /// Runs one step in `win` for `intent`. See the module docs for the order and the commit point.
 pub async fn run_step(ctx: &AgentCtx, win: &WindowInfo, intent: &Intent) -> StepOutcome {
@@ -597,9 +603,18 @@ async fn attempt(
                 _ => pick.element_conf,
             };
             let mut n = pick.element_n;
-            // Unsure: a second opinion from the Plan role, taken only within the top 3.
+            // Unsure: a second opinion from the Plan role, taken only within the top 3. At the
+            // end of a turn it is asked about any pick too unsure to fire on its own, before a
+            // guess or an ask (ruling 2); typed words fire from the ask threshold up.
+            let t = ctx.cfg.thresholds;
+            let fires_at =
+                if intent.phase == Phase::EndOfTurn && !compose && intent.dictation.is_none() {
+                    t.state.max(t.ask)
+                } else {
+                    t.ask
+                };
             if let (Some(llm), Seen::Window { list, .. }) = (&ctx.llm, &seen)
-                && (LLM_PICK_MIN..ctx.cfg.thresholds.ask).contains(&conf)
+                && (LLM_PICK_MIN..fires_at).contains(&conf)
             {
                 let picked = tokio::select! {
                     biased;
@@ -635,10 +650,31 @@ async fn attempt(
     let mut asked = false;
     let mut must_ask = false;
     let mut stale = 0u8;
+    // A safe pick the step is unsure of is tried, checked, and the next candidate tried when the
+    // check fails, before any ask (ruling 3): only a click, select or open the check can see,
+    // at the end of the turn, on a pick the picker had some idea about.
+    let guessable = intent.phase == Phase::EndOfTurn
+        && skill.is_none()
+        && forced.is_none()
+        && !compose
+        && intent.dictation.is_none()
+        && matches!(
+            action,
+            ActionKind::Click | ActionKind::Select | ActionKind::Open
+        )
+        && matches!(seen, Seen::Window { .. } | Seen::Apps(_))
+        && conf >= GUESS_MIN;
+    let mut guesses = 0u8;
+    let mut tried: Vec<u32> = Vec::new();
     loop {
-        // 5. Ask when there is no element, or the pick is unsure.
+        // 5. Ask when there is no element, or the pick is unsure: unless it can be guessed.
         let mut target = chosen.take().or_else(|| n.and_then(|n| seen.target(n)));
-        if target.is_none() || conf < t.ask || must_ask {
+        let can_guess =
+            guessable && !asked && !must_ask && guesses < MAX_GUESSES && target.is_some();
+        let mut guessing = false;
+        if (target.is_none() || conf < t.ask || must_ask) && can_guess {
+            guessing = true;
+        } else if target.is_none() || conf < t.ask || must_ask {
             match ask(ctx, win, intent, &seen).await {
                 Answer::Chose(a) => {
                     n = Some(a);
@@ -690,7 +726,22 @@ async fn attempt(
         // A replay has no model to score its risk: what the step was when it was recorded is
         // its floor.
         let class = skill.map_or(class, |sk| replay_class(class, sk));
-        let verdict = commit::verdict(class, conf, intent.phase, &t);
+        let verdict = match commit::verdict(class, conf, intent.phase, &t) {
+            // Unsure, but safe and checkable: try it rather than ask. A risky one never guesses.
+            Verdict::Ask if can_guess && class != ActionClass::Risky => {
+                guessing = true;
+                Verdict::Fire
+            }
+            v => v,
+        };
+        if guessing && verdict == Verdict::Fire {
+            ctx.tracer.mark(
+                GUESS_MARK,
+                Some(intent.utterance),
+                Some(&ctx.name),
+                json!({"try": guesses + 1, "conf": conf}),
+            );
+        }
         match verdict {
             Verdict::Wait => return StepOutcome::Deferred,
             Verdict::Ask if asked => return StepOutcome::Asked { answered: true },
@@ -971,6 +1022,15 @@ async fn attempt(
                     &current,
                 )
                 .await;
+                // A guess the check says did nothing: the next candidate, then the ask.
+                if guessing && passed == Some(false) {
+                    clear(ctx, &[cursor]);
+                    guesses += 1;
+                    tried.push(current.n);
+                    n = seen.numbers().into_iter().find(|m| !tried.contains(m));
+                    must_ask = n.is_none() || guesses >= MAX_GUESSES;
+                    continue;
+                }
                 return StepOutcome::Done {
                     action,
                     label: current.label,
