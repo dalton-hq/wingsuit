@@ -3,10 +3,12 @@
 pub mod error;
 pub mod mel;
 pub mod models;
+pub mod turn;
 pub mod turn_model;
 pub mod vad;
 
 pub use error::EarsError;
+pub use turn::{EarEvent, Ears, TurnConfig};
 pub use turn_model::{ScriptedTurn, SmartTurn, TurnModel};
 pub use vad::{ScriptedVad, SileroVad, Vad};
 
