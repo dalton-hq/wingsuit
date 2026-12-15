@@ -1,0 +1,170 @@
+//! Every user-facing string the pilot shows or speaks. Pinned: change them here and nowhere else.
+
+use wingsuit_proto::screen::ActionKind;
+
+use crate::spans::COMMAND_VERBS;
+
+pub const CONFIRM_SUBTITLE: &str = "Say stop to cancel";
+pub const STUCK_SUBTITLE: &str = "Point at it, or tell me where it is.";
+pub const DICTATION_NOTE: &str = "Typed from your words, not rewritten";
+pub const STOPPED: &str = "Stopped";
+pub const CONSENT: &str = "Use Claude for hard steps? Text and, for deep think, screenshots of the window an agent is working in will be sent.";
+
+fn capitalize(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// "send" → "Sending". Verbs that double a consonant are listed; otherwise a final single `e`
+/// is dropped before `ing`.
+pub fn gerund(verb: &str) -> String {
+    let verb = verb.trim().to_lowercase();
+    let irregular = match verb.as_str() {
+        "send" => Some("Sending"),
+        "delete" => Some("Deleting"),
+        "pay" => Some("Paying"),
+        "post" => Some("Posting"),
+        "submit" => Some("Submitting"),
+        "buy" => Some("Buying"),
+        "open" => Some("Opening"),
+        "update" => Some("Updating"),
+        "transfer" => Some("Transferring"),
+        _ => None,
+    };
+    if let Some(g) = irregular {
+        return g.to_string();
+    }
+    let stem = if verb.ends_with('e') && !verb.ends_with("ee") {
+        &verb[..verb.len() - 1]
+    } else {
+        verb.as_str()
+    };
+    capitalize(&format!("{stem}ing"))
+}
+
+/// "Sending to Dana in 3 s". Seconds round up.
+pub fn confirm_title(verb: &str, object: Option<&str>, ms: u32) -> String {
+    let secs = ms.div_ceil(1000);
+    match object {
+        Some(o) if !o.trim().is_empty() => format!("{} {} in {secs} s", gerund(verb), o.trim()),
+        _ => format!("{} in {secs} s", gerund(verb)),
+    }
+}
+
+/// "update the Q4 totals" → "Q4 totals": drops a leading command verb, then a leading
+/// the/a/an/my.
+pub fn object_phrase(text: &str) -> String {
+    let mut words: Vec<&str> = text.split_whitespace().collect();
+    let lower = |w: &str| w.to_lowercase();
+    if words
+        .first()
+        .is_some_and(|w| COMMAND_VERBS.contains(&lower(w).as_str()))
+    {
+        words.remove(0);
+    }
+    if words
+        .first()
+        .is_some_and(|w| matches!(lower(w).as_str(), "the" | "a" | "an" | "my"))
+    {
+        words.remove(0);
+    }
+    words.join(" ")
+}
+
+/// The bar text while the pilot works out what you meant: "Finding Q4 totals".
+pub fn thinking(text: &str) -> String {
+    let object = object_phrase(text);
+    if object.is_empty() {
+        "Thinking".to_string()
+    } else {
+        format!("Finding {object}")
+    }
+}
+
+pub fn step_text(action: ActionKind, label: &str) -> String {
+    match action {
+        ActionKind::Click => format!("Clicking {label}"),
+        ActionKind::Type => format!("Typing in {label}"),
+        ActionKind::Scroll => format!("Scrolling {label}"),
+        ActionKind::Open => format!("Opening {label}"),
+        ActionKind::Select => format!("Selecting {label}"),
+        ActionKind::Drag => format!("Dragging {label}"),
+        ActionKind::Shortcut => format!("Pressing {label}"),
+        ActionKind::Focus => format!("Going to {label}"),
+    }
+}
+
+/// The question on a badge card; "Which one?" when there is none.
+pub fn which_one(question: Option<&str>) -> String {
+    match question.map(str::trim) {
+        Some(q) if !q.is_empty() => q.to_string(),
+        _ => "Which one?".to_string(),
+    }
+}
+
+pub fn badges_hint(n: usize) -> String {
+    if n == 2 {
+        "Say 1 or 2, or click one".to_string()
+    } else {
+        "Say a number, or click one".to_string()
+    }
+}
+
+/// The bar text while waiting on a numbered choice: "Which one? 1–4".
+pub fn waiting_bar(question: &str, n: usize) -> String {
+    match n {
+        0 => question.to_string(),
+        1 => format!("{question} 1"),
+        2 => format!("{question} 1 or 2"),
+        _ => format!("{question} 1–{n}"),
+    }
+}
+
+pub fn paused(agent: &str, app: &str) -> String {
+    format!("Agent {agent} paused in {app}")
+}
+
+pub fn stuck_title(label: &str) -> String {
+    format!("I tried twice and can't find {label}.")
+}
+
+pub fn blackout(app: &str) -> String {
+    format!("I don't look at {app}. It's on your Never look at list.")
+}
+
+pub fn missing(what: &str, fix: &str) -> String {
+    format!("{what} isn't running. {fix}")
+}
+
+pub fn borrow(app: &str) -> String {
+    format!("{app} needs the screen for a moment. Say yes or tap Resume.")
+}
+
+/// Agent names run A, B, … Z, AA, AB, …
+pub fn agent_name(index: usize) -> String {
+    let mut n = index + 1;
+    let mut letters = Vec::new();
+    while n > 0 {
+        n -= 1;
+        letters.push(char::from(b'A' + (n % 26) as u8));
+        n /= 26;
+    }
+    letters.iter().rev().collect()
+}
+
+/// What the pilot says aloud before a risky action: "Sending to Dana. Say stop to cancel."
+pub fn spoken_confirm(verb: &str, object: Option<&str>) -> String {
+    match object {
+        Some(o) if !o.trim().is_empty() => {
+            format!("{} {}. Say stop to cancel.", gerund(verb), o.trim())
+        }
+        _ => format!("{}. Say stop to cancel.", gerund(verb)),
+    }
+}
+
+pub fn footer(speech: &str, picker: &str, llm: &str) -> String {
+    format!("Speech: {speech}, on device · Picker: {picker} on /v1/systemone · LLM: {llm}")
+}
