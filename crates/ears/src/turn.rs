@@ -17,14 +17,35 @@
 //!
 //! All times come from the chunks (`CLOCK_UPTIME_RAW` ns): a frame's time is
 //! the time of its first sample, its chunk's `t_ns` plus 62 500 ns per
-//! sample. The state machine never reads a clock.
+//! sample. The events and the state machine never read a clock.
+//!
+//! The one exception is the `turn.end` trace span. Its `start_ns` is the audio
+//! time of the deciding frame plus the measured (`std::time::Instant`) time the
+//! turn model took: the moment the decision was really available. Its attrs
+//! carry `audio_t_ns` (the event's time) and `infer_ms`.
+//!
+//! Model failures are absorbed (a VAD error is silence, a turn-model error is
+//! p = 0) but counted: see [`Ears::vad_errors`] and [`Ears::turn_errors`].
+//!
+//! Other details:
+//!
+//! - The turn model's audio starts 200 ms before the first voiced frame of the
+//!   utterance (pre-speech context, `ears-models.md` §5.2).
+//! - The VAD is reset when the line has been quiet (`ears-models.md` §3,
+//!   pipecat's rule): idle, 5 windows in a row below 0.1, and at least 2 s of
+//!   audio since the last reset.
+//! - A chunk whose `t_ns` is more than 100 ms past the end of the previous one
+//!   is a gap in the audio. A partial frame is dropped and an unfinished voiced
+//!   run in Idle is closed, so two bursts of speech are never joined across it.
 
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use wingsuit_proto::frame::AudioChunk;
 use wingsuit_trace::{Tracer, names};
 
+use crate::turn_model::WINDOW_SECONDS;
 use crate::vad::FRAME;
 use crate::{TurnModel, Vad};
 
@@ -33,6 +54,17 @@ const SAMPLE_RATE: usize = 16_000;
 const SAMPLE_NS: u64 = 1_000_000_000 / SAMPLE_RATE as u64;
 /// One 512-sample frame (32 ms).
 const FRAME_NS: u64 = FRAME as u64 * SAMPLE_NS;
+
+/// Audio kept from before the first voiced frame (200 ms).
+const PRE_SPEECH_SAMPLES: usize = SAMPLE_RATE / 5;
+/// A chunk starting more than this past the end of the previous one is a gap.
+const GAP_NS: u64 = 100_000_000;
+/// A VAD score below this is "quiet" for the reset rule.
+const QUIET_PROB: f32 = 0.1;
+/// Quiet windows in a row needed for a VAD reset.
+const QUIET_WINDOWS: u32 = 5;
+/// Audio since the last reset needed for a VAD reset (2 s).
+const RESET_AFTER_SAMPLES: usize = 2 * SAMPLE_RATE;
 
 fn ms_to_ns(ms: u32) -> u64 {
     u64::from(ms) * 1_000_000
@@ -51,7 +83,9 @@ pub struct TurnConfig {
     pub turn_threshold: f32,
     /// Silence after the last voiced frame that ends the turn regardless.
     pub max_silence_ms: u32,
-    /// How much of the utterance (the most recent part) the turn model sees.
+    /// How much of the utterance (the most recent part) the turn model sees,
+    /// pre-speech included. Values above 8 s are clamped to 8 s, which is all
+    /// Smart Turn ever uses; negative and NaN values mean none.
     pub max_turn_audio_s: f32,
 }
 
@@ -77,8 +111,9 @@ pub enum EarEvent {
     SpeechPause { t_ns: u64 },
     /// Speech came back during a pause; `t_ns` is the voiced frame.
     SpeechResume { t_ns: u64 },
-    /// The user's turn is over; `t_ns` is the end of the frame that decided it.
-    /// `prob` is the turn model's last answer for this utterance; `forced`
+    /// The user's turn is over; `t_ns` is the end of the frame that decided it
+    /// (audio time, so it does not include the turn model's inference time;
+    /// the `turn.end` span does). `prob` is the turn model's last answer for this utterance; `forced`
     /// means `max_silence_ms` ran out rather than the model saying "done".
     TurnEnd { t_ns: u64, prob: f32, forced: bool },
     /// The user started speaking while the agent was busy (acting or
@@ -107,14 +142,27 @@ pub struct Ears {
     pending_t_ns: u64,
     /// The current frame as f32.
     frame: Vec<f32>,
-    /// In Idle, the time of the first frame of the current voiced run.
+    /// In Idle, the time of the first frame of the current voiced run, and
+    /// its length in samples.
     run_start: Option<u64>,
-    /// This utterance's audio (the voiced run, in Idle), at most
-    /// `max_turn_audio_s` long.
+    run_samples: usize,
+    /// This utterance's audio, at most `audio_cap` long. In Idle it holds the
+    /// last 200 ms of pre-speech plus the voiced run so far.
     audio: VecDeque<f32>,
     audio_cap: usize,
     last_voiced_end: u64,
     last_prob: f32,
+    /// Whether the turn model's latest call failed.
+    last_model_error: bool,
+    /// The time the previous chunk's samples ran to, for gap detection.
+    expected_t_ns: Option<u64>,
+    /// Audio scored since the last VAD reset, and the current run of quiet
+    /// windows while idle.
+    samples_since_reset: usize,
+    quiet_windows: u32,
+    vad_errors: u64,
+    turn_errors: u64,
+    in_vad_error_streak: bool,
 }
 
 impl Ears {
@@ -125,7 +173,8 @@ impl Ears {
         cfg: TurnConfig,
         tracer: Tracer,
     ) -> Self {
-        let audio_cap = (cfg.max_turn_audio_s.max(0.0) * SAMPLE_RATE as f32) as usize;
+        let audio_cap =
+            (cfg.max_turn_audio_s.clamp(0.0, WINDOW_SECONDS) * SAMPLE_RATE as f32) as usize;
         Self {
             vad,
             turn,
@@ -138,10 +187,18 @@ impl Ears {
             pending_t_ns: 0,
             frame: Vec::with_capacity(FRAME),
             run_start: None,
-            audio: VecDeque::with_capacity(audio_cap),
+            run_samples: 0,
+            audio: VecDeque::new(),
             audio_cap,
             last_voiced_end: 0,
             last_prob: 0.0,
+            last_model_error: false,
+            expected_t_ns: None,
+            samples_since_reset: 0,
+            quiet_windows: 0,
+            vad_errors: 0,
+            turn_errors: 0,
+            in_vad_error_streak: false,
         }
     }
 
@@ -149,6 +206,16 @@ impl Ears {
     /// a partial frame waits for the next chunk.
     pub fn push(&mut self, chunk: &AudioChunk) -> Vec<EarEvent> {
         let mut events = vec![];
+        if chunk.samples.is_empty() {
+            return events;
+        }
+        if self
+            .expected_t_ns
+            .is_some_and(|expected| chunk.t_ns > expected.saturating_add(GAP_NS))
+        {
+            self.on_gap();
+        }
+        self.expected_t_ns = Some(chunk.t_ns + chunk.samples.len() as u64 * SAMPLE_NS);
         let mut samples = &chunk.samples[..];
         let mut t_ns = chunk.t_ns;
 
@@ -182,6 +249,16 @@ impl Ears {
         self.busy = busy;
     }
 
+    /// How many frames the VAD failed on. Each counts as silence.
+    pub fn vad_errors(&self) -> u64 {
+        self.vad_errors
+    }
+
+    /// How many turn-model calls failed. Each counts as p = 0.
+    pub fn turn_errors(&self) -> u64 {
+        self.turn_errors
+    }
+
     /// The current utterance number: 0 before any speech, then incremented on
     /// each `SpeechStart` from Idle (not on a resume).
     pub fn utterance(&self) -> u64 {
@@ -193,20 +270,27 @@ impl Ears {
         self.frame.clear();
         self.frame
             .extend(samples.iter().map(|&s| f32::from(s) / 32768.0));
+        let prob = self.score_frame();
         // A failed VAD call counts as silence: it can never start a turn, and
         // max_silence_ms still ends one.
-        let voiced = self.vad.prob(&self.frame).unwrap_or(0.0) >= self.cfg.vad_threshold;
+        let voiced = prob.is_some_and(|p| p >= self.cfg.vad_threshold);
+        self.maybe_reset_vad(prob);
 
         match self.state {
             State::Idle => {
-                if !voiced {
+                if voiced {
+                    self.run_start.get_or_insert(t_ns);
+                    self.run_samples += FRAME;
+                } else {
                     self.run_start = None;
-                    self.audio.clear();
-                    return;
+                    self.run_samples = 0;
                 }
-                let start = *self.run_start.get_or_insert(t_ns);
-                self.push_audio();
-                if end.saturating_sub(start) >= ms_to_ns(self.cfg.min_speech_ms) {
+                self.audio.extend(&self.frame);
+                // Keep the pre-speech context and the voiced run so far.
+                self.trim_audio(PRE_SPEECH_SAMPLES + self.run_samples);
+                if let Some(start) = self.run_start
+                    && end.saturating_sub(start) >= ms_to_ns(self.cfg.min_speech_ms)
+                {
                     self.start_speech(start, end, events);
                 }
             }
@@ -231,12 +315,61 @@ impl Ears {
         }
     }
 
+    /// Scores `self.frame`. A failure is counted and returns `None`; the first
+    /// of a streak of failures is also logged.
+    fn score_frame(&mut self) -> Option<f32> {
+        match self.vad.prob(&self.frame) {
+            Ok(p) => {
+                self.in_vad_error_streak = false;
+                Some(p)
+            }
+            Err(e) => {
+                self.vad_errors += 1;
+                if !self.in_vad_error_streak {
+                    self.in_vad_error_streak = true;
+                    eprintln!(
+                        "wingsuit-ears: VAD call failed ({e}); counting frames as silence until it recovers"
+                    );
+                }
+                None
+            }
+        }
+    }
+
+    /// Resets the VAD when the line has been quiet (`ears-models.md` §3):
+    /// idle, the last 5 windows below 0.1, and at least 2 s of audio since the
+    /// last reset. A failed call is not quiet.
+    fn maybe_reset_vad(&mut self, prob: Option<f32>) {
+        self.samples_since_reset += FRAME;
+        let quiet = self.state == State::Idle && prob.is_some_and(|p| p < QUIET_PROB);
+        self.quiet_windows = if quiet { self.quiet_windows + 1 } else { 0 };
+        if self.quiet_windows >= QUIET_WINDOWS && self.samples_since_reset >= RESET_AFTER_SAMPLES {
+            self.vad.reset();
+            self.samples_since_reset = 0;
+            self.quiet_windows = 0;
+        }
+    }
+
+    /// Audio was lost between chunks: drop the partial frame and close the
+    /// open voiced run, as an unvoiced frame would.
+    fn on_gap(&mut self) {
+        self.pending.clear();
+        if self.state == State::Idle {
+            self.run_start = None;
+            self.run_samples = 0;
+            self.audio.clear();
+        }
+    }
+
     fn start_speech(&mut self, start: u64, end: u64, events: &mut Vec<EarEvent>) {
         self.state = State::Speech;
         self.utterance += 1;
         self.run_start = None;
+        self.run_samples = 0;
+        self.trim_audio(self.audio_cap);
         self.last_voiced_end = end;
         self.last_prob = 0.0;
+        self.last_model_error = false;
         self.tracer.mark_at(
             names::VAD_SPEECH_START,
             start,
@@ -262,14 +395,19 @@ impl Ears {
         );
         events.push(EarEvent::SpeechPause { t_ns: speech_end });
 
-        // A failed call means "not done": the max-silence end still applies.
-        let prob = self
-            .turn
-            .end_prob(self.audio.make_contiguous())
-            .unwrap_or(0.0);
+        // A failed call means "not done" (p = 0): the max-silence end still
+        // applies. It is counted, and flagged on the turn.end span.
+        let started = Instant::now();
+        let result = self.turn.end_prob(self.audio.make_contiguous());
+        let infer = started.elapsed();
+        self.last_model_error = result.is_err();
+        if self.last_model_error {
+            self.turn_errors += 1;
+        }
+        let prob = result.unwrap_or(0.0);
         self.last_prob = prob;
         if prob >= self.cfg.turn_threshold {
-            self.end_turn(end, prob, false, events);
+            self.end_turn(end, prob, false, infer, events);
         } else {
             self.check_max_silence(end, events);
         }
@@ -277,19 +415,42 @@ impl Ears {
 
     fn check_max_silence(&mut self, end: u64, events: &mut Vec<EarEvent>) {
         if self.silence(end) >= ms_to_ns(self.cfg.max_silence_ms) {
-            self.end_turn(end, self.last_prob, true, events);
+            // The decision is the silence running out: no inference was waited on.
+            self.end_turn(end, self.last_prob, true, Duration::ZERO, events);
         }
     }
 
-    fn end_turn(&mut self, t_ns: u64, prob: f32, forced: bool, events: &mut Vec<EarEvent>) {
+    /// Ends the turn. `t_ns` is the audio time of the deciding frame; `infer`
+    /// is how long the decision waited on the turn model. The span is stamped
+    /// when the decision was available (`t_ns + infer`); the event is not.
+    fn end_turn(
+        &mut self,
+        t_ns: u64,
+        prob: f32,
+        forced: bool,
+        infer: Duration,
+        events: &mut Vec<EarEvent>,
+    ) {
         self.state = State::Idle;
         self.audio.clear();
+        self.run_start = None;
+        self.run_samples = 0;
+        let mut attrs = json!({
+            "prob": prob,
+            "forced": forced,
+            "infer_ms": infer.as_secs_f64() * 1e3,
+            "audio_t_ns": t_ns,
+        });
+        if self.last_model_error {
+            attrs["model_error"] = json!(true);
+        }
+        let decided_ns = t_ns.saturating_add(u64::try_from(infer.as_nanos()).unwrap_or(u64::MAX));
         self.tracer.mark_at(
             names::TURN_END,
-            t_ns,
+            decided_ns,
             Some(self.utterance),
             None,
-            json!({ "prob": prob, "forced": forced }),
+            attrs,
         );
         events.push(EarEvent::TurnEnd { t_ns, prob, forced });
     }
@@ -303,7 +464,12 @@ impl Ears {
     /// recent `max_turn_audio_s`.
     fn push_audio(&mut self) {
         self.audio.extend(&self.frame);
-        let excess = self.audio.len().saturating_sub(self.audio_cap);
+        self.trim_audio(self.audio_cap);
+    }
+
+    /// Drops the oldest audio beyond `keep` samples (and beyond the cap).
+    fn trim_audio(&mut self, keep: usize) {
+        let excess = self.audio.len().saturating_sub(keep.min(self.audio_cap));
         self.audio.drain(..excess);
     }
 }
