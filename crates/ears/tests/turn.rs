@@ -3,7 +3,9 @@
 //! Hermetic: `ScriptedVad` and `ScriptedTurn` stand in for Silero and Smart
 //! Turn, scripted per 512-sample frame. No model files are needed.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::json;
 use wingsuit_ears::turn::{EarEvent, Ears, TurnConfig};
@@ -333,10 +335,17 @@ fn traces_speech_end_and_turn_end() {
     assert_eq!((end.start_ns, end.end_ns), (t(20), t(20)));
     assert_eq!(end.utterance, Some(1));
 
+    // The span is stamped when the decision was available: the audio time of
+    // the deciding frame plus the turn model's inference time.
     let turn = find(names::TURN_END);
-    assert_eq!((turn.start_ns, turn.end_ns), (t(27), t(27)));
+    assert_eq!(turn.start_ns, turn.end_ns);
+    assert!(turn.start_ns >= t(27), "{turn:?}");
     assert_eq!(turn.utterance, Some(1));
-    assert_eq!(turn.attrs, json!({ "prob": 0.9_f32, "forced": false }));
+    assert_eq!(turn.attrs["prob"], json!(0.9_f32));
+    assert_eq!(turn.attrs["forced"], json!(false));
+    assert_eq!(turn.attrs["audio_t_ns"], json!(t(27)));
+    assert!(turn.attrs["infer_ms"].is_f64(), "{turn:?}");
+    assert!(turn.attrs.get("model_error").is_none(), "{turn:?}");
     assert!(spans.iter().all(|s| s.run == "test"));
 }
 
@@ -355,7 +364,10 @@ fn forced_turn_end_is_traced_as_forced() {
         .collect();
     assert_eq!(turns.len(), 1);
     assert_eq!(turns[0].start_ns, t(67));
-    assert_eq!(turns[0].attrs, json!({ "prob": 0.1_f32, "forced": true }));
+    assert_eq!(turns[0].attrs["prob"], json!(0.1_f32));
+    assert_eq!(turns[0].attrs["forced"], json!(true));
+    assert_eq!(turns[0].attrs["audio_t_ns"], json!(t(67)));
+    assert_eq!(turns[0].attrs["infer_ms"], json!(0.0));
 }
 
 #[test]
@@ -459,20 +471,58 @@ fn frame_value(i: usize) -> f32 {
 }
 
 #[test]
-fn turn_model_sees_this_utterance_audio() {
-    // Silence before the utterance is not part of it; the trailing pause is.
+fn turn_model_sees_pre_speech_audio() {
+    // 10 silent frames (5120 samples) come before the utterance. The turn
+    // model gets the last 200 ms of them (3200 samples) ahead of the speech,
+    // and the trailing pause is part of the utterance too.
+    let (mut e, seen) = recording(
+        script(&[silent(10), voiced(20), silent(1)]),
+        TurnConfig::default(),
+    );
+    feed(&mut e, 0, 50);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    let audio = &seen[0];
+    // 3200 pre-speech samples, 20 voiced frames, 7 silent frames of pause.
+    assert_eq!(audio.len(), 3_200 + 27 * FRAME);
+    assert_eq!(
+        audio[0],
+        frame_value(3),
+        "pre-speech starts 3200 samples back"
+    );
+    assert_eq!(audio[3_200 - 1], frame_value(9));
+    assert_eq!(audio[3_200], frame_value(10), "then the first voiced frame");
+    assert_eq!(audio[audio.len() - 1], frame_value(10 + 27 - 1));
+}
+
+#[test]
+fn short_pre_speech_is_all_kept() {
+    // Only 5 frames (2560 samples) of lead-in exist; all of them are used.
     let (mut e, seen) = recording(
         script(&[silent(5), voiced(20), silent(1)]),
         TurnConfig::default(),
     );
     feed(&mut e, 0, 40);
     let seen = seen.lock().unwrap();
-    assert_eq!(seen.len(), 1);
     let audio = &seen[0];
-    // 20 voiced frames plus the 7 silent frames that made the pause.
-    assert_eq!(audio.len(), 27 * FRAME);
-    assert_eq!(audio[0], frame_value(5));
-    assert_eq!(audio[audio.len() - 1], frame_value(5 + 27 - 1));
+    assert_eq!(audio.len(), 32 * FRAME);
+    assert_eq!(audio[0], frame_value(0));
+}
+
+#[test]
+fn blip_before_speech_is_pre_speech_audio() {
+    // A 3-frame blip (too short to start speech), then silence, then speech.
+    // The blip is within the 200 ms before the speech, so it is kept.
+    let (mut e, seen) = recording(
+        script(&[voiced(3), silent(2), voiced(20), silent(1)]),
+        TurnConfig::default(),
+    );
+    feed(&mut e, 0, 50);
+    let seen = seen.lock().unwrap();
+    let audio = &seen[0];
+    // 5 frames (2560 samples) of lead-in, 20 voiced, 7 pause.
+    assert_eq!(audio.len(), 32 * FRAME);
+    assert_eq!(audio[0], frame_value(0));
 }
 
 #[test]
@@ -503,8 +553,12 @@ fn next_utterance_starts_with_fresh_audio() {
     feed(&mut e, 0, 80);
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 2);
-    assert_eq!(seen[1].len(), 17 * FRAME);
-    assert_eq!(seen[1][0], frame_value(50));
+    // 3200 samples of pre-speech (the last 200 ms of the 23 quiet frames
+    // since the first turn ended), then 10 voiced and 7 pause frames. Nothing
+    // of the first utterance is left.
+    assert_eq!(seen[1].len(), 3_200 + 17 * FRAME);
+    assert_eq!(seen[1][0], frame_value(43));
+    assert_eq!(seen[1][3_200], frame_value(50));
 }
 
 /// A VAD whose model call always fails.
@@ -581,4 +635,339 @@ fn custom_thresholds_are_honored() {
         !got.iter().any(|ev| matches!(ev, EarEvent::TurnEnd { .. })),
         "{got:?}"
     );
+}
+
+/// A VAD that fails on the frames flagged in `fail` (by call index) and
+/// otherwise answers like `ScriptedVad`.
+struct FlakyVad {
+    inner: ScriptedVad,
+    fail: Vec<bool>,
+    calls: usize,
+}
+
+impl Vad for FlakyVad {
+    fn prob(&mut self, frame: &[f32]) -> Result<f32, EarsError> {
+        let i = self.calls;
+        self.calls += 1;
+        let p = self.inner.prob(frame)?;
+        if self.fail.get(i).copied().unwrap_or(false) {
+            return Err(EarsError::BadOutput("flaky".into()));
+        }
+        Ok(p)
+    }
+    fn reset(&mut self) {
+        self.inner.reset();
+    }
+}
+
+#[test]
+fn vad_errors_are_counted() {
+    let mut e = Ears::new(
+        Box::new(FailingVad),
+        Box::new(ScriptedTurn::new(vec![0.9])),
+        TurnConfig::default(),
+        Tracer::noop(),
+    );
+    assert_eq!((e.vad_errors(), e.turn_errors()), (0, 0));
+    feed(&mut e, 0, 40);
+    assert_eq!(e.vad_errors(), 40);
+    assert_eq!(e.turn_errors(), 0);
+}
+
+#[test]
+fn vad_errors_count_every_failed_frame_across_streaks() {
+    // Two streaks (frames 2-4 and 10-11) among healthy frames: 5 errors. The
+    // healthy frames in between are scored normally, so the speech still
+    // starts after 250 ms of voiced audio once the failures are over.
+    let mut fail = vec![false; 60];
+    for i in [2, 3, 4, 10, 11] {
+        fail[i] = true;
+    }
+    let mut e = Ears::new(
+        Box::new(FlakyVad {
+            inner: ScriptedVad::new(script(&[silent(20), voiced(20), silent(1)])),
+            fail,
+            calls: 0,
+        }),
+        Box::new(ScriptedTurn::new(vec![0.9])),
+        TurnConfig::default(),
+        Tracer::noop(),
+    );
+    let got = events(&feed(&mut e, 0, 60));
+    assert_eq!(e.vad_errors(), 5);
+    assert_eq!(got[0], EarEvent::SpeechStart { t_ns: t(20) });
+}
+
+#[test]
+fn turn_model_errors_are_counted_and_flagged_on_the_span() {
+    let sink = Arc::new(MemorySink::new());
+    let mut e = Ears::new(
+        Box::new(ScriptedVad::new(script(&[voiced(20), silent(1)]))),
+        Box::new(FailingTurn),
+        TurnConfig::default(),
+        Tracer::new("test", sink.clone()),
+    );
+    feed(&mut e, 0, 80);
+    assert_eq!(e.turn_errors(), 1);
+    assert_eq!(e.vad_errors(), 0);
+    let turns: Vec<_> = sink
+        .spans()
+        .into_iter()
+        .filter(|s| s.name == names::TURN_END)
+        .collect();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].attrs["model_error"], json!(true), "{turns:?}");
+    assert_eq!(turns[0].attrs["forced"], json!(true));
+    assert_eq!(turns[0].attrs["prob"], json!(0.0));
+}
+
+/// A turn model that fails the first call and then answers 0.9.
+struct FailOnce {
+    failed: bool,
+}
+
+impl TurnModel for FailOnce {
+    fn end_prob(&mut self, _audio: &[f32]) -> Result<f32, EarsError> {
+        if self.failed {
+            Ok(0.9)
+        } else {
+            self.failed = true;
+            Err(EarsError::BadOutput("once".into()))
+        }
+    }
+}
+
+#[test]
+fn model_error_flag_follows_the_deciding_call() {
+    // The first pause fails, speech resumes, the second pause succeeds and
+    // ends the turn: the error is counted, but the span is not flagged.
+    let sink = Arc::new(MemorySink::new());
+    let mut e = Ears::new(
+        Box::new(ScriptedVad::new(script(&[
+            voiced(20),
+            silent(10),
+            voiced(10),
+            silent(1),
+        ]))),
+        Box::new(FailOnce { failed: false }),
+        TurnConfig::default(),
+        Tracer::new("test", sink.clone()),
+    );
+    feed(&mut e, 0, 80);
+    assert_eq!(e.turn_errors(), 1);
+    let turn = sink
+        .spans()
+        .into_iter()
+        .find(|s| s.name == names::TURN_END)
+        .expect("turn.end");
+    assert_eq!(turn.attrs["forced"], json!(false));
+    assert!(turn.attrs.get("model_error").is_none(), "{turn:?}");
+}
+
+/// A turn model that takes `delay` to answer.
+struct SlowTurn {
+    delay: Duration,
+}
+
+impl TurnModel for SlowTurn {
+    fn end_prob(&mut self, _audio: &[f32]) -> Result<f32, EarsError> {
+        std::thread::sleep(self.delay);
+        Ok(0.9)
+    }
+}
+
+#[test]
+fn turn_end_span_includes_inference_time() {
+    let sink = Arc::new(MemorySink::new());
+    let mut e = Ears::new(
+        Box::new(ScriptedVad::new(script(&[voiced(20), silent(1)]))),
+        Box::new(SlowTurn {
+            delay: Duration::from_millis(20),
+        }),
+        TurnConfig::default(),
+        Tracer::new("test", sink.clone()),
+    );
+    let got = feed(&mut e, 0, 40);
+    // The event stays on the audio clock, so it is deterministic.
+    let EarEvent::TurnEnd { t_ns, .. } = got.last().unwrap().1 else {
+        panic!("{got:?}");
+    };
+    assert_eq!(t_ns, t(27));
+
+    let turn = sink
+        .spans()
+        .into_iter()
+        .find(|s| s.name == names::TURN_END)
+        .expect("turn.end");
+    assert_eq!(turn.attrs["audio_t_ns"], json!(t_ns));
+    assert!(
+        turn.start_ns >= t_ns + 20_000_000,
+        "span starts {} ns after audio time",
+        turn.start_ns - t_ns
+    );
+    let infer_ms = turn.attrs["infer_ms"].as_f64().unwrap();
+    assert!(infer_ms >= 20.0, "{infer_ms}");
+    // The span start is the audio time plus the measured time, to the ns.
+    assert_eq!(turn.start_ns, t_ns + (infer_ms * 1e6).round() as u64);
+}
+
+/// A VAD that counts `reset` calls through a shared counter.
+struct CountingVad {
+    inner: ScriptedVad,
+    resets: Arc<AtomicUsize>,
+}
+
+impl Vad for CountingVad {
+    fn prob(&mut self, frame: &[f32]) -> Result<f32, EarsError> {
+        self.inner.prob(frame)
+    }
+    fn reset(&mut self) {
+        self.resets.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn counting(vad: Vec<f32>) -> (Ears, Arc<AtomicUsize>) {
+    let resets = Arc::new(AtomicUsize::new(0));
+    let ears = Ears::new(
+        Box::new(CountingVad {
+            inner: ScriptedVad::new(vad),
+            resets: resets.clone(),
+        }),
+        Box::new(ScriptedTurn::new(vec![0.9])),
+        TurnConfig::default(),
+        Tracer::noop(),
+    );
+    (ears, resets)
+}
+
+#[test]
+fn vad_resets_after_two_quiet_seconds() {
+    // ears-models §3 (pipecat): reset after at least 2 s since the last
+    // reset, while idle and the last 5 windows all scored < 0.1. 2 s is 62.5
+    // frames, so the first reset is on the 63rd frame; then every 63 frames.
+    let (mut e, resets) = counting(silent(1000));
+    feed(&mut e, 0, 62);
+    assert_eq!(resets.load(Ordering::SeqCst), 0);
+    feed(&mut e, 62, 63);
+    assert_eq!(resets.load(Ordering::SeqCst), 1);
+    feed(&mut e, 63, 63 + 62);
+    assert_eq!(resets.load(Ordering::SeqCst), 1);
+    feed(&mut e, 63 + 62, 63 + 63);
+    assert_eq!(resets.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn vad_is_not_reset_during_speech() {
+    // 5 s of speech: no reset, and none in the pause that follows it.
+    let (mut e, resets) = counting(script(&[voiced(150), silent(1)]));
+    feed(&mut e, 0, 150);
+    assert_eq!(resets.load(Ordering::SeqCst), 0);
+    let got = events(&feed(&mut e, 150, 160));
+    assert!(got.iter().any(|ev| matches!(ev, EarEvent::TurnEnd { .. })));
+    assert_eq!(resets.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn vad_is_not_reset_while_scores_are_not_quiet() {
+    // 0.2 is below the speech threshold but not below 0.1: not quiet.
+    let (mut e, resets) = counting(vec![0.2]);
+    feed(&mut e, 0, 200);
+    assert_eq!(resets.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn vad_reset_waits_for_five_quiet_windows() {
+    // 2 s passes in a stretch of 0.2 scores; the reset comes on the fifth
+    // quiet window after it, not before.
+    let (mut e, resets) = counting(script(&[vec![0.2; 70], silent(100)]));
+    feed(&mut e, 0, 70 + 4);
+    assert_eq!(resets.load(Ordering::SeqCst), 0);
+    feed(&mut e, 70 + 4, 70 + 5);
+    assert_eq!(resets.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn gap_between_chunks_does_not_join_voiced_runs() {
+    // 5 voiced frames (160 ms), 1 s of lost audio, 5 more voiced frames.
+    // Neither run reaches 250 ms; bridging the gap would make one run that
+    // does.
+    let mut e = ears(voiced(100), vec![0.9]);
+    let first = e.push(&AudioChunk {
+        t_ns: T0,
+        samples: vec![100; 5 * FRAME],
+    });
+    assert_eq!(first, vec![]);
+    let second = e.push(&AudioChunk {
+        t_ns: T0 + 5 * FRAME_NS + 1_000_000_000,
+        samples: vec![100; 5 * FRAME],
+    });
+    assert_eq!(second, vec![]);
+    assert_eq!(e.utterance(), 0);
+}
+
+#[test]
+fn gap_drops_a_partial_frame() {
+    // A partial frame (300 samples) is waiting when a chunk arrives after a
+    // 1 s hole. The partial frame is dropped rather than completed with
+    // audio from after the hole, and the new chunk is timed from its own
+    // t_ns.
+    let mut e = ears(voiced(100), vec![0.9]);
+    e.push(&AudioChunk {
+        t_ns: T0,
+        samples: vec![100; 300],
+    });
+    let later = T0 + 1_000_000_000;
+    let got = e.push(&AudioChunk {
+        t_ns: later,
+        samples: vec![100; 8 * FRAME],
+    });
+    assert_eq!(got, vec![EarEvent::SpeechStart { t_ns: later }]);
+}
+
+#[test]
+fn small_timestamp_jitter_is_not_a_gap() {
+    // 80 ms of slack in the chunk time stamps is within the 100 ms allowance:
+    // the two runs still join.
+    let mut e = ears(voiced(100), vec![0.9]);
+    e.push(&AudioChunk {
+        t_ns: T0,
+        samples: vec![100; 5 * FRAME],
+    });
+    let got = e.push(&AudioChunk {
+        t_ns: T0 + 5 * FRAME_NS + 80_000_000,
+        samples: vec![100; 5 * FRAME],
+    });
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(matches!(got[0], EarEvent::SpeechStart { .. }));
+}
+
+#[test]
+fn huge_max_turn_audio_s_does_not_allocate_or_grow_without_bound() {
+    // 1e9 s of turn audio would abort on an eager allocation. The turn model
+    // never looks further back than 8 s, so the buffer is capped there.
+    let cfg = TurnConfig {
+        max_turn_audio_s: 1e9,
+        ..TurnConfig::default()
+    };
+    let (mut e, seen) = recording(script(&[voiced(400), silent(1)]), cfg);
+    feed(&mut e, 0, 420);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].len(), 8 * 16_000);
+    assert_eq!(seen[0][seen[0].len() - 1], frame_value(406));
+}
+
+#[test]
+fn nan_and_negative_max_turn_audio_s_give_an_empty_buffer() {
+    for bad in [f32::NAN, -1.0] {
+        let cfg = TurnConfig {
+            max_turn_audio_s: bad,
+            ..TurnConfig::default()
+        };
+        let (mut e, seen) = recording(script(&[voiced(20), silent(1)]), cfg);
+        feed(&mut e, 0, 40);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].is_empty());
+    }
 }
