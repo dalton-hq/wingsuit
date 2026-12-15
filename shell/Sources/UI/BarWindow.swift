@@ -8,6 +8,7 @@ import SwiftUI
 /// Holds what the bar shows, so SwiftUI redraws without rebuilding the hosting view.
 final class BarModel: ObservableObject {
     @Published var state = BarState(kind: .idle, text: "")
+    @Published var countdown: Countdown?
 }
 
 private struct BarRoot: View {
@@ -16,7 +17,7 @@ private struct BarRoot: View {
     var onButton: (BarButton) -> Void
 
     var body: some View {
-        BarView(state: model.state, onTap: onTap, onButton: onButton)
+        BarView(state: model.state, countdown: model.countdown, onTap: onTap, onButton: onButton)
             .padding(Theme.shadowMargin)  // room for the shadow inside the window
             .fixedSize()
     }
@@ -69,8 +70,9 @@ final class BarWindow: NSPanel {
     override var canBecomeMain: Bool { false }
 
     /// Shows `state`, resizing around the content and keeping the bar anchored to its corner.
-    func show(_ state: BarState) {
+    func show(_ state: BarState, countdown: Countdown? = nil) {
         if model.state != state { model.state = state }
+        if model.countdown != countdown { model.countdown = countdown }
         host.layoutSubtreeIfNeeded()
         place()
         if !isVisible { orderFrontRegardless() }  // never activates the app

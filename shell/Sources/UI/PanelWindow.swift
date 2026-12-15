@@ -22,6 +22,7 @@ enum PanelPlacement {
 
 final class PanelModel: ObservableObject {
     @Published var panel: PanelState?
+    @Published var countdowns: [String: Countdown] = [:]
 }
 
 private struct PanelRoot: View {
@@ -30,7 +31,7 @@ private struct PanelRoot: View {
     var jump: (WindowRef) -> Void
 
     var body: some View {
-        PanelView(panel: model.panel, send: send, jump: jump)
+        PanelView(panel: model.panel, countdowns: model.countdowns, send: send, jump: jump)
             .padding(Theme.shadowMargin + 6)  // room for the shadow inside the window
             .fixedSize()
     }
@@ -78,7 +79,8 @@ final class PanelWindow: NSPanel {
         makeKeyAndOrderFront(nil)  // a non-activating panel: the user's app stays frontmost
     }
 
-    func update(_ panel: PanelState?) {
+    func update(_ panel: PanelState?, countdowns: [String: Countdown] = [:]) {
+        if model.countdowns != countdowns { model.countdowns = countdowns }
         guard model.panel != panel else { return }
         model.panel = panel
         if isVisible {

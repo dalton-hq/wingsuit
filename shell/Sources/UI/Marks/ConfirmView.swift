@@ -7,6 +7,8 @@ struct ConfirmCard: View {
     var title: String
     var subtitle: String = OverlayCopy.confirmSubtitle
     var countdownMs: UInt32
+    /// When the confirm mark was last shown: the ring starts over from full there.
+    var startNs: UInt64? = nil
     var onStop: () -> Void = {}
 
     static let height: CGFloat = 52
@@ -23,7 +25,7 @@ struct ConfirmCard: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            CountdownRing(totalMs: countdownMs).frame(width: 20, height: 20).id(title)
+            CountdownRing(totalMs: countdownMs, startNs: startNs).frame(width: 20, height: 20)
             VStack(alignment: .leading, spacing: 1) {
                 Text(title).font(Theme.fontStrong).foregroundStyle(Theme.ink).lineLimit(1).fixedSize()
                 Text(ConfirmCard.shown(subtitle)).font(Theme.font).foregroundStyle(Theme.muted).lineLimit(1).fixedSize()

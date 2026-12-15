@@ -1,5 +1,7 @@
 import CoreGraphics
+import AppKit
 import Foundation
+import SwiftUI
 
 // AppKit coordinates (bottom-left origin). A 1440×900 screen with an 80 pt Dock at the bottom
 // and a 25 pt menu bar on top.
@@ -72,16 +74,54 @@ func placementTests() {
 
     test("waiting draws the core's detail as the lighter hint") {
         // bar_waiting("B", "Which column? 1 or 2") sends text "Which column?" and detail "1 or 2".
-        let split = BarText.waitingParts("Which column?", detail: "1 or 2")
-        expectEqual(split.question, "Which column?")
-        expectEqual(split.choices, "1 or 2")
-        // No detail: the old single-string shape still splits after the "?".
-        expectEqual(BarText.waitingParts("Which one? 1–4", detail: nil).choices, "1–4")
-        expectEqual(BarText.waitingParts("Pick one", detail: "").choices, "")
+        let json = #"{"type":"bar.state","kind":"waiting","text":"Which column?","detail":"1 or 2","#
+            + #""agents":[{"agent":"B","state":"waiting"}],"button":null,"countdown_ms":null}"#
+        guard case let .bar(state) = try ProtoCoding.decode(CoreMsg.self, from: Data(json.utf8)) else {
+            return expect(false, "not a bar.state")
+        }
+        let line = BarText.waitingLine(state)
+        expectEqual(line.question, "Which column?")
+        expectEqual(line.hint, "1 or 2")  // fails if detail is ignored
+        // No detail: the text is the question, never split (a system note may hold a "?").
+        let note = BarText.waitingLine(BarState(kind: .waiting, text: "Can't reach http://x/?a=1 now"))
+        expectEqual(note.question, "Can't reach http://x/?a=1 now")
+        expectEqual(note.hint, "")
         let waiting = SnapshotSamples.bars.first { $0.state.kind == .waiting }?.state
         expectEqual(waiting?.text, "Which column?")
         expectEqual(waiting?.detail, "1 or 2")
         // bar_agents sends a Stop button.
         expectEqual(SnapshotSamples.bars.first { $0.state.kind == .agents }?.state.button, .stop)
+    }
+
+    test("a confirm bar always has its trailing Stop, so the padding is right") {
+        expectEqual(BarTrailing.of(kind: .confirm, button: nil), .sandStop)
+        expectEqual(BarTrailing.of(kind: .confirm, button: .stop), .sandStop)
+        expectEqual(BarTrailing.of(kind: .paused, button: .resume), .resume)
+        expectEqual(BarTrailing.of(kind: .acting, button: .stop), .roundStop)
+        expectEqual(BarTrailing.of(kind: .agents, button: nil), .roundStop)
+        expectEqual(BarTrailing.of(kind: .thinking, button: nil), nil)
+        expectEqual(BarTrailing.of(kind: .waiting, button: nil), nil)
+    }
+
+    test("stop well and glyph are the PDF's colors") {
+        // Sampled from docs/design/wingsuit-overlay-designs.pdf page 2 (the Acting and Two agents Stop).
+        func hex(_ c: Color) -> UInt32 {
+            let n = NSColor(c).usingColorSpace(.sRGB)!
+            return UInt32((n.redComponent * 255).rounded()) << 16 | UInt32((n.greenComponent * 255).rounded()) << 8
+                | UInt32((n.blueComponent * 255).rounded())
+        }
+        expectEqual(String(hex(Theme.stopWell), radix: 16), "f0f3f4")
+        expectEqual(String(hex(Theme.stopGlyph), radix: 16), "59606b")
+    }
+
+    test("every snapshot renders offscreen") {
+        let dir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ws-snap-\(getpid())")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let files = try MainActor.assumeIsolated { try Snapshot.run(outDir: dir) }
+        expect(files.count >= SnapshotSamples.bars.count + 1, "\(files.count) files")
+        for file in files {
+            let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int) ?? 0
+            expect(size > 1000, "\(file.lastPathComponent) is \(size) bytes")
+        }
     }
 }

@@ -116,7 +116,8 @@ enum OverlayLayout {
                 let screen = screenFrameTL(containing: rect.cgRect, screens: screens)
                 let frame = sideCardFrame(target: rect.cgRect, size: ConfirmCard.size(title: title, subtitle: subtitle),
                                           screen: screen)
-                out["\(id).confirm"] = (frame, .confirm(title: title, subtitle: subtitle, countdownMs: countdownMs))
+                out["\(id).confirm"] = (frame, .confirm(title: title, subtitle: subtitle,
+                                                        countdown: Countdown(totalMs: countdownMs, startNs: live.shownAtNs)))
             case let .stuck(agent, anchor, title, subtitle):
                 let screen = screenFrameTL(containing: anchor?.cgRect, screens: screens)
                 let frame = StuckCard.frame(anchor: anchor?.cgRect, title: title, subtitle: subtitle, screen: screen)
@@ -136,7 +137,8 @@ enum OverlayLayout {
 /// One clickable piece of an interactive mark, hosted in its own small panel.
 enum InteractivePiece: Equatable {
     case badge(n: UInt32, question: String)
-    case confirm(title: String, subtitle: String, countdownMs: UInt32)
+    /// `countdown` starts at the mark's last show, so a redraw under the same id starts it over.
+    case confirm(title: String, subtitle: String, countdown: Countdown)
     case stuck(agent: String, title: String, subtitle: String)
 }
 
@@ -251,7 +253,7 @@ struct OverlayRootView: View {
             ForEach(model.marks.keys.sorted(), id: \.self) { id in
                 if let live = model.marks[id] {
                     MarkView(mark: live.mark, glide: model.glides[id], space: space, interactiveInPanels: true,
-                             settleTick: model.settleTick)
+                             settleTick: model.settleTick, shownAtNs: live.shownAtNs)
                         .transition(.opacity)
                 }
             }
@@ -269,6 +271,8 @@ struct MarkView: View {
     var space: MarkSpace
     var interactiveInPanels = false
     var settleTick = 0
+    /// When the core last drew this mark (a confirm's countdown starts there).
+    var shownAtNs: UInt64? = nil
     var actions = MarkActions()
 
     var body: some View {
@@ -294,7 +298,8 @@ struct MarkView: View {
                 let frame = OverlayLayout.sideCardFrame(target: space.local(rect),
                                                         size: ConfirmCard.size(title: title, subtitle: subtitle),
                                                         screen: space.bounds)
-                ConfirmCard(title: title, subtitle: subtitle, countdownMs: countdownMs, onStop: actions.stop)
+                ConfirmCard(title: title, subtitle: subtitle, countdownMs: countdownMs, startNs: shownAtNs,
+                            onStop: actions.stop)
                     .placed(in: frame)
             }
         case let .stuck(agent, anchor, title, subtitle):
@@ -467,8 +472,9 @@ final class OverlayController {
             return (card, AnyView(BadgeCircle(n: n) { [weak self] in
                 if let msg { self?.send(msg) }
             }))
-        case let .confirm(title, subtitle, countdownMs):
-            let view = ConfirmCard(title: title, subtitle: subtitle, countdownMs: countdownMs) { [weak self] in
+        case let .confirm(title, subtitle, countdown):
+            let view = ConfirmCard(title: title, subtitle: subtitle, countdownMs: countdown.totalMs,
+                                   startNs: countdown.startNs) { [weak self] in
                 guard let self else { return }
                 self.send(OverlayActions.confirmStop(self.lastState, tNs: nowNs()))
             }

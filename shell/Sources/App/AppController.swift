@@ -393,9 +393,9 @@ final class AppController: NSObject {
             linkProblem = nil
             if ConnectionNotice.isNotice(state.bar) { state.bar = BarState(kind: .idle, text: "") }
         case .disconnected:
-            state.connected = false
+            disconnected(&state)  // nothing the core drew is current any more
         case .mismatch, .failed:
-            state.connected = false
+            disconnected(&state)
             linkProblem = ConnectionNotice.bar(for: link)
             if let linkProblem { state.bar = linkProblem }
         }
@@ -483,9 +483,9 @@ final class AppController: NSObject {
     // MARK: UI
 
     private func render() {
-        bar.show(state.bar)
+        bar.show(state.bar, countdown: barCountdown(state))
         overlay.update(state)
-        panel.update(state.panel)
+        panel.update(state.panel, countdowns: confirmCountdowns(state))
         settingsModel.update(from: state)
         if let text = state.consent, text != shownConsent {
             shownConsent = text

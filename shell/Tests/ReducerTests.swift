@@ -34,7 +34,8 @@ func reducerTests() {
     test("overlay.draw adds mark with ttl") {
         var s = UIState()
         reduce(&s, draw(103, .arrowNote(target: rect, text: "Send"), ttl: 2500), nowNs: 1_000 * ms)
-        expectEqual(s.marks[103], LiveMark(mark: .arrowNote(target: rect, text: "Send"), expiresAtNs: 3_500 * ms))
+        expectEqual(s.marks[103], LiveMark(mark: .arrowNote(target: rect, text: "Send"), expiresAtNs: 3_500 * ms,
+                                           shownAtNs: 1_000 * ms))
     }
 
     test("overlay.draw with null ttl uses the 4000 ms default for fading kinds") {
@@ -86,7 +87,7 @@ func reducerTests() {
         let moved = Mark.ghostCursor(agent: "A", x: 50, y: 60, label: "replying", state: .working)
         reduce(&s, draw(1, moved), nowNs: 100 * ms)
         expectEqual(s.marks.count, 1)
-        expectEqual(s.marks[1], LiveMark(mark: moved, expiresAtNs: 4_100 * ms))
+        expectEqual(s.marks[1], LiveMark(mark: moved, expiresAtNs: 4_100 * ms, shownAtNs: 100 * ms))
     }
 
     test("overlay.clear id removes one, nil clears all") {
@@ -131,6 +132,82 @@ func reducerTests() {
         expectEqual(s.latency, rows)
         reduce(&s, .consentRequest(text: "Use Claude?"), nowNs: 0)
         expectEqual(s.consent, "Use Claude?")
+    }
+
+    test("the ttl rule: badges, confirm and stuck persist whatever the core sends") {
+        expectEqual(markTtlMs(confirm, sent: 100, setting: nil), nil)
+        expectEqual(markTtlMs(badges, sent: nil, setting: 6000), nil)
+        expectEqual(markTtlMs(stuck, sent: 5, setting: 5), nil)
+        expectEqual(markTtlMs(.circle(rect: rect), sent: 2500, setting: 6000), 2500)
+        expectEqual(markTtlMs(.circle(rect: rect), sent: nil, setting: 6000), 6000)
+        expectEqual(markTtlMs(.circle(rect: rect), sent: nil, setting: nil), 4000)
+    }
+
+    test("a confirm redrawn under the same id restarts its countdown from full") {
+        var s = UIState()
+        reduce(&s, draw(7, confirm), nowNs: 100 * ms)
+        expectEqual(confirmCountdowns(s)["A"], Countdown(totalMs: 3000, startNs: 100 * ms))
+        // The pilot pauses and redraws the confirm under the same id: the ring starts over.
+        reduce(&s, draw(7, confirm), nowNs: 2_500 * ms)
+        expectEqual(confirmCountdowns(s)["A"], Countdown(totalMs: 3000, startNs: 2_500 * ms))
+        expectEqual(confirmCountdowns(s)["A"]?.remaining(atNs: 2_500 * ms), 1)
+        expectEqual(confirmCountdowns(s)["A"]?.remaining(atNs: 4_000 * ms), 0.5)
+    }
+
+    test("two confirms with identical text each start from full, on the bar too") {
+        var s = UIState()
+        let bar = BarState(kind: .confirm, text: "Sending in 3 s", agents: [AgentDot(agent: "A", state: .confirm)],
+                           button: .stop, countdownMs: 3000)
+        reduce(&s, draw(7, confirm), nowNs: 100 * ms)
+        reduce(&s, .bar(bar), nowNs: 100 * ms)
+        expectEqual(barCountdown(s), Countdown(totalMs: 3000, startNs: 100 * ms))
+        reduce(&s, .overlayClear(id: 7), nowNs: 3_100 * ms)
+        reduce(&s, draw(8, confirm), nowNs: 5_000 * ms)
+        reduce(&s, .bar(bar), nowNs: 5_000 * ms)  // the same text
+        expectEqual(barCountdown(s), Countdown(totalMs: 3000, startNs: 5_000 * ms))
+        // With no confirm mark, the bar counts from when it turned into a confirm.
+        var bare = UIState()
+        reduce(&bare, .bar(bar), nowNs: 40 * ms)
+        reduce(&bare, .bar(bar), nowNs: 90 * ms)
+        expectEqual(barCountdown(bare), Countdown(totalMs: 3000, startNs: 40 * ms))
+        reduce(&bare, .bar(BarState(kind: .idle, text: "")), nowNs: 100 * ms)
+        expectEqual(barCountdown(bare), nil)
+    }
+
+    test("the countdown follows countdown_ms 5000 on the bar, the panel and the toast") {
+        var s = UIState()
+        let five = Mark.confirm(agent: "B", rect: rect, title: "Paying in 5 s", subtitle: "Say stop to cancel",
+                                countdownMs: 5000)
+        reduce(&s, draw(9, five), nowNs: 0)
+        reduce(&s, .bar(BarState(kind: .confirm, text: "Paying in 5 s",
+                                 agents: [AgentDot(agent: "B", state: .confirm)], button: .stop, countdownMs: 5000)),
+               nowNs: 0)
+        expectEqual(confirmCountdowns(s)["B"], Countdown(totalMs: 5000, startNs: 0))
+        expectEqual(barCountdown(s), Countdown(totalMs: 5000, startNs: 0))
+        expectEqual(s.marks[9].flatMap(countdown(of:)), Countdown(totalMs: 5000, startNs: 0))
+        expectEqual(barCountdown(s)?.remaining(atNs: 2_500 * ms), 0.5)
+    }
+
+    test("a lost connection clears the marks and the bar") {
+        var s = UIState()
+        reduce(&s, .hello(protocol: 1, coreVersion: "0.1.0"), nowNs: 0)
+        reduce(&s, draw(1, cursor), nowNs: 0)
+        reduce(&s, draw(2, confirm), nowNs: 0)
+        reduce(&s, .bar(BarState(kind: .acting, text: "Opening", button: .stop)), nowNs: 0)
+        disconnected(&s)
+        expect(!s.connected, "not connected")
+        expect(s.marks.isEmpty, "marks cleared")
+        expectEqual(s.bar, BarState(kind: .idle, text: ""))
+    }
+
+    test("settings keep empty nested objects") {
+        let flat = flattenSettings(.object([
+            "instructions": .object([:]),
+            "bar": .object(["corner": .string("bottom_center")]),
+        ]))
+        expectEqual(flat["instructions"], .object([:]))
+        expectEqual(flat["bar.corner"], .string("bottom_center"))
+        expectEqual(flat.count, 2)
     }
 
     test("the next expiry is the earliest fading mark") {

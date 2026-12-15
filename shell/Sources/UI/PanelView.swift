@@ -61,6 +61,8 @@ enum StepGlyph: Equatable {
 
 struct PanelView: View {
     var panel: PanelState?
+    /// Each confirming agent's countdown (`confirmCountdowns`): the ring uses the mark's countdown_ms.
+    var countdowns: [String: Countdown] = [:]
     var send: (ShellMsg) -> Void = { _ in }
     /// Brings an agent's window forward (the user clicked "Jump to window").
     var jump: (WindowRef) -> Void = { _ in }
@@ -81,7 +83,7 @@ struct PanelView: View {
             if let agents = panel?.agents, !agents.isEmpty {
                 VStack(spacing: 14) {
                     ForEach(agents, id: \.agent) { card in
-                        AgentCardView(card: card, send: send, jump: jump)
+                        AgentCardView(card: card, countdown: countdowns[card.agent], send: send, jump: jump)
                     }
                 }
             } else {
@@ -124,6 +126,7 @@ struct PanelView: View {
 
 struct AgentCardView: View {
     var card: AgentCard
+    var countdown: Countdown? = nil
     var send: (ShellMsg) -> Void
     var jump: (WindowRef) -> Void
 
@@ -159,7 +162,7 @@ struct AgentCardView: View {
             }
             VStack(alignment: .leading, spacing: 9) {
                 ForEach(Array(card.steps.enumerated()), id: \.offset) { _, step in
-                    StepRow(step: step)
+                    StepRow(step: step, countdown: countdown)
                 }
                 if let q = card.question, !card.steps.contains(where: { $0.status == .question }) {
                     StepRow(step: StepLine(text: q.text, status: .question))
@@ -198,6 +201,7 @@ struct AgentCardView: View {
 
 struct StepRow: View {
     var step: StepLine
+    var countdown: Countdown? = nil
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 12) {
@@ -220,7 +224,7 @@ struct StepRow: View {
         case .spinner:
             Spinner().frame(width: 12, height: 12)
         case .countdown:
-            CountdownRing(totalMs: 3000).frame(width: 13, height: 13)
+            CountdownRing(totalMs: countdown?.totalMs ?? 3000, startNs: countdown?.startNs).frame(width: 13, height: 13)
         case .hollow:
             Circle().strokeBorder(Theme.faint, lineWidth: 1.5).frame(width: 12, height: 12)
         case .cross:
