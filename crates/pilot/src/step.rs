@@ -489,7 +489,8 @@ async fn attempt(
 
     // 4. Decide, or take the skill's element.
     let (action, mut n, mut conf, risk_score, mut chosen) = match (skill, forced) {
-        // Deep think's answer: no model call, the same commit rules after it.
+        // Deep think's answer: no model call, the same commit rules after it. No score was made
+        // for it: its own label's rule floor decides what is risky.
         (None, Some(f)) => match forced_target(&seen, intent, f) {
             Some(target) => (f.action, Some(target.n), DEEP_CONF, 0, Some(target)),
             None => {
@@ -509,7 +510,7 @@ async fn attempt(
             (ActionKind::Click, Some(1), DEEP_CONF, 0, None)
         }
         (None, None) => {
-            let (pick, risk_score) = match decide(ctx, win, intent, &seen).await {
+            let (pick, mut risk_score) = match decide(ctx, win, intent, &seen).await {
                 Ok(d) => d,
                 Err(out) => return out,
             };
@@ -543,6 +544,11 @@ async fn attempt(
                     p = fallback::llm_pick_with(llm, &intent.text, list, &ctx.cfg.instructions) => p,
                 };
                 if let Some(m) = picked {
+                    // Another element: the picker's risk score was for its own pick. The new
+                    // one is scored by its own label's rule floor.
+                    if n != Some(m) {
+                        risk_score = 0;
+                    }
                     n = Some(m);
                     conf = LLM_PICK_CONF;
                 }
@@ -803,11 +809,13 @@ async fn attempt(
             landed.aimed = Some((target.label.clone(), target.frame));
             landed.before = seen.snapshot().cloned();
             return match res {
-                Ok(typed) => StepOutcome::Done {
+                // Stopped: whatever went in stays (and is logged for "undo that").
+                Ok(c) if c.stopped => cancelled(ctx, &[cursor]),
+                Ok(c) => StepOutcome::Done {
                     action,
                     label: target.label,
                     n: target.n,
-                    changed: typed > 0,
+                    changed: c.typed > 0,
                 },
                 Err(_) if ctx.cancel.is_cancelled() => cancelled(ctx, &[cursor]),
                 Err(f) => StepOutcome::Failed(f.shown.to_string()),

@@ -182,7 +182,7 @@ async fn ghost_cursor_shows_writing_before_first_word() {
 
 #[tokio::test(start_paused = true)]
 async fn refusal_restores_field_value() {
-    // Haiku refuses mid-stream; the one client retry (Opus, cloud mode) refuses too.
+    // Haiku refuses mid-stream. A refusal is never retried (T36 Minor 3).
     let cloud = Arc::new(DeltaLlm::new(vec![refused(), refused()]));
     let s = harness(llm_router(
         cloud.clone(),
@@ -203,7 +203,7 @@ async fn refusal_restores_field_value() {
             .all(|(tok, v)| *tok == token_of("Body") && v == "Hi Dana, ")
     );
     assert_eq!(value_of(&s.fake, "Body").unwrap(), "Hi Dana, ");
-    assert_eq!(cloud.models(), vec!["claude-haiku-5-5", "claude-opus-5-5"]);
+    assert_eq!(cloud.models(), vec!["claude-haiku-5-5"]);
     assert_eq!(
         COMPOSE_FAILED,
         "I couldn't write that. Say it yourself or try again."
@@ -511,4 +511,86 @@ async fn a_failed_compose_into_an_unreadable_field_is_not_retried() {
         .await;
     assert_eq!(report.not_undone, vec!["Body".to_string()]);
     assert!(set_values(&s.fake).is_empty());
+}
+
+/// T36 Minor 1: a Stop during compose ends the step as `Cancelled` (not a finished step), and
+/// the "Writing" cursor is taken down, as any stopped step's is.
+#[tokio::test(start_paused = true)]
+async fn stop_during_compose_is_cancelled_and_clears_the_cursor() {
+    let cloud = Arc::new(DeltaLlm::new(vec![Script {
+        deltas: vec!["I'm", " in,", " see", " you", " there", " soon"],
+        gap: Duration::from_millis(100),
+        end: Ok(StopReason::EndTurn),
+    }]));
+    let s = harness(llm_router(cloud, Arc::new(DeltaLlm::default()), true));
+    let ctx = s.ctx.clone();
+    let task = tokio::spawn(async move {
+        run_step(&ctx, &mail_win(), &intent("write a note about lunch")).await
+    });
+    until(|| typed(&s.fake).len() == 2).await;
+    s.ctx.cancel.cancel();
+    assert_eq!(task.await.unwrap(), StepOutcome::Cancelled);
+    let msgs = s.ui.rec.msgs();
+    let cursor = msgs
+        .iter()
+        .find_map(|m| match m {
+            wingsuit_proto::messages::CoreMsg::OverlayDraw {
+                id,
+                mark: Mark::GhostCursor { .. },
+                ..
+            } => Some(*id),
+            _ => None,
+        })
+        .expect("a cursor");
+    assert!(
+        msgs.iter().any(|m| matches!(
+            m,
+            wingsuit_proto::messages::CoreMsg::OverlayClear { id: Some(i) } if *i == cursor
+        )),
+        "the cursor is cleared"
+    );
+}
+
+/// T36 Minor 3: a refusal is never retried on another model (a `reasoning_extraction` refusal
+/// must not be, and a refusal carries no category to tell it apart).
+#[tokio::test(start_paused = true)]
+async fn a_refusal_is_never_retried() {
+    for refusal in [
+        Ok(StopReason::Refusal(None)),
+        Err(LlmError::Refused(Some("reasoning_extraction".into()))),
+    ] {
+        let cloud = Arc::new(DeltaLlm::new(vec![
+            Script {
+                deltas: vec![],
+                gap: Duration::ZERO,
+                end: refusal,
+            },
+            script(&["All", " good"]),
+        ]));
+        let s = harness(llm_router(
+            cloud.clone(),
+            Arc::new(DeltaLlm::default()),
+            true,
+        ));
+        let res = compose_into(&s.ctx, &body(), "write a note", "").await;
+        assert!(res.is_err(), "{res:?}");
+        assert_eq!(cloud.requests().len(), 1, "never retried");
+        assert!(typed(&s.fake).is_empty());
+    }
+}
+
+/// T36 Minor 7: called directly, compose never streams into something that takes no text.
+#[tokio::test(start_paused = true)]
+async fn compose_into_refuses_a_button() {
+    let cloud = Arc::new(DeltaLlm::new(vec![script(&["Hello"])]));
+    let s = harness(llm_router(
+        cloud.clone(),
+        Arc::new(DeltaLlm::default()),
+        true,
+    ));
+    let send = ElementRef::from_element(MAIL, &element("Send"));
+    let res = compose_into(&s.ctx, &send, "write a note", "").await;
+    assert!(res.is_err(), "{res:?}");
+    assert!(cloud.requests().is_empty());
+    assert!(typed(&s.fake).is_empty());
 }

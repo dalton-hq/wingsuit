@@ -1,20 +1,24 @@
 //! Composed text: "write a note about lunch" streams the Compose role's words into a field.
 //!
+//! - **Text fields only.** Never a button, and never a password field.
 //! - **Visible.** The ghost cursor shows at the field, labelled "Writing", before the first
 //!   word goes in.
 //! - **Whole words.** Deltas are buffered until whitespace, and each run of whole words is one
 //!   `type_text`, so a stop never leaves half a word.
-//! - **Undoable.** The field's value from before, and the one the words left, are logged in the undo log once the words
-//!   lands, so "undo that" puts it back.
+//! - **Undoable.** Once the words are in, the field's value from before and the value they
+//!   left are logged for "undo that", which puts the old value back.
 //! - **Failures put the field back.** A stop reason other than `end_turn`, an empty reply, or
-//!   an error restores the field (`set_value`) and retries once on another model: Haiku has no
-//!   server-side fallback, so the client falls back itself, to the Plan role's cloud model
-//!   (Opus 5.5 by default) in cloud mode, or to `local_compose` again otherwise. Local-only mode
-//!   never reaches the cloud, retry included. A second failure shows "I couldn't write that."
-//!   A field whose value could not be read cannot be put back: after words went in, there is
-//!   no retry, the bar says text was left, and the undo log records it as irreversible.
-//! - **Stop stops at once.** The stream is dropped and nothing more is typed. The field is left
-//!   as it is: a restore is an action, and nothing acts after Stop. "undo that" can restore it.
+//!   an error restores the field (`set_value`) and retries once on another model. Haiku has no
+//!   server-side fallback, so the client falls back itself: to the Plan role's cloud model
+//!   (Opus 5.5 by default) in cloud mode, or to `local_compose` again otherwise. Local-only
+//!   mode never reaches the cloud, retry included. A second failure shows "I couldn't write
+//!   that."
+//! - **No retry when it cannot help.** A refusal is never retried. Neither is a failure after
+//!   words went into a field whose value could not be read: nothing can put it back, so the
+//!   bar says text was left, and the undo log records it as irreversible.
+//! - **Stop stops at once.** The stream is dropped and nothing more is typed, and the step
+//!   ends as cancelled. The field is left as it is: a restore is an action, and nothing acts
+//!   after Stop. "undo that" can restore it.
 
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -145,7 +149,16 @@ pub async fn compose_into(
     };
     compose_with(ctx, &field, instruction, context, ctx.ids.next())
         .await
+        .map(|c| c.typed)
         .map_err(|f| f.err)
+}
+
+/// What composing typed.
+pub(crate) struct Composed {
+    /// Characters typed.
+    pub typed: usize,
+    /// Stop ended it: nothing more was typed after it.
+    pub stopped: bool,
 }
 
 /// Why composing failed, and what the bar says about it.
@@ -163,7 +176,9 @@ enum Streamed {
     Stopped(usize),
     /// The model failed; `typed` characters had gone in. Worth the one retry.
     Failed { err: LlmError, typed: usize },
-    /// The app did not take the words: another model would not help.
+    /// The app did not take the words, or the model refused: another model would not help, and
+    /// a refusal is never retried (a `reasoning_extraction` refusal must not be, and a refusal
+    /// carries no category to tell it apart).
     Refused { err: LlmError, typed: usize },
 }
 
@@ -175,7 +190,7 @@ pub(crate) async fn compose_with(
     instruction: &str,
     context: &str,
     cursor: u64,
-) -> Result<usize, ComposeFailed> {
+) -> Result<Composed, ComposeFailed> {
     let failed = |err| ComposeFailed {
         err,
         shown: COMPOSE_FAILED,
@@ -199,7 +214,10 @@ pub(crate) async fn compose_with(
     let mut last = LlmError::Http("not tried".into());
     for (client, model) in [llm.pick(LlmRole::Compose), retry_model(&llm)] {
         if ctx.cancel.is_cancelled() {
-            return Ok(0);
+            return Ok(Composed {
+                typed: 0,
+                stopped: true,
+            });
         }
         let (err, typed, retry) =
             match stream_into(ctx, client.as_ref(), &model, &req, field, &mut logged).await {
@@ -207,7 +225,10 @@ pub(crate) async fn compose_with(
                     if logged {
                         log_undo(ctx, field).await;
                     }
-                    return Ok(n);
+                    return Ok(Composed {
+                        typed: n,
+                        stopped: ctx.cancel.is_cancelled(),
+                    });
                 }
                 Streamed::Failed { err, typed } => (err, typed, true),
                 Streamed::Refused { err, typed } => (err, typed, false),
@@ -287,6 +308,11 @@ async fn stream_into(
             () = ctx.cancel.cancelled() => return Streamed::Stopped(typed),
             res = &mut stream, if !finished => {
                 match res {
+                    Ok(r) if matches!(r.stop, StopReason::Refusal(_)) => {
+                        let err = LlmError::Refused(None);
+                        return Streamed::Refused { err, typed };
+                    }
+                    Err(err @ LlmError::Refused(_)) => return Streamed::Refused { err, typed },
                     Ok(r) if r.stop != StopReason::EndTurn => {
                         let err = LlmError::Parse(format!("stopped early: {:?}", r.stop));
                         return Streamed::Failed { err, typed };
