@@ -14,8 +14,9 @@ pub const TOLERANCE_NS: u64 = 100_000_000;
 /// attrs (else the mark's own start): instant `{final: true}` spans at the true turn ends
 /// and `{final: false}` spans covering mid-turn pauses. The spans' `utterance` field is
 /// ignored. A `turn.end` belongs to the utterance whose WAV started last before it, so a WAV
-/// that produces several `turn.end` spans is judged as one. `total` is the number of such utterances; `early` counts those with at least one
-/// early `turn.end`. A `turn.end` is early if it:
+/// that produces several `turn.end` spans is judged as one. `total` is the number of such
+/// utterances; `early` counts those with at least one early `turn.end`. A `turn.end` is
+/// early if it:
 /// - lies inside a mid-turn pause, or
 /// - is more than 100 ms before the next true turn end.
 ///

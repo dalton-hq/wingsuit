@@ -67,8 +67,18 @@ fi
 
 # --- 2. Rust -----------------------------------------------------------------
 step 2 "Rust toolchain (the core builds with the version pinned in rust-toolchain.toml)"
-if (cd "$ROOT" && cargo --version) >/dev/null 2>&1; then
-  say ok "$(cd "$ROOT" && cargo --version)"
+pinned="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$ROOT/rust-toolchain.toml")"
+# Never run `cargo` here before the pinned toolchain is known to be installed: through the
+# rustup shim, even `cargo --version` downloads and installs it, which a dry run must not do.
+# awk reads the whole list (no early exit), so pipefail never sees a SIGPIPE.
+has_pinned() {
+  rustup toolchain list 2>/dev/null | awk -v p="$pinned-" 'index($0, p) == 1 { f = 1 } END { exit !f }'
+}
+if command -v rustup >/dev/null 2>&1 && [[ -n "$pinned" ]] && has_pinned; then
+  say ok "Rust $pinned (pinned in rust-toolchain.toml)"
+elif ! command -v rustup >/dev/null 2>&1 && command -v cargo >/dev/null 2>&1; then
+  # A cargo without rustup (Homebrew, for example) is not a shim, so asking it is safe.
+  say ok "$(cargo --version) (no rustup, so the pinned $pinned is not enforced)"
 elif command -v rustup >/dev/null 2>&1; then
   if [[ $dry == 1 ]]; then
     say would "run: rustup toolchain install   (the pinned toolchain from rust-toolchain.toml)"
@@ -137,7 +147,7 @@ if [[ $app_dir != /Applications ]]; then
   say note "/Applications is not writable by you, so the app goes to $app_dir"
 fi
 if [[ $dry == 1 ]]; then
-  say would "copy $app_src to $app_dest with ditto (keeps the signature), after quitting a running Wingsuit"
+  say would "copy $app_src to $app_dest with ditto (keeps the signature); a running Wingsuit must be quit first"
 elif [[ ! -d "$app_src" ]]; then
   die "$app_src is missing. Step 4 should have built it."
 elif [[ -d "$app_dest" ]] && diff -rq "$app_src" "$app_dest" >/dev/null 2>&1; then

@@ -129,3 +129,53 @@ fn install_rejects_an_unknown_option() {
     assert_eq!(out.status.code(), Some(2), "{}", text(&out));
     assert!(std::fs::read_dir(home.path()).unwrap().next().is_none());
 }
+
+/// With the pinned toolchain missing, a dry run must not run `cargo`: through the rustup shim,
+/// even `cargo --version` downloads and installs the pinned toolchain. Fake `rustup` and
+/// `cargo` go first on `PATH`; the fake `cargo` leaves a marker if anything runs it.
+#[test]
+fn dry_run_never_runs_the_cargo_shim_when_the_toolchain_is_missing() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().expect("tempdir");
+    let bin = tempfile::tempdir().expect("bin tempdir");
+    let marker = bin.path().join("cargo-ran");
+    let write_exe = |name: &str, body: &str| {
+        let p = bin.path().join(name);
+        std::fs::write(&p, format!("#!/bin/bash\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    write_exe(
+        "cargo",
+        &format!("touch '{}'\necho cargo 9.9.9", marker.display()),
+    );
+    // Only a toolchain other than the pinned one is installed.
+    write_exe(
+        "rustup",
+        "case \"$1 $2\" in\n  'toolchain list') echo 'stable-aarch64-apple-darwin (default)' ;;\n  *) echo rustup 1.28.0 ;;\nesac",
+    );
+    let path = format!(
+        "{}:{}",
+        bin.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let (rustup_home, cargo_home) = toolchain_homes();
+    let out = Command::new("bash")
+        .arg(install_sh())
+        .arg("--dry-run")
+        .env("HOME", home.path())
+        .env("PATH", path)
+        .env("RUSTUP_HOME", rustup_home)
+        .env("CARGO_HOME", cargo_home)
+        .env_remove("WINGSUIT_HOME")
+        .env_remove("WINGSUIT_MODELS_DIR")
+        .env_remove("ORT_DYLIB_PATH")
+        .output()
+        .expect("run bash install.sh --dry-run");
+    let all = text(&out);
+    let step2 = &all[all.find("[2/9]").unwrap()..all.find("[3/9]").unwrap()];
+    assert!(
+        step2.contains("rustup toolchain install"),
+        "step 2 should say it would install the pinned toolchain:\n{step2}"
+    );
+    assert!(!marker.exists(), "the dry run ran cargo:\n{all}");
+}
