@@ -1291,3 +1291,62 @@ async fn the_borrow_ask_has_a_resume_button() {
     idle(&p).await;
     assert_eq!(foreground_calls(&p.fake), vec![true, false]);
 }
+
+fn lends(d: &FakeDriver) -> Vec<(String, bool)> {
+    d.calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::SetForegroundAllowed { session, allowed } => Some((session, allowed)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Minor 3: two agents both lent the screen take turns: the second one's foreground retry
+/// waits until the first one's has given the screen back. That wait ends on Stop.
+#[tokio::test(start_paused = true)]
+async fn one_foreground_lend_at_a_time() {
+    let fake = driver();
+    fake.needs_foreground("click");
+    fake.set_latency_for("click", ms(300));
+    let p = harness_cfg(fake, fast());
+    type_in(&p, TWO_APPS).await;
+    until(|| ask_shown(&p, "Mail") >= 1 && ask_shown(&p, "Numbers") >= 1).await;
+    type_in(&p, "yes").await;
+    until(|| foreground_calls(&p.fake) == vec![true]).await;
+    type_in(&p, "yes").await;
+    idle(&p).await;
+    let got = lends(&p.fake);
+    assert_eq!(got.len(), 4, "{got:?}");
+    for pair in got.chunks(2) {
+        assert_eq!(
+            (pair[0].1, pair[1].1, &pair[0].0),
+            (true, false, &pair[1].0),
+            "never two lends at once: {got:?}"
+        );
+    }
+    assert_ne!(got[0].0, got[2].0, "both agents had a turn: {got:?}");
+    assert_eq!(clicked_labels(&p).len(), 4);
+
+    // Stop while the second waits for its turn: it never gets the screen.
+    let fake = driver();
+    fake.needs_foreground("click");
+    fake.set_latency_for("click", ms(300));
+    let p = harness_cfg(fake, fast());
+    type_in(&p, TWO_APPS).await;
+    until(|| ask_shown(&p, "Mail") >= 1 && ask_shown(&p, "Numbers") >= 1).await;
+    type_in(&p, "yes").await;
+    until(|| foreground_calls(&p.fake) == vec![true]).await;
+    type_in(&p, "yes").await;
+    tokio::time::sleep(ms(50)).await;
+    send(
+        &p,
+        PilotEvent::Hotkey {
+            action: HotkeyAction::EscEsc,
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    idle(&p).await;
+    assert_eq!(foreground_calls(&p.fake), vec![true, false]);
+}

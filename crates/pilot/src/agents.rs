@@ -193,6 +193,8 @@ pub struct AgentManager {
     waits: Mutex<HashMap<String, WindowRef>>,
     /// Woken whenever a lease is given back.
     released: Notify,
+    /// Held while an agent has the screen lent: one foreground lend at a time.
+    lend: tokio::sync::Mutex<()>,
     inner: Mutex<Inner>,
 }
 
@@ -203,6 +205,7 @@ impl AgentManager {
             leases: Arc::default(),
             waits: Mutex::new(HashMap::new()),
             released: Notify::new(),
+            lend: tokio::sync::Mutex::new(()),
             inner: Mutex::new(Inner {
                 root,
                 live: Vec::new(),
@@ -476,6 +479,19 @@ impl AgentManager {
                 () = cancel.cancelled() => return Leased::Cancelled,
                 () = &mut released => {}
             }
+        }
+    }
+
+    /// The screen's turn: one agent at a time may have it lent. Waits for the agent before it
+    /// to give it back; `None` when `cancel` fires first.
+    pub async fn lend(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => None,
+            turn = self.lend.lock() => Some(turn),
         }
     }
 

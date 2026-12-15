@@ -3021,6 +3021,8 @@ impl Turn {
         if !yes || self.cancel().is_cancelled() {
             return None;
         }
+        // One lend at a time: another agent's foreground step ends first.
+        let _turn = self.shared.agents.lend(self.cancel()).await?;
         let driver = self.shared.driver.clone();
         let session = self.ctx.session.clone();
         if let Err(e) = driver.set_foreground_allowed(&session, true).await {
