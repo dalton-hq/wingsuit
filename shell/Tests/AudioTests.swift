@@ -1,0 +1,320 @@
+import AVFoundation
+import AppKit
+import CoreGraphics
+import Foundation
+
+// Audio conversion, chunking and capture times; transcript assembly; the --transcribe-file line format;
+// and the pure parts of the OCR and speech services. Nothing here opens the mic, plays sound or uses
+// the network. AVAudioConverter and Vision run on in-memory data and a temp PNG only.
+
+private let ms: UInt64 = 1_000_000
+
+/// A mono Float32 buffer at `rate` holding `samples`.
+private func floatBuffer(_ samples: [Float], rate: Double, channels: AVAudioChannelCount = 1) -> AVAudioPCMBuffer {
+    let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: channels, interleaved: false)!
+    let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(samples.count))!
+    buf.frameLength = AVAudioFrameCount(samples.count)
+    for ch in 0..<Int(channels) {
+        samples.withUnsafeBufferPointer { buf.floatChannelData![ch].update(from: $0.baseAddress!, count: samples.count) }
+    }
+    return buf
+}
+
+/// Splits `samples` into tap-sized buffers of `size` frames.
+private func tapBuffers(_ samples: [Float], rate: Double, size: Int = 1024,
+                        channels: AVAudioChannelCount = 1) -> [AVAudioPCMBuffer] {
+    stride(from: 0, to: samples.count, by: size).map {
+        floatBuffer(Array(samples[$0..<min($0 + size, samples.count)]), rate: rate, channels: channels)
+    }
+}
+
+private func int16Count(_ b: AVAudioPCMBuffer) -> Int { Int(b.frameLength) }
+
+/// `count` samples of a sine at `freq` Hz, sampled at `rate`.
+private func tone(count: Int, freq: Double, rate: Double, amp: Float = 0.5) -> [Float] {
+    var out = [Float](repeating: 0, count: count)
+    let step = 2 * Double.pi * freq / rate
+    for i in 0..<count { out[i] = Float(sin(Double(i) * step)) * amp }
+    return out
+}
+
+func audioTests() {
+    // MARK: Resampler
+
+    test("resampler 48k to 16k keeps duration") {
+        let input = tone(count: 48_000, freq: 440, rate: 48_000)
+        let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 1, interleaved: false)!
+        guard let conv = PCMConverter(from: fmt, to: PCMConverter.pcm16k) else {
+            expect(false, "no converter"); return
+        }
+        var total = 0
+        for b in tapBuffers(input, rate: 48_000) { total += int16Count(try conv.convert(b)) }
+        total += int16Count(try conv.flush())
+        expect(abs(total - 16_000) <= 1, "48000 samples at 48 kHz gave \(total) at 16 kHz")
+    }
+
+    test("resampler downmixes stereo 44.1k to mono 16k and keeps duration") {
+        let input = tone(count: 44_100, freq: 300, rate: 44_100)
+        let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 44_100, channels: 2, interleaved: false)!
+        guard let conv = PCMConverter(from: fmt, to: PCMConverter.pcm16k) else {
+            expect(false, "no converter"); return
+        }
+        var total = 0
+        var peak: Int16 = 0
+        for b in tapBuffers(input, rate: 44_100, channels: 2) {
+            let out = try conv.convert(b)
+            total += int16Count(out)
+            for i in 0..<Int(out.frameLength) { peak = max(peak, abs(out.int16ChannelData![0][i])) }
+        }
+        total += int16Count(try conv.flush())
+        expect(abs(total - 16_000) <= 1, "1 s of 44.1 kHz stereo gave \(total) at 16 kHz")
+        expect(peak > 8_000, "the tone survived the downmix (peak \(peak))")
+    }
+
+    // MARK: Capture time
+
+    test("capture time converts the tap's host time to CLOCK_UPTIME_RAW ns") {
+        let ticks = AVAudioTime.hostTime(forSeconds: 1.5)
+        let ns = captureTimeNs(hostTime: ticks, hostTimeValid: true, fallbackNs: 7)
+        expect(abs(Int64(ns) - 1_500_000_000) <= 1_000, "1.5 s of host ticks is \(ns) ns")
+        expectEqual(captureTimeNs(hostTime: ticks, hostTimeValid: false, fallbackNs: 7), 7)
+        // On the same clock as nowNs(): a host time read now converts to now.
+        let now = nowNs()
+        let fromHost = captureTimeNs(hostTime: mach_absolute_time(), hostTimeValid: true, fallbackNs: 0)
+        expect(fromHost >= now && fromHost - now < 5 * ms, "host time \(fromHost) vs now \(now)")
+        // And through AVAudioTime, as the tap delivers it.
+        let when = AVAudioTime(hostTime: ticks)
+        expectEqual(captureTimeNs(of: when, fallbackNs: 7), ns)
+    }
+
+    test("conversion clock backs the stamp off by the audio the converter still holds") {
+        var c = ConversionClock(inRate: 48_000, outRate: 16_000)
+        expectEqual(c.firstOutputNs(bufferCaptureNs: 1_000 * ms), 1_000 * ms)  // nothing held yet
+        c.advance(inFrames: 1024, outFrames: 336)  // 21.333 ms in, 21.0 ms out
+        expectEqual(c.heldNs, 333_333)
+        expectEqual(c.firstOutputNs(bufferCaptureNs: 1_021 * ms + 333_333), 1_021 * ms)
+        c.advance(inFrames: 512, outFrames: 176)  // 1536 in = 32 ms, 512 out = 32 ms
+        expectEqual(c.heldNs, 0)
+        expectEqual(c.firstOutputNs(bufferCaptureNs: 1_032 * ms), 1_032 * ms)
+    }
+
+    // MARK: Chunker
+
+    test("chunker emits 512 sample chunks with advancing timestamps") {
+        var k = Chunker()
+        let t0: UInt64 = 5_000 * ms
+        var chunks: [AudioChunk] = []
+        var at = t0
+        // Tap-like buffers of 341 samples (1024 frames at 48 kHz), stamped from their own capture time.
+        for i in 0..<9 {
+            let samples = [Int16](repeating: Int16(i), count: 341)
+            chunks += k.push(samples, firstSampleNs: at)
+            at += 341 * Chunker.sampleNs
+        }
+        expectEqual(chunks.count, (9 * 341) / 512)
+        expect(chunks.allSatisfy { $0.samples.count == 512 }, "every chunk is 512 samples")
+        expectEqual(chunks.first?.tNs, t0)
+        for (a, b) in zip(chunks, chunks.dropFirst()) { expectEqual(b.tNs - a.tNs, 32_000_000) }
+        expectEqual(k.pendingCount, 9 * 341 - chunks.count * 512)
+    }
+
+    test("a chunk is stamped from the buffer that holds its first sample") {
+        var k = Chunker()
+        // 600 samples at t = 0, then 600 more whose capture time is 1 µs later than the count says
+        // (clock drift): the second chunk starts inside the second buffer, so it takes that buffer's time.
+        _ = k.push([Int16](repeating: 1, count: 600), firstSampleNs: 0)
+        let second = 600 * Chunker.sampleNs + 1_000
+        let out = k.push([Int16](repeating: 2, count: 600), firstSampleNs: second)
+        expectEqual(out.count, 1)
+        expectEqual(out.first?.tNs, 512 * Chunker.sampleNs)  // second chunk: sample 512, still in buffer 1
+        let more = k.push([Int16](repeating: 3, count: 512), firstSampleNs: second + 600 * Chunker.sampleNs)
+        expectEqual(more.count, 1)
+        expectEqual(more.first?.tNs, second + (1024 - 600) * Chunker.sampleNs)  // sample 1024 is in buffer 2
+    }
+
+    test("a gap in capture time drops the partial chunk so the core sees the gap") {
+        var k = Chunker()
+        _ = k.push([Int16](repeating: 1, count: 300), firstSampleNs: 0)
+        // The next buffer starts 100 ms late: the engine lost audio.
+        let late: UInt64 = 300 * Chunker.sampleNs + 100 * ms
+        let out = k.push([Int16](repeating: 2, count: 512), firstSampleNs: late)
+        expectEqual(out.count, 1)
+        expectEqual(out.first?.tNs, late)
+        expectEqual(out.first?.samples.first, 2)
+    }
+
+    test("mic pipeline stamps chunks with the capture time of their first sample") {
+        // A 48 kHz stream whose tone starts exactly 0.5 s in. The chunk timestamps plus the sample index
+        // must put the onset at 0.5 s after the first buffer's capture time, within 1 ms.
+        let rate = 48_000.0
+        // cos starts at full amplitude, so the onset is a sharp edge.
+        var input = [Float](repeating: 0, count: 48_000)
+        for i in 24_000..<48_000 { input[i] = Float(cos(Double(i - 24_000) * 2 * .pi * 1000 / rate)) * 0.8 }
+        let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: 1, interleaved: false)!
+        guard let p = MicPipeline(inputFormat: fmt) else { expect(false, "no pipeline"); return }
+        let t0: UInt64 = 10_000 * ms
+        var chunks: [AudioChunk] = []
+        var frames = 0
+        for b in tapBuffers(input, rate: rate) {
+            let capture = t0 + UInt64(Double(frames) / rate * 1e9)
+            chunks += try p.process(b, captureNs: capture)
+            frames += Int(b.frameLength)
+        }
+        chunks += try p.flush()
+        expect(chunks.count >= 31, "about 1 s of 32 ms chunks, got \(chunks.count)")
+        for (a, b) in zip(chunks, chunks.dropFirst()) { expectEqual(b.tNs - a.tNs, 32_000_000) }
+        var onset: UInt64?
+        for c in chunks where onset == nil {
+            if let i = c.samples.firstIndex(where: { abs(Int32($0)) > 13_000 }) {
+                onset = c.tNs + UInt64(i) * Chunker.sampleNs
+            }
+        }
+        guard let onset else { expect(false, "no onset found"); return }
+        let error = Int64(onset) - Int64(t0 + 500 * ms)
+        expect(abs(error) <= 1_000_000, "onset stamped \(Double(error) / 1e6) ms from the truth")
+        print("      (onset stamped \(Double(error) / 1e6) ms from the truth)")
+    }
+
+    // MARK: Transcript assembly
+
+    test("partials carry the whole utterance and the final closes it") {
+        var a = TranscriptAssembler()
+        expectEqual(a.result(text: "open", isFinal: false, endSec: 0.4), .partial(utterance: 1, text: "open"))
+        expectEqual(a.result(text: "open the", isFinal: false, endSec: 0.6), .partial(utterance: 1, text: "open the"))
+        // A finalized segment, then volatile text after it.
+        expectEqual(a.result(text: "Open the Q4 sheet", isFinal: true, endSec: 1.2),
+                    .partial(utterance: 1, text: "Open the Q4 sheet"))
+        expectEqual(a.result(text: "and update", isFinal: false, endSec: 1.6),
+                    .partial(utterance: 1, text: "Open the Q4 sheet and update"))
+        expectEqual(a.result(text: " and update the totals", isFinal: true, endSec: 2.4),
+                    .partial(utterance: 1, text: "Open the Q4 sheet and update the totals"))
+        expectEqual(a.finish(boundarySec: 2.5), .final(utterance: 1, text: "Open the Q4 sheet and update the totals"))
+        expectEqual(a.utterance, 2)
+        expectEqual(a.result(text: "stop", isFinal: false, endSec: 3.0), .partial(utterance: 2, text: "stop"))
+    }
+
+    test("an empty volatile result revokes the volatile text") {
+        var a = TranscriptAssembler()
+        _ = a.result(text: "uh", isFinal: false, endSec: 0.3)
+        expectEqual(a.result(text: "", isFinal: false, endSec: 0.3), .partial(utterance: 1, text: ""))
+        expectEqual(a.result(text: "", isFinal: false, endSec: 0.4), nil)  // no change, nothing to send
+        expectEqual(a.finish(boundarySec: 0.5), nil)  // nothing heard: no final, the number stays
+        expectEqual(a.utterance, 1)
+    }
+
+    test("results for a closed utterance are dropped") {
+        var a = TranscriptAssembler()
+        _ = a.result(text: "hello", isFinal: false, endSec: 0.5)
+        _ = a.finish(boundarySec: 0.8)
+        // A late final for audio before the boundary belongs to utterance 1, which is already sent.
+        expectEqual(a.result(text: "hello", isFinal: true, endSec: 0.6), nil)
+        expectEqual(a.result(text: "next", isFinal: false, endSec: 1.4), .partial(utterance: 2, text: "next"))
+    }
+
+    test("stt.finalize applies to the current utterance, not to one already closed") {
+        var a = TranscriptAssembler()
+        expect(a.acceptsFinalize(utterance: 1), "current")
+        expect(a.acceptsFinalize(utterance: 3), "the core counted further: finalize what we have")
+        _ = a.result(text: "hi", isFinal: false, endSec: 0.2)
+        _ = a.finish(boundarySec: 0.3)
+        expect(!a.acceptsFinalize(utterance: 1), "utterance 1 is already final (released ⌥Space)")
+        expect(a.acceptsFinalize(utterance: 2), "current")
+    }
+
+    test("finalize gives up on a stalled analyzer after its timeout") {
+        func run(_ ns: UInt64, _ body: @escaping @Sendable () async throws -> Void) -> (Bool, UInt64) {
+            let out = Locked<Bool>(false)
+            let done = DispatchSemaphore(value: 0)
+            let t0 = nowNs()
+            Task.detached {
+                let ok = await Transcriber.withTimeout(ns: ns, body)
+                out.with { $0 = ok }
+                done.signal()
+            }
+            done.wait()
+            return (out.with { $0 }, (nowNs() - t0) / ms)
+        }
+        let (fast, _) = run(500 * ms) { try await Task.sleep(nanoseconds: 5 * ms) }
+        expect(fast, "a quick finalize finishes")
+        let (failed, _) = run(500 * ms) { throw TranscriberError.noModel }
+        expect(!failed, "a failed finalize is not ok")
+        // A body that never returns (it ignores cancellation) must not hold the caller.
+        let (stalled, took) = run(50 * ms) { while true { try? await Task.sleep(nanoseconds: 1_000 * ms) } }
+        expect(!stalled, "stalled")
+        expect(took < 400, "returned after \(took) ms")
+    }
+
+    // MARK: --transcribe-file
+
+    test("transcribe-file prints the core's transcript line format") {
+        let line = FileTranscriber.line(tMs: 731, text: "open the \"Q4\" sheet", final: false)
+        expectEqual(line, #"{"final":false,"t_ms":731,"text":"open the \"Q4\" sheet"}"#)
+        let obj = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any]
+        expectEqual(obj?["t_ms"] as? Int, 731)
+        expectEqual(obj?["final"] as? Bool, false)
+    }
+
+    test("transcribe-file paces chunk k at start plus (k+1) x 32 ms in realtime") {
+        expectEqual(FileTranscriber.deadlineNs(chunk: 0, startNs: 1_000), 1_000 + 32 * ms)
+        expectEqual(FileTranscriber.deadlineNs(chunk: 9, startNs: 1_000), 1_000 + 320 * ms)
+    }
+
+    // MARK: OCR
+
+    test("ocr boxes become global top-left points from the capture origin") {
+        // A 2x capture (1600x1200 px) of an 800x600 pt window at (100, 50).
+        let origin = Rect(x: 100, y: 50, w: 800, h: 600)
+        let r = OCRGeometry.globalRect(pixel: CGRect(x: 200, y: 240, width: 320, height: 120),
+                                       imageSize: CGSize(width: 1600, height: 1200), origin: origin)
+        expectEqual(r, Rect(x: 200, y: 170, w: 160, h: 60))
+    }
+
+    test("ocr reads a rendered PNG and answers with global boxes") {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("wingsuit-ocr-\(getpid())")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let png = dir.appendingPathComponent("q4.png")
+        try renderTextPNG("Q4 totals", size: CGSize(width: 600, height: 160), at: CGPoint(x: 40, y: 50), to: png)
+        let origin = Rect(x: 1000, y: 300, w: 300, h: 80)  // a 2x image of a 300x80 pt window
+        let reply = OCR.recognizeBlocking(request: 9, pngPath: png.path, origin: origin)
+        guard case let .ocrResult(request, boxes) = reply else { expect(false, "not an ocr.result"); return }
+        expectEqual(request, 9)
+        let hit = boxes.first { $0.text.contains("totals") }
+        expect(hit != nil, "found the text, got \(boxes.map(\.text))")
+        if let f = hit?.frame {
+            // Drawn at (40, 50) px from the top-left of a 2x image: (1020, 325) pt, give or take the glyph box.
+            expect(f.x > 1010 && f.x < 1035, "x \(f.x)")
+            expect(f.y > 310 && f.y < 340, "y \(f.y)")
+            expect(f.x + f.w < 1300 && f.y + f.h < 380, "inside the window: \(f)")
+        }
+    }
+
+    // MARK: Speaker
+
+    test("speak confirms follows the setting, off by default") {
+        expect(!Speaker.enabled([:]), "off by default")
+        expect(Speaker.enabled(["general.speak_confirms": .bool(true)]), "on")
+        expect(!Speaker.enabled(["general.speak_confirms": .bool(false)]), "off")
+    }
+}
+
+/// Draws `text` in black on white into a PNG, with its top-left at `at` (pixels, top-left origin).
+private func renderTextPNG(_ text: String, size: CGSize, at: CGPoint, to url: URL) throws {
+    let cs = CGColorSpaceCreateDeviceRGB()
+    guard let ctx = CGContext(data: nil, width: Int(size.width), height: Int(size.height), bitsPerComponent: 8,
+                              bytesPerRow: 0, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+    else { throw NSError(domain: "test", code: 1) }
+    ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+    ctx.fill(CGRect(origin: .zero, size: size))
+    let font = NSFont.systemFont(ofSize: 48, weight: .medium)
+    let str = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: NSColor.black])
+    let line = CTLineCreateWithAttributedString(str)
+    // CG is bottom-left: baseline = height - top - ascent.
+    ctx.textPosition = CGPoint(x: at.x, y: size.height - at.y - font.ascender)
+    CTLineDraw(line, ctx)
+    guard let image = ctx.makeImage(),
+          let dest = CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil)
+    else { throw NSError(domain: "test", code: 2) }
+    CGImageDestinationAddImage(dest, image, nil)
+    guard CGImageDestinationFinalize(dest) else { throw NSError(domain: "test", code: 3) }
+}

@@ -1,0 +1,186 @@
+import Carbon.HIToolbox
+import Foundation
+
+// ⌥Space and Esc Esc.
+//
+// - ⌥Space is a Carbon hotkey (reference §5.5): it consumes the key, so the user's app never types a
+//   space, and it needs no permission. A listen-only event tap cannot consume it, and an active tap
+//   would need more permission than Wingsuit asks for, so this replaces the brief's "session event
+//   tap" for this key. Held ≥ 250 ms: `ptt_down`, then `ptt_up` on release. Shorter: `toggle`.
+// - Esc Esc comes from the listen-only session tap (ActivityTap), which never consumes Esc: two
+//   key-downs within 400 ms send `esc_esc` (reference §5.6). Never post a synthetic Esc.
+//
+// `HotkeyRecognizer` holds all the timing and is pure; `Hotkeys` feeds it from Carbon, the tap and
+// a timer.
+
+/// What the recognizer sees. Times are `CLOCK_UPTIME_RAW` ns.
+enum KeyEvent: Equatable {
+    case optionSpaceDown(tNs: UInt64)
+    case optionSpaceUp(tNs: UInt64)
+    /// Any key-down from the event tap.
+    case keyDown(keycode: Int64, isRepeat: Bool, tNs: UInt64)
+    /// Time passes; fed at `holdDeadlineNs` so a hold is recognized while the key is still down.
+    case tick(tNs: UInt64)
+}
+
+struct HotkeyRecognizer {
+    static let holdNs: UInt64 = 250_000_000
+    static let doubleEscNs: UInt64 = 400_000_000
+    static let escKeycode = Int64(kVK_Escape)
+
+    /// When ⌥Space went down, while it is down.
+    private(set) var pressedAtNs: UInt64?
+    private var pttSent = false
+    private var lastEscNs: UInt64?
+
+    /// When a still-undecided press becomes a hold: feed a `.tick` then.
+    var holdDeadlineNs: UInt64? {
+        guard let p = pressedAtNs, !pttSent else { return nil }
+        return p + Self.holdNs
+    }
+
+    mutating func feed(_ e: KeyEvent) -> [HotkeyAction] {
+        switch e {
+        case let .optionSpaceDown(t):
+            // A second Pressed while down is key repeat; it must not restart the hold.
+            guard pressedAtNs == nil else { return [] }
+            pressedAtNs = t
+            pttSent = false
+            return []
+        case let .tick(t):
+            guard let p = pressedAtNs, !pttSent, t >= p + Self.holdNs else { return [] }
+            pttSent = true
+            return [.pttDown]
+        case let .optionSpaceUp(t):
+            guard let p = pressedAtNs else { return [] }
+            defer {
+                pressedAtNs = nil
+                pttSent = false
+            }
+            if pttSent { return [.pttUp] }
+            return t >= p + Self.holdNs ? [.pttDown, .pttUp] : [.toggle]
+        case let .keyDown(keycode, isRepeat, t):
+            guard keycode == Self.escKeycode else {
+                lastEscNs = nil  // any other key breaks the pair
+                return []
+            }
+            guard !isRepeat else { return [] }  // holding Esc down is not a second press
+            if let last = lastEscNs, t >= last, t - last <= Self.doubleEscNs {
+                lastEscNs = nil
+                return [.escEsc]
+            }
+            lastEscNs = t
+            return []
+        }
+    }
+}
+
+/// The ⌥Space Carbon hotkey: press and release, on the main thread.
+final class OptionSpaceHotkey {
+    var onPress: (UInt64) -> Void = { _ in }
+    var onRelease: (UInt64) -> Void = { _ in }
+
+    private static let signature: OSType = 0x5753_5554  // 'WSUT'
+    private var hotKey: EventHotKeyRef?
+    private var handler: EventHandlerRef?
+    private let log = Log("hotkeys")
+
+    /// Registers ⌥Space. Returns false when another app already holds it (-9878).
+    @discardableResult
+    func register() -> Bool {
+        guard hotKey == nil else { return true }
+        var specs = [EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed)),
+                     EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyReleased))]
+        let me = Unmanaged.passUnretained(self).toOpaque()
+        let callback: EventHandlerUPP = { _, event, userData in
+            guard let event, let userData else { return OSStatus(eventNotHandledErr) }
+            var id = EventHotKeyID()
+            let got = GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                                        nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
+            guard got == noErr, id.signature == OptionSpaceHotkey.signature else { return OSStatus(eventNotHandledErr) }
+            let t = nowNs()
+            let me = Unmanaged<OptionSpaceHotkey>.fromOpaque(userData).takeUnretainedValue()
+            if GetEventKind(event) == UInt32(kEventHotKeyPressed) { me.onPress(t) } else { me.onRelease(t) }
+            return noErr
+        }
+        var status = InstallEventHandler(GetApplicationEventTarget(), callback, specs.count, &specs, me, &handler)
+        guard status == noErr else {
+            log.error("InstallEventHandler failed: \(status)")
+            return false
+        }
+        status = RegisterEventHotKey(UInt32(kVK_Space), UInt32(optionKey),
+                                     EventHotKeyID(signature: Self.signature, id: 1),
+                                     GetApplicationEventTarget(), 0, &hotKey)
+        guard status == noErr else {
+            log.error("⌥Space is taken by another app (\(status))")
+            unregister()
+            return false
+        }
+        log.info("⌥Space registered")
+        return true
+    }
+
+    func unregister() {
+        if let hotKey { UnregisterEventHotKey(hotKey) }
+        if let handler { RemoveEventHandler(handler) }
+        hotKey = nil
+        handler = nil
+    }
+
+    deinit { unregister() }
+}
+
+/// ⌥Space hold/tap and Esc Esc, on the main thread.
+final class Hotkeys {
+    /// ⌥Space went down (before hold or tap is known): open the mic now so the first word is kept.
+    var onPress: (UInt64) -> Void = { _ in }
+    /// A recognized action. `ptt_down` carries the time the key went down, the others their own time.
+    var onAction: (HotkeyAction, UInt64) -> Void = { _, _ in }
+
+    private var recognizer = HotkeyRecognizer()
+    private let optionSpace = OptionSpaceHotkey()
+    private var holdTimer: Timer?
+
+    @discardableResult
+    func start() -> Bool {
+        optionSpace.onPress = { [weak self] t in self?.press(t) }
+        optionSpace.onRelease = { [weak self] t in self?.feed(.optionSpaceUp(tNs: t), at: t) }
+        return optionSpace.register()
+    }
+
+    func stop() {
+        holdTimer?.invalidate()
+        optionSpace.unregister()
+    }
+
+    /// A key-down from the listen-only tap (for Esc Esc).
+    func keyDown(keycode: Int64, isRepeat: Bool, tNs: UInt64) {
+        feed(.keyDown(keycode: keycode, isRepeat: isRepeat, tNs: tNs), at: tNs)
+    }
+
+    private func press(_ t: UInt64) {
+        let fresh = recognizer.pressedAtNs == nil
+        feed(.optionSpaceDown(tNs: t), at: t)
+        guard fresh else { return }
+        onPress(t)
+        if let deadline = recognizer.holdDeadlineNs {
+            holdTimer?.invalidate()
+            let delay = Double(deadline > nowNs() ? deadline - nowNs() : 0) / 1e9
+            holdTimer = mainTimer(after: delay, repeats: false) { [weak self] in
+                self?.feed(.tick(tNs: nowNs()), at: nil)
+            }
+        }
+    }
+
+    private func feed(_ e: KeyEvent, at t: UInt64?) {
+        let pressedAt = recognizer.pressedAtNs
+        for action in recognizer.feed(e) {
+            let when = action == .pttDown ? (pressedAt ?? t ?? nowNs()) : (t ?? nowNs())
+            onAction(action, when)
+        }
+        if recognizer.pressedAtNs == nil {
+            holdTimer?.invalidate()
+            holdTimer = nil
+        }
+    }
+}

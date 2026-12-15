@@ -1,0 +1,217 @@
+import AVFoundation
+import Foundation
+
+// ⌥Space hold/tap, Esc Esc, the listening modes (spec §7.4), the activity throttle and the bar's
+// buttons. All pure: no event tap, no Carbon hotkey, no mic.
+
+private let ms: UInt64 = 1_000_000
+private let esc: Int64 = 53  // kVK_Escape
+private let space: Int64 = 49  // kVK_Space
+
+func hotkeyTests() {
+    // MARK: HotkeyRecognizer
+
+    test("long press is ptt") {
+        var r = HotkeyRecognizer()
+        expectEqual(r.feed(.optionSpaceDown(tNs: 1000 * ms)), [])
+        expectEqual(r.feed(.tick(tNs: 1100 * ms)), [])  // still undecided at 100 ms
+        expectEqual(r.feed(.tick(tNs: 1250 * ms)), [.pttDown])  // held for 250 ms
+        expectEqual(r.feed(.tick(tNs: 1400 * ms)), [])  // only once
+        expectEqual(r.feed(.optionSpaceUp(tNs: 2000 * ms)), [.pttUp])
+        expectEqual(r.pressedAtNs, nil)
+    }
+
+    test("long press with no tick in between still gives ptt down then up") {
+        var r = HotkeyRecognizer()
+        _ = r.feed(.optionSpaceDown(tNs: 0))
+        expectEqual(r.feed(.optionSpaceUp(tNs: 400 * ms)), [.pttDown, .pttUp])
+    }
+
+    test("short press is toggle") {
+        var r = HotkeyRecognizer()
+        expectEqual(r.feed(.optionSpaceDown(tNs: 5000 * ms)), [])
+        expectEqual(r.pressedAtNs, 5000 * ms)
+        expectEqual(r.feed(.tick(tNs: 5100 * ms)), [])
+        expectEqual(r.feed(.optionSpaceUp(tNs: 5180 * ms)), [.toggle])
+    }
+
+    test("a repeated press while held is ignored") {
+        var r = HotkeyRecognizer()
+        _ = r.feed(.optionSpaceDown(tNs: 0))
+        expectEqual(r.feed(.optionSpaceDown(tNs: 200 * ms)), [])  // auto-repeat must not restart the hold
+        expectEqual(r.feed(.tick(tNs: 260 * ms)), [.pttDown])
+        expectEqual(r.feed(.optionSpaceUp(tNs: 300 * ms)), [.pttUp])
+        expectEqual(r.feed(.optionSpaceUp(tNs: 310 * ms)), [])  // a stray release does nothing
+    }
+
+    test("the hold deadline is 250 ms after the press") {
+        var r = HotkeyRecognizer()
+        expectEqual(r.holdDeadlineNs, nil)
+        _ = r.feed(.optionSpaceDown(tNs: 7 * ms))
+        expectEqual(r.holdDeadlineNs, 257 * ms)
+        _ = r.feed(.tick(tNs: 257 * ms))
+        expectEqual(r.holdDeadlineNs, nil)  // decided
+    }
+
+    test("double esc within 400ms") {
+        var r = HotkeyRecognizer()
+        expectEqual(r.feed(.keyDown(keycode: esc, isRepeat: false, tNs: 1000 * ms)), [])
+        expectEqual(r.feed(.keyDown(keycode: esc, isRepeat: false, tNs: 1300 * ms)), [.escEsc])
+        // A third press starts a new pair; it is not a second esc_esc.
+        expectEqual(r.feed(.keyDown(keycode: esc, isRepeat: false, tNs: 1450 * ms)), [])
+        expectEqual(r.feed(.keyDown(keycode: esc, isRepeat: false, tNs: 1700 * ms)), [.escEsc])
+        // Exactly 400 ms counts.
+        expectEqual(r.feed(.keyDown(keycode: esc, isRepeat: false, tNs: 3000 * ms)), [])
+        expectEqual(r.feed(.keyDown(keycode: esc, isRepeat: false, tNs: 3400 * ms)), [.escEsc])
+    }
+
+    test("esc esc 500ms apart is nothing") {
+        var r = HotkeyRecognizer()
+        expectEqual(r.feed(.keyDown(keycode: esc, isRepeat: false, tNs: 1000 * ms)), [])
+        expectEqual(r.feed(.keyDown(keycode: esc, isRepeat: false, tNs: 1500 * ms)), [])
+    }
+
+    test("auto-repeat and other keys do not make esc esc") {
+        var r = HotkeyRecognizer()
+        _ = r.feed(.keyDown(keycode: esc, isRepeat: false, tNs: 0))
+        expectEqual(r.feed(.keyDown(keycode: esc, isRepeat: true, tNs: 100 * ms)), [])  // holding Esc
+        _ = r.feed(.keyDown(keycode: esc, isRepeat: false, tNs: 1000 * ms))
+        _ = r.feed(.keyDown(keycode: space, isRepeat: false, tNs: 1100 * ms))  // any other key resets
+        expectEqual(r.feed(.keyDown(keycode: esc, isRepeat: false, tNs: 1200 * ms)), [])
+    }
+
+    // MARK: ListenSession (spec §7.4)
+
+    test("hold opens the mic at the press and closes and finalizes on release") {
+        var s = ListenSession(mode: .hold)
+        expectEqual(s.pressed(tNs: 0), [.openMic])  // before we know it is a hold: the first word is not lost
+        expect(s.micOpen, "mic open while undecided")
+        expectEqual(s.hotkey(.pttDown, tNs: 250 * ms), [.send(.pttDown)])
+        expectEqual(s.hotkey(.pttUp, tNs: 900 * ms), [.send(.pttUp), .closeMic, .finalize])
+        expect(!s.micOpen, "mic closed after release")
+    }
+
+    test("tap starts a hands-free session that ends after 30 s of quiet") {
+        var s = ListenSession(mode: .hold)
+        _ = s.pressed(tNs: 0)
+        expectEqual(s.hotkey(.toggle, tNs: 100 * ms), [.send(.toggle)])
+        expect(s.handsFree && s.micOpen, "hands-free with the mic open")
+        expectEqual(s.tick(tNs: 20_000 * ms), [])
+        s.heard(tNs: 20_000 * ms)  // speech pushes the quiet deadline out
+        expectEqual(s.tick(tNs: 30_100 * ms), [])
+        expectEqual(s.quietDeadlineNs, 50_000 * ms)
+        // 30 s after the last speech: the session ends as if tapped again, so the core's toggles stay paired.
+        expectEqual(s.tick(tNs: 50_000 * ms), [.send(.toggle), .closeMic, .finalize])
+        expect(!s.handsFree && !s.micOpen, "session over")
+        expectEqual(s.quietDeadlineNs, nil)
+    }
+
+    test("another tap ends the hands-free session") {
+        var s = ListenSession(mode: .hold)
+        _ = s.pressed(tNs: 0)
+        _ = s.hotkey(.toggle, tNs: 100 * ms)
+        expectEqual(s.pressed(tNs: 5000 * ms), [])  // already open
+        expectEqual(s.hotkey(.toggle, tNs: 5100 * ms), [.send(.toggle), .closeMic, .finalize])
+        expect(!s.handsFree && !s.micOpen, "session over")
+    }
+
+    test("tap mode treats a long press as a tap") {
+        var s = ListenSession(mode: .tap)
+        _ = s.pressed(tNs: 0)
+        expectEqual(s.hotkey(.pttDown, tNs: 250 * ms), [])
+        expectEqual(s.hotkey(.pttUp, tNs: 600 * ms), [.send(.toggle)])
+        expect(s.handsFree && s.micOpen, "a long press started the session")
+        _ = s.pressed(tNs: 1000 * ms)
+        expectEqual(s.hotkey(.toggle, tNs: 1100 * ms), [.send(.toggle), .closeMic, .finalize])
+    }
+
+    test("always on keeps the mic open and finalizes on release without closing") {
+        var s = ListenSession(mode: .hold)
+        expectEqual(s.setMode(.always), [.openMic])
+        expect(s.micOpen, "always on")
+        expectEqual(s.pressed(tNs: 0), [])
+        _ = s.hotkey(.pttDown, tNs: 250 * ms)
+        expectEqual(s.hotkey(.pttUp, tNs: 900 * ms), [.send(.pttUp), .finalize])
+        expect(s.micOpen, "still open")
+        expectEqual(s.setMode(.hold), [.closeMic, .finalize])
+        expect(!s.micOpen, "closed when always is turned off")
+    }
+
+    test("esc esc is sent and leaves listening alone") {
+        var s = ListenSession(mode: .hold)
+        _ = s.pressed(tNs: 0)
+        _ = s.hotkey(.toggle, tNs: 100 * ms)
+        expectEqual(s.hotkey(.escEsc, tNs: 2000 * ms), [.send(.escEsc)])
+        expect(s.handsFree, "still hands-free")
+    }
+
+    test("listen mode parses the setting and defaults to hold") {
+        expectEqual(ListenMode(setting: .string("always")), .always)
+        expectEqual(ListenMode(setting: .string("tap")), .tap)
+        expectEqual(ListenMode(setting: .string("nonsense")), .hold)
+        expectEqual(ListenMode(setting: nil), .hold)
+    }
+
+    test("the mic opens only when granted, and asks only when the user pressed") {
+        expectEqual(MicGate.decide(.authorized, userInitiated: false), .open)
+        expectEqual(MicGate.decide(.authorized, userInitiated: true), .open)
+        // Never asked: ask once, but only for the user's own ⌥Space or Setup, never at launch.
+        expectEqual(MicGate.decide(.notDetermined, userInitiated: true), .ask)
+        expectEqual(MicGate.decide(.notDetermined, userInitiated: false), .wait)
+        // Denied: macOS will not ask again; setup shows where to turn it on.
+        expectEqual(MicGate.decide(.denied, userInitiated: true), .showSetup)
+        expectEqual(MicGate.decide(.restricted, userInitiated: false), .wait)
+    }
+
+    // MARK: ActivityThrottle
+
+    test("activity is sent at most once per 100 ms per window") {
+        var t = ActivityThrottle()
+        let a = WindowRef(pid: 10, windowId: 1)
+        let b = WindowRef(pid: 10, windowId: 2)
+        expect(t.allow(a, tNs: 1000 * ms), "first event")
+        expect(!t.allow(a, tNs: 1050 * ms), "50 ms later: dropped")
+        expect(t.allow(b, tNs: 1050 * ms), "another window has its own budget")
+        expect(!t.allow(a, tNs: 1099 * ms), "99 ms after the last sent")
+        expect(t.allow(a, tNs: 1100 * ms), "100 ms after the last sent")
+    }
+
+    test("activity from Wingsuit itself or while its panel is key is ignored") {
+        expect(!ActivityFilter.shouldReport(targetPid: 42, ownPid: 42, ownPanelIsKey: false), "own window")
+        expect(!ActivityFilter.shouldReport(targetPid: 7, ownPid: 42, ownPanelIsKey: true), "panel is key")
+        expect(!ActivityFilter.shouldReport(targetPid: 0, ownPid: 42, ownPanelIsKey: false), "no target")
+        expect(ActivityFilter.shouldReport(targetPid: 7, ownPid: 42, ownPanelIsKey: false), "someone else's window")
+    }
+
+    // MARK: Bar buttons
+
+    test("bar buttons map to stop, confirm stop and resume") {
+        let agents = BarState(kind: .agents, text: "2 agents", agents: [AgentDot(agent: "a", state: .working)],
+                              button: .stop)
+        expectEqual(BarActions.message(for: .stop, bar: agents, tNs: 9), .uiStop(agent: nil, tNs: 9))
+        let confirm = BarState(kind: .confirm, text: "Sending", agents: [AgentDot(agent: "b", state: .confirm)],
+                               button: .stop)
+        expectEqual(BarActions.message(for: .stop, bar: confirm, tNs: 9), .uiStop(agent: "b", tNs: 9))
+        let paused = BarState(kind: .paused, text: "Agent A paused in Mail",
+                              agents: [AgentDot(agent: "a", state: .working), AgentDot(agent: "c", state: .paused)],
+                              button: .resume)
+        expectEqual(BarActions.message(for: .resume, bar: paused, tNs: 9), .uiResume(agent: "c"))
+        let nobody = BarState(kind: .paused, text: "", button: .resume)
+        expectEqual(BarActions.message(for: .resume, bar: nobody, tNs: 9), nil)
+    }
+
+    test("the menu-bar title shows the agent count and a mic dot") {
+        expectEqual(StatusTitle.text(activeAgents: 0, micOpen: false), "")
+        expectEqual(StatusTitle.text(activeAgents: 2, micOpen: false), " 2")
+        expectEqual(StatusTitle.text(activeAgents: 0, micOpen: true), " ●")
+        expectEqual(StatusTitle.text(activeAgents: 3, micOpen: true), " 3 ●")
+        let panel = PanelState(youSaid: "", agents: [
+            AgentCard(agent: "a", app: "Mail", win: nil, title: "", state: .working, steps: [], question: nil),
+            AgentCard(agent: "b", app: "Mail", win: nil, title: "", state: .done, steps: [], question: nil),
+            AgentCard(agent: "c", app: "Mail", win: nil, title: "", state: .failed, steps: [], question: nil),
+            AgentCard(agent: "d", app: "Mail", win: nil, title: "", state: .paused, steps: [], question: nil),
+        ], footer: "")
+        expectEqual(StatusTitle.activeAgents(panel), 2)  // done and failed are not active
+        expectEqual(StatusTitle.activeAgents(nil), 0)
+    }
+}

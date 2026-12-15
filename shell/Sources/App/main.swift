@@ -2,13 +2,11 @@ import AppKit
 
 // The menu-bar app. It must not ask for any permission at launch: no microphone, no event tap,
 // no accessibility. LSUIElement in Info.plist makes it an accessory app (no Dock icon).
+// AppController does the wiring; this file only picks the mode.
 
 @main
 final class WingsuitApp: NSObject, NSApplicationDelegate {
-    private let log = Log("app")
-    private var statusItem: NSStatusItem?
-    private let connection = CoreConnection()
-    private let launcher = CoreLauncher()
+    private let controller = AppController()
 
     static func main() {
         // Command-line modes run and exit before any app setup: no status item, no window, no activation.
@@ -25,6 +23,20 @@ final class WingsuitApp: NSObject, NSApplicationDelegate {
                 exit(1)
             }
         }
+        if let i = args.firstIndex(of: "--transcribe-file") {
+            guard i + 1 < args.count else {
+                FileHandle.standardError.write(Data("usage: Wingsuit --transcribe-file <wav> [--realtime]\n".utf8))
+                exit(2)
+            }
+            let path = args[i + 1]
+            let realtime = args.contains("--realtime")
+            NSApplication.shared.setActivationPolicy(.prohibited)
+            Task.detached {
+                let code = await FileTranscriber.run(path: path, realtime: realtime)
+                exit(code)
+            }
+            dispatchMain()
+        }
 
         let app = NSApplication.shared
         let delegate = WingsuitApp()
@@ -34,21 +46,10 @@ final class WingsuitApp: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        item.button?.image = NSImage(systemSymbolName: "chevron.up", accessibilityDescription: "Wingsuit")
-        let menu = NSMenu()
-        menu.addItem(NSMenuItem(title: "Quit Wingsuit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
-        item.menu = menu
-        statusItem = item
-        log.info("status item shown")
-
-        connection.onState = { [log] up in log.info(up ? "core connected" : "core disconnected") }
-        connection.connect()
-        launcher.launchIfNoCore(connection)
+        controller.start()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        connection.close()
-        launcher.terminate()
+        controller.stop()
     }
 }

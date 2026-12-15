@@ -19,6 +19,13 @@ enum BarText {
         let choices = text[text.index(after: q)...].trimmingCharacters(in: .whitespaces)
         return (question, choices)
     }
+
+    /// The core's `bar_waiting` puts the hint after the "?" in `detail` ("Which column?" / "1 or 2").
+    /// Without a detail, the text is split as above.
+    static func waitingParts(_ text: String, detail: String?) -> (question: String, choices: String) {
+        if let detail, !detail.isEmpty { return (text, detail) }
+        return waitingParts(text)
+    }
 }
 
 /// Whether views animate. Snapshots turn it off to get one still, deterministic frame.
@@ -108,9 +115,10 @@ struct BarView: View {
                 trailingButton
             case .waiting:
                 Circle().strokeBorder(Theme.faint, lineWidth: 1.5).frame(width: 9, height: 9)
-                let parts = BarText.waitingParts(state.text)
+                let parts = BarText.waitingParts(state.text, detail: state.detail)
                 HStack(spacing: 7) {
                     label(parts.question, weight: .semibold)
+                    // The hint is lighter: regular weight, muted (PDF page 2, "1 or 2").
                     if !parts.choices.isEmpty { label(parts.choices, color: Theme.muted).layoutPriority(1) }
                 }
             case .confirm:
@@ -307,16 +315,28 @@ struct PillButton: View {
     var title: String
     var fill: Color
     var ink: Color
+    var height: CGFloat = 28
     var action: () -> Void
+
+    static let hPadding: CGFloat = 13
+
+    /// The width a button with this title takes: it hugs its word.
+    static func width(_ title: String) -> CGFloat {
+        TextMetrics.width(title, weight: .semibold) + 2 * hPadding
+    }
 
     var body: some View {
         Button(action: action) {
             Text(title)
                 .font(Theme.fontStrong)
                 .foregroundStyle(ink)
-                .padding(.horizontal, 13)
-                .frame(height: 28)
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.horizontal, PillButton.hPadding)
+                .frame(minWidth: height)
+                .frame(height: height)
                 .background(Capsule().fill(fill))
+                .contentShape(Capsule())
         }
         .buttonStyle(.plain)
     }
