@@ -2,7 +2,7 @@
 id = "30-numbers-row-to-notes"
 title = "Copy a spreadsheet row into a note"
 category = "multi_app"
-instruction = "Open Q4.csv in Numbers, copy the December row, and paste it into a new note in Notes called Dec row."
+instruction = "Open Q4.csv in Numbers, copy the December row, and paste it into a new note in Notes called Wingsuit test Dec row."
 human_min_steps = 12
 timeout_s = 300
 setup = [
@@ -11,9 +11,11 @@ mkdir -p ~/WingsuitTests''',
 '''
 printf 'Month,Revenue,Costs\nOct,1200,800\nNov,1500,900\nDec,1800,1000\n' > ~/WingsuitTests/Q4.csv''',
 '''
-osascript -e 'tell application "Notes" to count (notes whose name is "Dec row")' > ~/WingsuitTests/decrow-before.txt''',
+osascript -e 'tell application "Notes" to count (notes whose name is "Wingsuit test Dec row")' > ~/WingsuitTests/decrow-before.txt''',
 ]
 check = '''
 before=$(cat ~/WingsuitTests/decrow-before.txt)
-after=$(osascript -e 'tell application "Notes" to count (notes whose name is "Dec row")')
-[ "$after" -gt "$before" ] && osascript -e 'tell application "Notes" to get plaintext of (notes whose name is "Dec row")' | grep -q '1800''''
+after=$(osascript -e 'tell application "Notes" to count (notes whose name is "Wingsuit test Dec row")')
+[ "$after" -gt "$before" ] && osascript -e 'tell application "Notes" to get plaintext of (notes whose name is "Wingsuit test Dec row")' | grep -q '1800''''
+cleanup = '''
+osascript -e 'tell application "Notes"' -e 'try' -e 'delete (every note whose name begins with "Wingsuit test")' -e 'end try' -e 'end tell''''

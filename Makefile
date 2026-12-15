@@ -3,7 +3,7 @@ SHELL := /bin/bash
 CARGO ?= $(HOME)/.cargo/bin/cargo
 export ORT_DYLIB_PATH ?= /opt/homebrew/opt/onnxruntime/lib/libonnxruntime.dylib
 
-.PHONY: all build test lint fmt deny setup setup-check test-scripts test-signing shell shell-test app run-app
+.PHONY: all build test lint fmt deny setup setup-check setup-evals setup-evals-check evals-ready test-scripts test-signing shell shell-test app run-app
 
 # Release core first, then the app, which bundles target/release/wingsuit.
 all: build
@@ -18,6 +18,21 @@ setup:
 # What `make setup` would do, changing nothing.
 setup-check:
 	scripts/setup.sh --dry-run
+
+# Opt-in, one time, with you at the keyboard: raises every macOS Automation prompt that
+# `make eval` needs (Safari, Notes, Mail, Calendar, Music, Finder, TextEdit, Numbers, System
+# Events) so none appears mid-run. The prompts come from your terminal app, not Wingsuit.app.
+# Records success in ~/Library/Application Support/Wingsuit/evals-setup-ok.
+setup-evals:
+	scripts/setup-evals.sh
+
+# What `make setup-evals` would do, changing nothing.
+setup-evals-check:
+	scripts/setup-evals.sh --dry-run
+
+# `make eval` depends on this: it fails until `make setup-evals` has recorded success.
+evals-ready:
+	scripts/setup-evals.sh --check
 
 # Hermetic tests for the setup and signing scripts (no keychain, no network).
 test-scripts:

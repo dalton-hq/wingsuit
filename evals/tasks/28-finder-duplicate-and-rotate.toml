@@ -2,7 +2,7 @@
 id = "28-finder-duplicate-and-rotate"
 title = "Duplicate an image in Finder and rotate the copy in Preview"
 category = "multi_app"
-instruction = "In Finder, duplicate swatch.png, then open the copy in Preview, rotate it to the right and save it, leaving the original alone."
+instruction = "In Finder, duplicate swatch.png in my WingsuitTests folder, then open the copy in Preview, rotate it to the right and save it, leaving the original alone."
 human_min_steps = 9
 timeout_s = 300
 setup = [

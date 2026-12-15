@@ -2,7 +2,7 @@
 id = "26-numbers-to-mail"
 title = "Total a column in Numbers and mail the result"
 category = "multi_app"
-instruction = "Open Q4.csv in Numbers, add up the Revenue column, then in Mail write a new email to $MAIL_TEST_ADDRESS with the subject Q4 totals saying the total revenue, and send it."
+instruction = "Open Q4.csv in Numbers, add up the Revenue column, then in Mail write a new email to $MAIL_TEST_ADDRESS with the subject Wingsuit test Q4 totals saying the total revenue, and send it."
 human_min_steps = 16
 timeout_s = 300
 requires = ["mail_test_address"]
@@ -12,11 +12,23 @@ mkdir -p ~/WingsuitTests''',
 '''
 printf 'Month,Revenue,Costs\nOct,1200,800\nNov,1500,900\nDec,1800,1000\n' > ~/WingsuitTests/Q4.csv''',
 '''
-osascript -e 'tell application "Mail" to count (messages of sent mailbox whose subject is "Q4 totals")' > ~/WingsuitTests/sent-before.txt''',
+osascript -e 'tell application "Mail" to count (messages of sent mailbox whose subject is "Wingsuit test Q4 totals")' > ~/WingsuitTests/sent-before.txt''',
 ]
 check = '''
+[ -n "$MAIL_TEST_ADDRESS" ] || exit 1
 before=$(cat ~/WingsuitTests/sent-before.txt)
-after=$(osascript -e 'tell application "Mail" to count (messages of sent mailbox whose subject is "Q4 totals")')
+after=$(osascript -e 'tell application "Mail" to count (messages of sent mailbox whose subject is "Wingsuit test Q4 totals")')
 [ "$after" -gt "$before" ] \
-  && osascript -e 'tell application "Mail" to get content of (messages of sent mailbox whose subject is "Q4 totals")' | grep -q '4500' \
-  && osascript -e 'tell application "Mail" to get address of to recipients of (messages of sent mailbox whose subject is "Q4 totals")' | grep -qF "$MAIL_TEST_ADDRESS"'''
+  && osascript -e 'tell application "Mail" to get content of (messages of sent mailbox whose subject is "Wingsuit test Q4 totals")' | grep -q '4500' \
+  && osascript -e 'tell application "Mail" to get address of to recipients of (messages of sent mailbox whose subject is "Wingsuit test Q4 totals")' | grep -qF "$MAIL_TEST_ADDRESS"'''
+cleanup = '''
+osascript <<'AS'
+tell application "Mail"
+  try
+    delete (every message of sent mailbox whose subject begins with "Wingsuit test")
+  end try
+  try
+    delete (every message of drafts mailbox whose subject begins with "Wingsuit test")
+  end try
+end tell
+AS'''
