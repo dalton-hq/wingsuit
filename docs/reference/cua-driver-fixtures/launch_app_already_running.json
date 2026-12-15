@@ -1,0 +1,206 @@
+{
+  "_note": "launch_app on a running app: returns pid + windows (same shape as list_windows), no activation.",
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 17,
+    "method": "tools/call",
+    "params": {
+      "name": "launch_app",
+      "arguments": {
+        "bundle_id": "com.apple.calculator",
+        "session": "A"
+      }
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 17,
+    "result": {
+      "content": [
+        {
+          "text": "Launched Calculator (pid 59129) in background.\n\nWindows:\n- \"Calculator\" [window_id: 94084]\n- (no title) [window_id: 94089]\n- (no title) [window_id: 94090]\n- (no title) [window_id: 94096]\n- (no title) [window_id: 94095]\n- (no title) [window_id: 94094]\n- (no title) [window_id: 94093]\n- (no title) [window_id: 94092]\n- (no title) [window_id: 94091]\n→ Call get_window_state(pid: 59129, window_id) to inspect.",
+          "type": "text"
+        }
+      ],
+      "structuredContent": {
+        "bundle_id": "com.apple.calculator",
+        "launch_state": {
+          "process_running": true,
+          "requested": true,
+          "window_ready": true
+        },
+        "name": "Calculator",
+        "pid": 59129,
+        "self_activation_suppressed": true,
+        "windows": [
+          {
+            "app_name": "Calculator",
+            "bounds": {
+              "height": 408.0,
+              "width": 230.0,
+              "x": 2364.0,
+              "y": 93.0
+            },
+            "current_space_id": 3787,
+            "is_on_screen": true,
+            "layer": 0,
+            "on_current_space": true,
+            "pid": 59129,
+            "space_ids": [
+              3787
+            ],
+            "title": "Calculator",
+            "window_id": 94084,
+            "z_index": 0
+          },
+          {
+            "app_name": "Calculator",
+            "bounds": {
+              "height": 39.0,
+              "width": 1800.0,
+              "x": 0.0,
+              "y": 0.0
+            },
+            "current_space_id": null,
+            "is_on_screen": false,
+            "layer": 0,
+            "on_current_space": null,
+            "pid": 59129,
+            "space_ids": null,
+            "title": "",
+            "window_id": 94089,
+            "z_index": null
+          },
+          {
+            "app_name": "Calculator",
+            "bounds": {
+              "height": 39.0,
+              "width": 1800.0,
+              "x": 0.0,
+              "y": 0.0
+            },
+            "current_space_id": null,
+            "is_on_screen": false,
+            "layer": 0,
+            "on_current_space": null,
+            "pid": 59129,
+            "space_ids": null,
+            "title": "",
+            "window_id": 94090,
+            "z_index": null
+          },
+          {
+            "app_name": "Calculator",
+            "bounds": {
+              "height": 30.0,
+              "width": 2560.0,
+              "x": 1800.0,
+              "y": -124.0
+            },
+            "current_space_id": null,
+            "is_on_screen": false,
+            "layer": 0,
+            "on_current_space": null,
+            "pid": 59129,
+            "space_ids": null,
+            "title": "",
+            "window_id": 94096,
+            "z_index": null
+          },
+          {
+            "app_name": "Calculator",
+            "bounds": {
+              "height": 30.0,
+              "width": 2560.0,
+              "x": 1800.0,
+              "y": -124.0
+            },
+            "current_space_id": null,
+            "is_on_screen": false,
+            "layer": 0,
+            "on_current_space": null,
+            "pid": 59129,
+            "space_ids": null,
+            "title": "",
+            "window_id": 94095,
+            "z_index": null
+          },
+          {
+            "app_name": "Calculator",
+            "bounds": {
+              "height": 30.0,
+              "width": 2560.0,
+              "x": 1800.0,
+              "y": -124.0
+            },
+            "current_space_id": null,
+            "is_on_screen": false,
+            "layer": 0,
+            "on_current_space": null,
+            "pid": 59129,
+            "space_ids": null,
+            "title": "",
+            "window_id": 94094,
+            "z_index": null
+          },
+          {
+            "app_name": "Calculator",
+            "bounds": {
+              "height": 30.0,
+              "width": 2560.0,
+              "x": 1800.0,
+              "y": -124.0
+            },
+            "current_space_id": null,
+            "is_on_screen": false,
+            "layer": 0,
+            "on_current_space": null,
+            "pid": 59129,
+            "space_ids": null,
+            "title": "",
+            "window_id": 94093,
+            "z_index": null
+          },
+          {
+            "app_name": "Calculator",
+            "bounds": {
+              "height": 39.0,
+              "width": 1800.0,
+              "x": 0.0,
+              "y": 0.0
+            },
+            "current_space_id": null,
+            "is_on_screen": false,
+            "layer": 0,
+            "on_current_space": null,
+            "pid": 59129,
+            "space_ids": null,
+            "title": "",
+            "window_id": 94092,
+            "z_index": null
+          },
+          {
+            "app_name": "Calculator",
+            "bounds": {
+              "height": 39.0,
+              "width": 1800.0,
+              "x": 0.0,
+              "y": 0.0
+            },
+            "current_space_id": null,
+            "is_on_screen": false,
+            "layer": 0,
+            "on_current_space": null,
+            "pid": 59129,
+            "space_ids": null,
+            "title": "",
+            "window_id": 94091,
+            "z_index": null
+          }
+        ]
+      }
+    }
+  },
+  "elapsed_s": 0.57,
+  "frontmost_unchanged": true
+}

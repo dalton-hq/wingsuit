@@ -1,0 +1,31 @@
+{
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 25,
+    "method": "tools/call",
+    "params": {
+      "name": "type_text",
+      "arguments": {
+        "pid": 58107,
+        "session": "A"
+      }
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 25,
+    "result": {
+      "content": [
+        {
+          "text": "Missing required string field: text",
+          "type": "text"
+        }
+      ],
+      "isError": true,
+      "structuredContent": {
+        "code": "tool_invocation_failed"
+      }
+    }
+  },
+  "elapsed_s": 0.019
+}

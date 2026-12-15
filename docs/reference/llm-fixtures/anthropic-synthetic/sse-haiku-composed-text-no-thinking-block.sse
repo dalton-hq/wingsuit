@@ -1,0 +1,20 @@
+: SYNTHETIC fixture, hand-written for Wingsuit parser tests (not captured). claude-haiku-5-5 at effort low skipped thinking: the text block is index 0. The parser must not assume a thinking block exists.
+
+event: message_start
+data: {"type":"message_start","message":{"id":"msg_SYNTH_haiku_02","type":"message","role":"assistant","content":[],"model":"claude-haiku-5-5","stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":41,"output_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":612,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"service_tier":"standard"}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Yes, 3pm works for me."}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":9}}
+
+event: message_stop
+data: {"type":"message_stop"}
+

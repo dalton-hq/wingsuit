@@ -1,0 +1,45 @@
+{
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 17,
+    "method": "tools/call",
+    "params": {
+      "name": "press_key",
+      "arguments": {
+        "element_token": "s00000007:1",
+        "key": "return",
+        "delivery_mode": "background",
+        "post_action_wait": "none",
+        "session": "A"
+      }
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 17,
+    "result": {
+      "content": [
+        {
+          "text": "✅ Pressed return on pid 58107.\n\n⏭️ Window changes not observed: post_action_wait \"none\" returned without waiting. A new window or foreground change seen afterwards is reported on the next action's result.",
+          "type": "text"
+        }
+      ],
+      "structuredContent": {
+        "delivery": {
+          "mode": "background"
+        },
+        "effect": "confirmed",
+        "evidence": [
+          {
+            "detail": "the same native AX element changed value or selection after the key post",
+            "kind": "value_readback"
+          }
+        ],
+        "route": "synthetic_events",
+        "summary": "✅ Pressed return on pid 58107.\n\n⏭️ Window changes not observed: post_action_wait \"none\" returned without waiting. A new window or foreground change seen afterwards is reported on the next action's result."
+      }
+    }
+  },
+  "elapsed_s": 0.095,
+  "frontmost_unchanged": true
+}

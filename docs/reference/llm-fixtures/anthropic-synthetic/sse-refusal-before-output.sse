@@ -1,0 +1,11 @@
+: SYNTHETIC fixture, hand-written for Wingsuit parser tests (not captured). claude-fable-5-2 without fallbacks: classifier declines before any output. No content blocks. ASSUMPTION: stop_details rides in message_delta.delta next to stop_reason (the docs show stop_details on the Message object; verify against a live capture).
+
+event: message_start
+data: {"type":"message_start","message":{"id":"msg_SYNTH_refusal_01","type":"message","role":"assistant","content":[],"model":"claude-fable-5-2","stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":412,"output_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"service_tier":"standard"}}}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"refusal","stop_sequence":null,"stop_details":{"type":"refusal","category":"cyber","explanation":"This request was declined because it could enable cyber harm."}},"usage":{"output_tokens":0}}
+
+event: message_stop
+data: {"type":"message_stop"}
+

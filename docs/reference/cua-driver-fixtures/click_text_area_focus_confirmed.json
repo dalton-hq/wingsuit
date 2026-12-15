@@ -1,0 +1,42 @@
+{
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 8,
+    "method": "tools/call",
+    "params": {
+      "name": "click",
+      "arguments": {
+        "element_token": "s00000003:1",
+        "delivery_mode": "background",
+        "session": "A"
+      }
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 8,
+    "result": {
+      "content": [
+        {
+          "text": "✅ Focused [1] AXTextArea \"\": a text control has no AXPress, so the click set keyboard focus, confirmed by AX read-back.",
+          "type": "text"
+        }
+      ],
+      "structuredContent": {
+        "delivery": {
+          "mode": "background"
+        },
+        "effect": "confirmed",
+        "evidence": [
+          {
+            "kind": "value_readback"
+          }
+        ],
+        "route": "accessibility",
+        "summary": "✅ Focused [1] AXTextArea \"\": a text control has no AXPress, so the click set keyboard focus, confirmed by AX read-back."
+      }
+    }
+  },
+  "elapsed_s": 0.501,
+  "frontmost_unchanged": true
+}

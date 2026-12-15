@@ -1,0 +1,43 @@
+{
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 23,
+    "method": "tools/call",
+    "params": {
+      "name": "click",
+      "arguments": {
+        "element_token": "s00000003:1",
+        "session": "A"
+      }
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 23,
+    "result": {
+      "content": [
+        {
+          "text": "element_token is stale or unknown; call get_window_state again to refresh (a current token names its own pid); current snapshots for pid 58107: s00000007 (window 94013)\nNext: That element_token comes from an older read. Read the window again for fresh tokens, then act with the new one.",
+          "type": "text"
+        }
+      ],
+      "isError": true,
+      "structuredContent": {
+        "current_snapshots": [
+          {
+            "snapshot_id": "s00000007",
+            "window_id": 94013
+          }
+        ],
+        "hint": "That element_token comes from an older read. Read the window again for fresh tokens, then act with the new one.",
+        "pid": 58107,
+        "refusal": {
+          "code": "stale_element_token",
+          "message": "element_token is stale or unknown; call get_window_state again to refresh (a current token names its own pid); current snapshots for pid 58107: s00000007 (window 94013)"
+        },
+        "status": "refused"
+      }
+    }
+  },
+  "elapsed_s": 0.001
+}

@@ -1,0 +1,398 @@
+{
+  "_note": "tree_format both + screenshot_out_file. elements[] and observations[] are verbatim.",
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 5,
+    "method": "tools/call",
+    "params": {
+      "name": "get_window_state",
+      "arguments": {
+        "pid": 58107,
+        "window_id": 94013,
+        "tree_format": "both",
+        "screenshot_out_file": "out/04_direct_actions/window_state_before.png",
+        "session": "A"
+      }
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 5,
+    "result": {
+      "content": [
+        {
+          "text": "window_id=94013 pid=58107 size=1312x844 elements=15 snapshot_id=s00000001 ui_tree_revision=1797352020870833\n\n- [0] AXWindow \"wingsuit-probe.txt\" [id=_NS:34 actions=[raise]]\n  - [1] AXTextArea [id=First Text View]\n  - [2] AXButton [actions=[press]]\n  - [3] AXButton [help=\"this button also has an action to zoom the window\" actions=[press,zoomwindow]]\n  - [4] AXButton [actions=[press]]\n  - [5] AXMenuButton (document actions) [enabled=false actions=[press]]\n  - AXImage \"wingsuit-probe.txt\"\n- [6] AXMenuBar [id=_NS:833 actions=[cancel]] (menus collapsed: closed menus are not read; run an item with invoke_menu path, which lists a level's items when a segment is not found)\n  - [7] AXMenuBarItem \"Apple\" [actions=[cancel,press,pick]]\n  - [8] AXMenuBarItem \"TextEdit\" [id=_NS:838 actions=[cancel,press,pick]]\n  - [9] AXMenuBarItem \"File\" [id=_NS:860 actions=[cancel,press,pick]]\n  - [10] AXMenuBarItem \"Edit\" [id=_NS:886 actions=[cancel,press,pick]]\n  - [11] AXMenuBarItem \"Format\" [id=_NS:945 actions=[cancel,press,pick]]\n  - [12] AXMenuBarItem \"View\" [id=_NS:978 actions=[cancel,press,pick]]\n  - [13] AXMenuBarItem \"Window\" [id=_NS:988 actions=[cancel,press,pick]]\n  - [14] AXMenuBarItem \"Help\" [id=_NS:998 actions=[cancel,press,pick]]\n",
+          "type": "text"
+        }
+      ],
+      "structuredContent": {
+        "app_name": "TextEdit",
+        "capture_id": "capture_ee77fb7d82934db4a47da24876ebf3bd_0000000000000000",
+        "element_count": 15,
+        "elements": [
+          {
+            "actions": [
+              "AXRaise"
+            ],
+            "automation_id": "_NS:34",
+            "depth": 0,
+            "element_index": 0,
+            "element_token": "s00000001:0",
+            "frame": {
+              "h": 422.0,
+              "w": 656.0,
+              "x": 195.0,
+              "y": 92.0
+            },
+            "label": "wingsuit-probe.txt",
+            "role": "AXWindow",
+            "screenshot_frame": {
+              "h": 844,
+              "w": 1312,
+              "x": 0,
+              "y": 0
+            },
+            "subrole": "AXStandardWindow",
+            "title": "wingsuit-probe.txt"
+          },
+          {
+            "actions": [
+              "AXShowMenu"
+            ],
+            "automation_id": "First Text View",
+            "depth": 1,
+            "element_index": 1,
+            "element_token": "s00000001:1",
+            "frame": {
+              "h": 384.0,
+              "w": 656.0,
+              "x": 195.0,
+              "y": 124.0
+            },
+            "label": "First Text View",
+            "parent_index": 0,
+            "role": "AXTextArea",
+            "screenshot_frame": {
+              "h": 768,
+              "w": 1312,
+              "x": 0,
+              "y": 64
+            }
+          },
+          {
+            "actions": [
+              "AXPress"
+            ],
+            "depth": 1,
+            "element_index": 2,
+            "element_token": "s00000001:2",
+            "enabled": true,
+            "frame": {
+              "h": 16.0,
+              "w": 16.0,
+              "x": 203.0,
+              "y": 100.0
+            },
+            "parent_index": 0,
+            "role": "AXButton",
+            "screenshot_frame": {
+              "h": 32,
+              "w": 32,
+              "x": 16,
+              "y": 16
+            },
+            "subrole": "AXCloseButton"
+          },
+          {
+            "actions": [
+              "AXPress",
+              "AXZoomWindow",
+              "AXShowMenu"
+            ],
+            "depth": 1,
+            "element_index": 3,
+            "element_token": "s00000001:3",
+            "enabled": true,
+            "frame": {
+              "h": 16.0,
+              "w": 16.0,
+              "x": 249.0,
+              "y": 100.0
+            },
+            "parent_index": 0,
+            "role": "AXButton",
+            "screenshot_frame": {
+              "h": 32,
+              "w": 32,
+              "x": 108,
+              "y": 16
+            },
+            "subrole": "AXFullScreenButton"
+          },
+          {
+            "actions": [
+              "AXPress"
+            ],
+            "depth": 1,
+            "element_index": 4,
+            "element_token": "s00000001:4",
+            "enabled": true,
+            "frame": {
+              "h": 16.0,
+              "w": 16.0,
+              "x": 226.0,
+              "y": 100.0
+            },
+            "parent_index": 0,
+            "role": "AXButton",
+            "screenshot_frame": {
+              "h": 32,
+              "w": 32,
+              "x": 62,
+              "y": 16
+            },
+            "subrole": "AXMinimizeButton"
+          },
+          {
+            "actions": [
+              "AXPress",
+              "AXShowMenu"
+            ],
+            "depth": 1,
+            "description": "document actions",
+            "element_index": 5,
+            "element_token": "s00000001:5",
+            "enabled": false,
+            "frame": {
+              "h": 18.0,
+              "w": 12.0,
+              "x": 420.0,
+              "y": 99.0
+            },
+            "label": "document actions",
+            "parent_index": 0,
+            "role": "AXMenuButton",
+            "screenshot_frame": {
+              "h": 36,
+              "w": 24,
+              "x": 450,
+              "y": 14
+            }
+          },
+          {
+            "actions": [
+              "AXCancel"
+            ],
+            "automation_id": "_NS:833",
+            "depth": 0,
+            "element_index": 6,
+            "element_token": "s00000001:6",
+            "enabled": true,
+            "frame": {
+              "h": 30.0,
+              "w": 2560.0,
+              "x": 1800.0,
+              "y": -124.0
+            },
+            "label": "_NS:833",
+            "role": "AXMenuBar",
+            "screenshot_frame": {
+              "h": 60,
+              "w": 5120,
+              "x": 3210,
+              "y": -432
+            },
+            "selected": false
+          },
+          {
+            "actions": [
+              "AXCancel",
+              "AXPress",
+              "AXPick"
+            ],
+            "depth": 1,
+            "element_index": 7,
+            "element_token": "s00000001:7",
+            "enabled": true,
+            "label": "Apple",
+            "parent_index": 6,
+            "role": "AXMenuBarItem",
+            "selected": false,
+            "title": "Apple"
+          },
+          {
+            "actions": [
+              "AXCancel",
+              "AXPress",
+              "AXPick"
+            ],
+            "automation_id": "_NS:838",
+            "depth": 1,
+            "element_index": 8,
+            "element_token": "s00000001:8",
+            "enabled": true,
+            "label": "TextEdit",
+            "parent_index": 6,
+            "role": "AXMenuBarItem",
+            "selected": false,
+            "title": "TextEdit"
+          },
+          {
+            "actions": [
+              "AXCancel",
+              "AXPress",
+              "AXPick"
+            ],
+            "automation_id": "_NS:860",
+            "depth": 1,
+            "element_index": 9,
+            "element_token": "s00000001:9",
+            "enabled": true,
+            "label": "File",
+            "parent_index": 6,
+            "role": "AXMenuBarItem",
+            "selected": false,
+            "title": "File"
+          },
+          {
+            "actions": [
+              "AXCancel",
+              "AXPress",
+              "AXPick"
+            ],
+            "automation_id": "_NS:886",
+            "depth": 1,
+            "element_index": 10,
+            "element_token": "s00000001:10",
+            "enabled": true,
+            "label": "Edit",
+            "parent_index": 6,
+            "role": "AXMenuBarItem",
+            "selected": false,
+            "title": "Edit"
+          },
+          {
+            "actions": [
+              "AXCancel",
+              "AXPress",
+              "AXPick"
+            ],
+            "automation_id": "_NS:945",
+            "depth": 1,
+            "element_index": 11,
+            "element_token": "s00000001:11",
+            "enabled": true,
+            "label": "Format",
+            "parent_index": 6,
+            "role": "AXMenuBarItem",
+            "selected": false,
+            "title": "Format"
+          },
+          {
+            "actions": [
+              "AXCancel",
+              "AXPress",
+              "AXPick"
+            ],
+            "automation_id": "_NS:978",
+            "depth": 1,
+            "element_index": 12,
+            "element_token": "s00000001:12",
+            "enabled": true,
+            "label": "View",
+            "parent_index": 6,
+            "role": "AXMenuBarItem",
+            "selected": false,
+            "title": "View"
+          },
+          {
+            "actions": [
+              "AXCancel",
+              "AXPress",
+              "AXPick"
+            ],
+            "automation_id": "_NS:988",
+            "depth": 1,
+            "element_index": 13,
+            "element_token": "s00000001:13",
+            "enabled": true,
+            "label": "Window",
+            "parent_index": 6,
+            "role": "AXMenuBarItem",
+            "selected": false,
+            "title": "Window"
+          },
+          {
+            "actions": [
+              "AXCancel",
+              "AXPress",
+              "AXPick"
+            ],
+            "automation_id": "_NS:998",
+            "depth": 1,
+            "element_index": 14,
+            "element_token": "s00000001:14",
+            "enabled": true,
+            "label": "Help",
+            "parent_index": 6,
+            "role": "AXMenuBarItem",
+            "selected": false,
+            "title": "Help"
+          }
+        ],
+        "elements_complete": false,
+        "observations": [
+          {
+            "depth": 1,
+            "frame": {
+              "h": 18.0,
+              "w": 18.0,
+              "x": 276.0,
+              "y": 98.0
+            },
+            "label": "wingsuit-probe.txt",
+            "parent_index": 0,
+            "role": "AXImage"
+          },
+          {
+            "depth": 1,
+            "frame": {
+              "h": 16.0,
+              "w": 126.0,
+              "x": 295.0,
+              "y": 100.0
+            },
+            "label": "wingsuit-probe.txt",
+            "parent_index": 0,
+            "role": "AXStaticText",
+            "value": "wingsuit-probe.txt"
+          }
+        ],
+        "pid": 58107,
+        "returned_element_count": 15,
+        "screenshot_file_path": "/tmp/wingsuit-probe/window_state_before.png",
+        "screenshot_frame_valid": true,
+        "screenshot_height": 844,
+        "screenshot_mime_type": "image/png",
+        "screenshot_scale": 2.0,
+        "screenshot_width": 1312,
+        "snapshot_id": "s00000001",
+        "timeout_ms": 1000,
+        "total_element_count": 15,
+        "tree_format": "both",
+        "tree_markdown": "- [0] AXWindow \"wingsuit-probe.txt\" [id=_NS:34 actions=[raise]]\n  - [1] AXTextArea [id=First Text View]\n  - [2] AXButton [actions=[press]]\n  - [3] AXButton [help=\"this button also has an action to zoom the window\" actions=[press,zoomwindow]]\n  - [4] AXButton [actions=[press]]\n  - [5] AXMenuButton (document actions) [enabled=false actions=[press]]\n  - AXImage \"wingsuit-probe.txt\"\n- [6] AXMenuBar [id=_NS:833 actions=[cancel]] (menus collapsed: closed menus are not read; run an item with invoke_menu path, which lists a level's items when a segment is not found)\n  - [7] AXMenuBarItem \"Apple\" [actions=[cancel,press,pick]]\n  - [8] AXMenuBarItem \"TextEdit\" [id=_NS:838 actions=[cancel,press,pick]]\n  - [9] AXMenuBarItem \"File\" [id=_NS:860 actions=[cancel,press,pick]]\n  - [10] AXMenuBarItem \"Edit\" [id=_NS:886 actions=[cancel,press,pick]]\n  - [11] AXMenuBarItem \"Format\" [id=_NS:945 actions=[cancel,press,pick]]\n  - [12] AXMenuBarItem \"View\" [id=_NS:978 actions=[cancel,press,pick]]\n  - [13] AXMenuBarItem \"Window\" [id=_NS:988 actions=[cancel,press,pick]]\n  - [14] AXMenuBarItem \"Help\" [id=_NS:998 actions=[cancel,press,pick]]\n",
+        "truncated": false,
+        "ui_tree_revision": 1797352020870833,
+        "window_bounds": {
+          "height": 422.0,
+          "width": 656.0,
+          "x": 195.0,
+          "y": 92.0
+        },
+        "window_id": 94013,
+        "window_title": "wingsuit-probe.txt"
+      }
+    }
+  },
+  "elapsed_s": 0.366
+}

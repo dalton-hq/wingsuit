@@ -1,0 +1,32 @@
+{
+  "id": "msg_SYNTH_ns_opus_01",
+  "type": "message",
+  "role": "assistant",
+  "model": "claude-opus-5-5",
+  "content": [
+    {
+      "type": "thinking",
+      "thinking": "",
+      "signature": "SYNTHETIC_SIGNATURE_EqQBCgIYAhIM1gbcDa9GJwZA2b3hGgxBdjrkzLoky3dl1pkiMOYds"
+    },
+    {
+      "type": "text",
+      "text": "{\"subtasks\":[{\"id\":\"A\",\"app\":\"Mail\",\"goal\":\"Find the newest email from Acme with an invoice\",\"depends_on\":[]},{\"id\":\"B\",\"app\":\"Mail\",\"goal\":\"Reply to it saying the invoice is paid\",\"depends_on\":[\"A\"]}]}",
+      "citations": null
+    }
+  ],
+  "stop_reason": "end_turn",
+  "stop_sequence": null,
+  "stop_details": null,
+  "usage": {
+    "input_tokens": 204,
+    "output_tokens": 131,
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 1480,
+    "cache_creation": {
+      "ephemeral_5m_input_tokens": 0,
+      "ephemeral_1h_input_tokens": 0
+    },
+    "service_tier": "standard"
+  }
+}

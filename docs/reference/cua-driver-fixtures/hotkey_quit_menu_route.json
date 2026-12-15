@@ -1,0 +1,41 @@
+{
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 21,
+    "method": "tools/call",
+    "params": {
+      "name": "hotkey",
+      "arguments": {
+        "pid": 59129,
+        "keys": [
+          "cmd",
+          "q"
+        ],
+        "session": "A"
+      }
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 21,
+    "result": {
+      "content": [
+        {
+          "text": "cmd+q is the key equivalent of Calculator > Quit Calculator. Key events do not reach a background app's menus, so no keys were sent. Invoked Calculator > Quit Calculator through accessibility with the app in the background (not activated); verify the command's semantic effect from fresh state.",
+          "type": "text"
+        }
+      ],
+      "structuredContent": {
+        "delivery": {
+          "mode": "background"
+        },
+        "effect": "unverifiable",
+        "hint": "The key was sent but its effect is not confirmed. Read what changed before sending it again. Send known next actions in one run_steps call with observe:{} (no separate read): it runs them in order, stops at the first failure and returns what changed.",
+        "route": "accessibility",
+        "summary": "cmd+q is the key equivalent of Calculator > Quit Calculator. Key events do not reach a background app's menus, so no keys were sent. Invoked Calculator > Quit Calculator through accessibility with the app in the background (not activated); verify the command's semantic effect from fresh state."
+      }
+    }
+  },
+  "elapsed_s": 0.079,
+  "frontmost_unchanged": true
+}

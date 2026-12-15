@@ -1,0 +1,55 @@
+{
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 5,
+    "method": "tools/call",
+    "params": {
+      "name": "get_config",
+      "arguments": {}
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 5,
+    "result": {
+      "content": [
+        {
+          "text": "cua-driver-rs configuration",
+          "type": "text"
+        }
+      ],
+      "structuredContent": {
+        "agent_cursor": {
+          "enabled": true
+        },
+        "cursor": {
+          "badges": "minimal",
+          "float": true,
+          "halo": true,
+          "motion": {
+            "effects": {},
+            "style": "signature_arc",
+            "timing": "steady"
+          },
+          "rotate": "heading"
+        },
+        "fast_path": "off",
+        "get_window_state": {
+          "max_depth": 25,
+          "max_elements": 250,
+          "saved": {
+            "max_depth": null,
+            "max_elements": null,
+            "timeout_ms": null
+          },
+          "timeout_ms": 1000
+        },
+        "max_image_dimension": 1366,
+        "platform": "macos",
+        "source_sha": null,
+        "version": "0.76.3"
+      }
+    }
+  },
+  "elapsed_s": 0.001
+}

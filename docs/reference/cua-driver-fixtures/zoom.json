@@ -1,0 +1,44 @@
+{
+  "_note": "JPEG base64 elided.",
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 21,
+    "method": "tools/call",
+    "params": {
+      "name": "zoom",
+      "arguments": {
+        "pid": 58107,
+        "window_id": 94013,
+        "x1": 0,
+        "y1": 0,
+        "x2": 200,
+        "y2": 100,
+        "session": "A"
+      }
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 21,
+    "result": {
+      "content": [
+        {
+          "data": "<base64 10952 chars elided>",
+          "mimeType": "image/jpeg",
+          "type": "image"
+        },
+        {
+          "text": "Zoom region (0,0)–(656,328) → 500×250 px JPEG.",
+          "type": "text"
+        }
+      ],
+      "structuredContent": {
+        "format": "jpeg",
+        "height": 250,
+        "mime_type": "image/jpeg",
+        "width": 500
+      }
+    }
+  },
+  "elapsed_s": 0.051
+}

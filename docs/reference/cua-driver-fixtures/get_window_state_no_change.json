@@ -1,0 +1,61 @@
+{
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 13,
+    "method": "tools/call",
+    "params": {
+      "name": "get_window_state",
+      "arguments": {
+        "pid": 58107,
+        "window_id": 94013,
+        "since": "latest",
+        "include_screenshot": false,
+        "session": "A"
+      }
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 13,
+    "result": {
+      "content": [
+        {
+          "text": "window_id=94013 pid=58107 elements=15 snapshot_id=s00000005 ui_tree_revision=1797352023144676\n\nno change since s00000004; focused element is [1] AXTextArea \"First Text View\". Rows and indices are as before; use snapshot_id s00000005 in element_tokens (s00000005:N).",
+          "type": "text"
+        },
+        {
+          "text": "Invalidated snapshots s00000004: their element_tokens are stale.",
+          "type": "text"
+        }
+      ],
+      "structuredContent": {
+        "app_name": "TextEdit",
+        "diff_counts": {
+          "added": 0,
+          "changed": 0,
+          "removed": 0
+        },
+        "element_count": 15,
+        "elements_complete": false,
+        "focused_element": "[1] AXTextArea \"First Text View\"",
+        "invalidated_snapshot_ids": [
+          "s00000004"
+        ],
+        "pid": 58107,
+        "returned_element_count": 15,
+        "since": "s00000004",
+        "since_status": "no_change",
+        "snapshot_id": "s00000005",
+        "timeout_ms": 1000,
+        "total_element_count": 15,
+        "tree_diff": "no change since s00000004; focused element is [1] AXTextArea \"First Text View\". Rows and indices are as before; use snapshot_id s00000005 in element_tokens (s00000005:N).",
+        "tree_format": "markdown",
+        "truncated": false,
+        "ui_tree_revision": 1797352023144676,
+        "window_id": 94013,
+        "window_title": "wingsuit-probe.txt"
+      }
+    }
+  },
+  "elapsed_s": 0.167
+}

@@ -1,0 +1,37 @@
+{
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 20,
+    "method": "tools/call",
+    "params": {
+      "name": "move_cursor",
+      "arguments": {
+        "x": 300,
+        "y": 300,
+        "session": "A"
+      }
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 20,
+    "result": {
+      "content": [
+        {
+          "text": "Agent cursor 'A' moved to (300.0, 300.0).",
+          "type": "text"
+        }
+      ],
+      "structuredContent": {
+        "delivery": {
+          "mode": "not_applicable"
+        },
+        "effect": "unverifiable",
+        "hint": "The action was sent but not confirmed. Read what changed, or check a postcondition with verify_state, before repeating it.",
+        "route": "synthetic_events",
+        "summary": "Agent cursor 'A' moved to (300.0, 300.0)."
+      }
+    }
+  },
+  "elapsed_s": 0.001
+}

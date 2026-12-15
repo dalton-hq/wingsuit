@@ -1,0 +1,84 @@
+{
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 3,
+    "method": "resources/list",
+    "params": {}
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 3,
+    "result": {
+      "resources": [
+        {
+          "mimeType": "text/markdown",
+          "name": "BROWSER.md",
+          "size": 36325,
+          "uri": "skill://cua-driver/BROWSER.md"
+        },
+        {
+          "mimeType": "text/markdown",
+          "name": "EMBEDDING.md",
+          "size": 38893,
+          "uri": "skill://cua-driver/EMBEDDING.md"
+        },
+        {
+          "mimeType": "text/markdown",
+          "name": "LINUX.md",
+          "size": 43176,
+          "uri": "skill://cua-driver/LINUX.md"
+        },
+        {
+          "mimeType": "text/markdown",
+          "name": "MACOS.md",
+          "size": 65471,
+          "uri": "skill://cua-driver/MACOS.md"
+        },
+        {
+          "mimeType": "text/markdown",
+          "name": "README.md",
+          "size": 4782,
+          "uri": "skill://cua-driver/README.md"
+        },
+        {
+          "mimeType": "text/markdown",
+          "name": "RECORDING.md",
+          "size": 8356,
+          "uri": "skill://cua-driver/RECORDING.md"
+        },
+        {
+          "mimeType": "text/markdown",
+          "name": "RUNTIME.md",
+          "size": 11172,
+          "uri": "skill://cua-driver/RUNTIME.md"
+        },
+        {
+          "description": "Drive a native GUI app (macOS, Windows, Linux) via the cua-driver CLI (default) or MCP server; snapshot its accessibility tree, act through snapshot-bound element tokens, native menu paths, exact window geometry, or pixel coordinates, and verify from fresh state. Use when the user asks you to operate, drive, automate, or perform a GUI task in a real application on the host.",
+          "mimeType": "text/markdown",
+          "name": "cua-driver",
+          "size": 13336,
+          "uri": "skill://cua-driver/SKILL.md"
+        },
+        {
+          "mimeType": "text/markdown",
+          "name": "VISUAL.md",
+          "size": 6801,
+          "uri": "skill://cua-driver/VISUAL.md"
+        },
+        {
+          "mimeType": "text/markdown",
+          "name": "WORKFLOW.md",
+          "size": 27168,
+          "uri": "skill://cua-driver/WORKFLOW.md"
+        },
+        {
+          "mimeType": "text/markdown",
+          "name": "WINDOWS.md",
+          "size": 50373,
+          "uri": "skill://cua-driver/WINDOWS.md"
+        }
+      ]
+    }
+  },
+  "elapsed_s": 0.015
+}

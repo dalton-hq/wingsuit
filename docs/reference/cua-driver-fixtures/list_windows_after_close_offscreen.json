@@ -1,0 +1,53 @@
+{
+  "_note": "Right after AXPress on the close button: the window is still listed, is_on_screen:false, z_index:null.",
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 26,
+    "method": "tools/call",
+    "params": {
+      "name": "list_windows",
+      "arguments": {
+        "pid": 58107,
+        "session": "A"
+      }
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 26,
+    "result": {
+      "content": [
+        {
+          "text": "Found 1 window(s).\n- TextEdit (pid 58107) \"wingsuit-probe.txt\" [window_id: 94013] [off-screen]",
+          "type": "text"
+        }
+      ],
+      "structuredContent": {
+        "current_space_id": 3787,
+        "windows": [
+          {
+            "app_name": "TextEdit",
+            "bounds": {
+              "height": 422.0,
+              "width": 656.0,
+              "x": 195.0,
+              "y": 92.0
+            },
+            "current_space_id": 5,
+            "is_on_screen": false,
+            "layer": 0,
+            "on_current_space": true,
+            "pid": 58107,
+            "space_ids": [
+              5
+            ],
+            "title": "wingsuit-probe.txt",
+            "window_id": 94013,
+            "z_index": null
+          }
+        ]
+      }
+    }
+  },
+  "elapsed_s": 0.016
+}

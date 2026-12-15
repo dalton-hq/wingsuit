@@ -1,0 +1,61 @@
+{
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 14,
+    "method": "tools/call",
+    "params": {
+      "name": "hotkey",
+      "arguments": {
+        "pid": 58107,
+        "window_id": 94013,
+        "keys": [
+          "cmd",
+          "shift",
+          "z"
+        ],
+        "delivery_mode": "background",
+        "session": "A"
+      }
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 14,
+    "result": {
+      "content": [
+        {
+          "text": "cmd+shift+z is the key equivalent of Edit > Redo. Key events do not reach a background app's menus, so no keys were sent. invoke_menu: path segment 1 is disabled while the app is in the background. invoke_menu does not activate a background app: macOS keeps this menu item unavailable while the app is behind the user's window. If the user allows it, call bring_to_front for this window first, then invoke_menu, or send the app's keyboard shortcut with hotkey and delivery_mode:\"foreground\". A background hotkey does not help: the disabled item ignores its shortcut too. Otherwise use the control in the window.\nNext: No background route for this action. Try an element action, invoke_menu, a shortcut or the browser tools first. Retry with delivery_mode:\"foreground\" only if the user allows the window to come forward. Otherwise report the step as blocked.",
+          "type": "text"
+        }
+      ],
+      "isError": true,
+      "structuredContent": {
+        "code": "background_unavailable",
+        "effect": "refused",
+        "escalation": {
+          "reason": "macOS keeps this menu item disabled while the app is in the background, and background key events never reach a native app's menus.",
+          "recommended": "foreground",
+          "requires": [
+            "window_id"
+          ]
+        },
+        "hint": "No background route for this action. Try an element action, invoke_menu, a shortcut or the browser tools first. Retry with delivery_mode:\"foreground\" only if the user allows the window to come forward. Otherwise report the step as blocked.",
+        "next_call": {
+          "arguments": {
+            "pid": 58107,
+            "session": "A",
+            "window_id": 94013
+          },
+          "tool": "get_window_state"
+        },
+        "refusal": {
+          "code": "background_unavailable",
+          "message": "cmd+shift+z is the key equivalent of Edit > Redo. Key events do not reach a background app's menus, so no keys were sent. invoke_menu: path segment 1 is disabled while the app is in the background. invoke_menu does not activate a background app: macOS keeps this menu item unavailable while the app is behind the user's window. If the user allows it, call bring_to_front for this window first, then invoke_menu, or send the app's keyboard shortcut with hotkey and delivery_mode:\"foreground\". A background hotkey does not help: the disabled item ignores its shortcut too. Otherwise use the control in the window."
+        },
+        "status": "refused"
+      }
+    }
+  },
+  "elapsed_s": 1.774,
+  "frontmost_unchanged": true
+}

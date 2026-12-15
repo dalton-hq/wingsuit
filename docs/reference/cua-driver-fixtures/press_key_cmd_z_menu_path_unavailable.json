@@ -1,0 +1,52 @@
+{
+  "_note": "Background cmd+z is routed to Edit > Undo via accessibility; TextEdit names the item 'Undo Typing'.",
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 12,
+    "method": "tools/call",
+    "params": {
+      "name": "press_key",
+      "arguments": {
+        "pid": 58107,
+        "window_id": 94013,
+        "key": "z",
+        "modifiers": [
+          "cmd"
+        ],
+        "delivery_mode": "background",
+        "session": "A"
+      }
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 12,
+    "result": {
+      "content": [
+        {
+          "text": "invoke_menu: path segment 1 \"Undo\" was not found under \"Edit\". Items there: \"Undo Typing\", \"Redo\", \"Cut\", \"Copy\", \"Paste\", \"Paste and Match Style\", \"Delete\", \"Complete\", \"Select All\", \"Insert\", \"Attach Files…\", \"Add Link…\", \"Find\", \"Writing Tools\", \"Spelling and Grammar\", \"Substitutions\", \"Transformations\", \"Speech\", \"AutoFill\", \"Start Dictation\", \"Emoji & Symbols\"\nNext: That menu path or option does not exist in the app right now. Read the window to see the exact menu titles, then retry with them.",
+          "type": "text"
+        }
+      ],
+      "isError": true,
+      "structuredContent": {
+        "hint": "That menu path or option does not exist in the app right now. Read the window to see the exact menu titles, then retry with them.",
+        "next_call": {
+          "arguments": {
+            "pid": 58107,
+            "session": "A",
+            "window_id": 94013
+          },
+          "tool": "get_window_state"
+        },
+        "refusal": {
+          "code": "menu_path_unavailable",
+          "message": "invoke_menu: path segment 1 \"Undo\" was not found under \"Edit\". Items there: \"Undo Typing\", \"Redo\", \"Cut\", \"Copy\", \"Paste\", \"Paste and Match Style\", \"Delete\", \"Complete\", \"Select All\", \"Insert\", \"Attach Files…\", \"Add Link…\", \"Find\", \"Writing Tools\", \"Spelling and Grammar\", \"Substitutions\", \"Transformations\", \"Speech\", \"AutoFill\", \"Start Dictation\", \"Emoji & Symbols\""
+        },
+        "status": "refused"
+      }
+    }
+  },
+  "elapsed_s": 1.259,
+  "frontmost_unchanged": true
+}

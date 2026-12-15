@@ -1,0 +1,93 @@
+{
+  "_note": "Fails because the probe daemon's parent was a shell, not an app bundle.",
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 3,
+    "method": "tools/call",
+    "params": {
+      "name": "health_report",
+      "arguments": {
+        "include": [
+          "bundle_identity"
+        ]
+      }
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 3,
+    "result": {
+      "content": [
+        {
+          "text": "⚠️ cua-driver 0.76.3 on darwin — degraded\n  ⏭ binary_version: Skipped by include/skip filter.\n  ⏭ platform_supported: Skipped by include/skip filter.\n  ⏭ session_active: Skipped by include/skip filter.\n  ❌ bundle_identity: Embedded mode is set, but the parent process is not an identifiable macOS application.\n  ⏭ tcc_accessibility: Skipped by include/skip filter.\n  ⏭ tcc_screen_recording: Skipped by include/skip filter.\n  ⏭ ax_capability: Skipped by include/skip filter.\n  ⏭ screen_capture_capability: Skipped by include/skip filter.\n  ⏭ windowserver_connection: Skipped by include/skip filter.",
+          "type": "text"
+        }
+      ],
+      "structuredContent": {
+        "build": {
+          "exe_sha256": "7267c9a5bf2c5698dc9cbc30c1941e6e2b7272b175834c52c2b08ee4fe97021c",
+          "git_sha": "c41cbc0c629bcf7eafea959a6ed4919b9717eecf",
+          "version": "0.76.3"
+        },
+        "checks": [
+          {
+            "message": "Skipped by include/skip filter.",
+            "name": "binary_version",
+            "status": "skip"
+          },
+          {
+            "message": "Skipped by include/skip filter.",
+            "name": "platform_supported",
+            "status": "skip"
+          },
+          {
+            "message": "Skipped by include/skip filter.",
+            "name": "session_active",
+            "status": "skip"
+          },
+          {
+            "data": {
+              "executable_path": "/Applications/CuaDriver.app/Contents/MacOS/cua-driver",
+              "identity_source": "parent_application",
+              "parent_process_id": 1
+            },
+            "hint": "Spawn `cua-driver serve --embedded` directly from the signed host app process. Do not launch it through a shell, gateway, `open`, or NSWorkspace.",
+            "message": "Embedded mode is set, but the parent process is not an identifiable macOS application.",
+            "name": "bundle_identity",
+            "status": "fail"
+          },
+          {
+            "message": "Skipped by include/skip filter.",
+            "name": "tcc_accessibility",
+            "status": "skip"
+          },
+          {
+            "message": "Skipped by include/skip filter.",
+            "name": "tcc_screen_recording",
+            "status": "skip"
+          },
+          {
+            "message": "Skipped by include/skip filter.",
+            "name": "ax_capability",
+            "status": "skip"
+          },
+          {
+            "message": "Skipped by include/skip filter.",
+            "name": "screen_capture_capability",
+            "status": "skip"
+          },
+          {
+            "message": "Skipped by include/skip filter.",
+            "name": "windowserver_connection",
+            "status": "skip"
+          }
+        ],
+        "driver_version": "0.76.3",
+        "overall": "degraded",
+        "platform": "darwin",
+        "schema_version": "1"
+      }
+    }
+  },
+  "elapsed_s": 0.161
+}

@@ -1,0 +1,51 @@
+{
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 22,
+    "method": "tools/call",
+    "params": {
+      "name": "list_sessions",
+      "arguments": {}
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 22,
+    "result": {
+      "content": [
+        {
+          "text": "2 visible session(s).",
+          "type": "text"
+        }
+      ],
+      "structuredContent": {
+        "next_cursor": null,
+        "sessions": [
+          {
+            "client_kind": "mcp",
+            "cursor_visible": false,
+            "expires_in_seconds": 299,
+            "idle_seconds": 0,
+            "implicit": false,
+            "recording_active": false,
+            "session": "A",
+            "state": "active",
+            "transport": "mcp_stdio"
+          },
+          {
+            "client_kind": "mcp",
+            "cursor_visible": true,
+            "expires_in_seconds": 299,
+            "idle_seconds": 0,
+            "implicit": false,
+            "recording_active": false,
+            "session": "B",
+            "state": "active",
+            "transport": "mcp_stdio"
+          }
+        ]
+      }
+    }
+  },
+  "elapsed_s": 0.0
+}

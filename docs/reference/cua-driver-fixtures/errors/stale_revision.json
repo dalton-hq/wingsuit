@@ -1,0 +1,41 @@
+{
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 26,
+    "method": "tools/call",
+    "params": {
+      "name": "press_key",
+      "arguments": {
+        "pid": 58107,
+        "window_id": 94013,
+        "key": "a",
+        "ui_tree_revision": 0,
+        "session": "A"
+      }
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 26,
+    "result": {
+      "content": [
+        {
+          "text": "press_key refused: the window's tree changed since ui_tree_revision 0 (now 1797352023144676). Read it again with get_window_state (since: <snapshot_id>) and plan the action from that read.",
+          "type": "text"
+        }
+      ],
+      "isError": true,
+      "structuredContent": {
+        "refusal": {
+          "code": "stale_revision",
+          "current": 1797352023144676,
+          "expected": 0,
+          "message": "press_key refused: the window's tree changed since ui_tree_revision 0 (now 1797352023144676). Read it again with get_window_state (since: <snapshot_id>) and plan the action from that read.",
+          "reason": "changed"
+        },
+        "status": "refused"
+      }
+    }
+  },
+  "elapsed_s": 0.001
+}

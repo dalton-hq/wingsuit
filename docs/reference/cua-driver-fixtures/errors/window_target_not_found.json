@@ -1,0 +1,44 @@
+{
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 3,
+    "method": "tools/call",
+    "params": {
+      "name": "hotkey",
+      "arguments": {
+        "pid": 58107,
+        "keys": [
+          "cmd",
+          "q"
+        ]
+      }
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 3,
+    "result": {
+      "content": [
+        {
+          "text": "No eligible top-level windows found for pid 58107.\nNext: No window matches that target now. List the app's windows and use a current window_id; launch or restore the app if it has none.",
+          "type": "text"
+        }
+      ],
+      "isError": true,
+      "structuredContent": {
+        "candidates": [],
+        "code": "window_target_not_found",
+        "effect": "refused",
+        "hint": "No window matches that target now. List the app's windows and use a current window_id; launch or restore the app if it has none.",
+        "next_call": {
+          "arguments": {
+            "pid": 58107
+          },
+          "tool": "list_windows"
+        },
+        "pid": 58107
+      }
+    }
+  },
+  "elapsed_s": 0.026
+}

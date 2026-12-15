@@ -1,0 +1,44 @@
+{
+  "_note": "The 'opened new window(s)' suffix names a window the USER opened in another app during the watch.",
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 4,
+    "method": "tools/call",
+    "params": {
+      "name": "type_text",
+      "arguments": {
+        "element_token": "s00000001:1",
+        "text": "abc",
+        "session": "A"
+      }
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 4,
+    "result": {
+      "content": [
+        {
+          "text": "✅ Inserted 3 char(s) into [1] AXTextArea \"\" A net-zero key edit (space, backspace) was sent so the document registers the change and saves it; an accessibility write alone does not.\n\n🪟 Action opened new window(s): Browser (\"Some page\").",
+          "type": "text"
+        }
+      ],
+      "structuredContent": {
+        "delivery": {
+          "delivered_count": 3,
+          "mode": "background"
+        },
+        "effect": "confirmed",
+        "evidence": [
+          {
+            "kind": "value_readback"
+          }
+        ],
+        "route": "accessibility",
+        "summary": "✅ Inserted 3 char(s) into [1] AXTextArea \"\" A net-zero key edit (space, backspace) was sent so the document registers the change and saves it; an accessibility write alone does not.\n\n🪟 Action opened new window(s): Browser (\"Some page\")."
+      }
+    }
+  },
+  "elapsed_s": 0.519,
+  "frontmost_unchanged": true
+}

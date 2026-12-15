@@ -1,0 +1,93 @@
+{
+  "_about": "REAL captures from a local Ollama 0.40.22 on 2026-12-15 (Apple M2 Pro, 16 GB, under memory pressure). Byte-exact server output except tags-trimmed.json (filtered to 2 models, re-serialized). Images sent to Holo are NOT included (private desktop content). Spec: docs/reference/ollama-http.md",
+  "server": {"base_url": "http://127.0.0.1:11434", "version": "0.40.22"},
+  "files": {
+    "chat-nonstream-qwen3.5-9b-nothink-cold.json": {
+      "endpoint": "POST /api/chat",
+      "request": {"model": "qwen3.5:9b", "messages": [{"role": "user", "content": "Reply with one short sentence: say that I am in for Friday."}], "stream": false, "think": false, "keep_alive": "5m"},
+      "model_state_before": "not loaded",
+      "client_wall_s": 9.086
+    },
+    "chat-stream-qwen3.5-9b-nothink-warm.ndjson": {
+      "endpoint": "POST /api/chat",
+      "request": {"model": "qwen3.5:9b", "messages": [{"role": "user", "content": "Reply with one short sentence: say that I am in for Friday."}], "stream": true, "think": false, "keep_alive": "5m"},
+      "content_type": "application/x-ndjson",
+      "model_state_before": "loaded",
+      "client_first_content_ms": 903.9,
+      "client_wall_ms": 1133.7
+    },
+    "chat-stream-qwen3.5-9b-think-true-truncated.ndjson": {
+      "endpoint": "POST /api/chat",
+      "request": {"model": "qwen3.5:9b", "messages": [{"role": "user", "content": "Is 17 prime? Answer yes or no."}], "stream": true, "think": true, "options": {"num_predict": 300}},
+      "model_state_before": "loaded",
+      "client_first_thinking_ms": 857,
+      "client_first_content_ms": 12835,
+      "note": "done_reason length: thinking used almost all 300 tokens; content is only 'Yes'"
+    },
+    "chat-nonstream-qwen3.5-9b-format-schema.json": {
+      "endpoint": "POST /api/chat",
+      "request": {"model": "qwen3.5:9b", "messages": [{"role": "user", "content": "Split this request into ordered subtasks: open Mail, find the invoice from Acme, then reply that it is paid."}], "stream": false, "think": false, "format": {"type": "object", "properties": {"subtasks": {"type": "array", "items": {"type": "object", "properties": {"app": {"type": "string"}, "goal": {"type": "string"}}, "required": ["app", "goal"]}}}, "required": ["subtasks"]}},
+      "client_wall_s": 5.75,
+      "note": "message.content is a pretty-printed JSON string; app value 'outlook' is wrong (user said Mail)"
+    },
+    "chat-preload-load.json": {
+      "endpoint": "POST /api/chat",
+      "request": {"model": "qwen3.5:9b", "messages": [], "keep_alive": "5m", "options": {"num_ctx": 8192}},
+      "client_wall_s": 8.71,
+      "note": "resident size afterwards 5645271038 bytes at num_ctx 8192 (vs 7583039486 at the default 65536)"
+    },
+    "chat-unload.json": {
+      "endpoint": "POST /api/chat",
+      "request": {"model": "qwen3.5:9b", "messages": [], "keep_alive": 0},
+      "client_wall_s": 0.127
+    },
+    "chat-unload-holo.json": {
+      "endpoint": "POST /api/chat",
+      "request": {"model": "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M", "messages": [], "keep_alive": 0}
+    },
+    "error-404-model-not-found.json": {
+      "endpoint": "POST /api/chat",
+      "request": {"model": "no-such-model:1b", "messages": [{"role": "user", "content": "hi"}], "stream": false},
+      "http_status": 404
+    },
+    "ps-loaded.json": {"endpoint": "GET /api/ps", "note": "qwen3.5:9b loaded at default context 65536"},
+    "ps-empty.json": {"endpoint": "GET /api/ps", "note": "after keep_alive 0"},
+    "tags-trimmed.json": {"endpoint": "GET /api/tags", "note": "filtered to the 2 Wingsuit models and re-serialized"},
+    "version.json": {"endpoint": "GET /api/version"},
+    "holo-trash-1600x1200-native.json": {
+      "endpoint": "POST /api/chat",
+      "request": {"model": "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M", "stream": false, "think": false, "keep_alive": "5m", "options": {"num_predict": 400}, "messages": [{"role": "user", "content": "Where should I click to open the Trash? Give the click point.", "images": ["<1600x1200 PNG omitted>"]}]},
+      "image_px": [1600, 1200],
+      "model_state_before": "not loaded",
+      "client_wall_s": 30.45,
+      "ground_truth_px": {"label_center": [735, 1018], "label_x_range": [703, 768], "row_x_range": [630, 1180], "row_y_range": [990, 1046]},
+      "expected_normalized_to_px": [805, 1018]
+    },
+    "holo-trash-800x600-native.json": {
+      "endpoint": "POST /api/chat",
+      "request": {"model": "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M", "stream": false, "think": false, "keep_alive": "5m", "options": {"num_predict": 400}, "messages": [{"role": "user", "content": "Where should I click to open the Trash? Give the click point.", "images": ["<800x600 PNG omitted>"]}]},
+      "image_px": [800, 600],
+      "client_wall_s": 9.79,
+      "ground_truth_px": {"label_center": [367, 509], "label_x_range": [351, 384], "row_x_range": [315, 590], "row_y_range": [495, 523]},
+      "expected_normalized_to_px": [352, 511]
+    },
+    "holo-window-menu-800x600-native-trailing-semicolon.json": {
+      "endpoint": "POST /api/chat",
+      "request": {"model": "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M", "stream": false, "think": false, "keep_alive": "5m", "options": {"num_predict": 400}, "messages": [{"role": "user", "content": "Where should I click to open the Window menu in the menu bar? Give the click point.", "images": ["<800x600 PNG omitted>"]}]},
+      "image_px": [800, 600],
+      "client_wall_s": 8.09,
+      "ground_truth_px": {"label_center": [314, 19]},
+      "expected_normalized_to_px": [318, 20],
+      "note": "content has a trailing ';' after the JSON object"
+    },
+    "holo-airdrop-800x600-format-schema.json": {
+      "endpoint": "POST /api/chat",
+      "request": {"model": "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M", "stream": false, "think": false, "keep_alive": "5m", "options": {"num_predict": 100}, "format": {"type": "object", "properties": {"point_2d": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2}}, "required": ["point_2d"]}, "messages": [{"role": "user", "content": "Where should I click to open AirDrop? Give the click point.", "images": ["<800x600 PNG omitted>"]}]},
+      "image_px": [800, 600],
+      "client_wall_s": 8.55,
+      "ground_truth_px": {"icon_center": [334, 477], "label_x_range": [351, 398], "row_y_range": [463, 491]},
+      "expected_normalized_to_px": [346, 483]
+    }
+  },
+  "holo_coordinate_convention": "content JSON holds [x, y] normalized to 0-1000 per axis, origin top-left, independent of input resolution; key is 'point' or 'point_2d' unless pinned with format. px = v / 1000 * image_dimension_px."
+}

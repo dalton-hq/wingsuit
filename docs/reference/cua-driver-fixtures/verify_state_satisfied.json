@@ -1,0 +1,53 @@
+{
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 5,
+    "method": "tools/call",
+    "params": {
+      "name": "verify_state",
+      "arguments": {
+        "pid": 58107,
+        "window_id": 94013,
+        "timeout_ms": 1000,
+        "expect": [
+          {
+            "element": {
+              "selector": {
+                "role": "AXTextArea"
+              },
+              "value_equals": "abc"
+            }
+          }
+        ],
+        "session": "A"
+      }
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 5,
+    "result": {
+      "content": [
+        {
+          "text": "verify_state: satisfied after 2 sample(s) in 268 ms",
+          "type": "text"
+        }
+      ],
+      "structuredContent": {
+        "elapsed_ms": 268,
+        "predicates": [
+          {
+            "index": 0,
+            "observed_json": "{\"element_index\":1,\"frame\":{\"h\":384.0,\"w\":656.0,\"x\":195.0,\"y\":124.0},\"label\":\"abc\",\"role\":\"AXTextArea\",\"value\":\"abc\"}",
+            "status": "satisfied",
+            "unknown_reason": null
+          }
+        ],
+        "samples": 2,
+        "stable": true,
+        "status": "satisfied"
+      }
+    }
+  },
+  "elapsed_s": 0.271
+}

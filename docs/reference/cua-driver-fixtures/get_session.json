@@ -1,0 +1,37 @@
+{
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 32,
+    "method": "tools/call",
+    "params": {
+      "name": "get_session",
+      "arguments": {
+        "session": "A"
+      }
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 32,
+    "result": {
+      "content": [
+        {
+          "text": "Session is active.",
+          "type": "text"
+        }
+      ],
+      "structuredContent": {
+        "client_kind": "mcp",
+        "cursor_visible": false,
+        "expires_in_seconds": 299,
+        "idle_seconds": 0,
+        "implicit": false,
+        "recording_active": false,
+        "session": "A",
+        "state": "active",
+        "transport": "mcp_stdio"
+      }
+    }
+  },
+  "elapsed_s": 0.001
+}

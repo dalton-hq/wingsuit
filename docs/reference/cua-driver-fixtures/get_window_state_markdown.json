@@ -1,0 +1,52 @@
+{
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 6,
+    "method": "tools/call",
+    "params": {
+      "name": "get_window_state",
+      "arguments": {
+        "pid": 58107,
+        "window_id": 94013,
+        "include_screenshot": false,
+        "session": "A"
+      }
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 6,
+    "result": {
+      "content": [
+        {
+          "text": "window_id=94013 pid=58107 elements=15 snapshot_id=s00000002 ui_tree_revision=1797352020870833\nelement_token for row [N] = s00000002:N (row [1] is \"s00000002:1\")\n\n- [0] AXWindow \"wingsuit-probe.txt\" [id=_NS:34 actions=[raise]]\n  - [1] AXTextArea [id=First Text View]\n  - [2] AXButton [actions=[press]]\n  - [3] AXButton [help=\"this button also has an action to zoom the window\" actions=[press,zoomwindow]]\n  - [4] AXButton [actions=[press]]\n  - [5] AXMenuButton (document actions) [enabled=false actions=[press]]\n  - AXImage \"wingsuit-probe.txt\"\n- [6] AXMenuBar [id=_NS:833 actions=[cancel]] (menus collapsed: closed menus are not read; run an item with invoke_menu path, which lists a level's items when a segment is not found)\n  - [7] AXMenuBarItem \"Apple\" [actions=[cancel,press,pick]]\n  - [8] AXMenuBarItem \"TextEdit\" [id=_NS:838 actions=[cancel,press,pick]]\n  - [9] AXMenuBarItem \"File\" [id=_NS:860 actions=[cancel,press,pick]]\n  - [10] AXMenuBarItem \"Edit\" [id=_NS:886 actions=[cancel,press,pick]]\n  - [11] AXMenuBarItem \"Format\" [id=_NS:945 actions=[cancel,press,pick]]\n  - [12] AXMenuBarItem \"View\" [id=_NS:978 actions=[cancel,press,pick]]\n  - [13] AXMenuBarItem \"Window\" [id=_NS:988 actions=[cancel,press,pick]]\n  - [14] AXMenuBarItem \"Help\" [id=_NS:998 actions=[cancel,press,pick]]\n",
+          "type": "text"
+        },
+        {
+          "text": "Invalidated snapshots s00000001: their element_tokens are stale.",
+          "type": "text"
+        }
+      ],
+      "structuredContent": {
+        "app_name": "TextEdit",
+        "element_count": 15,
+        "elements_complete": false,
+        "invalidated_snapshot_ids": [
+          "s00000001"
+        ],
+        "pid": 58107,
+        "returned_element_count": 15,
+        "snapshot_id": "s00000002",
+        "timeout_ms": 1000,
+        "total_element_count": 15,
+        "tree_format": "markdown",
+        "tree_markdown": "- [0] AXWindow \"wingsuit-probe.txt\" [id=_NS:34 actions=[raise]]\n  - [1] AXTextArea [id=First Text View]\n  - [2] AXButton [actions=[press]]\n  - [3] AXButton [help=\"this button also has an action to zoom the window\" actions=[press,zoomwindow]]\n  - [4] AXButton [actions=[press]]\n  - [5] AXMenuButton (document actions) [enabled=false actions=[press]]\n  - AXImage \"wingsuit-probe.txt\"\n- [6] AXMenuBar [id=_NS:833 actions=[cancel]] (menus collapsed: closed menus are not read; run an item with invoke_menu path, which lists a level's items when a segment is not found)\n  - [7] AXMenuBarItem \"Apple\" [actions=[cancel,press,pick]]\n  - [8] AXMenuBarItem \"TextEdit\" [id=_NS:838 actions=[cancel,press,pick]]\n  - [9] AXMenuBarItem \"File\" [id=_NS:860 actions=[cancel,press,pick]]\n  - [10] AXMenuBarItem \"Edit\" [id=_NS:886 actions=[cancel,press,pick]]\n  - [11] AXMenuBarItem \"Format\" [id=_NS:945 actions=[cancel,press,pick]]\n  - [12] AXMenuBarItem \"View\" [id=_NS:978 actions=[cancel,press,pick]]\n  - [13] AXMenuBarItem \"Window\" [id=_NS:988 actions=[cancel,press,pick]]\n  - [14] AXMenuBarItem \"Help\" [id=_NS:998 actions=[cancel,press,pick]]\n",
+        "truncated": false,
+        "ui_tree_revision": 1797352020870833,
+        "window_id": 94013,
+        "window_title": "wingsuit-probe.txt"
+      }
+    }
+  },
+  "elapsed_s": 0.044
+}

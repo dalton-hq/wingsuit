@@ -1,0 +1,8 @@
+{
+  "type": "error",
+  "error": {
+    "type": "invalid_request_error",
+    "message": "In order to access this model, your organization or workspace must have data retention enabled."
+  },
+  "request_id": "req_SYNTHETIC0000000000000000"
+}

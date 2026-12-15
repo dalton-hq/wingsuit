@@ -1,0 +1,33 @@
+{
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 9,
+    "method": "tools/call",
+    "params": {
+      "name": "set_agent_cursor_badge",
+      "arguments": {
+        "session": "A",
+        "show_session_label": false
+      }
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 9,
+    "result": {
+      "content": [
+        {
+          "text": "Agent cursor session label for session 'A' hidden.",
+          "type": "text"
+        }
+      ],
+      "structuredContent": {
+        "badge": {
+          "show_session_label": false
+        },
+        "session": "A"
+      }
+    }
+  },
+  "elapsed_s": 0.0
+}

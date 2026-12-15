@@ -1,0 +1,14 @@
+: SYNTHETIC fixture, hand-written for Wingsuit parser tests (not captured). HTTP 200 stream that fails after partial output with an error event (data copied verbatim from the streaming docs). No message_stop follows. SDKs do not retry this; Wingsuit must.
+
+event: message_start
+data: {"type":"message_start","message":{"id":"msg_SYNTH_err_01","type":"message","role":"assistant","content":[],"model":"claude-haiku-5-5","stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":40,"output_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"service_tier":"standard"}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Running about ten"}}
+
+event: error
+data: {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}
+

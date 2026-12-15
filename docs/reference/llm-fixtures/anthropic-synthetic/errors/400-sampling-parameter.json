@@ -1,0 +1,8 @@
+{
+  "type": "error",
+  "error": {
+    "type": "invalid_request_error",
+    "message": "temperature: Extra inputs are not permitted"
+  },
+  "request_id": "req_SYNTHETIC0000000000000000"
+}

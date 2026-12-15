@@ -1,0 +1,50 @@
+{
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 29,
+    "method": "tools/call",
+    "params": {
+      "name": "hotkey",
+      "arguments": {
+        "pid": 58107,
+        "window_id": 94013,
+        "keys": [
+          "cmd",
+          "a"
+        ],
+        "session": "A"
+      }
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 29,
+    "result": {
+      "content": [
+        {
+          "text": "cmd+a is the key equivalent of Edit > Select All. Key events do not reach a background app's menus, so no keys were sent. Invoked Edit > Select All through accessibility with the app in the background (not activated); verify the command's semantic effect from fresh state.",
+          "type": "text"
+        }
+      ],
+      "structuredContent": {
+        "delivery": {
+          "mode": "background"
+        },
+        "effect": "unverifiable",
+        "hint": "The key was sent but its effect is not confirmed. Read what changed before sending it again.",
+        "next_call": {
+          "arguments": {
+            "pid": 58107,
+            "session": "A",
+            "since": "latest",
+            "window_id": 94013
+          },
+          "tool": "get_window_state"
+        },
+        "route": "accessibility",
+        "summary": "cmd+a is the key equivalent of Edit > Select All. Key events do not reach a background app's menus, so no keys were sent. Invoked Edit > Select All through accessibility with the app in the background (not activated); verify the command's semantic effect from fresh state."
+      }
+    }
+  },
+  "elapsed_s": 1.083
+}

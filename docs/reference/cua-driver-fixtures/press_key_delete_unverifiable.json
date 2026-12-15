@@ -1,0 +1,47 @@
+{
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 30,
+    "method": "tools/call",
+    "params": {
+      "name": "press_key",
+      "arguments": {
+        "pid": 58107,
+        "window_id": 94013,
+        "key": "delete",
+        "session": "A"
+      }
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 30,
+    "result": {
+      "content": [
+        {
+          "text": "Sent, effect not verified: Pressed delete on pid 58107.",
+          "type": "text"
+        }
+      ],
+      "structuredContent": {
+        "delivery": {
+          "mode": "background"
+        },
+        "effect": "unverifiable",
+        "hint": "The key was sent but its effect is not confirmed. Read what changed before sending it again. Send known next actions in one run_steps call with observe:{} (no separate read): it runs them in order, stops at the first failure and returns what changed. Ready: run_steps({pid:58107,window_id:94013,steps:[{click:{role,name}},{type_text:{text}}],observe:{}})",
+        "next_call": {
+          "arguments": {
+            "pid": 58107,
+            "session": "A",
+            "since": "latest",
+            "window_id": 94013
+          },
+          "tool": "get_window_state"
+        },
+        "route": "synthetic_events",
+        "summary": "Sent, effect not verified: Pressed delete on pid 58107."
+      }
+    }
+  },
+  "elapsed_s": 0.453
+}

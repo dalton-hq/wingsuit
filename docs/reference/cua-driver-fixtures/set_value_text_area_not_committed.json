@@ -1,0 +1,43 @@
+{
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 12,
+    "method": "tools/call",
+    "params": {
+      "name": "set_value",
+      "arguments": {
+        "element_token": "s00000004:1",
+        "value": "set by set_value",
+        "session": "A"
+      }
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 12,
+    "result": {
+      "content": [
+        {
+          "text": "✅ Set AXValue on [1] AXTextArea. Not committed: a multi-line AXTextArea has no end-of-edit gesture, so the app may never register the write. A net-zero key edit (space, backspace) was sent so the document registers the change and saves it; an accessibility write alone does not.",
+          "type": "text"
+        }
+      ],
+      "structuredContent": {
+        "committed": "not_committed",
+        "delivery": {
+          "mode": "background"
+        },
+        "effect": "confirmed",
+        "evidence": [
+          {
+            "kind": "value_readback"
+          }
+        ],
+        "route": "accessibility",
+        "summary": "✅ Set AXValue on [1] AXTextArea. Not committed: a multi-line AXTextArea has no end-of-edit gesture, so the app may never register the write. A net-zero key edit (space, backspace) was sent so the document registers the change and saves it; an accessibility write alone does not."
+      }
+    }
+  },
+  "elapsed_s": 0.428,
+  "frontmost_unchanged": true
+}

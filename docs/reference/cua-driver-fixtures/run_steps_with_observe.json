@@ -1,0 +1,155 @@
+{
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 14,
+    "method": "tools/call",
+    "params": {
+      "name": "run_steps",
+      "arguments": {
+        "pid": 58107,
+        "window_id": 94013,
+        "session": "A",
+        "steps": [
+          {
+            "tool": "type_text",
+            "args": {
+              "element_token": "s00000005:1",
+              "text": " + run_steps"
+            }
+          },
+          {
+            "tool": "press_key",
+            "args": {
+              "key": "return"
+            }
+          },
+          {
+            "type_text": {
+              "role": "textarea",
+              "text": "line two"
+            },
+            "expect": [
+              {
+                "role": "textarea",
+                "value_contains": "line two"
+              }
+            ]
+          }
+        ],
+        "observe": {}
+      }
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 14,
+    "result": {
+      "content": [
+        {
+          "text": "run_steps: 3/3 steps ok\n1. type_text ok: ✅ Inserted 12 char(s) into [1] AXTextArea \"\" A net-zero key edit (space, backspace) was sent so the document registers the change and saves it; an accessibility write alone does not.\n2. press_key ok: ✅ Pressed return on pid 58107.\n3. type_text ok: ✅ Inserted 8 char(s) into [1] AXTextArea \"\" A net-zero key edit (space, backspace) was sent so the document registers the change and saves it; an accessibility write alone does not.; on [1] AXTextArea \"set by set_value + run_steps\" in window 94013; 1 check(s) held\nobservation: changed since s00000006: 1 added, 0 changed, 1 removed (below)",
+          "type": "text"
+        },
+        {
+          "text": "window_id=94013 pid=58107 elements=15 snapshot_id=s00000009 ui_tree_revision=1797352108085642\n\nsince s00000006: 1 added, 0 changed, 1 removed. Use element_tokens s00000009:N for + and ~ rows and unchanged rows; - ids are from s00000006.\n+ [1] AXTextArea = \"set by set_value + run_steps\nline two\" [id=First Text View]\n- [1] AXTextArea = \"set by set_value + run_steps\" [id=First Text View]",
+          "type": "text"
+        },
+        {
+          "text": "Invalidated snapshots s00000008: their element_tokens are stale.",
+          "type": "text"
+        }
+      ],
+      "structuredContent": {
+        "executed": 3,
+        "failed_step": null,
+        "observation": {
+          "ok": true,
+          "state": {
+            "app_name": "TextEdit",
+            "diff_counts": {
+              "added": 1,
+              "changed": 0,
+              "removed": 1
+            },
+            "element_count": 15,
+            "elements_complete": false,
+            "invalidated_snapshot_ids": [
+              "s00000008"
+            ],
+            "pid": 58107,
+            "returned_element_count": 15,
+            "since": "s00000006",
+            "since_status": "diff",
+            "snapshot_id": "s00000009",
+            "timeout_ms": 1000,
+            "total_element_count": 15,
+            "tree_diff": "since s00000006: 1 added, 0 changed, 1 removed. Use element_tokens s00000009:N for + and ~ rows and unchanged rows; - ids are from s00000006.\n+ [1] AXTextArea = \"set by set_value + run_steps\nline two\" [id=First Text View]\n- [1] AXTextArea = \"set by set_value + run_steps\" [id=First Text View]",
+            "tree_format": "markdown",
+            "truncated": false,
+            "ui_tree_revision": 1797352108085642,
+            "window_id": 94013,
+            "window_title": "wingsuit-probe.txt"
+          },
+          "summary": "changed since s00000006: 1 added, 0 changed, 1 removed",
+          "tool": "get_window_state"
+        },
+        "ok": true,
+        "steps": [
+          {
+            "index": 0,
+            "message": "✅ Inserted 12 char(s) into [1] AXTextArea \"\" A net-zero key edit (space, backspace) was sent so the document registers the change and saves it; an accessibility write alone does not.",
+            "ok": true,
+            "target": {
+              "window": {
+                "app": null,
+                "pid": 58107,
+                "title": null,
+                "window_id": 94013
+              }
+            },
+            "tool": "type_text"
+          },
+          {
+            "index": 1,
+            "message": "✅ Pressed return on pid 58107.",
+            "ok": true,
+            "target": {
+              "window": {
+                "app": null,
+                "pid": 58107,
+                "title": null,
+                "window_id": 94013
+              }
+            },
+            "tool": "press_key"
+          },
+          {
+            "expect": [
+              {
+                "check": "textarea is shown, value contains \"line two\"",
+                "observed": "[1] AXTextArea \"set by set_value + run_steps line two\"",
+                "ok": true,
+                "waited_ms": 29
+              }
+            ],
+            "index": 2,
+            "message": "✅ Inserted 8 char(s) into [1] AXTextArea \"\" A net-zero key edit (space, backspace) was sent so the document registers the change and saves it; an accessibility write alone does not.",
+            "ok": true,
+            "target": {
+              "element": "[1] AXTextArea \"set by set_value + run_steps\"",
+              "window": {
+                "app": null,
+                "pid": 58107,
+                "title": null,
+                "window_id": 94013
+              }
+            },
+            "tool": "type_text"
+          }
+        ],
+        "total": 3
+      }
+    }
+  },
+  "elapsed_s": 1.234,
+  "frontmost_unchanged": true
+}

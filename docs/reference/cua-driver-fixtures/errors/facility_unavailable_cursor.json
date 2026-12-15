@@ -1,0 +1,36 @@
+{
+  "_note": "Cursor tools when the overlay is off (serve --no-overlay) or in mcp --direct.",
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 6,
+    "method": "tools/call",
+    "params": {
+      "name": "get_agent_cursor_state",
+      "arguments": {
+        "session": "A"
+      }
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 6,
+    "result": {
+      "content": [
+        {
+          "text": "macOS agent cursor overlay is unavailable: this runtime owner has no certified AppKit main-thread host adapter or no Window Server graphic-session access; use a GUI private worker or standalone service for cursor-overlay controls",
+          "type": "text"
+        }
+      ],
+      "isError": true,
+      "structuredContent": {
+        "refusal": {
+          "code": "facility_unavailable",
+          "facility": "macos_cursor_overlay",
+          "message": "macOS agent cursor overlay is unavailable: this runtime owner has no certified AppKit main-thread host adapter or no Window Server graphic-session access; use a GUI private worker or standalone service for cursor-overlay controls"
+        },
+        "status": "refused"
+      }
+    }
+  },
+  "elapsed_s": 0.0
+}

@@ -1,0 +1,41 @@
+{
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 5,
+    "method": "tools/call",
+    "params": {
+      "name": "start_session",
+      "arguments": {
+        "session": "B",
+        "cursor_badge": {
+          "show_session_label": false
+        }
+      }
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 5,
+    "result": {
+      "content": [
+        {
+          "text": "✅ Session 'B' is active.",
+          "type": "text"
+        }
+      ],
+      "structuredContent": {
+        "active": true,
+        "capture_scope": "auto",
+        "cursor_badge": {
+          "show_session_label": false
+        },
+        "desktop_capture_authorized": false,
+        "desktop_unlocked": false,
+        "effective_scope": "window",
+        "revived": false,
+        "session": "B"
+      }
+    }
+  },
+  "elapsed_s": 0.0
+}

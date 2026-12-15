@@ -1,0 +1,40 @@
+{
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 18,
+    "method": "tools/call",
+    "params": {
+      "name": "scroll",
+      "arguments": {
+        "element_token": "s00000007:1",
+        "direction": "down",
+        "amount": 3,
+        "delivery_mode": "background",
+        "session": "A"
+      }
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 18,
+    "result": {
+      "content": [
+        {
+          "text": "Sent, effect not verified: Sent down scroll by line × 3 via pixel wheel at (523, 316) (background CGEvent; not driver-verified — confirm via screenshot).",
+          "type": "text"
+        }
+      ],
+      "structuredContent": {
+        "delivery": {
+          "mode": "background"
+        },
+        "effect": "unverifiable",
+        "hint": "The scroll was sent but not confirmed. Check that the content moved before scrolling more. Send known next actions in one run_steps call with observe:{} (no separate read): it runs them in order, stops at the first failure and returns what changed.",
+        "route": "synthetic_events",
+        "summary": "Sent, effect not verified: Sent down scroll by line × 3 via pixel wheel at (523, 316) (background CGEvent; not driver-verified — confirm via screenshot)."
+      }
+    }
+  },
+  "elapsed_s": 0.549,
+  "frontmost_unchanged": true
+}

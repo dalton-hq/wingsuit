@@ -1,0 +1,38 @@
+{
+  "_note": "post_action_wait:none; also shows a late window reported from the previous action (user's own app).",
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 15,
+    "method": "tools/call",
+    "params": {
+      "name": "click",
+      "arguments": {
+        "element_token": "s00000001:6",
+        "post_action_wait": "none",
+        "session": "A"
+      }
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 15,
+    "result": {
+      "content": [
+        {
+          "text": "Sent, effect not verified: Performed AXPress on [6] AXButton \"\".\n\n🪟 After the previous action returned, it opened new window(s): Browser.\n\n⏭️ Window changes not observed: post_action_wait \"none\" returned without waiting. A new window or foreground change seen afterwards is reported on the next action's result.",
+          "type": "text"
+        }
+      ],
+      "structuredContent": {
+        "delivery": {
+          "mode": "background"
+        },
+        "effect": "unverifiable",
+        "hint": "The click was sent but nothing confirmed it. Read what changed before clicking again; a repeat can toggle or double-fire. Send known next actions in one run_steps call with observe:{} (no separate read): it runs them in order, stops at the first failure and returns what changed.",
+        "route": "accessibility",
+        "summary": "Sent, effect not verified: Performed AXPress on [6] AXButton \"\".\n\n🪟 After the previous action returned, it opened new window(s): Browser.\n\n⏭️ Window changes not observed: post_action_wait \"none\" returned without waiting. A new window or foreground change seen afterwards is reported on the next action's result."
+      }
+    }
+  },
+  "elapsed_s": 0.162
+}

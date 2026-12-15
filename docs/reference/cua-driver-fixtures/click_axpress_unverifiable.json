@@ -1,0 +1,38 @@
+{
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 20,
+    "method": "tools/call",
+    "params": {
+      "name": "click",
+      "arguments": {
+        "element_token": "s0000000c:7",
+        "delivery_mode": "background",
+        "session": "A"
+      }
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 20,
+    "result": {
+      "content": [
+        {
+          "text": "Sent, effect not verified: Performed AXPress on [7] AXButton \"\".",
+          "type": "text"
+        }
+      ],
+      "structuredContent": {
+        "delivery": {
+          "mode": "background"
+        },
+        "effect": "unverifiable",
+        "hint": "The click was sent but nothing confirmed it. Read what changed before clicking again; a repeat can toggle or double-fire.",
+        "route": "accessibility",
+        "summary": "Sent, effect not verified: Performed AXPress on [7] AXButton \"\"."
+      }
+    }
+  },
+  "elapsed_s": 0.52,
+  "frontmost_unchanged": true
+}

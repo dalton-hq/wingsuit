@@ -1,0 +1,35 @@
+{
+  "id": "msg_SYNTH_ns_fable_01",
+  "type": "message",
+  "role": "assistant",
+  "model": "claude-fable-5-2",
+  "content": [
+    {
+      "type": "thinking",
+      "thinking": "The Save button is greyed out because the name field is empty.",
+      "signature": "SYNTHETIC_SIGNATURE_EqQBCgIYAhIM1gbcDa9GJwZA2b3hGgxBdjrkzLoky3dl1pkiMOYds"
+    },
+    {
+      "type": "text",
+      "text": "{\"action\":\"click\",\"x\":612,\"y\":148,\"user_message\":\"Fill in the file name first; Save is disabled until then.\"}",
+      "citations": null
+    }
+  ],
+  "stop_reason": "end_turn",
+  "stop_sequence": null,
+  "stop_details": null,
+  "usage": {
+    "input_tokens": 2671,
+    "output_tokens": 1840,
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 900,
+    "cache_creation": {
+      "ephemeral_5m_input_tokens": 0,
+      "ephemeral_1h_input_tokens": 0
+    },
+    "service_tier": "standard",
+    "output_tokens_details": {
+      "thinking_tokens": 1790
+    }
+  }
+}

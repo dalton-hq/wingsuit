@@ -1,0 +1,71 @@
+{
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 6,
+    "method": "tools/call",
+    "params": {
+      "name": "get_agent_cursor_state",
+      "arguments": {
+        "session": "A"
+      }
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 6,
+    "result": {
+      "content": [
+        {
+          "text": "Agent cursor state for session 'A'.",
+          "type": "text"
+        }
+      ],
+      "structuredContent": {
+        "badge": {
+          "show_session_label": true
+        },
+        "enabled": true,
+        "motion": {
+          "arc_flow": 0.0,
+          "arc_size": 0.25,
+          "dwell_after_click_ms": 80.0,
+          "effects": {
+            "glow": false,
+            "magnet": false,
+            "ripple": false,
+            "squish": false,
+            "trail": false
+          },
+          "end_handle": 0.3,
+          "glide_duration_ms": 0.0,
+          "idle_hide_ms": 15000.0,
+          "spring": 0.72,
+          "start_handle": 0.3,
+          "style": "signature_arc",
+          "timing": "steady",
+          "turn_radius": 80.0
+        },
+        "position": null,
+        "session": "A",
+        "theme": {
+          "fallback": null,
+          "id": "cua.default",
+          "profile": "cua-driver-actions-v2",
+          "reduced_motion": "auto",
+          "version": "2.0.0"
+        },
+        "visual_state": {
+          "frame": 0,
+          "modifiers": [
+            "desktop"
+          ],
+          "phase": "one_shot",
+          "preempted_count": 0,
+          "requested_action": "system",
+          "resolved_action": "system"
+        }
+      }
+    }
+  },
+  "elapsed_s": 0.0
+}

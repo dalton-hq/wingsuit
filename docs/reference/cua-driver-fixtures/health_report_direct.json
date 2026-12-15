@@ -1,0 +1,91 @@
+{
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 3,
+    "method": "tools/call",
+    "params": {
+      "name": "health_report",
+      "arguments": {}
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 3,
+    "result": {
+      "content": [
+        {
+          "text": "⚠️ cua-driver 0.76.3 on darwin — degraded\n  ✅ binary_version: cua-driver 0.76.3\n  ✅ platform_supported: macOS 26.5 (arm64)\n  ✅ session_active: MCP session is active.\n  ❌ bundle_identity: Process has no CFBundleIdentifier.\n  ✅ tcc_accessibility: Accessibility is granted.\n  ✅ tcc_screen_recording: Screen Recording is granted.\n  ✅ ax_capability: AX is trusted and reachable.\n  ⏭ screen_capture_capability: Direct ScreenCaptureKit readiness was not probed because health_report is read-only. For standalone CuaDriver, use `cua-driver permissions grant` to request and verify it explicitly. For an embedded or linked driver, use the host's permission flow for the app or executable macOS attributes this process's permission request to; the standalone command does not verify the host's capture readiness.\n  ✅ windowserver_connection: No invalid WindowServer connection observed.",
+          "type": "text"
+        }
+      ],
+      "structuredContent": {
+        "build": {
+          "exe_sha256": "7267c9a5bf2c5698dc9cbc30c1941e6e2b7272b175834c52c2b08ee4fe97021c",
+          "git_sha": "c41cbc0c629bcf7eafea959a6ed4919b9717eecf",
+          "version": "0.76.3"
+        },
+        "checks": [
+          {
+            "message": "cua-driver 0.76.3",
+            "name": "binary_version",
+            "status": "pass"
+          },
+          {
+            "data": {
+              "architecture": "arm64",
+              "os_version": "26.5"
+            },
+            "message": "macOS 26.5 (arm64)",
+            "name": "platform_supported",
+            "status": "pass"
+          },
+          {
+            "message": "MCP session is active.",
+            "name": "session_active",
+            "status": "pass"
+          },
+          {
+            "data": {
+              "executable_path": "/Applications/CuaDriver.app/Contents/MacOS/cua-driver",
+              "identity_source": "current_process"
+            },
+            "hint": "This bundle check does not identify the app or executable macOS attributes this process's permission request to. For standalone CuaDriver, start the daemon inside CuaDriver.app with `cua-driver permissions grant` and connect via `cua-driver mcp`. For an embedded or linked driver, use the host's launch and permission setup instead.",
+            "message": "Process has no CFBundleIdentifier.",
+            "name": "bundle_identity",
+            "status": "fail"
+          },
+          {
+            "message": "Accessibility is granted.",
+            "name": "tcc_accessibility",
+            "status": "pass"
+          },
+          {
+            "message": "Screen Recording is granted.",
+            "name": "tcc_screen_recording",
+            "status": "pass"
+          },
+          {
+            "message": "AX is trusted and reachable.",
+            "name": "ax_capability",
+            "status": "pass"
+          },
+          {
+            "message": "Direct ScreenCaptureKit readiness was not probed because health_report is read-only. For standalone CuaDriver, use `cua-driver permissions grant` to request and verify it explicitly. For an embedded or linked driver, use the host's permission flow for the app or executable macOS attributes this process's permission request to; the standalone command does not verify the host's capture readiness.",
+            "name": "screen_capture_capability",
+            "status": "skip"
+          },
+          {
+            "message": "No invalid WindowServer connection observed.",
+            "name": "windowserver_connection",
+            "status": "pass"
+          }
+        ],
+        "driver_version": "0.76.3",
+        "overall": "degraded",
+        "platform": "darwin",
+        "schema_version": "1"
+      }
+    }
+  },
+  "elapsed_s": 0.202
+}

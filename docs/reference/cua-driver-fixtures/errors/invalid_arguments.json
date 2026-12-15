@@ -1,0 +1,44 @@
+{
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 11,
+    "method": "tools/call",
+    "params": {
+      "name": "verify_state",
+      "arguments": {
+        "pid": 58107,
+        "window_id": 94013,
+        "timeout_ms": 1000,
+        "expect": [
+          {
+            "element": {
+              "role": "AXTextArea",
+              "value_contains": "Wingsuit probe"
+            }
+          }
+        ],
+        "session": "A"
+      }
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 11,
+    "result": {
+      "content": [
+        {
+          "text": "verify_state: invalid arguments: unknown field `role`, expected one of `selector`, `exists`, `value_equals`, `enabled`, `selected`\nNext: An argument is missing, misspelled or the wrong type. Check the tool's input schema (tools/list, or `cua-driver describe <tool>`) and resend valid arguments.",
+          "type": "text"
+        }
+      ],
+      "isError": true,
+      "structuredContent": {
+        "code": "invalid_arguments",
+        "detail": "unknown field `role`, expected one of `selector`, `exists`, `value_equals`, `enabled`, `selected`",
+        "hint": "An argument is missing, misspelled or the wrong type. Check the tool's input schema (tools/list, or `cua-driver describe <tool>`) and resend valid arguments.",
+        "tool": "verify_state"
+      }
+    }
+  },
+  "elapsed_s": 0.002
+}

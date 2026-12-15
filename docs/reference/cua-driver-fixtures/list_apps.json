@@ -1,0 +1,78 @@
+{
+  "_note": "apps[] trimmed from 133 entries to a few system apps for privacy.",
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 6,
+    "method": "tools/call",
+    "params": {
+      "name": "list_apps",
+      "arguments": {}
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 6,
+    "result": {
+      "content": [
+        {
+          "text": "✅ Found 133 app(s): 19 running, 114 installed-not-running.\n- Finder (pid 607) [com.apple.finder]\n- TextEdit (pid 44838) [com.apple.TextEdit]",
+          "type": "text"
+        }
+      ],
+      "structuredContent": {
+        "apps": [
+          {
+            "active": false,
+            "bundle_id": "com.apple.finder",
+            "kind": "desktop",
+            "launch_path": "/System/Library/CoreServices/Finder.app",
+            "name": "Finder",
+            "pid": 607,
+            "running": true
+          },
+          {
+            "active": false,
+            "bundle_id": "com.apple.TextEdit",
+            "kind": "desktop",
+            "last_used": "2026-04-30T19:33:17Z",
+            "launch_path": "/System/Applications/TextEdit.app",
+            "name": "TextEdit",
+            "pid": 44838,
+            "running": true
+          },
+          {
+            "active": false,
+            "bundle_id": "com.trycua.driver",
+            "kind": "desktop",
+            "last_used": "2026-12-15T03:29:18Z",
+            "launch_path": "/Applications/CuaDriver.app",
+            "name": "Cua Driver",
+            "pid": 0,
+            "running": false
+          },
+          {
+            "active": false,
+            "bundle_id": "com.apple.calculator",
+            "kind": "desktop",
+            "last_used": "2026-04-30T19:33:17Z",
+            "launch_path": "/System/Applications/Calculator.app",
+            "name": "Calculator",
+            "pid": 0,
+            "running": false
+          },
+          {
+            "active": false,
+            "bundle_id": "com.apple.Notes",
+            "kind": "desktop",
+            "last_used": "2026-04-30T19:33:17Z",
+            "launch_path": "/System/Applications/Notes.app",
+            "name": "Notes",
+            "pid": 33151,
+            "running": true
+          }
+        ]
+      }
+    }
+  },
+  "elapsed_s": 0.149
+}

@@ -1,0 +1,137 @@
+{
+  "_about": "Anthropic fixtures for Wingsuit parser tests. NONE were captured from the live API (no key was available). provenance: synthetic = hand-written to the documented shapes; docs-verbatim = copied from platform.claude.com docs. Spec: docs/reference/anthropic-http.md",
+  "files": {
+    "sse-haiku-composed-text.sse": {
+      "provenance": "synthetic",
+      "note": "claude-haiku-5-5, effort low, thinking adaptive with default display omitted: an empty thinking block comes first, then the text to type. Cached system prompt (cache_read_input_tokens)."
+    },
+    "sse-haiku-composed-text-no-thinking-block.sse": {
+      "provenance": "synthetic",
+      "note": "claude-haiku-5-5 at effort low skipped thinking: the text block is index 0. The parser must not assume a thinking block exists."
+    },
+    "sse-opus-plan-structured-output.sse": {
+      "provenance": "synthetic",
+      "note": "claude-opus-5-5, effort low, output_config.format json_schema, fallbacks default: an empty thinking block, then the JSON plan split across text_delta events at arbitrary byte positions. Concatenate, then parse once at content_block_stop."
+    },
+    "sse-fable-deep-think-summarized.sse": {
+      "provenance": "synthetic",
+      "note": "claude-fable-5-2, effort high, thinking display summarized, structured output for a click point in pixel coordinates of the sent image. Thinking text streams via thinking_delta; signature_delta arrives just before content_block_stop."
+    },
+    "sse-refusal-before-output.sse": {
+      "provenance": "synthetic",
+      "note": "claude-fable-5-2 without fallbacks: classifier declines before any output. No content blocks. ASSUMPTION: stop_details rides in message_delta.delta next to stop_reason (the docs show stop_details on the Message object; verify against a live capture)."
+    },
+    "sse-refusal-mid-stream.sse": {
+      "provenance": "synthetic",
+      "note": "claude-haiku-5-5 (no server-side fallback exists for Haiku): partial text streamed, then a refusal. The partial text must be discarded (and anything already typed rolled back). category null is a valid permanent value. Same stop_details ASSUMPTION as sse-refusal-before-output.sse."
+    },
+    "sse-fallback-before-output.sse": {
+      "provenance": "synthetic",
+      "note": "claude-fable-5-2 with fallbacks default and anthropic-beta server-side-fallback-2026-07-01: decline before output, so message_start already names the fallback model and the fallback block is content index 0 (start/stop pair, no deltas). Final message_delta carries usage.iterations."
+    },
+    "sse-fallback-mid-stream.sse": {
+      "provenance": "synthetic",
+      "note": "claude-opus-5-5 with fallbacks default: partial text, then the open block closes, a fallback block marks the boundary, and the fallback model continues. message_start named the requested model, so read the serving model from the fallback block's to.model and usage.iterations. Streamed content is never invalidated."
+    },
+    "sse-error-overloaded-mid-stream.sse": {
+      "provenance": "synthetic",
+      "note": "HTTP 200 stream that fails after partial output with an error event (data copied verbatim from the streaming docs). No message_stop follows. SDKs do not retry this; Wingsuit must."
+    },
+    "sse-max-tokens-after-thinking.sse": {
+      "provenance": "synthetic",
+      "note": "claude-haiku-5-5 with max_tokens sized for the answer only: thinking used the budget, stop_reason max_tokens, and there is no text block at all."
+    },
+    "sse-unknown-event-and-block.sse": {
+      "provenance": "synthetic",
+      "note": "Forward compatibility: an unknown event type and an unknown content block type must be skipped, not treated as errors (versioning policy: new event types may be added)."
+    },
+    "sse-docs-basic-verbatim.sse": {
+      "provenance": "docs-verbatim",
+      "note": "Copied verbatim from https://platform.claude.com/docs/en/build-with-claude/streaming.md (Basic streaming request), fetched 2026-12-15. Note the spaced JSON and the missing stop_details: parsers must accept both styles."
+    },
+    "sse-docs-thinking-verbatim.sse": {
+      "provenance": "docs-verbatim",
+      "note": "Copied verbatim from https://platform.claude.com/docs/en/build-with-claude/streaming.md (Streaming request with thinking), fetched 2026-12-15. message_start has no usage and message_delta has no usage here: treat both as optional."
+    },
+    "msg-haiku-composed-text.json": {
+      "provenance": "synthetic",
+      "note": "Non-streaming Haiku reply. Read blocks by type: content[0] is an empty thinking block, not the answer."
+    },
+    "msg-opus-plan-structured.json": {
+      "provenance": "synthetic",
+      "note": "Structured output: the JSON is a string inside the text block. Check stop_reason before parsing it."
+    },
+    "msg-fable-click-point.json": {
+      "provenance": "synthetic",
+      "note": "Fable deep think with display summarized. x,y are pixels in the image as sent (after Wingsuit's own resize)."
+    },
+    "msg-refusal.json": {
+      "provenance": "synthetic",
+      "note": "Refusal before output (shape from refusals-and-fallback docs, model id changed). HTTP 200, empty content."
+    },
+    "msg-refusal-category-null-with-recommended-model.json": {
+      "provenance": "synthetic",
+      "note": "Refusal where the fallback attempt could not run (fallback model rate limited): recommended_model is a hint to retry directly. category/explanation null is valid."
+    },
+    "msg-fallback-default.json": {
+      "provenance": "synthetic",
+      "note": "Server-side fallback served the turn (shape from refusals-and-fallback docs; requested model changed to claude-fable-5-2, thinking block added)."
+    },
+    "errors/400-thinking-disabled-opus-5-5.json": {
+      "provenance": "synthetic",
+      "note": "docs message text; also returned by claude-fable-5-2. Do not match message text in code."
+    },
+    "errors/400-thinking-enabled-budget.json": {
+      "provenance": "synthetic",
+      "note": "budget_tokens form; all three Wingsuit models."
+    },
+    "errors/400-forced-tool-choice.json": {
+      "provenance": "synthetic",
+      "note": "claude-opus-5-5 and claude-fable-5-2 (Haiku 5.5 accepts forced tool_choice)."
+    },
+    "errors/400-prefill.json": {
+      "provenance": "docs-verbatim",
+      "note": "docs example verbatim (it has no request_id; real ones do)."
+    },
+    "errors/400-unknown-beta.json": {
+      "provenance": "synthetic",
+      "note": "message pattern from docs; same message for a non-existent beta and one not enabled for the org."
+    },
+    "errors/400-sampling-parameter.json": {
+      "provenance": "synthetic",
+      "note": "ILLUSTRATIVE message (the docs do not quote it). On anthropic-version 2026-10-21 any temperature/top_p/top_k is a 400 on every model."
+    },
+    "errors/400-data-retention-required.json": {
+      "provenance": "synthetic",
+      "note": "claude-fable-5-2 in a ZDR org: every request fails with a valid payload."
+    },
+    "errors/400-thinking-block-bound-to-different-conversation.json": {
+      "provenance": "synthetic",
+      "note": "history-editing check (enforced for every account on claude-fable-5-2). Retrying the same body never clears it."
+    },
+    "errors/401-authentication.json": {
+      "provenance": "synthetic",
+      "note": "ILLUSTRATIVE message."
+    },
+    "errors/404-not-found.json": {
+      "provenance": "docs-verbatim",
+      "note": "docs example verbatim."
+    },
+    "errors/429-rate-limit.json": {
+      "provenance": "synthetic",
+      "note": "ILLUSTRATIVE message. Retry, honoring retry-after."
+    },
+    "errors/429-spend-cap.json": {
+      "provenance": "docs-verbatim",
+      "note": "docs example verbatim. No retry-after; do not retry."
+    },
+    "errors/500-api-error.json": {
+      "provenance": "synthetic",
+      "note": "ILLUSTRATIVE message. Retry unless x-should-retry: false."
+    },
+    "errors/529-overloaded.json": {
+      "provenance": "synthetic",
+      "note": "Retry with backoff."
+    }
+  }
+}

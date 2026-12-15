@@ -1,0 +1,33 @@
+{
+  "_note": "Standalone CuaDriver.app daemon before the user granted it Accessibility + Screen Recording.",
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 4,
+    "method": "tools/call",
+    "params": {
+      "name": "check_permissions",
+      "arguments": {}
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 4,
+    "result": {
+      "content": [
+        {
+          "text": "permissions_pending: macOS Accessibility or Screen Recording permission is still pending; no action started, retry after the permission gate completes",
+          "type": "text"
+        }
+      ],
+      "isError": true,
+      "structuredContent": {
+        "refusal": {
+          "code": "permissions_pending",
+          "message": "permissions_pending: macOS Accessibility or Screen Recording permission is still pending; no action started, retry after the permission gate completes"
+        },
+        "status": "refused"
+      }
+    }
+  },
+  "elapsed_s": 0.005
+}

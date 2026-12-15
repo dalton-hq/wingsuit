@@ -1,0 +1,8 @@
+{
+  "type": "error",
+  "error": {
+    "type": "invalid_request_error",
+    "message": "Unexpected value(s) `server-side-fallback-2026-06-09` for the `anthropic-beta` header."
+  },
+  "request_id": "req_SYNTHETIC0000000000000000"
+}

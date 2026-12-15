@@ -1,0 +1,17 @@
+{
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 28,
+    "method": "no/such/method",
+    "params": {}
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 28,
+    "error": {
+      "code": -32601,
+      "message": "Unknown method: no/such/method"
+    }
+  },
+  "elapsed_s": 0.001
+}

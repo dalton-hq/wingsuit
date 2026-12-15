@@ -1,0 +1,57 @@
+{
+  "_note": "Background launch of a second TextEdit instance with a document URL; window not ready yet. Frontmost app before/after (osascript, from the probe log): same app.",
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 3,
+    "method": "tools/call",
+    "params": {
+      "name": "launch_app",
+      "arguments": {
+        "bundle_id": "com.apple.TextEdit",
+        "urls": [
+          "/tmp/wingsuit-probe/wingsuit-probe.txt"
+        ],
+        "creates_new_application_instance": true,
+        "additional_arguments": [
+          "-ApplePersistenceIgnoreState",
+          "YES"
+        ],
+        "session": "A"
+      }
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 3,
+    "result": {
+      "content": [
+        {
+          "text": "Launched TextEdit (pid 58107) in background.\nNext: Process running; no window ready. Call list_windows for its pid. After a few empty reads, check list_apps: the app may have no windows or use another pid. Do not relaunch or select another window automatically.",
+          "type": "text"
+        }
+      ],
+      "structuredContent": {
+        "bundle_id": "com.apple.TextEdit",
+        "hint": "Process running; no window ready. Call list_windows for its pid. After a few empty reads, check list_apps: the app may have no windows or use another pid. Do not relaunch or select another window automatically.",
+        "launch_state": {
+          "process_running": true,
+          "requested": true,
+          "window_ready": false
+        },
+        "name": "TextEdit",
+        "next_call": {
+          "arguments": {
+            "pid": 58107,
+            "session": "A"
+          },
+          "tool": "list_windows"
+        },
+        "pid": 58107,
+        "self_activation_suppressed": true,
+        "windows": []
+      }
+    }
+  },
+  "elapsed_s": 3.356,
+  "frontmost_unchanged": true
+}

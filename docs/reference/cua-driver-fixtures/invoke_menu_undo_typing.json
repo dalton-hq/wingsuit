@@ -1,0 +1,51 @@
+{
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 7,
+    "method": "tools/call",
+    "params": {
+      "name": "invoke_menu",
+      "arguments": {
+        "pid": 58107,
+        "window_id": 94013,
+        "path": [
+          "Edit",
+          "Undo Typing"
+        ],
+        "session": "A"
+      }
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 7,
+    "result": {
+      "content": [
+        {
+          "text": "Invoked Edit > Undo Typing through accessibility with the app in the background (not activated); verify the command's semantic effect from fresh state.",
+          "type": "text"
+        }
+      ],
+      "structuredContent": {
+        "delivery": {
+          "mode": "background"
+        },
+        "effect": "unverifiable",
+        "hint": "The menu item was invoked but its effect is not confirmed. Read the window for a new dialog or change before invoking it again.",
+        "next_call": {
+          "arguments": {
+            "pid": 58107,
+            "session": "A",
+            "since": "latest",
+            "window_id": 94013
+          },
+          "tool": "get_window_state"
+        },
+        "route": "accessibility",
+        "summary": "Invoked Edit > Undo Typing through accessibility with the app in the background (not activated); verify the command's semantic effect from fresh state."
+      }
+    }
+  },
+  "elapsed_s": 1.045,
+  "frontmost_unchanged": true
+}

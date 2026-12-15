@@ -1,0 +1,29 @@
+{
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 4,
+    "method": "tools/call",
+    "params": {
+      "name": "get_screen_size",
+      "arguments": {}
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 4,
+    "result": {
+      "content": [
+        {
+          "text": "✅ Main display: 1800x1169 points @ 2x",
+          "type": "text"
+        }
+      ],
+      "structuredContent": {
+        "height": 1169,
+        "scale_factor": 2.0,
+        "width": 1800
+      }
+    }
+  },
+  "elapsed_s": 0.032
+}
