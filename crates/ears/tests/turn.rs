@@ -971,3 +971,260 @@ fn nan_and_negative_max_turn_audio_s_give_an_empty_buffer() {
         assert!(seen[0].is_empty());
     }
 }
+
+// ---------------------------------------------------------------- second looks
+
+/// A config that ends on a sure look (>= 0.9), looks again after 160 ms more
+/// silence when unsure (0.5..0.9), at most `rechecks` times.
+fn second_look(rechecks: u32) -> TurnConfig {
+    TurnConfig {
+        turn_threshold: 0.9,
+        recheck_threshold: 0.5,
+        recheck_ms: 160,
+        max_rechecks: rechecks,
+        ..TurnConfig::default()
+    }
+}
+
+/// A turn model that records how much audio each call saw and answers from a
+/// script, sharing both with the test.
+struct CountingTurn {
+    inner: ScriptedTurn,
+    lens: Arc<Mutex<Vec<usize>>>,
+}
+
+impl TurnModel for CountingTurn {
+    fn end_prob(&mut self, audio: &[f32]) -> Result<f32, EarsError> {
+        self.lens.lock().unwrap().push(audio.len());
+        self.inner.end_prob(audio)
+    }
+}
+
+fn counted(vad: Vec<f32>, turn: Vec<f32>, cfg: TurnConfig) -> (Ears, Arc<Mutex<Vec<usize>>>) {
+    let lens = Arc::new(Mutex::new(vec![]));
+    let e = Ears::new(
+        Box::new(ScriptedVad::new(vad)),
+        Box::new(CountingTurn {
+            inner: ScriptedTurn::new(turn),
+            lens: lens.clone(),
+        }),
+        cfg,
+        Tracer::noop(),
+    );
+    (e, lens)
+}
+
+#[test]
+fn unsure_look_is_checked_again_after_more_silence() {
+    // First look (224 ms of silence, frame 26): 0.7 is unsure. The second look
+    // comes once the silence reaches 200 + 160 = 360 ms: frame 31 ends at
+    // t(32), 384 ms after the last voiced frame. 0.95 is sure.
+    let (mut e, lens) = counted(
+        script(&[voiced(20), silent(1)]),
+        vec![0.7, 0.95],
+        second_look(1),
+    );
+    let got = feed(&mut e, 0, 80);
+    assert_eq!(
+        got,
+        vec![
+            (7, EarEvent::SpeechStart { t_ns: t(0) }),
+            (26, EarEvent::SpeechPause { t_ns: t(20) }),
+            (
+                31,
+                EarEvent::TurnEnd {
+                    t_ns: t(32),
+                    prob: 0.95,
+                    forced: false
+                }
+            ),
+        ]
+    );
+    // The second look sees the extra silence too: 5 more frames.
+    let lens = lens.lock().unwrap().clone();
+    assert_eq!(lens.len(), 2);
+    assert_eq!(lens[1] - lens[0], 5 * FRAME);
+}
+
+#[test]
+fn a_sure_first_look_still_ends_at_once() {
+    let (mut e, lens) = counted(script(&[voiced(20), silent(1)]), vec![0.95], second_look(1));
+    let got = feed(&mut e, 0, 80);
+    assert_eq!(
+        got.last(),
+        Some(&(
+            26,
+            EarEvent::TurnEnd {
+                t_ns: t(27),
+                prob: 0.95,
+                forced: false
+            }
+        ))
+    );
+    assert_eq!(lens.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn an_unsure_look_below_the_sure_threshold_does_not_end_the_turn() {
+    // 0.7 would end the turn at the old 0.5 threshold; here it is only unsure,
+    // and the second look (0.6) is unsure too, with no looks left: forced end.
+    let (mut e, lens) = counted(
+        script(&[voiced(20), silent(1)]),
+        vec![0.7, 0.6],
+        second_look(1),
+    );
+    let got = feed(&mut e, 0, 80);
+    assert_eq!(
+        events(&got),
+        vec![
+            EarEvent::SpeechStart { t_ns: t(0) },
+            EarEvent::SpeechPause { t_ns: t(20) },
+            EarEvent::TurnEnd {
+                t_ns: t(67),
+                prob: 0.6,
+                forced: true
+            },
+        ]
+    );
+    assert_eq!(lens.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn a_low_look_is_not_checked_again() {
+    // 0.3 is below the unsure band: no second look, the forced end decides.
+    let (mut e, lens) = counted(
+        script(&[voiced(20), silent(1)]),
+        vec![0.3, 0.95],
+        second_look(3),
+    );
+    let got = feed(&mut e, 0, 80);
+    assert_eq!(
+        got.last().map(|(_, ev)| ev.clone()),
+        Some(EarEvent::TurnEnd {
+            t_ns: t(67),
+            prob: 0.3,
+            forced: true
+        })
+    );
+    assert_eq!(lens.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn looks_repeat_while_unsure_up_to_the_limit() {
+    // Unsure, unsure, then sure on the second recheck: 360 ms and 520 ms of
+    // silence, frames 31 and 36.
+    let (mut e, lens) = counted(
+        script(&[voiced(20), silent(1)]),
+        vec![0.7, 0.8, 0.95],
+        second_look(2),
+    );
+    let got = feed(&mut e, 0, 80);
+    assert_eq!(
+        got.last(),
+        Some(&(
+            36,
+            EarEvent::TurnEnd {
+                t_ns: t(37),
+                prob: 0.95,
+                forced: false
+            }
+        ))
+    );
+    assert_eq!(lens.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn speech_before_the_second_look_cancels_it() {
+    // Voice comes back 3 frames after the pause, before the second look is due.
+    let (mut e, lens) = counted(
+        script(&[voiced(20), silent(9), voiced(10), silent(1)]),
+        vec![0.7, 0.2],
+        second_look(1),
+    );
+    let got = feed(&mut e, 0, 60);
+    assert_eq!(
+        events(&got)[..3],
+        [
+            EarEvent::SpeechStart { t_ns: t(0) },
+            EarEvent::SpeechPause { t_ns: t(20) },
+            EarEvent::SpeechResume { t_ns: t(29) },
+        ]
+    );
+    // One look at the first pause, one at the second (which is 0.2: no recheck).
+    assert_eq!(lens.lock().unwrap().len(), 2);
+    assert!(
+        !got.iter()
+            .any(|(_, ev)| matches!(ev, EarEvent::TurnEnd { forced: false, .. })),
+        "{got:?}"
+    );
+}
+
+#[test]
+fn the_recheck_budget_is_per_pause() {
+    // Unsure at both pauses, sure on the second pause's recheck.
+    let (mut e, lens) = counted(
+        script(&[voiced(20), silent(12), voiced(10), silent(1)]),
+        vec![0.7, 0.6, 0.7, 0.95],
+        second_look(1),
+    );
+    let got = feed(&mut e, 0, 80);
+    // first pause: looks at frames 26 and 31, resumes at 32; second pause:
+    // last voiced end t(42), looks at frames 48 and 53
+    assert_eq!(
+        got.last(),
+        Some(&(
+            53,
+            EarEvent::TurnEnd {
+                t_ns: t(54),
+                prob: 0.95,
+                forced: false
+            }
+        ))
+    );
+    assert_eq!(lens.lock().unwrap().len(), 4);
+}
+
+#[test]
+fn the_looks_are_traced() {
+    let (mut e, sink) = ears_with(
+        script(&[voiced(20), silent(1)]),
+        vec![0.7, 0.95],
+        second_look(1),
+    );
+    feed(&mut e, 0, 80);
+    let spans = sink.spans();
+    let end = spans
+        .iter()
+        .find(|s| s.name == names::VAD_SPEECH_END)
+        .expect("vad.speech_end");
+    // The first look's answer and how much silence it saw.
+    assert_eq!(end.attrs["prob"], json!(0.7_f32));
+    assert_eq!(end.attrs["silence_ms"], json!(224));
+    let turn = spans
+        .iter()
+        .find(|s| s.name == names::TURN_END)
+        .expect("turn.end");
+    // Every look of the deciding pause: [silence_ms, prob].
+    assert_eq!(
+        turn.attrs["looks"],
+        json!([[224, 0.7_f32], [384, 0.95_f32]])
+    );
+    assert_eq!(turn.attrs["silence_ms"], json!(384));
+}
+
+#[test]
+fn a_forced_end_traces_its_looks_and_silence() {
+    let (mut e, sink) = ears_with(
+        script(&[voiced(20), silent(1)]),
+        vec![0.1],
+        TurnConfig::default(),
+    );
+    feed(&mut e, 0, 80);
+    let turn = sink
+        .spans()
+        .into_iter()
+        .find(|s| s.name == names::TURN_END)
+        .expect("turn.end");
+    assert_eq!(turn.attrs["looks"], json!([[224, 0.1_f32]]));
+    assert_eq!(turn.attrs["silence_ms"], json!(1504));
+}

@@ -8,12 +8,16 @@
 //!   the agent is busy, also emit [`EarEvent::BargeIn`].
 //! - **Speech.** After `pause_ms` of unvoiced frames, go to Pause and emit
 //!   [`EarEvent::SpeechPause`] at the end of the last voiced frame. Then ask
-//!   the turn model about the last `max_turn_audio_s` of the utterance; if it
-//!   says the turn is complete, emit [`EarEvent::TurnEnd`] and go to Idle.
+//!   the turn model about the last `max_turn_audio_s` of the utterance (a
+//!   *look*). A sure look (`p >= turn_threshold`) emits [`EarEvent::TurnEnd`]
+//!   and goes to Idle.
 //! - **Pause.** A voiced frame goes back to Speech
-//!   ([`EarEvent::SpeechResume`]). Once the silence since the last voiced frame
-//!   reaches `max_silence_ms`, emit a forced [`EarEvent::TurnEnd`] and go to
-//!   Idle.
+//!   ([`EarEvent::SpeechResume`]). An unsure look (`recheck_threshold <= p <
+//!   turn_threshold`) is followed by a second look once `recheck_ms` more
+//!   silence has passed, at most `max_rechecks` times per pause; the second
+//!   look sees the new silence too. Once the silence since the last voiced
+//!   frame reaches `max_silence_ms`, emit a forced [`EarEvent::TurnEnd`] and go
+//!   to Idle.
 //!
 //! All times come from the chunks (`CLOCK_UPTIME_RAW` ns): a frame's time is
 //! the time of its first sample, its chunk's `t_ns` plus 62 500 ns per
@@ -23,6 +27,11 @@
 //! time of the deciding frame plus the measured (`std::time::Instant`) time the
 //! turn model took: the moment the decision was really available. Its attrs
 //! carry `audio_t_ns` (the event's time) and `infer_ms`.
+//!
+//! Every look is traced: the `vad.speech_end` mark carries the first look
+//! (`prob`, `silence_ms`), and the `turn.end` span carries every look of the
+//! deciding pause (`looks`: `[silence_ms, prob]` pairs) and the silence it
+//! ended at (`silence_ms`).
 //!
 //! Model failures are absorbed (a VAD error is silence, a turn-model error is
 //! p = 0) but counted: see [`Ears::vad_errors`] and [`Ears::turn_errors`].
@@ -81,6 +90,14 @@ pub struct TurnConfig {
     pub pause_ms: u32,
     /// The turn is complete when the turn model's probability is at least this.
     pub turn_threshold: f32,
+    /// A look whose probability is at least this but under `turn_threshold`
+    /// is unsure: the turn model looks again after `recheck_ms` more silence.
+    /// At or above `turn_threshold`, there are no second looks.
+    pub recheck_threshold: f32,
+    /// More silence before each second look.
+    pub recheck_ms: u32,
+    /// Second looks per pause, at most.
+    pub max_rechecks: u32,
     /// Silence after the last voiced frame that ends the turn regardless.
     pub max_silence_ms: u32,
     /// How much of the utterance (the most recent part) the turn model sees,
@@ -96,6 +113,9 @@ impl Default for TurnConfig {
             min_speech_ms: 250,
             pause_ms: 200,
             turn_threshold: 0.5,
+            recheck_threshold: 0.5,
+            recheck_ms: 0,
+            max_rechecks: 0,
             max_silence_ms: 1500,
             max_turn_audio_s: 8.0,
         }
@@ -152,6 +172,12 @@ pub struct Ears {
     audio_cap: usize,
     last_voiced_end: u64,
     last_prob: f32,
+    /// This pause's looks so far: (silence in ms, probability).
+    looks: Vec<(u64, f32)>,
+    /// The silence (ns) at which the turn model looks again, when unsure.
+    next_look_ns: Option<u64>,
+    /// Second looks taken in this pause.
+    rechecks: u32,
     /// Whether the turn model's latest call failed.
     last_model_error: bool,
     /// The time the previous chunk's samples ran to, for gap detection.
@@ -192,6 +218,9 @@ impl Ears {
             audio_cap,
             last_voiced_end: 0,
             last_prob: 0.0,
+            looks: Vec::new(),
+            next_look_ns: None,
+            rechecks: 0,
             last_model_error: false,
             expected_t_ns: None,
             samples_since_reset: 0,
@@ -307,7 +336,13 @@ impl Ears {
                 if voiced {
                     self.state = State::Speech;
                     self.last_voiced_end = end;
+                    self.next_look_ns = None;
                     events.push(EarEvent::SpeechResume { t_ns });
+                } else if self
+                    .next_look_ns
+                    .is_some_and(|due| self.silence(end) >= due)
+                {
+                    self.look(end, events);
                 } else {
                     self.check_max_silence(end, events);
                 }
@@ -385,18 +420,34 @@ impl Ears {
 
     fn pause(&mut self, end: u64, events: &mut Vec<EarEvent>) {
         self.state = State::Pause;
+        self.looks.clear();
+        self.rechecks = 0;
         let speech_end = self.last_voiced_end;
+        events.push(EarEvent::SpeechPause { t_ns: speech_end });
+        let (prob, infer) = self.ask_turn_model(end);
+        // The first look's answer goes on the speech end, so every pause's
+        // probability is in the trace, including pauses that resume.
         self.tracer.mark_at(
             names::VAD_SPEECH_END,
             speech_end,
             Some(self.utterance),
             None,
-            Value::Null,
+            json!({ "prob": prob, "silence_ms": self.silence(end) / 1_000_000 }),
         );
-        events.push(EarEvent::SpeechPause { t_ns: speech_end });
+        self.decide(end, prob, infer, events);
+    }
 
-        // A failed call means "not done" (p = 0): the max-silence end still
-        // applies. It is counted, and flagged on the turn.end span.
+    /// A second look, after more silence.
+    fn look(&mut self, end: u64, events: &mut Vec<EarEvent>) {
+        self.rechecks += 1;
+        let (prob, infer) = self.ask_turn_model(end);
+        self.decide(end, prob, infer, events);
+    }
+
+    /// Runs the turn model on the utterance so far and records the look. A
+    /// failed call means "not done" (p = 0): the max-silence end still
+    /// applies. It is counted, and flagged on the turn.end span.
+    fn ask_turn_model(&mut self, end: u64) -> (f32, Duration) {
         let started = Instant::now();
         let result = self.turn.end_prob(self.audio.make_contiguous());
         let infer = started.elapsed();
@@ -406,11 +457,22 @@ impl Ears {
         }
         let prob = result.unwrap_or(0.0);
         self.last_prob = prob;
+        self.looks.push((self.silence(end) / 1_000_000, prob));
+        (prob, infer)
+    }
+
+    /// Ends the turn on a sure look; schedules another look on an unsure one
+    /// while the pause has looks left; otherwise waits for `max_silence_ms`.
+    fn decide(&mut self, end: u64, prob: f32, infer: Duration, events: &mut Vec<EarEvent>) {
         if prob >= self.cfg.turn_threshold {
             self.end_turn(end, prob, false, infer, events);
-        } else {
-            self.check_max_silence(end, events);
+            return;
         }
+        let unsure = prob >= self.cfg.recheck_threshold;
+        self.next_look_ns =
+            (unsure && self.cfg.recheck_ms > 0 && self.rechecks < self.cfg.max_rechecks)
+                .then(|| self.silence(end) + ms_to_ns(self.cfg.recheck_ms));
+        self.check_max_silence(end, events);
     }
 
     fn check_max_silence(&mut self, end: u64, events: &mut Vec<EarEvent>) {
@@ -435,11 +497,15 @@ impl Ears {
         self.audio.clear();
         self.run_start = None;
         self.run_samples = 0;
+        self.next_look_ns = None;
+        let looks: Vec<Value> = self.looks.iter().map(|&(ms, p)| json!([ms, p])).collect();
         let mut attrs = json!({
             "prob": prob,
             "forced": forced,
             "infer_ms": infer.as_secs_f64() * 1e3,
             "audio_t_ns": t_ns,
+            "silence_ms": self.silence(t_ns) / 1_000_000,
+            "looks": looks,
         });
         if self.last_model_error {
             attrs["model_error"] = json!(true);
