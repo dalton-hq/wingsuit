@@ -33,7 +33,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, sleep_until};
 use tokio_util::sync::CancellationToken;
 use wingsuit_decide::{DecideError, DecideInput, QuickAnswers, Router, SpeechKind};
-use wingsuit_eyes::candidates::app_candidates;
+use wingsuit_eyes::candidates::{self, app_candidates};
 use wingsuit_hands::{Driver, DriverError, ElementRef};
 use wingsuit_llm::router::LlmRouter;
 use wingsuit_proto::messages::{
@@ -61,6 +61,7 @@ use crate::status::{AgentStatus, PilotStatus, TASK_HISTORY, TaskRecord};
 use crate::step::{
     Intent, MODELS_UP, StepOutcome, Stepped, glide_ms, replay_step, run_step_detailed,
 };
+use crate::teach::{self, TeachOutcome};
 use crate::ui::{MarkIds, UiOut, bar_acting, bar_idle, bar_listening, bar_thinking, bar_waiting};
 use crate::vision::Ocr;
 
@@ -78,6 +79,10 @@ const FOR_ME_MIN: f32 = 0.3;
 const CHATTER_MIN: f32 = 0.7;
 /// A quick `window` answer at or above this picks the window.
 const WINDOW_MIN: f32 = 0.6;
+/// A how-to question whose quick `kind` is `question` at or above this is taught, not acted on.
+const QUESTION_MIN: f32 = 0.6;
+/// While a lesson is up, this whole utterance switches it to acting.
+const JUST_DO_IT: &str = "just do it";
 /// A whole utterance made of one of these stops (or, after a barge-in, cancels) the agents.
 const STOP_WORDS: [&str; 5] = ["stop", "cancel", "wait", "no", "don't"];
 /// A whole utterance made of one of these resumes paused agents.
@@ -201,6 +206,7 @@ impl Pilot {
             shell: AtomicBool::new(true),
             llm,
             ocr,
+            teaching: Mutex::new(None),
         });
         let (internal_tx, internal_rx) = mpsc::unbounded_channel();
         let controller = Controller {
@@ -319,6 +325,8 @@ struct Shared {
     /// The current LLM router (`None`: no LLM paths).
     llm: Option<watch::Receiver<Arc<LlmRouter>>>,
     ocr: Option<Arc<dyn Ocr>>,
+    /// The window a lesson is shown in: the user's mouse-downs there go to it as `ShowMe`.
+    teaching: Mutex<Option<WindowRef>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -918,7 +926,17 @@ impl Controller {
         });
         // Rollback words are never tried as a command (a ⌘Z) mid-sentence.
         let undo = undo_scope(&key).is_some() || undo_scope(&text).is_some();
-        if !open || !stable || fired || probing || busy || undo || is_stop(&key) || is_resume(&key)
+        // A how-to question is shown, never acted on: nothing of it fires mid-sentence.
+        let teach = teach::is_how_to(&text) || is_just_do_it(&key);
+        if !open
+            || !stable
+            || fired
+            || probing
+            || busy
+            || undo
+            || teach
+            || is_stop(&key)
+            || is_resume(&key)
         {
             return;
         }
@@ -1023,7 +1041,7 @@ impl Controller {
         } else {
             self.shared.new_request(&text);
         }
-        if !is_stop(&text) && !is_resume(&text) {
+        if !is_stop(&text) && !is_resume(&text) && !self.just_do_it(&text) {
             self.ack(Some(u), &text);
         }
         self.request(Some(u), text, t_ns, Source::Typed, None);
@@ -1131,6 +1149,12 @@ impl Controller {
         if self.barged {
             self.resume();
         }
+        // "Just do it" while a lesson is up: the lesson acts on its own steps.
+        if self.just_do_it(&text) {
+            self.to_agent(AGENT, AgentInput::JustDoIt);
+            self.restore_bar();
+            return false;
+        }
         let Some(u) = utterance else { return false };
         self.spawn_turn(u, text, source, task);
         true
@@ -1236,9 +1260,18 @@ impl Controller {
         }
     }
 
+    /// "just do it" while a lesson is up.
+    fn just_do_it(&self, text: &str) -> bool {
+        is_just_do_it(text) && lock(&self.shared.teaching).is_some()
+    }
+
     /// The user's own mouse and keys. Takeover and lease pauses come with many agents (Task
-    /// 38); here they answer "Show me" and end the dictation an edit could change.
+    /// 38); here they answer "Show me", go to a lesson shown in that window, and end the
+    /// dictation an edit could change.
     fn activity(&mut self, win: WindowRef, kind: ActivityKind, x: f64, y: f64) {
+        if kind == ActivityKind::MouseDown && *lock(&self.shared.teaching) == Some(win) {
+            self.to_agent(AGENT, AgentInput::ShowMe { x, y });
+        }
         if kind == ActivityKind::MouseDown && self.show_me && self.shared.agent_win() == Some(win) {
             self.show_me = false;
             self.to_agent(AGENT, AgentInput::ShowMe { x, y });
@@ -1522,6 +1555,16 @@ impl Turn {
             self.undo(scope).await;
             return;
         }
+        // A how-to question about the current app is shown, not acted on (teach mode). Only
+        // the user's own requests are taught: an agent's task has no one to click.
+        let asked = if self.task.is_none() && teach::is_how_to(&self.text) {
+            match self.teach_or_quick().await {
+                Some(q) => q,
+                None => return,
+            }
+        } else {
+            None
+        };
         // 3. Segment and plan. Skip what already fired mid-sentence.
         let mut work = plan_work(&segment(&self.text));
         let fired = lock(&self.shared.fired).remove(&self.utterance);
@@ -1585,9 +1628,11 @@ impl Turn {
             }
         };
         // 4. In Always mode, were these words for us? Hold, Tap and typed input skip this: the
-        // hotkey (or the keyboard) is the signal. A question still runs as a command until
-        // teach mode (Task 37).
-        let quick = if self.gated {
+        // hotkey (or the keyboard) is the signal. A how-to question that was not taught has
+        // its answers already, and runs as a command.
+        let quick = if asked.is_some() {
+            asked
+        } else if self.gated {
             match quick(
                 &self.shared,
                 &self.cfg,
@@ -1780,6 +1825,159 @@ impl Turn {
             json!({"op": op, "error": e.to_string()}),
         );
         fallback
+    }
+
+    /// A how-to question: taught when the quick `kind` says question at 0.6 or more. `None`
+    /// when the turn is over (taught, stopped, or not for us in Always mode); otherwise the
+    /// quick answers, when there are any, for the normal path to go on with.
+    async fn teach_or_quick(&self) -> Option<Option<QuickAnswers>> {
+        let windows = match list_windows(&self.shared, self.cancel()).await {
+            Ok(w) => w,
+            Err(None) => return None,
+            // The normal path lists again and says what went wrong.
+            Err(Some(_)) => return Some(None),
+        };
+        let q = match quick(
+            &self.shared,
+            &self.cfg,
+            self.cancel(),
+            self.utterance,
+            &self.text,
+            &windows,
+        )
+        .await
+        {
+            Ok(q) => q,
+            Err(None) => return None,
+            Err(Some(_)) => return Some(None),
+        };
+        if self.gated && ignored(&q) {
+            self.ui.send(CoreMsg::Bar(rest_bar(&self.cfg)));
+            return None;
+        }
+        if q.kind != SpeechKind::Question || q.kind_conf < QUESTION_MIN {
+            return Some(Some(q));
+        }
+        lock(&self.shared.fired).remove(&self.utterance);
+        self.teach(&windows, &q).await;
+        None
+    }
+
+    /// Teach mode: the steps are drawn in the window the question is about and the user does
+    /// them. Nothing acts until "just do it"; the steps left then run as ordinary steps.
+    async fn teach(&self, windows: &[WindowInfo], q: &QuickAnswers) {
+        let spec = as_command(&self.text);
+        let win = match target_window(windows, &spec, Some(q), None, &self.cfg) {
+            Where::Win(w) => w,
+            // The window in front is on the blackout list: say so, never "which window?".
+            _ => match windows.iter().find(|w| w.on_screen && w.focused) {
+                Some(w) => w.clone(),
+                None => {
+                    self.ui
+                        .send(CoreMsg::Bar(bar_waiting(AGENT, copy::WHICH_WINDOW)));
+                    return;
+                }
+            },
+        };
+        self.shared.card(&win);
+        let line = self.shared.push_line(&self.text, StepStatus::Active);
+        self.ui.set_line(Some(line));
+        let failed = |out: StepOutcome| {
+            self.shared
+                .set_line(line, StepStatus::Failed, None, Some(AgentState::Waiting));
+            self.ui.set_line(None);
+            self.shared.push_outcome(None, &self.text, &out);
+        };
+        // Never looked at, never sent to a model.
+        if !self.cfg.blackout_list().allows(&win.bundle_id) {
+            let text = copy::cant_look(&win.app_name);
+            self.ui.send(CoreMsg::Bar(bar_waiting(AGENT, &text)));
+            failed(StepOutcome::Blocked(text));
+            return;
+        }
+        let snap = match snapshot(&self.shared, &self.ctx, win.win, self.utterance).await {
+            Ok(snap) => snap,
+            Err(e) => {
+                let text = e.to_string();
+                self.ui.send(CoreMsg::Bar(bar_waiting(AGENT, &text)));
+                failed(StepOutcome::Failed(text));
+                return;
+            }
+        };
+        let list = candidates::build(&snap, &self.text, None, self.cfg.max_pick);
+        let steps = tokio::select! {
+            biased;
+            () = self.cancel().cancelled() => return,
+            s = teach::plan_steps_with(
+                self.ctx.llm.as_deref(),
+                &self.text,
+                &list,
+                &self.cfg.instructions,
+            ) => s,
+        };
+        if steps.is_empty() {
+            let text = copy::NOTHING_TO_SHOW.to_string();
+            self.ui.send(CoreMsg::Bar(bar_waiting(AGENT, &text)));
+            failed(StepOutcome::Failed(text));
+            return;
+        }
+        *lock(&self.shared.teaching) = Some(win.win);
+        let out = teach::run(&self.ctx, &win, &steps).await;
+        *lock(&self.shared.teaching) = None;
+        match out {
+            TeachOutcome::Finished => {
+                self.shared.set_line(line, StepStatus::Done, None, None);
+                self.ui.set_line(None);
+                self.finish(None);
+            }
+            TeachOutcome::Cancelled => self.ui.set_line(None),
+            TeachOutcome::Blocked(text) => failed(StepOutcome::Blocked(text)),
+            TeachOutcome::JustDoIt(i) => {
+                self.shared.set_line(line, StepStatus::Done, None, None);
+                self.ui.set_line(None);
+                self.act_on(&win, &steps[i..]).await;
+            }
+        }
+    }
+
+    /// "Just do it": the lesson's steps left, as ordinary steps in its window, with every rule
+    /// a step has (commit classes, the cursor first, Stop).
+    async fn act_on(&self, win: &WindowInfo, rest: &[teach::TeachStep]) {
+        self.ctx.undo.lock().await.begin_task();
+        let n = rest.len();
+        let mut last = None;
+        for (i, step) in rest.iter().enumerate() {
+            if self.cancel().is_cancelled() {
+                return;
+            }
+            let windows = match list_windows(&self.shared, self.cancel()).await {
+                Ok(w) => w,
+                Err(None) => return,
+                Err(Some(e)) => {
+                    let out = StepOutcome::Failed(e.to_string());
+                    self.shared.push_outcome(None, &step.note, &out);
+                    last = Some(out);
+                    break;
+                }
+            };
+            let spec = TaskSpec {
+                text: step.note.clone(),
+                dictation: None,
+                app_hint: None,
+            };
+            let (out, _) = self
+                .task(&spec, i, n, &windows, None, Some(win), &mut None, None)
+                .await;
+            let go_on = matches!(
+                out,
+                StepOutcome::Done { .. } | StepOutcome::WouldDo { .. } | StepOutcome::Stuck { .. }
+            );
+            last = Some(out);
+            if !go_on {
+                break;
+            }
+        }
+        self.finish(last.as_ref());
     }
 
     /// Always mode: were these words for us? Ignored, uncertain or stopped is no. A picker
@@ -2791,6 +2989,10 @@ fn is_stop(text: &str) -> bool {
 
 fn is_resume(text: &str) -> bool {
     RESUME_WORDS.contains(&words(text).as_str())
+}
+
+fn is_just_do_it(text: &str) -> bool {
+    words(text) == JUST_DO_IT
 }
 
 /// Where the bar rests: listening in Always mode, a dot otherwise.

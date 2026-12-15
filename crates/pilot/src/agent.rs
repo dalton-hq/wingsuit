@@ -32,6 +32,8 @@ pub enum AgentInput {
     },
     Resume,
     Yes,
+    /// "Just do it": teach mode stops showing and the agent acts on the steps left.
+    JustDoIt,
 }
 
 /// How many inputs may queue for an agent before senders wait.

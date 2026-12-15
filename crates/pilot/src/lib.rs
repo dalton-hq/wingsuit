@@ -20,6 +20,7 @@ pub mod skills;
 pub mod spans;
 pub mod status;
 pub mod step;
+pub mod teach;
 pub mod ui;
 pub mod verify;
 pub mod vision;

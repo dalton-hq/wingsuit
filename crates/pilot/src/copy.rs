@@ -159,6 +159,27 @@ pub fn would_undo(label: &str) -> String {
     format!("Would undo: {label}")
 }
 
+/// Teach mode was asked about an app on the blackout list: it never looks.
+pub fn cant_look(app: &str) -> String {
+    format!("I can't look at {app}. It's on your Never look at list.")
+}
+
+/// A teach step's note when the Plan role gave none: "Click Export".
+pub fn teach_click(label: &str) -> String {
+    format!("Click {label}")
+}
+
+/// A teach step whose element did not show up after the user's last click.
+pub fn look_for(label: &str) -> String {
+    format!("Look for {label}")
+}
+
+/// Teach mode found nothing on screen to point at.
+pub const NOTHING_TO_SHOW: &str = "I can't find anything here to show you.";
+
+/// The highlight's caption when a lesson is over.
+pub const TEACH_DONE: &str = "Done";
+
 pub fn blackout(app: &str) -> String {
     format!("I don't look at {app}. It's on your Never look at list.")
 }
