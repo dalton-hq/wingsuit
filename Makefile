@@ -120,3 +120,13 @@ bench:
 	echo "wingsuit bench run --stt $$stt --decide"; \
 	$(CARGO) run --release -p wingsuit -- bench run --stt $$stt --decide
 	$(CARGO) run --release -p wingsuit -- bench report --last --html build/latency.html
+
+# The live evals: the quick questions against models.quick_endpoint, the span segmenter, then one
+# decide-only (dry run) pilot step per command in the real apps. Drives your apps: save and close
+# your own documents first (evals/README.md), and run `make setup-evals` once before. Results go
+# to evals/results/ (gitignored).
+.PHONY: eval
+eval: evals-ready
+	$(CARGO) run --release -p wingsuit -- eval quick
+	$(CARGO) run --release -p wingsuit -- eval spans
+	$(CARGO) run --release -p wingsuit -- eval commands --mode text

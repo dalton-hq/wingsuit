@@ -160,7 +160,7 @@ pub async fn bench_run(opts: BenchOpts) -> Result<String> {
             );
             let mut all = Vec::new();
             for f in &fixtures {
-                all.push(transcribe(&app, &f.wav).await?);
+                all.push(transcribe_file(&app, &f.wav, true).await?);
             }
             all
         }
@@ -316,12 +316,19 @@ async fn type_one(rt: &Runtime, text: &str, t_ns: u64) {
     }
 }
 
-/// Runs the app's file transcriber on `wav` and reads its JSONL.
-async fn transcribe(app: &Path, wav: &Path) -> Result<Vec<TranscriptLine>> {
-    let out = tokio::process::Command::new(app)
-        .arg("--transcribe-file")
-        .arg(wav)
-        .arg("--realtime")
+/// Runs the app's file transcriber (`Wingsuit --transcribe-file`) on `wav` and reads its
+/// JSONL. `realtime` paces it at recording speed.
+pub async fn transcribe_file(
+    app: &Path,
+    wav: &Path,
+    realtime: bool,
+) -> Result<Vec<TranscriptLine>> {
+    let mut cmd = tokio::process::Command::new(app);
+    cmd.arg("--transcribe-file").arg(wav);
+    if realtime {
+        cmd.arg("--realtime");
+    }
+    let out = cmd
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true)
         .output()
