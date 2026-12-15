@@ -12,6 +12,9 @@ use wingsuit_trace::Tracer;
 
 use crate::config::PilotConfig;
 use crate::gate::PauseGate;
+use crate::lease::LeaseTable;
+use crate::loopdet::LoopDetector;
+use crate::rollback::UndoLog;
 use crate::ui::{MarkIds, UiOut};
 
 /// What the user tells a running agent.
@@ -52,10 +55,18 @@ pub struct AgentCtx {
     /// Overlay mark ids. Share one counter between agents so ids never collide.
     pub ids: Arc<MarkIds>,
     pub inbox: Mutex<mpsc::Receiver<AgentInput>>,
+    /// Who holds which window. Pixels of a window are taken only while this agent holds it
+    /// (`capture_only_leased`).
+    pub leases: Arc<std::sync::Mutex<LeaseTable>>,
+    /// What this agent changed, for "undo that". Share it across contexts of one agent.
+    pub undo: Arc<Mutex<UndoLog>>,
+    /// The same action on the same screen, again and again: a loop.
+    pub loops: std::sync::Mutex<LoopDetector>,
 }
 
 impl AgentCtx {
-    /// A new agent with a fresh cancel token, pause gate, mark-id counter and driver session.
+    /// A new agent with a fresh cancel token, pause gate, mark-id counter, driver session, lease
+    /// table, undo log and loop detector.
     /// The fields are public: a controller that shares a gate, ids or a parent token across
     /// agents sets them after construction. Returns the sender for [`AgentInput`]s.
     pub fn new(
@@ -69,6 +80,7 @@ impl AgentCtx {
         let name = name.into();
         let seq = SESSIONS.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, rx) = mpsc::channel(INBOX);
+        let loop_limit = cfg.loop_limit;
         let ctx = Self {
             session: format!("agent-{name}-{seq}"),
             name,
@@ -81,6 +93,9 @@ impl AgentCtx {
             gate: PauseGate::new(),
             ids: Arc::new(MarkIds::default()),
             inbox: Mutex::new(rx),
+            leases: Arc::default(),
+            undo: Arc::default(),
+            loops: std::sync::Mutex::new(LoopDetector::new(loop_limit)),
         };
         (ctx, tx)
     }

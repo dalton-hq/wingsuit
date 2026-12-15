@@ -1,0 +1,603 @@
+//! Shared fixtures for the Task 35 tests (checks, stuck card, rollback, skills): a Mail-like
+//! window, a picker scripted by the words it is asked about, a driver whose clicks report what
+//! a real AXPress reports (`unverifiable`), and step and pilot harnesses.
+//!
+//! Every test runs on paused tokio time and touches no real app, mic or network.
+
+#![allow(dead_code)]
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use tokio::sync::mpsc;
+use wingsuit_decide::{
+    Answer, DecideError, FakeDecider, Question, Router, SystemOneRequest, SystemOneResponse,
+};
+use wingsuit_hands::fake::{DriverCall, FakeDriver};
+use wingsuit_hands::{ActionOutcome, Driver, DriverError, Effect, ElementRef};
+use wingsuit_pilot::agent::{AgentCtx, AgentInput};
+use wingsuit_pilot::config::PilotConfig;
+use wingsuit_pilot::events::PilotEvent;
+use wingsuit_pilot::pilot::{Pilot, PilotDeps, PilotHandle};
+use wingsuit_pilot::skills::SkillStore;
+use wingsuit_pilot::status::PilotStatus;
+use wingsuit_pilot::ui::{RecordingUi, UiOut};
+use wingsuit_proto::clock::now_ns;
+use wingsuit_proto::messages::{BarState, CoreMsg, Mark};
+use wingsuit_proto::screen::{Element, Rect, WindowInfo, WindowRef, WindowSnapshot};
+use wingsuit_trace::{MemorySink, Span, Tracer};
+
+// ---------------------------------------------------------------- fixture
+
+pub fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+pub fn el(idx: u32, role: &str, label: &str, frame: Rect) -> Element {
+    Element {
+        idx,
+        token: format!("m:{idx}"),
+        role: role.into(),
+        label: label.into(),
+        value: None,
+        frame,
+        enabled: true,
+        focused: false,
+        path: format!("0/{idx}"),
+    }
+}
+
+pub fn r(x: f64, y: f64) -> Rect {
+    Rect {
+        x,
+        y,
+        w: 80.0,
+        h: 24.0,
+    }
+}
+
+pub const MAIL: WindowRef = WindowRef {
+    pid: 1,
+    window_id: 2,
+};
+
+pub const VAULT: WindowRef = WindowRef {
+    pid: 7,
+    window_id: 70,
+};
+
+pub fn info(win: WindowRef, app: &str, bundle: &str, title: &str, focused: bool) -> WindowInfo {
+    WindowInfo {
+        win,
+        app_name: app.into(),
+        bundle_id: bundle.into(),
+        title: title.into(),
+        frame: Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 800.0,
+            h: 600.0,
+        },
+        on_screen: true,
+        focused,
+    }
+}
+
+/// A compose window: Save, Send, Reply and Flag buttons, a Subject field and a Body area.
+pub fn mail() -> WindowSnapshot {
+    let mut subject = el(4, "AXTextField", "Subject", r(20.0, 80.0));
+    subject.value = Some("Lunch".into());
+    let mut body = el(
+        5,
+        "AXTextArea",
+        "Body",
+        Rect {
+            x: 20.0,
+            y: 200.0,
+            w: 600.0,
+            h: 200.0,
+        },
+    );
+    body.value = Some("Hi Dana, ".into());
+    body.focused = true;
+    WindowSnapshot {
+        info: info(MAIL, "Mail", "com.apple.mail", "Re: Thursday", true),
+        elements: vec![
+            el(0, "AXButton", "Save", r(100.0, 20.0)),
+            el(1, "AXButton", "Send", r(200.0, 20.0)),
+            el(2, "AXButton", "Reply", r(300.0, 20.0)),
+            el(3, "AXButton", "Flag", r(400.0, 20.0)),
+            subject,
+            body,
+        ],
+        t_ns: 1,
+    }
+}
+
+/// A password manager on the default blackout list.
+pub fn vault() -> WindowSnapshot {
+    WindowSnapshot {
+        info: info(
+            VAULT,
+            "1Password",
+            "com.1password.1password",
+            "Vault",
+            false,
+        ),
+        elements: vec![el(0, "AXButton", "Copy password", r(10.0, 10.0))],
+        t_ns: 1,
+    }
+}
+
+pub fn element(label: &str) -> Element {
+    mail()
+        .elements
+        .into_iter()
+        .find(|e| e.label == label)
+        .unwrap()
+}
+
+pub fn token_of(label: &str) -> String {
+    element(label).token
+}
+
+pub fn frame_of(label: &str) -> Rect {
+    element(label).frame
+}
+
+pub fn mail_win() -> WindowInfo {
+    mail().info
+}
+
+// ---------------------------------------------------------------- scripted picker
+
+/// One rule of the scripted picker: when the request's state holds `said`, pick the element
+/// labelled `label` with `action`.
+#[derive(Clone, Copy)]
+pub struct Rule {
+    pub said: &'static str,
+    pub label: &'static str,
+    pub action: &'static str,
+}
+
+pub fn rule(said: &'static str, label: &'static str, action: &'static str) -> Rule {
+    Rule {
+        said,
+        label,
+        action,
+    }
+}
+
+fn choice(criteria: &wingsuit_decide::wire::Criteria, best: &str, p: f32) -> Answer {
+    let rest = if criteria.len() > 1 {
+        (1.0 - p) / (criteria.len() - 1) as f32
+    } else {
+        0.0
+    };
+    Answer::Choice {
+        best: best.to_string(),
+        probs: criteria
+            .keys()
+            .map(|k| (k.clone(), if k == best { p } else { rest.min(p - 0.01) }))
+            .collect(),
+    }
+}
+
+fn respond(rules: &[Rule], req: &SystemOneRequest) -> Result<SystemOneResponse, DecideError> {
+    let rule = rules
+        .iter()
+        .find(|r| req.state.contains(r.said))
+        .or(rules.first())
+        .copied();
+    let mut answers = BTreeMap::new();
+    for (id, q) in &req.questions {
+        let a = match (id.as_str(), q) {
+            ("element", Question::Choice { criteria, .. }) => {
+                let best = rule
+                    .and_then(|r| {
+                        criteria
+                            .iter()
+                            .find(|(_, line)| line.contains(&format!("\"{}\"", r.label)))
+                            .map(|(k, _)| k.clone())
+                    })
+                    .unwrap_or_else(|| criteria.keys().next().unwrap().clone());
+                choice(criteria, &best, 0.9)
+            }
+            ("action", Question::Choice { criteria, .. }) => {
+                choice(criteria, rule.map_or("click", |r| r.action), 0.95)
+            }
+            ("kind", Question::Choice { criteria, .. }) => choice(criteria, "command", 0.9),
+            (_, Question::Choice { criteria, .. }) => {
+                choice(criteria, &criteria.keys().next().unwrap().clone(), 0.9)
+            }
+            ("for_me", Question::Noul { .. }) => Answer::Noul { yes: 0.9 },
+            (_, Question::Noul { .. }) => Answer::Noul { yes: 0.1 },
+            (_, Question::Score { criteria, .. }) => Answer::Score {
+                best: 1,
+                probs: (0..criteria.len())
+                    .map(|i| if i == 1 { 0.8 } else { 0.05 })
+                    .collect(),
+            },
+        };
+        answers.insert(id.clone(), a);
+    }
+    Ok(SystemOneResponse {
+        answers,
+        server_ms: None,
+    })
+}
+
+pub fn picker(rules: &[Rule]) -> FakeDecider {
+    let rules = rules.to_vec();
+    FakeDecider::new(move |req| respond(&rules, req))
+}
+
+/// Pick requests (bundles with an `element` question) the picker got.
+pub fn picks(decider: &FakeDecider) -> usize {
+    decider
+        .requests()
+        .iter()
+        .filter(|r| r.questions.contains_key("element"))
+        .count()
+}
+
+// ---------------------------------------------------------------- a driver like the real one
+
+/// Delegates to a [`FakeDriver`], but its clicks report `unverifiable`, as a real AXPress does
+/// (`cua-driver-mcp.md` §5): only the check after the click can tell whether it worked.
+pub struct AxPress(pub Arc<FakeDriver>);
+
+#[async_trait]
+impl Driver for AxPress {
+    async fn list_windows(&self) -> Result<Vec<WindowInfo>, DriverError> {
+        self.0.list_windows().await
+    }
+    async fn list_apps(&self) -> Result<Vec<String>, DriverError> {
+        self.0.list_apps().await
+    }
+    async fn snapshot(&self, session: &str, win: WindowRef) -> Result<WindowSnapshot, DriverError> {
+        self.0.snapshot(session, win).await
+    }
+    async fn click(
+        &self,
+        session: &str,
+        target: &ElementRef,
+    ) -> Result<ActionOutcome, DriverError> {
+        let mut o = self.0.click(session, target).await?;
+        o.effect = Effect::Unverifiable;
+        Ok(o)
+    }
+    async fn click_point(
+        &self,
+        session: &str,
+        win: WindowRef,
+        x: f64,
+        y: f64,
+    ) -> Result<ActionOutcome, DriverError> {
+        self.0.click_point(session, win, x, y).await
+    }
+    async fn type_text(
+        &self,
+        session: &str,
+        target: &ElementRef,
+        text: &str,
+    ) -> Result<ActionOutcome, DriverError> {
+        self.0.type_text(session, target, text).await
+    }
+    async fn press_keys(
+        &self,
+        session: &str,
+        win: WindowRef,
+        keys: &str,
+    ) -> Result<ActionOutcome, DriverError> {
+        self.0.press_keys(session, win, keys).await
+    }
+    async fn scroll(
+        &self,
+        session: &str,
+        target: &ElementRef,
+        dy: i32,
+    ) -> Result<ActionOutcome, DriverError> {
+        self.0.scroll(session, target, dy).await
+    }
+    async fn set_value(
+        &self,
+        session: &str,
+        target: &ElementRef,
+        value: &str,
+    ) -> Result<ActionOutcome, DriverError> {
+        self.0.set_value(session, target, value).await
+    }
+    async fn open_app(&self, session: &str, app: &str) -> Result<WindowInfo, DriverError> {
+        self.0.open_app(session, app).await
+    }
+    async fn capture_png(&self, session: &str, win: WindowRef) -> Result<Vec<u8>, DriverError> {
+        self.0.capture_png(session, win).await
+    }
+    async fn end_session(&self, session: &str) -> Result<(), DriverError> {
+        self.0.end_session(session).await
+    }
+}
+
+pub fn mail_driver() -> Arc<FakeDriver> {
+    let d = Arc::new(FakeDriver::default());
+    d.add_window(mail());
+    d.add_window(vault());
+    d
+}
+
+// ---------------------------------------------------------------- recorded calls
+
+pub fn clicks(d: &FakeDriver) -> Vec<String> {
+    d.calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::Click { target, .. } => Some(target.token),
+            _ => None,
+        })
+        .collect()
+}
+
+pub fn captures(d: &FakeDriver) -> usize {
+    d.calls()
+        .iter()
+        .filter(|c| matches!(c, DriverCall::CapturePng { .. }))
+        .count()
+}
+
+pub fn set_values(d: &FakeDriver) -> Vec<(String, String)> {
+    d.calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::SetValue { target, value, .. } => Some((target.token, value)),
+            _ => None,
+        })
+        .collect()
+}
+
+pub fn typed(d: &FakeDriver) -> Vec<(String, String)> {
+    d.calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::TypeText { target, text, .. } => Some((target.token, text)),
+            _ => None,
+        })
+        .collect()
+}
+
+pub fn pressed(d: &FakeDriver) -> Vec<String> {
+    d.calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::PressKeys { keys, .. } => Some(keys),
+            _ => None,
+        })
+        .collect()
+}
+
+pub fn snapshots_of(d: &FakeDriver, win: WindowRef) -> usize {
+    d.calls()
+        .iter()
+        .filter(|c| matches!(c, DriverCall::Snapshot { win: w, .. } if *w == win))
+        .count()
+}
+
+pub fn value_of(d: &FakeDriver, label: &str) -> Option<String> {
+    d.snapshot_of(MAIL)
+        .unwrap()
+        .elements
+        .into_iter()
+        .find(|e| e.label == label)
+        .and_then(|e| e.value)
+}
+
+// ---------------------------------------------------------------- ui
+
+/// Records everything, and how many driver actions (clicks and set_values) had happened when
+/// each ghost cursor was drawn.
+pub struct OrderUi {
+    pub rec: RecordingUi,
+    pub driver: Arc<FakeDriver>,
+    pub actions_at_cursor: Mutex<Vec<usize>>,
+}
+
+impl UiOut for OrderUi {
+    fn send(&self, msg: CoreMsg) {
+        if let CoreMsg::OverlayDraw {
+            mark: Mark::GhostCursor { .. },
+            ..
+        } = &msg
+        {
+            let n = clicks(&self.driver).len() + set_values(&self.driver).len();
+            self.actions_at_cursor.lock().unwrap().push(n);
+        }
+        self.rec.send(msg);
+    }
+}
+
+pub fn stucks(ui: &OrderUi) -> Vec<Mark> {
+    ui.rec
+        .marks()
+        .into_iter()
+        .filter(|m| matches!(m, Mark::Stuck { .. }))
+        .collect()
+}
+
+pub fn confirms(ui: &OrderUi) -> usize {
+    ui.rec
+        .marks()
+        .iter()
+        .filter(|m| matches!(m, Mark::Confirm { .. }))
+        .count()
+}
+
+pub fn cursors(ui: &OrderUi) -> Vec<Mark> {
+    ui.rec
+        .marks()
+        .into_iter()
+        .filter(|m| matches!(m, Mark::GhostCursor { .. }))
+        .collect()
+}
+
+pub fn bars(ui: &OrderUi) -> Vec<BarState> {
+    ui.rec.bars()
+}
+
+// ---------------------------------------------------------------- step harness
+
+pub struct S {
+    pub fake: Arc<FakeDriver>,
+    pub decider: Arc<FakeDecider>,
+    pub ui: Arc<OrderUi>,
+    pub sink: Arc<MemorySink>,
+    pub ctx: Arc<AgentCtx>,
+    pub tx: mpsc::Sender<AgentInput>,
+}
+
+/// A step harness. With `axpress`, clicks report `unverifiable` like a real AXPress.
+pub fn step_harness(
+    fake: Arc<FakeDriver>,
+    axpress: bool,
+    decider: FakeDecider,
+    cfg: PilotConfig,
+) -> S {
+    let decider = Arc::new(decider);
+    let sink = Arc::new(MemorySink::new());
+    let tracer = Tracer::new("test", sink.clone());
+    let router = Arc::new(Router::new(
+        decider.clone(),
+        decider.clone(),
+        tracer.clone(),
+    ));
+    let ui = Arc::new(OrderUi {
+        rec: RecordingUi::default(),
+        driver: fake.clone(),
+        actions_at_cursor: Mutex::new(Vec::new()),
+    });
+    let driver: Arc<dyn Driver> = if axpress {
+        Arc::new(AxPress(fake.clone()))
+    } else {
+        fake.clone()
+    };
+    let (ctx, tx) = AgentCtx::new(
+        "A",
+        driver,
+        router,
+        ui.clone() as Arc<dyn UiOut>,
+        tracer,
+        Arc::new(cfg),
+    );
+    S {
+        fake,
+        decider,
+        ui,
+        sink,
+        ctx: Arc::new(ctx),
+        tx,
+    }
+}
+
+pub fn marks_named(sink: &MemorySink, name: &str) -> Vec<Span> {
+    sink.spans()
+        .into_iter()
+        .filter(|s| s.name == name)
+        .collect()
+}
+
+/// Polls (in paused time) until `cond` holds.
+pub async fn until(cond: impl Fn() -> bool) {
+    for _ in 0..20_000 {
+        if cond() {
+            return;
+        }
+        tokio::time::sleep(ms(1)).await;
+    }
+    panic!("condition never held");
+}
+
+// ---------------------------------------------------------------- pilot harness
+
+pub struct P {
+    pub fake: Arc<FakeDriver>,
+    pub decider: Arc<FakeDecider>,
+    pub ui: Arc<OrderUi>,
+    pub sink: Arc<MemorySink>,
+    pub pilot: PilotHandle,
+    pub skills: Option<Arc<SkillStore>>,
+}
+
+pub fn pilot_harness(
+    fake: Arc<FakeDriver>,
+    axpress: bool,
+    decider: FakeDecider,
+    cfg: PilotConfig,
+    skills: Option<Arc<SkillStore>>,
+) -> P {
+    let decider = Arc::new(decider);
+    let sink = Arc::new(MemorySink::new());
+    let tracer = Tracer::new("test", sink.clone());
+    let router = Arc::new(Router::new(
+        decider.clone(),
+        decider.clone(),
+        tracer.clone(),
+    ));
+    let ui = Arc::new(OrderUi {
+        rec: RecordingUi::default(),
+        driver: fake.clone(),
+        actions_at_cursor: Mutex::new(Vec::new()),
+    });
+    let driver: Arc<dyn Driver> = if axpress {
+        Arc::new(AxPress(fake.clone()))
+    } else {
+        fake.clone()
+    };
+    let pilot = Pilot::spawn(PilotDeps {
+        driver,
+        router,
+        ui: ui.clone() as Arc<dyn UiOut>,
+        tracer,
+        cfg: Arc::new(cfg),
+        llm: None,
+        skills: skills.clone(),
+    });
+    P {
+        fake,
+        decider,
+        ui,
+        sink,
+        pilot,
+        skills,
+    }
+}
+
+pub async fn send(p: &P, ev: PilotEvent) {
+    p.pilot.tx.send(ev).await.unwrap();
+}
+
+pub async fn type_in(p: &P, text: &str) {
+    send(
+        p,
+        PilotEvent::Typed {
+            text: text.into(),
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+}
+
+pub async fn idle(p: &P) {
+    assert!(
+        p.pilot.idle(Duration::from_secs(60)).await,
+        "the pilot never went idle"
+    );
+}
+
+pub fn status(p: &P) -> PilotStatus {
+    p.pilot.status.borrow().clone()
+}
+
+pub fn store(dir: &tempfile::TempDir) -> Arc<SkillStore> {
+    Arc::new(SkillStore::open(&dir.path().join("skills.db")).unwrap())
+}

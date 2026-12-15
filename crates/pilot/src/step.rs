@@ -17,6 +17,15 @@
 //! nothing new starts after a stop. After a stale element, only a Safe action may follow the
 //! element into a re-read; a state change or a risky (confirmed) action asks again.
 //!
+//! After the action, the check (`verify`): did the window change the way the action should
+//! change it? A click or a typed text that shows nothing is tried once more as a fresh
+//! background step (snapshot → decide → commit → show → act → check), never in the
+//! foreground. A second failed check, or the same action meeting the same screen for the third
+//! time (`LoopDetector`), puts up the Stuck card instead: "Show me" or "Skip".
+//!
+//! A step can also replay a recorded skill step: the element is found by (role, label, path)
+//! with no model call, and everything after that is the same pipeline, commit rules and all.
+//!
 //! Nothing here activates an app or moves the user's cursor: the ghost cursor is an overlay mark.
 
 use std::collections::BTreeMap;
@@ -30,10 +39,9 @@ use serde_json::json;
 use tokio::time::{Instant, sleep};
 use wingsuit_decide::{DecideError, DecideInput};
 use wingsuit_eyes::candidates::{self, CandidateList};
-use wingsuit_eyes::diff::diff;
 use wingsuit_eyes::roles::short_role;
 use wingsuit_eyes::text::words;
-use wingsuit_hands::{DriverError, ElementRef};
+use wingsuit_hands::{DriverError, Effect, ElementRef};
 use wingsuit_proto::clock::now_ns;
 use wingsuit_proto::messages::{AgentState, Badge, CoreMsg, Mark};
 use wingsuit_proto::screen::{ActionKind, Element, Rect, WindowInfo, WindowRef, WindowSnapshot};
@@ -43,8 +51,12 @@ use crate::agent::{AgentCtx, AgentInput};
 use crate::commit::{self, ActionClass, Phase, Verdict};
 use crate::confirm::{ConfirmOutcome, countdown};
 use crate::copy;
+use crate::loopdet::LoopVerdict;
 use crate::risk::{self, RiskCategory};
+use crate::rollback::{UndoEntry, UndoKind};
+use crate::skills::{Selector, SkillStep, fingerprint};
 use crate::ui::{bar_confirm, bar_idle, bar_waiting};
+use crate::verify;
 
 /// What one step is asked to do.
 #[derive(Debug, Clone, PartialEq)]
@@ -93,6 +105,11 @@ pub enum StepOutcome {
     /// Only a foreground "borrow the screen" could do it; the text is on the bar.
     NeedsForeground(String),
     Failed(String),
+    /// The step could not get it done and showed the Stuck card. `skipped` is false when the
+    /// user showed the element instead (their own click did it).
+    Stuck {
+        skipped: bool,
+    },
 }
 
 impl StepOutcome {
@@ -108,6 +125,7 @@ impl StepOutcome {
             StepOutcome::Blocked(_) => "blocked",
             StepOutcome::NeedsForeground(_) => "needs_foreground",
             StepOutcome::Failed(_) => "failed",
+            StepOutcome::Stuck { .. } => "stuck",
         }
     }
 }
@@ -145,6 +163,12 @@ const MODELS_UP: &str = "Run wingsuit models up.";
 const APP_ROLE: &str = "app";
 /// Labels in the decide state are cut to this many characters.
 const MAX_STATE_LABEL: usize = 60;
+/// Traced when the user shows the element the step could not find: the answer.
+pub const SHOW_ME: &str = "stuck.show_me";
+/// Traced when the Stuck card goes up.
+const STUCK_SHOWN: &str = "stuck.shown";
+/// Failed checks before the Stuck card: the first try and one retry.
+const MAX_TRIES: u8 = 2;
 
 /// Runs one step in `win` for `intent`. See the module docs for the order and the commit point.
 pub async fn run_step(ctx: &AgentCtx, win: &WindowInfo, intent: &Intent) -> StepOutcome {
@@ -158,6 +182,14 @@ pub(crate) struct Stepped {
     pub role: Option<String>,
     /// The window `open_app` returned, when the step opened an app.
     pub opened: Option<WindowInfo>,
+    /// The element the action landed on, to find it again (`None` for apps).
+    pub sel: Option<Selector>,
+    /// The action landed on the first try and its check passed.
+    pub verified: bool,
+    /// The fingerprint of the window the step started in.
+    pub fingerprint: Option<u64>,
+    /// The action that landed was a replayed skill step.
+    pub replayed: bool,
 }
 
 /// [`run_step`], with the landed element's role and the opened app's window.
@@ -166,13 +198,115 @@ pub(crate) async fn run_step_detailed(
     win: &WindowInfo,
     intent: &Intent,
 ) -> Stepped {
-    let mut row = None;
-    let mut landed = Landed::default();
-    let out = step(ctx, win, intent, &mut row, &mut landed).await;
+    ctx.undo.lock().await.begin_step();
+    run(ctx, win, intent, None).await
+}
+
+/// Runs a recorded skill step: the element is found by its selector in a fresh snapshot and
+/// the decider is never called. When the element is not there, or the check after the action
+/// fails, the step goes on as a normal step from there (`Stepped::replayed` is then false).
+pub(crate) async fn replay_step(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    intent: &Intent,
+    skill: &SkillStep,
+) -> Stepped {
+    ctx.undo.lock().await.begin_step();
+    run(ctx, win, intent, Some(skill)).await
+}
+
+/// Why an attempt stopped before acting, beyond its outcome.
+enum Halt {
+    /// A replayed step's element is not in the window: nothing was shown or done.
+    Mismatch,
+    /// The same action met the same screen once too often.
+    Looped,
+}
+
+/// What an attempt did, filled in as it goes.
+#[derive(Default)]
+struct Landed {
+    role: Option<String>,
+    opened: Option<WindowInfo>,
+    sel: Option<Selector>,
+    /// Whether the check passed. `None` when there was nothing to check, or it could not tell.
+    passed: Option<bool>,
+    /// A failed check is worth a retry: a click or typed text on an element.
+    retry: bool,
+    /// The fingerprint of the window the attempt looked at first.
+    fingerprint: Option<u64>,
+    halt: Option<Halt>,
+    /// The label and frame of what the attempt aimed at, for the Stuck card.
+    aimed: Option<(String, Option<Rect>)>,
+    /// The window as the attempt saw it before acting.
+    before: Option<WindowSnapshot>,
+}
+
+/// The step: attempts, the one retry after a failed check, loops and the Stuck card.
+async fn run(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    intent: &Intent,
+    mut skill: Option<&SkillStep>,
+) -> Stepped {
+    let mut failed = 0u8;
+    let mut first_fp = None;
+    loop {
+        let mut row = None;
+        let mut landed = Landed::default();
+        let out = attempt(ctx, win, intent, skill, &mut row, &mut landed).await;
+        first_fp = first_fp.or(landed.fingerprint);
+        let replayed = skill.is_some();
+        let stuck_now = match landed.halt {
+            Some(Halt::Mismatch) => {
+                // The skill no longer fits: the normal loop takes over from this step.
+                skill = None;
+                continue;
+            }
+            Some(Halt::Looped) => true,
+            None if matches!(out, StepOutcome::Done { .. })
+                && landed.retry
+                && landed.passed == Some(false) =>
+            {
+                failed += 1;
+                // A retry is a fresh, normal background step.
+                skill = None;
+                if failed < MAX_TRIES {
+                    log_row(ctx, intent, row, &out).await;
+                    continue;
+                }
+                true
+            }
+            None => false,
+        };
+        let out = if stuck_now {
+            stuck(ctx, win, intent, &landed, &mut row).await
+        } else {
+            out
+        };
+        log_row(ctx, intent, row, &out).await;
+        let verified = !stuck_now
+            && failed == 0
+            && matches!(out, StepOutcome::Done { .. })
+            && landed.passed == Some(true);
+        return Stepped {
+            out,
+            role: landed.role,
+            opened: landed.opened,
+            sel: landed.sel,
+            verified,
+            fingerprint: first_fp,
+            replayed,
+        };
+    }
+}
+
+/// Appends the attempt's row to the opt-in training log, if any.
+async fn log_row(ctx: &AgentCtx, intent: &Intent, row: Option<Row>, out: &StepOutcome) {
     if let (Some(path), Some(row)) = (&ctx.cfg.training_log, row) {
         // The opt-in training log never fails a step, but a failed write is traced (without
         // the row) so a user who opted in can see why nothing is collected.
-        if let Err(e) = append_row(path, &row.finish(&out)).await {
+        if let Err(e) = append_row(path, &row.finish(out)).await {
             ctx.tracer.mark(
                 TRAINING_LOG_ERROR,
                 Some(intent.utterance),
@@ -181,18 +315,6 @@ pub(crate) async fn run_step_detailed(
             );
         }
     }
-    Stepped {
-        out,
-        role: landed.role,
-        opened: landed.opened,
-    }
-}
-
-/// What landed, filled in once the action is done.
-#[derive(Default)]
-struct Landed {
-    role: Option<String>,
-    opened: Option<WindowInfo>,
 }
 
 /// How long the ghost cursor glides before the action: the cursor speed, or a brief flash.
@@ -203,10 +325,12 @@ pub(crate) fn glide_ms(cursor_speed_ms: u32) -> u64 {
     }
 }
 
-async fn step(
+/// One try at the step. See the module docs for the order and the commit point.
+async fn attempt(
     ctx: &AgentCtx,
     win: &WindowInfo,
     intent: &Intent,
+    skill: Option<&SkillStep>,
     row: &mut Option<Row>,
     landed: &mut Landed,
 ) -> StepOutcome {
@@ -227,33 +351,48 @@ async fn step(
         return StepOutcome::Blocked(text);
     }
 
-    // 3. Snapshot and list (or the app list, for "open X").
-    let mut seen = match observe(ctx, win, intent).await {
+    // 3. Snapshot and list (or the app list, for "open X"; a skill step is always in the
+    // window).
+    let mut seen = match observe(ctx, win, intent, skill.is_none()).await {
         Ok(seen) => seen,
         Err(e) => return StepOutcome::Failed(e.to_string()),
     };
+    landed.fingerprint = seen.snapshot().map(fingerprint);
 
-    // 4. Decide.
-    let (pick, risk_score) = match decide(ctx, win, intent, &seen).await {
-        Ok(d) => d,
-        Err(out) => return out,
-    };
-    let action = match seen {
-        Seen::Apps(_) => ActionKind::Open,
-        // "Open" aimed at something in the window ("open the attachment") clicks it; only the
-        // app path launches apps.
-        Seen::Window { .. } => match screen_action(pick.action) {
-            ActionKind::Open => ActionKind::Click,
-            a => a,
+    // 4. Decide, or take the skill's element.
+    let (action, mut n, mut conf, risk_score, mut chosen) = match skill {
+        None => {
+            let (pick, risk_score) = match decide(ctx, win, intent, &seen).await {
+                Ok(d) => d,
+                Err(out) => return out,
+            };
+            let action = match seen {
+                Seen::Apps(_) => ActionKind::Open,
+                // "Open" aimed at something in the window ("open the attachment") clicks it;
+                // only the app path launches apps.
+                Seen::Window { .. } => match screen_action(pick.action) {
+                    ActionKind::Open => ActionKind::Click,
+                    a => a,
+                },
+            };
+            // On the app path the action is fixed by the words, so only the element answer
+            // counts.
+            let conf = match seen {
+                Seen::Apps(_) => pick.element_conf,
+                Seen::Window { .. } => pick.element_conf.min(pick.action_conf),
+            };
+            *row = Some(Row::new(intent, &seen, pick.element_n, conf, action));
+            (action, pick.element_n, conf, risk_score, None)
+        }
+        Some(skill) => match replay_target(&seen, intent, skill) {
+            // No model gave a risk score: the rule floor alone decides what is risky.
+            Some(target) => (skill.action, Some(target.n), 1.0, 0, Some(target)),
+            None => {
+                landed.halt = Some(Halt::Mismatch);
+                return StepOutcome::Deferred;
+            }
         },
     };
-    let mut n = pick.element_n;
-    // On the app path the action is fixed by the words, so only the element answer counts.
-    let mut conf = match seen {
-        Seen::Apps(_) => pick.element_conf,
-        Seen::Window { .. } => pick.element_conf.min(pick.action_conf),
-    };
-    *row = Some(Row::new(intent, &seen, n, conf, action));
 
     let t = ctx.cfg.thresholds;
     let mut asked = false;
@@ -261,7 +400,7 @@ async fn step(
     let mut stale = 0u8;
     loop {
         // 5. Ask when there is no element, or the pick is unsure.
-        let mut target = n.and_then(|n| seen.target(n));
+        let mut target = chosen.take().or_else(|| n.and_then(|n| seen.target(n)));
         if target.is_none() || conf < t.ask || must_ask {
             match ask(ctx, win, intent, &seen).await {
                 Answer::Chose(a) => {
@@ -321,6 +460,22 @@ async fn step(
             };
         }
 
+        // The same action against the same screen, again: stop before it lands once more.
+        if let Some(snap) = seen.snapshot() {
+            let key = format!("{}:{}:{}", action_verb(action), target.role, target.label);
+            let verdict = ctx
+                .loops
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .observe(snap.digest(), &key);
+            if let LoopVerdict::Loop { .. } = verdict {
+                landed.halt = Some(Halt::Looped);
+                landed.aimed = Some((target.label.clone(), target.frame));
+                landed.before = Some(snap.clone());
+                return StepOutcome::Deferred;
+            }
+        }
+
         // An app that is already running needs no launch (and is no change). Read now, before
         // the commit point, so a stop during the read starts nothing.
         let was_running = match action {
@@ -329,6 +484,18 @@ async fn step(
                 () = ctx.cancel.cancelled() => return cancelled(ctx, &[]),
                 running = app_running(ctx, &target.label) => Some(running),
             },
+            _ => None,
+        };
+        // Pixels before a click, for the check after it, only of a window this agent may
+        // capture. Also a read, so also before the commit point.
+        let before_png = match (action, seen.snapshot()) {
+            (ActionKind::Click | ActionKind::Select, Some(_)) if verify::may_capture(ctx, win) => {
+                tokio::select! {
+                    biased;
+                    () = ctx.cancel.cancelled() => return cancelled(ctx, &[]),
+                    png = verify::capture(ctx, win) => png,
+                }
+            }
             _ => None,
         };
 
@@ -416,7 +583,7 @@ async fn step(
             )
             .await
             {
-                Ok(opened) => break Ok(opened),
+                Ok(done) => break Ok(done),
                 Err(DriverError::StaleElement(_)) if stale < 2 => {
                     stale += 1;
                     let snap = match snapshot(ctx, win.win, intent).await {
@@ -438,9 +605,16 @@ async fn step(
             }
         };
         match acted {
-            Ok(opened) => {
+            Ok((opened, effect)) => {
                 landed.opened = opened;
                 landed.role = current.element.is_some().then(|| current.role.clone());
+                landed.sel = current.selector();
+                landed.aimed = Some((current.label.clone(), current.frame));
+                landed.before = seen.snapshot().cloned();
+                landed.retry = current.element.is_some()
+                    && (matches!(action, ActionKind::Click | ActionKind::Select)
+                        || (action == ActionKind::Type && intent.dictation.is_some()));
+                record_undo(ctx, win, intent, seen.snapshot(), class, action, &current).await;
                 // 13. Check what changed.
                 let check = match (seen.snapshot(), was_running) {
                     (Some(before), _) => Check::Window(before),
@@ -450,7 +624,20 @@ async fn step(
                     },
                     (None, None) => Check::Nothing,
                 };
-                let changed = verify(ctx, win, intent, check).await;
+                let (changed, passed) = check_action(
+                    ctx,
+                    win,
+                    intent,
+                    check,
+                    Acted {
+                        action,
+                        target: &current,
+                        effect,
+                        before_png,
+                    },
+                )
+                .await;
+                landed.passed = passed;
                 return StepOutcome::Done {
                     action,
                     label: current.label,
@@ -499,6 +686,8 @@ struct Target {
     frame: Option<Rect>,
     /// `None` for apps.
     element: Option<ElementRef>,
+    /// The element's place in the tree. `None` for apps.
+    path: Option<String>,
 }
 
 impl Target {
@@ -509,7 +698,17 @@ impl Target {
             role: el.role.clone(),
             frame: Some(el.frame),
             element: Some(ElementRef::from_element(win, el)),
+            path: Some(el.path.clone()),
         }
+    }
+
+    /// How to find the element again. `None` for apps.
+    fn selector(&self) -> Option<Selector> {
+        self.path.as_ref().map(|path| Selector {
+            role: self.role.clone(),
+            label: self.label.clone(),
+            path: path.clone(),
+        })
     }
 }
 
@@ -561,6 +760,7 @@ impl Seen {
                 role: APP_ROLE.into(),
                 frame: None,
                 element: None,
+                path: None,
             }),
         }
     }
@@ -717,8 +917,14 @@ fn scroll_lines(text: &str) -> i32 {
     }
 }
 
-async fn observe(ctx: &AgentCtx, win: &WindowInfo, intent: &Intent) -> Result<Seen, DriverError> {
-    if let Some(apps) = app_list(ctx, intent).await {
+/// The candidates. With `apps`, "open X" words get the app list instead of the window.
+async fn observe(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    intent: &Intent,
+    apps: bool,
+) -> Result<Seen, DriverError> {
+    if apps && let Some(apps) = app_list(ctx, intent).await {
         let span = ctx.tracer.start(names::CANDIDATES);
         let ranked = candidates::app_candidates(&apps, &intent.text, APP_OPTIONS);
         span.utterance(intent.utterance)
@@ -749,6 +955,31 @@ async fn snapshot(
         Err(e) => span.attr("error", json!(e.to_string())).end(),
     }
     out
+}
+
+/// The element a skill step names, in the window as it is now: exactly one element with its
+/// role, label and path, and the words the step needs (dictation for typing, keys for a
+/// shortcut). `None` is a mismatch.
+fn replay_target(seen: &Seen, intent: &Intent, skill: &SkillStep) -> Option<Target> {
+    let Seen::Window { snap, list } = seen else {
+        return None;
+    };
+    let fits = match skill.action {
+        ActionKind::Click | ActionKind::Select | ActionKind::Scroll => true,
+        ActionKind::Type => skill.text.is_none() || intent.dictation.is_some(),
+        ActionKind::Shortcut => intent.keys.is_some(),
+        ActionKind::Open | ActionKind::Drag | ActionKind::Focus => false,
+    };
+    if !fits {
+        return None;
+    }
+    let el = skill.selector().find_unique(snap)?;
+    let n = list
+        .items
+        .iter()
+        .find(|c| c.element_idx == el.idx)
+        .map_or(0, |c| c.n);
+    Some(Target::element(n, snap.info.win, el))
 }
 
 fn build_list(ctx: &AgentCtx, snap: &WindowSnapshot, intent: &Intent) -> CandidateList {
@@ -1089,7 +1320,7 @@ async fn soft_confirm(
 
 /// Issues the driver call. `running` (Open only) skips the launch of an app that is already
 /// running: `open_app` never activates anything, so there is nothing left to do. Returns the
-/// window `open_app` gave back, for an app it opened.
+/// window `open_app` gave back, for an app it opened, and what the driver could prove.
 async fn act(
     ctx: &AgentCtx,
     win: &WindowInfo,
@@ -1097,7 +1328,7 @@ async fn act(
     action: ActionKind,
     target: &Target,
     running: bool,
-) -> Result<Option<WindowInfo>, DriverError> {
+) -> Result<(Option<WindowInfo>, Effect), DriverError> {
     let mut span = ctx
         .tracer
         .start(names::DRIVER_ACTION)
@@ -1143,12 +1374,12 @@ async fn act(
             o.detail
         ))),
         Ok(o) => {
-            if let Some(o) = o {
+            if let Some(o) = &o {
                 span = span
                     .attr("effect", json!(o.effect))
                     .attr("background", json!(o.background));
             }
-            Ok(())
+            Ok(o.map_or(Effect::Unknown, |o| o.effect))
         }
         Err(e) => Err(e),
     };
@@ -1156,7 +1387,7 @@ async fn act(
         span = span.attr("error", json!(e.to_string()));
     }
     span.end();
-    res.map(|()| opened)
+    res.map(|effect| (opened, effect))
 }
 
 /// What the check after an action compares.
@@ -1171,26 +1402,230 @@ enum Check<'a> {
     Nothing,
 }
 
-/// Reports whether anything meaningful changed.
-async fn verify(ctx: &AgentCtx, win: &WindowInfo, intent: &Intent, check: Check<'_>) -> bool {
+/// What landed, for the check.
+struct Acted<'a> {
+    action: ActionKind,
+    target: &'a Target,
+    effect: Effect,
+    /// The window's pixels before the action, when this agent may take them.
+    before_png: Option<Vec<u8>>,
+}
+
+/// Whether anything meaningful changed, and whether the check passed (`None` when there is
+/// nothing it could tell). Accessibility first; pixels only when it shows nothing, the driver
+/// proved nothing, and pixels were taken before. Typed text must be in the field's value. A
+/// read-back the driver did itself (`Effect::Confirmed`) is a passed check, and a window that
+/// went away (a sent message's compose window) is a change.
+async fn check_action(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    intent: &Intent,
+    check: Check<'_>,
+    acted: Acted<'_>,
+) -> (bool, Option<bool>) {
     let span = ctx
         .tracer
         .start(names::VERIFY)
         .utterance(intent.utterance)
         .agent(&ctx.name);
-    let changed = match check {
+    let (changed, passed) = match check {
         Check::Window(before) => match snapshot(ctx, win.win, intent).await {
-            Ok(after) => diff(before, &after).is_meaningful(),
-            Err(_) => false,
+            Ok(after) => {
+                let mut v = verify::check(before, &after, None);
+                if !v.ok
+                    && acted.effect != Effect::Confirmed
+                    && let Some(b) = &acted.before_png
+                    && let Some(a) = verify::capture(ctx, win).await
+                {
+                    v = verify::check(before, &after, Some((b, &a)));
+                }
+                let passed = match (acted.action, intent.dictation.as_deref()) {
+                    (ActionKind::Type, Some(text)) => typed_in(before, &after, acted.target, text),
+                    _ => v.ok || acted.effect == Effect::Confirmed,
+                };
+                (v.ok, Some(passed))
+            }
+            Err(DriverError::NotFound(_)) => (true, Some(true)),
+            Err(_) => (false, None),
         },
         Check::App {
             was_running: true, ..
-        } => false,
-        Check::App { name, .. } => app_running(ctx, name).await,
-        Check::Nothing => false,
+        } => (false, None),
+        Check::App { name, .. } => (app_running(ctx, name).await, None),
+        Check::Nothing => (false, None),
     };
-    span.attr("changed", json!(changed)).end();
-    changed
+    span.attr("changed", json!(changed))
+        .attr("passed", json!(passed))
+        .end();
+    (changed, passed)
+}
+
+/// The value of `target` before and after typing `text` into it holds the text (or, in a
+/// secure field, grew by its length).
+fn typed_in(before: &WindowSnapshot, after: &WindowSnapshot, target: &Target, text: &str) -> bool {
+    let token = target.element.as_ref().map(|e| e.token.as_str());
+    let was = before
+        .elements
+        .iter()
+        .find(|e| Some(e.token.as_str()) == token)
+        .and_then(|e| e.value.as_deref());
+    let now = target
+        .selector()
+        .and_then(|sel| sel.find_unique(after))
+        .or_else(|| {
+            after
+                .elements
+                .iter()
+                .find(|e| Some(e.token.as_str()) == token)
+        })
+        .and_then(|e| e.value.as_deref());
+    verify::typed(was, now, text, verify::is_secure_role(&target.role))
+}
+
+/// Logs what the action changed, for rollback: typed text with the field's value from before;
+/// a state change or a risky action as something that cannot be undone. Safe actions (a
+/// scroll, a tab, a field focus) change nothing worth undoing.
+async fn record_undo(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    intent: &Intent,
+    before: Option<&WindowSnapshot>,
+    class: ActionClass,
+    action: ActionKind,
+    target: &Target,
+) {
+    let kind = match (action, &target.element, target.selector()) {
+        (ActionKind::Type, Some(el), Some(sel)) if intent.dictation.is_some() => {
+            let was = before
+                .and_then(|b| b.elements.iter().find(|e| e.token == el.token))
+                .and_then(|e| e.value.clone())
+                .unwrap_or_default();
+            UndoKind::ValueChange {
+                target: el.clone(),
+                sel,
+                before: was,
+            }
+        }
+        // Without words, typing only put the caret in the field.
+        (ActionKind::Type, ..) => return,
+        _ if class == ActionClass::Safe => return,
+        (ActionKind::Shortcut, ..) => UndoKind::Irreversible(
+            intent
+                .keys
+                .as_deref()
+                .map_or_else(|| target.label.clone(), copy::keys_label),
+        ),
+        _ => UndoKind::Irreversible(target.label.clone()),
+    };
+    let win = target.element.as_ref().map_or(win.win, |e| e.win);
+    ctx.undo.lock().await.push(UndoEntry { win, kind });
+}
+
+// ---------------------------------------------------------------- stuck
+
+/// The Stuck card: "I tried twice and can't find Save." with Show me and Skip. Mid-sentence it
+/// never goes up (the user is still talking): the step defers to the end of the turn. "Show
+/// me" comes back as the point the user clicked in the window; the step clicks nothing itself
+/// and records the element at that point as the answer.
+async fn stuck(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    intent: &Intent,
+    landed: &Landed,
+    row: &mut Option<Row>,
+) -> StepOutcome {
+    if intent.phase == Phase::MidSentence {
+        return StepOutcome::Deferred;
+    }
+    let (label, anchor) = landed
+        .aimed
+        .clone()
+        .unwrap_or_else(|| (intent.text.clone(), None));
+    let mut inbox = ctx.inbox.lock().await;
+    // Anything sent before the card was shown does not answer it.
+    while inbox.try_recv().is_ok() {}
+
+    let title = copy::stuck_title(&label);
+    let id = ctx.ids.next();
+    ctx.ui.send(CoreMsg::OverlayDraw {
+        id,
+        mark: Mark::Stuck {
+            agent: ctx.name.clone(),
+            anchor,
+            title: title.clone(),
+            subtitle: copy::STUCK_SUBTITLE.to_string(),
+        },
+        ttl_ms: None,
+    });
+    show_waiting(ctx, &title);
+    ctx.tracer.mark(
+        STUCK_SHOWN,
+        Some(intent.utterance),
+        Some(&ctx.name),
+        json!({"label": label}),
+    );
+
+    let answer = loop {
+        tokio::select! {
+            biased;
+            () = ctx.cancel.cancelled() => break None,
+            msg = inbox.recv() => match msg {
+                Some(AgentInput::ShowMe { x, y }) => break Some(Some((x, y))),
+                Some(AgentInput::Skip) | None => break Some(None),
+                // A number, a resume: not an answer to this card.
+                Some(_) => {}
+            },
+        }
+    };
+    clear(ctx, &[id]);
+    match answer {
+        None => cancelled(ctx, &[]),
+        Some(None) => {
+            ctx.ui.send(CoreMsg::Bar(bar_idle()));
+            StepOutcome::Stuck { skipped: true }
+        }
+        Some(Some((x, y))) => {
+            let shown = landed
+                .before
+                .as_ref()
+                .and_then(|snap| element_at(snap, x, y).map(|el| (el, snap.info.win)));
+            let (role, label, path) = shown.map_or((None, None, None), |(el, _)| {
+                (Some(&el.role), Some(&el.label), Some(&el.path))
+            });
+            ctx.tracer.mark(
+                SHOW_ME,
+                Some(intent.utterance),
+                Some(&ctx.name),
+                json!({"x": x, "y": y, "role": role, "label": label, "path": path, "win": win.win}),
+            );
+            // The answer, for the opt-in training log: the shown element's number, if it was
+            // on the list.
+            if let (Some(row), Some((el, _))) = (row.as_mut(), shown) {
+                row.n = row_number(row, el);
+                row.conf = 1.0;
+            }
+            ctx.ui.send(CoreMsg::Bar(bar_idle()));
+            StepOutcome::Stuck { skipped: false }
+        }
+    }
+}
+
+/// The smallest element whose frame holds the point.
+fn element_at(snap: &WindowSnapshot, x: f64, y: f64) -> Option<&Element> {
+    snap.elements
+        .iter()
+        .filter(|e| e.frame.contains(x, y))
+        .min_by(|a, b| a.frame.area().total_cmp(&b.frame.area()))
+}
+
+/// The candidate number of `el` on the row's list, read back from its line.
+fn row_number(row: &Row, el: &Element) -> Option<u32> {
+    let quoted = format!("\"{}\"", el.label);
+    row.list
+        .iter()
+        .find(|line| line.contains(&quoted))
+        .and_then(|line| line.split('.').next())
+        .and_then(|n| n.trim().parse().ok())
 }
 
 // ---------------------------------------------------------------- ui helpers

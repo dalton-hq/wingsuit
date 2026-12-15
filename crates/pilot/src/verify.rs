@@ -1,0 +1,90 @@
+//! The check after an action: did the window change the way an action should change it?
+//!
+//! Accessibility first (focus moved, a value, the title, elements added or removed). Only when
+//! it shows nothing do pixels count, and pixels are taken only of a window this agent leases
+//! (`capture_only_leased`), never of an app on the blackout list. Neither check calls a model.
+
+use wingsuit_eyes::diff::diff;
+use wingsuit_eyes::pixels::change_fraction;
+use wingsuit_proto::screen::{WindowInfo, WindowSnapshot};
+
+use crate::agent::AgentCtx;
+
+/// More than this fraction of the downscaled window must change to count (pinned).
+pub const PIXEL_MIN: f32 = 0.01;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Verified {
+    /// The Accessibility diff is meaningful.
+    pub ax_changed: bool,
+    /// What the pixels say. `None` when they were not compared (Accessibility already showed
+    /// a change, none were taken, or they could not be read).
+    pub pixel_changed: Option<bool>,
+    pub ok: bool,
+}
+
+/// Compares two snapshots of a window, and the pixels before and after when given.
+pub fn check(
+    before: &WindowSnapshot,
+    after: &WindowSnapshot,
+    pngs: Option<(&[u8], &[u8])>,
+) -> Verified {
+    let ax_changed = diff(before, after).is_meaningful();
+    let pixel_changed = match pngs {
+        Some((a, b)) if !ax_changed => change_fraction(a, b).ok().map(|f| f > PIXEL_MIN),
+        _ => None,
+    };
+    Verified {
+        ax_changed,
+        pixel_changed,
+        ok: ax_changed || pixel_changed == Some(true),
+    }
+}
+
+/// Whether typing `text` landed: the field's value now holds it. A secure field reads back
+/// bullets, never the text, so there it is enough that the value grew by the typed length.
+pub fn typed(before: Option<&str>, after: Option<&str>, text: &str, secure: bool) -> bool {
+    let Some(after) = after else {
+        return false;
+    };
+    if secure {
+        let len = |s: &str| s.chars().count();
+        len(after) == len(before.unwrap_or("")) + len(text)
+    } else {
+        after.contains(text)
+    }
+}
+
+/// A password field (`AXSecureTextField`, or the `secure text field` spelling).
+pub fn is_secure_role(role: &str) -> bool {
+    let norm: String = role
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect::<String>()
+        .to_lowercase();
+    norm.strip_prefix("ax").unwrap_or(&norm) == "securetextfield"
+}
+
+/// Whether this agent may take pixels of `win`: never an app on the blackout list, and, with
+/// `capture_only_leased` (the default), only a window this agent holds the lease on.
+pub fn may_capture(ctx: &AgentCtx, win: &WindowInfo) -> bool {
+    if !ctx.cfg.blackout_list().allows(&win.bundle_id) {
+        return false;
+    }
+    !ctx.cfg.capture_only_leased
+        || ctx
+            .leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .holder(win.win)
+            .is_some_and(|h| h == ctx.name)
+}
+
+/// A PNG of `win`, when [`may_capture`] allows it. No driver call otherwise; a failed capture
+/// is no capture.
+pub async fn capture(ctx: &AgentCtx, win: &WindowInfo) -> Option<Vec<u8>> {
+    if !may_capture(ctx, win) {
+        return None;
+    }
+    ctx.driver.capture_png(&ctx.session, win.win).await.ok()
+}

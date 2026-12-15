@@ -37,6 +37,7 @@ use wingsuit_llm::{LlmClient, LlmError, LlmEvent, LlmRequest, LlmResponse, polic
 use wingsuit_pilot::copy;
 use wingsuit_pilot::events::PilotEvent;
 use wingsuit_pilot::pilot::{Pilot, PilotDeps, PilotHandle};
+use wingsuit_pilot::skills::SkillStore;
 use wingsuit_pilot::status::PilotStatus;
 use wingsuit_pilot::ui::UiOut;
 use wingsuit_proto::frame::AudioChunk;
@@ -191,6 +192,9 @@ impl Runtime {
         let home = paths::home();
         paths::ensure_dirs_in(&home).context("creating the Wingsuit directory")?;
 
+        // Skills persist alongside the traces: a run that keeps its traces in memory (tests, a
+        // fake driver) learns nothing it would replay later.
+        let persistent = matches!(opts.trace, TraceChoice::Sqlite);
         let tracer = match opts.trace {
             TraceChoice::Sqlite => {
                 let sink = SqliteSink::open(&home.join("traces.db")).context("traces.db")?;
@@ -264,6 +268,19 @@ impl Runtime {
             },
         };
 
+        // `paths::skills_db`, in this run's home. A database that will not open costs the
+        // skills, never the run.
+        let skills = if persistent {
+            match SkillStore::open(&home.join("skills.db")) {
+                Ok(store) => Some(Arc::new(store)),
+                Err(e) => {
+                    tracing::warn!("skills unavailable: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let router = Arc::new(Router::new(quick, pick, tracer.clone()));
         let pilot = Pilot::spawn(PilotDeps {
             driver,
@@ -272,6 +289,7 @@ impl Runtime {
             tracer: tracer.clone(),
             cfg: Arc::new(pilot_config(&cfg)),
             llm: Some(llm.clone()),
+            skills,
         });
 
         let llm = Arc::new(RwLock::new(llm));

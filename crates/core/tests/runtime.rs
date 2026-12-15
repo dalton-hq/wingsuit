@@ -652,3 +652,22 @@ async fn headless_push_shell_drives_pilot() {
     assert_eq!(outcomes[0].1.kind(), "done");
     rt.shutdown().await;
 }
+
+#[tokio::test]
+async fn persistent_run_keeps_skills_in_home() {
+    let env = env().await;
+    let mut r = rig(None, EarsChoice::Off);
+    r.opts.trace = TraceChoice::Sqlite;
+    let rt = Runtime::start(Config::default(), r.opts).await.unwrap();
+    assert!(env.home.path().join("skills.db").exists());
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn in_memory_run_keeps_no_skills() {
+    let env = env().await;
+    let r = rig(None, EarsChoice::Off);
+    let rt = Runtime::start(Config::default(), r.opts).await.unwrap();
+    assert!(!env.home.path().join("skills.db").exists());
+    rt.shutdown().await;
+}

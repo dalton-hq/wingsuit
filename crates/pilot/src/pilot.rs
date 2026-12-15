@@ -16,6 +16,11 @@
 //!
 //! **Zero stolen focus.** Nothing here activates an app or moves the user's cursor. The
 //! driver delivers everything in the background; the overlay only draws.
+//!
+//! **Rollback and skills.** "undo that", "undo everything" and "roll back" are caught before
+//! anything is planned or decided, and put back what agent A changed (`rollback`). A request
+//! whose every step passed its check is stored as a skill; the same request on the same screen
+//! replays it without the decider, through the same commit rules, cursor, gate and stop.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -44,10 +49,13 @@ use crate::copy;
 use crate::dictation::{keystrokes, parse_edit, try_apply};
 use crate::events::PilotEvent;
 use crate::gate::PauseGate;
+use crate::lease::LeaseTable;
 use crate::plan::{self, TaskSpec, command_key, shortcut_for};
+use crate::rollback::{Scope, UndoEntry, UndoKind, UndoLog, undo_scope};
+use crate::skills::{Selector, Skill, SkillStep, SkillStore, app_key, fingerprint};
 use crate::spans::{Span, SpanLabel, segment};
 use crate::status::{AgentStatus, PilotStatus};
-use crate::step::{Intent, StepOutcome, glide_ms, run_step_detailed};
+use crate::step::{Intent, StepOutcome, Stepped, glide_ms, replay_step, run_step_detailed};
 use crate::ui::{MarkIds, UiOut, bar_acting, bar_idle, bar_listening, bar_thinking, bar_waiting};
 
 /// The one agent until many agents arrive (Task 38).
@@ -91,7 +99,8 @@ const FAR: Duration = Duration::from_secs(3600);
 
 // ---------------------------------------------------------------- public face
 
-/// What the pilot needs. `llm` is held for the LLM paths (Task 36).
+/// What the pilot needs. `llm` is held for the LLM paths (Task 36). `skills` is the skills
+/// database; without one nothing is recorded or replayed.
 pub struct PilotDeps {
     pub driver: Arc<dyn Driver>,
     pub router: Arc<Router>,
@@ -99,6 +108,7 @@ pub struct PilotDeps {
     pub tracer: Tracer,
     pub cfg: Arc<PilotConfig>,
     pub llm: Option<Arc<LlmRouter>>,
+    pub skills: Option<Arc<SkillStore>>,
 }
 
 pub struct PilotHandle {
@@ -147,6 +157,7 @@ impl Pilot {
             tracer,
             cfg,
             llm: _,
+            skills,
         } = deps;
         let (tx, rx) = mpsc::channel(EVENTS);
         let (status_tx, status) = watch::channel(PilotStatus::default());
@@ -172,6 +183,10 @@ impl Pilot {
             fired: Mutex::new(HashMap::new()),
             dictated: Mutex::new(None),
             last_bar: Mutex::new(None),
+            undo: Arc::default(),
+            leases: Arc::default(),
+            skills,
+            recorded: Mutex::new(None),
         });
         let (internal_tx, internal_rx) = mpsc::unbounded_channel();
         let controller = Controller {
@@ -277,6 +292,14 @@ struct Shared {
     dictated: Mutex<Option<Dictated>>,
     /// The last bar an agent asked for, shown again when it resumes.
     last_bar: Mutex<Option<BarState>>,
+    /// Agent A's undo log, across its requests.
+    undo: Arc<tokio::sync::Mutex<UndoLog>>,
+    /// Window leases (filled in with many agents, Task 38).
+    leases: Arc<Mutex<LeaseTable>>,
+    skills: Option<Arc<SkillStore>>,
+    /// `(undo task, skill id)` of the last skill recorded or replayed: a rollback of that task
+    /// forgets it.
+    recorded: Mutex<Option<(u64, i64)>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -435,6 +458,7 @@ impl UiOut for AgentUi {
                     Mark::Confirm { .. } => Some((StepStatus::Countdown, AgentState::Confirm)),
                     Mark::Badges { .. } => Some((StepStatus::Question, AgentState::Waiting)),
                     Mark::GhostCursor { .. } => Some((StepStatus::Active, AgentState::Working)),
+                    Mark::Stuck { .. } => Some((StepStatus::Question, AgentState::Waiting)),
                     _ => None,
                 };
                 if let (Some(line), Some((status, state))) = (line, now) {
@@ -466,6 +490,8 @@ fn agent_ctx(
     ctx.cancel = cancel;
     ctx.gate = shared.gate.clone();
     ctx.ids = shared.ids.clone();
+    ctx.undo = shared.undo.clone();
+    ctx.leases = shared.leases.clone();
     (ctx, tx)
 }
 
@@ -768,7 +794,10 @@ impl Controller {
         let probing = self.running.iter().any(|r| {
             r.kind == Kind::Probe && r.key.as_deref() == Some(&key) && !r.cancel.is_cancelled()
         });
-        if !open || !stable || fired || probing || busy || is_stop(&key) || is_resume(&key) {
+        // Rollback words are never tried as a command (a ⌘Z) mid-sentence.
+        let undo = undo_scope(&key).is_some() || undo_scope(&text).is_some();
+        if !open || !stable || fired || probing || busy || undo || is_stop(&key) || is_resume(&key)
+        {
             return;
         }
         let span = first_command(&text).expect("a first command span");
@@ -1161,6 +1190,8 @@ impl Probe {
             line: Mutex::new(None),
         });
         let (ctx, _inbox) = agent_ctx(&self.shared, self.cfg.clone(), self.cancel.clone(), ui);
+        // A fire starts the request's undo task; its turn goes on in the same one.
+        ctx.undo.lock().await.begin_task();
         let intent = Intent {
             utterance: self.utterance,
             text: spec.text.clone(),
@@ -1234,9 +1265,22 @@ impl Turn {
         if !wait_all(&after, self.cancel()).await {
             return;
         }
+        // Rollback phrases: caught here, before anything is planned, routed or decided. They
+        // never become a ⌘Z.
+        if let Some(scope) = undo_scope(&self.text) {
+            self.undo(scope).await;
+            return;
+        }
         // 3. Segment and plan. Skip what already fired mid-sentence.
         let mut work = plan_work(&segment(&self.text));
         let fired = lock(&self.shared.fired).remove(&self.utterance);
+        if fired.is_none() {
+            // A new undo task, unless a mid-sentence fire of this utterance started it.
+            self.ctx.undo.lock().await.begin_task();
+        }
+        let undo_task = self.ctx.undo.lock().await.task();
+        // Only a request planned whole, with nothing fired before it, is a skill.
+        let plain = fired.is_none() && work.iter().all(|w| matches!(w, Work::Task(_)));
         let mut context_app = None;
         if let Some(f) = fired
             && let Some(Work::Task(t)) = work.first()
@@ -1300,7 +1344,17 @@ impl Turn {
             None
         };
 
-        // 5. In order, one at a time; a step that does not land ends the plan.
+        // A skill for these words on this screen replays without the decider.
+        let replay = if plain {
+            self.find_skill(&work, &windows, quick.as_ref()).await
+        } else {
+            None
+        };
+        let mut replaying = replay.is_some();
+        let mut learned: Vec<Option<Learned>> = Vec::new();
+
+        // 5. In order, one at a time; a step that does not land ends the plan. A Stuck step
+        // the user skipped (or showed) goes on with the next.
         let n = work.len();
         let mut last = None;
         for (i, item) in work.into_iter().enumerate() {
@@ -1339,7 +1393,11 @@ impl Turn {
                     Err(Some(_)) => {}
                 }
             }
-            let out = self
+            let skill = replay
+                .as_ref()
+                .filter(|_| replaying)
+                .and_then(|s| s.steps.get(i));
+            let (out, learn) = self
                 .task(
                     &spec,
                     i,
@@ -1348,15 +1406,134 @@ impl Turn {
                     quick.as_ref(),
                     pinned.as_ref(),
                     &mut context_app,
+                    skill,
                 )
                 .await;
-            let go_on = matches!(out, StepOutcome::Done { .. } | StepOutcome::WouldDo { .. });
+            // Any mismatch: the normal loop from this step on.
+            replaying &= learn.as_ref().is_some_and(|l| l.replayed);
+            learned.push(learn);
+            let go_on = matches!(
+                out,
+                StepOutcome::Done { .. } | StepOutcome::WouldDo { .. } | StepOutcome::Stuck { .. }
+            );
             last = Some(out);
             if !go_on {
                 break;
             }
         }
+        if plain {
+            self.learn(n, &learned, replay.as_ref(), undo_task);
+        }
         self.finish(last.as_ref());
+    }
+
+    /// The skill for this request on the screen its first task starts in. Never looked up (or
+    /// looked at) for an app on the blackout list.
+    async fn find_skill(
+        &self,
+        work: &[Work],
+        windows: &[WindowInfo],
+        quick: Option<&QuickAnswers>,
+    ) -> Option<Skill> {
+        let store = self.shared.skills.as_ref()?;
+        let Some(Work::Task(first)) = work.first() else {
+            return None;
+        };
+        let Where::Win(win) = target_window(windows, first, quick, None, &self.cfg) else {
+            return None;
+        };
+        if !self.cfg.blackout_list().allows(&win.bundle_id) {
+            return None;
+        }
+        let app = app_key(&win);
+        if !store.has(&app, &self.text) || self.cancel().is_cancelled() {
+            return None;
+        }
+        let snap = snapshot(&self.shared, &self.ctx, win.win, self.utterance)
+            .await
+            .ok()?;
+        let skill = store.find(&app, &self.text, fingerprint(&snap))?;
+        (skill.steps.len() == work.len()).then_some(skill)
+    }
+
+    /// Records the request as a skill when every step landed on its first try and passed its
+    /// check, in one app that is not on the blackout list. Never for a dry run, a stopped
+    /// request, or one that hit the Stuck card or a skipped question. A request replayed in
+    /// full only counts one more use.
+    fn learn(&self, n: usize, learned: &[Option<Learned>], replay: Option<&Skill>, task: u64) {
+        let Some(store) = self.shared.skills.as_ref() else {
+            return;
+        };
+        if self.cfg.dry_run || self.cancel().is_cancelled() || learned.len() != n || n == 0 {
+            return;
+        }
+        let Some(steps) = learned
+            .iter()
+            .map(|l| l.as_ref().filter(|l| l.verified && l.allowed))
+            .collect::<Option<Vec<&Learned>>>()
+        else {
+            return;
+        };
+        let app = &steps[0].app;
+        if steps.iter().any(|l| &l.app != app) {
+            return;
+        }
+        let id = match replay {
+            Some(skill) if steps.iter().all(|l| l.replayed) => {
+                store.touch(skill.id).ok().map(|()| skill.id)
+            }
+            _ => {
+                let Some(fp) = steps[0].fingerprint else {
+                    return;
+                };
+                let recorded: Vec<SkillStep> = steps.iter().map(|l| l.step.clone()).collect();
+                store.record(app, &self.text, fp, &recorded).ok()
+            }
+        };
+        if let Some(id) = id {
+            *lock(&self.shared.recorded) = Some((task, id));
+        }
+    }
+
+    /// "undo that", "undo everything", "roll back": puts back what the agent changed, newest
+    /// first, and lists what it could not.
+    async fn undo(&self, scope: Scope) {
+        let line = self.shared.push_line(&self.text, StepStatus::Active);
+        self.ui.set_line(Some(line));
+        self.ui
+            .send(CoreMsg::Bar(bar_acting(AGENT, &self.text, 1, 1)));
+        let (report, task) = {
+            let mut log = self.ctx.undo.lock().await;
+            let task = log.last_task();
+            (log.rollback(&self.ctx, scope).await, task)
+        };
+        // A task that was rolled back is not a skill.
+        if let (Some(task), Some(store)) = (task, self.shared.skills.as_ref()) {
+            let mut recorded = lock(&self.shared.recorded);
+            if let Some((t, id)) = *recorded
+                && t == task
+            {
+                let _ = store.forget(id);
+                *recorded = None;
+            }
+        }
+        self.ui.set_line(None);
+        if self.cancel().is_cancelled() {
+            return;
+        }
+        for label in &report.not_undone {
+            self.shared
+                .push_line(&copy::couldnt_undo(label), StepStatus::Failed);
+        }
+        if report.undone == 0 && report.not_undone.is_empty() {
+            self.shared.set_line(line, StepStatus::Failed, None, None);
+            self.shared.agent_state(AgentState::Waiting);
+            self.ui
+                .send(CoreMsg::Bar(bar_waiting(AGENT, copy::NOTHING_TO_UNDO)));
+            return;
+        }
+        self.shared.set_line(line, StepStatus::Done, None, None);
+        self.finish(None);
     }
 
     /// The bar and the card once the request is over.
@@ -1376,6 +1553,10 @@ impl Turn {
             Some(StepOutcome::Asked { .. } | StepOutcome::Cancelled) => {
                 self.shared.agent_state(AgentState::Done);
             }
+            Some(StepOutcome::Stuck { .. }) => {
+                self.shared.agent_state(AgentState::Done);
+                self.ui.send(CoreMsg::Bar(rest_bar(&self.cfg)));
+            }
             // The step's own text is on the bar.
             Some(
                 StepOutcome::Waiting(_)
@@ -1386,6 +1567,8 @@ impl Turn {
         }
     }
 
+    /// One task. With `skill`, its step replays without the decider. Returns the outcome and,
+    /// for a step that landed on an element, what a skill would store of it.
     #[allow(clippy::too_many_arguments)]
     async fn task(
         &self,
@@ -1396,7 +1579,8 @@ impl Turn {
         quick: Option<&QuickAnswers>,
         pinned: Option<&WindowInfo>,
         context_app: &mut Option<OpenedApp>,
-    ) -> StepOutcome {
+        skill: Option<&SkillStep>,
+    ) -> (StepOutcome, Option<Learned>) {
         let line = self.shared.push_line(&spec.text, StepStatus::Active);
         self.ui.set_line(Some(line));
         self.ui
@@ -1431,7 +1615,7 @@ impl Turn {
                 self.shared.set_line(line, status, None, state);
                 self.ui.set_line(None);
                 self.shared.push_outcome(&spec.text, &out);
-                return out;
+                return (out, None);
             }
         };
         self.shared.card(&win);
@@ -1443,7 +1627,11 @@ impl Turn {
             keys: shortcut_for(&spec.text).map(str::to_string),
             phase: Phase::EndOfTurn,
         };
-        let stepped = run_step_detailed(&self.ctx, &win, &intent).await;
+        let stepped = match skill {
+            Some(skill) => replay_step(&self.ctx, &win, &intent, skill).await,
+            None => run_step_detailed(&self.ctx, &win, &intent).await,
+        };
+        let learned = Learned::of(&stepped, &win, spec, &self.cfg);
         let out = stepped.out;
         // 6. A step that waited mid-sentence asks now: `run_step` at the end of the turn puts
         // up the badges itself, so a `Deferred` here only marks the line as a question.
@@ -1463,16 +1651,19 @@ impl Turn {
                 (StepStatus::Done, Some(copy::step_text(*action, label)))
             }
             StepOutcome::Deferred | StepOutcome::NeedsForeground(_) => (StepStatus::Question, None),
+            // The user's own click did it.
+            StepOutcome::Stuck { skipped: false } => (StepStatus::Done, None),
             StepOutcome::Asked { .. }
             | StepOutcome::Cancelled
             | StepOutcome::Waiting(_)
             | StepOutcome::Blocked(_)
-            | StepOutcome::Failed(_) => (StepStatus::Failed, None),
+            | StepOutcome::Failed(_)
+            | StepOutcome::Stuck { skipped: true } => (StepStatus::Failed, None),
         };
         self.shared.set_line(line, status, text, None);
         self.ui.set_line(None);
         self.shared.push_outcome(&spec.text, &out);
-        out
+        (out, learned)
     }
 
     /// After typing the user's words: a note under the field, and the words kept for edits.
@@ -1521,6 +1712,7 @@ impl Turn {
         if !self.checkpoint().await {
             return StepOutcome::Cancelled;
         }
+        self.ctx.undo.lock().await.begin_step();
         if !self.cfg.blackout_list().allows(&last.win.bundle_id) {
             let text = copy::blackout(&last.win.app_name);
             self.ui.send(CoreMsg::Bar(bar_waiting(AGENT, &text)));
@@ -1528,7 +1720,21 @@ impl Turn {
         }
         let (back, typed) = keystrokes(&last.text, after);
         let span = self.action_span(&last.label).attr("deletes", json!(back));
-        let keyed = self.keys(&last.win, &last.label, back, &typed, false).await;
+        // What the deletes take off the end of the field, for rollback.
+        let deleted: String = {
+            let keep = last.text.chars().count().saturating_sub(back);
+            last.text.chars().skip(keep).collect()
+        };
+        let keyed = self
+            .keys(&last.win, &last.label, back, &deleted, &typed, false)
+            .await;
+        if typed.is_empty() && keyed.deletes > 0 {
+            // Only keys went out: nothing recorded the field's value, so it cannot be put back.
+            self.ctx.undo.lock().await.push(UndoEntry {
+                win: last.win.win,
+                kind: UndoKind::Irreversible(last.label.clone()),
+            });
+        }
         // The buffer is what the field holds now: only the keys that landed count.
         let now = if keyed.typed {
             after.to_string()
@@ -1557,6 +1763,7 @@ impl Turn {
         self.ui
             .send(CoreMsg::Bar(bar_acting(AGENT, words, i + 1, n)));
         self.shared.card(win);
+        self.ctx.undo.lock().await.begin_step();
         let out = if !self.checkpoint().await {
             StepOutcome::Cancelled
         } else if !self.cfg.blackout_list().allows(&win.bundle_id) {
@@ -1565,7 +1772,7 @@ impl Turn {
             StepOutcome::Blocked(text)
         } else {
             let span = self.action_span(label);
-            let keyed = self.keys(win, label, 0, words, true).await;
+            let keyed = self.keys(win, label, 0, "", words, true).await;
             end_span(span, &keyed);
             keyed.end(label)
         };
@@ -1604,15 +1811,19 @@ impl Turn {
         !self.cancel().is_cancelled()
     }
 
-    /// Sends `back` deletes, then types `typed` into the field labelled `label`: one driver call
-    /// each. Before every call Stop and the pause gate get their say, so a stop lands between
-    /// two keys, and a key the app did not take ends the run. With `show`, the ghost cursor is
-    /// drawn at the field and glides before the words go in, like any step's action.
+    /// Sends `back` deletes (taking `deleted` off the end of the field), then types `typed`
+    /// into the field labelled `label`: one driver call each. Before every call Stop and the
+    /// pause gate get their say, so a stop lands between two keys, and a key the app did not
+    /// take ends the run. With `show`, the ghost cursor is drawn at the field and glides before
+    /// the words go in, like any step's action. Typed words are logged for rollback with the
+    /// field's value from before the keys.
+    #[allow(clippy::too_many_arguments)]
     async fn keys(
         &self,
         win: &WindowInfo,
         label: &str,
         back: usize,
+        deleted: &str,
         typed: &str,
         show: bool,
     ) -> Keyed {
@@ -1650,11 +1861,19 @@ impl Turn {
         }
         let field = match snapshot(&self.shared, &self.ctx, win.win, self.utterance).await {
             Ok(snap) => find_field(&snap, label)
-                .map(|f| (ElementRef::from_element(snap.info.win, f), f.frame))
+                .map(|f| {
+                    let was = format!("{}{deleted}", f.value.as_deref().unwrap_or(""));
+                    (
+                        ElementRef::from_element(snap.info.win, f),
+                        f.frame,
+                        Selector::of(f),
+                        was,
+                    )
+                })
                 .ok_or_else(|| DriverError::NotFound(label.to_string())),
             Err(e) => Err(e),
         };
-        let (field, frame) = match field {
+        let (field, frame, sel, was) = match field {
             Ok(f) => f,
             Err(e) => {
                 keyed.stop = Some(KeyStop::Failed(e.to_string()));
@@ -1685,7 +1904,17 @@ impl Turn {
             self.draw_typing_cursor(id, label, frame.center());
         }
         match d.type_text(s, &field, typed).await {
-            Ok(o) if o.ok => keyed.typed = true,
+            Ok(o) if o.ok => {
+                keyed.typed = true;
+                self.ctx.undo.lock().await.push(UndoEntry {
+                    win: field.win,
+                    kind: UndoKind::ValueChange {
+                        target: field,
+                        sel,
+                        before: was,
+                    },
+                });
+            }
             Ok(_) => keyed.stop = Some(refused()),
             Err(e) => keyed.stop = Some(KeyStop::Failed(e.to_string())),
         }
@@ -1749,6 +1978,44 @@ impl Turn {
                 return Err(StepOutcome::Failed(copy::opened_no_window(&app.app)));
             }
         }
+    }
+}
+
+/// What a skill would store of one task's step.
+struct Learned {
+    /// The app's key (`skills::app_key`).
+    app: String,
+    /// The window's app is not on the blackout list.
+    allowed: bool,
+    step: SkillStep,
+    verified: bool,
+    fingerprint: Option<u64>,
+    replayed: bool,
+}
+
+impl Learned {
+    /// `None` unless the step landed on an element (a click, a typing, a scroll, a shortcut).
+    fn of(stepped: &Stepped, win: &WindowInfo, spec: &TaskSpec, cfg: &PilotConfig) -> Option<Self> {
+        let StepOutcome::Done { action, .. } = &stepped.out else {
+            return None;
+        };
+        let sel = stepped.sel.clone()?;
+        Some(Self {
+            app: app_key(win),
+            allowed: cfg.blackout_list().allows(&win.bundle_id),
+            step: SkillStep {
+                action: *action,
+                role: sel.role,
+                label: sel.label,
+                path: sel.path,
+                text: (*action == ActionKind::Type)
+                    .then(|| spec.dictation.clone())
+                    .flatten(),
+            },
+            verified: stepped.verified,
+            fingerprint: stepped.fingerprint,
+            replayed: stepped.replayed,
+        })
     }
 }
 

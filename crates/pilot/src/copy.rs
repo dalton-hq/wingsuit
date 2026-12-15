@@ -10,6 +10,7 @@ pub const DICTATION_NOTE: &str = "Typed from your words, not rewritten";
 pub const STOPPED: &str = "Stopped";
 pub const NO_SHORTCUT: &str = "I don't know the shortcut for that.";
 pub const WHICH_WINDOW: &str = "Which window?";
+pub const NOTHING_TO_UNDO: &str = "Nothing to undo.";
 pub const CONSENT: &str = "Use Claude for hard steps? Text and, for deep think, screenshots of the window an agent is working in will be sent.";
 
 fn capitalize(s: &str) -> String {
@@ -131,6 +132,16 @@ pub fn paused(agent: &str, app: &str) -> String {
 
 pub fn stuck_title(label: &str) -> String {
     format!("I tried twice and can't find {label}.")
+}
+
+/// The ghost cursor's line while a field is put back.
+pub fn undoing(label: &str) -> String {
+    format!("Undoing {label}")
+}
+
+/// A panel line for a step rollback could not put back.
+pub fn couldnt_undo(label: &str) -> String {
+    format!("Couldn't undo: {label}")
 }
 
 pub fn blackout(app: &str) -> String {
