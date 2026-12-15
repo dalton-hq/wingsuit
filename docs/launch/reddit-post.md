@@ -232,7 +232,7 @@ A few choices that worked out:
 - Acting goes through a `Driver` trait. The real one talks MCP to cua-driver; `FakeDriver` makes `cargo test --workspace` hermetic: no real apps, no mic, no network.
 - ONNX Runtime is loaded at runtime (`ort` with `load-dynamic`), and `cargo deny` fails the build on GPL or AGPL dependencies.
 
-Disclosure: most of the code was written with Claude Code under my direction, and the commits carry that trailer. <REPO_URL>
+Disclosure: I built it, and most of the code was written with Claude Code under my direction; the commits carry that trailer. <REPO_URL>
 ```
 
 ### 3d. r/macapps: PCP + Trust showcase (later, once eligible), flair Free
