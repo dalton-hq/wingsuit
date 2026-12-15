@@ -211,6 +211,11 @@ pub fn no_window(app: &str) -> String {
     format!("I can't find a {app} window.")
 }
 
+/// A step about an app that is not running: "Numbers isn't open. Say "open Numbers" first."
+pub fn not_open(app: &str) -> String {
+    format!("{app} isn't open. Say \"open {app}\" first.")
+}
+
 /// A teach step's note when the Plan role gave none: "Click Export".
 pub fn teach_click(label: &str) -> String {
     format!("Click {label}")

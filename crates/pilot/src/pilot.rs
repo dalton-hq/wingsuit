@@ -2141,6 +2141,10 @@ impl Probe {
         } else {
             None
         };
+        // An app that is not running: the turn end says so, nothing fires anywhere else.
+        if not_open(&self.shared, &windows, &spec, None).await.is_some() {
+            return;
+        }
         let Where::Win(win) = target_window(&windows, &spec, quick.as_ref(), None, &self.cfg)
         else {
             return;
@@ -2636,10 +2640,19 @@ impl Turn {
         // Only ever the window the question is about: a lesson drawn over another app would
         // act there on "just do it".
         let blackout = self.cfg.blackout_list();
-        let win = match target_window(windows, &spec, Some(q), None, &self.cfg) {
+        let place = match not_open(&self.shared, windows, &spec, None).await {
+            Some(app) => Where::NotOpen(app),
+            None => target_window(windows, &spec, Some(q), None, &self.cfg),
+        };
+        let win = match place {
             Where::Win(w) => w,
             Where::NoWindow(app) => {
                 let text = copy::no_window(&app);
+                self.ui.send(CoreMsg::Bar(bar_waiting(self.name(), &text)));
+                return;
+            }
+            Where::NotOpen(app) => {
+                let text = copy::not_open(&app);
                 self.ui.send(CoreMsg::Bar(bar_waiting(self.name(), &text)));
                 return;
             }
@@ -3023,7 +3036,10 @@ impl Turn {
                 .find(|w| w.win == p.win && w.on_screen)
                 .cloned()
                 .map_or(Where::Nowhere, Where::Win),
-            None => target_window(windows, spec, quick, context_app.as_ref(), &self.cfg),
+            None => match not_open(&self.shared, windows, spec, context_app.as_ref()).await {
+                Some(app) => Where::NotOpen(app),
+                None => target_window(windows, spec, quick, context_app.as_ref(), &self.cfg),
+            },
         };
         let found = match place {
             Where::Win(win) => Ok(win),
@@ -3036,6 +3052,11 @@ impl Turn {
                 let text = copy::no_window(&app);
                 self.ui.send(CoreMsg::Bar(bar_waiting(self.name(), &text)));
                 Err(StepOutcome::Waiting(text))
+            }
+            Where::NotOpen(app) => {
+                let text = copy::not_open(&app);
+                self.ui.send(CoreMsg::Bar(bar_waiting(self.name(), &text)));
+                Err(StepOutcome::Failed(text))
             }
             // Never the focused window instead: that would type into the wrong app.
             Where::Opened(app) => self.opened_window(&app).await,
@@ -4076,8 +4097,33 @@ enum Where {
     Opened(OpenedApp),
     /// A named app is running but has no window on screen: never the focused one instead.
     NoWindow(String),
+    /// A named app is not running at all: never another app's window instead.
+    NotOpen(String),
     /// No window fits.
     Nowhere,
+}
+
+/// The app a task's hint names that is not running at all: no window of it is listed, and the
+/// driver's app list has it. Such a step never runs in another app's window. `None` for "open
+/// X" (it needs no window), for the app an earlier step of this request opened (its window may
+/// still be coming), for a hint that names no app ("in the toolbar", "in the name box"), and
+/// when the app list cannot be read.
+async fn not_open(
+    shared: &Shared,
+    windows: &[WindowInfo],
+    spec: &TaskSpec,
+    context_app: Option<&OpenedApp>,
+) -> Option<String> {
+    let hint = spec.app_hint.as_deref().filter(|h| !h.trim().is_empty())?;
+    if is_open_form(&spec.text) || agents::named_app(windows, hint).is_some() {
+        return None;
+    }
+    if context_app.is_some_and(|c| step::names_an_app(std::slice::from_ref(&c.app), hint)) {
+        return None;
+    }
+    let apps = shared.driver.list_apps().await.ok()?;
+    apps.into_iter()
+        .find(|app| step::names_an_app(std::slice::from_ref(app), hint))
 }
 
 /// Where a task runs:
