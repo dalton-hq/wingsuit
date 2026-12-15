@@ -12,7 +12,6 @@ mkdir -p ~/WingsuitTests''',
 sh "$WS_FIXTURES/make-site.sh" build "$HOME/WingsuitTests/site" form result''',
 ]
 check = '''
-url=$(osascript -e 'tell application "Safari" to get URL of current tab of front window')
-echo "$url" | grep -q 'newsletter=on' && echo "$url" | grep -q 'name=Sam''''
+sh "$WS_FIXTURES/make-site.sh" urls "$HOME/WingsuitTests/site" | grep 'result.html' | grep 'newsletter=on' | grep -q 'name=Sam''''
 cleanup = '''
 sh "$WS_FIXTURES/make-site.sh" close "$HOME/WingsuitTests/site"'''

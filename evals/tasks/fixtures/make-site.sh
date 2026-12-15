@@ -1,19 +1,138 @@
 #!/bin/sh
 # The small local website the Safari tasks browse. One generator, so a page is edited in one place.
 #
-#   make-site.sh build <dest> [page ...]   rebuild <dest> with the named pages (default: all)
-#   make-site.sh close <dest>              close the Safari tabs showing <dest> and nothing else
+#   make-site.sh build <dest> [page ...]   rebuild <dest> with the named pages (default: all), and
+#                                          record which Safari windows are open now
+#   make-site.sh urls  <dest>              print "<window id> <url>" for each Safari tab showing <dest>
+#   make-site.sh close <dest>              close the Safari windows opened since `build` that show
+#                                          only <dest> pages or blank tabs
 #
-# <dest> must be under ~/WingsuitTests/. Pages: index pricing docs contact form result long.
+# <dest> must be a folder strictly under ~/WingsuitTests/. Pages: index pricing docs contact form
+# result long. Teardown is fail-closed: a window that was open before `build`, or that shows any
+# other page, is left alone and named in one `make-site.sh: skip:` line. The record of the windows
+# open at `build` ends in `#ok`; without a complete record, `close` closes nothing.
 set -eu
 
 verb="${1:-}"
 dest="${2:-}"
+[ -n "${HOME:-}" ] && [ "$HOME" != / ] || { echo "make-site.sh: HOME is not set" >&2; exit 2; }
 case "$dest" in
   "$HOME"/WingsuitTests/?*) ;;
   *) echo "make-site.sh: <dest> must be under ~/WingsuitTests/, got '$dest'" >&2; exit 2 ;;
 esac
-case "$dest" in *..*) echo "make-site.sh: no .. in <dest>" >&2; exit 2 ;; esac
+case "$dest" in
+  *..*|*//*|*/./*|*/.|*/|"$HOME"/WingsuitTests/.state*) echo "make-site.sh: odd <dest> '$dest'" >&2; exit 2 ;;
+esac
+rec="$HOME/WingsuitTests/.state/site-safari"
+root="file://$dest/"
+
+# GUARDED. Remove the previous copy of <dest>: only a path strictly under ~/WingsuitTests/.
+site_clear() {
+  case "$dest" in "$HOME"/WingsuitTests/?*) ;; *) exit 2 ;; esac
+  case "$dest" in *..*|*//*|*/./*|*/.|*/|"$HOME"/WingsuitTests/.state*) exit 2 ;; esac
+  rm -rf -- "$dest"
+}
+
+# Record the ids of the Safari windows open now, ending in "#ok", written atomically.
+site_record() {
+  mkdir -p "$(dirname "$rec")"
+  tmp="$rec.tmp.$$"
+  osascript > "$tmp" <<'AS'
+if application "Safari" is not running then return ""
+tell application "Safari"
+  set out to ""
+  repeat with i in (id of every window)
+    set out to out & (contents of i) & linefeed
+  end repeat
+  return out
+end tell
+AS
+  printf '#ok\n' >> "$tmp"
+  mv -f "$tmp" "$rec"
+}
+
+# Print "<window id> <url>" for each Safari tab whose URL is a page of <dest>. Reads only.
+site_urls() {
+  osascript - "$root" <<'AS'
+on run argv
+  set root to item 1 of argv
+  if application "Safari" is not running then return ""
+  set out to ""
+  tell application "Safari"
+    repeat with i in (id of every window)
+      set i to contents of i
+      try
+        repeat with u in (URL of every tab of window id i)
+          set u to contents of u
+          if u is not missing value then
+            considering case
+              if u starts with root then set out to out & (i as text) & " " & u & linefeed
+            end considering
+          end if
+        end repeat
+      end try
+    end repeat
+  end tell
+  return out
+end run
+AS
+}
+
+# GUARDED. Close the Safari windows that were not open at `build` (by id) and whose tabs all show
+# <dest> pages or are blank. Anything else with a <dest> page in it is left alone and reported.
+site_close() {
+  if [ ! -f "$rec" ] || [ ! -r "$rec" ] || [ "$(tail -n 1 "$rec")" != "#ok" ]; then
+    echo "make-site.sh: skip: no complete record of the Safari windows open at build; closed nothing" >&2
+    return 0
+  fi
+  keep="$(sed '$d' "$rec")"
+  : > "$rec"
+  osascript - "$keep" "$root" <<'AS'
+on run argv
+  set keep to paragraphs of (item 1 of argv)
+  set root to item 2 of argv
+  if application "Safari" is not running then return
+  tell application "Safari"
+    repeat with i in (id of every window)
+      set i to contents of i
+      try
+        set site to 0
+        set other to 0
+        repeat with u in (URL of every tab of window id i)
+          set u to contents of u
+          if u is missing value or u is "" or u is "about:blank" or u starts with "favorites:" then
+            -- a blank tab: nothing to lose
+          else
+            set ok to false
+            considering case
+              if u starts with root then set ok to true
+            end considering
+            if ok then
+              set site to site + 1
+            else
+              set other to other + 1
+            end if
+          end if
+        end repeat
+        if site > 0 then
+          if keep contains (i as text) then
+            log "make-site.sh: skip: a Safari window open before the task shows the test site; left it"
+          else if other > 0 then
+            log "make-site.sh: skip: a new Safari window mixes the test site with other pages; left it"
+          else
+            with timeout of 20 seconds
+              close window id i
+            end timeout
+          end if
+        end if
+      on error e
+        log "make-site.sh: skip: Safari window " & i & ": " & e
+      end try
+    end repeat
+  end tell
+end run
+AS
+}
 
 page() {
   case "$1" in
@@ -69,26 +188,17 @@ case "$verb" in
   build)
     shift 2
     [ "$#" -gt 0 ] || set -- index pricing docs contact form result long
-    rm -rf "$HOME/WingsuitTests/${dest#"$HOME"/WingsuitTests/}"
+    site_clear
     mkdir -p "$dest"
     cd "$dest" || exit 1
     for p in "$@"; do page "$p"; done
+    site_record
+    ;;
+  urls)
+    site_urls
     ;;
   close)
-    osascript - "$dest" <<'AS'
-on run argv
-  set root to item 1 of argv
-  tell application "Safari"
-    repeat with w in (reverse of (every window))
-      repeat with t in (reverse of (every tab of w))
-        try
-          if URL of t contains "WingsuitTests/site" or URL of t contains root then close t
-        end try
-      end repeat
-    end repeat
-  end tell
-end run
-AS
+    site_close
     ;;
-  *) echo "usage: make-site.sh build|close <dest> [page ...]" >&2; exit 2 ;;
+  *) echo "usage: make-site.sh build|urls|close <dest> [page ...]" >&2; exit 2 ;;
 esac

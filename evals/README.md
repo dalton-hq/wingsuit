@@ -9,11 +9,52 @@ All names in the data are made up (Dana, Sam, Priya, Marcus). No personal data g
 
 **Before `make eval`:** save and close your own documents in the apps under test (TextEdit,
 Notes, Numbers, Preview, Mail, Safari, Calendar, Music, Finder windows), and don't use them
-while a run is going. Setup, restore and cleanup touch only what the evals create: files under
-`~/WingsuitTests/`, items named `Wingsuit test…`, the imported `Q4` spreadsheet that has no
-file on disk, and untitled TextEdit documents that weren't open before the row. A Safari
-bookmark named `Wingsuit test page` has to be removed by hand, because Safari has no bookmark
-scripting. Mail rows send real mail only to `$MAIL_TEST_ADDRESS`.
+while a run is going. The setups and teardowns run on your own Mac, next to your own documents,
+notes, mail and calendars, so they are built to fail closed (see [Teardown](#teardown-fail-closed)).
+A Safari bookmark named `Wingsuit test page` and a private Safari window have to be removed by
+hand, because neither can be proved the evals' own from a script. Mail rows send real mail only
+to `$MAIL_TEST_ADDRESS`.
+
+## Runner contract
+
+The runner (`wingsuit eval`) keeps these rules for every command row and every task:
+
+- A non-zero `setup` exit skips the row (or the task). The pilot never acts, nothing is scored,
+  and the runner prints the setup's message. A task's `setup` succeeds only when each of its
+  commands exits 0.
+- `check` runs only after a successful setup.
+- `restore` and `cleanup` run only when setup succeeded. They then always run: whether the check
+  passed or failed, and when the row or task timed out. When setup failed, nothing runs after it.
+- Every teardown is fail-closed (next section). A teardown exits 0 and prints one
+  `state.sh: skip: …` (or `make-site.sh: skip: …`) line for each item it left alone.
+
+## Teardown, fail-closed
+
+A teardown closes, deletes or discards an item only when it can prove this run made it. If it
+cannot, it leaves the item alone and prints one line saying what it skipped. Uncertainty always
+means "do nothing". The proofs it accepts:
+
+- **A path under `~/WingsuitTests/`.** TextEdit documents and Preview windows are closed only when
+  their file is there. Files are removed only there (`state.sh clear`), never under `.state/`.
+- **An id that setup recorded.** Setup writes what was open before the row (Safari windows, Mail
+  compose windows, TextEdit windows, unsaved `Q4` Numbers documents, Notes notes and folders, the
+  Notes and Calendar window state, Music's levels) to `~/WingsuitTests/.state/`. Each record is
+  written to a temp file, moved into place, and ends in a `#ok` line. A missing, empty,
+  unreadable or unfinished record means the teardown touches nothing, never "everything is new".
+  A record is used once and then dropped.
+- **An exact name listed in `creates`.** Rows and tasks that make something name it in `creates`
+  (every name starts with `Wingsuit test`), and the teardown deletes those names only, compared
+  case-sensitively, and only:
+  - Notes: inside the evals' own `Wingsuit Tests` folder, recognised by the id recorded when the
+    evals made it. A `Wingsuit Tests` folder the evals did not make fails setup. The folder itself
+    is never deleted.
+  - Calendar: events that start between the start of yesterday and the end of tomorrow and have no
+    attendees (deleting one with attendees would notify them).
+  - Mail: compose windows, drafts and sent copies whose every recipient is `$MAIL_TEST_ADDRESS`.
+    With the address empty, nothing in Mail is touched.
+
+Safari windows are closed only when this row's setup recorded the window's id and every tab shows
+a `~/WingsuitTests/` page or is blank. Windows are never chosen by position or by title alone.
 
 | Path | Lines | What it measures |
 |---|---|---|
@@ -76,11 +117,13 @@ Span texts are substrings of `text` (case-insensitive), in order. Connectives ("
 ## `commands/commands.jsonl`
 
 ```json
-{"id": "mail-009", "app": "com.apple.mail",
- "setup": {"open": "~/WingsuitTests/welcome.eml", "url": null},
- "utterance": "click reply",
- "expect": {"action": "click", "role": "AXButton", "label": "Reply"},
- "mode": "read"}
+{"id": "calendar-008", "app": "com.apple.iCal",
+ "setup": {"open": null, "url": null, "shell": "sh \"$WS_EVALS/commands/state.sh\" setup calendar-window"},
+ "utterance": "add a new event called Wingsuit test event",
+ "expect": {"action": "click", "role": "AXButton", "label_any": ["Add Event", "New Event", "Add", "Create New Event"]},
+ "mode": "change",
+ "creates": {"calendar": ["Wingsuit test event"]},
+ "restore": {"how": "…", "shell": "sh \"$WS_EVALS/commands/state.sh\" restore calendar"}}
 ```
 
 - 200 commands, 20 per app: Finder, Safari, Mail, Notes, TextEdit, Calendar, System Settings, Music, Numbers, Preview.
@@ -94,23 +137,33 @@ Span texts are substrings of `text` (case-insensitive), in order. Connectives ("
 - **Rows are independent.** Each row builds its own starting state and can run in any order, alone or in a
   shuffled run: a single failing row never cascades into the next. Every row has at least one of `open`, `url`
   or `shell`, and the runner relaunches nothing between rows.
-- Safari rows set `open` to `null`: their `setup.shell` opens a window of its own on `links.html`, and `restore`
-  closes just that window, so none of your Safari windows is used.
-- **Notes rows never act on a note of yours.** Each Notes row's `setup.shell` creates the note `Wingsuit Scratch` in
-  the Notes folder `Wingsuit Tests` if it is missing, and shows it. `restore` resets it.
-- **Everything Wingsuit creates is named `Wingsuit test …`** (notes, folders, calendar events, mail subjects, the
-  Safari page title), so teardown can delete by that name and never touches anything else. The scratch note and
-  its folder are the one exception, and they live under the folder `Wingsuit Tests`.
+- Safari rows set `open` to `null`: their `setup.shell` records the Safari windows already open, opens a window of
+  its own on `links.html` and records that window's id. `restore` closes just that window, so none of your Safari
+  windows is used. A row that needs a menu command first checks that this window is Safari's frontmost.
+- Numbers and Mail rows also set `open` to `null`. Their `setup.shell` records what is open first, then opens
+  `Q4.csv` or `welcome.eml` itself, so `restore` can tell the row's document or window from yours by id. A Numbers
+  row's setup fails if an unsaved document named `Q4` is already open. A Mail `send` row's setup
+  (`mail-compose`) fails unless Mail's frontmost window is the eval's own compose window, addressed only to
+  `$MAIL_TEST_ADDRESS`.
+- **Notes rows never act on a note of yours.** Each Notes row's `setup.shell` makes the Notes folder `Wingsuit Tests`
+  and its note `Wingsuit Scratch` if they are missing, records their ids, and shows the note. `restore` resets that
+  note by its id. A `Wingsuit Tests` folder the evals did not make (no matching id on record) fails setup.
+- **`creates`** lists, by kind, the exact names a row makes: `notes` (notes in the evals' `Wingsuit Tests` folder),
+  `notes-folder`, `calendar` (event titles) and `mail` (subjects). Every name starts with `Wingsuit test`, and the
+  row's `restore` deletes exactly those names, under the rules in [Teardown](#teardown-fail-closed).
 - `restore` is required on every `mode: change` row and optional on others, where it tears down what `setup` opened.
   Rows that end or change a window (minimize, close, full screen, zoom, a new tab, a private window, the mini player)
-  are `change` rows. The runner calls `restore` after the row whether it passed or failed.
+  are `change` rows. The runner calls `restore` after every row whose setup succeeded, whether the check passed or
+  failed.
   - Settings rows carry `{"keys", "how"}`: the defaults keys to read with `defaults read` before the row and compare
     afterwards, and the human steps to put it back. The runner reports a difference and does not write settings.
   - Every other app's `restore` is `{"how", "shell"}`, with `shell` always
     `sh "$WS_EVALS/commands/state.sh" restore <state>`. `how` says in words what the state does.
-  - `commands/state.sh` is the one place the AppleScript lives. It deletes only `Wingsuit test` items, never activates
-    an app, presses no keys, and leaves windows that were minimized or full screen before the row as they were.
-    Windows and menus are handled through System Events (Accessibility attributes and menu clicks).
+  - `commands/state.sh` is the one place the AppleScript lives. Every teardown in it is fail-closed. It never
+    activates an app and presses no keys. Windows and menus are handled through System Events (Accessibility
+    attributes and menu clicks). It never touches a window of yours to restore it: TextEdit and Preview close only
+    windows showing `~/WingsuitTests/` files, and Notes and Calendar windows go back to the minimized, full screen and
+    size state their setup recorded, so windows that were minimized or full screen before the row stay that way.
 - `expect.action` is an `ActionKind` (`click`, `type`, `scroll`, `open`, `select`, `drag`, `shortcut`, `focus`).
   - Element actions carry `role` (an `AX…` role) and either `label` or `label_any`. Labels match case-insensitively.
     Where an app's label varies by macOS version or state, `label_any` lists the accepted alternatives (2 or more).
@@ -123,7 +176,8 @@ Span texts are substrings of `text` (case-insensitive), in order. Connectives ("
   `setup.url = "mailto:$MAIL_TEST_ADDRESS?subject=…"`. The recipient is the literal string `$MAIL_TEST_ADDRESS`.
   The runner substitutes `evals.mail_test_address` from the local config, and skips these rows when it is empty.
   No real address ever appears in the repo.
-- Nothing here buys anything. The only deletes are of `Wingsuit test` items and the scratch state described above.
+- Nothing here buys anything. The only deletes are the exact `creates` names and the empty notes and folders a row
+  made in the evals' own Notes folder, under the rules in [Teardown](#teardown-fail-closed).
 
 ## `tasks/NN-name.toml`
 
@@ -135,15 +189,20 @@ One file per multi-step task. The `id` equals the file name without `.toml`.
 | `instruction` | The utterance, sent to the runtime as typed text |
 | `setup` | Array of shell commands that build the starting state under `~/WingsuitTests/` |
 | `check` | A shell command that exits 0 on success |
-| `cleanup` | A shell command that removes the state a task made outside `~/WingsuitTests/`. Required when `setup` or `check` scripts Notes, Calendar, Mail or Safari |
+| `cleanup` | Shell commands that remove the state a task made outside `~/WingsuitTests/`. Required when `setup` or `check` scripts Notes, Calendar, Mail or Safari |
+| `creates` | The exact names the task makes, by kind: `{ notes = [...], calendar = [...], mail = [...] }`. Each starts with `Wingsuit test` |
 | `human_min_steps` | The fewest steps a person needs, for the step-efficiency report |
 | `timeout_s` | Per-task limit in seconds (300 unless the task is small) |
 | `requires` | Optional. `["mail_test_address"]` means the task is skipped when `evals.mail_test_address` is empty |
 
-The runner runs a task as `setup`, the agent, `check`, then `cleanup`. It calls `cleanup` after `check`,
-whether the check passed or failed, and also when the task timed out. `cleanup` deletes only items named `Wingsuit test …`
-(notes, calendar events, mail drafts and sent copies, Safari tabs of the local test site), by name and never
-by position, so it cannot touch anything of yours. Tasks name what they create `Wingsuit test …` for that reason.
+The runner runs a task as `setup`, the agent, `check`, then `cleanup`, under the [runner contract](#runner-contract):
+when setup succeeded, it calls `cleanup` after `check`, whether the check passed or failed, and also when the task
+timed out. `cleanup` deletes what the task made outside `~/WingsuitTests/` through
+`sh "$WS_EVALS/commands/state.sh" cleanup notes|calendar|mail "<exact name>"…`, with exactly the names in the
+task's `creates`, under the rules in [Teardown](#teardown-fail-closed). Notes tasks run `state.sh setup notes-folder`
+first and ask for the note in the `Wingsuit Tests` folder. Numbers tasks run `state.sh setup numbers-before` first and
+`state.sh restore numbers` in `cleanup`, so only the task's own `Q4` import is closed. Setups remove leftovers with
+`sh "$WS_EVALS/commands/state.sh" clear <path>…`, which refuses anything not strictly under `~/WingsuitTests/`.
 
 The runner exports three variables to every `setup`, `check`, `cleanup` and row `shell`, and substitutes the first in `instruction`:
 
@@ -153,13 +212,23 @@ The runner exports three variables to every `setup`, `check`, `cleanup` and row 
 - `WS_EVALS`: the absolute path of `evals/`.
 
 `tasks/fixtures/make-site.sh` writes the small local website the Safari tasks browse
-(`make-site.sh build <dest> [page …]`) and closes its Safari tabs (`make-site.sh close <dest>`). It is the only copy.
+(`make-site.sh build <dest> [page …]`) and records the Safari windows open at that moment. Checks read the site's
+tabs with `make-site.sh urls <dest>`. `make-site.sh close <dest>` closes only the Safari windows opened since
+`build` whose tabs all show the site or are blank. It is the only copy.
 
 Guard rails, enforced by `eval_data.rs`:
 
-- Setup, check and cleanup commands only touch `~/WingsuitTests/`: every `rm` argument starts with
-  `~/WingsuitTests/` or `$HOME/WingsuitTests/`, and every AppleScript `delete` names a `Wingsuit` item. They never purchase
-  anything, never delete anywhere else, and send mail only to `$MAIL_TEST_ADDRESS`.
+- Every `close`, `delete`, `saving no`, `rm` and close-button click sits inside one allowlisted guarded helper in
+  `commands/state.sh` or `make-site.sh`, and each helper makes its check (a `#ok` record, a `~/WingsuitTests/` path,
+  or an exact, case-sensitive name). The task files and rows contain none: they call the helpers. Every `clear`
+  argument starts with `~/WingsuitTests/` or `$HOME/WingsuitTests/`.
+- No script or data file picks a window or document by position: `front window`, `front document`, `window 1`,
+  `document 1` and the like are rejected.
+- Every record setup writes is read back through `record_get`, which refuses a record without its `#ok` line, and
+  `win_restore` runs only for apps whose setup ran `win_record`.
+- Every `creates` name starts with `Wingsuit test`, is named in the row's utterance or the task's instruction, and is
+  deleted by the row's `restore` or the task's `cleanup`. Every exact name a teardown deletes is in some `creates`.
+- Nothing purchases anything, and mail goes only to `$MAIL_TEST_ADDRESS`.
 - Every Finder task names `~/WingsuitTests/` in its instruction, so it cannot act on your real folders.
 - No two task files share a block of more than 5 lines of shell, and every `setup`, `check` and `cleanup` string
   and every script passes `sh -n` (a syntax check only, nothing runs).

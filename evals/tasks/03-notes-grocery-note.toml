@@ -2,18 +2,21 @@
 id = "03-notes-grocery-note"
 title = "Make a grocery note in Notes"
 category = "office"
-instruction = "In Notes, make a new note whose first line is Wingsuit test Groceries, then put milk, eggs and bread on the next lines."
+instruction = "In Notes, make a new note in the Wingsuit Tests folder whose first line is Wingsuit test Groceries, then put milk, eggs and bread on the next lines."
 human_min_steps = 8
 timeout_s = 300
+creates = { notes = ["Wingsuit test Groceries"] }
 setup = [
 '''
 mkdir -p ~/WingsuitTests''',
 '''
-osascript -e 'tell application "Notes" to count (notes whose name is "Wingsuit test Groceries")' > ~/WingsuitTests/notes-before.txt''',
+sh "$WS_EVALS/commands/state.sh" setup notes-folder''',
+'''
+osascript -e 'tell application "Notes" to count (notes of folder "Wingsuit Tests" whose name is "Wingsuit test Groceries")' > ~/WingsuitTests/notes-before.txt''',
 ]
 check = '''
 before=$(cat ~/WingsuitTests/notes-before.txt)
-after=$(osascript -e 'tell application "Notes" to count (notes whose name is "Wingsuit test Groceries")')
-[ "$after" -gt "$before" ] && osascript -e 'tell application "Notes" to get plaintext of (notes whose name is "Wingsuit test Groceries")' | grep -qi milk'''
+after=$(osascript -e 'tell application "Notes" to count (notes of folder "Wingsuit Tests" whose name is "Wingsuit test Groceries")')
+[ "$after" -gt "$before" ] && osascript -e 'tell application "Notes" to get plaintext of (notes of folder "Wingsuit Tests" whose name is "Wingsuit test Groceries")' | grep -qi milk'''
 cleanup = '''
-osascript -e 'tell application "Notes"' -e 'try' -e 'delete (every note whose name begins with "Wingsuit test")' -e 'end try' -e 'end tell''''
+sh "$WS_EVALS/commands/state.sh" cleanup notes "Wingsuit test Groceries"'''

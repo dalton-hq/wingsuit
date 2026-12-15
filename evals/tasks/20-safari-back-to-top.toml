@@ -12,6 +12,6 @@ mkdir -p ~/WingsuitTests''',
 sh "$WS_FIXTURES/make-site.sh" build "$HOME/WingsuitTests/site" long''',
 ]
 check = '''
-osascript -e 'tell application "Safari" to get URL of current tab of front window' | grep -q '#top''''
+sh "$WS_FIXTURES/make-site.sh" urls "$HOME/WingsuitTests/site" | grep -q 'long.html#top''''
 cleanup = '''
 sh "$WS_FIXTURES/make-site.sh" close "$HOME/WingsuitTests/site"'''

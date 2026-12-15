@@ -370,36 +370,625 @@ fn lint_shell(name: &str, text: &str) {
         assert!(!text.contains(banned), "{name}: banned command `{banned}`");
     }
     for line in text.lines().filter(|l| !is_comment(l)) {
-        // AppleScript `delete` may only name Wingsuit-owned items.
-        if line
-            .split(|c: char| !c.is_alphanumeric())
-            .any(|w| w == "delete")
-        {
-            assert!(
-                line.to_lowercase().contains("wingsuit test"),
-                "{name}: `delete` must name a `Wingsuit test` item or the Wingsuit Tests folder: {line}"
-            );
-        }
+        // Task setups remove leftovers only through `state.sh clear`, and only under
+        // ~/WingsuitTests/ (state.sh checks again before it removes anything).
         for segment in line.split([';', '|', '&']) {
             let words = shell_words(segment);
-            let Some(at) = words.iter().position(|w| w == "rm" || w == "rmdir") else {
+            let Some(at) = words
+                .windows(2)
+                .position(|w| w[0].ends_with("commands/state.sh") && w[1] == "clear")
+            else {
                 continue;
             };
-            let mut args = 0;
-            for arg in words[at + 1..]
+            let args: Vec<&String> = words[at + 2..]
                 .iter()
-                .filter(|a| !a.starts_with('-') && !a.contains('>'))
-            {
-                args += 1;
+                .filter(|a| !a.contains('>'))
+                .collect();
+            assert!(!args.is_empty(), "{name}: `clear` with no path: {segment}");
+            for arg in args {
                 assert!(
                     (arg.starts_with("~/WingsuitTests/")
                         || arg.starts_with("$HOME/WingsuitTests/"))
                         && !arg.contains(".."),
-                    "{name}: `rm` argument `{arg}` is not under ~/WingsuitTests/: {segment}"
+                    "{name}: `clear` argument `{arg}` is not under ~/WingsuitTests/: {segment}"
                 );
             }
-            assert!(args > 0, "{name}: `rm` with no path: {segment}");
         }
+    }
+}
+
+// ---------------------------------------------------------------- fail-closed teardown guards
+
+/// Every eval script, relative to the repo root.
+const EVAL_SCRIPTS: &[&str] = &[
+    "evals/commands/state.sh",
+    "evals/tasks/fixtures/make-site.sh",
+    "scripts/setup-evals.sh",
+];
+
+fn read_repo(rel: &str) -> String {
+    let path = repo_root().join(rel);
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+}
+
+fn task_files() -> Vec<PathBuf> {
+    let dir = evals_dir().join("tasks");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "toml"))
+        .collect();
+    files.sort();
+    files
+}
+
+fn read_task(path: &std::path::Path) -> (String, toml::Table) {
+    let name = path.file_name().unwrap().to_string_lossy().to_string();
+    let t: toml::Table = std::fs::read_to_string(path)
+        .unwrap()
+        .parse()
+        .unwrap_or_else(|e| panic!("{name}: bad toml: {e}"));
+    (name, t)
+}
+
+/// A task's shell commands, labelled: every `setup` entry, `check` and `cleanup`.
+fn task_commands(t: &toml::Table) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if let Some(setup) = t.get("setup").and_then(|s| s.as_array()) {
+        for (i, c) in setup.iter().enumerate() {
+            out.push((format!("setup[{i}]"), c.as_str().unwrap_or("").to_string()));
+        }
+    }
+    for key in ["check", "cleanup"] {
+        if let Some(c) = t.get(key).and_then(|c| c.as_str()) {
+            out.push((key.to_string(), c.to_string()));
+        }
+    }
+    out
+}
+
+/// The scripts and data files the eval runner reads, as (repo-relative name, text).
+fn eval_sources() -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = EVAL_SCRIPTS
+        .iter()
+        .map(|r| (r.to_string(), read_repo(r)))
+        .collect();
+    out.push((
+        "evals/commands/commands.jsonl".into(),
+        read_repo("evals/commands/commands.jsonl"),
+    ));
+    for p in task_files() {
+        out.push((
+            p.display().to_string(),
+            std::fs::read_to_string(&p).unwrap(),
+        ));
+    }
+    out
+}
+
+/// Positional references pick whatever happens to be in front, which may be the user's window
+/// or document. Setup and teardown name their target by id, path or exact name instead.
+fn positional_refs(text: &str) -> Vec<String> {
+    let lower = text.to_lowercase();
+    let mut hits = Vec::new();
+    for phrase in [
+        "front document",
+        "front window",
+        "front finder window",
+        "first window",
+        "first document",
+        "last window",
+        "last document",
+    ] {
+        if lower.contains(phrase) {
+            hits.push(phrase.to_string());
+        }
+    }
+    for kw in ["window ", "document "] {
+        for (at, _) in lower.match_indices(kw) {
+            if lower[at + kw.len()..].starts_with(|c: char| c.is_ascii_digit()) {
+                hits.push(lower[at..].chars().take(kw.len() + 2).collect());
+            }
+        }
+    }
+    hits
+}
+
+/// Operations that can lose or remove something: discarding edits, deleting, removing files,
+/// and closing windows, tabs or documents.
+fn guarded_ops(line: &str) -> Vec<&'static str> {
+    let l = line.to_lowercase();
+    let t = l.trim_start();
+    let mut ops = Vec::new();
+    if l.contains("saving no") {
+        ops.push("saving no");
+    }
+    if l.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .any(|w| w == "delete")
+    {
+        ops.push("delete");
+    }
+    if l.split(|c: char| c.is_whitespace() || ";|&()`".contains(c))
+        .any(|w| w == "rm" || w == "rmdir")
+    {
+        ops.push("rm");
+    }
+    if t.starts_with("close ")
+        || l.contains(" then close ")
+        || l.contains(" to close ")
+        || l.contains("(close ")
+    {
+        ops.push("close");
+    }
+    if l.contains("axclosebutton") {
+        ops.push("close button");
+    }
+    ops
+}
+
+fn function_header(line: &str) -> Option<String> {
+    let (name, rest) = line.split_once("()")?;
+    let ok = !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !name.starts_with(|c: char| c.is_ascii_digit());
+    (ok && rest.trim_start().starts_with('{')).then(|| name.to_string())
+}
+
+/// The shell function each line sits in: from a `name() {` line at column 0 to the next `}`
+/// line at column 0, heredocs included. `None` at top level.
+fn enclosing_functions(text: &str) -> Vec<Option<String>> {
+    let mut out = Vec::new();
+    let mut current: Option<String> = None;
+    for line in text.lines() {
+        if let Some(name) = &current {
+            out.push(Some(name.clone()));
+            if line == "}" {
+                current = None;
+            }
+            continue;
+        }
+        match function_header(line) {
+            Some(name) => {
+                out.push(Some(name.clone()));
+                let one_line = line.trim_end().ends_with('}');
+                if !one_line {
+                    current = Some(name);
+                }
+            }
+            None => out.push(None),
+        }
+    }
+    out
+}
+
+fn function_body(text: &str, name: &str) -> Option<String> {
+    let scopes = enclosing_functions(text);
+    let body: Vec<&str> = text
+        .lines()
+        .zip(&scopes)
+        .filter(|(_, s)| s.as_deref() == Some(name))
+        .map(|(l, _)| l)
+        .collect();
+    (!body.is_empty()).then(|| body.join("\n"))
+}
+
+/// The only functions allowed to close, delete, discard (`saving no`) or remove anything, and
+/// the checks each must make before it does: a recorded id (`record_get`, which refuses a
+/// record without its `#ok` line), a path under ~/WingsuitTests/, or an exact name.
+const GUARDED_HELPERS: &[(&str, &str, &[&str])] = &[
+    ("evals/commands/state.sh", "ws_rm", &["ws_path_ok"]),
+    ("evals/commands/state.sh", "ws_rmdir", &["ws_path_ok"]),
+    ("evals/commands/state.sh", "record_drop", &["*[!a-z0-9.-]*"]),
+    (
+        "evals/commands/state.sh",
+        "textedit_close_fixture_docs",
+        &["considering case", "starts with", "/../"],
+    ),
+    (
+        "evals/commands/state.sh",
+        "textedit_close_new_untitled",
+        &["record_get", "missing value", "modified"],
+    ),
+    (
+        "evals/commands/state.sh",
+        "preview_close_fixture_docs",
+        &["AXDocument", "considering case", "starts with", "/../"],
+    ),
+    (
+        "evals/commands/state.sh",
+        "numbers_close_new_q4",
+        &[
+            "record_get",
+            "considering case",
+            "missing value",
+            "on error",
+        ],
+    ),
+    (
+        "evals/commands/state.sh",
+        "safari_close_ours",
+        &["record_get", "considering case", "starts with", "every tab"],
+    ),
+    (
+        "evals/commands/state.sh",
+        "mail_close_new_blank",
+        &["record_get", "recipient"],
+    ),
+    (
+        "evals/commands/state.sh",
+        "mail_close_new_named",
+        &["record_get", "considering case"],
+    ),
+    (
+        "evals/commands/state.sh",
+        "mail_close_and_delete_exact",
+        &["MAIL_TEST_ADDRESS", "considering case", "recipient"],
+    ),
+    (
+        "evals/commands/state.sh",
+        "notes_delete_new_empty",
+        &["record_get", "plaintext"],
+    ),
+    (
+        "evals/commands/state.sh",
+        "notes_delete_folder_exact",
+        &["record_get", "considering case"],
+    ),
+    (
+        "evals/commands/state.sh",
+        "notes_delete_exact",
+        &["record_get", "considering case"],
+    ),
+    (
+        "evals/commands/state.sh",
+        "calendar_delete_exact",
+        &[
+            "considering case",
+            "if d < lo or d >= hi then",
+            "(count of attendees of e) > 0",
+        ],
+    ),
+    (
+        "evals/tasks/fixtures/make-site.sh",
+        "site_clear",
+        &["\"$HOME\"/WingsuitTests/?*", "*..*"],
+    ),
+    (
+        "evals/tasks/fixtures/make-site.sh",
+        "site_close",
+        &["#ok", "every tab", "considering case"],
+    ),
+];
+
+#[test]
+fn no_positional_references() {
+    for (name, text) in eval_sources() {
+        let hits = positional_refs(&text);
+        assert!(
+            hits.is_empty(),
+            "{name}: positional reference {hits:?}: name the window or document by id, path or exact name"
+        );
+    }
+}
+
+#[test]
+fn destructive_ops_live_in_guarded_helpers() {
+    for rel in EVAL_SCRIPTS {
+        let text = read_repo(rel);
+        let scopes = enclosing_functions(&text);
+        for (n, (line, scope)) in text.lines().zip(&scopes).enumerate() {
+            if is_comment(line) {
+                continue;
+            }
+            for op in guarded_ops(line) {
+                let allowed = scope.as_deref().is_some_and(|f| {
+                    GUARDED_HELPERS
+                        .iter()
+                        .any(|(file, name, _)| file == rel && *name == f)
+                });
+                assert!(
+                    allowed,
+                    "{rel}:{}: `{op}` outside a guarded helper (in {}): {line}",
+                    n + 1,
+                    scope.as_deref().unwrap_or("top level")
+                );
+            }
+        }
+    }
+    for (file, name, checks) in GUARDED_HELPERS {
+        let body = function_body(&read_repo(file), name)
+            .unwrap_or_else(|| panic!("{file}: guarded helper {name}() is missing"));
+        for check in *checks {
+            assert!(
+                body.contains(check),
+                "{file}: {name}() must make its check (`{check}`)"
+            );
+        }
+    }
+    let path_ok = function_body(&read_repo("evals/commands/state.sh"), "ws_path_ok")
+        .expect("state.sh: ws_path_ok() is missing");
+    for check in ["\"$HOME\"/WingsuitTests/?*", "*..*", "*//*", ".state"] {
+        assert!(
+            path_ok.contains(check),
+            "state.sh: ws_path_ok() must check `{check}`"
+        );
+    }
+    // The data never closes, deletes or removes anything itself: it calls the helpers.
+    for path in task_files() {
+        let (name, t) = read_task(&path);
+        for (what, cmd) in task_commands(&t) {
+            for line in cmd.lines().filter(|l| !is_comment(l)) {
+                let ops = guarded_ops(line);
+                assert!(
+                    ops.is_empty(),
+                    "{name}: {what}: `{}` belongs in a guarded helper in commands/state.sh: {line}",
+                    ops.first().unwrap_or(&"")
+                );
+            }
+        }
+    }
+    for row in read_jsonl("commands/commands.jsonl") {
+        for sh in [&row["setup"]["shell"], &row["restore"]["shell"]] {
+            if let Some(sh) = sh.as_str() {
+                assert!(
+                    guarded_ops(sh).is_empty(),
+                    "{}: row shells only call state.sh: {sh}",
+                    s(&row, "id")
+                );
+            }
+        }
+    }
+}
+
+/// Words of a line split on whitespace, quotes and shell punctuation (for spotting calls).
+fn tokens(line: &str) -> Vec<&str> {
+    line.split(|c: char| c.is_whitespace() || "()\"';|&`".contains(c))
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+#[test]
+fn recorded_state_goes_through_the_sentinel() {
+    let text = read_repo("evals/commands/state.sh");
+    let scopes = enclosing_functions(&text);
+    let record_fns = ["record_put", "record_get", "record_drop"];
+    for (n, (line, scope)) in text.lines().zip(&scopes).enumerate() {
+        if is_comment(line) {
+            continue;
+        }
+        if line.contains("$STATE/") || line.contains(".state/") {
+            assert!(
+                scope.as_deref().is_some_and(|f| record_fns.contains(&f)),
+                "state.sh:{}: recorded state is read and written only by record_put, record_get and record_drop: {line}",
+                n + 1
+            );
+        }
+    }
+    let get = function_body(&text, "record_get").expect("state.sh: record_get() is missing");
+    assert!(
+        get.contains("#ok") && get.contains("tail -n 1") && get.contains("-r"),
+        "record_get must refuse a missing, unreadable or unfinished record (no final #ok)"
+    );
+    let put = function_body(&text, "record_put").expect("state.sh: record_put() is missing");
+    assert!(
+        put.contains("#ok") && put.contains("mv -f") && put.contains("record_drop"),
+        "record_put must drop the old record, write a temp file ending in #ok, then mv it"
+    );
+    let names = |verb: &str| -> HashSet<String> {
+        text.lines()
+            .filter(|l| !is_comment(l) && function_header(l).is_none())
+            .flat_map(|l| {
+                let t = tokens(l);
+                t.windows(2)
+                    .filter(|p| p[0] == verb)
+                    .map(|p| p[1].to_string())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|n| n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+            .collect()
+    };
+    let (put_names, get_names) = (names("record_put"), names("record_get"));
+    assert!(put_names.len() >= 8, "state.sh records only {put_names:?}");
+    assert_eq!(
+        put_names, get_names,
+        "every record that setup writes is read back through record_get, and the reverse"
+    );
+    let (recorded, restored) = (names("win_record"), names("win_restore"));
+    assert!(!restored.is_empty(), "no win_restore call found");
+    assert!(
+        restored.is_subset(&recorded),
+        "win_restore without a win_record in setup: {:?}",
+        restored.difference(&recorded).collect::<Vec<_>>()
+    );
+}
+
+/// What a teardown helper deletes, by the `creates` kind it serves.
+const CREATE_KINDS: &[(&str, &str)] = &[
+    ("notes", "notes_delete_exact"),
+    ("notes-folder", "notes_delete_folder_exact"),
+    ("calendar", "calendar_delete_exact"),
+    ("mail", "mail_close_and_delete_exact"),
+];
+
+fn check_created(what: &str, kind: &str, name: &str) -> (String, String) {
+    assert!(
+        CREATE_KINDS.iter().any(|(k, _)| *k == kind),
+        "{what}: unknown `creates` kind `{kind}`"
+    );
+    assert!(
+        name.starts_with("Wingsuit test") && name.trim() == name,
+        "{what}: created name `{name}` must start with `Wingsuit test`"
+    );
+    (kind.to_string(), name.to_string())
+}
+
+fn json_creates(id: &str, v: Option<&Value>) -> Vec<(String, String)> {
+    let Some(v) = v else { return Vec::new() };
+    let map = v
+        .as_object()
+        .unwrap_or_else(|| panic!("{id}: `creates` is an object of kind -> [names]"));
+    let mut out = Vec::new();
+    for (kind, names) in map {
+        let names = names
+            .as_array()
+            .unwrap_or_else(|| panic!("{id}: creates.{kind} is a list"));
+        assert!(!names.is_empty(), "{id}: creates.{kind} is empty");
+        for n in names {
+            out.push(check_created(id, kind, n.as_str().expect("name string")));
+        }
+    }
+    out
+}
+
+fn toml_creates(name: &str, v: Option<&toml::Value>) -> Vec<(String, String)> {
+    let Some(v) = v else { return Vec::new() };
+    let table = v
+        .as_table()
+        .unwrap_or_else(|| panic!("{name}: `creates` is a table of kind = [names]"));
+    let mut out = Vec::new();
+    for (kind, names) in table {
+        let names = names
+            .as_array()
+            .unwrap_or_else(|| panic!("{name}: creates.{kind} is a list"));
+        assert!(!names.is_empty(), "{name}: creates.{kind} is empty");
+        for n in names {
+            out.push(check_created(name, kind, n.as_str().expect("name string")));
+        }
+    }
+    out
+}
+
+/// (kind, name) for each delete-helper call with a literal name outside any function.
+fn literal_deletes(text: &str) -> Vec<(String, String)> {
+    let scopes = enclosing_functions(text);
+    let mut out = Vec::new();
+    for (line, scope) in text.lines().zip(&scopes) {
+        if scope.is_some() || is_comment(line) {
+            continue;
+        }
+        let words = shell_words(line);
+        let Some(first) = words.first() else { continue };
+        if let Some((kind, _)) = CREATE_KINDS.iter().find(|(_, h)| h == first) {
+            for n in words[1..].iter().filter(|n| !n.contains('$')) {
+                out.push((kind.to_string(), n.clone()));
+            }
+        }
+    }
+    out
+}
+
+/// The body of a `case` arm (`label)` up to `;;`) in state.sh.
+fn state_arm<'a>(text: &'a str, label: &str) -> Vec<&'a str> {
+    let head = format!("{label})");
+    let mut lines = text.lines().skip_while(|l| l.trim() != head);
+    assert!(lines.next().is_some(), "state.sh has no `{head}` case");
+    lines.take_while(|l| l.trim() != ";;").collect()
+}
+
+/// What a restore state deletes by exact name, following `sh "$0" restore <other>`.
+fn arm_deletes(text: &str, label: &str) -> HashSet<(String, String)> {
+    let arm = state_arm(text, label).join("\n");
+    let mut out: HashSet<(String, String)> = literal_deletes(&arm).into_iter().collect();
+    for line in arm.lines() {
+        let w = shell_words(line);
+        if w.len() == 4 && w[0] == "sh" && w[1] == "$0" {
+            out.extend(arm_deletes(text, &format!("{}:{}", w[2], w[3])));
+        }
+    }
+    out
+}
+
+/// (kind, name) for each `state.sh cleanup <kind> <name>...` call in a task's cleanup.
+fn cleanup_deletes(cleanup: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in cleanup.lines() {
+        let w = shell_words(line);
+        let Some(at) = w
+            .windows(2)
+            .position(|p| p[0].ends_with("commands/state.sh") && p[1] == "cleanup")
+        else {
+            continue;
+        };
+        let kind = w.get(at + 2).expect("cleanup kind");
+        for n in &w[at + 3..] {
+            out.push((kind.clone(), n.clone()));
+        }
+    }
+    out
+}
+
+#[test]
+fn creates_are_exact_names_and_torn_down() {
+    let state = read_repo("evals/commands/state.sh");
+    let mut declared: HashSet<(String, String)> = HashSet::new();
+
+    for row in read_jsonl("commands/commands.jsonl") {
+        let id = s(&row, "id");
+        let creates = json_creates(id, row.get("creates"));
+        let url = row["setup"]["url"]
+            .as_str()
+            .unwrap_or("")
+            .replace("%20", " ");
+        let text = format!("{} {url}", s(&row, "utterance"));
+        if text.contains("Wingsuit test") {
+            assert!(
+                !creates.is_empty(),
+                "{id}: it makes a `Wingsuit test` item, so it lists it in `creates`"
+            );
+        }
+        for (_, name) in &creates {
+            assert!(
+                text.contains(name.as_str()),
+                "{id}: creates `{name}`, which its utterance and url never name"
+            );
+        }
+        if !creates.is_empty() {
+            let restore = row["restore"]["shell"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{id}: it creates things, so it needs restore.shell"));
+            let state_name = restore.rsplit(' ').next().unwrap();
+            let deleted = arm_deletes(&state, &format!("restore:{state_name}"));
+            for c in &creates {
+                assert!(
+                    deleted.contains(c),
+                    "{id}: `restore {state_name}` does not delete {c:?} by its exact name"
+                );
+            }
+        }
+        declared.extend(creates);
+    }
+
+    for path in task_files() {
+        let (name, t) = read_task(&path);
+        let creates = toml_creates(&name, t.get("creates"));
+        let instruction = t["instruction"].as_str().unwrap();
+        if instruction.contains("Wingsuit test") {
+            assert!(
+                !creates.is_empty(),
+                "{name}: it makes a `Wingsuit test` item, so it lists it in `creates`"
+            );
+        }
+        for (_, n) in &creates {
+            assert!(
+                instruction.contains(n.as_str()),
+                "{name}: creates `{n}`, which its instruction never names"
+            );
+        }
+        let cleanup = t.get("cleanup").and_then(|c| c.as_str()).unwrap_or("");
+        let deleted: HashSet<(String, String)> = cleanup_deletes(cleanup).into_iter().collect();
+        let want: HashSet<(String, String)> = creates.iter().cloned().collect();
+        assert_eq!(
+            deleted, want,
+            "{name}: cleanup deletes exactly the names `creates` lists, through state.sh cleanup"
+        );
+        declared.extend(creates);
+    }
+
+    for c in literal_deletes(&state) {
+        assert!(
+            declared.contains(&c),
+            "state.sh deletes {c:?}, which no row or task lists in `creates`"
+        );
     }
 }
 
@@ -652,11 +1241,29 @@ fn commands_valid() {
                 "{id}: Notes rows must set up the Wingsuit Scratch note"
             );
         }
-        // Anything the row creates carries the `Wingsuit test` prefix.
-        if ["notes-014", "calendar-008", "calendar-012"].contains(&id.as_str()) {
+        // Numbers and Mail rows open their file from `setup.shell`, after it has recorded what
+        // was open before, so teardown can tell the row's document or window from the user's.
+        if app == "com.apple.iWork.Numbers" || app == "com.apple.mail" {
             assert!(
-                utterance.contains("Wingsuit test"),
-                "{id}: the utterance must name what it creates `Wingsuit test …`"
+                open.is_null(),
+                "{id}: open the file from setup.shell, after the record, not from setup.open"
+            );
+        }
+        if app == "com.apple.iWork.Numbers" {
+            assert!(
+                setup_shell
+                    .as_deref()
+                    .is_some_and(|s| s.contains(" setup numbers-")),
+                "{id}: Numbers rows set up the Q4 import through a numbers-* state"
+            );
+        }
+        // A send row first proves that Mail's front window is the eval's own compose window.
+        if mode == "send" {
+            assert!(
+                setup_shell
+                    .as_deref()
+                    .is_some_and(|s| s.ends_with(" setup mail-compose")),
+                "{id}: send rows need setup.shell `… setup mail-compose`"
             );
         }
     }
@@ -836,29 +1443,39 @@ fn tasks_valid() {
                 "{name}: a Finder task must name ~/WingsuitTests/ in its instruction"
             );
         }
-        // Leftover state: anything made in Notes, Calendar, Mail or Safari is cleaned up,
-        // and what Wingsuit makes there is named `Wingsuit test …`.
-        for app in ["Notes", "Calendar", "Mail", "Safari"] {
+        // Leftover state: what a task makes in Notes, Calendar or Mail is cleaned up through
+        // `state.sh cleanup <kind>` (exact names, see creates_are_exact_names_and_torn_down),
+        // and the local site's Safari windows through `make-site.sh close`.
+        let setup_text = commands[..setup.len()].join("\n");
+        for (app, kind) in [
+            ("Notes", "notes"),
+            ("Calendar", "calendar"),
+            ("Mail", "mail"),
+        ] {
             if all.contains(&format!("tell application \"{app}\"")) {
                 let c = cleanup.unwrap_or_else(|| panic!("{name}: touches {app}, needs cleanup"));
                 assert!(
-                    c.contains(&format!("tell application \"{app}\""))
-                        || c.contains("make-site.sh"),
-                    "{name}: cleanup does not handle {app}"
+                    c.contains(&format!("commands/state.sh\" cleanup {kind} ")),
+                    "{name}: cleanup does not tear down {app} through `state.sh cleanup {kind}`"
                 );
             }
         }
-        for app in ["Notes", "Calendar", "Mail"] {
-            if cleanup.is_some_and(|c| c.contains(&format!("tell application \"{app}\""))) {
-                assert!(
-                    cleanup.unwrap().contains("Wingsuit test"),
-                    "{name}: {app} cleanup must delete by the `Wingsuit test` prefix"
-                );
-                assert!(
-                    instruction.contains("Wingsuit test"),
-                    "{name}: what it creates in {app} must be named `Wingsuit test …`"
-                );
-            }
+        if all.contains("tell application \"Safari\"") || setup_text.contains("make-site.sh") {
+            assert!(
+                cleanup.is_some_and(|c| c.contains("make-site.sh\" close ")),
+                "{name}: Safari tasks close the site's windows with `make-site.sh close`"
+            );
+        }
+        // Notes tasks work inside the evals' own `Wingsuit Tests` folder.
+        if all.contains("tell application \"Notes\"") {
+            assert!(
+                setup_text.contains("commands/state.sh\" setup notes-folder"),
+                "{name}: Notes tasks set up the evals' own folder with `state.sh setup notes-folder`"
+            );
+            assert!(
+                instruction.contains("Wingsuit Tests folder"),
+                "{name}: the instruction must send the new note to the Wingsuit Tests folder"
+            );
         }
         // Every check that names the test address fails when it is empty.
         if check.contains("$MAIL_TEST_ADDRESS") {
@@ -1047,10 +1664,27 @@ fn eval_docs_state_the_contract() {
         "Wingsuit Scratch",
         "Wingsuit test",
         "whether the check passed or failed",
+        // The runner contract the fail-closed teardown relies on.
+        "A non-zero `setup` exit skips the row",
+        "`check` runs only after a successful setup",
+        "`restore` and `cleanup` run only when setup succeeded",
+        "Every teardown is fail-closed",
+        "`creates`",
+        "`#ok`",
     ] {
         assert!(
             readme.contains(needle),
             "evals/README.md must mention `{needle}`"
+        );
+    }
+    for stale in [
+        "so teardown can delete by that name",
+        "Deletes are by name prefix",
+        "deletes only `Wingsuit test` items",
+    ] {
+        assert!(
+            !readme.contains(stale),
+            "evals/README.md still describes prefix deletes: `{stale}`"
         );
     }
     assert!(

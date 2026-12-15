@@ -9,7 +9,7 @@ setup = [
 '''
 mkdir -p ~/WingsuitTests''',
 '''
-rm -f ~/WingsuitTests/version*''',
+sh "$WS_EVALS/commands/state.sh" clear ~/WingsuitTests/version*''',
 ]
 check = '''
 ver=$(sw_vers -productVersion)

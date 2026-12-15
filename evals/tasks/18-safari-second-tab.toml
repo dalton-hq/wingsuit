@@ -12,7 +12,11 @@ mkdir -p ~/WingsuitTests''',
 sh "$WS_FIXTURES/make-site.sh" build "$HOME/WingsuitTests/site" index docs''',
 ]
 check = '''
-urls=$(osascript -e 'tell application "Safari" to get URL of every tab of front window')
-echo "$urls" | grep -q 'docs.html' && echo "$urls" | grep -q 'index.html''''
+u=$(sh "$WS_FIXTURES/make-site.sh" urls "$HOME/WingsuitTests/site")
+for w in $(printf '%s\n' "$u" | awk '{print $1}' | sort -u); do
+  t=$(printf '%s\n' "$u" | awk -v w="$w" '$1 == w')
+  echo "$t" | grep -q 'docs.html' && echo "$t" | grep -q 'index.html' && exit 0
+done
+exit 1'''
 cleanup = '''
 sh "$WS_FIXTURES/make-site.sh" close "$HOME/WingsuitTests/site"'''
