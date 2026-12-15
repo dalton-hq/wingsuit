@@ -133,6 +133,10 @@ pub enum CoreMsg {
     Latency { rows: Vec<LatencyRow> },
     #[serde(rename = "consent.request")]
     ConsentRequest { text: String },
+    /// Core asks the shell to finalize the transcript of `utterance` at turn end;
+    /// Apple's transcribers do not finalize reliably on silence.
+    #[serde(rename = "stt.finalize")]
+    SttFinalize { utterance: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
