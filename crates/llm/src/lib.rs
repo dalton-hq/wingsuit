@@ -3,7 +3,10 @@
 pub mod anthropic;
 pub mod credentials;
 pub mod error;
+pub mod fake;
+pub mod ollama;
 pub mod policy;
+pub mod router;
 pub mod sse;
 pub mod types;
 

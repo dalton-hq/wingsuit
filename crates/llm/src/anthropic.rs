@@ -55,7 +55,7 @@ impl AnthropicClient {
         let timeouts = Timeouts::default();
         Self {
             http: build_http(local_only, &timeouts),
-            endpoint: endpoint(&base),
+            endpoint: endpoint_url(&base, &["v1", "messages"]),
             cred,
             local_only,
             timeouts,
@@ -178,17 +178,18 @@ fn finish(res: LlmResponse) -> Result<LlmResponse, LlmError> {
     }
 }
 
-fn endpoint(base: &Url) -> Url {
+/// `base` plus path segments, keeping any path prefix on `base` and dropping its query/fragment.
+pub(crate) fn endpoint_url(base: &Url, segments: &[&str]) -> Url {
     let mut url = base.clone();
     url.set_query(None);
     url.set_fragment(None);
     if let Ok(mut segs) = url.path_segments_mut() {
-        segs.pop_if_empty().push("v1").push("messages");
+        segs.pop_if_empty().extend(segments);
     }
     url
 }
 
-fn build_http(local_only: bool, t: &Timeouts) -> reqwest::Client {
+pub(crate) fn build_http(local_only: bool, t: &Timeouts) -> reqwest::Client {
     let mut b = reqwest::Client::builder()
         .connect_timeout(t.connect)
         // A redirect could leave loopback after the policy check passed.
@@ -200,7 +201,7 @@ fn build_http(local_only: bool, t: &Timeouts) -> reqwest::Client {
     b.build().expect("TLS backend initialises")
 }
 
-fn map_reqwest(e: reqwest::Error) -> LlmError {
+pub(crate) fn map_reqwest(e: reqwest::Error) -> LlmError {
     if e.is_timeout() {
         LlmError::Timeout
     } else {
