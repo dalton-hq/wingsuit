@@ -9,7 +9,7 @@ setup = [
 '''
 mkdir -p ~/WingsuitTests''',
 '''
-rm -f ~/WingsuitTests/'budget copy.csv'''',
+sh "$WS_EVALS/commands/state.sh" clear ~/WingsuitTests/'budget copy.csv'''',
 '''
 printf 'Item,Amount\nRent,1800\nSoftware,240\n' > ~/WingsuitTests/budget.csv''',
 ]

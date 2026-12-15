@@ -9,7 +9,7 @@ setup = [
 '''
 mkdir -p ~/WingsuitTests''',
 '''
-rm -f ~/WingsuitTests/'swatch copy.png'''',
+sh "$WS_EVALS/commands/state.sh" clear ~/WingsuitTests/'swatch copy.png'''',
 '''
 cp "$WS_FIXTURES/swatch.png" ~/WingsuitTests/swatch.png''',
 ]

@@ -9,7 +9,7 @@ setup = [
 '''
 mkdir -p ~/WingsuitTests''',
 '''
-rm -rf ~/WingsuitTests/inbox''',
+sh "$WS_EVALS/commands/state.sh" clear ~/WingsuitTests/inbox''',
 '''
 mkdir ~/WingsuitTests/inbox''',
 '''

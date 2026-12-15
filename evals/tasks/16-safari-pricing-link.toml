@@ -12,6 +12,6 @@ mkdir -p ~/WingsuitTests''',
 sh "$WS_FIXTURES/make-site.sh" build "$HOME/WingsuitTests/site" index pricing''',
 ]
 check = '''
-osascript -e 'tell application "Safari" to get URL of current tab of front window' | grep -q 'pricing.html''''
+sh "$WS_FIXTURES/make-site.sh" urls "$HOME/WingsuitTests/site" | grep -q 'pricing.html''''
 cleanup = '''
 sh "$WS_FIXTURES/make-site.sh" close "$HOME/WingsuitTests/site"'''

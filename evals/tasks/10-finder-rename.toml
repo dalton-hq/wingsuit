@@ -9,7 +9,7 @@ setup = [
 '''
 mkdir -p ~/WingsuitTests''',
 '''
-rm -f ~/WingsuitTests/final.txt''',
+sh "$WS_EVALS/commands/state.sh" clear ~/WingsuitTests/final.txt''',
 '''
 printf 'draft\n' > ~/WingsuitTests/draft-v1.txt''',
 ]

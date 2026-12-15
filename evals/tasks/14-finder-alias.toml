@@ -9,7 +9,7 @@ setup = [
 '''
 mkdir -p ~/WingsuitTests''',
 '''
-rm -f ~/WingsuitTests/'q4-notes.txt alias'''',
+sh "$WS_EVALS/commands/state.sh" clear ~/WingsuitTests/'q4-notes.txt alias'''',
 '''
 printf 'Q4 notes\n' > ~/WingsuitTests/q4-notes.txt''',
 ]

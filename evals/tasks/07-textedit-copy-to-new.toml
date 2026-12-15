@@ -11,7 +11,7 @@ mkdir -p ~/WingsuitTests''',
 '''
 printf 'Groceries for Thursday\nmilk\neggs\nbread\n' > ~/WingsuitTests/scratch.txt''',
 '''
-rm -f ~/WingsuitTests/copy*''',
+sh "$WS_EVALS/commands/state.sh" clear ~/WingsuitTests/copy*''',
 ]
 check = '''
 ls ~/WingsuitTests/copy* > /dev/null 2>&1 && grep -q 'eggs' ~/WingsuitTests/copy*'''

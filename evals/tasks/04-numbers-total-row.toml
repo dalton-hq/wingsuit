@@ -9,10 +9,14 @@ setup = [
 '''
 mkdir -p ~/WingsuitTests''',
 '''
+sh "$WS_EVALS/commands/state.sh" setup numbers-before''',
+'''
 printf 'Month,Revenue,Costs\nOct,1200,800\nNov,1500,900\nDec,1800,1000\n' > ~/WingsuitTests/Q4.csv''',
 '''
-rm -f ~/WingsuitTests/q4-total.csv''',
+sh "$WS_EVALS/commands/state.sh" clear ~/WingsuitTests/q4-total.csv''',
 ]
 check = '''
 f=~/WingsuitTests/q4-total.csv
 [ -f "$f" ] && grep -qi 'total' "$f" && grep -q '4500' "$f" && grep -q '2700' "$f"'''
+cleanup = '''
+sh "$WS_EVALS/commands/state.sh" restore numbers'''

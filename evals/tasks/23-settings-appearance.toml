@@ -9,7 +9,7 @@ setup = [
 '''
 mkdir -p ~/WingsuitTests''',
 '''
-rm -f ~/WingsuitTests/appearance*''',
+sh "$WS_EVALS/commands/state.sh" clear ~/WingsuitTests/appearance*''',
 ]
 check = '''
 if [ "$(defaults read -g AppleInterfaceStyle 2>/dev/null)" = Dark ]; then want=dark; other=light; else want=light; other=dark; fi

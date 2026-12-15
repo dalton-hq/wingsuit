@@ -9,7 +9,7 @@ setup = [
 '''
 mkdir -p ~/WingsuitTests''',
 '''
-rm -f ~/WingsuitTests/wifi*''',
+sh "$WS_EVALS/commands/state.sh" clear ~/WingsuitTests/wifi*''',
 ]
 check = '''
 dev=$(networksetup -listallhardwareports | awk '/Wi-Fi/ {getline; print $2}')

@@ -9,9 +9,7 @@ setup = [
 '''
 mkdir -p ~/WingsuitTests''',
 '''
-rm -rf ~/WingsuitTests/Shots''',
-'''
-rm -f ~/WingsuitTests/shot-*.png''',
+sh "$WS_EVALS/commands/state.sh" clear ~/WingsuitTests/Shots ~/WingsuitTests/shot-*.png''',
 '''
 touch ~/WingsuitTests/shot-1.png ~/WingsuitTests/shot-2.png ~/WingsuitTests/shot-3.png''',
 ]
