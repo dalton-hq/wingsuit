@@ -15,7 +15,7 @@ Fixtures are in `crates/ears/tests/fixtures/` (§6). The download script is `scr
 
 ## 0. The ten things that bite
 
-1. **`ort` silently adds CoreML on macOS.** In rc.15 every `SessionBuilder` starts with `AutoDevicePolicy::MaxEfficiency`. Per `ort`'s own docs, "on macOS, this always registers the CoreML EP". This happens even without the `coreml` cargo feature. Symptoms: the int8 Smart Turn output shifts (0.98584 instead of 0.98704 on the same input), Smart Turn gets slower, and partition warnings appear. **Call `.with_auto_device(AutoDevicePolicy::PreferCPU)` on every CPU session.** With that, Rust matches Python bit for bit (§6.3).
+1. **`ort` silently adds CoreML on macOS.** In rc.15 every `SessionBuilder` starts with `AutoDevicePolicy::MaxEfficiency`. Per `ort`'s own docs, "on macOS, this always registers the CoreML EP". This happens even without the `coreml` cargo feature. Symptoms: the int8 Smart Turn output shifts (0.98584 instead of 0.98704 on the same input), Smart Turn gets much slower (measured back to back: int8 60–70 ms against 15–50 ms, fp32 221–247 ms against 20–94 ms), and "number of partitions supported by CoreML" warnings appear. **Call `.with_auto_device(AutoDevicePolicy::PreferCPU)` on every CPU session.** With that, Rust matches Python bit for bit (§6.3).
 2. **Silero needs 64 samples of context.** Each call takes `input` [1, 576]: the last 64 samples of the previous chunk, then the new 512. The graph accepts any length without complaint, so Rust must enforce 576. Without the context, probabilities move by up to 0.97.
 3. **Silero `sr` is a rank-0 `int64` tensor** (`Tensor::from_array(((), vec![16000i64]))`). `int32` is rejected. Shape [1] also happens to work.
 4. **Smart Turn pads on the LEFT.** Keep the last 8 s (128 000 samples). If the audio is shorter, prepend zeros so the speech sits at the end.
@@ -125,7 +125,7 @@ fn reset(): state = 0; context = 0         // also when sr or batch size changes
 | window function | **periodic** Hann, length 400 | `w[i] = 0.5 − 0.5·cos(2πi/400)` (= `torch.hann_window(400)`) |
 | centering | `center=True`, **reflect** padding of 200 samples on each side | numpy `mode="reflect"` does not repeat the edge sample |
 | frames | 801 computed, **the last is dropped**, so **800** | `log_spec[:, :-1]` |
-| spectrum | power, `|X|²` | no 1/N scaling |
+| spectrum | power (squared magnitude, re² + im²) | no 1/N scaling |
 | mel bank | 80 filters, 0–8000 Hz, **Slaney mel scale and Slaney area normalization** | the same as `librosa.filters.mel(sr=16000, n_fft=400, n_mels=80)` and Whisper's `mel_filters.npz` |
 | log | `log10(max(mel, 1e‑10))` | |
 | dynamic range | `max(L, max(L) − 8.0)` | global max over the whole 80×800 matrix |
@@ -264,9 +264,9 @@ These are cheap calls (3 ms with fp32 + CoreML), so it is worth considering re-r
 | **Features: Rust f32 + rustfft (scratch crate)** | **1.65e‑5** | **2.7e‑8** |
 | Silero: Rust (`ort`, Homebrew ORT 1.32) vs JSON | 5e‑8 | n/a |
 | Smart Turn int8 and fp32, golden features, Rust with `PreferCPU` | **0** (identical to 8 digits) | n/a |
-| Smart Turn int8, golden features, Rust with the **default** policy (CoreML auto-added) | 1.2e‑3 | n/a |
-| Smart Turn fp32, Rust features vs JSON | < 1e‑6 | n/a |
-| Smart Turn int8, Rust features vs JSON | 0 for 3 WAVs; **8.6e‑3 on `turn.wav`** (jitter 0.028) | n/a |
+| Smart Turn int8, golden features, Rust with the **default** policy (CoreML auto-added) | 1.2e‑3 (fp32: 2.3e‑6; Rust features on `q4_and`: 1.5e‑2) | n/a |
+| Smart Turn fp32, Rust features vs JSON (`PreferCPU`) | 6.5e‑7 | n/a |
+| Smart Turn int8, Rust features vs JSON (`PreferCPU`) | ≤ 5e‑9 for `q4_and`, `q4_and_um`, `dana`; **8.6e‑3 on `turn.wav`** (jitter 0.028) | n/a |
 
 ### 6.4 Suggested Rust golden tests and tolerances
 
@@ -283,7 +283,29 @@ The model tests read the real models and therefore sit behind the `models` featu
 
 ## 7. Latency baseline (median of 20 calls after 5 warm-ups)
 
-LATENCY_TABLE_PLACEHOLDER
+Python numbers come from the scripts in §6.2. Rust numbers come from the scratch crate (`ort` rc.15, `load-dynamic`, Homebrew ORT 1.32.0, `PreferCPU` unless noted). **The machine was busy:** a VM held 7–10 cores for most of the session. Treat the "lighter load" column (15-min load average about 10) as the baseline, and the loaded column as a realistic worst case. The M0 harness should re-measure on a quiet machine.
+
+| Step (ms, median) | Python, lighter load (18:35) | Python, heavy load (18:55, 1-min load 26–40) | Rust, load 20–26 |
+|---|---|---|---|
+| Silero, one 512-sample call, 1 thread | **0.095** | 0.098 | **0.095** |
+| Silero, all 180 chunks of `turn.wav` streamed | 17.5 | 242 | n/a |
+| Smart Turn features, 8 s window | transformers numpy **5.2**; transformers torch 1.2; pipecat vendored numpy 1.5 | 10.3 / 16.2 / 4.3 | **9.2** (naive f32 rustfft, dense mel product) |
+| int8, CPU EP, 1 thread (pipecat default) | 45.6 | 302 | 49.4–50.7 |
+| int8, CPU EP, 4 threads | 13.9 | 59.0 | n/a |
+| int8, CPU EP, default threads | **11.2** | 56.8 | 14.7–26.8 |
+| fp32, CPU EP, 1 thread | 89.2 | 169 | 89.8–93.8 |
+| fp32, CPU EP, 4 threads | 27.3 | 80.0 | n/a |
+| fp32, CPU EP, default threads | 21.5 | 149 | 20.1–20.6 |
+| **fp32, CoreML EP** (MLProgram, ALL, `s6 = 1`) | **3.24** (first load 11.4 s) | 3.83 (load 14.2 s) | **3.21** (18:40); 12.1 (18:57, loaded); first load 11.7–18.6 s |
+| fp32, CoreML MLProgram, CPUAndGPU / CPU+ANE | 3.29 / 10.96 | n/a | n/a |
+| fp32, CoreML NeuralNetwork format | 51.0 | n/a | n/a |
+| int8, CoreML EP (MLProgram, ALL) | 32.4 (output drifts: 0.321 vs 0.375 on CPU) | 80.0 | n/a |
+| int8 / fp32 with `ort`'s **default** policy (CoreML auto-added) | n/a | n/a | int8 60–70, fp32 221–247 |
+
+Takeaways:
+- Silero costs about 0.1 ms per 32 ms chunk, which is noise.
+- Smart Turn end to end (features plus model) takes about **6–12 ms** with fp32 on CoreML, about **20–30 ms** with int8 on the CPU EP using all threads, and **45–60 ms** with pipecat's single-thread int8 default. All of these fit the M1 "end-of-turn call under 500 ms" budget. The CoreML compile (7–19 s) must happen at startup or come from the model cache, never on the first pause.
+- A sparse mel product (each filter spans at most 14 bins) and a real-input FFT should bring Rust features well under the naive 9 ms.
 
 ---
 
