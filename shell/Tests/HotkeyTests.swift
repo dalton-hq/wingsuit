@@ -362,6 +362,31 @@ func hotkeyTests() {
         expectEqual(shelf.shown(idle), idle, "seen once: idle is idle again")
     }
 
+    test("a disconnect never pulls the ⌥Space notice from the idle bar") {
+        let s: UInt64 = 1_000_000_000
+        let idle = BarState(kind: .idle, text: "")
+        let listening = BarState(kind: .listening, text: "Listening")
+        let notice = HotkeyNotice.bar(registered: false)!
+        var shelf = HotkeyNoticeShelf(registered: false)
+        shelf.drew(idle, connected: true, nowNs: 0)
+        // Seen long enough, then the core drops: the bar is still idle and still shows the notice.
+        shelf.drew(idle, connected: false, nowNs: 10 * s)
+        expect(shelf.pending, "nothing replaced it")
+        expectEqual(shelf.shown(idle), notice, "still on screen")
+        shelf.drew(idle, connected: false, nowNs: 20 * s)
+        expectEqual(shelf.shown(idle), notice)
+        // Something else replaces it: it was seen.
+        shelf.drew(listening, connected: false, nowNs: 21 * s)
+        expectEqual(shelf.shown(idle), idle, "seen once: not shown again")
+
+        // Under 4 s with the core connected: time after the drop doesn't count.
+        var short = HotkeyNoticeShelf(registered: false)
+        short.drew(idle, connected: true, nowNs: 0)
+        short.drew(idle, connected: false, nowNs: s)
+        short.drew(listening, connected: false, nowNs: 30 * s)
+        expectEqual(short.shown(idle), notice, "not seen yet")
+    }
+
     test("opening Setup counts as seeing the ⌥Space notice") {
         let idle = BarState(kind: .idle, text: "")
         var shelf = HotkeyNoticeShelf(registered: false)
