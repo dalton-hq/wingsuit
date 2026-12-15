@@ -4,13 +4,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use url::Url;
-use wingsuit_llm::anthropic::{AnthropicClient, Timeouts};
+use wingsuit_llm::anthropic::AnthropicClient;
 use wingsuit_llm::credentials::{Credential, resolve_with};
+use wingsuit_llm::http::Timeouts;
 use wingsuit_llm::{
     Effort, LlmClient, LlmError, LlmEvent, LlmMessage, LlmRequest, Part, Role, StopReason,
 };
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
+
+mod common;
 
 const HAIKU: &str = "claude-haiku-5-5";
 const OPUS: &str = "claude-opus-5-5";
@@ -564,6 +567,24 @@ async fn slow_server_maps_to_timeout() {
         c.stream(HAIKU, &req(), tx).await.unwrap_err(),
         LlmError::Timeout
     );
+}
+
+#[tokio::test]
+async fn stalled_error_body_cannot_hang_stream() {
+    // Headers say 529 and promise 4 KB, send 8 bytes, then go quiet for 30 s.
+    let base = common::stalled_body_server(529, Duration::from_secs(30)).await;
+    let c =
+        AnthropicClient::new(base, Credential::ApiKey("k".into()), true).with_timeouts(Timeouts {
+            connect: Duration::from_secs(5),
+            idle: Duration::from_millis(300),
+            total: Duration::from_secs(5),
+        });
+    let (tx, _rx) = mpsc::channel(4);
+    let res = tokio::time::timeout(Duration::from_secs(5), c.stream(HAIKU, &req(), tx))
+        .await
+        .expect("stream() must not wait for a stalled error body");
+    // The status code survives: callers apply the retry table to it.
+    assert!(matches!(res, Err(LlmError::Status(529, _))), "{res:?}");
 }
 
 #[tokio::test]

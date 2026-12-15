@@ -2,6 +2,7 @@
 //! Messages stream events into text deltas and a final `LlmResponse`.
 
 use crate::error::from_stream_error;
+use crate::http::{LineBuffer, clamp_u32};
 use crate::{LlmError, LlmResponse, StopReason};
 use serde_json::Value;
 
@@ -18,7 +19,7 @@ pub struct SseEvent {
 /// chunks.
 #[derive(Debug, Default)]
 pub struct SseParser {
-    buf: Vec<u8>,
+    lines: LineBuffer,
     event: Option<String>,
     data: Vec<String>,
 }
@@ -29,20 +30,10 @@ impl SseParser {
     }
 
     pub fn feed(&mut self, chunk: &[u8]) -> Vec<SseEvent> {
-        self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
-        let mut start = 0;
-        while let Some(rel) = self.buf[start..].iter().position(|&b| b == b'\n') {
-            let end = start + rel;
-            let mut line = &self.buf[start..end];
-            if line.last() == Some(&b'\r') {
-                line = &line[..line.len() - 1];
-            }
-            let line = String::from_utf8_lossy(line).into_owned();
-            start = end + 1;
+        for line in self.lines.feed(chunk) {
             self.line(&line, &mut out);
         }
-        self.buf.drain(..start);
         out
     }
 
@@ -50,10 +41,8 @@ impl SseParser {
     /// event whose terminating blank line never arrived.
     pub fn finish(&mut self) -> Vec<SseEvent> {
         let mut out = Vec::new();
-        if !self.buf.is_empty() {
-            let rest = std::mem::take(&mut self.buf);
-            let rest = String::from_utf8_lossy(&rest);
-            self.line(rest.trim_end_matches('\r'), &mut out);
+        if let Some(rest) = self.lines.finish() {
+            self.line(&rest, &mut out);
         }
         self.dispatch(&mut out);
         out
@@ -155,10 +144,6 @@ impl MessageAssembler {
             output_tokens: self.output_tokens,
         })
     }
-}
-
-fn clamp_u32(n: u64) -> u32 {
-    u32::try_from(n).unwrap_or(u32::MAX)
 }
 
 fn tokens(usage: &Value, key: &str) -> u32 {

@@ -1,15 +1,17 @@
 //! Ollama `/api/chat` client (NDJSON streaming). Wire facts: `docs/reference/ollama-http.md`.
 
-use crate::anthropic::{Timeouts, build_http, endpoint_url, map_reqwest};
+use crate::http::{
+    Chunks, LineBuffer, Timeouts, build_http, clamp_u32, endpoint_url, map_reqwest, open_stream,
+};
 use crate::types::base64_encode;
 use crate::{
     LlmClient, LlmError, LlmEvent, LlmMessage, LlmRequest, LlmResponse, Part, Role, StopReason,
     policy,
 };
 use async_trait::async_trait;
-use futures::StreamExt;
 use serde_json::{Map, Value, json};
 use std::time::Duration;
+use tokio::sync::Mutex;
 use tokio::sync::mpsc::Sender;
 use url::Url;
 
@@ -23,16 +25,17 @@ pub struct OllamaClient {
     http: reqwest::Client,
     endpoint: Url,
     keep_alive: Value,
-    local_only: bool,
     timeouts: Timeouts,
+    /// The model this client last asked Ollama to run. Switching to another model unloads this
+    /// one first, so qwen and Holo are never resident together.
+    loaded: Mutex<Option<String>>,
 }
 
 impl OllamaClient {
     /// `base` is normally `http://127.0.0.1:11434` (Ollama listens on IPv4 only here).
     /// `keep_alive` is a duration string (`"5m"`) or a bare number of seconds; `None` means 5 m.
     ///
-    /// Local-only is on by default: a non-loopback `base` is refused before any network I/O unless
-    /// you opt out with [`with_local_only(false)`](Self::with_local_only).
+    /// This client is always loopback-only: a non-loopback `base` is refused before any network I/O.
     pub fn new(base: Url, keep_alive: Option<String>) -> Self {
         // Cold model loads take 10-30 s, so the first byte can be slow.
         let timeouts = Timeouts {
@@ -44,14 +47,9 @@ impl OllamaClient {
             http: build_http(true, &timeouts),
             endpoint: endpoint_url(&base, &["api", "chat"]),
             keep_alive: keep_alive_value(keep_alive.as_deref().unwrap_or(DEFAULT_KEEP_ALIVE)),
-            local_only: true,
             timeouts,
+            loaded: Mutex::new(None),
         }
-    }
-
-    pub fn with_local_only(mut self, local_only: bool) -> Self {
-        self.local_only = local_only;
-        self
     }
 
     pub fn with_timeouts(mut self, timeouts: Timeouts) -> Self {
@@ -60,10 +58,10 @@ impl OllamaClient {
         self
     }
 
-    /// Unloads `model` now (`keep_alive: 0`). Wingsuit never keeps qwen and Holo resident together:
-    /// call this for the other model before switching roles.
+    /// Unloads `model` now (`keep_alive: 0`). Calls to `complete` and `stream` do this on their
+    /// own for the previously used model when the model changes.
     pub async fn unload(&self, model: &str) -> Result<(), LlmError> {
-        policy::check_url(&self.endpoint, self.local_only)?;
+        policy::check_url(&self.endpoint, true)?;
         let body = json!({"model": model, "messages": [], "keep_alive": 0});
         let resp = self
             .http
@@ -82,13 +80,26 @@ impl OllamaClient {
         }
     }
 
+    /// Wingsuit never keeps qwen and Holo loaded together (a 16 GB Mac can't hold both). When a
+    /// request names a different model than the last one, unload the last one first. The unload is
+    /// best effort: failing to free memory must not fail the user's request.
+    async fn switch_to(&self, model: &str) {
+        let mut loaded = self.loaded.lock().await;
+        if let Some(prev) = loaded.as_deref()
+            && prev != model
+        {
+            let _ = self.unload(prev).await;
+        }
+        *loaded = Some(model.to_string());
+    }
+
     fn request(
         &self,
         model: &str,
         req: &LlmRequest,
         stream: bool,
     ) -> Result<reqwest::RequestBuilder, LlmError> {
-        policy::check_url(&self.endpoint, self.local_only)?;
+        policy::check_url(&self.endpoint, true)?;
         let body = build_body(model, req, stream, &self.keep_alive)?;
         Ok(self.http.post(self.endpoint.clone()).json(&body))
     }
@@ -100,6 +111,7 @@ impl LlmClient for OllamaClient {
         let rb = self
             .request(model, req, false)?
             .timeout(self.timeouts.total);
+        self.switch_to(model).await;
         let resp = rb.send().await.map_err(map_reqwest)?;
         let status = resp.status();
         let text = resp.text().await.map_err(map_reqwest)?;
@@ -129,26 +141,12 @@ impl LlmClient for OllamaClient {
         tx: Sender<LlmEvent>,
     ) -> Result<LlmResponse, LlmError> {
         let rb = self.request(model, req, true)?;
-        let resp = tokio::time::timeout(self.timeouts.idle, rb.send())
-            .await
-            .map_err(|_| LlmError::Timeout)?
-            .map_err(map_reqwest)?;
-        let status = resp.status();
-        if !status.is_success() {
-            let text = resp.text().await.map_err(map_reqwest)?;
-            return Err(status_error(status.as_u16(), &text));
-        }
-
-        let mut bytes = resp.bytes_stream();
-        let mut lines = LineSplitter::default();
+        self.switch_to(model).await;
+        let resp = open_stream(rb, &self.timeouts, status_error).await?;
+        let mut chunks = Chunks::new(resp, &self.timeouts);
+        let mut lines = LineBuffer::default();
         let mut acc = Accumulator::default();
-        'read: loop {
-            let chunk = match tokio::time::timeout(self.timeouts.idle, bytes.next()).await {
-                Err(_) => return Err(LlmError::Timeout),
-                Ok(None) => break,
-                Ok(Some(Err(e))) => return Err(map_reqwest(e)),
-                Ok(Some(Ok(c))) => c,
-            };
+        'read: while let Some(chunk) = chunks.next().await? {
             for line in lines.feed(&chunk) {
                 if acc.line(&line, &tx).await? {
                     break 'read;
@@ -271,9 +269,7 @@ fn status_error(code: u16, body: &str) -> LlmError {
 }
 
 fn count(v: &Value, key: &str) -> u32 {
-    v.get(key)
-        .and_then(Value::as_u64)
-        .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX))
+    v.get(key).and_then(Value::as_u64).map_or(0, clamp_u32)
 }
 
 fn stop_reason(v: &Value) -> StopReason {
@@ -295,6 +291,10 @@ struct Accumulator {
 impl Accumulator {
     /// Handles one line; returns true once the `done: true` line has been seen.
     async fn line(&mut self, line: &str, tx: &Sender<LlmEvent>) -> Result<bool, LlmError> {
+        let line = line.trim();
+        if line.is_empty() {
+            return Ok(false);
+        }
         let v: Value = serde_json::from_str(line)
             .map_err(|e| LlmError::Parse(format!("bad NDJSON line: {e}")))?;
         // After streaming has started, errors arrive as a line with an `error` key. Terminal.
@@ -330,57 +330,9 @@ impl Accumulator {
     }
 }
 
-/// Splits a byte stream into non-empty lines, buffering bytes so a multi-byte character can span
-/// chunks.
-#[derive(Default)]
-struct LineSplitter {
-    buf: Vec<u8>,
-}
-
-impl LineSplitter {
-    fn feed(&mut self, chunk: &[u8]) -> Vec<String> {
-        self.buf.extend_from_slice(chunk);
-        let mut out = Vec::new();
-        let mut start = 0;
-        while let Some(rel) = self.buf[start..].iter().position(|&b| b == b'\n') {
-            let end = start + rel;
-            let line = String::from_utf8_lossy(&self.buf[start..end])
-                .trim()
-                .to_string();
-            if !line.is_empty() {
-                out.push(line);
-            }
-            start = end + 1;
-        }
-        self.buf.drain(..start);
-        out
-    }
-
-    /// A last line that had no newline.
-    fn finish(&mut self) -> Option<String> {
-        let rest = String::from_utf8_lossy(&std::mem::take(&mut self.buf))
-            .trim()
-            .to_string();
-        (!rest.is_empty()).then_some(rest)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn line_splitter_handles_split_lines_and_multibyte() {
-        let mut s = LineSplitter::default();
-        let raw = "{\"a\":\"é\"}\n\n{\"b\":2}\n{\"c\":3}";
-        let mut lines = Vec::new();
-        for b in raw.as_bytes().chunks(1) {
-            lines.extend(s.feed(b));
-        }
-        assert_eq!(lines, vec![r#"{"a":"é"}"#, r#"{"b":2}"#]);
-        assert_eq!(s.finish().as_deref(), Some(r#"{"c":3}"#));
-        assert_eq!(s.finish(), None);
-    }
 
     #[test]
     fn keep_alive_numbers_and_durations() {

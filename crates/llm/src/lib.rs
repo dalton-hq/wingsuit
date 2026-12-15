@@ -4,6 +4,7 @@ pub mod anthropic;
 pub mod credentials;
 pub mod error;
 pub mod fake;
+pub mod http;
 pub mod ollama;
 pub mod policy;
 pub mod router;

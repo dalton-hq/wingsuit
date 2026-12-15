@@ -2,43 +2,21 @@
 
 use crate::credentials::Credential;
 use crate::error::describe_api_error;
+use crate::http::{Chunks, Timeouts, build_http, endpoint_url, map_reqwest, open_stream};
 use crate::sse::{MessageAssembler, SseParser, prompt_tokens, stop_reason};
-use crate::types::base64_encode;
+use crate::types::{base64_encode, refusal_to_error};
 use crate::{
-    LlmClient, LlmError, LlmEvent, LlmMessage, LlmRequest, LlmResponse, Part, Role, StopReason,
-    policy,
+    LlmClient, LlmError, LlmEvent, LlmMessage, LlmRequest, LlmResponse, Part, Role, policy,
 };
 use async_trait::async_trait;
-use futures::StreamExt;
 use reqwest::header::{HeaderName, HeaderValue};
 use serde_json::{Map, Value, json};
-use std::time::Duration;
 use tokio::sync::mpsc::Sender;
 use url::Url;
 
 pub const ANTHROPIC_VERSION: &str = "2026-10-21";
 /// Needed whenever the body has `fallbacks`. Any other `server-side-fallback-*` value is a 400.
 pub const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
-
-#[derive(Debug, Clone, Copy)]
-pub struct Timeouts {
-    pub connect: Duration,
-    /// Longest silence tolerated while streaming (pings keep a healthy stream alive), and how long
-    /// a streaming request may wait for its response headers.
-    pub idle: Duration,
-    /// Overall limit for a non-streaming `complete` call.
-    pub total: Duration,
-}
-
-impl Default for Timeouts {
-    fn default() -> Self {
-        Self {
-            connect: Duration::from_secs(10),
-            idle: Duration::from_secs(90),
-            total: Duration::from_secs(300),
-        }
-    }
-}
 
 pub struct AnthropicClient {
     http: reqwest::Client,
@@ -121,26 +99,11 @@ impl LlmClient for AnthropicClient {
         tx: Sender<LlmEvent>,
     ) -> Result<LlmResponse, LlmError> {
         let rb = self.request(model, req, true)?;
-        let resp = tokio::time::timeout(self.timeouts.idle, rb.send())
-            .await
-            .map_err(|_| LlmError::Timeout)?
-            .map_err(map_reqwest)?;
-        let status = resp.status();
-        if !status.is_success() {
-            let text = resp.text().await.map_err(map_reqwest)?;
-            return Err(status_error(status.as_u16(), &text));
-        }
-
-        let mut bytes = resp.bytes_stream();
+        let resp = open_stream(rb, &self.timeouts, status_error).await?;
+        let mut chunks = Chunks::new(resp, &self.timeouts);
         let mut parser = SseParser::new();
         let mut asm = MessageAssembler::new();
-        loop {
-            let chunk = match tokio::time::timeout(self.timeouts.idle, bytes.next()).await {
-                Err(_) => return Err(LlmError::Timeout),
-                Ok(None) => break,
-                Ok(Some(Err(e))) => return Err(map_reqwest(e)),
-                Ok(Some(Ok(c))) => c,
-            };
+        while let Some(chunk) = chunks.next().await? {
             for ev in parser.feed(&chunk) {
                 forward(&mut asm, &ev, &tx).await?;
             }
@@ -148,7 +111,7 @@ impl LlmClient for AnthropicClient {
         for ev in parser.finish() {
             forward(&mut asm, &ev, &tx).await?;
         }
-        finish(asm.finish()?)
+        refusal_to_error(asm.finish()?)
     }
 
     fn provider(&self) -> &'static str {
@@ -168,45 +131,6 @@ async fn forward(
             .map_err(|_| LlmError::Http("stream consumer dropped".into()))?;
     }
     Ok(())
-}
-
-/// A refusal is an error. Any text that streamed before it must be discarded by the caller.
-fn finish(res: LlmResponse) -> Result<LlmResponse, LlmError> {
-    match res.stop {
-        StopReason::Refusal(why) => Err(LlmError::Refused(why)),
-        _ => Ok(res),
-    }
-}
-
-/// `base` plus path segments, keeping any path prefix on `base` and dropping its query/fragment.
-pub(crate) fn endpoint_url(base: &Url, segments: &[&str]) -> Url {
-    let mut url = base.clone();
-    url.set_query(None);
-    url.set_fragment(None);
-    if let Ok(mut segs) = url.path_segments_mut() {
-        segs.pop_if_empty().extend(segments);
-    }
-    url
-}
-
-pub(crate) fn build_http(local_only: bool, t: &Timeouts) -> reqwest::Client {
-    let mut b = reqwest::Client::builder()
-        .connect_timeout(t.connect)
-        // A redirect could leave loopback after the policy check passed.
-        .redirect(reqwest::redirect::Policy::none());
-    if local_only {
-        // An environment proxy would carry loopback traffic off the machine.
-        b = b.no_proxy();
-    }
-    b.build().expect("TLS backend initialises")
-}
-
-pub(crate) fn map_reqwest(e: reqwest::Error) -> LlmError {
-    if e.is_timeout() {
-        LlmError::Timeout
-    } else {
-        LlmError::Http(e.without_url().to_string())
-    }
 }
 
 fn status_error(code: u16, body: &str) -> LlmError {
@@ -380,7 +304,7 @@ fn parse_message(v: &Value) -> Result<LlmResponse, LlmError> {
         .ok_or_else(|| LlmError::Parse("response has no stop_reason".into()))?;
     let stop = stop_reason(reason, &v["stop_details"]);
     let usage = &v["usage"];
-    finish(LlmResponse {
+    refusal_to_error(LlmResponse {
         text,
         stop,
         input_tokens: prompt_tokens(usage),
