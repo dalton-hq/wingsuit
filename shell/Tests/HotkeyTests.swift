@@ -338,6 +338,39 @@ func hotkeyTests() {
         expect(!ConnectionNotice.isNotice(bar!), "a reconnect does not take it down")
     }
 
+    test("the ⌥Space notice comes back on an idle bar until it was seen with the core connected") {
+        let s: UInt64 = 1_000_000_000
+        let idle = BarState(kind: .idle, text: "")
+        let listening = BarState(kind: .listening, text: "Listening")
+        let notice = HotkeyNotice.bar(registered: false)!
+        var shelf = HotkeyNoticeShelf(registered: false)
+        expectEqual(shelf.shown(idle), notice, "it stands in for an idle bar")
+        expectEqual(shelf.shown(listening), listening, "what the core says wins")
+        // Time with the core down doesn't count.
+        shelf.drew(idle, connected: false, nowNs: 0)
+        shelf.drew(listening, connected: false, nowNs: 10 * s)
+        expectEqual(shelf.shown(idle), notice, "back on idle after a disconnected stretch")
+        // Connected, but the next bar.state wipes it within a second: not seen yet.
+        shelf.drew(idle, connected: true, nowNs: 11 * s)
+        shelf.drew(listening, connected: true, nowNs: 11 * s + s / 2)
+        expectEqual(shelf.shown(idle), notice, "wiped too soon: it comes back on idle")
+        // On screen 4 s with the core connected: seen. It never vanishes from under the user.
+        shelf.drew(idle, connected: true, nowNs: 20 * s)
+        shelf.drew(idle, connected: true, nowNs: 25 * s)
+        expectEqual(shelf.shown(idle), notice, "still on screen until something replaces it")
+        shelf.drew(listening, connected: true, nowNs: 26 * s)
+        expectEqual(shelf.shown(idle), idle, "seen once: idle is idle again")
+    }
+
+    test("opening Setup counts as seeing the ⌥Space notice") {
+        let idle = BarState(kind: .idle, text: "")
+        var shelf = HotkeyNoticeShelf(registered: false)
+        expectEqual(shelf.shown(idle), HotkeyNotice.bar(registered: false)!)
+        shelf.setupOpened()
+        expectEqual(shelf.shown(idle), idle, "Setup shows it instead")
+        expectEqual(HotkeyNoticeShelf(registered: true).shown(idle), idle, "registered: nothing to say")
+    }
+
     // MARK: Bar buttons
 
     test("bar buttons map to stop, confirm stop and resume") {
