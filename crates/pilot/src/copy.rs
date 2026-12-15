@@ -192,6 +192,11 @@ pub fn cant_look(app: &str) -> String {
     format!("I can't look at {app}. It's on your Never look at list.")
 }
 
+/// A named app is running but has no window on screen: "I can't find a Numbers window."
+pub fn no_window(app: &str) -> String {
+    format!("I can't find a {app} window.")
+}
+
 /// A teach step's note when the Plan role gave none: "Click Export".
 pub fn teach_click(label: &str) -> String {
     format!("Click {label}")

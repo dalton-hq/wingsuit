@@ -1361,7 +1361,7 @@ impl Controller {
         } else {
             self.shared.new_request(&text);
         }
-        if !is_stop(&text) && !is_resume(&text) && !self.just_do_it(&text) {
+        if !is_stop(&text) && !is_resume(&text) && !is_just_do_it(&text) {
             self.ack(Some(u), &text);
         }
         self.request(Some(u), text, t_ns, Source::Typed, None);
@@ -1476,10 +1476,17 @@ impl Controller {
         if self.barged {
             self.resume(false);
         }
-        // "Just do it" while a lesson is up: the lesson acts on its own steps.
-        if self.just_do_it(&text) {
-            self.to_agent(AGENT, AgentInput::JustDoIt);
-            self.restore_bar();
+        // "Just do it" while a lesson is up: the lesson acts on its own steps. With no lesson
+        // it means nothing to act on: it is never run as a command.
+        if is_just_do_it(&text) {
+            if self.just_do_it(&text) {
+                self.to_agent(AGENT, AgentInput::JustDoIt);
+                self.restore_bar();
+            } else if self.agents_busy() {
+                self.restore_bar();
+            } else {
+                self.shared.bar(rest_bar(&self.cfg));
+            }
             return false;
         }
         let Some(u) = utterance else { return false };
@@ -2299,10 +2306,22 @@ impl Turn {
     /// them. Nothing acts until "just do it"; the steps left then run as ordinary steps.
     async fn teach(&self, windows: &[WindowInfo], q: &QuickAnswers) {
         let spec = as_command(&self.text);
+        // Only ever the window the question is about: a lesson drawn over another app would
+        // act there on "just do it".
+        let blackout = self.cfg.blackout_list();
         let win = match target_window(windows, &spec, Some(q), None, &self.cfg) {
             Where::Win(w) => w,
-            // The window in front is on the blackout list: say so, never "which window?".
-            _ => match windows.iter().find(|w| w.on_screen && w.focused) {
+            Where::NoWindow(app) => {
+                let text = copy::no_window(&app);
+                self.ui.send(CoreMsg::Bar(bar_waiting(self.name(), &text)));
+                return;
+            }
+            // The window in front is on the blackout list: say so (below), never "which
+            // window?". Any other focused window was one `target_window` turned down.
+            Where::Opened(_) | Where::Nowhere => match windows
+                .iter()
+                .find(|w| w.on_screen && w.focused && !blackout.allows(&w.bundle_id))
+            {
                 Some(w) => w.clone(),
                 None => {
                     self.ui
@@ -2658,6 +2677,11 @@ impl Turn {
                 self.ui
                     .send(CoreMsg::Bar(bar_waiting(self.name(), copy::WHICH_WINDOW)));
                 Err(StepOutcome::Waiting(copy::WHICH_WINDOW.to_string()))
+            }
+            Where::NoWindow(app) => {
+                let text = copy::no_window(&app);
+                self.ui.send(CoreMsg::Bar(bar_waiting(self.name(), &text)));
+                Err(StepOutcome::Waiting(text))
             }
             // Never the focused window instead: that would type into the wrong app.
             Where::Opened(app) => self.opened_window(&app).await,
@@ -3582,6 +3606,8 @@ enum Where {
     Win(WindowInfo),
     /// The app an earlier step opened has no window yet: wait for one.
     Opened(OpenedApp),
+    /// A named app is running but has no window on screen: never the focused one instead.
+    NoWindow(String),
     /// No window fits.
     Nowhere,
 }
@@ -3616,7 +3642,7 @@ fn target_window(
             None => {
                 return match context_app.filter(|c| c.is_named(&app)) {
                     Some(c) => Where::Opened(c.clone()),
-                    None => Where::Nowhere,
+                    None => Where::NoWindow(app),
                 };
             }
         }

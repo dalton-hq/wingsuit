@@ -607,3 +607,93 @@ async fn a_spoken_how_to_never_fires_mid_sentence() {
     idle(&p).await;
     assert!(!actions(&p.fake).is_empty());
 }
+
+// ---------------------------------------------------------------- which window a lesson is in
+
+/// The marks a lesson draws.
+fn lesson_marks(ui: &OrderUi) -> Vec<Mark> {
+    ui.rec
+        .marks()
+        .into_iter()
+        .filter(|m| {
+            matches!(
+                m,
+                Mark::Steps { .. }
+                    | Mark::Circle { .. }
+                    | Mark::Note { .. }
+                    | Mark::Highlight { .. }
+            )
+        })
+        .collect()
+}
+
+const NUMBERS: wingsuit_proto::screen::WindowRef = wingsuit_proto::screen::WindowRef {
+    pid: 5,
+    window_id: 50,
+};
+
+/// Review 37 Important 1: Numbers runs with no window on screen and Mail is in front. A lesson
+/// about Numbers is never drawn over Mail, and "just do it" acts nowhere.
+#[tokio::test(start_paused = true)]
+async fn a_lesson_about_a_windowless_app_never_opens_over_another() {
+    let fake = mail_driver();
+    let mut hidden = WindowSnapshot {
+        info: info(NUMBERS, "Numbers", "com.apple.iWork.Numbers", "Q4", false),
+        elements: vec![el(0, "AXButton", "Export", r(10.0, 10.0))],
+        t_ns: 1,
+    };
+    hidden.info.on_screen = false;
+    fake.add_window(hidden);
+    let p = pilot_harness(fake, false, asker(0.9), PilotConfig::default(), None);
+    type_in(&p, "how do I export in Numbers?").await;
+    idle(&p).await;
+    assert!(lesson_marks(&p.ui).is_empty(), "{:?}", lesson_marks(&p.ui));
+    assert_eq!(snapshots_of(&p.fake, MAIL), 0, "Mail was never looked at");
+    let text = copy::no_window("Numbers");
+    assert_eq!(text, "I can't find a Numbers window.");
+    let last = p.ui.rec.bars().last().cloned().unwrap();
+    assert_eq!(
+        (last.kind, last.text.as_str()),
+        (BarKind::Waiting, text.as_str())
+    );
+
+    type_in(&p, "just do it").await;
+    idle(&p).await;
+    assert!(actions(&p.fake).is_empty(), "{:?}", actions(&p.fake));
+    assert!(lesson_marks(&p.ui).is_empty());
+}
+
+/// A command about the same windowless app says the same thing.
+#[tokio::test(start_paused = true)]
+async fn a_command_about_a_windowless_app_says_it_cannot_find_it() {
+    let fake = mail_driver();
+    let mut hidden = WindowSnapshot {
+        info: info(NUMBERS, "Numbers", "com.apple.iWork.Numbers", "Q4", false),
+        elements: vec![el(0, "AXButton", "Export", r(10.0, 10.0))],
+        t_ns: 1,
+    };
+    hidden.info.on_screen = false;
+    fake.add_window(hidden);
+    let p = pilot_harness(fake, false, asker(0.9), PilotConfig::default(), None);
+    type_in(&p, "click export in Numbers").await;
+    idle(&p).await;
+    assert!(actions(&p.fake).is_empty());
+    let last = p.ui.rec.bars().last().cloned().unwrap();
+    assert_eq!(last.text, copy::no_window("Numbers"));
+}
+
+/// An unnamed lesson with no usable window in front asks which window.
+#[tokio::test(start_paused = true)]
+async fn an_unnamed_lesson_with_no_window_in_front_asks_which() {
+    let fake = Arc::new(FakeDriver::default());
+    let mut m = mail();
+    m.info.focused = false;
+    fake.add_window(m);
+    let p = pilot_harness(fake, false, asker(0.9), PilotConfig::default(), None);
+    type_in(&p, "how do I reply?").await;
+    idle(&p).await;
+    assert!(lesson_marks(&p.ui).is_empty());
+    assert_eq!(snapshots_of(&p.fake, MAIL), 0);
+    let last = p.ui.rec.bars().last().cloned().unwrap();
+    assert_eq!(last.text, copy::WHICH_WINDOW);
+}
