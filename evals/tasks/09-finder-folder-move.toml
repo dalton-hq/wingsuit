@@ -1,0 +1,17 @@
+# Make a folder and move a file into it
+id = "09-finder-folder-move"
+title = "Make a folder and move a file into it"
+category = "files"
+instruction = "In Finder, make a new folder called Archive in my WingsuitTests folder and move old-report.txt into it."
+human_min_steps = 6
+timeout_s = 180
+setup = [
+'''
+mkdir -p ~/WingsuitTests''',
+'''
+rm -rf ~/WingsuitTests/Archive ~/WingsuitTests/old-report.txt''',
+'''
+printf 'Q3 report\n' > ~/WingsuitTests/old-report.txt''',
+]
+check = '''
+[ -f ~/WingsuitTests/Archive/old-report.txt ] && [ ! -e ~/WingsuitTests/old-report.txt ]'''

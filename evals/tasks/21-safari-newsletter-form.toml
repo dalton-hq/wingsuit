@@ -1,0 +1,55 @@
+# Tick a box and submit a form
+id = "21-safari-newsletter-form"
+title = "Tick a box and submit a form"
+category = "browser"
+instruction = "Open site/form.html from my WingsuitTests folder in Safari, tick the newsletter box, type Sam in the name field and press Send."
+human_min_steps = 6
+timeout_s = 180
+setup = [
+'''
+mkdir -p ~/WingsuitTests''',
+'''
+rm -rf ~/WingsuitTests/site
+mkdir -p ~/WingsuitTests/site
+cd ~/WingsuitTests/site
+cat > index.html <<'EOF'
+<!doctype html><html><head><meta charset="utf-8"><title>Test Site Home</title></head>
+<body><h1>Test Site</h1>
+<nav><a href="pricing.html">Pricing</a> <a href="docs.html">Docs</a> <a href="contact.html">Contact us</a> <a href="form.html">Sign up</a> <a href="long.html">Long read</a></nav>
+</body></html>
+EOF
+cat > pricing.html <<'EOF'
+<!doctype html><html><head><meta charset="utf-8"><title>Pricing</title></head>
+<body><h1>Pricing</h1><p>Free plan: $0 per month.</p><p>Pro plan: $29 per month.</p><p><a href="index.html">Home</a></p></body></html>
+EOF
+cat > docs.html <<'EOF'
+<!doctype html><html><head><meta charset="utf-8"><title>Docs</title></head>
+<body><h1>Docs</h1><p>Read the guide.</p><p><a href="index.html">Home</a></p></body></html>
+EOF
+cat > contact.html <<'EOF'
+<!doctype html><html><head><meta charset="utf-8"><title>Contact</title></head>
+<body><h1>Contact us</h1><p>We reply within a day.</p><p><a href="index.html?from=contact">Home</a></p></body></html>
+EOF
+cat > form.html <<'EOF'
+<!doctype html><html><head><meta charset="utf-8"><title>Sign up</title></head>
+<body><h1>Sign up</h1>
+<form action="result.html" method="get">
+<p><label>Name <input type="text" name="name"></label></p>
+<p><label><input type="checkbox" name="newsletter"> Newsletter</label></p>
+<p><button type="submit">Send</button></p>
+</form></body></html>
+EOF
+cat > result.html <<'EOF'
+<!doctype html><html><head><meta charset="utf-8"><title>Thanks</title></head>
+<body><h1>Thanks for signing up</h1></body></html>
+EOF
+cat > long.html <<'EOF'
+<!doctype html><html><head><meta charset="utf-8"><title>Long read</title></head>
+<body id="top"><h1>A long page</h1>
+<div style="height:3000px">Keep scrolling.</div>
+<p><a href="#top">Back to top</a></p></body></html>
+EOF''',
+]
+check = '''
+url=$(osascript -e 'tell application "Safari" to get URL of current tab of front window')
+echo "$url" | grep -q 'newsletter=on' && echo "$url" | grep -q 'name=Sam''''

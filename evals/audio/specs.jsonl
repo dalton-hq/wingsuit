@@ -1,0 +1,60 @@
+{"id": "t001", "voice": "Samantha", "category": "complete", "segments": [{"text": "open the Q4 sheet", "pause_after_ms": 0}], "turn_ends_after": [0]}
+{"id": "t002", "voice": "Daniel", "category": "complete", "segments": [{"text": "scroll down a bit", "pause_after_ms": 0}], "turn_ends_after": [0]}
+{"id": "t003", "voice": "Karen", "category": "complete", "segments": [{"text": "could you please click the reply button", "pause_after_ms": 0}], "turn_ends_after": [0]}
+{"id": "t004", "voice": "Samantha", "category": "complete", "segments": [{"text": "new tab", "pause_after_ms": 0}], "turn_ends_after": [0]}
+{"id": "t005", "voice": "Daniel", "category": "complete", "segments": [{"text": "go back", "pause_after_ms": 0}], "turn_ends_after": [0]}
+{"id": "t006", "voice": "Karen", "category": "complete", "segments": [{"text": "save this as a PDF", "pause_after_ms": 0}], "turn_ends_after": [0]}
+{"id": "t007", "voice": "Samantha", "category": "complete", "segments": [{"text": "close the window", "pause_after_ms": 0}], "turn_ends_after": [0]}
+{"id": "t008", "voice": "Daniel", "category": "complete", "segments": [{"text": "switch to Mail", "pause_after_ms": 0}], "turn_ends_after": [0]}
+{"id": "t009", "voice": "Karen", "category": "complete", "segments": [{"text": "play the next song", "pause_after_ms": 0}], "turn_ends_after": [0]}
+{"id": "t010", "voice": "Samantha", "category": "complete", "segments": [{"text": "search for flights to Denver", "pause_after_ms": 0}], "turn_ends_after": [0]}
+{"id": "t011", "voice": "Daniel", "category": "complete", "segments": [{"text": "undo that", "pause_after_ms": 0}], "turn_ends_after": [0]}
+{"id": "t012", "voice": "Karen", "category": "complete", "segments": [{"text": "what's on my calendar tomorrow", "pause_after_ms": 0}], "turn_ends_after": [0]}
+{"id": "t013", "voice": "Samantha", "category": "complete", "segments": [{"text": "select all the text in this note", "pause_after_ms": 0}], "turn_ends_after": [0]}
+{"id": "t014", "voice": "Daniel", "category": "complete", "segments": [{"text": "zoom in on the chart", "pause_after_ms": 0}], "turn_ends_after": [0]}
+{"id": "t015", "voice": "Karen", "category": "complete", "segments": [{"text": "mark that one as done", "pause_after_ms": 0}], "turn_ends_after": [0]}
+{"id": "t016", "voice": "Samantha", "category": "complete", "segments": [{"text": "turn the volume down", "pause_after_ms": 0}], "turn_ends_after": [0]}
+{"id": "t017", "voice": "Daniel", "category": "complete", "segments": [{"text": "open the downloads folder", "pause_after_ms": 0}], "turn_ends_after": [0]}
+{"id": "t018", "voice": "Karen", "category": "complete", "segments": [{"text": "make the heading bold", "pause_after_ms": 0}], "turn_ends_after": [0]}
+{"id": "t019", "voice": "Samantha", "category": "complete", "segments": [{"text": "I need you to rename this file to budget draft", "pause_after_ms": 0}], "turn_ends_after": [0]}
+{"id": "t020", "voice": "Daniel", "category": "complete", "segments": [{"text": "pause the music", "pause_after_ms": 0}], "turn_ends_after": [0]}
+{"id": "t021", "voice": "Karen", "category": "pause", "segments": [{"text": "open the Q4 sheet and", "pause_after_ms": 700}, {"text": "update the totals", "pause_after_ms": 0}], "turn_ends_after": [1]}
+{"id": "t022", "voice": "Samantha", "category": "pause", "segments": [{"text": "reply to Dana", "pause_after_ms": 500}, {"text": "that I'm in and send it", "pause_after_ms": 0}], "turn_ends_after": [1]}
+{"id": "t023", "voice": "Daniel", "category": "pause", "segments": [{"text": "can you", "pause_after_ms": 850}, {"text": "scroll down to the bottom of the page", "pause_after_ms": 0}], "turn_ends_after": [1]}
+{"id": "t024", "voice": "Karen", "category": "pause", "segments": [{"text": "find the invoice from", "pause_after_ms": 600}, {"text": "March", "pause_after_ms": 0}], "turn_ends_after": [1]}
+{"id": "t025", "voice": "Samantha", "category": "pause", "segments": [{"text": "so I want you to", "pause_after_ms": 900}, {"text": "click the blue button on the right", "pause_after_ms": 0}], "turn_ends_after": [1]}
+{"id": "t026", "voice": "Daniel", "category": "pause", "segments": [{"text": "create a new note", "pause_after_ms": 450}, {"text": "called grocery list", "pause_after_ms": 0}], "turn_ends_after": [1]}
+{"id": "t027", "voice": "Karen", "category": "pause", "segments": [{"text": "go to the", "pause_after_ms": 800}, {"text": "second tab", "pause_after_ms": 0}], "turn_ends_after": [1]}
+{"id": "t028", "voice": "Samantha", "category": "pause", "segments": [{"text": "search for", "pause_after_ms": 650}, {"text": "the best pizza near the office", "pause_after_ms": 0}], "turn_ends_after": [1]}
+{"id": "t029", "voice": "Daniel", "category": "pause", "segments": [{"text": "move this file to", "pause_after_ms": 750}, {"text": "the archive folder", "pause_after_ms": 0}], "turn_ends_after": [1]}
+{"id": "t030", "voice": "Karen", "category": "pause", "segments": [{"text": "add a reminder for", "pause_after_ms": 550}, {"text": "Thursday at nine", "pause_after_ms": 0}], "turn_ends_after": [1]}
+{"id": "t031", "voice": "Samantha", "category": "pause", "segments": [{"text": "hey could you", "pause_after_ms": 700}, {"text": "open the budget spreadsheet", "pause_after_ms": 0}], "turn_ends_after": [1]}
+{"id": "t032", "voice": "Daniel", "category": "pause", "segments": [{"text": "turn on", "pause_after_ms": 400}, {"text": "do not disturb", "pause_after_ms": 0}], "turn_ends_after": [1]}
+{"id": "t033", "voice": "Karen", "category": "pause", "segments": [{"text": "select the", "pause_after_ms": 600}, {"text": "first three rows", "pause_after_ms": 0}], "turn_ends_after": [1]}
+{"id": "t034", "voice": "Samantha", "category": "pause", "segments": [{"text": "write to Sam", "pause_after_ms": 500}, {"text": "that the deck is ready", "pause_after_ms": 0}], "turn_ends_after": [1]}
+{"id": "t035", "voice": "Daniel", "category": "pause", "segments": [{"text": "take me to", "pause_after_ms": 850}, {"text": "the settings page", "pause_after_ms": 0}], "turn_ends_after": [1]}
+{"id": "t036", "voice": "Karen", "category": "pause", "segments": [{"text": "print this", "pause_after_ms": 450}, {"text": "double sided please", "pause_after_ms": 0}], "turn_ends_after": [1]}
+{"id": "t037", "voice": "Samantha", "category": "pause", "segments": [{"text": "open the calendar and", "pause_after_ms": 900}, {"text": "show me next week", "pause_after_ms": 0}], "turn_ends_after": [1]}
+{"id": "t038", "voice": "Daniel", "category": "pause", "segments": [{"text": "copy the", "pause_after_ms": 600}, {"text": "address at the top", "pause_after_ms": 0}], "turn_ends_after": [1]}
+{"id": "t039", "voice": "Karen", "category": "pause", "segments": [{"text": "rename it to", "pause_after_ms": 700}, {"text": "final version two", "pause_after_ms": 0}], "turn_ends_after": [1]}
+{"id": "t040", "voice": "Samantha", "category": "pause", "segments": [{"text": "play something by", "pause_after_ms": 800}, {"text": "Miles Davis", "pause_after_ms": 0}], "turn_ends_after": [1]}
+{"id": "t041", "voice": "Daniel", "category": "filler", "segments": [{"text": "open the Q4 sheet and", "pause_after_ms": 1400}], "turn_ends_after": []}
+{"id": "t042", "voice": "Karen", "category": "filler", "segments": [{"text": "send the draft to Sam um", "pause_after_ms": 1500}], "turn_ends_after": []}
+{"id": "t043", "voice": "Samantha", "category": "filler", "segments": [{"text": "so I want to um", "pause_after_ms": 1300}], "turn_ends_after": []}
+{"id": "t044", "voice": "Daniel", "category": "filler", "segments": [{"text": "reply to Dana", "pause_after_ms": 600}, {"text": "and then um", "pause_after_ms": 1600}], "turn_ends_after": []}
+{"id": "t045", "voice": "Karen", "category": "filler", "segments": [{"text": "scroll down and", "pause_after_ms": 1200}], "turn_ends_after": []}
+{"id": "t046", "voice": "Samantha", "category": "filler", "segments": [{"text": "could you uh", "pause_after_ms": 1800}], "turn_ends_after": []}
+{"id": "t047", "voice": "Daniel", "category": "filler", "segments": [{"text": "find the invoice but", "pause_after_ms": 1100}], "turn_ends_after": []}
+{"id": "t048", "voice": "Karen", "category": "filler", "segments": [{"text": "move that to the folder and then", "pause_after_ms": 1500}], "turn_ends_after": []}
+{"id": "t049", "voice": "Samantha", "category": "filler", "segments": [{"text": "create a new tab and", "pause_after_ms": 600}, {"text": "then um", "pause_after_ms": 1700}], "turn_ends_after": []}
+{"id": "t050", "voice": "Daniel", "category": "filler", "segments": [{"text": "close this and open the other one so", "pause_after_ms": 1300}], "turn_ends_after": []}
+{"id": "t051", "voice": "Karen", "category": "dictation", "segments": [{"text": "Hi Dana, thanks for sending the report over this morning. I read through the first section and it looks great, so let's plan to meet on Thursday afternoon and go through the numbers together.", "pause_after_ms": 0}], "turn_ends_after": [0]}
+{"id": "t052", "voice": "Samantha", "category": "dictation", "segments": [{"text": "Quick update on the project: the design review went well, the team agreed on the new layout, and we should be able to ship the first version by the end of next week if nothing else slips.", "pause_after_ms": 0}], "turn_ends_after": [0]}
+{"id": "t053", "voice": "Daniel", "category": "dictation", "segments": [{"text": "Dear Sam, I wanted to follow up on our conversation from last week about the budget, and let you know that I have updated the spreadsheet with the latest figures for the fourth quarter.", "pause_after_ms": 0}], "turn_ends_after": [0]}
+{"id": "t054", "voice": "Karen", "category": "dictation", "segments": [{"text": "Reminder to self: pick up the dry cleaning, call the dentist to move the appointment to Friday, and send the signed lease back to the landlord before the end of the day tomorrow.", "pause_after_ms": 0}], "turn_ends_after": [0]}
+{"id": "t055", "voice": "Samantha", "category": "dictation", "segments": [{"text": "Hey, I'm running about fifteen minutes late because the train was delayed, so please start without me and I'll catch up as soon as I get there, and save me a seat near the front.", "pause_after_ms": 0}], "turn_ends_after": [0]}
+{"id": "t056", "voice": "Daniel", "category": "dictation", "segments": [{"text": "The meeting notes are as follows: we agreed to postpone the launch by two weeks, Priya will own the pricing page, and Marcus will check in with the vendor about the shipping delays.", "pause_after_ms": 0}], "turn_ends_after": [0]}
+{"id": "t057", "voice": "Karen", "category": "dictation", "segments": [{"text": "Thanks so much for the warm welcome yesterday, it was great to meet everyone on the team, and I'm looking forward to digging into the roadmap and learning how everything fits together.", "pause_after_ms": 0}], "turn_ends_after": [0]}
+{"id": "t058", "voice": "Samantha", "category": "dictation", "segments": [{"text": "To whom it may concern, I am writing to confirm that the package arrived on Monday, that everything inside was in good condition, and that we would like to place a second order next month.", "pause_after_ms": 0}], "turn_ends_after": [0]}
+{"id": "t059", "voice": "Daniel", "category": "dictation", "segments": [{"text": "Idea for the blog post: start with the story about the first prototype failing, explain what we learned from it, and then walk through the three changes that made the next version work.", "pause_after_ms": 0}], "turn_ends_after": [0]}
+{"id": "t060", "voice": "Karen", "category": "dictation", "segments": [{"text": "Hi team, a quick heads up that the office will be closed on Friday for maintenance, so please plan to work from home, and let me know if you need anything from your desk before then.", "pause_after_ms": 0}], "turn_ends_after": [0]}

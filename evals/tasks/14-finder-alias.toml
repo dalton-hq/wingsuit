@@ -1,0 +1,17 @@
+# Make an alias
+id = "14-finder-alias"
+title = "Make an alias"
+category = "files"
+instruction = "In Finder, make an alias of q4-notes.txt in my WingsuitTests folder."
+human_min_steps = 3
+timeout_s = 120
+setup = [
+'''
+mkdir -p ~/WingsuitTests''',
+'''
+rm -f ~/WingsuitTests/'q4-notes.txt alias'''',
+'''
+printf 'Q4 notes\n' > ~/WingsuitTests/q4-notes.txt''',
+]
+check = '''
+ls ~/WingsuitTests | grep -q 'q4-notes.txt alias''''

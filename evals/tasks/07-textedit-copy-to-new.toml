@@ -1,0 +1,17 @@
+# Copy a document into a new one
+id = "07-textedit-copy-to-new"
+title = "Copy a document into a new one"
+category = "office"
+instruction = "Open scratch.txt in TextEdit, select everything and copy it, make a new document, paste it in, make it plain text, and save it as copy.txt in my WingsuitTests folder."
+human_min_steps = 10
+timeout_s = 300
+setup = [
+'''
+mkdir -p ~/WingsuitTests''',
+'''
+printf 'Groceries for Thursday\nmilk\neggs\nbread\n' > ~/WingsuitTests/scratch.txt''',
+'''
+rm -f ~/WingsuitTests/copy*''',
+]
+check = '''
+ls ~/WingsuitTests/copy* > /dev/null 2>&1 && grep -q 'eggs' ~/WingsuitTests/copy*'''

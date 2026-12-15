@@ -1,0 +1,17 @@
+# Read the appearance setting
+id = "23-settings-appearance"
+title = "Read the appearance setting"
+category = "settings"
+instruction = "Look in System Settings and tell me whether this Mac is in light or dark mode: write that single word in a TextEdit document saved as appearance.txt in my WingsuitTests folder."
+human_min_steps = 9
+timeout_s = 300
+setup = [
+'''
+mkdir -p ~/WingsuitTests''',
+'''
+rm -f ~/WingsuitTests/appearance*''',
+]
+check = '''
+if [ "$(defaults read -g AppleInterfaceStyle 2>/dev/null)" = Dark ]; then want=dark; other=light; else want=light; other=dark; fi
+f=$(ls ~/WingsuitTests/appearance* 2>/dev/null | head -n 1)
+[ -n "$f" ] && grep -qi "$want" "$f" && ! grep -qi "$other" "$f"'''
