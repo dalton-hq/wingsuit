@@ -231,6 +231,23 @@ final class Locked<T>: @unchecked Sendable {
     }
 }
 
+/// Runs async jobs one at a time, in the order they were given: each starts once the one before
+/// it has finished. Starting and stopping Apple's transcriber go through one, so a quick
+/// apple → voxtral → apple can't end the session after the warm-up.
+final class SerialTasks: @unchecked Sendable {
+    private let last = Locked<Task<Void, Never>?>(nil)
+
+    func run(_ job: @escaping @Sendable () async -> Void) {
+        last.with { last in
+            let previous = last
+            last = Task.detached {
+                await previous?.value
+                await job()
+            }
+        }
+    }
+}
+
 /// A value handed across threads as is. Use only for values that one thread owns at a time.
 struct Unchecked<T>: @unchecked Sendable {
     let value: T
