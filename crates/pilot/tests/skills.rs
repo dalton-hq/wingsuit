@@ -721,3 +721,51 @@ fn a_failed_forget_is_never_found_and_is_retried() {
         .unwrap();
     assert_eq!(rows, 0);
 }
+
+/// T35 re-review Minor 2: with deletes still pending and the database still locked, the start
+/// of a request tries each one once, without waiting on the lock, and leaves it for the next
+/// call. The store's own busy timeout (2 s) is untouched.
+#[test]
+fn pending_forgets_are_retried_without_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("skills.db");
+    let store = SkillStore::open(&path).unwrap();
+    let fp = fingerprint(&mail());
+    let ids: Vec<i64> = ["click reply", "click save", "click flag"]
+        .iter()
+        .map(|said| {
+            store
+                .record(APP, said, fp, &[step(ActionKind::Click, "Reply", false)])
+                .unwrap()
+        })
+        .collect();
+    let other = rusqlite::Connection::open(&path).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    store.set_busy_timeout(ms(10)).unwrap();
+    for id in &ids {
+        assert!(store.forget(*id).is_err());
+    }
+    store
+        .set_busy_timeout(std::time::Duration::from_secs(2))
+        .unwrap();
+    let start = std::time::Instant::now();
+    assert!(!store.has(APP, "click reply").unwrap());
+    assert!(store.find(APP, "click save", fp).unwrap().is_none());
+    let took = start.elapsed();
+    assert!(
+        took < std::time::Duration::from_millis(500),
+        "waited {took:?}"
+    );
+    assert!(
+        ids.iter().all(|id| store.is_unforgotten(*id)),
+        "left for later"
+    );
+    // The lock goes away: the next call deletes them all.
+    other.execute_batch("ROLLBACK").unwrap();
+    assert!(!store.has(APP, "click flag").unwrap());
+    assert!(ids.iter().all(|id| !store.is_unforgotten(*id)));
+    let rows: i64 = other
+        .query_row("SELECT COUNT(*) FROM skills", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 0);
+}
