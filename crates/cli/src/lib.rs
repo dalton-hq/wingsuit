@@ -1,5 +1,5 @@
 //! The `wingsuit` command line: one enum variant per subcommand, each with its own handler.
-//! `bench`, `eval` and `mcp` join [`Cmd`] in later tasks.
+//! `mcp` joins [`Cmd`] in a later task.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -15,7 +15,7 @@ use wingsuit_core::convert::{self, OutcomeLine};
 use wingsuit_core::doctor::{self, DoctorReport};
 use wingsuit_core::link::Inbound;
 use wingsuit_core::runtime::{EarsChoice, RunOpts, Runtime};
-use wingsuit_core::{paths, sidecars, sources};
+use wingsuit_core::{bench, eval, paths, sidecars, sources};
 use wingsuit_pilot::config::PilotConfig;
 use wingsuit_pilot::events::PilotEvent;
 use wingsuit_pilot::step::StepOutcome;
@@ -61,6 +61,16 @@ pub enum Cmd {
     Traces {
         #[command(subcommand)]
         cmd: TracesCmd,
+    },
+    /// The latency bench: synthetic speech, bench runs and their reports.
+    Bench {
+        #[command(subcommand)]
+        cmd: BenchCmd,
+    },
+    /// Score the models and the pilot against the data in evals/.
+    Eval {
+        #[command(subcommand)]
+        cmd: EvalCmd,
     },
 }
 
@@ -142,6 +152,98 @@ pub enum TracesCmd {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum BenchCmd {
+    /// Render the speech specs to 16 kHz WAVs with ground truth (`say -o` plays nothing).
+    GenAudio {
+        /// Default: evals/audio/specs.jsonl in the checkout.
+        #[arg(long)]
+        specs: Option<PathBuf>,
+        /// Default: evals/audio/generated in the checkout.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Play the WAVs through the ears and type each text into the runtime (fake driver).
+    Run {
+        /// `apple` runs Wingsuit.app's file transcriber on every WAV.
+        #[arg(long, value_enum, default_value_t = SttArg::None)]
+        stt: SttArg,
+        /// Decide with the configured picker (falls back to an instant fake when it is down).
+        #[arg(long)]
+        decide: bool,
+        /// Play the audio at recording speed.
+        #[arg(long)]
+        realtime: bool,
+        /// The WAVs and truth files. Default: evals/audio/generated in the checkout.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// The latency table for a bench run, with the early cut-in rate.
+    Report {
+        #[arg(long, conflicts_with = "last")]
+        run: Option<String>,
+        /// The newest bench run (the default).
+        #[arg(long)]
+        last: bool,
+        #[arg(long)]
+        json: bool,
+        /// Also write a self-contained HTML dashboard here.
+        #[arg(long)]
+        html: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum EvalCmd {
+    /// The quick questions against each endpoint, side by side, and which to use.
+    Quick {
+        /// A /v1/systemone URL; repeat to compare. Default: models.quick_endpoint.
+        #[arg(long = "endpoint")]
+        endpoints: Vec<String>,
+        /// Default: evals/quick/quick.jsonl in the checkout.
+        #[arg(long)]
+        data: Option<PathBuf>,
+    },
+    /// The span segmenter: exact span-sequence matches.
+    Spans {
+        /// Default: evals/spans/spans.jsonl in the checkout.
+        #[arg(long)]
+        data: Option<PathBuf>,
+    },
+    /// One pilot step per command in the real apps (decide only, unless --act).
+    Commands {
+        #[arg(long, value_enum, default_value_t = ModeArg::Text)]
+        mode: ModeArg,
+        /// Only this app (`mail`, `notes`, … or a bundle id).
+        #[arg(long)]
+        app: Option<String>,
+        /// Perform each action, then restore.
+        #[arg(long)]
+        act: bool,
+        /// Default: evals/commands/commands.jsonl in the checkout.
+        #[arg(long)]
+        data: Option<PathBuf>,
+    },
+    /// The multi-step tasks, end to end in the real apps.
+    Tasks {
+        /// Only this task id.
+        #[arg(long)]
+        task: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum ModeArg {
+    Text,
+    Voice,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum SttArg {
+    Apple,
+    None,
+}
+
 /// Runs a parsed command line.
 pub async fn run(cli: Cli) -> Result<ExitCode> {
     match cli.cmd {
@@ -154,6 +256,8 @@ pub async fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Models { cmd } => models(cmd).await,
         Cmd::Config { cmd } => config(cmd),
         Cmd::Traces { cmd } => traces(cmd),
+        Cmd::Bench { cmd } => bench_cmd(cmd).await,
+        Cmd::Eval { cmd } => eval_cmd(cmd).await,
     }
 }
 
@@ -429,9 +533,201 @@ fn traces(cmd: TracesCmd) -> Result<ExitCode> {
 
 fn write_html(out: &Path, run: &str, rows: &[metrics::MetricRow]) -> Result<()> {
     let page = report::dashboard_html("Wingsuit latency", rows, &format!("run {run}"));
+    if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
     std::fs::write(out, page).with_context(|| format!("writing {}", out.display()))?;
     eprintln!("wrote {}", out.display());
     Ok(())
+}
+
+// ---------------------------------------------------------------- bench
+
+/// The checkout holding `evals/`, without `..` in it.
+fn checkout() -> PathBuf {
+    let root = sidecars::repo_root();
+    root.canonicalize().unwrap_or(root)
+}
+
+async fn bench_cmd(cmd: BenchCmd) -> Result<ExitCode> {
+    let root = checkout();
+    let generated = || root.join("evals/audio/generated");
+    match cmd {
+        BenchCmd::GenAudio { specs, out } => {
+            let specs = specs.unwrap_or_else(|| root.join("evals/audio/specs.jsonl"));
+            let out = out.unwrap_or_else(generated);
+            let truths = bench::gen_audio(&specs, &out)?;
+            println!("wrote {} WAVs to {}", truths.len(), out.display());
+        }
+        BenchCmd::Run {
+            stt,
+            decide,
+            realtime,
+            dir,
+        } => {
+            if !bench::run::speech_models_present() {
+                bail!("{}", wingsuit_core::runtime::SPEECH_MODELS_MISSING);
+            }
+            let mut decide = decide;
+            if decide {
+                let cfg = load_config()?;
+                let check = doctor::picker_check(&cfg).await;
+                if !check.ok {
+                    eprintln!(
+                        "the picker is not answering ({}); deciding with the instant fake",
+                        check.detail
+                    );
+                    decide = false;
+                }
+            }
+            let run = bench::bench_run(bench::BenchOpts {
+                dir: dir.unwrap_or_else(generated),
+                stt: match stt {
+                    SttArg::Apple => bench::SttChoice::AppleFile,
+                    SttArg::None => bench::SttChoice::None,
+                },
+                realtime,
+                decide,
+                ears: EarsChoice::Models,
+            })
+            .await?;
+            println!("{run}");
+            let spans = sqlite::load(&paths::traces_db(), Some(&run))?;
+            println!("{}", report::table(&bench::report_rows(&spans)));
+        }
+        BenchCmd::Report {
+            run, json, html, ..
+        } => {
+            let db = paths::traces_db();
+            if !db.is_file() {
+                bail!("no traces yet ({} does not exist)", db.display());
+            }
+            let run = match run {
+                Some(r) => r,
+                None => bench::run::latest_bench_run(&sqlite::runs(&db)?)
+                    .context("no bench runs yet; run wingsuit bench run")?,
+            };
+            let spans = sqlite::load(&db, Some(&run))?;
+            if spans.is_empty() {
+                bail!("no spans for run {run}");
+            }
+            let rows = bench::report_rows(&spans);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report::to_json(&rows))?);
+            } else {
+                println!("run {run}");
+                println!("{}", report::table(&rows));
+            }
+            if let Some(out) = html {
+                write_html(&out, &run, &rows)?;
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+// ---------------------------------------------------------------- eval
+
+async fn eval_cmd(cmd: EvalCmd) -> Result<ExitCode> {
+    let root = checkout();
+    let evals = root.join("evals");
+    let results = evals.join("results");
+    let run = format!("run-{}", now_ns());
+    match cmd {
+        EvalCmd::Quick { endpoints, data } => {
+            let cfg = load_config()?;
+            let data = eval::quick::load(&data.unwrap_or_else(|| evals.join("quick/quick.jsonl")))?;
+            let m = &cfg.models;
+            let endpoints = if endpoints.is_empty() {
+                vec![m.quick_endpoint.clone()]
+            } else {
+                endpoints
+            };
+            let mut reports = Vec::new();
+            for url in &endpoints {
+                let model = if *url == m.picker_endpoint {
+                    &m.picker_model
+                } else {
+                    &m.quick_model
+                };
+                let decider = eval::http_decider(&cfg, "quick", url, model)?;
+                eprintln!("asking {url} ({} rows)", data.len());
+                reports.push(eval::quick::run(decider.as_ref(), url, &data).await);
+            }
+            print!("{}", eval::quick::render_table(&reports));
+            let path = eval::quick::write_report(&results, &run, &reports)?;
+            eprintln!("wrote {}", path.display());
+            match eval::quick::recommend(&reports) {
+                Some(line) => println!("{line}"),
+                None => println!("recommend: none (no endpoint answered)"),
+            }
+        }
+        EvalCmd::Spans { data } => {
+            let rows = eval::spans::load(&data.unwrap_or_else(|| evals.join("spans/spans.jsonl")))?;
+            let report = eval::spans::run(&rows);
+            for f in &report.failures {
+                println!("miss  {}", f.text);
+            }
+            println!(
+                "spans exact {}/{} ({:.1}%)",
+                report.exact.correct,
+                report.exact.n,
+                report.exact.pct()
+            );
+            let path = eval::write_results(&results, "spans", &run, &report)?;
+            eprintln!("wrote {}", path.display());
+        }
+        EvalCmd::Commands {
+            mode,
+            app,
+            act,
+            data,
+        } => {
+            let cfg = load_config()?;
+            let rows = eval::commands::load(
+                &data.unwrap_or_else(|| evals.join("commands/commands.jsonl")),
+            )?;
+            let env = eval::EvalEnv {
+                evals_dir: evals.clone(),
+                mail_test_address: cfg.evals.mail_test_address.clone(),
+            };
+            let mode = match mode {
+                ModeArg::Text => eval::commands::InputMode::Text,
+                ModeArg::Voice => eval::commands::InputMode::Voice,
+            };
+            let report = eval::commands::run_live(&cfg, mode, app, act, env, &rows).await?;
+            for r in report.results.iter().filter(|r| !r.correct) {
+                println!(
+                    "miss  {:<14} {}: {}",
+                    r.id,
+                    r.utterance,
+                    r.reason.as_deref().unwrap_or("")
+                );
+            }
+            for s in &report.skipped {
+                println!("skip  {:<14} {}", s.id, s.reason);
+            }
+            print!("{}", eval::commands::render_table(&report));
+            let path = eval::write_results(&results, "commands", &run, &report)?;
+            eprintln!("wrote {}", path.display());
+        }
+        EvalCmd::Tasks { task } => {
+            let cfg = load_config()?;
+            let defs = eval::tasks::load_dir(&evals.join("tasks"))?;
+            let opts = eval::tasks::TasksOpts {
+                env: eval::EvalEnv {
+                    evals_dir: evals.clone(),
+                    mail_test_address: cfg.evals.mail_test_address.clone(),
+                },
+                only: task,
+            };
+            let report = eval::tasks::run_live(cfg, &opts, &defs).await?;
+            print!("{}", eval::tasks::render_table(&report));
+            let path = eval::write_results(&results, "tasks", &run, &report)?;
+            eprintln!("wrote {}", path.display());
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 #[cfg(test)]
