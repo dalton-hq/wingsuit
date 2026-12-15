@@ -42,7 +42,7 @@ enum SnapshotError: Error {
 enum Snapshot {
     /// Pieces from later tasks register here (overlay marks, panel, settings).
     /// Each returns (file name, view) pairs.
-    static var extraSections: [() -> [(String, AnyView)]] = [OverlaySamples.views]
+    static var extraSections: [() -> [(String, AnyView)]] = [OverlaySamples.views, PanelSamples.views, SettingsSamples.views]
 
     /// Renders every sample into `outDir` and returns the files written.
     @MainActor

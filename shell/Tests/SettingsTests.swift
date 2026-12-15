@@ -1,0 +1,220 @@
+import CoreGraphics
+import Foundation
+
+/// Task 28's `wingsuit_core::config::KEYS`, copied by hand: the settings window must offer exactly these.
+private let coreConfigKeys = [
+    "general.listen_mode",
+    "general.speak_confirms",
+    "general.training_log",
+    "models.stt",
+    "models.end_of_turn",
+    "models.picker_endpoint",
+    "models.picker_model",
+    "models.quick_endpoint",
+    "models.quick_model",
+    "models.decide_timeout_ms",
+    "models.ollama_url",
+    "models.llm_compose",
+    "models.llm_plan",
+    "models.llm_deep",
+    "models.local_compose",
+    "models.local_plan",
+    "models.local_deep",
+    "safety.safe_threshold",
+    "safety.state_threshold",
+    "safety.ask_threshold",
+    "safety.risky_score",
+    "safety.countdown_ms",
+    "safety.confirm_send",
+    "safety.confirm_delete",
+    "safety.confirm_pay",
+    "safety.confirm_post",
+    "safety.capture_only_leased",
+    "safety.blackout",
+    "privacy.local_only",
+    "privacy.cloud_consent",
+    "bar.corner",
+    "bar.cursor_speed_ms",
+    "bar.mark_ttl_ms",
+    "agents.max_agents",
+    "agents.loop_limit",
+    "evals.mail_test_address",
+    "instructions.custom",
+]
+
+private func samplePanel() -> PanelState {
+    PanelState(youSaid: "reply to Dana that I'm in and send it, then update the Q4 totals", agents: [
+        AgentCard(agent: "A", app: "Mail", win: WindowRef(pid: 412, windowId: 9001), title: "Replying to Dana",
+                  state: .confirm, steps: [StepLine(text: "Sending in 3 s", status: .countdown)], question: nil),
+        AgentCard(agent: "B", app: "Sheets", win: nil, title: "Updating Q4 totals", state: .waiting,
+                  steps: [StepLine(text: "Which column should I update?", status: .question)],
+                  question: PanelQuestion(id: 3, text: "Which column should I update?", options: ["Revenue", "Costs"])),
+    ], footer: "")
+}
+
+func settingsTests() {
+    // MARK: Settings
+
+    test("every control maps to a config key") {
+        let keys = SettingsControl.allCases.map { settingsKey(for: $0) }
+        expectEqual(Set(keys), Set(coreConfigKeys))
+        expectEqual(keys.count, coreConfigKeys.count)  // one control per key, none twice
+        // Every control is on some page, once.
+        let placed = SettingsSection.allCases.flatMap { $0.rows.flatMap(\.controls) }
+        expectEqual(Set(placed), Set(SettingsControl.allCases))
+        expectEqual(placed.count, SettingsControl.allCases.count)
+    }
+
+    test("countdown segments are 2000 3000 5000") {
+        guard case let .segments(options) = SettingsControl.countdown.kind else {
+            return expect(false, "countdown is a segmented control")
+        }
+        expectEqual(options.map(\.value), [.int(2000), .int(3000), .int(5000)])
+        expectEqual(options.map(\.label), ["2 s", "3 s", "5 s"])
+    }
+
+    test("settings pages are the PDF's sidebar") {
+        expectEqual(SettingsSection.allCases.map(\.title),
+                    ["General", "Voice", "Models and safety", "Bar and overlay", "Custom instructions", "Latency"])
+        // Models and safety starts as on page 5.
+        let rows = SettingsSection.modelsAndSafety.rows.map(\.title)
+        expectEqual(Array(rows.prefix(10)), [
+            "Speech to text", "End of turn", "Quick questions", "Picker endpoint", "LLM for plans and text",
+            "Confirm before", "Countdown", "Ask when unsure", "Capture only leased windows", "Never look at",
+        ])
+    }
+
+    test("a change sends settings.set with the dotted key and a typed value") {
+        var sent: [ShellMsg] = []
+        let model = SettingsModel(values: ["safety.countdown_ms": .int(3000)]) { sent.append($0) }
+        model.set(.countdown, .int(2000))
+        model.set(.askThreshold, .double(0.45))
+        model.set(.confirmSend, .bool(false))
+        model.set(.pickerEndpoint, .string("http://localhost:8080/v1/systemone"))
+        expectEqual(sent, [
+            .settingsSet(key: "safety.countdown_ms", value: .int(2000)),
+            .settingsSet(key: "safety.ask_threshold", value: .double(0.45)),
+            .settingsSet(key: "safety.confirm_send", value: .bool(false)),
+            .settingsSet(key: "models.picker_endpoint", value: .string("http://localhost:8080/v1/systemone")),
+        ])
+        expectEqual(model.values["safety.countdown_ms"], .int(2000))  // shown right away
+        model.set(.countdown, .int(2000))
+        expectEqual(sent.count, 4)  // no change, nothing sent
+    }
+
+    test("the ask slider snaps to 0.05 and stays between 0 and 1") {
+        expectEqual(SettingsOptions.snapThreshold(0.4549), 0.45)
+        expectEqual(SettingsOptions.snapThreshold(0.476), 0.5)
+        expectEqual(SettingsOptions.snapThreshold(-0.2), 0)
+        expectEqual(SettingsOptions.snapThreshold(1.3), 1)
+    }
+
+    test("the detected model chip names the picker model") {
+        expectEqual(SettingsOptions.modelChip("jaredpalmer/kev-4b"), "Kev 4B")
+        expectEqual(SettingsOptions.modelChip("jaredpalmer/kev-0.8b"), "Kev 0.8B")
+        expectEqual(SettingsOptions.modelChip("someone/laya-1b"), "Laya 1B")
+        expectEqual(SettingsOptions.modelChip(""), nil)
+    }
+
+    test("local only can be turned off only after cloud consent") {
+        expect(!SettingsOptions.canTurnOffLocalOnly(["privacy.cloud_consent": .bool(false)]), "no consent")
+        expect(SettingsOptions.canTurnOffLocalOnly(["privacy.cloud_consent": .bool(true)]), "consented")
+        expect(!SettingsOptions.canTurnOffLocalOnly([:]), "unknown")
+    }
+
+    test("never-look-at apps: add dedupes, labels read well") {
+        expectEqual(Blackout.adding("com.bitwarden.desktop", to: ["com.bitwarden.desktop"]), ["com.bitwarden.desktop"])
+        expectEqual(Blackout.adding("com.example.bank", to: ["com.bitwarden.desktop"]),
+                    ["com.bitwarden.desktop", "com.example.bank"])
+        expectEqual(Blackout.removing("com.example.bank", from: ["com.example.bank"]), [])
+        expectEqual(Blackout.label(bundleId: "com.1password.1password", appName: nil), "1Password")
+        expectEqual(Blackout.label(bundleId: "com.apple.keychainaccess", appName: nil), "Keychain Access")
+        expectEqual(Blackout.label(bundleId: "com.example.bank", appName: "My Bank"), "My Bank")
+        expectEqual(Blackout.label(bundleId: "com.example.bank", appName: nil), "bank")
+    }
+
+    test("latency rows: p95 over target is flagged, names read well") {
+        let over = LatencyRow(metric: "speech_to_first_action", n: 24, p50Ms: 812.5, p95Ms: 1490, targetMs: 1000)
+        let none = LatencyRow(metric: "capture", n: 120, p50Ms: 38, p95Ms: 71.5, targetMs: nil)
+        expect(LatencyText.overTarget(over), "1490 > 1000")
+        expect(!LatencyText.overTarget(none), "no target")
+        expectEqual(LatencyText.metric("speech_to_first_action"), "Speech to first action")
+        expectEqual(LatencyText.ms(812.5), "813 ms")
+        expectEqual(LatencyText.ms(nil), "–")
+    }
+
+    // MARK: Panel
+
+    test("panel header counts agents") {
+        expectEqual(PanelText.agentsChip(2), "2 agents")
+        expectEqual(PanelText.agentsChip(1), "1 agent")
+        expectEqual(PanelText.agentName("A"), "Agent A")
+    }
+
+    test("panel buttons send stop, stop all, answers and typed text") {
+        let panel = samplePanel()
+        expectEqual(PanelActions.stop(agent: "A", tNs: 5), .uiStop(agent: "A", tNs: 5))
+        expectEqual(PanelActions.stopAll(tNs: 5), .uiStop(agent: nil, tNs: 5))
+        expectEqual(PanelActions.answer(panel.agents[1], option: 1), .uiAnswer(agent: "B", question: 3, choice: 2))
+        expectEqual(PanelActions.answer(panel.agents[0], option: 0), nil)  // no open question
+        expectEqual(PanelActions.typed("  open the Q4 sheet \n", tNs: 9), .userTyped(text: "open the Q4 sheet", tNs: 9))
+        expectEqual(PanelActions.typed("   ", tNs: 9), nil)
+        expectEqual(PanelActions.mic(tNs: 3), .hotkey(action: .toggle, tNs: 3))
+    }
+
+    test("panel step glyphs follow step status") {
+        expectEqual(StepGlyph(.done), .check)
+        expectEqual(StepGlyph(.active), .spinner)
+        expectEqual(StepGlyph(.countdown), .countdown)
+        expectEqual(StepGlyph(.question), .hollow)
+        expectEqual(StepGlyph(.failed), .cross)
+        // A countdown step reads "Sending in 3 s · say stop to cancel", the tail muted.
+        expectEqual(PanelText.stepTail(.countdown), "· say stop to cancel")
+        expectEqual(PanelText.stepTail(.done), nil)
+    }
+
+    test("the panel opens above a bottom bar and below a top bar, on screen") {
+        let visible = CGRect(x: 0, y: 70, width: 1440, height: 805)  // AppKit, Dock at the bottom
+        let size = CGSize(width: 560, height: 500)
+        let bottomBar = CGRect(x: 600, y: 98, width: 240, height: 60)
+        let above = PanelPlacement.frame(size: size, barFrame: bottomBar, visible: visible)
+        expectEqual(above.minY, bottomBar.maxY + PanelPlacement.gap)
+        expectEqual(above.midX, bottomBar.midX)
+        let topBar = CGRect(x: 1180, y: 800, width: 240, height: 60)
+        let below = PanelPlacement.frame(size: size, barFrame: topBar, visible: visible)
+        expectEqual(below.maxY, topBar.minY - PanelPlacement.gap)
+        expect(below.maxX <= visible.maxX, "kept on screen: \(below)")
+    }
+
+    test("jump to window picks the AX window that matches the core's window") {
+        let target = WindowMatch.Info(title: "Q4 totals", frame: CGRect(x: 100, y: 100, width: 800, height: 600))
+        let candidates = [
+            WindowMatch.Info(title: "Inbox", frame: CGRect(x: 100, y: 100, width: 800, height: 600)),
+            WindowMatch.Info(title: "Q4 totals", frame: CGRect(x: 101, y: 99, width: 800, height: 600)),
+        ]
+        expectEqual(WindowMatch.best(target, in: candidates), 1)
+        expectEqual(WindowMatch.best(target, in: []), nil)
+    }
+
+    // MARK: Consent
+
+    test("consent buttons send ui.consent and the copy is the spec's") {
+        expectEqual(ConsentCopy.useClaude, "Use Claude")
+        expectEqual(ConsentCopy.stayLocal, "Stay local")
+        expectEqual(ConsentCopy.text, "Use Claude for hard steps? Text and, for deep think, screenshots of the window an agent is working in will be sent.")
+        expectEqual(ConsentActions.answer(useClaude: true), .uiConsent(cloud: true))
+        expectEqual(ConsentActions.answer(useClaude: false), .uiConsent(cloud: false))
+        // The core's text wins; an empty one falls back to the spec's copy.
+        expectEqual(ConsentCopy.shown(""), ConsentCopy.text)
+        expectEqual(ConsentCopy.shown("Send screen text?"), "Send screen text?")
+    }
+
+    test("snapshots cover the panel, every settings page and consent") {
+        let names = Set((PanelSamples.views() + SettingsSamples.views()).map(\.0))
+        expect(names.contains("panel"), "panel: \(names)")
+        expect(names.contains("consent"), "consent: \(names)")
+        for section in SettingsSection.allCases {
+            expect(names.contains("settings-\(section.rawValue)"), "settings-\(section.rawValue): \(names)")
+        }
+    }
+}
