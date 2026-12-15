@@ -2336,9 +2336,14 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "serde_json",
+ "tempfile",
  "tokio",
  "tracing-subscriber",
  "wingsuit-core",
+ "wingsuit-pilot",
+ "wingsuit-proto",
+ "wingsuit-trace",
 ]
 
 [[package]]
@@ -2346,9 +2351,11 @@ name = "wingsuit-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "futures",
  "hound",
  "libc",
+ "reqwest",
  "rusqlite",
  "serde",
  "serde_json",
@@ -2367,6 +2374,7 @@ dependencies = [
  "wingsuit-pilot",
  "wingsuit-proto",
  "wingsuit-trace",
+ "wiremock",
 ]
 
 [[package]]

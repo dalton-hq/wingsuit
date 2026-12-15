@@ -1,0 +1,320 @@
+//! From the user's [`Config`] to what the pilot, the LLM router and the panel take, and the
+//! CLI's public JSON for a step's outcome.
+
+use std::collections::BTreeSet;
+
+use serde::Serialize;
+use wingsuit_llm::router::{LlmConfig, ModelRef, Provider};
+use wingsuit_pilot::commit::Thresholds;
+use wingsuit_pilot::config::{ListenMode as PilotListenMode, PilotConfig};
+use wingsuit_pilot::copy;
+use wingsuit_pilot::risk::RiskCategory;
+use wingsuit_pilot::step::StepOutcome;
+use wingsuit_proto::screen::ActionKind;
+
+use crate::config::{Config, ListenMode, SttEngine};
+use crate::paths;
+
+/// The training log's file name in [`paths::logs_dir`].
+pub const TRAINING_LOG: &str = "training.jsonl";
+
+/// The pilot's settings. `dry_run` is always off here; `wingsuit do --dry-run` sets it.
+pub fn pilot_config(cfg: &Config) -> PilotConfig {
+    let s = &cfg.safety;
+    let mut confirm = BTreeSet::from([RiskCategory::Other]);
+    for (on, cat) in [
+        (s.confirm_send, RiskCategory::Send),
+        (s.confirm_delete, RiskCategory::Delete),
+        (s.confirm_pay, RiskCategory::Pay),
+        (s.confirm_post, RiskCategory::Post),
+    ] {
+        if on {
+            confirm.insert(cat);
+        }
+    }
+    PilotConfig {
+        thresholds: Thresholds {
+            safe: s.safe_threshold as f32,
+            state: s.state_threshold as f32,
+            ask: s.ask_threshold as f32,
+            risky_score: s.risky_score,
+        },
+        countdown_ms: s.countdown_ms,
+        confirm,
+        cursor_speed_ms: cfg.bar.cursor_speed_ms,
+        mark_ttl_ms: cfg.bar.mark_ttl_ms,
+        decide_timeout_ms: cfg.models.decide_timeout_ms,
+        loop_limit: cfg.agents.loop_limit as usize,
+        capture_only_leased: s.capture_only_leased,
+        blackout: s.blackout.clone(),
+        listen_mode: match cfg.general.listen_mode {
+            ListenMode::Hold => PilotListenMode::Hold,
+            ListenMode::Tap => PilotListenMode::Tap,
+            ListenMode::Always => PilotListenMode::Always,
+        },
+        dry_run: false,
+        picker_name: model_name(&cfg.models.picker_model)
+            .split(' ')
+            .next()
+            .unwrap_or("Kev")
+            .to_string(),
+        speak_confirms: cfg.general.speak_confirms,
+        training_log: cfg
+            .general
+            .training_log
+            .then(|| paths::logs_dir().join(TRAINING_LOG)),
+        ..PilotConfig::default()
+    }
+}
+
+/// Each role's `(cloud, local)` pair from `models.llm_*` and `models.local_*`.
+pub fn llm_config(cfg: &Config) -> LlmConfig {
+    let m = &cfg.models;
+    let pair = |cloud: &str, local: &str| {
+        (
+            ModelRef {
+                provider: Provider::Anthropic,
+                model: cloud.to_string(),
+            },
+            ModelRef {
+                provider: Provider::Ollama,
+                model: local.to_string(),
+            },
+        )
+    };
+    LlmConfig {
+        compose: pair(&m.llm_compose, &m.local_compose),
+        plan: pair(&m.llm_plan, &m.local_plan),
+        deep: pair(&m.llm_deep, &m.local_deep),
+    }
+}
+
+/// True when the LLM router may use the cloud: the user consented and local-only is off.
+pub fn cloud_allowed(cfg: &Config) -> bool {
+    cfg.privacy.cloud_consent && !cfg.privacy.local_only
+}
+
+/// The panel footer: "Speech: Apple Speech, on device · Picker: Kev 0.8B on /v1/systemone ·
+/// LLM: Claude".
+pub fn footer(cfg: &Config) -> String {
+    let speech = match cfg.models.stt {
+        SttEngine::Apple => "Apple Speech",
+        SttEngine::Voxtral => "Voxtral",
+    };
+    let llm = if cloud_allowed(cfg) {
+        "Claude".to_string()
+    } else {
+        format!("{}, local", cfg.models.local_compose)
+    };
+    copy::footer(speech, &model_name(&cfg.models.picker_model), &llm)
+}
+
+/// "jaredpalmer/kev-0.8b" → "Kev 0.8B"; "laya" → "Laya". The last path segment, its name
+/// capitalized and a size suffix upper-cased.
+pub fn model_name(model: &str) -> String {
+    let leaf = model.rsplit('/').next().unwrap_or(model);
+    let (name, size) = match leaf.split_once('-') {
+        Some((n, s)) => (n, Some(s)),
+        None => (leaf, None),
+    };
+    let mut chars = name.chars();
+    let name: String = match chars.next() {
+        Some(c) => c.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    };
+    match size {
+        Some(s) if !s.is_empty() => format!("{name} {}", s.to_uppercase()),
+        _ => name,
+    }
+}
+
+/// One line of `wingsuit do --json`: `task`, `outcome` and, when the outcome has them,
+/// `action`, `label`, `n`, `changed`, `reason`, in that order. This shape is the CLI's public
+/// contract, independent of the pilot's enum.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct OutcomeLine {
+    pub task: String,
+    pub outcome: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub n: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl OutcomeLine {
+    pub fn new(task: &str, outcome: &StepOutcome) -> Self {
+        let mut line = OutcomeLine {
+            task: task.to_string(),
+            outcome: outcome.kind(),
+            action: None,
+            label: None,
+            n: None,
+            changed: None,
+            reason: None,
+        };
+        match outcome {
+            StepOutcome::Done {
+                action,
+                label,
+                n,
+                changed,
+            } => {
+                line.action = Some(action_name(*action));
+                line.label = Some(label.clone());
+                line.n = Some(*n);
+                line.changed = Some(*changed);
+            }
+            StepOutcome::WouldDo { action, label, n } => {
+                line.action = Some(action_name(*action));
+                line.label = Some(label.clone());
+                line.n = Some(*n);
+            }
+            StepOutcome::Waiting(reason)
+            | StepOutcome::Blocked(reason)
+            | StepOutcome::NeedsForeground(reason)
+            | StepOutcome::Failed(reason) => line.reason = Some(reason.clone()),
+            StepOutcome::Asked { answered } => {
+                line.reason = Some(if *answered { "answered" } else { "skipped" }.into());
+            }
+            StepOutcome::Deferred | StepOutcome::Cancelled => {}
+        }
+        line
+    }
+
+    /// The line as compact JSON.
+    pub fn to_json_line(&self) -> String {
+        serde_json::to_string(self).expect("plain data always serializes")
+    }
+}
+
+/// [`OutcomeLine::new`] as a JSON line.
+pub fn outcome_json(task: &str, outcome: &StepOutcome) -> String {
+    OutcomeLine::new(task, outcome).to_json_line()
+}
+
+/// True for the outcomes that count as success for `wingsuit do`.
+pub fn outcome_ok(outcome: &StepOutcome) -> bool {
+    matches!(
+        outcome,
+        StepOutcome::Done { .. } | StepOutcome::WouldDo { .. }
+    )
+}
+
+fn action_name(a: ActionKind) -> &'static str {
+    match a {
+        ActionKind::Click => "click",
+        ActionKind::Type => "type",
+        ActionKind::Scroll => "scroll",
+        ActionKind::Open => "open",
+        ActionKind::Select => "select",
+        ActionKind::Drag => "drag",
+        ActionKind::Shortcut => "shortcut",
+        ActionKind::Focus => "focus",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pilot_config_follows_the_settings() {
+        let mut cfg = Config::default();
+        cfg.safety.safe_threshold = 0.9;
+        cfg.safety.countdown_ms = 5000;
+        cfg.safety.confirm_pay = false;
+        cfg.general.listen_mode = ListenMode::Always;
+        cfg.bar.cursor_speed_ms = 0;
+        cfg.agents.loop_limit = 5;
+        let p = pilot_config(&cfg);
+        assert_eq!(p.thresholds.safe, 0.9);
+        assert_eq!(p.thresholds.ask, 0.45);
+        assert_eq!(p.countdown_ms, 5000);
+        assert!(!p.confirm.contains(&RiskCategory::Pay));
+        assert!(p.confirm.contains(&RiskCategory::Send));
+        assert!(p.needs_confirm(RiskCategory::Other));
+        assert_eq!(p.listen_mode, PilotListenMode::Always);
+        assert_eq!(p.cursor_speed_ms, 0);
+        assert_eq!(p.loop_limit, 5);
+        assert_eq!(p.blackout, cfg.safety.blackout);
+        assert_eq!(p.picker_name, "Kev");
+        assert!(!p.dry_run);
+        assert_eq!(p.training_log, None, "off unless the user opts in");
+
+        cfg.general.training_log = true;
+        let p = pilot_config(&cfg);
+        assert!(p.training_log.unwrap().ends_with("logs/training.jsonl"));
+    }
+
+    #[test]
+    fn llm_config_pairs_cloud_and_local() {
+        let mut cfg = Config::default();
+        assert_eq!(llm_config(&cfg), LlmConfig::default());
+        cfg.models.local_plan = "llama4:8b".into();
+        let l = llm_config(&cfg);
+        assert_eq!(l.plan.1.model, "llama4:8b");
+        assert_eq!(l.plan.1.provider, Provider::Ollama);
+        assert_eq!(l.plan.0.provider, Provider::Anthropic);
+    }
+
+    #[test]
+    fn footer_names_the_stack() {
+        let mut cfg = Config::default();
+        assert_eq!(
+            footer(&cfg),
+            "Speech: Apple Speech, on device · Picker: Kev 0.8B on /v1/systemone · LLM: qwen3.5:9b, local"
+        );
+        cfg.privacy.cloud_consent = true;
+        cfg.privacy.local_only = false;
+        cfg.models.stt = SttEngine::Voxtral;
+        cfg.models.picker_model = "jaredpalmer/kev-4b".into();
+        assert_eq!(
+            footer(&cfg),
+            "Speech: Voxtral, on device · Picker: Kev 4B on /v1/systemone · LLM: Claude"
+        );
+        assert_eq!(model_name("laya"), "Laya");
+    }
+
+    #[test]
+    fn outcome_json_shape_is_pinned() {
+        let done = StepOutcome::Done {
+            action: ActionKind::Click,
+            label: "Reply".into(),
+            n: 1,
+            changed: true,
+        };
+        assert_eq!(
+            outcome_json("click reply", &done),
+            r#"{"task":"click reply","outcome":"done","action":"click","label":"Reply","n":1,"changed":true}"#
+        );
+        let would = StepOutcome::WouldDo {
+            action: ActionKind::Type,
+            label: "Your reply".into(),
+            n: 2,
+        };
+        assert_eq!(
+            outcome_json("write hi", &would),
+            r#"{"task":"write hi","outcome":"would_do","action":"type","label":"Your reply","n":2}"#
+        );
+        assert_eq!(
+            outcome_json("x", &StepOutcome::Failed("no such button".into())),
+            r#"{"task":"x","outcome":"failed","reason":"no such button"}"#
+        );
+        assert_eq!(
+            outcome_json("x", &StepOutcome::Cancelled),
+            r#"{"task":"x","outcome":"cancelled"}"#
+        );
+        assert_eq!(
+            outcome_json("x", &StepOutcome::Asked { answered: false }),
+            r#"{"task":"x","outcome":"asked","reason":"skipped"}"#
+        );
+        assert!(outcome_ok(&done) && outcome_ok(&would));
+        assert!(!outcome_ok(&StepOutcome::Deferred));
+    }
+}

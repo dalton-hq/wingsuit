@@ -1,0 +1,168 @@
+//! Task 32: `wingsuit doctor`.
+//!
+//! Hermetic: cua-driver points at a path that does not exist and every model server at
+//! 127.0.0.1:1, where nothing listens, so no process is started and nothing leaves the Mac.
+//! Credentials come from an empty environment, so `ant` is never run.
+
+use std::collections::HashMap;
+
+use wingsuit_core::config::Config;
+use wingsuit_core::doctor::{self, DoctorReport};
+use wingsuit_core::runtime::CredentialChoice;
+
+fn check<'a>(report: &'a DoctorReport, name: &str) -> &'a doctor::Check {
+    report
+        .checks
+        .iter()
+        .find(|c| c.name == name)
+        .unwrap_or_else(|| panic!("no `{name}` check in {:#?}", report.checks))
+}
+
+#[tokio::test]
+async fn doctor_reports_missing_sidecars() {
+    let home = tempfile::tempdir().unwrap();
+    // SAFETY: this is the only test in this binary, and it sets these before anything runs.
+    unsafe {
+        std::env::set_var("CUA_DRIVER_BINARY", "/nonexistent");
+        std::env::set_var("WINGSUIT_HOME", home.path());
+    }
+    let mut cfg = Config::default();
+    cfg.models.picker_endpoint = "http://127.0.0.1:1/v1/systemone".into();
+    cfg.models.quick_endpoint = "http://127.0.0.1:1/v1/systemone".into();
+    cfg.models.ollama_url = "http://127.0.0.1:1".into();
+
+    let report = doctor::run_with(&cfg, &CredentialChoice::Env(HashMap::new())).await;
+
+    let names: Vec<&str> = report.checks.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "cua-driver",
+            "permissions",
+            "picker",
+            "picker model",
+            "quick",
+            "ollama",
+            "onnx runtime",
+            "speech models",
+            "anthropic",
+            "Wingsuit.app",
+        ],
+        "checks run in the pinned order"
+    );
+
+    let cua = check(&report, "cua-driver");
+    assert!(!cua.ok, "{cua:?}");
+    assert!(
+        cua.fix.as_deref().is_some_and(|f| f.contains("install.sh")),
+        "{cua:?}"
+    );
+    let perms = check(&report, "permissions");
+    assert!(!perms.ok, "no driver, no permission check: {perms:?}");
+
+    let picker = check(&report, "picker");
+    assert!(!picker.ok, "{picker:?}");
+    assert!(
+        picker
+            .fix
+            .as_deref()
+            .is_some_and(|f| f.contains("wingsuit models up")),
+        "{picker:?}"
+    );
+
+    // Not Kev's default endpoint: a warning, not a failure.
+    let model = check(&report, "picker model");
+    assert!(model.ok && model.fix.is_some(), "{model:?}");
+    // The quick endpoint is optional: it warns only.
+    let quick = check(&report, "quick");
+    assert!(quick.ok && quick.fix.is_some(), "{quick:?}");
+    // No credentials is fine too.
+    let anthropic = check(&report, "anthropic");
+    assert!(anthropic.ok, "{anthropic:?}");
+
+    let ollama = check(&report, "ollama");
+    assert!(!ollama.ok, "{ollama:?}");
+
+    assert!(!report.ok());
+    let text = report.render();
+    assert!(text.contains("cua-driver"), "{text}");
+    assert!(text.contains("wingsuit models up"), "{text}");
+    let json = report.to_json();
+    assert_eq!(json["ok"], false);
+    assert_eq!(json["checks"][0]["name"], "cua-driver");
+}
+
+#[test]
+fn report_ok_ignores_warnings_and_render_marks_them() {
+    let report = DoctorReport {
+        checks: vec![
+            doctor::Check {
+                name: "a".into(),
+                ok: true,
+                detail: "fine".into(),
+                fix: None,
+            },
+            doctor::Check {
+                name: "b".into(),
+                ok: true,
+                detail: "not set up".into(),
+                fix: Some("optional: do b".into()),
+            },
+        ],
+    };
+    assert!(report.ok());
+    let text = report.render();
+    assert!(text.contains("ok    a"), "{text}");
+    assert!(text.contains("warn  b"), "{text}");
+    assert!(text.contains("optional: do b"), "{text}");
+
+    let failed = DoctorReport {
+        checks: vec![doctor::Check {
+            name: "c".into(),
+            ok: false,
+            detail: "broken".into(),
+            fix: Some("fix c".into()),
+        }],
+    };
+    assert!(!failed.ok());
+    assert!(failed.render().contains("FAIL  c"));
+}
+
+/// `check_permissions {}`'s structured result, from the recorded embedded-mode fixture.
+fn permissions_fixture() -> serde_json::Value {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/reference/cua-driver-fixtures/check_permissions_embedded.json"
+    );
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    v["response"]["result"]["structuredContent"].clone()
+}
+
+#[test]
+fn permissions_need_host_attribution_and_both_grants() {
+    // The fixture's grants belong to some other host app: they pass, with a warning.
+    let v = permissions_fixture();
+    let c = doctor::permissions_check(&v);
+    assert!(c.ok && c.is_warning(), "{c:?}");
+    assert!(c.detail.contains("com.example.host"), "{c:?}");
+
+    let mut mine = v.clone();
+    mine["source"]["responsible_bundle_id"] = "dev.wingsuit.app".into();
+    let c = doctor::permissions_check(&mine);
+    assert!(c.ok && !c.is_warning(), "{c:?}");
+
+    let mut missing = mine.clone();
+    missing["screen_recording"] = false.into();
+    let c = doctor::permissions_check(&missing);
+    assert!(!c.ok, "{c:?}");
+    assert!(c.detail.contains("Screen Recording missing"), "{c:?}");
+
+    let mut standalone = mine;
+    standalone["source"]["attribution"] = "driver-daemon".into();
+    let c = doctor::permissions_check(&standalone);
+    assert!(
+        !c.ok,
+        "the standalone daemon's grants are not Wingsuit.app's: {c:?}"
+    );
+}

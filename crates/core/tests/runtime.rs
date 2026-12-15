@@ -1,0 +1,609 @@
+//! Task 32: the runtime wires the shell socket, ears, the decide router, the pilot and the
+//! driver together.
+//!
+//! Hermetic: a `FakeShell` on a real Unix socket in a short `/tmp` dir, a `FakeDriver`, a
+//! `FakeDecider` and scripted ears. No cua-driver, no model servers, no network, no mic.
+//! `WINGSUIT_HOME` (and `WINGSUIT_MODELS_DIR`) are process-wide, so every test holds [`ENV`].
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use wingsuit_core::config::Config;
+use wingsuit_core::link::Inbound;
+use wingsuit_core::runtime::{
+    CredentialChoice, DriverChoice, EarsChoice, RunOpts, Runtime, TraceChoice,
+};
+use wingsuit_core::testing::FakeShell;
+use wingsuit_decide::{
+    Answer, DecideError, Decider, FakeDecider, Question, SystemOneRequest, SystemOneResponse,
+};
+use wingsuit_ears::{ScriptedTurn, ScriptedVad};
+use wingsuit_hands::fake::{DriverCall, FakeDriver};
+use wingsuit_pilot::copy;
+use wingsuit_proto::clock::now_ns;
+use wingsuit_proto::frame::AudioChunk;
+use wingsuit_proto::messages::{BarKind, CoreMsg, Mark, ShellMsg};
+use wingsuit_proto::screen::{Element, Rect, WindowInfo, WindowRef, WindowSnapshot};
+use wingsuit_trace::MemorySink;
+
+const T: Duration = Duration::from_secs(5);
+
+/// Serializes the tests: they set process-wide environment variables.
+static ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+// ---------------------------------------------------------------- fixture
+
+const MAIL: WindowRef = WindowRef {
+    pid: 1,
+    window_id: 2,
+};
+
+fn el(idx: u32, role: &str, label: &str, x: f64) -> Element {
+    Element {
+        idx,
+        token: format!("s1:{idx}"),
+        role: role.into(),
+        label: label.into(),
+        value: None,
+        frame: Rect {
+            x,
+            y: 20.0,
+            w: 80.0,
+            h: 24.0,
+        },
+        enabled: true,
+        focused: false,
+        path: format!("0/{idx}"),
+    }
+}
+
+fn mail() -> WindowSnapshot {
+    WindowSnapshot {
+        info: WindowInfo {
+            win: MAIL,
+            app_name: "Mail".into(),
+            bundle_id: "com.apple.mail".into(),
+            title: "Re: Thursday".into(),
+            frame: Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 800.0,
+                h: 600.0,
+            },
+            on_screen: true,
+            focused: true,
+        },
+        elements: vec![
+            el(0, "AXButton", "Save draft", 100.0),
+            el(1, "AXButton", "Send", 200.0),
+            el(2, "AXButton", "Reply", 300.0),
+            el(3, "AXButton", "Flag", 400.0),
+        ],
+        t_ns: 1,
+    }
+}
+
+fn label_of(token: &str) -> String {
+    mail()
+        .elements
+        .into_iter()
+        .find(|e| e.token == token)
+        .map(|e| e.label)
+        .unwrap_or_else(|| token.to_string())
+}
+
+fn choice(criteria: &wingsuit_decide::wire::Criteria, best: &str, p: f32) -> Answer {
+    let rest = if criteria.len() > 1 {
+        (1.0 - p) / (criteria.len() - 1) as f32
+    } else {
+        0.0
+    };
+    Answer::Choice {
+        best: best.to_string(),
+        probs: criteria
+            .keys()
+            .map(|k| (k.clone(), if k == best { p } else { rest.min(p - 0.01) }))
+            .collect(),
+    }
+}
+
+/// A picker that understands one request: "click reply".
+fn respond(req: &SystemOneRequest) -> Result<SystemOneResponse, DecideError> {
+    let mut answers = BTreeMap::new();
+    for (id, q) in &req.questions {
+        let a = match (id.as_str(), q) {
+            ("element", Question::Choice { criteria, .. }) => {
+                let best = criteria
+                    .iter()
+                    .find(|(_, line)| line.contains("\"Reply\""))
+                    .map(|(k, _)| k.clone())
+                    .unwrap_or_else(|| criteria.keys().next().unwrap().clone());
+                choice(criteria, &best, 0.95)
+            }
+            ("action", Question::Choice { criteria, .. }) => choice(criteria, "click", 0.95),
+            ("kind", Question::Choice { criteria, .. }) => choice(criteria, "command", 0.9),
+            (_, Question::Choice { criteria, .. }) => {
+                choice(criteria, &criteria.keys().next().unwrap().clone(), 0.9)
+            }
+            ("for_me", Question::Noul { .. }) => Answer::Noul { yes: 0.9 },
+            (_, Question::Noul { .. }) => Answer::Noul { yes: 0.1 },
+            (_, Question::Score { criteria, .. }) => Answer::Score {
+                best: 1,
+                probs: (0..criteria.len())
+                    .map(|i| if i == 1 { 0.8 } else { 0.05 })
+                    .collect(),
+            },
+        };
+        answers.insert(id.clone(), a);
+    }
+    Ok(SystemOneResponse {
+        answers,
+        server_ms: None,
+    })
+}
+
+struct Env {
+    _guard: tokio::sync::MutexGuard<'static, ()>,
+    home: tempfile::TempDir,
+}
+
+impl Env {
+    fn socket(&self) -> PathBuf {
+        self.home.path().join("core.sock")
+    }
+    fn config_path(&self) -> PathBuf {
+        self.home.path().join("config.toml")
+    }
+}
+
+/// Takes the env lock and points `WINGSUIT_HOME` at a fresh short dir.
+async fn env() -> Env {
+    let guard = ENV.lock().await;
+    let home = tempfile::Builder::new()
+        .prefix("wsrt-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    // SAFETY: every test that touches the environment holds `ENV`.
+    unsafe { std::env::set_var("WINGSUIT_HOME", home.path()) };
+    Env {
+        _guard: guard,
+        home,
+    }
+}
+
+struct Rig {
+    driver: Arc<FakeDriver>,
+    sink: Arc<MemorySink>,
+    opts: RunOpts,
+}
+
+fn rig(socket: Option<PathBuf>, ears: EarsChoice) -> Rig {
+    let driver = Arc::new(FakeDriver::default());
+    driver.add_window(mail());
+    driver.set_apps(vec!["Mail".into()]);
+    let decider = Arc::new(FakeDecider::new(respond)) as Arc<dyn Decider>;
+    let sink = Arc::new(MemorySink::new());
+    let opts = RunOpts {
+        socket,
+        driver: DriverChoice::Fake(driver.clone()),
+        deciders: Some((decider.clone(), decider)),
+        llm: None,
+        trace: TraceChoice::Memory(sink.clone()),
+        ears,
+        credentials: CredentialChoice::Env(HashMap::new()),
+    };
+    Rig { driver, sink, opts }
+}
+
+fn clicks(driver: &FakeDriver) -> Vec<String> {
+    driver
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::Click { target, .. } => Some(label_of(&target.token)),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn until(cond: impl Fn() -> bool) -> bool {
+    let deadline = tokio::time::Instant::now() + T;
+    while tokio::time::Instant::now() < deadline {
+        if cond() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    cond()
+}
+
+async fn connect(env: &Env) -> FakeShell {
+    let mut shell = FakeShell::connect(env.socket()).await.unwrap();
+    shell.hello().await.unwrap();
+    shell
+}
+
+fn is_settings(m: &CoreMsg) -> bool {
+    matches!(m, CoreMsg::Settings { .. })
+}
+
+fn countdown_of(m: &CoreMsg) -> Option<u64> {
+    match m {
+        CoreMsg::Settings { settings } => settings["safety"]["countdown_ms"].as_u64(),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------- tests
+
+#[tokio::test]
+async fn typed_click_reply_end_to_end() {
+    let env = env().await;
+    let r = rig(Some(env.socket()), EarsChoice::Off);
+    let rt = Runtime::start(Config::default(), r.opts).await.unwrap();
+    let mut shell = connect(&env).await;
+    assert!(
+        shell.recv_until(is_settings, T).await.is_some(),
+        "settings.snapshot is sent on connect"
+    );
+
+    shell
+        .send(ShellMsg::UserTyped {
+            text: "click reply".into(),
+            t_ns: now_ns(),
+        })
+        .await
+        .unwrap();
+
+    let ghost = shell
+        .recv_until(
+            |m| {
+                matches!(
+                    m,
+                    CoreMsg::OverlayDraw {
+                        mark: Mark::GhostCursor { .. },
+                        ..
+                    }
+                )
+            },
+            T,
+        )
+        .await;
+    assert!(ghost.is_some(), "overlay.draw ghost_cursor");
+    // Everything the shell saw after the settings snapshot, in order.
+    let seen = shell.received();
+    let at = |pred: &dyn Fn(&CoreMsg) -> bool| seen.iter().position(pred);
+    let thinking = at(&|m| matches!(m, CoreMsg::Bar(b) if b.kind == BarKind::Thinking));
+    let acting = at(&|m| matches!(m, CoreMsg::Bar(b) if b.kind == BarKind::Acting));
+    let ghost = at(&|m| {
+        matches!(
+            m,
+            CoreMsg::OverlayDraw {
+                mark: Mark::GhostCursor { .. },
+                ..
+            }
+        )
+    });
+    let (Some(thinking), Some(acting), Some(ghost)) = (thinking, acting, ghost) else {
+        panic!("thinking, acting and the ghost cursor: {seen:#?}");
+    };
+    assert!(thinking < acting && thinking < ghost, "{seen:#?}");
+    assert!(
+        until(|| clicks(&r.driver) == ["Reply"]).await,
+        "the driver clicks Reply: {:?}",
+        r.driver.calls()
+    );
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn audio_turn_end_drives_pilot() {
+    let env = env().await;
+    // 12 voiced frames (384 ms), then silence; the turn model says "done" at the first pause.
+    let mut script = vec![0.9; 12];
+    script.push(0.0);
+    let ears = EarsChoice::Scripted(
+        Box::new(ScriptedVad::new(script)),
+        Box::new(ScriptedTurn::new(vec![1.0])),
+    );
+    let r = rig(Some(env.socket()), ears);
+    let rt = Runtime::start(Config::default(), r.opts).await.unwrap();
+    let mut shell = connect(&env).await;
+    shell.recv_until(is_settings, T).await.unwrap();
+
+    let t0 = now_ns();
+    shell
+        .send(ShellMsg::TranscriptFinal {
+            utterance: 7,
+            text: "click reply".into(),
+            t_ns: t0,
+        })
+        .await
+        .unwrap();
+    for k in 0..30u64 {
+        shell
+            .send_audio(AudioChunk {
+                t_ns: t0 + k * 32_000_000,
+                samples: vec![0; 512],
+            })
+            .await
+            .unwrap();
+    }
+
+    let finalize = shell
+        .recv_until(|m| matches!(m, CoreMsg::SttFinalize { .. }), T)
+        .await;
+    assert_eq!(
+        finalize,
+        Some(CoreMsg::SttFinalize { utterance: 7 }),
+        "the shell is asked to finalize the utterance it is transcribing"
+    );
+    assert!(
+        until(|| clicks(&r.driver) == ["Reply"]).await,
+        "the turn end drives the pilot: {:?}",
+        r.driver.calls()
+    );
+    let names: Vec<String> = r.sink.spans().into_iter().map(|s| s.name).collect();
+    assert!(names.iter().any(|n| n == "turn.end"), "{names:?}");
+    assert!(names.iter().any(|n| n == "vad.speech_start"), "{names:?}");
+    assert!(names.iter().any(|n| n == "stt.final"), "{names:?}");
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn partials_are_traced_first_and_every() {
+    let env = env().await;
+    let r = rig(Some(env.socket()), EarsChoice::Off);
+    let rt = Runtime::start(Config::default(), r.opts).await.unwrap();
+    let mut shell = connect(&env).await;
+    shell.recv_until(is_settings, T).await.unwrap();
+    for (i, text) in ["flag", "flag it"].iter().enumerate() {
+        shell
+            .send(ShellMsg::TranscriptPartial {
+                utterance: 3,
+                text: text.to_string(),
+                t_ns: 1_000 + i as u64,
+            })
+            .await
+            .unwrap();
+    }
+    let sink = r.sink.clone();
+    let count = move |name: &str| {
+        sink.spans()
+            .into_iter()
+            .filter(|s| s.name == name)
+            .collect::<Vec<_>>()
+    };
+    assert!(until(|| count("stt.partial").len() == 2).await);
+    let first = count("stt.first_partial");
+    assert_eq!(first.len(), 1, "one first partial per utterance");
+    assert_eq!(first[0].start_ns, 1_000, "at the message's t_ns");
+    assert_eq!(first[0].utterance, Some(3));
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn settings_set_persists_and_echoes() {
+    let env = env().await;
+    let r = rig(Some(env.socket()), EarsChoice::Off);
+    let rt = Runtime::start(Config::default(), r.opts).await.unwrap();
+    let mut shell = connect(&env).await;
+    shell.recv_until(is_settings, T).await.unwrap();
+
+    shell
+        .send(ShellMsg::SettingsSet {
+            key: "safety.countdown_ms".into(),
+            value: serde_json::json!(5000),
+        })
+        .await
+        .unwrap();
+    let echo = shell.recv_until(is_settings, T).await.unwrap();
+    assert_eq!(countdown_of(&echo), Some(5000));
+    let saved = Config::load_or(&env.config_path(), Config::default()).unwrap();
+    assert_eq!(saved.safety.countdown_ms, 5000, "saved to config.toml");
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn invalid_setting_rejected_with_message() {
+    let env = env().await;
+    let r = rig(Some(env.socket()), EarsChoice::Off);
+    let rt = Runtime::start(Config::default(), r.opts).await.unwrap();
+    let mut shell = connect(&env).await;
+    shell.recv_until(is_settings, T).await.unwrap();
+
+    shell
+        .send(ShellMsg::SettingsSet {
+            key: "safety.countdown_ms".into(),
+            value: serde_json::json!(1234),
+        })
+        .await
+        .unwrap();
+    let echo = shell.recv_until(is_settings, T).await.unwrap();
+    assert_eq!(countdown_of(&echo), Some(3000), "the old snapshot");
+    let bar = shell
+        .recv_until(
+            |m| matches!(m, CoreMsg::Bar(b) if b.kind == BarKind::Waiting),
+            T,
+        )
+        .await;
+    match bar {
+        Some(CoreMsg::Bar(b)) => assert!(
+            b.text.contains("countdown_ms"),
+            "the bar names the setting: {}",
+            b.text
+        ),
+        other => panic!("no waiting bar: {other:?}"),
+    }
+    assert!(!env.config_path().exists(), "nothing was saved");
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn local_only_rejects_remote_picker() {
+    let _env = env().await;
+    let mut cfg = Config::default();
+    assert!(cfg.privacy.local_only);
+    cfg.models.picker_endpoint = "http://10.1.2.3:8080/v1/systemone".into();
+    let mut r = rig(None, EarsChoice::Off);
+    r.opts.deciders = None;
+    let err = Runtime::start(cfg, r.opts)
+        .await
+        .err()
+        .expect("a remote picker is refused in local-only mode");
+    let text = format!("{err:#}");
+    assert!(text.contains("picker"), "{text}");
+    assert!(
+        !text.contains("10.1.2.3/"),
+        "no URL path in the error: {text}"
+    );
+    assert!(r.driver.calls().is_empty());
+
+    // The quick endpoint too, even when deciders are supplied.
+    let mut cfg = Config::default();
+    cfg.models.quick_endpoint = "https://example.com/v1/systemone".into();
+    let r = rig(None, EarsChoice::Off);
+    let err = Runtime::start(cfg, r.opts).await.err().expect("refused");
+    assert!(format!("{err:#}").contains("quick"), "{err:#}");
+}
+
+#[tokio::test]
+async fn consent_requested_when_credentials_and_no_consent() {
+    let env = env().await;
+    let mut r = rig(Some(env.socket()), EarsChoice::Off);
+    r.opts.credentials = CredentialChoice::Env(HashMap::from([(
+        "ANTHROPIC_API_KEY".to_string(),
+        "sk-test-not-real".to_string(),
+    )]));
+    let rt = Runtime::start(Config::default(), r.opts).await.unwrap();
+    let mut shell = connect(&env).await;
+    shell.recv_until(is_settings, T).await.unwrap();
+    let consent = shell
+        .recv_until(|m| matches!(m, CoreMsg::ConsentRequest { .. }), T)
+        .await;
+    assert_eq!(
+        consent,
+        Some(CoreMsg::ConsentRequest {
+            text: copy::CONSENT.into()
+        })
+    );
+
+    // Consenting turns the cloud on, saves it and echoes the snapshot.
+    shell
+        .send(ShellMsg::UiConsent { cloud: true })
+        .await
+        .unwrap();
+    let echo = shell.recv_until(is_settings, T).await.unwrap();
+    let CoreMsg::Settings { settings } = echo else {
+        unreachable!()
+    };
+    assert_eq!(settings["privacy"]["cloud_consent"], true);
+    assert_eq!(settings["privacy"]["local_only"], false);
+    let saved = Config::load_or(&env.config_path(), Config::default()).unwrap();
+    assert!(saved.privacy.cloud_consent && !saved.privacy.local_only);
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn no_consent_request_without_credentials() {
+    let env = env().await;
+    let r = rig(Some(env.socket()), EarsChoice::Off);
+    let rt = Runtime::start(Config::default(), r.opts).await.unwrap();
+    let mut shell = connect(&env).await;
+    shell.recv_until(is_settings, T).await.unwrap();
+    assert!(
+        shell
+            .recv_until(
+                |m| matches!(m, CoreMsg::ConsentRequest { .. }),
+                Duration::from_millis(300)
+            )
+            .await
+            .is_none()
+    );
+
+    // Consent without credentials asks the user to sign in first, and changes nothing.
+    shell
+        .send(ShellMsg::UiConsent { cloud: true })
+        .await
+        .unwrap();
+    let bar = shell
+        .recv_until(
+            |m| matches!(m, CoreMsg::Bar(b) if b.kind == BarKind::Waiting),
+            T,
+        )
+        .await;
+    match bar {
+        Some(CoreMsg::Bar(b)) => assert_eq!(b.text, "Sign in first: run ant auth login."),
+        other => panic!("no waiting bar: {other:?}"),
+    }
+    assert!(!env.config_path().exists());
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn missing_ears_models_falls_back_to_final() {
+    let env = env().await;
+    let models = tempfile::tempdir().unwrap();
+    // SAFETY: the test holds `ENV`.
+    unsafe { std::env::set_var("WINGSUIT_MODELS_DIR", models.path()) };
+    let r = rig(Some(env.socket()), EarsChoice::Models);
+    let started = Runtime::start(Config::default(), r.opts).await;
+    // SAFETY: as above.
+    unsafe { std::env::remove_var("WINGSUIT_MODELS_DIR") };
+    let rt = started.unwrap();
+
+    let mut shell = connect(&env).await;
+    let bar = shell
+        .recv_until(
+            |m| matches!(m, CoreMsg::Bar(b) if b.kind == BarKind::Waiting),
+            T,
+        )
+        .await;
+    match bar {
+        Some(CoreMsg::Bar(b)) => assert_eq!(
+            b.text,
+            "Speech models are missing. Run wingsuit models fetch."
+        ),
+        other => panic!("no waiting bar: {other:?}"),
+    }
+
+    shell
+        .send(ShellMsg::TranscriptFinal {
+            utterance: 1,
+            text: "click reply".into(),
+            t_ns: now_ns(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        until(|| clicks(&r.driver) == ["Reply"]).await,
+        "the final stands in for the turn end: {:?}",
+        r.driver.calls()
+    );
+    let sink = r.sink.clone();
+    assert!(
+        until(move || sink.spans().iter().any(|s| s.name == "ack.shown")).await,
+        "the pilot handled a turn end"
+    );
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn headless_push_shell_drives_pilot() {
+    let _env = env().await;
+    let r = rig(None, EarsChoice::Off);
+    let rt = Runtime::start(Config::default(), r.opts).await.unwrap();
+    rt.push_shell(Inbound::Msg(ShellMsg::UserTyped {
+        text: "click reply".into(),
+        t_ns: now_ns(),
+    }))
+    .await;
+    assert!(until(|| clicks(&r.driver) == ["Reply"]).await);
+    assert!(rt.pilot().idle(T).await);
+    let outcomes = rt.pilot().status.borrow().outcomes.clone();
+    assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+    assert_eq!(outcomes[0].1.kind(), "done");
+    rt.shutdown().await;
+}

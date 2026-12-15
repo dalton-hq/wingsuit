@@ -1,0 +1,212 @@
+//! Task 32: the `wingsuit` command line.
+//!
+//! Parsing is checked in process; `config` runs the real binary with `WINGSUIT_HOME` in a
+//! tempdir. Nothing here starts the core, a sidecar or the driver.
+
+use std::path::Path;
+use std::process::{Command, Output};
+
+use clap::Parser;
+use wingsuit::{Cli, Cmd, ConfigCmd, ModelsCmd, TracesCmd};
+
+fn parse(args: &[&str]) -> Cli {
+    let mut argv = vec!["wingsuit"];
+    argv.extend_from_slice(args);
+    Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{args:?}: {e}"))
+}
+
+#[test]
+fn cli_parses_every_subcommand() {
+    match parse(&[
+        "run",
+        "--socket",
+        "/tmp/x.sock",
+        "--audio",
+        "a.wav",
+        "--transcript",
+        "t.jsonl",
+        "--realtime",
+    ])
+    .cmd
+    {
+        Cmd::Run(r) => {
+            assert_eq!(r.socket.as_deref(), Some(Path::new("/tmp/x.sock")));
+            assert!(!r.headless);
+            assert_eq!(r.audio.as_deref(), Some(Path::new("a.wav")));
+            assert_eq!(r.transcript.as_deref(), Some(Path::new("t.jsonl")));
+            assert!(r.realtime);
+        }
+        other => panic!("{other:?}"),
+    }
+    match parse(&["run", "--headless"]).cmd {
+        Cmd::Run(r) => assert!(r.headless && r.socket.is_none() && !r.realtime),
+        other => panic!("{other:?}"),
+    }
+    match parse(&[
+        "do",
+        "click reply",
+        "--dry-run",
+        "--json",
+        "--timeout-s",
+        "30",
+    ])
+    .cmd
+    {
+        Cmd::Do(d) => {
+            assert_eq!(d.text, "click reply");
+            assert!(d.dry_run && d.json);
+            assert_eq!(d.timeout_s, 30);
+        }
+        other => panic!("{other:?}"),
+    }
+    match parse(&["do", "open notes"]).cmd {
+        Cmd::Do(d) => assert!(!d.dry_run && !d.json && d.timeout_s == 120),
+        other => panic!("{other:?}"),
+    }
+    match parse(&["doctor", "--json"]).cmd {
+        Cmd::Doctor(d) => assert!(d.json),
+        other => panic!("{other:?}"),
+    }
+    for (arg, want) in [
+        ("up", ModelsCmd::Up),
+        ("down", ModelsCmd::Down),
+        ("status", ModelsCmd::Status),
+        ("fetch", ModelsCmd::Fetch),
+    ] {
+        match parse(&["models", arg]).cmd {
+            Cmd::Models { cmd } => assert_eq!(cmd, want),
+            other => panic!("{other:?}"),
+        }
+    }
+    match parse(&["config", "path"]).cmd {
+        Cmd::Config { cmd } => assert_eq!(cmd, ConfigCmd::Path),
+        other => panic!("{other:?}"),
+    }
+    match parse(&["config", "get", "safety.countdown_ms"]).cmd {
+        Cmd::Config { cmd } => assert_eq!(
+            cmd,
+            ConfigCmd::Get {
+                key: "safety.countdown_ms".into()
+            }
+        ),
+        other => panic!("{other:?}"),
+    }
+    match parse(&["config", "set", "general.listen_mode", "tap"]).cmd {
+        Cmd::Config { cmd } => assert_eq!(
+            cmd,
+            ConfigCmd::Set {
+                key: "general.listen_mode".into(),
+                value: "tap".into()
+            }
+        ),
+        other => panic!("{other:?}"),
+    }
+    match parse(&["traces", "runs"]).cmd {
+        Cmd::Traces { cmd } => assert_eq!(cmd, TracesCmd::Runs),
+        other => panic!("{other:?}"),
+    }
+    match parse(&[
+        "traces", "report", "--run", "r1", "--json", "--html", "out.html",
+    ])
+    .cmd
+    {
+        Cmd::Traces {
+            cmd: TracesCmd::Report { run, json, html },
+        } => {
+            assert_eq!(run.as_deref(), Some("r1"));
+            assert!(json);
+            assert_eq!(html.as_deref(), Some(Path::new("out.html")));
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // Wrong shapes are refused.
+    for bad in [
+        &["do"][..],
+        &["models", "sideways"],
+        &["config", "set", "only.key"],
+        &["run", "--headless", "--socket", "/tmp/x"],
+        &["nope"],
+    ] {
+        let mut argv = vec!["wingsuit"];
+        argv.extend_from_slice(bad);
+        assert!(
+            Cli::try_parse_from(argv).is_err(),
+            "{bad:?} should not parse"
+        );
+    }
+}
+
+fn wingsuit(home: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_wingsuit"))
+        .args(args)
+        .env("WINGSUIT_HOME", home)
+        .env_remove("ANTHROPIC_API_KEY")
+        .output()
+        .expect("run wingsuit")
+}
+
+fn stdout(o: &Output) -> String {
+    assert!(
+        o.status.success(),
+        "exit {:?}\nstdout: {}\nstderr: {}",
+        o.status,
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    String::from_utf8_lossy(&o.stdout).trim().to_string()
+}
+
+#[test]
+fn config_set_get_roundtrip() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+
+    assert_eq!(
+        stdout(&wingsuit(h, &["config", "path"])),
+        h.join("config.toml").display().to_string()
+    );
+    assert_eq!(
+        stdout(&wingsuit(h, &["config", "get", "safety.countdown_ms"])),
+        "3000"
+    );
+
+    stdout(&wingsuit(
+        h,
+        &["config", "set", "safety.countdown_ms", "5000"],
+    ));
+    assert_eq!(
+        stdout(&wingsuit(h, &["config", "get", "safety.countdown_ms"])),
+        "5000"
+    );
+    // Strings need no JSON quotes, and come back bare.
+    stdout(&wingsuit(
+        h,
+        &["config", "set", "general.listen_mode", "tap"],
+    ));
+    assert_eq!(
+        stdout(&wingsuit(h, &["config", "get", "general.listen_mode"])),
+        "tap"
+    );
+    // A string that looks like a number is still a string where one is expected.
+    stdout(&wingsuit(
+        h,
+        &["config", "set", "evals.mail_test_address", "123"],
+    ));
+    assert_eq!(
+        stdout(&wingsuit(h, &["config", "get", "evals.mail_test_address"])),
+        "123"
+    );
+    assert!(h.join("config.toml").is_file());
+
+    // Bad keys and values fail, say why, and change nothing.
+    let bad = wingsuit(h, &["config", "set", "safety.countdown_ms", "1234"]);
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("countdown_ms"));
+    let unknown = wingsuit(h, &["config", "get", "nope.nothing"]);
+    assert!(!unknown.status.success());
+    assert_eq!(
+        stdout(&wingsuit(h, &["config", "get", "safety.countdown_ms"])),
+        "5000"
+    );
+}

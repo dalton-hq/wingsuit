@@ -2,10 +2,14 @@
 
 pub mod bench;
 pub mod config;
+pub mod convert;
+pub mod doctor;
 pub mod eval;
 pub mod link;
 pub mod paths;
+pub mod runtime;
 pub mod server;
+pub mod sidecars;
 pub mod sources;
 pub mod sysinfo;
 pub mod testing;

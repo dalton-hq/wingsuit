@@ -89,3 +89,17 @@ install:
 # The static latency dashboard (docs/latency/index.html) from the last bench run.
 dashboard:
 	$(CARGO) run --release -p wingsuit -- bench report --last --html docs/latency/index.html
+
+# The core, the doctor and the model servers (Task 32).
+.PHONY: run doctor models-up
+# Runs the core in the foreground, serving the shell socket. Ctrl-C stops it.
+run:
+	$(CARGO) run --release -p wingsuit -- run
+
+# Read-only checks: cua-driver, permissions, model servers, ONNX files, credentials, the app.
+doctor:
+	$(CARGO) run --release -p wingsuit -- doctor
+
+# Starts Kev (and Laya when models.quick_endpoint is on port 8081) and waits until they answer.
+models-up:
+	$(CARGO) run --release -p wingsuit -- models up
