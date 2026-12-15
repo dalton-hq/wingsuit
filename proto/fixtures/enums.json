@@ -6,5 +6,6 @@
   "BarButton": ["stop", "resume"],
   "AgentState": ["working", "waiting", "confirm", "paused", "done", "failed"],
   "StepStatus": ["done", "active", "countdown", "question", "failed"],
-  "SttEngine": ["apple", "voxtral"]
+  "SttEngine": ["apple", "voxtral"],
+  "UiIntentKind": ["panel_open", "panel_typing"]
 }
