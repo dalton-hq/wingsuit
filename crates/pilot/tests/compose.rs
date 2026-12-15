@@ -81,6 +81,11 @@ fn is_compose_rules() {
         // Fix round 2, Minor 2: one word may stand between "write" and "a".
         "write her a note",
         "write Sam an email",
+        // Fix round 3, Minor 4: "draft" + [the|my] + a field noun.
+        "draft the email to Sam about Friday",
+        "draft reply to Dana",
+        "draft my message to the team",
+        "Draft the note for Monday",
     ] {
         assert!(is_compose(yes), "{yes}");
     }
@@ -106,6 +111,8 @@ fn is_compose_rules() {
         "delete the draft",
         "save as draft",
         "open the draft",
+        "send the draft email",
+        "draft",
     ] {
         assert!(!is_compose(no), "{no}");
     }
