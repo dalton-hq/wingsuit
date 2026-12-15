@@ -2239,66 +2239,225 @@ async fn the_running_task_is_published_and_its_outcomes_tagged() {
     assert_eq!(done_label(&t2.outcomes[0].1), Some(("done", "Reply")));
 }
 
-/// Cancelling a queued task drops it and leaves the running one alone; cancelling the running
-/// one stops it, like the Stop button.
+async fn cancel(h: &H, id: &str) {
+    send(
+        h,
+        PilotEvent::CancelTask {
+            task: id.into(),
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+}
+
+/// Cancelling a queued task drops it, records that it was cancelled, and leaves the running
+/// one alone.
 #[tokio::test(start_paused = true)]
-async fn cancel_task_drops_a_queued_task_and_stops_a_running_one() {
+async fn cancel_task_drops_a_queued_task_and_says_so() {
     let h = harness();
     typed_task(&h, "t1", "send it", None).await;
     typed_task(&h, "t2", "click reply", None).await;
     until(|| confirms(&h) == 1).await;
 
-    send(
-        &h,
-        PilotEvent::CancelTask {
-            task: "t2".into(),
-            t_ns: now_ns(),
-        },
-    )
-    .await;
+    cancel(&h, "t2").await;
     until(|| task_state(&h, "t2") == Some(TaskState::Done)).await;
-    assert!(record(&h, "t2").unwrap().outcomes.is_empty());
+    assert_eq!(
+        record(&h, "t2").unwrap().outcomes,
+        vec![("click reply".to_string(), StepOutcome::Cancelled)],
+        "dropped before it ran: the caller can tell it from nothing to do"
+    );
     assert_eq!(task_state(&h, "t1"), Some(TaskState::Running), "t1 runs on");
     assert!(spans(&h, names::STOP_ALL_REQUESTED).is_empty());
-
-    send(
-        &h,
-        PilotEvent::CancelTask {
-            task: "t1".into(),
-            t_ns: now_ns(),
-        },
-    )
-    .await;
-    until(|| task_state(&h, "t1") == Some(TaskState::Done)).await;
-    tokio::time::sleep(Duration::from_secs(5)).await;
     idle(&h).await;
-    assert!(clicks(&h).is_empty(), "{:?}", h.driver.calls());
+    assert_eq!(clicks(&h), ["Send"]);
+
+    // An unknown task is nothing to cancel.
+    cancel(&h, "nope").await;
+    idle(&h).await;
+}
+
+/// Re-review Important 1: cancelling the running task stops that task only. The queued task
+/// behind it runs, the utterance the user is speaking still gets its turn, and it is not a
+/// stop-all.
+#[tokio::test(start_paused = true)]
+async fn cancelling_the_running_task_stops_only_that_task() {
+    let h = harness();
+    typed_task(&h, "t1", "send it", None).await;
+    typed_task(&h, "t2", "click reply", None).await;
+    until(|| confirms(&h) == 1).await;
+    // The user is still talking.
+    partial(&h, 1, "open notes").await;
+
+    cancel(&h, "t1").await;
+    until(|| task_state(&h, "t2") == Some(TaskState::Done)).await;
     assert_eq!(
         record(&h, "t1").unwrap().outcomes,
         vec![("send it".to_string(), StepOutcome::Cancelled)]
     );
-    assert_eq!(bars(&h).last().unwrap().text, copy::STOPPED);
+    assert_eq!(clicks(&h), ["Reply"], "t2 ran; the send never landed");
+    assert!(
+        spans(&h, names::STOP_ALL_REQUESTED).is_empty(),
+        "a task cancel is not a stop-all"
+    );
+    assert!(
+        !bars(&h).iter().any(|b| b.text == copy::STOPPED),
+        "the user's bar never says Stopped"
+    );
 
-    // An unknown task is nothing to cancel.
-    send(
-        &h,
-        PilotEvent::CancelTask {
-            task: "nope".into(),
-            t_ns: now_ns(),
-        },
-    )
-    .await;
+    // The utterance's turn end still runs.
+    fin(&h, 1, "open notes").await;
+    turn_end(&h).await;
     idle(&h).await;
+    assert_eq!(opens(&h), ["Notes"]);
+    assert!(spans(&h, names::STOP_ALL_REQUESTED).is_empty());
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(clicks(&h), ["Reply"]);
 }
 
-/// A task that runs nothing (a stop word) is done at once, with no outcomes.
+/// A running task that is cancelled puts the bar back the way a finished turn does.
 #[tokio::test(start_paused = true)]
-async fn a_task_that_runs_nothing_is_done_at_once() {
+async fn a_cancelled_running_task_puts_the_bar_back() {
     let h = harness();
-    typed_task(&h, "t1", "stop", None).await;
+    typed_task(&h, "t1", "send it", None).await;
+    until(|| confirms(&h) == 1).await;
+    cancel(&h, "t1").await;
     until(|| task_state(&h, "t1") == Some(TaskState::Done)).await;
-    assert!(record(&h, "t1").unwrap().outcomes.is_empty());
     idle(&h).await;
+    let last = bars(&h).last().cloned().unwrap();
+    assert_eq!(last.kind, BarKind::Idle, "{last:?}");
+    assert_ne!(last.text, copy::STOPPED);
+    // Its own marks are gone.
+    assert!(
+        msgs(&h)
+            .iter()
+            .any(|m| matches!(m, CoreMsg::OverlayClear { id: Some(_) }))
+    );
+    assert!(
+        !msgs(&h)
+            .iter()
+            .any(|m| matches!(m, CoreMsg::OverlayClear { id: None })),
+        "the user's overlay is not wiped"
+    );
+}
+
+/// The user's Stop drops queued tasks too, and each says it was cancelled.
+#[tokio::test(start_paused = true)]
+async fn a_task_the_users_stop_dropped_says_cancelled() {
+    let h = harness();
+    typed_task(&h, "t1", "send it", None).await;
+    typed_task(&h, "t2", "click reply", None).await;
+    until(|| confirms(&h) == 1).await;
+    esc_esc(&h).await;
+    until(|| task_state(&h, "t2") == Some(TaskState::Done)).await;
+    idle(&h).await;
+    assert_eq!(
+        record(&h, "t2").unwrap().outcomes,
+        vec![("click reply".to_string(), StepOutcome::Cancelled)]
+    );
+    assert!(clicks(&h).is_empty());
+}
+
+/// Re-review Important 2: an agent's task never lifts the user's barge-in pause. The gate
+/// stays shut and the bar stays as the user left it.
+#[tokio::test(start_paused = true)]
+async fn a_tagged_task_never_lifts_the_users_pause() {
+    let h = harness();
+    typed_task(&h, "t1", "send it", None).await;
+    until(|| confirms(&h) == 1).await;
+    send(&h, PilotEvent::BargeIn { t_ns: now_ns() }).await;
+    until(|| {
+        status(&h)
+            .agents
+            .iter()
+            .any(|a| a.state == AgentState::Paused)
+    })
+    .await;
+    let bars_before = bars(&h).len();
+
+    typed_task(&h, "t2", "click reply", None).await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert!(
+        clicks(&h).is_empty(),
+        "still paused: {:?}",
+        h.driver.calls()
+    );
+    assert_eq!(bars(&h).len(), bars_before, "the bar is the user's");
+    assert_eq!(task_state(&h, "t2"), Some(TaskState::Queued));
+    assert!(
+        status(&h)
+            .agents
+            .iter()
+            .any(|a| a.state == AgentState::Paused)
+    );
+
+    // The user's own "keep going" resumes: the send lands, then the queued task runs.
+    say(&h, 2, "keep going").await;
+    until(|| task_state(&h, "t2") == Some(TaskState::Done)).await;
+    idle(&h).await;
+    assert_eq!(clicks(&h), ["Send", "Reply"]);
+}
+
+/// Re-review Important 2: an agent's task never finishes the user's pending turn on its
+/// partial words. The user's turn waits for its final as before.
+#[tokio::test(start_paused = true)]
+async fn a_tagged_task_never_finishes_the_users_turn() {
+    let h = harness();
+    partial(&h, 1, "click").await;
+    turn_end(&h).await;
+    typed_task(&h, "t1", "click reply", None).await;
+    fin(&h, 1, "click flag").await;
+    until(|| task_state(&h, "t1") == Some(TaskState::Done)).await;
+    idle(&h).await;
+    assert!(
+        !picks_asked(&h).contains(&"click".to_string()),
+        "the user's turn ran on its final, not its partial: {:?}",
+        picks_asked(&h)
+    );
+    let mut got = clicks(&h);
+    got.sort();
+    assert_eq!(got, ["Flag", "Reply"]);
+}
+
+/// Re-review Important 2: a bare stop or resume word from an agent is not the user's word.
+/// It is refused, and the agents stay as they are.
+#[tokio::test(start_paused = true)]
+async fn a_stop_or_resume_word_as_a_task_is_refused() {
+    let h = harness();
+    typed_task(&h, "t1", "send it", None).await;
+    until(|| confirms(&h) == 1).await;
+    send(&h, PilotEvent::BargeIn { t_ns: now_ns() }).await;
+
+    typed_task(&h, "go", "go on", None).await;
+    until(|| task_state(&h, "go") == Some(TaskState::Done)).await;
+    assert_eq!(
+        record(&h, "go").unwrap().outcomes,
+        vec![(
+            "go on".to_string(),
+            StepOutcome::Blocked(copy::SAY_IT_YOURSELF.to_string())
+        )]
+    );
+    assert_eq!(copy::SAY_IT_YOURSELF, "Say that to Wingsuit yourself.");
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert!(clicks(&h).is_empty(), "the user's pause holds");
+
+    typed_task(&h, "st", "stop", None).await;
+    until(|| task_state(&h, "st") == Some(TaskState::Done)).await;
+    assert_eq!(
+        record(&h, "st").unwrap().outcomes,
+        vec![(
+            "stop".to_string(),
+            StepOutcome::Blocked(copy::SAY_IT_YOURSELF.to_string())
+        )]
+    );
+    assert!(spans(&h, names::STOP_ALL_REQUESTED).is_empty());
+    assert_eq!(
+        task_state(&h, "t1"),
+        Some(TaskState::Running),
+        "not stopped"
+    );
+    say(&h, 2, "keep going").await;
+    idle(&h).await;
+    assert_eq!(clicks(&h), ["Send"]);
 }
 
 // ---------------------------------------------------------------- no shell attached
@@ -2346,4 +2505,62 @@ async fn with_a_shell_the_same_send_counts_down() {
     assert!(clicks(&h).is_empty());
     idle(&h).await;
     assert_eq!(clicks(&h), ["Send"]);
+}
+
+async fn shell_attached(h: &H, attached: bool) {
+    send(h, PilotEvent::Shell { attached }).await;
+}
+
+/// Re-review Important 3: with no shell attached, an agent's risky step is refused in any
+/// core. The user's own input (a file source) keeps today's behaviour.
+#[tokio::test(start_paused = true)]
+async fn with_no_shell_a_tagged_risky_step_is_refused() {
+    let h = harness();
+    shell_attached(&h, false).await;
+    typed_task(&h, "t1", "send it", None).await;
+    until(|| task_state(&h, "t1") == Some(TaskState::Done)).await;
+    idle(&h).await;
+    assert_eq!(
+        record(&h, "t1").unwrap().outcomes,
+        vec![(
+            "send it".to_string(),
+            StepOutcome::Blocked(copy::HEADLESS_RISKY.to_string())
+        )]
+    );
+    assert_eq!(confirms(&h), 0, "no unseen countdown");
+    assert!(clicks(&h).is_empty());
+    // Safe steps still run.
+    typed_task(&h, "t2", "click reply", None).await;
+    until(|| task_state(&h, "t2") == Some(TaskState::Done)).await;
+    assert_eq!(clicks(&h), ["Reply"]);
+
+    // Untagged input is not an agent's: it counts down as before.
+    typed(&h, "send it").await;
+    until(|| confirms(&h) == 1).await;
+    idle(&h).await;
+    assert_eq!(clicks(&h), ["Reply", "Send"]);
+}
+
+/// Once a shell attaches, the same task counts down; when it goes, a task still queued is
+/// refused when its turn comes.
+#[tokio::test(start_paused = true)]
+async fn the_shell_flag_is_read_when_a_task_starts() {
+    let h = harness();
+    shell_attached(&h, false).await;
+    shell_attached(&h, true).await;
+    typed_task(&h, "t1", "send it", None).await;
+    until(|| confirms(&h) == 1).await;
+    // Queued while a shell is attached; the shell goes before its turn comes.
+    typed_task(&h, "t2", "send it", None).await;
+    shell_attached(&h, false).await;
+    until(|| task_state(&h, "t2") == Some(TaskState::Done)).await;
+    idle(&h).await;
+    assert_eq!(clicks(&h), ["Send"], "only the first send, which was shown");
+    assert_eq!(
+        record(&h, "t2").unwrap().outcomes,
+        vec![(
+            "send it".to_string(),
+            StepOutcome::Blocked(copy::HEADLESS_RISKY.to_string())
+        )]
+    );
 }

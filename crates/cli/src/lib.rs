@@ -10,14 +10,13 @@ use clap::{Args, Parser, Subcommand};
 use serde_json::Value;
 use tokio::sync::mpsc;
 use wingsuit_core::config::{Config, ConfigError};
-use wingsuit_core::convert::{self, OutcomeLine};
+use wingsuit_core::convert;
 use wingsuit_core::doctor::{self, DoctorReport};
 use wingsuit_core::link::Inbound;
 use wingsuit_core::runtime::{EarsChoice, RunOpts, Runtime};
-use wingsuit_core::{bench, eval, paths, sidecars, sources};
-use wingsuit_pilot::step::StepOutcome;
+use wingsuit_core::{bench, eval, paths, relay, sidecars, sources};
 use wingsuit_proto::clock::now_ns;
-use wingsuit_proto::messages::TaskOverrides;
+use wingsuit_proto::messages::{self as proto, TaskOverrides};
 use wingsuit_trace::{metrics, report, sqlite};
 
 /// How long `run` waits for the pilot to finish after headless input runs out.
@@ -38,7 +37,9 @@ pub struct Cli {
 pub enum Cmd {
     /// Run the core: serve the shell, or run headless from files.
     Run(RunArgs),
-    /// Do one request from text, headless, and print what each step did.
+    /// Do one request from text and print what each step did. With Wingsuit open it goes
+    /// through the app, where you see it and can stop it; otherwise it runs headless and
+    /// refuses risky steps.
     Do(DoArgs),
     /// Serve MCP on stdin and stdout, so other agents can drive Wingsuit with typed tasks.
     Mcp,
@@ -337,51 +338,53 @@ async fn run_core(a: RunArgs) -> Result<ExitCode> {
 
 async fn do_text(a: DoArgs) -> Result<ExitCode> {
     let cfg = load_config()?;
-    let rt = Runtime::start(
+    // The same rule as `wingsuit mcp`: through the app while it runs, so the user sees the
+    // task and can stop it; otherwise headless, where risky steps are refused. The dry run
+    // travels with the text, and only this task's outcomes come back.
+    let overrides = TaskOverrides {
+        dry_run: Some(a.dry_run),
+    };
+    let report = relay::do_text(
+        Some(&paths::socket_path()),
+        &a.text,
+        overrides,
+        Duration::from_secs(a.timeout_s),
         cfg,
         RunOpts {
-            socket: None,
             ears: EarsChoice::Off,
             ..RunOpts::default()
         },
     )
     .await?;
-    // The same submit-then-wait as `wingsuit mcp`'s do_task: the dry run travels with the
-    // text, and only this task's outcomes come back.
-    let overrides = TaskOverrides {
-        dry_run: Some(a.dry_run),
-    };
-    let report = rt
-        .run_task(&a.text, overrides, Duration::from_secs(a.timeout_s))
-        .await;
-    rt.shutdown().await;
 
     let outcomes = &report.outcomes;
-    for (task, outcome) in outcomes {
+    for line in outcomes {
         if a.json {
-            println!("{}", convert::outcome_json(task, outcome));
+            println!("{}", convert::wire_json_line(line));
         } else {
-            println!("{}", human_line(task, outcome));
+            println!("{}", human_line(line));
         }
     }
     if !report.finished {
-        eprintln!("wingsuit: gave up after {} s", a.timeout_s);
+        match &report.error {
+            Some(why) => eprintln!("wingsuit: {why}"),
+            None => eprintln!("wingsuit: gave up after {} s", a.timeout_s),
+        }
         return Ok(ExitCode::from(2));
     }
     Ok(exit(
-        !outcomes.is_empty() && outcomes.iter().all(|(_, o)| convert::outcome_ok(o)),
+        !outcomes.is_empty() && outcomes.iter().all(convert::wire_outcome_ok),
     ))
 }
 
 /// "done      click reply: click Reply".
-fn human_line(task: &str, outcome: &StepOutcome) -> String {
-    let line = OutcomeLine::new(task, outcome);
+fn human_line(line: &proto::OutcomeLine) -> String {
     let what = match (&line.action, &line.label, &line.reason) {
         (Some(action), Some(label), _) => format!(": {action} {label}"),
         (_, _, Some(reason)) => format!(": {reason}"),
         _ => String::new(),
     };
-    format!("{:<10}{task}{what}", line.outcome)
+    format!("{:<10}{}{what}", line.outcome, line.task)
 }
 
 // ---------------------------------------------------------------- doctor, models
@@ -718,6 +721,8 @@ async fn eval_cmd(cmd: EvalCmd) -> Result<ExitCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wingsuit_core::convert::OutcomeLine;
+    use wingsuit_pilot::step::StepOutcome;
     use wingsuit_proto::screen::ActionKind;
 
     #[test]
@@ -736,6 +741,7 @@ mod tests {
 
     #[test]
     fn human_lines() {
+        let line = |task: &str, out: &StepOutcome| human_line(&OutcomeLine::new(task, out).into());
         let done = StepOutcome::Done {
             action: ActionKind::Click,
             label: "Reply".into(),
@@ -743,13 +749,13 @@ mod tests {
             changed: true,
         };
         assert_eq!(
-            human_line("click reply", &done),
+            line("click reply", &done),
             "done      click reply: click Reply"
         );
         assert_eq!(
-            human_line("x", &StepOutcome::Failed("no Reply".into())),
+            line("x", &StepOutcome::Failed("no Reply".into())),
             "failed    x: no Reply"
         );
-        assert_eq!(human_line("x", &StepOutcome::Cancelled), "cancelled x");
+        assert_eq!(line("x", &StepOutcome::Cancelled), "cancelled x");
     }
 }

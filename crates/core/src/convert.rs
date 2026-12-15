@@ -9,7 +9,7 @@ use wingsuit_pilot::commit::Thresholds;
 use wingsuit_pilot::config::{ListenMode as PilotListenMode, PilotConfig};
 use wingsuit_pilot::copy;
 use wingsuit_pilot::risk::RiskCategory;
-use wingsuit_pilot::status::PilotStatus;
+use wingsuit_pilot::status::{PilotStatus, TaskRecord};
 use wingsuit_pilot::step::StepOutcome;
 use wingsuit_proto::messages::{self as proto, AgentSummary, StatusReport};
 use wingsuit_proto::screen::ActionKind;
@@ -248,14 +248,91 @@ pub fn agent_summaries(s: &PilotStatus) -> Vec<AgentSummary> {
         .collect()
 }
 
-/// What the pilot is doing, for an agent client (the MCP `status` tool).
+/// Every agent's name and state, and nothing of what it works on: no app, window title or
+/// step text. What an agent client may see of agents that are not only its own.
+pub fn agent_states(s: &PilotStatus) -> Vec<AgentSummary> {
+    s.agents
+        .iter()
+        .map(|a| AgentSummary {
+            name: a.name.clone(),
+            app: String::new(),
+            title: String::new(),
+            state: a.state,
+            steps: Vec::new(),
+        })
+        .collect()
+}
+
+fn task_line(r: &TaskRecord, id: &str) -> proto::TaskLine {
+    proto::TaskLine {
+        task: id.to_string(),
+        state: r.state,
+        outcomes: outcome_lines(&r.outcomes),
+    }
+}
+
+/// Everything the pilot is doing: for `wingsuit mcp`'s own headless core, which only ever ran
+/// MCP text.
 pub fn status_report(s: &PilotStatus) -> StatusReport {
     StatusReport {
         busy: s.busy,
         you_said: s.you_said.clone(),
         agents: agent_summaries(s),
         outcomes: outcome_lines(&s.outcomes),
+        tasks: s.tasks.iter().map(|r| task_line(r, &r.id)).collect(),
     }
+}
+
+/// What an agent client may see: whether the pilot is busy, each agent's state, and its own
+/// tasks (those whose pilot id starts with `prefix`, under the id it gave them). Never what
+/// the user said, typed or dictated, the user's own steps, or window titles.
+pub fn agent_status_report(s: &PilotStatus, prefix: &str) -> StatusReport {
+    StatusReport {
+        busy: s.busy,
+        you_said: String::new(),
+        agents: agent_states(s),
+        outcomes: Vec::new(),
+        tasks: s
+            .tasks
+            .iter()
+            .filter_map(|r| r.id.strip_prefix(prefix).map(|id| task_line(r, id)))
+            .collect(),
+    }
+}
+
+/// A wire outcome line as one line of `wingsuit do --json`: the same text as
+/// [`outcome_json`] gives for the step it came from.
+pub fn wire_json_line(line: &proto::OutcomeLine) -> String {
+    #[derive(Serialize)]
+    struct Line<'a> {
+        task: &'a str,
+        outcome: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        action: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        label: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        n: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        changed: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<&'a str>,
+    }
+    serde_json::to_string(&Line {
+        task: &line.task,
+        outcome: &line.outcome,
+        action: line.action.as_deref(),
+        label: line.label.as_deref(),
+        n: line.n,
+        changed: line.changed,
+        reason: line.reason.as_deref(),
+    })
+    .expect("plain data always serializes")
+}
+
+/// True for wire outcomes that count as success for `wingsuit do`.
+pub fn wire_outcome_ok(line: &proto::OutcomeLine) -> bool {
+    matches!(line.outcome.as_str(), "done" | "would_do")
 }
 
 /// True for the outcomes that count as success for `wingsuit do`.
@@ -376,5 +453,31 @@ mod tests {
         );
         assert!(outcome_ok(&done) && outcome_ok(&would));
         assert!(!outcome_ok(&StepOutcome::Deferred));
+    }
+
+    /// `wingsuit do --json` prints the same line whether the step ran here or in the app.
+    #[test]
+    fn a_wire_line_prints_like_its_step() {
+        let steps = [
+            StepOutcome::Done {
+                action: ActionKind::Click,
+                label: "Reply".into(),
+                n: 1,
+                changed: true,
+            },
+            StepOutcome::WouldDo {
+                action: ActionKind::Type,
+                label: "Your reply".into(),
+                n: 2,
+            },
+            StepOutcome::Blocked(copy::HEADLESS_RISKY.into()),
+            StepOutcome::Cancelled,
+            StepOutcome::Deferred,
+        ];
+        for out in steps {
+            let wire: proto::OutcomeLine = OutcomeLine::new("x", &out).into();
+            assert_eq!(wire_json_line(&wire), outcome_json("x", &out));
+            assert_eq!(wire_outcome_ok(&wire), outcome_ok(&out), "{out:?}");
+        }
     }
 }

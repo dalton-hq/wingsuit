@@ -441,6 +441,9 @@ async fn tools_list_has_three_tools_with_schemas() {
         "string"
     );
     assert!(tools[2]["inputSchema"].get("required").is_none());
+    // Over the relay, status is private: it never says what the user said.
+    let status = tools[1]["description"].as_str().unwrap();
+    assert!(!status.contains("heard"), "{status}");
     hang_up(rig).await;
 }
 
@@ -585,6 +588,13 @@ async fn status_reports_agents() {
     assert!(agent["steps"].is_array());
     assert_eq!(after["outcomes"][0]["outcome"], "done");
     assert_eq!(after["outcomes"][0]["label"], "Reply");
+    // Its own core keeps the full view, and lists the tasks it ran.
+    assert_eq!(after["tasks"].as_array().unwrap().len(), 1, "{after}");
+    assert_eq!(after["tasks"][0]["state"], "done", "{after}");
+    assert_eq!(
+        after["tasks"][0]["outcomes"][0]["label"], "Reply",
+        "{after}"
+    );
     hang_up(rig).await;
 }
 
@@ -881,6 +891,7 @@ fn options_default_to_five_minutes_and_no_relay() {
     let o = McpOptions::default();
     assert_eq!(o.wait_timeout, Duration::from_secs(300));
     assert_eq!(o.core_socket, None, "tests never find a real app");
+    assert_eq!(o.relay_idle, Duration::from_secs(30));
 }
 
 #[test]
@@ -997,8 +1008,8 @@ async fn cancelling_a_call_stops_its_task_and_sends_no_reply() {
     rig.client
         .send(json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 301, "reason": "user pressed Esc"}}))
         .await;
+    // Not busy: the task's turn returned, so nothing of it can land any more.
     until_status(&mut rig.client, |s| s["busy"] == false).await;
-    tokio::time::sleep(Duration::from_millis(3500)).await;
     assert!(clicks(&rig.driver).is_empty(), "{:?}", rig.driver.calls());
     // The next line is the ping's answer: nothing came for 301.
     let pong = rig.client.call("ping", json!({})).await;
@@ -1039,8 +1050,7 @@ async fn with_the_app_running_tasks_go_through_its_core() {
     let (guard, home) = home().await;
     let socket = home.path().join("core.sock");
     let (app, app_driver) = runtime("Reply", Some(socket.clone()), false).await;
-    let mut shell = FakeShell::connect(&socket).await.unwrap();
-    shell.hello().await.unwrap();
+    let mut shell = attached_shell(&socket).await;
     let (own, own_driver) = runtime("Reply", None, true).await;
     let mut rig = serve_rig(
         guard,
@@ -1100,7 +1110,7 @@ async fn with_the_app_running_tasks_go_through_its_core() {
     let r = rig.client.recv().await;
     assert_eq!(r["id"], 501);
     assert_eq!(payload(&r)["outcomes"][0]["outcome"], "cancelled", "{r}");
-    tokio::time::sleep(Duration::from_millis(3500)).await;
+    // Its task is done: its turn returned, so nothing of it can land any more.
     assert_eq!(clicks(&app_driver), ["Reply"], "the send never landed");
     hang_up(rig).await;
     app.shutdown().await;
@@ -1139,4 +1149,162 @@ async fn an_app_that_starts_later_takes_the_next_task() {
     assert_eq!(clicks(&own_driver), ["Reply"]);
     hang_up(rig).await;
     app.shutdown().await;
+}
+
+// ---------------------------------------------------------------- fix round 2
+
+/// A shell the app's core has taken (its settings snapshot came).
+async fn attached_shell(socket: &std::path::Path) -> FakeShell {
+    let mut shell = FakeShell::connect(socket).await.unwrap();
+    shell.hello().await.unwrap();
+    assert!(
+        shell
+            .recv_until(|m| matches!(m, CoreMsg::Settings { .. }), T)
+            .await
+            .is_some()
+    );
+    shell
+}
+
+/// Re-review Important 4: through the app, `status` shows only this server's own tasks, and
+/// never what the user said or typed, or window titles.
+#[tokio::test]
+async fn over_the_relay_status_shows_only_our_own_tasks() {
+    let (guard, home) = home().await;
+    let socket = home.path().join("core.sock");
+    let (app, app_driver) = runtime("Reply", Some(socket.clone()), false).await;
+    let mut shell = attached_shell(&socket).await;
+    shell
+        .send(wingsuit_proto::messages::ShellMsg::UserTyped {
+            text: "click reply".into(),
+            t_ns: wingsuit_proto::clock::now_ns(),
+        })
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + T;
+    while clicks(&app_driver).is_empty() {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(app.pilot().idle(T).await);
+    // Another agent's task: not ours either.
+    let other = wingsuit_core::relay::Relay::connect(&socket).await.unwrap();
+    let theirs = other
+        .submit(
+            "click send",
+            wingsuit_proto::messages::TaskOverrides {
+                dry_run: Some(true),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(other.wait_task(&theirs, T).await.finished);
+
+    let (own, own_driver) = runtime("Reply", None, true).await;
+    let mut rig = serve_rig(
+        guard,
+        home,
+        own,
+        own_driver,
+        McpOptions {
+            core_socket: Some(socket),
+            ..McpOptions::default()
+        },
+    );
+    rig.client.handshake().await;
+    let r = payload(
+        &rig.client
+            .tool("do_task", json!({"text": "click flag", "dry_run": true}))
+            .await,
+    );
+    assert_eq!(r["outcomes"][0]["outcome"], "would_do", "{r}");
+    let text = r.to_string();
+    assert!(!text.contains("Re: Thursday"), "{text}");
+
+    let s = payload(&rig.client.tool("status", json!({})).await);
+    let text = s.to_string();
+    for private in [
+        "click reply",
+        "Re: Thursday",
+        "Clicked Reply",
+        "you_said",
+        "click send",
+    ] {
+        assert!(!text.contains(private), "{private:?} leaked: {text}");
+    }
+    let tasks = s["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 1, "{s}");
+    assert_eq!(tasks[0]["state"], "done");
+    assert_eq!(tasks[0]["outcomes"][0]["task"], "click flag");
+    assert_eq!(s["agents"][0]["state"], "done", "{s}");
+    hang_up(rig).await;
+    drop(other);
+    app.shutdown().await;
+}
+
+/// Minor 2: the startup check takes no agent slot, a relay is made when a task needs it,
+/// and an idle one is let go, so idle servers never fill the app's four slots. A relay that
+/// still has a task out is kept.
+#[tokio::test]
+async fn startup_takes_no_slot_and_an_idle_relay_is_released() {
+    let (guard, home) = home().await;
+    let socket = home.path().join("core.sock");
+    let (app, app_driver) = runtime("Send", Some(socket.clone()), false).await;
+    let mut shell = attached_shell(&socket).await;
+    let (own, own_driver) = runtime("Send", None, true).await;
+    let mut rig = serve_rig(
+        guard,
+        home,
+        own,
+        own_driver.clone(),
+        McpOptions {
+            core_socket: Some(socket),
+            relay_idle: Duration::from_millis(300),
+            ..McpOptions::default()
+        },
+    );
+    rig.client.handshake().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(app.link().agent(1).is_none(), "startup only looks");
+
+    // A task out without a wait keeps the relay, well past the idle time.
+    rig.client
+        .tool("do_task", json!({"text": "click send", "wait": false}))
+        .await;
+    assert!(shell.recv_until(is_confirm, T).await.is_some());
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert!(app.link().agent(1).is_some(), "a task is still out");
+    rig.client.tool("stop", json!({})).await;
+
+    // Done and idle: let go.
+    let deadline = tokio::time::Instant::now() + T;
+    while app.link().agent(1).is_some() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the idle relay was kept"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The next task connects again.
+    let r = payload(
+        &rig.client
+            .tool("do_task", json!({"text": "click send", "dry_run": true}))
+            .await,
+    );
+    assert_eq!(r["outcomes"][0]["outcome"], "would_do", "{r}");
+    assert!(app.link().agent(2).is_some());
+    assert!(clicks(&app_driver).is_empty());
+    assert!(own_driver.calls().is_empty());
+    hang_up(rig).await;
+    app.shutdown().await;
+}
+
+fn is_confirm(m: &CoreMsg) -> bool {
+    matches!(
+        m,
+        CoreMsg::OverlayDraw {
+            mark: Mark::Confirm { .. },
+            ..
+        }
+    )
 }

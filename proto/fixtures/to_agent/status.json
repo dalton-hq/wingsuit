@@ -3,21 +3,38 @@
   "request": 7,
   "status": {
     "busy": true,
-    "you_said": "click send",
+    "you_said": "",
     "agents": [
       {
         "name": "A",
-        "app": "Mail",
-        "title": "Re: Thursday",
+        "app": "",
+        "title": "",
         "state": "confirm",
-        "steps": [
+        "steps": []
+      }
+    ],
+    "outcomes": [],
+    "tasks": [
+      {
+        "task": "t1",
+        "state": "running",
+        "outcomes": []
+      },
+      {
+        "task": "t0",
+        "state": "done",
+        "outcomes": [
           {
-            "text": "click send",
-            "status": "countdown"
+            "task": "click reply",
+            "outcome": "done",
+            "action": "click",
+            "label": "Reply",
+            "n": 2,
+            "changed": true,
+            "reason": null
           }
         ]
       }
-    ],
-    "outcomes": []
+    ]
   }
 }

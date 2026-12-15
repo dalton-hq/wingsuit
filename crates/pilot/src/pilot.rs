@@ -23,6 +23,7 @@
 //! replays it without the decider, through the same commit rules, cursor, gate and stop.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -187,6 +188,7 @@ impl Pilot {
             leases: Arc::default(),
             skills,
             recorded: Mutex::new(None),
+            shell: AtomicBool::new(true),
         });
         let (internal_tx, internal_rx) = mpsc::unbounded_channel();
         let controller = Controller {
@@ -300,6 +302,8 @@ struct Shared {
     /// `(undo task, skill id)` of the last skill recorded or replayed: a rollback of that task
     /// forgets it.
     recorded: Mutex<Option<(u64, i64)>>,
+    /// A shell is attached to show the overlay and take a Stop (`PilotEvent::Shell`).
+    shell: AtomicBool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -420,6 +424,31 @@ impl Shared {
             }
             b.status.outcomes.push(line);
         });
+    }
+
+    /// A tagged task ended before it ran (dropped or stopped while queued): it says so, so its
+    /// caller can tell it from a task with nothing to do.
+    fn task_dropped(&self, id: &str, text: &str) {
+        self.board(|b| {
+            if let Some(r) = b.status.tasks.iter_mut().find(|r| r.id == id)
+                && r.outcomes.is_empty()
+            {
+                r.outcomes.push((text.to_string(), StepOutcome::Cancelled));
+            }
+        });
+    }
+
+    /// An outcome for task `id` alone: not a step of the user's request.
+    fn task_outcome(&self, id: &str, text: &str, out: StepOutcome) {
+        self.board(|b| {
+            if let Some(r) = b.status.tasks.iter_mut().find(|r| r.id == id) {
+                r.outcomes.push((text.to_string(), out));
+            }
+        });
+    }
+
+    fn shell_attached(&self) -> bool {
+        self.shell.load(Ordering::SeqCst)
     }
 
     /// A tagged task arrived. Done tasks beyond [`TASK_HISTORY`] are forgotten, oldest first.
@@ -739,7 +768,7 @@ impl Controller {
             PilotEvent::TurnEnd { t_ns, .. } => self.turn_end(t_ns),
             PilotEvent::BargeIn { .. } => self.barge_in(),
             PilotEvent::Typed { text, t_ns, task } => self.typed(text, t_ns, task),
-            PilotEvent::CancelTask { task, t_ns } => self.cancel_task(&task, t_ns),
+            PilotEvent::CancelTask { task, .. } => self.cancel_task(&task),
             PilotEvent::Hotkey {
                 action: HotkeyAction::EscEsc,
                 t_ns,
@@ -768,6 +797,7 @@ impl Controller {
                 StuckReply::ShowMe => self.show_me = agent == AGENT,
             },
             PilotEvent::Config(cfg) => self.cfg = cfg,
+            PilotEvent::Shell { attached } => self.shared.shell.store(attached, Ordering::SeqCst),
             PilotEvent::Shutdown => {}
         }
     }
@@ -950,6 +980,10 @@ impl Controller {
     }
 
     fn typed(&mut self, text: String, t_ns: u64, task: Option<TaskTag>) {
+        if let Some(tag) = task {
+            self.tagged(text, tag);
+            return;
+        }
         if self.pending.is_some() {
             self.finish_turn();
         }
@@ -963,20 +997,54 @@ impl Controller {
         if !is_stop(&text) && !is_resume(&text) {
             self.ack(Some(u), &text);
         }
-        let id = task.as_ref().map(|t| t.id.clone());
-        if let Some(id) = &id {
-            self.shared.task_queued(id);
-        }
-        let ran = self.request(Some(u), text, t_ns, Source::Typed, task);
-        if let (Some(id), false) = (id, ran) {
-            // Nothing to run (a stop or resume word): done already.
-            self.shared.task_done(&id);
-        }
+        self.request(Some(u), text, t_ns, Source::Typed, None);
     }
 
-    /// A tagged task is cancelled: stopped like the Stop button when it is the one running,
-    /// dropped when it is still queued.
-    fn cancel_task(&mut self, task: &str, t_ns: u64) {
+    /// An agent's task (`wingsuit do`, `wingsuit mcp`): queued like any request, but it never
+    /// touches the user's turn. A turn waiting for its final keeps waiting, a barge-in pause
+    /// stays, and its words are never the user's stop or resume: a bare one is refused (agents
+    /// stop with the `stop` tool). The panel and the bar are the user's while the user is
+    /// talking or anything is running.
+    fn tagged(&mut self, text: String, tag: TaskTag) {
+        let id = tag.id.clone();
+        self.shared.task_queued(&id);
+        let text = text.trim().to_string();
+        if is_stop(&text) || is_resume(&text) {
+            let out = StepOutcome::Blocked(copy::SAY_IT_YOURSELF.to_string());
+            self.shared.task_outcome(&id, &text, out);
+            self.shared.task_done(&id);
+            return;
+        }
+        if text.is_empty() {
+            self.shared.task_done(&id);
+            return;
+        }
+        self.typed_seq += 1;
+        let u = TYPED_UTTERANCES + self.typed_seq;
+        if !self.user_turn_open() {
+            self.shared.new_request(&text);
+            self.ack(Some(u), &text);
+        }
+        self.spawn_turn(u, text, Source::Typed, Some(tag));
+    }
+
+    /// The user is talking, a turn is waiting for its final, the agents are paused for the
+    /// user, or something is running.
+    fn user_turn_open(&self) -> bool {
+        self.agents_busy()
+            || self.pending.is_some()
+            || self.barged
+            || self.shared.gate.is_paused()
+            || self
+                .utt
+                .as_ref()
+                .is_some_and(|u| u.state == TurnState::Open)
+    }
+
+    /// A tagged task is cancelled: that task only. A queued one is dropped; the running one
+    /// stops at its next check and clears its own marks. Nothing else the pilot is doing (the
+    /// user's turn, other tasks, the pause) is touched, and it is not a stop-all.
+    fn cancel_task(&mut self, task: &str) {
         let Some(r) = self
             .running
             .iter()
@@ -984,11 +1052,17 @@ impl Controller {
         else {
             return;
         };
+        r.cancel.cancel();
         let running = lock(&self.shared.board).status.task.as_deref() == Some(task);
-        if running {
-            self.stop(t_ns, Some(r.utterance));
-        } else {
-            r.cancel.cancel();
+        if !running {
+            return;
+        }
+        // Its bar updates are dropped from now on: put the bar back the way a finished turn
+        // does, unless the user is talking over the agents.
+        *lock(&self.shared.last_bar) = None;
+        if !self.barged && !self.shared.gate.is_paused() {
+            self.shared.agent_state(AgentState::Done);
+            self.shared.bar(rest_bar(&self.cfg));
         }
     }
 
@@ -1213,6 +1287,10 @@ impl Controller {
             .map_or_else(|| self.cfg.clone(), |t| t.apply(&self.cfg));
         let (ctx, inbox) = agent_ctx(&self.shared, cfg.clone(), cancel.clone(), ui.clone());
         let id = task.map(|t| t.id);
+        // A tagged task that ends without running says it was cancelled.
+        let dropped = id
+            .clone()
+            .map(|id| (id, self.shared.clone(), cancel.clone(), text.clone()));
         let turn = Turn {
             shared: self.shared.clone(),
             gated: source == Source::Voice && cfg.listen_mode == ListenMode::Always,
@@ -1229,7 +1307,14 @@ impl Controller {
             None,
             cancel,
             Some(inbox),
-            move |after| turn.run(after),
+            move |after| async move {
+                turn.run(after).await;
+                if let Some((id, shared, cancel, text)) = dropped
+                    && cancel.is_cancelled()
+                {
+                    shared.task_dropped(&id, &text);
+                }
+            },
         );
         if let Some(r) = self.running.last_mut() {
             r.task = id;
@@ -1369,13 +1454,22 @@ impl Turn {
         &self.ctx.cancel
     }
 
-    async fn run(self, after: Vec<CancellationToken>) {
+    async fn run(mut self, after: Vec<CancellationToken>) {
         // Single flight: whatever ran before (a probe, an earlier request) finishes first.
         if !wait_all(&after, self.cancel()).await {
             return;
         }
         if let Some(task) = &self.task {
             self.shared.task_running(task);
+            // No shell to show it: an agent's risky step is refused, never counted down unseen.
+            if !self.shared.shell_attached() && !self.cfg.headless {
+                let cfg = Arc::new(PilotConfig {
+                    headless: true,
+                    ..(*self.cfg).clone()
+                });
+                self.cfg = cfg.clone();
+                self.ctx.cfg = cfg;
+            }
         }
         // Rollback phrases: caught here, before anything is planned, routed or decided. They
         // never become a ⌘Z.

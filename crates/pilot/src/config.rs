@@ -54,8 +54,10 @@ pub struct PilotConfig {
     pub speak_confirms: bool,
     /// Opt-in training log: one JSON line per step. Nothing is written when `None`.
     pub training_log: Option<PathBuf>,
-    /// No shell is attached to show the overlay or take a Stop (`wingsuit mcp` without the app
-    /// running). Every risky commit is then refused: nothing risky lands unseen.
+    /// No shell will ever show the overlay or take a Stop (`wingsuit mcp` or `wingsuit do`
+    /// without the app running). Every risky commit is then refused: nothing risky lands
+    /// unseen. A tagged task is also refused its risky steps whenever no shell is attached at
+    /// the moment it starts (`PilotEvent::Shell`).
     pub headless: bool,
 }
 

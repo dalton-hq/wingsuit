@@ -41,11 +41,18 @@ pub enum PilotEvent {
         t_ns: u64,
         task: Option<TaskTag>,
     },
-    /// Cancels one tagged task: stopped like the Stop button when it is running, dropped when
-    /// it is still queued. An unknown or finished task is nothing to cancel.
+    /// Cancels one tagged task, and nothing else: it stops at its next check when it is
+    /// running, and is dropped when it is still queued. Never a stop-all. An unknown or
+    /// finished task is nothing to cancel.
     CancelTask {
         task: String,
         t_ns: u64,
+    },
+    /// Whether a shell is attached to show the overlay and take a Stop. Without one, a tagged
+    /// task's risky steps are refused (see [`PilotConfig::headless`]). Assumed attached until
+    /// told otherwise.
+    Shell {
+        attached: bool,
     },
     Hotkey {
         action: HotkeyAction,
