@@ -2647,6 +2647,7 @@ impl Turn {
                 text: step.note.clone(),
                 dictation: None,
                 app_hint: None,
+                secret: plan::Secret::None,
             };
             let (out, _) = self
                 .task(&spec, i, n, &windows, None, Some(win), &mut None, None)
@@ -3813,6 +3814,7 @@ fn after_fire(f: &Fired, words: String) -> Work {
         text: words.clone(),
         dictation: Some(words.clone()),
         app_hint: None,
+        secret: plan::Secret::None,
     };
     match &f.outcome {
         StepOutcome::Done {
@@ -4064,6 +4066,7 @@ fn as_command(text: &str) -> TaskSpec {
         text: text.to_string(),
         dictation: None,
         app_hint: None,
+        secret: plan::Secret::None,
     })
 }
 
