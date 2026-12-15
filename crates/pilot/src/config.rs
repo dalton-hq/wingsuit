@@ -1,0 +1,93 @@
+//! The pilot's settings: commit thresholds, confirm categories, timings and privacy.
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use wingsuit_eyes::blackout::Blackout;
+
+use crate::commit::Thresholds;
+use crate::risk::RiskCategory;
+
+/// How the mic is driven.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListenMode {
+    /// Hold ⌥Space to talk.
+    #[default]
+    Hold,
+    /// Tap ⌥Space to start and stop.
+    Tap,
+    /// Always listening; the quick bundle's `for_me` decides what is meant for the pilot.
+    Always,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PilotConfig {
+    pub thresholds: Thresholds,
+    /// The soft-confirm countdown (2000, 3000 or 5000 selectable).
+    pub countdown_ms: u32,
+    /// Risky categories that get the countdown. `Other` always does: see [`Self::needs_confirm`].
+    pub confirm: BTreeSet<RiskCategory>,
+    /// How long the ghost cursor glides before an action lands. 0 is the fastest setting: a
+    /// 50 ms flash.
+    pub cursor_speed_ms: u32,
+    /// How long transient overlay marks stay up.
+    pub mark_ttl_ms: u32,
+    /// The most on-screen elements offered to the picker. Kev-0.8B takes 130–300 ms for 20–40
+    /// options and 0.5–1.0 s for 100 (`systemone.md` §8 item 6).
+    pub max_pick: usize,
+    pub max_quick: usize,
+    pub decide_timeout_ms: u32,
+    /// Repeats of the same action on the same screen before an agent counts as stuck.
+    pub loop_limit: usize,
+    /// Only capture windows an agent holds the lease on.
+    pub capture_only_leased: bool,
+    /// Bundle ids that are never captured or sent anywhere.
+    pub blackout: Vec<String>,
+    pub listen_mode: ListenMode,
+    /// Decide and show, but never act.
+    pub dry_run: bool,
+    /// The picker's name, as the user sees it ("Kev isn't running").
+    pub picker_name: String,
+    /// Also say the confirm aloud.
+    pub speak_confirms: bool,
+    /// Opt-in training log: one JSON line per step. Nothing is written when `None`.
+    pub training_log: Option<PathBuf>,
+}
+
+impl Default for PilotConfig {
+    fn default() -> Self {
+        Self {
+            thresholds: Thresholds::default(),
+            countdown_ms: 3000,
+            confirm: RiskCategory::ALL.into_iter().collect(),
+            cursor_speed_ms: 180,
+            mark_ttl_ms: 4000,
+            max_pick: 40,
+            max_quick: 20,
+            decide_timeout_ms: 1500,
+            loop_limit: 3,
+            capture_only_leased: true,
+            blackout: Blackout::default_ids(),
+            listen_mode: ListenMode::Hold,
+            dry_run: false,
+            picker_name: "Kev".to_string(),
+            speak_confirms: false,
+            training_log: None,
+        }
+    }
+}
+
+impl PilotConfig {
+    /// Whether a risky action of category `cat` gets the countdown. `Other` always does, even
+    /// when it was removed from `confirm`.
+    pub fn needs_confirm(&self, cat: RiskCategory) -> bool {
+        cat == RiskCategory::Other || self.confirm.contains(&cat)
+    }
+
+    /// The blackout list as a matcher.
+    pub fn blackout_list(&self) -> Blackout {
+        Blackout::new(self.blackout.iter().cloned())
+    }
+}

@@ -86,13 +86,109 @@ pub fn rule_floor(label: &str, keys: Option<&str>) -> bool {
         return true;
     }
     let label_words = words(label);
-    if label_words.is_empty() {
-        return false;
-    }
-    RISKY_WORDS.iter().any(|phrase| {
-        let phrase_words = words(phrase);
-        label_words
+    RISKY_WORDS.iter().any(|p| has_phrase(&label_words, p))
+}
+
+/// True when `phrase`'s words appear in a row in `label_words`.
+fn has_phrase(label_words: &[String], phrase: &str) -> bool {
+    let phrase_words = words(phrase);
+    !label_words.is_empty()
+        && label_words
             .windows(phrase_words.len())
             .any(|w| w == phrase_words.as_slice())
-    })
+}
+
+/// What kind of risky action a rule-floor match is. The user picks which kinds get the
+/// countdown; `Other` always does.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RiskCategory {
+    Send,
+    Delete,
+    Pay,
+    Post,
+    Other,
+}
+
+impl RiskCategory {
+    pub const ALL: [RiskCategory; 5] = [
+        RiskCategory::Send,
+        RiskCategory::Delete,
+        RiskCategory::Pay,
+        RiskCategory::Post,
+        RiskCategory::Other,
+    ];
+}
+
+const SEND_WORDS: &[&str] = &[
+    "send",
+    "send now",
+    "reply all",
+    "forward",
+    "submit",
+    "transfer",
+];
+const SEND_KEYS: &[&str] = &["cmd+return", "cmd+enter", "cmd+shift+d"];
+const DELETE_WORDS: &[&str] = &[
+    "delete",
+    "delete forever",
+    "remove",
+    "move to trash",
+    "trash",
+    "empty trash",
+    "erase",
+    "discard",
+    "overwrite",
+    "replace all",
+];
+const DELETE_KEYS: &[&str] = &["cmd+delete", "cmd+backspace", "shift+cmd+delete"];
+const PAY_WORDS: &[&str] = &[
+    "pay",
+    "pay now",
+    "buy",
+    "buy now",
+    "purchase",
+    "place order",
+    "order",
+    "checkout",
+];
+const POST_WORDS: &[&str] = &["post", "publish", "tweet"];
+
+/// The category of a rule-floor match, or `None` when `label` and `keys` are not risky.
+///
+/// A match with words or keys from two categories ("Submit order") is `Other`, so it is always
+/// confirmed whichever categories the user turned off.
+pub fn category(label: &str, keys: Option<&str>) -> Option<RiskCategory> {
+    if !rule_floor(label, keys) {
+        return None;
+    }
+    let chord_in = |list: &[&str]| {
+        keys.is_some_and(|k| {
+            let k = chord(k);
+            !k.is_empty() && list.iter().any(|r| chord(r) == k)
+        })
+    };
+    let label_words = words(label);
+    let words_in = |list: &[&str]| list.iter().any(|p| has_phrase(&label_words, p));
+    let found: Vec<RiskCategory> = [
+        (
+            RiskCategory::Send,
+            words_in(SEND_WORDS) || chord_in(SEND_KEYS),
+        ),
+        (
+            RiskCategory::Delete,
+            words_in(DELETE_WORDS) || chord_in(DELETE_KEYS),
+        ),
+        (RiskCategory::Pay, words_in(PAY_WORDS)),
+        (RiskCategory::Post, words_in(POST_WORDS)),
+    ]
+    .into_iter()
+    .filter_map(|(cat, hit)| hit.then_some(cat))
+    .collect();
+    match found.as_slice() {
+        [one] => Some(*one),
+        _ => Some(RiskCategory::Other),
+    }
 }

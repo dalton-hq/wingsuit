@@ -1,0 +1,1148 @@
+//! One agent step: snapshot → list → decide → commit rules → show → confirm → act → check.
+//!
+//! Every timing test runs on paused tokio time. Span ordering is asserted through record and
+//! call order, because spans read the real clock (`now_ns`), not tokio's.
+
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+use wingsuit_decide::{
+    Answer, DecideError, FakeDecider, Question, Router, SystemOneRequest, SystemOneResponse,
+};
+use wingsuit_eyes::candidates::build;
+use wingsuit_hands::fake::{DriverCall, FakeDriver};
+use wingsuit_hands::{Driver, DriverError};
+use wingsuit_pilot::agent::{AgentCtx, AgentInput};
+use wingsuit_pilot::commit::{Phase, Thresholds};
+use wingsuit_pilot::config::{ListenMode, PilotConfig};
+use wingsuit_pilot::copy;
+use wingsuit_pilot::risk::{RiskCategory, category};
+use wingsuit_pilot::step::{Intent, StepOutcome, run_step};
+use wingsuit_pilot::ui::{RecordingUi, UiOut};
+use wingsuit_proto::messages::{AgentState, BarKind, BarState, CoreMsg, Mark};
+use wingsuit_proto::screen::{ActionKind, Element, Rect, WindowInfo, WindowRef, WindowSnapshot};
+use wingsuit_trace::{MemorySink, Span, Tracer, names};
+
+// ---------------------------------------------------------------- fixture
+
+fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+fn el(idx: u32, role: &str, label: &str, frame: Rect) -> Element {
+    Element {
+        idx,
+        token: format!("s1:{idx}"),
+        role: role.into(),
+        label: label.into(),
+        value: None,
+        frame,
+        enabled: true,
+        focused: false,
+        path: format!("0/{idx}"),
+    }
+}
+
+fn r(x: f64, y: f64) -> Rect {
+    Rect {
+        x,
+        y,
+        w: 80.0,
+        h: 24.0,
+    }
+}
+
+const MAIL: WindowRef = WindowRef {
+    pid: 1,
+    window_id: 2,
+};
+
+/// The PDF's Mail window (Task 5), plus "Reply" and "Flag" buttons.
+fn mail() -> WindowSnapshot {
+    let mut area = el(
+        3,
+        "AXTextArea",
+        "Your reply",
+        Rect {
+            x: 20.0,
+            y: 200.0,
+            w: 600.0,
+            h: 200.0,
+        },
+    );
+    area.value = Some("Hi Dana, ".into());
+    area.focused = true;
+    let mut archive = el(6, "AXButton", "Archive", r(500.0, 20.0));
+    archive.enabled = false;
+    WindowSnapshot {
+        info: WindowInfo {
+            win: MAIL,
+            app_name: "Mail".into(),
+            bundle_id: "com.apple.mail".into(),
+            title: "Re: Thursday".into(),
+            frame: Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 800.0,
+                h: 600.0,
+            },
+            on_screen: true,
+            focused: true,
+        },
+        elements: vec![
+            el(0, "AXButton", "Save draft", r(100.0, 20.0)),
+            el(1, "AXButton", "Send", r(200.0, 20.0)),
+            el(2, "AXStaticText", "Dana", r(20.0, 60.0)),
+            area,
+            el(4, "AXButton", "Reply", r(300.0, 20.0)),
+            el(5, "AXButton", "Flag", r(400.0, 20.0)),
+            archive,
+        ],
+        t_ns: 1,
+    }
+}
+
+fn one_password() -> WindowSnapshot {
+    WindowSnapshot {
+        info: WindowInfo {
+            win: WindowRef {
+                pid: 7,
+                window_id: 70,
+            },
+            app_name: "1Password".into(),
+            bundle_id: "com.1password.1password".into(),
+            title: "Vault".into(),
+            frame: Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 800.0,
+                h: 600.0,
+            },
+            on_screen: true,
+            focused: true,
+        },
+        elements: vec![el(0, "AXButton", "Copy password", r(10.0, 10.0))],
+        t_ns: 1,
+    }
+}
+
+fn token_of(label: &str) -> String {
+    mail()
+        .elements
+        .iter()
+        .find(|e| e.label == label)
+        .map(|e| e.token.clone())
+        .unwrap()
+}
+
+fn frame_of(label: &str) -> Rect {
+    mail()
+        .elements
+        .iter()
+        .find(|e| e.label == label)
+        .map(|e| e.frame)
+        .unwrap()
+}
+
+// ---------------------------------------------------------------- scripted decider
+
+/// What the fake picker answers. The element is found by its label, so the tests do not depend
+/// on candidate order.
+#[derive(Clone, Copy)]
+struct Script {
+    label: Option<&'static str>,
+    conf: f32,
+    action: &'static str,
+    action_conf: f32,
+    /// 0-based risk level (0 = nothing changes .. 4 = sends, deletes, pays or posts).
+    risk_level: u32,
+}
+
+fn pick(label: &'static str, conf: f32, action: &'static str) -> Script {
+    Script {
+        label: Some(label),
+        conf,
+        action,
+        action_conf: 0.95,
+        risk_level: 1,
+    }
+}
+
+fn choice(criteria: &std::collections::BTreeMap<String, String>, best: &str, p: f32) -> Answer {
+    let rest = if criteria.len() > 1 {
+        (1.0 - p) / (criteria.len() - 1) as f32
+    } else {
+        0.0
+    };
+    Answer::Choice {
+        best: best.to_string(),
+        probs: criteria
+            .keys()
+            .map(|k| (k.clone(), if k == best { p } else { rest.min(p - 0.01) }))
+            .collect(),
+    }
+}
+
+/// Answers keyed on the question set: a bundle with an `action` question is the pick bundle,
+/// anything else is the quick bundle.
+fn respond(s: Script, req: &SystemOneRequest) -> Result<SystemOneResponse, DecideError> {
+    let mut answers = std::collections::BTreeMap::new();
+    for (id, q) in &req.questions {
+        let a = match (id.as_str(), q) {
+            ("element", Question::Choice { criteria, .. }) => {
+                let best = s
+                    .label
+                    .and_then(|l| {
+                        criteria
+                            .iter()
+                            .find(|(_, line)| line.contains(&format!("\"{l}\"")))
+                            .map(|(k, _)| k.clone())
+                    })
+                    .unwrap_or_else(|| criteria.keys().next().unwrap().clone());
+                choice(criteria, &best, s.conf)
+            }
+            ("action", Question::Choice { criteria, .. }) => {
+                choice(criteria, s.action, s.action_conf)
+            }
+            ("kind", Question::Choice { criteria, .. }) => choice(criteria, "command", 0.9),
+            (_, Question::Choice { criteria, .. }) => {
+                choice(criteria, &criteria.keys().next().unwrap().clone(), 0.9)
+            }
+            ("for_me", Question::Noul { .. }) => Answer::Noul { yes: 0.9 },
+            (_, Question::Noul { .. }) => Answer::Noul { yes: 0.1 },
+            (_, Question::Score { criteria, .. }) => Answer::Score {
+                best: s.risk_level,
+                probs: (0..criteria.len())
+                    .map(|i| if i as u32 == s.risk_level { 0.8 } else { 0.05 })
+                    .collect(),
+            },
+        };
+        answers.insert(id.clone(), a);
+    }
+    Ok(SystemOneResponse {
+        answers,
+        server_ms: None,
+    })
+}
+
+fn decider(s: Script) -> FakeDecider {
+    FakeDecider::new(move |req| respond(s, req))
+}
+
+// ---------------------------------------------------------------- harness
+
+/// Records everything like `RecordingUi`, and also how many driver clicks had happened when
+/// each ghost cursor was drawn.
+struct ProbeUi {
+    rec: RecordingUi,
+    driver: Arc<FakeDriver>,
+    clicks_at_cursor: Mutex<Vec<usize>>,
+}
+
+impl UiOut for ProbeUi {
+    fn send(&self, msg: CoreMsg) {
+        if let CoreMsg::OverlayDraw {
+            mark: Mark::GhostCursor { .. },
+            ..
+        } = &msg
+        {
+            let n = clicks(&self.driver).len();
+            self.clicks_at_cursor.lock().unwrap().push(n);
+        }
+        self.rec.send(msg);
+    }
+}
+
+struct H {
+    driver: Arc<FakeDriver>,
+    decider: Arc<FakeDecider>,
+    ui: Arc<ProbeUi>,
+    sink: Arc<MemorySink>,
+    ctx: Arc<AgentCtx>,
+    tx: mpsc::Sender<AgentInput>,
+}
+
+fn harness_with(decider: FakeDecider, cfg: PilotConfig) -> H {
+    let driver = Arc::new(FakeDriver::default());
+    driver.add_window(mail());
+    driver.add_window(one_password());
+    let decider = Arc::new(decider);
+    let sink = Arc::new(MemorySink::new());
+    let tracer = Tracer::new("test", sink.clone());
+    let router = Arc::new(Router::new(
+        decider.clone(),
+        decider.clone(),
+        tracer.clone(),
+    ));
+    let ui = Arc::new(ProbeUi {
+        rec: RecordingUi::default(),
+        driver: driver.clone(),
+        clicks_at_cursor: Mutex::new(Vec::new()),
+    });
+    let (ctx, tx) = AgentCtx::new(
+        "A",
+        driver.clone() as Arc<dyn Driver>,
+        router,
+        ui.clone() as Arc<dyn UiOut>,
+        tracer,
+        Arc::new(cfg),
+    );
+    H {
+        driver,
+        decider,
+        ui,
+        sink,
+        ctx: Arc::new(ctx),
+        tx,
+    }
+}
+
+fn harness(s: Script) -> H {
+    harness_with(decider(s), PilotConfig::default())
+}
+
+fn intent(text: &str, phase: Phase) -> Intent {
+    Intent {
+        utterance: 1,
+        text: text.into(),
+        hint: None,
+        dictation: None,
+        phase,
+    }
+}
+
+fn mail_win() -> WindowInfo {
+    mail().info
+}
+
+async fn run(h: &H, intent: &Intent) -> StepOutcome {
+    run_step(&h.ctx, &mail_win(), intent).await
+}
+
+fn spawn(h: &H, win: WindowInfo, intent: Intent) -> JoinHandle<StepOutcome> {
+    let ctx = h.ctx.clone();
+    tokio::spawn(async move { run_step(&ctx, &win, &intent).await })
+}
+
+fn clicks(driver: &FakeDriver) -> Vec<String> {
+    driver
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::Click { target, .. } => Some(target.token),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Calls that change something in another app.
+fn actions(driver: &FakeDriver) -> Vec<DriverCall> {
+    driver
+        .calls()
+        .into_iter()
+        .filter(|c| {
+            !matches!(
+                c,
+                DriverCall::ListWindows
+                    | DriverCall::ListApps
+                    | DriverCall::Snapshot { .. }
+                    | DriverCall::CapturePng { .. }
+            )
+        })
+        .collect()
+}
+
+fn snapshots(driver: &FakeDriver) -> usize {
+    driver
+        .calls()
+        .iter()
+        .filter(|c| matches!(c, DriverCall::Snapshot { .. }))
+        .count()
+}
+
+fn spans(h: &H, name: &str) -> Vec<Span> {
+    h.sink
+        .spans()
+        .into_iter()
+        .filter(|s| s.name == name)
+        .collect()
+}
+
+fn span_index(h: &H, name: &str) -> usize {
+    h.sink
+        .spans()
+        .iter()
+        .position(|s| s.name == name)
+        .unwrap_or_else(|| panic!("no {name} span"))
+}
+
+fn bars(h: &H) -> Vec<BarState> {
+    h.ui.rec.bars()
+}
+
+fn marks(h: &H) -> Vec<Mark> {
+    h.ui.rec.marks()
+}
+
+/// `(id, mark)` for every mark drawn.
+fn draws(h: &H) -> Vec<(u64, Mark, Option<u32>)> {
+    h.ui.rec
+        .msgs()
+        .into_iter()
+        .filter_map(|m| match m {
+            CoreMsg::OverlayDraw { id, mark, ttl_ms } => Some((id, mark, ttl_ms)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn cleared(h: &H) -> Vec<Option<u64>> {
+    h.ui.rec
+        .msgs()
+        .into_iter()
+        .filter_map(|m| match m {
+            CoreMsg::OverlayClear { id } => Some(id),
+            _ => None,
+        })
+        .collect()
+}
+
+fn badges(h: &H) -> Vec<Mark> {
+    marks(h)
+        .into_iter()
+        .filter(|m| matches!(m, Mark::Badges { .. }))
+        .collect()
+}
+
+fn confirms(h: &H) -> Vec<Mark> {
+    marks(h)
+        .into_iter()
+        .filter(|m| matches!(m, Mark::Confirm { .. }))
+        .collect()
+}
+
+fn speaks(h: &H) -> Vec<String> {
+    h.ui.rec
+        .msgs()
+        .into_iter()
+        .filter_map(|m| match m {
+            CoreMsg::Speak { text } => Some(text),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Polls (in paused time) until `cond` holds.
+async fn until(cond: impl Fn() -> bool) {
+    for _ in 0..10_000 {
+        if cond() {
+            return;
+        }
+        tokio::time::sleep(ms(1)).await;
+    }
+    panic!("condition never held");
+}
+
+// ---------------------------------------------------------------- config and risk categories
+
+#[test]
+fn config_defaults_match_brief() {
+    let c = PilotConfig::default();
+    assert_eq!(c.thresholds, Thresholds::default());
+    assert_eq!(c.countdown_ms, 3000);
+    assert_eq!(
+        c.confirm,
+        BTreeSet::from([
+            RiskCategory::Send,
+            RiskCategory::Delete,
+            RiskCategory::Pay,
+            RiskCategory::Post,
+            RiskCategory::Other,
+        ])
+    );
+    assert_eq!(c.cursor_speed_ms, 180);
+    assert_eq!(c.mark_ttl_ms, 4000);
+    assert_eq!(c.max_pick, 40);
+    assert_eq!(c.max_quick, 20);
+    assert_eq!(c.decide_timeout_ms, 1500);
+    assert_eq!(c.loop_limit, 3);
+    assert!(c.capture_only_leased);
+    assert_eq!(c.blackout, wingsuit_eyes::blackout::Blackout::default_ids());
+    assert_eq!(c.listen_mode, ListenMode::Hold);
+    assert!(!c.dry_run);
+    assert_eq!(c.picker_name, "Kev");
+    assert!(!c.speak_confirms);
+    assert_eq!(c.training_log, None);
+}
+
+#[test]
+fn other_category_is_always_confirmed() {
+    let mut c = PilotConfig::default();
+    c.confirm.clear();
+    assert!(c.needs_confirm(RiskCategory::Other));
+    assert!(!c.needs_confirm(RiskCategory::Send));
+    c.confirm.insert(RiskCategory::Send);
+    assert!(c.needs_confirm(RiskCategory::Send));
+}
+
+#[test]
+fn risk_categories_follow_the_lists() {
+    use RiskCategory::*;
+    for l in [
+        "Send",
+        "Send now",
+        "Reply all",
+        "Forward",
+        "Submit",
+        "Transfer",
+    ] {
+        assert_eq!(category(l, None), Some(Send), "{l}");
+    }
+    for k in ["cmd+return", "cmd+enter", "cmd+shift+d", "⌘⇧d"] {
+        assert_eq!(category("Mail", Some(k)), Some(Send), "{k}");
+    }
+    for l in [
+        "Delete",
+        "Delete forever",
+        "Remove",
+        "Move to Trash",
+        "Trash",
+        "Empty Trash",
+        "Erase",
+        "Discard",
+        "Overwrite",
+        "Replace All",
+    ] {
+        assert_eq!(category(l, None), Some(Delete), "{l}");
+    }
+    for k in ["cmd+delete", "cmd+backspace", "shift+cmd+delete"] {
+        assert_eq!(category("Finder", Some(k)), Some(Delete), "{k}");
+    }
+    for l in [
+        "Pay",
+        "Pay now",
+        "Buy",
+        "Buy now",
+        "Purchase",
+        "Place order",
+        "Order",
+        "Checkout",
+    ] {
+        assert_eq!(category(l, None), Some(Pay), "{l}");
+    }
+    for l in ["Post", "Publish", "Tweet"] {
+        assert_eq!(category(l, None), Some(Post), "{l}");
+    }
+    for l in ["Unsubscribe", "Sign out", "Log out"] {
+        assert_eq!(category(l, None), Some(Other), "{l}");
+    }
+    assert_eq!(category("Reply", None), None);
+    assert_eq!(category("Save draft", None), None);
+    assert_eq!(category("Sender", None), None);
+    // Words from two categories: always confirmed.
+    assert_eq!(category("Submit order", None), Some(Other));
+}
+
+// ---------------------------------------------------------------- the step
+
+#[tokio::test(start_paused = true)]
+async fn clicks_reply_with_overlay_before_action() {
+    let h = harness(pick("Reply", 0.9, "click"));
+    h.driver.on_click(&token_of("Reply"), |s| {
+        s.info.title = "Re: Re: Thursday".into();
+    });
+    let out = run(&h, &intent("click reply", Phase::EndOfTurn)).await;
+    assert_eq!(
+        out,
+        StepOutcome::Done {
+            action: ActionKind::Click,
+            label: "Reply".into(),
+            n: 1,
+            changed: true,
+        }
+    );
+    assert_eq!(clicks(&h.driver), vec![token_of("Reply")]);
+
+    // The ghost cursor was drawn before any click, at Reply's center.
+    assert_eq!(*h.ui.clicks_at_cursor.lock().unwrap(), vec![0]);
+    let (cx, cy) = frame_of("Reply").center();
+    let cursor = draws(&h)
+        .into_iter()
+        .find(|(_, m, _)| matches!(m, Mark::GhostCursor { .. }))
+        .unwrap();
+    assert_eq!(
+        cursor.1,
+        Mark::GhostCursor {
+            agent: "A".into(),
+            x: cx,
+            y: cy,
+            label: "A · Clicking Reply".into(),
+            state: AgentState::Working,
+        }
+    );
+    assert_eq!(cursor.2, Some(4000));
+
+    let shown = &spans(&h, names::OVERLAY_SHOWN)[0];
+    let action = &spans(&h, names::DRIVER_ACTION)[0];
+    assert!(shown.start_ns < action.start_ns);
+    assert!(span_index(&h, names::OVERLAY_SHOWN) < span_index(&h, names::DRIVER_ACTION));
+    assert_eq!(action.attrs["action"], "click");
+    assert_eq!(action.attrs["label"], "Reply");
+    assert_eq!(action.attrs["n"], 1);
+    assert_eq!(action.attrs["agent"], "A");
+    assert_eq!(action.agent.as_deref(), Some("A"));
+    assert_eq!(action.utterance, Some(1));
+
+    // snapshot → candidates → … → verify, each traced.
+    assert!(span_index(&h, names::DRIVER_SNAPSHOT) < span_index(&h, names::CANDIDATES));
+    assert!(span_index(&h, names::DRIVER_ACTION) < span_index(&h, names::VERIFY));
+    assert_eq!(snapshots(&h.driver), 2, "before and after");
+}
+
+#[tokio::test(start_paused = true)]
+async fn decide_state_holds_app_window_and_focus_only() {
+    let h = harness(pick("Reply", 0.9, "click"));
+    run(&h, &intent("click reply", Phase::EndOfTurn)).await;
+    let reqs = h.decider.requests();
+    let pick_req = reqs
+        .iter()
+        .find(|r| r.questions.contains_key("element"))
+        .expect("a pick bundle");
+    assert!(pick_req.state.contains("click reply"));
+    assert!(pick_req.state.contains("Mail"));
+    assert!(pick_req.state.contains("Re: Thursday"));
+    assert!(pick_req.state.contains("Your reply"), "the focused element");
+    // The numbered list goes only into the element criteria.
+    for r in &reqs {
+        assert!(!r.state.contains("button \"Reply\""), "{}", r.state);
+        assert!(!r.state.contains("1. "), "{}", r.state);
+    }
+    let Question::Choice { criteria, .. } = &pick_req.questions["element"] else {
+        panic!("element is a choice");
+    };
+    let list = build(&mail(), "click reply", None, 40);
+    assert_eq!(*criteria, list.options());
+    assert!(criteria.values().any(|l| l.contains("button \"Reply\"")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn risky_send_waits_for_countdown_then_clicks() {
+    let h = harness(pick("Send", 0.9, "click"));
+    let start = Instant::now();
+    let task = spawn(&h, mail_win(), intent("send it", Phase::EndOfTurn));
+    // Cursor glide (180 ms), then the 3000 ms countdown.
+    tokio::time::sleep(ms(180 + 2990)).await;
+    assert!(clicks(&h.driver).is_empty(), "no click before 3000 ms");
+    assert_eq!(confirms(&h).len(), 1);
+    let out = task.await.unwrap();
+    assert!(start.elapsed() >= ms(180 + 3000));
+    assert!(matches!(out, StepOutcome::Done { .. }), "{out:?}");
+    assert_eq!(clicks(&h.driver), vec![token_of("Send")]);
+
+    assert_eq!(
+        confirms(&h)[0],
+        Mark::Confirm {
+            rect: frame_of("Send"),
+            title: copy::confirm_title("send", Some("it"), 3000),
+            subtitle: copy::CONFIRM_SUBTITLE.into(),
+            countdown_ms: 3000,
+        }
+    );
+    let confirm_bar = bars(&h)
+        .into_iter()
+        .find(|b| b.kind == BarKind::Confirm)
+        .unwrap();
+    assert_eq!(confirm_bar.text, "Sending it in 3 s");
+    assert_eq!(confirm_bar.countdown_ms, Some(3000));
+    assert!(span_index(&h, names::CONFIRM_START) < span_index(&h, names::DRIVER_ACTION));
+    assert!(speaks(&h).is_empty(), "speak_confirms is off by default");
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_during_countdown_prevents_click() {
+    let h = harness(pick("Send", 0.9, "click"));
+    let task = spawn(&h, mail_win(), intent("send it", Phase::EndOfTurn));
+    tokio::time::sleep(ms(180 + 2900)).await;
+    assert_eq!(confirms(&h).len(), 1, "in the countdown");
+    h.ctx.cancel.cancel();
+    let out = task.await.unwrap();
+    assert_eq!(out, StepOutcome::Cancelled);
+    assert!(clicks(&h.driver).is_empty());
+    assert!(actions(&h.driver).is_empty());
+
+    // The cursor and the confirm mark are both cleared, and the bar goes idle.
+    let ids: Vec<u64> = draws(&h).into_iter().map(|(id, _, _)| id).collect();
+    let cleared = cleared(&h);
+    for id in ids {
+        assert!(cleared.contains(&Some(id)), "mark {id} not cleared");
+    }
+    assert_eq!(bars(&h).last().unwrap().kind, BarKind::Idle);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_while_decider_hangs() {
+    let h = harness_with(
+        decider(pick("Reply", 0.9, "click")).with_delay(Duration::from_secs(10)),
+        PilotConfig::default(),
+    );
+    let start = Instant::now();
+    let task = spawn(&h, mail_win(), intent("click reply", Phase::EndOfTurn));
+    tokio::time::sleep(ms(100)).await;
+    h.ctx.cancel.cancel();
+    let out = task.await.unwrap();
+    assert_eq!(out, StepOutcome::Cancelled);
+    assert!(
+        start.elapsed() <= ms(110),
+        "cancelled at {:?}",
+        start.elapsed()
+    );
+    assert!(actions(&h.driver).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn decide_timeout_waits_on_picker() {
+    let h = harness_with(
+        decider(pick("Reply", 0.9, "click")).with_delay(Duration::from_secs(10)),
+        PilotConfig::default(),
+    );
+    let start = Instant::now();
+    let out = run(&h, &intent("click reply", Phase::EndOfTurn)).await;
+    assert_eq!(
+        out,
+        StepOutcome::Waiting("Kev isn't running. Run wingsuit models up.".into())
+    );
+    assert_eq!(start.elapsed(), ms(1500));
+    assert!(actions(&h.driver).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn low_confidence_asks_with_badges_then_uses_answer() {
+    let h = harness(pick("Reply", 0.3, "click"));
+    let text = "click the reply button";
+    let list = build(&mail(), text, None, 40);
+    let task = spawn(&h, mail_win(), intent(text, Phase::EndOfTurn));
+    until(|| !badges(&h).is_empty()).await;
+
+    let Mark::Badges {
+        badges: shown,
+        question,
+        hint,
+        ..
+    } = &badges(&h)[0]
+    else {
+        unreachable!()
+    };
+    assert_eq!(shown.len(), 4);
+    for (i, b) in shown.iter().enumerate() {
+        let c = &list.items[i];
+        assert_eq!(b.n, c.n);
+        let el = mail()
+            .elements
+            .into_iter()
+            .find(|e| e.idx == c.element_idx)
+            .unwrap();
+        assert_eq!(b.rect, el.frame);
+    }
+    assert_eq!(question, "Which one?");
+    assert_eq!(hint, &copy::badges_hint(4));
+    let bar = bars(&h)
+        .into_iter()
+        .rfind(|b| b.kind == BarKind::Waiting)
+        .unwrap();
+    assert_eq!(
+        format!("{} {}", bar.text, bar.detail.clone().unwrap_or_default()),
+        "Which one? 1–4"
+    );
+    assert_eq!(bar.agents[0].state, AgentState::Waiting);
+    assert!(clicks(&h.driver).is_empty(), "nothing fires while asking");
+
+    h.tx.send(AgentInput::Answer(2)).await.unwrap();
+    let out = task.await.unwrap();
+    let c2 = list.by_n(2).unwrap();
+    let el2 = mail()
+        .elements
+        .into_iter()
+        .find(|e| e.idx == c2.element_idx)
+        .unwrap();
+    assert_eq!(clicks(&h.driver), vec![el2.token.clone()]);
+    assert!(
+        matches!(&out, StepOutcome::Done { n: 2, label, .. } if *label == el2.label),
+        "{out:?}"
+    );
+    // The badges were cleared once answered.
+    let badge_id = draws(&h)
+        .into_iter()
+        .find(|(_, m, _)| matches!(m, Mark::Badges { .. }))
+        .map(|(id, _, ttl)| {
+            assert_eq!(ttl, None, "badges persist until answered");
+            id
+        })
+        .unwrap();
+    assert!(cleared(&h).contains(&Some(badge_id)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn skip_ends_the_question_unanswered() {
+    let h = harness(pick("Reply", 0.3, "click"));
+    let task = spawn(&h, mail_win(), intent("click reply", Phase::EndOfTurn));
+    until(|| !badges(&h).is_empty()).await;
+    h.tx.send(AgentInput::Skip).await.unwrap();
+    assert_eq!(task.await.unwrap(), StepOutcome::Asked { answered: false });
+    assert!(actions(&h.driver).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_element_resnapshots_once_then_asks() {
+    let h = harness(pick("Reply", 0.9, "click"));
+    h.driver
+        .fail_on("click", DriverError::StaleElement("s1:4".into()));
+    h.driver
+        .fail_on("click", DriverError::StaleElement("s1:4".into()));
+    let task = spawn(&h, mail_win(), intent("click reply", Phase::EndOfTurn));
+    until(|| !badges(&h).is_empty()).await;
+    assert_eq!(clicks(&h.driver).len(), 2, "one try and one retry");
+    assert_eq!(
+        snapshots(&h.driver),
+        1 + 2,
+        "the first plus two re-snapshots"
+    );
+
+    h.tx.send(AgentInput::Skip).await.unwrap();
+    let out = task.await.unwrap();
+    assert_eq!(out, StepOutcome::Asked { answered: false });
+    assert_eq!(clicks(&h.driver).len(), 2, "never a third click");
+    // Never a click at stale coordinates.
+    assert!(
+        !h.driver
+            .calls()
+            .iter()
+            .any(|c| matches!(c, DriverCall::ClickPoint { .. }))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn blackout_window_never_snapshotted() {
+    let h = harness(pick("Copy password", 0.9, "click"));
+    let win = one_password().info;
+    let out = run_step(&h.ctx, &win, &intent("copy the password", Phase::EndOfTurn)).await;
+    let text = copy::blackout("1Password");
+    assert_eq!(out, StepOutcome::Blocked(text.clone()));
+    assert!(
+        h.driver.calls().is_empty(),
+        "no driver call of any kind: {:?}",
+        h.driver.calls()
+    );
+    assert!(h.decider.requests().is_empty());
+    let bar = bars(&h).last().cloned().unwrap();
+    assert_eq!(bar.kind, BarKind::Waiting);
+    assert_eq!(bar.text, text);
+}
+
+#[tokio::test(start_paused = true)]
+async fn decider_down_shows_waiting_message() {
+    let h = harness_with(
+        FakeDecider::new(|_| Err(DecideError::Unavailable("connection refused".into()))),
+        PilotConfig::default(),
+    );
+    let out = run(&h, &intent("click reply", Phase::EndOfTurn)).await;
+    let text = "Kev isn't running. Run wingsuit models up.";
+    assert_eq!(out, StepOutcome::Waiting(text.into()));
+    let bar = bars(&h).last().cloned().unwrap();
+    assert_eq!(bar.kind, BarKind::Waiting);
+    assert_eq!(bar.text, text);
+    assert!(actions(&h.driver).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn mid_sentence_state_change_defers() {
+    let h = harness(pick("Reply", 0.95, "click"));
+    let out = run(&h, &intent("click reply", Phase::MidSentence)).await;
+    assert_eq!(out, StepOutcome::Deferred);
+    assert!(actions(&h.driver).is_empty());
+    assert!(
+        !marks(&h)
+            .iter()
+            .any(|m| matches!(m, Mark::GhostCursor { .. }))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn mid_sentence_low_confidence_defers_without_badges() {
+    let h = harness(pick("Reply", 0.3, "click"));
+    let out = run(&h, &intent("click reply", Phase::MidSentence)).await;
+    assert_eq!(out, StepOutcome::Deferred);
+    assert!(badges(&h).is_empty(), "never ask while the user is talking");
+    assert!(actions(&h.driver).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn dictation_types_exact_text() {
+    let h = harness(pick("Your reply", 0.9, "type"));
+    let mut i = intent("write to Dana that I'm late", Phase::EndOfTurn);
+    i.hint = Some(ActionKind::Type);
+    i.dictation = Some("I'm late".into());
+    let out = run(&h, &i).await;
+    assert!(
+        matches!(&out, StepOutcome::Done { action: ActionKind::Type, label, changed: true, .. } if label == "Your reply"),
+        "{out:?}"
+    );
+    let typed: Vec<(String, String)> = h
+        .driver
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::TypeText { target, text, .. } => Some((target.token, text)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        typed,
+        vec![(token_of("Your reply"), "I'm late".to_string())]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn unchecked_send_category_fires_without_countdown() {
+    let cfg = PilotConfig {
+        confirm: BTreeSet::from([
+            RiskCategory::Delete,
+            RiskCategory::Pay,
+            RiskCategory::Post,
+            RiskCategory::Other,
+        ]),
+        ..PilotConfig::default()
+    };
+    let h = harness_with(decider(pick("Send", 0.9, "click")), cfg);
+    let start = Instant::now();
+    let out = run(&h, &intent("send it", Phase::EndOfTurn)).await;
+    assert!(matches!(out, StepOutcome::Done { .. }), "{out:?}");
+    assert_eq!(start.elapsed(), ms(180), "only the cursor glide");
+    assert_eq!(clicks(&h.driver), vec![token_of("Send")]);
+    assert!(confirms(&h).is_empty());
+    assert!(spans(&h, names::CONFIRM_START).is_empty());
+
+    // Still only at end of turn.
+    let h = harness_with(
+        decider(pick("Send", 0.9, "click")),
+        PilotConfig {
+            confirm: BTreeSet::from([RiskCategory::Other]),
+            ..PilotConfig::default()
+        },
+    );
+    let out = run(&h, &intent("send it", Phase::MidSentence)).await;
+    assert_eq!(out, StepOutcome::Deferred);
+    assert!(actions(&h.driver).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn dry_run_returns_would_do_without_actions() {
+    let h = harness_with(
+        decider(pick("Reply", 0.9, "click")),
+        PilotConfig {
+            dry_run: true,
+            ..PilotConfig::default()
+        },
+    );
+    let out = run(&h, &intent("click reply", Phase::EndOfTurn)).await;
+    assert_eq!(
+        out,
+        StepOutcome::WouldDo {
+            action: ActionKind::Click,
+            label: "Reply".into(),
+            n: 1,
+        }
+    );
+    assert!(actions(&h.driver).is_empty());
+    assert!(
+        !marks(&h)
+            .iter()
+            .any(|m| matches!(m, Mark::GhostCursor { .. }))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn paused_gate_blocks_until_resume() {
+    let h = harness(pick("Reply", 0.9, "click"));
+    h.ctx.gate.pause();
+    let task = spawn(&h, mail_win(), intent("click reply", Phase::EndOfTurn));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(h.driver.calls().is_empty(), "nothing runs while paused");
+    assert!(h.decider.requests().is_empty());
+    h.ctx.gate.resume();
+    let out = task.await.unwrap();
+    assert!(matches!(out, StepOutcome::Done { .. }), "{out:?}");
+    assert_eq!(clicks(&h.driver), vec![token_of("Reply")]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_while_paused_cancels() {
+    let h = harness(pick("Reply", 0.9, "click"));
+    h.ctx.gate.pause();
+    let task = spawn(&h, mail_win(), intent("click reply", Phase::EndOfTurn));
+    tokio::time::sleep(ms(50)).await;
+    h.ctx.cancel.cancel();
+    assert_eq!(task.await.unwrap(), StepOutcome::Cancelled);
+    assert!(h.driver.calls().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn open_uses_app_candidates_without_snapshot() {
+    let h = harness(pick("Notes", 0.9, "open"));
+    h.driver
+        .set_apps(vec!["Mail".into(), "Notes".into(), "Safari".into()]);
+    let out = run(&h, &intent("open notes", Phase::MidSentence)).await;
+    assert_eq!(
+        out,
+        StepOutcome::Done {
+            action: ActionKind::Open,
+            label: "Notes".into(),
+            n: 1,
+            changed: true,
+        }
+    );
+    assert_eq!(snapshots(&h.driver), 0);
+    assert_eq!(
+        h.driver.calls(),
+        vec![
+            DriverCall::ListApps,
+            DriverCall::OpenApp {
+                session: h.ctx.session.clone(),
+                app: "Notes".into(),
+            },
+        ]
+    );
+    let cursor = marks(&h)
+        .into_iter()
+        .find(|m| matches!(m, Mark::GhostCursor { .. }))
+        .unwrap();
+    let Mark::GhostCursor { label, .. } = cursor else {
+        unreachable!()
+    };
+    assert_eq!(label, "A · Opening Notes");
+
+    // The hint alone also takes the app path.
+    let h = harness(pick("Notes", 0.9, "open"));
+    h.driver.set_apps(vec!["Notes".into()]);
+    let mut i = intent("notes please", Phase::EndOfTurn);
+    i.hint = Some(ActionKind::Open);
+    let out = run(&h, &i).await;
+    assert!(
+        matches!(
+            out,
+            StepOutcome::Done {
+                action: ActionKind::Open,
+                ..
+            }
+        ),
+        "{out:?}"
+    );
+    assert_eq!(snapshots(&h.driver), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn zero_cursor_speed_flashes_50ms() {
+    let h = harness_with(
+        decider(pick("Reply", 0.9, "click")),
+        PilotConfig {
+            cursor_speed_ms: 0,
+            ..PilotConfig::default()
+        },
+    );
+    let start = Instant::now();
+    let out = run(&h, &intent("click reply", Phase::EndOfTurn)).await;
+    assert!(matches!(out, StepOutcome::Done { .. }), "{out:?}");
+    assert_eq!(start.elapsed(), ms(50));
+
+    let h = harness(pick("Reply", 0.9, "click"));
+    let start = Instant::now();
+    run(&h, &intent("click reply", Phase::EndOfTurn)).await;
+    assert_eq!(start.elapsed(), ms(180), "the default glide");
+}
+
+#[tokio::test(start_paused = true)]
+async fn speaks_confirm_only_when_enabled() {
+    let h = harness_with(
+        decider(pick("Send", 0.9, "click")),
+        PilotConfig {
+            speak_confirms: true,
+            ..PilotConfig::default()
+        },
+    );
+    run(&h, &intent("send it", Phase::EndOfTurn)).await;
+    assert_eq!(speaks(&h), vec![copy::spoken_confirm("send", Some("it"))]);
+
+    let h = harness(pick("Send", 0.9, "click"));
+    run(&h, &intent("send it", Phase::EndOfTurn)).await;
+    assert!(speaks(&h).is_empty());
+    assert_eq!(confirms(&h).len(), 1, "the countdown itself still runs");
+}
+
+#[tokio::test(start_paused = true)]
+async fn training_log_written_only_when_enabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("training.jsonl");
+    let h = harness_with(
+        decider(pick("Reply", 0.9, "click")),
+        PilotConfig {
+            training_log: Some(path.clone()),
+            ..PilotConfig::default()
+        },
+    );
+    run(&h, &intent("click reply", Phase::EndOfTurn)).await;
+    run(&h, &intent("click reply", Phase::EndOfTurn)).await;
+    let text = std::fs::read_to_string(&path).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "one line per step");
+    let row: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+    assert!(row["t_ns"].as_u64().unwrap() > 0);
+    assert_eq!(row["transcript"], "click reply");
+    let list: Vec<String> = build(&mail(), "click reply", None, 40)
+        .items
+        .into_iter()
+        .map(|c| c.line)
+        .collect();
+    assert_eq!(row["list"], serde_json::json!(list));
+    assert_eq!(row["pick"]["n"], 1);
+    assert!((row["pick"]["conf"].as_f64().unwrap() - 0.9).abs() < 1e-3);
+    assert_eq!(row["action"], "click");
+    assert_eq!(row["outcome"], "done");
+
+    // Off (the default): nothing is appended, and nothing else appears next to the log.
+    let h = harness(pick("Reply", 0.9, "click"));
+    assert_eq!(h.ctx.cfg.training_log, None);
+    run(&h, &intent("click reply", Phase::EndOfTurn)).await;
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn background_unsupported_needs_foreground() {
+    let h = harness(pick("Reply", 0.9, "click"));
+    h.driver.fail_on(
+        "click",
+        DriverError::BackgroundUnsupported("no ax route".into()),
+    );
+    let out = run(&h, &intent("click reply", Phase::EndOfTurn)).await;
+    assert_eq!(out, StepOutcome::NeedsForeground(copy::borrow("Mail")));
+    assert_eq!(
+        clicks(&h.driver).len(),
+        1,
+        "never retried in the foreground"
+    );
+    let bar = bars(&h).last().cloned().unwrap();
+    assert_eq!(bar.text, copy::borrow("Mail"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn not_found_fails() {
+    let h = harness(pick("Reply", 0.9, "click"));
+    h.driver
+        .fail_on("click", DriverError::NotFound("window 1:2".into()));
+    let out = run(&h, &intent("click reply", Phase::EndOfTurn)).await;
+    assert!(matches!(out, StepOutcome::Failed(_)), "{out:?}");
+    assert_eq!(clicks(&h.driver).len(), 1);
+}

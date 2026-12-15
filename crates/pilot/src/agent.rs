@@ -1,0 +1,87 @@
+//! One agent's context: what it drives, decides with and shows on, and how it is stopped,
+//! paused and answered.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use tokio::sync::{Mutex, mpsc};
+use tokio_util::sync::CancellationToken;
+use wingsuit_decide::Router;
+use wingsuit_hands::Driver;
+use wingsuit_trace::Tracer;
+
+use crate::config::PilotConfig;
+use crate::gate::PauseGate;
+use crate::ui::{MarkIds, UiOut};
+
+/// What the user tells a running agent.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AgentInput {
+    /// A numbered choice: "two", or a click on badge 2.
+    Answer(u32),
+    Skip,
+    /// The user pointed at the thing the agent could not find (global screen points).
+    ShowMe {
+        x: f64,
+        y: f64,
+    },
+    Resume,
+    Yes,
+}
+
+/// How many inputs may queue for an agent before senders wait.
+const INBOX: usize = 16;
+
+/// Driver sessions are unique per agent context, so a reused agent name never inherits another
+/// session's element tokens.
+static SESSIONS: AtomicU64 = AtomicU64::new(0);
+
+pub struct AgentCtx {
+    /// "A", "B", …
+    pub name: String,
+    /// The driver session this agent's calls run in.
+    pub session: String,
+    pub driver: Arc<dyn Driver>,
+    pub router: Arc<Router>,
+    pub ui: Arc<dyn UiOut>,
+    pub tracer: Tracer,
+    pub cfg: Arc<PilotConfig>,
+    /// Stop. Cancelling it ends the current step at its next check, never after its commit point.
+    pub cancel: CancellationToken,
+    pub gate: PauseGate,
+    /// Overlay mark ids. Share one counter between agents so ids never collide.
+    pub ids: Arc<MarkIds>,
+    pub inbox: Mutex<mpsc::Receiver<AgentInput>>,
+}
+
+impl AgentCtx {
+    /// A new agent with a fresh cancel token, pause gate, mark-id counter and driver session.
+    /// The fields are public: a controller that shares a gate, ids or a parent token across
+    /// agents sets them after construction. Returns the sender for [`AgentInput`]s.
+    pub fn new(
+        name: impl Into<String>,
+        driver: Arc<dyn Driver>,
+        router: Arc<Router>,
+        ui: Arc<dyn UiOut>,
+        tracer: Tracer,
+        cfg: Arc<PilotConfig>,
+    ) -> (Self, mpsc::Sender<AgentInput>) {
+        let name = name.into();
+        let seq = SESSIONS.fetch_add(1, Ordering::Relaxed) + 1;
+        let (tx, rx) = mpsc::channel(INBOX);
+        let ctx = Self {
+            session: format!("agent-{name}-{seq}"),
+            name,
+            driver,
+            router,
+            ui,
+            tracer,
+            cfg,
+            cancel: CancellationToken::new(),
+            gate: PauseGate::new(),
+            ids: Arc::new(MarkIds::default()),
+            inbox: Mutex::new(rx),
+        };
+        (ctx, tx)
+    }
+}
