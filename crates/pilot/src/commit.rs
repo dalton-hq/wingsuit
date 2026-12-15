@@ -52,8 +52,6 @@ pub enum Verdict {
     Wait,
 }
 
-/// Roles where a click only moves the caret or selection: text field, text area,
-/// search field, tab and row. Accepts `AXTextField` and `text field` spellings.
 /// A role reduced to lowercase letters and digits without its `AX` prefix, so "AXTextField",
 /// "text_field" and "textfield" compare equal. The one place role spellings are normalised.
 fn norm_role(role: &str) -> String {
@@ -76,6 +74,8 @@ pub(crate) fn is_text_role(role: &str) -> bool {
     )
 }
 
+/// Roles where a click only moves the caret or selection: text field, text area,
+/// search field, tab and row. Accepts `AXTextField` and `text field` spellings.
 fn is_selection_role(role: &str) -> bool {
     is_text_role(role) || matches!(norm_role(role).as_str(), "tab" | "row")
 }

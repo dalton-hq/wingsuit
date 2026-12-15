@@ -1977,6 +1977,46 @@ async fn dictation_types_a_glide_after_the_cursor() {
     );
 }
 
+/// Re-review 3: a `type_text` that errors clears the cursor it drew (nothing landed there).
+#[tokio::test(start_paused = true)]
+async fn failed_dictation_clears_its_cursor() {
+    let mut b = brain();
+    b.rules
+        .insert(0, ("write to dana", "Your reply", 0.9, "click"));
+    let h = harness_with(b, PilotConfig::default());
+    partial(&h, 1, "write to Dana").await;
+    partial(&h, 1, "write to Dana").await;
+    until(|| clicks(&h) == vec!["Your reply"]).await;
+    h.driver.fail_on(
+        "type_text",
+        wingsuit_hands::DriverError::Io("the driver went away".into()),
+    );
+    let from = h.ui.log.lock().unwrap().len();
+    fin(&h, 1, "write to Dana that I'm late").await;
+    turn_end(&h).await;
+    idle(&h).await;
+    let log = h.ui.log.lock().unwrap().clone();
+    let (cx, cy) = REPLY_AREA.center();
+    let id = log[from..]
+        .iter()
+        .find_map(|(m, _, _)| match m {
+            CoreMsg::OverlayDraw {
+                id,
+                mark: Mark::GhostCursor { x, y, .. },
+                ..
+            } if *x == cx && *y == cy => Some(*id),
+            _ => None,
+        })
+        .expect("a cursor at the field");
+    assert!(
+        log[from..].iter().any(|(m, _, _)| matches!(
+            m,
+            CoreMsg::OverlayClear { id: Some(c) } if *c == id
+        )),
+        "the cursor at the field is cleared"
+    );
+}
+
 /// Re-review 2: a refused `type_text` clears the cursor it drew (nothing landed there).
 #[tokio::test(start_paused = true)]
 async fn refused_dictation_clears_its_cursor() {
