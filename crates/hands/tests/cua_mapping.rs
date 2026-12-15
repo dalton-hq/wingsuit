@@ -779,6 +779,34 @@ async fn click_point_consumes_the_capture() {
 }
 
 #[tokio::test]
+async fn click_point_consumes_a_cached_capture_png() {
+    // capture_png caches the capture; the first click uses it, and the second
+    // click must not reuse its (now consumed) capture_id.
+    let fake = FakeCua::new(&[]);
+    fake.set(
+        "get_window_state",
+        capture_reply(1312.0, TEXTEDIT_BOUNDS, "cap-png"),
+    );
+    let d = fake.driver();
+    d.capture_png("A", TEXTEDIT).await.unwrap();
+    d.click_point("A", TEXTEDIT, 205.0, 134.0).await.unwrap();
+    assert_eq!(fake.count("get_window_state"), 1);
+    assert_eq!(fake.last_args("click")["capture_id"], "cap-png");
+
+    fake.set(
+        "get_window_state",
+        capture_reply(1312.0, TEXTEDIT_BOUNDS, "cap-next"),
+    );
+    d.click_point("A", TEXTEDIT, 205.0, 134.0).await.unwrap();
+    assert_eq!(
+        fake.count("get_window_state"),
+        2,
+        "the cached capture was consumed"
+    );
+    assert_eq!(fake.last_args("click")["capture_id"], "cap-next");
+}
+
+#[tokio::test]
 async fn click_point_recaptures_when_the_window_moves() {
     let fake = FakeCua::new(&[]);
     fake.set(
