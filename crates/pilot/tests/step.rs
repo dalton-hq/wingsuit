@@ -1414,6 +1414,9 @@ async fn open_words_without_an_app_take_the_window_path() {
         "open the attachment",
         "switch to the inbox",
         "launch the thing",
+        // An app's name inside a longer phrase is not that app.
+        "open the attachment preview",
+        "open notes from yesterday",
     ] {
         let h = harness_on(
             mail_with_tabs(),
@@ -1447,6 +1450,8 @@ async fn open_an_app_by_name_takes_the_app_path() {
         ("launch the Notes app", "Notes"),
         ("switch to safari", "Safari"),
         ("open safri", "Safari"),
+        ("switch to the Notes window", "Notes"),
+        ("open my Safari", "Safari"),
     ] {
         let h = harness_on(
             mail_with_tabs(),

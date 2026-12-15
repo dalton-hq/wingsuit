@@ -530,23 +530,28 @@ fn app_words(intent: &Intent) -> Option<String> {
     }
 }
 
-/// Whether `said` names one of `apps`: the app's words appear whole (any case), or the words
-/// as a whole are at least [`APP_SIMILARITY`] alike to its name ("safri" → Safari).
+/// Whether `said` as a whole names one of `apps`. A leading "the", "my", "a" or "an" and a
+/// trailing "app", "application" or "window" are dropped; what is left must be the app's name
+/// (any case) or at least [`APP_SIMILARITY`] alike to it ("safri" → Safari). An app's name
+/// inside a longer phrase is not that app: "open the attachment preview" stays in the window.
 fn names_an_app(apps: &[String], said: &str) -> bool {
-    let said = words(said);
-    let mut bare = said.clone();
+    let mut bare = words(said);
+    if bare
+        .first()
+        .is_some_and(|w| matches!(w.as_str(), "the" | "my" | "a" | "an"))
+    {
+        bare.remove(0);
+    }
     if bare
         .last()
-        .is_some_and(|w| matches!(w.as_str(), "app" | "application"))
+        .is_some_and(|w| matches!(w.as_str(), "app" | "application" | "window"))
     {
         bare.pop();
     }
     let bare = bare.join(" ");
     apps.iter().any(|app| {
-        let name = words(app);
-        !name.is_empty()
-            && (said.windows(name.len()).any(|w| w == name.as_slice())
-                || similarity(&bare, &name.join(" ")) >= APP_SIMILARITY)
+        let name = words(app).join(" ");
+        !name.is_empty() && (bare == name || similarity(&bare, &name) >= APP_SIMILARITY)
     })
 }
 
