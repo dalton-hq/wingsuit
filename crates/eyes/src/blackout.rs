@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Blackout {
     ids: HashSet<String>,
 }
@@ -29,5 +29,13 @@ impl Blackout {
         ]
         .map(String::from)
         .to_vec()
+    }
+}
+
+/// The default is the built-in list, never an empty one: an empty blackout
+/// would silently allow password managers.
+impl Default for Blackout {
+    fn default() -> Self {
+        Self::new(Self::default_ids())
     }
 }

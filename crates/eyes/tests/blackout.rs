@@ -70,3 +70,12 @@ fn ocr_boxes_become_elements() {
     assert_eq!(els[0].path, "ocr");
     assert_eq!(els[0].value, None);
 }
+
+#[test]
+fn default_blackout_is_the_default_list_not_empty() {
+    let b = wingsuit_eyes::blackout::Blackout::default();
+    for id in wingsuit_eyes::blackout::Blackout::default_ids() {
+        assert!(!b.allows(&id), "{id} must be blocked by Default");
+    }
+    assert!(b.allows("com.apple.mail"));
+}
