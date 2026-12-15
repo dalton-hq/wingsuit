@@ -17,6 +17,10 @@ pub const HEADLESS_ASK: &str = "Open Wingsuit to pick which one.";
 /// An agent's task that is only a stop or resume word: those are the user's to say.
 pub const SAY_IT_YOURSELF: &str = "Say that to Wingsuit yourself.";
 pub const NOTHING_TO_UNDO: &str = "Nothing to undo.";
+/// Composing failed after some words went into a field whose value could not be read: nothing
+/// can put it back, so it is not tried again.
+pub const COMPOSE_PARTIAL: &str =
+    "I couldn't finish writing that. Some text was left in the field.";
 pub const CONSENT: &str = "Use Claude for hard steps? Text and, for deep think, screenshots of the window an agent is working in will be sent.";
 
 fn capitalize(s: &str) -> String {

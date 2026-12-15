@@ -11,6 +11,8 @@
 //!   server-side fallback, so the client falls back itself, to the Plan role's cloud model
 //!   (Opus 5.5 by default) in cloud mode, or to `local_compose` again otherwise. Local-only mode
 //!   never reaches the cloud, retry included. A second failure shows "I couldn't write that."
+//!   A field whose value could not be read cannot be put back: after words went in, there is
+//!   no retry, the bar says text was left, and the undo log records it as irreversible.
 //! - **Stop stops at once.** The stream is dropped and nothing more is typed. The field is left
 //!   as it is: a restore is an action, and nothing acts after Stop. "undo that" can restore it.
 
@@ -141,7 +143,16 @@ pub async fn compose_into(
         before: el.value.clone(),
         bundle_id: snap.info.bundle_id.clone(),
     };
-    compose_with(ctx, &field, instruction, context, ctx.ids.next()).await
+    compose_with(ctx, &field, instruction, context, ctx.ids.next())
+        .await
+        .map_err(|f| f.err)
+}
+
+/// Why composing failed, and what the bar says about it.
+pub(crate) struct ComposeFailed {
+    pub err: LlmError,
+    /// The bar's text ([`COMPOSE_FAILED`], or [`copy::COMPOSE_PARTIAL`]).
+    pub shown: &'static str,
 }
 
 /// How one streamed attempt ended.
@@ -164,9 +175,15 @@ pub(crate) async fn compose_with(
     instruction: &str,
     context: &str,
     cursor: u64,
-) -> Result<usize, LlmError> {
+) -> Result<usize, ComposeFailed> {
+    let failed = |err| ComposeFailed {
+        err,
+        shown: COMPOSE_FAILED,
+    };
     let Some(llm) = ctx.llm.clone() else {
-        return Err(LlmError::Blocked("no language model is set up".into()));
+        return Err(failed(LlmError::Blocked(
+            "no language model is set up".into(),
+        )));
     };
     draw_cursor(ctx, cursor, field);
     let req = LlmRequest {
@@ -203,7 +220,20 @@ pub(crate) async fn compose_with(
         );
         // Stop wins over the restore: nothing acts after Stop.
         if ctx.cancel.is_cancelled() {
-            return Err(err);
+            return Err(failed(err));
+        }
+        // Words went into a field whose value could not be read: nothing can put it back, and
+        // another model's words would only go in after them. Say so, and log it for "undo
+        // that", which can only report it.
+        if typed > 0 && field.before.is_none() {
+            log_undo(ctx, field).await;
+            ctx.ui.send(CoreMsg::OverlayClear { id: Some(cursor) });
+            ctx.ui
+                .send(CoreMsg::Bar(bar_waiting(&ctx.name, copy::COMPOSE_PARTIAL)));
+            return Err(ComposeFailed {
+                err,
+                shown: copy::COMPOSE_PARTIAL,
+            });
         }
         if typed > 0 {
             restore(ctx, field).await;
@@ -216,7 +246,7 @@ pub(crate) async fn compose_with(
     ctx.ui.send(CoreMsg::OverlayClear { id: Some(cursor) });
     ctx.ui
         .send(CoreMsg::Bar(bar_waiting(&ctx.name, COMPOSE_FAILED)));
-    Err(last)
+    Err(failed(last))
 }
 
 /// The one retry: the Plan role's cloud model in cloud mode, else `local_compose` again.

@@ -58,7 +58,7 @@ use wingsuit_trace::names;
 
 use crate::agent::{AgentCtx, AgentInput};
 use crate::commit::{self, ActionClass, Phase, Verdict};
-use crate::compose::{self, COMPOSE_FAILED, Field};
+use crate::compose::{self, Field};
 use crate::confirm::{ConfirmOutcome, countdown};
 use crate::copy;
 use crate::fallback::{self, DeepAnswer, LLM_PICK_CONF, LLM_PICK_MIN};
@@ -810,7 +810,7 @@ async fn attempt(
                     changed: typed > 0,
                 },
                 Err(_) if ctx.cancel.is_cancelled() => cancelled(ctx, &[cursor]),
-                Err(_) => StepOutcome::Failed(COMPOSE_FAILED.to_string()),
+                Err(f) => StepOutcome::Failed(f.shown.to_string()),
             };
         }
 
