@@ -2,30 +2,15 @@
 //!
 //! Fixtures and tolerances come from `docs/reference/ears-models.md` §4 and §6.
 
-use std::path::{Path, PathBuf};
-
 use wingsuit_ears::mel::{MelExtractor, prepare_turn_audio};
 use wingsuit_ears::pcm::i16_to_f32;
+
+mod common;
+use common::{fixtures, read_wav};
 
 const N_MELS: usize = 80;
 const N_FRAMES: usize = 800;
 const WINDOW_SAMPLES: usize = 128_000;
-
-fn fixtures() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
-}
-
-fn read_wav(name: &str) -> Vec<f32> {
-    let mut reader = hound::WavReader::open(fixtures().join(name)).expect("open wav");
-    let spec = reader.spec();
-    assert_eq!(spec.sample_rate, 16_000);
-    assert_eq!(spec.channels, 1);
-    let pcm: Vec<i16> = reader
-        .samples::<i16>()
-        .collect::<Result<_, _>>()
-        .expect("read samples");
-    i16_to_f32(&pcm)
-}
 
 fn golden_json() -> serde_json::Value {
     let text = std::fs::read_to_string(fixtures().join("smart_turn_features.json")).unwrap();

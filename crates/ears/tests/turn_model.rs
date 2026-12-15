@@ -3,26 +3,15 @@
 //! The model tests read the Smart Turn ONNX files from the models cache and skip
 //! with a printed note when a file (or the ONNX Runtime dylib) is missing.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Instant;
 
 use wingsuit_ears::mel::{MelExtractor, prepare_turn_audio};
 use wingsuit_ears::models;
-use wingsuit_ears::pcm::i16_to_f32;
 use wingsuit_ears::{ScriptedTurn, SmartTurn, TurnModel};
 
-fn fixtures() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
-}
-
-fn read_wav(name: &str) -> Vec<f32> {
-    let mut reader = hound::WavReader::open(fixtures().join(name)).expect("open wav");
-    let pcm: Vec<i16> = reader
-        .samples::<i16>()
-        .collect::<Result<_, _>>()
-        .expect("read samples");
-    i16_to_f32(&pcm)
-}
+mod common;
+use common::{fixtures, read_wav};
 
 fn golden() -> serde_json::Value {
     let text = std::fs::read_to_string(fixtures().join("smart_turn_probs.json")).unwrap();
@@ -45,22 +34,7 @@ fn golden_features() -> Vec<f32> {
 
 /// Loads Smart Turn from `path`, or returns `None` after printing why the test is skipped.
 fn load(path: PathBuf) -> Option<SmartTurn> {
-    if !path.exists() {
-        eprintln!(
-            "skipping: {} not found (run scripts/fetch-models.sh, --fp32 for the fp32 file)",
-            path.display()
-        );
-        return None;
-    }
-    let dylib = models::ort_dylib_path();
-    if !dylib.exists() {
-        eprintln!(
-            "skipping: ONNX Runtime not found at {} (set ORT_DYLIB_PATH)",
-            dylib.display()
-        );
-        return None;
-    }
-    Some(SmartTurn::load(&path).expect("load smart turn"))
+    common::models_available(&path).then(|| SmartTurn::load(&path).expect("load smart turn"))
 }
 
 #[test]

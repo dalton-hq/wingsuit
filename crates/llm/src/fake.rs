@@ -1,6 +1,7 @@
 //! A scripted `LlmClient` for hermetic tests of everything that calls an LLM.
 
-use crate::{LlmClient, LlmError, LlmEvent, LlmRequest, LlmResponse, StopReason};
+use crate::types::refusal_to_error;
+use crate::{LlmClient, LlmError, LlmEvent, LlmRequest, LlmResponse};
 use async_trait::async_trait;
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -65,12 +66,5 @@ impl LlmClient for FakeLlm {
 
     fn provider(&self) -> &'static str {
         "fake"
-    }
-}
-
-fn refusal_to_error(res: LlmResponse) -> Result<LlmResponse, LlmError> {
-    match res.stop {
-        StopReason::Refusal(why) => Err(LlmError::Refused(why)),
-        _ => Ok(res),
     }
 }

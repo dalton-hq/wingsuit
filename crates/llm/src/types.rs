@@ -94,6 +94,16 @@ pub trait LlmClient: Send + Sync {
     fn provider(&self) -> &'static str;
 }
 
+/// The one place that decides "a refusal is an error". A refusal stop becomes
+/// `Err(LlmError::Refused)`; any text that streamed before it must be discarded by the caller.
+/// Every client (and the fake, which mirrors them) maps its final response through this.
+pub(crate) fn refusal_to_error(res: LlmResponse) -> Result<LlmResponse, LlmError> {
+    match res.stop {
+        StopReason::Refusal(why) => Err(LlmError::Refused(why)),
+        _ => Ok(res),
+    }
+}
+
 /// Standard base64 with padding. The workspace has no base64 crate and the encoder is tiny.
 pub(crate) fn base64_encode(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

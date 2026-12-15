@@ -1,11 +1,15 @@
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use std::time::Duration;
 use tokio::sync::mpsc;
 use url::Url;
+use wingsuit_llm::http::Timeouts;
 use wingsuit_llm::ollama::OllamaClient;
 use wingsuit_llm::{LlmClient, LlmError, LlmEvent, LlmMessage, LlmRequest, Part, Role, StopReason};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
+
+mod common;
 
 const QWEN: &str = "qwen3.5:9b";
 const HOLO: &str = "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M";
@@ -324,8 +328,16 @@ async fn local_only_by_default_refuses_before_network() {
     ));
     assert_eq!(server.received_requests().await.unwrap().len(), 0);
 
-    let c = OllamaClient::new(base, None).with_local_only(false);
-    c.complete(QWEN, &req()).await.unwrap();
+    // Control: the same URL does reach the mock when nothing blocks it, so the 0 above is the
+    // policy's doing. (There is no opt-out on the client; use a plain HTTP client.)
+    let status = reqwest::Client::new()
+        .post(format!("{base}api/chat"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert!(status.is_success());
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }
 
@@ -363,4 +375,99 @@ async fn invalid_requests_are_rejected_before_the_network() {
         Err(LlmError::Parse(_))
     ));
     assert_eq!(server.received_requests().await.unwrap().len(), 0);
+}
+
+async fn bodies(server: &MockServer) -> Vec<Value> {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn switching_models_unloads_the_previous_one_first() {
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        200,
+        fixture("chat-nonstream-qwen3.5-9b-nothink-cold.json"),
+        "application/json",
+    )
+    .await;
+    let c = client(&server);
+    c.complete(QWEN, &req()).await.unwrap();
+    c.complete(HOLO, &req()).await.unwrap();
+
+    let b = bodies(&server).await;
+    assert_eq!(b.len(), 3, "{b:#?}");
+    assert_eq!(b[0]["model"], QWEN);
+    assert!(!b[0]["messages"].as_array().unwrap().is_empty());
+    // The unload for qwen arrives before Holo's chat request.
+    assert_eq!(b[1]["model"], QWEN);
+    assert_eq!(b[1]["messages"], json!([]));
+    assert_eq!(b[1]["keep_alive"], json!(0));
+    assert_eq!(b[2]["model"], HOLO);
+    assert!(!b[2]["messages"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn streaming_switch_unloads_too_and_same_model_does_not() {
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        200,
+        fixture("chat-stream-qwen3.5-9b-nothink-warm.ndjson"),
+        "application/x-ndjson",
+    )
+    .await;
+    let c = client(&server);
+    let (tx, _rx) = mpsc::channel(64);
+    c.stream(QWEN, &req(), tx).await.unwrap();
+    let (tx, _rx) = mpsc::channel(64);
+    c.stream(QWEN, &req(), tx).await.unwrap();
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+
+    let (tx, _rx) = mpsc::channel(64);
+    c.stream(HOLO, &req(), tx).await.unwrap();
+    let b = bodies(&server).await;
+    assert_eq!(b.len(), 4, "{b:#?}");
+    assert_eq!(b[2]["model"], QWEN);
+    assert_eq!(b[2]["keep_alive"], json!(0));
+    assert_eq!(b[3]["model"], HOLO);
+}
+
+#[tokio::test]
+async fn invalid_request_does_not_unload_anything() {
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        200,
+        fixture("chat-nonstream-qwen3.5-9b-nothink-cold.json"),
+        "application/json",
+    )
+    .await;
+    let c = client(&server);
+    c.complete(QWEN, &req()).await.unwrap();
+    let mut bad = req();
+    bad.messages.clear();
+    assert!(c.complete(HOLO, &bad).await.is_err());
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn stalled_error_body_cannot_hang_stream() {
+    let base = common::stalled_body_server(503, Duration::from_secs(30)).await;
+    let c = OllamaClient::new(base, None).with_timeouts(Timeouts {
+        connect: Duration::from_secs(5),
+        idle: Duration::from_millis(300),
+        total: Duration::from_secs(5),
+    });
+    let (tx, _rx) = mpsc::channel(4);
+    let res = tokio::time::timeout(Duration::from_secs(5), c.stream(QWEN, &req(), tx))
+        .await
+        .expect("stream() must not wait for a stalled error body");
+    assert!(matches!(res, Err(LlmError::Status(503, _))), "{res:?}");
 }
