@@ -703,6 +703,11 @@ impl CuaMcpDriver {
     async fn forget(&self, session: Option<&str>, client: &Arc<McpClient>) {
         match session {
             Some(label) => {
+                // Captures belong to the dropped connection; their ids are gone too.
+                self.captures
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|(s, _), _| s != label);
                 let mut map = self.sessions.lock().await;
                 if map.get(label).is_some_and(|c| Arc::ptr_eq(c, client)) {
                     map.remove(label);
@@ -941,24 +946,33 @@ impl Driver for CuaMcpDriver {
         // cua-driver takes pixels of a window capture: origin at the window's
         // top-left, in that capture's own scale. The scale is per capture
         // (the window's display, the image size), never the main display's.
-        // Reuse this window's last capture while its bounds are unchanged;
-        // otherwise take a fresh one, and name it in the click so the driver
-        // maps the point against the same image.
+        // Use this window's last capture if its bounds are unchanged; otherwise
+        // take a fresh one, and name it in the click so the driver maps the
+        // point against the same image. A click consumes its capture_id
+        // atomically (click schema), so the capture is taken out of the cache:
+        // it serves exactly one click.
         let window = self.window_on(session, win).await?;
         let known = self
             .captures
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&(session.to_string(), win))
-            .filter(|c| c.bounds == window.frame)
-            .cloned();
+            .remove(&(session.to_string(), win))
+            .filter(|c| c.bounds == window.frame);
         let capture = match known {
             Some(c) => c,
-            None => self.take_capture(session, win).await?.1.ok_or_else(|| {
-                DriverError::Protocol(
-                    "capture without capture_id, screenshot_width or window_bounds".into(),
-                )
-            })?,
+            None => {
+                let fresh = self.take_capture(session, win).await?.1;
+                // take_capture caches it; this click consumes it.
+                self.captures
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&(session.to_string(), win));
+                fresh.ok_or_else(|| {
+                    DriverError::Protocol(
+                        "capture without capture_id, screenshot_width or window_bounds".into(),
+                    )
+                })?
+            }
         };
         self.act(
             session,

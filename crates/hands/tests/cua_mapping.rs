@@ -748,7 +748,9 @@ async fn click_point_scale_is_per_window() {
 }
 
 #[tokio::test]
-async fn click_point_reuses_the_capture_until_the_window_moves() {
+async fn click_point_consumes_the_capture() {
+    // A click consumes its capture_id atomically (the click schema), so a
+    // capture serves exactly one click and the next click captures again.
     let fake = FakeCua::new(&[]);
     fake.set(
         "get_window_state",
@@ -757,18 +759,35 @@ async fn click_point_reuses_the_capture_until_the_window_moves() {
     let d = fake.driver();
 
     d.click_point("A", TEXTEDIT, 205.0, 134.0).await.unwrap();
+    assert_eq!(fake.count("get_window_state"), 1);
+    fake.set(
+        "get_window_state",
+        capture_reply(1312.0, TEXTEDIT_BOUNDS, "cap-1b"),
+    );
     d.click_point("A", TEXTEDIT, 215.0, 144.0).await.unwrap();
     assert_eq!(
         fake.count("get_window_state"),
-        1,
-        "one capture serves both clicks"
+        2,
+        "the first click used up its capture"
     );
-    assert_eq!(fake.last_args("click")["capture_id"], "cap-1");
+    assert_eq!(fake.last_args("click")["capture_id"], "cap-1b");
     assert_close(&fake.last_args("click")["x"], 40.0);
 
     // Another session has its own captures.
     d.click_point("B", TEXTEDIT, 205.0, 134.0).await.unwrap();
-    assert_eq!(fake.count("get_window_state"), 2);
+    assert_eq!(fake.count("get_window_state"), 3);
+}
+
+#[tokio::test]
+async fn click_point_recaptures_when_the_window_moves() {
+    let fake = FakeCua::new(&[]);
+    fake.set(
+        "get_window_state",
+        capture_reply(1312.0, TEXTEDIT_BOUNDS, "cap-1"),
+    );
+    let d = fake.driver();
+    d.capture_png("A", TEXTEDIT).await.unwrap();
+    assert_eq!(fake.count("get_window_state"), 1);
 
     // The window moved and was resized: its bounds changed, so click_point
     // captures again and converts against the new image (now 1x).
@@ -778,18 +797,17 @@ async fn click_point_reuses_the_capture_until_the_window_moves() {
     d.click_point("A", TEXTEDIT, 310.0, 230.0).await.unwrap();
     assert_eq!(
         fake.count("get_window_state"),
-        3,
+        2,
         "a changed bound re-captures"
     );
     let click = fake.last_args("click");
     assert_eq!(click["capture_id"], "cap-2");
     assert_close(&click["x"], 10.0);
     assert_close(&click["y"], 30.0);
-    // ...and the new capture is reused from then on.
-    d.click_point("A", TEXTEDIT, 320.0, 240.0).await.unwrap();
-    assert_eq!(fake.count("get_window_state"), 3);
 
     // Ending the session forgets its captures.
+    d.capture_png("A", TEXTEDIT).await.unwrap();
+    assert_eq!(fake.count("get_window_state"), 3);
     d.end_session("A").await.unwrap();
     d.click_point("A", TEXTEDIT, 320.0, 240.0).await.unwrap();
     assert_eq!(fake.count("get_window_state"), 4);
