@@ -12,7 +12,7 @@ use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use wingsuit_core::link::{Inbound, ShellLink};
-use wingsuit_core::server::{ServerError, core_running, serve};
+use wingsuit_core::server::{ServerError, core_running, serve, serve_within};
 use wingsuit_core::testing::FakeShell;
 use wingsuit_pilot::ui::UiOut;
 use wingsuit_proto::frame::{AudioChunk, Frame, FrameDecoder};
@@ -217,7 +217,9 @@ async fn second_core_refused() {
     let (link, mut rx, _server) = serve(&path).await.unwrap();
     let mut shell = connected_shell(&path, &mut rx).await;
 
-    let err = serve(&path).await.expect_err("a second core is refused");
+    let err = serve_within(&path, Duration::ZERO)
+        .await
+        .expect_err("a second core is refused");
     assert!(matches!(err, ServerError::AlreadyRunning), "{err:?}");
 
     // The second core's probe neither replaced nor disconnected the first core's shell.
@@ -458,14 +460,39 @@ async fn held_lock_refuses_without_touching_the_socket() {
     drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
     let _lock = hold_lock(&dir);
 
-    let err = serve(&path).await.expect_err("lock is held elsewhere");
+    let start = Instant::now();
+    let err = serve_within(&path, Duration::from_millis(300))
+        .await
+        .expect_err("lock is held elsewhere");
     assert!(matches!(err, ServerError::AlreadyRunning), "{err:?}");
+    assert!(
+        start.elapsed() >= Duration::from_millis(300),
+        "it waited out the grace before giving up"
+    );
     assert!(
         std::fs::symlink_metadata(&path)
             .unwrap()
             .file_type()
             .is_socket()
     );
+}
+
+/// An app relaunch: the old copy's core still holds the lock while it shuts down. The new core
+/// waits for it within the grace instead of giving up (and exiting 3) at once.
+#[tokio::test]
+async fn a_lock_freed_within_the_grace_is_taken() {
+    let dir = short_dir();
+    let path = sock(&dir);
+    let lock = hold_lock(&dir);
+    let start = Instant::now();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(400));
+        drop(lock);
+    });
+    let (_link, _rx, _task) = serve_within(&path, Duration::from_secs(3))
+        .await
+        .expect("the old core let go within the grace");
+    assert!(start.elapsed() >= Duration::from_millis(400));
 }
 
 #[tokio::test]
@@ -488,11 +515,11 @@ async fn concurrent_servers_exactly_one_binds() {
         drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
         let a = tokio::spawn({
             let p = path.clone();
-            async move { serve(&p).await }
+            async move { serve_within(&p, Duration::ZERO).await }
         });
         let b = tokio::spawn({
             let p = path.clone();
-            async move { serve(&p).await }
+            async move { serve_within(&p, Duration::ZERO).await }
         });
         let (a, b) = (
             timeout(T, a).await.unwrap().unwrap(),

@@ -78,12 +78,44 @@ pub const LOCK_FILE: &str = "core.lock";
 pub async fn serve(
     path: &Path,
 ) -> Result<(ShellLink, mpsc::Receiver<Inbound>, JoinHandle<()>), ServerError> {
+    serve_within(path, TAKEOVER_GRACE).await
+}
+
+/// How long a starting core keeps trying for a socket another core still holds. An app relaunch
+/// starts the new copy's core while the old copy's core may still be shutting down; giving up at
+/// once would exit [`ALREADY_RUNNING_EXIT`], which the launcher takes as final.
+pub const TAKEOVER_GRACE: Duration = Duration::from_secs(3);
+
+/// How often a waiting core tries again within the grace.
+const TAKEOVER_RETRY: Duration = Duration::from_millis(100);
+
+/// [`serve`], trying for at most `grace` while another core holds the lock or answers on the
+/// socket. `Duration::ZERO` gives up at once.
+pub async fn serve_within(
+    path: &Path,
+    grace: Duration,
+) -> Result<(ShellLink, mpsc::Receiver<Inbound>, JoinHandle<()>), ServerError> {
     let len = path.as_os_str().len();
     if len >= SUN_PATH_MAX {
         return Err(ServerError::PathTooLong { len });
     }
-    let lock = take_lock(path)?;
-    clear_stale(path).await?;
+    let deadline = tokio::time::Instant::now() + grace;
+    let lock = loop {
+        match take_lock(path) {
+            Err(ServerError::AlreadyRunning) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(TAKEOVER_RETRY).await;
+            }
+            taken => break taken?,
+        }
+    };
+    loop {
+        match clear_stale(path).await {
+            Err(ServerError::AlreadyRunning) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(TAKEOVER_RETRY).await;
+            }
+            cleared => break cleared?,
+        }
+    }
     let listener = match UnixListener::bind(path) {
         Ok(l) => l,
         Err(e) if e.kind() == io::ErrorKind::AddrInUse => return Err(ServerError::AlreadyRunning),
