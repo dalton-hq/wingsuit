@@ -8,7 +8,6 @@
 //!
 //! A check with `ok` true and a `fix` is a **warning**: worth knowing, not a failure.
 
-use std::ffi::OsStr;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -19,6 +18,7 @@ use url::Url;
 use wingsuit_decide::{DecideError, HttpDecider};
 use wingsuit_ears::models::{
     model_dir, ort_dylib_path, silero_path, smart_turn_path, voxtral_binary_in, voxtral_model_in,
+    voxtral_model_missing,
 };
 use wingsuit_hands::cua::{CuaMcpDriver, PINNED_VERSION, find_binary};
 use wingsuit_llm::credentials::Credential;
@@ -217,10 +217,7 @@ pub async fn run_with(cfg: &Config, creds: &CredentialChoice) -> DoctorReport {
     checks.push(onnx_check());
     checks.push(speech_models_check());
     if cfg.models.stt == SttEngine::Voxtral {
-        checks.push(voxtral_check_in(
-            &model_dir(),
-            std::env::var_os("PATH").as_deref(),
-        ));
+        checks.push(voxtral_check_in(&model_dir()));
     }
     checks.push(bounded("anthropic", anthropic(cfg, creds)).await);
     checks.push(app_check());
@@ -591,18 +588,23 @@ fn speech_models_check() -> Check {
     }
 }
 
-/// Voxtral Realtime, when it is the engine: `voxtral.c` (in the models cache, else on
-/// `path_var`) and the model directory under `models`. Missing, it warns: speech falls back to
-/// Apple's transcriber, so it never blocks setup.
-pub fn voxtral_check_in(models: &Path, path_var: Option<&OsStr>) -> Check {
+/// Voxtral Realtime, when it is the engine: `voxtral.c` and every model file in the models
+/// cache `models` (the same check the runtime and the RAM defaults make). Missing, it warns:
+/// speech falls back to Apple's transcriber, so it never blocks setup.
+pub fn voxtral_check_in(models: &Path) -> Check {
     let model = voxtral_model_in(models);
-    let binary = voxtral_binary_in(models, path_var);
+    let binary = voxtral_binary_in(models);
+    let files = voxtral_model_missing(&model);
     let mut missing = Vec::new();
     if binary.is_none() {
         missing.push("voxtral.c".to_string());
     }
-    if !model.is_dir() {
-        missing.push(format!("the model at {}", model.display()));
+    if !files.is_empty() {
+        missing.push(format!(
+            "the model files {} in {}",
+            files.join(", "),
+            model.display()
+        ));
     }
     match binary {
         Some(bin) if missing.is_empty() => Check::pass(

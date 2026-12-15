@@ -29,7 +29,7 @@
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use wingsuit_ears::models::{voxtral_binary, voxtral_model};
+use wingsuit_ears::models::{voxtral_binary, voxtral_model, voxtral_model_missing};
 use wingsuit_ears::voxtral::{VoxtralOpts, VoxtralStt};
 use wingsuit_ears::{EarEvent, Stt, SttEvent};
 use wingsuit_proto::clock::now_ns;
@@ -225,12 +225,15 @@ impl EarsStt {
     }
 }
 
-/// Voxtral from the models cache: the model directory and the binary must be there.
+/// Voxtral from the models cache: the binary and every model file must be there (the check
+/// the doctor and the RAM defaults make).
 fn start_voxtral(opts: VoxtralOpts) -> Result<Box<dyn Stt>, String> {
     let model = voxtral_model();
-    if !model.is_dir() {
+    let missing = voxtral_model_missing(&model);
+    if !missing.is_empty() {
         return Err(format!(
-            "the Voxtral model is missing at {} (run scripts/fetch-voxtral.sh)",
+            "the Voxtral model is missing {} at {} (run scripts/fetch-voxtral.sh)",
+            missing.join(", "),
             model.display()
         ));
     }

@@ -751,37 +751,59 @@ fn voxtral_paths_live_in_the_models_dir() {
         models::voxtral_model_in(models),
         models.join("voxtral").join("model")
     );
-    // Nothing installed, and nothing on PATH: no binary.
-    let empty = tempfile::tempdir().unwrap();
-    assert_eq!(
-        models::voxtral_binary_in(models, Some(empty.path().as_os_str())),
-        None
-    );
-    // One on PATH is found...
-    let on_path = fake_voxtral(empty.path(), "");
-    assert_eq!(
-        models::voxtral_binary_in(models, Some(empty.path().as_os_str())),
-        Some(on_path)
-    );
-    // ...but the one in the models dir comes first.
+    // Nothing installed: no binary.
+    assert_eq!(models::voxtral_binary_in(models), None);
+    // Only the one in the models dir counts (any `voxtral` on PATH could be anything).
     std::fs::create_dir_all(models.join("voxtral")).unwrap();
     let ours = fake_voxtral(&models.join("voxtral"), "");
-    assert_eq!(
-        models::voxtral_binary_in(models, Some(empty.path().as_os_str())),
-        Some(ours)
-    );
+    assert_eq!(models::voxtral_binary_in(models), Some(ours));
     // A file that is not executable is not a binary.
     let plain = tempfile::tempdir().unwrap();
-    std::fs::write(plain.path().join("voxtral"), "").unwrap();
-    assert_eq!(
-        models::voxtral_binary_in(plain.path(), Some(plain.path().as_os_str())),
-        None
-    );
+    std::fs::create_dir_all(plain.path().join("voxtral")).unwrap();
+    std::fs::write(plain.path().join("voxtral").join("voxtral"), "").unwrap();
+    assert_eq!(models::voxtral_binary_in(plain.path()), None);
     // The defaults resolve against the models dir the ONNX models use.
     assert_eq!(
         models::voxtral_model(),
         models::voxtral_model_in(&models::model_dir())
     );
+}
+
+#[test]
+fn voxtral_is_installed_only_with_the_binary_and_every_model_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let models = dir.path();
+    assert!(!models::voxtral_installed_in(models));
+    // The fetch script makes the model dir first: an empty one is not a model.
+    let model = models::voxtral_model_in(models);
+    std::fs::create_dir_all(&model).unwrap();
+    fake_voxtral(&models.join("voxtral"), "");
+    assert!(!models::voxtral_installed_in(models));
+    assert_eq!(
+        models::voxtral_model_missing(&model),
+        ["consolidated.safetensors", "params.json", "tekken.json"]
+    );
+    for f in ["params.json", "tekken.json"] {
+        std::fs::write(model.join(f), "{}").unwrap();
+    }
+    assert!(
+        !models::voxtral_installed_in(models),
+        "the weights are missing"
+    );
+    assert_eq!(
+        models::voxtral_model_missing(&model),
+        ["consolidated.safetensors"]
+    );
+    std::fs::write(model.join("consolidated.safetensors"), "w").unwrap();
+    assert!(models::voxtral_installed_in(models));
+    assert!(models::voxtral_model_missing(&model).is_empty());
+    // An empty file is a download that never finished.
+    std::fs::write(model.join("tekken.json"), "").unwrap();
+    assert!(!models::voxtral_installed_in(models));
+    std::fs::write(model.join("tekken.json"), "{}").unwrap();
+    // And the binary must be there too.
+    std::fs::remove_file(models.join("voxtral").join("voxtral")).unwrap();
+    assert!(!models::voxtral_installed_in(models));
 }
 
 // ---------------------------------------------------------------- live

@@ -173,6 +173,9 @@ impl Env {
         use std::os::unix::fs::PermissionsExt;
         let dir = self.voxtral_dir();
         std::fs::create_dir_all(dir.join("model")).unwrap();
+        for f in ["consolidated.safetensors", "params.json", "tekken.json"] {
+            std::fs::write(dir.join("model").join(f), "x").unwrap();
+        }
         let bin = dir.join("voxtral");
         let script = format!(
             "#!/bin/sh\necho start >> '{starts}'\necho $$ > '{pid}'\n{body}\ncat > /dev/null\n",
@@ -566,6 +569,23 @@ async fn missing_voxtral_falls_back_to_apple_with_a_trace_mark() {
     let sink = r.sink.clone();
     assert!(until(move || !spans_named(&sink, "stt.partial").is_empty()).await);
     assert_eq!(engines(&shell), [SttEngine::Apple]);
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_model_dir_missing_a_file_is_not_installed() {
+    let env = env().await;
+    // The build worked, one download did not.
+    env.install_voxtral("");
+    std::fs::remove_file(env.voxtral_dir().join("model/tekken.json")).unwrap();
+    let r = rig(&env.socket(), 0);
+    let rt = Runtime::start(voxtral_config(), r.opts).await.unwrap();
+    let sink = r.sink.clone();
+    assert!(until(move || !spans_named(&sink, "stt.fallback").is_empty()).await);
+    let mark = spans_named(&r.sink, "stt.fallback").remove(0);
+    let reason = mark.attrs["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("tekken.json"), "{reason}");
+    assert_eq!(env.starts(), 0, "never spawned");
     rt.shutdown().await;
 }
 

@@ -1,6 +1,5 @@
 //! Model file locations and the process-wide ONNX Runtime environment.
 
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -49,25 +48,38 @@ pub fn smart_turn_fp32_path() -> PathBuf {
 
 /// Voxtral Realtime's directory in the models cache (`scripts/fetch-voxtral.sh`).
 pub const VOXTRAL_DIR: &str = "voxtral";
-/// The `voxtral.c` binary's name, in [`VOXTRAL_DIR`] or on `PATH`.
+/// The `voxtral.c` binary's name in [`VOXTRAL_DIR`].
 pub const VOXTRAL_BINARY: &str = "voxtral";
+/// The files a complete Voxtral model directory holds (what the fetch script downloads).
+pub const VOXTRAL_MODEL_FILES: [&str; 3] =
+    ["consolidated.safetensors", "params.json", "tekken.json"];
 
 /// The Voxtral Realtime model directory under the models cache `models`: `voxtral/model`.
 pub fn voxtral_model_in(models: &Path) -> PathBuf {
     models.join(VOXTRAL_DIR).join("model")
 }
 
-/// The `voxtral.c` binary: `voxtral/voxtral` under `models` first, then `voxtral` in the
-/// directories of `path_var` (a `PATH` value). Only an executable file counts.
-pub fn voxtral_binary_in(models: &Path, path_var: Option<&OsStr>) -> Option<PathBuf> {
+/// The `voxtral.c` binary: `voxtral/voxtral` under `models`, if it is an executable file.
+/// Nothing on `PATH` counts: any program called `voxtral` could be there.
+pub fn voxtral_binary_in(models: &Path) -> Option<PathBuf> {
     let ours = models.join(VOXTRAL_DIR).join(VOXTRAL_BINARY);
-    if is_executable(&ours) {
-        return Some(ours);
-    }
-    std::env::split_paths(path_var?)
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .map(|dir| dir.join(VOXTRAL_BINARY))
-        .find(|p| is_executable(p))
+    is_executable(&ours).then_some(ours)
+}
+
+/// The [`VOXTRAL_MODEL_FILES`] missing (or empty: a download that never finished) from the
+/// model directory `model`.
+pub fn voxtral_model_missing(model: &Path) -> Vec<&'static str> {
+    VOXTRAL_MODEL_FILES
+        .into_iter()
+        .filter(|f| !std::fs::metadata(model.join(f)).is_ok_and(|m| m.is_file() && m.len() > 0))
+        .collect()
+}
+
+/// Voxtral can run from the models cache `models`: the binary and every model file are there.
+/// The runtime, the doctor and the RAM-aware defaults all ask this.
+pub fn voxtral_installed_in(models: &Path) -> bool {
+    voxtral_binary_in(models).is_some()
+        && voxtral_model_missing(&voxtral_model_in(models)).is_empty()
 }
 
 /// [`voxtral_model_in`] the models cache ([`model_dir`]).
@@ -75,9 +87,14 @@ pub fn voxtral_model() -> PathBuf {
     voxtral_model_in(&model_dir())
 }
 
-/// [`voxtral_binary_in`] the models cache, then this process's `PATH`.
+/// [`voxtral_binary_in`] the models cache.
 pub fn voxtral_binary() -> Option<PathBuf> {
-    voxtral_binary_in(&model_dir(), std::env::var_os("PATH").as_deref())
+    voxtral_binary_in(&model_dir())
+}
+
+/// [`voxtral_installed_in`] the models cache.
+pub fn voxtral_installed() -> bool {
+    voxtral_installed_in(&model_dir())
 }
 
 fn is_executable(path: &Path) -> bool {
