@@ -717,6 +717,7 @@ struct CommitField: View {
                 TextField(placeholder, text: Binding(get: { draft ?? text }, set: { draft = $0 }))
                     .textFieldStyle(.plain)
                     .font(font)
+                    .foregroundStyle(Theme.ink)
                     .focused($focused)
                     .onSubmit(commit)
                     .onChange(of: focused) { _, now in if !now { commit() } }
@@ -859,6 +860,7 @@ struct LongTextField: View {
                 } else {
                     TextEditor(text: Binding(get: { draft ?? text }, set: { draft = $0 }))
                         .font(.system(size: 14))
+                        .foregroundStyle(Theme.ink)
                         .scrollContentBackground(.hidden)
                 }
             }

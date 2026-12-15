@@ -13,6 +13,7 @@ final class SettingsWindow: NSWindow {
                    styleMask: [.titled, .closable, .miniaturizable, .resizable],
                    backing: .buffered, defer: true)
         title = "Wingsuit settings"
+        appearance = Theme.appearance
         isReleasedWhenClosed = false
         minSize = NSSize(width: 760, height: 520)
         contentView = NSHostingView(rootView: SettingsView(model: model, pickApp: AppPicker.pick))

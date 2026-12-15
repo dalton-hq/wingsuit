@@ -51,6 +51,7 @@ final class BarWindow: NSPanel {
         super.init(contentRect: NSRect(x: 0, y: 0, width: 60, height: 60),
                    styleMask: [.borderless, .nonactivatingPanel],
                    backing: .buffered, defer: false)
+        appearance = Theme.appearance
         isFloatingPanel = true
         level = .statusBar
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]

@@ -52,6 +52,7 @@ final class SetupWindow: NSWindow, NSWindowDelegate {
         self.model = SetupModel(state: SetupState(completed: store.completed))
         super.init(contentRect: NSRect(origin: .zero, size: SetupView.size),
                    styleMask: [.titled, .closable], backing: .buffered, defer: true)
+        appearance = Theme.appearance
         title = SetupCopy.windowTitle
         isReleasedWhenClosed = false
         delegate = self

@@ -363,6 +363,7 @@ final class OverlayWindow: NSWindow {
 
     init(screen: NSScreen, model: OverlayModel, primaryHeight: CGFloat) {
         super.init(contentRect: screen.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        appearance = Theme.appearance
         setFrame(screen.frame, display: false)
         isOpaque = false
         backgroundColor = .clear
@@ -383,6 +384,7 @@ final class OverlayWindow: NSWindow {
 final class MarkPanel: NSPanel {
     init<V: View>(frame: CGRect, content: V) {
         super.init(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        appearance = Theme.appearance
         isFloatingPanel = true
         level = NSWindow.Level(rawValue: OverlayWindow.overlayLevel.rawValue + 1)
         collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]

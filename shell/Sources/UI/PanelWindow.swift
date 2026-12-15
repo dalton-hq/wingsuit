@@ -59,6 +59,7 @@ final class PanelWindow: NSPanel {
         self.send = send
         super.init(contentRect: NSRect(x: 0, y: 0, width: PanelView.width, height: 400),
                    styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
+        appearance = Theme.appearance
         isFloatingPanel = true
         level = .statusBar
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]

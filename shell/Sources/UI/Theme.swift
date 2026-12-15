@@ -60,6 +60,12 @@ enum Theme {
     /// Drop shadow under floating pills and cards.
     static let shadow = Color.black.opacity(0.10)
 
+    // MARK: Appearance
+
+    /// Every window draws this light palette, so every window is light whatever the Mac's mode.
+    /// In dark mode a text field would otherwise draw white text on its white fill.
+    static let appearance = NSAppearance(named: .aqua)!
+
     // MARK: Metrics
 
     static let barHeight: CGFloat = 36

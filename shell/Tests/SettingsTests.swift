@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 
@@ -55,6 +56,14 @@ private func samplePanel() -> PanelState {
 
 func settingsTests() {
     // MARK: Settings
+
+    test("the light-drawn windows stay light when the Mac is in dark mode") {
+        // Text fields take their text color from the window's appearance. In dark mode that is
+        // white, on the windows' white fields: the user's typing was invisible.
+        let settings = SettingsWindow(model: SettingsModel(values: [:]) { _ in })
+        expect(settings.appearance?.name == .aqua, "settings: \(String(describing: settings.appearance?.name))")
+        expect(Theme.appearance.name == .aqua, "the shared appearance is light")
+    }
 
     test("every control maps to a config key") {
         let keys = SettingsControl.allCases.map { settingsKey(for: $0) }

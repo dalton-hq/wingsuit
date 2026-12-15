@@ -257,6 +257,7 @@ struct InputRow: View {
                     TextField(PanelText.placeholder, text: $text)
                         .textFieldStyle(.plain)
                         .font(.system(size: 14.5))
+                        .foregroundStyle(Theme.ink)
                         .focused($focused)
                         .onChange(of: text) { old, new in
                             if let msg = PanelActions.typing(from: old, to: new, tNs: nowNs()) { send(msg) }
