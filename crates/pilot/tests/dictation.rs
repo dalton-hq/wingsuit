@@ -1,4 +1,11 @@
-use wingsuit_pilot::dictation::{EditOp, apply, parse_edit};
+use wingsuit_pilot::dictation::{EditOp, apply, parse_edit, try_apply};
+
+fn replace(from: &str, to: &str) -> EditOp {
+    EditOp::ReplaceLastWord {
+        from: from.into(),
+        to: to.into(),
+    }
+}
 
 #[test]
 fn replace_last_punct_replaces_trailing() {
@@ -91,20 +98,14 @@ fn capitalize_last_word() {
 #[test]
 fn replace_last_word_keeps_trailing_punct() {
     assert_eq!(
-        apply(
-            "see you thurday",
-            &EditOp::ReplaceLastWord("Thursday".into())
-        ),
+        apply("see you thurday", &replace("thurday", "Thursday")),
         "see you Thursday"
     );
     assert_eq!(
-        apply(
-            "see you thurday.",
-            &EditOp::ReplaceLastWord("Thursday".into())
-        ),
+        apply("see you thurday.", &replace("thurday", "Thursday")),
         "see you Thursday."
     );
-    assert_eq!(apply("", &EditOp::ReplaceLastWord("x".into())), "");
+    assert_eq!(apply("", &replace("y", "x")), "");
 }
 
 #[test]
@@ -162,11 +163,11 @@ fn parse_layout_and_case() {
 fn parse_change_x_to_y() {
     assert_eq!(
         parse_edit("change thurday to Thursday"),
-        Some(EditOp::ReplaceLastWord("Thursday".into()))
+        Some(replace("thurday", "Thursday"))
     );
     assert_eq!(
         parse_edit("Change teh to the."),
-        Some(EditOp::ReplaceLastWord("the".into()))
+        Some(replace("teh", "the"))
     );
 }
 
@@ -189,4 +190,34 @@ fn parse_rejects_non_edits() {
     // A multi-word X cannot be "the last word": that is a command, not an edit.
     assert_eq!(parse_edit("change the subject to urgent"), None);
     assert_eq!(parse_edit("change thurday to"), None);
+}
+
+#[test]
+fn change_teh_to_the_applies_when_last_word_matches() {
+    let op = parse_edit("change teh to the").unwrap();
+    assert_eq!(try_apply("fix teh", &op), Some("fix the".to_string()));
+    // Case-insensitive, trailing punctuation ignored and kept.
+    assert_eq!(try_apply("fix Teh.", &op), Some("fix the.".to_string()));
+    assert_eq!(try_apply("teh", &op), Some("the".to_string()));
+}
+
+#[test]
+fn change_theme_to_dark_is_not_an_edit_of_hello_world() {
+    let op = parse_edit("change theme to dark").unwrap();
+    assert_eq!(try_apply("hello world", &op), None);
+    assert_eq!(try_apply("", &op), None);
+    // `apply` leaves the buffer untouched in that case.
+    assert_eq!(apply("hello world", &op), "hello world");
+}
+
+#[test]
+fn try_apply_is_some_for_every_other_op() {
+    assert_eq!(
+        try_apply("hello", &EditOp::NewLine),
+        Some("hello\n".to_string())
+    );
+    assert_eq!(
+        try_apply("hello dana", &EditOp::CapitalizeLastWord),
+        Some("hello Dana".to_string())
+    );
 }

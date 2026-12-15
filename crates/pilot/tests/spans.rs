@@ -181,3 +181,41 @@ fn edits_inside_a_chain() {
         vec![cmd("write to Dana"), dict("hello"), edit("new line")]
     );
 }
+
+#[test]
+fn demonstrative_after_verb_stays_in_the_command() {
+    assert_eq!(segment("delete that file"), vec![cmd("delete that file")]);
+    assert_eq!(segment("send that to Dana"), vec![cmd("send that to Dana")]);
+    assert_eq!(
+        segment("delete the message from Dana"),
+        vec![cmd("delete the message from Dana")]
+    );
+    assert_eq!(
+        segment("copy the text into Notes"),
+        vec![cmd("copy the text into Notes")]
+    );
+}
+
+#[test]
+fn later_marker_still_splits_after_a_demonstrative() {
+    assert_eq!(
+        segment("send that to Dana saying hi"),
+        vec![cmd("send that to Dana"), dict("hi")]
+    );
+}
+
+#[test]
+fn dictation_introducing_verbs_still_split_on_that() {
+    assert_eq!(
+        segment("write that I'm late"),
+        vec![cmd("write"), dict("I'm late")]
+    );
+    assert_eq!(
+        segment("type that hello there"),
+        vec![cmd("type"), dict("hello there")]
+    );
+    assert_eq!(
+        segment("write the message I'm late"),
+        vec![cmd("write"), dict("I'm late")]
+    );
+}

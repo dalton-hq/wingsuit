@@ -2,7 +2,11 @@
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditOp {
-    ReplaceLastWord(String),
+    /// "change `from` to `to`": only an edit when `from` is the buffer's last word.
+    ReplaceLastWord {
+        from: String,
+        to: String,
+    },
     DeleteLastWord,
     DeleteLastSentence,
     NewLine,
@@ -27,9 +31,10 @@ fn punct_named(name: &str) -> Option<char> {
 
 /// Recognizes a spoken edit. Case, extra spaces and trailing `.,!?;` are ignored.
 ///
-/// `"change X to Y"` yields `ReplaceLastWord(Y)` only when X is a single word. Whether X is
-/// really the last word of the buffer is not knowable here (the buffer is not an input), so the
-/// caller that holds the buffer decides whether to apply it.
+/// `"change X to Y"` yields `ReplaceLastWord { from: X, to: Y }` only when X is a single word.
+/// Whether X is really the last word of the buffer is not knowable here (the buffer is not an
+/// input): the buffer's owner calls [`try_apply`], and `None` there means "not an edit of this
+/// buffer" (treat the utterance as a command instead).
 pub fn parse_edit(text: &str) -> Option<EditOp> {
     let cleaned = text
         .trim()
@@ -57,7 +62,10 @@ pub fn parse_edit(text: &str) -> Option<EditOp> {
         && words[0].eq_ignore_ascii_case("change")
         && words[2].eq_ignore_ascii_case("to")
     {
-        return Some(EditOp::ReplaceLastWord(words[3..].join(" ")));
+        return Some(EditOp::ReplaceLastWord {
+            from: words[1].to_string(),
+            to: words[3..].join(" "),
+        });
     }
     None
 }
@@ -94,7 +102,27 @@ fn last_boundary(s: &str) -> usize {
     boundary
 }
 
+/// Applies `op` to `buffer`. `None` means the op does not apply to this buffer: a
+/// `ReplaceLastWord` whose `from` is not the buffer's last word (case and trailing punctuation
+/// ignored). Every other op always applies.
+pub fn try_apply(buffer: &str, op: &EditOp) -> Option<String> {
+    if let EditOp::ReplaceLastWord { from, .. } = op {
+        let (_, token, _) = split_last_token(buffer);
+        let last = token.trim_end_matches(PUNCT);
+        let from = from.trim_end_matches(PUNCT);
+        if last.is_empty() || last.to_lowercase() != from.to_lowercase() {
+            return None;
+        }
+    }
+    Some(apply_unchecked(buffer, op))
+}
+
+/// Like [`try_apply`], but an op that does not apply leaves the buffer unchanged.
 pub fn apply(buffer: &str, op: &EditOp) -> String {
+    try_apply(buffer, op).unwrap_or_else(|| buffer.to_string())
+}
+
+fn apply_unchecked(buffer: &str, op: &EditOp) -> String {
     match op {
         EditOp::NewLine => format!("{}\n", buffer.trim_end_matches([' ', '\t'])),
         EditOp::NewParagraph => format!("{}\n\n", buffer.trim_end_matches([' ', '\t'])),
@@ -127,7 +155,7 @@ pub fn apply(buffer: &str, op: &EditOp) -> String {
                 .collect();
             format!("{head}{capped}{tail}")
         }
-        EditOp::ReplaceLastWord(new) => {
+        EditOp::ReplaceLastWord { to: new, .. } => {
             let (head, token, tail) = split_last_token(buffer);
             if token.is_empty() {
                 return buffer.to_string();
