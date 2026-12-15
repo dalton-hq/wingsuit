@@ -12,6 +12,8 @@ pub const NO_SHORTCUT: &str = "I don't know the shortcut for that.";
 pub const WHICH_WINDOW: &str = "Which window?";
 /// A risky step with no shell attached to show its countdown (`wingsuit mcp` without the app).
 pub const HEADLESS_RISKY: &str = "Open Wingsuit to confirm a send, delete, pay or post.";
+/// An agent's task that is only a stop or resume word: those are the user's to say.
+pub const SAY_IT_YOURSELF: &str = "Say that to Wingsuit yourself.";
 pub const NOTHING_TO_UNDO: &str = "Nothing to undo.";
 pub const CONSENT: &str = "Use Claude for hard steps? Text and, for deep think, screenshots of the window an agent is working in will be sent.";
 

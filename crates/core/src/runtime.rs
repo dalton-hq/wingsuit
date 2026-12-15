@@ -313,6 +313,12 @@ impl Runtime {
             llm: Some(llm.clone()),
             skills,
         });
+        // A core that serves a shell starts with none attached: until one connects, an agent's
+        // risky steps are refused rather than counted down unseen. A core with no socket says
+        // what it is with `headless`.
+        if opts.socket.is_some() {
+            let _ = pilot.tx.send(PilotEvent::Shell { attached: false }).await;
+        }
 
         let llm = Arc::new(RwLock::new(llm));
         let (push, push_rx) = mpsc::channel(PUSH_CAPACITY);
@@ -715,6 +721,8 @@ impl Core {
     async fn handle(&mut self, ev: Inbound) {
         match ev {
             Inbound::Connected => {
+                // Before anything else, so an agent's task that follows sees the shell.
+                self.tell_pilot(PilotEvent::Shell { attached: true }).await;
                 self.snapshot();
                 if self.cred_present && !self.cfg.privacy.cloud_consent {
                     self.link.send(CoreMsg::ConsentRequest {
@@ -725,7 +733,9 @@ impl Core {
                     self.link.send(system_bar(SPEECH_MODELS_MISSING));
                 }
             }
-            Inbound::Disconnected => {}
+            Inbound::Disconnected => {
+                self.tell_pilot(PilotEvent::Shell { attached: false }).await;
+            }
             Inbound::Audio(chunk) => self.audio(&chunk).await,
             Inbound::Msg(msg) => self.msg(msg).await,
             Inbound::Task {
@@ -787,7 +797,9 @@ impl Core {
                 t_ns,
             } => self.tell_pilot(PilotEvent::Stop { agent, t_ns }).await,
             AgentMsg::StatusGet { request } => {
-                let status = convert::status_report(&self.status.borrow());
+                // Only this client's own work: never the user's words, steps or windows.
+                let status =
+                    convert::agent_status_report(&self.status.borrow(), &agent_prefix(client));
                 self.link
                     .send_agent(client, AgentUpdate::Status { request, status });
             }
@@ -1041,12 +1053,17 @@ impl Core {
 
 /// The pilot's id for agent client `client`'s task `task`: clients never share ids.
 fn agent_task_id(client: u64, task: &str) -> String {
-    format!("agent{client}/{task}")
+    format!("{}{task}", agent_prefix(client))
+}
+
+/// What every pilot id of agent client `client`'s tasks starts with.
+fn agent_prefix(client: u64) -> String {
+    format!("agent{client}/")
 }
 
 /// Sends agent client `tx` an update whenever its task `task` (the pilot's `id`) changes,
-/// until it is done. A client that hangs up first has the task cancelled: nothing it asked
-/// for runs after it is gone.
+/// until it is done. A client that hangs up first has the task cancelled (that task only):
+/// nothing it asked for runs after it is gone.
 async fn forward_task(
     tx: mpsc::Sender<AgentUpdate>,
     mut status: tokio::sync::watch::Receiver<PilotStatus>,
@@ -1066,7 +1083,8 @@ async fn forward_task(
                         task: task.clone(),
                         state: r.state,
                         outcomes: convert::outcome_lines(&r.outcomes),
-                        agents: convert::agent_summaries(&s),
+                        // Each agent's state, never what it works on: that may be the user's.
+                        agents: convert::agent_states(&s),
                     },
                 )
             })

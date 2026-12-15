@@ -426,12 +426,30 @@ pub struct AgentSummary {
 }
 
 /// What the pilot is doing now.
+///
+/// To an agent client the core sends only that client's own work: `busy`, each agent's name
+/// and state (no app, window title or steps), and its own `tasks`. `you_said` and `outcomes`
+/// are then empty: they are the user's.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StatusReport {
     pub busy: bool,
+    #[serde(default)]
     pub you_said: String,
     pub agents: Vec<AgentSummary>,
     /// Every step of the current request.
+    #[serde(default)]
+    pub outcomes: Vec<OutcomeLine>,
+    /// Tagged tasks, oldest first: to an agent client, only its own.
+    #[serde(default)]
+    pub tasks: Vec<TaskLine>,
+}
+
+/// One tagged task and its own steps' outcomes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskLine {
+    /// The id its client gave it.
+    pub task: String,
+    pub state: TaskState,
     pub outcomes: Vec<OutcomeLine>,
 }
 

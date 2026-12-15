@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use wingsuit_core::config::Config;
-use wingsuit_core::relay::{Relay, RelayError};
+use wingsuit_core::relay::{self as relay_mod, Relay, RelayError};
 use wingsuit_core::runtime::{
     CredentialChoice, DriverChoice, EarsChoice, RunOpts, Runtime, TraceChoice,
 };
@@ -20,10 +20,11 @@ use wingsuit_decide::{
     Answer, DecideError, Decider, FakeDecider, Question, SystemOneRequest, SystemOneResponse,
 };
 use wingsuit_hands::fake::{DriverCall, FakeDriver};
+use wingsuit_pilot::copy;
 use wingsuit_proto::clock::now_ns;
-use wingsuit_proto::messages::{CoreMsg, Mark, ShellMsg, TaskOverrides};
+use wingsuit_proto::messages::{CoreMsg, Mark, ShellMsg, TaskOverrides, TaskState};
 use wingsuit_proto::screen::{Element, Rect, WindowInfo, WindowRef, WindowSnapshot};
-use wingsuit_trace::MemorySink;
+use wingsuit_trace::{MemorySink, names};
 
 const T: Duration = Duration::from_secs(10);
 
@@ -52,6 +53,26 @@ fn el(idx: u32, label: &str, x: f64) -> Element {
         enabled: true,
         focused: false,
         path: format!("0/{idx}"),
+    }
+}
+
+/// Run options for a core on `driver`, recording spans in `sink`.
+fn opts(
+    socket: Option<PathBuf>,
+    driver: &Arc<FakeDriver>,
+    sink: &Arc<MemorySink>,
+    headless: bool,
+) -> RunOpts {
+    let decider = Arc::new(FakeDecider::new(respond)) as Arc<dyn Decider>;
+    RunOpts {
+        socket,
+        driver: DriverChoice::Fake(driver.clone()),
+        deciders: Some((decider.clone(), decider)),
+        llm: None,
+        trace: TraceChoice::Memory(sink.clone()),
+        ears: EarsChoice::Off,
+        credentials: CredentialChoice::Env(HashMap::new()),
+        headless,
     }
 }
 
@@ -156,10 +177,19 @@ struct App {
     _guard: tokio::sync::MutexGuard<'static, ()>,
     home: tempfile::TempDir,
     driver: Arc<FakeDriver>,
+    sink: Arc<MemorySink>,
     rt: Runtime,
 }
 
 impl App {
+    fn stop_alls(&self) -> usize {
+        self.sink
+            .spans()
+            .iter()
+            .filter(|s| s.name == names::STOP_ALL_REQUESTED)
+            .count()
+    }
+
     fn socket(&self) -> PathBuf {
         self.home.path().join("core.sock")
     }
@@ -173,22 +203,11 @@ async fn app() -> App {
         .unwrap();
     // SAFETY: every test holds `ENV`.
     unsafe { std::env::set_var("WINGSUIT_HOME", home.path()) };
-    let driver = Arc::new(FakeDriver::default());
-    driver.add_window(mail());
-    driver.set_apps(vec!["Mail".into()]);
-    let decider = Arc::new(FakeDecider::new(respond)) as Arc<dyn Decider>;
+    let driver = fake_driver();
+    let sink = Arc::new(MemorySink::new());
     let rt = Runtime::start(
         Config::default(),
-        RunOpts {
-            socket: Some(home.path().join("core.sock")),
-            driver: DriverChoice::Fake(driver.clone()),
-            deciders: Some((decider.clone(), decider)),
-            llm: None,
-            trace: TraceChoice::Memory(Arc::new(MemorySink::new())),
-            ears: EarsChoice::Off,
-            credentials: CredentialChoice::Env(HashMap::new()),
-            headless: false,
-        },
+        opts(Some(home.path().join("core.sock")), &driver, &sink, false),
     )
     .await
     .unwrap();
@@ -196,14 +215,34 @@ async fn app() -> App {
         _guard: guard,
         home,
         driver,
+        sink,
         rt,
     }
 }
 
+fn fake_driver() -> Arc<FakeDriver> {
+    let driver = Arc::new(FakeDriver::default());
+    driver.add_window(mail());
+    driver.set_apps(vec!["Mail".into()]);
+    driver
+}
+
+/// A shell the core has taken: its settings snapshot came, so the core knows it is attached.
 async fn shell(app: &App) -> FakeShell {
     let mut shell = FakeShell::connect(app.socket()).await.unwrap();
     shell.hello().await.unwrap();
+    assert!(
+        shell
+            .recv_until(|m| matches!(m, CoreMsg::Settings { .. }), T)
+            .await
+            .is_some(),
+        "the core took the shell"
+    );
     shell
+}
+
+fn is_confirm(m: &CoreMsg) -> bool {
+    is_mark(m, |k| matches!(k, Mark::Confirm { .. }))
 }
 
 fn is_mark(m: &CoreMsg, pred: impl Fn(&Mark) -> bool) -> bool {
@@ -254,7 +293,7 @@ async fn an_agents_task_shows_on_the_shell_and_the_shells_stop_stops_it() {
     assert!(report.finished, "{report:?}");
     assert_eq!(report.outcomes.len(), 1, "{report:?}");
     assert_eq!(report.outcomes[0].outcome, "cancelled");
-    tokio::time::sleep(Duration::from_millis(3500)).await;
+    // Done means its turn returned: nothing of it can land any more.
     assert!(clicks(&app.driver).is_empty(), "{:?}", app.driver.calls());
     drop(relay);
     app.rt.shutdown().await;
@@ -306,8 +345,8 @@ async fn an_agent_that_hangs_up_has_its_task_cancelled() {
             .is_some()
     );
     drop(relay);
+    // Idle means its turn returned: nothing of it can land any more.
     assert!(app.rt.pilot().idle(T).await);
-    tokio::time::sleep(Duration::from_millis(3500)).await;
     assert!(clicks(&app.driver).is_empty(), "{:?}", app.driver.calls());
     app.rt.shutdown().await;
 }
@@ -316,6 +355,7 @@ async fn an_agent_that_hangs_up_has_its_task_cancelled() {
 #[tokio::test]
 async fn status_and_stop_through_the_relay() {
     let app = app().await;
+    let _shell = shell(&app).await;
     let relay = Relay::connect(&app.socket()).await.unwrap();
     let before = relay.status().await.unwrap();
     assert!(!before.busy);
@@ -327,7 +367,8 @@ async fn status_and_stop_through_the_relay() {
     loop {
         let s = relay.status().await.unwrap();
         if s.busy && !s.agents.is_empty() {
-            assert_eq!(s.you_said, "click send");
+            assert_eq!(s.tasks.len(), 1, "{s:?}");
+            assert_eq!(s.tasks[0].task, ticket.id);
             break;
         }
         assert!(tokio::time::Instant::now() < deadline, "{s:?}");
@@ -342,10 +383,12 @@ async fn status_and_stop_through_the_relay() {
     app.rt.shutdown().await;
 }
 
-/// Cancelling one task leaves the user's other work alone when it is only queued.
+/// Cancelling a task through the relay ends it with nothing clicked. (What else it leaves
+/// running is `cancelling_one_agents_running_task_leaves_everyone_elses_work`.)
 #[tokio::test]
 async fn cancelling_a_task_through_the_relay() {
     let app = app().await;
+    let _shell = shell(&app).await;
     let relay = Relay::connect(&app.socket()).await.unwrap();
     let ticket = relay
         .submit("click send", TaskOverrides::default())
@@ -359,7 +402,7 @@ async fn cancelling_a_task_through_the_relay() {
     relay.cancel_task(&ticket.id).await;
     let report = relay.wait_task(&ticket, T).await;
     assert!(report.finished, "{report:?}");
-    tokio::time::sleep(Duration::from_millis(3500)).await;
+    assert_eq!(report.outcomes[0].outcome, "cancelled", "{report:?}");
     assert!(clicks(&app.driver).is_empty());
     drop(relay);
     app.rt.shutdown().await;
@@ -376,4 +419,283 @@ async fn no_core_no_relay() {
         .err()
         .expect("nothing serves there");
     assert!(matches!(err, RelayError::Io(_)), "{err:?}");
+}
+
+// ---------------------------------------------------------------- fix round 2
+
+/// Re-review Important 1, relay version: one agent's cancel stops only its own running task.
+/// Another client's queued task runs, the utterance the user is speaking still gets its turn,
+/// and it is not a stop-all.
+#[tokio::test]
+async fn cancelling_one_agents_running_task_leaves_everyone_elses_work() {
+    let app = app().await;
+    let mut shell = shell(&app).await;
+    let a = Relay::connect(&app.socket()).await.unwrap();
+    let b = Relay::connect(&app.socket()).await.unwrap();
+    let send = a
+        .submit("click send", TaskOverrides::default())
+        .await
+        .unwrap();
+    assert!(shell.recv_until(is_confirm, T).await.is_some());
+    let reply = b
+        .submit("click reply", TaskOverrides::default())
+        .await
+        .unwrap();
+    // The user is talking.
+    shell
+        .send(ShellMsg::TranscriptPartial {
+            utterance: 1,
+            text: "click reply".into(),
+            t_ns: now_ns(),
+        })
+        .await
+        .unwrap();
+
+    a.cancel_task(&send.id).await;
+    let cancelled = a.wait_task(&send, T).await;
+    assert!(cancelled.finished, "{cancelled:?}");
+    assert_eq!(cancelled.outcomes[0].outcome, "cancelled");
+    let other = b.wait_task(&reply, T).await;
+    assert!(other.finished, "{other:?}");
+    assert_eq!(other.outcomes.len(), 1, "{other:?}");
+    assert_eq!(other.outcomes[0].outcome, "done", "{other:?}");
+    assert_eq!(clicks(&app.driver), ["Reply"]);
+    assert_eq!(app.stop_alls(), 0, "a task cancel is not a stop-all");
+
+    // The user's turn still ends and runs.
+    shell
+        .send(ShellMsg::TranscriptFinal {
+            utterance: 1,
+            text: "click reply".into(),
+            t_ns: now_ns(),
+        })
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + T;
+    while clicks(&app.driver).len() < 2 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(app.rt.pilot().idle(T).await);
+    assert_eq!(clicks(&app.driver), ["Reply", "Reply"]);
+    assert!(
+        !shell
+            .received()
+            .iter()
+            .any(|m| matches!(m, CoreMsg::Bar(b) if b.text == copy::STOPPED)),
+        "the user's bar never said Stopped"
+    );
+    assert_eq!(app.stop_alls(), 0);
+    drop((a, b));
+    app.rt.shutdown().await;
+}
+
+/// An agent that hangs up has only its own tasks cancelled: another client's queued task
+/// still runs, and it is not a stop-all.
+#[tokio::test]
+async fn a_hang_up_cancels_only_that_clients_tasks() {
+    let app = app().await;
+    let mut shell = shell(&app).await;
+    let a = Relay::connect(&app.socket()).await.unwrap();
+    let b = Relay::connect(&app.socket()).await.unwrap();
+    a.submit("click send", TaskOverrides::default())
+        .await
+        .unwrap();
+    assert!(shell.recv_until(is_confirm, T).await.is_some());
+    let reply = b
+        .submit("click reply", TaskOverrides::default())
+        .await
+        .unwrap();
+    drop(a);
+    let other = b.wait_task(&reply, T).await;
+    assert!(other.finished, "{other:?}");
+    assert_eq!(other.outcomes[0].outcome, "done", "{other:?}");
+    assert!(app.rt.pilot().idle(T).await);
+    assert_eq!(
+        clicks(&app.driver),
+        ["Reply"],
+        "the hung-up send never landed"
+    );
+    assert_eq!(app.stop_alls(), 0);
+    drop(b);
+    app.rt.shutdown().await;
+}
+
+/// Re-review Important 3: a core with no shell attached (the app crashed, or a core started
+/// from a terminal) refuses a relayed risky step. Once a shell connects, the same task counts
+/// down on it.
+#[tokio::test]
+async fn with_no_shell_a_relayed_send_is_refused_until_a_shell_connects() {
+    let app = app().await;
+    let relay = Relay::connect(&app.socket()).await.unwrap();
+    let ticket = relay
+        .submit("click send", TaskOverrides::default())
+        .await
+        .unwrap();
+    let report = relay.wait_task(&ticket, T).await;
+    assert!(report.finished, "{report:?}");
+    assert_eq!(report.outcomes.len(), 1, "{report:?}");
+    assert_eq!(report.outcomes[0].outcome, "blocked");
+    assert_eq!(
+        report.outcomes[0].reason.as_deref(),
+        Some(copy::HEADLESS_RISKY)
+    );
+    assert!(clicks(&app.driver).is_empty());
+
+    let mut shell = shell(&app).await;
+    let ticket = relay
+        .submit("click send", TaskOverrides::default())
+        .await
+        .unwrap();
+    assert!(
+        shell.recv_until(is_confirm, T).await.is_some(),
+        "it counts down on the user's screen"
+    );
+    relay.cancel_task(&ticket.id).await;
+    let report = relay.wait_task(&ticket, T).await;
+    assert_eq!(report.outcomes[0].outcome, "cancelled", "{report:?}");
+
+    // The shell goes: refused again.
+    drop(shell);
+    let deadline = tokio::time::Instant::now() + T;
+    while app.rt.link().is_connected() {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let ticket = relay
+        .submit("click send", TaskOverrides::default())
+        .await
+        .unwrap();
+    let report = relay.wait_task(&ticket, T).await;
+    assert_eq!(report.outcomes[0].outcome, "blocked", "{report:?}");
+    assert!(clicks(&app.driver).is_empty());
+    drop(relay);
+    app.rt.shutdown().await;
+}
+
+/// Re-review Important 4: over the relay, `status` and task updates show only this client's
+/// own work. Never what the user said or dictated, never window titles.
+#[tokio::test]
+async fn status_over_the_relay_shows_only_this_clients_work() {
+    let app = app().await;
+    let mut shell = shell(&app).await;
+    shell
+        .send(ShellMsg::UserTyped {
+            text: "click reply".into(),
+            t_ns: now_ns(),
+        })
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + T;
+    while clicks(&app.driver).is_empty() {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(app.rt.pilot().idle(T).await);
+
+    let relay = Relay::connect(&app.socket()).await.unwrap();
+    let other = Relay::connect(&app.socket()).await.unwrap();
+    let theirs = other
+        .submit(
+            "click send",
+            TaskOverrides {
+                dry_run: Some(true),
+            },
+        )
+        .await
+        .unwrap();
+    other.wait_task(&theirs, T).await;
+    let ticket = relay
+        .submit(
+            "send it now",
+            TaskOverrides {
+                dry_run: Some(true),
+            },
+        )
+        .await
+        .unwrap();
+    let report = relay.wait_task(&ticket, T).await;
+    assert!(report.finished);
+    let update = format!("{report:?}");
+    assert!(!update.contains("Re: Thursday"), "{update}");
+
+    let s = relay.status().await.unwrap();
+    let text = serde_json::to_string(&s).unwrap();
+    for private in ["click reply", "Re: Thursday", "Clicked Reply", "click send"] {
+        assert!(!text.contains(private), "{private:?} leaked: {text}");
+    }
+    assert_eq!(s.you_said, "");
+    assert!(s.outcomes.is_empty(), "{s:?}");
+    assert_eq!(s.tasks.len(), 1, "only this client's own task: {s:?}");
+    assert_eq!(s.tasks[0].task, ticket.id);
+    assert_eq!(s.tasks[0].state, TaskState::Done);
+    assert_eq!(s.tasks[0].outcomes[0].task, "send it now");
+    assert_eq!(s.tasks[0].outcomes[0].outcome, "would_do");
+    assert!(!s.agents.is_empty(), "each agent's state word: {s:?}");
+    drop((relay, other, shell));
+    app.rt.shutdown().await;
+}
+
+/// Ruling 5: `wingsuit do` with no app running is headless: a risky step is refused.
+#[tokio::test]
+async fn do_without_the_app_is_headless() {
+    let _guard = ENV.lock().await;
+    let home = tempfile::Builder::new()
+        .prefix("wsrl-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    // SAFETY: we hold `ENV`.
+    unsafe { std::env::set_var("WINGSUIT_HOME", home.path()) };
+    let driver = fake_driver();
+    let sink = Arc::new(MemorySink::new());
+    let report = relay_mod::do_text(
+        Some(&home.path().join("core.sock")),
+        "click send",
+        TaskOverrides::default(),
+        T,
+        Config::default(),
+        opts(None, &driver, &sink, false),
+    )
+    .await
+    .unwrap();
+    assert!(report.finished, "{report:?}");
+    assert_eq!(report.outcomes.len(), 1, "{report:?}");
+    assert_eq!(report.outcomes[0].outcome, "blocked");
+    assert_eq!(
+        report.outcomes[0].reason.as_deref(),
+        Some(copy::HEADLESS_RISKY)
+    );
+    assert!(clicks(&driver).is_empty());
+}
+
+/// Ruling 5: with the app running, `wingsuit do` goes through its core, where the user sees
+/// it. Its own driver is never used.
+#[tokio::test]
+async fn do_with_the_app_relays_through_it() {
+    let app = app().await;
+    let mut shell = shell(&app).await;
+    let own = fake_driver();
+    let sink = Arc::new(MemorySink::new());
+    let report = relay_mod::do_text(
+        Some(&app.socket()),
+        "click reply",
+        TaskOverrides::default(),
+        T,
+        Config::default(),
+        opts(None, &own, &sink, false),
+    )
+    .await
+    .unwrap();
+    assert!(report.finished, "{report:?}");
+    assert_eq!(report.outcomes[0].outcome, "done", "{report:?}");
+    assert_eq!(clicks(&app.driver), ["Reply"]);
+    assert!(own.calls().is_empty(), "{:?}", own.calls());
+    assert!(
+        shell
+            .recv_until(|m| is_mark(m, |k| matches!(k, Mark::GhostCursor { .. })), T)
+            .await
+            .is_some(),
+        "on the user's overlay"
+    );
+    app.rt.shutdown().await;
 }

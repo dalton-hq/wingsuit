@@ -3,7 +3,11 @@
 //! It connects to `core.sock`, answers the core's `hello` with the agent role, and from then on
 //! may only submit tasks, stop, and ask for the status. Its tasks run in the app's pilot, so
 //! the user's overlay shows them and the user's Stop (and Esc Esc) stops them. When the
-//! connection closes, the core cancels whatever this client still had running.
+//! connection closes, the core cancels whatever this client still had running (only that).
+//! Its status shows only its own tasks: never what the user said, or window titles.
+//!
+//! [`do_text`] is `wingsuit do`: through the app when it runs, otherwise in a headless core of
+//! its own, the same rule as `wingsuit mcp`.
 
 use std::collections::HashMap;
 use std::io;
@@ -12,6 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use anyhow::Context;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -26,6 +31,10 @@ use wingsuit_proto::messages::{
     AgentMsg, AgentSummary, AgentUpdate, ClientRole, CoreMsg, OutcomeLine, PROTOCOL_VERSION,
     StatusReport, TaskOverrides, TaskState, decode_json, encode_msg,
 };
+
+use crate::config::Config;
+use crate::runtime::{RunOpts, Runtime};
+use crate::{convert, server};
 
 /// How long the core has to say hello and take the client, or to answer a status request.
 pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -106,8 +115,9 @@ impl Relay {
         let stream = UnixStream::connect(path).await?;
         let (mut read, mut write) = stream.into_split();
         let mut decoder = FrameDecoder::default();
+        let mut buf = vec![0u8; READ_BUF];
         let client = timeout(ANSWER_TIMEOUT, async {
-            match next_json(&mut read, &mut decoder).await? {
+            match next_json(&mut read, &mut decoder, &mut buf).await? {
                 bytes if matches!(decode_json::<CoreMsg>(&bytes), Ok(CoreMsg::Hello { .. })) => {}
                 bytes => {
                     return Err(RelayError::Protocol(
@@ -121,7 +131,7 @@ impl Relay {
                 client: format!("wingsuit-mcp {}", env!("CARGO_PKG_VERSION")),
             };
             write.write_all(&encode_msg(&hello)).await?;
-            let bytes = next_json(&mut read, &mut decoder).await?;
+            let bytes = next_json(&mut read, &mut decoder, &mut buf).await?;
             match decode_json::<AgentUpdate>(&bytes) {
                 Ok(AgentUpdate::Ready { client }) => Ok(client),
                 Ok(AgentUpdate::Refused { reason }) => Err(RelayError::Refused(reason)),
@@ -137,7 +147,13 @@ impl Relay {
         let closed = CancellationToken::new();
         let (out, out_rx) = mpsc::unbounded_channel();
         let writer = tokio::spawn(write_loop(write, out_rx, closed.clone()));
-        let reader = tokio::spawn(read_loop(read, decoder, pending.clone(), closed.clone()));
+        let reader = tokio::spawn(read_loop(
+            read,
+            decoder,
+            buf,
+            pending.clone(),
+            closed.clone(),
+        ));
         tracing::info!(client, "relaying through the running Wingsuit core");
         Ok(Relay {
             client,
@@ -245,7 +261,14 @@ impl Relay {
         });
     }
 
-    /// What the core's pilot is doing now.
+    /// Nothing is waiting on this connection: no task out, no status asked.
+    pub fn is_idle(&self) -> bool {
+        let pending = lock(&self.pending);
+        pending.tasks.is_empty() && pending.statuses.is_empty()
+    }
+
+    /// What the core's pilot is doing now, as far as this client may see: whether it is busy,
+    /// each agent's state, and this client's own tasks.
     pub async fn status(&self) -> Result<StatusReport, RelayError> {
         let request = self.next.fetch_add(1, Ordering::SeqCst) + 1;
         let (tx, rx) = oneshot::channel();
@@ -267,12 +290,12 @@ impl Relay {
     }
 }
 
-/// The next JSON frame. Audio is not for agents: it is an error.
+/// The next JSON frame, read through `buf`. Audio is not for agents: it is an error.
 async fn next_json(
     read: &mut OwnedReadHalf,
     decoder: &mut FrameDecoder,
+    buf: &mut [u8],
 ) -> Result<Vec<u8>, RelayError> {
-    let mut buf = vec![0u8; READ_BUF];
     loop {
         match decoder.next_frame() {
             Ok(Some(Frame::Json(bytes))) => return Ok(bytes),
@@ -280,7 +303,7 @@ async fn next_json(
             Ok(None) => {}
             Err(e) => return Err(RelayError::Protocol(e.to_string())),
         }
-        match read.read(&mut buf).await? {
+        match read.read(buf).await? {
             0 => return Err(RelayError::Closed),
             n => decoder.push(&buf[..n]),
         }
@@ -303,11 +326,12 @@ async fn write_loop(
 async fn read_loop(
     mut read: OwnedReadHalf,
     mut decoder: FrameDecoder,
+    mut buf: Vec<u8>,
     pending: Arc<Mutex<Pending>>,
     closed: CancellationToken,
 ) {
     loop {
-        let bytes = match next_json(&mut read, &mut decoder).await {
+        let bytes = match next_json(&mut read, &mut decoder, &mut buf).await {
             Ok(bytes) => bytes,
             // Never sent to agents; skip it rather than give up.
             Err(RelayError::Protocol(e)) if e == AUDIO => continue,
@@ -346,4 +370,67 @@ async fn read_loop(
         }
     }
     closed.cancel();
+}
+
+// ---------------------------------------------------------------- wingsuit do
+
+/// What `wingsuit do` did.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DoReport {
+    /// The task's own steps.
+    pub outcomes: Vec<OutcomeLine>,
+    /// False when the wait ran out, or the app went away, first.
+    pub finished: bool,
+    /// Why it did not finish, when the app went away mid-task.
+    pub error: Option<String>,
+}
+
+/// `wingsuit do`: runs `text` as one task and waits up to `timeout` for it. While a core
+/// answers on `core_socket` (Wingsuit.app), the task goes through it, so the user sees it and
+/// can stop it; a core that answers but refuses is an error, never a reason to act unseen.
+/// Otherwise the task runs in a headless core started from `cfg` and `opts` (`socket` is
+/// ignored), where every risky step is refused.
+pub async fn do_text(
+    core_socket: Option<&Path>,
+    text: &str,
+    overrides: TaskOverrides,
+    timeout: Duration,
+    cfg: Config,
+    opts: RunOpts,
+) -> anyhow::Result<DoReport> {
+    if let Some(path) = core_socket
+        && server::core_running(path).await
+    {
+        let relay = Relay::connect(path)
+            .await
+            .context("Wingsuit is running but did not take the task")?;
+        let ticket = relay.submit(text, overrides).await?;
+        let report = relay.wait_task(&ticket, timeout).await;
+        let error = (!report.finished && !relay.is_alive())
+            .then(|| "Wingsuit closed before the task finished".to_string());
+        // Hanging up cancels the task if it is still going.
+        drop(relay);
+        return Ok(DoReport {
+            outcomes: report.outcomes,
+            finished: report.finished,
+            error,
+        });
+    }
+    let rt = Runtime::start(
+        cfg,
+        RunOpts {
+            socket: None,
+            // No shell will ever show this core's countdowns.
+            headless: true,
+            ..opts
+        },
+    )
+    .await?;
+    let report = rt.run_task(text, overrides, timeout).await;
+    rt.shutdown().await;
+    Ok(DoReport {
+        outcomes: convert::outcome_lines(&report.outcomes),
+        finished: report.finished,
+        error: None,
+    })
 }

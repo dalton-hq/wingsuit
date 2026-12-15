@@ -4,11 +4,16 @@
 //! through the same pilot, so the commit thresholds, risk rules and confirm countdowns apply
 //! exactly as they do for the user's voice.
 //!
-//! **Where tasks run.** At startup, and again before each `do_task`, the server checks whether
-//! Wingsuit.app's core answers on `core.sock`. If it does, the server relays through it as an
-//! agent client ([`crate::relay`]): the user's overlay shows the task, and the user's Stop and
-//! Esc Esc stop it. Otherwise it runs its own headless core, which has no shell to show a
-//! countdown, so the pilot refuses every risky step there ("Open Wingsuit to confirm …").
+//! **Where tasks run.** Before each `do_task` the server checks whether Wingsuit.app's core
+//! answers on `core.sock` (at startup it only looks, and says so in the log). If it does, the
+//! server relays through it as an agent client ([`crate::relay`]): the user's overlay shows the
+//! task, and the user's Stop and Esc Esc stop it. A relay with nothing out is let go after
+//! [`RELAY_IDLE`], so idle servers never hold the app's agent slots. Otherwise the server runs
+//! its own headless core, started on first need, which has no shell to show a countdown, so
+//! the pilot refuses every risky step there ("Open Wingsuit to confirm …").
+//!
+//! **Privacy.** Through the app, `status` shows only this server's own tasks and each agent's
+//! state: never what the user said, typed or dictated, the user's own steps, or window titles.
 //!
 //! **One task, one id.** Each `do_task` gets a task id, and its `dry_run` travels with its text
 //! in the same message, so it applies to that task only. A waiting call waits for its own id
@@ -21,7 +26,7 @@
 //! - `do_task {text, wait = true, dry_run = false}` runs the text as a task and, with `wait`,
 //!   returns when it is done (or `wait_timeout` passes) with the outcome of each of its steps.
 //!   Without `wait` it returns `{accepted: true, task_id}` at once.
-//! - `status {}` is what the pilot is doing right now.
+//! - `status {}` is what the pilot is doing right now, as far as this server may see.
 //! - `stop {agent?}` is the Stop button: every agent, or the named one.
 //!
 //! `tools/call` requests run concurrently, so `stop` and `status` are answered while a
@@ -41,6 +46,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{OnceCell, mpsc};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use wingsuit_proto::clock::now_ns;
 use wingsuit_proto::messages::{AgentSummary, OutcomeLine, ShellMsg, StatusReport, TaskOverrides};
@@ -59,6 +65,8 @@ pub use wingsuit_hands::mcp::PROTOCOL_VERSION;
 const ALSO_SUPPORTED: [&str; 2] = ["2025-03-26", "2024-11-05"];
 /// How long `do_task` waits for its task.
 pub const WAIT_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long a relay with nothing out is kept before it is let go.
+pub const RELAY_IDLE: Duration = Duration::from_secs(30);
 
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
@@ -69,17 +77,20 @@ const INVALID_PARAMS: i64 = -32602;
 pub struct McpOptions {
     /// How long a waiting `do_task` gives its task.
     pub wait_timeout: Duration,
-    /// The app's core socket. Before each `do_task` (and at startup), a core answering there
-    /// takes the task. `None` never relays (tests).
+    /// The app's core socket. Before each `do_task`, a core answering there takes the task.
+    /// `None` never relays (tests).
     pub core_socket: Option<PathBuf>,
+    /// How long a relay with nothing out is kept.
+    pub relay_idle: Duration,
 }
 
-/// [`WAIT_TIMEOUT`], and no relay.
+/// [`WAIT_TIMEOUT`], [`RELAY_IDLE`], and no relay.
 impl Default for McpOptions {
     fn default() -> Self {
         Self {
             wait_timeout: WAIT_TIMEOUT,
             core_socket: None,
+            relay_idle: RELAY_IDLE,
         }
     }
 }
@@ -147,14 +158,21 @@ where
         relay: tokio::sync::Mutex::new(None),
         core_socket: options.core_socket,
         wait_timeout: options.wait_timeout,
+        relay_idle: options.relay_idle,
         calls: Mutex::new(HashMap::new()),
     });
-    // At startup: is the app running? (Errors are said again on the first call.)
-    if server.core_socket.is_some()
-        && let Err(e) = server.backend().await
-    {
-        tracing::warn!("{e}");
+    // At startup: only look. The relay (or our own core) is made when a task needs it.
+    if let Some(path) = &server.core_socket {
+        if server::core_running(path).await {
+            tracing::info!("Wingsuit is running: tasks will go through it");
+        } else {
+            tracing::info!("Wingsuit is not running: tasks run headless, risky steps refused");
+        }
     }
+    let reaper = server
+        .core_socket
+        .is_some()
+        .then(|| tokio::spawn(release_idle(Arc::downgrade(&server))));
     let (out, lines) = mpsc::unbounded_channel::<String>();
     let mut writer_task = tokio::spawn(write_lines(writer, lines));
     let mut input = BufReader::new(reader);
@@ -225,6 +243,10 @@ where
     }
 
     // End of input: what is still running is dropped, what was answered is flushed.
+    if let Some(reaper) = reaper {
+        reaper.abort();
+        let _ = reaper.await;
+    }
     calls.abort_all();
     while calls.join_next().await.is_some() {}
     drop(out);
@@ -245,6 +267,22 @@ where
         }
     }
     result
+}
+
+/// Lets go of the relay once it has had nothing out for the server's `relay_idle`, until the
+/// server is gone.
+async fn release_idle(server: std::sync::Weak<Server>) {
+    let tick = match server.upgrade() {
+        Some(s) => (s.relay_idle / 4).clamp(Duration::from_millis(10), Duration::from_secs(1)),
+        None => return,
+    };
+    loop {
+        tokio::time::sleep(tick).await;
+        let Some(server) = server.upgrade() else {
+            return;
+        };
+        server.release_if_idle().await;
+    }
 }
 
 /// Writes each line to `writer`, flushed, until the senders are gone or a write fails.
@@ -380,12 +418,19 @@ struct Server {
     own: OnceCell<Runtime>,
     /// How to start `own` on first use (`None` when it was given).
     start: Option<Config>,
-    /// The link to the app's core, while it answers.
-    relay: tokio::sync::Mutex<Option<Arc<Relay>>>,
+    /// The link to the app's core while it answers, and when it last had something out.
+    relay: tokio::sync::Mutex<Option<Held>>,
     core_socket: Option<PathBuf>,
     wait_timeout: Duration,
+    relay_idle: Duration,
     /// Calls in flight, by request id (as JSON): cancelling one tells its call.
     calls: Mutex<HashMap<String, CancellationToken>>,
+}
+
+/// The relay, and when it was last in use.
+struct Held {
+    relay: Arc<Relay>,
+    used: Instant,
 }
 
 /// Where tasks run.
@@ -415,8 +460,9 @@ impl Server {
             return Ok(None);
         };
         let mut slot = self.relay.lock().await;
-        if let Some(relay) = slot.as_ref().filter(|r| r.is_alive()) {
-            return Ok(Some(relay.clone()));
+        if let Some(held) = slot.as_mut().filter(|h| h.relay.is_alive()) {
+            held.used = Instant::now();
+            return Ok(Some(held.relay.clone()));
         }
         *slot = None;
         if !server::core_running(path).await {
@@ -428,8 +474,27 @@ impl Server {
             .await
             .map_err(|e| format!("Wingsuit is running but did not take the task: {e}"))?;
         let relay = Arc::new(relay);
-        *slot = Some(relay.clone());
+        *slot = Some(Held {
+            relay: relay.clone(),
+            used: Instant::now(),
+        });
         Ok(Some(relay))
+    }
+
+    /// Lets go of the relay once nothing has used it for `relay_idle`: no call holds it, no
+    /// task is out on it, and no status is awaited. Hanging up then cancels nothing.
+    async fn release_if_idle(&self) {
+        let mut slot = self.relay.lock().await;
+        let Some(held) = slot.as_mut() else {
+            return;
+        };
+        // Calls take their copy under this lock, so the count is exact here.
+        let in_use = Arc::strong_count(&held.relay) > 1 || !held.relay.is_idle();
+        if in_use {
+            held.used = Instant::now();
+        } else if !held.relay.is_alive() || held.used.elapsed() >= self.relay_idle {
+            *slot = None;
+        }
     }
 
     /// The server's own core, started on first use.
@@ -588,7 +653,12 @@ impl Server {
                 };
                 let agents = convert::agent_summaries(&rt.pilot().status.borrow());
                 let outcomes = convert::outcome_lines(&report.outcomes);
-                Some(Ok(task_reply(&outcomes, &agents, report.finished, None)))
+                Some(Ok(task_reply(
+                    &outcomes,
+                    json!(agents),
+                    report.finished,
+                    None,
+                )))
             }
             Backend::Relay(relay) => {
                 let ticket = match relay.submit(&text, overrides).await {
@@ -609,7 +679,7 @@ impl Server {
                     .then_some("Wingsuit closed before the task finished");
                 Some(Ok(task_reply(
                     &report.outcomes,
-                    &report.agents,
+                    agent_states_json(&report.agents),
                     report.finished,
                     gone,
                 )))
@@ -618,11 +688,14 @@ impl Server {
     }
 
     async fn status(&self) -> Result<Reply, String> {
-        let report = match self.backend().await? {
-            Backend::Own(rt) => convert::status_report(&rt.pilot().status.borrow()),
-            Backend::Relay(relay) => relay.status().await.map_err(|e| e.to_string())?,
-        };
-        Ok(Reply::ok(status_json(&report)))
+        Ok(Reply::ok(match self.backend().await? {
+            // Our own core only ever ran our text: the full view.
+            Backend::Own(rt) => status_json(&convert::status_report(&rt.pilot().status.borrow())),
+            // The app's core: only our own tasks, and each agent's state.
+            Backend::Relay(relay) => {
+                private_status_json(&relay.status().await.map_err(|e| e.to_string())?)
+            }
+        }))
     }
 
     /// The Stop button, everywhere our tasks may run: the app's core and our own.
@@ -685,11 +758,12 @@ fn accepted(id: &str) -> Reply {
     Reply::ok(json!({"accepted": true, "task_id": id}))
 }
 
-/// `{outcomes, agents}` for one task: its own steps, in the `do --json` shape, and the agents'
-/// cards. Not finished: `timed_out`, or `error` when the app went away.
+/// `{outcomes, agents}` for one task: its own steps, in the `do --json` shape, and the agents
+/// (their cards from our own core; only their states from the app's). Not finished:
+/// `timed_out`, or `error` when the app went away.
 fn task_reply(
     outcomes: &[OutcomeLine],
-    agents: &[AgentSummary],
+    agents: Value,
     finished: bool,
     gone: Option<&str>,
 ) -> Reply {
@@ -709,14 +783,48 @@ fn task_reply(
     }
 }
 
-/// The pilot's status as the `status` tool prints it.
+/// Our own core's status as the `status` tool prints it: everything, since it only ever ran
+/// our text.
 fn status_json(s: &StatusReport) -> Value {
     json!({
         "busy": s.busy,
         "you_said": s.you_said,
         "agents": s.agents,
         "outcomes": s.outcomes.iter().map(convert::outcome_value).collect::<Vec<_>>(),
+        "tasks": tasks_json(s),
     })
+}
+
+/// The app's status as the `status` tool prints it: busy, each agent's state, and our own
+/// tasks. Nothing of the user's.
+fn private_status_json(s: &StatusReport) -> Value {
+    json!({
+        "busy": s.busy,
+        "agents": agent_states_json(&s.agents),
+        "tasks": tasks_json(s),
+    })
+}
+
+/// `[{name, state}]`.
+fn agent_states_json(agents: &[AgentSummary]) -> Value {
+    agents
+        .iter()
+        .map(|a| json!({"name": a.name, "state": a.state}))
+        .collect()
+}
+
+/// `[{task_id, state, outcomes}]`.
+fn tasks_json(s: &StatusReport) -> Value {
+    s.tasks
+        .iter()
+        .map(|t| {
+            json!({
+                "task_id": t.task,
+                "state": t.state,
+                "outcomes": t.outcomes.iter().map(convert::outcome_value).collect::<Vec<_>>(),
+            })
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------- tool list
@@ -738,7 +846,7 @@ fn tool_list() -> Value {
         },
         {
             "name": "status",
-            "description": "What Wingsuit is doing now: whether it is busy, what it last heard, each agent's card and the outcome of every step of the current request.",
+            "description": "What Wingsuit is doing now: whether it is busy, each agent's state, and the tasks you sent with the outcome of each of their steps. It never shows what the user said or did.",
             "inputSchema": {"type": "object", "properties": {}}
         },
         {
