@@ -36,6 +36,9 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// is the running app its hint names (else the hint itself, for an app not running yet), else a
 /// running app its words name, else the app of the task before it, else the focused app. Groups
 /// past `max_agents` (at least 1) all go to the last agent, in order.
+///
+/// A task grouped by the app of the task before it carries that app as its `app_hint`, so it
+/// runs in that app's window like a task that named it, never in the focused window.
 pub fn assign(
     tasks: Vec<TaskSpec>,
     windows: &[WindowInfo],
@@ -49,16 +52,27 @@ pub fn assign(
         .unwrap_or_default();
     let mut apps: Vec<String> = Vec::new();
     let mut groups: Vec<(String, Vec<TaskSpec>)> = Vec::new();
+    // The previous task's app, as named.
     let mut prev: Option<String> = None;
-    for task in tasks {
-        let app = app_of(&task, windows)
-            .or_else(|| prev.clone())
-            .unwrap_or_else(|| focused.clone());
-        prev = Some(app.clone());
-        let i = match apps.iter().position(|a| *a == app) {
+    for mut task in tasks {
+        let app = match app_of(&task, windows) {
+            Some(app) => app,
+            None => match prev.clone() {
+                Some(app) => {
+                    task.app_hint = Some(app.clone());
+                    app
+                }
+                None => focused.clone(),
+            },
+        };
+        let key = app.to_lowercase();
+        if !app.is_empty() {
+            prev = Some(app);
+        }
+        let i = match apps.iter().position(|a| *a == key) {
             Some(i) => i,
             None => {
-                apps.push(app);
+                apps.push(key);
                 apps.len() - 1
             }
         };
@@ -71,11 +85,10 @@ pub fn assign(
     groups
 }
 
-/// The app a task names, lower case: through its hint, or a running app named in its words.
+/// The app a task names, as named: through its hint, or a running app named in its words.
 fn app_of(task: &TaskSpec, windows: &[WindowInfo]) -> Option<String> {
     if let Some(hint) = task.app_hint.as_deref().filter(|h| !h.trim().is_empty()) {
-        let app = named_app(windows, hint).unwrap_or_else(|| hint.trim().to_string());
-        return Some(app.to_lowercase());
+        return Some(named_app(windows, hint).unwrap_or_else(|| hint.trim().to_string()));
     }
     let said = format!(" {} ", words(&task.text));
     windows
@@ -83,7 +96,7 @@ fn app_of(task: &TaskSpec, windows: &[WindowInfo]) -> Option<String> {
         .filter(|w| w.on_screen && !w.app_name.is_empty())
         .map(|w| &w.app_name)
         .find(|app| said.contains(&format!(" {} ", words(app))))
-        .map(|app| app.to_lowercase())
+        .cloned()
 }
 
 /// The running app `hint` names, if any. An empty name leads the list, so an app only wins

@@ -1056,3 +1056,84 @@ async fn stop_during_an_acquire_wait_ends_it() {
     assert_eq!(got, Leased::Cancelled);
     assert_eq!(m.holder(MAIL).as_deref(), Some("A"));
 }
+
+// ---------------------------------------------------------------- review 38: where a task runs
+
+fn clicks_in(p: &P) -> Vec<(WindowRef, String)> {
+    p.fake
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::Click { target, .. } => {
+                Some((target.win, label_of(&p.fake, target.win, &target.token)))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Important 2: a task with no app of its own, grouped with the task before it, carries that
+/// app, so it runs where it was grouped.
+#[test]
+fn assign_carries_the_previous_tasks_app() {
+    let tasks = vec![
+        task("update totals in Numbers", Some("Numbers")),
+        task("click Totals A", None),
+    ];
+    let got = agents::assign(tasks, &windows(), 4);
+    assert_eq!(got.len(), 1);
+    let hints: Vec<Option<&str>> = got[0].1.iter().map(|t| t.app_hint.as_deref()).collect();
+    assert_eq!(hints, vec![Some("Numbers"), Some("Numbers")]);
+    // The first task's focused-app fallback is not a hint: it runs as it always did.
+    let got = agents::assign(vec![task("reply to Dana", None)], &windows(), 4);
+    assert_eq!(got[0].1[0].app_hint, None);
+}
+
+/// Important 2: with Mail in front, "update totals in Numbers, then click Totals A" clicks
+/// Totals A in Numbers.
+#[tokio::test(start_paused = true)]
+async fn a_task_runs_in_the_app_it_was_grouped_by() {
+    let p = harness();
+    type_in(&p, "update totals in Numbers, then click Totals A").await;
+    idle(&p).await;
+    assert_eq!(
+        clicks_in(&p),
+        vec![
+            (NUMBERS, "Update totals".to_string()),
+            (NUMBERS, "Totals A".to_string())
+        ]
+    );
+    assert!(p.fake.calls().iter().all(|c| !matches!(
+        c,
+        DriverCall::Snapshot { win, .. } if *win == MAIL
+    )));
+}
+
+/// The same across agents: B's "click Totals A" runs in Numbers, in B's session.
+#[tokio::test(start_paused = true)]
+async fn a_grouped_task_of_another_agent_runs_in_its_app() {
+    let p = harness();
+    type_in(
+        &p,
+        "reply to Dana in Mail, then update totals in Numbers, then click Totals A",
+    )
+    .await;
+    idle(&p).await;
+    let mut got = sessions_of_clicks(&p);
+    got.sort();
+    assert_eq!(
+        got,
+        vec![
+            ("wingsuit-A".to_string(), "Reply".to_string()),
+            ("wingsuit-B".to_string(), "Totals A".to_string()),
+            ("wingsuit-B".to_string(), "Update totals".to_string()),
+        ]
+    );
+    assert!(clicks_in(&p).contains(&(NUMBERS, "Totals A".to_string())));
+    let b = status(&p)
+        .agents
+        .into_iter()
+        .find(|a| a.name == "B")
+        .unwrap();
+    assert_eq!(b.app, "Numbers");
+}

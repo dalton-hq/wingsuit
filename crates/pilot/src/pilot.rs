@@ -2107,10 +2107,15 @@ impl Turn {
                     _ => None,
                 })
                 .collect();
-            let groups = agents::assign(tasks, &windows, self.shared.agents.max_agents());
+            let mut groups = agents::assign(tasks, &windows, self.shared.agents.max_agents());
             if groups.len() > 1 {
                 self.side_by_side(groups, &windows, quick.as_ref()).await;
                 return;
+            }
+            // One agent: its tasks as grouped, so a task with no app of its own runs in the app
+            // of the task before it.
+            if let Some((_, tasks)) = groups.pop() {
+                work = tasks.into_iter().map(Work::Task).collect();
             }
         }
 
