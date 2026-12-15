@@ -41,18 +41,20 @@ pub fn check(
     }
 }
 
-/// Whether typing `text` landed: the field's value now holds it. A secure field reads back
-/// bullets, never the text, so there it is enough that the value grew by the typed length.
-pub fn typed(before: Option<&str>, after: Option<&str>, text: &str, secure: bool) -> bool {
-    let Some(after) = after else {
-        return false;
-    };
-    if secure {
+/// Whether typing `text` landed, compared with the value before: the text now appears in the
+/// value more often than it did (so a field that already held it proves nothing). A secure
+/// field reads back bullets, never the text, so there the value must have grown by the typed
+/// length. `None` when the value cannot be read before or after: the check cannot tell.
+pub fn typed(before: Option<&str>, after: Option<&str>, text: &str, secure: bool) -> Option<bool> {
+    let (before, after) = (before?, after?);
+    Some(if secure {
         let len = |s: &str| s.chars().count();
-        len(after) == len(before.unwrap_or("")) + len(text)
+        len(after) == len(before) + len(text)
+    } else if text.is_empty() {
+        after != before
     } else {
-        after.contains(text)
-    }
+        after.matches(text).count() > before.matches(text).count()
+    })
 }
 
 /// A password field (`AXSecureTextField`, or the `secure text field` spelling).

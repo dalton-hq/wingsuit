@@ -5,19 +5,31 @@
 mod common;
 
 use common::*;
+use wingsuit_pilot::commit::ActionClass;
 use wingsuit_pilot::config::PilotConfig;
-use wingsuit_pilot::skills::{SkillStep, SkillStore, fingerprint, intent_key};
+use wingsuit_pilot::skills::{SKILLS_ERROR, SkillStep, SkillStore, fingerprint, intent_key};
 use wingsuit_pilot::step::StepOutcome;
 use wingsuit_proto::screen::{ActionKind, Rect};
 
-fn step(action: ActionKind, label: &str, text: Option<&str>) -> SkillStep {
+/// A step as an older row stored it: no commit class, no confirm.
+fn step(action: ActionKind, label: &str, text: bool) -> SkillStep {
     let e = element(label);
     SkillStep {
         action,
         role: e.role,
         label: e.label,
         path: e.path,
-        text: text.map(str::to_string),
+        text,
+        class: None,
+        confirmed: false,
+    }
+}
+
+/// A step as a run records it now: with its commit class.
+fn recorded(action: ActionKind, label: &str, text: bool, class: ActionClass) -> SkillStep {
+    SkillStep {
+        class: Some(class),
+        ..step(action, label, text)
     }
 }
 
@@ -31,8 +43,8 @@ fn record_and_find_roundtrip() {
     let path = dir.path().join("skills.db");
     let fp = fingerprint(&mail());
     let steps = vec![
-        step(ActionKind::Type, "Body", Some("see you")),
-        step(ActionKind::Click, "Send", None),
+        step(ActionKind::Type, "Body", true),
+        step(ActionKind::Click, "Send", false),
     ];
     {
         let store = SkillStore::open(&path).unwrap();
@@ -41,6 +53,7 @@ fn record_and_find_roundtrip() {
             .unwrap();
         let found = store
             .find(APP, "write that see you then send it", fp)
+            .unwrap()
             .unwrap();
         assert_eq!(found.steps, steps);
         assert_eq!(found.app, APP);
@@ -49,30 +62,34 @@ fn record_and_find_roundtrip() {
         assert!(
             store
                 .find(APP, "write that see you then send it", fp ^ 1)
+                .unwrap()
                 .is_none()
         );
         assert!(
             store
                 .find("com.apple.Notes", "write that see you then send it", fp)
+                .unwrap()
                 .is_none()
         );
-        assert!(store.find(APP, "send it", fp).is_none());
+        assert!(store.find(APP, "send it", fp).unwrap().is_none());
     }
     // It is on disk.
     let store = SkillStore::open(&path).unwrap();
     assert!(
         store
             .find(APP, "write that see you then send it", fp)
+            .unwrap()
             .is_some()
     );
     // Recording the same intent again replaces it: one skill per app, intent and screen.
-    let again = vec![step(ActionKind::Click, "Send", None)];
+    let again = vec![step(ActionKind::Click, "Send", false)];
     store
         .record(APP, "write that see you then send it", fp, &again)
         .unwrap();
     assert_eq!(
         store
             .find(APP, "write that see you then send it", fp)
+            .unwrap()
             .unwrap()
             .steps,
         again
@@ -140,7 +157,7 @@ async fn replay_calls_no_decider() {
             APP,
             "click reply",
             fingerprint(&mail()),
-            &[step(ActionKind::Click, "Reply", None)],
+            &[step(ActionKind::Click, "Reply", false)],
         )
         .unwrap();
     let p = pilot_harness(
@@ -172,6 +189,7 @@ async fn replay_calls_no_decider() {
     ));
     let used = skills
         .find(APP, "click reply", fingerprint(&mail()))
+        .unwrap()
         .unwrap();
     assert_eq!(used.uses, 1);
 }
@@ -185,7 +203,7 @@ async fn fingerprint_mismatch_uses_normal_loop() {
             APP,
             "click reply",
             fingerprint(&mail()) ^ 1,
-            &[step(ActionKind::Click, "Flag", None)],
+            &[step(ActionKind::Click, "Flag", false)],
         )
         .unwrap();
     let p = pilot_harness(
@@ -205,14 +223,14 @@ async fn fingerprint_mismatch_uses_normal_loop() {
 async fn missing_element_falls_back_from_that_step() {
     let dir = tempfile::tempdir().unwrap();
     let skills = store(&dir);
-    let mut gone = step(ActionKind::Click, "Reply", None);
+    let mut gone = step(ActionKind::Click, "Reply", false);
     gone.label = "Reply all".into();
     skills
         .record(
             APP,
             "click flag then click reply",
             fingerprint(&mail()),
-            &[step(ActionKind::Click, "Flag", None), gone],
+            &[step(ActionKind::Click, "Flag", false), gone],
         )
         .unwrap();
     let fake = reply_driver();
@@ -242,7 +260,7 @@ async fn replay_of_a_recorded_send_still_counts_down() {
             APP,
             "send it",
             fingerprint(&mail()),
-            &[step(ActionKind::Click, "Send", None)],
+            &[step(ActionKind::Click, "Send", false)],
         )
         .unwrap();
     let p = pilot_harness(
@@ -271,7 +289,7 @@ async fn stop_during_a_replayed_countdown_sends_nothing() {
             APP,
             "send it",
             fingerprint(&mail()),
-            &[step(ActionKind::Click, "Send", None)],
+            &[step(ActionKind::Click, "Send", false)],
         )
         .unwrap();
     let p = pilot_harness(
@@ -305,12 +323,22 @@ async fn a_fully_checked_request_is_recorded() {
     idle(&p).await;
     let skill = skills
         .find(APP, "click reply", fingerprint(&mail()))
+        .unwrap()
         .expect("recorded");
-    assert_eq!(skill.steps, vec![step(ActionKind::Click, "Reply", None)]);
+    assert_eq!(
+        skill.steps,
+        vec![recorded(
+            ActionKind::Click,
+            "Reply",
+            false,
+            ActionClass::StateChange
+        )]
+    );
 }
 
+/// Minor 5: a typed step stores that it typed, never the dictated words.
 #[tokio::test(start_paused = true)]
-async fn a_typed_step_records_its_words() {
+async fn a_typed_step_records_that_it_typed_never_the_words() {
     let dir = tempfile::tempdir().unwrap();
     let skills = store(&dir);
     let p = pilot_harness(
@@ -324,11 +352,38 @@ async fn a_typed_step_records_its_words() {
     idle(&p).await;
     let skill = skills
         .find(APP, "write that see you", fingerprint(&mail()))
+        .unwrap()
         .expect("recorded");
     assert_eq!(
         skill.steps,
-        vec![step(ActionKind::Type, "Body", Some("see you"))]
+        vec![recorded(
+            ActionKind::Type,
+            "Body",
+            true,
+            ActionClass::Dictation
+        )]
     );
+    let raw: String = rusqlite::Connection::open(dir.path().join("skills.db"))
+        .unwrap()
+        .query_row("SELECT steps FROM skills", [], |r| r.get(0))
+        .unwrap();
+    assert!(!raw.contains("see you"), "{raw}");
+}
+
+/// Older rows stored the words (or null) in `text`, and no class: they still load.
+#[test]
+fn older_rows_still_load() {
+    let action = serde_json::to_value(ActionKind::Type).unwrap();
+    let words = serde_json::json!({
+        "action": action, "role": "AXTextArea", "label": "Body", "path": "0/5", "text": "see you"
+    });
+    let none = serde_json::json!({
+        "action": action, "role": "AXTextArea", "label": "Body", "path": "0/5", "text": null
+    });
+    let a: SkillStep = serde_json::from_value(words).unwrap();
+    let b: SkillStep = serde_json::from_value(none).unwrap();
+    assert_eq!(a, step(ActionKind::Type, "Body", true));
+    assert_eq!(b, step(ActionKind::Type, "Body", false));
 }
 
 #[tokio::test(start_paused = true)]
@@ -362,6 +417,7 @@ async fn a_step_that_needed_its_retry_is_not_recorded() {
     assert!(
         skills
             .find(APP, "click flag", fingerprint(&mail()))
+            .unwrap()
             .is_none()
     );
 }
@@ -385,6 +441,7 @@ async fn a_dry_run_is_not_recorded() {
     assert!(
         skills
             .find(APP, "click reply", fingerprint(&mail()))
+            .unwrap()
             .is_none()
     );
 }
@@ -417,6 +474,7 @@ async fn a_stuck_or_skipped_task_is_not_recorded() {
     assert!(
         skills
             .find(APP, "click save then click reply", fingerprint(&mail()))
+            .unwrap()
             .is_none()
     );
 }
@@ -442,6 +500,7 @@ async fn a_stopped_task_is_not_recorded() {
     assert!(
         skills
             .find(APP, "click reply", fingerprint(&mail()))
+            .unwrap()
             .is_none()
     );
 }
@@ -462,6 +521,7 @@ async fn a_rolled_back_task_is_forgotten() {
     assert!(
         skills
             .find(APP, "write that see you", fingerprint(&mail()))
+            .unwrap()
             .is_some()
     );
     type_in(&p, "undo that").await;
@@ -469,6 +529,7 @@ async fn a_rolled_back_task_is_forgotten() {
     assert!(
         skills
             .find(APP, "write that see you", fingerprint(&mail()))
+            .unwrap()
             .is_none()
     );
 }
@@ -496,7 +557,9 @@ async fn blackout_apps_are_never_looked_up_or_recorded() {
                 role: "AXButton".into(),
                 label: "Copy password".into(),
                 path: "0/0".into(),
-                text: None,
+                text: false,
+                class: None,
+                confirmed: false,
             }],
         )
         .unwrap();
@@ -527,7 +590,134 @@ async fn blackout_apps_are_never_looked_up_or_recorded() {
                 "copy password in 1Password",
                 fingerprint(&vault_focused())
             )
+            .unwrap()
             .is_none(),
         "nothing new recorded"
     );
+}
+
+// ---------------------------------------------------------------- fix round 1
+
+/// Critical 1: a step that was Risky only through the model's risk score (no rule-floor word
+/// on "Flag") is recorded with its class, and its replay counts down again, though the replay
+/// asks no model.
+#[tokio::test(start_paused = true)]
+async fn a_step_risky_only_by_the_models_score_replays_with_its_countdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let skills = store(&dir);
+    let fake = mail_driver();
+    fake.on_click(&token_of("Flag"), |s| s.info.title = "Flagged".into());
+    let p = pilot_harness(
+        fake.clone(),
+        false,
+        picker_tuned(
+            &[rule("flag", "Flag", "click")],
+            Tune {
+                risk_level: 4,
+                ..Tune::default()
+            },
+        ),
+        PilotConfig::default(),
+        Some(skills.clone()),
+    );
+    type_in(&p, "flag it").await;
+    idle(&p).await;
+    assert_eq!(confirms(&p.ui), 1, "the model's score counted down");
+    assert_eq!(clicks(&p.fake), vec![token_of("Flag")]);
+    let skill = skills
+        .find(APP, "flag it", fingerprint(&mail()))
+        .unwrap()
+        .expect("recorded");
+    assert_eq!(skill.steps[0].class, Some(ActionClass::Risky));
+    assert!(skill.steps[0].confirmed);
+
+    // The same words on the same screen: the replay.
+    fake.add_window(mail());
+    let asked = p.decider.requests().len();
+    type_in(&p, "flag it").await;
+    until(|| confirms(&p.ui) == 2).await;
+    assert_eq!(clicks(&p.fake).len(), 1, "nothing before the countdown");
+    tokio::time::sleep(ms(2_500)).await;
+    assert_eq!(clicks(&p.fake).len(), 1, "still counting down");
+    idle(&p).await;
+    assert_eq!(clicks(&p.fake).len(), 2);
+    assert_eq!(p.decider.requests().len(), asked, "replayed, no model");
+}
+
+/// Important 6: a forget that fails (another core holds the write lock) is traced, and the
+/// rolled-back skill is never replayed.
+#[tokio::test(start_paused = true)]
+async fn after_a_failed_forget_the_skill_is_never_replayed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("skills.db");
+    let skills = std::sync::Arc::new(SkillStore::open(&path).unwrap());
+    skills.set_busy_timeout(ms(10)).unwrap();
+    let p = pilot_harness(
+        mail_driver(),
+        false,
+        picker(&[rule("write", "Body", "type")]),
+        PilotConfig::default(),
+        Some(skills.clone()),
+    );
+    type_in(&p, "write that see you").await;
+    idle(&p).await;
+    assert!(
+        skills
+            .find(APP, "write that see you", fingerprint(&mail()))
+            .unwrap()
+            .is_some()
+    );
+
+    // Another process holds the write lock: the forget fails.
+    let other = rusqlite::Connection::open(&path).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    type_in(&p, "undo that").await;
+    idle(&p).await;
+    assert_eq!(value_of(&p.fake, "Body").as_deref(), Some("Hi Dana, "));
+    assert!(
+        marks_named(&p.sink, SKILLS_ERROR)
+            .iter()
+            .any(|m| m.attrs.get("op") == Some(&serde_json::json!("forget"))),
+        "the failed forget is traced"
+    );
+
+    // The same request again: decided, never replayed.
+    let asked = picks(&p.decider);
+    type_in(&p, "write that see you").await;
+    idle(&p).await;
+    assert_eq!(picks(&p.decider), asked + 1, "decided, not replayed");
+    drop(other);
+}
+
+/// Important 6, in the store: a forget that fails keeps the skill out of `find` and `has`, and
+/// is tried again on the next call until it goes through.
+#[test]
+fn a_failed_forget_is_never_found_and_is_retried() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("skills.db");
+    let store = SkillStore::open(&path).unwrap();
+    store.set_busy_timeout(ms(10)).unwrap();
+    let fp = fingerprint(&mail());
+    let id = store
+        .record(
+            APP,
+            "click reply",
+            fp,
+            &[step(ActionKind::Click, "Reply", false)],
+        )
+        .unwrap();
+    let other = rusqlite::Connection::open(&path).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert!(store.forget(id).is_err());
+    assert!(store.is_unforgotten(id));
+    assert!(store.find(APP, "click reply", fp).unwrap().is_none());
+    assert!(!store.has(APP, "click reply").unwrap());
+    // The lock goes away: the next call deletes it for good.
+    other.execute_batch("ROLLBACK").unwrap();
+    assert!(store.find(APP, "click reply", fp).unwrap().is_none());
+    assert!(!store.is_unforgotten(id));
+    let rows: i64 = other
+        .query_row("SELECT COUNT(*) FROM skills", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 0);
 }

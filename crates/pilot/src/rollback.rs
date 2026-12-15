@@ -9,14 +9,18 @@
 //! A rollback is the user's explicit instruction ("undo that", "undo everything", "roll
 //! back"), so there is no countdown, but it is as visible and stoppable as any step: the ghost
 //! cursor glides to each field before it is restored, the pause gate and Stop get their say
-//! between restores, and nothing is restored after Stop. A restore never guesses: a stale
-//! element is found again only when exactly one element matches its (role, label, path).
+//! between restores, and nothing is restored after Stop. A restore never guesses: it reads the
+//! field first, finds a stale element again only when exactly one element matches its (role,
+//! label, path), and writes only while the field still holds what the agent left there (a
+//! "before" that could not be read was never recorded as a change at all). An app on the
+//! blackout list gets no driver call of any kind, and a dry run only says what it would put
+//! back.
 
 use std::time::Duration;
 
 use serde_json::json;
 use tokio::time::sleep;
-use wingsuit_hands::{DriverError, ElementRef};
+use wingsuit_hands::ElementRef;
 use wingsuit_proto::messages::{AgentState, CoreMsg, Mark};
 use wingsuit_proto::screen::{Rect, WindowRef};
 use wingsuit_trace::names;
@@ -40,6 +44,9 @@ pub enum UndoKind {
         target: ElementRef,
         sel: Selector,
         before: String,
+        /// What the agent left in the field. A restore happens only while the field still
+        /// holds it: anything else is the user's own edit since.
+        after: String,
     },
     /// Something that cannot be put back, by its label ("Send").
     Irreversible(String),
@@ -48,6 +55,8 @@ pub enum UndoKind {
 #[derive(Debug, Clone, PartialEq)]
 pub struct UndoEntry {
     pub win: WindowRef,
+    /// The window's app, checked against the blackout list before any driver call.
+    pub bundle_id: String,
     pub kind: UndoKind,
 }
 
@@ -73,8 +82,13 @@ pub enum Scope {
 pub struct RollbackReport {
     /// Fields put back.
     pub undone: usize,
+    /// Labels of the fields put back, newest first.
+    pub restored: Vec<String>,
     /// Labels of what could not be put back, newest first.
     pub not_undone: Vec<String>,
+    /// Dry run: labels of the fields a rollback would put back, newest first. Nothing was
+    /// touched and the log keeps them.
+    pub would_undo: Vec<String>,
 }
 
 /// One agent's log of changes, grouped by task and step.
@@ -136,12 +150,26 @@ impl UndoLog {
     }
 
     /// Puts back what `scope` covers, newest first, through `ctx` (its driver session, cursor,
-    /// pause gate and stop). What a stop leaves unrestored stays in the log.
+    /// pause gate and stop). What a stop leaves unrestored stays in the log. In a dry run
+    /// (`ctx.cfg.dry_run`, a task's own override included) nothing is called or changed: the
+    /// report lists what would be put back, and the log keeps it all.
     pub async fn rollback(&mut self, ctx: &AgentCtx, scope: Scope) -> RollbackReport {
         let mut report = RollbackReport::default();
         let Some(bound) = self.bound(scope) else {
             return report;
         };
+        if ctx.cfg.dry_run {
+            let blackout = ctx.cfg.blackout_list();
+            for (_, _, entry) in self.entries[bound..].iter().rev() {
+                match &entry.kind {
+                    UndoKind::ValueChange { sel, .. } if blackout.allows(&entry.bundle_id) => {
+                        report.would_undo.push(sel.label.clone());
+                    }
+                    _ => report.not_undone.push(entry.label().to_string()),
+                }
+            }
+            return report;
+        }
         while self.entries.len() > bound {
             if !checkpoint(ctx).await {
                 break;
@@ -155,7 +183,10 @@ impl UndoLog {
                 json!({"label": entry.label(), "restored": restored.as_str()}),
             );
             match restored {
-                Restored::Done => report.undone += 1,
+                Restored::Done => {
+                    report.undone += 1;
+                    report.restored.push(entry.label().to_string());
+                }
                 Restored::Not => report.not_undone.push(entry.label().to_string()),
                 Restored::Stopped => {
                     self.entries.push((task, step, entry));
@@ -215,17 +246,36 @@ async fn checkpoint(ctx: &AgentCtx) -> bool {
 }
 
 async fn restore(ctx: &AgentCtx, entry: &UndoEntry) -> Restored {
+    // An app on the blackout list: no driver call of any kind.
+    if !ctx.cfg.blackout_list().allows(&entry.bundle_id) {
+        return Restored::Not;
+    }
     let UndoKind::ValueChange {
         target,
         sel,
         before,
+        after,
     } = &entry.kind
     else {
         return Restored::Not;
     };
+    // Read the field first, before anything is shown: the recorded element, or its one match
+    // when it went stale, and what it holds now.
+    let read = tokio::select! {
+        biased;
+        () = ctx.cancel.cancelled() => return Restored::Stopped,
+        read = field_now(ctx, entry.win, target, sel) => read,
+    };
+    let Some((field, now)) = read else {
+        return Restored::Not;
+    };
+    // The user changed it since (or it cannot be read): their edit is never overwritten.
+    if now.as_deref() != Some(after.as_str()) {
+        return Restored::Not;
+    }
     // Show it before it lands: the cursor at the field, then the glide.
     let id = ctx.ids.next();
-    draw_cursor(ctx, id, target.frame, &sel.label);
+    draw_cursor(ctx, id, field.frame, &sel.label);
     tokio::select! {
         biased;
         () = ctx.cancel.cancelled() => {
@@ -241,39 +291,41 @@ async fn restore(ctx: &AgentCtx, entry: &UndoEntry) -> Restored {
     }
     if held {
         // Held by a pause: the cursor's TTL may have run out. Redraw it in place.
-        draw_cursor(ctx, id, target.frame, &sel.label);
+        draw_cursor(ctx, id, field.frame, &sel.label);
     }
     // The commit point: from here the restore is sent and allowed to finish.
-    let s = ctx.session.as_str();
-    let out = match ctx.driver.set_value(s, target, before).await {
-        Ok(o) => o.ok,
-        Err(DriverError::StaleElement(_)) => match refind(ctx, entry.win, sel).await {
-            Some(fresh) => {
-                if fresh.frame != target.frame {
-                    draw_cursor(ctx, id, fresh.frame, &sel.label);
-                }
-                ctx.driver
-                    .set_value(s, &fresh, before)
-                    .await
-                    .is_ok_and(|o| o.ok)
-            }
-            None => false,
-        },
-        Err(_) => false,
-    };
+    let out = ctx
+        .driver
+        .set_value(ctx.session.as_str(), &field, before)
+        .await
+        .is_ok_and(|o| o.ok);
     clear(ctx, id);
     if out { Restored::Done } else { Restored::Not }
 }
 
-/// The recorded element in a fresh snapshot, only when exactly one element matches it, and
-/// never in an app on the blackout list.
-async fn refind(ctx: &AgentCtx, win: WindowRef, sel: &Selector) -> Option<ElementRef> {
+/// The field in a fresh snapshot and its value (`None` when it cannot be read): the recorded
+/// element when it is still there, else the one element that matches its (role, label, path).
+/// `None` when neither is there, when more than one matches, or when the window's app is on
+/// the blackout list.
+async fn field_now(
+    ctx: &AgentCtx,
+    win: WindowRef,
+    target: &ElementRef,
+    sel: &Selector,
+) -> Option<(ElementRef, Option<String>)> {
     let snap = ctx.driver.snapshot(&ctx.session, win).await.ok()?;
     if !ctx.cfg.blackout_list().allows(&snap.info.bundle_id) {
         return None;
     }
-    let el = sel.find_unique(&snap)?;
-    Some(ElementRef::from_element(snap.info.win, el))
+    let el = snap
+        .elements
+        .iter()
+        .find(|e| e.token == target.token && sel.matches(e))
+        .or_else(|| sel.find_unique(&snap))?;
+    Some((
+        ElementRef::from_element(snap.info.win, el),
+        el.value.clone(),
+    ))
 }
 
 fn draw_cursor(ctx: &AgentCtx, id: u64, frame: Rect, label: &str) {

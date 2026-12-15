@@ -287,3 +287,70 @@ async fn show_me_answer_comes_from_a_mouse_down_in_the_agents_window() {
         [(_, StepOutcome::Stuck { skipped: false })]
     ));
 }
+
+// ---------------------------------------------------------------- fix round 1
+
+/// Minor 2: with no shell attached there is nobody to answer the card. The step ends Blocked
+/// with the card's text instead of waiting until Stop.
+#[tokio::test(start_paused = true)]
+async fn headless_stuck_card_blocks_instead_of_waiting() {
+    let s = step_harness(
+        mail_driver(),
+        true,
+        picker(&[rule("save", "Save", "click")]),
+        PilotConfig {
+            headless: true,
+            ..PilotConfig::default()
+        },
+    );
+    let ctx = s.ctx.clone();
+    let task = tokio::spawn(async move { run_step(&ctx, &mail_win(), &intent("save")).await });
+    let out = tokio::time::timeout(std::time::Duration::from_secs(30), task)
+        .await
+        .expect("never waits on the card")
+        .unwrap();
+    assert_eq!(out, StepOutcome::Blocked(copy::stuck_title("Save")));
+    assert_eq!(clicks(&s.fake).len(), 2);
+}
+
+/// Minor 8: the same scroll again and again (scrolls seldom change the tree) is not a loop.
+#[tokio::test(start_paused = true)]
+async fn repeated_scrolls_never_trip_the_loop_card() {
+    let s = step_harness(
+        mail_driver(),
+        false,
+        picker(&[rule("scroll", "Body", "scroll")]),
+        PilotConfig::default(),
+    );
+    let scroll = Intent {
+        hint: Some(ActionKind::Scroll),
+        ..intent("scroll down")
+    };
+    for _ in 0..4 {
+        let ctx = s.ctx.clone();
+        let i = scroll.clone();
+        let task = tokio::spawn(async move { run_step(&ctx, &mail_win(), &i).await });
+        let out = tokio::time::timeout(std::time::Duration::from_secs(30), task)
+            .await
+            .expect("never waits on a card")
+            .unwrap();
+        assert!(
+            matches!(
+                out,
+                StepOutcome::Done {
+                    action: ActionKind::Scroll,
+                    ..
+                }
+            ),
+            "{out:?}"
+        );
+    }
+    assert!(stucks(&s.ui).is_empty());
+    let scrolls = s
+        .fake
+        .calls()
+        .iter()
+        .filter(|c| matches!(c, DriverCall::Scroll { .. }))
+        .count();
+    assert_eq!(scrolls, 4);
+}

@@ -8,6 +8,7 @@ use wingsuit_pilot::commit::Phase;
 use wingsuit_pilot::config::PilotConfig;
 use wingsuit_pilot::step::{Intent, StepOutcome, run_step};
 use wingsuit_pilot::verify::{self, Verified};
+use wingsuit_proto::messages::BarKind;
 use wingsuit_proto::screen::ActionKind;
 
 /// What the fake driver captures: a 1×1 transparent PNG.
@@ -106,10 +107,34 @@ fn pixels_decide_only_when_accessibility_shows_nothing() {
 
 #[test]
 fn typed_text_must_be_in_the_value() {
-    assert!(verify::typed(Some("Hi "), Some("Hi there"), "there", false));
-    assert!(verify::typed(None, Some("there"), "there", false));
-    assert!(!verify::typed(Some("Hi "), Some("Hi "), "there", false));
-    assert!(!verify::typed(Some("Hi "), None, "there", false));
+    assert_eq!(
+        verify::typed(Some("Hi "), Some("Hi there"), "there", false),
+        Some(true)
+    );
+    assert_eq!(
+        verify::typed(Some("Hi "), Some("Hi "), "there", false),
+        Some(false)
+    );
+    // A value that cannot be read, before or after: the check cannot tell.
+    assert_eq!(verify::typed(None, Some("there"), "there", false), None);
+    assert_eq!(verify::typed(Some("Hi "), None, "there", false), None);
+}
+
+/// Minor 7: the text must have arrived, not merely be there already.
+#[test]
+fn typed_text_compares_against_the_value_before() {
+    assert_eq!(
+        verify::typed(Some("ok"), Some("ok"), "ok", false),
+        Some(false)
+    );
+    assert_eq!(
+        verify::typed(Some("ok"), Some("ok ok"), "ok", false),
+        Some(true)
+    );
+    assert_eq!(
+        verify::typed(Some("see you"), Some("see you"), "you", false),
+        Some(false)
+    );
 }
 
 #[test]
@@ -118,10 +143,20 @@ fn secure_field_passes_when_the_length_grew_by_the_typed_length() {
     assert!(verify::is_secure_role("secure text field"));
     assert!(!verify::is_secure_role("AXTextField"));
     // A secure field reads back bullets, never the text.
-    assert!(verify::typed(Some("••"), Some("•••••"), "abc", true));
-    assert!(!verify::typed(Some("••"), Some("••"), "abc", true));
-    assert!(!verify::typed(Some("••"), Some("••••"), "abc", true));
-    assert!(verify::typed(None, Some("•••"), "abc", true));
+    assert_eq!(
+        verify::typed(Some("••"), Some("•••••"), "abc", true),
+        Some(true)
+    );
+    assert_eq!(
+        verify::typed(Some("••"), Some("••"), "abc", true),
+        Some(false)
+    );
+    assert_eq!(
+        verify::typed(Some("••"), Some("••••"), "abc", true),
+        Some(false)
+    );
+    // No value to read: the check cannot tell, in a secure field too.
+    assert_eq!(verify::typed(None, Some("•••"), "abc", true), None);
 }
 
 // ---------------------------------------------------------------- capture rules
@@ -335,5 +370,189 @@ async fn type_check_reads_the_value_back() {
     assert_eq!(
         value_of(&s.fake, "Body").as_deref(),
         Some("Hi Dana, see you")
+    );
+}
+
+// ---------------------------------------------------------------- fix round 1
+
+/// Important 1: a risky step whose check fails is not retried and gets no Stuck card. The bar
+/// says the check could not tell, and the step is done, unverified.
+#[tokio::test(start_paused = true)]
+async fn a_risky_step_that_cannot_be_checked_says_so() {
+    let s = step_harness(
+        mail_driver(),
+        true,
+        picker(&[rule("send", "Send", "click")]),
+        PilotConfig::default(),
+    );
+    let ctx = s.ctx.clone();
+    let task = tokio::spawn(async move { run_step(&ctx, &mail_win(), &intent("send it")).await });
+    let out = tokio::time::timeout(std::time::Duration::from_secs(30), task)
+        .await
+        .expect("never waits on a card")
+        .unwrap();
+    assert!(
+        matches!(&out, StepOutcome::Done { label, .. } if label == "Send"),
+        "{out:?}"
+    );
+    assert_eq!(clicks(&s.fake), vec![token_of("Send")], "exactly one click");
+    assert!(stucks(&s.ui).is_empty());
+    let text = wingsuit_pilot::copy::cant_tell("Send");
+    assert_eq!(
+        text,
+        "I can't tell if Send went through. Check it before trying again."
+    );
+    let bar = bars(&s.ui).last().cloned().unwrap();
+    assert_eq!(
+        (bar.kind, bar.text.as_str()),
+        (BarKind::Waiting, text.as_str())
+    );
+}
+
+/// The controller keeps that text on the bar when the request ends, and learns no skill.
+#[tokio::test(start_paused = true)]
+async fn a_request_whose_risky_step_cannot_be_checked_ends_on_that_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let skills = store(&dir);
+    let p = pilot_harness(
+        mail_driver(),
+        true,
+        picker(&[rule("send", "Send", "click")]),
+        PilotConfig::default(),
+        Some(skills.clone()),
+    );
+    type_in(&p, "send it").await;
+    idle(&p).await;
+    assert_eq!(clicks(&p.fake), vec![token_of("Send")]);
+    let bar = bars(&p.ui).last().cloned().unwrap();
+    assert_eq!(bar.text, wingsuit_pilot::copy::cant_tell("Send"));
+    assert!(
+        skills
+            .find(
+                "com.apple.mail",
+                "send it",
+                wingsuit_pilot::skills::fingerprint(&mail())
+            )
+            .unwrap()
+            .is_none(),
+        "not recorded"
+    );
+}
+
+fn blind(fake: &std::sync::Arc<wingsuit_hands::fake::FakeDriver>, label: &str) -> Blind {
+    Blind {
+        fake: fake.clone(),
+        hidden: vec![label.to_string()],
+        confirms: false,
+    }
+}
+
+fn type_into(text: &str, words: &str) -> Intent {
+    Intent {
+        hint: Some(ActionKind::Type),
+        dictation: Some(words.into()),
+        ..intent(text)
+    }
+}
+
+/// Important 2: a field whose value cannot be read is typed into exactly once: the check
+/// cannot tell, and "cannot tell" is never retried.
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_field_is_typed_once() {
+    let fake = mail_driver();
+    let s = step_harness_with(
+        fake.clone(),
+        std::sync::Arc::new(blind(&fake, "Body")),
+        picker(&[rule("write", "Body", "type")]),
+        PilotConfig::default(),
+    );
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        run_step(
+            &s.ctx,
+            &mail_win(),
+            &type_into("write that see you", "see you"),
+        ),
+    )
+    .await
+    .expect("never waits on a card");
+    assert!(matches!(out, StepOutcome::Done { .. }), "{out:?}");
+    assert_eq!(typed(&s.fake), vec![(token_of("Body"), "see you".into())]);
+    assert!(stucks(&s.ui).is_empty());
+}
+
+/// The same for a secure field: the password is never typed twice. Candidates never offer a
+/// secure field, so the step that reaches it here is a replayed skill step (found by its
+/// selector).
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_secure_field_is_typed_once() {
+    let fake = std::sync::Arc::new(wingsuit_hands::fake::FakeDriver::default());
+    let mut m = mail();
+    let mut pw = el(6, "AXSecureTextField", "Password", r(20.0, 120.0));
+    pw.value = Some("••".into());
+    m.elements.push(pw);
+    fake.add_window(m.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let skills = store(&dir);
+    skills
+        .record(
+            "com.apple.mail",
+            "write in the password that hunter2",
+            wingsuit_pilot::skills::fingerprint(&m),
+            &[wingsuit_pilot::skills::SkillStep {
+                action: ActionKind::Type,
+                role: "AXSecureTextField".into(),
+                label: "Password".into(),
+                path: "0/6".into(),
+                text: true,
+                class: None,
+                confirmed: false,
+            }],
+        )
+        .unwrap();
+    let p = pilot_harness_with(
+        fake.clone(),
+        std::sync::Arc::new(blind(&fake, "Password")),
+        picker(&[rule("password", "Body", "type")]),
+        PilotConfig::default(),
+        Some(skills),
+    );
+    type_in(&p, "write in the password that hunter2").await;
+    idle(&p).await;
+    assert_eq!(typed(&p.fake), vec![("m:6".to_string(), "hunter2".into())]);
+    assert_eq!(picks(&p.decider), 0, "never decided again");
+    assert!(stucks(&p.ui).is_empty());
+}
+
+/// An unreadable field the driver itself confirmed (its own read-back) passes the check: the
+/// request is learned.
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_field_the_driver_confirmed_passes() {
+    let dir = tempfile::tempdir().unwrap();
+    let skills = store(&dir);
+    let fake = mail_driver();
+    let driver = Blind {
+        confirms: true,
+        ..blind(&fake, "Body")
+    };
+    let p = pilot_harness_with(
+        fake,
+        std::sync::Arc::new(driver),
+        picker(&[rule("write", "Body", "type")]),
+        PilotConfig::default(),
+        Some(skills.clone()),
+    );
+    type_in(&p, "write that see you").await;
+    idle(&p).await;
+    assert_eq!(typed(&p.fake).len(), 1);
+    assert!(
+        skills
+            .find(
+                "com.apple.mail",
+                "write that see you",
+                wingsuit_pilot::skills::fingerprint(&mail())
+            )
+            .unwrap()
+            .is_some()
     );
 }

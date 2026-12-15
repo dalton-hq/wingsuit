@@ -431,6 +431,7 @@ fn wingsuit_home_overrides_paths() {
     assert_eq!(paths::config_path(), home.join("config.toml"));
     assert_eq!(paths::traces_db(), home.join("traces.db"));
     assert_eq!(paths::skills_db(), home.join("skills.db"));
+    assert_eq!(paths::skills_db_in(&home), home.join("skills.db"));
     assert_eq!(paths::logs_dir(), home.join("logs"));
     assert_eq!(paths::models_cache(), models);
     assert_eq!(paths::models_cache(), wingsuit_ears::models::model_dir());
