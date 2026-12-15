@@ -92,7 +92,11 @@ async fn ocr_roundtrip_via_fake_shell() {
     assert_eq!(sent, origin());
     let path = std::path::PathBuf::from(&png_path);
     let name = path.file_name().unwrap().to_string_lossy().to_string();
-    assert_eq!(name, format!("wingsuit-ocr-{request}.png"));
+    // The pid keeps two cores serving shells from deleting each other's images.
+    assert_eq!(
+        name,
+        format!("wingsuit-ocr-{}-{request}.png", std::process::id())
+    );
     assert_eq!(path.parent().unwrap(), std::env::temp_dir().as_path());
     assert_eq!(std::fs::read(&path).unwrap(), PNG);
     let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
@@ -157,9 +161,14 @@ async fn ocr_times_out_after_2s() {
 
 #[tokio::test]
 async fn ocr_write_error_leaves_nothing_behind() {
-    let ocr = ShellOcr::in_dir(
-        ShellLink::default(),
-        std::path::PathBuf::from("/nonexistent-wingsuit-dir"),
-    );
-    assert!(ocr.recognize(PNG, origin()).await.is_err());
+    // A directory the core may read but not write: the image can't be written.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+    let ocr = ShellOcr::in_dir(ShellLink::default(), dir.path().to_path_buf());
+    let res = ocr.recognize(PNG, origin()).await;
+    let left = std::fs::read_dir(dir.path()).unwrap().count();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let err = res.expect_err("the write fails");
+    assert!(err.contains("writing the OCR image"), "{err}");
+    assert_eq!(left, 0, "nothing is left in the directory");
 }

@@ -158,7 +158,8 @@ pub struct RunOpts {
     pub driver: DriverChoice,
     /// `(quick, pick)`. `None` builds HTTP deciders from the config.
     pub deciders: Option<(Arc<dyn Decider>, Arc<dyn Decider>)>,
-    /// `None` builds the router from the config and the credentials.
+    /// `None` builds the router from the config and the credentials, and rebuilds it when the
+    /// model or privacy settings change. `Some` is kept for the whole run.
     pub llm: Option<Arc<LlmRouter>>,
     /// The clients the config-built router uses in place of the real HTTP ones (tests). The
     /// router is still rebuilt on settings changes, and Anthropic still sits behind the cloud
@@ -246,6 +247,7 @@ impl Runtime {
         let cred_present = cred.is_some() || opts.credentials.present();
         let gate = Arc::new(AtomicBool::new(cloud_allowed(&cfg)));
         let clients = opts.llm_clients.clone();
+        let llm_injected = opts.llm.is_some();
         let llm = match opts.llm {
             Some(llm) => llm,
             None => build_llm(&cfg, cred.clone(), &gate, clients.as_ref())?,
@@ -373,6 +375,7 @@ impl Runtime {
             gate,
             llm: llm.clone(),
             clients,
+            llm_injected,
             ocr: ocr.clone(),
             swaps,
             seen: BTreeSet::new(),
@@ -768,6 +771,9 @@ struct Core {
     llm: Arc<watch::Sender<Arc<LlmRouter>>>,
     /// See [`RunOpts::llm_clients`]; kept for rebuilds.
     clients: Option<LlmClients>,
+    /// [`RunOpts::llm`] was given: that router stays for the whole run, as injected deciders
+    /// do, so a settings change can never swap in one that reaches a real Ollama.
+    llm_injected: bool,
     /// Takes the shell's `ocr.result` replies.
     ocr: Option<Arc<ShellOcr>>,
     /// The config-built deciders, swapped when their settings change.
@@ -1243,11 +1249,13 @@ impl Core {
         }
         let cfg = &self.cfg;
         if prev.models != cfg.models || prev.privacy != cfg.privacy {
-            match build_llm(cfg, self.cred.clone(), &self.gate, self.clients.as_ref()) {
-                Ok(llm) => {
-                    self.llm.send_replace(llm);
+            if !self.llm_injected {
+                match build_llm(cfg, self.cred.clone(), &self.gate, self.clients.as_ref()) {
+                    Ok(llm) => {
+                        self.llm.send_replace(llm);
+                    }
+                    Err(e) => tracing::warn!("keeping the previous LLM router: {e:#}"),
                 }
-                Err(e) => tracing::warn!("keeping the previous LLM router: {e:#}"),
             }
             if let Some((quick, pick)) = &self.swaps {
                 match http_deciders(cfg) {
@@ -1429,7 +1437,7 @@ impl ShellOcr {
     fn write_private(path: &std::path::Path, png: &[u8]) -> std::io::Result<()> {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        // A leftover from an earlier run would make `create_new` fail.
+        // A leftover from an earlier run with the same pid would make `create_new` fail.
         let _ = std::fs::remove_file(path);
         let mut f = std::fs::OpenOptions::new()
             .write(true)
@@ -1468,7 +1476,10 @@ impl Ocr for ShellOcr {
         origin: Rect,
     ) -> std::result::Result<Vec<TextBox>, String> {
         let request = self.next.fetch_add(1, Ordering::SeqCst) + 1;
-        let path = self.dir.join(format!("wingsuit-ocr-{request}.png"));
+        // The pid keeps two cores (each serving a shell) out of each other's files.
+        let path = self
+            .dir
+            .join(format!("wingsuit-ocr-{}-{request}.png", std::process::id()));
         let cleanup = OcrCleanup {
             ocr: self,
             request,

@@ -310,6 +310,40 @@ async fn typed_click_reply_end_to_end() {
     rt.shutdown().await;
 }
 
+/// A router the caller hands in (the bench, eval rigs) is the caller's choice: a settings
+/// change never swaps it for one built from the config, which could reach a real Ollama.
+#[tokio::test]
+async fn an_injected_llm_router_survives_a_settings_change() {
+    let env = env().await;
+    let mut r = rig(Some(env.socket()), EarsChoice::Off);
+    let cfg = Config::default();
+    let injected = Arc::new(wingsuit_llm::router::LlmRouter::new(
+        wingsuit_core::convert::llm_config(&cfg),
+        None,
+        Arc::new(wingsuit_llm::fake::FakeLlm::new(Vec::new())),
+        false,
+    ));
+    r.opts.llm = Some(injected.clone());
+    r.opts.llm_clients = None;
+    let rt = Runtime::start(cfg, r.opts).await.unwrap();
+    let mut shell = connect(&env).await;
+    shell.recv_until(is_settings, T).await.unwrap();
+
+    shell
+        .send(ShellMsg::SettingsSet {
+            key: "models.local_compose".into(),
+            value: serde_json::json!("qwen3:4b"),
+        })
+        .await
+        .unwrap();
+    shell.recv_until(is_settings, T).await.unwrap();
+    assert!(
+        Arc::ptr_eq(&rt.llm(), &injected),
+        "the injected router is still the one in use"
+    );
+    rt.shutdown().await;
+}
+
 /// A turn model that says it started, then holds until the test lets it go (at most 3 s).
 struct GatedTurn {
     entered: std::sync::mpsc::Sender<()>,
