@@ -810,14 +810,20 @@ async fn skip_ends_the_question_unanswered() {
     assert!(actions(&h.driver).is_empty());
 }
 
+/// A Safe click (the reply field): only a Safe action retries after a stale element (fix round
+/// 2, ruling 6); a state change asks at once (`state_change_never_retargets_…`).
 #[tokio::test(start_paused = true)]
 async fn stale_element_resnapshots_once_then_asks() {
-    let h = harness(pick("Reply", 0.9, "click"));
+    let h = harness(pick("Your reply", 0.9, "click"));
     h.driver
-        .fail_on("click", DriverError::StaleElement("s1:4".into()));
+        .fail_on("click", DriverError::StaleElement("s1:3".into()));
     h.driver
-        .fail_on("click", DriverError::StaleElement("s1:4".into()));
-    let task = spawn(&h, mail_win(), intent("click reply", Phase::EndOfTurn));
+        .fail_on("click", DriverError::StaleElement("s1:3".into()));
+    let task = spawn(
+        &h,
+        mail_win(),
+        intent("click the reply field", Phase::EndOfTurn),
+    );
     until(|| !badges(&h).is_empty()).await;
     assert_eq!(clicks(&h.driver).len(), 2, "one try and one retry");
     assert_eq!(
@@ -1286,9 +1292,14 @@ fn rerendering_rows(after: WindowSnapshot) -> H {
 
 #[tokio::test(start_paused = true)]
 async fn stale_retry_takes_the_match_nearest_the_old_frame() {
-    // Row B comes first in the fresh tree; row A is 3 px from where it was.
-    let h = rerendering_rows(rows((20, "s2:20", 103.0), (21, "s2:21", 140.0), false));
-    let out = run(&h, &intent("delete the first one", Phase::EndOfTurn)).await;
+    // Row B comes first in the fresh tree; row A is 3 px from where it was. A Safe click
+    // (a row): only a Safe action may follow a re-read (fix round 2, ruling 6).
+    let h = rerender_pick(
+        safe_rows(&[(10, "s1:10", 100.0), (11, "s1:11", 140.0)]),
+        safe_rows(&[(21, "s2:21", 140.0), (20, "s2:20", 103.0)]),
+        ROW,
+    );
+    let out = run(&h, &intent("click the first one", Phase::EndOfTurn)).await;
     assert!(matches!(out, StepOutcome::Done { .. }), "{out:?}");
     assert_eq!(
         clicks(&h.driver),
@@ -1327,13 +1338,32 @@ fn delete_rows(rows: &[(u32, &str, f64)]) -> WindowSnapshot {
     snap
 }
 
+/// The label of a message row: clicking it only selects it (a Safe action).
+const ROW: &str = "Thursday";
+
+/// Mail with a message row labelled [`ROW`] per `(idx, token, y)`, in the order given.
+fn safe_rows(rows: &[(u32, &str, f64)]) -> WindowSnapshot {
+    let mut snap = mail();
+    snap.elements.extend(rows.iter().map(|&(idx, token, y)| {
+        let mut e = el(idx, "AXRow", ROW, r(300.0, y));
+        e.token = token.into();
+        e
+    }));
+    snap
+}
+
 /// `before` is on screen; it re-renders as `after` while the picker decides, so the picked
 /// token ("s1:10", the first row) is stale at the click.
 fn rerender(before: WindowSnapshot, after: WindowSnapshot) -> H {
+    rerender_pick(before, after, "Delete")
+}
+
+/// [`rerender`], with the picker choosing `label`.
+fn rerender_pick(before: WindowSnapshot, after: WindowSnapshot, label: &'static str) -> H {
     let driver = mail_driver();
     driver.add_window(before);
     let d = driver.clone();
-    let s = pick("Delete", 0.9, "click");
+    let s = pick(label, 0.9, "click");
     let decider = FakeDecider::new(move |req| {
         d.add_window(after.clone());
         respond(s, req)
@@ -1401,11 +1431,12 @@ async fn stale_retry_asks_when_the_lone_match_moved() {
 #[tokio::test(start_paused = true)]
 async fn stale_retry_follows_jitter_on_every_row() {
     // Both rows moved 3 pt: a re-read, so the original target's partner is clicked.
-    let h = rerender(
-        delete_rows(&[(10, "s1:10", 100.0), (11, "s1:11", 140.0)]),
-        delete_rows(&[(20, "s2:20", 103.0), (21, "s2:21", 143.0)]),
+    let h = rerender_pick(
+        safe_rows(&[(10, "s1:10", 100.0), (11, "s1:11", 140.0)]),
+        safe_rows(&[(20, "s2:20", 103.0), (21, "s2:21", 143.0)]),
+        ROW,
     );
-    let out = run(&h, &intent("delete the first one", Phase::EndOfTurn)).await;
+    let out = run(&h, &intent("click the first one", Phase::EndOfTurn)).await;
     assert!(matches!(out, StepOutcome::Done { .. }), "{out:?}");
     assert_eq!(
         clicks(&h.driver),
@@ -1415,11 +1446,12 @@ async fn stale_retry_follows_jitter_on_every_row() {
 
 #[tokio::test(start_paused = true)]
 async fn stale_retry_of_a_lone_match_follows_it_within_the_radius() {
-    let h = rerender(
-        delete_rows(&[(10, "s1:10", 100.0)]),
-        delete_rows(&[(20, "s2:20", 104.0)]),
+    let h = rerender_pick(
+        safe_rows(&[(10, "s1:10", 100.0)]),
+        safe_rows(&[(20, "s2:20", 104.0)]),
+        ROW,
     );
-    let out = run(&h, &intent("delete it", Phase::EndOfTurn)).await;
+    let out = run(&h, &intent("click it", Phase::EndOfTurn)).await;
     assert!(matches!(out, StepOutcome::Done { .. }), "{out:?}");
     assert_eq!(
         clicks(&h.driver),
@@ -1710,12 +1742,17 @@ async fn stop_while_asking_clears_badges() {
 
 #[tokio::test(start_paused = true)]
 async fn stop_during_reask_after_two_stales() {
-    let h = harness(pick("Reply", 0.9, "click"));
+    // A Safe click, so the one retry runs (ruling 6).
+    let h = harness(pick("Your reply", 0.9, "click"));
     h.driver
-        .fail_on("click", DriverError::StaleElement("s1:4".into()));
+        .fail_on("click", DriverError::StaleElement("s1:3".into()));
     h.driver
-        .fail_on("click", DriverError::StaleElement("s1:4".into()));
-    let task = spawn(&h, mail_win(), intent("click reply", Phase::EndOfTurn));
+        .fail_on("click", DriverError::StaleElement("s1:3".into()));
+    let task = spawn(
+        &h,
+        mail_win(),
+        intent("click the reply field", Phase::EndOfTurn),
+    );
     until(|| !badges(&h).is_empty()).await;
     h.ctx.cancel.cancel();
     assert_eq!(task.await.unwrap(), StepOutcome::Cancelled);
@@ -1903,7 +1940,9 @@ async fn pause_during_countdown_redraws_the_cursor_and_the_confirm() {
     h.ctx.gate.resume();
     let out = task.await.unwrap();
     assert!(matches!(out, StepOutcome::Done { .. }), "{out:?}");
-    // Cursor, confirm; then, on resume, the cursor again and the confirm again, in place.
+    // Cursor, confirm; then, on resume, the cursor again and the confirm again, in place. The
+    // fresh 3000 ms countdown is more than half the cursor's TTL, so the cursor is drawn once
+    // more at the commit point (fix round 2, ruling 7).
     let shown: Vec<(&str, u64)> = draws(&h)
         .into_iter()
         .filter_map(|(id, m, _)| match m {
@@ -1913,10 +1952,14 @@ async fn pause_during_countdown_redraws_the_cursor_and_the_confirm() {
         })
         .collect();
     let kinds: Vec<&str> = shown.iter().map(|(k, _)| *k).collect();
-    assert_eq!(kinds, vec!["cursor", "confirm", "cursor", "confirm"]);
+    assert_eq!(
+        kinds,
+        vec!["cursor", "confirm", "cursor", "confirm", "cursor"]
+    );
     assert_eq!(shown[0].1, shown[2].1);
+    assert_eq!(shown[0].1, shown[4].1);
     assert_eq!(shown[1].1, shown[3].1);
-    assert_eq!(*h.ui.clicks_at_cursor.lock().unwrap(), vec![0, 0]);
+    assert_eq!(*h.ui.clicks_at_cursor.lock().unwrap(), vec![0, 0, 0]);
 }
 
 // -- Shortcut cursor label
@@ -1988,4 +2031,91 @@ fn step_outcome_json_round_trips() {
         let back: StepOutcome = serde_json::from_value(v).unwrap();
         assert_eq!(back, out);
     }
+}
+
+// -- fix round 2 (Task 31): no silent retarget of a confirmed or state-changing action
+
+/// Ruling 6: a confirmed Delete whose element went stale asks again, even when every "Delete"
+/// sits at its old centre: a new row at the top of a fixed list looks just like a re-read.
+#[tokio::test(start_paused = true)]
+async fn confirmed_delete_never_retargets_after_a_stale_element() {
+    let h = rerender(
+        delete_rows(&[(10, "s1:10", 100.0), (11, "s1:11", 140.0)]),
+        delete_rows(&[(20, "s2:20", 100.0), (21, "s2:21", 140.0)]),
+    );
+    asks_without_a_retry(&h, "same centres").await;
+    assert_eq!(confirms(&h).len(), 1, "the confirm was shown");
+}
+
+/// Ruling 6: a state change (a plain button) never retargets either.
+#[tokio::test(start_paused = true)]
+async fn state_change_never_retargets_after_a_stale_element() {
+    let button = |rows: &[(u32, &str, f64)]| {
+        let mut snap = mail();
+        snap.elements.extend(rows.iter().map(|&(idx, token, y)| {
+            let mut e = el(idx, "AXButton", "Mark read", r(300.0, y));
+            e.token = token.into();
+            e
+        }));
+        snap
+    };
+    let h = rerender_pick(
+        button(&[(10, "s1:10", 100.0), (11, "s1:11", 140.0)]),
+        button(&[(20, "s2:20", 100.0), (21, "s2:21", 140.0)]),
+        "Mark read",
+    );
+    asks_without_a_retry(&h, "state change").await;
+    assert!(confirms(&h).is_empty());
+}
+
+/// Ruling 6: a Safe click still follows a re-read at the same centres.
+#[tokio::test(start_paused = true)]
+async fn safe_click_still_refinds_after_a_stale_element() {
+    let h = rerender_pick(
+        safe_rows(&[(10, "s1:10", 100.0), (11, "s1:11", 140.0)]),
+        safe_rows(&[(20, "s2:20", 100.0), (21, "s2:21", 140.0)]),
+        ROW,
+    );
+    let out = run(&h, &intent("click the first one", Phase::EndOfTurn)).await;
+    assert!(matches!(out, StepOutcome::Done { .. }), "{out:?}");
+    assert_eq!(
+        clicks(&h.driver),
+        vec!["s1:10".to_string(), "s2:20".to_string()]
+    );
+}
+
+// -- fix round 2 (Task 31): the cursor is on screen at the commit point
+
+/// Ruling 7: a 5000 ms countdown outlasts the cursor's 4000 ms TTL. With no pause, the cursor
+/// is redrawn in place, with a fresh TTL, before the click.
+#[tokio::test(start_paused = true)]
+async fn long_countdown_redraws_the_cursor_before_the_click() {
+    let h = harness_with(
+        decider(pick("Send", 0.9, "click")),
+        PilotConfig {
+            countdown_ms: 5000,
+            ..PilotConfig::default()
+        },
+    );
+    let out = run(&h, &intent("send it", Phase::EndOfTurn)).await;
+    assert!(matches!(out, StepOutcome::Done { .. }), "{out:?}");
+    let draws = cursor_draws(&h);
+    assert_eq!(
+        draws.len(),
+        2,
+        "drawn, then drawn again at the commit point"
+    );
+    assert_eq!(draws[0].0, draws[1].0, "redrawn in place");
+    assert_eq!(draws[1].1, Some(4000));
+    assert_eq!(*h.ui.clicks_at_cursor.lock().unwrap(), vec![0, 0]);
+    assert_eq!(clicks(&h.driver), vec![token_of("Send")]);
+}
+
+/// Ruling 7: a short step is not redrawn: the cursor is still fresh at the commit point.
+#[tokio::test(start_paused = true)]
+async fn short_step_draws_the_cursor_once() {
+    let h = harness(pick("Reply", 0.9, "click"));
+    let out = run(&h, &intent("click reply", Phase::EndOfTurn)).await;
+    assert!(matches!(out, StepOutcome::Done { .. }), "{out:?}");
+    assert_eq!(cursor_draws(&h).len(), 1);
 }

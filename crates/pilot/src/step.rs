@@ -9,8 +9,13 @@
 //! A pause (barge-in, or the user taking the window back) holds the step before its commit
 //! point too: at the start, after the cursor glide, and during a confirm countdown, which then
 //! starts over in full on resume. Nothing after the commit point waits on the gate. A step
-//! that was held redraws its ghost cursor (same mark id, fresh TTL) before it goes on, so the
+//! that was held redraws its ghost cursor (same mark id, fresh TTL) before it goes on, and so
+//! does a step whose cursor was drawn more than half its TTL ago (a long countdown), so the
 //! cursor is on screen when the action lands.
+//!
+//! Every read the action needs (whether an app runs) happens before the commit point, so
+//! nothing new starts after a stop. After a stale element, only a Safe action may follow the
+//! element into a re-read; a state change or a risky (confirmed) action asks again.
 //!
 //! Nothing here activates an app or moves the user's cursor: the ghost cursor is an overlay mark.
 
@@ -22,7 +27,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::time::sleep;
+use tokio::time::{Instant, sleep};
 use wingsuit_decide::{DecideError, DecideInput};
 use wingsuit_eyes::candidates::{self, CandidateList};
 use wingsuit_eyes::diff::diff;
@@ -35,7 +40,7 @@ use wingsuit_proto::screen::{ActionKind, Element, Rect, WindowInfo, WindowRef, W
 use wingsuit_trace::names;
 
 use crate::agent::{AgentCtx, AgentInput};
-use crate::commit::{self, Phase, Verdict};
+use crate::commit::{self, ActionClass, Phase, Verdict};
 use crate::confirm::{ConfirmOutcome, countdown};
 use crate::copy;
 use crate::risk::{self, RiskCategory};
@@ -143,8 +148,27 @@ const MAX_STATE_LABEL: usize = 60;
 
 /// Runs one step in `win` for `intent`. See the module docs for the order and the commit point.
 pub async fn run_step(ctx: &AgentCtx, win: &WindowInfo, intent: &Intent) -> StepOutcome {
+    run_step_detailed(ctx, win, intent).await.out
+}
+
+/// What a step did, with what the controller needs to know about it beyond its outcome.
+pub(crate) struct Stepped {
+    pub out: StepOutcome,
+    /// The role of the element the action landed on (`None` for apps, or when nothing landed).
+    pub role: Option<String>,
+    /// The window `open_app` returned, when the step opened an app.
+    pub opened: Option<WindowInfo>,
+}
+
+/// [`run_step`], with the landed element's role and the opened app's window.
+pub(crate) async fn run_step_detailed(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    intent: &Intent,
+) -> Stepped {
     let mut row = None;
-    let out = step(ctx, win, intent, &mut row).await;
+    let mut landed = Landed::default();
+    let out = step(ctx, win, intent, &mut row, &mut landed).await;
     if let (Some(path), Some(row)) = (&ctx.cfg.training_log, row) {
         // The opt-in training log never fails a step, but a failed write is traced (without
         // the row) so a user who opted in can see why nothing is collected.
@@ -157,7 +181,26 @@ pub async fn run_step(ctx: &AgentCtx, win: &WindowInfo, intent: &Intent) -> Step
             );
         }
     }
-    out
+    Stepped {
+        out,
+        role: landed.role,
+        opened: landed.opened,
+    }
+}
+
+/// What landed, filled in once the action is done.
+#[derive(Default)]
+struct Landed {
+    role: Option<String>,
+    opened: Option<WindowInfo>,
+}
+
+/// How long the ghost cursor glides before the action: the cursor speed, or a brief flash.
+pub(crate) fn glide_ms(cursor_speed_ms: u32) -> u64 {
+    match cursor_speed_ms {
+        0 => FLASH_MS,
+        ms => u64::from(ms),
+    }
 }
 
 async fn step(
@@ -165,6 +208,7 @@ async fn step(
     win: &WindowInfo,
     intent: &Intent,
     row: &mut Option<Row>,
+    landed: &mut Landed,
 ) -> StepOutcome {
     // 1. The pause gate. Stop also ends a paused wait.
     tokio::select! {
@@ -277,12 +321,21 @@ async fn step(
             };
         }
 
+        // An app that is already running needs no launch (and is no change). Read now, before
+        // the commit point, so a stop during the read starts nothing.
+        let was_running = match action {
+            ActionKind::Open => tokio::select! {
+                biased;
+                () = ctx.cancel.cancelled() => return cancelled(ctx, &[]),
+                running = app_running(ctx, &target.label) => Some(running),
+            },
+            _ => None,
+        };
+
         // 8. Show it before it lands.
         let cursor = show_cursor(ctx, win, intent, &target, action);
-        let glide = match ctx.cfg.cursor_speed_ms {
-            0 => FLASH_MS,
-            ms => u64::from(ms),
-        };
+        let mut drawn_at = Instant::now();
+        let glide = glide_ms(ctx.cfg.cursor_speed_ms);
         tokio::select! {
             biased;
             () = ctx.cancel.cancelled() => return cancelled(ctx, &[cursor]),
@@ -312,6 +365,7 @@ async fn step(
             if std::mem::take(&mut held) {
                 // In place, with a fresh TTL; the confirm (if any) is redrawn by its restart.
                 draw_cursor(ctx, cursor, win, intent, &target, action);
+                drawn_at = Instant::now();
             }
             if let Some(cat) = confirm {
                 match soft_confirm(ctx, win, intent, &target, action, cat, &mut confirm_id).await {
@@ -331,14 +385,23 @@ async fn step(
                 break;
             }
         }
+        // A long countdown outlasts the cursor's TTL: past half of it, redraw in place so the
+        // cursor is on screen when the action lands.
+        let half_ttl = Duration::from_millis(u64::from(ctx.cfg.mark_ttl_ms) / 2);
+        if drawn_at.elapsed() > half_ttl {
+            draw_cursor(ctx, cursor, win, intent, &target, action);
+        }
+        // The last look at the cancel token, right before the driver call.
+        if ctx.cancel.is_cancelled() {
+            return cancelled(ctx, &[cursor]);
+        }
         // From here on the driver call is issued and allowed to finish: nothing below waits on
         // the cancel token or the pause gate.
 
-        // An app that is already running needs no launch (and is no change); a read only.
-        let was_running = match action {
-            ActionKind::Open => Some(app_running(ctx, &target.label).await),
-            _ => None,
-        };
+        // Only a Safe action may follow its element into a re-read. A state change, or a
+        // risky action the user saw confirmed, asks again: a re-layout can look like a re-read
+        // (a new row at the top of a fixed list), and the action must not land on another row.
+        let may_refind = class == ActionClass::Safe && confirm_id.is_none();
 
         // 11–12. Act; one re-snapshot and retry on a stale element, then ask.
         let mut current = target;
@@ -353,7 +416,7 @@ async fn step(
             )
             .await
             {
-                Ok(()) => break Ok(()),
+                Ok(opened) => break Ok(opened),
                 Err(DriverError::StaleElement(_)) if stale < 2 => {
                     stale += 1;
                     let snap = match snapshot(ctx, win.win, intent).await {
@@ -361,7 +424,7 @@ async fn step(
                         Err(e) => break Err(e),
                     };
                     let refound = match seen.snapshot() {
-                        Some(before) if stale == 1 => refind(before, &snap, &current),
+                        Some(before) if stale == 1 && may_refind => refind(before, &snap, &current),
                         _ => None,
                     };
                     let list = build_list(ctx, &snap, intent);
@@ -375,7 +438,9 @@ async fn step(
             }
         };
         match acted {
-            Ok(()) => {
+            Ok(opened) => {
+                landed.opened = opened;
+                landed.role = current.element.is_some().then(|| current.role.clone());
                 // 13. Check what changed.
                 let check = match (seen.snapshot(), was_running) {
                     (Some(before), _) => Check::Window(before),
@@ -631,12 +696,13 @@ async fn app_list(ctx: &AgentCtx, intent: &Intent) -> Option<Vec<String>> {
     names_an_app(&apps, &said).then_some(apps)
 }
 
-/// Whether `app` has a window: running, as far as the pilot can tell.
+/// Whether `app` has an on-screen window. A running app with only off-screen windows (the
+/// user closed its last one) counts as not running, so "open X" asks it for a window.
 async fn app_running(ctx: &AgentCtx, app: &str) -> bool {
-    ctx.driver
-        .list_windows()
-        .await
-        .is_ok_and(|ws| ws.iter().any(|w| w.app_name.eq_ignore_ascii_case(app)))
+    ctx.driver.list_windows().await.is_ok_and(|ws| {
+        ws.iter()
+            .any(|w| w.on_screen && w.app_name.eq_ignore_ascii_case(app))
+    })
 }
 
 /// The scroll for these words: the first whole word "up" or "down" decides ("scroll down to
@@ -1022,7 +1088,8 @@ async fn soft_confirm(
 // ---------------------------------------------------------------- act and check
 
 /// Issues the driver call. `running` (Open only) skips the launch of an app that is already
-/// running: `open_app` never activates anything, so there is nothing left to do.
+/// running: `open_app` never activates anything, so there is nothing left to do. Returns the
+/// window `open_app` gave back, for an app it opened.
 async fn act(
     ctx: &AgentCtx,
     win: &WindowInfo,
@@ -1030,7 +1097,7 @@ async fn act(
     action: ActionKind,
     target: &Target,
     running: bool,
-) -> Result<(), DriverError> {
+) -> Result<Option<WindowInfo>, DriverError> {
     let mut span = ctx
         .tracer
         .start(names::DRIVER_ACTION)
@@ -1045,9 +1112,13 @@ async fn act(
     if running {
         span = span.attr("already_running", json!(true));
     }
+    let mut opened = None;
     let res = match (action, &target.element) {
         (ActionKind::Open, _) if running => Ok(None),
-        (ActionKind::Open, _) => d.open_app(s, &target.label).await.map(|_| None),
+        (ActionKind::Open, _) => d.open_app(s, &target.label).await.map(|w| {
+            opened = Some(w);
+            None
+        }),
         (ActionKind::Shortcut, _) => match intent.keys.as_deref() {
             Some(keys) => d.press_keys(s, win.win, keys).await.map(Some),
             None => Err(DriverError::NotFound(copy::NO_SHORTCUT.to_string())),
@@ -1085,7 +1156,7 @@ async fn act(
         span = span.attr("error", json!(e.to_string()));
     }
     span.end();
-    res
+    res.map(|()| opened)
 }
 
 /// What the check after an action compares.
