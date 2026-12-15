@@ -1447,8 +1447,10 @@ impl Controller {
             self.stop(t_ns, utterance);
             return;
         }
-        // 1. Ack before anything else.
-        self.ack(utterance, &text);
+        // 1. Ack before anything else. An answer to "Undo which one?" is not a request.
+        if !self.answers_undo(&text) {
+            self.ack(utterance, &text);
+        }
         // 2. Wait up to 300 ms for the final.
         self.pending = Some(Pending {
             utterance,
@@ -1494,15 +1496,26 @@ impl Controller {
         }
         self.typed_seq += 1;
         let u = TYPED_UTTERANCES + self.typed_seq;
-        if self.agents_busy() {
-            self.shared.you_said(&text);
-        } else {
-            self.shared.new_request(&text);
+        // An answer to "Undo which one?" belongs to that undo: no new request, no ack.
+        let answer = self.answers_undo(&text);
+        if !answer {
+            if self.agents_busy() {
+                self.shared.you_said(&text);
+            } else {
+                self.shared.new_request(&text);
+            }
         }
-        if !is_stop(&text) && !is_resume(&text) && !is_just_do_it(&text) {
+        if !is_stop(&text) && !is_resume(&text) && !is_just_do_it(&text) && !answer {
             self.ack(Some(u), &text);
         }
         self.request(Some(u), text, t_ns, Source::Typed);
+    }
+
+    /// `text` answers the "Undo which one?" question that is up.
+    fn answers_undo(&self, text: &str) -> bool {
+        lock(&self.shared.undo_ask)
+            .as_ref()
+            .is_some_and(|ask| ask.answer(text.trim()).is_some())
     }
 
     /// An agent's task (`wingsuit do`, `wingsuit mcp`): queued like any request, but it never

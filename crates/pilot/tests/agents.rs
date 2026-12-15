@@ -1531,6 +1531,36 @@ async fn undo_which_one_takes_a_bare_name() {
     }
 }
 
+/// Re-review N7: the answer to "Undo which one?" never goes through the ack: no Thinking bar
+/// for it, no `ack.shown`, and no new request titled with it. The panel stays the undo's.
+#[tokio::test(start_paused = true)]
+async fn the_undo_answer_skips_the_ack() {
+    let p = harness();
+    type_in(&p, TWO_APPS).await;
+    idle(&p).await;
+    type_in(&p, "undo that").await;
+    idle(&p).await;
+    let acks = marks_named(&p.sink, names::ACK_SHOWN).len();
+    let bars = bars_of(&p).len();
+    type_in(&p, "B").await;
+    idle(&p).await;
+    assert_eq!(marks_named(&p.sink, names::ACK_SHOWN).len(), acks, "no ack");
+    assert!(
+        bars_of(&p)[bars..]
+            .iter()
+            .all(|b| b.kind != BarKind::Thinking),
+        "{:?}",
+        &bars_of(&p)[bars..]
+    );
+    assert_eq!(status(&p).you_said, "undo that", "no request titled B");
+    let want = StepOutcome::Failed(copy::couldnt_undo("Update totals"));
+    assert!(
+        status(&p).outcomes.iter().any(|(_, o)| *o == want),
+        "{:?}",
+        status(&p).outcomes
+    );
+}
+
 /// Important 3: anything else cancels the question and runs as usual.
 #[tokio::test(start_paused = true)]
 async fn anything_else_cancels_the_undo_question() {
