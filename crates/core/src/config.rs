@@ -355,12 +355,13 @@ impl Config {
             .map_err(|e| ConfigError::Parse(redacted_parse_error(path, &text, &e)))?;
         let file = serde_json::to_value(file)
             .map_err(|_| ConfigError::Parse(format!("{}: unsupported value", path.display())))?;
-        let mut merged = defaults.to_json();
-        merge(&mut merged, file);
+        let base = defaults.to_json();
+        let mut merged = base.clone();
+        merge(&mut merged, file.clone());
         // serde's message quotes the offending value, so it is not passed on.
         let config: Config = serde_json::from_value(merged).map_err(|_| ConfigError::Invalid {
-            key: "config.toml".into(),
-            reason: "a value has the wrong type or is not one of the allowed choices".into(),
+            key: wrong_key(&base, &file).unwrap_or_else(|| "config.toml".into()),
+            reason: "the value has the wrong type or is not one of the allowed choices".into(),
         })?;
         config.validate()?;
         Ok(config)
@@ -551,6 +552,20 @@ fn redacted_parse_error(path: &Path, text: &str, err: &toml::de::Error) -> Strin
             .map_or(0, |i| i + 1)
         + 1;
     format!("{}:{line}:{column}: invalid TOML syntax", path.display())
+}
+
+/// The first known key in `file` whose value alone makes `base` fail to load. Only key names
+/// come out, never values.
+fn wrong_key(base: &serde_json::Value, file: &serde_json::Value) -> Option<String> {
+    KEYS.iter().find_map(|key| {
+        let (section, leaf) = split_key(key)?;
+        let value = file.get(section)?.get(leaf)?;
+        let mut one = base.clone();
+        merge(&mut one, serde_json::json!({ section: { leaf: value } }));
+        serde_json::from_value::<Config>(one)
+            .is_err()
+            .then(|| key.to_string())
+    })
 }
 
 fn invalid(key: &str, reason: String) -> ConfigError {

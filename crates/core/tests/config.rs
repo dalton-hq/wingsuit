@@ -669,3 +669,30 @@ fn ensure_dirs_in_makes_home_and_logs_private() {
     assert_eq!(mode(&home), 0o700);
     assert_eq!(mode(&home.join("logs")), 0o700);
 }
+
+#[test]
+fn a_wrong_typed_value_names_its_key_but_not_its_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(
+        &path,
+        "[general]\nlisten_mode = \"tap\"\n\n[bar]\ncursor_speed_ms = \"someone@example.invalid\"\n",
+    )
+    .unwrap();
+
+    let err = Config::load_or_default(&path).expect_err("wrong type");
+    match &err {
+        ConfigError::Invalid { key, .. } => assert_eq!(key, "bar.cursor_speed_ms"),
+        other => panic!("{other:?}"),
+    }
+    for shown in [err.to_string(), format!("{err:?}")] {
+        assert!(!shown.contains("someone@"), "leaked the value: {shown}");
+    }
+
+    // A choice that is not allowed is named the same way.
+    std::fs::write(&path, "[general]\nlisten_mode = \"always-ish\"\n").unwrap();
+    match Config::load_or_default(&path).expect_err("bad choice") {
+        ConfigError::Invalid { key, .. } => assert_eq!(key, "general.listen_mode"),
+        other => panic!("{other:?}"),
+    }
+}
