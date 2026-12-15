@@ -99,6 +99,29 @@ async fn doctor_reports_missing_sidecars() {
     let json = report.to_json();
     assert_eq!(json["ok"], false);
     assert_eq!(json["checks"][0]["name"], "cua-driver");
+    assert_eq!(json["checks"][0]["id"], "cua_driver");
+
+    // Task 43: every check carries its stable id, and only the optional ones are not required.
+    let ids: Vec<(&str, bool)> = report
+        .checks
+        .iter()
+        .map(|c| (c.id.as_str(), c.required))
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            ("cua_driver", true),
+            ("cua_permissions", true),
+            ("picker", true),
+            ("picker_model", false),
+            ("quick", false),
+            ("ollama", true),
+            ("onnxruntime", true),
+            ("ears_models", true),
+            ("anthropic", false),
+            ("app_location", true),
+        ]
+    );
 }
 
 #[test]
@@ -106,14 +129,18 @@ fn report_ok_ignores_warnings_and_render_marks_them() {
     let report = DoctorReport {
         checks: vec![
             doctor::Check {
+                id: "a".into(),
                 name: "a".into(),
                 ok: true,
+                required: true,
                 detail: "fine".into(),
                 fix: None,
             },
             doctor::Check {
+                id: "b".into(),
                 name: "b".into(),
                 ok: true,
+                required: true,
                 detail: "not set up".into(),
                 fix: Some("optional: do b".into()),
             },
@@ -127,8 +154,10 @@ fn report_ok_ignores_warnings_and_render_marks_them() {
 
     let failed = DoctorReport {
         checks: vec![doctor::Check {
+            id: "c".into(),
             name: "c".into(),
             ok: false,
+            required: true,
             detail: "broken".into(),
             fix: Some("fix c".into()),
         }],

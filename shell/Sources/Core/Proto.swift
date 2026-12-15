@@ -270,6 +270,26 @@ struct PanelQuestion: Codable, Equatable {
     var options: [String]
 }
 
+/// One doctor check (`doctor.report`). `id` is stable; `required: false` never blocks setup.
+struct DoctorCheckMsg: Codable, Equatable {
+    var id: String
+    var name: String
+    var ok: Bool
+    var required: Bool
+    var detail: String
+    var fix: String?
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(name, forKey: .name)
+        try c.encode(ok, forKey: .ok)
+        try c.encode(required, forKey: .required)
+        try c.encode(detail, forKey: .detail)
+        try c.encodeNullable(fix, forKey: .fix)
+    }
+}
+
 struct LatencyRow: Codable, Equatable {
     var metric: String
     var n: UInt32
@@ -427,10 +447,12 @@ enum ShellMsg: Codable, Equatable {
     case uiConsent(cloud: Bool)
     case settingsSet(key: String, value: JSONValue)
     case ocrResult(request: UInt64, boxes: [TextBox])
+    /// Asks the core for a `doctor.report`.
+    case doctorRequest
 
     static let allTypeNames = [
         "hello", "transcript.partial", "transcript.final", "user.typed", "hotkey", "user.activity", "ui.answer",
-        "ui.stop", "ui.resume", "ui.stuck", "ui.consent", "settings.set", "ocr.result",
+        "ui.stop", "ui.resume", "ui.stuck", "ui.consent", "settings.set", "ocr.result", "doctor.request",
     ]
 
     var typeName: String {
@@ -448,6 +470,7 @@ enum ShellMsg: Codable, Equatable {
         case .uiConsent: return "ui.consent"
         case .settingsSet: return "settings.set"
         case .ocrResult: return "ocr.result"
+        case .doctorRequest: return "doctor.request"
         }
     }
 
@@ -498,6 +521,8 @@ enum ShellMsg: Codable, Equatable {
         case "ocr.result":
             self = .ocrResult(request: try c.decode(UInt64.self, forKey: "request"),
                               boxes: try c.decode([TextBox].self, forKey: "boxes"))
+        case "doctor.request":
+            self = .doctorRequest
         default:
             throw DecodingError.dataCorruptedError(forKey: "type", in: c, debugDescription: "unknown shell message \(type)")
         }
@@ -546,6 +571,8 @@ enum ShellMsg: Codable, Equatable {
         case let .ocrResult(request, boxes):
             try c.encode(request, forKey: "request")
             try c.encode(boxes, forKey: "boxes")
+        case .doctorRequest:
+            break
         }
     }
 }
@@ -567,10 +594,12 @@ enum CoreMsg: Codable, Equatable {
     case consentRequest(text: String)
     /// Finalize the transcript of `utterance` now: the core detected the end of the turn.
     case sttFinalize(utterance: UInt64)
+    /// The doctor's checks, answering `doctor.request`.
+    case doctor(checks: [DoctorCheckMsg])
 
     static let allTypeNames = [
         "hello", "bar.state", "overlay.draw", "overlay.clear", "panel.update", "speak", "ocr.request",
-        "settings.snapshot", "latency.update", "consent.request", "stt.finalize",
+        "settings.snapshot", "latency.update", "consent.request", "stt.finalize", "doctor.report",
     ]
 
     var typeName: String {
@@ -586,6 +615,7 @@ enum CoreMsg: Codable, Equatable {
         case .latency: return "latency.update"
         case .consentRequest: return "consent.request"
         case .sttFinalize: return "stt.finalize"
+        case .doctor: return "doctor.report"
         }
     }
 
@@ -620,6 +650,8 @@ enum CoreMsg: Codable, Equatable {
             self = .consentRequest(text: try c.decode(String.self, forKey: "text"))
         case "stt.finalize":
             self = .sttFinalize(utterance: try c.decode(UInt64.self, forKey: "utterance"))
+        case "doctor.report":
+            self = .doctor(checks: try c.decode([DoctorCheckMsg].self, forKey: "checks"))
         default:
             throw DecodingError.dataCorruptedError(forKey: "type", in: c, debugDescription: "unknown core message \(type)")
         }
@@ -656,6 +688,8 @@ enum CoreMsg: Codable, Equatable {
             try c.encode(text, forKey: "text")
         case let .sttFinalize(utterance):
             try c.encode(utterance, forKey: "utterance")
+        case let .doctor(checks):
+            try c.encode(checks, forKey: "checks")
         }
     }
 }

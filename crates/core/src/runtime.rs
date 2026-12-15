@@ -13,13 +13,13 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinHandle};
 use url::Url;
 use wingsuit_decide::{
     DecideError, Decider, HttpDecider, Router, SystemOneRequest, SystemOneResponse,
@@ -46,7 +46,7 @@ use wingsuit_trace::{MemorySink, SqliteSink, Tracer, names};
 use crate::config::{Config, ConfigError, is_loopback_url};
 use crate::convert::{cloud_allowed, llm_config, pilot_config};
 use crate::link::{Inbound, ShellLink};
-use crate::{paths, server};
+use crate::{doctor, paths, server};
 
 /// The bar when Silero or Smart Turn can't be loaded.
 pub const SPEECH_MODELS_MISSING: &str = "Speech models are missing. Run wingsuit models fetch.";
@@ -294,6 +294,8 @@ impl Runtime {
             swaps,
             seen: BTreeSet::new(),
             shell_utterance: None,
+            doctor: Arc::new(Mutex::new(DoctorRuns::default())),
+            doctor_task: None,
         };
         let core = tokio::spawn(core.run(inbound, push_rx));
 
@@ -510,6 +512,40 @@ struct Core {
     seen: BTreeSet<u64>,
     /// The utterance the shell is transcribing, from its latest transcript.
     shell_utterance: Option<u64>,
+    /// `doctor.request` runs (see [`Core::doctor`]).
+    doctor: Arc<Mutex<DoctorRuns>>,
+    /// The running doctor task, stopped when the loop stops.
+    doctor_task: Option<AbortOnDrop>,
+}
+
+/// The doctor's runs for `doctor.request`: one at a time, off the loop.
+#[derive(Default)]
+struct DoctorRuns {
+    running: bool,
+    /// Requested while a run was going: one more run, with the config as of that request.
+    again: Option<Config>,
+}
+
+/// Aborts a task when dropped (the loop's spawned work dies with the loop).
+struct AbortOnDrop(AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Clears `running` if a doctor run panics, so later requests are still answered.
+struct DoctorReset(Arc<Mutex<DoctorRuns>>);
+
+impl Drop for DoctorReset {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let mut runs = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            runs.running = false;
+            runs.again = None;
+        }
+    }
 }
 
 async fn recv(rx: &mut Option<mpsc::Receiver<Inbound>>) -> Option<Inbound> {
@@ -692,8 +728,45 @@ impl Core {
             ShellMsg::SettingsSet { key, value } => return self.set(&key, value).await,
             // The server answers hello; OCR results have no reader yet.
             ShellMsg::Hello { .. } | ShellMsg::OcrResult { .. } => return,
+            ShellMsg::DoctorRequest {} => return self.doctor(),
         };
         self.tell_pilot(ev).await;
+    }
+
+    /// Answers `doctor.request` with a `doctor.report`, off this loop: the checks can take
+    /// seconds (cua-driver up to 25 s). Requests coalesce: while a run is going, any number of
+    /// requests make exactly one more run after it, so cua-driver is never started twice at once.
+    fn doctor(&mut self) {
+        {
+            let mut runs = self.doctor.lock().unwrap_or_else(|e| e.into_inner());
+            if runs.running {
+                runs.again = Some(self.cfg.clone());
+                return;
+            }
+            runs.running = true;
+        }
+        let runs = self.doctor.clone();
+        let link = self.link.clone();
+        let creds = self.credentials.clone();
+        let mut cfg = self.cfg.clone();
+        let task = tokio::spawn(async move {
+            let _reset = DoctorReset(runs.clone());
+            loop {
+                let report = doctor::run_with(&cfg, &creds).await;
+                link.send(CoreMsg::Doctor {
+                    checks: report.checks.iter().map(Into::into).collect(),
+                });
+                let mut state = runs.lock().unwrap_or_else(|e| e.into_inner());
+                match state.again.take() {
+                    Some(next) => cfg = next,
+                    None => {
+                        state.running = false;
+                        return;
+                    }
+                }
+            }
+        });
+        self.doctor_task = Some(AbortOnDrop(task.abort_handle()));
     }
 
     fn mark(&self, name: &str, t_ns: u64, utterance: u64) {

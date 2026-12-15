@@ -66,6 +66,9 @@ pub enum ShellMsg {
     },
     #[serde(rename = "ocr.result")]
     OcrResult { request: u64, boxes: Vec<TextBox> },
+    /// Asks the core to run its doctor checks; the answer is a `doctor.report`.
+    #[serde(rename = "doctor.request")]
+    DoctorRequest {},
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,6 +140,21 @@ pub enum CoreMsg {
     /// Apple's transcribers do not finalize reliably on silence.
     #[serde(rename = "stt.finalize")]
     SttFinalize { utterance: u64 },
+    /// The doctor's checks, answering a `doctor.request` (the setup window shows them).
+    #[serde(rename = "doctor.report")]
+    Doctor { checks: Vec<DoctorCheckMsg> },
+}
+
+/// One doctor check. `id` is stable (`cua_driver`, `cua_permissions`, `picker`, ...); `name`
+/// is for people. `required: false` means a failure never blocks setup.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DoctorCheckMsg {
+    pub id: String,
+    pub name: String,
+    pub ok: bool,
+    pub required: bool,
+    pub detail: String,
+    pub fix: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

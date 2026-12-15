@@ -88,6 +88,16 @@ func protoTests() {
         let finalize = try ProtoCoding.decode(
             CoreMsg.self, from: Data(contentsOf: fixturesDir.appendingPathComponent("core/stt.finalize.json")))
         expectEqual(finalize, .sttFinalize(utterance: 7))
+        let report = try ProtoCoding.decode(
+            CoreMsg.self, from: Data(contentsOf: fixturesDir.appendingPathComponent("core/doctor.report.json")))
+        guard case let .doctor(checks) = report else { return expect(false, "not a doctor report: \(report)") }
+        expectEqual(checks.map(\.id), ["cua_driver", "anthropic"])
+        expectEqual(checks[0].fix, nil)
+        expectEqual(checks[1].required, false)
+        expectEqual(checks[1].fix, "Optional: run ant auth login, or set ANTHROPIC_API_KEY.")
+        let request = try ProtoCoding.decode(
+            ShellMsg.self, from: Data(contentsOf: fixturesDir.appendingPathComponent("shell/doctor.request.json")))
+        expectEqual(request, .doctorRequest)
     }
 
     test("none encodes as explicit null") {

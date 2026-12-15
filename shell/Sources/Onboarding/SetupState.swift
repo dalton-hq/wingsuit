@@ -1,0 +1,347 @@
+import Foundation
+
+// The first-run setup window's state (Task 43): a live checklist of every one-time step in
+// docs/onboarding.md that the app can see. Pure: events in, effects out. PermissionProbe checks and
+// asks; SetupWindow draws and feeds events. Speech Recognition is never a row: Apple's on-device
+// transcriber works without it (docs/reference/apple-shell-apis.md, finding 2).
+
+/// One row, in onboarding order (step 5's grants, then cua-driver and Claude).
+enum SetupItem: CaseIterable, Hashable {
+    case microphone, accessibility, inputMonitoring, screenRecording, cuaDriver, claude
+
+    /// Every row but Claude must be green for setup to be done.
+    var required: Bool { self != .claude }
+}
+
+enum MicStatus: Equatable {
+    case notDetermined, denied, authorized
+}
+
+/// What the silent checks say (PermissionProbe.snapshot()).
+struct PermissionSnapshot: Equatable {
+    var mic: MicStatus
+    var accessibility: Bool
+    var inputMonitoring: Bool
+    var screenRecording: Bool
+
+    static let none = PermissionSnapshot(mic: .notDetermined, accessibility: false, inputMonitoring: false,
+                                         screenRecording: false)
+}
+
+struct SetupState: Equatable {
+    var perms = PermissionSnapshot.none
+    /// Rows whose Grant was pressed in this process: the next press opens System Settings instead.
+    var requested: Set<SetupItem> = []
+    /// The latest `doctor.report`; nil until the first one.
+    var doctor: [DoctorCheckMsg]?
+    /// When the doctor was last asked or last answered.
+    var lastDoctorNs: UInt64 = 0
+    /// Claude credentials found, from the doctor's `anthropic` check. nil until the first report.
+    var signedIn: Bool?
+    /// `privacy.cloud_consent` from the latest `settings.snapshot`.
+    var cloudConsent: Bool?
+    /// The pending `consent.request` text.
+    var consentText: String?
+    /// The answer to the current consent request, once given here (nil: not answered).
+    var consentAnswer: Bool?
+    /// Every required row was green once. Kept in UserDefaults as `setup.completed`.
+    var completed = false
+
+    init(completed: Bool = false) {
+        self.completed = completed
+    }
+}
+
+enum SetupEvent: Equatable {
+    case opened(nowNs: UInt64)
+    case polled(PermissionSnapshot, nowNs: UInt64)
+    case doctor([DoctorCheckMsg], nowNs: UInt64)
+    case settings(cloudConsent: Bool)
+    case consentRequested(String)
+    case grantTapped(SetupItem)
+    case checkAgainTapped
+    case consentTapped(cloud: Bool)
+    case relaunchTapped
+    case doneTapped
+}
+
+/// What the window does. None of them brings the window forward: only the user does that (first launch
+/// or Setup…), never a poll, a report or a reconnect.
+enum SetupEffect: Equatable {
+    case requestMicrophone
+    case requestAccessibility
+    case requestInputMonitoring
+    case requestScreenRecording
+    case openPane(String)
+    case sendDoctorRequest
+    case sendConsent(Bool)
+    case relaunch
+    case persistCompleted
+    case close
+}
+
+/// System Settings › Privacy & Security panes, exactly as docs/onboarding.md step 5 lists them.
+enum SetupPanes {
+    static let microphone = "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+    static let accessibility = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+    static let inputMonitoring = "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
+    static let screenRecording = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+}
+
+/// The words on the window. Titles and why lines are docs/onboarding.md step 5's.
+enum SetupCopy {
+    static let windowTitle = "Set up Wingsuit"
+    static let heading = "Wingsuit needs a few things once."
+    static let intro = "Work down the list. Each button asks macOS or opens the right pane in System Settings."
+    static let grant = "Grant"
+    static let openSettings = "Open Settings"
+    static let checkAgain = "Check again"
+    static let relaunchHint = "Turned it on? Relaunch to finish."
+    static let checking = "Checking…"
+    static let signedOut = "Optional. Run ant auth login in Terminal; private mode works without it."
+    static let usingClaude = "Using Claude for hard steps"
+    static let stayingLocal = "Staying local"
+    static let relaunch = "Relaunch Wingsuit"
+    static let done = "Done"
+
+    static func title(_ item: SetupItem) -> String {
+        switch item {
+        case .microphone: return "Microphone"
+        case .accessibility: return "Accessibility"
+        case .inputMonitoring: return "Input Monitoring"
+        case .screenRecording: return "Screen & System Audio Recording"
+        case .cuaDriver: return "cua-driver"
+        case .claude: return "Claude (optional)"
+        }
+    }
+
+    static func why(_ item: SetupItem) -> String {
+        switch item {
+        case .microphone:
+            return "to hear you; audio goes to the core on this Mac"
+        case .accessibility:
+            return "for agents (through embedded cua-driver) to read windows and press buttons in the background"
+        case .inputMonitoring:
+            return "for Esc Esc (stop everything), and to notice when you type in a window an agent is using, so the agent steps back"
+        case .screenRecording:
+            return "to capture the window an agent works in, for cua-driver and text recognition; never apps on the \"Never look at\" list"
+        case .cuaDriver:
+            return "how agents click and type in other apps without taking your cursor or focus; nothing to grant"
+        case .claude:
+            return "helps with hard steps, only after you sign in and agree"
+        }
+    }
+}
+
+enum SetupDot: Equatable {
+    case green, amber, red, gray
+}
+
+struct SetupRow: Equatable {
+    var item: SetupItem
+    var title: String
+    var why: String
+    var dot: SetupDot
+    var detail: String?
+    /// The row's button, if any.
+    var button: String?
+    /// A second button (Claude's consent: "Stay local" beside "Use Claude").
+    var altButton: String?
+}
+
+/// The doctor is asked again after this long without a report, while the window polls.
+let setupDoctorIntervalNs: UInt64 = 5_000_000_000
+
+// MARK: - Reducer
+
+func reduce(_ s: inout SetupState, _ e: SetupEvent) -> [SetupEffect] {
+    var out: [SetupEffect] = []
+    switch e {
+    case let .opened(now):
+        s.lastDoctorNs = now
+        out.append(.sendDoctorRequest)
+    case let .polled(snapshot, now):
+        let changed = snapshot != s.perms
+        s.perms = snapshot
+        if changed || now >= s.lastDoctorNs &+ setupDoctorIntervalNs {
+            s.lastDoctorNs = now
+            out.append(.sendDoctorRequest)
+        }
+    case let .doctor(checks, now):
+        s.doctor = checks
+        s.lastDoctorNs = max(s.lastDoctorNs, now)
+        // A warning (`ok` with a fix) is the doctor's "no credentials": not signed in.
+        s.signedIn = checks.first { $0.id == "anthropic" }.map { $0.ok && $0.fix == nil }
+    case let .settings(cloudConsent):
+        s.cloudConsent = cloudConsent
+    case let .consentRequested(text):
+        s.consentText = text
+        s.consentAnswer = nil
+    case let .grantTapped(item):
+        out += grant(&s, item)
+    case .checkAgainTapped:
+        out.append(.sendDoctorRequest)
+    case let .consentTapped(cloud):
+        if s.consentAnswer == nil {
+            s.consentAnswer = cloud
+            out.append(.sendConsent(cloud))
+        }
+    case .relaunchTapped:
+        out.append(.relaunch)
+    case .doneTapped:
+        out.append(.close)
+    }
+    if !s.completed && allRequiredGreen(s) {
+        s.completed = true
+        out.append(.persistCompleted)
+    }
+    return out
+}
+
+/// Grant: the first press asks macOS; later presses (and a denied mic, which macOS never asks about
+/// again) open the pane.
+private func grant(_ s: inout SetupState, _ item: SetupItem) -> [SetupEffect] {
+    let first = !s.requested.contains(item)
+    let effect: SetupEffect?
+    switch item {
+    case .microphone:
+        switch s.perms.mic {
+        case .authorized: effect = nil
+        case .notDetermined: effect = first ? .requestMicrophone : .openPane(SetupPanes.microphone)
+        case .denied: effect = .openPane(SetupPanes.microphone)
+        }
+    case .accessibility:
+        effect = s.perms.accessibility ? nil : first ? .requestAccessibility : .openPane(SetupPanes.accessibility)
+    case .inputMonitoring:
+        effect = s.perms.inputMonitoring ? nil
+            : first ? .requestInputMonitoring : .openPane(SetupPanes.inputMonitoring)
+    case .screenRecording:
+        effect = s.perms.screenRecording ? nil
+            : first ? .requestScreenRecording : .openPane(SetupPanes.screenRecording)
+    case .cuaDriver, .claude:
+        effect = nil  // these rows have Check again and the consent buttons instead
+    }
+    guard let effect else { return [] }
+    s.requested.insert(item)
+    return [effect]
+}
+
+// MARK: - Rows
+
+func rows(_ s: SetupState) -> [SetupRow] {
+    SetupItem.allCases.map { row($0, s) }
+}
+
+private func row(_ item: SetupItem, _ s: SetupState) -> SetupRow {
+    var r = SetupRow(item: item, title: SetupCopy.title(item), why: SetupCopy.why(item), dot: .gray)
+    switch item {
+    case .microphone:
+        switch s.perms.mic {
+        case .authorized: r.dot = .green
+        case .denied: r.dot = .red; r.button = SetupCopy.openSettings
+        case .notDetermined: permission(&r, granted: false, requested: s.requested.contains(item))
+        }
+    case .accessibility:
+        permission(&r, granted: s.perms.accessibility, requested: s.requested.contains(item))
+    case .inputMonitoring:
+        permission(&r, granted: s.perms.inputMonitoring, requested: s.requested.contains(item), relaunch: true)
+    case .screenRecording:
+        permission(&r, granted: s.perms.screenRecording, requested: s.requested.contains(item), relaunch: true)
+    case .cuaDriver:
+        guard let checks = s.doctor else {
+            r.detail = SetupCopy.checking
+            break
+        }
+        let cua = ["cua_driver", "cua_permissions"].map { id in checks.first { $0.id == id } }
+        if cua.allSatisfy({ $0?.ok == true }) {
+            r.dot = .green
+        } else {
+            r.dot = .red
+            r.detail = cua.compactMap { $0 }.first { !$0.ok }?.fix
+            r.button = SetupCopy.checkAgain
+        }
+    case .claude:
+        claude(&r, s)
+    }
+    return r
+}
+
+private func permission(_ r: inout SetupRow, granted: Bool, requested: Bool, relaunch: Bool = false) {
+    if granted {
+        r.dot = .green
+    } else if requested {
+        r.dot = .amber
+        r.button = SetupCopy.openSettings
+        if relaunch { r.detail = SetupCopy.relaunchHint }
+    } else {
+        r.dot = .gray
+        r.button = SetupCopy.grant
+    }
+}
+
+private func claude(_ r: inout SetupRow, _ s: SetupState) {
+    guard s.doctor != nil else {
+        r.detail = SetupCopy.checking
+        return
+    }
+    guard s.signedIn == true else {
+        r.dot = .gray
+        r.detail = SetupCopy.signedOut
+        r.button = SetupCopy.checkAgain
+        return
+    }
+    if s.cloudConsent == true || s.consentAnswer == true {
+        r.dot = .green
+        r.detail = SetupCopy.usingClaude
+    } else if s.consentAnswer == false {
+        r.dot = .green
+        r.detail = SetupCopy.stayingLocal
+    } else {
+        r.dot = .amber
+        r.detail = ConsentCopy.shown(s.consentText ?? "")
+        r.button = ConsentCopy.useClaude
+        r.altButton = ConsentCopy.stayLocal
+    }
+}
+
+// MARK: - Queries
+
+/// Input Monitoring and Screen Recording take effect only after a relaunch: offer one when either was
+/// requested here and still reads off.
+func relaunchOffered(_ s: SetupState) -> Bool {
+    (s.requested.contains(.inputMonitoring) && !s.perms.inputMonitoring)
+        || (s.requested.contains(.screenRecording) && !s.perms.screenRecording)
+}
+
+func allRequiredGreen(_ s: SetupState) -> Bool {
+    rows(s).allSatisfy { !$0.item.required || $0.dot == .green }
+}
+
+/// The window opens by itself only until setup was completed once. A grant revoked later doesn't
+/// reopen it; Setup… in the menu does.
+func shouldShowOnLaunch(completed: Bool) -> Bool {
+    !completed
+}
+
+/// The two UserDefaults calls SetupStore makes, so tests can use a dictionary.
+protocol BoolDefaults: AnyObject {
+    func bool(forKey key: String) -> Bool
+    func set(_ value: Bool, forKey key: String)
+}
+
+extension UserDefaults: BoolDefaults {}
+
+/// `setup.completed` in UserDefaults.
+final class SetupStore {
+    static let key = "setup.completed"
+    private let defaults: BoolDefaults
+
+    init(defaults: BoolDefaults = UserDefaults.standard) {
+        self.defaults = defaults
+    }
+
+    var completed: Bool {
+        get { defaults.bool(forKey: Self.key) }
+        set { defaults.set(newValue, forKey: Self.key) }
+    }
+}
