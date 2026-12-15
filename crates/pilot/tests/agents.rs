@@ -1732,6 +1732,48 @@ async fn only_the_countdowns_own_window_cancels_it() {
     assert_eq!(clicked_labels(&p), vec!["Update totals", "Send"]);
 }
 
+/// Re-review N9: Stop for one agent frees its windows only once its in-flight driver call has
+/// returned. Until then another agent's acquire of that window waits: two sessions never act
+/// in one window at once.
+#[tokio::test(start_paused = true)]
+async fn stop_one_frees_its_windows_after_its_in_flight_call() {
+    let fake = driver();
+    fake.set_latency_for("click", ms(1000));
+    let p = harness_cfg(fake, fast());
+    let m = p.pilot.agents().clone();
+    type_in(&p, TWO_APPS).await;
+    // B's click is on its way to the app.
+    until(|| {
+        sessions_of_clicks(&p)
+            .iter()
+            .any(|(s, _)| s == "wingsuit-B")
+    })
+    .await;
+    let sent = Instant::now();
+    send(
+        &p,
+        PilotEvent::Stop {
+            agent: Some("B".into()),
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    let m2 = m.clone();
+    let c = tokio::spawn(async move {
+        let got = m2
+            .acquire("C", NUMBERS, &CancellationToken::new(), |_| {})
+            .await;
+        (got, Instant::now())
+    });
+    tokio::time::sleep(ms(500)).await;
+    assert!(!c.is_finished(), "C took Numbers while B's click was landing");
+    let (got, at) = c.await.unwrap();
+    assert_eq!(got, Leased::Yes);
+    assert!(at >= sent + ms(900), "{:?}", at - sent);
+    m.release_all("C");
+    idle(&p).await;
+}
+
 /// Minor 5: Stop for one agent traces its own requested/done pair, tagged with that agent, so
 /// the stop-latency metric pairs it; its card never says Done.
 #[tokio::test(start_paused = true)]

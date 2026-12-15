@@ -5,7 +5,8 @@
 //!   `max_agents` queue on the last agent.
 //! - [`AgentManager`] is what the controller and the running agents share: who is live, the
 //!   window leases (an agent waits for a window another one holds, never in a cycle, and gives
-//!   its windows back as soon as its own share ends or it is stopped), Stop for one agent or all,
+//!   its windows back as soon as its own share ends, or once it is stopped and its last driver
+//!   call has returned), Stop for one agent or all,
 //!   and pauses (a barge-in pauses every agent; the user's hand in a leased window pauses its
 //!   holder only).
 

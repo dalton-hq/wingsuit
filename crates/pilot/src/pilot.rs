@@ -1764,7 +1764,8 @@ impl Controller {
 
     /// Stops one agent of several: the others go on, and the bar is theirs. Traced as a
     /// stop-all pair tagged with the agent: `stop_all.done` once its contexts have returned.
-    /// Its card and dot say it did not finish (Failed), never Done.
+    /// Its windows are free for the others once they have, never while a driver call it already
+    /// sent is still landing. Its card and dot say it did not finish (Failed), never Done.
     fn stop_one(&mut self, agent: &str, t_ns: u64) {
         let tracer = self.shared.tracer.clone();
         tracer.mark_at(
@@ -1776,10 +1777,12 @@ impl Controller {
         );
         let done = self.shared.agents.stop(agent);
         let name = agent.to_string();
+        let shared = self.shared.clone();
         tokio::spawn(async move {
             for d in done {
                 d.cancelled().await;
             }
+            shared.agents.release_all(&name);
             tracer.mark(
                 names::STOP_ALL_DONE,
                 None,
@@ -1787,8 +1790,6 @@ impl Controller {
                 json!({"only": name}),
             );
         });
-        // Its windows are free at once for the agents still working.
-        self.shared.agents.release_all(agent);
         lock(&self.shared.borrowing).retain(|n| n != agent);
         self.shared.agent_state(agent, AgentState::Failed);
         if let Some(g) = self.shared.group() {
