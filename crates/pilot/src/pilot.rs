@@ -3273,12 +3273,9 @@ impl Turn {
         if !self.checkpoint().await {
             return None;
         }
-        // Only a shell that leaves from now on ends the ask; one that left during the pause is
-        // caught here, since no change would ever come for it.
+        // A shell that left during the pause: nobody can answer the ask. One that leaves while
+        // it is up ends it (`detached`).
         let mut shell = self.ctx.shell.clone();
-        if let Some(rx) = shell.as_mut() {
-            rx.mark_unchanged();
-        }
         if !self.shared.shell_attached() {
             return Some(self.nobody_to_lend(&win.app_name));
         }
