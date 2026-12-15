@@ -69,6 +69,71 @@ func settingsTests() {
         expectEqual(placed.count, SettingsControl.allCases.count)
     }
 
+    test("the LLM for plans offers only Anthropic ids") {
+        guard case let .choice(options) = SettingsControl.llmPlan.kind else {
+            return expect(false, "llm_plan is a dropdown")
+        }
+        expect(!options.isEmpty, "has options")
+        for o in options {
+            expect(o.value.stringValue?.hasPrefix("claude-") == true, "\(o.label) writes \(o.value)")
+        }
+    }
+
+    test("quick questions' Kev entry is the configured picker endpoint") {
+        let custom = "http://127.0.0.1:9090/v1/systemone"
+        guard case let .choice(options) = SettingsControl.quickEndpoint.kind(with: [
+            "models.picker_endpoint": .string(custom),
+        ]) else { return expect(false, "a dropdown") }
+        expectEqual(options.map(\.value), [.string(SettingsOptions.layaEndpoint), .string(custom)])
+        expect(options[1].label.contains("127.0.0.1:9090"), options[1].label)
+        guard case let .choice(defaults) = SettingsControl.quickEndpoint.kind(with: [:]) else {
+            return expect(false, "a dropdown")
+        }
+        expectEqual(defaults.map(\.value), [.string(SettingsOptions.layaEndpoint), .string(SettingsOptions.kevEndpoint)])
+    }
+
+    test("the General consent row uses the consent card's words") {
+        let rowForConsent = SettingsSection.general.rows.first { $0.controls == [.cloudConsent] }
+        expectEqual(rowForConsent?.title, "Use Claude for hard steps?")
+        expectEqual(rowForConsent?.subtitle,
+                    "Text and, for deep think, screenshots of the window an agent is working in will be sent.")
+        expectEqual(ConsentCopy.question + " " + ConsentCopy.details, ConsentCopy.text)
+    }
+
+    test("blackout names are looked up once per bundle id") {
+        var lookups = 0
+        let cache = AppNameCache { id in lookups += 1; return id == "com.bitwarden.desktop" ? "Bitwarden" : nil }
+        expectEqual(cache.name("com.bitwarden.desktop"), "Bitwarden")
+        expectEqual(cache.name("com.bitwarden.desktop"), "Bitwarden")
+        expectEqual(cache.name("com.example.gone"), nil)
+        expectEqual(cache.name("com.example.gone"), nil)
+        expectEqual(lookups, 2)
+    }
+
+    test("a growing panel stays inside the visible frame") {
+        let visible = CGRect(x: 0, y: 80, width: 1440, height: 795)
+        // Above a bottom bar, its bottom edge stays put while it grows; it never runs off the top.
+        let open = CGRect(x: 440, y: 130, width: 560, height: 400)
+        let grown = PanelPlacement.grown(open, to: CGSize(width: 560, height: 900), visible: visible)
+        expect(grown.maxY <= visible.maxY - PanelPlacement.margin, "top on screen: \(grown)")
+        expect(grown.minY >= visible.minY + PanelPlacement.margin, "bottom on screen: \(grown)")
+        let small = PanelPlacement.grown(open, to: CGSize(width: 560, height: 500), visible: visible)
+        expectEqual(small, CGRect(x: 440, y: 130, width: 560, height: 500))
+        // Below a top bar, the top edge stays put.
+        let top = CGRect(x: 440, y: 500, width: 560, height: 300)  // in the upper half, under a top bar
+        let down = PanelPlacement.grown(top, to: CGSize(width: 560, height: 350), visible: visible)
+        expectEqual(down.maxY, top.maxY)
+    }
+
+    test("jump to window does nothing when the window is gone") {
+        let target = WindowMatch.Info(title: "Q4 totals", frame: CGRect(x: 100, y: 100, width: 800, height: 600))
+        let one = [WindowMatch.Info(title: "Inbox", frame: CGRect(x: 0, y: 0, width: 300, height: 300))]
+        expectEqual(WindowJump.choose(target: nil, candidates: one), nil)  // not in the window list any more
+        expectEqual(WindowJump.choose(target: target, candidates: []), nil)
+        expectEqual(WindowJump.choose(target: target, candidates: one + [target]), 1)
+        expectEqual(WindowJump.goneBar, BarState(kind: .waiting, text: "That window is gone"))
+    }
+
     test("countdown segments are 2000 3000 5000") {
         guard case let .segments(options) = SettingsControl.countdown.kind else {
             return expect(false, "countdown is a segmented control")

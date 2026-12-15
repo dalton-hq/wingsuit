@@ -234,6 +234,10 @@ final class AppController: NSObject {
         }
         overlay = OverlayController(send: { [weak self] in self?.sendFromUI($0) })
         panel = PanelWindow(send: { [weak self] in self?.sendFromUI($0) })
+        panel.onWindowGone = { [weak self] in
+            self?.state.bar = WindowJump.goneBar
+            self?.render()
+        }
         consent = ConsentWindow(send: { [weak self] msg in
             self?.state.consent = nil
             self?.shownConsent = nil

@@ -18,6 +18,17 @@ enum PanelPlacement {
         y = min(max(y, visible.minY + margin), visible.maxY - margin - size.height)
         return CGRect(x: x, y: y, width: size.width, height: size.height)
     }
+
+    /// The open panel resized to `size`: the edge nearest the bar stays put (the bottom edge when the
+    /// panel sits in the lower half), then the frame is kept inside `visible`.
+    static func grown(_ frame: CGRect, to size: CGSize, visible: CGRect) -> CGRect {
+        var f = frame
+        if f.minY > visible.midY { f.origin.y = f.maxY - size.height }  // below a top bar: keep the top
+        f.size = size
+        f.size.height = min(f.height, visible.height - 2 * margin)
+        f.origin.y = min(max(f.minY, visible.minY + margin), visible.maxY - margin - f.height)
+        return f
+    }
 }
 
 final class PanelModel: ObservableObject {
@@ -40,6 +51,8 @@ private struct PanelRoot: View {
 final class PanelWindow: NSPanel {
     let model = PanelModel()
     var send: (ShellMsg) -> Void
+    /// Jump to window found no such window (it was closed): the app says so on the bar.
+    var onWindowGone: () -> Void = {}
     private var host: NSHostingView<PanelRoot>!
 
     init(send: @escaping (ShellMsg) -> Void) {
@@ -57,7 +70,9 @@ final class PanelWindow: NSPanel {
         host = NSHostingView(rootView: PanelRoot(
             model: model,
             send: { [weak self] in self?.send($0) },
-            jump: { WindowJump.raise($0) }))
+            jump: { [weak self] win in
+                if !WindowJump.raise(win) { self?.onWindowGone() }
+            }))
         contentView = host
     }
 
@@ -84,12 +99,9 @@ final class PanelWindow: NSPanel {
         guard model.panel != panel else { return }
         model.panel = panel
         if isVisible {
-            // Grow or shrink with the content, keeping the edge nearest the bar in place.
-            let size = host.fittingSize
-            var f = frame
-            if f.minY > (screen?.visibleFrame.midY ?? 0) { f.origin.y = f.maxY - size.height }
-            f.size = size
-            setFrame(f, display: true)
+            // Grow or shrink with the content, keeping the edge nearest the bar in place, on screen.
+            let visible = (screen ?? NSScreen.main)?.visibleFrame ?? frame
+            setFrame(PanelPlacement.grown(frame, to: host.fittingSize, visible: visible), display: true)
         }
     }
 }
@@ -117,22 +129,31 @@ enum WindowMatch {
 }
 
 /// "Jump to window": a click by the user, so raising another app's window here is allowed.
-/// Uses Accessibility (granted at setup); without it this does nothing and never prompts.
+/// Uses Accessibility (granted at setup); without it this does nothing and never prompts. When the
+/// window can't be found it does nothing: it never raises some other window of the app.
 enum WindowJump {
-    static func raise(_ win: WindowRef) {
+    static let goneBar = BarState(kind: .waiting, text: "That window is gone")
+
+    /// The AX window to raise: the best match for the window server's window, or nil when that window
+    /// is gone (not in the window list, or the app has no windows).
+    static func choose(target: WindowMatch.Info?, candidates: [WindowMatch.Info]) -> Int? {
+        guard let target, !candidates.isEmpty else { return nil }
+        return WindowMatch.best(target, in: candidates)
+    }
+
+    /// Raises the window. false when it is gone (nothing was raised or activated).
+    @discardableResult
+    static func raise(_ win: WindowRef) -> Bool {
+        guard AXIsProcessTrusted() else { return true }  // no Accessibility: setup says so, nothing to add
         let app = AXUIElementCreateApplication(pid_t(win.pid))
         var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value) == .success,
-              let windows = value as? [AXUIElement], !windows.isEmpty else {
-            NSRunningApplication(processIdentifier: pid_t(win.pid))?.activate()
-            return
-        }
-        let target = cgInfo(win.windowId)
-        let infos = windows.map(axInfo)
-        let index = target.flatMap { WindowMatch.best($0, in: infos) } ?? 0
+        let windows = AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value) == .success
+            ? (value as? [AXUIElement] ?? []) : []
+        guard let index = choose(target: cgInfo(win.windowId), candidates: windows.map(axInfo)) else { return false }
         AXUIElementPerformAction(windows[index], kAXRaiseAction as CFString)
         AXUIElementSetAttributeValue(windows[index], kAXMainAttribute as CFString, kCFBooleanTrue)
         NSRunningApplication(processIdentifier: pid_t(win.pid))?.activate()
+        return true
     }
 
     /// The window's title and frame (global top-left) from the window server.

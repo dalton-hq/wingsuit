@@ -9,6 +9,10 @@ enum ConsentCopy {
     static let useClaude = "Use Claude"
     static let stayLocal = "Stay local"
 
+    /// The question and its details, as the card shows them and the General checkbox reads them.
+    static var question: String { BarText.waitingParts(text).question }
+    static var details: String { BarText.waitingParts(text).choices }
+
     /// The core's text when it sends one, else the spec's.
     static func shown(_ text: String) -> String { text.isEmpty ? self.text : text }
 }

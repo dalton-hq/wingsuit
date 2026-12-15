@@ -11,3 +11,11 @@ code named in each item. Each item says what to do and what must happen.
   it shows Resume. VO-Right through the bar: the text and the button are separate elements, and VO-Space
   on Stop or Resume presses it. SwiftUI builds no accessibility tree without an AX client, so a test
   can't check this.
+
+## Overlay
+
+- [ ] **Interactive cards take clicks on the card only** (`OverlayLayout.panelFrame`, `CardShadow`).
+  The confirm and stuck panels are now exactly the card's size, and the click-through layer draws the
+  shadow under them. With a confirm toast up, click just outside the card (in its shadow, 2–10 pt
+  away): the app underneath gets the click. Click Stop: it stops the agent. Check the shadow sits
+  under the card with no gap or double edge, and the card's rounded corners show no square edges.
