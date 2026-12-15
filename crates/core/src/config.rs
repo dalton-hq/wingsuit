@@ -368,8 +368,39 @@ impl Config {
             key: wrong_key(&base, &file).unwrap_or_else(|| "config.toml".into()),
             reason: "the value has the wrong type or is not one of the allowed choices".into(),
         })?;
+        let config = config.with_claude_cloud_models(&defaults);
         config.validate()?;
         Ok(config)
+    }
+
+    /// The cloud slots and their keys: `models.llm_compose`, `models.llm_plan`,
+    /// `models.llm_deep`.
+    fn cloud_models(&self) -> [(&'static str, &str); 3] {
+        let m = &self.models;
+        [
+            ("models.llm_compose", m.llm_compose.as_str()),
+            ("models.llm_plan", m.llm_plan.as_str()),
+            ("models.llm_deep", m.llm_deep.as_str()),
+        ]
+    }
+
+    /// An older Settings could store a local model in a cloud slot (`llm_plan =
+    /// "qwen3.5:9b"`). Such a slot gets its value from `defaults` back, so a saved config
+    /// still loads and no local model name reaches Anthropic as a model id.
+    fn with_claude_cloud_models(mut self, defaults: &Config) -> Config {
+        let m = &mut self.models;
+        let d = &defaults.models;
+        for (slot, default) in [
+            (&mut m.llm_compose, &d.llm_compose),
+            (&mut m.llm_plan, &d.llm_plan),
+            (&mut m.llm_deep, &d.llm_deep),
+        ] {
+            if !is_claude_model(slot) {
+                tracing::warn!("a cloud model slot held a non-Claude model; using {default}");
+                *slot = default.clone();
+            }
+        }
+        self
     }
 
     /// Writes `path` atomically (a temp file in the same directory, then a rename), mode
@@ -498,6 +529,11 @@ impl Config {
                 "stays on until the user consents to the cloud".into(),
             ));
         }
+        for (key, model) in self.cloud_models() {
+            if !is_claude_model(model) {
+                return Err(invalid(key, "must be a Claude model id (claude-…)".into()));
+            }
+        }
         if self.privacy.local_only {
             let m = &self.models;
             for (key, url) in [
@@ -512,6 +548,11 @@ impl Config {
         }
         Ok(())
     }
+}
+
+/// True for an Anthropic model id: every one starts with `claude-`.
+fn is_claude_model(model: &str) -> bool {
+    model.starts_with("claude-")
 }
 
 /// True when `url` is an `http` or `https` URL whose host is loopback (`localhost`, an

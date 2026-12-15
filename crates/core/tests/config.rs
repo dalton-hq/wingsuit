@@ -699,3 +699,36 @@ fn a_wrong_typed_value_names_its_key_but_not_its_value() {
         other => panic!("{other:?}"),
     }
 }
+
+/// The old Settings dropdown could store a local Ollama model in a cloud slot
+/// (`models.llm_plan = "qwen3.5:9b"`). Loading puts the role's default back, so the core never
+/// sends a local model name to Anthropic as a model id.
+#[test]
+fn a_local_model_in_a_cloud_slot_is_replaced_on_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(
+        &path,
+        "[models]\nllm_plan = \"qwen3.5:9b\"\nllm_compose = \"claude-sonnet-5-5\"\n",
+    )
+    .unwrap();
+    let cfg = Config::load_or(&path, Config::default()).unwrap();
+    assert_eq!(cfg.models.llm_plan, Config::default().models.llm_plan);
+    assert_eq!(
+        cfg.models.llm_compose, "claude-sonnet-5-5",
+        "a Claude id is kept"
+    );
+}
+
+#[test]
+fn a_cloud_role_takes_only_a_claude_model() {
+    let mut cfg = Config::default();
+    match cfg.set_key("models.llm_deep", serde_json::json!("qwen3.5:9b")) {
+        Err(ConfigError::Invalid { key, .. }) => assert_eq!(key, "models.llm_deep"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(cfg.models.llm_deep, Config::default().models.llm_deep);
+    cfg.set_key("models.llm_deep", serde_json::json!("claude-opus-5-5"))
+        .unwrap();
+    assert_eq!(cfg.models.llm_deep, "claude-opus-5-5");
+}
