@@ -68,7 +68,7 @@ Wingsuit acts through cua-driver: element tokens from the Accessibility tree, cl
 | 8 | Speed up a wait | `wingsuit do "speed up 0:21 to 0:27 to 2x"` | timeline range → "Set speed" | high. Any sped-up range gets a visible "2×" label in the post's alt text and is never presented as real time. |
 | 9 | Zoom | turn auto-zoom **off** (`wingsuit do "turn off automatic zoom"`), then add 2–3 manual zooms if step 6 works | the settings toggle (likely AX-visible); manual zooms on the timeline | medium. Auto-zoom tracks real clicks, and Wingsuit makes none, so it would sit on the parked real cursor. |
 | 10 | Background and padding | `wingsuit do "set the background to a plain dark color with small padding"` | sidebar controls | low to medium: color pickers may be canvas |
-| 11 | Add music | `wingsuit do "add background audio from ~/Movies/WingsuitLaunch/music.mp3"` | "Add background audio" → an NSOpenPanel. The open panel is AppKit, so it is AX-friendly. Type the path with ⌘⇧G. | low to medium |
+| 11 | Add music | `wingsuit do "add background audio from ~/Movies/WingsuitLaunch/music.mp4"` | "Add background audio" → an NSOpenPanel. The open panel is AppKit, so it is AX-friendly. Type the path with ⌘⇧G. | low to medium |
 | 12 | Music level and fades | `wingsuit do "set the music volume to 60% and fade out at the end"` | slider and toggle | medium: sliders may need set-value rather than drag |
 | 13 | Export for X | `wingsuit do "export as MP4, 1080p, 60 fps, to ~/Movies/WingsuitLaunch"` | the Export panel: preset, resolution, fps, save | low to medium. Saving may open a save panel (AX-friendly). |
 | 14 | Hand-off | the director checks the file with `ffprobe` or `mdls` | — | low |
