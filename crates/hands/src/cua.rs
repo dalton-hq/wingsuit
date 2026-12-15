@@ -10,7 +10,7 @@
 //! - The driver's `hint`, `escalation` and `instructions` text is never passed
 //!   on, and window names it attaches to action results are dropped.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -42,6 +42,13 @@ pub const EMBEDDED_ENV: [(&str, &str); 3] = [
 const DIRECT_ENV: [(&str, &str); 1] = [("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")];
 /// `sun_path` is 104 bytes on macOS, including the NUL.
 const MAX_SOCKET_PATH: usize = 103;
+/// The action argument that picks the delivery route (`cua-driver-mcp.md` §7).
+const DELIVERY_MODE: &str = "delivery_mode";
+/// The default route: never raises or activates the target.
+const BACKGROUND: &str = "background";
+/// Fronts the window, acts and restores the previous app; it needs `window_id`. Sent only on a
+/// session the user lent the screen to.
+const FOREGROUND: &str = "foreground";
 const SOCKET_WAIT: Duration = Duration::from_secs(10);
 const OPEN_POLLS: u32 = 20;
 const OPEN_POLL_EVERY: Duration = Duration::from_millis(250);
@@ -543,6 +550,8 @@ pub struct CuaMcpDriver {
     sessions: tokio::sync::Mutex<HashMap<String, Arc<McpClient>>>,
     apps: Mutex<Apps>,
     captures: Mutex<HashMap<(String, WindowRef), Capture>>,
+    /// Sessions the user lent the screen to (`set_foreground_allowed`).
+    foreground: Mutex<HashSet<String>>,
 }
 
 impl CuaMcpDriver {
@@ -626,6 +635,7 @@ impl CuaMcpDriver {
             sessions: tokio::sync::Mutex::new(HashMap::new()),
             apps: Mutex::new(Apps::default()),
             captures: Mutex::new(HashMap::new()),
+            foreground: Mutex::new(HashSet::new()),
         }
     }
 
@@ -749,11 +759,14 @@ impl CuaMcpDriver {
         check_result(&self.raw(session, tool, args).await?)
     }
 
-    /// An action on the session's connection: always background, never waits
-    /// for new windows. `set_value` takes no `delivery_mode` (closed schema).
+    /// An action on the session's connection: background, unless the user lent this session
+    /// the screen (`set_foreground_allowed`); never waits for new windows. `set_value` takes no
+    /// `delivery_mode` (closed schema). The foreground needs the window (`win`), so its pid
+    /// and window id go along.
     async fn act(
         &self,
         session: &str,
+        win: WindowRef,
         tool: &str,
         args: Value,
     ) -> Result<ActionOutcome, DriverError> {
@@ -762,7 +775,17 @@ impl CuaMcpDriver {
             _ => Map::new(),
         };
         if tool != "set_value" {
-            args.insert("delivery_mode".into(), json!("background"));
+            let lent = self
+                .foreground
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(session);
+            let mode = if lent { FOREGROUND } else { BACKGROUND };
+            args.insert(DELIVERY_MODE.into(), json!(mode));
+            if lent {
+                args.entry("pid").or_insert(json!(win.pid));
+                args.entry("window_id").or_insert(json!(win.window_id));
+            }
         }
         args.insert("post_action_wait".into(), json!("none"));
         args.insert("session".into(), json!(session));
@@ -932,8 +955,13 @@ impl Driver for CuaMcpDriver {
         session: &str,
         target: &ElementRef,
     ) -> Result<ActionOutcome, DriverError> {
-        self.act(session, "click", json!({"element_token": target.token}))
-            .await
+        self.act(
+            session,
+            target.win,
+            "click",
+            json!({"element_token": target.token}),
+        )
+        .await
     }
 
     async fn click_point(
@@ -976,6 +1004,7 @@ impl Driver for CuaMcpDriver {
         };
         self.act(
             session,
+            win,
             "click",
             json!({
                 "pid": win.pid,
@@ -996,6 +1025,7 @@ impl Driver for CuaMcpDriver {
     ) -> Result<ActionOutcome, DriverError> {
         self.act(
             session,
+            target.win,
             "type_text",
             json!({"element_token": target.token, "text": text}),
         )
@@ -1011,7 +1041,7 @@ impl Driver for CuaMcpDriver {
         let (tool, mut args) = key_call(keys)?;
         args["pid"] = json!(win.pid);
         args["window_id"] = json!(win.window_id);
-        self.act(session, tool, args).await
+        self.act(session, win, tool, args).await
     }
 
     async fn scroll(
@@ -1031,6 +1061,7 @@ impl Driver for CuaMcpDriver {
         let direction = if dy < 0 { "down" } else { "up" };
         self.act(
             session,
+            target.win,
             "scroll",
             json!({
                 "element_token": target.token,
@@ -1050,6 +1081,7 @@ impl Driver for CuaMcpDriver {
     ) -> Result<ActionOutcome, DriverError> {
         self.act(
             session,
+            target.win,
             "set_value",
             json!({"element_token": target.token, "value": value}),
         )
@@ -1106,6 +1138,10 @@ impl Driver for CuaMcpDriver {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|(s, _), _| s != session);
+        self.foreground
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session);
         let Some(client) = self.sessions.lock().await.remove(session) else {
             return Ok(());
         };
@@ -1113,6 +1149,22 @@ impl Driver for CuaMcpDriver {
             .call_tool("end_session", json!({"session": session}))
             .await?;
         check_result(&result).map(|_| ())
+    }
+
+    /// Local: the session's later actions carry `delivery_mode:"foreground"` while allowed.
+    /// Nothing is sent to cua-driver, and `foreground_fallback` is never used.
+    async fn set_foreground_allowed(
+        &self,
+        session: &str,
+        allowed: bool,
+    ) -> Result<(), DriverError> {
+        let mut lent = self.foreground.lock().unwrap_or_else(|e| e.into_inner());
+        if allowed {
+            lent.insert(session.to_string());
+        } else {
+            lent.remove(session);
+        }
+        Ok(())
     }
 }
 

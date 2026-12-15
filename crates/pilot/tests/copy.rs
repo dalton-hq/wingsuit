@@ -178,3 +178,18 @@ fn fix_round_copy() {
         "Notes opened but has no window yet."
     );
 }
+
+#[test]
+fn many_agents_copy() {
+    assert_eq!(waiting_for("A"), "Waiting for A");
+    let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert_eq!(undo_which(&names(&["A", "B"])), "Undo which one, A or B?");
+    assert_eq!(
+        undo_which(&names(&["A", "B", "C"])),
+        "Undo which one, A, B or C?"
+    );
+    assert_eq!(cursor_waiting("B"), "B · waiting for you");
+    assert_eq!(cursor_done("A"), "A · done");
+    assert!(is_borrow(&borrow("Numbers")));
+    assert!(!is_borrow("Which one?"));
+}

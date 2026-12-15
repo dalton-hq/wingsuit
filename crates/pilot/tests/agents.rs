@@ -1,0 +1,905 @@
+//! Many agents: one per app, run in parallel, each with its own session, token, gate, inbox
+//! and undo log; window leases; the user taking a window back; borrowing the screen only after
+//! a yes; and Stop for one agent or all of them.
+//!
+//! Every test runs on paused tokio time and touches no real app, mic or network.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::*;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+use wingsuit_decide::{
+    Answer, DecideError, FakeDecider, Question, SystemOneRequest, SystemOneResponse,
+};
+use wingsuit_hands::fake::{DriverCall, FakeDriver};
+use wingsuit_pilot::agents::{self, AgentManager};
+use wingsuit_pilot::config::PilotConfig;
+use wingsuit_pilot::copy;
+use wingsuit_pilot::events::PilotEvent;
+use wingsuit_pilot::plan::TaskSpec;
+use wingsuit_pilot::step::StepOutcome;
+use wingsuit_proto::clock::now_ns;
+use wingsuit_proto::messages::{ActivityKind, AgentState, BarKind, BarState, HotkeyAction, Mark};
+use wingsuit_proto::screen::{WindowInfo, WindowRef, WindowSnapshot};
+use wingsuit_trace::names;
+
+// ---------------------------------------------------------------- fixture
+
+const NUMBERS: WindowRef = WindowRef {
+    pid: 5,
+    window_id: 50,
+};
+
+const SAFARI: WindowRef = WindowRef {
+    pid: 9,
+    window_id: 90,
+};
+
+fn numbers() -> WindowSnapshot {
+    WindowSnapshot {
+        info: info(NUMBERS, "Numbers", "com.apple.iWork.Numbers", "Q4", false),
+        elements: vec![
+            el(0, "AXButton", "Update totals", r(100.0, 40.0)),
+            el(1, "AXButton", "Totals A", r(200.0, 40.0)),
+            el(2, "AXButton", "Totals B", r(300.0, 40.0)),
+        ],
+        t_ns: 1,
+    }
+}
+
+fn safari() -> WindowSnapshot {
+    WindowSnapshot {
+        info: info(SAFARI, "Safari", "com.apple.Safari", "Start", false),
+        elements: vec![el(0, "AXButton", "Reload", r(10.0, 10.0))],
+        t_ns: 1,
+    }
+}
+
+const TWO_APPS: &str = "reply to Dana in Mail, then update totals in Numbers";
+
+fn driver() -> Arc<FakeDriver> {
+    let d = mail_driver();
+    d.add_window(numbers());
+    d.add_window(safari());
+    d
+}
+
+fn choice(criteria: &wingsuit_decide::wire::Criteria, best: &str, p: f32) -> Answer {
+    let rest = if criteria.len() > 1 {
+        (1.0 - p) / (criteria.len() - 1) as f32
+    } else {
+        0.0
+    };
+    Answer::Choice {
+        best: best.to_string(),
+        probs: criteria
+            .keys()
+            .map(|k| (k.clone(), if k == best { p } else { rest.min(p - 0.01) }))
+            .collect(),
+    }
+}
+
+/// `(said, label, conf)`: the first rule whose words the request holds picks `label` to click.
+fn brain(rules: &'static [(&'static str, &'static str, f32)]) -> FakeDecider {
+    FakeDecider::new(move |req: &SystemOneRequest| {
+        let state = req.state.to_lowercase();
+        let rule = rules.iter().find(|(s, ..)| state.contains(s));
+        let mut answers = BTreeMap::new();
+        for (id, q) in &req.questions {
+            let a = match (id.as_str(), q) {
+                ("element", Question::Choice { criteria, .. }) => {
+                    let found = rule.and_then(|(_, label, conf)| {
+                        criteria
+                            .iter()
+                            .find(|(_, line)| line.contains(&format!("\"{label}\"")))
+                            .map(|(k, _)| (k.clone(), *conf))
+                    });
+                    let (best, p) =
+                        found.unwrap_or_else(|| (criteria.keys().next().unwrap().clone(), 0.3));
+                    choice(criteria, &best, p)
+                }
+                ("action", Question::Choice { criteria, .. }) => choice(criteria, "click", 0.95),
+                ("kind", Question::Choice { criteria, .. }) => choice(criteria, "command", 0.9),
+                (_, Question::Choice { criteria, .. }) => {
+                    choice(criteria, &criteria.keys().next().unwrap().clone(), 0.9)
+                }
+                ("for_me", Question::Noul { .. }) => Answer::Noul { yes: 0.9 },
+                (_, Question::Noul { .. }) => Answer::Noul { yes: 0.1 },
+                (_, Question::Score { criteria, .. }) => Answer::Score {
+                    best: 1,
+                    probs: (0..criteria.len())
+                        .map(|i| if i == 1 { 0.8 } else { 0.05 })
+                        .collect(),
+                },
+            };
+            answers.insert(id.clone(), a);
+        }
+        Ok::<_, DecideError>(SystemOneResponse {
+            answers,
+            server_ms: None,
+        })
+    })
+}
+
+const RULES: &[(&str, &str, f32)] = &[
+    ("reply to dana", "Reply", 0.9),
+    ("which totals", "Totals A", 0.3),
+    ("update totals", "Update totals", 0.9),
+    ("send it", "Send", 0.9),
+    ("click flag", "Flag", 0.9),
+    ("reload", "Reload", 0.9),
+];
+
+fn fast() -> PilotConfig {
+    PilotConfig {
+        // The fastest cursor: a 50 ms flash.
+        cursor_speed_ms: 0,
+        ..PilotConfig::default()
+    }
+}
+
+fn harness_cfg(fake: Arc<FakeDriver>, cfg: PilotConfig) -> P {
+    pilot_harness(fake, false, brain(RULES), cfg, None)
+}
+
+fn harness() -> P {
+    harness_cfg(driver(), fast())
+}
+
+fn clicked_labels(p: &P) -> Vec<String> {
+    p.fake
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::Click { target, .. } => Some(label_of(&p.fake, target.win, &target.token)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn label_of(d: &FakeDriver, win: WindowRef, token: &str) -> String {
+    d.snapshot_of(win)
+        .and_then(|s| s.elements.into_iter().find(|e| e.token == token))
+        .map_or_else(|| token.to_string(), |e| e.label)
+}
+
+fn sessions_of_clicks(p: &P) -> Vec<(String, String)> {
+    p.fake
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::Click { session, target } => {
+                Some((session, label_of(&p.fake, target.win, &target.token)))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn agent_state(p: &P, name: &str) -> Option<AgentState> {
+    status(p)
+        .agents
+        .into_iter()
+        .find(|a| a.name == name)
+        .map(|a| a.state)
+}
+
+fn bars_of(p: &P) -> Vec<BarState> {
+    p.ui.rec.bars()
+}
+
+async fn activity(p: &P, win: WindowRef, kind: ActivityKind) {
+    send(
+        p,
+        PilotEvent::Activity {
+            win,
+            kind,
+            x: 1.0,
+            y: 1.0,
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+}
+
+fn task(text: &str, app: Option<&str>) -> TaskSpec {
+    TaskSpec {
+        text: text.into(),
+        dictation: None,
+        app_hint: app.map(str::to_string),
+    }
+}
+
+fn windows() -> Vec<WindowInfo> {
+    vec![mail().info, numbers().info, safari().info]
+}
+
+// ---------------------------------------------------------------- assign
+
+#[test]
+fn assign_groups_tasks_by_app() {
+    let tasks = vec![
+        task("reply to Dana in Mail", Some("Mail")),
+        task("update totals in Numbers", Some("Numbers")),
+        // No app of its own: it goes on where the task before it was.
+        task("click Totals A", None),
+        task("click flag in Mail", Some("Mail")),
+    ];
+    let got = agents::assign(tasks.clone(), &windows(), 4);
+    let names: Vec<(&str, Vec<&str>)> = got
+        .iter()
+        .map(|(n, ts)| (n.as_str(), ts.iter().map(|t| t.text.as_str()).collect()))
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            ("A", vec!["reply to Dana in Mail", "click flag in Mail"]),
+            ("B", vec!["update totals in Numbers", "click Totals A"]),
+        ]
+    );
+    // The first task without an app runs in the focused one.
+    let got = agents::assign(vec![task("reply to Dana", None)], &windows(), 4);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].0, "A");
+    // An app named in the words counts like a hint.
+    let got = agents::assign(
+        vec![task("reply to Dana", None), task("reload Safari", None)],
+        &windows(),
+        4,
+    );
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[1].0, "B");
+}
+
+#[test]
+fn assign_queues_the_rest_on_the_last_agent() {
+    let tasks = vec![
+        task("reply in Mail", Some("Mail")),
+        task("update in Numbers", Some("Numbers")),
+        task("reload in Safari", Some("Safari")),
+    ];
+    let got = agents::assign(tasks.clone(), &windows(), 2);
+    let names: Vec<(&str, usize)> = got.iter().map(|(n, ts)| (n.as_str(), ts.len())).collect();
+    assert_eq!(names, vec![("A", 1), ("B", 2)]);
+    assert_eq!(got[1].1[1].text, "reload in Safari");
+    // One agent: everything is A's, in order.
+    let got = agents::assign(tasks, &windows(), 1);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].1.len(), 3);
+}
+
+// ---------------------------------------------------------------- two agents
+
+#[tokio::test(start_paused = true)]
+async fn two_apps_two_agents() {
+    let p = harness();
+    type_in(&p, TWO_APPS).await;
+    idle(&p).await;
+    let st = status(&p);
+    let cards: Vec<(String, String, Option<WindowRef>)> = st
+        .agents
+        .iter()
+        .map(|a| (a.name.clone(), a.app.clone(), a.win))
+        .collect();
+    assert_eq!(
+        cards,
+        vec![
+            ("A".to_string(), "Mail".to_string(), Some(MAIL)),
+            ("B".to_string(), "Numbers".to_string(), Some(NUMBERS)),
+        ]
+    );
+    let mut by_session = sessions_of_clicks(&p);
+    by_session.sort();
+    assert_eq!(
+        by_session,
+        vec![
+            ("wingsuit-A".to_string(), "Reply".to_string()),
+            ("wingsuit-B".to_string(), "Update totals".to_string()),
+        ],
+        "each agent in its own session"
+    );
+    assert!(
+        st.agents.iter().all(|a| a.state == AgentState::Done),
+        "{:?}",
+        st.agents
+    );
+    assert_eq!(st.outcomes.len(), 2);
+    // Every lease was given back: a later request can capture nothing it does not hold.
+    let last = bars_of(&p).last().cloned().unwrap();
+    assert_eq!(last.kind, BarKind::Idle, "{last:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_task_is_still_agent_a() {
+    let p = harness();
+    type_in(&p, "reply to Dana").await;
+    idle(&p).await;
+    let st = status(&p);
+    assert_eq!(st.agents.len(), 1);
+    assert_eq!(st.agents[0].name, "A");
+    assert!(bars_of(&p).iter().all(|b| b.kind != BarKind::Agents));
+    assert_eq!(clicked_labels(&p), vec!["Reply"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn agents_run_in_parallel() {
+    let fake = driver();
+    fake.set_latency_for("click", ms(200));
+    let p = harness_cfg(fake, fast());
+    let start = Instant::now();
+    type_in(&p, TWO_APPS).await;
+    idle(&p).await;
+    assert_eq!(clicked_labels(&p).len(), 2);
+    let took = start.elapsed();
+    assert!(took < ms(350), "both finished after {took:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn bar_shows_agents_summary() {
+    let fake = driver();
+    fake.set_latency_for("click", ms(500));
+    let p = harness_cfg(fake, fast());
+    type_in(&p, TWO_APPS).await;
+    until(|| {
+        bars_of(&p).iter().any(|b| {
+            b.kind == BarKind::Agents && b.text == "A clicking reply · B clicking update totals"
+        })
+    })
+    .await;
+    let bar = bars_of(&p)
+        .into_iter()
+        .rfind(|b| b.kind == BarKind::Agents)
+        .unwrap();
+    let dots: Vec<&str> = bar.agents.iter().map(|d| d.agent.as_str()).collect();
+    assert_eq!(dots, vec!["A", "B"], "one dot per agent");
+    idle(&p).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn ghost_cursor_per_agent_labels() {
+    let p = harness();
+    type_in(&p, TWO_APPS).await;
+    idle(&p).await;
+    let labels: Vec<(String, String, AgentState)> = cursors(&p.ui)
+        .into_iter()
+        .filter_map(|m| match m {
+            Mark::GhostCursor {
+                agent,
+                label,
+                state,
+                ..
+            } => Some((agent, label, state)),
+            _ => None,
+        })
+        .collect();
+    for (agent, working) in [
+        ("A", "A · Clicking Reply"),
+        ("B", "B · Clicking Update totals"),
+    ] {
+        let mine: Vec<&(String, String, AgentState)> =
+            labels.iter().filter(|(a, ..)| a == agent).collect();
+        assert!(
+            mine.iter()
+                .any(|(_, l, s)| l == working && *s == AgentState::Working),
+            "{labels:?}"
+        );
+        let last = mine.last().unwrap();
+        assert_eq!(
+            (last.1.as_str(), last.2),
+            (format!("{agent} · done").as_str(), AgentState::Done),
+            "{labels:?}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_question_shows_waiting_for_you_and_its_answer_reaches_that_agent() {
+    let p = harness();
+    type_in(
+        &p,
+        "reply to Dana in Mail, then update which totals in Numbers",
+    )
+    .await;
+    until(|| {
+        p.ui.rec
+            .marks()
+            .iter()
+            .any(|m| matches!(m, Mark::Badges { agent, .. } if agent == "B"))
+    })
+    .await;
+    until(|| {
+        cursors(&p.ui).iter().any(|m| {
+            matches!(m, Mark::GhostCursor { label, state, .. }
+                if label == "B · waiting for you" && *state == AgentState::Waiting)
+        })
+    })
+    .await;
+    send(
+        &p,
+        PilotEvent::Answer {
+            agent: "B".into(),
+            question: 1,
+            choice: 2,
+        },
+    )
+    .await;
+    idle(&p).await;
+    let clicks = sessions_of_clicks(&p);
+    assert!(
+        clicks.contains(&("wingsuit-B".to_string(), "Totals A".to_string()))
+            || clicks
+                .iter()
+                .any(|(s, l)| s == "wingsuit-B" && l.starts_with("Totals")),
+        "{clicks:?}"
+    );
+}
+
+// ---------------------------------------------------------------- leases
+
+#[tokio::test(start_paused = true)]
+async fn lease_conflict_queues_second() {
+    let m = Arc::new(AgentManager::new(4, CancellationToken::new()));
+    assert!(
+        m.acquire("A", MAIL, &CancellationToken::new(), |_| {})
+            .await
+    );
+    let waiting = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let (m2, w2) = (m.clone(), waiting.clone());
+    let b = tokio::spawn(async move {
+        m2.acquire("B", MAIL, &CancellationToken::new(), move |holder| {
+            w2.lock().unwrap().push(copy::waiting_for(holder));
+        })
+        .await
+    });
+    tokio::time::sleep(ms(500)).await;
+    assert!(!b.is_finished(), "B queues behind A");
+    assert_eq!(
+        waiting.lock().unwrap().clone(),
+        vec!["Waiting for A".to_string()]
+    );
+    assert_eq!(m.holder(MAIL).as_deref(), Some("A"));
+    m.release_all("A");
+    assert!(b.await.unwrap());
+    assert_eq!(m.holder(MAIL).as_deref(), Some("B"));
+
+    // A stop ends the wait without the lease.
+    let cancel = CancellationToken::new();
+    let (m3, c3) = (m.clone(), cancel.clone());
+    let c = tokio::spawn(async move { m3.acquire("C", MAIL, &c3, |_| {}).await });
+    tokio::time::sleep(ms(100)).await;
+    cancel.cancel();
+    assert!(!c.await.unwrap());
+    assert_eq!(m.holder(MAIL).as_deref(), Some("B"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn leases_are_held_while_working_and_given_back() {
+    let fake = driver();
+    fake.set_latency_for("click", ms(1000));
+    let p = harness_cfg(fake, fast());
+    type_in(&p, TWO_APPS).await;
+    // While they work, each captures only its own leased window.
+    until(|| captures(&p.fake) >= 2).await;
+    let caps: Vec<(String, WindowRef)> = p
+        .fake
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::CapturePng { session, win } => Some((session, win)),
+            _ => None,
+        })
+        .collect();
+    assert!(caps.contains(&("wingsuit-A".into(), MAIL)), "{caps:?}");
+    assert!(caps.contains(&("wingsuit-B".into(), NUMBERS)), "{caps:?}");
+    assert!(
+        caps.iter()
+            .all(|(s, w)| (s == "wingsuit-A") == (*w == MAIL))
+    );
+    idle(&p).await;
+    // Given back: activity in either window now does nothing.
+    let before = bars_of(&p).len();
+    activity(&p, MAIL, ActivityKind::MouseDown).await;
+    idle(&p).await;
+    assert_eq!(bars_of(&p).len(), before);
+}
+
+// ---------------------------------------------------------------- takeover
+
+/// Both agents still deciding when the user touches a window.
+fn slow_decide() -> P {
+    let decider = brain(RULES).with_delay(ms(300));
+    pilot_harness(driver(), false, decider, fast(), None)
+}
+
+#[tokio::test(start_paused = true)]
+async fn activity_pauses_only_owner() {
+    let p = slow_decide();
+    type_in(&p, TWO_APPS).await;
+    tokio::time::sleep(ms(100)).await;
+    activity(&p, NUMBERS, ActivityKind::KeyDown).await;
+    until(|| agent_state(&p, "B") == Some(AgentState::Paused)).await;
+    let paused = bars_of(&p)
+        .into_iter()
+        .rfind(|b| b.kind == BarKind::Paused)
+        .expect("a paused bar");
+    assert_eq!(paused.text, copy::paused("B", "Numbers"));
+    assert_eq!(paused.text, "Agent B paused in Numbers");
+    // A goes on; B holds.
+    tokio::time::sleep(ms(3000)).await;
+    assert_eq!(clicked_labels(&p), vec!["Reply"]);
+    assert_eq!(agent_state(&p, "B"), Some(AgentState::Paused));
+    assert_ne!(agent_state(&p, "A"), Some(AgentState::Paused));
+    // Clean up.
+    send(&p, PilotEvent::Resume { agent: "B".into() }).await;
+    idle(&p).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn activity_in_an_unleased_window_does_nothing() {
+    let p = slow_decide();
+    type_in(&p, TWO_APPS).await;
+    tokio::time::sleep(ms(100)).await;
+    activity(&p, SAFARI, ActivityKind::MouseDown).await;
+    idle(&p).await;
+    assert!(bars_of(&p).iter().all(|b| b.kind != BarKind::Paused));
+    assert_eq!(clicked_labels(&p).len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn resume_continues() {
+    let p = slow_decide();
+    type_in(&p, TWO_APPS).await;
+    tokio::time::sleep(ms(100)).await;
+    activity(&p, NUMBERS, ActivityKind::MouseDown).await;
+    until(|| agent_state(&p, "B") == Some(AgentState::Paused)).await;
+    tokio::time::sleep(ms(2000)).await;
+    assert_eq!(clicked_labels(&p), vec!["Reply"]);
+    send(&p, PilotEvent::Resume { agent: "B".into() }).await;
+    idle(&p).await;
+    let mut got = clicked_labels(&p);
+    got.sort();
+    assert_eq!(got, vec!["Reply", "Update totals"]);
+
+    // A resume word does the same.
+    let p = slow_decide();
+    type_in(&p, TWO_APPS).await;
+    tokio::time::sleep(ms(100)).await;
+    activity(&p, NUMBERS, ActivityKind::MouseDown).await;
+    until(|| agent_state(&p, "B") == Some(AgentState::Paused)).await;
+    type_in(&p, "keep going").await;
+    idle(&p).await;
+    assert_eq!(clicked_labels(&p).len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn touching_window_cancels_countdown() {
+    let p = harness();
+    type_in(&p, "send it").await;
+    until(|| confirms(&p.ui) == 1).await;
+    activity(&p, MAIL, ActivityKind::MouseDown).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    idle(&p).await;
+    assert!(clicked_labels(&p).is_empty(), "the send never landed");
+    assert!(
+        status(&p)
+            .outcomes
+            .iter()
+            .any(|(t, o)| t == "send it" && *o == StepOutcome::Cancelled),
+        "{:?}",
+        status(&p).outcomes
+    );
+    // Cancelled, not paused.
+    assert!(bars_of(&p).iter().all(|b| b.kind != BarKind::Paused));
+}
+
+// ---------------------------------------------------------------- stop
+
+#[tokio::test(start_paused = true)]
+async fn stop_one_leaves_other_running() {
+    let p = slow_decide();
+    type_in(&p, TWO_APPS).await;
+    tokio::time::sleep(ms(100)).await;
+    send(
+        &p,
+        PilotEvent::Stop {
+            agent: Some("B".into()),
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    idle(&p).await;
+    assert_eq!(clicked_labels(&p), vec!["Reply"], "only A acted");
+    assert!(
+        bars_of(&p).iter().all(|b| b.text != copy::STOPPED),
+        "not a stop-all"
+    );
+    assert_eq!(agent_state(&p, "A"), Some(AgentState::Done));
+}
+
+#[tokio::test(start_paused = true)]
+async fn esc_esc_cancels_all_under_100ms() {
+    let p = slow_decide();
+    type_in(&p, TWO_APPS).await;
+    tokio::time::sleep(ms(100)).await;
+    let start = Instant::now();
+    send(
+        &p,
+        PilotEvent::Hotkey {
+            action: HotkeyAction::EscEsc,
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    until(|| !marks_named(&p.sink, names::STOP_ALL_DONE).is_empty()).await;
+    assert!(
+        start.elapsed() < ms(100),
+        "stopped after {:?}",
+        start.elapsed()
+    );
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    idle(&p).await;
+    assert!(clicked_labels(&p).is_empty(), "nothing acts after Stopped");
+    let last = bars_of(&p).last().cloned().unwrap();
+    assert_eq!(last.text, copy::STOPPED);
+}
+
+// ---------------------------------------------------------------- borrow
+
+fn foreground_calls(d: &FakeDriver) -> Vec<bool> {
+    d.calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::SetForegroundAllowed { allowed, .. } => Some(allowed),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn borrow_waits_for_yes_and_never_auto_foregrounds() {
+    let fake = driver();
+    fake.needs_foreground("click");
+    let p = harness_cfg(fake, fast());
+    type_in(&p, "click flag").await;
+    let text = copy::borrow("Mail");
+    until(|| bars_of(&p).iter().any(|b| b.text == text)).await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert!(foreground_calls(&p.fake).is_empty(), "never without a yes");
+    assert!(
+        clicked_labels(&p).len() == 1,
+        "only the refused background try"
+    );
+
+    type_in(&p, "yes").await;
+    idle(&p).await;
+    assert_eq!(foreground_calls(&p.fake), vec![true, false]);
+    // The retry ran between the two, in the foreground.
+    let calls = p.fake.calls();
+    let on = calls
+        .iter()
+        .position(|c| matches!(c, DriverCall::SetForegroundAllowed { allowed: true, .. }))
+        .unwrap();
+    let off = calls
+        .iter()
+        .position(|c| matches!(c, DriverCall::SetForegroundAllowed { allowed: false, .. }))
+        .unwrap();
+    assert!(
+        calls[on..off]
+            .iter()
+            .any(|c| matches!(c, DriverCall::Click { .. }))
+    );
+    assert_eq!(clicked_labels(&p), vec!["Flag", "Flag"]);
+    assert!(
+        status(&p)
+            .outcomes
+            .iter()
+            .any(|(_, o)| matches!(o, StepOutcome::Done { label, .. } if label == "Flag")),
+        "{:?}",
+        status(&p).outcomes
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn tapping_resume_is_a_yes() {
+    let fake = driver();
+    fake.needs_foreground("click");
+    let p = harness_cfg(fake, fast());
+    type_in(&p, "click flag").await;
+    let text = copy::borrow("Mail");
+    until(|| bars_of(&p).iter().any(|b| b.text == text)).await;
+    send(&p, PilotEvent::Resume { agent: "A".into() }).await;
+    idle(&p).await;
+    assert_eq!(foreground_calls(&p.fake), vec![true, false]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_during_the_borrowed_retry_still_gives_the_screen_back() {
+    let fake = driver();
+    fake.needs_foreground("click");
+    let p = harness_cfg(fake, fast());
+    type_in(&p, "click flag").await;
+    let text = copy::borrow("Mail");
+    until(|| bars_of(&p).iter().any(|b| b.text == text)).await;
+    // The retry is slow to decide: Stop lands during it.
+    p.fake.set_latency_for("snapshot", ms(500));
+    type_in(&p, "yes").await;
+    until(|| foreground_calls(&p.fake) == vec![true]).await;
+    send(
+        &p,
+        PilotEvent::Hotkey {
+            action: HotkeyAction::EscEsc,
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    idle(&p).await;
+    assert_eq!(foreground_calls(&p.fake), vec![true, false]);
+    assert_eq!(clicked_labels(&p).len(), 1, "the retry never acted");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_request_declines_the_borrow() {
+    let fake = driver();
+    fake.needs_foreground("click");
+    let p = harness_cfg(fake, fast());
+    type_in(&p, "click flag").await;
+    let text = copy::borrow("Mail");
+    until(|| bars_of(&p).iter().any(|b| b.text == text)).await;
+    type_in(&p, "reload in Safari").await;
+    // The first borrow is declined, and the new request runs.
+    until(|| {
+        bars_of(&p)
+            .iter()
+            .any(|b| b.kind == BarKind::Acting && b.text == "reload in Safari")
+    })
+    .await;
+    assert!(foreground_calls(&p.fake).is_empty());
+    assert!(
+        status(&p)
+            .outcomes
+            .iter()
+            .any(|(t, o)| t == "click flag" && matches!(o, StepOutcome::NeedsForeground(_))),
+        "{:?}",
+        status(&p).outcomes
+    );
+    send(
+        &p,
+        PilotEvent::Hotkey {
+            action: HotkeyAction::EscEsc,
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    idle(&p).await;
+    assert!(foreground_calls(&p.fake).is_empty());
+}
+
+// ---------------------------------------------------------------- undo
+
+#[tokio::test(start_paused = true)]
+async fn undo_after_two_agents_asks_which_one() {
+    let p = harness();
+    type_in(&p, TWO_APPS).await;
+    idle(&p).await;
+    type_in(&p, "undo that").await;
+    idle(&p).await;
+    let text = copy::undo_which(&["A".to_string(), "B".to_string()]);
+    assert_eq!(text, "Undo which one, A or B?");
+    assert!(
+        bars_of(&p).iter().any(|b| b.text == text),
+        "{:?}",
+        bars_of(&p)
+    );
+    assert!(set_values(&p.fake).is_empty(), "nothing was undone");
+}
+
+// ---------------------------------------------------------------- manager
+
+#[tokio::test(start_paused = true)]
+async fn a_barge_in_pause_keeps_the_users_holds() {
+    let m = AgentManager::new(4, CancellationToken::new());
+    let a = m.register("A", m.root().child_token(), None);
+    let b = m.register("B", m.root().child_token(), None);
+    m.pause_all();
+    // Registered during a barge-in: it starts paused.
+    let c = m.register("C", m.root().child_token(), None);
+    assert!(c.gate.is_paused());
+    assert!(m.hold("B"));
+    assert!(!m.hold("B"), "held once");
+    m.resume_unheld();
+    assert!(!a.gate.is_paused());
+    assert!(b.gate.is_paused(), "the user's hold stays");
+    assert!(m.any_paused());
+    assert!(m.resume("B"));
+    assert!(!b.gate.is_paused());
+    assert!(!m.any_paused());
+
+    // Stop one: the others' tokens live on. Stop-all: every token, and a fresh root.
+    let (ta, tb) = (m.root().child_token(), m.root().child_token());
+    m.register("A", ta.clone(), None);
+    m.register("B", tb.clone(), None);
+    m.stop("B");
+    assert!(tb.is_cancelled() && !ta.is_cancelled());
+    let old = m.root();
+    m.stop_all();
+    assert!(old.is_cancelled() && ta.is_cancelled());
+    assert!(!m.root().is_cancelled());
+    assert!(m.child(&ta).is_none(), "no new agent after a stop-all");
+    m.unregister(a.id);
+}
+
+// ---------------------------------------------------------------- notes 7 and 8
+
+#[tokio::test(start_paused = true)]
+async fn undo_goes_to_the_agent_the_user_last_looked_at() {
+    let p = harness();
+    type_in(&p, TWO_APPS).await;
+    idle(&p).await;
+    // The user's hand in B's window: B is the one they mean.
+    activity(&p, NUMBERS, ActivityKind::MouseDown).await;
+    type_in(&p, "undo that").await;
+    idle(&p).await;
+    let which = copy::undo_which(&["A".to_string(), "B".to_string()]);
+    assert!(bars_of(&p).iter().all(|b| b.text != which));
+    // B's click cannot be put back, and it says so: B's log, not A's.
+    let want = StepOutcome::Failed(copy::couldnt_undo("Update totals"));
+    assert!(
+        status(&p).outcomes.iter().any(|(_, o)| *o == want),
+        "{:?}",
+        status(&p).outcomes
+    );
+}
+
+fn tagged(text: &str, id: &str) -> PilotEvent {
+    PilotEvent::Typed {
+        text: text.into(),
+        t_ns: now_ns(),
+        task: Some(wingsuit_pilot::events::TaskTag {
+            id: id.into(),
+            overrides: Default::default(),
+        }),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_agent_task_across_apps_runs_on_two_agents_and_cancels_as_one() {
+    let p = harness();
+    send(&p, PilotEvent::Shell { attached: true }).await;
+    send(&p, tagged(TWO_APPS, "t1")).await;
+    idle(&p).await;
+    let mut by_session = sessions_of_clicks(&p);
+    by_session.sort();
+    assert_eq!(
+        by_session,
+        vec![
+            ("wingsuit-A".to_string(), "Reply".to_string()),
+            ("wingsuit-B".to_string(), "Update totals".to_string()),
+        ]
+    );
+    assert_eq!(
+        task_outcomes(&p, "t1").len(),
+        2,
+        "both agents' steps are the task's"
+    );
+
+    // Cancelling the task stops every agent it runs on.
+    let p = slow_decide();
+    send(&p, PilotEvent::Shell { attached: true }).await;
+    send(&p, tagged(TWO_APPS, "t2")).await;
+    tokio::time::sleep(ms(100)).await;
+    send(
+        &p,
+        PilotEvent::CancelTask {
+            task: "t2".into(),
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    idle(&p).await;
+    assert!(clicked_labels(&p).is_empty(), "{:?}", clicked_labels(&p));
+}

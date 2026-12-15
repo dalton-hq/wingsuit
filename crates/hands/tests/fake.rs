@@ -365,3 +365,53 @@ async fn refuse_nth_is_not_delivered_once() {
         Some("milk")
     );
 }
+
+#[tokio::test]
+async fn set_foreground_allowed_is_recorded_per_session() {
+    let (d, _) = fake_with_notes();
+    assert!(!d.foreground_allowed("A"), "background only by default");
+    d.set_foreground_allowed("A", true).await.unwrap();
+    assert!(d.foreground_allowed("A"));
+    assert!(!d.foreground_allowed("B"), "per session");
+    d.set_foreground_allowed("A", false).await.unwrap();
+    assert!(!d.foreground_allowed("A"));
+    let fg: Vec<DriverCall> = d
+        .calls()
+        .into_iter()
+        .filter(|c| matches!(c, DriverCall::SetForegroundAllowed { .. }))
+        .collect();
+    assert_eq!(
+        fg,
+        vec![
+            DriverCall::SetForegroundAllowed {
+                session: "A".into(),
+                allowed: true
+            },
+            DriverCall::SetForegroundAllowed {
+                session: "A".into(),
+                allowed: false
+            },
+        ]
+    );
+    assert_eq!(fg[0].method(), "set_foreground_allowed");
+}
+
+#[tokio::test]
+async fn an_app_that_refuses_background_input_takes_it_only_in_the_foreground() {
+    let (d, snap) = fake_with_notes();
+    d.needs_foreground("click");
+    let done = eref(&snap, 1);
+    assert!(matches!(
+        d.click("A", &done).await,
+        Err(DriverError::BackgroundUnsupported(_))
+    ));
+    d.set_foreground_allowed("A", true).await.unwrap();
+    assert!(d.click("A", &done).await.unwrap().ok);
+    // Another session is still background only.
+    assert!(matches!(
+        d.click("B", &done).await,
+        Err(DriverError::BackgroundUnsupported(_))
+    ));
+    // Other methods are unaffected.
+    assert!(d.type_text("B", &eref(&snap, 0), " eggs").await.is_ok());
+}

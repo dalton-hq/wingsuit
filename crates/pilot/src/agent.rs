@@ -2,9 +2,10 @@
 //! paused and answered.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::futures::Notified;
+use tokio::sync::{Mutex, Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 use wingsuit_decide::Router;
 use wingsuit_hands::Driver;
@@ -32,6 +33,45 @@ pub enum AgentInput {
     },
     Resume,
     Yes,
+    /// "Just do it": teach mode stops showing and the agent acts on the steps left.
+    JustDoIt,
+}
+
+/// A soft confirm's countdown, as the controller sees it: whether one is running, and a way to
+/// cancel it when the user touches its window (spec §7.4).
+#[derive(Debug, Default)]
+pub struct Countdown {
+    counting: AtomicBool,
+    touched: Notify,
+}
+
+impl Countdown {
+    /// A countdown starts: the returned future completes when [`Countdown::touch`] is called
+    /// before [`Countdown::disarm`].
+    pub fn arm(&self) -> Notified<'_> {
+        // Registered before the flag goes up, so no touch in between is lost.
+        let touched = self.touched.notified();
+        self.counting.store(true, Ordering::SeqCst);
+        touched
+    }
+
+    /// The countdown is over (or paused).
+    pub fn disarm(&self) {
+        self.counting.store(false, Ordering::SeqCst);
+    }
+
+    pub fn is_counting(&self) -> bool {
+        self.counting.load(Ordering::SeqCst)
+    }
+
+    /// Cancels the running countdown, if any. True when one was running.
+    pub fn touch(&self) -> bool {
+        if !self.is_counting() {
+            return false;
+        }
+        self.touched.notify_waiters();
+        true
+    }
 }
 
 /// How many inputs may queue for an agent before senders wait.
@@ -69,6 +109,8 @@ pub struct AgentCtx {
     pub llm: Option<Arc<LlmRouter>>,
     /// Text recognition for windows whose accessibility tree is nearly empty.
     pub ocr: Option<Arc<dyn Ocr>>,
+    /// The soft confirm counting down now, for the user's touch to cancel.
+    pub countdown: Arc<Countdown>,
 }
 
 impl AgentCtx {
@@ -105,6 +147,7 @@ impl AgentCtx {
             loops: std::sync::Mutex::new(LoopDetector::new(loop_limit)),
             llm: None,
             ocr: None,
+            countdown: Arc::default(),
         };
         (ctx, tx)
     }

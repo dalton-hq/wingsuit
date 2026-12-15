@@ -1,0 +1,609 @@
+//! Teach mode: a how-to question is shown, never acted on, until the user says "just do it".
+//!
+//! Every test runs on paused tokio time and touches no real app, mic or network.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use common::*;
+use serde_json::json;
+use wingsuit_decide::{
+    Answer, DecideError, FakeDecider, Question, SystemOneRequest, SystemOneResponse,
+};
+use wingsuit_eyes::candidates;
+use wingsuit_hands::fake::{DriverCall, FakeDriver};
+use wingsuit_llm::fake::FakeLlm;
+use wingsuit_llm::router::LlmRole;
+use wingsuit_pilot::agent::AgentInput;
+use wingsuit_pilot::config::PilotConfig;
+use wingsuit_pilot::copy;
+use wingsuit_pilot::events::PilotEvent;
+use wingsuit_pilot::teach::{self, TeachOutcome, TeachStep};
+use wingsuit_proto::clock::now_ns;
+use wingsuit_proto::messages::{ActivityKind, BarKind, CoreMsg, Mark};
+use wingsuit_proto::screen::{Rect, WindowSnapshot};
+
+// ---------------------------------------------------------------- fixtures
+
+fn step(n: u32, label: &str) -> TeachStep {
+    TeachStep {
+        n,
+        note: format!("Click {label}"),
+        label: label.into(),
+    }
+}
+
+/// The driver calls that change something: teach mode must never make one.
+fn actions(d: &FakeDriver) -> Vec<DriverCall> {
+    d.calls()
+        .into_iter()
+        .filter(|c| {
+            matches!(
+                c,
+                DriverCall::Click { .. }
+                    | DriverCall::ClickPoint { .. }
+                    | DriverCall::TypeText { .. }
+                    | DriverCall::PressKeys { .. }
+                    | DriverCall::Scroll { .. }
+                    | DriverCall::SetValue { .. }
+                    | DriverCall::OpenApp { .. }
+            )
+        })
+        .collect()
+}
+
+fn circles(ui: &OrderUi) -> Vec<Rect> {
+    ui.rec
+        .marks()
+        .into_iter()
+        .filter_map(|m| match m {
+            Mark::Circle { rect } => Some(rect),
+            _ => None,
+        })
+        .collect()
+}
+
+fn notes(ui: &OrderUi) -> Vec<String> {
+    ui.rec
+        .marks()
+        .into_iter()
+        .filter_map(|m| match m {
+            Mark::Note { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect()
+}
+
+fn highlights(ui: &OrderUi) -> Vec<Option<String>> {
+    ui.rec
+        .marks()
+        .into_iter()
+        .filter_map(|m| match m {
+            Mark::Highlight { caption, .. } => Some(caption),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The ids of every mark drawn, and of every mark cleared one by one.
+fn drawn_and_cleared(ui: &OrderUi) -> (Vec<u64>, Vec<u64>) {
+    let mut drawn = Vec::new();
+    let mut cleared = Vec::new();
+    for m in ui.rec.msgs() {
+        match m {
+            CoreMsg::OverlayDraw { id, .. } => drawn.push(id),
+            CoreMsg::OverlayClear { id: Some(id) } => cleared.push(id),
+            _ => {}
+        }
+    }
+    (drawn, cleared)
+}
+
+fn center(label: &str) -> (f64, f64) {
+    frame_of(label).center()
+}
+
+fn spawn_run(s: &S, steps: Vec<TeachStep>) -> tokio::task::JoinHandle<TeachOutcome> {
+    let ctx = s.ctx.clone();
+    tokio::spawn(async move { teach::run(&ctx, &mail_win(), &steps).await })
+}
+
+// ---------------------------------------------------------------- a picker that hears a question
+
+fn choice(criteria: &wingsuit_decide::wire::Criteria, best: &str, p: f32) -> Answer {
+    let rest = if criteria.len() > 1 {
+        (1.0 - p) / (criteria.len() - 1) as f32
+    } else {
+        0.0
+    };
+    Answer::Choice {
+        best: best.to_string(),
+        probs: criteria
+            .keys()
+            .map(|k| (k.clone(), if k == best { p } else { rest.min(p - 0.01) }))
+            .collect(),
+    }
+}
+
+/// Hears "how …" as a question (at `conf`) and anything else as a command. Picks the element
+/// whose label the user's words name.
+fn asker(conf: f32) -> FakeDecider {
+    FakeDecider::new(move |req: &SystemOneRequest| {
+        let state = req.state.to_lowercase();
+        let question = state.contains("\"how ")
+            || state.contains("\"where ")
+            || state.contains("\"show me how");
+        let mut answers = BTreeMap::new();
+        for (id, q) in &req.questions {
+            let a = match (id.as_str(), q) {
+                ("element", Question::Choice { criteria, .. }) => {
+                    let best = criteria
+                        .iter()
+                        .find(|(_, line)| {
+                            ["reply", "flag", "save", "send", "body"].iter().any(|w| {
+                                state.contains(w)
+                                    && line.to_lowercase().contains(&format!("\"{w}\""))
+                            })
+                        })
+                        .map(|(k, _)| k.clone())
+                        .unwrap_or_else(|| criteria.keys().next().unwrap().clone());
+                    choice(criteria, &best, 0.9)
+                }
+                ("action", Question::Choice { criteria, .. }) => {
+                    let action = if state.contains("scroll") {
+                        "scroll"
+                    } else {
+                        "click"
+                    };
+                    choice(criteria, action, 0.95)
+                }
+                ("kind", Question::Choice { criteria, .. }) => {
+                    if question {
+                        choice(criteria, "question", conf)
+                    } else {
+                        choice(criteria, "command", 0.9)
+                    }
+                }
+                (_, Question::Choice { criteria, .. }) => {
+                    choice(criteria, &criteria.keys().next().unwrap().clone(), 0.9)
+                }
+                ("for_me", Question::Noul { .. }) => Answer::Noul { yes: 0.9 },
+                (_, Question::Noul { .. }) => Answer::Noul { yes: 0.1 },
+                (_, Question::Score { criteria, .. }) => Answer::Score {
+                    best: 1,
+                    probs: (0..criteria.len())
+                        .map(|i| if i == 1 { 0.8 } else { 0.05 })
+                        .collect(),
+                },
+            };
+            answers.insert(id.clone(), a);
+        }
+        Ok::<_, DecideError>(SystemOneResponse {
+            answers,
+            server_ms: None,
+        })
+    })
+}
+
+async fn click_at(p: &P, (x, y): (f64, f64)) {
+    send(
+        p,
+        PilotEvent::Activity {
+            win: MAIL,
+            kind: ActivityKind::MouseDown,
+            x,
+            y,
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+}
+
+// ---------------------------------------------------------------- detection and planning
+
+#[test]
+fn how_to_detection() {
+    for yes in [
+        "how do I add a mask?",
+        "How to export a PDF",
+        "how can i reply to Dana",
+        "Where is the Save button?",
+        "where do I set the margins",
+        "show me how to flag this",
+        "  How do I reply",
+    ] {
+        assert!(teach::is_how_to(yes), "{yes}");
+    }
+    for no in [
+        "reply to Dana",
+        "click save",
+        "however you like",
+        "show me the totals",
+        "somewhere is fine",
+        "how",
+        "",
+    ] {
+        assert!(!teach::is_how_to(no), "{no}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_llm_single_step_from_top_candidate() {
+    let snap = mail();
+    let list = candidates::build(&snap, "how do i reply", None, 40);
+    let top = list.items[0].clone();
+    let top_label = snap
+        .elements
+        .iter()
+        .find(|e| e.idx == top.element_idx)
+        .unwrap()
+        .label
+        .clone();
+    assert_eq!(top_label, "Reply", "the words rank Reply first");
+    let steps = teach::plan_steps(None, "how do i reply", &list).await;
+    assert_eq!(
+        steps,
+        vec![TeachStep {
+            n: top.n,
+            note: "Click Reply".into(),
+            label: "Reply".into(),
+        }]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan_steps_use_the_plan_role_and_keep_five_at_most() {
+    let snap = mail();
+    let list = candidates::build(&snap, "how do i save and send", None, 40);
+    let n_of = |label: &str| {
+        let idx = snap.elements.iter().find(|e| e.label == label).unwrap().idx;
+        list.items.iter().find(|c| c.element_idx == idx).unwrap().n
+    };
+    let (save, send) = (n_of("Save"), n_of("Send"));
+    let answer = json!({"steps": [
+        {"n": save, "note": "Click Save first"},
+        {"n": send, "note": "Then click Send"},
+        {"n": 0, "note": "Click Export"},
+        {"n": save, "note": "4"},
+        {"n": save, "note": "5"},
+        {"n": save, "note": "6"},
+    ]});
+    let local = Arc::new(FakeLlm::new(vec![end_turn(&answer.to_string())]));
+    let cloud = Arc::new(FakeLlm::new(vec![]));
+    // No consent: the local plan model answers, nothing goes to the cloud.
+    let router = llm_router(cloud.clone(), local.clone(), false);
+    let steps = teach::plan_steps(Some(&router), "how do i save and send", &list).await;
+    assert_eq!(steps.len(), 5, "at most five steps: {steps:?}");
+    assert_eq!(
+        steps[0],
+        TeachStep {
+            n: save,
+            note: "Click Save first".into(),
+            label: "Save".into()
+        }
+    );
+    assert_eq!(steps[1].label, "Send");
+    // A step whose element is not on screen yet is named by its note.
+    assert_eq!(
+        steps[2],
+        TeachStep {
+            n: 0,
+            note: "Click Export".into(),
+            label: "Export".into()
+        }
+    );
+    assert!(cloud.requests().is_empty());
+    let reqs = local.requests();
+    assert_eq!(reqs.len(), 1);
+    let (_, plan_model) = router.pick(LlmRole::Plan);
+    assert_eq!(reqs[0].0, plan_model, "the Plan role's model");
+    let schema = reqs[0].1.json_schema.clone().expect("a schema");
+    assert_eq!(schema["required"], json!(["steps"]));
+    assert_eq!(
+        schema["properties"]["steps"]["items"]["required"],
+        json!(["n", "note"])
+    );
+
+    // A failed call falls back to the top candidate.
+    let local = Arc::new(FakeLlm::new(vec![]));
+    let router = llm_router(Arc::new(FakeLlm::new(vec![])), local, false);
+    let steps = teach::plan_steps(Some(&router), "how do i reply", &list).await;
+    assert_eq!(steps.len(), 1);
+}
+
+// ---------------------------------------------------------------- run
+
+#[tokio::test(start_paused = true)]
+async fn teach_draws_steps_circle_note() {
+    let s = step_harness(mail_driver(), false, picker(&[]), PilotConfig::default());
+    let run = spawn_run(&s, vec![step(1, "Reply"), step(2, "Flag")]);
+    until(|| !circles(&s.ui).is_empty()).await;
+
+    let marks = s.ui.rec.marks();
+    let steps = marks
+        .iter()
+        .find_map(|m| match m {
+            Mark::Steps { steps } => Some(steps.clone()),
+            _ => None,
+        })
+        .expect("a Steps mark");
+    let labels: Vec<(u32, String)> = steps.iter().map(|s| (s.n, s.label.clone())).collect();
+    assert_eq!(labels, vec![(1, "Reply".into()), (2, "Flag".into())]);
+    assert_eq!(circles(&s.ui), vec![frame_of("Reply")]);
+    assert_eq!(notes(&s.ui), vec!["Click Reply".to_string()]);
+    // The bar says what to do, and waits for the user.
+    let bar = s.ui.rec.bars().last().cloned().expect("a bar");
+    assert_eq!(bar.kind, BarKind::Waiting);
+    assert_eq!(bar.text, "Click Reply");
+    // Shown, never done.
+    assert!(actions(&s.fake).is_empty(), "{:?}", actions(&s.fake));
+    // None of the teach marks takes clicks: the user's own click reaches the app.
+    for m in s.ui.rec.marks() {
+        assert!(
+            !matches!(
+                m,
+                Mark::Badges { .. } | Mark::Confirm { .. } | Mark::Stuck { .. }
+            ),
+            "{m:?}"
+        );
+    }
+    s.ctx.cancel.cancel();
+    assert_eq!(run.await.unwrap(), TeachOutcome::Cancelled);
+}
+
+#[tokio::test(start_paused = true)]
+async fn advances_on_user_click_inside_target() {
+    let s = step_harness(mail_driver(), false, picker(&[]), PilotConfig::default());
+    let run = spawn_run(&s, vec![step(1, "Reply"), step(2, "Flag")]);
+    until(|| circles(&s.ui).len() == 1).await;
+    let looks = snapshots_of(&s.fake, MAIL);
+
+    let (x, y) = center("Reply");
+    s.tx.send(AgentInput::ShowMe { x, y }).await.unwrap();
+    until(|| circles(&s.ui).len() == 2).await;
+    assert_eq!(circles(&s.ui)[1], frame_of("Flag"));
+    assert_eq!(notes(&s.ui).last().unwrap(), "Click Flag");
+    // The UI changes after a click: it looked again before drawing the next step.
+    assert!(snapshots_of(&s.fake, MAIL) > looks);
+
+    let (x, y) = center("Flag");
+    s.tx.send(AgentInput::ShowMe { x, y }).await.unwrap();
+    assert_eq!(run.await.unwrap(), TeachOutcome::Finished);
+    assert_eq!(highlights(&s.ui), vec![Some("Done".to_string())]);
+    assert!(actions(&s.fake).is_empty());
+    // Every step mark came down; only the Done highlight may stay up (it fades).
+    let (drawn, cleared) = drawn_and_cleared(&s.ui);
+    let done_id =
+        s.ui.rec
+            .msgs()
+            .into_iter()
+            .find_map(|m| match m {
+                CoreMsg::OverlayDraw {
+                    id,
+                    mark: Mark::Highlight { .. },
+                    ttl_ms,
+                } => {
+                    assert!(ttl_ms.is_some(), "the Done highlight fades");
+                    Some(id)
+                }
+                _ => None,
+            })
+            .unwrap();
+    for id in drawn {
+        assert!(id == done_id || cleared.contains(&id), "mark {id} left up");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn click_outside_target_does_not_advance() {
+    let s = step_harness(mail_driver(), false, picker(&[]), PilotConfig::default());
+    let run = spawn_run(&s, vec![step(1, "Reply"), step(2, "Flag")]);
+    until(|| circles(&s.ui).len() == 1).await;
+
+    // On Flag, not Reply.
+    let (x, y) = center("Flag");
+    s.tx.send(AgentInput::ShowMe { x, y }).await.unwrap();
+    tokio::time::sleep(ms(5000)).await;
+    assert_eq!(circles(&s.ui), vec![frame_of("Reply")]);
+    assert!(highlights(&s.ui).is_empty());
+    assert!(!run.is_finished());
+
+    s.ctx.cancel.cancel();
+    assert_eq!(run.await.unwrap(), TeachOutcome::Cancelled);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_clears_every_teach_mark() {
+    let s = step_harness(mail_driver(), false, picker(&[]), PilotConfig::default());
+    let run = spawn_run(&s, vec![step(1, "Reply"), step(2, "Flag")]);
+    until(|| circles(&s.ui).len() == 1).await;
+    s.ctx.cancel.cancel();
+    assert_eq!(run.await.unwrap(), TeachOutcome::Cancelled);
+    let (drawn, cleared) = drawn_and_cleared(&s.ui);
+    assert!(!drawn.is_empty());
+    for id in drawn {
+        assert!(cleared.contains(&id), "mark {id} left up after Stop");
+    }
+    assert!(highlights(&s.ui).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn missing_next_step_says_look_for_it() {
+    let s = step_harness(mail_driver(), false, picker(&[]), PilotConfig::default());
+    let run = spawn_run(&s, vec![step(1, "Reply"), step(0, "Export")]);
+    until(|| circles(&s.ui).len() == 1).await;
+    let (x, y) = center("Reply");
+    s.tx.send(AgentInput::ShowMe { x, y }).await.unwrap();
+
+    // Export never shows up: after 3 s its note goes up with no circle.
+    tokio::time::sleep(ms(2900)).await;
+    assert!(!notes(&s.ui).contains(&"Look for Export".to_string()));
+    until(|| notes(&s.ui).contains(&"Look for Export".to_string())).await;
+    assert_eq!(circles(&s.ui).len(), 1, "no circle without the element");
+
+    // Once it appears, it is circled.
+    let mut snap: WindowSnapshot = s.fake.snapshot_of(MAIL).unwrap();
+    snap.elements
+        .push(el(9, "AXMenuItem", "Export", r(500.0, 300.0)));
+    s.fake.add_window(snap);
+    until(|| circles(&s.ui).len() == 2).await;
+    assert_eq!(circles(&s.ui)[1], r(500.0, 300.0));
+    s.tx.send(AgentInput::ShowMe { x: 510.0, y: 310.0 })
+        .await
+        .unwrap();
+    assert_eq!(run.await.unwrap(), TeachOutcome::Finished);
+    assert!(actions(&s.fake).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn just_do_it_returns_the_step_it_reached() {
+    let s = step_harness(mail_driver(), false, picker(&[]), PilotConfig::default());
+    let run = spawn_run(&s, vec![step(1, "Reply"), step(2, "Flag")]);
+    until(|| circles(&s.ui).len() == 1).await;
+    let (x, y) = center("Reply");
+    s.tx.send(AgentInput::ShowMe { x, y }).await.unwrap();
+    until(|| circles(&s.ui).len() == 2).await;
+    s.tx.send(AgentInput::JustDoIt).await.unwrap();
+    assert_eq!(run.await.unwrap(), TeachOutcome::JustDoIt(1));
+    // Teach mode itself never acts; its marks come down for the acting to show its own.
+    assert!(actions(&s.fake).is_empty());
+    let (drawn, cleared) = drawn_and_cleared(&s.ui);
+    for id in drawn {
+        assert!(cleared.contains(&id), "mark {id} left up");
+    }
+}
+
+// ---------------------------------------------------------------- the pilot
+
+fn teach_pilot(conf: f32) -> P {
+    let fake = mail_driver();
+    pilot_harness(fake, false, asker(conf), PilotConfig::default(), None)
+}
+
+#[tokio::test(start_paused = true)]
+async fn pilot_routes_a_how_to_question_to_teach_mode() {
+    let p = teach_pilot(0.9);
+    type_in(&p, "how do I reply?").await;
+    until(|| !circles(&p.ui).is_empty()).await;
+    assert_eq!(circles(&p.ui), vec![frame_of("Reply")]);
+    assert_eq!(notes(&p.ui), vec!["Click Reply".to_string()]);
+
+    // The user's own click on Reply finishes the lesson.
+    click_at(&p, center("Reply")).await;
+    idle(&p).await;
+    assert_eq!(highlights(&p.ui), vec![Some("Done".to_string())]);
+    assert!(actions(&p.fake).is_empty(), "{:?}", actions(&p.fake));
+}
+
+#[tokio::test(start_paused = true)]
+async fn just_do_it_acts_on_remaining() {
+    let p = teach_pilot(0.9);
+    type_in(&p, "how do I reply?").await;
+    until(|| !circles(&p.ui).is_empty()).await;
+    assert!(actions(&p.fake).is_empty());
+
+    type_in(&p, "just do it").await;
+    idle(&p).await;
+    // The remaining step ran through run_step: the cursor first, then the click.
+    assert_eq!(clicks(&p.fake), vec![token_of("Reply")]);
+    let cursor_at = p.ui.actions_at_cursor.lock().unwrap().clone();
+    assert_eq!(
+        cursor_at.first(),
+        Some(&0),
+        "the cursor showed before the click"
+    );
+    // "just do it" was never itself run as a command.
+    let asked: Vec<String> = p
+        .decider
+        .requests()
+        .iter()
+        .filter(|r| r.questions.contains_key("element"))
+        .map(|r| r.state.clone())
+        .collect();
+    assert!(asked.iter().all(|s| !s.contains("just do it")), "{asked:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unsure_question_runs_as_a_command() {
+    // Below 0.6 the pilot does not teach: it acts, as before.
+    let p = teach_pilot(0.5);
+    type_in(&p, "how do I reply?").await;
+    idle(&p).await;
+    assert!(circles(&p.ui).is_empty());
+    assert_eq!(clicks(&p.fake), vec![token_of("Reply")]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn teach_never_looks_at_a_blackout_app() {
+    let fake = Arc::new(FakeDriver::default());
+    let mut v = vault();
+    v.info.focused = true;
+    fake.add_window(v);
+    let p = pilot_harness(fake, false, asker(0.9), PilotConfig::default(), None);
+    type_in(&p, "how do I copy the password?").await;
+    idle(&p).await;
+    assert_eq!(snapshots_of(&p.fake, VAULT), 0);
+    assert!(captures(&p.fake) == 0);
+    assert!(circles(&p.ui).is_empty());
+    let text = copy::cant_look("1Password");
+    assert_eq!(
+        text,
+        "I can't look at 1Password. It's on your Never look at list."
+    );
+    assert!(
+        p.ui.rec.bars().iter().any(|b| b.text == text),
+        "{:?}",
+        p.ui.rec.bars()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_ends_teach_mode() {
+    let p = teach_pilot(0.9);
+    type_in(&p, "how do I reply?").await;
+    until(|| !circles(&p.ui).is_empty()).await;
+    send(
+        &p,
+        PilotEvent::Hotkey {
+            action: wingsuit_proto::messages::HotkeyAction::EscEsc,
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    idle(&p).await;
+    // A click after the stop does nothing.
+    click_at(&p, center("Reply")).await;
+    idle(&p).await;
+    assert!(highlights(&p.ui).is_empty());
+    assert!(actions(&p.fake).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_spoken_how_to_never_fires_mid_sentence() {
+    let p = teach_pilot(0.9);
+    // "show me how …" starts with a command verb, and a scroll is safe: stable partials would
+    // fire it mid-sentence, but a how-to question never fires.
+    for _ in 0..3 {
+        send(
+            &p,
+            PilotEvent::Partial {
+                utterance: 1,
+                text: "show me how to scroll the body".into(),
+                t_ns: now_ns(),
+            },
+        )
+        .await;
+        tokio::task::yield_now().await;
+    }
+    tokio::time::sleep(ms(500)).await;
+    assert!(actions(&p.fake).is_empty(), "{:?}", actions(&p.fake));
+    say(&p, 1, "show me how to scroll the body").await;
+    until(|| !circles(&p.ui).is_empty()).await;
+    assert!(actions(&p.fake).is_empty());
+    // "just do it", said, acts.
+    say(&p, 2, "just do it").await;
+    idle(&p).await;
+    assert!(!actions(&p.fake).is_empty());
+}

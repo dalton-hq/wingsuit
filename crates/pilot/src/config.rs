@@ -41,6 +41,8 @@ pub struct PilotConfig {
     pub decide_timeout_ms: u32,
     /// Repeats of the same action on the same screen before an agent counts as stuck.
     pub loop_limit: usize,
+    /// The most agents one request runs at once; the rest queue on the last one.
+    pub max_agents: usize,
     /// Only capture windows an agent holds the lease on.
     pub capture_only_leased: bool,
     /// Bundle ids that are never captured or sent anywhere.
@@ -76,6 +78,7 @@ impl Default for PilotConfig {
             max_quick: 20,
             decide_timeout_ms: 1500,
             loop_limit: 3,
+            max_agents: 4,
             capture_only_leased: true,
             blackout: Blackout::default_ids(),
             listen_mode: ListenMode::Hold,
