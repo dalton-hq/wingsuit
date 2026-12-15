@@ -10,9 +10,10 @@
 //! back"), so there is no countdown, but it is as visible and stoppable as any step: the ghost
 //! cursor glides to each field before it is restored, the pause gate and Stop get their say
 //! between restores, and nothing is restored after Stop. A restore never guesses: it reads the
-//! field first, finds a stale element again only when exactly one element matches its (role,
-//! label, path), and writes only while the field still holds what the agent left there (a
-//! "before" that could not be read was never recorded as a change at all). An app on the
+//! field first (and again after a pause, when the user may have edited it), finds a stale
+//! element again only when exactly one element matches its (role, label, path), and writes
+//! only while the field still holds what the agent left there (a "before" that could not be
+//! read was never recorded as a change at all). An app on the
 //! blackout list gets no driver call of any kind, and a dry run only says what it would put
 //! back.
 
@@ -266,7 +267,7 @@ async fn restore(ctx: &AgentCtx, entry: &UndoEntry) -> Restored {
         () = ctx.cancel.cancelled() => return Restored::Stopped,
         read = field_now(ctx, entry.win, target, sel) => read,
     };
-    let Some((field, now)) = read else {
+    let Some((mut field, now)) = read else {
         return Restored::Not;
     };
     // The user changed it since (or it cannot be read): their edit is never overwritten.
@@ -284,13 +285,34 @@ async fn restore(ctx: &AgentCtx, entry: &UndoEntry) -> Restored {
         }
         () = sleep(Duration::from_millis(glide_ms(ctx.cfg.cursor_speed_ms))) => {}
     }
-    let held = ctx.gate.is_paused();
-    if !checkpoint(ctx).await {
-        clear(ctx, id);
-        return Restored::Stopped;
-    }
-    if held {
-        // Held by a pause: the cursor's TTL may have run out. Redraw it in place.
+    // Stop and the gate get their say. A pause means the user may have edited the field
+    // meanwhile: read it again, still before the commit point, and leave their edit alone;
+    // that read is itself followed by another say.
+    loop {
+        let held = ctx.gate.is_paused();
+        if !checkpoint(ctx).await {
+            clear(ctx, id);
+            return Restored::Stopped;
+        }
+        if !held {
+            break;
+        }
+        let read = tokio::select! {
+            biased;
+            () = ctx.cancel.cancelled() => {
+                clear(ctx, id);
+                return Restored::Stopped;
+            }
+            read = field_now(ctx, entry.win, target, sel) => read,
+        };
+        match read {
+            Some((fresh, now)) if now.as_deref() == Some(after.as_str()) => field = fresh,
+            _ => {
+                clear(ctx, id);
+                return Restored::Not;
+            }
+        }
+        // The cursor's TTL may have run out. Redraw it in place.
         draw_cursor(ctx, id, field.frame, &sel.label);
     }
     // The commit point: from here the restore is sent and allowed to finish.
