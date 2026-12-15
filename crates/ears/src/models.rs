@@ -107,6 +107,8 @@ mod tests {
     #[test]
     fn model_dir_defaults_to_caches() {
         if std::env::var_os("WINGSUIT_MODELS_DIR").is_some() {
+            // Mutating the environment would race with the other tests, so skip loudly.
+            eprintln!("skipping: WINGSUIT_MODELS_DIR is set, so the default is not in effect");
             return;
         }
         assert!(model_dir().ends_with("Library/Caches/Wingsuit/models"));

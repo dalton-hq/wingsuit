@@ -44,7 +44,6 @@ pub struct SileroVad {
     session: Session,
     state: Vec<f32>,
     context: [f32; CONTEXT],
-    input: Vec<f32>,
 }
 
 impl SileroVad {
@@ -54,7 +53,6 @@ impl SileroVad {
             session: cpu_session(path)?,
             state: vec![0.0; STATE_LEN],
             context: [0.0; CONTEXT],
-            input: Vec::with_capacity(CONTEXT + FRAME),
         })
     }
 }
@@ -62,12 +60,12 @@ impl SileroVad {
 impl Vad for SileroVad {
     fn prob(&mut self, frame: &[f32]) -> Result<f32, EarsError> {
         check_frame(frame)?;
-        self.input.clear();
-        self.input.extend_from_slice(&self.context);
-        self.input.extend_from_slice(frame);
+        let mut input = Vec::with_capacity(CONTEXT + FRAME);
+        input.extend_from_slice(&self.context);
+        input.extend_from_slice(frame);
 
         let outputs = self.session.run(ort::inputs![
-            "input" => Tensor::from_array(([1usize, CONTEXT + FRAME], self.input.clone()))?,
+            "input" => Tensor::from_array(([1usize, CONTEXT + FRAME], input))?,
             "state" => Tensor::from_array(([2usize, 1, 128], self.state.clone()))?,
             "sr" => Tensor::from_array(((), vec![SAMPLE_RATE]))?,
         ])?;

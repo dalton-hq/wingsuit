@@ -3,27 +3,15 @@
 //! The model tests read `silero_vad.onnx` from the models cache and skip with a
 //! printed note when it (or the ONNX Runtime dylib) is missing.
 
-use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use wingsuit_ears::models;
-use wingsuit_ears::pcm::i16_to_f32;
 use wingsuit_ears::{EarsError, ScriptedVad, SileroVad, Vad};
 
+mod common;
+use common::{fixtures, read_wav};
+
 const CHUNK: usize = 512;
-
-fn fixtures() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
-}
-
-fn read_wav(name: &str) -> Vec<f32> {
-    let mut reader = hound::WavReader::open(fixtures().join(name)).expect("open wav");
-    let pcm: Vec<i16> = reader
-        .samples::<i16>()
-        .collect::<Result<_, _>>()
-        .expect("read samples");
-    i16_to_f32(&pcm)
-}
 
 /// Splits audio into 512-sample chunks, zero-padding the tail (as the fixtures do).
 fn chunks(audio: &[f32]) -> Vec<Vec<f32>> {
@@ -45,22 +33,7 @@ fn golden() -> serde_json::Value {
 /// Loads Silero, or returns `None` after printing why the test is skipped.
 fn load_silero() -> Option<SileroVad> {
     let path = models::silero_path();
-    if !path.exists() {
-        eprintln!(
-            "skipping: {} not found (run scripts/fetch-models.sh)",
-            path.display()
-        );
-        return None;
-    }
-    let dylib = models::ort_dylib_path();
-    if !dylib.exists() {
-        eprintln!(
-            "skipping: ONNX Runtime not found at {} (set ORT_DYLIB_PATH)",
-            dylib.display()
-        );
-        return None;
-    }
-    Some(SileroVad::load(&path).expect("load silero"))
+    common::models_available(&path).then(|| SileroVad::load(&path).expect("load silero"))
 }
 
 #[test]
@@ -84,7 +57,7 @@ fn silero_matches_golden_probs() {
         for (i, (g, w)) in got.iter().zip(&want).enumerate() {
             let d = (g - w).abs();
             worst = worst.max(d);
-            assert!(d <= 0.02, "{name} chunk {i}: got {g}, want {w}");
+            assert!(d <= 1e-4, "{name} chunk {i}: got {g}, want {w}");
         }
     }
     eprintln!("silero vs golden: max abs diff {worst:e}");
