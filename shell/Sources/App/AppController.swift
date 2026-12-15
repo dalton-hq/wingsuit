@@ -217,6 +217,8 @@ final class AppController: NSObject {
     private var expiryTimer: Timer?
     private var quietTimer: Timer?
     private var shownConsent: String?
+    /// A connection problem only the user can fix (a core of another version): it stays on the bar.
+    private var linkProblem: BarState?
 
     func start() {
         buildStatusItem()
@@ -239,7 +241,7 @@ final class AppController: NSObject {
         })
         settingsModel = SettingsModel(send: { [weak self] in self?.send($0) })
 
-        connection.onState = { [weak self] up in self?.connectionChanged(up) }
+        connection.onState = { [weak self] in self?.connectionChanged($0) }
         connection.onMessage = { [weak self] in self?.handle($0) }
 
         mic.onChunk = { [connection, transcriber] tNs, samples in
@@ -361,8 +363,16 @@ final class AppController: NSObject {
 
     // MARK: Core
 
-    private func send(_ msg: ShellMsg) {
-        connection.send(msg)
+    /// Sends to the core. A message the user made that can't go out (the core isn't connected) says so
+    /// on the bar; a stop is held for the next connection instead (CoreConnection).
+    @discardableResult
+    private func send(_ msg: ShellMsg) -> Bool {
+        let delivered = connection.send(msg)
+        if linkProblem == nil, let notice = ConnectionNotice.bar(after: msg, delivered: delivered) {
+            state.bar = notice
+            render()
+        }
+        return delivered
     }
 
     /// Messages from the bar, overlay and panel. The panel's mic button is a tap of ⌥Space.
@@ -375,12 +385,21 @@ final class AppController: NSObject {
         send(msg)
     }
 
-    private func connectionChanged(_ up: Bool) {
-        log.info(up ? "core connected" : "core disconnected")
-        if !up {
+    private func connectionChanged(_ link: CoreConnection.State) {
+        log.info("core link: \(link)")
+        switch link {
+        case .connected:
+            launcher.coreConnected()
+            linkProblem = nil
+            if ConnectionNotice.isNotice(state.bar) { state.bar = BarState(kind: .idle, text: "") }
+        case .disconnected:
             state.connected = false
-            render()
+        case .mismatch, .failed:
+            state.connected = false
+            linkProblem = ConnectionNotice.bar(for: link)
+            if let linkProblem { state.bar = linkProblem }
         }
+        render()
     }
 
     private func handle(_ msg: CoreMsg) {

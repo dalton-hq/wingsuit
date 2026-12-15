@@ -215,6 +215,15 @@ func protoTests() {
         expectEqual(try tryEncodeFrame(.json(Data(count: maxFrame - 1))).count, 4 + maxFrame)
     }
 
+    test("a frame of exactly MAX_FRAME decodes") {
+        let payload = Data(repeating: 0x20, count: maxFrame - 1)  // 1 kind byte + payload = maxFrame
+        let bytes = try tryEncodeFrame(.json(payload))
+        expectEqual(Array(bytes.prefix(4)), [0x00, 0x10, 0x00, 0x00])
+        var decoder = FrameDecoder()
+        decoder.push(bytes)
+        expectEqual(try decoder.next(), .json(payload))
+    }
+
     test("nowNs is CLOCK_UPTIME_RAW") {
         let a = nowNs()
         let raw = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
@@ -230,18 +239,24 @@ func protoTests() {
 
 // MARK: - CoreConnection against a real Unix socket in a temp dir (no network)
 
-/// A one-client Unix socket server for tests. Accepts one connection, records frames, can send frames.
+/// A Unix socket server standing in for the core. It accepts clients one after another, records the
+/// frames of the current one, greets each with `hello` (the core's handshake) and can send frames.
 private final class TestCoreServer {
     let path: String
+    /// The core's greeting; nil sends nothing on accept.
+    let hello: CoreMsg?
     private var listenFd: Int32 = -1
     private var clientFd: Int32 = -1
     private let lock = NSLock()
     private var _received: [Frame] = []
+    private var _accepts = 0
     var received: [Frame] { lock.lock(); defer { lock.unlock() }; return _received }
     var accepted: Bool { lock.lock(); defer { lock.unlock() }; return clientFd >= 0 }
+    var accepts: Int { lock.lock(); defer { lock.unlock() }; return _accepts }
 
-    init(path: String) throws {
+    init(path: String, hello: CoreMsg? = .hello(protocol: protocolVersion, coreVersion: "test")) throws {
         self.path = path
+        self.hello = hello
         unlink(path)
         listenFd = socket(AF_UNIX, SOCK_STREAM, 0)
         var addr = sockaddr_un()
@@ -254,48 +269,72 @@ private final class TestCoreServer {
         let bound = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(listenFd, $0, size) }
         }
-        guard bound == 0, listen(listenFd, 1) == 0 else { throw POSIXError(.EADDRINUSE) }
+        guard bound == 0, listen(listenFd, 4) == 0 else { throw POSIXError(.EADDRINUSE) }
         let fd = listenFd
-        Thread {
-            let client = accept(fd, nil, nil)
-            guard client >= 0 else { return }
-            self.lock.lock(); self.clientFd = client; self.lock.unlock()
-            var decoder = FrameDecoder()
-            var buf = [UInt8](repeating: 0, count: 4096)
+        Thread { [self] in
             while true {
-                let n = read(client, &buf, buf.count)
-                if n <= 0 { return }
-                decoder.push(Data(buf[0..<n]))
-                while let frame = try? decoder.next() {
-                    self.lock.lock(); self._received.append(frame); self.lock.unlock()
+                let client = accept(fd, nil, nil)
+                guard client >= 0 else { return }
+                lock.lock(); clientFd = client; _accepts += 1; _received = []; lock.unlock()
+                if let hello { try? sendRaw(encodeFrame(.json(ProtoCoding.encode(hello)))) }
+                var decoder = FrameDecoder()
+                var buf = [UInt8](repeating: 0, count: 4096)
+                while true {
+                    let n = read(client, &buf, buf.count)
+                    if n <= 0 { break }
+                    decoder.push(Data(buf[0..<n]))
+                    while let frame = try? decoder.next() {
+                        lock.lock(); _received.append(frame); lock.unlock()
+                    }
                 }
+                lock.lock(); if clientFd == client { clientFd = -1 }; lock.unlock()
+                Darwin.close(client)
             }
         }.start()
     }
 
     func send(_ msg: CoreMsg) throws {
-        let frame = encodeFrame(.json(try ProtoCoding.encode(msg)))
+        try sendRaw(encodeFrame(.json(try ProtoCoding.encode(msg))))
+    }
+
+    /// Writes raw bytes to the current client (a bad frame, for one).
+    func sendRaw(_ bytes: Data) throws {
         lock.lock(); let fd = clientFd; lock.unlock()
-        _ = frame.withUnsafeBytes { write(fd, $0.baseAddress, frame.count) }
+        _ = bytes.withUnsafeBytes { write(fd, $0.baseAddress, bytes.count) }
+    }
+
+    /// The shell messages received from the current client, in order.
+    func messages() -> [ShellMsg] {
+        received.compactMap { frame in
+            guard case let .json(data) = frame else { return nil }
+            return try? ProtoCoding.decode(ShellMsg.self, from: data)
+        }
     }
 
     /// Drops the client, as if the core quit.
     func dropClient() {
-        lock.lock(); let fd = clientFd; clientFd = -1; lock.unlock()
-        if fd >= 0 { shutdown(fd, SHUT_RDWR); Darwin.close(fd) }
+        lock.lock(); let fd = clientFd; lock.unlock()
+        if fd >= 0 { shutdown(fd, SHUT_RDWR) }
     }
 
     func stop() {
         dropClient()
-        if listenFd >= 0 { Darwin.close(listenFd) }
+        if listenFd >= 0 { shutdown(listenFd, SHUT_RDWR); Darwin.close(listenFd) }
         unlink(path)
     }
 }
 
+/// One directory for every test socket, removed when the connection tests end.
+private let socketDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ws-\(getpid())")
+
 private func tempSocketPath(_ name: String) -> String {
-    let dir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ws-\(getpid())")
-    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-    return dir.appendingPathComponent(name).path
+    try? FileManager.default.createDirectory(at: socketDir, withIntermediateDirectories: true)
+    return socketDir.appendingPathComponent(name).path
+}
+
+private func isStop(_ m: ShellMsg) -> Bool {
+    if case .uiStop = m { return true }
+    return false
 }
 
 private func coreConnectionTests() {
@@ -305,13 +344,13 @@ private func coreConnectionTests() {
         defer { server.stop() }
         let conn = CoreConnection(socketPath: path, appVersion: "9.9.9")
         var messages: [CoreMsg] = []
-        var states: [Bool] = []
+        var states: [CoreConnection.State] = []
         var onMain = true
         conn.onMessage = { messages.append($0); onMain = onMain && Thread.isMainThread }
         conn.onState = { states.append($0); onMain = onMain && Thread.isMainThread }
         conn.connect()
         defer { conn.close() }
-        spinMain(timeout: 3) { !server.received.isEmpty }
+        spinMain(timeout: 3) { !server.received.isEmpty && states == [.connected] }
         guard case let .json(hello)? = server.received.first else {
             expect(false, "no hello frame; got \(server.received)")
             return
@@ -319,13 +358,13 @@ private func coreConnectionTests() {
         expectEqual(try ProtoCoding.decode(ShellMsg.self, from: hello),
                     .hello(protocol: protocolVersion, appVersion: "9.9.9"))
         try server.send(.speak(text: "hi"))
-        spinMain(timeout: 3) { !messages.isEmpty }
-        expectEqual(messages, [.speak(text: "hi")])
-        expectEqual(states, [true])
+        spinMain(timeout: 3) { messages.count >= 2 }
+        expectEqual(messages, [.hello(protocol: protocolVersion, coreVersion: "test"), .speak(text: "hi")])
+        expectEqual(states, [.connected])
         expect(onMain, "callbacks must run on the main queue")
 
-        conn.send(.userTyped(text: "also cc Priya", tNs: 5))
-        conn.sendAudio(tNs: 42, samples: [1, -2])
+        expect(conn.send(.userTyped(text: "also cc Priya", tNs: 5)), "sent while connected")
+        expect(conn.sendAudio(tNs: 42, samples: [1, -2]), "audio sent while connected")
         spinMain(timeout: 3) { server.received.count >= 3 }
         let rest = Array(server.received.dropFirst())
         expectEqual(rest.count, 2)
@@ -335,11 +374,82 @@ private func coreConnectionTests() {
         }
     }
 
+    test("connected means the core's hello arrived, not the socket opened") {
+        let path = tempSocketPath("silent.sock")
+        let server = try TestCoreServer(path: path, hello: nil)
+        defer { server.stop() }
+        let conn = CoreConnection(socketPath: path, appVersion: "1")
+        var states: [CoreConnection.State] = []
+        conn.onState = { states.append($0) }
+        conn.connect()
+        defer { conn.close() }
+        spinMain(timeout: 3) { server.accepted && !server.received.isEmpty }
+        spinMain(timeout: 0.3) { false }
+        expect(server.accepted, "the socket opened")
+        expectEqual(states, [])
+        expect(!conn.isConnected, "no hello yet")
+        expect(!conn.send(.userTyped(text: "x", tNs: 1)), "nothing goes out before the hello")
+        try server.send(.hello(protocol: protocolVersion, coreVersion: "late"))
+        spinMain(timeout: 3) { states == [.connected] }
+        expectEqual(states, [.connected])
+        expect(conn.isConnected, "hello arrived")
+    }
+
+    test("a core with another protocol is one mismatch state, with no retry") {
+        let path = tempSocketPath("v2.sock")
+        let server = try TestCoreServer(path: path, hello: .hello(protocol: protocolVersion + 1, coreVersion: "2.0.0"))
+        defer { server.stop() }
+        let conn = CoreConnection(socketPath: path, appVersion: "1")
+        conn.retryInterval = 0.05
+        var states: [CoreConnection.State] = []
+        conn.onState = { states.append($0) }
+        conn.connect()
+        defer { conn.close() }
+        spinMain(timeout: 3) { !states.isEmpty }
+        spinMain(timeout: 0.6) { false }  // a dozen retry intervals: no flapping
+        expectEqual(states, [.mismatch(coreProtocol: protocolVersion + 1)])
+        expectEqual(server.accepts, 1)
+        expect(!conn.isConnected, "not connected to a mismatched core")
+    }
+
+    test("a stop while disconnected arrives after the reconnect, once") {
+        let path = tempSocketPath("stop.sock")
+        unlink(path)
+        let conn = CoreConnection(socketPath: path, appVersion: "1")
+        conn.retryInterval = 0.05
+        conn.connect()
+        defer { conn.close() }
+        expect(conn.send(.uiStop(agent: nil, tNs: 10)), "a stop is held, not lost")
+        expect(conn.send(.uiStop(agent: nil, tNs: 11)), "a repeat stop is held too")
+        expect(!conn.send(.uiAnswer(agent: "A", question: 1, choice: 2)), "an answer is not held")
+        let server = try TestCoreServer(path: path)
+        defer { server.stop() }
+        spinMain(timeout: 3) { server.messages().contains(where: isStop) }
+        spinMain(timeout: 0.2) { false }
+        let msgs = server.messages()
+        expectEqual(msgs.count, 2)
+        if msgs.count == 2 {
+            expectEqual(msgs[0], .hello(protocol: protocolVersion, appVersion: "1"))
+            expectEqual(msgs[1], .uiStop(agent: nil, tNs: 10))  // repeats collapsed into the first
+        }
+    }
+
+    test("stop outbox collapses stops for different agents into stop all") {
+        var box = StopOutbox()
+        box.hold(agent: "A", tNs: 5)
+        box.hold(agent: "A", tNs: 6)
+        expectEqual(box.take(), .uiStop(agent: "A", tNs: 5))
+        expectEqual(box.take(), nil)
+        box.hold(agent: "A", tNs: 7)
+        box.hold(agent: "B", tNs: 8)
+        expectEqual(box.take(), .uiStop(agent: nil, tNs: 7))
+    }
+
     test("core connection retries until the core is up, and after it drops") {
         let path = tempSocketPath("b.sock")
         unlink(path)
         let conn = CoreConnection(socketPath: path, appVersion: "1")
-        var states: [Bool] = []
+        var states: [CoreConnection.State] = []
         conn.onState = { states.append($0) }
         conn.connect()
         defer { conn.close() }
@@ -347,15 +457,52 @@ private func coreConnectionTests() {
         expectEqual(states, [])
         expect(!conn.isConnected, "not connected without a server")
         var server = try TestCoreServer(path: path)
-        spinMain(timeout: 3) { states == [true] }
-        expectEqual(states, [true])
+        spinMain(timeout: 3) { states == [.connected] }
+        expectEqual(states, [.connected])
         server.stop()
-        spinMain(timeout: 3) { states == [true, false] }
-        expectEqual(states, [true, false])
+        spinMain(timeout: 3) { states == [.connected, .disconnected] }
+        expectEqual(states, [.connected, .disconnected])
         server = try TestCoreServer(path: path)
         defer { server.stop() }
-        spinMain(timeout: 3) { states == [true, false, true] }
-        expectEqual(states, [true, false, true])
+        spinMain(timeout: 3) { states == [.connected, .disconnected, .connected] }
+        expectEqual(states, [.connected, .disconnected, .connected])
+    }
+
+    test("a bad frame from the core drops the connection and reconnects") {
+        let path = tempSocketPath("bad.sock")
+        let server = try TestCoreServer(path: path)
+        defer { server.stop() }
+        let conn = CoreConnection(socketPath: path, appVersion: "1")
+        conn.retryInterval = 0.05
+        var states: [CoreConnection.State] = []
+        conn.onState = { states.append($0) }
+        conn.connect()
+        defer { conn.close() }
+        spinMain(timeout: 3) { states == [.connected] }
+        try server.sendRaw(Data([0x00, 0x00, 0x00, 0x01, 0x09]))  // kind 9: out of sync
+        spinMain(timeout: 3) { states.count >= 3 }
+        expectEqual(states, [.connected, .disconnected, .connected])
+        expectEqual(server.accepts, 2)
+    }
+
+    test("an unknown core message type is skipped without dropping the connection") {
+        let path = tempSocketPath("unknown.sock")
+        let server = try TestCoreServer(path: path)
+        defer { server.stop() }
+        let conn = CoreConnection(socketPath: path, appVersion: "1")
+        var states: [CoreConnection.State] = []
+        var messages: [CoreMsg] = []
+        conn.onState = { states.append($0) }
+        conn.onMessage = { messages.append($0) }
+        conn.connect()
+        defer { conn.close() }
+        spinMain(timeout: 3) { states == [.connected] }
+        try server.sendRaw(encodeFrame(.json(Data(#"{"type":"from.the.future","x":1}"#.utf8))))
+        try server.send(.speak(text: "still here"))
+        spinMain(timeout: 3) { messages.contains(.speak(text: "still here")) }
+        expect(messages.contains(.speak(text: "still here")), "the next message arrives: \(messages)")
+        expectEqual(states, [.connected])
+        expectEqual(server.accepts, 1)
     }
 
     test("a socket path longer than sun_path fails clearly") {
@@ -367,6 +514,53 @@ private func coreConnectionTests() {
             expectEqual(error, .pathTooLong(long.utf8.count))
         }
         try CoreConnection.validate(socketPath: tempSocketPath("ok.sock"))
+
+        // connect() reports it through onState, and doesn't loop.
+        let conn = CoreConnection(socketPath: long, appVersion: "1")
+        var states: [CoreConnection.State] = []
+        conn.onState = { states.append($0) }
+        conn.connect()
+        spinMain(timeout: 1) { !states.isEmpty }
+        expectEqual(states, [.failed(.pathTooLong(long.utf8.count))])
+        expectEqual(conn.loops, 0)
+    }
+
+    test("close then connect leaves exactly one connection loop") {
+        let path = tempSocketPath("race.sock")
+        let server = try TestCoreServer(path: path)
+        defer { server.stop() }
+        let conn = CoreConnection(socketPath: path, appVersion: "1")
+        conn.retryInterval = 0.05
+        var states: [CoreConnection.State] = []
+        conn.onState = { states.append($0) }
+        conn.connect()
+        spinMain(timeout: 3) { states == [.connected] }
+        for _ in 0..<5 {
+            conn.close()
+            conn.connect()
+        }
+        spinMain(timeout: 0.5) { false }
+        expectEqual(conn.loops, 1)
+        conn.close()
+        spinMain(timeout: 2) { conn.loops == 0 }
+        expectEqual(conn.loops, 0)
+    }
+
+    test("write buffer caps at its limit and drops audio first") {
+        var buf = WriteBuffer(cap: 100)
+        let audio = Data(count: 40)
+        expect(buf.push(audio, audio: true), "1st audio fits")
+        expect(buf.push(audio, audio: true), "2nd audio fits")
+        expect(!buf.push(audio, audio: true), "3rd audio is over the cap: dropped")
+        expectEqual(buf.bytes, 80)
+        let control = Data(repeating: 7, count: 50)
+        expect(buf.push(control, audio: false), "a control frame makes room by dropping audio")
+        expectEqual(buf.bytes, 90)
+        expectEqual(buf.pop(), audio)
+        expectEqual(buf.pop(), control)
+        expectEqual(buf.pop(), nil)
+        expectEqual(buf.bytes, 0)
+        expectEqual(CoreConnection.writeCap, 1 << 20)
     }
 
     test("core is launched as wingsuit-core run --socket <path>") {
@@ -375,9 +569,50 @@ private func coreConnectionTests() {
         expectEqual(CoreLauncher.coreURL(nextTo: exe).path, "/Applications/Wingsuit.app/Contents/MacOS/wingsuit-core")
     }
 
+    test("a core the app launched is relaunched with backoff 1 2 4 … 30 s") {
+        var backoff = Backoff()
+        expectEqual((0..<8).map { _ in backoff.next() }, [1, 2, 4, 8, 16, 30, 30, 30])
+        backoff.reset()
+        expectEqual(backoff.next(), 1)
+    }
+
+    test("the socket directory is created 0700, and a failure is reported") {
+        let dir = socketDir.appendingPathComponent("home/nested")
+        try CoreLauncher.prepareSocketDirectory(for: dir.appendingPathComponent("core.sock").path)
+        let attrs = try FileManager.default.attributesOfItem(atPath: dir.path)
+        expectEqual((attrs[.posixPermissions] as? NSNumber)?.intValue, 0o700)
+        // A file where the directory should be: the error comes back.
+        let blocked = socketDir.appendingPathComponent("file")
+        FileManager.default.createFile(atPath: blocked.path, contents: Data())
+        do {
+            try CoreLauncher.prepareSocketDirectory(for: blocked.appendingPathComponent("core.sock").path)
+            expect(false, "a file in the way was ignored")
+        } catch {}
+    }
+
+    test("a send the user made while disconnected says so on the bar") {
+        let notice = BarState(kind: .waiting, text: "Not connected to the core")
+        expectEqual(ConnectionNotice.bar(after: .uiAnswer(agent: "A", question: 1, choice: 2), delivered: false), notice)
+        expectEqual(ConnectionNotice.bar(after: .uiConsent(cloud: false), delivered: false), notice)
+        expectEqual(ConnectionNotice.bar(after: .userTyped(text: "hi", tNs: 1), delivered: false), notice)
+        expectEqual(ConnectionNotice.bar(after: .uiAnswer(agent: "A", question: 1, choice: 2), delivered: true), nil)
+        // Background traffic is dropped quietly.
+        expectEqual(ConnectionNotice.bar(after: .transcriptPartial(utterance: 1, text: "x", tNs: 1), delivered: false), nil)
+        expectEqual(ConnectionNotice.bar(after: .doctorRequest, delivered: false), nil)
+        expectEqual(ConnectionNotice.bar(for: .mismatch(coreProtocol: 2)),
+                    BarState(kind: .waiting, text: "Wingsuit core is a different version. Reinstall."))
+        expectEqual(ConnectionNotice.bar(for: .connected), nil)
+    }
+
     test("default socket path is under Application Support, or WINGSUIT_HOME") {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         expectEqual(Paths.socketPath(environment: [:]), home + "/Library/Application Support/Wingsuit/core.sock")
         expectEqual(Paths.socketPath(environment: ["WINGSUIT_HOME": "/tmp/wh"]), "/tmp/wh/core.sock")
     }
+
+    test("connection tests leave no temp dirs behind") {
+        try? FileManager.default.removeItem(at: socketDir)
+        expect(!FileManager.default.fileExists(atPath: socketDir.path), "\(socketDir.path) removed")
+    }
+    try? FileManager.default.removeItem(at: socketDir)  // also when a filter skipped the test above
 }
