@@ -6,6 +6,7 @@ pub mod convert;
 pub mod doctor;
 pub mod eval;
 pub mod link;
+pub mod mcp_server;
 pub mod paths;
 pub mod runtime;
 pub mod server;

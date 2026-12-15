@@ -210,3 +210,10 @@ fn config_set_get_roundtrip() {
         "5000"
     );
 }
+
+/// Task 39: `wingsuit mcp` takes no arguments (it serves on stdin and stdout).
+#[test]
+fn mcp_subcommand_parses() {
+    assert!(matches!(parse(&["mcp"]).cmd, Cmd::Mcp));
+    assert!(Cli::try_parse_from(["wingsuit", "mcp", "--extra"]).is_err());
+}
