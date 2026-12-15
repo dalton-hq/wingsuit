@@ -55,3 +55,35 @@ fn pinned_lists_are_complete() {
         assert!(rule_floor(w, None), "{w}");
     }
 }
+
+#[test]
+fn risky_keys_ignore_order_and_aliases() {
+    for k in [
+        "cmd+shift+delete",
+        "shift+cmd+delete",
+        "command+shift+backspace",
+        "command+delete",
+        "Command + Backspace",
+        "⌘+return",
+        "⌘⇧+d",
+        "command+shift+d",
+        " CMD+RETURN ",
+    ] {
+        assert!(rule_floor("Mail", Some(k)), "{k}");
+    }
+}
+
+#[test]
+fn harmless_chords_are_not_risky() {
+    for k in [
+        "cmd+c",
+        "cmd+shift+4",
+        "alt+delete",
+        "ctrl+cmd+delete",
+        "delete",
+        "cmd+shift+d+x",
+        "",
+    ] {
+        assert!(!rule_floor("Mail", Some(k)), "{k}");
+    }
+}

@@ -32,6 +32,16 @@ pub const QUOTE_MARKERS: &[&str] = &[
     "with the text",
 ];
 
+/// Determiners and demonstratives. Straight after a command verb they begin the verb's object
+/// ("delete *that* file"), so a marker that starts with one is not a quote introducer there.
+const DETERMINERS: [&str; 9] = [
+    "that", "this", "these", "those", "the", "it", "my", "a", "an",
+];
+
+/// Verbs that introduce text to type: a marker straight after them still splits
+/// ("write *that* I'm late").
+const DICTATION_VERBS: [&str; 4] = ["type", "write", "say", "reply"];
+
 /// Clause separators that always split.
 const CONNECTORS: [&str; 5] = [", and then ", " and then ", ", then ", " then ", "; "];
 /// Separators that split only when a command verb follows.
@@ -88,7 +98,16 @@ fn trim_dangling(s: &str) -> String {
 
 /// Finds the earliest quote marker (longest on a tie) that is a whole phrase and has at least
 /// one word after it. Returns (byte start, byte end) in `clause`.
+///
+/// A marker that begins with a determiner and sits right after a command verb is the verb's
+/// object, not a quote introducer, unless the verb introduces dictation itself.
 fn find_marker(clause: &str) -> Option<(usize, usize)> {
+    let object_start = match clause.find(char::is_whitespace) {
+        Some(i) if !DICTATION_VERBS.contains(&first_word(clause).as_str()) => {
+            Some(i + clause[i..].len() - clause[i..].trim_start().len())
+        }
+        _ => None,
+    };
     let lower = clause.to_ascii_lowercase();
     let mut best: Option<(usize, usize)> = None;
     for marker in QUOTE_MARKERS {
@@ -97,6 +116,11 @@ fn find_marker(clause: &str) -> Option<(usize, usize)> {
             let start = from + rel;
             let end = start + marker.len();
             from = start + 1;
+            let is_object = object_start == Some(start)
+                && DETERMINERS.contains(&first_word(&lower[start..]).as_str());
+            if is_object {
+                continue;
+            }
             let before_ok = start > 0 && lower[..start].ends_with(char::is_whitespace);
             let after = &lower[end..];
             let after_ok = after.starts_with(char::is_whitespace) && !after.trim().is_empty();
