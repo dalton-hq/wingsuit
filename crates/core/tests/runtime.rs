@@ -336,9 +336,15 @@ async fn audio_turn_end_drives_pilot() {
     let finalize = shell
         .recv_until(|m| matches!(m, CoreMsg::SttFinalize { .. }), T)
         .await;
+    let Some(CoreMsg::SttFinalize {
+        utterance,
+        through_ns,
+    }) = finalize
+    else {
+        panic!("no stt.finalize: {finalize:?}");
+    };
     assert_eq!(
-        finalize,
-        Some(CoreMsg::SttFinalize { utterance: 7 }),
+        utterance, 7,
         "the shell is asked to finalize the utterance it is transcribing"
     );
     assert!(
@@ -350,6 +356,18 @@ async fn audio_turn_end_drives_pilot() {
     assert!(names.iter().any(|n| n == "turn.end"), "{names:?}");
     assert!(names.iter().any(|n| n == "vad.speech_start"), "{names:?}");
     assert!(names.iter().any(|n| n == "stt.final"), "{names:?}");
+    let turn_end = r
+        .sink
+        .spans()
+        .into_iter()
+        .find(|s| s.name == "turn.end")
+        .unwrap();
+    assert_eq!(
+        Some(through_ns),
+        turn_end.attrs["audio_t_ns"].as_u64(),
+        "stt.finalize carries the turn end's audio time"
+    );
+    assert!(through_ns > t0, "an audio time, not zero");
     rt.shutdown().await;
 }
 

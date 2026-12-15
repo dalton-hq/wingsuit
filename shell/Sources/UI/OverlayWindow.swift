@@ -108,11 +108,11 @@ enum OverlayLayout {
         var out: [String: (frame: CGRect, piece: InteractivePiece)] = [:]
         for (id, live) in marks {
             switch live.mark {
-            case let .badges(badges, question, _, _):
+            case let .badges(_, badges, question, _, _):
                 for badge in badges {
                     out["\(id).badge.\(badge.n)"] = (badgeFrame(for: badge.rect.cgRect), .badge(n: badge.n, question: question))
                 }
-            case let .confirm(rect, title, subtitle, countdownMs):
+            case let .confirm(_, rect, title, subtitle, countdownMs):
                 let screen = screenFrameTL(containing: rect.cgRect, screens: screens)
                 let frame = sideCardFrame(target: rect.cgRect, size: ConfirmCard.size(title: title, subtitle: subtitle),
                                           screen: screen)
@@ -286,10 +286,10 @@ struct MarkView: View {
             HighlightMark(target: space.local(rect), caption: caption, screen: space.bounds)
         case let .steps(steps):
             StepsMark(steps: steps, space: space)
-        case let .badges(badges, question, hint, anchor):
+        case let .badges(_, badges, question, hint, anchor):
             BadgesMark(badges: badges, question: question, hint: hint, anchor: space.local(anchor), space: space,
                        drawBadges: !interactiveInPanels, onBadge: actions.badge)
-        case let .confirm(rect, title, subtitle, countdownMs):
+        case let .confirm(_, rect, title, subtitle, countdownMs):
             if !interactiveInPanels {
                 let frame = OverlayLayout.sideCardFrame(target: space.local(rect),
                                                         size: ConfirmCard.size(title: title, subtitle: subtitle),

@@ -397,7 +397,7 @@ final class AppController: NSObject {
             OCR.recognize(request: request, pngPath: pngPath, origin: origin) { [weak self] reply in
                 self?.send(reply)
             }
-        case let .sttFinalize(utterance):
+        case let .sttFinalize(utterance, _):
             transcriber.finalize(utterance: utterance)
         case .settings:
             let mode = ListenMode(setting: state.settings["general.listen_mode"])

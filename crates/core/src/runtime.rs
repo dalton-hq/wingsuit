@@ -633,6 +633,7 @@ impl Core {
                     self.tell_pilot(PilotEvent::TurnEnd { t_ns, forced }).await;
                     self.link.send(CoreMsg::SttFinalize {
                         utterance: self.shell_utterance.unwrap_or(ears_utterance),
+                        through_ns: t_ns,
                     });
                 }
                 EarEvent::BargeIn { t_ns } => {

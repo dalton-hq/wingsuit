@@ -87,7 +87,20 @@ func protoTests() {
             button: .stop, countdownMs: 3000)))
         let finalize = try ProtoCoding.decode(
             CoreMsg.self, from: Data(contentsOf: fixturesDir.appendingPathComponent("core/stt.finalize.json")))
-        expectEqual(finalize, .sttFinalize(utterance: 7))
+        expectEqual(finalize, .sttFinalize(utterance: 7, throughNs: 58_412_000_000))
+        let badges = try ProtoCoding.decode(
+            CoreMsg.self, from: Data(contentsOf: fixturesDir.appendingPathComponent("core/overlay.draw-badges.json")))
+        guard case let .overlayDraw(_, .badges(badgesAgent, _, _, _, _), _) = badges else {
+            return expect(false, "not badges: \(badges)")
+        }
+        expectEqual(badgesAgent, "A")
+        let confirm = try ProtoCoding.decode(
+            CoreMsg.self, from: Data(contentsOf: fixturesDir.appendingPathComponent("core/overlay.draw-confirm.json")))
+        guard case let .overlayDraw(_, .confirm(confirmAgent, _, _, _, countdown), _) = confirm else {
+            return expect(false, "not a confirm: \(confirm)")
+        }
+        expectEqual(confirmAgent, "A")
+        expectEqual(countdown, 3000)
         let report = try ProtoCoding.decode(
             CoreMsg.self, from: Data(contentsOf: fixturesDir.appendingPathComponent("core/doctor.report.json")))
         guard case let .doctor(checks) = report else { return expect(false, "not a doctor report: \(report)") }

@@ -136,10 +136,13 @@ pub enum CoreMsg {
     Latency { rows: Vec<LatencyRow> },
     #[serde(rename = "consent.request")]
     ConsentRequest { text: String },
-    /// Core asks the shell to finalize the transcript of `utterance` at turn end;
-    /// Apple's transcribers do not finalize reliably on silence.
+    /// Core asks the shell to finalize the transcript at turn end; Apple's
+    /// transcribers do not finalize reliably on silence. `through_ns` is the turn
+    /// end's audio time (`CLOCK_UPTIME_RAW`): the shell finalizes the open
+    /// utterance when its first sample was captured at or before it. `utterance`
+    /// is the shell's latest number the core saw, for logs only.
     #[serde(rename = "stt.finalize")]
-    SttFinalize { utterance: u64 },
+    SttFinalize { utterance: u64, through_ns: u64 },
     /// The doctor's checks, answering a `doctor.request` (the setup window shows them).
     #[serde(rename = "doctor.report")]
     Doctor { checks: Vec<DoctorCheckMsg> },
@@ -228,13 +231,17 @@ pub enum Mark {
     Steps {
         steps: Vec<Step>,
     },
+    /// `agent` is the agent asking: a badge click answers it.
     Badges {
+        agent: String,
         badges: Vec<Badge>,
         question: String,
         hint: String,
         anchor: Rect,
     },
+    /// `agent` is the agent counting down: the toast's Stop stops it.
     Confirm {
+        agent: String,
         rect: Rect,
         title: String,
         subtitle: String,

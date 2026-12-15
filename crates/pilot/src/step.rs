@@ -880,6 +880,7 @@ async fn ask(ctx: &AgentCtx, win: &WindowInfo, intent: &Intent, seen: &Seen) -> 
     ctx.ui.send(CoreMsg::OverlayDraw {
         id,
         mark: Mark::Badges {
+            agent: ctx.name.clone(),
             badges,
             question: question.clone(),
             hint: copy::badges_hint(k),
@@ -1060,6 +1061,7 @@ async fn soft_confirm(
     ctx.ui.send(CoreMsg::OverlayDraw {
         id,
         mark: Mark::Confirm {
+            agent: ctx.name.clone(),
             rect,
             title: title.clone(),
             subtitle: copy::CONFIRM_SUBTITLE.to_string(),

@@ -7,9 +7,9 @@ private func draw(_ id: UInt64, _ mark: Mark, ttl: UInt32? = nil) -> CoreMsg {
     .overlayDraw(id: id, mark: mark, ttlMs: ttl)
 }
 
-private let badges = Mark.badges(badges: [Badge(n: 1, rect: rect)], question: "Which one?",
+private let badges = Mark.badges(agent: "A", badges: [Badge(n: 1, rect: rect)], question: "Which one?",
                                  hint: "Say 1 or 2, or click one", anchor: rect)
-private let confirm = Mark.confirm(rect: rect, title: "Sending in 3 s", subtitle: "Say stop to cancel", countdownMs: 3000)
+private let confirm = Mark.confirm(agent: "A", rect: rect, title: "Sending in 3 s", subtitle: "Say stop to cancel", countdownMs: 3000)
 private let stuck = Mark.stuck(agent: "A", anchor: nil, title: "I tried twice and can't find Save.",
                                subtitle: "Point at it, or tell me where it is.")
 private let cursor = Mark.ghostCursor(agent: "A", x: 1, y: 2, label: "replying", state: .working)

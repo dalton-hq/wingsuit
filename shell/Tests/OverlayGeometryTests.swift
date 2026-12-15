@@ -163,9 +163,9 @@ func overlayGeometryTests() {
         let save = Rect(x: 100, y: 200, w: 80, h: 30)
         let saveAs = Rect(x: 200, y: 200, w: 90, h: 30)
         let marks: [UInt64: LiveMark] = [
-            1: live(.badges(badges: [Badge(n: 1, rect: save), Badge(n: 2, rect: saveAs)], question: "Which one?",
+            1: live(.badges(agent: "A", badges: [Badge(n: 1, rect: save), Badge(n: 2, rect: saveAs)], question: "Which one?",
                             hint: "Say 1 or 2, or click it", anchor: Rect(x: 100, y: 200, w: 190, h: 30))),
-            2: live(.confirm(rect: Rect(x: 300, y: 400, w: 60, h: 24), title: "Sending in 3 s",
+            2: live(.confirm(agent: "A", rect: Rect(x: 300, y: 400, w: 60, h: 24), title: "Sending in 3 s",
                              subtitle: "Say stop to cancel", countdownMs: 3000)),
             3: live(.stuck(agent: "A", anchor: nil, title: "I tried twice and can't find Save.",
                            subtitle: "Point at it, or tell me where it is.")),

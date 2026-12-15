@@ -140,10 +140,10 @@ enum OverlaySamples {
             Step(n: 1, label: "File", rect: nil), Step(n: 2, label: "Export", rect: nil), Step(n: 3, label: "PDF", rect: nil),
         ])),
         OverlaySample(name: "mark-badges", mark: .badges(
-            badges: [Badge(n: 1, rect: save), Badge(n: 2, rect: saveAs)], question: "Which one?",
+            agent: "A", badges: [Badge(n: 1, rect: save), Badge(n: 2, rect: saveAs)], question: "Which one?",
             hint: "Say 1 or 2, or click it", anchor: Rect(x: 26, y: 49, w: 188, h: 44))),
         OverlaySample(name: "mark-confirm", mark: .confirm(
-            rect: deleteDrafts, title: "Deleting old drafts in 3 s", subtitle: OverlayCopy.confirmSubtitle,
+            agent: "A", rect: deleteDrafts, title: "Deleting old drafts in 3 s", subtitle: OverlayCopy.confirmSubtitle,
             countdownMs: 3000)),
         OverlaySample(name: "mark-stuck", mark: .stuck(
             agent: "A", anchor: nil, title: "I tried twice and can't find Save.",
