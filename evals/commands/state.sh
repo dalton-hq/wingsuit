@@ -419,7 +419,18 @@ AS
   setup:numbers-edited)
     osascript <<'AS'
 tell application "Numbers"
-  tell front document to tell active sheet to tell table 1 to set value of cell "B2" to 1300
+  -- Only the imported fixture: named exactly "Q4" and never saved (no file).
+  -- Never "front document", which could be one of the user's own.
+  set targets to {}
+  repeat with d in (every document whose name is "Q4")
+    set f to missing value
+    try
+      set f to file of d
+    end try
+    if f is missing value then set end of targets to d
+  end repeat
+  if (count of targets) is not 1 then error "expected exactly one imported Q4 document" number 3
+  tell (item 1 of targets) to tell active sheet to tell table 1 to set value of cell "B2" to 1300
 end tell
 AS
     ;;
@@ -428,7 +439,19 @@ AS
     osascript -e 'tell application "System Events" to tell process "Numbers" to click menu item 1 of menu 1 of menu bar item "Edit" of menu bar 1'
     ;;
   restore:numbers)
-    osascript -e 'tell application "Numbers" to close (every document whose name contains "Q4") saving no' 2>/dev/null || true
+    # Close only the imported fixture: named exactly "Q4" with no file on disk.
+    # A user's own saved document (it has a file) is never touched.
+    osascript <<'AS' 2>/dev/null || true
+tell application "Numbers"
+  repeat with d in (reverse of (every document whose name is "Q4"))
+    set f to missing value
+    try
+      set f to file of d
+    end try
+    if f is missing value then close d saving no
+  end repeat
+end tell
+AS
     ;;
 
   # Preview ----------------------------------------------------------------

@@ -7,6 +7,14 @@ an app, opens the mic or touches the network.
 
 All names in the data are made up (Dana, Sam, Priya, Marcus). No personal data goes in here.
 
+**Before `make eval`:** save and close your own documents in the apps under test (TextEdit,
+Notes, Numbers, Preview, Mail, Safari, Calendar, Music, Finder windows), and don't use them
+while a run is going. Setup, restore and cleanup touch only what the evals create: files under
+`~/WingsuitTests/`, items named `Wingsuit test…`, the imported `Q4` spreadsheet that has no
+file on disk, and untitled TextEdit documents that weren't open before the row. A Safari
+bookmark named `Wingsuit test page` has to be removed by hand, because Safari has no bookmark
+scripting. Mail rows send real mail only to `$MAIL_TEST_ADDRESS`.
+
 | Path | Lines | What it measures |
 |---|---|---|
 | `audio/specs.jsonl` | 60 | End-of-turn detection on synthetic speech (M0, `make bench`) |
