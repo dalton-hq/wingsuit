@@ -513,6 +513,60 @@ async fn a_failed_compose_into_an_unreadable_field_is_not_retried() {
     assert!(set_values(&s.fake).is_empty());
 }
 
+/// How a restore can fail: the driver errors, or it answers but the value did not land.
+#[derive(Clone, Copy, Debug)]
+enum RestoreFails {
+    Err,
+    NotOk,
+}
+
+/// Fix round 2, Important 1: the field reads, but putting it back fails. Words are in it, so
+/// another model's words would go in after them: no retry, "undo that" knows of the step, and
+/// the bar says some text was left. Both failure shapes: an error, and an outcome not `ok`.
+#[tokio::test(start_paused = true)]
+async fn a_failed_restore_after_words_went_in_is_not_retried() {
+    for shape in [RestoreFails::Err, RestoreFails::NotOk] {
+        let failing = Script {
+            deltas: vec!["I'm", " in,", " see"],
+            gap: Duration::from_millis(50),
+            end: Err(LlmError::Http("overloaded".into())),
+        };
+        let cloud = Arc::new(DeltaLlm::new(vec![
+            failing,
+            script(&["Sounds", " good"]),
+        ]));
+        let s = harness(llm_router(
+            cloud.clone(),
+            Arc::new(DeltaLlm::default()),
+            true,
+        ));
+        match shape {
+            RestoreFails::Err => s.fake.fail_on(
+                "set_value",
+                wingsuit_hands::DriverError::Protocol("AXValue is read-only".into()),
+            ),
+            RestoreFails::NotOk => s.fake.refuse_nth("set_value", 1),
+        }
+        s.ctx.undo.lock().await.begin_task();
+        let out = run_step(&s.ctx, &mail_win(), &intent("write a note about lunch")).await;
+        assert_eq!(
+            out,
+            StepOutcome::Failed(copy::COMPOSE_PARTIAL.to_string()),
+            "{shape:?}"
+        );
+        assert!(!typed(&s.fake).is_empty(), "{shape:?}: words went in");
+        assert_eq!(set_values(&s.fake).len(), 1, "{shape:?}: one restore tried");
+        assert_eq!(cloud.requests().len(), 1, "{shape:?}: never retried");
+        assert!(
+            !value_of(&s.fake, "Body").unwrap().contains("Sounds"),
+            "{shape:?}"
+        );
+        let bar = bars(&s.ui).last().cloned().unwrap();
+        assert_eq!(bar.text, copy::COMPOSE_PARTIAL, "{shape:?}");
+        assert_eq!(s.ctx.undo.lock().await.len(), 1, "{shape:?}: logged for undo");
+    }
+}
+
 /// T36 Minor 1: a Stop during compose ends the step as `Cancelled` (not a finished step), and
 /// the "Writing" cursor is taken down, as any stopped step's is.
 #[tokio::test(start_paused = true)]
