@@ -120,13 +120,16 @@ pub fn compute(spans: &[Span]) -> Vec<MetricRow> {
         {
             ack.push(ms(se, a));
         }
-        // First reply (ack or action), measured from the speech end preceding it.
-        let reply = [ack_t, first(t, names::DRIVER_ACTION)]
+        // First reply (ack or action) at or after the utterance's final speech
+        // end, measured from that speech end. Mid-sentence actions don't count.
+        if let Some(se) = t.get(names::VAD_SPEECH_END).and_then(|v| v.last().copied())
+            && let Some(r) = [
+                first_after(t, names::ACK_SHOWN, se),
+                first_after(t, names::DRIVER_ACTION, se),
+            ]
             .into_iter()
             .flatten()
-            .min();
-        if let Some(r) = reply
-            && let Some(se) = speech_end_before(t, r)
+            .min()
         {
             reply_gap.push(ms(se, r));
         }

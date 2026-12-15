@@ -185,3 +185,34 @@ fn utterances_do_not_cross_pair() {
     ];
     assert!(compute(&spans).is_empty());
 }
+
+#[test]
+fn reply_gap_ignores_events_before_the_final_speech_end() {
+    // A pause at 1.0 s, a mid-sentence action at 2.5 s, the final speech end at
+    // 3.0 s, then the ack at 3.2 s. The reply after speech end is the ack: 200 ms.
+    let spans = vec![
+        at(names::VAD_SPEECH_END, 1_000 * MS, Some(1)),
+        at(names::DRIVER_ACTION, 2_500 * MS, Some(1)),
+        at(names::VAD_SPEECH_END, 3_000 * MS, Some(1)),
+        at(names::ACK_SHOWN, 3_200 * MS, Some(1)),
+    ];
+    let rows = compute(&spans);
+    let r = find(&rows, "reply_gap");
+    assert_eq!(r.n, 1);
+    assert_eq!(r.p50_ms, 200.0);
+}
+
+#[test]
+fn reply_gap_counts_an_utterance_whose_only_action_was_mid_sentence() {
+    // No earlier pause: the action at 2.5 s precedes the only speech end. The
+    // ack after speech end still yields a sample instead of dropping out of n.
+    let spans = vec![
+        at(names::DRIVER_ACTION, 2_500 * MS, Some(1)),
+        at(names::VAD_SPEECH_END, 3_000 * MS, Some(1)),
+        at(names::ACK_SHOWN, 3_150 * MS, Some(1)),
+    ];
+    let rows = compute(&spans);
+    let r = find(&rows, "reply_gap");
+    assert_eq!(r.n, 1);
+    assert_eq!(r.p50_ms, 150.0);
+}
