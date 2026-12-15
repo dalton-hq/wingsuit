@@ -15,15 +15,15 @@ use wingsuit_hands::Driver;
 use wingsuit_hands::fake::{DriverCall, FakeDriver, OnOpen};
 use wingsuit_pilot::config::{ListenMode, PilotConfig};
 use wingsuit_pilot::copy;
-use wingsuit_pilot::events::PilotEvent;
+use wingsuit_pilot::events::{PilotEvent, TaskTag};
 use wingsuit_pilot::pilot::{Pilot, PilotDeps, PilotHandle};
-use wingsuit_pilot::status::{AgentStatus, PilotStatus};
+use wingsuit_pilot::status::{AgentStatus, PilotStatus, TaskRecord};
 use wingsuit_pilot::step::StepOutcome;
 use wingsuit_pilot::ui::UiOut;
 use wingsuit_proto::clock::now_ns;
 use wingsuit_proto::messages::{
     AgentCard, AgentState, BarKind, BarState, CoreMsg, HotkeyAction, Mark, PanelState, StepLine,
-    StepStatus,
+    StepStatus, TaskOverrides, TaskState,
 };
 use wingsuit_proto::screen::{ActionKind, Element, Rect, WindowInfo, WindowRef, WindowSnapshot};
 use wingsuit_trace::{MemorySink, Span, Tracer, names};
@@ -402,9 +402,34 @@ async fn typed(h: &H, text: &str) {
         PilotEvent::Typed {
             text: text.into(),
             t_ns: now_ns(),
+            task: None,
         },
     )
     .await;
+}
+
+/// Types `text` as task `id`, with its own `dry_run` when given.
+async fn typed_task(h: &H, id: &str, text: &str, dry_run: Option<bool>) {
+    send(
+        h,
+        PilotEvent::Typed {
+            text: text.into(),
+            t_ns: now_ns(),
+            task: Some(TaskTag {
+                id: id.into(),
+                overrides: TaskOverrides { dry_run },
+            }),
+        },
+    )
+    .await;
+}
+
+fn record(h: &H, id: &str) -> Option<TaskRecord> {
+    status(h).tasks.into_iter().find(|r| r.id == id)
+}
+
+fn task_state(h: &H, id: &str) -> Option<TaskState> {
+    record(h, id).map(|r| r.state)
 }
 
 /// Says `text` as one utterance: a partial, its final, then the turn end.
@@ -1933,4 +1958,168 @@ async fn step_after_open_uses_the_window_open_returned() {
         typed_texts(&h),
         vec![("Note body".to_string(), "hello".to_string())]
     );
+}
+
+// ---------------------------------------------------------------- tagged tasks
+
+fn done_label(out: &StepOutcome) -> Option<(&'static str, &str)> {
+    match out {
+        StepOutcome::Done { label, .. } => Some(("done", label)),
+        StepOutcome::WouldDo { label, .. } => Some(("would_do", label)),
+        _ => None,
+    }
+}
+
+/// A task's own `dry_run` travels with its text and applies to it only, however close the
+/// next task follows.
+#[tokio::test(start_paused = true)]
+async fn a_tasks_overrides_apply_to_that_task_only() {
+    let h = harness();
+    typed_task(&h, "t1", "send it", Some(true)).await;
+    typed_task(&h, "t2", "click reply", None).await;
+    until(|| task_state(&h, "t2") == Some(TaskState::Done)).await;
+    idle(&h).await;
+    assert_eq!(clicks(&h), ["Reply"], "the dry run sent nothing");
+    let t1 = record(&h, "t1").unwrap();
+    assert_eq!(t1.state, TaskState::Done);
+    assert_eq!(t1.outcomes.len(), 1, "{t1:?}");
+    assert_eq!(done_label(&t1.outcomes[0].1), Some(("would_do", "Send")));
+    let t2 = record(&h, "t2").unwrap();
+    assert_eq!(t2.outcomes.len(), 1, "{t2:?}");
+    assert_eq!(t2.outcomes[0].0, "click reply");
+    assert_eq!(done_label(&t2.outcomes[0].1), Some(("done", "Reply")));
+}
+
+/// The pilot says which task it is running, and each task's outcomes are its own.
+#[tokio::test(start_paused = true)]
+async fn the_running_task_is_published_and_its_outcomes_tagged() {
+    let h = harness();
+    typed_task(&h, "t1", "send it", None).await;
+    typed_task(&h, "t2", "click reply", None).await;
+    until(|| confirms(&h) == 1).await;
+    let st = status(&h);
+    assert_eq!(st.task.as_deref(), Some("t1"));
+    assert_eq!(task_state(&h, "t1"), Some(TaskState::Running));
+    assert_eq!(task_state(&h, "t2"), Some(TaskState::Queued));
+
+    until(|| status(&h).task.as_deref() == Some("t2")).await;
+    until(|| task_state(&h, "t2") == Some(TaskState::Done)).await;
+    idle(&h).await;
+    assert_eq!(status(&h).task, None);
+    assert_eq!(clicks(&h), ["Send", "Reply"]);
+    let t1 = record(&h, "t1").unwrap();
+    let t2 = record(&h, "t2").unwrap();
+    assert_eq!(t1.outcomes.len(), 1, "{t1:?}");
+    assert_eq!(done_label(&t1.outcomes[0].1), Some(("done", "Send")));
+    assert_eq!(t2.outcomes.len(), 1, "{t2:?}");
+    assert_eq!(done_label(&t2.outcomes[0].1), Some(("done", "Reply")));
+}
+
+/// Cancelling a queued task drops it and leaves the running one alone; cancelling the running
+/// one stops it, like the Stop button.
+#[tokio::test(start_paused = true)]
+async fn cancel_task_drops_a_queued_task_and_stops_a_running_one() {
+    let h = harness();
+    typed_task(&h, "t1", "send it", None).await;
+    typed_task(&h, "t2", "click reply", None).await;
+    until(|| confirms(&h) == 1).await;
+
+    send(
+        &h,
+        PilotEvent::CancelTask {
+            task: "t2".into(),
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    until(|| task_state(&h, "t2") == Some(TaskState::Done)).await;
+    assert!(record(&h, "t2").unwrap().outcomes.is_empty());
+    assert_eq!(task_state(&h, "t1"), Some(TaskState::Running), "t1 runs on");
+    assert!(spans(&h, names::STOP_ALL_REQUESTED).is_empty());
+
+    send(
+        &h,
+        PilotEvent::CancelTask {
+            task: "t1".into(),
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    until(|| task_state(&h, "t1") == Some(TaskState::Done)).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    idle(&h).await;
+    assert!(clicks(&h).is_empty(), "{:?}", h.driver.calls());
+    assert_eq!(
+        record(&h, "t1").unwrap().outcomes,
+        vec![("send it".to_string(), StepOutcome::Cancelled)]
+    );
+    assert_eq!(bars(&h).last().unwrap().text, copy::STOPPED);
+
+    // An unknown task is nothing to cancel.
+    send(
+        &h,
+        PilotEvent::CancelTask {
+            task: "nope".into(),
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    idle(&h).await;
+}
+
+/// A task that runs nothing (a stop word) is done at once, with no outcomes.
+#[tokio::test(start_paused = true)]
+async fn a_task_that_runs_nothing_is_done_at_once() {
+    let h = harness();
+    typed_task(&h, "t1", "stop", None).await;
+    until(|| task_state(&h, "t1") == Some(TaskState::Done)).await;
+    assert!(record(&h, "t1").unwrap().outcomes.is_empty());
+    idle(&h).await;
+}
+
+// ---------------------------------------------------------------- no shell attached
+
+/// Nothing risky lands unseen: with no shell to show the countdown, a send is refused before
+/// anything is shown, and says where to confirm it. Safe and state-change steps still run.
+#[tokio::test(start_paused = true)]
+async fn headless_refuses_every_risky_commit() {
+    let h = harness_with(
+        brain(),
+        PilotConfig {
+            headless: true,
+            ..PilotConfig::default()
+        },
+    );
+    typed(&h, "send it").await;
+    idle(&h).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(clicks(&h).is_empty(), "{:?}", h.driver.calls());
+    assert_eq!(confirms(&h), 0, "no invisible countdown");
+    let st = status(&h);
+    assert_eq!(
+        st.outcomes,
+        vec![(
+            "send it".to_string(),
+            StepOutcome::Blocked(copy::HEADLESS_RISKY.to_string())
+        )]
+    );
+    assert_eq!(
+        copy::HEADLESS_RISKY,
+        "Open Wingsuit to confirm a send, delete, pay or post."
+    );
+
+    typed(&h, "click reply").await;
+    idle(&h).await;
+    assert_eq!(clicks(&h), ["Reply"]);
+}
+
+/// With a shell attached, the same task counts down as before.
+#[tokio::test(start_paused = true)]
+async fn with_a_shell_the_same_send_counts_down() {
+    let h = harness();
+    typed(&h, "send it").await;
+    until(|| confirms(&h) == 1).await;
+    assert!(clicks(&h).is_empty());
+    idle(&h).await;
+    assert_eq!(clicks(&h), ["Send"]);
 }

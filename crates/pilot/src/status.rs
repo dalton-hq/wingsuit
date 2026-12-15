@@ -1,6 +1,6 @@
 //! What the pilot is doing, for the panel, `wingsuit do` and the MCP `status` tool.
 
-use wingsuit_proto::messages::{AgentCard, AgentState, PanelState, StepLine};
+use wingsuit_proto::messages::{AgentCard, AgentState, PanelState, StepLine, TaskState};
 use wingsuit_proto::screen::WindowRef;
 
 use crate::step::StepOutcome;
@@ -13,6 +13,22 @@ pub struct PilotStatus {
     pub you_said: String,
     pub agents: Vec<AgentStatus>,
     /// `(task text, outcome)` for every step of the current request, in order.
+    pub outcomes: Vec<(String, StepOutcome)>,
+    /// The id of the tagged task agent A is running now.
+    pub task: Option<String>,
+    /// The latest tagged tasks, oldest first: at most [`TASK_HISTORY`] once they are done.
+    pub tasks: Vec<TaskRecord>,
+}
+
+/// Finished tasks kept in [`PilotStatus::tasks`] for their waiters.
+pub const TASK_HISTORY: usize = 64;
+
+/// One tagged task and the outcome of each of its steps.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskRecord {
+    pub id: String,
+    pub state: TaskState,
+    /// `(step text, outcome)`, in order. Only this task's steps.
     pub outcomes: Vec<(String, StepOutcome)>,
 }
 

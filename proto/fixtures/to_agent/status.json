@@ -1,0 +1,23 @@
+{
+  "type": "status",
+  "request": 7,
+  "status": {
+    "busy": true,
+    "you_said": "click send",
+    "agents": [
+      {
+        "name": "A",
+        "app": "Mail",
+        "title": "Re: Thursday",
+        "state": "confirm",
+        "steps": [
+          {
+            "text": "click send",
+            "status": "countdown"
+          }
+        ]
+      }
+    ],
+    "outcomes": []
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "type": "task.stop",
+  "task": "t1",
+  "agent": null,
+  "t_ns": 61004000000
+}

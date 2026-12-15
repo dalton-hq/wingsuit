@@ -4,45 +4,60 @@
 //! through the same pilot, so the commit thresholds, risk rules and confirm countdowns apply
 //! exactly as they do for the user's voice.
 //!
+//! **Where tasks run.** At startup, and again before each `do_task`, the server checks whether
+//! Wingsuit.app's core answers on `core.sock`. If it does, the server relays through it as an
+//! agent client ([`crate::relay`]): the user's overlay shows the task, and the user's Stop and
+//! Esc Esc stop it. Otherwise it runs its own headless core, which has no shell to show a
+//! countdown, so the pilot refuses every risky step there ("Open Wingsuit to confirm …").
+//!
+//! **One task, one id.** Each `do_task` gets a task id, and its `dry_run` travels with its text
+//! in the same message, so it applies to that task only. A waiting call waits for its own id
+//! and returns only its own outcomes.
+//!
 //! **stdout carries only JSON-RPC.** The server writes replies and nothing else to its
 //! writer; logs go through `tracing`, which the binary points at stderr.
 //!
 //! Three tools:
-//! - `do_task {text, wait = true, dry_run = false}` types the text to the pilot and, with
-//!   `wait`, returns when it is idle (or `wait_timeout` passes) with the outcome of every step.
+//! - `do_task {text, wait = true, dry_run = false}` runs the text as a task and, with `wait`,
+//!   returns when it is done (or `wait_timeout` passes) with the outcome of each of its steps.
+//!   Without `wait` it returns `{accepted: true, task_id}` at once.
 //! - `status {}` is what the pilot is doing right now.
 //! - `stop {agent?}` is the Stop button: every agent, or the named one.
 //!
 //! `tools/call` requests run concurrently, so `stop` and `status` are answered while a
-//! `do_task` is still waiting. Closing the input ends the server: requests still running are
-//! dropped, the runtime shuts down and nothing is clicked afterwards.
+//! `do_task` is still waiting. `notifications/cancelled` for a waiting `do_task` stops its task
+//! and suppresses its reply. Closing the input ends the server: requests still running are
+//! dropped, the server's own core shuts down, the relay hangs up (so the app's core cancels
+//! what it still had from us), and nothing is clicked afterwards.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{OnceCell, mpsc};
 use tokio::task::JoinSet;
-use tokio::time::Instant;
-use wingsuit_pilot::config::PilotConfig;
-use wingsuit_pilot::events::PilotEvent;
-use wingsuit_pilot::status::PilotStatus;
+use tokio_util::sync::CancellationToken;
 use wingsuit_proto::clock::now_ns;
-use wingsuit_proto::messages::{AgentState, ShellMsg, StepLine};
+use wingsuit_proto::messages::{AgentSummary, OutcomeLine, ShellMsg, StatusReport, TaskOverrides};
 
 use crate::config::Config;
-use crate::convert::{OutcomeLine, pilot_config};
+use crate::convert;
 use crate::link::Inbound;
+use crate::relay::Relay;
 use crate::runtime::{EarsChoice, RunOpts, Runtime};
+use crate::{paths, server};
 
-/// The protocol version this server speaks (the same one the driver's MCP side uses).
-pub const PROTOCOL_VERSION: &str = "2025-06-18";
+/// The MCP revision this server speaks: the same one the driver's MCP client speaks
+/// (`docs/reference/cua-driver-mcp.md`), so both sides of Wingsuit move together.
+pub use wingsuit_hands::mcp::PROTOCOL_VERSION;
 /// Older versions a client may ask for: the three tools mean the same in all of them.
 const ALSO_SUPPORTED: [&str; 2] = ["2025-03-26", "2024-11-05"];
-/// How long `do_task` waits for the pilot to go idle.
+/// How long `do_task` waits for its task.
 pub const WAIT_TIMEOUT: Duration = Duration::from_secs(300);
 
 const PARSE_ERROR: i64 = -32700;
@@ -50,40 +65,40 @@ const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 
+#[derive(Debug, Clone, PartialEq)]
 pub struct McpOptions {
-    /// The pilot's settings between calls. Each `do_task` sends these with its own `dry_run`.
-    pub base: PilotConfig,
-    /// How long a waiting `do_task` gives the pilot.
+    /// How long a waiting `do_task` gives its task.
     pub wait_timeout: Duration,
+    /// The app's core socket. Before each `do_task` (and at startup), a core answering there
+    /// takes the task. `None` never relays (tests).
+    pub core_socket: Option<PathBuf>,
 }
 
-/// The default settings and [`WAIT_TIMEOUT`].
+/// [`WAIT_TIMEOUT`], and no relay.
 impl Default for McpOptions {
     fn default() -> Self {
         Self {
-            base: pilot_config(&Config::default()),
             wait_timeout: WAIT_TIMEOUT,
+            core_socket: None,
         }
     }
 }
 
-/// Starts a headless runtime with the real driver (no shell socket, no ears) and serves MCP on
-/// this process's stdin and stdout until stdin closes.
+/// Serves MCP on this process's stdin and stdout until stdin closes. Tasks go through the
+/// running app's core when it answers on the default socket; otherwise through a headless
+/// core of our own (real driver, no ears), started when it is first needed.
 pub async fn serve_stdio(cfg: Config) -> Result<()> {
     let options = McpOptions {
-        base: pilot_config(&cfg),
+        core_socket: Some(paths::socket_path()),
         ..McpOptions::default()
     };
-    let rt = Runtime::start(
-        cfg,
-        RunOpts {
-            socket: None,
-            ears: EarsChoice::Off,
-            ..RunOpts::default()
-        },
+    serve_on(
+        tokio::io::stdin(),
+        tokio::io::stdout(),
+        Own::Start(Box::new(cfg)),
+        options,
     )
-    .await?;
-    serve_with(tokio::io::stdin(), tokio::io::stdout(), rt, options).await
+    .await
 }
 
 /// [`serve_with`] with the default options.
@@ -96,6 +111,8 @@ where
 }
 
 /// Serves MCP on `reader` and `writer` until the reader ends, then shuts `runtime` down.
+/// `runtime` is the server's own core: it runs the tasks whenever no app core answers on
+/// `options.core_socket`.
 pub async fn serve_with<R, W>(
     reader: R,
     writer: W,
@@ -106,12 +123,38 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
 {
+    serve_on(reader, writer, Own::Ready(runtime), options).await
+}
+
+/// The server's own core: given, or started on first use.
+enum Own {
+    Ready(Runtime),
+    Start(Box<Config>),
+}
+
+async fn serve_on<R, W>(reader: R, writer: W, own: Own, options: McpOptions) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let (own, start) = match own {
+        Own::Ready(rt) => (OnceCell::new_with(Some(rt)), None),
+        Own::Start(cfg) => (OnceCell::new(), Some(*cfg)),
+    };
     let server = Arc::new(Server {
-        rt: runtime,
-        base: options.base,
+        own,
+        start,
+        relay: tokio::sync::Mutex::new(None),
+        core_socket: options.core_socket,
         wait_timeout: options.wait_timeout,
-        start: Mutex::new(()),
+        calls: Mutex::new(HashMap::new()),
     });
+    // At startup: is the app running? (Errors are said again on the first call.)
+    if server.core_socket.is_some()
+        && let Err(e) = server.backend().await
+    {
+        tracing::warn!("{e}");
+    }
     let (out, lines) = mpsc::unbounded_channel::<String>();
     let mut writer_task = tokio::spawn(write_lines(writer, lines));
     let mut input = BufReader::new(reader);
@@ -154,12 +197,19 @@ where
                 let _ = out.send(reply);
             }
             Parsed::Ignore => {}
+            Parsed::Cancelled { request } => server.cancel_call(&request),
             Parsed::Call { id, name, args } => {
+                let key = id.to_string();
+                let cancel = server.track_call(&key);
                 let (server, out) = (server.clone(), out.clone());
                 calls.spawn(async move {
-                    let reply = match server.call_tool(&name, args).await {
-                        Ok(result) => success(&id, result),
-                        Err(rpc) => failure(&id, rpc.code, &rpc.message),
+                    let answer = server.call_tool(&name, args, &cancel).await;
+                    server.untrack_call(&key, &cancel);
+                    // A cancelled call gets no reply.
+                    let reply = match answer {
+                        None => return,
+                        Some(Ok(result)) => success(&id, result),
+                        Some(Err(rpc)) => failure(&id, rpc.code, &rpc.message),
                     };
                     let _ = out.send(reply);
                 });
@@ -182,7 +232,14 @@ where
         let _ = writer_task.await;
     }
     match Arc::try_unwrap(server) {
-        Ok(server) => server.rt.shutdown().await,
+        Ok(server) => {
+            // The relay hangs up with the server: the app's core cancels what is left of ours.
+            let Server { own, relay, .. } = server;
+            drop(relay);
+            if let Some(rt) = own.into_inner() {
+                rt.shutdown().await;
+            }
+        }
         Err(_) => {
             tracing::warn!("the MCP server is still referenced; the runtime was not shut down")
         }
@@ -212,6 +269,8 @@ enum Parsed {
     Reply(String),
     /// Nothing to answer: a notification, or a response to a request we never made.
     Ignore,
+    /// `notifications/cancelled`: the client gave up on request `request` (its id as JSON).
+    Cancelled { request: String },
     /// A request with a quick answer.
     Request {
         id: Value,
@@ -279,6 +338,13 @@ fn parse(line: &str) -> Parsed {
         // Notifications (`notifications/initialized`, `notifications/cancelled`, ...) get no
         // answer.
         tracing::debug!("notification {method}");
+        if method == "notifications/cancelled"
+            && let Some(request) = params.get("requestId").filter(|r| !r.is_null())
+        {
+            return Parsed::Cancelled {
+                request: request.to_string(),
+            };
+        }
         return Parsed::Ignore;
     };
     if method == "tools/call" {
@@ -310,15 +376,107 @@ fn failure(id: &Value, code: i64, message: &str) -> String {
 // ---------------------------------------------------------------- the server
 
 struct Server {
-    rt: Runtime,
-    base: PilotConfig,
+    /// The server's own core, for when the app is not running.
+    own: OnceCell<Runtime>,
+    /// How to start `own` on first use (`None` when it was given).
+    start: Option<Config>,
+    /// The link to the app's core, while it answers.
+    relay: tokio::sync::Mutex<Option<Arc<Relay>>>,
+    core_socket: Option<PathBuf>,
     wait_timeout: Duration,
-    /// Held while a `do_task` sets the pilot's settings and hands it the text, so two calls
-    /// never interleave their `dry_run` with each other's task.
-    start: Mutex<()>,
+    /// Calls in flight, by request id (as JSON): cancelling one tells its call.
+    calls: Mutex<HashMap<String, CancellationToken>>,
+}
+
+/// Where tasks run.
+enum Backend<'a> {
+    /// The server's own headless core.
+    Own(&'a Runtime),
+    /// The running app's core.
+    Relay(Arc<Relay>),
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Server {
+    /// The app's core when it answers, else the server's own.
+    async fn backend(&self) -> Result<Backend<'_>, String> {
+        if let Some(relay) = self.relay().await? {
+            return Ok(Backend::Relay(relay));
+        }
+        self.own().await.map(Backend::Own)
+    }
+
+    /// The link to the app's core: kept while it lives, otherwise made when a core answers.
+    async fn relay(&self) -> Result<Option<Arc<Relay>>, String> {
+        let Some(path) = &self.core_socket else {
+            return Ok(None);
+        };
+        let mut slot = self.relay.lock().await;
+        if let Some(relay) = slot.as_ref().filter(|r| r.is_alive()) {
+            return Ok(Some(relay.clone()));
+        }
+        *slot = None;
+        if !server::core_running(path).await {
+            return Ok(None);
+        }
+        // A core is running: it takes the task, or nobody does. Acting on our own here would
+        // bypass the user's overlay and Stop.
+        let relay = Relay::connect(path)
+            .await
+            .map_err(|e| format!("Wingsuit is running but did not take the task: {e}"))?;
+        let relay = Arc::new(relay);
+        *slot = Some(relay.clone());
+        Ok(Some(relay))
+    }
+
+    /// The server's own core, started on first use.
+    async fn own(&self) -> Result<&Runtime, String> {
+        self.own
+            .get_or_try_init(|| async {
+                let cfg = self
+                    .start
+                    .clone()
+                    .ok_or_else(|| "no runtime to start".to_string())?;
+                Runtime::start(
+                    cfg,
+                    RunOpts {
+                        socket: None,
+                        ears: EarsChoice::Off,
+                        // No shell will ever show this core's countdowns.
+                        headless: true,
+                        ..RunOpts::default()
+                    },
+                )
+                .await
+                .map_err(|e| format!("starting Wingsuit: {e:#}"))
+            })
+            .await
+    }
+
+    fn track_call(&self, key: &str) -> CancellationToken {
+        let token = CancellationToken::new();
+        lock(&self.calls).insert(key.to_string(), token.clone());
+        token
+    }
+
+    fn untrack_call(&self, key: &str, token: &CancellationToken) {
+        let mut calls = lock(&self.calls);
+        // The id may have been reused by a newer call: remove only our own entry.
+        if calls.get(key).is_some_and(|t| t == token) {
+            calls.remove(key);
+        }
+    }
+
+    /// The client cancelled request `key`: its call stops its task and sends no reply.
+    fn cancel_call(&self, key: &str) {
+        if let Some(token) = lock(&self.calls).get(key) {
+            token.cancel();
+        }
+    }
+
     /// Everything but `tools/call`.
     fn request(&self, method: &str, params: &Value) -> Result<Value, RpcError> {
         match method {
@@ -331,7 +489,7 @@ impl Server {
                     "protocolVersion": version,
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "wingsuit", "version": env!("CARGO_PKG_VERSION")},
-                    "instructions": "Wingsuit is a voice pilot for macOS. do_task runs a request like \"click reply\" in the user's apps without taking focus; risky steps (send, delete, pay, post) wait for the user's confirm.",
+                    "instructions": "Wingsuit is a voice pilot for macOS. do_task runs a request like \"click reply\" in the user's apps without taking focus. With Wingsuit open, the user sees each step and can stop it; risky steps (send, delete, pay, post) wait for the user's confirm, and are refused while Wingsuit is not open.",
                 }))
             }
             "ping" => Ok(json!({})),
@@ -344,27 +502,42 @@ impl Server {
     }
 
     /// `Err` is a protocol error (an unknown tool); a failing call is an `isError` result.
-    async fn call_tool(&self, name: &str, args: Value) -> Result<Value, RpcError> {
+    /// `None`: the call was cancelled and gets no reply.
+    async fn call_tool(
+        &self,
+        name: &str,
+        args: Value,
+        cancel: &CancellationToken,
+    ) -> Option<Result<Value, RpcError>> {
         // Arguments are an object, or absent.
         let args = if args.is_null() { json!({}) } else { args };
         let outcome = match name {
-            "do_task" => self.do_task(args).await,
-            "status" => Ok(self.status()),
+            "do_task" => self.do_task(args, cancel).await?,
+            "status" => tokio::select! {
+                r = self.status() => r,
+                () = cancel.cancelled() => return None,
+            },
             "stop" => self.stop(args).await,
             other => {
-                return Err(RpcError::new(
+                return Some(Err(RpcError::new(
                     INVALID_PARAMS,
                     format!("unknown tool: {other}"),
-                ));
+                )));
             }
         };
-        Ok(match outcome {
+        Some(Ok(match outcome {
             Ok(Reply { value, is_error }) => tool_result(&value.to_string(), is_error),
             Err(message) => tool_result(&message, true),
-        })
+        }))
     }
 
-    async fn do_task(&self, args: Value) -> Result<Reply, String> {
+    /// Submits the task with its own id and settings, then (with `wait`) waits for that id.
+    /// `None` when cancelled: the task is cancelled too, after its submission, never before.
+    async fn do_task(
+        &self,
+        args: Value,
+        cancel: &CancellationToken,
+    ) -> Option<Result<Reply, String>> {
         #[derive(Deserialize)]
         struct Args {
             text: String,
@@ -377,68 +550,82 @@ impl Server {
             text,
             wait,
             dry_run,
-        } = serde_json::from_value(args)
-            .map_err(|e| format!("invalid arguments for do_task: {e}"))?;
-        if text.trim().is_empty() {
-            return Err("invalid arguments for do_task: text is empty".into());
-        }
-        let deadline = Instant::now() + self.wait_timeout;
-        let pilot = self.rt.pilot();
-
-        let mut status = pilot.status.clone();
-        let taken = {
-            let _start = self.start.lock().await;
-            status.borrow_and_update();
-            let cfg = PilotConfig {
-                dry_run,
-                ..self.base.clone()
-            };
-            let _ = pilot.tx.send(PilotEvent::Config(Arc::new(cfg))).await;
-            self.rt
-                .push_shell(Inbound::Msg(ShellMsg::UserTyped {
-                    text: text.clone(),
-                    t_ns: now_ns(),
-                }))
-                .await;
-            if !wait {
-                return Ok(Reply::ok(snapshot(&pilot.status.borrow())));
-            }
-            // The core hands the text to the pilot on its own task: see it picked up before
-            // asking whether the pilot is idle.
-            tokio::time::timeout_at(deadline, async {
-                loop {
-                    if status.changed().await.is_err() {
-                        return;
-                    }
-                    let s = status.borrow_and_update();
-                    if s.busy || s.you_said == text {
-                        return;
-                    }
-                }
-            })
-            .await
-            .is_ok()
+        } = match serde_json::from_value(args) {
+            Ok(a) => a,
+            Err(e) => return Some(Err(format!("invalid arguments for do_task: {e}"))),
         };
-        let finished = taken
-            && pilot
-                .idle(deadline.saturating_duration_since(Instant::now()))
-                .await;
-        let mut value = snapshot(&pilot.status.borrow());
-        if !finished {
-            value["timed_out"] = json!(true);
+        if text.trim().is_empty() {
+            return Some(Err("invalid arguments for do_task: text is empty".into()));
         }
-        Ok(Reply {
-            value,
-            is_error: !finished,
-        })
+        let overrides = TaskOverrides {
+            dry_run: Some(dry_run),
+        };
+        let backend = tokio::select! {
+            b = self.backend() => b,
+            () = cancel.cancelled() => return None,
+        };
+        let backend = match backend {
+            Ok(b) => b,
+            Err(e) => return Some(Err(e)),
+        };
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let limit = self.wait_timeout;
+        match backend {
+            Backend::Own(rt) => {
+                let id = rt.task_id();
+                rt.submit_as(&id, &text, overrides).await;
+                if !wait {
+                    return Some(Ok(accepted(&id)));
+                }
+                let report = tokio::select! {
+                    r = rt.wait_task(&id, limit) => r,
+                    () = cancel.cancelled() => {
+                        rt.cancel_task(&id).await;
+                        return None;
+                    }
+                };
+                let agents = convert::agent_summaries(&rt.pilot().status.borrow());
+                let outcomes = convert::outcome_lines(&report.outcomes);
+                Some(Ok(task_reply(&outcomes, &agents, report.finished, None)))
+            }
+            Backend::Relay(relay) => {
+                let ticket = match relay.submit(&text, overrides).await {
+                    Ok(t) => t,
+                    Err(e) => return Some(Err(e.to_string())),
+                };
+                if !wait {
+                    return Some(Ok(accepted(&ticket.id)));
+                }
+                let report = tokio::select! {
+                    r = relay.wait_task(&ticket, limit) => r,
+                    () = cancel.cancelled() => {
+                        relay.cancel_task(&ticket.id).await;
+                        return None;
+                    }
+                };
+                let gone = (!report.finished && !relay.is_alive())
+                    .then_some("Wingsuit closed before the task finished");
+                Some(Ok(task_reply(
+                    &report.outcomes,
+                    &report.agents,
+                    report.finished,
+                    gone,
+                )))
+            }
+        }
     }
 
-    fn status(&self) -> Reply {
-        let s = self.rt.pilot().status.borrow().clone();
-        let view = StatusView::new(&s);
-        Reply::ok(serde_json::to_value(view).expect("plain data always serializes"))
+    async fn status(&self) -> Result<Reply, String> {
+        let report = match self.backend().await? {
+            Backend::Own(rt) => convert::status_report(&rt.pilot().status.borrow()),
+            Backend::Relay(relay) => relay.status().await.map_err(|e| e.to_string())?,
+        };
+        Ok(Reply::ok(status_json(&report)))
     }
 
+    /// The Stop button, everywhere our tasks may run: the app's core and our own.
     async fn stop(&self, args: Value) -> Result<Reply, String> {
         #[derive(Deserialize)]
         struct Args {
@@ -446,14 +633,22 @@ impl Server {
         }
         let Args { agent } =
             serde_json::from_value(args).map_err(|e| format!("invalid arguments for stop: {e}"))?;
-        // The same event the shell's Stop button sends.
         let named = agent.clone();
-        self.rt
-            .push_shell(Inbound::Msg(ShellMsg::UiStop {
+        let relay = self.relay().await;
+        if let Ok(Some(relay)) = &relay {
+            relay.stop(agent.clone()).await;
+        }
+        if let Some(rt) = self.own.get() {
+            // The same event the shell's Stop button sends.
+            rt.push_shell(Inbound::Msg(ShellMsg::UiStop {
                 agent,
                 t_ns: now_ns(),
             }))
             .await;
+        } else {
+            // Nowhere to stop anything: say why when the app's core could not be reached.
+            relay?;
+        }
         Ok(Reply::ok(
             json!({"stopping": named.as_deref().unwrap_or("all")}),
         ))
@@ -485,61 +680,43 @@ fn tool_result(text: &str, is_error: bool) -> Value {
 
 // ---------------------------------------------------------------- views
 
-/// `{outcomes, agents}`: the steps in the CLI's `do --json` shape and the agents' cards.
-fn snapshot(s: &PilotStatus) -> Value {
-    json!({
-        "outcomes": outcome_lines(s),
-        "agents": agent_views(s),
-    })
+/// `wait: false`: the task is in, and this is its id. Its outcomes come with `status`.
+fn accepted(id: &str) -> Reply {
+    Reply::ok(json!({"accepted": true, "task_id": id}))
 }
 
-fn outcome_lines(s: &PilotStatus) -> Vec<OutcomeLine> {
-    s.outcomes
-        .iter()
-        .map(|(task, outcome)| OutcomeLine::new(task, outcome))
-        .collect()
-}
-
-fn agent_views(s: &PilotStatus) -> Vec<AgentView> {
-    s.agents
-        .iter()
-        .map(|a| AgentView {
-            name: a.name.clone(),
-            app: a.app.clone(),
-            title: a.title.clone(),
-            state: a.state,
-            steps: a.steps.clone(),
-        })
-        .collect()
-}
-
-/// The pilot's status as the `status` tool prints it.
-#[derive(Serialize)]
-struct StatusView {
-    busy: bool,
-    you_said: String,
-    agents: Vec<AgentView>,
-    outcomes: Vec<OutcomeLine>,
-}
-
-impl StatusView {
-    fn new(s: &PilotStatus) -> Self {
-        Self {
-            busy: s.busy,
-            you_said: s.you_said.clone(),
-            agents: agent_views(s),
-            outcomes: outcome_lines(s),
+/// `{outcomes, agents}` for one task: its own steps, in the `do --json` shape, and the agents'
+/// cards. Not finished: `timed_out`, or `error` when the app went away.
+fn task_reply(
+    outcomes: &[OutcomeLine],
+    agents: &[AgentSummary],
+    finished: bool,
+    gone: Option<&str>,
+) -> Reply {
+    let mut value = json!({
+        "outcomes": outcomes.iter().map(convert::outcome_value).collect::<Vec<_>>(),
+        "agents": agents,
+    });
+    if !finished {
+        match gone {
+            Some(why) => value["error"] = json!(why),
+            None => value["timed_out"] = json!(true),
         }
+    }
+    Reply {
+        value,
+        is_error: !finished,
     }
 }
 
-#[derive(Serialize)]
-struct AgentView {
-    name: String,
-    app: String,
-    title: String,
-    state: AgentState,
-    steps: Vec<StepLine>,
+/// The pilot's status as the `status` tool prints it.
+fn status_json(s: &StatusReport) -> Value {
+    json!({
+        "busy": s.busy,
+        "you_said": s.you_said,
+        "agents": s.agents,
+        "outcomes": s.outcomes.iter().map(convert::outcome_value).collect::<Vec<_>>(),
+    })
 }
 
 // ---------------------------------------------------------------- tool list
@@ -548,13 +725,13 @@ fn tool_list() -> Value {
     json!([
         {
             "name": "do_task",
-            "description": "Do one request in the user's apps, like saying it to Wingsuit: \"click reply\", \"open Notes\", \"type hello\". Works in the background without taking focus. Risky steps (send, delete, pay, post) wait for the user's confirm. Returns the outcome of every step and the agents' cards.",
+            "description": "Do one request in the user's apps, like saying it to Wingsuit: \"click reply\", \"open Notes\", \"type hello\". Works in the background without taking focus. With Wingsuit open the user sees each step and can stop it, and risky steps (send, delete, pay, post) wait for the user's confirm; while Wingsuit is not open, risky steps are refused. Returns the outcome of each of this task's steps and the agents' cards. Cancelling the call stops the task.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "text": {"type": "string", "description": "What the user would have said."},
-                    "wait": {"type": "boolean", "default": true, "description": "Wait until the pilot is idle (up to 5 minutes) and return the outcomes. When false, return at once and follow with status."},
-                    "dry_run": {"type": "boolean", "default": false, "description": "Decide and show, but never act."}
+                    "wait": {"type": "boolean", "default": true, "description": "Wait until this task is done (up to 5 minutes) and return its outcomes. When false, return {accepted, task_id} at once and follow with status."},
+                    "dry_run": {"type": "boolean", "default": false, "description": "Decide, but never act. Applies to this task only."}
                 },
                 "required": ["text"]
             }

@@ -12,12 +12,13 @@ use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use wingsuit_core::link::{Inbound, ShellLink};
-use wingsuit_core::server::{ServerError, serve};
+use wingsuit_core::server::{ServerError, core_running, serve};
 use wingsuit_core::testing::FakeShell;
 use wingsuit_pilot::ui::UiOut;
 use wingsuit_proto::frame::{AudioChunk, Frame, FrameDecoder};
 use wingsuit_proto::messages::{
-    BarButton, BarKind, BarState, CoreMsg, PROTOCOL_VERSION, ShellMsg, encode_msg,
+    AgentMsg, AgentUpdate, BarButton, BarKind, BarState, ClientRole, CoreMsg, MAX_AGENT_CLIENTS,
+    PROTOCOL_VERSION, ShellMsg, StatusReport, TaskOverrides, TaskState, decode_json, encode_msg,
 };
 
 const T: Duration = Duration::from_secs(3);
@@ -504,4 +505,251 @@ async fn concurrent_servers_exactly_one_binds() {
         let (_link, mut rx, _task) = winner;
         let _shell = connected_shell(&path, &mut rx).await;
     }
+}
+
+// ---------------------------------------------------------------- agent clients
+
+/// A raw agent client: it sees every frame the core sends it.
+struct RawAgent {
+    stream: UnixStream,
+    decoder: FrameDecoder,
+}
+
+impl RawAgent {
+    async fn connect(path: &Path) -> Self {
+        let stream = timeout(T, UnixStream::connect(path))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut agent = Self {
+            stream,
+            decoder: FrameDecoder::default(),
+        };
+        let hello = agent.frame(T).await.expect("the core says hello first");
+        let Frame::Json(bytes) = hello else {
+            panic!("audio before hello")
+        };
+        assert_eq!(decode_json::<CoreMsg>(&bytes).unwrap(), core_hello());
+        agent
+    }
+
+    async fn send(&mut self, msg: &AgentMsg) {
+        self.stream.write_all(&encode_msg(msg)).await.unwrap();
+    }
+
+    async fn hello(&mut self, protocol: u32) {
+        self.send(&AgentMsg::Hello {
+            protocol,
+            role: ClientRole::Agent,
+            client: "test-agent".into(),
+        })
+        .await;
+    }
+
+    /// The next frame, or `None` on timeout or close.
+    async fn frame(&mut self, d: Duration) -> Option<Frame> {
+        let deadline = tokio::time::Instant::now() + d;
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            if let Some(f) = self.decoder.next_frame().unwrap() {
+                return Some(f);
+            }
+            match tokio::time::timeout_at(deadline, self.stream.read(&mut buf)).await {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return None,
+                Ok(Ok(n)) => self.decoder.push(&buf[..n]),
+            }
+        }
+    }
+
+    async fn update(&mut self, d: Duration) -> Option<AgentUpdate> {
+        match self.frame(d).await? {
+            Frame::Json(bytes) => Some(
+                decode_json::<AgentUpdate>(&bytes)
+                    .unwrap_or_else(|e| panic!("not an agent update ({e}): {bytes:?}")),
+            ),
+            Frame::Audio(_) => panic!("an agent never gets audio"),
+        }
+    }
+
+    /// Says hello and returns the client number the core gave it.
+    async fn join(path: &Path) -> (Self, u64) {
+        let mut agent = Self::connect(path).await;
+        agent.hello(PROTOCOL_VERSION).await;
+        match agent.update(T).await {
+            Some(AgentUpdate::Ready { client }) => (agent, client),
+            other => panic!("expected ready, got {other:?}"),
+        }
+    }
+
+    /// True once the core closed the connection (within `d`).
+    async fn closed(&mut self, d: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + d;
+        let mut buf = vec![0u8; 1024];
+        loop {
+            match tokio::time::timeout_at(deadline, self.stream.read(&mut buf)).await {
+                Ok(Ok(0)) | Ok(Err(_)) => return true,
+                Ok(Ok(_)) => {}
+                Err(_) => return false,
+            }
+        }
+    }
+}
+
+/// An agent joins beside the shell: it never replaces the shell's link, never hears the
+/// shell's messages, and what it says reaches the core tagged with its number.
+#[tokio::test]
+async fn an_agent_client_joins_beside_the_shell() {
+    let dir = short_dir();
+    let path = sock(&dir);
+    let (link, mut rx, _server) = serve(&path).await.unwrap();
+    let mut shell = connected_shell(&path, &mut rx).await;
+
+    let (mut agent, client) = RawAgent::join(&path).await;
+    // The shell is still the one the link sends to: no Connected for an agent.
+    assert_quiet(&mut rx).await;
+    assert!(link.is_connected());
+    link.send(speak("still the shell's"));
+    assert_eq!(
+        shell.recv_until(not_hello, T).await,
+        Some(speak("still the shell's"))
+    );
+    link.send(CoreMsg::Bar(BarState {
+        kind: BarKind::Acting,
+        text: "Clicking Reply".into(),
+        detail: None,
+        agents: Vec::new(),
+        button: Some(BarButton::Stop),
+        countdown_ms: None,
+    }));
+    assert!(
+        shell
+            .recv_until(|m| matches!(m, CoreMsg::Bar(_)), T)
+            .await
+            .is_some()
+    );
+    assert!(
+        agent.frame(QUIET).await.is_none(),
+        "an agent never hears the bar or the overlay"
+    );
+
+    // Agent -> core, tagged with its number. Audio from an agent is dropped.
+    let submit = AgentMsg::TaskSubmit {
+        task: "t1".into(),
+        text: "click reply".into(),
+        overrides: TaskOverrides {
+            dry_run: Some(true),
+        },
+        t_ns: 5,
+    };
+    agent
+        .stream
+        .write_all(&wingsuit_proto::frame::encode(&Frame::Audio(AudioChunk {
+            t_ns: 1,
+            samples: vec![0; 512],
+        })))
+        .await
+        .unwrap();
+    agent.send(&submit).await;
+    assert_eq!(
+        next(&mut rx).await,
+        Inbound::Agent {
+            client,
+            msg: submit
+        }
+    );
+
+    // Core -> this agent only.
+    let update = AgentUpdate::TaskUpdate {
+        task: "t1".into(),
+        state: TaskState::Running,
+        outcomes: Vec::new(),
+        agents: Vec::new(),
+    };
+    assert!(link.send_agent(client, update.clone()));
+    assert_eq!(agent.update(T).await, Some(update));
+    assert!(!link.send_agent(client + 100, AgentUpdate::Ready { client: 0 }));
+    assert_eq!(
+        shell.recv_timeout(QUIET).await,
+        None,
+        "the shell never hears agent updates"
+    );
+
+    // The agent hanging up is not the shell hanging up.
+    drop(agent);
+    assert_quiet(&mut rx).await;
+    assert!(link.is_connected());
+}
+
+/// At most four agents at once; a fifth is refused and closed, and a place frees up when one
+/// leaves.
+#[tokio::test]
+async fn at_most_four_agent_clients() {
+    let dir = short_dir();
+    let path = sock(&dir);
+    let (_link, _rx, _server) = serve(&path).await.unwrap();
+    assert_eq!(MAX_AGENT_CLIENTS, 4);
+    let mut agents = Vec::new();
+    let mut clients = std::collections::BTreeSet::new();
+    for _ in 0..MAX_AGENT_CLIENTS {
+        let (agent, client) = RawAgent::join(&path).await;
+        assert!(clients.insert(client), "client numbers are distinct");
+        agents.push(agent);
+    }
+    let mut fifth = RawAgent::connect(&path).await;
+    fifth.hello(PROTOCOL_VERSION).await;
+    match fifth.update(T).await {
+        Some(AgentUpdate::Refused { reason }) => assert!(reason.contains('4'), "{reason}"),
+        other => panic!("expected refused, got {other:?}"),
+    }
+    assert!(fifth.closed(T).await);
+
+    drop(agents.pop());
+    // The server notices the hang-up; then there is room again.
+    let deadline = Instant::now() + T;
+    loop {
+        let mut again = RawAgent::connect(&path).await;
+        again.hello(PROTOCOL_VERSION).await;
+        match again.update(T).await {
+            Some(AgentUpdate::Ready { .. }) => break,
+            Some(AgentUpdate::Refused { .. }) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            other => panic!("expected ready, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_agent_with_another_protocol_is_refused() {
+    let dir = short_dir();
+    let path = sock(&dir);
+    let (link, mut rx, _server) = serve(&path).await.unwrap();
+    let mut agent = RawAgent::connect(&path).await;
+    agent.hello(PROTOCOL_VERSION + 1).await;
+    match agent.update(T).await {
+        Some(AgentUpdate::Refused { reason }) => assert!(reason.contains("protocol"), "{reason}"),
+        other => panic!("expected refused, got {other:?}"),
+    }
+    assert!(agent.closed(T).await);
+    // Not news for the core: no shell came or went.
+    assert_quiet(&mut rx).await;
+    assert!(!link.is_connected());
+}
+
+/// The probe `wingsuit mcp` uses: a serving core answers; no socket, or a dead core's socket,
+/// does not.
+#[tokio::test]
+async fn core_running_answers_only_for_a_live_core() {
+    let dir = short_dir();
+    let path = sock(&dir);
+    assert!(!core_running(&path).await, "no socket");
+    let (_link, rx, server) = serve(&path).await.unwrap();
+    assert!(core_running(&path).await);
+    // A dead core's socket file stays behind when the process dies; a stale file refuses.
+    drop(rx);
+    let _ = timeout(T, server).await;
+    let stale = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    drop(stale);
+    assert!(!core_running(&path).await, "a stale socket");
+    let _ = StatusReport::default();
 }

@@ -1,0 +1,39 @@
+{
+  "type": "task.update",
+  "task": "t1",
+  "state": "done",
+  "outcomes": [
+    {
+      "task": "click reply",
+      "outcome": "done",
+      "action": "click",
+      "label": "Reply",
+      "n": 2,
+      "changed": true,
+      "reason": null
+    },
+    {
+      "task": "send it",
+      "outcome": "blocked",
+      "action": null,
+      "label": null,
+      "n": null,
+      "changed": null,
+      "reason": "Open Wingsuit to confirm a send, delete, pay or post."
+    }
+  ],
+  "agents": [
+    {
+      "name": "A",
+      "app": "Mail",
+      "title": "Re: Thursday",
+      "state": "waiting",
+      "steps": [
+        {
+          "text": "Clicked Reply",
+          "status": "done"
+        }
+      ]
+    }
+  ]
+}

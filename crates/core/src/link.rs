@@ -1,12 +1,14 @@
-//! The core's handle on the shell: what comes in, and a non-blocking way to send out.
+//! The core's handle on the shell and the agent clients: what comes in, and a non-blocking way
+//! to send out.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::{self, error::TrySendError};
 use wingsuit_pilot::ui::UiOut;
 use wingsuit_proto::frame::AudioChunk;
-use wingsuit_proto::messages::{CoreMsg, ShellMsg};
+use wingsuit_proto::messages::{AgentMsg, AgentUpdate, CoreMsg, ShellMsg, TaskOverrides};
 
 /// Messages queued per shell connection before [`ShellLink::send`] starts dropping.
 pub const OUTBOUND_CAPACITY: usize = 256;
@@ -46,6 +48,24 @@ pub enum Inbound {
     Connected,
     /// No shell is connected any more: it hung up, or it was refused at hello.
     Disconnected,
+    /// A message from agent client `client` (`wingsuit mcp` relaying through this core).
+    Agent {
+        client: u64,
+        msg: AgentMsg,
+    },
+    /// A typed task with its own id and settings, from this process (`wingsuit do`, or a
+    /// `wingsuit mcp` running its own headless core).
+    Task {
+        id: String,
+        text: String,
+        overrides: TaskOverrides,
+        t_ns: u64,
+    },
+    /// Cancels the task with this id: stopped if it is running, dropped if it is queued.
+    CancelTask {
+        id: String,
+        t_ns: u64,
+    },
 }
 
 /// Sends core messages to whichever shell is connected. Cheap to clone; every clone
@@ -54,10 +74,14 @@ pub enum Inbound {
 /// `send` never blocks: when no shell is connected or the shell is
 /// [`OUTBOUND_CAPACITY`] messages behind, the message is dropped. No shell is a normal state
 /// (logged at `debug`); a full queue is a warning, rate-limited by [`DropLimiter`].
+///
+/// Agent clients have their own queues, by client number ([`ShellLink::send_agent`]); they
+/// never get what [`ShellLink::send`] sends.
 #[derive(Debug, Clone, Default)]
 pub struct ShellLink {
     out: Arc<Mutex<Option<mpsc::Sender<CoreMsg>>>>,
     full_drops: Arc<Mutex<DropLimiter>>,
+    agents: Arc<Mutex<HashMap<u64, mpsc::Sender<AgentUpdate>>>>,
 }
 
 impl ShellLink {
@@ -101,6 +125,34 @@ impl ShellLink {
 
     pub(crate) fn detach(&self) {
         *self.out.lock().unwrap() = None;
+    }
+
+    /// Queues `msg` for agent client `client`. False when there is no such client, or it is
+    /// [`OUTBOUND_CAPACITY`] messages behind (the message is dropped).
+    pub fn send_agent(&self, client: u64, msg: AgentUpdate) -> bool {
+        match self.agent(client) {
+            Some(tx) => match tx.try_send(msg) {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::warn!(client, "agent client is gone or behind: {e}");
+                    false
+                }
+            },
+            None => false,
+        }
+    }
+
+    /// Agent client `client`'s queue, while it is connected.
+    pub fn agent(&self, client: u64) -> Option<mpsc::Sender<AgentUpdate>> {
+        self.agents.lock().unwrap().get(&client).cloned()
+    }
+
+    pub(crate) fn attach_agent(&self, client: u64, tx: mpsc::Sender<AgentUpdate>) {
+        self.agents.lock().unwrap().insert(client, tx);
+    }
+
+    pub(crate) fn detach_agent(&self, client: u64) {
+        self.agents.lock().unwrap().remove(&client);
     }
 }
 

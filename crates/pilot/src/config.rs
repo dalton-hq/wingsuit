@@ -54,6 +54,9 @@ pub struct PilotConfig {
     pub speak_confirms: bool,
     /// Opt-in training log: one JSON line per step. Nothing is written when `None`.
     pub training_log: Option<PathBuf>,
+    /// No shell is attached to show the overlay or take a Stop (`wingsuit mcp` without the app
+    /// running). Every risky commit is then refused: nothing risky lands unseen.
+    pub headless: bool,
 }
 
 impl Default for PilotConfig {
@@ -75,6 +78,7 @@ impl Default for PilotConfig {
             picker_name: "Kev".to_string(),
             speak_confirms: false,
             training_log: None,
+            headless: false,
         }
     }
 }

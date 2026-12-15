@@ -1,5 +1,9 @@
 //! Messages exchanged between the Swift shell and the Rust core over the socket.
 //!
+//! Besides the shell, up to [`MAX_AGENT_CLIENTS`] agent clients (`wingsuit mcp` relaying through
+//! a running core) may connect. They speak [`AgentMsg`] and hear [`AgentUpdate`], and never see
+//! audio, overlay or bar messages. The shell never sees these, so they have no Swift mirror.
+//!
 //! Wire conventions (the Swift mirror relies on these):
 //! - Enums are internally tagged: `ShellMsg` / `CoreMsg` with `"type"`, `Mark` with `"kind"`.
 //! - Unit enums are `snake_case` strings.
@@ -13,6 +17,8 @@ use crate::frame::{Frame, encode};
 use crate::screen::{Rect, WindowRef};
 
 pub const PROTOCOL_VERSION: u32 = 1;
+/// At most this many agent clients are connected at once.
+pub const MAX_AGENT_CLIENTS: usize = 4;
 
 // ---------------------------------------------------------------- shell -> core
 
@@ -295,6 +301,120 @@ pub struct LatencyRow {
     pub p50_ms: f64,
     pub p95_ms: f64,
     pub target_ms: Option<f64>,
+}
+
+// ---------------------------------------------------------------- agent clients
+
+/// What an agent client (`wingsuit mcp`) sends the core. Its first message is `hello`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum AgentMsg {
+    /// Unlike the shell's hello it carries a `role`, so neither parses as the other.
+    #[serde(rename = "hello")]
+    Hello {
+        protocol: u32,
+        role: ClientRole,
+        client: String,
+    },
+    /// A typed request with the client's own id and its own settings: they apply to this
+    /// task only.
+    #[serde(rename = "task.submit")]
+    TaskSubmit {
+        task: String,
+        text: String,
+        overrides: TaskOverrides,
+        t_ns: u64,
+    },
+    /// `task`: cancel that task (stopped if it is running, dropped if it is queued).
+    /// Otherwise the Stop button: every agent, or the named one.
+    #[serde(rename = "task.stop")]
+    TaskStop {
+        task: Option<String>,
+        agent: Option<String>,
+        t_ns: u64,
+    },
+    /// Answered with `status` carrying the same `request`.
+    #[serde(rename = "status.get")]
+    StatusGet { request: u64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientRole {
+    Agent,
+}
+
+/// Settings for one task. `None` keeps the pilot's own.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskOverrides {
+    pub dry_run: Option<bool>,
+}
+
+/// What the core sends an agent client after the core's `hello` ([`CoreMsg::Hello`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum AgentUpdate {
+    /// The client was taken; `client` is its number on this core.
+    #[serde(rename = "agent.ready")]
+    Ready { client: u64 },
+    /// The client was not taken (too many agents, or a wrong protocol); the core hangs up.
+    #[serde(rename = "agent.refused")]
+    Refused { reason: String },
+    /// One of this client's tasks changed. The last update of a task has `state: done`.
+    #[serde(rename = "task.update")]
+    TaskUpdate {
+        task: String,
+        state: TaskState,
+        outcomes: Vec<OutcomeLine>,
+        agents: Vec<AgentSummary>,
+    },
+    #[serde(rename = "status")]
+    Status { request: u64, status: StatusReport },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskState {
+    /// Waiting for the tasks before it.
+    Queued,
+    Running,
+    /// Finished, stopped or dropped: no more updates follow.
+    Done,
+}
+
+/// One step's outcome, in the shape `wingsuit do --json` prints (there, `None` fields are
+/// left out).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OutcomeLine {
+    /// The step's text, as said.
+    pub task: String,
+    /// `done`, `would_do`, `blocked`, `cancelled`, …
+    pub outcome: String,
+    pub action: Option<String>,
+    pub label: Option<String>,
+    pub n: Option<u32>,
+    pub changed: Option<bool>,
+    pub reason: Option<String>,
+}
+
+/// An agent's card, without the window.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentSummary {
+    pub name: String,
+    pub app: String,
+    pub title: String,
+    pub state: AgentState,
+    pub steps: Vec<StepLine>,
+}
+
+/// What the pilot is doing now.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StatusReport {
+    pub busy: bool,
+    pub you_said: String,
+    pub agents: Vec<AgentSummary>,
+    /// Every step of the current request.
+    pub outcomes: Vec<OutcomeLine>,
 }
 
 // ---------------------------------------------------------------- helpers

@@ -32,7 +32,7 @@ use wingsuit_hands::{Driver, DriverError, ElementRef};
 use wingsuit_llm::router::LlmRouter;
 use wingsuit_proto::messages::{
     ActivityKind, AgentState, BarState, CoreMsg, HotkeyAction, Mark, StepLine, StepStatus,
-    StuckReply,
+    StuckReply, TaskState,
 };
 use wingsuit_proto::screen::{ActionKind, Element, WindowInfo, WindowRef, WindowSnapshot};
 use wingsuit_trace::{SpanGuard, Tracer, names};
@@ -42,11 +42,11 @@ use crate::commit::Phase;
 use crate::config::{ListenMode, PilotConfig};
 use crate::copy;
 use crate::dictation::{keystrokes, parse_edit, try_apply};
-use crate::events::PilotEvent;
+use crate::events::{PilotEvent, TaskTag};
 use crate::gate::PauseGate;
 use crate::plan::{self, TaskSpec, command_key, shortcut_for};
 use crate::spans::{Span, SpanLabel, segment};
-use crate::status::{AgentStatus, PilotStatus};
+use crate::status::{AgentStatus, PilotStatus, TASK_HISTORY, TaskRecord};
 use crate::step::{Intent, StepOutcome, glide_ms, run_step_detailed};
 use crate::ui::{MarkIds, UiOut, bar_acting, bar_idle, bar_listening, bar_thinking, bar_waiting};
 
@@ -387,8 +387,58 @@ impl Shared {
         });
     }
 
-    fn push_outcome(&self, text: &str, out: &StepOutcome) {
-        self.board(|b| b.status.outcomes.push((text.to_string(), out.clone())));
+    /// Records a step's outcome for the current request and, when the step belongs to a
+    /// tagged task, for that task.
+    fn push_outcome(&self, task: Option<&str>, text: &str, out: &StepOutcome) {
+        self.board(|b| {
+            let line = (text.to_string(), out.clone());
+            if let Some(r) = task.and_then(|id| b.status.tasks.iter_mut().find(|r| r.id == id)) {
+                r.outcomes.push(line.clone());
+            }
+            b.status.outcomes.push(line);
+        });
+    }
+
+    /// A tagged task arrived. Done tasks beyond [`TASK_HISTORY`] are forgotten, oldest first.
+    fn task_queued(&self, id: &str) {
+        self.board(|b| {
+            let tasks = &mut b.status.tasks;
+            tasks.retain(|r| r.id != id);
+            tasks.push(TaskRecord {
+                id: id.to_string(),
+                state: TaskState::Queued,
+                outcomes: Vec::new(),
+            });
+            let done = tasks.iter().filter(|r| r.state == TaskState::Done).count();
+            let mut extra = done.saturating_sub(TASK_HISTORY);
+            tasks.retain(|r| {
+                let drop = extra > 0 && r.state == TaskState::Done;
+                extra -= usize::from(drop);
+                !drop
+            });
+        });
+    }
+
+    /// A tagged task's turn passed its wait: it is the one running now.
+    fn task_running(&self, id: &str) {
+        self.board(|b| {
+            if let Some(r) = b.status.tasks.iter_mut().find(|r| r.id == id) {
+                r.state = TaskState::Running;
+            }
+            b.status.task = Some(id.to_string());
+        });
+    }
+
+    /// A tagged task ended: it finished, was stopped, or never ran.
+    fn task_done(&self, id: &str) {
+        self.board(|b| {
+            if let Some(r) = b.status.tasks.iter_mut().find(|r| r.id == id) {
+                r.state = TaskState::Done;
+            }
+            if b.status.task.as_deref() == Some(id) {
+                b.status.task = None;
+            }
+        });
     }
 
     fn agent_win(&self) -> Option<WindowRef> {
@@ -495,6 +545,8 @@ struct Running {
     /// Cancelled when the task returns: anyone may wait on it.
     finished: CancellationToken,
     inbox: Option<mpsc::Sender<AgentInput>>,
+    /// The tagged task a turn runs.
+    task: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -624,7 +676,17 @@ impl Controller {
 
     fn internal(&mut self, msg: Internal) {
         match msg {
-            Internal::Finished(id) => self.running.retain(|r| r.id != id),
+            Internal::Finished(id) => {
+                if let Some(task) = self
+                    .running
+                    .iter()
+                    .find(|r| r.id == id)
+                    .and_then(|r| r.task.as_deref())
+                {
+                    self.shared.task_done(task);
+                }
+                self.running.retain(|r| r.id != id);
+            }
             Internal::Stopped => self.stopping = self.stopping.saturating_sub(1),
         }
     }
@@ -650,7 +712,8 @@ impl Controller {
             }
             PilotEvent::TurnEnd { t_ns, .. } => self.turn_end(t_ns),
             PilotEvent::BargeIn { .. } => self.barge_in(),
-            PilotEvent::Typed { text, t_ns } => self.typed(text, t_ns),
+            PilotEvent::Typed { text, t_ns, task } => self.typed(text, t_ns, task),
+            PilotEvent::CancelTask { task, t_ns } => self.cancel_task(&task, t_ns),
             PilotEvent::Hotkey {
                 action: HotkeyAction::EscEsc,
                 t_ns,
@@ -854,10 +917,10 @@ impl Controller {
             }
             _ => (p.utterance, String::new()),
         };
-        self.request(utterance, text, p.t_ns, Source::Voice);
+        self.request(utterance, text, p.t_ns, Source::Voice, None);
     }
 
-    fn typed(&mut self, text: String, t_ns: u64) {
+    fn typed(&mut self, text: String, t_ns: u64, task: Option<TaskTag>) {
         if self.pending.is_some() {
             self.finish_turn();
         }
@@ -871,15 +934,48 @@ impl Controller {
         if !is_stop(&text) && !is_resume(&text) {
             self.ack(Some(u), &text);
         }
-        self.request(Some(u), text, t_ns, Source::Typed);
+        let id = task.as_ref().map(|t| t.id.clone());
+        if let Some(id) = &id {
+            self.shared.task_queued(id);
+        }
+        let ran = self.request(Some(u), text, t_ns, Source::Typed, task);
+        if let (Some(id), false) = (id, ran) {
+            // Nothing to run (a stop or resume word): done already.
+            self.shared.task_done(&id);
+        }
     }
 
-    /// Stop and resume words, or a new request.
-    fn request(&mut self, utterance: Option<u64>, text: String, t_ns: u64, source: Source) {
+    /// A tagged task is cancelled: stopped like the Stop button when it is the one running,
+    /// dropped when it is still queued.
+    fn cancel_task(&mut self, task: &str, t_ns: u64) {
+        let Some(r) = self
+            .running
+            .iter()
+            .find(|r| r.task.as_deref() == Some(task))
+        else {
+            return;
+        };
+        let running = lock(&self.shared.board).status.task.as_deref() == Some(task);
+        if running {
+            self.stop(t_ns, Some(r.utterance));
+        } else {
+            r.cancel.cancel();
+        }
+    }
+
+    /// Stop and resume words, or a new request. True when a turn was started for it.
+    fn request(
+        &mut self,
+        utterance: Option<u64>,
+        text: String,
+        t_ns: u64,
+        source: Source,
+        task: Option<TaskTag>,
+    ) -> bool {
         let text = text.trim().to_string();
         if is_stop(&text) {
             self.stop(t_ns, utterance);
-            return;
+            return false;
         }
         if text.is_empty() || is_resume(&text) {
             if self.barged || self.shared.gate.is_paused() {
@@ -890,14 +986,15 @@ impl Controller {
             } else {
                 self.shared.bar(rest_bar(&self.cfg));
             }
-            return;
+            return false;
         }
         // Anything else resumes the agents and runs as a new request.
         if self.barged {
             self.resume();
         }
-        let Some(u) = utterance else { return };
-        self.spawn_turn(u, text, source);
+        let Some(u) = utterance else { return false };
+        self.spawn_turn(u, text, source, task);
+        true
     }
 
     // ------------------------------------------------------------ stop, barge-in, resume
@@ -1050,6 +1147,7 @@ impl Controller {
             cancel,
             finished,
             inbox,
+            task: None,
         });
     }
 
@@ -1073,22 +1171,28 @@ impl Controller {
         );
     }
 
-    fn spawn_turn(&mut self, utterance: u64, text: String, source: Source) {
+    fn spawn_turn(&mut self, utterance: u64, text: String, source: Source, task: Option<TaskTag>) {
         let cancel = self.root.child_token();
         let ui = Arc::new(AgentUi {
             shared: self.shared.clone(),
             cancel: cancel.clone(),
             line: Mutex::new(None),
         });
-        let (ctx, inbox) = agent_ctx(&self.shared, self.cfg.clone(), cancel.clone(), ui.clone());
+        // A task's own settings travel with it and apply to it only.
+        let cfg = task
+            .as_ref()
+            .map_or_else(|| self.cfg.clone(), |t| t.apply(&self.cfg));
+        let (ctx, inbox) = agent_ctx(&self.shared, cfg.clone(), cancel.clone(), ui.clone());
+        let id = task.map(|t| t.id);
         let turn = Turn {
             shared: self.shared.clone(),
-            cfg: self.cfg.clone(),
+            gated: source == Source::Voice && cfg.listen_mode == ListenMode::Always,
+            cfg,
             ctx,
             ui,
             utterance,
             text,
-            gated: source == Source::Voice && self.cfg.listen_mode == ListenMode::Always,
+            task: id.clone(),
         };
         self.launch(
             Kind::Turn,
@@ -1098,6 +1202,9 @@ impl Controller {
             Some(inbox),
             move |after| turn.run(after),
         );
+        if let Some(r) = self.running.last_mut() {
+            r.task = id;
+        }
     }
 }
 
@@ -1190,7 +1297,7 @@ impl Probe {
                 Some(copy::step_text(*action, label)),
                 Some(AgentState::Done),
             );
-            self.shared.push_outcome(&spec.text, &out);
+            self.shared.push_outcome(None, &spec.text, &out);
         }
     }
 }
@@ -1207,6 +1314,8 @@ struct Turn {
     text: String,
     /// Ask whether the words were for us (voice in Always mode).
     gated: bool,
+    /// The tagged task this turn runs.
+    task: Option<String>,
 }
 
 /// One item of a request, in the order said.
@@ -1233,6 +1342,9 @@ impl Turn {
         // Single flight: whatever ran before (a probe, an earlier request) finishes first.
         if !wait_all(&after, self.cancel()).await {
             return;
+        }
+        if let Some(task) = &self.task {
+            self.shared.task_running(task);
         }
         // 3. Segment and plan. Skip what already fired mid-sentence.
         let mut work = plan_work(&segment(&self.text));
@@ -1268,7 +1380,8 @@ impl Turn {
             Err(None) => return,
             Err(Some(e)) => {
                 let out = StepOutcome::Failed(e.to_string());
-                self.shared.push_outcome(&self.text, &out);
+                self.shared
+                    .push_outcome(self.task.as_deref(), &self.text, &out);
                 self.finish(Some(&out));
                 return;
             }
@@ -1430,7 +1543,8 @@ impl Turn {
                 };
                 self.shared.set_line(line, status, None, state);
                 self.ui.set_line(None);
-                self.shared.push_outcome(&spec.text, &out);
+                self.shared
+                    .push_outcome(self.task.as_deref(), &spec.text, &out);
                 return out;
             }
         };
@@ -1471,7 +1585,8 @@ impl Turn {
         };
         self.shared.set_line(line, status, text, None);
         self.ui.set_line(None);
-        self.shared.push_outcome(&spec.text, &out);
+        self.shared
+            .push_outcome(self.task.as_deref(), &spec.text, &out);
         out
     }
 
@@ -1578,7 +1693,7 @@ impl Turn {
         };
         self.shared.set_line(line, status, text, None);
         self.ui.set_line(None);
-        self.shared.push_outcome(words, &out);
+        self.shared.push_outcome(self.task.as_deref(), words, &out);
         out
     }
 

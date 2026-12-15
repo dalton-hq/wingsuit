@@ -1,0 +1,9 @@
+{
+  "type": "task.submit",
+  "task": "t2",
+  "text": "click reply",
+  "overrides": {
+    "dry_run": null
+  },
+  "t_ns": 61003000000
+}

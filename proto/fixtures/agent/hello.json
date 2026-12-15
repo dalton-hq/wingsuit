@@ -1,0 +1,6 @@
+{
+  "type": "hello",
+  "protocol": 1,
+  "role": "agent",
+  "client": "wingsuit-mcp 0.1.0"
+}
