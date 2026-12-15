@@ -1468,8 +1468,9 @@ enum Answer {
 
 /// Numbered badges over the top candidates and "Which one? 1–4" on the bar, then waits for an
 /// answer. Mid-sentence it never asks (the user is still talking): it defers instead. With no
-/// shell to show the question or take its answer (headless, or the shell left while it was
-/// open) it never waits: the step ends as "no answer", blocked on the user.
+/// shell to show the question or take its answer (headless, a shell that left before it
+/// opened, or one that leaves while it is open) it never waits: the step ends as "no answer",
+/// blocked on the user.
 async fn ask(ctx: &AgentCtx, win: &WindowInfo, intent: &Intent, seen: &Seen) -> Answer {
     if intent.phase == Phase::MidSentence {
         return Answer::Ended(StepOutcome::Deferred);
@@ -1478,14 +1479,10 @@ async fn ask(ctx: &AgentCtx, win: &WindowInfo, intent: &Intent, seen: &Seen) -> 
     if numbers.is_empty() {
         return Answer::Ended(StepOutcome::Failed("nothing on screen to pick".into()));
     }
-    if ctx.cfg.headless {
+    if nobody_there(ctx) {
         return Answer::Ended(nobody_to_ask(ctx));
     }
-    // Only a shell that leaves from now on ends this question.
     let mut shell = ctx.shell.clone();
-    if let Some(rx) = shell.as_mut() {
-        rx.mark_unchanged();
-    }
     let mut inbox = ctx.inbox.lock().await;
     // Anything sent before the question was shown does not answer it.
     while inbox.try_recv().is_ok() {}
@@ -1559,9 +1556,18 @@ fn nobody_to_ask(ctx: &AgentCtx) -> StepOutcome {
     StepOutcome::Blocked(text)
 }
 
-/// Returns when the shell, attached until now, leaves. Never without a shell to watch.
+/// Nobody can answer a question or a card: headless, or the shell has already left.
+fn nobody_there(ctx: &AgentCtx) -> bool {
+    ctx.cfg.headless || ctx.shell.as_ref().is_some_and(|rx| !*rx.borrow())
+}
+
+/// Returns when the shell is gone: at once if it is already, else when it leaves. Never
+/// without a shell to watch.
 async fn detached(shell: &mut Option<tokio::sync::watch::Receiver<bool>>) {
     if let Some(rx) = shell {
+        if !*rx.borrow_and_update() {
+            return;
+        }
         while rx.changed().await.is_ok() {
             if !*rx.borrow_and_update() {
                 return;
@@ -2035,7 +2041,7 @@ async fn stuck(
         .unwrap_or_else(|| (intent.text.clone(), None));
     let title = copy::stuck_title(&label);
     // No shell to show the card or take its answer: never wait on it.
-    if ctx.cfg.headless {
+    if nobody_there(ctx) {
         ctx.tracer.mark(
             STUCK_SHOWN,
             Some(intent.utterance),
@@ -2068,9 +2074,16 @@ async fn stuck(
         json!({"label": label}),
     );
 
+    let mut shell = ctx.shell.clone();
     let answer = loop {
         tokio::select! {
             biased;
+            // The shell left: nobody can answer the card, so it ends as a headless one does.
+            () = detached(&mut shell) => {
+                clear(ctx, &[id]);
+                show_waiting(ctx, &title);
+                return StepOutcome::Blocked(title);
+            }
             () = ctx.cancel.cancelled() => break None,
             msg = inbox.recv() => match msg {
                 Some(AgentInput::ShowMe { x, y }) => break Some(Some((x, y))),
