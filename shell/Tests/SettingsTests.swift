@@ -315,6 +315,23 @@ func settingsTests() {
         expectEqual(raised, [])
     }
 
+    test("a twin on this Space is not raised for a target on another Space") {
+        func info(_ title: String, _ x: CGFloat, _ y: CGFloat) -> WindowMatch.Info {
+            WindowMatch.Info(title: title, frame: CGRect(x: x, y: y, width: 800, height: 600))
+        }
+        let target = info("Downloads", 100, 100)
+        // Accessibility lists only this Space's window; the window server knows two "Downloads".
+        let here = [info("Downloads", 500, 300)]
+        expectEqual(WindowMatch.best(target, in: here, titleCount: 2), nil, "the title is not unique")
+        var raised: [Int] = []
+        expect(!WindowJump.perform(target: target, candidates: here, titleCount: 2) { raised.append($0) }, "gone")
+        expectEqual(raised, [])
+        // Only one window has the title anywhere: the title alone still matches.
+        expectEqual(WindowMatch.best(target, in: here, titleCount: 1), 0)
+        // A twin within 24 pt is the target itself, wherever the other one is.
+        expectEqual(WindowMatch.best(target, in: [info("Downloads", 110, 90)], titleCount: 2), 0)
+    }
+
     // MARK: Consent
 
     test("consent buttons send ui.consent and the copy is the spec's") {

@@ -120,9 +120,11 @@ enum WindowMatch {
 
     /// The index of the best candidate that is the same window: a title match (same non-empty title)
     /// first, else a frame within `edgeTolerance` on each edge; the nearest frame breaks ties. A title
-    /// that several candidates have says nothing about which one it is: those need the frame too. nil
-    /// when none qualifies.
-    static func best(_ target: Info, in candidates: [Info]) -> Int? {
+    /// that several windows have says nothing about which one it is: those need the frame too.
+    /// `titleCount` is how many of the app's windows the window server lists with the target's title,
+    /// on every Space; Accessibility lists only this Space's, so a twin here can't stand in for a
+    /// target there. nil when none qualifies.
+    static func best(_ target: Info, in candidates: [Info], titleCount: Int = 1) -> Int? {
         func distance(_ a: CGRect, _ b: CGRect) -> CGFloat {
             abs(a.minX - b.minX) + abs(a.minY - b.minY) + abs(a.width - b.width) + abs(a.height - b.height)
         }
@@ -133,7 +135,7 @@ enum WindowMatch {
                 && abs(a.minY - b.minY) <= edgeTolerance && abs(a.maxY - b.maxY) <= edgeTolerance
         }
         func score(_ c: Info) -> CGFloat { (titleMatch(c) ? 0 : 100_000) + distance(c.frame, target.frame) }
-        let titleIsUnique = candidates.filter(titleMatch).count == 1
+        let titleIsUnique = candidates.filter(titleMatch).count == 1 && titleCount <= 1
         return candidates.indices
             .filter { frameMatch(candidates[$0]) || (titleIsUnique && titleMatch(candidates[$0])) }
             .min { score(candidates[$0]) < score(candidates[$1]) }
@@ -149,9 +151,9 @@ enum WindowJump {
     /// The AX window to raise: the best match for the window server's window, or nil when that window
     /// is gone (not in the window list, or none of the app's AX windows matches it, as when it is on
     /// another Space).
-    static func choose(target: WindowMatch.Info?, candidates: [WindowMatch.Info]) -> Int? {
+    static func choose(target: WindowMatch.Info?, candidates: [WindowMatch.Info], titleCount: Int = 1) -> Int? {
         guard let target, !candidates.isEmpty else { return nil }
-        return WindowMatch.best(target, in: candidates)
+        return WindowMatch.best(target, in: candidates, titleCount: titleCount)
     }
 
     /// Raises the window. false when it is gone (nothing was raised or activated).
@@ -162,7 +164,9 @@ enum WindowJump {
         var value: CFTypeRef?
         let windows = AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value) == .success
             ? (value as? [AXUIElement] ?? []) : []
-        return perform(target: cgInfo(win.windowId), candidates: windows.map(axInfo)) { index in
+        let target = cgInfo(win.windowId)
+        let titleCount = target.map { serverTitleCount(pid: win.pid, title: $0.title) } ?? 1
+        return perform(target: target, candidates: windows.map(axInfo), titleCount: titleCount) { index in
             AXUIElementPerformAction(windows[index], kAXRaiseAction as CFString)
             AXUIElementSetAttributeValue(windows[index], kAXMainAttribute as CFString, kCFBooleanTrue)
             NSRunningApplication(processIdentifier: pid_t(win.pid))?.activate()
@@ -171,8 +175,9 @@ enum WindowJump {
 
     /// Raises the chosen candidate through `raise`. false: the window is gone and nothing was raised
     /// (the caller shows `goneBar`).
-    static func perform(target: WindowMatch.Info?, candidates: [WindowMatch.Info], raise: (Int) -> Void) -> Bool {
-        guard let index = choose(target: target, candidates: candidates) else { return false }
+    static func perform(target: WindowMatch.Info?, candidates: [WindowMatch.Info], titleCount: Int = 1,
+                        raise: (Int) -> Void) -> Bool {
+        guard let index = choose(target: target, candidates: candidates, titleCount: titleCount) else { return false }
         raise(index)
         return true
     }
@@ -184,6 +189,18 @@ enum WindowJump {
               let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
               let bounds = CGRect(dictionaryRepresentation: boundsDict) else { return nil }
         return WindowMatch.Info(title: info[kCGWindowName as String] as? String ?? "", frame: bounds)
+    }
+
+    /// How many of the app's normal windows (layer 0), on every Space, have `title`. Hidden windows
+    /// may count too; that only makes the frame required.
+    private static func serverTitleCount(pid: Int32, title: String) -> Int {
+        guard !title.isEmpty,
+              let list = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else { return 1 }
+        return list.filter {
+            ($0[kCGWindowOwnerPID as String] as? Int).map { Int32($0) } == pid
+                && ($0[kCGWindowLayer as String] as? Int) == 0
+                && ($0[kCGWindowName as String] as? String) == title
+        }.count
     }
 
     private static func axInfo(_ w: AXUIElement) -> WindowMatch.Info {
