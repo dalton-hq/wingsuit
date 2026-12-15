@@ -626,6 +626,15 @@ struct GroupAgent {
     held: Option<BarState>,
 }
 
+impl GroupAgent {
+    /// Waiting on the user, unless the user's hand paused it: then its Paused dot stays.
+    fn wait(&mut self) {
+        if self.held.is_none() {
+            self.state = AgentState::Waiting;
+        }
+    }
+}
+
 impl Group {
     fn new(names: &[String]) -> Self {
         Self {
@@ -662,14 +671,21 @@ impl Group {
     }
 
     /// Agent `name` asks the user something: shown ahead of the summary until it moves on.
+    /// An agent the user's hand paused stays paused: its ask waits behind its paused bar and
+    /// comes up when it is resumed.
     fn ask(&self, name: &str, bar: BarState) {
         static ASKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = ASKS.fetch_add(1, Ordering::Relaxed);
         self.with(name, |a| {
             a.ask = Some((seq, bar));
             a.doing = copy::WAITING_FOR_YOU.to_string();
-            a.state = AgentState::Waiting;
+            a.wait();
         });
+    }
+
+    /// Agent `name` waits on the user (a question's badges, the Stuck card), unless it is held.
+    fn waiting(&self, name: &str) {
+        self.with(name, GroupAgent::wait);
     }
 
     /// Agent `name` got its answer and works again.
@@ -944,7 +960,7 @@ impl AgentUi {
                 ..
             } => {
                 self.shared.ui.send(msg.clone());
-                group.set(&self.name, None, Some(AgentState::Waiting));
+                group.waiting(&self.name);
                 self.wait_for_user(Some(anchor.center()));
                 true
             }
@@ -953,7 +969,7 @@ impl AgentUi {
                 ..
             } => {
                 self.shared.ui.send(msg.clone());
-                group.set(&self.name, None, Some(AgentState::Waiting));
+                group.waiting(&self.name);
                 self.wait_for_user(anchor.map(|a| a.center()));
                 true
             }
@@ -4107,5 +4123,31 @@ fn rest_bar(cfg: &PilotConfig) -> BarState {
     match cfg.listen_mode {
         ListenMode::Always => bar_listening(""),
         ListenMode::Hold | ListenMode::Tap => bar_idle(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Re-review N1: the user's hand pauses an agent just before its ask to borrow the screen
+    /// goes up. The ask never replaces the paused bar or the Paused dot; it comes up on resume.
+    #[test]
+    fn a_borrow_ask_after_a_hold_waits_behind_the_paused_bar() {
+        let g = Group::new(&["A".to_string(), "B".to_string()]);
+        let paused = bar_paused("B", &copy::paused("B", "Numbers"));
+        g.hold("B", paused.clone());
+        let ask = bar_paused("B", &copy::borrow("Numbers"));
+        g.ask("B", ask.clone());
+        assert_eq!(g.bar(), paused);
+        assert_eq!(g.shown_ask(), None, "no ask is up: a yes cannot reach it");
+        let state = lock(&g.agents)
+            .iter()
+            .find(|a| a.name == "B")
+            .map(|a| a.state);
+        assert_eq!(state, Some(AgentState::Paused));
+        g.resumed("B");
+        assert_eq!(g.bar(), ask);
+        assert_eq!(g.shown_ask().as_deref(), Some("B"));
     }
 }

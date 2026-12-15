@@ -1460,6 +1460,64 @@ async fn a_question_outranks_the_summary() {
     idle(&p).await;
 }
 
+/// Re-review N1: an ask that comes up after the user's hand paused the agent never replaces
+/// its paused bar or its Paused dot. B is held while it decides, then asks: the bar still says
+/// B is paused, and B's ask shows once it is resumed.
+#[tokio::test(start_paused = true)]
+async fn an_ask_after_a_hold_keeps_the_paused_bar() {
+    let p = slow_decide();
+    type_in(
+        &p,
+        "reply to Dana in Mail, then update which totals in Numbers",
+    )
+    .await;
+    tokio::time::sleep(ms(100)).await;
+    activity(&p, NUMBERS, ActivityKind::MouseDown).await;
+    until(|| agent_state(&p, "B") == Some(AgentState::Paused)).await;
+    // B's question comes up while it is held.
+    until(|| {
+        p.ui.rec
+            .marks()
+            .iter()
+            .any(|m| matches!(m, Mark::Badges { agent, .. } if agent == "B"))
+    })
+    .await;
+    until(|| agent_state(&p, "A") == Some(AgentState::Done)).await;
+    tokio::time::sleep(ms(100)).await;
+    let last = bars_of(&p).last().cloned().unwrap();
+    assert_eq!(
+        (last.kind, last.text.as_str()),
+        (BarKind::Paused, "Agent B paused in Numbers"),
+        "{:?}",
+        bars_of(&p)
+    );
+    assert!(
+        last.agents
+            .iter()
+            .any(|d| d.agent == "B" && d.state == AgentState::Paused),
+        "{last:?}"
+    );
+    assert_eq!(agent_state(&p, "B"), Some(AgentState::Paused));
+    // Resumed: its question takes the bar.
+    send(&p, PilotEvent::Resume { agent: "B".into() }).await;
+    until(|| {
+        bars_of(&p)
+            .last()
+            .is_some_and(|b| b.kind == BarKind::Waiting && b.agents.iter().any(|d| d.agent == "B"))
+    })
+    .await;
+    send(
+        &p,
+        PilotEvent::Answer {
+            agent: "B".into(),
+            question: 1,
+            choice: 1,
+        },
+    )
+    .await;
+    idle(&p).await;
+}
+
 /// Important 1: with two agents asking to borrow the screen, the bar shows one ask at a time,
 /// and a yes goes to the agent whose ask is on the bar.
 #[tokio::test(start_paused = true)]
