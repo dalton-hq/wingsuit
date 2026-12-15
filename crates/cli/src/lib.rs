@@ -14,6 +14,7 @@ use wingsuit_core::convert;
 use wingsuit_core::doctor::{self, DoctorReport};
 use wingsuit_core::link::Inbound;
 use wingsuit_core::runtime::{EarsChoice, RunOpts, Runtime};
+use wingsuit_core::server::{ALREADY_RUNNING_EXIT, ServerError};
 use wingsuit_core::{bench, eval, paths, relay, sidecars, sources};
 use wingsuit_proto::clock::now_ns;
 use wingsuit_proto::messages::{self as proto, TaskOverrides};
@@ -36,6 +37,8 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
     /// Run the core: serve the shell, or run headless from files.
+    ///
+    /// Exits with status 3 when another core already serves the socket, and 1 on any other failure.
     Run(RunArgs),
     /// Do one request from text and print what each step did. With Wingsuit open it goes
     /// through the app, where you see it and can stop it; otherwise it runs headless and
@@ -262,6 +265,18 @@ pub async fn run(cli: Cli) -> Result<ExitCode> {
 fn load_config() -> Result<Config> {
     let path = paths::config_path();
     Config::load_or_default(&path).with_context(|| format!("reading {}", path.display()))
+}
+
+/// The exit status for a command that failed with `err`: [`ALREADY_RUNNING_EXIT`] (3) when another
+/// core already serves the socket, 1 for everything else.
+pub fn failure_status(err: &anyhow::Error) -> u8 {
+    let busy = err.chain().any(|e| {
+        matches!(
+            e.downcast_ref::<ServerError>(),
+            Some(ServerError::AlreadyRunning)
+        )
+    });
+    if busy { ALREADY_RUNNING_EXIT } else { 1 }
 }
 
 fn exit(ok: bool) -> ExitCode {
@@ -725,6 +740,23 @@ mod tests {
     use wingsuit_core::convert::OutcomeLine;
     use wingsuit_pilot::step::StepOutcome;
     use wingsuit_proto::screen::ActionKind;
+
+    #[test]
+    fn a_core_that_finds_another_running_exits_3() {
+        assert_eq!(ALREADY_RUNNING_EXIT, 3);
+        // As `Runtime::start` returns it: the server error under a context line.
+        let busy: Result<(), ServerError> = Err(ServerError::AlreadyRunning);
+        let err = busy.context("serving /tmp/core.sock").unwrap_err();
+        assert_eq!(failure_status(&err), 3);
+        assert_eq!(
+            failure_status(&anyhow::Error::new(ServerError::AlreadyRunning)),
+            3
+        );
+        // Every other failure keeps status 1.
+        let long: Result<(), ServerError> = Err(ServerError::PathTooLong { len: 200 });
+        assert_eq!(failure_status(&long.context("serving").unwrap_err()), 1);
+        assert_eq!(failure_status(&anyhow::anyhow!("config: bad value")), 1);
+    }
 
     #[test]
     fn set_from_text_reads_json_then_text() {

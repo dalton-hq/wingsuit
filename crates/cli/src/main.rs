@@ -26,7 +26,8 @@ fn main() -> ExitCode {
         Ok(code) => code,
         Err(e) => {
             eprintln!("wingsuit: {e:#}");
-            ExitCode::FAILURE
+            // 3 when another core already serves the socket (the app stops launching), else 1.
+            ExitCode::from(wingsuit::failure_status(&e))
         }
     }
 }
