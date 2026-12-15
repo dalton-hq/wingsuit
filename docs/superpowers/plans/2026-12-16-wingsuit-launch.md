@@ -6,6 +6,7 @@
 
 **Architecture:**
 - Six owners, L1–L6. L1, L3, L4 and L5 build small, tested repo pieces now: the hygiene scanner, repo files, CI, demo data, the end card, the music generator and the post counter.
+- Two more owners after L5: L5b (the Reddit posts) and L5c (the launch-day traction plan). Their drafts and research are done (`docs/launch/reddit-post.md`, `docs/launch/traction.md`). Each adds one hermetic doc check now. The rest happens after L6.
 - L2 and L6 are live work at the gate. L2 rehearses Wingsuit driving Screen Studio. L6 shoots.
 - Claude is the director: it sends every request through `wingsuit mcp` (`do_task`) or `wingsuit do`. Wingsuit is the only thing that touches Screen Studio and the demo apps. Any human step is logged and goes into the post's claim audit.
 
@@ -22,6 +23,9 @@
   - `docs/launch/storyboard.md` (L3)
   - `docs/launch/music.md` (L4)
   - `docs/launch/x-post.md` (L5)
+  - `docs/launch/hooks.md` (L3: the lowkey.so hook research and the picked hook)
+  - `docs/launch/reddit-post.md` (L5b)
+  - `docs/launch/traction.md` (L5c)
   - `docs/launch/release-checklist.md` (L1)
 - Wingsuit's own spec: `docs/superpowers/specs/2026-12-15-wingsuit-design.md`.
 
@@ -30,10 +34,14 @@
 - **The gate.** Filming and posting happen only after all of these:
   - every task in `docs/superpowers/plans/2026-12-15-wingsuit.md` is complete, and the final whole-branch review is clean;
   - Task 40 (live e2e), Task 41 B (install), Task 42 (milestone reports) and Task 43 B (permissions) are done with the user present;
+  - **everything is confirmed working**: every review is clean, `make e2e` passes and `make eval` passes (its M2 exit goals met), with the results committed;
   - the user has made the repo public.
 
+  L6 and **every post** (X, Reddit, any optional channel) wait for all of this. Nothing is filmed or posted on a partly working build.
+
   Prep (L1, L3, L4, L5 code, and the L2 research) starts now.
-- **The user's calls.** Making the repo public, publishing releases, uploading and posting to X belong to the user. No agent runs `git push`, `gh repo edit --visibility`, `gh release create` without `--draft`, or posts anywhere.
+- **The user's calls.** Making the repo public, publishing releases, uploading, posting to X and Reddit, replying in threads and sending modmail belong to the user. No agent runs `git push`, `gh repo edit --visibility`, `gh release create` without `--draft`, posts anywhere, or signs in to X, Reddit or Higgsfield.
+- **Higgsfield only if needed.** A generated track (`music.md`) or non-product B-roll or cover frame (`storyboard.md` §8) is used only under the trigger in those sections, with the user's yes. Generated footage never stands in for a product shot.
 - **Fake data only.** The shoot uses the `Demo` macOS account, a demo-only mailbox, fictional names (Dana Reyes, Sam Ortiz) and the fixtures in `docs/launch/demo-data/`. It never shows the user's real mail, files, contacts or names, and never shows the Mail test address (`evals.mail_test_address`).
 - **No prompts during prep.** Prep never installs, launches or controls Screen Studio, never runs `osascript`, and never does anything that raises a TCC or keychain prompt. Research uses public sources only.
 - **Licensed music.** Every music source must allow use in a promo video on X. Its license proof is saved in `docs/launch/music-license/` before the shoot.
@@ -75,6 +83,9 @@
 | `scripts/launch/count-post.py`, `scripts/launch/test_count_post.py` | L5 | The X-weighted character counter and its tests |
 | `docs/launch/shoot-script.md` | L2 | The exact Wingsuit commands per step, filled in from the rehearsal |
 | `docs/launch/shoot-log.md` | L6 | Takes, timecodes, human actions, claim-audit evidence (no personal data) |
+| `docs/launch/hooks.md` | L3 | lowkey.so hook research; the picked hook (H1) |
+| `docs/launch/reddit-post.md` | L5b | The subreddit choice and rules, the drafts, the first comment, the posting order |
+| `docs/launch/traction.md` | L5c | The launch-day sequence, the reply rules, the ready replies, the counters |
 
 ---
 
@@ -275,11 +286,77 @@ The drafts are done (`docs/launch/x-post.md`). The final wording is settled at t
 
 ---
 
+### Task L5b: The Reddit posts
+
+The research and drafts are done (`docs/launch/reddit-post.md`). The final text is written by the user at the gate.
+
+**Files:**
+- Modify:
+  - `scripts/launch/test-launch.sh`: one new test
+  - `docs/launch/reddit-post.md`: the numbers, the [IF L6] lines, and the r/LocalLLaMA answer
+
+**Interfaces:**
+- Consumes:
+  - `x-post.md` §4 (the claim audit) and `shoot-log.md` (L6), for the [IF L6] lines;
+  - the Task 42 reports, for every `<N_…>` number;
+  - `reports/Opendive and Freefall vs Wingsuit.md`, for the r/macapps comparison lines.
+- Produces: the final per-subreddit text. It lives in the user's own copy; the repo keeps the drafts and placeholders.
+
+- [ ] **Step 1: Write the failing test** `test_reddit_drafts_are_honest` in `test-launch.sh`. It checks the fenced blocks in `reddit-post.md` §3–4:
+  - every body block, meaning every block that is not under a **Title** label, discloses authorship ("I built", "I'm the author", "I'm the developer" or "Author here");
+  - every body block mentions "Claude Code";
+  - no block, titles included, contains a hype word from a short list (`revolutionary`, `game-changer`, `insane`, `blazing`, `🚀`);
+  - `<REPO_URL>` is still a literal placeholder, and `hygiene.sh docs/launch` exits 0.
+- [ ] **Step 2: Run** `bash scripts/launch/test-launch.sh`. Expect FAIL until the test's helper (extract the fenced blocks from a section) exists. Then implement it with `awk`, as in L5's counter.
+- [ ] **Step 3: Run.** Expect PASS against the current drafts.
+- [ ] **Step 4: Commit:** `test(launch): Reddit drafts disclose authorship and the AI-assisted build`.
+- [ ] **Step 5 (after the gate, the Reddit owner):**
+  - Fill in the `<N_…>` numbers from the Task 42 reports, with their labels.
+  - Resolve each [IF L6] line from the claim audit.
+  - Recheck the rivals' READMEs for the r/macapps comparison.
+  - Re-run the test.
+- [ ] **Step 6 (user only):**
+  - Re-read each subreddit's live rules page (`reddit-post.md` §1) and send the r/LocalLLaMA modmail.
+  - Rewrite each draft in your own words, then post in the order of `reddit-post.md` §5, checking §6 before each post.
+- [ ] **Step 7: Commit:** `docs(launch): Reddit numbers and claims filled from the reports`. The final posted text is not committed.
+
+---
+
+### Task L5c: The launch-day traction plan
+
+The plan is done (`docs/launch/traction.md`). It runs on launch day.
+
+**Files:**
+- Modify:
+  - `scripts/launch/test-launch.sh`: one new test
+  - `docs/launch/traction.md`: the model licenses in §3, from `THIRD_PARTY.md`
+
+**Interfaces:**
+- Consumes:
+  - the X post (L5) and the Reddit posts (L5b);
+  - `THIRD_PARTY.md` (L1), for the license reply;
+  - the Task 42 reports, for the speed reply.
+- Produces: `~/WingsuitLaunch/traction.csv`, outside the repo. It holds the counters at T−1, +1 h, +6 h, +24 h, +72 h and +7 d.
+
+- [ ] **Step 1: Write the failing test** `test_traction_commands_read_only`: every `gh` command in `traction.md` is `gh api` with no `-X`, `--method`, `-f`, `-F` or `--input`. That is, the counters are only ever read.
+- [ ] **Step 2: Run.** Expect FAIL until the test exists and parses the table's code spans. Implement it.
+- [ ] **Step 3: Run.** Expect PASS.
+- [ ] **Step 4: Commit:** `test(launch): traction counters are read-only`.
+- [ ] **Step 5 (after L1):** fill in the license reply (§3) from `THIRD_PARTY.md`, and confirm what `./install.sh` downloads for the "is it really local" reply. Commit: `docs(launch): traction replies filled from THIRD_PARTY`.
+- [ ] **Step 6 (launch day, user):** run §1's sequence. The traction owner drafts replies and records the counters (read-only `gh api`). The user posts every reply in their own words.
+- [ ] **Step 7 (T+7 d):** the traction owner summarises the counters per channel for the user. Nothing is committed: the CSV stays outside the repo.
+
+---
+
 ## The gate before L6
+
+**L6 and every post wait until everything is confirmed working:** all reviews are clean, and `make e2e` and `make eval` pass. Until every box below is checked, nothing is filmed and nothing is posted on X, Reddit or anywhere else.
 
 Every box is checked by the controller and confirmed by the user before any take:
 
 - [ ] Every task in `docs/superpowers/plans/2026-12-15-wingsuit.md` is done, and the final whole-branch review is clean.
+- [ ] Every review is clean: the whole-branch review, and the reviews of each L task's code (L1, L3, L4, L5, L5b, L5c).
+- [ ] `make e2e` passes, and `make eval` passes with the M2 exit goals met. Both results are committed.
 - [ ] Task 40 (`make e2e`), Task 41 B (install), Task 42 (milestone reports) and Task 43 B (permissions) are done with the user present, and their results are committed.
 - [ ] L1 steps 1–10 are done: the scans are clean, and the fresh-clone install in `Demo` is all green.
 - [ ] **The user has made the repo public**, and `<REPO_URL>` is known.
@@ -288,6 +365,19 @@ Every box is checked by the controller and confirmed by the user before any take
 - [ ] L4: the music is chosen, and its license proof is saved.
 - [ ] Every request in shots 1–8 passes `wingsuit do --dry-run` with the right top pick, 3 times in a row.
 - [ ] The user is at the Mac for the whole shoot.
+
+### Owners after the gate (subagents)
+
+Once the gate is passed, the controller dispatches one subagent per lane. Each drafts and checks. **None of them posts, signs in, or sends anything**; the user does all of that.
+
+| Owner | Lane | Inputs | Hands to the user |
+|---|---|---|---|
+| **Video subagent** | L6 (the shoot, the edit, the export), the hook check (`hooks.md` §3), and the Higgsfield fallback only under its trigger | `storyboard.md`, `hooks.md`, `screen-studio.md`, `shoot-script.md`, `music.md` | The 30 s MP4, the README GIF, the B1 clip, `shoot-log.md` |
+| **X subagent** | L5 steps 6–8 (the claim audit, the alt text, the final drafts) | `x-post.md`, `shoot-log.md` | The chosen post and thread, counted by `count-post.py` |
+| **Reddit subagent** | L5b steps 5–7 | `reddit-post.md`, `shoot-log.md`, the Task 42 reports | Per-subreddit fact-checked outlines that the user rewrites; the posting order |
+| **Traction subagent** | L5c steps 5–7 | `traction.md`, the posts' links once the user has posted | Draft replies on request; the counter log; the T+7 d summary |
+
+The video subagent runs first. The X and Reddit subagents start when `shoot-log.md` is final. The traction subagent starts at T−1.
 
 ---
 
@@ -341,7 +431,7 @@ At the gate, with the user present the whole time.
 
   If `ffprobe` is missing, use `mdls -name kMDItemDurationSeconds -name kMDItemPixelWidth -name kMDItemPixelHeight` and ask before installing anything.
 - [ ] **Step 10: Review with the user.** Watch the video twice, once with the sound off. Check:
-  - the hook lands by 1.875 s;
+  - the hook lands by 1.875 s (H1, `hooks.md`): the bar text and the ghost tag are readable on a phone-width preview (about 390 pt) with the sound off;
   - there is no personal data in any frame (step through at 0.5 s steps);
   - the music hits on the cuts.
 
