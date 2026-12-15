@@ -366,8 +366,15 @@ pub async fn run(ctx: &AgentCtx, win: &WindowInfo, steps: &[TeachStep]) -> Teach
         return TeachOutcome::Finished;
     }
     let mut inbox = ctx.inbox.lock().await;
-    // Anything sent before the lesson was shown does not answer it.
-    while inbox.try_recv().is_ok() {}
+    // Anything sent before the lesson was shown does not answer it, except "just do it" said
+    // while its steps were planned: then it acts on every step, and nothing is shown.
+    let mut just_do_it = false;
+    while let Ok(input) = inbox.try_recv() {
+        just_do_it |= input == AgentInput::JustDoIt;
+    }
+    if just_do_it {
+        return TeachOutcome::JustDoIt(0);
+    }
     let mut marks = Marks {
         ctx,
         steps: None,
@@ -404,7 +411,12 @@ pub async fn run(ctx: &AgentCtx, win: &WindowInfo, steps: &[TeachStep]) -> Teach
                 marks.circle(rect);
                 marks.note(rect, &step.note);
             }
-            None => marks.uncircle(),
+            // Not on screen (yet): this step's own words at once, on the window, never the
+            // last step's.
+            None => {
+                marks.uncircle();
+                marks.note(win.frame, &step.note);
+            }
         }
         loop {
             let poll = if said_look_for { SLOW_POLL } else { POLL };

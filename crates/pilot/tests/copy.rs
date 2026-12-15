@@ -193,3 +193,16 @@ fn many_agents_copy() {
     assert!(is_borrow(&borrow("Numbers")));
     assert!(!is_borrow("Which one?"));
 }
+
+#[test]
+fn teach_copy() {
+    assert_eq!(
+        cant_look("1Password"),
+        "I can't look at 1Password. It's on your Never look at list."
+    );
+    assert_eq!(teach_click("Export"), "Click Export");
+    assert_eq!(look_for("Export"), "Look for Export");
+    assert_eq!(NOTHING_TO_SHOW, "I can't find anything here to show you.");
+    assert_eq!(TEACH_DONE, "Done");
+    assert_eq!(no_window("Numbers"), "I can't find a Numbers window.");
+}

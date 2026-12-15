@@ -205,7 +205,7 @@ impl Pilot {
             shell: AtomicBool::new(true),
             llm,
             ocr,
-            teaching: Mutex::new(None),
+            lesson: Mutex::new(None),
         });
         let (internal_tx, internal_rx) = mpsc::unbounded_channel();
         let controller = Controller {
@@ -328,12 +328,21 @@ struct Shared {
     /// The current LLM router (`None`: no LLM paths).
     llm: Option<watch::Receiver<Arc<LlmRouter>>>,
     ocr: Option<Arc<dyn Ocr>>,
-    /// The window a lesson is shown in: the user's mouse-downs there go to it as `ShowMe`.
-    teaching: Mutex<Option<WindowRef>>,
+    /// The lesson being planned or shown, if any.
+    lesson: Mutex<Option<Lesson>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A lesson (teach mode), from the moment the turn decides to teach until it ends.
+struct Lesson {
+    /// The window it is shown in, once it is: the user's mouse-downs there go to it as
+    /// `ShowMe`. `None` while its steps are planned.
+    win: Option<WindowRef>,
+    /// Its turn's token: a new request from the user ends the lesson.
+    cancel: CancellationToken,
 }
 
 impl Shared {
@@ -1476,8 +1485,9 @@ impl Controller {
         if self.barged {
             self.resume(false);
         }
-        // "Just do it" while a lesson is up: the lesson acts on its own steps. With no lesson
-        // it means nothing to act on: it is never run as a command.
+        // "Just do it" while a lesson is up: the lesson acts on its own steps. While its steps
+        // are still planned, it waits in the lesson's inbox and the lesson acts on every step
+        // once they are. With no lesson it means nothing to act on: never run as a command.
         if is_just_do_it(&text) {
             if self.just_do_it(&text) {
                 self.to_agent(AGENT, AgentInput::JustDoIt);
@@ -1490,6 +1500,12 @@ impl Controller {
             return false;
         }
         let Some(u) = utterance else { return false };
+        // A new request from the user ends a lesson: its marks come down, then it runs. An
+        // agent's task never gets here: it queues behind the lesson.
+        if let Some(lesson) = lock(&self.shared.lesson).as_ref() {
+            lesson.cancel.cancel();
+            self.shared.new_request(&text);
+        }
         // A new request is a no to borrowing the screen.
         let borrowers = lock(&self.shared.borrowing).clone();
         for agent in borrowers {
@@ -1647,7 +1663,7 @@ impl Controller {
 
     /// "just do it" while a lesson is up.
     fn just_do_it(&self, text: &str) -> bool {
-        is_just_do_it(text) && lock(&self.shared.teaching).is_some()
+        is_just_do_it(text) && lock(&self.shared.lesson).is_some()
     }
 
     /// The user's own mouse and keys. They end the dictation an edit could change; a click
@@ -1671,7 +1687,8 @@ impl Controller {
                 self.addressed(&agent);
             }
         }
-        if kind == ActivityKind::MouseDown && *lock(&self.shared.teaching) == Some(win) {
+        let lesson = lock(&self.shared.lesson).as_ref().and_then(|l| l.win);
+        if kind == ActivityKind::MouseDown && lesson == Some(win) {
             self.to_agent(AGENT, AgentInput::ShowMe { x, y });
             return;
         }
@@ -2305,6 +2322,15 @@ impl Turn {
     /// Teach mode: the steps are drawn in the window the question is about and the user does
     /// them. Nothing acts until "just do it"; the steps left then run as ordinary steps.
     async fn teach(&self, windows: &[WindowInfo], q: &QuickAnswers) {
+        *lock(&self.shared.lesson) = Some(Lesson {
+            win: None,
+            cancel: self.cancel().clone(),
+        });
+        self.lesson(windows, q).await;
+        *lock(&self.shared.lesson) = None;
+    }
+
+    async fn lesson(&self, windows: &[WindowInfo], q: &QuickAnswers) {
         let spec = as_command(&self.text);
         // Only ever the window the question is about: a lesson drawn over another app would
         // act there on "just do it".
@@ -2374,16 +2400,20 @@ impl Turn {
             failed(StepOutcome::Failed(text));
             return;
         }
-        *lock(&self.shared.teaching) = Some(win.win);
+        if let Some(lesson) = lock(&self.shared.lesson).as_mut() {
+            lesson.win = Some(win.win);
+        }
         let out = teach::run(&self.ctx, &win, &steps).await;
-        *lock(&self.shared.teaching) = None;
         match out {
             TeachOutcome::Finished => {
                 self.shared.set_line(&line, StepStatus::Done, None, None);
                 self.ui.set_line(None);
                 self.finish(None);
             }
-            TeachOutcome::Cancelled => self.ui.set_line(None),
+            TeachOutcome::Cancelled => {
+                self.shared.set_line(&line, StepStatus::Failed, None, None);
+                self.ui.set_line(None);
+            }
             TeachOutcome::Blocked(text) => failed(StepOutcome::Blocked(text)),
             TeachOutcome::JustDoIt(i) => {
                 self.shared.set_line(&line, StepStatus::Done, None, None);
