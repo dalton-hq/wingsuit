@@ -1,0 +1,22 @@
+[package]
+name = "wingsuit-decide"
+description = "Client and question bundles for /v1/systemone decision models"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+wingsuit-proto.workspace = true
+wingsuit-trace.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+async-trait.workspace = true
+thiserror.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+wiremock.workspace = true

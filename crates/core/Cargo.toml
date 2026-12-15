@@ -1,0 +1,30 @@
+[package]
+name = "wingsuit-core"
+description = "Core server: config, shell socket, sidecars, bench and evals"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+wingsuit-proto.workspace = true
+wingsuit-trace.workspace = true
+wingsuit-ears.workspace = true
+wingsuit-eyes.workspace = true
+wingsuit-decide.workspace = true
+wingsuit-llm.workspace = true
+wingsuit-hands.workspace = true
+wingsuit-pilot.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+rusqlite.workspace = true
+hound.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

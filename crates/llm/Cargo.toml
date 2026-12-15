@@ -1,0 +1,23 @@
+[package]
+name = "wingsuit-llm"
+description = "Anthropic Messages API and Ollama clients with a local-only network policy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+wingsuit-proto.workspace = true
+wingsuit-trace.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+futures.workspace = true
+async-trait.workspace = true
+thiserror.workspace = true
+url.workspace = true
+bytes.workspace = true
+
+[dev-dependencies]
+wiremock.workspace = true

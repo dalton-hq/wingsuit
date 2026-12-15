@@ -1,0 +1,62 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/proto",
+    "crates/trace",
+    "crates/ears",
+    "crates/eyes",
+    "crates/decide",
+    "crates/llm",
+    "crates/hands",
+    "crates/pilot",
+    "crates/core",
+    "crates/cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.100"
+
+[workspace.dependencies]
+# internal
+wingsuit-proto = { path = "crates/proto" }
+wingsuit-trace = { path = "crates/trace" }
+wingsuit-ears = { path = "crates/ears" }
+wingsuit-eyes = { path = "crates/eyes" }
+wingsuit-decide = { path = "crates/decide" }
+wingsuit-llm = { path = "crates/llm" }
+wingsuit-hands = { path = "crates/hands" }
+wingsuit-pilot = { path = "crates/pilot" }
+wingsuit-core = { path = "crates/core" }
+
+# external (all permissive; checked by `cargo deny check licenses`)
+anyhow = "1.0.105"
+async-trait = "0.1.92"
+bytes = "1.12.2"
+clap = { version = "4.6.10", features = ["derive"] }
+futures = "0.3.34"
+hound = "3.5.1"
+libc = "0.2.191"
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "tracing", "load-dynamic", "api-31"] }
+png = "0.18.1"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+rustfft = "6.4.1"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+strsim = "0.11.1"
+tempfile = "3.27.0"
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["full"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
+toml = "1.2.3"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+url = "2.5.9"
+wiremock = "0.6.5"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4

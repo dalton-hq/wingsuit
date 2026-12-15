@@ -1,0 +1,17 @@
+[package]
+name = "wingsuit-trace"
+description = "Latency spans, SQLite trace store and p50/p95 reports"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+wingsuit-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rusqlite.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

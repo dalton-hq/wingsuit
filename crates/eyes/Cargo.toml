@@ -1,0 +1,18 @@
+[package]
+name = "wingsuit-eyes"
+description = "Screen to a short numbered list, diffs and blackout"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+wingsuit-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+strsim.workspace = true
+png.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+
