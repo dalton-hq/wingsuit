@@ -265,8 +265,8 @@ struct Forced {
 enum Aim {
     /// An element of the window, found again by (role, label, path).
     Element(Selector),
-    /// A point in global screen points.
-    Point(f64, f64),
+    /// A point in global screen points, with the OCR text under it when there is any.
+    Point(f64, f64, Option<String>),
 }
 
 /// What an attempt did, filled in as it goes.
@@ -612,6 +612,12 @@ async fn attempt(
             intent.dictation.is_some() || compose,
             &t,
         );
+        // A point only pixels located, with no text under it: nothing says it is safe.
+        let class = if target.unread {
+            ActionClass::Risky
+        } else {
+            class
+        };
         // A replay has no model to score its risk: what the step was when it was recorded is
         // its floor.
         let class = skill.map_or(class, |sk| replay_class(class, sk));
@@ -938,10 +944,12 @@ enum Seen {
         ocr: WindowSnapshot,
         list: CandidateList,
     },
-    /// A point only the Deep role could find, in global screen points.
+    /// A point only the Deep role could find, in global screen points. `under` is the OCR text
+    /// under it, when there is any: what the point is, for the commit rules.
     Point {
         snap: WindowSnapshot,
         label: String,
+        under: Option<String>,
         x: f64,
         y: f64,
     },
@@ -962,6 +970,9 @@ struct Target {
     point: Option<(f64, f64)>,
     /// A password field ([`verify::is_secure`]).
     secure: bool,
+    /// A point only pixels located, with no text under it: nothing says what it is, so it is
+    /// Risky and always counts down.
+    unread: bool,
 }
 
 impl Target {
@@ -975,6 +986,7 @@ impl Target {
             path: Some(el.path.clone()),
             point: None,
             secure: verify::is_secure(el),
+            unread: false,
         }
     }
 
@@ -989,6 +1001,22 @@ impl Target {
             path: None,
             point: Some(frame.center()),
             secure: false,
+            unread: false,
+        }
+    }
+
+    /// A point only pixels located (a Holo or Claude point): labelled by the OCR text under it
+    /// when there is any, else by the user's words and `unread`.
+    fn point(x: f64, y: f64, under: Option<&str>, said: &str) -> Self {
+        let at = Rect {
+            x,
+            y,
+            w: 0.0,
+            h: 0.0,
+        };
+        Self {
+            unread: under.is_none(),
+            ..Self::pixels(1, under.unwrap_or(said), POINT_ROLE, at)
         }
     }
 
@@ -1019,7 +1047,9 @@ impl Seen {
                 list.items.iter().map(|c| c.line.clone()).collect()
             }
             Seen::Apps(apps) => apps.iter().map(|(n, a)| app_line(*n, a)).collect(),
-            Seen::Point { label, .. } => vec![point_line(label)],
+            Seen::Point { label, under, .. } => {
+                vec![point_line(under.as_deref().unwrap_or(label))]
+            }
         }
     }
 
@@ -1031,7 +1061,10 @@ impl Seen {
                 .iter()
                 .map(|(n, a)| (n.to_string(), app_line(*n, a)))
                 .collect(),
-            Seen::Point { label, .. } => BTreeMap::from([("1".to_string(), point_line(label))]),
+            Seen::Point { label, under, .. } => BTreeMap::from([(
+                "1".to_string(),
+                point_line(under.as_deref().unwrap_or(label)),
+            )]),
         }
     }
 
@@ -1058,15 +1091,9 @@ impl Seen {
                 let el = ocr.elements.iter().find(|e| e.idx == c.element_idx)?;
                 Some(Target::pixels(n, &el.label, &el.role, el.frame))
             }
-            Seen::Point { label, x, y, .. } => (n == 1).then(|| {
-                let at = Rect {
-                    x: *x,
-                    y: *y,
-                    w: 0.0,
-                    h: 0.0,
-                };
-                Target::pixels(1, label, POINT_ROLE, at)
-            }),
+            Seen::Point {
+                label, under, x, y, ..
+            } => (n == 1).then(|| Target::point(*x, *y, under.as_deref(), label)),
             Seen::Apps(apps) => apps.iter().find(|(m, _)| *m == n).map(|(_, a)| Target {
                 n,
                 label: a.clone(),
@@ -1076,6 +1103,7 @@ impl Seen {
                 path: None,
                 point: None,
                 secure: false,
+                unread: false,
             }),
         }
     }
@@ -2102,17 +2130,19 @@ async fn vision_fallback(
         return Ok(None);
     };
     let frame = snap.info.frame;
+    let mut read = Vec::new();
     if let Some(ocr) = ctx.ocr.clone() {
         let boxes = tokio::select! {
             biased;
             () = ctx.cancel.cancelled() => return Err(cancelled(ctx, &[])),
             b = ocr.recognize(&png, frame) => b,
         };
-        if let Ok(boxes) = boxes
-            && let Some(seen) = ocr_seen(ctx, snap, &boxes, intent)
-        {
-            trace_vision(ctx, intent, "ocr");
-            return Ok(Some(seen));
+        if let Ok(boxes) = boxes {
+            if let Some(seen) = ocr_seen(ctx, snap, &boxes, intent) {
+                trace_vision(ctx, intent, "ocr");
+                return Ok(Some(seen));
+            }
+            read = boxes;
         }
     }
     let Some(llm) = ctx.llm.clone() else {
@@ -2128,10 +2158,34 @@ async fn vision_fallback(
         Seen::Point {
             snap: snap.clone(),
             label: intent.text.trim().to_string(),
+            under: text_at(&read, x, y),
             x,
             y,
         }
     }))
+}
+
+/// The OCR text under a point: the smallest box that holds it.
+fn text_at(boxes: &[wingsuit_proto::messages::TextBox], x: f64, y: f64) -> Option<String> {
+    boxes
+        .iter()
+        .filter(|b| b.frame.contains(x, y) && !b.text.trim().is_empty())
+        .min_by(|a, b| a.frame.area().total_cmp(&b.frame.area()))
+        .map(|b| b.text.trim().to_string())
+}
+
+/// The OCR text under a point of `win`, read from `png` (the window as deep think saw it).
+/// `None` without OCR or a screenshot, or when it reads nothing there.
+async fn read_under(
+    ctx: &AgentCtx,
+    png: Option<&[u8]>,
+    frame: Rect,
+    x: f64,
+    y: f64,
+) -> Option<String> {
+    let (ocr, png) = (ctx.ocr.clone()?, png?);
+    let boxes = ocr.recognize(png, frame).await.ok()?;
+    text_at(&boxes, x, y)
 }
 
 fn trace_vision(ctx: &AgentCtx, intent: &Intent, via: &str) {
@@ -2225,14 +2279,8 @@ fn forced_target(seen: &Seen, intent: &Intent, f: &Forced) -> Option<Target> {
                 .map_or(0, |c| c.n);
             Some(Target::element(n, snap.info.win, el))
         }
-        Aim::Point(x, y) => {
-            let at = Rect {
-                x: *x,
-                y: *y,
-                w: 0.0,
-                h: 0.0,
-            };
-            Some(Target::pixels(1, intent.text.trim(), POINT_ROLE, at))
+        Aim::Point(x, y, under) => {
+            Some(Target::point(*x, *y, under.as_deref(), intent.text.trim()))
         }
     }
 }
@@ -2260,17 +2308,19 @@ async fn deep_think(
         "{} \"{label}\" did not do it: the window did not change as it should.",
         action_verb(action)
     );
-    let answer = tokio::select! {
+    let (answer, png) = tokio::select! {
         biased;
         () = ctx.cancel.cancelled() => return None,
         a = async {
             let png = verify::capture(ctx, win).await;
-            fallback::deep_on_stuck(
-                ctx, &llm, before.info.frame, &intent.text, &tried, &lines, png,
+            let answer = fallback::deep_on_stuck(
+                ctx, &llm, before.info.frame, &intent.text, &tried, &lines, png.clone(),
             )
-            .await
-        } => a?,
+            .await;
+            (answer, png)
+        } => a,
     };
+    let answer = answer?;
     ctx.tracer.mark(
         DEEP_THINK,
         Some(intent.utterance),
@@ -2286,7 +2336,16 @@ async fn deep_think(
         DeepAnswer::Point(x, y) => {
             let again = frame.is_some_and(|f| f.contains(x, y));
             let clicks = matches!(action, ActionKind::Click | ActionKind::Select);
-            (clicks && !again).then_some(Aim::Point(x, y))?
+            if !clicks || again {
+                return None;
+            }
+            // What is under the point says what clicking it does.
+            let under = tokio::select! {
+                biased;
+                () = ctx.cancel.cancelled() => return None,
+                t = read_under(ctx, png.as_deref(), before.info.frame, x, y) => t,
+            };
+            Aim::Point(x, y, under)
         }
     };
     Some(Forced { action, aim })
