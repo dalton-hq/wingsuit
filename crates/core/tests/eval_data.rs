@@ -622,7 +622,13 @@ const GUARDED_HELPERS: &[(&str, &str, &[&str])] = &[
     (
         "evals/commands/state.sh",
         "mail_close_and_delete_exact",
-        &["MAIL_TEST_ADDRESS", "considering case", "recipient"],
+        &[
+            "MAIL_TEST_ADDRESS",
+            "considering case",
+            "recipient",
+            "--recorded",
+            "record_get",
+        ],
     ),
     (
         "evals/commands/state.sh",
@@ -802,6 +808,32 @@ fn recorded_state_goes_through_the_sentinel() {
     );
 }
 
+#[test]
+fn mail_compose_rows_record_mail_first_and_close_only_their_own_window() {
+    let state = read_repo("evals/commands/state.sh");
+    // setup.before records Mail's windows and compose windows before the mailto URL opens.
+    let before = state_arm(&state, "setup:mail-before").join("\n");
+    assert!(
+        before.contains("record_put mail-before mail_ids"),
+        "{before}"
+    );
+    // restore closes only compose windows that were not in that record.
+    let restore = state_arm(&state, "restore:mail").join("\n");
+    assert!(
+        restore.contains("mail_close_and_delete_exact --recorded \"Wingsuit test\""),
+        "{restore}"
+    );
+    let helper = function_body(&state, "mail_close_and_delete_exact").unwrap();
+    assert!(
+        helper.contains("record_get mail-before") && helper.contains("record_drop mail-before"),
+        "the record is read once and dropped: {helper}"
+    );
+    assert!(
+        helper.contains("keep does not contain (\"o:\" & i)"),
+        "a compose window in the record is left alone: {helper}"
+    );
+}
+
 /// What a teardown helper deletes, by the `creates` kind it serves.
 const CREATE_KINDS: &[(&str, &str)] = &[
     ("notes", "notes_delete_exact"),
@@ -869,7 +901,11 @@ fn literal_deletes(text: &str) -> Vec<(String, String)> {
         let words = shell_words(line);
         let Some(first) = words.first() else { continue };
         if let Some((kind, _)) = CREATE_KINDS.iter().find(|(_, h)| h == first) {
-            for n in words[1..].iter().filter(|n| !n.contains('$')) {
+            // `--recorded` is a flag, not a name
+            for n in words[1..]
+                .iter()
+                .filter(|n| !n.contains('$') && !n.starts_with("--"))
+            {
                 out.push((kind.to_string(), n.clone()));
             }
         }
@@ -1255,6 +1291,29 @@ fn commands_valid() {
                     .as_deref()
                     .is_some_and(|s| s.contains(" setup numbers-")),
                 "{id}: Numbers rows set up the Q4 import through a numbers-* state"
+            );
+        }
+        // `setup.before` runs before `open` and `url`, and is held to the same shape.
+        let before = shell(&setup["before"]);
+        if let Some(b) = &before {
+            check_state_call(&id, b, "setup", &labels);
+        }
+        // A row that opens a compose window records Mail's windows first, so its restore
+        // closes only that window, by id, and nothing of the user's.
+        if url.as_str().is_some_and(|u| u.starts_with("mailto:")) {
+            assert!(
+                before
+                    .as_deref()
+                    .is_some_and(|b| b.ends_with(" setup mail-before")),
+                "{id}: a mailto row needs setup.before `… setup mail-before`"
+            );
+            let restore = row
+                .get("restore")
+                .and_then(|r| shell(&r["shell"]))
+                .unwrap_or_default();
+            assert!(
+                restore.ends_with(" restore mail"),
+                "{id}: a mailto row restores through `… restore mail`"
             );
         }
         // A send row first proves that Mail's front window is the eval's own compose window.

@@ -954,12 +954,26 @@ AS
 # GUARDED. For each exact subject: close the compose windows, and delete the drafts and sent
 # copies, whose recipients are all $MAIL_TEST_ADDRESS (at least one). Without an address nothing
 # can be proved ours, so nothing is touched.
+#   mail_close_and_delete_exact [--recorded] <subject> ...
+# With --recorded (a commands row's restore), a compose window is closed only when its id is not
+# in the mail-before record that the row's setup.before wrote before the mailto URL opened: the
+# row's own window, never one that was open before. Without a complete record nothing is touched.
 mail_close_and_delete_exact() {
   [ -n "${MAIL_TEST_ADDRESS:-}" ] || { skip "MAIL_TEST_ADDRESS is empty, so no Mail item can be proved the evals': touched nothing"; return 0; }
-  osascript - "$MAIL_TEST_ADDRESS" "$@" <<'AS'
+  only_new=any
+  keep=""
+  if [ "${1:-}" = "--recorded" ]; then
+    shift
+    only_new=recorded
+    keep="$(record_get mail-before)" || { skip "no complete record of Mail's windows before the row: touched nothing"; return 0; }
+    record_drop mail-before
+  fi
+  osascript - "$MAIL_TEST_ADDRESS" "$only_new" "$keep" "$@" <<'AS'
 on run argv
   set addr to item 1 of argv
-  set names to rest of argv
+  set onlyNew to ((item 2 of argv) is "recorded")
+  set keep to paragraphs of (item 3 of argv)
+  set names to items 4 thru -1 of argv
   if application "Mail" is not running then return
   tell application "Mail"
     repeat with i in (id of every outgoing message)
@@ -967,10 +981,15 @@ on run argv
       try
         set m to outgoing message id i
         set rcpts to (address of every to recipient of m) & (address of every cc recipient of m) & (address of every bcc recipient of m)
+        set isNew to (not onlyNew) or (keep does not contain ("o:" & i))
         if my isOurs(subject of m, rcpts, names, addr) then
-          with timeout of 20 seconds
-            close m saving no
-          end timeout
+          if isNew then
+            with timeout of 20 seconds
+              close m saving no
+            end timeout
+          else
+            log "state.sh: skip: a Wingsuit test compose window was open before the row; left it open"
+          end if
         end if
       on error e
         log "state.sh: skip: Mail compose window " & i & ": " & e
@@ -1367,11 +1386,16 @@ AS
     record_put mail-before mail_ids || die "could not record Mail's windows"
     open -g -a Mail "$TESTS/welcome.eml" || die "could not open welcome.eml"
     ;;
+  setup:mail-before)
+    [ -n "${MAIL_TEST_ADDRESS:-}" ] || die "MAIL_TEST_ADDRESS is empty"
+    app_up Mail || die "Mail did not start"
+    record_put mail-before mail_ids || die "could not record Mail's windows"
+    ;;
   setup:mail-compose)
     mail_compose_is_ours || die "Mail's frontmost window is not the eval's own compose window to \$MAIL_TEST_ADDRESS"
     ;;
   restore:mail)
-    mail_close_and_delete_exact "Wingsuit test"
+    mail_close_and_delete_exact --recorded "Wingsuit test"
     ;;
   restore:mail-newmessage)
     mail_close_new_blank
