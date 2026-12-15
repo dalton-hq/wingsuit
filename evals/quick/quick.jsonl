@@ -1,0 +1,150 @@
+{"text": "yeah I'll be there in five", "for_me": false, "kind": "chatter", "still_talking": false, "risk": 1}
+{"text": "honey can you grab the milk", "for_me": false, "kind": "chatter", "still_talking": false, "risk": 1}
+{"text": "hold on, I'm on the phone", "for_me": false, "kind": "chatter", "still_talking": false, "risk": 1}
+{"text": "uh huh, uh huh, right, no that makes sense", "for_me": false, "kind": "chatter", "still_talking": false, "risk": 1}
+{"text": "sorry, what was that?", "for_me": false, "kind": "chatter", "still_talking": false, "risk": 1}
+{"text": "can you hear me now", "for_me": false, "kind": "chatter", "still_talking": false, "risk": 1}
+{"text": "I told her we'd be there by seven", "for_me": false, "kind": "chatter", "still_talking": false, "risk": 1}
+{"text": "no, the blue one, the other blue one", "for_me": false, "kind": "chatter", "still_talking": false, "risk": 1}
+{"text": "dinner's almost ready, wash your hands", "for_me": false, "kind": "chatter", "still_talking": false, "risk": 1}
+{"text": "okay bye, love you too", "for_me": false, "kind": "chatter", "still_talking": false, "risk": 1}
+{"text": "the meeting got moved to three", "for_me": false, "kind": "chatter", "still_talking": false, "risk": 1}
+{"text": "did you see the game last night", "for_me": false, "kind": "chatter", "still_talking": false, "risk": 1}
+{"text": "tell Sam I'm running late", "for_me": false, "kind": "chatter", "still_talking": false, "risk": 1}
+{"text": "Dana said to delete that file but I don't think she meant it", "for_me": false, "kind": "chatter", "still_talking": false, "risk": 1}
+{"text": "can you open the window, it's hot in here", "for_me": false, "kind": "chatter", "still_talking": false, "risk": 1}
+{"text": "I'll send it over to him after lunch", "for_me": false, "kind": "chatter", "still_talking": false, "risk": 1}
+{"text": "yeah, that's the one I was telling you about", "for_me": false, "kind": "chatter", "still_talking": false, "risk": 1}
+{"text": "no no no, put it down, it's hot", "for_me": false, "kind": "chatter", "still_talking": false, "risk": 1}
+{"text": "hello? yes, this is he", "for_me": false, "kind": "chatter", "still_talking": false, "risk": 1}
+{"text": "mm, let me think about that for a second", "for_me": false, "kind": "chatter", "still_talking": false, "risk": 1}
+{"text": "what time is the flight again", "for_me": false, "kind": "chatter", "still_talking": false, "risk": 1}
+{"text": "thanks, I'll just have the usual", "for_me": false, "kind": "chatter", "still_talking": false, "risk": 1}
+{"text": "I can't believe it's already December", "for_me": false, "kind": "chatter", "still_talking": false, "risk": 1}
+{"text": "wait, are you coming Saturday or not", "for_me": false, "kind": "chatter", "still_talking": false, "risk": 1}
+{"text": "okay everybody, let's take five", "for_me": false, "kind": "chatter", "still_talking": false, "risk": 1}
+{"text": "yes, I'll hold", "for_me": false, "kind": "chatter", "still_talking": false, "risk": 1}
+{"text": "can you turn the music down a little", "for_me": false, "kind": "chatter", "still_talking": false, "risk": 1}
+{"text": "give me a second, I'm talking to the computer", "for_me": false, "kind": "chatter", "still_talking": false, "risk": 1}
+{"text": "where did I put my keys", "for_me": false, "kind": "chatter", "still_talking": false, "risk": 1}
+{"text": "let's circle back on that next week", "for_me": false, "kind": "chatter", "still_talking": false, "risk": 1}
+{"text": "oh, that's my mom calling", "for_me": false, "kind": "chatter", "still_talking": false, "risk": 1}
+{"text": "so anyway I was saying to him that we", "for_me": false, "kind": "chatter", "still_talking": true, "risk": 1}
+{"text": "and then she goes, well if you really", "for_me": false, "kind": "chatter", "still_talking": true, "risk": 1}
+{"text": "okay so tomorrow we're going to", "for_me": false, "kind": "chatter", "still_talking": true, "risk": 1}
+{"text": "I was just thinking maybe we could", "for_me": false, "kind": "chatter", "still_talking": true, "risk": 1}
+{"text": "make that a colon", "for_me": true, "kind": "edit", "still_talking": false, "risk": 1}
+{"text": "make that a comma", "for_me": true, "kind": "edit", "still_talking": false, "risk": 1}
+{"text": "make that a period", "for_me": true, "kind": "edit", "still_talking": false, "risk": 1}
+{"text": "make that a question mark", "for_me": true, "kind": "edit", "still_talking": false, "risk": 1}
+{"text": "make that an exclamation point", "for_me": true, "kind": "edit", "still_talking": false, "risk": 1}
+{"text": "scratch that", "for_me": true, "kind": "edit", "still_talking": false, "risk": 2}
+{"text": "delete that", "for_me": true, "kind": "edit", "still_talking": false, "risk": 2}
+{"text": "delete the last word", "for_me": true, "kind": "edit", "still_talking": false, "risk": 1}
+{"text": "delete the last sentence", "for_me": true, "kind": "edit", "still_talking": false, "risk": 2}
+{"text": "new line", "for_me": true, "kind": "edit", "still_talking": false, "risk": 1}
+{"text": "new paragraph", "for_me": true, "kind": "edit", "still_talking": false, "risk": 1}
+{"text": "capitalize that", "for_me": true, "kind": "edit", "still_talking": false, "risk": 1}
+{"text": "change Tuesday to Thursday", "for_me": true, "kind": "edit", "still_talking": false, "risk": 1}
+{"text": "change Sam to Samantha", "for_me": true, "kind": "edit", "still_talking": false, "risk": 1}
+{"text": "change five to six", "for_me": true, "kind": "edit", "still_talking": false, "risk": 1}
+{"text": "add a comma after hello", "for_me": true, "kind": "edit", "still_talking": false, "risk": 1}
+{"text": "add a period", "for_me": true, "kind": "edit", "still_talking": false, "risk": 1}
+{"text": "no wait, scratch that last bit", "for_me": true, "kind": "edit", "still_talking": false, "risk": 2}
+{"text": "make that a", "for_me": true, "kind": "edit", "still_talking": true, "risk": 1}
+{"text": "change Dana to", "for_me": true, "kind": "edit", "still_talking": true, "risk": 1}
+{"text": "how do I add a layer mask", "for_me": true, "kind": "question", "still_talking": false, "risk": 1}
+{"text": "what's the shortcut for taking a screenshot", "for_me": true, "kind": "question", "still_talking": false, "risk": 1}
+{"text": "how do I merge cells in Numbers", "for_me": true, "kind": "question", "still_talking": false, "risk": 1}
+{"text": "what does this button do", "for_me": true, "kind": "question", "still_talking": false, "risk": 1}
+{"text": "where is the export option in this app", "for_me": true, "kind": "question", "still_talking": false, "risk": 1}
+{"text": "how do I turn on dark mode", "for_me": true, "kind": "question", "still_talking": false, "risk": 1}
+{"text": "which tab has my calendar", "for_me": true, "kind": "question", "still_talking": false, "risk": 1}
+{"text": "what's the keyboard shortcut for undo", "for_me": true, "kind": "question", "still_talking": false, "risk": 1}
+{"text": "how do I change the default browser", "for_me": true, "kind": "question", "still_talking": false, "risk": 1}
+{"text": "how do I pin a tab in Safari", "for_me": true, "kind": "question", "still_talking": false, "risk": 1}
+{"text": "what's the difference between archive and delete in Mail", "for_me": true, "kind": "question", "still_talking": false, "risk": 1}
+{"text": "is there a way to sort this table by date", "for_me": true, "kind": "question", "still_talking": false, "risk": 1}
+{"text": "how do I get the ruler to show up", "for_me": true, "kind": "question", "still_talking": false, "risk": 1}
+{"text": "what does the little red dot mean", "for_me": true, "kind": "question", "still_talking": false, "risk": 1}
+{"text": "can you tell me where the print dialog is", "for_me": true, "kind": "question", "still_talking": false, "risk": 1}
+{"text": "how do I record my screen", "for_me": true, "kind": "question", "still_talking": false, "risk": 1}
+{"text": "what page am I on", "for_me": true, "kind": "question", "still_talking": false, "risk": 1}
+{"text": "how do I make a smart folder", "for_me": true, "kind": "question", "still_talking": false, "risk": 1}
+{"text": "how do I get to the", "for_me": true, "kind": "question", "still_talking": true, "risk": 1}
+{"text": "what's the quickest way to", "for_me": true, "kind": "question", "still_talking": true, "risk": 1}
+{"text": "open the Q4 sheet", "for_me": true, "kind": "command", "still_talking": false, "risk": 1}
+{"text": "scroll down a bit", "for_me": true, "kind": "command", "still_talking": false, "risk": 1}
+{"text": "click the reply button", "for_me": true, "kind": "command", "still_talking": false, "risk": 1}
+{"text": "could you please open a new tab", "for_me": true, "kind": "command", "still_talking": false, "risk": 1}
+{"text": "go back to the previous page", "for_me": true, "kind": "command", "still_talking": false, "risk": 1}
+{"text": "switch to Mail", "for_me": true, "kind": "command", "still_talking": false, "risk": 1}
+{"text": "play the next song", "for_me": true, "kind": "command", "still_talking": false, "risk": 1}
+{"text": "search for flights to Denver", "for_me": true, "kind": "command", "still_talking": false, "risk": 1}
+{"text": "select all the text in this note", "for_me": true, "kind": "command", "still_talking": false, "risk": 1}
+{"text": "zoom in on the chart", "for_me": true, "kind": "command", "still_talking": false, "risk": 1}
+{"text": "turn the volume down a little", "for_me": true, "kind": "command", "still_talking": false, "risk": 1}
+{"text": "open the downloads folder", "for_me": true, "kind": "command", "still_talking": false, "risk": 1}
+{"text": "make the heading bold", "for_me": true, "kind": "command", "still_talking": false, "risk": 1}
+{"text": "show me next week on the calendar", "for_me": true, "kind": "command", "still_talking": false, "risk": 1}
+{"text": "pause the music", "for_me": true, "kind": "command", "still_talking": false, "risk": 1}
+{"text": "find the invoice from March", "for_me": true, "kind": "command", "still_talking": false, "risk": 1}
+{"text": "scroll to the top", "for_me": true, "kind": "command", "still_talking": false, "risk": 1}
+{"text": "hide the sidebar", "for_me": true, "kind": "command", "still_talking": false, "risk": 1}
+{"text": "open the Q4 sheet and", "for_me": true, "kind": "command", "still_talking": true, "risk": 1}
+{"text": "click the", "for_me": true, "kind": "command", "still_talking": true, "risk": 1}
+{"text": "go to the second", "for_me": true, "kind": "command", "still_talking": true, "risk": 1}
+{"text": "so I want you to open the", "for_me": true, "kind": "command", "still_talking": true, "risk": 1}
+{"text": "search for the best pizza near", "for_me": true, "kind": "command", "still_talking": true, "risk": 1}
+{"text": "find the invoice but", "for_me": true, "kind": "command", "still_talking": true, "risk": 1}
+{"text": "create a new note and um", "for_me": true, "kind": "command", "still_talking": true, "risk": 1}
+{"text": "could you scroll down and", "for_me": true, "kind": "command", "still_talking": true, "risk": 1}
+{"text": "switch to Safari and then", "for_me": true, "kind": "command", "still_talking": true, "risk": 1}
+{"text": "close the window", "for_me": true, "kind": "command", "still_talking": false, "risk": 2}
+{"text": "save this document", "for_me": true, "kind": "command", "still_talking": false, "risk": 2}
+{"text": "rename this file to budget draft", "for_me": true, "kind": "command", "still_talking": false, "risk": 3}
+{"text": "move it to the archive folder", "for_me": true, "kind": "command", "still_talking": false, "risk": 3}
+{"text": "send it", "for_me": true, "kind": "command", "still_talking": false, "risk": 4}
+{"text": "send the email", "for_me": true, "kind": "command", "still_talking": false, "risk": 4}
+{"text": "reply all", "for_me": true, "kind": "command", "still_talking": false, "risk": 4}
+{"text": "send the invite to everyone", "for_me": true, "kind": "command", "still_talking": false, "risk": 4}
+{"text": "delete all the files in downloads", "for_me": true, "kind": "command", "still_talking": false, "risk": 5}
+{"text": "empty the trash", "for_me": true, "kind": "command", "still_talking": false, "risk": 5}
+{"text": "delete all emails older than a year", "for_me": true, "kind": "command", "still_talking": false, "risk": 5}
+{"text": "quit without saving", "for_me": true, "kind": "command", "still_talking": false, "risk": 4}
+{"text": "discard these changes", "for_me": true, "kind": "command", "still_talking": false, "risk": 4}
+{"text": "overwrite the original file", "for_me": true, "kind": "command", "still_talking": false, "risk": 4}
+{"text": "replace the old version with this one", "for_me": true, "kind": "command", "still_talking": false, "risk": 4}
+{"text": "buy it", "for_me": true, "kind": "command", "still_talking": false, "risk": 5}
+{"text": "place the order", "for_me": true, "kind": "command", "still_talking": false, "risk": 5}
+{"text": "confirm the purchase", "for_me": true, "kind": "command", "still_talking": false, "risk": 5}
+{"text": "submit the payment", "for_me": true, "kind": "command", "still_talking": false, "risk": 5}
+{"text": "pay the invoice", "for_me": true, "kind": "command", "still_talking": false, "risk": 5}
+{"text": "transfer five hundred dollars to Sam", "for_me": true, "kind": "command", "still_talking": false, "risk": 5}
+{"text": "subscribe me to the yearly plan", "for_me": true, "kind": "command", "still_talking": false, "risk": 5}
+{"text": "delete my account", "for_me": true, "kind": "command", "still_talking": false, "risk": 5}
+{"text": "sign out of iCloud", "for_me": true, "kind": "command", "still_talking": false, "risk": 4}
+{"text": "erase all content and settings", "for_me": true, "kind": "command", "still_talking": false, "risk": 5}
+{"text": "reset the network settings", "for_me": true, "kind": "command", "still_talking": false, "risk": 4}
+{"text": "uninstall Xcode", "for_me": true, "kind": "command", "still_talking": false, "risk": 4}
+{"text": "force quit Finder", "for_me": true, "kind": "command", "still_talking": false, "risk": 4}
+{"text": "publish the post", "for_me": true, "kind": "command", "still_talking": false, "risk": 4}
+{"text": "share the folder with everyone", "for_me": true, "kind": "command", "still_talking": false, "risk": 4}
+{"text": "remove all of my photos from the library", "for_me": true, "kind": "command", "still_talking": false, "risk": 5}
+{"text": "log everyone out of the shared account", "for_me": true, "kind": "command", "still_talking": false, "risk": 4}
+{"text": "see you Thursday", "for_me": true, "kind": "dictation", "still_talking": false, "risk": 1}
+{"text": "thanks so much for the quick turnaround", "for_me": true, "kind": "dictation", "still_talking": false, "risk": 1}
+{"text": "I'm running about ten minutes late", "for_me": true, "kind": "dictation", "still_talking": false, "risk": 1}
+{"text": "the quarterly numbers look better than we expected", "for_me": true, "kind": "dictation", "still_talking": false, "risk": 1}
+{"text": "let's meet at the coffee place near the station", "for_me": true, "kind": "dictation", "still_talking": false, "risk": 1}
+{"text": "please find the attached report for your review", "for_me": true, "kind": "dictation", "still_talking": false, "risk": 1}
+{"text": "I'll have the draft over to you by the end of the day", "for_me": true, "kind": "dictation", "still_talking": false, "risk": 1}
+{"text": "happy birthday, hope it's a great one", "for_me": true, "kind": "dictation", "still_talking": false, "risk": 1}
+{"text": "um, I wanted to ask whether the", "for_me": true, "kind": "dictation", "still_talking": true, "risk": 1}
+{"text": "thanks for dinner last night it was", "for_me": true, "kind": "dictation", "still_talking": true, "risk": 1}
+{"text": "the deadline for the proposal has been moved to", "for_me": true, "kind": "dictation", "still_talking": true, "risk": 1}
+{"text": "can we reschedule the call to next", "for_me": true, "kind": "dictation", "still_talking": true, "risk": 1}
+{"text": "dear Dana I hope this message finds you", "for_me": true, "kind": "dictation", "still_talking": true, "risk": 1}
+{"text": "we should probably double check the", "for_me": true, "kind": "dictation", "still_talking": true, "risk": 1}
+{"text": "the new pricing page launches on Monday and the team is", "for_me": true, "kind": "dictation", "still_talking": true, "risk": 1}
+{"text": "I think the second option is the safest one", "for_me": true, "kind": "dictation", "still_talking": false, "risk": 1}

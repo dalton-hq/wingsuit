@@ -1,0 +1,80 @@
+{"text": "Write to Dana that I'm late, and then send it", "spans": [{"label": "command", "text": "Write to Dana"}, {"label": "dictation", "text": "I'm late"}, {"label": "command", "text": "send it"}]}
+{"text": "reply to Dana that I'm in and send it, then update the Q4 totals", "spans": [{"label": "command", "text": "reply to Dana"}, {"label": "dictation", "text": "I'm in"}, {"label": "command", "text": "send it"}, {"label": "command", "text": "update the Q4 totals"}]}
+{"text": "open the Q4 sheet", "spans": [{"label": "command", "text": "open the Q4 sheet"}]}
+{"text": "click the blue button", "spans": [{"label": "command", "text": "click the blue button"}]}
+{"text": "scroll down", "spans": [{"label": "command", "text": "scroll down"}]}
+{"text": "search for flights to Denver", "spans": [{"label": "command", "text": "search for flights to Denver"}]}
+{"text": "play the next song", "spans": [{"label": "command", "text": "play the next song"}]}
+{"text": "close the window", "spans": [{"label": "command", "text": "close the window"}]}
+{"text": "send it", "spans": [{"label": "command", "text": "send it"}]}
+{"text": "switch to Safari", "spans": [{"label": "command", "text": "switch to Safari"}]}
+{"text": "find the invoice from March", "spans": [{"label": "command", "text": "find the invoice from March"}]}
+{"text": "open Mail and create a new message", "spans": [{"label": "command", "text": "open Mail"}, {"label": "command", "text": "create a new message"}]}
+{"text": "scroll down and click the second link", "spans": [{"label": "command", "text": "scroll down"}, {"label": "command", "text": "click the second link"}]}
+{"text": "save it and close the window", "spans": [{"label": "command", "text": "save it"}, {"label": "command", "text": "close the window"}]}
+{"text": "find the invoice from March then open it", "spans": [{"label": "command", "text": "find the invoice from March"}, {"label": "command", "text": "open it"}]}
+{"text": "copy the address, then switch to Maps and paste it", "spans": [{"label": "command", "text": "copy the address"}, {"label": "command", "text": "switch to Maps"}, {"label": "command", "text": "paste it"}]}
+{"text": "open the downloads folder, and then rename the first file", "spans": [{"label": "command", "text": "open the downloads folder"}, {"label": "command", "text": "rename the first file"}]}
+{"text": "go back and then search for something else", "spans": [{"label": "command", "text": "go back"}, {"label": "command", "text": "search for something else"}]}
+{"text": "select all; copy it", "spans": [{"label": "command", "text": "select all"}, {"label": "command", "text": "copy it"}]}
+{"text": "pause the music and turn the volume down", "spans": [{"label": "command", "text": "pause the music"}, {"label": "command", "text": "turn the volume down"}]}
+{"text": "open the calendar, then show me next week", "spans": [{"label": "command", "text": "open the calendar"}, {"label": "command", "text": "show me next week"}]}
+{"text": "create a new tab and search for the weather", "spans": [{"label": "command", "text": "create a new tab"}, {"label": "command", "text": "search for the weather"}]}
+{"text": "write to Sam saying the meeting moved to four", "spans": [{"label": "command", "text": "write to Sam"}, {"label": "dictation", "text": "the meeting moved to four"}]}
+{"text": "reply to Sam with the text sounds good see you there", "spans": [{"label": "command", "text": "reply to Sam"}, {"label": "dictation", "text": "sounds good see you there"}]}
+{"text": "write to Priya that the deck is ready", "spans": [{"label": "command", "text": "write to Priya"}, {"label": "dictation", "text": "the deck is ready"}]}
+{"text": "type the message thanks for the update", "spans": [{"label": "command", "text": "type"}, {"label": "dictation", "text": "thanks for the update"}]}
+{"text": "reply to Marcus that I'll call him back after lunch", "spans": [{"label": "command", "text": "reply to Marcus"}, {"label": "dictation", "text": "I'll call him back after lunch"}]}
+{"text": "write the text I'm on my way", "spans": [{"label": "command", "text": "write"}, {"label": "dictation", "text": "I'm on my way"}]}
+{"text": "set a reminder to say call the dentist", "spans": [{"label": "command", "text": "set a reminder"}, {"label": "dictation", "text": "call the dentist"}]}
+{"text": "write to the team that the office is closed on Friday", "spans": [{"label": "command", "text": "write to the team"}, {"label": "dictation", "text": "the office is closed on Friday"}]}
+{"text": "reply to Dana saying thanks, that works for me", "spans": [{"label": "command", "text": "reply to Dana"}, {"label": "dictation", "text": "thanks, that works for me"}]}
+{"text": "add a note saying pick up the dry cleaning", "spans": [{"label": "command", "text": "add a note"}, {"label": "dictation", "text": "pick up the dry cleaning"}]}
+{"text": "type that the report is attached", "spans": [{"label": "command", "text": "type"}, {"label": "dictation", "text": "the report is attached"}]}
+{"text": "fill in the subject line with the text Q4 planning", "spans": [{"label": "command", "text": "fill in the subject line"}, {"label": "dictation", "text": "Q4 planning"}]}
+{"text": "reply to Sam that I'm in, then send it", "spans": [{"label": "command", "text": "reply to Sam"}, {"label": "dictation", "text": "I'm in"}, {"label": "command", "text": "send it"}]}
+{"text": "write to Dana that dinner is at eight and send it", "spans": [{"label": "command", "text": "write to Dana"}, {"label": "dictation", "text": "dinner is at eight"}, {"label": "command", "text": "send it"}]}
+{"text": "write to Priya saying the files are ready and then save the draft", "spans": [{"label": "command", "text": "write to Priya"}, {"label": "dictation", "text": "the files are ready"}, {"label": "command", "text": "save the draft"}]}
+{"text": "reply to Marcus that the budget is approved, then close the window", "spans": [{"label": "command", "text": "reply to Marcus"}, {"label": "dictation", "text": "the budget is approved"}, {"label": "command", "text": "close the window"}]}
+{"text": "open Notes, then write the text buy oat milk, and then save it", "spans": [{"label": "command", "text": "open Notes"}, {"label": "command", "text": "write"}, {"label": "dictation", "text": "buy oat milk"}, {"label": "command", "text": "save it"}]}
+{"text": "reply to Dana that I'll be late, then open the calendar and move the call", "spans": [{"label": "command", "text": "reply to Dana"}, {"label": "dictation", "text": "I'll be late"}, {"label": "command", "text": "open the calendar"}, {"label": "command", "text": "move the call"}]}
+{"text": "write to Sam that the draft is done and send it, then update the Q4 totals", "spans": [{"label": "command", "text": "write to Sam"}, {"label": "dictation", "text": "the draft is done"}, {"label": "command", "text": "send it"}, {"label": "command", "text": "update the Q4 totals"}]}
+{"text": "add a note saying call the bank, then close the window", "spans": [{"label": "command", "text": "add a note"}, {"label": "dictation", "text": "call the bank"}, {"label": "command", "text": "close the window"}]}
+{"text": "write to the team that standup is moved to ten, and then send it", "spans": [{"label": "command", "text": "write to the team"}, {"label": "dictation", "text": "standup is moved to ten"}, {"label": "command", "text": "send it"}]}
+{"text": "reply to Priya saying see you Thursday, and then archive this email", "spans": [{"label": "command", "text": "reply to Priya"}, {"label": "dictation", "text": "see you Thursday"}, {"label": "command", "text": "archive this email"}]}
+{"text": "see you Thursday", "spans": [{"label": "dictation", "text": "see you Thursday"}]}
+{"text": "thanks so much for the quick turnaround", "spans": [{"label": "dictation", "text": "thanks so much for the quick turnaround"}]}
+{"text": "I'm running about ten minutes late", "spans": [{"label": "dictation", "text": "I'm running about ten minutes late"}]}
+{"text": "the quarterly numbers look better than we expected", "spans": [{"label": "dictation", "text": "the quarterly numbers look better than we expected"}]}
+{"text": "let's meet at the coffee place near the station", "spans": [{"label": "dictation", "text": "let's meet at the coffee place near the station"}]}
+{"text": "sounds good to me", "spans": [{"label": "dictation", "text": "sounds good to me"}]}
+{"text": "please find the attached report for your review", "spans": [{"label": "dictation", "text": "please find the attached report for your review"}]}
+{"text": "I'll have the draft over to you by the end of the day", "spans": [{"label": "dictation", "text": "I'll have the draft over to you by the end of the day"}]}
+{"text": "happy birthday, hope it's a great one", "spans": [{"label": "dictation", "text": "happy birthday, hope it's a great one"}]}
+{"text": "dear Dana, I hope this message finds you well", "spans": [{"label": "dictation", "text": "dear Dana, I hope this message finds you well"}]}
+{"text": "the second option is probably the safest one", "spans": [{"label": "dictation", "text": "the second option is probably the safest one"}]}
+{"text": "talk soon", "spans": [{"label": "dictation", "text": "talk soon"}]}
+{"text": "I think we should push the launch to next month", "spans": [{"label": "dictation", "text": "I think we should push the launch to next month"}]}
+{"text": "good morning everyone, a quick note before we start", "spans": [{"label": "dictation", "text": "good morning everyone, a quick note before we start"}]}
+{"text": "make that a colon", "spans": [{"label": "edit", "text": "make that a colon"}]}
+{"text": "make that a comma", "spans": [{"label": "edit", "text": "make that a comma"}]}
+{"text": "scratch that", "spans": [{"label": "edit", "text": "scratch that"}]}
+{"text": "delete that", "spans": [{"label": "edit", "text": "delete that"}]}
+{"text": "delete the last word", "spans": [{"label": "edit", "text": "delete the last word"}]}
+{"text": "new line", "spans": [{"label": "edit", "text": "new line"}]}
+{"text": "new paragraph", "spans": [{"label": "edit", "text": "new paragraph"}]}
+{"text": "capitalize that", "spans": [{"label": "edit", "text": "capitalize that"}]}
+{"text": "change Tuesday to Thursday", "spans": [{"label": "edit", "text": "change Tuesday to Thursday"}]}
+{"text": "make that a question mark", "spans": [{"label": "edit", "text": "make that a question mark"}]}
+{"text": "add a period", "spans": [{"label": "edit", "text": "add a period"}]}
+{"text": "delete the last sentence", "spans": [{"label": "edit", "text": "delete the last sentence"}]}
+{"text": "I'll see you at noon make that a period", "spans": [{"label": "dictation", "text": "I'll see you at noon"}, {"label": "edit", "text": "make that a period"}]}
+{"text": "thanks for dinner scratch that", "spans": [{"label": "dictation", "text": "thanks for dinner"}, {"label": "edit", "text": "scratch that"}]}
+{"text": "see you Friday new paragraph next week we plan the launch", "spans": [{"label": "dictation", "text": "see you Friday"}, {"label": "edit", "text": "new paragraph"}, {"label": "dictation", "text": "next week we plan the launch"}]}
+{"text": "the call is on Tuesday change Tuesday to Thursday", "spans": [{"label": "dictation", "text": "the call is on Tuesday"}, {"label": "edit", "text": "change Tuesday to Thursday"}]}
+{"text": "hi Dana make that a comma", "spans": [{"label": "dictation", "text": "hi Dana"}, {"label": "edit", "text": "make that a comma"}]}
+{"text": "I'm running late new line please start without me", "spans": [{"label": "dictation", "text": "I'm running late"}, {"label": "edit", "text": "new line"}, {"label": "dictation", "text": "please start without me"}]}
+{"text": "thanks again for the help delete that", "spans": [{"label": "dictation", "text": "thanks again for the help"}, {"label": "edit", "text": "delete that"}]}
+{"text": "we ship on the first capitalize that", "spans": [{"label": "dictation", "text": "we ship on the first"}, {"label": "edit", "text": "capitalize that"}]}
+{"text": "see you soon, then send it", "spans": [{"label": "dictation", "text": "see you soon"}, {"label": "command", "text": "send it"}]}
+{"text": "sounds great scratch that, write to Sam that I'll call tomorrow", "spans": [{"label": "dictation", "text": "sounds great"}, {"label": "edit", "text": "scratch that"}, {"label": "command", "text": "write to Sam"}, {"label": "dictation", "text": "I'll call tomorrow"}]}
