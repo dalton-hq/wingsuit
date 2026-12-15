@@ -481,6 +481,17 @@ fn picker_doing(action: &'static str) -> Arc<dyn Decider> {
 /// A picker that picks the candidate labelled `label` and answers `action`.
 fn picker_for(label: &'static str, action: &'static str) -> Arc<dyn Decider> {
     Arc::new(FakeDecider::new(move |req: &SystemOneRequest| {
+        pick(label, action, req)
+    }))
+}
+
+/// [`picker_for`]'s answers to one request.
+fn pick(
+    label: &str,
+    action: &str,
+    req: &SystemOneRequest,
+) -> Result<SystemOneResponse, DecideError> {
+    {
         use wingsuit_decide::Question;
         let mut answers = BTreeMap::new();
         for (id, q) in &req.questions {
@@ -513,7 +524,7 @@ fn picker_for(label: &'static str, action: &'static str) -> Arc<dyn Decider> {
             answers,
             server_ms: None,
         })
-    }))
+    }
 }
 
 fn fake_mail_driver() -> Arc<FakeDriver> {
@@ -1071,8 +1082,100 @@ async fn act_restores_the_settings_a_row_changed() {
             (autohide(), SettingValue::Bool(false))
         ]
     );
+    // Only the stored value is known to be back: the note says so and gives the row's `how`.
     let note = r.restore.as_deref().unwrap_or_default();
-    assert!(note.contains("restored"), "{r:?}");
+    assert!(
+        note.contains("stored AppleInterfaceStyle written back"),
+        "{note}"
+    );
+    assert!(note.contains("check the screen: click it back"), "{note}");
+    assert!(!note.contains("restored"), "{note}");
+}
+
+#[test]
+fn the_table_prints_every_restore_note() {
+    let mut report = commands::CommandsReport {
+        results: vec![],
+        skipped: vec![],
+        overall: Default::default(),
+        per_app: Default::default(),
+        p50_ms: 0.0,
+        p95_ms: 0.0,
+        action_confusion: Default::default(),
+        interrupted: false,
+        trace_error: None,
+    };
+    for (id, correct, note) in [
+        (
+            "settings-014",
+            true,
+            "stored x written back; check the screen: click it back",
+        ),
+        ("mail-013", false, "restore failed: the window stayed open"),
+    ] {
+        report.results.push(commands::CommandResult {
+            id: id.into(),
+            app: "settings".into(),
+            utterance: "u".into(),
+            heard: "u".into(),
+            outcome: "done".into(),
+            action: None,
+            label: None,
+            role: None,
+            correct,
+            reason: None,
+            latency_ms: 0.0,
+            restore: Some(note.into()),
+            note: None,
+        });
+    }
+    let table = commands::render_table(&report);
+    assert!(
+        table.contains(
+            "restore  settings-014  stored x written back; check the screen: click it back"
+        ),
+        "{table}"
+    );
+    assert!(
+        table.contains("restore  mail-013  restore failed: the window stayed open"),
+        "{table}"
+    );
+}
+
+#[tokio::test]
+async fn eval_scripts_run_in_their_own_process_group() {
+    // Ctrl-C goes to the terminal's process group; a restore in its own group finishes.
+    let dir = tempfile::tempdir().unwrap();
+    let out = wingsuit_core::eval::sh(
+        "ps -o pgid= -p $$; ps -o pgid= -p $PPID",
+        &env_in(dir.path(), ""),
+    )
+    .await;
+    assert!(out.ok, "{out:?}");
+    let groups: Vec<&str> = out.output.lines().map(str::trim).collect();
+    assert_eq!(groups.len(), 2, "{out:?}");
+    assert_ne!(groups[0], groups[1], "the script shares the runner's group");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_row_that_runs_past_its_time_is_stopped_and_restored() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut opts, driver, settings) = settings_rig(dir.path());
+    // The row changes a setting, then its click stalls past the row's 30 s.
+    let fx = settings.clone();
+    let picker = Arc::new(FakeDecider::new(move |req: &SystemOneRequest| {
+        fx.set(&style(), SettingValue::String("Dark".into()));
+        pick("Dark", "click", req)
+    })) as Arc<dyn Decider>;
+    opts.router = Arc::new(Router::new(picker.clone(), picker, opts.tracer.clone()));
+    driver.set_latency_for("click", Duration::from_secs(120));
+    let mut row = dark_row("settings-014", "Dark");
+    row.setup.shell = None;
+    let report = commands::run(&opts, &[row]).await;
+    let r = &report.results[0];
+    assert!(!r.correct);
+    assert_eq!(r.reason.as_deref(), Some("timed out after 30 s"), "{r:?}");
+    assert_eq!(settings.get(&style()), SettingValue::Unset, "restored");
 }
 
 #[tokio::test]
@@ -1159,6 +1262,15 @@ async fn act_restores_settings_when_interrupted_and_stops() {
             .unwrap_or_default()
             .contains("interrupted"),
         "{:?}",
+        report.results[0]
+    );
+    assert!(
+        !report.results[0]
+            .reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("restored"),
+        "an interrupted row claims nothing about its restore: {:?}",
         report.results[0]
     );
     assert_eq!(settings.get(&style()), SettingValue::Unset, "restored");

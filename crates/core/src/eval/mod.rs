@@ -85,6 +85,9 @@ pub async fn sh(script: &str, env: &EvalEnv) -> ShOutcome {
         .arg(script)
         .envs(env.vars())
         .stdin(Stdio::null())
+        // Its own process group: a Ctrl-C at the terminal stops the runner, which then runs
+        // the restore, and never kills a restore that is already running.
+        .process_group(0)
         .kill_on_drop(true);
     match tokio::time::timeout(SCRIPT_TIMEOUT, cmd.output()).await {
         Ok(Ok(out)) => {

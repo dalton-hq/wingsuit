@@ -330,7 +330,8 @@ pub async fn run(opts: &CommandsOpts, rows: &[CommandRow]) -> CommandsReport {
 
         // Restore runs after every row whose setup succeeded: right, wrong, timed out or
         // interrupted.
-        let mut notes = restore_settings(opts, &before).await;
+        let how = row.restore.as_ref().map(|r| r.how.as_str());
+        let mut notes = restore_settings(opts, &before, how).await;
         if let Some(shell) = row.restore.as_ref().and_then(|r| r.shell.as_deref()) {
             let r = sh(shell, &opts.env).await;
             if !r.ok {
@@ -384,7 +385,7 @@ fn interrupted_result(row: &CommandRow) -> CommandResult {
         label: None,
         role: None,
         correct: false,
-        reason: Some("interrupted (Ctrl-C); the row's settings and state were restored".into()),
+        reason: Some("interrupted (Ctrl-C)".into()),
         latency_ms: 0.0,
         restore: None,
         note: None,
@@ -409,12 +410,16 @@ async fn record_settings(
     Ok(out)
 }
 
-/// Puts back every recorded setting that differs now, and checks that it took.
+/// Puts back every recorded setting that differs now, and checks that the stored value took.
+/// Some settings (the Dock, the appearance) show a stored value only later, so a write-back
+/// note always says what to check on screen: the row's `how`.
 async fn restore_settings(
     opts: &CommandsOpts,
     before: &[(SettingKey, SettingValue)],
+    how: Option<&str>,
 ) -> Vec<String> {
     let mut notes = Vec::new();
+    let mut wrote = false;
     for (key, was) in before {
         let now = match opts.settings.read(key).await {
             Ok(now) => now,
@@ -426,15 +431,22 @@ async fn restore_settings(
         if &now == was {
             continue;
         }
+        wrote = true;
         let back = match opts.settings.write(key, was).await {
             Ok(()) => opts.settings.read(key).await,
             Err(e) => Err(e),
         };
         notes.push(match back {
-            Ok(v) if &v == was => format!("restored {key} to {was} (it was {now})"),
+            Ok(v) if &v == was => format!("stored {key} written back to {was} (it was {now})"),
             Ok(v) => format!("restore failed: {key} is {v}, was {was}"),
             Err(e) => format!("restore failed: {key} back to {was}: {e}"),
         });
+    }
+    if wrote {
+        match how.map(str::trim).filter(|h| !h.is_empty()) {
+            Some(how) => notes.push(format!("check the screen: {how}")),
+            None => notes.push("check the screen: the setting may show its old value".into()),
+        }
     }
     notes
 }
@@ -897,6 +909,11 @@ pub fn render_table(r: &CommandsReport) -> String {
         r.p95_ms,
         r.skipped.len()
     );
+    for res in &r.results {
+        if let Some(note) = &res.restore {
+            let _ = writeln!(out, "restore  {}  {note}", res.id);
+        }
+    }
     if r.interrupted {
         let _ = writeln!(
             out,
