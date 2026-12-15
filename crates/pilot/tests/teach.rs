@@ -744,6 +744,46 @@ async fn a_lesson_about_an_app_not_running_says_it_is_not_open() {
     assert!(lesson_marks(&p.ui).is_empty());
 }
 
+/// T37-38 fix-2 re-review Important: a command that starts with "open" but opens something
+/// inside the app ("open the File menu in Numbers") is no "open Numbers": with Numbers not
+/// running it never acts in Mail.
+#[tokio::test(start_paused = true)]
+async fn opening_a_menu_in_an_app_not_running_says_it_is_not_open() {
+    let p = numbers_not_running();
+    type_in(&p, "open the File menu in Numbers").await;
+    idle(&p).await;
+    assert!(actions(&p.fake).is_empty(), "{:?}", actions(&p.fake));
+    assert_eq!(snapshots_of(&p.fake, MAIL), 0, "Mail was never looked at");
+    assert!(
+        !p.fake
+            .calls()
+            .iter()
+            .any(|c| matches!(c, DriverCall::OpenApp { .. })),
+        "a menu is not the app"
+    );
+    let last = p.ui.rec.bars().last().cloned().unwrap();
+    assert_eq!(last.text, copy::not_open("Numbers"));
+}
+
+/// The same with Numbers running but no window of it on screen: never the focused window.
+#[tokio::test(start_paused = true)]
+async fn opening_a_menu_in_an_app_with_no_window_never_uses_another() {
+    let fake = mail_driver();
+    let mut hidden = WindowSnapshot {
+        info: info(NUMBERS, "Numbers", "com.apple.iWork.Numbers", "Q4", false),
+        elements: vec![el(0, "AXMenuBarItem", "File", r(10.0, 10.0))],
+        t_ns: 1,
+    };
+    hidden.info.on_screen = false;
+    fake.add_window(hidden);
+    let p = pilot_harness(fake, false, asker(0.9), PilotConfig::default(), None);
+    type_in(&p, "open the File menu in Numbers").await;
+    idle(&p).await;
+    assert!(actions(&p.fake).is_empty(), "{:?}", actions(&p.fake));
+    let last = p.ui.rec.bars().last().cloned().unwrap();
+    assert_eq!(last.text, copy::no_window("Numbers"));
+}
+
 /// "open Numbers" itself still opens it; a place in the window ("in the toolbar") is no app
 /// and still works in the window in front.
 #[tokio::test(start_paused = true)]

@@ -122,6 +122,19 @@ fn app_hint_names_the_app() {
         Some("Mail")
     );
     assert_eq!(split(&segment("click reply"))[0].app_hint, None);
+    // "open" whose object says where it is: the app is what follows the last "in" or "on".
+    assert_eq!(
+        split(&segment("open the File menu in Numbers"))[0]
+            .app_hint
+            .as_deref(),
+        Some("Numbers")
+    );
+    assert_eq!(
+        split(&segment("switch to the Q4 tab in Safari"))[0]
+            .app_hint
+            .as_deref(),
+        Some("Safari")
+    );
 }
 
 // ---------------------------------------------------------------- shortcuts

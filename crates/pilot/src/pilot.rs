@@ -4129,7 +4129,7 @@ async fn not_open(
     context_app: Option<&OpenedApp>,
 ) -> Option<String> {
     let hint = spec.app_hint.as_deref().filter(|h| !h.trim().is_empty())?;
-    if is_open_form(&spec.text) || agents::named_app(windows, hint).is_some() {
+    if opens_the_app(&spec.text, hint) || agents::named_app(windows, hint).is_some() {
         return None;
     }
     if context_app.is_some_and(|c| step::names_an_app(std::slice::from_ref(&c.app), hint)) {
@@ -4166,7 +4166,10 @@ fn target_window(
     {
         match front_window(windows, &app) {
             Some(w) => return Where::Win(w.clone()),
-            None if is_open_form(&spec.text) => {}
+            None if spec
+                .app_hint
+                .as_deref()
+                .is_some_and(|hint| opens_the_app(&spec.text, hint)) => {}
             None => {
                 return match context_app.filter(|c| c.is_named(&app)) {
                     Some(c) => Where::Opened(c.clone()),
@@ -4226,9 +4229,17 @@ fn opened_front_window<'a>(windows: &'a [WindowInfo], app: &OpenedApp) -> Option
 }
 
 /// "open X", "launch X" or "switch to X": a task that brings an app up.
-fn is_open_form(text: &str) -> bool {
+/// "open X", "launch X" or "switch to X" where X is the app `hint` names: it needs no window of
+/// X. "open the File menu in Numbers" is not: it acts inside a window of Numbers.
+fn opens_the_app(text: &str, hint: &str) -> bool {
     let w = words(text);
-    w.starts_with("open ") || w.starts_with("launch ") || w.starts_with("switch to ")
+    ["open ", "launch ", "switch to "]
+        .iter()
+        .find_map(|verb| w.strip_prefix(verb))
+        .is_some_and(|object| {
+            step::names_an_app(&[hint.to_string()], object)
+                || step::names_an_app(&[object.to_string()], hint)
+        })
 }
 
 /// Tasks and edits in the order said.

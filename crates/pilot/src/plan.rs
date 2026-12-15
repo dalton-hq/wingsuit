@@ -137,8 +137,8 @@ pub fn command_key(text: &str) -> String {
         .to_lowercase()
 }
 
-/// The app a command names, if it names one: the object of "open", "launch" or "switch to",
-/// or what follows the last "in" or "on".
+/// The app a command names, if it names one: what follows the last "in" or "on", or else the
+/// object of "open", "launch" or "switch to". "open the File menu in Numbers" names Numbers.
 fn app_hint(text: &str) -> Option<String> {
     let words: Vec<&str> = text
         .split_whitespace()
@@ -147,13 +147,15 @@ fn app_hint(text: &str) -> Option<String> {
         .collect();
     let lower: Vec<String> = words.iter().map(|w| w.to_lowercase()).collect();
     let rest = |from: usize| (from < words.len()).then(|| words[from..].join(" "));
-    match lower.as_slice() {
-        [first, ..] if first == "open" || first == "launch" => rest(1),
-        [first, second, ..] if first == "switch" && second == "to" => rest(2),
-        _ => {
-            let at = lower.iter().rposition(|w| w == "in" || w == "on")?;
-            if at == 0 { None } else { rest(at + 1) }
-        }
+    let object = match lower.as_slice() {
+        [first, ..] if first == "open" || first == "launch" => 1,
+        [first, second, ..] if first == "switch" && second == "to" => 2,
+        _ => 0,
+    };
+    match lower.iter().rposition(|w| w == "in" || w == "on") {
+        Some(at) if at > object => rest(at + 1),
+        _ if object > 0 => rest(object),
+        _ => None,
     }
 }
 
