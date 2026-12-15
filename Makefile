@@ -3,9 +3,11 @@ SHELL := /bin/bash
 CARGO ?= $(HOME)/.cargo/bin/cargo
 export ORT_DYLIB_PATH ?= /opt/homebrew/opt/onnxruntime/lib/libonnxruntime.dylib
 
-.PHONY: all build test lint fmt deny setup setup-check test-scripts test-signing
+.PHONY: all build test lint fmt deny setup setup-check test-scripts test-signing shell shell-test app run-app
 
+# Release core first, then the app, which bundles target/release/wingsuit.
 all: build
+	$(MAKE) app
 
 # One-time developer setup: ONNX Runtime, the "Wingsuit Dev" signing identity
 # (dedicated keychain, no prompts), speech models, ~/WingsuitTests, and the
@@ -32,6 +34,7 @@ build:
 # Fast, hermetic tests only. Never drives real apps.
 test:
 	$(CARGO) test --workspace
+	$(MAKE) -C shell test
 
 lint:
 	$(CARGO) fmt --all -- --check
@@ -42,3 +45,17 @@ fmt:
 
 deny:
 	$(CARGO) deny check licenses
+
+# Swift shell. All Swift builds go through shell/Makefile (CLT-only toolchain quirks live there).
+shell:
+	$(MAKE) -C shell build
+
+shell-test:
+	$(MAKE) -C shell test
+
+app:
+	$(MAKE) -C shell app
+
+# Launches in the background (open -g): no activation, no stolen focus.
+run-app:
+	$(MAKE) -C shell run-app

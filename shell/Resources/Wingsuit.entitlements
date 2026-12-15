@@ -1,16 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!--
-  Entitlements for Wingsuit.app and the Rust core in Contents/MacOS, which are
-  signed with the hardened runtime (shell/scripts/sign.sh).
-  - audio-input: under the hardened runtime, the microphone is silently denied
-    without it. macOS never even shows the Microphone prompt.
-  - disable-library-validation: the core dlopens Homebrew's libonnxruntime.dylib
-    (ort load-dynamic). A self-signed identity has no Team ID, so library
-    validation refuses to load it, even after re-signing the dylib with the same
-    identity. Verified on macOS 26.5: "mapping process and mapped file
-    (non-platform) have different Team IDs". scripts/test-signing.sh pins this.
--->
 <plist version="1.0">
 <dict>
 	<key>com.apple.security.device.audio-input</key>
