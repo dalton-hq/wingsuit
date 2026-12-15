@@ -1,13 +1,14 @@
 import AppKit
 
-// The menu-bar app. For now it only shows the chevron status item.
-// It must not ask for any permission at launch: no microphone, no event tap, no accessibility.
-// LSUIElement in Info.plist makes it an accessory app (no Dock icon).
+// The menu-bar app. It must not ask for any permission at launch: no microphone, no event tap,
+// no accessibility. LSUIElement in Info.plist makes it an accessory app (no Dock icon).
 
 @main
 final class WingsuitApp: NSObject, NSApplicationDelegate {
     private let log = Log("app")
     private var statusItem: NSStatusItem?
+    private let connection = CoreConnection()
+    private let launcher = CoreLauncher()
 
     static func main() {
         let app = NSApplication.shared
@@ -25,5 +26,14 @@ final class WingsuitApp: NSObject, NSApplicationDelegate {
         item.menu = menu
         statusItem = item
         log.info("status item shown")
+
+        connection.onState = { [log] up in log.info(up ? "core connected" : "core disconnected") }
+        connection.connect()
+        launcher.launchIfNoCore(connection)
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        connection.close()
+        launcher.terminate()
     }
 }
