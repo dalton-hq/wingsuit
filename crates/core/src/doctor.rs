@@ -180,7 +180,9 @@ impl DoctorReport {
     }
 }
 
-/// Every check, with real credentials (`ANTHROPIC_API_KEY`, else `ant`).
+/// Every check, with this Mac's credentials. Before cloud consent the doctor only looks for
+/// them offline; the full lookup (`ANTHROPIC_API_KEY`, else `ant`) runs only once the cloud
+/// is allowed.
 pub async fn run(cfg: &Config) -> DoctorReport {
     run_with(cfg, &CredentialChoice::Resolve).await
 }
@@ -207,13 +209,7 @@ pub async fn run_with(cfg: &Config, creds: &CredentialChoice) -> DoctorReport {
     checks.push(bounded("ollama", ollama_check(cfg)).await);
     checks.push(onnx_check());
     checks.push(speech_models_check());
-    // Before consent this only looks offline (no `ant`, no network); see `anthropic_check`.
-    checks.push(
-        bounded("anthropic", async {
-            anthropic_check(cfg, creds.resolve_if_allowed(cfg).await, creds.present())
-        })
-        .await,
-    );
+    checks.push(bounded("anthropic", anthropic(cfg, creds)).await);
     checks.push(app_check());
     DoctorReport { checks }
 }
@@ -583,6 +579,12 @@ fn speech_models_check() -> Check {
 }
 
 /// Optional: without credentials every LLM step runs locally.
+/// The Anthropic check. Before consent it only looks offline (no `ant`, no network); once the
+/// cloud is allowed it looks the credentials up once.
+async fn anthropic(cfg: &Config, creds: &CredentialChoice) -> Check {
+    anthropic_check(cfg, creds.resolve_if_allowed(cfg).await, creds.present())
+}
+
 /// `cred` is the full lookup, done only when the cloud is allowed; `present` is the offline look
 /// (never `ant`, never the network), which is all the doctor does before consent.
 fn anthropic_check(cfg: &Config, cred: Option<Credential>, present: bool) -> Check {
@@ -634,6 +636,44 @@ fn app_check() -> Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn counting_key() -> (CredentialChoice, Arc<AtomicUsize>) {
+        let n = Arc::new(AtomicUsize::new(0));
+        let vars = HashMap::from([(
+            "ANTHROPIC_API_KEY".to_string(),
+            "sk-test-not-real".to_string(),
+        )]);
+        (CredentialChoice::Counting(vars, n.clone()), n)
+    }
+
+    /// Before consent a key in the environment is only seen, never looked up or checked.
+    #[tokio::test]
+    async fn anthropic_before_consent_only_sees_credentials() {
+        let (creds, lookups) = counting_key();
+        let check = anthropic(&Config::default(), &creds).await;
+        assert_eq!(lookups.load(Ordering::SeqCst), 0);
+        assert!(check.ok, "{check:?}");
+        assert!(
+            check.detail.starts_with("credentials found (not checked"),
+            "{check:?}"
+        );
+    }
+
+    /// Once the cloud is allowed the doctor looks the credentials up, exactly once.
+    #[tokio::test]
+    async fn anthropic_with_the_cloud_allowed_looks_up_once() {
+        let (creds, lookups) = counting_key();
+        let mut cfg = Config::default();
+        cfg.privacy.cloud_consent = true;
+        cfg.privacy.local_only = false;
+        let check = anthropic(&cfg, &creds).await;
+        assert_eq!(lookups.load(Ordering::SeqCst), 1);
+        assert!(check.ok, "{check:?}");
+        assert!(check.detail.starts_with("API key"), "{check:?}");
+    }
 
     /// A typo in a check id would otherwise make a silently "required" check.
     #[test]
