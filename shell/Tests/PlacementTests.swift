@@ -69,4 +69,19 @@ func placementTests() {
         expectEqual(BarText.waitingParts("Pick one").question, "Pick one")
         expectEqual(BarText.waitingParts("Pick one").choices, "")
     }
+
+    test("waiting draws the core's detail as the lighter hint") {
+        // bar_waiting("B", "Which column? 1 or 2") sends text "Which column?" and detail "1 or 2".
+        let split = BarText.waitingParts("Which column?", detail: "1 or 2")
+        expectEqual(split.question, "Which column?")
+        expectEqual(split.choices, "1 or 2")
+        // No detail: the old single-string shape still splits after the "?".
+        expectEqual(BarText.waitingParts("Which one? 1–4", detail: nil).choices, "1–4")
+        expectEqual(BarText.waitingParts("Pick one", detail: "").choices, "")
+        let waiting = SnapshotSamples.bars.first { $0.state.kind == .waiting }?.state
+        expectEqual(waiting?.text, "Which column?")
+        expectEqual(waiting?.detail, "1 or 2")
+        // bar_agents sends a Stop button.
+        expectEqual(SnapshotSamples.bars.first { $0.state.kind == .agents }?.state.button, .stop)
+    }
 }

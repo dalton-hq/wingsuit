@@ -9,6 +9,7 @@ let suites: [() -> Void] = [
     protoTests,
     reducerTests,
     placementTests,
+    overlayGeometryTests,
 ]
 for suite in suites { suite() }
 exit(Harness.finish())
