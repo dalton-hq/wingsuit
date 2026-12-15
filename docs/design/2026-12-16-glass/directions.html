@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  :root { --sky1: #7dd3fc; --sky2: #a78bfa; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", var(--font-sans), sans-serif; }
+  .grid { display: flex; flex-direction: column; gap: 18px; }
+  .label { display: flex; align-items: baseline; gap: 10px; margin: 0 0 8px 2px; }
+  .label b { font-size: 15px; }
+  .label span { font-size: 13px; color: var(--muted-foreground); }
+  .scene { position: relative; height: 330px; border-radius: var(--radius); overflow: hidden; padding: 16px; }
+  .wall-a { background: radial-gradient(120% 90% at 15% 10%, #3b4a7a 0%, transparent 55%),
+                        radial-gradient(90% 80% at 90% 90%, #7a3b5e 0%, transparent 55%),
+                        linear-gradient(135deg, #1b2236, #2a1f33); }
+  .wall-b { background: linear-gradient(180deg, #0d0e10, #15161a); }
+  .wall-c { background: radial-gradient(100% 80% at 20% 0%, #d9dde6 0%, transparent 60%), linear-gradient(160deg, #c9ced8, #b9bfca); }
+  /* fake window behind, so the glass has something to show */
+  .win { position: absolute; left: 28px; top: 26px; width: 300px; height: 170px; border-radius: 12px;
+         background: rgba(255,255,255,.07); border: 1px solid rgba(255,255,255,.08); }
+  .win .l { height: 8px; border-radius: 4px; background: rgba(255,255,255,.16); margin: 14px 16px 0; }
+  .wall-c .win { background: rgba(255,255,255,.55); border-color: rgba(0,0,0,.06); }
+  .wall-c .win .l { background: rgba(0,0,0,.10); }
+
+  .stage { position: absolute; left: 0; right: 0; bottom: 18px; display: flex; flex-direction: column; align-items: center; gap: 10px; }
+  .panel { width: 360px; border-radius: 16px; padding: 12px 12px 12px; transform-origin: 50% 100%;
+           transition: transform .42s cubic-bezier(.2,.9,.25,1.12), opacity .22s ease, filter .3s ease; }
+  .panel.closed { transform: translateY(14px) scale(.92); opacity: 0; filter: blur(4px); pointer-events: none; }
+  .head { display: flex; align-items: center; gap: 8px; padding: 2px 4px 10px; }
+  .head .name { font-size: 13px; font-weight: 600; letter-spacing: .1px; }
+  .head .status { font-size: 11.5px; margin-left: 2px; }
+  .head .sp { flex: 1; }
+  .icon-btn { width: 26px; height: 26px; border-radius: 8px; display: grid; place-items: center; cursor: pointer; }
+  .field { display: flex; align-items: center; gap: 8px; height: 38px; border-radius: 11px; padding: 0 6px 0 12px; font-size: 13px; }
+  .field .ph { flex: 1; }
+  .mic { width: 28px; height: 28px; border-radius: 8px; display: grid; place-items: center; }
+  .hint { font-size: 11px; padding: 8px 4px 0; display: flex; gap: 12px; }
+  kbd { font-family: inherit; font-size: 10.5px; padding: 1px 5px; border-radius: 4px; }
+
+  .toast { display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 12px 0 10px; border-radius: 15px; font-size: 12px; }
+  .toast .dot { width: 7px; height: 7px; border-radius: 50%; }
+  .dock { display: flex; align-items: center; gap: 2px; height: 34px; padding: 0 4px; border-radius: 17px; }
+  .dock .b { width: 30px; height: 26px; border-radius: 13px; display: grid; place-items: center; cursor: pointer; }
+  .dock .sep { width: 1px; height: 14px; margin: 0 2px; }
+  .tip { position: absolute; right: 16px; top: 14px; font-size: 11px; padding: 4px 8px; border-radius: 6px; }
+
+  /* A: Glass */
+  .a .panel, .a .dock, .a .toast { background: rgba(28, 30, 38, .52); backdrop-filter: blur(28px) saturate(170%); -webkit-backdrop-filter: blur(28px) saturate(170%);
+       border: 1px solid rgba(255,255,255,.14); box-shadow: inset 0 1px 0 rgba(255,255,255,.12), 0 18px 50px rgba(0,0,0,.35); color: rgba(255,255,255,.92); }
+  .a .status, .a .ph, .a .hint { color: rgba(255,255,255,.55); }
+  .a .field { background: rgba(255,255,255,.07); border: 1px solid rgba(255,255,255,.08); }
+  .a .mic { background: linear-gradient(135deg, var(--sky1), var(--sky2)); color: #10131c; }
+  .a .icon-btn:hover, .a .dock .b:hover { background: rgba(255,255,255,.10); }
+  .a kbd { background: rgba(255,255,255,.10); color: rgba(255,255,255,.75); }
+  .a .dock .sep { background: rgba(255,255,255,.15); }
+  .a .toast .dot { background: #fbbf24; box-shadow: 0 0 8px #fbbf24; }
+  .a .tip { background: rgba(0,0,0,.35); color: rgba(255,255,255,.7); }
+
+  /* B: Graphite */
+  .b .panel, .b .dock, .b .toast { background: linear-gradient(180deg, #1d1f23, #17181b); border: 1px solid rgba(255,255,255,.07);
+       box-shadow: inset 0 1px 0 rgba(255,255,255,.05), 0 20px 50px rgba(0,0,0,.55); color: #ececef; }
+  .b .status, .b .ph, .b .hint { color: #8a8d96; }
+  .b .field { background: #111215; border: 1px solid rgba(255,255,255,.06); }
+  .b .mic { background: rgba(94, 234, 212, .12); color: #5eead4; border: 1px solid rgba(94,234,212,.25); }
+  .b .icon-btn:hover, .b .dock .b:hover { background: rgba(255,255,255,.06); }
+  .b kbd { background: #26282d; color: #b4b7bf; }
+  .b .dock .sep { background: rgba(255,255,255,.1); }
+  .b .toast .dot { background: #f59e0b; }
+  .b .tip { background: #1d1f23; color: #8a8d96; }
+
+  /* C: Soft light */
+  .c .panel, .c .dock, .c .toast { background: rgba(244, 243, 239, .82); backdrop-filter: blur(24px) saturate(160%); -webkit-backdrop-filter: blur(24px) saturate(160%);
+       border: 1px solid rgba(0,0,0,.07); box-shadow: inset 0 1px 0 rgba(255,255,255,.7), 0 16px 40px rgba(30,35,45,.18); color: #1f2328; }
+  .c .status, .c .ph, .c .hint { color: #6b7079; }
+  .c .field { background: rgba(255,255,255,.6); border: 1px solid rgba(0,0,0,.06); }
+  .c .mic { background: #1f2328; color: #f4f3ef; }
+  .c .icon-btn:hover, .c .dock .b:hover { background: rgba(0,0,0,.05); }
+  .c kbd { background: rgba(0,0,0,.06); color: #4b5058; }
+  .c .dock .sep { background: rgba(0,0,0,.1); }
+  .c .toast .dot { background: #d97706; }
+  .c .tip { background: rgba(255,255,255,.6); color: #4b5058; }
+
+  .logos { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+  .logo-card { border-radius: var(--radius); padding: 16px 10px 12px; display: flex; flex-direction: column; align-items: center; gap: 10px;
+               background: #15161a; color: #d8dae0; font-size: 12px; text-align: center; }
+  .logo-card.light { background: #f1f0ec; color: #3b4048; }
+  .logo-card small { color: #8a8d96; font-size: 11px; }
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#7dd3fc"/><stop offset="1" stop-color="#a78bfa"/>
+    </linearGradient>
+    <linearGradient id="mint" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#5eead4"/><stop offset="1" stop-color="#38bdf8"/>
+    </linearGradient>
+    <!-- Logo 1: the flyer, a wingsuit seen from below -->
+    <symbol id="flyer" viewBox="0 0 32 32">
+      <circle cx="16" cy="5.2" r="2.5"/>
+      <path d="M16 8.6 L18.8 9.1 L29.6 12.2 L27.4 14.3 L20.4 19 L19.3 28.8 L16 26.1 L12.7 28.8 L11.6 19 L4.6 14.3 L2.4 12.2 L13.2 9.1 Z"/>
+    </symbol>
+    <!-- Logo 2: the glide, a swept wing with a contrail cut -->
+    <symbol id="glide" viewBox="0 0 32 32">
+      <path d="M2.5 19.5 C 9 17.5, 16 12.5, 22.5 5 C 22 10.5, 24.5 15, 29.5 17.5 C 24.5 18.2, 20.5 20.5, 17.5 25 C 15 21.5, 9.5 19.6, 2.5 19.5 Z"/>
+    </symbol>
+    <!-- Logo 3: the formation, a W from two offset chevrons -->
+    <symbol id="formation" viewBox="0 0 32 32">
+      <path d="M3 9 L10.5 24 L16 13.5 L21.5 24 L29 9" fill="none" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/>
+    </symbol>
+    <symbol id="gear" viewBox="0 0 24 24">
+      <path fill="none" stroke="currentColor" stroke-width="1.7" d="M12 15.2a3.2 3.2 0 1 0 0-6.4 3.2 3.2 0 0 0 0 6.4Z"/>
+      <path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" d="M19.4 13.5a7.6 7.6 0 0 0 0-3l2-1.5-2-3.5-2.4.9a7.6 7.6 0 0 0-2.6-1.5L14 2.5h-4l-.4 2.4A7.6 7.6 0 0 0 7 6.4l-2.4-.9-2 3.5 2 1.5a7.6 7.6 0 0 0 0 3l-2 1.5 2 3.5 2.4-.9a7.6 7.6 0 0 0 2.6 1.5l.4 2.4h4l.4-2.4a7.6 7.6 0 0 0 2.6-1.5l2.4.9 2-3.5Z"/>
+    </symbol>
+    <symbol id="mic" viewBox="0 0 24 24">
+      <rect x="9" y="3" width="6" height="11" rx="3" fill="currentColor"/>
+      <path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="list" viewBox="0 0 24 24">
+      <path d="M8 7h11M8 12h11M8 17h11" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="4.5" cy="7" r="1.2" fill="currentColor"/><circle cx="4.5" cy="12" r="1.2" fill="currentColor"/><circle cx="4.5" cy="17" r="1.2" fill="currentColor"/>
+    </symbol>
+  </defs>
+</svg>
+
+<div class="grid">
+  <!-- A -->
+  <div>
+    <div class="label"><b>A · Glass</b><span>Translucent, takes the color of what's behind it, light or dark with the system. My pick.</span></div>
+    <div class="scene wall-a a">
+      <div class="win"><div class="l" style="width:60%"></div><div class="l" style="width:80%"></div><div class="l" style="width:45%"></div></div>
+      <div class="tip">Click the logo in the dock</div>
+      <div class="stage">
+        <div class="panel">
+          <div class="head">
+            <svg width="16" height="16" fill="url(#sky)"><use href="#flyer"/></svg>
+            <span class="name">Wingsuit</span><span class="status">· ready</span>
+            <span class="sp"></span>
+            <div class="icon-btn" title="Activity"><svg width="15" height="15" style="color:rgba(255,255,255,.7)"><use href="#list"/></svg></div>
+            <div class="icon-btn" title="Settings"><svg width="15" height="15" style="color:rgba(255,255,255,.7)"><use href="#gear"/></svg></div>
+          </div>
+          <div class="field"><span class="ph">Say it, or type it…</span><div class="mic"><svg width="15" height="15"><use href="#mic"/></svg></div></div>
+          <div class="hint"><span><kbd>⌥ Space</kbd> talk</span><span><kbd>Esc Esc</kbd> stop all</span></div>
+        </div>
+        <div class="toast"><span class="dot"></span>Kev isn't running · <u>Start it</u></div>
+        <div class="dock">
+          <div class="b toggle"><svg width="15" height="15" fill="url(#sky)"><use href="#flyer"/></svg></div>
+          <span class="sep"></span>
+          <div class="b"><svg width="14" height="14" style="color:rgba(255,255,255,.8)"><use href="#mic"/></svg></div>
+          <div class="b"><svg width="14" height="14" style="color:rgba(255,255,255,.8)"><use href="#gear"/></svg></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- B -->
+  <div>
+    <div class="label"><b>B · Graphite</b><span>Solid dark, always the same on any background. Easiest to read, less native.</span></div>
+    <div class="scene wall-b b">
+      <div class="win" style="background:#1a1b1f;border-color:#232429"><div class="l" style="width:60%;background:#2a2c31"></div><div class="l" style="width:80%;background:#2a2c31"></div></div>
+      <div class="tip">Click the logo in the dock</div>
+      <div class="stage">
+        <div class="panel">
+          <div class="head">
+            <svg width="16" height="16" fill="url(#mint)"><use href="#flyer"/></svg>
+            <span class="name">Wingsuit</span><span class="status">· ready</span>
+            <span class="sp"></span>
+            <div class="icon-btn"><svg width="15" height="15" style="color:#8a8d96"><use href="#list"/></svg></div>
+            <div class="icon-btn"><svg width="15" height="15" style="color:#8a8d96"><use href="#gear"/></svg></div>
+          </div>
+          <div class="field"><span class="ph">Say it, or type it…</span><div class="mic"><svg width="15" height="15"><use href="#mic"/></svg></div></div>
+          <div class="hint"><span><kbd>⌥ Space</kbd> talk</span><span><kbd>Esc Esc</kbd> stop all</span></div>
+        </div>
+        <div class="toast"><span class="dot"></span>Kev isn't running · <u>Start it</u></div>
+        <div class="dock">
+          <div class="b toggle"><svg width="15" height="15" fill="url(#mint)"><use href="#flyer"/></svg></div>
+          <span class="sep"></span>
+          <div class="b"><svg width="14" height="14" style="color:#b4b7bf"><use href="#mic"/></svg></div>
+          <div class="b"><svg width="14" height="14" style="color:#b4b7bf"><use href="#gear"/></svg></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- C -->
+  <div>
+    <div class="label"><b>C · Soft light</b><span>Today's light look, toned down: warm gray instead of white, smaller, frosted.</span></div>
+    <div class="scene wall-c c">
+      <div class="win"><div class="l" style="width:60%"></div><div class="l" style="width:80%"></div><div class="l" style="width:45%"></div></div>
+      <div class="tip">Click the logo in the dock</div>
+      <div class="stage">
+        <div class="panel">
+          <div class="head">
+            <svg width="16" height="16" fill="#1f2328"><use href="#flyer"/></svg>
+            <span class="name">Wingsuit</span><span class="status">· ready</span>
+            <span class="sp"></span>
+            <div class="icon-btn"><svg width="15" height="15" style="color:#6b7079"><use href="#list"/></svg></div>
+            <div class="icon-btn"><svg width="15" height="15" style="color:#6b7079"><use href="#gear"/></svg></div>
+          </div>
+          <div class="field"><span class="ph">Say it, or type it…</span><div class="mic"><svg width="15" height="15"><use href="#mic"/></svg></div></div>
+          <div class="hint"><span><kbd>⌥ Space</kbd> talk</span><span><kbd>Esc Esc</kbd> stop all</span></div>
+        </div>
+        <div class="toast"><span class="dot"></span>Kev isn't running · <u>Start it</u></div>
+        <div class="dock">
+          <div class="b toggle"><svg width="15" height="15" fill="#1f2328"><use href="#flyer"/></svg></div>
+          <span class="sep"></span>
+          <div class="b"><svg width="14" height="14" style="color:#4b5058"><use href="#mic"/></svg></div>
+          <div class="b"><svg width="14" height="14" style="color:#4b5058"><use href="#gear"/></svg></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Logos -->
+  <div>
+    <div class="label"><b>Logo ideas</b><span>All read at 16 px in the menu bar.</span></div>
+    <div class="logos">
+      <div class="logo-card"><svg width="44" height="44" fill="url(#sky)"><use href="#flyer"/></svg>1 · Flyer<small>a wingsuit from below</small></div>
+      <div class="logo-card"><svg width="44" height="44" fill="url(#sky)"><use href="#glide"/></svg>2 · Glide<small>one swept wing</small></div>
+      <div class="logo-card"><svg width="44" height="44" stroke="url(#sky)"><use href="#formation"/></svg>3 · Formation<small>a W in flight</small></div>
+      <div class="logo-card light"><svg width="44" height="44" fill="#6b9a8a"><use href="#flyer"/></svg>Today's color<small>sage, for comparison</small></div>
+    </div>
+  </div>
+</div>
+<script>
+  document.querySelectorAll('.scene').forEach(s => {
+    const p = s.querySelector('.panel');
+    s.querySelector('.toggle').addEventListener('click', () => p.classList.toggle('closed'));
+  });
+</script>
+</body>
+</html>
