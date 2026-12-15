@@ -1548,7 +1548,9 @@ impl Controller {
 
     /// A tagged task is cancelled: that task only. A queued one is dropped; the running one
     /// stops at its next check and clears its own marks. Nothing else the pilot is doing (the
-    /// user's turn, other tasks, the pause) is touched, and it is not a stop-all.
+    /// user's turn, other tasks, the pause) is touched, and it is not a stop-all. Every card of
+    /// the running one that had not finished says so (Failed, as Stop for one agent does),
+    /// whether or not the user is talking; only the bar waits for the user.
     fn cancel_task(&mut self, task: &str) {
         let Some(r) = self
             .running
@@ -1562,6 +1564,18 @@ impl Controller {
         if !running {
             return;
         }
+        // Every agent the task runs on: their turns return early once cancelled, and never
+        // set their cards again.
+        self.shared.board(|b| {
+            for a in b
+                .status
+                .agents
+                .iter_mut()
+                .filter(|a| a.state != AgentState::Done)
+            {
+                a.state = AgentState::Failed;
+            }
+        });
         // Its bar updates are dropped from now on: put the bar back the way a finished turn
         // does, unless the user is talking over the agents.
         *lock(&self.shared.last_bar) = None;
@@ -1573,12 +1587,6 @@ impl Controller {
                 .as_ref()
                 .is_some_and(|u| u.state == TurnState::Open);
         if !user_talking {
-            // Every agent the task runs on: their turns return early once cancelled.
-            self.shared.board(|b| {
-                for a in &mut b.status.agents {
-                    a.state = AgentState::Done;
-                }
-            });
             self.shared.bar(rest_bar(&self.cfg));
         }
     }

@@ -1620,7 +1620,17 @@ async fn stop_one_traces_its_own_pair_and_never_shows_done() {
     assert_eq!(agent_state(&p, "A"), Some(AgentState::Done));
 }
 
-/// Minor 6: cancelling an agent's task updates every card of it, not only A's.
+fn cards(p: &P) -> Vec<(String, AgentState)> {
+    status(p)
+        .agents
+        .into_iter()
+        .map(|a| (a.name, a.state))
+        .collect()
+}
+
+/// Minor 6, and re-review N6: cancelling an agent's task updates every card of it, not only
+/// A's, and a stopped card says it did not finish (Failed, as Stop for one agent does), never
+/// Done.
 #[tokio::test(start_paused = true)]
 async fn cancel_task_updates_every_card_of_it() {
     let p = slow_decide();
@@ -1637,18 +1647,68 @@ async fn cancel_task_updates_every_card_of_it() {
     )
     .await;
     idle(&p).await;
-    let cards: Vec<(String, AgentState)> = status(&p)
-        .agents
-        .into_iter()
-        .map(|a| (a.name, a.state))
-        .collect();
     assert_eq!(
-        cards,
+        cards(&p),
         vec![
-            ("A".to_string(), AgentState::Done),
-            ("B".to_string(), AgentState::Done)
+            ("A".to_string(), AgentState::Failed),
+            ("B".to_string(), AgentState::Failed)
         ]
     );
+}
+
+/// Re-review N6: the cards are set while the user is talking too. Only the bar waits for them.
+#[tokio::test(start_paused = true)]
+async fn cancel_task_sets_the_cards_while_the_user_talks() {
+    let p = slow_decide();
+    send(&p, PilotEvent::Shell { attached: true }).await;
+    send(&p, tagged(TWO_APPS, "t1")).await;
+    until(|| status(&p).agents.len() == 2).await;
+    tokio::time::sleep(ms(100)).await;
+    // The user starts talking: an utterance is open.
+    send(&p, PilotEvent::SpeechStart { t_ns: now_ns() }).await;
+    send(
+        &p,
+        PilotEvent::Partial {
+            utterance: 7,
+            text: "hmm".into(),
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    let before = bars_of(&p).len();
+    send(
+        &p,
+        PilotEvent::CancelTask {
+            task: "t1".into(),
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    until(|| cards(&p).iter().all(|(_, s)| *s == AgentState::Failed)).await;
+    assert_eq!(
+        cards(&p),
+        vec![
+            ("A".to_string(), AgentState::Failed),
+            ("B".to_string(), AgentState::Failed)
+        ]
+    );
+    // The bar is the user's while they talk: no rest bar over their words.
+    assert!(
+        bars_of(&p)[before..]
+            .iter()
+            .all(|b| b.kind != BarKind::Idle),
+        "{:?}",
+        &bars_of(&p)[before..]
+    );
+    send(
+        &p,
+        PilotEvent::Hotkey {
+            action: HotkeyAction::EscEsc,
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    idle(&p).await;
 }
 
 // ------------------------------------------------- borrow with nobody to ask
