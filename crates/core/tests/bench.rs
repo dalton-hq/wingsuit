@@ -45,13 +45,8 @@ fn turn_end(ms: u64) -> Span {
 }
 
 /// Truth marks for one file whose audio starts at `base_ms`.
-fn marks(spec: &Spec, seg_ms: &[u64], base_ms: u64, group: u64) -> Vec<Span> {
-    truth_marks(
-        &Truth::from_durations(spec, seg_ms),
-        "r",
-        base_ms * MS,
-        group,
-    )
+fn marks(spec: &Spec, seg_ms: &[u64], base_ms: u64) -> Vec<Span> {
+    truth_marks(&Truth::from_durations(spec, seg_ms), "r", base_ms * MS)
 }
 
 #[test]
@@ -152,7 +147,7 @@ fn cut_in_counts_turn_end_inside_pause() {
         &[("open the Q4 sheet and", 700), ("update the totals", 0)],
         &[1],
     );
-    let mut spans = marks(&s, &[1000, 800], 10_000, 0);
+    let mut spans = marks(&s, &[1000, 800], 10_000);
     // pause is 10_000 + (1300..2000); the turn model fires in the middle of it
     spans.push(turn_end(10_000 + 1600));
     assert_eq!(early_cut_in_rate(&spans), (1, 1));
@@ -164,7 +159,7 @@ fn cut_in_ignores_late_turn_end() {
         &[("open the Q4 sheet and", 700), ("update the totals", 0)],
         &[1],
     );
-    let mut spans = marks(&s, &[1000, 800], 10_000, 0);
+    let mut spans = marks(&s, &[1000, 800], 10_000);
     // a turn end just after the speaker finished (2800) is correct
     spans.push(turn_end(10_000 + 3100));
     assert_eq!(early_cut_in_rate(&spans), (0, 1));
@@ -173,10 +168,10 @@ fn cut_in_ignores_late_turn_end() {
 #[test]
 fn cut_in_tolerates_100ms_before_the_final_end_but_not_more() {
     let s = spec(&[("go back", 0)], &[0]); // final end at 800
-    let mut ok = marks(&s, &[500], 0, 0);
+    let mut ok = marks(&s, &[500], 0);
     ok.push(turn_end(710)); // 90 ms early: fine
     assert_eq!(early_cut_in_rate(&ok), (0, 1));
-    let mut early = marks(&s, &[500], 0, 0);
+    let mut early = marks(&s, &[500], 0);
     early.push(turn_end(690)); // 110 ms early
     assert_eq!(early_cut_in_rate(&early), (1, 1));
 }
@@ -184,7 +179,7 @@ fn cut_in_tolerates_100ms_before_the_final_end_but_not_more() {
 #[test]
 fn cut_in_counts_an_utterance_once_however_many_early_ends() {
     let s = spec(&[("a", 700), ("b", 0)], &[1]);
-    let mut spans = marks(&s, &[1000, 800], 0, 0);
+    let mut spans = marks(&s, &[1000, 800], 0);
     spans.push(turn_end(1500));
     spans.push(turn_end(1800));
     spans.push(turn_end(2900));
@@ -194,19 +189,19 @@ fn cut_in_counts_an_utterance_once_however_many_early_ends() {
 #[test]
 fn cut_in_filler_never_ends_so_any_turn_end_in_its_silence_is_early() {
     let s = spec(&[("scroll down and", 1200)], &[]);
-    let mut spans = marks(&s, &[900], 0, 0);
+    let mut spans = marks(&s, &[900], 0);
     spans.push(turn_end(1200 + 1500)); // inside the pause
     assert_eq!(early_cut_in_rate(&spans), (1, 1));
     // no turn end at all: the model correctly waited
-    assert_eq!(early_cut_in_rate(&marks(&s, &[900], 0, 0)), (0, 1));
+    assert_eq!(early_cut_in_rate(&marks(&s, &[900], 0)), (0, 1));
 }
 
 #[test]
 fn cut_in_assigns_turn_ends_to_their_own_file() {
     let a = spec(&[("go back", 0)], &[0]); // file 0 audio at 0, final end 800, 800 ms tail
     let b = spec(&[("x", 700), ("y", 0)], &[1]); // file 1 audio at 5_000
-    let mut spans = marks(&a, &[500], 0, 0);
-    spans.extend(marks(&b, &[1000, 800], 5_000, 1));
+    let mut spans = marks(&a, &[500], 0);
+    spans.extend(marks(&b, &[1000, 800], 5_000));
     spans.push(turn_end(900)); // file 0, on time
     spans.push(turn_end(5_000 + 1600)); // file 1, inside its pause
     spans.push(turn_end(5_000 + 2900)); // file 1, on time
@@ -220,13 +215,32 @@ fn cut_in_is_zero_of_zero_without_truth() {
 }
 
 #[test]
+fn cut_in_groups_by_wav_whatever_the_utterance_field_says() {
+    // Two WAVs whose marks carry the same `utterance` (as if a caller tagged both with the
+    // speech model's id): they are still two utterances, told apart by base_ns.
+    let a = spec(&[("a", 0)], &[]);
+    let b = spec(&[("b", 0)], &[]);
+    let mut spans = marks(&a, &[500], 0);
+    spans.extend(marks(&b, &[500], 5_000));
+    for s in &mut spans {
+        s.utterance = Some(7);
+    }
+    // on time for the first WAV, 400 ms early for the second
+    spans.push(turn_end(1_600));
+    spans.push(turn_end(5_000 + 1_200));
+    assert_eq!(early_cut_in_rate(&spans), (1, 2));
+}
+
+#[test]
 fn truth_marks_use_the_span_vocabulary() {
     let s = spec(&[("a", 700), ("b", 0)], &[1]);
-    let m = marks(&s, &[1000, 800], 1_000, 3);
+    let m = marks(&s, &[1000, 800], 1_000);
     assert_eq!(m.len(), 2);
     assert!(m.iter().all(|x| x.attrs["base_ns"] == json!(1_000 * MS)));
     assert!(m.iter().all(|x| x.name == names::TRUTH_UTTERANCE_END));
-    assert!(m.iter().all(|x| x.utterance == Some(3)));
+    // `utterance` is the speech model's utterance id elsewhere in the trace
+    // (metrics joins truth to actions by it), so truth marks never fill it with a file index.
+    assert!(m.iter().all(|x| x.utterance.is_none()));
     let fin = m.iter().find(|x| x.attrs["final"] == json!(true)).unwrap();
     assert_eq!((fin.start_ns, fin.end_ns), (3_800 * MS, 3_800 * MS));
     let pause = m.iter().find(|x| x.attrs["final"] == json!(false)).unwrap();

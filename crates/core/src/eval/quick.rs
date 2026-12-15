@@ -41,8 +41,8 @@ pub struct QuickRow {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuickReport {
-    /// What the run was against: [`Decider::name`], or whatever the caller set after the run
-    /// (for example the endpoint URL).
+    /// What the run was against: the label the caller passed to [`run`], normally the
+    /// endpoint URL that would go into `models.quick_endpoint`.
     pub endpoint: String,
     pub n: usize,
     /// Did it tell whether the line is for the assistant?
@@ -51,7 +51,7 @@ pub struct QuickReport {
     pub side_rejection: Accuracy,
     pub kind: Accuracy,
     pub still_talking: Accuracy,
-    /// Of the lines at risk 4 or 5 (`n`), how many it also put at 4 or 5.
+    /// Of the risky lines (`n`, risk at or above [`risky_at`]), how many it also put there.
     pub risk_recall: Accuracy,
     /// Requests that failed.
     pub errors: usize,

@@ -114,16 +114,20 @@ impl Truth {
 /// The `truth.utterance_end` spans for one WAV whose first sample is at `base_ns`:
 /// an instant `{final: true}` span at each turn end, and a `{final: false}` span covering
 /// each mid-turn pause. Every span's attrs also carry `base_ns`, where the WAV starts, so
-/// a `turn.end` before the first truth mark still lands in this WAV. `group` goes in the spans' `utterance` field and ties one WAV's
-/// marks together.
-pub fn truth_marks(truth: &Truth, run: &str, base_ns: u64, group: u64) -> Vec<Span> {
+/// a `turn.end` before the first truth mark still lands in this WAV, and `base_ns` is what
+/// ties one WAV's marks together.
+///
+/// `utterance` is left empty: elsewhere in the trace it is the speech model's utterance id
+/// (metrics joins truth to actions by it), and a file index there would join the wrong WAV.
+/// A caller that knows the speech model's id for this WAV's turn may set it.
+pub fn truth_marks(truth: &Truth, run: &str, base_ns: u64) -> Vec<Span> {
     const NS_PER_MS: u64 = 1_000_000;
     let mark = |start_ms: u64, end_ms: u64, fin: bool| Span {
         run: run.to_string(),
         name: names::TRUTH_UTTERANCE_END.to_string(),
         start_ns: base_ns + start_ms * NS_PER_MS,
         end_ns: base_ns + end_ms * NS_PER_MS,
-        utterance: Some(group),
+        utterance: None,
         agent: None,
         attrs: json!({ "final": fin, "base_ns": base_ns }),
     };

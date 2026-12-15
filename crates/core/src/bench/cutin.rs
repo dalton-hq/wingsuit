@@ -10,12 +10,11 @@ pub const TOLERANCE_NS: u64 = 100_000_000;
 /// `(early, total)` over the utterances that have ground truth.
 ///
 /// An utterance is one WAV's `truth.utterance_end` marks (see
-/// [`truth_marks`](super::truth::truth_marks)): instant `{final: true}` spans at the true
-/// turn ends and `{final: false}` spans covering mid-turn pauses. A `turn.end` belongs to
-/// the utterance whose WAV started last before it (`base_ns` in the marks' attrs, else
-/// the first mark), so a WAV that produces several
-/// `turn.end` spans (the speech model's own utterance numbers do not matter) is judged as
-/// one. `total` is the number of such utterances; `early` counts those with at least one
+/// [`truth_marks`](super::truth::truth_marks)), grouped by the WAV start `base_ns` in their
+/// attrs (else the mark's own start): instant `{final: true}` spans at the true turn ends
+/// and `{final: false}` spans covering mid-turn pauses. The spans' `utterance` field is
+/// ignored. A `turn.end` belongs to the utterance whose WAV started last before it, so a WAV
+/// that produces several `turn.end` spans is judged as one. `total` is the number of such utterances; `early` counts those with at least one
 /// early `turn.end`. A `turn.end` is early if it:
 /// - lies inside a mid-turn pause, or
 /// - is more than 100 ms before the next true turn end.
@@ -28,12 +27,14 @@ pub fn early_cut_in_rate(spans: &[Span]) -> (usize, usize) {
         finals: Vec<u64>,
         pauses: Vec<(u64, u64)>,
     }
-    let mut groups: Vec<(u64, Group)> = Vec::new(); // (utterance key, marks)
+    let mut groups: Vec<(u64, Group)> = Vec::new(); // (WAV base_ns, marks)
     for s in spans
         .iter()
         .filter(|s| s.name == names::TRUTH_UTTERANCE_END)
     {
-        let key = s.utterance.unwrap_or(0);
+        // the WAV's own start when the mark says so, else the mark itself
+        let base = s.attrs["base_ns"].as_u64().unwrap_or(s.start_ns);
+        let key = base;
         let idx = match groups.iter().position(|(k, _)| *k == key) {
             Some(i) => i,
             None => {
@@ -48,8 +49,6 @@ pub fn early_cut_in_rate(spans: &[Span]) -> (usize, usize) {
             }
         };
         let g = &mut groups[idx].1;
-        // the WAV's own start when the mark says so, else the mark itself
-        let base = s.attrs["base_ns"].as_u64().unwrap_or(s.start_ns);
         g.first_ns = g.first_ns.min(base).min(s.start_ns);
         if s.attrs["final"].as_bool().unwrap_or(false) {
             g.finals.push(s.start_ns);
