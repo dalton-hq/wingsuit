@@ -2541,8 +2541,8 @@ async fn with_no_shell_a_tagged_risky_step_is_refused() {
     assert_eq!(clicks(&h), ["Reply", "Send"]);
 }
 
-/// Once a shell attaches, the same task counts down; when it goes, a task still queued is
-/// refused when its turn comes.
+/// Once a shell attaches, the same task counts down; when it goes, the running task stops
+/// (its countdown is no longer seen) and a task still queued is refused when its turn comes.
 #[tokio::test(start_paused = true)]
 async fn the_shell_flag_is_read_when_a_task_starts() {
     let h = harness();
@@ -2555,12 +2555,83 @@ async fn the_shell_flag_is_read_when_a_task_starts() {
     shell_attached(&h, false).await;
     until(|| task_state(&h, "t2") == Some(TaskState::Done)).await;
     idle(&h).await;
-    assert_eq!(clicks(&h), ["Send"], "only the first send, which was shown");
+    assert!(
+        clicks(&h).is_empty(),
+        "no send lands unseen: {:?}",
+        clicks(&h)
+    );
     assert_eq!(
         record(&h, "t2").unwrap().outcomes,
         vec![(
             "send it".to_string(),
             StepOutcome::Blocked(copy::HEADLESS_RISKY.to_string())
         )]
+    );
+}
+
+/// Re-review 2, Important 1: a shell that leaves while an agent's task runs stops that task.
+/// Its countdown is no longer seen, so it never fires, and the task says it was cancelled.
+#[tokio::test(start_paused = true)]
+async fn a_running_task_stops_when_the_shell_leaves_mid_countdown() {
+    let h = harness();
+    shell_attached(&h, true).await;
+    typed_task(&h, "t1", "send it", None).await;
+    until(|| confirms(&h) == 1).await;
+    shell_attached(&h, false).await;
+    until(|| task_state(&h, "t1") == Some(TaskState::Done)).await;
+    idle(&h).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(clicks(&h).is_empty(), "{:?}", h.driver.calls());
+    assert_eq!(
+        record(&h, "t1").unwrap().outcomes,
+        vec![("send it".to_string(), StepOutcome::Cancelled)]
+    );
+    assert!(
+        spans(&h, names::STOP_ALL_REQUESTED).is_empty(),
+        "not a stop-all"
+    );
+}
+
+/// The rest of a running task is stopped too, not just a countdown in progress.
+#[tokio::test(start_paused = true)]
+async fn a_later_risky_step_never_runs_once_the_shell_leaves() {
+    let h = harness();
+    shell_attached(&h, true).await;
+    typed_task(&h, "t1", "click reply and send it", None).await;
+    until(|| clicks(&h) == ["Reply"]).await;
+    shell_attached(&h, false).await;
+    until(|| task_state(&h, "t1") == Some(TaskState::Done)).await;
+    idle(&h).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(clicks(&h), ["Reply"], "Send is never clicked");
+}
+
+/// The user's own work is not an agent's: a shell leaving doesn't cancel it.
+#[tokio::test(start_paused = true)]
+async fn the_users_own_task_is_not_cancelled_when_the_shell_leaves() {
+    let h = harness();
+    shell_attached(&h, true).await;
+    typed(&h, "send it").await;
+    until(|| confirms(&h) == 1).await;
+    shell_attached(&h, false).await;
+    idle(&h).await;
+    assert_eq!(clicks(&h), ["Send"]);
+}
+
+/// Re-review 2, Minor 2: cancelling a running task never puts the rest bar over a bar the
+/// user is speaking into.
+#[tokio::test(start_paused = true)]
+async fn cancelling_a_task_keeps_the_bar_the_user_is_talking_into() {
+    let h = harness();
+    typed_task(&h, "t1", "send it", None).await;
+    until(|| confirms(&h) == 1).await;
+    partial(&h, 7, "hey can you").await;
+    let before = bars(&h).len();
+    cancel(&h, "t1").await;
+    until(|| task_state(&h, "t1") == Some(TaskState::Done)).await;
+    let after: Vec<BarState> = bars(&h).into_iter().skip(before).collect();
+    assert!(
+        after.iter().all(|b| b.kind != BarKind::Idle),
+        "the rest bar covered the user's words: {after:?}"
     );
 }

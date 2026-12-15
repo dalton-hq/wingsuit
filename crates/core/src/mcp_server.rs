@@ -49,12 +49,14 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use wingsuit_proto::clock::now_ns;
-use wingsuit_proto::messages::{AgentSummary, OutcomeLine, ShellMsg, StatusReport, TaskOverrides};
+use wingsuit_proto::messages::{
+    AgentSummary, OutcomeLine, ShellMsg, StatusReport, TaskLine, TaskOverrides,
+};
 
 use crate::config::Config;
 use crate::convert;
 use crate::link::Inbound;
-use crate::relay::Relay;
+use crate::relay::{self, Relay};
 use crate::runtime::{EarsChoice, RunOpts, Runtime};
 use crate::{paths, server};
 
@@ -160,6 +162,7 @@ where
         wait_timeout: options.wait_timeout,
         relay_idle: options.relay_idle,
         calls: Mutex::new(HashMap::new()),
+        earlier: Mutex::new(Vec::new()),
     });
     // At startup: only look. The relay (or our own core) is made when a task needs it.
     if let Some(path) = &server.core_socket {
@@ -425,6 +428,9 @@ struct Server {
     relay_idle: Duration,
     /// Calls in flight, by request id (as JSON): cancelling one tells its call.
     calls: Mutex<HashMap<String, CancellationToken>>,
+    /// Tasks that finished on relays since let go: a new relay is a new client, and the core
+    /// shows a client only its own tasks. The last [`relay::FINISHED_KEPT`], oldest first.
+    earlier: Mutex<Vec<TaskLine>>,
 }
 
 /// The relay, and when it was last in use.
@@ -493,6 +499,10 @@ impl Server {
         if in_use {
             held.used = Instant::now();
         } else if !held.relay.is_alive() || held.used.elapsed() >= self.relay_idle {
+            let mut earlier = lock(&self.earlier);
+            earlier.extend(held.relay.finished());
+            let extra = earlier.len().saturating_sub(relay::FINISHED_KEPT);
+            earlier.drain(..extra);
             *slot = None;
         }
     }
@@ -690,12 +700,30 @@ impl Server {
     async fn status(&self) -> Result<Reply, String> {
         Ok(Reply::ok(match self.backend().await? {
             // Our own core only ever ran our text: the full view.
-            Backend::Own(rt) => status_json(&convert::status_report(&rt.pilot().status.borrow())),
+            Backend::Own(rt) => {
+                let mut report = convert::status_report(&rt.pilot().status.borrow());
+                self.with_earlier(&mut report);
+                status_json(&report)
+            }
             // The app's core: only our own tasks, and each agent's state.
             Backend::Relay(relay) => {
-                private_status_json(&relay.status().await.map_err(|e| e.to_string())?)
+                let mut report = relay.status().await.map_err(|e| e.to_string())?;
+                self.with_earlier(&mut report);
+                private_status_json(&report)
             }
         }))
+    }
+
+    /// Puts the tasks that finished on earlier relays before the report's own.
+    fn with_earlier(&self, report: &mut StatusReport) {
+        let earlier = lock(&self.earlier);
+        let mut tasks: Vec<TaskLine> = earlier
+            .iter()
+            .filter(|e| !report.tasks.iter().any(|t| t.task == e.task))
+            .cloned()
+            .collect();
+        tasks.append(&mut report.tasks);
+        report.tasks = tasks;
     }
 
     /// The Stop button, everywhere our tasks may run: the app's core and our own.

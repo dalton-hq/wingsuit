@@ -1308,3 +1308,55 @@ fn is_confirm(m: &CoreMsg) -> bool {
         }
     )
 }
+
+/// Re-review 2, Minor 1: a task sent without a wait is still in `status` after the idle relay
+/// is let go, so an agent that checks back later learns what it did.
+#[tokio::test]
+async fn a_finished_task_stays_in_status_after_the_relay_is_let_go() {
+    let (guard, home) = home().await;
+    let socket = home.path().join("core.sock");
+    let (app, _app_driver) = runtime("Send", Some(socket.clone()), false).await;
+    let _shell = attached_shell(&socket).await;
+    let (own, own_driver) = runtime("Send", None, true).await;
+    let mut rig = serve_rig(
+        guard,
+        home,
+        own,
+        own_driver.clone(),
+        McpOptions {
+            core_socket: Some(socket),
+            relay_idle: Duration::from_millis(300),
+            ..McpOptions::default()
+        },
+    );
+    rig.client.handshake().await;
+    let r = payload(
+        &rig.client
+            .tool(
+                "do_task",
+                json!({"text": "click send", "wait": false, "dry_run": true}),
+            )
+            .await,
+    );
+    let id = r["task_id"].as_str().unwrap().to_string();
+    // Done, idle, let go.
+    assert!(app.pilot().idle(T).await);
+    let deadline = tokio::time::Instant::now() + T;
+    while app.link().agent(1).is_some() {
+        assert!(tokio::time::Instant::now() < deadline, "the relay was kept");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let s = payload(&rig.client.tool("status", json!({})).await);
+    let task = s["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["task_id"] == id.as_str())
+        .unwrap_or_else(|| panic!("{id} is gone: {s}"))
+        .clone();
+    assert_eq!(task["state"], "done", "{s}");
+    assert_eq!(task["outcomes"][0]["outcome"], "would_do", "{s}");
+    assert!(own_driver.calls().is_empty());
+    hang_up(rig).await;
+    app.shutdown().await;
+}

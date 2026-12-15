@@ -797,7 +797,15 @@ impl Controller {
                 StuckReply::ShowMe => self.show_me = agent == AGENT,
             },
             PilotEvent::Config(cfg) => self.cfg = cfg,
-            PilotEvent::Shell { attached } => self.shared.shell.store(attached, Ordering::SeqCst),
+            PilotEvent::Shell { attached } => {
+                self.shared.shell.store(attached, Ordering::SeqCst);
+                // An agent's running task can no longer show a countdown or take a Stop: it
+                // stops. Queued ones read the flag when they start. The user's own work runs on.
+                let running = lock(&self.shared.board).status.task.clone();
+                if let (false, Some(task)) = (attached, running) {
+                    self.cancel_task(&task);
+                }
+            }
             PilotEvent::Shutdown => {}
         }
     }
@@ -1060,7 +1068,14 @@ impl Controller {
         // Its bar updates are dropped from now on: put the bar back the way a finished turn
         // does, unless the user is talking over the agents.
         *lock(&self.shared.last_bar) = None;
-        if !self.barged && !self.shared.gate.is_paused() {
+        let user_talking = self.barged
+            || self.shared.gate.is_paused()
+            || self.pending.is_some()
+            || self
+                .utt
+                .as_ref()
+                .is_some_and(|u| u.state == TurnState::Open);
+        if !user_talking {
             self.shared.agent_state(AgentState::Done);
             self.shared.bar(rest_bar(&self.cfg));
         }

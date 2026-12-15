@@ -9,7 +9,7 @@
 //! [`do_text`] is `wingsuit do`: through the app when it runs, otherwise in a headless core of
 //! its own, the same rule as `wingsuit mcp`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,7 +29,7 @@ use wingsuit_proto::clock::now_ns;
 use wingsuit_proto::frame::{Frame, FrameDecoder};
 use wingsuit_proto::messages::{
     AgentMsg, AgentSummary, AgentUpdate, ClientRole, CoreMsg, OutcomeLine, PROTOCOL_VERSION,
-    StatusReport, TaskOverrides, TaskState, decode_json, encode_msg,
+    StatusReport, TaskLine, TaskOverrides, TaskState, decode_json, encode_msg,
 };
 
 use crate::config::Config;
@@ -84,7 +84,12 @@ struct Latest {
 struct Pending {
     tasks: HashMap<String, watch::Sender<Option<Latest>>>,
     statuses: HashMap<u64, oneshot::Sender<StatusReport>>,
+    /// The last [`FINISHED_KEPT`] tasks that finished on this connection, oldest first.
+    finished: VecDeque<TaskLine>,
 }
+
+/// How many finished tasks a relay remembers for [`Relay::finished`].
+pub const FINISHED_KEPT: usize = 32;
 
 /// A connection to a running core, as an agent client.
 pub struct Relay {
@@ -261,6 +266,13 @@ impl Relay {
         });
     }
 
+    /// The tasks that finished on this connection (the last [`FINISHED_KEPT`]), oldest first.
+    /// A new connection is a new client to the core, which then shows only that client's
+    /// tasks: keep these to report them after this one is let go.
+    pub fn finished(&self) -> Vec<TaskLine> {
+        lock(&self.pending).finished.iter().cloned().collect()
+    }
+
     /// Nothing is waiting on this connection: no task out, no status asked.
     pub fn is_idle(&self) -> bool {
         let pending = lock(&self.pending);
@@ -348,6 +360,7 @@ async fn read_loop(
                 agents,
             }) => {
                 let mut pending = lock(&pending);
+                let latest_outcomes = outcomes.clone();
                 if let Some(tx) = pending.tasks.get(&task) {
                     tx.send_replace(Some(Latest {
                         state,
@@ -356,8 +369,15 @@ async fn read_loop(
                     }));
                 }
                 // The last update: the ticket keeps it, and nothing more will come.
-                if state == TaskState::Done {
-                    pending.tasks.remove(&task);
+                if state == TaskState::Done && pending.tasks.remove(&task).is_some() {
+                    if pending.finished.len() == FINISHED_KEPT {
+                        pending.finished.pop_front();
+                    }
+                    pending.finished.push_back(TaskLine {
+                        task,
+                        state,
+                        outcomes: latest_outcomes,
+                    });
                 }
             }
             Ok(AgentUpdate::Status { request, status }) => {
