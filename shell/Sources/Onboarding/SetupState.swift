@@ -49,9 +49,10 @@ struct SetupState: Equatable {
     var consentAnswer: Bool?
     /// ⌥Space could not be registered: another app holds it.
     var hotkeyTaken = false
-    /// The connection to the core dropped and is not back.
-    var linkDown = false
-    /// Since when the first report is awaited: the window opened, or the core came back. nil before.
+    /// The connection to the core, as far as the window has heard: true while it is up, false once it
+    /// is down, nil before either.
+    var linkUp: Bool?
+    /// Since when the first report is awaited: the window last opened. nil before.
     var awaitingSinceNs: UInt64?
     /// No doctor report came within `setupDoctorIntervalNs` of that.
     var doctorOverdue = false
@@ -190,6 +191,7 @@ func reduce(_ s: inout SetupState, _ e: SetupEvent) -> [SetupEffect] {
     case let .opened(now):
         s.lastDoctorNs = now
         s.awaitingSinceNs = now
+        s.doctorOverdue = false  // an earlier opening's wait says nothing about this one
         out.append(.sendDoctorRequest)
     case let .polled(snapshot, now):
         let changed = snapshot != s.perms
@@ -226,15 +228,12 @@ func reduce(_ s: inout SetupState, _ e: SetupEvent) -> [SetupEffect] {
         s.consentAnswer = cloud
         s.consentText = nil
     case let .link(up, now):
-        let wasDown = s.linkDown
-        s.linkDown = !up
-        // Back (or up before the first report): ask now rather than at the next poll.
-        if up && (wasDown || s.doctor == nil) {
+        let was = s.linkUp
+        s.linkUp = up
+        // Back (or up before the first report): ask now rather than at the next poll. Before the
+        // window has opened there is nothing to ask for: `.opened` asks.
+        if up && was != true && s.awaitingSinceNs != nil && (was == false || s.doctor == nil) {
             s.lastDoctorNs = now
-            if s.doctor == nil {
-                s.awaitingSinceNs = now
-                s.doctorOverdue = false
-            }
             out.append(.sendDoctorRequest)
         }
     case let .grantTapped(item):
@@ -312,7 +311,8 @@ private func row(_ item: SetupItem, _ s: SetupState) -> SetupRow {
     case .screenRecording:
         permission(&r, granted: s.perms.screenRecording, requested: s.requested.contains(item), relaunch: true)
     case .cuaDriver:
-        if s.linkDown || (s.doctor == nil && s.doctorOverdue) {
+        // Down, or never heard from and no report in time. An up core with a slow doctor is running.
+        if s.linkUp == false || (s.linkUp == nil && s.doctor == nil && s.doctorOverdue) {
             r.dot = .red
             r.detail = SetupCopy.coreDown
             break
