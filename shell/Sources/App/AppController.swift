@@ -1,0 +1,469 @@
+import AVFoundation
+import AppKit
+
+// Wires the shell together: core connection → UI state → bar, overlay, panel, settings, consent and
+// the menu-bar icon; ⌥Space and Esc Esc → listening session → mic → (core audio frames + transcriber)
+// → transcript messages; the event tap → user.activity; ocr.request → Vision; speak → speech.
+//
+// Nothing here asks for a permission. The mic opens only when the microphone is already authorized
+// and the tap starts only when Input Monitoring is; otherwise `showSetup()` is called (onboarding,
+// Task 43, will ask).
+
+// MARK: - Listening modes (spec §7.4), pure
+
+/// `general.listen_mode`: what ⌥Space does.
+enum ListenMode: String {
+    /// Hold to talk; a tap starts a hands-free session.
+    case hold
+    /// Every press starts or ends a hands-free session, however long it is held.
+    case tap
+    /// The mic stays open (the menu-bar icon shows a mic dot). ⌥Space still holds or taps.
+    case always
+
+    init(setting: JSONValue?) {
+        self = setting?.stringValue.flatMap(ListenMode.init(rawValue:)) ?? .hold
+    }
+}
+
+/// The listening state: decides when the mic opens and closes and when to finalize the transcript.
+/// The mic opens on the press itself, before a hold and a tap can be told apart, so the first word is
+/// never cut. A hands-free session ends after 30 s with nothing heard, or on another tap.
+struct ListenSession {
+    enum Effect: Equatable {
+        case openMic
+        /// Close the mic (its tail is flushed to the transcriber first).
+        case closeMic
+        /// End the utterance now.
+        case finalize
+        case send(HotkeyAction)
+    }
+
+    static let quietNs: UInt64 = 30_000_000_000
+
+    private(set) var mode: ListenMode
+    private(set) var handsFree = false
+    private(set) var holding = false
+    private var pressPending = false
+    private var lastHeardNs: UInt64 = 0
+
+    init(mode: ListenMode = .hold) {
+        self.mode = mode
+    }
+
+    var micOpen: Bool { mode == .always || handsFree || holding || pressPending }
+
+    /// When the hands-free session ends unless something is heard first.
+    var quietDeadlineNs: UInt64? { handsFree ? lastHeardNs + Self.quietNs : nil }
+
+    /// ⌥Space went down.
+    mutating func pressed(tNs: UInt64) -> [Effect] {
+        let was = micOpen
+        pressPending = true
+        return micEffects(was: was, finalize: false)
+    }
+
+    mutating func hotkey(_ action: HotkeyAction, tNs: UInt64) -> [Effect] {
+        let was = micOpen
+        var out: [Effect] = []
+        var finalize = false
+        switch action {
+        case .pttDown:
+            guard mode != .tap else { return [] }  // tap mode: wait for the release, it is a tap
+            holding = true
+            out.append(.send(.pttDown))
+        case .pttUp:
+            pressPending = false
+            if mode == .tap {
+                finalize = toggleSession(tNs: tNs)
+                out.append(.send(.toggle))
+            } else {
+                holding = false
+                finalize = true
+                out.append(.send(.pttUp))
+            }
+        case .toggle:
+            pressPending = false
+            finalize = toggleSession(tNs: tNs)
+            out.append(.send(.toggle))
+        case .escEsc:
+            out.append(.send(.escEsc))
+        }
+        return out + micEffects(was: was, finalize: finalize)
+    }
+
+    /// The transcriber heard words: the hands-free quiet clock starts over.
+    mutating func heard(tNs: UInt64) {
+        lastHeardNs = max(lastHeardNs, tNs)
+    }
+
+    /// Ends a hands-free session after 30 s of quiet. It ends as a tap would (a `toggle` goes to the
+    /// core), so the core's toggles stay paired.
+    mutating func tick(tNs: UInt64) -> [Effect] {
+        guard let deadline = quietDeadlineNs, tNs >= deadline else { return [] }
+        let was = micOpen
+        handsFree = false
+        return [.send(.toggle)] + micEffects(was: was, finalize: true)
+    }
+
+    mutating func setMode(_ m: ListenMode) -> [Effect] {
+        guard m != mode else { return [] }
+        let was = micOpen
+        let leavingAlways = mode == .always
+        mode = m
+        return micEffects(was: was, finalize: leavingAlways)
+    }
+
+    /// Starts or ends the hands-free session; true when it ended (finalize).
+    private mutating func toggleSession(tNs: UInt64) -> Bool {
+        if handsFree {
+            handsFree = false
+            return true
+        }
+        handsFree = true
+        lastHeardNs = tNs
+        return false
+    }
+
+    private func micEffects(was: Bool, finalize: Bool) -> [Effect] {
+        var e: [Effect] = []
+        if was && !micOpen { e.append(.closeMic) }
+        if !was && micOpen { e.append(.openMic) }
+        if finalize { e.append(.finalize) }
+        return e
+    }
+}
+
+/// Whether opening the mic may go ahead. The microphone prompt only ever follows the user's own
+/// action (⌥Space, the panel's mic, Setup), never launch or a settings snapshot, and macOS shows it
+/// once at most.
+enum MicGate {
+    enum Decision: Equatable {
+        case open
+        /// Ask macOS (its one-time prompt), then open on the user's next press.
+        case ask
+        /// Denied or restricted: macOS will not ask again; setup says where to turn it on.
+        case showSetup
+        case wait
+    }
+
+    static func decide(_ permission: AVAuthorizationStatus, userInitiated: Bool) -> Decision {
+        switch permission {
+        case .authorized: return .open
+        case .notDetermined: return userInitiated ? .ask : .wait
+        default: return userInitiated ? .showSetup : .wait
+        }
+    }
+}
+
+// MARK: - Bar and menu bar, pure
+
+enum BarActions {
+    /// The bar's Stop and Resume buttons. Stop on a confirm bar stops the confirming agent; elsewhere
+    /// it stops every agent. Resume resumes the paused agent.
+    static func message(for button: BarButton, bar: BarState, tNs: UInt64) -> ShellMsg? {
+        switch button {
+        case .stop:
+            if bar.kind == .confirm {
+                return .uiStop(agent: bar.agents.first { $0.state == .confirm }?.agent, tNs: tNs)
+            }
+            return .uiStop(agent: nil, tNs: tNs)
+        case .resume:
+            guard let agent = bar.agents.first(where: { $0.state == .paused })?.agent else { return nil }
+            return .uiResume(agent: agent)
+        }
+    }
+}
+
+enum StatusTitle {
+    /// The text beside the menu-bar icon: the number of active agents and a dot while the mic is open.
+    static func text(activeAgents: Int, micOpen: Bool) -> String {
+        var parts: [String] = []
+        if activeAgents > 0 { parts.append(String(activeAgents)) }
+        if micOpen { parts.append("●") }
+        return parts.isEmpty ? "" : " " + parts.joined(separator: " ")
+    }
+
+    /// Agents still running or waiting on the user (not done, not failed).
+    static func activeAgents(_ panel: PanelState?) -> Int {
+        panel?.agents.filter { $0.state != .done && $0.state != .failed }.count ?? 0
+    }
+}
+
+// MARK: - The controller
+
+final class AppController: NSObject {
+    private let log = Log("app")
+    private let connection = CoreConnection()
+    private let launcher = CoreLauncher()
+    private var state = UIState()
+
+    private var statusItem: NSStatusItem?
+    private var bar: BarWindow!
+    private var overlay: OverlayController!
+    private var panel: PanelWindow!
+    private var consent: ConsentWindow!
+    private var settingsModel: SettingsModel!
+    private var settingsWindow: SettingsWindow?
+
+    private let mic = MicCapture()
+    private let transcriber = Transcriber()
+    private let hotkeys = Hotkeys()
+    private let inputTap = InputTap()
+    private let speaker = Speaker()
+    private var session = ListenSession()
+
+    private var expiryTimer: Timer?
+    private var quietTimer: Timer?
+    private var shownConsent: String?
+
+    func start() {
+        buildStatusItem()
+
+        bar = BarWindow()
+        bar.onTap = { [weak self] in self?.togglePanel() }
+        bar.onButton = { [weak self] button in
+            guard let self, let msg = BarActions.message(for: button, bar: state.bar, tNs: nowNs()) else { return }
+            send(msg)
+        }
+        bar.onCornerChange = { [weak self] corner in
+            self?.send(.settingsSet(key: "bar.corner", value: .string(corner.rawValue)))
+        }
+        overlay = OverlayController(send: { [weak self] in self?.sendFromUI($0) })
+        panel = PanelWindow(send: { [weak self] in self?.sendFromUI($0) })
+        consent = ConsentWindow(send: { [weak self] msg in
+            self?.state.consent = nil
+            self?.shownConsent = nil
+            self?.send(msg)
+        })
+        settingsModel = SettingsModel(send: { [weak self] in self?.send($0) })
+
+        connection.onState = { [weak self] up in self?.connectionChanged(up) }
+        connection.onMessage = { [weak self] in self?.handle($0) }
+
+        mic.onChunk = { [connection, transcriber] tNs, samples in
+            connection.sendAudio(tNs: tNs, samples: samples)
+            transcriber.feed(samples)
+        }
+        transcriber.onPartial = { [weak self] utterance, text in
+            guard let self else { return }
+            let t = nowNs()
+            if !text.isEmpty { session.heard(tNs: t) }
+            send(.transcriptPartial(utterance: utterance, text: text, tNs: t))
+        }
+        transcriber.onFinal = { [weak self] utterance, text in
+            guard let self else { return }
+            let t = nowNs()
+            session.heard(tNs: t)
+            send(.transcriptFinal(utterance: utterance, text: text, tNs: t))
+        }
+
+        hotkeys.onPress = { [weak self] t in
+            guard let self else { return }
+            speaker.stop()  // barge-in
+            apply(session.pressed(tNs: t), tNs: t, userInitiated: true)
+        }
+        hotkeys.onAction = { [weak self] action, t in
+            guard let self else { return }
+            apply(session.hotkey(action, tNs: t), tNs: t, userInitiated: true)
+        }
+        hotkeys.start()
+
+        inputTap.onKeyDown = { [weak self] keycode, isRepeat, t in
+            self?.hotkeys.keyDown(keycode: keycode, isRepeat: isRepeat, tNs: t)
+        }
+        inputTap.onActivity = { [weak self] in self?.send($0) }
+        inputTap.ownPanelIsKey = { [weak self] in
+            guard let self else { return false }
+            return panel.isKeyWindow || (settingsWindow?.isKeyWindow ?? false)
+        }
+        inputTap.start()
+
+        Task { [transcriber] in await transcriber.warm() }  // the model is warm before the first word
+
+        render()
+        connection.connect()
+        launcher.launchIfNoCore(connection)
+        log.info("started")
+    }
+
+    func stop() {
+        mic.stop()
+        hotkeys.stop()
+        inputTap.stop()
+        connection.close()
+        launcher.terminate()
+    }
+
+    /// The first-run setup window (permissions, models). Task 43 builds it. Until then this placeholder
+    /// does the one step the shell cannot work without: it asks for the microphone, once, and only
+    /// because the user asked (⌥Space, the panel's mic or the Setup menu item).
+    @objc func showSetup() {
+        log.notice("setup requested (the onboarding window is Task 43)")
+        guard MicCapture.permission == .notDetermined else { return }
+        AVCaptureDevice.requestAccess(for: .audio) { [log] granted in
+            log.notice(granted ? "microphone granted: press ⌥Space again" : "microphone denied")
+        }
+    }
+
+    @objc private func showSettings() {
+        if settingsWindow == nil { settingsWindow = SettingsWindow(model: settingsModel) }
+        settingsWindow?.show()  // the user clicked Settings…: bringing it forward is theirs to ask
+    }
+
+    // MARK: Core
+
+    private func send(_ msg: ShellMsg) {
+        connection.send(msg)
+    }
+
+    /// Messages from the bar, overlay and panel. The panel's mic button is a tap of ⌥Space.
+    private func sendFromUI(_ msg: ShellMsg) {
+        if case let .hotkey(.toggle, t) = msg {
+            apply(session.pressed(tNs: t), tNs: t, userInitiated: true)
+            apply(session.hotkey(.toggle, tNs: t), tNs: t, userInitiated: true)
+            return
+        }
+        send(msg)
+    }
+
+    private func connectionChanged(_ up: Bool) {
+        log.info(up ? "core connected" : "core disconnected")
+        if !up {
+            state.connected = false
+            render()
+        }
+    }
+
+    private func handle(_ msg: CoreMsg) {
+        let now = nowNs()
+        reduce(&state, msg, nowNs: now)
+        switch msg {
+        case let .speak(text):
+            speaker.speak(text, settings: state.settings)
+        case let .ocrRequest(request, pngPath, origin):
+            OCR.recognize(request: request, pngPath: pngPath, origin: origin) { [weak self] reply in
+                self?.send(reply)
+            }
+        case let .sttFinalize(utterance):
+            transcriber.finalize(utterance: utterance)
+        case .settings:
+            let mode = ListenMode(setting: state.settings["general.listen_mode"])
+            // Always on from a snapshot opens the mic only if it is already granted: no prompt here.
+            if mode != session.mode { apply(session.setMode(mode), tNs: now, userInitiated: false) }
+        default:
+            break
+        }
+        render()
+    }
+
+    // MARK: Listening
+
+    private func apply(_ effects: [ListenSession.Effect], tNs: UInt64, userInitiated: Bool) {
+        var opened = false
+        for effect in effects {
+            switch effect {
+            case .openMic:
+                openMic(userInitiated: userInitiated)
+                opened = true
+            case .closeMic: mic.stop()  // flushes the last chunk to the transcriber before finalize
+            case .finalize: transcriber.finalize()
+            case let .send(action): send(.hotkey(action: action, tNs: tNs))
+            }
+        }
+        // The session already counted the mic as open (always on before the mic was granted): the
+        // user's press is the moment to try again.
+        if userInitiated, !opened, session.micOpen, !mic.isRunning { openMic(userInitiated: true) }
+        updateQuietTimer()
+        updateStatusTitle()
+    }
+
+    private func openMic(userInitiated: Bool) {
+        switch MicGate.decide(MicCapture.permission, userInitiated: userInitiated) {
+        case .open:
+            do { try mic.start() } catch { log.error("mic failed to open: \(error)") }
+            if transcriber.currentStatus != .ready {
+                Task { [transcriber] in await transcriber.warm() }
+            }
+        case .ask, .showSetup:
+            showSetup()
+        case .wait:
+            log.notice("microphone not authorized (\(MicCapture.permission.rawValue)); waiting for setup")
+        }
+    }
+
+    private func updateQuietTimer() {
+        guard session.handsFree else {
+            quietTimer?.invalidate()
+            quietTimer = nil
+            return
+        }
+        guard quietTimer == nil else { return }
+        quietTimer = mainTimer(after: 1, repeats: true) { [weak self] in
+            guard let self else { return }
+            let t = nowNs()
+            apply(session.tick(tNs: t), tNs: t, userInitiated: false)
+        }
+    }
+
+    // MARK: UI
+
+    private func render() {
+        bar.show(state.bar)
+        overlay.update(state)
+        panel.update(state.panel)
+        settingsModel.update(from: state)
+        if let text = state.consent, text != shownConsent {
+            shownConsent = text
+            consent.show(text: text, barFrame: bar.frame, screen: bar.screen)
+        }
+        updateStatusTitle()
+        scheduleExpiry()
+    }
+
+    private func togglePanel() {
+        panel.toggle(barFrame: bar.frame, screen: bar.screen)
+    }
+
+    /// Fades marks when their time is up.
+    private func scheduleExpiry() {
+        expiryTimer?.invalidate()
+        expiryTimer = nil
+        guard let due = nextExpiry(state) else { return }
+        let now = nowNs()
+        let delay = due > now ? Double(due - now) / 1e9 : 0
+        expiryTimer = mainTimer(after: delay, repeats: false) { [weak self] in
+            guard let self else { return }
+            expire(&state, nowNs: nowNs())
+            render()
+        }
+    }
+
+    private func buildStatusItem() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        item.button?.image = NSImage(systemSymbolName: "chevron.up", accessibilityDescription: "Wingsuit")
+        item.button?.imagePosition = .imageLeading
+        let menu = NSMenu()
+        let settings = NSMenuItem(title: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
+        settings.target = self
+        menu.addItem(settings)
+        let setup = NSMenuItem(title: "Set Up Wingsuit…", action: #selector(showSetup), keyEquivalent: "")
+        setup.target = self
+        menu.addItem(setup)
+        menu.addItem(.separator())
+        menu.addItem(NSMenuItem(title: "Quit Wingsuit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        item.menu = menu
+        statusItem = item
+    }
+
+    private func updateStatusTitle() {
+        let title = StatusTitle.text(activeAgents: StatusTitle.activeAgents(state.panel), micOpen: mic.isRunning)
+        if statusItem?.button?.title != title { statusItem?.button?.title = title }
+    }
+}
+
+/// A main-run-loop timer in the common modes, so it also fires while a menu is open.
+func mainTimer(after seconds: TimeInterval, repeats: Bool, _ body: @escaping () -> Void) -> Timer {
+    let t = Timer(timeInterval: max(0, seconds), repeats: repeats) { _ in body() }
+    RunLoop.main.add(t, forMode: .common)
+    return t
+}
