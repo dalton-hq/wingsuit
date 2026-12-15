@@ -2043,10 +2043,14 @@ async fn stuck(
     if intent.phase == Phase::MidSentence {
         return StepOutcome::Deferred;
     }
-    let (label, anchor) = landed
-        .aimed
-        .clone()
-        .unwrap_or_else(|| (intent.text.clone(), None));
+    // The words of a lone dictation or a secret task may be a password: never the label.
+    let (label, anchor) = landed.aimed.clone().unwrap_or_else(|| {
+        if intent.secret() || intent.for_models() != intent.text {
+            (copy::THAT_FIELD.to_string(), None)
+        } else {
+            (intent.text.clone(), None)
+        }
+    });
     let title = copy::stuck_title(&label);
     // No shell to show the card or take its answer: never wait on it.
     if nobody_there(ctx) {

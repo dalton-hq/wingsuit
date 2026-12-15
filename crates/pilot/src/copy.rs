@@ -20,6 +20,9 @@ pub const NOTHING_TO_UNDO: &str = "Nothing to undo.";
 /// A password said inside a command in a way no rule could take out of its words: nothing of
 /// it ran or went anywhere.
 pub const SAY_SECRET_ALONE: &str = "Click the password field first, then say just the password.";
+/// What the Stuck card calls a field the user's own words were for: never the words, which
+/// may be a password.
+pub const THAT_FIELD: &str = "that field";
 /// Composing failed after some words went into a field whose value could not be read: nothing
 /// can put it back, so it is not tried again.
 pub const COMPOSE_PARTIAL: &str =

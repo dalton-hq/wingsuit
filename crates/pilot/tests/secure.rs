@@ -813,3 +813,52 @@ async fn a_held_secret_never_fires_mid_sentence() {
         "{bars}"
     );
 }
+
+// ---------------------------------------------------------------- the Stuck card's label
+
+/// Fix round 3, Minor 2: deep think's answer for a lone dictation (or a secret task) is gone
+/// on the next attempt (`Halt::Lost`), so the Stuck card has no element to name. It names
+/// "that field", never the step's words, which may be a password: not on the card's
+/// `stuck.shown` mark, the bar or the outcome.
+#[tokio::test(start_paused = true)]
+async fn a_lost_secret_step_never_labels_the_stuck_card_with_its_words() {
+    for text in [SECRET, "type into the password field"] {
+        let cloud = Arc::new(FakeLlm::new(vec![end_turn(r#"{"n": 2}"#)]));
+        let local = Arc::new(FakeLlm::new(vec![]));
+        let cfg = PilotConfig {
+            headless: true,
+            capture_only_leased: false,
+            ..PilotConfig::default()
+        };
+        let fake = mail_driver();
+        let mut s = step_harness_with(
+            fake.clone(),
+            Arc::new(Vanishing {
+                deaf: Deaf(fake.clone()),
+                keep: "Body",
+                captured: std::sync::Mutex::new(false),
+            }),
+            picker(&[rule("Body", "Body", "type")]),
+            cfg,
+        );
+        Arc::get_mut(&mut s.ctx).unwrap().llm =
+            Some(llm_router(cloud.clone(), local.clone(), true));
+        let out = within(run_step(&s.ctx, &mail_win(), &type_into(text, SECRET))).await;
+        assert!(
+            !marks_named(&s.sink, "stuck.deep_think").is_empty(),
+            "{text}: deep think answered"
+        );
+        let shown = marks_named(&s.sink, "stuck.shown");
+        assert!(
+            format!("{shown:?}").contains(wingsuit_pilot::copy::THAT_FIELD),
+            "{text}: {shown:?}"
+        );
+        for span in s.sink.spans() {
+            let all = format!("{span:?}");
+            assert!(!all.contains(SECRET), "{text}: {}: {all}", span.name);
+        }
+        assert!(!format!("{out:?}").contains(SECRET), "{text}: {out:?}");
+        let bars = format!("{:?}", bars(&s.ui));
+        assert!(!bars.contains(SECRET), "{text}: {bars}");
+    }
+}
