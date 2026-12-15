@@ -84,6 +84,13 @@ pub async fn serve(
 /// How long a starting core keeps trying for a socket another core still holds. An app relaunch
 /// starts the new copy's core while the old copy's core may still be shutting down; giving up at
 /// once would exit [`ALREADY_RUNNING_EXIT`], which the launcher takes as final.
+///
+/// A busy core can hold the lock longer than this while it stops (its pilot and ears stop
+/// budgets add up to about 7 s). That is still safe: a core that holds the lock keeps its
+/// listener and answers the hello until it exits, so the new shell is connected to it by the
+/// time this core gives up, and the launcher ignores an exit 3 while connected. The probe in
+/// the second wait can run past the grace by up to its own 1 s timeout. A `wingsuit run` next to
+/// a live core takes this long to say so.
 pub const TAKEOVER_GRACE: Duration = Duration::from_secs(3);
 
 /// How often a waiting core tries again within the grace.
