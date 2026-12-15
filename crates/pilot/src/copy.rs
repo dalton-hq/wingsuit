@@ -152,6 +152,8 @@ pub fn undo_which(agents: &[String]) -> String {
 
 /// What an agent waiting for the user is doing, on the bar and its cursor.
 pub const WAITING_FOR_YOU: &str = "waiting for you";
+/// A paused agent in the agents' summary: "B paused".
+pub const PAUSED: &str = "paused";
 
 /// A ghost cursor's tag while its agent waits for the user.
 pub fn cursor_waiting(agent: &str) -> String {

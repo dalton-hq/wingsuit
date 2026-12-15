@@ -1302,6 +1302,25 @@ fn lends(d: &FakeDriver) -> Vec<(String, bool)> {
         .collect()
 }
 
+/// The agent whose ask to borrow the screen is on the bar now, if any.
+fn ask_on_bar(p: &P) -> Option<String> {
+    bars_of(p)
+        .last()
+        .filter(|b| copy::is_borrow(&b.text))
+        .and_then(|b| b.agents.first())
+        .map(|d| d.agent.clone())
+}
+
+/// Says yes to the ask on the bar, then waits until the other agent's ask is up.
+async fn yes_to_first_then_wait_for_second(p: &P) {
+    until(|| ask_on_bar(p).is_some()).await;
+    tokio::time::sleep(ms(50)).await;
+    let first = ask_on_bar(p).unwrap();
+    type_in(p, "yes").await;
+    until(|| foreground_calls(&p.fake) == vec![true]).await;
+    until(|| ask_on_bar(p).is_some_and(|a| a != first)).await;
+}
+
 /// Minor 3: two agents both lent the screen take turns: the second one's foreground retry
 /// waits until the first one's has given the screen back. That wait ends on Stop.
 #[tokio::test(start_paused = true)]
@@ -1311,9 +1330,7 @@ async fn one_foreground_lend_at_a_time() {
     fake.set_latency_for("click", ms(300));
     let p = harness_cfg(fake, fast());
     type_in(&p, TWO_APPS).await;
-    until(|| ask_shown(&p, "Mail") >= 1 && ask_shown(&p, "Numbers") >= 1).await;
-    type_in(&p, "yes").await;
-    until(|| foreground_calls(&p.fake) == vec![true]).await;
+    yes_to_first_then_wait_for_second(&p).await;
     type_in(&p, "yes").await;
     idle(&p).await;
     let got = lends(&p.fake);
@@ -1334,9 +1351,7 @@ async fn one_foreground_lend_at_a_time() {
     fake.set_latency_for("click", ms(300));
     let p = harness_cfg(fake, fast());
     type_in(&p, TWO_APPS).await;
-    until(|| ask_shown(&p, "Mail") >= 1 && ask_shown(&p, "Numbers") >= 1).await;
-    type_in(&p, "yes").await;
-    until(|| foreground_calls(&p.fake) == vec![true]).await;
+    yes_to_first_then_wait_for_second(&p).await;
     type_in(&p, "yes").await;
     tokio::time::sleep(ms(50)).await;
     send(
@@ -1349,4 +1364,106 @@ async fn one_foreground_lend_at_a_time() {
     .await;
     idle(&p).await;
     assert_eq!(foreground_calls(&p.fake), vec![true, false]);
+}
+
+// ---------------------------------------------------------------- review 38: what the bar shows
+
+/// Important 1: B is paused by the user's hand while A keeps working. The bar keeps saying
+/// "Agent B paused in Numbers" with Resume, and the summary never says B is acting.
+#[tokio::test(start_paused = true)]
+async fn the_paused_bar_outranks_the_summary() {
+    let p = slow_decide();
+    type_in(&p, TWO_APPS).await;
+    tokio::time::sleep(ms(100)).await;
+    activity(&p, NUMBERS, ActivityKind::MouseDown).await;
+    until(|| agent_state(&p, "B") == Some(AgentState::Paused)).await;
+    let held_at = bars_of(&p).len();
+    until(|| agent_state(&p, "A") == Some(AgentState::Done)).await;
+    tokio::time::sleep(ms(500)).await;
+    let since: Vec<BarState> = bars_of(&p)[held_at - 1..].to_vec();
+    assert!(since.len() > 1, "A kept sending updates");
+    for b in &since {
+        assert!(
+            !(b.kind == BarKind::Agents && b.text.contains("B clicking")),
+            "the summary says the paused B is acting: {b:?}"
+        );
+    }
+    let last = bars_of(&p).last().cloned().unwrap();
+    assert_eq!(
+        (last.kind, last.text.as_str(), last.button),
+        (
+            BarKind::Paused,
+            "Agent B paused in Numbers",
+            Some(wingsuit_proto::messages::BarButton::Resume)
+        ),
+        "{since:?}"
+    );
+    send(&p, PilotEvent::Resume { agent: "B".into() }).await;
+    idle(&p).await;
+    assert_eq!(clicked_labels(&p).len(), 2);
+}
+
+/// Important 1: a question outranks both the summary and a paused agent.
+#[tokio::test(start_paused = true)]
+async fn a_question_outranks_the_summary() {
+    let fake = driver();
+    fake.set_latency_for("click", ms(1000));
+    let p = harness_cfg(fake, fast());
+    type_in(
+        &p,
+        "reply to Dana in Mail, then update which totals in Numbers",
+    )
+    .await;
+    until(|| {
+        p.ui.rec
+            .marks()
+            .iter()
+            .any(|m| matches!(m, Mark::Badges { agent, .. } if agent == "B"))
+    })
+    .await;
+    until(|| agent_state(&p, "A") == Some(AgentState::Done)).await;
+    tokio::time::sleep(ms(100)).await;
+    let last = bars_of(&p).last().cloned().unwrap();
+    assert_eq!(last.kind, BarKind::Waiting, "{:?}", bars_of(&p));
+    assert!(last.agents.iter().any(|d| d.agent == "B"), "{last:?}");
+    send(
+        &p,
+        PilotEvent::Answer {
+            agent: "B".into(),
+            question: 1,
+            choice: 1,
+        },
+    )
+    .await;
+    idle(&p).await;
+}
+
+/// Important 1: with two agents asking to borrow the screen, the bar shows one ask at a time,
+/// and a yes goes to the agent whose ask is on the bar.
+#[tokio::test(start_paused = true)]
+async fn a_yes_goes_to_the_ask_on_the_bar() {
+    let fake = driver();
+    fake.needs_foreground("click");
+    let p = harness_cfg(fake, fast());
+    type_in(&p, TWO_APPS).await;
+    until(|| ask_on_bar(&p).is_some()).await;
+    tokio::time::sleep(ms(50)).await;
+    // One ask at a time: both agents wait, one ask is up.
+    assert!(
+        ask_shown(&p, "Mail") == 0 || ask_shown(&p, "Numbers") == 0,
+        "{:?}",
+        bars_of(&p)
+    );
+    let first = ask_on_bar(&p).unwrap();
+    type_in(&p, "yes").await;
+    until(|| !lends(&p.fake).is_empty()).await;
+    assert_eq!(lends(&p.fake)[0], (format!("wingsuit-{first}"), true));
+    // The other's ask takes the bar, and its own yes goes to it.
+    until(|| ask_on_bar(&p).is_some_and(|a| a != first)).await;
+    let second = ask_on_bar(&p).unwrap();
+    type_in(&p, "yes").await;
+    idle(&p).await;
+    let got = lends(&p.fake);
+    assert_eq!(got.len(), 4, "{got:?}");
+    assert_eq!(got[2], (format!("wingsuit-{second}"), true));
 }

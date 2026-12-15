@@ -563,15 +563,20 @@ impl Shared {
     fn working(&self, name: &str) {
         self.agent_state(name, AgentState::Working);
         if let Some(g) = self.group() {
-            g.set(name, None, Some(AgentState::Working));
+            g.resumed(name);
         }
     }
 }
 
 // ---------------------------------------------------------------- agents side by side
 
-/// The agents of one request working at once, for the bar: one dot each and a joint summary,
-/// "A clicking reply · B clicking update totals".
+/// The agents of one request working at once, for the bar. While any agent waits on the user,
+/// the bar says so, never the joint summary. Highest first:
+/// 1. an ask (a question, or the ask to borrow the screen) of an agent that is not paused, the
+///    oldest first;
+/// 2. an agent the user paused, with its Resume ("Agent B paused in Numbers");
+/// 3. one dot each and the summary, "A clicking reply · B clicking update totals", which never
+///    says a paused agent is acting.
 struct Group {
     agents: Mutex<Vec<GroupAgent>>,
 }
@@ -581,6 +586,10 @@ struct GroupAgent {
     /// What it is doing, lower case.
     doing: String,
     state: AgentState,
+    /// Its ask on the bar, and when it went up (oldest shows first).
+    ask: Option<(u64, BarState)>,
+    /// The user's hand paused it: its paused bar.
+    held: Option<BarState>,
 }
 
 impl Group {
@@ -593,25 +602,98 @@ impl Group {
                         name: n.clone(),
                         doing: String::new(),
                         state: AgentState::Working,
+                        ask: None,
+                        held: None,
                     })
                     .collect(),
             ),
         }
     }
 
-    fn set(&self, name: &str, doing: Option<String>, state: Option<AgentState>) {
+    fn with(&self, name: &str, f: impl FnOnce(&mut GroupAgent)) {
         if let Some(a) = lock(&self.agents).iter_mut().find(|a| a.name == name) {
+            f(a);
+        }
+    }
+
+    fn set(&self, name: &str, doing: Option<String>, state: Option<AgentState>) {
+        self.with(name, |a| {
             if let Some(doing) = doing {
                 a.doing = doing;
             }
             if let Some(state) = state {
                 a.state = state;
             }
-        }
+        });
+    }
+
+    /// Agent `name` asks the user something: shown ahead of the summary until it moves on.
+    fn ask(&self, name: &str, bar: BarState) {
+        static ASKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = ASKS.fetch_add(1, Ordering::Relaxed);
+        self.with(name, |a| {
+            a.ask = Some((seq, bar));
+            a.doing = copy::WAITING_FOR_YOU.to_string();
+            a.state = AgentState::Waiting;
+        });
+    }
+
+    /// Agent `name` got its answer and works again.
+    fn moved_on(&self, name: &str) {
+        self.with(name, |a| a.ask = None);
+    }
+
+    /// The user's hand paused agent `name`.
+    fn hold(&self, name: &str, bar: BarState) {
+        self.with(name, |a| {
+            a.held = Some(bar);
+            a.state = AgentState::Paused;
+        });
+    }
+
+    /// Agent `name` goes on after a pause: waiting again if its ask is still open.
+    fn resumed(&self, name: &str) {
+        self.with(name, |a| {
+            a.held = None;
+            a.state = if a.ask.is_some() {
+                AgentState::Waiting
+            } else {
+                AgentState::Working
+            };
+        });
+    }
+
+    /// Agent `name`'s share is over: nothing of it is waiting any more.
+    fn ended(&self, name: &str) {
+        self.with(name, |a| {
+            a.ask = None;
+            a.held = None;
+        });
+    }
+
+    /// The agent whose ask is on the bar.
+    fn shown_ask(&self) -> Option<String> {
+        let agents = lock(&self.agents);
+        Self::front_ask(&agents).map(|a| a.name.clone())
+    }
+
+    fn front_ask(agents: &[GroupAgent]) -> Option<&GroupAgent> {
+        agents
+            .iter()
+            .filter(|a| a.state != AgentState::Paused)
+            .filter_map(|a| a.ask.as_ref().map(|(seq, _)| (*seq, a)))
+            .min_by_key(|(seq, _)| *seq)
+            .map(|(_, a)| a)
     }
 
     fn bar(&self) -> BarState {
         let agents = lock(&self.agents);
+        if let Some((_, ask)) = Self::front_ask(&agents).and_then(|a| a.ask.as_ref()) {
+            return ask.clone();
+        }
+        if let Some(held) = agents.iter().find_map(|a| a.held.clone()) {
+            return held;
+        }
         let dots: Vec<AgentDot> = agents
             .iter()
             .map(|a| AgentDot {
@@ -622,7 +704,9 @@ impl Group {
         let summary = agents
             .iter()
             .map(|a| {
-                if a.doing.is_empty() {
+                if a.state == AgentState::Paused {
+                    format!("{} {}", a.name, copy::PAUSED)
+                } else if a.doing.is_empty() {
                     a.name.clone()
                 } else {
                     format!("{} {}", a.name, a.doing)
@@ -728,8 +812,21 @@ impl AgentUi {
             .store(lock(&self.cursor).is_some(), Ordering::SeqCst);
     }
 
+    /// Its ask was answered (or declined): the next one, if any, takes the bar.
+    fn answered(&self) {
+        if let Some(g) = self.group() {
+            g.moved_on(&self.name);
+            self.summary(&g);
+        }
+    }
+
     /// The agent is through: its cursor says done (and fades), or goes when it was stopped.
+    /// Nothing of it waits on the user any more.
     fn end(&self, stopped: bool, ttl: u32) {
+        if let Some(g) = self.group() {
+            g.ended(&self.name);
+            self.summary(&g);
+        }
         let waiting = self.waiting.swap(false, Ordering::SeqCst);
         if !stopped {
             self.retag(
@@ -750,6 +847,7 @@ impl AgentUi {
             CoreMsg::Bar(bar) => match bar.kind {
                 BarKind::Acting => {
                     let doing = bar.text.to_lowercase();
+                    group.moved_on(&self.name);
                     group.set(&self.name, Some(doing), Some(AgentState::Working));
                     self.summary(group);
                     true
@@ -764,13 +862,16 @@ impl AgentUi {
                 BarKind::Waiting | BarKind::Paused
                     if bar.kind == BarKind::Waiting || copy::is_borrow(&bar.text) =>
                 {
-                    let doing = copy::WAITING_FOR_YOU.to_string();
-                    group.set(&self.name, Some(doing), Some(AgentState::Waiting));
                     *lock(&self.asked) = Some(bar.clone());
-                    if !self.cancel.is_cancelled() {
-                        self.wait_for_user(None);
+                    if self.cancel.is_cancelled() {
+                        return true;
                     }
-                    false
+                    group.ask(&self.name, bar.clone());
+                    self.wait_for_user(None);
+                    // Ahead of the summary while it waits (unless it is paused: then its ask is
+                    // not up, and its Resume is never a yes).
+                    self.summary(group);
+                    true
                 }
                 _ => false,
             },
@@ -794,7 +895,11 @@ impl AgentUi {
                 }
                 let tag = format!("{} · ", self.name);
                 let doing = label.strip_prefix(&tag).unwrap_or(label).to_lowercase();
-                let state = (!self.gate.is_paused()).then_some(AgentState::Working);
+                let paused = self.gate.is_paused();
+                if !paused {
+                    group.moved_on(&self.name);
+                }
+                let state = (!paused).then_some(AgentState::Working);
                 group.set(&self.name, Some(doing), state);
                 self.shared.ui.send(msg.clone());
                 self.summary(group);
@@ -1571,6 +1676,7 @@ impl Controller {
         lock(&self.shared.borrowing).retain(|n| n != agent);
         self.shared.agent_state(agent, AgentState::Done);
         if let Some(g) = self.shared.group() {
+            g.ended(agent);
             g.set(
                 agent,
                 Some(copy::STOPPED.to_lowercase()),
@@ -1639,9 +1745,11 @@ impl Controller {
             return None;
         }
         let borrowing = lock(&self.shared.borrowing).clone();
-        borrowing
-            .into_iter()
-            .find(|a| !self.shared.agents.is_paused(a))
+        let shown = match self.shared.group() {
+            Some(g) => g.shown_ask(),
+            None => borrowing.first().cloned(),
+        };
+        shown.filter(|a| borrowing.contains(a) && !self.shared.agents.is_paused(a))
     }
 
     fn restore_bar(&self) {
@@ -1708,12 +1816,16 @@ impl Controller {
             return;
         }
         self.shared.agent_state(&holder, AgentState::Paused);
-        if let Some(g) = self.shared.group() {
-            g.set(&holder, None, Some(AgentState::Paused));
-        }
         let app = self.shared.agent_app(&holder);
-        self.shared
-            .bar(bar_paused(&holder, &copy::paused(&holder, &app)));
+        let paused = bar_paused(&holder, &copy::paused(&holder, &app));
+        match self.shared.group() {
+            // An ask of another agent still outranks it.
+            Some(g) => {
+                g.hold(&holder, paused);
+                self.shared.bar(g.bar());
+            }
+            None => self.shared.bar(paused),
+        }
     }
 
     // ------------------------------------------------------------ tasks
@@ -3016,6 +3128,7 @@ impl Turn {
                 }
             };
             lock(&self.shared.borrowing).retain(|n| *n != name);
+            self.ui.answered();
             yes
         };
         if !yes || self.cancel().is_cancelled() {
