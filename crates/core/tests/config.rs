@@ -1,0 +1,475 @@
+//! Task 28: paths, config and RAM-aware defaults.
+//!
+//! Every test works in a tempdir; none reads or writes the real
+//! `~/Library/Application Support/Wingsuit`.
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+
+use serde_json::{Value, json};
+use wingsuit_core::config::{Config, ConfigError, KEYS, SttEngine};
+use wingsuit_core::{paths, sysinfo};
+
+const GIB: u64 = 1 << 30;
+
+/// Every default except the RAM-dependent ones, verbatim from the brief.
+fn expected_json(picker_model: &str, stt: &str) -> Value {
+    json!({
+        "general": {
+            "listen_mode": "hold",
+            "speak_confirms": false,
+            "training_log": false,
+        },
+        "models": {
+            "stt": stt,
+            "end_of_turn": "smart_turn_v3",
+            "picker_endpoint": "http://127.0.0.1:8080/v1/systemone",
+            "picker_model": picker_model,
+            "quick_endpoint": "http://127.0.0.1:8080/v1/systemone",
+            "quick_model": picker_model,
+            "decide_timeout_ms": 1500,
+            "ollama_url": "http://127.0.0.1:11434",
+            "llm_compose": "claude-haiku-5-5",
+            "llm_plan": "claude-opus-5-5",
+            "llm_deep": "claude-fable-5-2",
+            "local_compose": "qwen3.5:9b",
+            "local_plan": "qwen3.5:9b",
+            "local_deep": "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M",
+        },
+        "safety": {
+            "safe_threshold": 0.8,
+            "state_threshold": 0.7,
+            "ask_threshold": 0.45,
+            "risky_score": 4,
+            "countdown_ms": 3000,
+            "confirm_send": true,
+            "confirm_delete": true,
+            "confirm_pay": true,
+            "confirm_post": true,
+            "capture_only_leased": true,
+            "blackout": [
+                "com.1password.1password",
+                "com.agilebits.onepassword7",
+                "com.bitwarden.desktop",
+                "com.apple.keychainaccess",
+                "com.apple.Passwords",
+            ],
+        },
+        "privacy": {
+            "local_only": true,
+            "cloud_consent": false,
+        },
+        "bar": {
+            "corner": "bottom_center",
+            "cursor_speed_ms": 180,
+            "mark_ttl_ms": 4000,
+        },
+        "agents": {
+            "max_agents": 4,
+            "loop_limit": 3,
+        },
+        "evals": {
+            "mail_test_address": "",
+        },
+        "instructions": {
+            "custom": "",
+        },
+    })
+}
+
+/// Dotted paths of every leaf (non-object value) in `v`.
+fn leaves(v: &Value, prefix: &str, out: &mut Vec<String>) {
+    match v {
+        Value::Object(map) => {
+            for (k, child) in map {
+                let path = if prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{prefix}.{k}")
+                };
+                leaves(child, &path, out);
+            }
+        }
+        _ => out.push(prefix.to_string()),
+    }
+}
+
+#[test]
+fn defaults_16gb_pick_kev_08b_and_apple() {
+    let c = Config::defaults_for_ram(16 * GIB);
+    assert_eq!(c.models.picker_model, "jaredpalmer/kev-0.8b");
+    assert_eq!(c.models.quick_model, "jaredpalmer/kev-0.8b");
+    assert_eq!(c.models.stt, SttEngine::Apple);
+    assert_eq!(c.to_json(), expected_json("jaredpalmer/kev-0.8b", "apple"));
+
+    // One byte short of 32 GiB is still a small Mac.
+    let under = Config::defaults_for_ram(32 * GIB - 1);
+    assert_eq!(under.models.picker_model, "jaredpalmer/kev-0.8b");
+    assert_eq!(under.models.stt, SttEngine::Apple);
+
+    // `Default` is the small-Mac set: safe on any machine.
+    assert_eq!(Config::default(), c);
+}
+
+#[test]
+fn defaults_32gb_pick_kev_4b_and_voxtral() {
+    // A 32 GB Mac reports exactly 32 GiB of `hw.memsize`.
+    for ram in [32 * GIB, 64 * GIB] {
+        let c = Config::defaults_for_ram(ram);
+        assert_eq!(c.models.picker_model, "jaredpalmer/kev-4b");
+        assert_eq!(c.models.quick_model, "jaredpalmer/kev-4b");
+        assert_eq!(c.models.stt, SttEngine::Voxtral);
+        assert_eq!(c.to_json(), expected_json("jaredpalmer/kev-4b", "voxtral"));
+    }
+}
+
+#[test]
+fn total_ram_is_plausible() {
+    let ram = sysinfo::total_ram_bytes();
+    assert!(ram >= 4 * GIB, "hw.memsize = {ram}");
+    assert_eq!(ram % (1 << 20), 0, "hw.memsize is a whole number of MiB");
+}
+
+#[test]
+fn missing_file_gives_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let c = Config::load_or_default(&path).unwrap();
+    assert_eq!(c, Config::defaults_for_ram(sysinfo::total_ram_bytes()));
+    assert!(!path.exists(), "loading must not create the file");
+}
+
+#[test]
+fn save_load_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    // The parent does not exist yet: save creates it.
+    let path = dir.path().join("sub").join("config.toml");
+
+    let mut c = Config::defaults_for_ram(16 * GIB);
+    c.set_key("general.listen_mode", json!("tap")).unwrap();
+    c.set_key("safety.countdown_ms", json!(5000)).unwrap();
+    c.set_key("safety.ask_threshold", json!(0.5)).unwrap();
+    c.set_key("safety.blackout", json!(["com.example.vault"]))
+        .unwrap();
+    c.set_key("bar.corner", json!("top_right")).unwrap();
+    c.set_key("evals.mail_test_address", json!("someone@example.com"))
+        .unwrap();
+    c.set_key("instructions.custom", json!("Be brief.\nNo emoji."))
+        .unwrap();
+    c.save(&path).unwrap();
+
+    let back = Config::load_or_default(&path).unwrap();
+    assert_eq!(back, c);
+
+    // Atomic write: only the config file is left behind, readable by the user alone.
+    let names: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(names, vec!["config.toml".to_string()]);
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+
+    // It is plain TOML with one table per section.
+    let text = std::fs::read_to_string(&path).unwrap();
+    let table: toml::Table = toml::from_str(&text).unwrap();
+    assert_eq!(table["privacy"]["local_only"].as_bool(), Some(true));
+    assert_eq!(table["safety"]["countdown_ms"].as_integer(), Some(5000));
+
+    // Saving again replaces the file in place.
+    c.set_key("agents.max_agents", json!(2)).unwrap();
+    c.save(&path).unwrap();
+    assert_eq!(Config::load_or_default(&path).unwrap(), c);
+}
+
+#[test]
+fn partial_file_keeps_ram_defaults_for_missing_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(
+        &path,
+        "[evals]\nmail_test_address = \"someone@example.com\"\n\n[safety]\ncountdown_ms = 2000\n",
+    )
+    .unwrap();
+
+    let c = Config::load_or(&path, Config::defaults_for_ram(64 * GIB)).unwrap();
+    assert_eq!(c.evals.mail_test_address, "someone@example.com");
+    assert_eq!(c.safety.countdown_ms, 2000);
+    // Keys the file leaves out come from the RAM-aware defaults.
+    assert_eq!(c.models.picker_model, "jaredpalmer/kev-4b");
+    assert_eq!(c.models.stt, SttEngine::Voxtral);
+    assert_eq!(c.safety.ask_threshold, 0.45);
+}
+
+#[test]
+fn bad_files_are_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+
+    std::fs::write(&path, "this is = = not toml").unwrap();
+    assert!(matches!(
+        Config::load_or_default(&path),
+        Err(ConfigError::Parse(_))
+    ));
+
+    std::fs::write(&path, "[safety]\ncountdown_ms = 4000\n").unwrap();
+    assert!(matches!(
+        Config::load_or_default(&path),
+        Err(ConfigError::Invalid { .. })
+    ));
+
+    std::fs::write(&path, "[privacy]\nlocal_only = false\n").unwrap();
+    assert!(matches!(
+        Config::load_or_default(&path),
+        Err(ConfigError::Invalid { .. })
+    ));
+}
+
+#[test]
+fn set_key_updates_and_validates() {
+    let mut c = Config::defaults_for_ram(16 * GIB);
+
+    c.set_key("safety.countdown_ms", json!(2000)).unwrap();
+    assert_eq!(c.safety.countdown_ms, 2000);
+    c.set_key("safety.ask_threshold", json!(0.3)).unwrap();
+    assert_eq!(c.safety.ask_threshold, 0.3);
+    c.set_key("safety.safe_threshold", json!(1)).unwrap();
+    assert_eq!(c.safety.safe_threshold, 1.0);
+    c.set_key("models.stt", json!("voxtral")).unwrap();
+    assert_eq!(c.models.stt, SttEngine::Voxtral);
+    let good = c.clone();
+
+    // Out of range.
+    assert!(matches!(
+        c.set_key("safety.countdown_ms", json!(4000)),
+        Err(ConfigError::Invalid { .. })
+    ));
+    assert!(matches!(
+        c.set_key("safety.ask_threshold", json!(1.2)),
+        Err(ConfigError::Invalid { .. })
+    ));
+    assert!(matches!(
+        c.set_key("safety.state_threshold", json!(-0.1)),
+        Err(ConfigError::Invalid { .. })
+    ));
+    assert!(matches!(
+        c.set_key("safety.risky_score", json!(6)),
+        Err(ConfigError::Invalid { .. })
+    ));
+    assert!(matches!(
+        c.set_key("agents.max_agents", json!(0)),
+        Err(ConfigError::Invalid { .. })
+    ));
+    assert!(matches!(
+        c.set_key("general.listen_mode", json!("shout")),
+        Err(ConfigError::Invalid { .. })
+    ));
+    assert!(matches!(
+        c.set_key("models.stt", json!("whisper")),
+        Err(ConfigError::Invalid { .. })
+    ));
+    assert!(matches!(
+        c.set_key("bar.corner", json!("middle")),
+        Err(ConfigError::Invalid { .. })
+    ));
+    assert!(matches!(
+        c.set_key("safety.countdown_ms", json!(3000.5)),
+        Err(ConfigError::Invalid { .. })
+    ));
+
+    // Unknown keys, including whole sections.
+    for key in ["safety.nope", "nope", "safety", "general.listen_mode.x", ""] {
+        assert!(
+            matches!(
+                c.set_key(key, json!(1)),
+                Err(ConfigError::UnknownKey(ref k)) if k == key
+            ),
+            "{key:?} must be unknown"
+        );
+    }
+
+    // Wrong JSON types.
+    assert!(matches!(
+        c.set_key("general.speak_confirms", json!("yes")),
+        Err(ConfigError::WrongType { .. })
+    ));
+    assert!(matches!(
+        c.set_key("safety.countdown_ms", json!("3000")),
+        Err(ConfigError::WrongType { .. })
+    ));
+    assert!(matches!(
+        c.set_key("safety.blackout", json!("com.example.vault")),
+        Err(ConfigError::WrongType { .. })
+    ));
+    assert!(matches!(
+        c.set_key("instructions.custom", Value::Null),
+        Err(ConfigError::WrongType { .. })
+    ));
+
+    // A rejected change leaves the config as it was.
+    assert_eq!(c, good);
+}
+
+#[test]
+fn keys_cover_every_leaf() {
+    let expected_order = [
+        "general.listen_mode",
+        "general.speak_confirms",
+        "general.training_log",
+        "models.stt",
+        "models.end_of_turn",
+        "models.picker_endpoint",
+        "models.picker_model",
+        "models.quick_endpoint",
+        "models.quick_model",
+        "models.decide_timeout_ms",
+        "models.ollama_url",
+        "models.llm_compose",
+        "models.llm_plan",
+        "models.llm_deep",
+        "models.local_compose",
+        "models.local_plan",
+        "models.local_deep",
+        "safety.safe_threshold",
+        "safety.state_threshold",
+        "safety.ask_threshold",
+        "safety.risky_score",
+        "safety.countdown_ms",
+        "safety.confirm_send",
+        "safety.confirm_delete",
+        "safety.confirm_pay",
+        "safety.confirm_post",
+        "safety.capture_only_leased",
+        "safety.blackout",
+        "privacy.local_only",
+        "privacy.cloud_consent",
+        "bar.corner",
+        "bar.cursor_speed_ms",
+        "bar.mark_ttl_ms",
+        "agents.max_agents",
+        "agents.loop_limit",
+        "evals.mail_test_address",
+        "instructions.custom",
+    ];
+    assert_eq!(KEYS, expected_order.as_slice(), "KEYS in table order");
+
+    let c = Config::defaults_for_ram(16 * GIB);
+    let mut got = Vec::new();
+    leaves(&c.to_json(), "", &mut got);
+    got.sort();
+    let mut want: Vec<String> = KEYS.iter().map(|k| k.to_string()).collect();
+    want.sort();
+    assert_eq!(got, want, "to_json has exactly the KEYS leaves");
+
+    for key in KEYS {
+        let v = c
+            .get_key(key)
+            .unwrap_or_else(|| panic!("get_key({key}) is None"));
+        let mut d = c.clone();
+        d.set_key(key, v.clone())
+            .unwrap_or_else(|e| panic!("set_key({key}, {v}) failed: {e}"));
+        assert_eq!(d, c, "{key} round-trips");
+        assert_eq!(d.get_key(key), Some(v));
+    }
+
+    assert_eq!(c.get_key("general"), None);
+    assert_eq!(c.get_key("nope.listen_mode"), None);
+    assert_eq!(c.get_key("general.nope"), None);
+}
+
+#[test]
+fn local_only_cannot_turn_off_without_consent() {
+    let mut c = Config::defaults_for_ram(16 * GIB);
+    assert!(c.privacy.local_only);
+    assert!(!c.privacy.cloud_consent);
+
+    assert!(matches!(
+        c.set_key("privacy.local_only", json!(false)),
+        Err(ConfigError::Invalid { .. })
+    ));
+    assert!(c.privacy.local_only);
+
+    c.set_key("privacy.cloud_consent", json!(true)).unwrap();
+    c.set_key("privacy.local_only", json!(false)).unwrap();
+    assert!(!c.privacy.local_only);
+
+    // Withdrawing consent always succeeds and puts local-only mode back on.
+    c.set_key("privacy.cloud_consent", json!(false)).unwrap();
+    assert!(!c.privacy.cloud_consent);
+    assert!(c.privacy.local_only);
+}
+
+#[test]
+fn debug_hides_mail_test_address() {
+    let mut c = Config::defaults_for_ram(16 * GIB);
+    c.set_key("evals.mail_test_address", json!("someone@example.com"))
+        .unwrap();
+    let dbg = format!("{c:?}");
+    assert!(!dbg.contains("someone@example.com"), "{dbg}");
+    assert!(dbg.contains("mail_test_address"));
+}
+
+/// The only test in this binary that touches the environment.
+#[test]
+fn wingsuit_home_overrides_paths() {
+    let saved_home = std::env::var_os("WINGSUIT_HOME");
+    let saved_models = std::env::var_os("WINGSUIT_MODELS_DIR");
+    let dir = tempfile::Builder::new()
+        .prefix("ws-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let home = dir.path().to_path_buf();
+    let models = home.join("models");
+
+    // SAFETY: no other test in this binary reads or writes the environment.
+    unsafe {
+        std::env::set_var("WINGSUIT_HOME", &home);
+        std::env::set_var("WINGSUIT_MODELS_DIR", &models);
+    }
+    assert_eq!(paths::home(), home);
+    assert_eq!(paths::socket_path(), home.join("core.sock"));
+    assert_eq!(paths::config_path(), home.join("config.toml"));
+    assert_eq!(paths::traces_db(), home.join("traces.db"));
+    assert_eq!(paths::skills_db(), home.join("skills.db"));
+    assert_eq!(paths::logs_dir(), home.join("logs"));
+    assert_eq!(paths::models_cache(), models);
+    assert_eq!(paths::models_cache(), wingsuit_ears::models::model_dir());
+
+    paths::ensure_dirs().unwrap();
+    assert!(home.join("logs").is_dir());
+
+    // Unset (or empty), the defaults apply.
+    let user_home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    unsafe {
+        std::env::set_var("WINGSUIT_HOME", "");
+        std::env::remove_var("WINGSUIT_MODELS_DIR");
+    }
+    let default_home = user_home.join("Library/Application Support/Wingsuit");
+    assert_eq!(paths::home(), default_home);
+    assert_eq!(paths::socket_path(), default_home.join("core.sock"));
+    assert_eq!(
+        paths::models_cache(),
+        user_home.join("Library/Caches/Wingsuit/models")
+    );
+    assert_eq!(paths::tests_dir(), user_home.join("WingsuitTests"));
+    assert!(
+        paths::socket_path().as_os_str().len() < 104,
+        "the default socket path fits in sun_path"
+    );
+
+    unsafe {
+        restore("WINGSUIT_HOME", saved_home.as_deref());
+        restore("WINGSUIT_MODELS_DIR", saved_models.as_deref());
+    }
+}
+
+/// # Safety
+/// Same as `std::env::set_var`.
+unsafe fn restore(key: &str, value: Option<&std::ffi::OsStr>) {
+    unsafe {
+        match value {
+            Some(v) => std::env::set_var(key, v),
+            None => std::env::remove_var(key),
+        }
+    }
+}

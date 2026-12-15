@@ -1,0 +1,333 @@
+//! The Unix socket the Swift shell connects to.
+//!
+//! One shell at a time. On connect the core sends `hello`, and the connection becomes the
+//! active shell only once the shell answers `hello` with the same protocol version, so a
+//! probe (or a wrong-version shell) never displaces a working one. A newer shell that
+//! completes the exchange replaces the old one.
+
+use std::fs::{self, Permissions};
+use std::io;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use thiserror::Error;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::mpsc;
+use tokio::task::{AbortHandle, JoinHandle, JoinSet};
+use tokio::time::timeout;
+use wingsuit_proto::frame::{self, Frame, FrameDecoder};
+use wingsuit_proto::messages::{CoreMsg, PROTOCOL_VERSION, ShellMsg, decode_json, encode_msg};
+
+use crate::link::{Inbound, OUTBOUND_CAPACITY, ShellLink};
+
+/// `sizeof(sun_path)` on macOS, including the trailing NUL. Longer paths are silently
+/// truncated by the kernel, so paths of this many bytes or more are refused.
+pub const SUN_PATH_MAX: usize = 104;
+/// Inbound events buffered before the server stops reading from the shell.
+pub const INBOUND_CAPACITY: usize = 1024;
+/// How long a new connection has to say hello.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long to wait for an existing socket to answer before calling it live.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+const READ_BUF: usize = 64 * 1024;
+
+#[derive(Debug, Error)]
+pub enum ServerError {
+    #[error("socket path is {len} bytes; macOS allows at most {}", SUN_PATH_MAX - 1)]
+    PathTooLong { len: usize },
+    #[error("another Wingsuit core is already serving this socket")]
+    AlreadyRunning,
+    #[error("{0} exists and is not a socket; not removing it")]
+    NotASocket(PathBuf),
+    #[error("socket: {0}")]
+    Io(#[from] io::Error),
+}
+
+/// Binds `path` (mode 0600) and serves shells on it.
+///
+/// Returns the link for sending to the shell, the inbound events, and the server task.
+/// The server stops, closing the shell and removing the socket file, when the inbound
+/// receiver is dropped or the task is aborted.
+pub async fn serve(
+    path: &Path,
+) -> Result<(ShellLink, mpsc::Receiver<Inbound>, JoinHandle<()>), ServerError> {
+    let len = path.as_os_str().len();
+    if len >= SUN_PATH_MAX {
+        return Err(ServerError::PathTooLong { len });
+    }
+    clear_stale(path).await?;
+    let listener = match UnixListener::bind(path) {
+        Ok(l) => l,
+        Err(e) if e.kind() == io::ErrorKind::AddrInUse => return Err(ServerError::AlreadyRunning),
+        Err(e) => return Err(e.into()),
+    };
+    let socket_file = SocketFile(path.to_path_buf());
+    fs::set_permissions(path, Permissions::from_mode(0o600))?;
+
+    let link = ShellLink::default();
+    let (inbound_tx, inbound_rx) = mpsc::channel(INBOUND_CAPACITY);
+    let task = tokio::spawn(run(listener, socket_file, link.clone(), inbound_tx));
+    Ok((link, inbound_rx, task))
+}
+
+/// Refuses a live core and removes a dead one's socket file. Never removes anything that
+/// is not a socket.
+async fn clear_stale(path: &Path) -> Result<(), ServerError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_socket() => {}
+        Ok(_) => return Err(ServerError::NotASocket(path.to_path_buf())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    }
+    match timeout(PROBE_TIMEOUT, UnixStream::connect(path)).await {
+        // Something accepted (or is too busy to refuse): a core is running there.
+        Ok(Ok(_)) | Err(_) => Err(ServerError::AlreadyRunning),
+        Ok(Err(e)) if e.kind() == io::ErrorKind::ConnectionRefused => {
+            tracing::info!(path = %path.display(), "removing a stale core socket");
+            match fs::remove_file(path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
+                _ => Ok(()),
+            }
+        }
+        Ok(Err(e)) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(Err(e)) => Err(e.into()),
+    }
+}
+
+/// Removes the socket file when the server goes away, however it goes.
+struct SocketFile(PathBuf);
+
+impl Drop for SocketFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// From connection tasks to the server loop.
+enum Ctl {
+    /// A shell completed the hello exchange.
+    Ready(Handshaken),
+    /// A shell sent something other than a matching hello; it has been closed.
+    Refused,
+    /// Connection `epoch` ended.
+    Closed { epoch: u64 },
+}
+
+struct Handshaken {
+    read: OwnedReadHalf,
+    write: OwnedWriteHalf,
+    decoder: FrameDecoder,
+}
+
+/// The active shell's tasks; dropping this aborts them, closing the connection.
+struct Active {
+    epoch: u64,
+    tasks: [AbortHandle; 2],
+}
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        for t in &self.tasks {
+            t.abort();
+        }
+    }
+}
+
+async fn run(
+    listener: UnixListener,
+    _socket_file: SocketFile,
+    link: ShellLink,
+    inbound: mpsc::Sender<Inbound>,
+) {
+    let (ctl_tx, mut ctl_rx) = mpsc::channel::<Ctl>(16);
+    let mut handshakes = JoinSet::new();
+    let mut active: Option<Active> = None;
+    let mut epoch = 0u64;
+
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => {
+                    handshakes.spawn(handshake(stream, ctl_tx.clone()));
+                }
+                Err(e) => {
+                    tracing::warn!("accept failed: {e}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            },
+            Some(_) = handshakes.join_next(), if !handshakes.is_empty() => {}
+            Some(ctl) = ctl_rx.recv() => match ctl {
+                Ctl::Ready(conn) => {
+                    // Close the old shell first so nothing more is read from it.
+                    drop(active.take());
+                    epoch += 1;
+                    let (out_tx, out_rx) = mpsc::channel(OUTBOUND_CAPACITY);
+                    link.attach(out_tx);
+                    if inbound.send(Inbound::Connected).await.is_err() {
+                        break;
+                    }
+                    let writer = tokio::spawn(write_loop(conn.write, out_rx, epoch, ctl_tx.clone()));
+                    let reader = tokio::spawn(read_loop(
+                        conn.read,
+                        conn.decoder,
+                        epoch,
+                        inbound.clone(),
+                        ctl_tx.clone(),
+                    ));
+                    active = Some(Active {
+                        epoch,
+                        tasks: [writer.abort_handle(), reader.abort_handle()],
+                    });
+                }
+                Ctl::Refused => {
+                    // Only news when no other shell is connected.
+                    if active.is_none() && inbound.send(Inbound::Disconnected).await.is_err() {
+                        break;
+                    }
+                }
+                Ctl::Closed { epoch: closed } => {
+                    if active.as_ref().is_some_and(|a| a.epoch == closed) {
+                        active = None;
+                        link.detach();
+                        if inbound.send(Inbound::Disconnected).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            },
+            _ = inbound.closed() => break,
+        }
+    }
+    link.detach();
+}
+
+/// Sends the core's hello and waits for the shell's.
+async fn handshake(stream: UnixStream, ctl: mpsc::Sender<Ctl>) {
+    let outcome = timeout(HANDSHAKE_TIMEOUT, async {
+        let (mut read, mut write) = stream.into_split();
+        let hello = CoreMsg::Hello {
+            protocol: PROTOCOL_VERSION,
+            core_version: env!("CARGO_PKG_VERSION").into(),
+        };
+        write.write_all(&encode_msg(&hello)).await.ok()?;
+        let mut decoder = FrameDecoder::default();
+        let mut buf = vec![0u8; READ_BUF];
+        loop {
+            match decoder.next_frame() {
+                Ok(Some(first)) => return Some((first_hello(first), read, write, decoder)),
+                Ok(None) => {}
+                Err(e) => return Some((Err(e.to_string()), read, write, decoder)),
+            }
+            match read.read(&mut buf).await {
+                Ok(0) | Err(_) => return None,
+                Ok(n) => decoder.push(&buf[..n]),
+            }
+        }
+    })
+    .await;
+
+    let msg = match outcome {
+        Ok(Some((Ok(()), read, write, decoder))) => Ctl::Ready(Handshaken {
+            read,
+            write,
+            decoder,
+        }),
+        Ok(Some((Err(why), ..))) => {
+            tracing::warn!("refusing a shell: {why}");
+            Ctl::Refused
+        }
+        // Closed or silent before saying anything: a probe, not a shell.
+        Ok(None) | Err(_) => return,
+    };
+    let _ = ctl.send(msg).await;
+}
+
+/// `Ok` when the first frame is a `hello` with our protocol version.
+fn first_hello(frame: Frame) -> Result<(), String> {
+    let Frame::Json(bytes) = frame else {
+        return Err("audio before hello".into());
+    };
+    match decode_json::<ShellMsg>(&bytes) {
+        Ok(ShellMsg::Hello {
+            protocol,
+            app_version,
+        }) => {
+            if protocol == PROTOCOL_VERSION {
+                tracing::info!(%app_version, "shell connected");
+                Ok(())
+            } else {
+                Err(format!(
+                    "shell {app_version} speaks protocol {protocol}, core speaks {PROTOCOL_VERSION}"
+                ))
+            }
+        }
+        Ok(_) => Err("first message was not hello".into()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+async fn read_loop(
+    mut read: OwnedReadHalf,
+    mut decoder: FrameDecoder,
+    epoch: u64,
+    inbound: mpsc::Sender<Inbound>,
+    ctl: mpsc::Sender<Ctl>,
+) {
+    let mut buf = vec![0u8; READ_BUF];
+    'conn: loop {
+        loop {
+            let event = match decoder.next_frame() {
+                Ok(Some(Frame::Json(bytes))) => match decode_json::<ShellMsg>(&bytes) {
+                    Ok(msg) => Inbound::Msg(msg),
+                    Err(e) => {
+                        tracing::warn!(
+                            "skipping a shell message the core does not understand: {e}"
+                        );
+                        continue;
+                    }
+                },
+                Ok(Some(Frame::Audio(chunk))) => Inbound::Audio(chunk),
+                Ok(None) => break,
+                Err(e) => {
+                    tracing::warn!("shell stream out of sync, closing: {e}");
+                    break 'conn;
+                }
+            };
+            if inbound.send(event).await.is_err() {
+                break 'conn;
+            }
+        }
+        match read.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => decoder.push(&buf[..n]),
+        }
+    }
+    let _ = ctl.send(Ctl::Closed { epoch }).await;
+}
+
+async fn write_loop(
+    mut write: OwnedWriteHalf,
+    mut out: mpsc::Receiver<CoreMsg>,
+    epoch: u64,
+    ctl: mpsc::Sender<Ctl>,
+) {
+    while let Some(msg) = out.recv().await {
+        let json = serde_json::to_vec(&msg).expect("protocol messages always serialize");
+        let bytes = match frame::try_encode(&Frame::Json(json)) {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::warn!("dropping a message for the shell: {e}");
+                continue;
+            }
+        };
+        if write.write_all(&bytes).await.is_err() {
+            let _ = ctl.send(Ctl::Closed { epoch }).await;
+            return;
+        }
+    }
+    // The link moved on (detached or replaced): finish our side.
+    let _ = write.shutdown().await;
+}
