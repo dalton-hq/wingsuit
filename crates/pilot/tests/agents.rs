@@ -1468,6 +1468,34 @@ async fn yes_to_first_then_wait_for_second(p: &P) {
     until(|| ask_on_bar(p).is_some_and(|a| a != first)).await;
 }
 
+/// Out of scope 3 of the re-review: a declined borrow ask never comes back on the bar once no
+/// borrow is running. Both agents ask; the user declines both (Skip). The request's end shows
+/// no "…Say yes or tap Resume" that nothing would answer.
+#[tokio::test(start_paused = true)]
+async fn a_declined_borrow_ask_never_comes_back() {
+    let fake = driver();
+    fake.needs_foreground("click");
+    let p = harness_cfg(fake, fast());
+    type_in(&p, TWO_APPS).await;
+    for _ in 0..2 {
+        until(|| ask_on_bar(&p).is_some()).await;
+        let agent = ask_on_bar(&p).unwrap();
+        send(
+            &p,
+            PilotEvent::Stuck {
+                agent: agent.clone(),
+                reply: wingsuit_proto::messages::StuckReply::Skip,
+            },
+        )
+        .await;
+        until(|| ask_on_bar(&p).is_none_or(|a| a != agent)).await;
+    }
+    idle(&p).await;
+    assert!(foreground_calls(&p.fake).is_empty(), "never lent");
+    let last = bars_of(&p).last().cloned().unwrap();
+    assert!(!copy::is_borrow(&last.text), "{last:?}");
+}
+
 /// Minor 3: two agents both lent the screen take turns: the second one's foreground retry
 /// waits until the first one's has given the screen back. That wait ends on Stop.
 #[tokio::test(start_paused = true)]

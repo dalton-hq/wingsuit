@@ -3231,10 +3231,16 @@ impl Turn {
                     | StepOutcome::Deferred
             )
         );
+        // The ask to borrow the screen ended with its `borrow()`: never shown again, since
+        // nothing would answer it.
+        let asked = self
+            .ui
+            .asked()
+            .filter(|bar| needs_user && !copy::is_borrow(&bar.text));
         AgentEnd {
             name: self.name().to_string(),
             stopped,
-            asked: if needs_user { self.ui.asked() } else { None },
+            asked,
             cant_tell: lock(&self.cant_tell).take(),
         }
     }
