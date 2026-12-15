@@ -30,13 +30,12 @@ struct QuestionCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(question).font(Theme.fontStrong).foregroundStyle(Theme.ink).lineLimit(1)
-            Text(hint).font(Theme.font).foregroundStyle(Theme.muted).lineLimit(1)
+            Text(question).font(Theme.fontStrong).foregroundStyle(Theme.text).lineLimit(1)
+            Text(hint).font(Theme.font).foregroundStyle(Theme.secondary).lineLimit(1)
         }
         .padding(.horizontal, 15)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 10).fill(Theme.pill).shadow(color: Theme.shadow, radius: 8, y: 3))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Theme.line, lineWidth: 1))
+        .glass(cornerRadius: 10)
     }
 }
 

@@ -30,18 +30,17 @@ struct ConfirmCard: View {
         HStack(spacing: 0) {
             CountdownRing(totalMs: countdownMs, startNs: startNs).frame(width: 20, height: 20)
             VStack(alignment: .leading, spacing: 1) {
-                Text(title).font(Theme.fontStrong).foregroundStyle(Theme.ink).lineLimit(1).fixedSize()
-                Text(ConfirmCard.shown(subtitle)).font(Theme.font).foregroundStyle(Theme.muted).lineLimit(1).fixedSize()
+                Text(title).font(Theme.fontStrong).foregroundStyle(Theme.text).lineLimit(1).fixedSize()
+                Text(ConfirmCard.shown(subtitle)).font(Theme.font).foregroundStyle(Theme.secondary).lineLimit(1).fixedSize()
             }
             .padding(.leading, 12)
             Spacer(minLength: 16)
-            PillButton(title: OverlayCopy.stop, fill: Theme.sand, ink: Theme.sandInk, height: 34, action: onStop)
+            PillButton(title: OverlayCopy.stop, fill: Theme.amberWash, ink: Theme.amber, height: 34, action: onStop)
         }
         .padding(.leading, 12)
         .padding(.trailing, 9)
         .frame(height: ConfirmCard.height)
-        .background(RoundedRectangle(cornerRadius: ConfirmCard.cornerRadius).fill(Theme.pill)
-            .shadow(color: shadow ? Theme.shadow : .clear, radius: 10, y: 4))
-        .overlay(RoundedRectangle(cornerRadius: ConfirmCard.cornerRadius).strokeBorder(Theme.sandLine, lineWidth: 1))
+        .glass(cornerRadius: ConfirmCard.cornerRadius, border: Theme.amberLine)
+        .environment(\.glassShadow, shadow)
     }
 }

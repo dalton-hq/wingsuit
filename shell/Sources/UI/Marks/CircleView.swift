@@ -16,10 +16,10 @@ struct CircleMark: View {
         let radius = ring.height * 0.45
         ZStack {
             RoundedRectangle(cornerRadius: radius + 3)
-                .stroke(Theme.sageWash, lineWidth: 6)
+                .stroke(Theme.accentWash, lineWidth: 6)
                 .padding(-3)
             RoundedRectangle(cornerRadius: radius)
-                .stroke(Theme.sage, lineWidth: 2.5)
+                .stroke(Theme.accent, lineWidth: 2.5)
         }
         .placed(in: ring)
         .allowsHitTesting(false)

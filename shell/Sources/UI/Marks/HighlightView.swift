@@ -15,13 +15,12 @@ struct CaptionChip: View {
     var body: some View {
         Text(text)
             .font(Theme.font)
-            .foregroundStyle(Theme.ink)
+            .foregroundStyle(Theme.text)
             .lineLimit(1)
             .fixedSize()
             .padding(.horizontal, 12)
             .frame(height: 28)
-            .background(Capsule().fill(Theme.pill).shadow(color: Theme.shadow, radius: 5, y: 2))
-            .overlay(Capsule().strokeBorder(Theme.line, lineWidth: 1))
+            .glass(Capsule())
     }
 }
 
@@ -34,8 +33,8 @@ struct HighlightMark: View {
         let wash = target.insetBy(dx: -3, dy: -2)
         ZStack(alignment: .topLeading) {
             ZStack(alignment: .bottom) {
-                RoundedRectangle(cornerRadius: 4).fill(Theme.sage.opacity(0.16))
-                Rectangle().fill(Theme.sage).frame(height: 2.5)
+                RoundedRectangle(cornerRadius: 4).fill(Theme.accent.opacity(0.18))
+                Rectangle().fill(Theme.accent).frame(height: 2.5)
             }
             .clipShape(RoundedRectangle(cornerRadius: 4))
             .placed(in: wash)

@@ -3,8 +3,9 @@ import SwiftUI
 
 // The settings window (PDF page 5). Every control edits one key of the core's config.toml through
 // `settings.set { key, value }` with the dotted key from wingsuit-core's `config::KEYS`; the core
-// owns the file and answers with `settings.snapshot`. Controls are drawn in SwiftUI (sage checks,
-// a sage-wash segmented control, a sage slider), as on the PDF, so snapshots can render them too.
+// owns the file and answers with `settings.snapshot`. Controls are drawn in SwiftUI (accent checks,
+// an accent-wash segmented control, an accent slider) on glass, so snapshots can render them too.
+// Shell-only settings (`ShellSetting`, such as Show the dock) live in the shell's UserDefaults.
 
 // MARK: - Controls and keys
 
@@ -179,6 +180,8 @@ struct SettingsRow: Equatable {
     var title: String
     var subtitle: String
     var controls: [SettingsControl]
+    /// A shell-only toggle in place of core controls.
+    var shell: ShellSetting? = nil
 }
 
 struct SettingsGroup: Equatable {
@@ -211,6 +214,10 @@ enum SettingsSection: String, CaseIterable {
         switch self {
         case .general:
             return [
+                SettingsGroup(heading: "Dock", rows: [
+                    SettingsRow(title: "Show the dock", subtitle: "The panel, the mic and Settings, one click away",
+                                controls: [], shell: .showDock),
+                ]),
                 SettingsGroup(heading: "Agents", rows: [
                     row("Agents at once", "How many can work at the same time", .maxAgents),
                     row("Tries before asking", "It stops and asks after this many loops", .loopLimit),
@@ -406,11 +413,18 @@ enum LatencyText {
 final class SettingsModel: ObservableObject {
     @Published var values: [String: JSONValue]
     @Published var latency: [LatencyRow]
+    /// The page shown. Models and safety first, as on page 5; "Fix it" on a toast opens it too.
+    @Published var section: SettingsSection = .models
+    /// Settings only the shell keeps (UserDefaults).
+    let shell: ShellSettings
     var send: (ShellMsg) -> Void
 
-    init(values: [String: JSONValue] = [:], latency: [LatencyRow] = [], send: @escaping (ShellMsg) -> Void = { _ in }) {
+    init(values: [String: JSONValue] = [:], latency: [LatencyRow] = [],
+         shell: ShellSettings = ShellSettings(defaults: MemoryBoolDefaults()),
+         send: @escaping (ShellMsg) -> Void = { _ in }) {
         self.values = values
         self.latency = latency
+        self.shell = shell
         self.send = send
     }
 
@@ -434,10 +448,11 @@ final class SettingsModel: ObservableObject {
 
 struct SettingsView: View {
     @ObservedObject var model: SettingsModel
-    @State var section: SettingsSection = .models
     /// Shows the app chooser and returns the picked app's bundle id (the window supplies it).
     var pickApp: () -> String? = { nil }
     @Environment(\.snapshot) private var snapshot
+
+    private var section: SettingsSection { model.section }
 
     static let size = CGSize(width: 980, height: 680)
     static let sidebarWidth: CGFloat = 220
@@ -446,43 +461,43 @@ struct SettingsView: View {
     var body: some View {
         HStack(spacing: 0) {
             sidebar
-            Rectangle().fill(Theme.line).frame(width: 1)
+            Rectangle().fill(Theme.glassBorder).frame(width: 1)
             if snapshot {
                 page.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             } else {
                 ScrollView { page.frame(maxWidth: .infinity, alignment: .topLeading) }
             }
         }
-        .background(Color.white)
     }
 
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 10) {
-                Chevron().fill(Theme.sage).frame(width: 15, height: 13)
-                Text("Wingsuit").font(.system(size: 18, weight: .semibold)).foregroundStyle(Theme.ink)
+            HStack(spacing: 9) {
+                GlideMark().frame(width: 18, height: 18)
+                Text("Wingsuit").font(.system(size: 16, weight: .semibold)).foregroundStyle(Theme.text)
             }
-            .padding(.leading, 18)
-            .padding(.bottom, 22)
+            .padding(.leading, 14)
+            .padding(.bottom, 18)
             ForEach(SettingsSection.allCases, id: \.self) { s in
-                Button { section = s } label: {
+                Button { model.section = s } label: {
                     Text(s.title)
-                        .font(.system(size: 14, weight: s == section ? .semibold : .regular))
-                        .foregroundStyle(s == section ? Theme.sageInk : Theme.muted)
-                        .padding(.horizontal, 18)
-                        .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
-                        .background(RoundedRectangle(cornerRadius: 8).fill(s == section ? Theme.sageWash : .clear))
+                        .font(.system(size: 13, weight: s == section ? .semibold : .regular))
+                        .foregroundStyle(s == section ? Theme.text : Theme.secondary)
+                        .padding(.horizontal, 14)
+                        .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
+                        .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(s == section ? Theme.accentWash : .clear))
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(HoverButtonStyle(radius: 8))
             }
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 12)
-        .padding(.top, 28)
+        .padding(.horizontal, 10)
+        .padding(.top, 24)
         .frame(width: SettingsView.sidebarWidth)
         .frame(maxHeight: .infinity, alignment: .top)
-        .background(Theme.paper)
+        .background(Theme.fieldFill.opacity(0.5))
     }
 
     @ViewBuilder private var page: some View {
@@ -491,9 +506,9 @@ struct SettingsView: View {
                 LatencyTable(rows: model.latency)
             } else {
                 ForEach(Array(section.groups.enumerated()), id: \.offset) { i, group in
-                    if i > 0 { Rectangle().fill(Theme.line).frame(height: 1).padding(.vertical, 28) }
-                    Text(group.heading).font(.system(size: 20, weight: .bold)).foregroundStyle(Theme.ink)
-                        .padding(.bottom, 18)
+                    if i > 0 { Rectangle().fill(Theme.fieldBorder).frame(height: 1).padding(.vertical, 24) }
+                    Text(group.heading).font(.system(size: 17, weight: .bold)).foregroundStyle(Theme.text)
+                        .padding(.bottom, 16)
                     VStack(alignment: .leading, spacing: 18) {
                         ForEach(group.rows, id: \.title) { row in
                             SettingsRowView(row: row, model: model, pickApp: pickApp)
@@ -516,8 +531,8 @@ struct SettingsRowView: View {
     var body: some View {
         HStack(alignment: .top, spacing: 16) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(row.title).font(.system(size: 14, weight: .semibold)).foregroundStyle(Theme.ink)
-                Text(row.subtitle).font(.system(size: 12.5)).foregroundStyle(Theme.muted)
+                Text(row.title).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.text)
+                Text(row.subtitle).font(.system(size: 12)).foregroundStyle(Theme.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .frame(width: SettingsView.titleColumn, alignment: .leading)
@@ -525,15 +540,18 @@ struct SettingsRowView: View {
                 ForEach(row.controls, id: \.self) { control in
                     SettingsControlView(control: control, model: model, pickApp: pickApp)
                 }
+                if let setting = row.shell {
+                    ShellToggle(setting: setting, settings: model.shell)
+                }
                 if row.controls == [.pickerEndpoint],
                    let chip = SettingsOptions.modelChip(model.value(.pickerModel)?.stringValue ?? "") {
                     Text(chip)
                         .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(Theme.sageInk)
+                        .foregroundStyle(Theme.text)
                         .fixedSize()
                         .padding(.horizontal, 11)
                         .frame(height: 28)
-                        .background(Capsule().fill(Theme.sageWash))
+                        .background(Capsule().fill(Theme.accentWash))
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -589,6 +607,16 @@ struct SettingsControlView: View {
 
 // MARK: - Drawn controls
 
+/// A shell-only setting's checkbox.
+struct ShellToggle: View {
+    var setting: ShellSetting
+    @ObservedObject var settings: ShellSettings
+
+    var body: some View {
+        CheckBox(label: "On", isOn: settings.value(setting)) { settings.toggle(setting) }
+    }
+}
+
 struct CheckBox: View {
     var label: String
     var isOn: Bool
@@ -598,13 +626,14 @@ struct CheckBox: View {
     var body: some View {
         Button(action: toggle) {
             HStack(spacing: 10) {
-                RoundedRectangle(cornerRadius: 4)
-                    .fill(isOn ? Theme.sage : Color.white)
-                    .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(isOn ? Theme.sage : Theme.lineStrong, lineWidth: 1))
-                    .overlay(Image(systemName: "checkmark").font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(.white).opacity(isOn ? 1 : 0))
-                    .frame(width: 18, height: 18)
-                Text(label).font(.system(size: 14)).foregroundStyle(Theme.ink).fixedSize()
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(isOn ? AnyShapeStyle(Accent.gradient) : AnyShapeStyle(Theme.fieldFill))
+                    .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .strokeBorder(isOn ? Color.clear : Theme.secondary.opacity(0.6), lineWidth: 1))
+                    .overlay(Image(systemName: "checkmark").font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(Theme.onAccent).opacity(isOn ? 1 : 0))
+                    .frame(width: 17, height: 17)
+                Text(label).font(.system(size: 13)).foregroundStyle(Theme.text).fixedSize()
             }
             .contentShape(Rectangle())
         }
@@ -624,24 +653,25 @@ struct Segmented: View {
     var body: some View {
         HStack(spacing: 0) {
             ForEach(Array(options.enumerated()), id: \.offset) { i, option in
-                if i > 0 { Rectangle().fill(Theme.line).frame(width: 1) }
+                if i > 0 { Rectangle().fill(Theme.fieldBorder).frame(width: 1) }
                 let on = option.value == selected
                 Button { onSelect(option.value) } label: {
                     Text(option.label)
-                        .font(.system(size: 14, weight: on ? .semibold : .regular))
-                        .foregroundStyle(on ? Theme.sageInk : Theme.muted)
+                        .font(.system(size: 13, weight: on ? .semibold : .regular))
+                        .foregroundStyle(on ? Theme.text : Theme.secondary)
                         .fixedSize()
-                        .padding(.horizontal, 16)
-                        .frame(minWidth: 60, maxHeight: .infinity)
-                        .background(on ? Theme.sageWash : Color.white)
+                        .padding(.horizontal, 14)
+                        .frame(minWidth: 54, maxHeight: .infinity)
+                        .background(on ? Theme.accentWash : Color.clear)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }
         }
-        .frame(height: 38)
-        .clipShape(RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.line, lineWidth: 1))
+        .frame(height: 32)
+        .background(Theme.fieldFill)
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.fieldBorder, lineWidth: 1))
         .fixedSize()
     }
 }
@@ -657,16 +687,16 @@ struct Dropdown: View {
             ClosureMenu.popUp(options.map { o in (o.label, { onSelect(o.value) }) })
         } label: {
             HStack {
-                Text(label).font(.system(size: 14)).foregroundStyle(Theme.ink).lineLimit(1)
+                Text(label).font(.system(size: 13)).foregroundStyle(Theme.text).lineLimit(1)
                 Spacer(minLength: 8)
                 Image(systemName: "chevron.up.chevron.down").font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(Theme.ink)
+                    .foregroundStyle(Theme.text)
             }
             .padding(.horizontal, 14)
-            .frame(height: 38)
+            .frame(height: 32)
             .frame(maxWidth: 420)
-            .background(RoundedRectangle(cornerRadius: 8).fill(Color.white))
-            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.line, lineWidth: 1))
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.fieldFill))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.fieldBorder, lineWidth: 1))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -712,7 +742,7 @@ struct CommitField: View {
         Group {
             if snapshot {
                 Text(text.isEmpty ? placeholder : text).font(font)
-                    .foregroundStyle(text.isEmpty ? Theme.faint : Theme.ink).lineLimit(1)
+                    .foregroundStyle(text.isEmpty ? Theme.secondary : Theme.text).lineLimit(1)
             } else {
                 TextField(placeholder, text: Binding(get: { draft ?? text }, set: { draft = $0 }))
                     .textFieldStyle(.plain)
@@ -723,9 +753,9 @@ struct CommitField: View {
             }
         }
         .padding(.horizontal, 14)
-        .frame(maxWidth: 420, minHeight: 38, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Color.white))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.line, lineWidth: 1))
+        .frame(maxWidth: 420, minHeight: 32, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.fieldFill))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.fieldBorder, lineWidth: 1))
     }
 
     private func commit() {
@@ -746,27 +776,27 @@ struct NumberStepper: View {
         HStack(spacing: 0) {
             stepButton("minus", to: value - step)
             Text(unit.isEmpty ? "\(value)" : "\(value) \(unit)")
-                .font(.system(size: 14, weight: .medium)).foregroundStyle(Theme.ink).monospacedDigit()
+                .font(.system(size: 14, weight: .medium)).foregroundStyle(Theme.text).monospacedDigit()
                 .frame(minWidth: 72)
             stepButton("plus", to: value + step)
         }
-        .frame(height: 38)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Color.white))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.line, lineWidth: 1))
+        .frame(height: 32)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.fieldFill))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.fieldBorder, lineWidth: 1))
         .fixedSize()
     }
 
     private func stepButton(_ symbol: String, to next: Int) -> some View {
         Button { onChange(min(max(next, range.lowerBound), range.upperBound)) } label: {
-            Image(systemName: symbol).font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.ink)
-                .frame(width: 36, height: 38).contentShape(Rectangle())
+            Image(systemName: symbol).font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.text)
+                .frame(width: 32, height: 32).contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(!range.contains(next))
     }
 }
 
-/// The PDF's slider: sage up to the value, dark after it, a sage knob, the value beside it.
+/// The slider: the accent up to the value, a quiet track after it, a light knob, the value beside it.
 struct ThresholdSlider: View {
     var value: Double
     var onChange: (Double) -> Void
@@ -778,10 +808,11 @@ struct ThresholdSlider: View {
         let shown = dragging ?? value
         HStack(spacing: 22) {
             ZStack(alignment: .leading) {
-                Capsule().fill(Color(hex: 0x3B3F43)).frame(height: 6)
-                Capsule().fill(Theme.sage).frame(width: ThresholdSlider.width * shown, height: 6)
-                Circle().fill(Theme.sage)
-                    .overlay(Circle().strokeBorder(Color.white, lineWidth: 2))
+                Capsule().fill(Theme.secondary.opacity(0.35)).frame(height: 6)
+                Capsule().fill(Accent.gradient).frame(width: ThresholdSlider.width * shown, height: 6)
+                Circle().fill(Color.white)
+                    .overlay(Circle().strokeBorder(Accent.solid.color, lineWidth: 2))
+                    .shadow(color: .black.opacity(0.25), radius: 2, y: 1)
                     .frame(width: 18, height: 18)
                     .offset(x: ThresholdSlider.width * shown - 9)
             }
@@ -795,7 +826,7 @@ struct ThresholdSlider: View {
                     onChange(v)
                 })
             Text(String(format: "%.2f", shown))
-                .font(.system(size: 15, weight: .semibold)).foregroundStyle(Theme.ink).monospacedDigit()
+                .font(.system(size: 15, weight: .semibold)).foregroundStyle(Theme.text).monospacedDigit()
         }
         .accessibilityElement()
         .accessibilityValue(String(format: "%.2f", shown))
@@ -816,24 +847,24 @@ struct AppChips: View {
             ForEach(ids, id: \.self) { id in
                 HStack(spacing: 7) {
                     Text(Blackout.label(bundleId: id, appName: Blackout.names.name(id)))
-                        .font(.system(size: 14)).foregroundStyle(Theme.ink).fixedSize()
+                        .font(.system(size: 13)).foregroundStyle(Theme.text).fixedSize()
                     Button { onRemove(id) } label: {
-                        Image(systemName: "xmark").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.faint)
+                        Image(systemName: "xmark").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.secondary)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Remove \(id)")
                 }
                 .padding(.horizontal, 14)
-                .frame(height: 36)
-                .background(Capsule().fill(Theme.paper))
-                .overlay(Capsule().strokeBorder(Theme.line, lineWidth: 1))
+                .frame(height: 30)
+                .background(Capsule().fill(Theme.fieldFill))
+                .overlay(Capsule().strokeBorder(Theme.fieldBorder, lineWidth: 1))
                 .help(id)
             }
             Button(action: onAdd) {
-                Text("+ Add app").font(.system(size: 14)).foregroundStyle(Theme.muted).fixedSize()
+                Text("+ Add app").font(.system(size: 13)).foregroundStyle(Theme.secondary).fixedSize()
                     .padding(.horizontal, 14)
-                    .frame(height: 36)
-                    .overlay(Capsule().strokeBorder(Theme.lineStrong, style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
+                    .frame(height: 30)
+                    .overlay(Capsule().strokeBorder(Theme.secondary.opacity(0.6), style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
                     .contentShape(Capsule())
             }
             .buttonStyle(.plain)
@@ -854,19 +885,19 @@ struct LongTextField: View {
             Group {
                 if snapshot {
                     Text(text.isEmpty ? "Say how you like things done. For example: sign emails \"Thanks, Dana\"." : text)
-                        .font(.system(size: 14)).foregroundStyle(text.isEmpty ? Theme.faint : Theme.ink)
+                        .font(.system(size: 13)).foregroundStyle(text.isEmpty ? Theme.secondary : Theme.text)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 } else {
                     TextEditor(text: Binding(get: { draft ?? text }, set: { draft = $0 }))
-                        .font(.system(size: 14))
+                        .font(.system(size: 13))
                         .scrollContentBackground(.hidden)
                 }
             }
             .padding(12)
             .frame(maxWidth: 420, minHeight: 180)
-            .background(RoundedRectangle(cornerRadius: 8).fill(Color.white))
-            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.line, lineWidth: 1))
-            PillButton(title: "Save", fill: Theme.sageWash, ink: Theme.sageInk, height: 32) {
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.fieldFill))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.fieldBorder, lineWidth: 1))
+            PillButton(title: "Save", fill: Theme.accentWash, ink: Theme.text, height: 30) {
                 if let draft, draft != text { onSave(draft) }
                 draft = nil
             }
@@ -878,36 +909,36 @@ struct LongTextField: View {
 /// Settings › Latency: the core's p50/p95 per metric. A p95 over its target is red.
 struct LatencyTable: View {
     var rows: [LatencyRow]
-    static let over = Color(hex: 0xB4442E)
+    static let over = Theme.error
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text("Latency").font(.system(size: 20, weight: .bold)).foregroundStyle(Theme.ink).padding(.bottom, 6)
+            Text("Latency").font(.system(size: 17, weight: .bold)).foregroundStyle(Theme.text).padding(.bottom, 6)
             Text("Timings from this Mac, updated as you use Wingsuit.")
-                .font(.system(size: 13)).foregroundStyle(Theme.muted).padding(.bottom, 20)
+                .font(.system(size: 13)).foregroundStyle(Theme.secondary).padding(.bottom, 20)
             if rows.isEmpty {
-                Text("No timings yet.").font(.system(size: 14)).foregroundStyle(Theme.muted)
+                Text("No timings yet.").font(.system(size: 13)).foregroundStyle(Theme.secondary)
             } else {
                 Grid(alignment: .leading, horizontalSpacing: 28, verticalSpacing: 0) {
                     GridRow {
                         ForEach(["Metric", "Samples", "p50", "p95", "Target"], id: \.self) { h in
-                            Text(h).font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.muted)
+                            Text(h).font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.secondary)
                         }
                     }
                     .padding(.bottom, 10)
                     ForEach(Array(rows.enumerated()), id: \.offset) { _, r in
-                        Rectangle().fill(Theme.line).frame(height: 1).gridCellUnsizedAxes(.horizontal)
+                        Rectangle().fill(Theme.fieldBorder).frame(height: 1).gridCellUnsizedAxes(.horizontal)
                         GridRow {
-                            Text(LatencyText.metric(r.metric)).foregroundStyle(Theme.ink)
-                            Text("\(r.n)").foregroundStyle(Theme.muted).monospacedDigit()
-                            Text(LatencyText.ms(r.p50Ms)).foregroundStyle(Theme.ink).monospacedDigit()
+                            Text(LatencyText.metric(r.metric)).foregroundStyle(Theme.text)
+                            Text("\(r.n)").foregroundStyle(Theme.secondary).monospacedDigit()
+                            Text(LatencyText.ms(r.p50Ms)).foregroundStyle(Theme.text).monospacedDigit()
                             Text(LatencyText.ms(r.p95Ms))
                                 .fontWeight(LatencyText.overTarget(r) ? .semibold : .regular)
-                                .foregroundStyle(LatencyText.overTarget(r) ? LatencyTable.over : Theme.ink)
+                                .foregroundStyle(LatencyText.overTarget(r) ? LatencyTable.over : Theme.text)
                                 .monospacedDigit()
-                            Text(LatencyText.ms(r.targetMs)).foregroundStyle(Theme.muted).monospacedDigit()
+                            Text(LatencyText.ms(r.targetMs)).foregroundStyle(Theme.secondary).monospacedDigit()
                         }
-                        .font(.system(size: 14))
+                        .font(.system(size: 13))
                         .padding(.vertical, 10)
                     }
                 }

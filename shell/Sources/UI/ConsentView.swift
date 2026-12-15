@@ -31,31 +31,30 @@ struct ConsentView: View {
         let parts = BarText.waitingParts(ConsentCopy.shown(text))  // the question, then the details
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
-                Chevron().fill(Theme.sage).frame(width: 13, height: 11)
-                Text(parts.question).font(.system(size: 15, weight: .semibold)).foregroundStyle(Theme.ink)
+                GlideMark().frame(width: 15, height: 15)
+                Text(parts.question).font(.system(size: 14, weight: .semibold)).foregroundStyle(Theme.text)
                     .fixedSize(horizontal: false, vertical: true)
             }
             if !parts.choices.isEmpty {
-                Text(parts.choices).font(.system(size: 13.5)).foregroundStyle(Theme.muted)
+                Text(parts.choices).font(.system(size: 12.5)).foregroundStyle(Theme.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, 6)
-                    .padding(.leading, 23)
+                    .padding(.leading, 25)
             }
             HStack(spacing: 8) {
                 Spacer()
-                PillButton(title: ConsentCopy.stayLocal, fill: Theme.stopWell, ink: Theme.ink, height: 34) {
+                PillButton(title: ConsentCopy.stayLocal, fill: Theme.fieldFill, ink: Theme.text, height: 30) {
                     onAnswer(false)
                 }
-                PillButton(title: ConsentCopy.useClaude, fill: Theme.sageWash, ink: Theme.sageInk, height: 34) {
+                PillButton(title: ConsentCopy.useClaude, fill: Theme.accentWash, ink: Theme.text, height: 30) {
                     onAnswer(true)
                 }
             }
-            .padding(.top, 18)
+            .padding(.top, 16)
         }
-        .padding(20)
+        .padding(16)
         .frame(width: ConsentView.width, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 16).fill(Theme.pill).shadow(color: Theme.shadow, radius: 14, y: 5))
-        .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Theme.line, lineWidth: 1))
+        .glass(cornerRadius: 16)
     }
 }
 
@@ -73,7 +72,7 @@ final class ConsentWindow: NSPanel {
         hidesOnDeactivate = false
         isOpaque = false
         backgroundColor = .clear
-        hasShadow = false
+        hasShadow = true  // the system shadow follows the glass's shape
         isReleasedWhenClosed = false
     }
 
@@ -86,12 +85,14 @@ final class ConsentWindow: NSPanel {
             self?.send(ConsentActions.answer(useClaude: useClaude))
             self?.orderOut(nil)
         }
-        .padding(Theme.shadowMargin + 4)
+        .environment(\.glassShadow, false)
+        .padding(1)
         .fixedSize()
         let host = FirstClickHostingView(rootView: AnyView(root))
         contentView = host
         let visible = (screen ?? NSScreen.main)?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
         setFrame(PanelPlacement.frame(size: host.fittingSize, barFrame: barFrame, visible: visible), display: true)
+        invalidateShadow()
         orderFrontRegardless()
     }
 }

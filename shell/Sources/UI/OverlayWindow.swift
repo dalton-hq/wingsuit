@@ -223,11 +223,24 @@ enum OverlayMotion {
 }
 
 /// The soft shadow of an interactive card, drawn on the click-through layer under the card's panel.
+/// Only the shadow: the card's glass is translucent, so nothing may be drawn under it.
 struct CardShadow: View {
     var cornerRadius: CGFloat
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        RoundedRectangle(cornerRadius: cornerRadius).fill(Theme.pill).shadow(color: Theme.shadow, radius: 10, y: 4)
+        let shadow = Palette.of(Appearance(scheme)).shadow
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        shape.fill(Color.black)
+            .shadow(color: shadow.color.color, radius: shadow.radius, y: shadow.y)
+            .compositingGroup()
+            .mask {
+                ZStack {
+                    Rectangle().padding(-120)
+                    shape.blendMode(.destinationOut)
+                }
+                .compositingGroup()
+            }
     }
 }
 

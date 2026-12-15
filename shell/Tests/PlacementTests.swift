@@ -58,9 +58,7 @@ func placementTests() {
         expectEqual(samples.first { $0.state.kind == .paused }?.state.button, .resume)
     }
 
-    test("theme metrics are the PDF's") {
-        expectEqual(Theme.barHeight, 36)
-        expectEqual(Theme.cornerRadius, 18)
+    test("the overlay marks keep the PDF's 13 pt type, so their geometry stays") {
         expectEqual(Theme.fontSize, 13)
     }
 
@@ -101,17 +99,6 @@ func placementTests() {
         expectEqual(BarTrailing.of(kind: .agents, button: nil), .roundStop)
         expectEqual(BarTrailing.of(kind: .thinking, button: nil), nil)
         expectEqual(BarTrailing.of(kind: .waiting, button: nil), nil)
-    }
-
-    test("stop well and glyph are the PDF's colors") {
-        // Sampled from docs/design/wingsuit-overlay-designs.pdf page 2 (the Acting and Two agents Stop).
-        func hex(_ c: Color) -> UInt32 {
-            let n = NSColor(c).usingColorSpace(.sRGB)!
-            return UInt32((n.redComponent * 255).rounded()) << 16 | UInt32((n.greenComponent * 255).rounded()) << 8
-                | UInt32((n.blueComponent * 255).rounded())
-        }
-        expectEqual(String(hex(Theme.stopWell), radix: 16), "f0f3f4")
-        expectEqual(String(hex(Theme.stopGlyph), radix: 16), "59606b")
     }
 
     test("every snapshot renders offscreen") {

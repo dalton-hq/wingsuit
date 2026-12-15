@@ -19,6 +19,23 @@ enum PanelPlacement {
         return CGRect(x: x, y: y, width: size.width, height: size.height)
     }
 
+    /// Above the dock, centred on it: the visible panel (the window less `margin` of shadow room on
+    /// each side) sits `gap` above the dock, and stays inside `visible`.
+    static func aboveDock(windowSize: CGSize, margin: CGFloat, dock: CGRect, visible: CGRect) -> CGRect {
+        // The visible panel keeps `self.margin` from the visible frame's edges; its window may overhang.
+        let lowX = visible.minX + self.margin - margin
+        let highX = visible.maxX - self.margin + margin - windowSize.width
+        let x = min(max(dock.midX - windowSize.width / 2, lowX), highX)
+        let y = min(dock.maxY + gap - margin, visible.maxY - self.margin + margin - windowSize.height)
+        return CGRect(x: x, y: y, width: windowSize.width, height: windowSize.height)
+    }
+
+    /// Above the dock when it is shown, else beside the bar as before.
+    static func anchored(windowSize: CGSize, margin: CGFloat, dock: CGRect?, bar: CGRect, visible: CGRect) -> CGRect {
+        if let dock { return aboveDock(windowSize: windowSize, margin: margin, dock: dock, visible: visible) }
+        return frame(size: windowSize, barFrame: bar, visible: visible)
+    }
+
     /// The open panel resized to `size`: the edge nearest the bar stays put (the bottom edge when the
     /// panel sits in the lower half), then the frame is kept inside `visible`.
     static func grown(_ frame: CGRect, to size: CGSize, visible: CGRect) -> CGRect {
@@ -34,16 +51,20 @@ enum PanelPlacement {
 final class PanelModel: ObservableObject {
     @Published var panel: PanelState?
     @Published var countdowns: [String: Countdown] = [:]
+    /// Where the open/close motion is.
+    @Published var pose = PanelMotion.shown
 }
 
 private struct PanelRoot: View {
     @ObservedObject var model: PanelModel
     var send: (ShellMsg) -> Void
     var jump: (WindowRef) -> Void
+    var openSettings: () -> Void
 
     var body: some View {
-        PanelView(panel: model.panel, countdowns: model.countdowns, send: send, jump: jump)
-            .padding(Theme.shadowMargin + 6)  // room for the shadow inside the window
+        PanelView(panel: model.panel, countdowns: model.countdowns, send: send, jump: jump, openSettings: openSettings)
+            .pose(model.pose)
+            .padding(PanelMetrics.windowMargin)  // room for the shadow inside the window
             .fixedSize()
     }
 }
@@ -53,7 +74,13 @@ final class PanelWindow: NSPanel {
     var send: (ShellMsg) -> Void
     /// Jump to window found no such window (it was closed): the app says so on the bar.
     var onWindowGone: () -> Void = {}
+    /// The header's gear: Settings (the app may activate itself for it; the user asked).
+    var onOpenSettings: () -> Void = {}
     private var host: NSHostingView<PanelRoot>!
+    /// Bumped by every show and close, so a close's delayed orderOut never hides a reopened panel.
+    private var generation = 0
+    /// Closing: still on screen while it animates out.
+    private(set) var closing = false
 
     init(send: @escaping (ShellMsg) -> Void) {
         self.send = send
@@ -65,14 +92,15 @@ final class PanelWindow: NSPanel {
         hidesOnDeactivate = false
         isOpaque = false
         backgroundColor = .clear
-        hasShadow = false  // SwiftUI draws it
+        hasShadow = false  // SwiftUI draws it, so it moves with the open animation
         isReleasedWhenClosed = false
         host = NSHostingView(rootView: PanelRoot(
             model: model,
             send: { [weak self] in self?.send($0) },
             jump: { [weak self] win in
                 if !WindowJump.raise(win) { self?.onWindowGone() }
-            }))
+            },
+            openSettings: { [weak self] in self?.onOpenSettings() }))
         contentView = host
     }
 
@@ -81,18 +109,44 @@ final class PanelWindow: NSPanel {
     override var canBecomeMain: Bool { false }
 
     /// Esc closes the panel.
-    override func cancelOperation(_ sender: Any?) { close() }
+    override func cancelOperation(_ sender: Any?) { hide() }
 
-    /// Opens beside the bar, or closes when open. The bar's click calls this.
-    func toggle(barFrame: CGRect, screen: NSScreen?) {
-        if isVisible { orderOut(nil) } else { show(barFrame: barFrame, screen: screen) }
+    var isOpen: Bool { isVisible && !closing }
+
+    /// Opens above the dock (or beside the bar when the dock is hidden), or closes when open.
+    func toggle(dock: CGRect?, barFrame: CGRect, screen: NSScreen?) {
+        if isOpen { hide() } else { show(dock: dock, barFrame: barFrame, screen: screen) }
     }
 
-    func show(barFrame: CGRect, screen: NSScreen?) {
+    func show(dock: CGRect?, barFrame: CGRect, screen: NSScreen?) {
         let visible = (screen ?? NSScreen.main)?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
-        setFrame(PanelPlacement.frame(size: host.fittingSize, barFrame: barFrame, visible: visible), display: true)
+        generation += 1
+        closing = false
+        let motion = PanelMotion.open(reduceMotion: SystemMotion.reduce)
+        model.pose = motion.hidden
+        setFrame(PanelPlacement.anchored(windowSize: host.fittingSize, margin: PanelMetrics.windowMargin,
+                                         dock: dock, bar: barFrame, visible: visible), display: true)
         makeKeyAndOrderFront(nil)  // a non-activating panel: the user's app stays frontmost
+        DispatchQueue.main.async { [weak self] in
+            withAnimation(motion.curve.animation) { self?.model.pose = PanelMotion.shown }
+        }
         send(PanelActions.opened(tNs: nowNs()))
+    }
+
+    /// Closes with the reverse motion, then orders out.
+    func hide() {
+        guard isVisible, !closing else { return }
+        closing = true
+        generation += 1
+        let mine = generation
+        let motion = PanelMotion.close(reduceMotion: SystemMotion.reduce)
+        withAnimation(motion.curve.animation) { model.pose = motion.hidden }
+        DispatchQueue.main.asyncAfter(deadline: .now() + motion.duration) { [weak self] in
+            guard let self, generation == mine else { return }
+            closing = false
+            orderOut(nil)
+            model.pose = PanelMotion.shown
+        }
     }
 
     func update(_ panel: PanelState?, countdowns: [String: Countdown] = [:]) {

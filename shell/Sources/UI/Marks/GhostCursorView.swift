@@ -52,8 +52,8 @@ struct GhostCursorView: View {
     var body: some View {
         ZStack(alignment: .topLeading) {
             CursorArrow()
-                .fill(done ? Color(hex: 0xE2E6E8) : Color(hex: 0x9ABDB1))
-                .overlay(CursorArrow().stroke(done ? Theme.faint : Theme.sageInk,
+                .fill(done ? Theme.secondary.opacity(0.5) : Accent.solid.alpha(0.85).color)
+                .overlay(CursorArrow().stroke(done ? Theme.secondary : Accent.onAccent.color,
                                               style: StrokeStyle(lineWidth: 1.2, lineJoin: .round)))
                 .frame(width: 14, height: 22)
             tag.offset(x: 18, y: 26)
@@ -67,14 +67,13 @@ struct GhostCursorView: View {
             glyph
             Text(GhostCursorView.tagText(agent: agent, label: label))
                 .font(.system(size: Theme.fontSize, weight: .medium))
-                .foregroundStyle(Theme.ink)
+                .foregroundStyle(Theme.text)
                 .lineLimit(1)
                 .fixedSize()
         }
         .padding(.horizontal, 10)
         .frame(height: 25)
-        .background(Capsule().fill(Theme.pill).shadow(color: Theme.shadow, radius: 5, y: 2))
-        .overlay(Capsule().strokeBorder(Theme.line, lineWidth: 1))
+        .glass(Capsule())
     }
 
     @ViewBuilder private var glyph: some View {
@@ -82,9 +81,9 @@ struct GhostCursorView: View {
         case .done:
             Image(systemName: "checkmark")
                 .font(.system(size: 9, weight: .bold))
-                .foregroundStyle(Theme.sage)
+                .foregroundStyle(Theme.accent)
         case .waiting:
-            Circle().strokeBorder(Theme.faint, lineWidth: 1.2).frame(width: 7, height: 7)
+            Circle().strokeBorder(Theme.secondary, lineWidth: 1.2).frame(width: 7, height: 7)
         default:
             AgentDotView(state: state).frame(width: 6, height: 6)
         }

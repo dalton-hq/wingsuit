@@ -1,9 +1,10 @@
 import AppKit
 import SwiftUI
 
-// Colors and metrics sampled from docs/design/wingsuit-overlay-designs.pdf (pages rendered at 4×,
-// solid areas read by pixel). "One quiet color per state": gray glyphs, sage when acting, sand only
-// for confirm. Wingsuit has its own look; nothing here is copied from another product.
+// The Glass tokens (docs/superpowers/specs/2026-12-16-glass-redesign-design.md). Surfaces are
+// translucent and blurred, tinted on top, and follow the system appearance live: every color here
+// is a dynamic NSColor that resolves per appearance, so `Theme.text` is right in light and dark
+// without the views knowing which one they are in. One accent: the sky gradient.
 
 extension Color {
     /// An sRGB color from 0xRRGGBB.
@@ -16,59 +17,340 @@ extension Color {
     }
 }
 
+/// A token's value: sRGB channels 0–255 and an alpha 0–1, as the doc writes them.
+struct RGBA: Equatable, CustomStringConvertible {
+    var r: Double
+    var g: Double
+    var b: Double
+    var a: Double
+
+    init(_ r: Double, _ g: Double, _ b: Double, _ a: Double = 1) {
+        self.r = r
+        self.g = g
+        self.b = b
+        self.a = a
+    }
+
+    init(hex: UInt32, a: Double = 1) {
+        self.init(Double((hex >> 16) & 0xff), Double((hex >> 8) & 0xff), Double(hex & 0xff), a)
+    }
+
+    /// The same color at another alpha.
+    func alpha(_ a: Double) -> RGBA { RGBA(r, g, b, a) }
+
+    /// The channels alone, for comparing colors whose alpha is tuned.
+    var rgb: [Double] { [r, g, b] }
+
+    var nsColor: NSColor { NSColor(srgbRed: r / 255, green: g / 255, blue: b / 255, alpha: a) }
+    var color: Color { Color(.sRGB, red: r / 255, green: g / 255, blue: b / 255, opacity: a) }
+
+    var description: String { "rgba(\(r), \(g), \(b), \(a))" }
+}
+
+/// Which set of tokens applies.
+enum Appearance: Equatable {
+    case dark, light
+
+    init(_ scheme: ColorScheme) {
+        self = scheme == .dark ? .dark : .light
+    }
+
+    init(_ appearance: NSAppearance) {
+        let dark = appearance.bestMatch(from: [.aqua, .darkAqua, .vibrantLight, .vibrantDark,
+                                               .accessibilityHighContrastAqua, .accessibilityHighContrastDarkAqua,
+                                               .accessibilityHighContrastVibrantLight,
+                                               .accessibilityHighContrastVibrantDark])
+        switch dark {
+        case .darkAqua?, .vibrantDark?, .accessibilityHighContrastDarkAqua?, .accessibilityHighContrastVibrantDark?:
+            self = .dark
+        default:
+            self = .light
+        }
+    }
+}
+
+/// The shadow under a glass surface, as CSS writes it: `0 y blur color`.
+struct GlassShadow: Equatable {
+    var color: RGBA
+    var y: CGFloat
+    var blur: CGFloat
+
+    /// SwiftUI's (and Core Animation's) shadow radius for a CSS blur.
+    var radius: CGFloat { blur / 2 }
+}
+
+/// Every appearance-dependent token.
+struct Palette: Equatable {
+    /// The tint over the blur. The doc's dark tint (0.52) fails 4.5:1 over pure white, so it is raised
+    /// to the lowest alpha that holds (the doc's rule; see the contrast test).
+    var tint: RGBA
+    var border: RGBA
+    /// The 1 px inner top highlight.
+    var highlight: RGBA
+    var shadow: GlassShadow
+    var text: RGBA
+    /// Secondary text, placeholders, hints, quiet glyphs.
+    var secondary: RGBA
+    var fieldFill: RGBA
+    var fieldBorder: RGBA
+    var hoverFill: RGBA
+    var kbdFill: RGBA
+    var kbdText: RGBA
+    /// The dock's 1×14 separator.
+    var separator: RGBA
+    /// The backdrop snapshots draw behind the glass, standing in for a wallpaper.
+    var canvasTop: RGBA
+    var canvasBottom: RGBA
+    /// Stand-in app content behind overlay marks in snapshots.
+    var appSurface: RGBA
+
+    static let dark = Palette(
+        tint: RGBA(28, 30, 38, 0.66),
+        border: RGBA(255, 255, 255, 0.14),
+        highlight: RGBA(255, 255, 255, 0.12),
+        shadow: GlassShadow(color: RGBA(0, 0, 0, 0.35), y: 18, blur: 50),
+        text: RGBA(255, 255, 255, 0.92),
+        secondary: RGBA(255, 255, 255, 0.55),
+        fieldFill: RGBA(255, 255, 255, 0.07),
+        fieldBorder: RGBA(255, 255, 255, 0.08),
+        hoverFill: RGBA(255, 255, 255, 0.10),
+        kbdFill: RGBA(255, 255, 255, 0.10),
+        kbdText: RGBA(255, 255, 255, 0.75),
+        separator: RGBA(255, 255, 255, 0.15),
+        canvasTop: RGBA(hex: 0x2A3557),
+        canvasBottom: RGBA(hex: 0x2A1F33),
+        appSurface: RGBA(hex: 0x1E2027))
+
+    static let light = Palette(
+        tint: RGBA(246, 246, 248, 0.62),
+        border: RGBA(0, 0, 0, 0.08),
+        highlight: RGBA(255, 255, 255, 0.7),
+        shadow: GlassShadow(color: RGBA(30, 35, 45, 0.18), y: 16, blur: 40),
+        text: RGBA(hex: 0x1F2328),
+        secondary: RGBA(hex: 0x6B7079),
+        fieldFill: RGBA(255, 255, 255, 0.6),
+        fieldBorder: RGBA(0, 0, 0, 0.06),
+        hoverFill: RGBA(0, 0, 0, 0.05),
+        kbdFill: RGBA(0, 0, 0, 0.06),
+        kbdText: RGBA(hex: 0x4B5058),
+        separator: RGBA(0, 0, 0, 0.10),
+        canvasTop: RGBA(hex: 0xD9DDE6),
+        canvasBottom: RGBA(hex: 0xB9BFCA),
+        appSurface: RGBA(hex: 0xFFFFFF))
+
+    static func of(_ appearance: Appearance) -> Palette {
+        appearance == .dark ? dark : light
+    }
+}
+
+/// The one accent and the two signal colors. The same in both appearances.
+enum Accent {
+    /// The sky gradient, top-left to bottom-right.
+    static let start = RGBA(hex: 0x7DD3FC)
+    static let end = RGBA(hex: 0xA78BFA)
+    /// Where a gradient can't be drawn: thin strokes and text.
+    static let solid = RGBA(hex: 0x93C5FD)
+    /// Text and glyphs on an accent fill.
+    static let onAccent = RGBA(hex: 0x10131C)
+    /// Confirm: the countdown arc, the confirm Stop, warning dots.
+    static let amber = RGBA(hex: 0xFBBF24)
+    static let error = RGBA(hex: 0xF87171)
+    /// Selected rows, the Stop wash: the accent (or amber) at 15%.
+    static let washOpacity = 0.15
+    /// The mark: the stroke and the dot.
+    static let markStroke = RGBA(hex: 0x7DD3FC)
+    static let markDot = RGBA(hex: 0xA5B4FC)
+
+    static var gradient: LinearGradient {
+        LinearGradient(colors: [start.color, end.color], startPoint: .topLeading, endPoint: .bottomTrailing)
+    }
+}
+
+/// WCAG contrast, for the rule that primary text holds 4.5:1 on the glass.
+enum Contrast {
+    /// `top` composited over `bottom`; the result is opaque when `bottom` is.
+    static func over(_ top: RGBA, _ bottom: RGBA) -> RGBA {
+        let a = top.a + bottom.a * (1 - top.a)
+        guard a > 0 else { return RGBA(0, 0, 0, 0) }
+        func mix(_ t: Double, _ b: Double) -> Double { (t * top.a + b * bottom.a * (1 - top.a)) / a }
+        return RGBA(mix(top.r, bottom.r), mix(top.g, bottom.g), mix(top.b, bottom.b), a)
+    }
+
+    static func luminance(_ c: RGBA) -> Double {
+        func lin(_ v: Double) -> Double {
+            let s = v / 255
+            return s <= 0.04045 ? s / 12.92 : pow((s + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+    }
+
+    static func ratio(_ a: RGBA, _ b: RGBA) -> Double {
+        let la = luminance(a), lb = luminance(b)
+        return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+    }
+}
+
 enum Theme {
-    // MARK: Colors (the brief's tokens first)
+    // MARK: Colors (dynamic: they resolve per appearance)
 
-    /// The bar and card fill: a warm near-white (#FCFCFA in the PDF).
-    static let pill = Color(hex: 0xFCFCFA)
-    /// Primary text.
-    static let ink = Color(hex: 0x2B2F33)
-    /// Secondary text: "1 / 3", "1 or 2", "Finding Q4 totals", subtitles.
-    static let muted = Color(hex: 0x62666D)
-    /// The acting accent and agent dots.
-    static let sage = Color(hex: 0x6B9A8A)
-    /// Sage fills: Resume, the "2 agents" chip, the selected settings row, badge circles.
-    static let sageWash = Color(hex: 0xE7F0EB)
-    /// The confirm background (Stop button, toast).
-    static let sand = Color(hex: 0xF8EEE3)
-    /// Confirm text ("Stop").
-    static let sandInk = Color(hex: 0x8F5C34)
-    /// Hairline borders.
-    static let line = Color(hex: 0xDDE1E3)
-    /// The desktop-like backdrop behind the bar in the PDF; also used for snapshots.
-    static let canvas = Color(hex: 0xE3E7E9)
+    static let text = dynamic(\.text)
+    static let secondary = dynamic(\.secondary)
+    static let fieldFill = dynamic(\.fieldFill)
+    static let fieldBorder = dynamic(\.fieldBorder)
+    static let hoverFill = dynamic(\.hoverFill)
+    static let kbdFill = dynamic(\.kbdFill)
+    static let kbdText = dynamic(\.kbdText)
+    static let separator = dynamic(\.separator)
+    static let glassBorder = dynamic(\.border)
+    static let appSurface = dynamic(\.appSurface)
 
-    // MARK: Colors (extra, also sampled)
+    static let accent = Accent.solid.color
+    static let accentWash = Accent.solid.alpha(Accent.washOpacity).color
+    static let accentLine = Accent.solid.alpha(0.45).color
+    static let onAccent = Accent.onAccent.color
+    static let amber = Accent.amber.color
+    static let amberWash = Accent.amber.alpha(Accent.washOpacity).color
+    static let amberLine = Accent.amber.alpha(0.45).color
+    static let error = Accent.error.color
 
-    /// Quiet gray glyphs: the idle chevron, waveform, hollow dot, spinner, pause bars.
-    static let faint = Color(hex: 0x868B90)
-    /// Text on sage fills (Resume, badge numbers, the selected settings row).
-    static let sageInk = Color(hex: 0x3E6455)
-    /// The acting and agents border.
-    static let sageLine = Color(hex: 0xBDD1C9)
-    /// The countdown ring's arc.
-    static let sandRing = Color(hex: 0xC68C56)
-    /// The confirm border.
-    static let sandLine = Color(hex: 0xE6D4C2)
-    /// The waiting border, a touch darker than `line`.
-    static let lineStrong = Color(hex: 0xC6CACC)
-    /// The Stop button's round well and its square.
-    static let stopWell = Color(hex: 0xF0F3F4)
-    static let stopGlyph = Color(hex: 0x59606B)
-    /// The page behind cards (panel and settings backgrounds).
-    static let paper = Color(hex: 0xF6F6F4)
-    /// Drop shadow under floating pills and cards.
-    static let shadow = Color.black.opacity(0.10)
+    /// A color that resolves to `token` of the current appearance's palette.
+    static func dynamic(_ token: KeyPath<Palette, RGBA>) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            Palette.of(Appearance(appearance))[keyPath: token].nsColor
+        })
+    }
 
     // MARK: Metrics
 
-    static let barHeight: CGFloat = 36
-    static let cornerRadius: CGFloat = 18
+    /// The bar: 32 pt tall, a 16 pt radius, 12 pt type.
+    static let barHeight: CGFloat = 32
+    static let cornerRadius: CGFloat = 16
+    static let barFontSize: CGFloat = 12
+    static let barFontStrong = Font.system(size: 12, weight: .semibold)
+    /// Padding inside the bar, left and right.
+    static let barPadding: CGFloat = 12
+    /// The overlay marks' type. Their geometry is unchanged by the redesign.
     static let fontSize: CGFloat = 13
     static let font = Font.system(size: 13)
     static let fontStrong = Font.system(size: 13, weight: .semibold)
-    /// Padding inside the bar, left and right.
-    static let barPadding: CGFloat = 14
-    /// Room around a floating pill for its shadow, so the window does not clip it.
-    static let shadowMargin: CGFloat = 12
+}
+
+// MARK: - Glass
+
+/// Snapshot rendering can't capture a behind-window blur, so it draws only the tint (over the
+/// snapshot canvas). Live windows get the real material under the tint.
+struct VisualEffectBackground: NSViewRepresentable {
+    var material: NSVisualEffectView.Material = .hudWindow
+    var cornerRadius: CGFloat
+
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let v = NSVisualEffectView()
+        v.material = material
+        v.blendingMode = .behindWindow
+        v.state = .active
+        v.maskImage = VisualEffectBackground.mask(radius: cornerRadius)
+        return v
+    }
+
+    func updateNSView(_ v: NSVisualEffectView, context: Context) {
+        v.material = material
+        v.maskImage = VisualEffectBackground.mask(radius: cornerRadius)
+    }
+
+    /// A stretchable rounded-rect mask: the corners keep their radius at any size.
+    static func mask(radius: CGFloat) -> NSImage? {
+        guard radius > 0 else { return nil }
+        let edge = radius * 2 + 1
+        let image = NSImage(size: NSSize(width: edge, height: edge), flipped: false) { rect in
+            NSColor.black.setFill()
+            NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
+            return true
+        }
+        image.capInsets = NSEdgeInsets(top: radius, left: radius, bottom: radius, right: radius)
+        image.resizingMode = .stretch
+        return image
+    }
+}
+
+/// Whether glass draws its own SwiftUI shadow. Windows that use the system's shadow turn it off.
+private struct GlassShadowKey: EnvironmentKey { static let defaultValue = true }
+
+extension EnvironmentValues {
+    var glassShadow: Bool {
+        get { self[GlassShadowKey.self] }
+        set { self[GlassShadowKey.self] = newValue }
+    }
+}
+
+/// The glass behind a surface: material, tint, 1 px border, 1 px inner top highlight, shadow.
+struct Glass<S: InsettableShape>: ViewModifier {
+    var shape: S
+    /// A tinted border in place of the plain one (acting, confirm).
+    var border: Color?
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.snapshot) private var snapshot
+    @Environment(\.glassShadow) private var drawsShadow
+
+    func body(content: Content) -> some View {
+        let p = Palette.of(Appearance(scheme))
+        content
+            .background {
+                ZStack {
+                    if !snapshot {
+                        GeometryReader { geo in
+                            VisualEffectBackground(cornerRadius: Glass.radius(of: shape, in: geo.size))
+                        }
+                        .clipShape(shape)
+                    }
+                    shape.fill(p.tint.color)
+                    GeometryReader { geo in
+                        // The inner highlight: a 1 px line along the top, fading out down the sides.
+                        shape.inset(by: 1).strokeBorder(
+                            LinearGradient(stops: [.init(color: p.highlight.color, location: 0),
+                                                   .init(color: .clear, location: min(1, 4 / max(geo.size.height, 1)))],
+                                           startPoint: .top, endPoint: .bottom),
+                            lineWidth: 1)
+                    }
+                    shape.strokeBorder(border ?? p.border.color, lineWidth: 1)
+                }
+                .compositingGroup()
+                .shadow(color: drawsShadow ? p.shadow.color.color : .clear, radius: p.shadow.radius, y: p.shadow.y)
+                .ignoresSafeArea()  // under a transparent title bar too
+            }
+    }
+
+    /// The material's mask radius: a rounded rect's corner, or half the short side for a capsule or circle.
+    private static func radius(of shape: S, in size: CGSize) -> CGFloat {
+        if let r = shape as? RoundedRectangle { return r.cornerSize.width }
+        if shape is Capsule || shape is Circle { return min(size.width, size.height) / 2 }
+        return 0
+    }
+}
+
+extension View {
+    /// Glass in `shape`.
+    func glass<S: InsettableShape>(_ shape: S, border: Color? = nil) -> some View {
+        modifier(Glass(shape: shape, border: border))
+    }
+
+    func glass(cornerRadius: CGFloat, border: Color? = nil) -> some View {
+        glass(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous), border: border)
+    }
+}
+
+/// The wallpaper stand-in behind snapshots: a dark gradient for dark, a light one for light.
+struct SnapshotCanvas: View {
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let p = Palette.of(Appearance(scheme))
+        ZStack {
+            LinearGradient(colors: [p.canvasTop.color, p.canvasBottom.color],
+                           startPoint: .topLeading, endPoint: .bottomTrailing)
+            if scheme == .dark {
+                RadialGradient(colors: [RGBA(hex: 0x7A3B5E).alpha(0.55).color, .clear],
+                               center: UnitPoint(x: 0.9, y: 0.9), startRadius: 0, endRadius: 420)
+            }
+        }
+    }
 }
