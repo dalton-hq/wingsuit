@@ -1,4 +1,6 @@
-use wingsuit_eyes::candidates::{actionable, app_candidates, build, line};
+use wingsuit_eyes::candidates::{
+    HIDDEN, actionable, app_candidates, build, build_hiding, hide, line, line_hiding,
+};
 use wingsuit_proto::screen::{ActionKind, Element, Rect, WindowInfo, WindowRef, WindowSnapshot};
 
 fn el(idx: u32, role: &str, label: &str, value: Option<&str>, frame: Rect) -> Element {
@@ -252,4 +254,73 @@ fn scroll_hint_offers_scroll_areas() {
     let list = build(&s, "scroll down", Some(ActionKind::Scroll), 5);
     assert_eq!(list.items.len(), 2);
     assert!(list.items.iter().any(|c| c.element_idx == 1));
+}
+
+// ---------------------------------------------------------------- values never shown
+
+/// Fix round 4, Important 2 (a): a field whose name names a secret (a plain CVC or PIN box is
+/// common) never shows its value, in the line or the list built from the snapshot. Its name
+/// still shows, so "click the security code field" still finds it.
+#[test]
+fn a_field_named_for_a_secret_never_shows_its_value() {
+    for label in [
+        "Security code",
+        "Password",
+        "Your PIN",
+        "One-time code",
+        "CVC",
+        "Verification code",
+    ] {
+        let e = el(1, "AXTextField", label, Some("123"), r(0.0, 0.0));
+        assert_eq!(line(1, &e), format!("1. field \"{label}\" = \"{HIDDEN}\""));
+        let list = build(&snap(vec![e]), "click pay", None, 10);
+        let lines = list.render(10_000);
+        assert!(!lines.contains("123") && lines.contains(label), "{lines}");
+    }
+    let name = el(1, "AXTextField", "Name", Some("Dana"), r(0.0, 0.0));
+    assert_eq!(line(1, &name), "1. field \"Name\" = \"Dana\"");
+}
+
+/// Fix round 4, Important 2 (b): a value that holds a secret typed earlier in the run is
+/// never shown, whatever the field is named; nor is a label that holds it (a text area's
+/// label can be its value, and OCR labels are the text on screen).
+#[test]
+fn a_secret_typed_earlier_is_never_shown() {
+    let typed = vec!["5566".to_string()];
+    let code = el(1, "AXTextField", "Enter code", Some("5566"), r(0.0, 0.0));
+    assert_eq!(
+        line_hiding(1, &code, &typed),
+        format!("1. field \"Enter code\" = \"{HIDDEN}\"")
+    );
+    let echo = el(
+        2,
+        "AXTextArea",
+        "code 5566 sent",
+        Some("x 5566 y"),
+        r(0.0, 40.0),
+    );
+    assert_eq!(
+        line_hiding(2, &echo, &typed),
+        format!("2. area \"{HIDDEN}\" = \"{HIDDEN}\"")
+    );
+    let pay = el(3, "AXButton", "Pay", None, r(0.0, 80.0));
+    let list = build_hiding(&snap(vec![code, echo, pay]), "click pay", None, 10, &typed);
+    let lines = list.render(10_000);
+    assert!(!lines.contains("5566") && lines.contains("Pay"), "{lines}");
+    // Nothing typed: shown as before.
+    let plain = el(1, "AXTextField", "Enter code", Some("5566"), r(0.0, 0.0));
+    assert_eq!(line_hiding(1, &plain, &[]), line(1, &plain));
+    assert!(line(1, &plain).contains("5566"));
+}
+
+/// Free text built from a snapshot (the focused field's name, a field's value for Compose)
+/// has every secret typed earlier in the run masked.
+#[test]
+fn hide_masks_every_secret_typed_earlier() {
+    let typed = vec!["5566".to_string(), "open sesame".to_string(), String::new()];
+    assert_eq!(
+        hide("Focused: field \"5566\" and open sesame", &typed),
+        format!("Focused: field \"{HIDDEN}\" and {HIDDEN}")
+    );
+    assert_eq!(hide("nothing here", &typed), "nothing here");
 }

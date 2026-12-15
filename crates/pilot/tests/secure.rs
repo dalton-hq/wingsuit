@@ -95,6 +95,51 @@ async fn a_password_field_that_reads_back_bullets_is_typed_once() {
     assert!(stucks(&s.ui).is_empty());
 }
 
+/// Fix round 4, Important 2 (b): words typed into a password field are a secret of the run. A
+/// plain element that echoes them later (a "show password" twin, a hint) never shows them to
+/// the next step's picker.
+#[tokio::test(start_paused = true)]
+async fn words_typed_into_a_password_field_are_never_read_back_from_another_field() {
+    let fake = login_driver();
+    let s = step_harness_with(
+        fake.clone(),
+        Arc::new(Bullets(fake.clone())),
+        picker(&[
+            rule("focused text field", "Password", "type"),
+            rule("continue", "Continue", "click"),
+        ]),
+        PilotConfig::default(),
+    );
+    // A lone dictation: its words name no field, so only the secure target makes it secret.
+    within(run_step(&s.ctx, &login().info, &type_into(SECRET, SECRET))).await;
+    assert_eq!(
+        typed(&s.fake),
+        vec![("m:6".to_string(), SECRET.to_string())]
+    );
+    let mut shown = login();
+    let mut twin = el(7, "AXTextField", "Shown", r(20.0, 160.0));
+    twin.value = Some(SECRET.into());
+    // A focused text area whose label is its value: the screen text names the focused element.
+    let mut echo = el(9, "AXTextArea", SECRET, r(20.0, 240.0));
+    echo.focused = true;
+    for e in &mut shown.elements {
+        e.focused = false;
+    }
+    shown
+        .elements
+        .extend([twin, el(8, "AXButton", "Continue", r(20.0, 200.0)), echo]);
+    fake.add_window(shown.clone());
+    let click = Intent {
+        dictation: None,
+        hint: Some(ActionKind::Click),
+        ..type_into("click continue", "")
+    };
+    let out = within(run_step(&s.ctx, &shown.info, &click)).await;
+    assert!(matches!(out, StepOutcome::Done { .. }), "{out:?}");
+    let sent = format!("{:?}", s.decider.requests());
+    assert!(sent.contains("Shown") && !sent.contains(SECRET), "{sent}");
+}
+
 /// "undo that" after typing into a password field writes nothing into it (never bullets): the
 /// step was logged as something that cannot be put back.
 #[tokio::test(start_paused = true)]
@@ -335,6 +380,44 @@ async fn compose_never_writes_into_a_secure_field() {
     assert!(cloud.requests().is_empty() && local.requests().is_empty());
 }
 
+/// Fix round 4, Important 2: Compose is told what a field already holds, but never the value
+/// of a field whose name names a secret (a), nor one that holds a secret typed earlier in the
+/// run (b).
+#[tokio::test(start_paused = true)]
+async fn compose_is_never_told_a_hidden_value() {
+    for (label, value, typed_before) in [
+        ("Security code", "123", None),
+        ("Enter code", "5566", Some("5566")),
+    ] {
+        let cloud = Arc::new(DeltaLlm::new(vec![script(&["Hello"])]));
+        let local = Arc::new(DeltaLlm::default());
+        let mut snap = login();
+        let mut field = el(9, "AXTextField", label, r(20.0, 240.0));
+        field.value = Some(value.into());
+        snap.elements.push(field);
+        let fake = Arc::new(FakeDriver::default());
+        fake.add_window(snap.clone());
+        let s = llm_step_harness(
+            fake.clone(),
+            picker(&[rule("code field", label, "type")]),
+            PilotConfig::default(),
+            Some(llm_router(cloud.clone(), local.clone(), true)),
+            None,
+        );
+        if let Some(t) = typed_before {
+            s.ctx.typed_secret(t);
+        }
+        let intent = Intent {
+            dictation: None,
+            ..type_into("write a note in the code field", "")
+        };
+        let _ = within(run_step(&s.ctx, &snap.info, &intent)).await;
+        let sent = format!("{:?}", cloud.requests());
+        assert!(sent.contains(label), "{label}: compose was asked: {sent}");
+        assert!(!sent.contains(value), "{label}: {sent}");
+    }
+}
+
 // ---------------------------------------------------------------- words before the field is known
 
 /// Every request a recording client got, as text.
@@ -457,28 +540,68 @@ async fn a_lone_dictation_never_reaches_deep_think() {
     assert!(!sent(&local).contains(SECRET), "{}", sent(&local));
 }
 
+/// Fix round 4, Important 2 (b), deep think: a field that holds a secret typed earlier in the
+/// run never shows it in the lines or the "did not do it" text the Deep role gets.
+#[tokio::test(start_paused = true)]
+async fn deep_think_never_reads_back_a_secret_typed_earlier() {
+    const CODE_TYPED: &str = "5566";
+    let cloud = Arc::new(FakeLlm::new(vec![]));
+    let local = Arc::new(FakeLlm::new(vec![]));
+    let cfg = PilotConfig {
+        headless: true,
+        capture_only_leased: false,
+        ..PilotConfig::default()
+    };
+    let mut snap = mail();
+    let mut code = el(9, "AXTextField", "Enter code", r(20.0, 240.0));
+    code.value = Some(CODE_TYPED.into());
+    snap.elements.push(code);
+    let fake = Arc::new(FakeDriver::default());
+    fake.add_window(snap.clone());
+    let mut s = step_harness_with(
+        fake.clone(),
+        Arc::new(Deaf(fake.clone())),
+        picker(&[rule("Body", "Body", "type")]),
+        cfg,
+    );
+    Arc::get_mut(&mut s.ctx).unwrap().llm = Some(llm_router(cloud.clone(), local.clone(), true));
+    s.ctx.typed_secret(CODE_TYPED);
+    within(run_step(
+        &s.ctx,
+        &snap.info,
+        &type_into("type hello in the Body", "hello"),
+    ))
+    .await;
+    assert!(!cloud.requests().is_empty(), "deep think was asked");
+    assert!(sent(&cloud).contains("Enter code"), "{}", sent(&cloud));
+    assert!(!sent(&cloud).contains(CODE_TYPED), "{}", sent(&cloud));
+    assert!(!sent(&local).contains(CODE_TYPED), "{}", sent(&local));
+}
+
 // ---------------------------------------------------------------- a password inside a command
 
 const PIN: &str = "4321";
 const CODE: &str = "123";
 
-/// A sign-in form: the secure password and security code fields, plain PIN and passcode
-/// fields (a web form's PIN box is often no secure field), and Continue and Pay buttons.
+/// A sign-in form: the secure password field; plain PIN, security code and passcode fields (a
+/// web form's PIN or CVC box is often no secure field); a plain "Enter code" field whose name
+/// names no secret; and Continue and Pay buttons.
 fn form() -> WindowSnapshot {
     let mut m = login();
-    let mut code = el(10, "AXTextField", "Security code", r(20.0, 280.0));
-    code.secure = true;
-    // Empty and readable: what is typed into them reads back, so the step verifies.
-    let mut pin = el(9, "AXTextField", "PIN", r(20.0, 240.0));
-    pin.value = Some(String::new());
-    let mut passcode = el(11, "AXTextField", "Passcode", r(20.0, 320.0));
-    passcode.value = Some(String::new());
+    // Empty and readable: what is typed into them reads back, so the step verifies, and the
+    // next step's snapshot holds it.
+    let plain = |idx: u32, label: &str, y: f64| {
+        let mut e = el(idx, "AXTextField", label, r(20.0, y));
+        e.value = Some(String::new());
+        e
+    };
     m.elements.extend([
         el(7, "AXButton", "Continue", r(20.0, 160.0)),
         el(8, "AXButton", "Pay", r(120.0, 160.0)),
-        pin,
-        code,
-        passcode,
+        plain(9, "PIN", 240.0),
+        plain(10, "Security code", 280.0),
+        plain(11, "Passcode", 320.0),
+        plain(12, "Enter code", 360.0),
     ]);
     m
 }
@@ -488,6 +611,7 @@ fn form_rules() -> Vec<Rule> {
         rule("PIN field", "PIN", "type"),
         rule("security code field", "Security code", "type"),
         rule("passcode field", "Passcode", "type"),
+        rule("verification code field", "Enter code", "type"),
         rule("password field", "Password", "type"),
         rule("continue", "Continue", "click"),
         rule("pay", "Pay", "click"),
@@ -615,6 +739,55 @@ async fn a_secret_inside_a_command_reaches_nothing_but_its_field() {
                 );
                 let rows = std::fs::read_to_string(&s.log).unwrap_or_default();
                 assert!(!rows.contains("type into the"), "{said}: {rows}");
+            }
+        }
+    }
+}
+
+/// Fix round 4, Important 2: a secret typed into a plain field is never read back on the next
+/// step, to the picker, a model, the trace or the training log: (a) when the field's name
+/// names a secret ("Security code"), and (b) when it does not ("Enter code") but its value is
+/// the secret typed earlier in the run.
+#[tokio::test(start_paused = true)]
+async fn a_secret_typed_into_a_plain_field_is_never_read_back_on_the_next_step() {
+    for (said, secret, field, next) in [
+        (
+            "fill in the security code 123 then click continue",
+            CODE,
+            "m:10",
+            "m:7",
+        ),
+        (
+            "fill in the verification code 5566 then click continue",
+            "5566",
+            "m:12",
+            "m:7",
+        ),
+    ] {
+        for unsure in [false, true] {
+            let decider = if unsure {
+                unsure_picker(&form_rules(), 0.3)
+            } else {
+                picker(&form_rules())
+            };
+            let cfg = PilotConfig {
+                headless: true,
+                ..PilotConfig::default()
+            };
+            let s = form_pilot(decider, cfg);
+            type_in(&s.p, said).await;
+            idle(&s.p).await;
+            s.never(said, secret);
+            if !unsure {
+                assert_eq!(
+                    typed(&s.p.fake),
+                    vec![(field.to_string(), secret.to_string())],
+                    "{said}"
+                );
+                assert_eq!(clicks(&s.p.fake), vec![next.to_string()], "{said}");
+                // The next step did log its row: with the value hidden, not left out.
+                let rows = std::fs::read_to_string(&s.log).unwrap_or_default();
+                assert!(rows.contains("(hidden)"), "{said}: {rows}");
             }
         }
     }

@@ -54,6 +54,7 @@ use wingsuit_hands::{DriverError, Effect, ElementRef};
 use wingsuit_proto::clock::now_ns;
 use wingsuit_proto::messages::{AgentState, Badge, CoreMsg, Mark};
 use wingsuit_proto::screen::{ActionKind, Element, Rect, WindowInfo, WindowRef, WindowSnapshot};
+use wingsuit_proto::secret;
 use wingsuit_trace::names;
 
 use crate::agent::{AgentCtx, AgentInput};
@@ -352,6 +353,9 @@ async fn run(
     let mut forced: Option<Forced> = None;
     let mut deep_tried = false;
     let mut secret = intent.secret();
+    if secret && let Some(words) = &intent.dictation {
+        ctx.typed_secret(words);
+    }
     loop {
         let mut row = None;
         let mut landed = Landed::default();
@@ -636,7 +640,10 @@ async fn attempt(
         let Some(target) = target else {
             return StepOutcome::Failed("the answer matches no candidate".into());
         };
-        landed.secret |= target.secure && action == ActionKind::Type && intent.dictation.is_some();
+        if target.secure && action == ActionKind::Type && intent.dictation.is_some() {
+            landed.secret = true;
+            ctx.typed_secret(intent.dictation.as_deref().unwrap_or_default());
+        }
         // Composed text goes only into a text field, never a password field: anything else
         // asks.
         if compose && !compose::takes_text(&target.role, target.secure) {
@@ -845,7 +852,10 @@ async fn attempt(
                 frame: target.frame.unwrap_or_default(),
                 target: el,
             };
-            let context = compose_context(win, seen.snapshot(), &target);
+            let context = candidates::hide(
+                &compose_context(win, seen.snapshot(), &target),
+                &ctx.typed_secrets(),
+            );
             let res = compose::compose_with(ctx, &field, &intent.text, &context, cursor).await;
             landed.role = Some(target.role.clone());
             landed.sel = target.selector();
@@ -1393,7 +1403,13 @@ fn replay_target(seen: &Seen, intent: &Intent, skill: &SkillStep) -> Option<Targ
 
 fn build_list(ctx: &AgentCtx, snap: &WindowSnapshot, intent: &Intent) -> CandidateList {
     let span = ctx.tracer.start(names::CANDIDATES);
-    let list = candidates::build(snap, intent.for_models(), intent.hint, ctx.cfg.max_pick);
+    let list = candidates::build_hiding(
+        snap,
+        intent.for_models(),
+        intent.hint,
+        ctx.cfg.max_pick,
+        &ctx.typed_secrets(),
+    );
     span.utterance(intent.utterance)
         .agent(&ctx.name)
         .attr("count", json!(list.items.len()))
@@ -1422,7 +1438,7 @@ async fn decide(
     seen: &Seen,
 ) -> Result<(wingsuit_decide::Pick, u8), StepOutcome> {
     let options = seen.options();
-    let screen = screen_text(win, seen.snapshot());
+    let screen = candidates::hide(&screen_text(win, seen.snapshot()), &ctx.typed_secrets());
     let input = DecideInput {
         transcript: intent.for_models(),
         utterance: intent.utterance,
@@ -2285,6 +2301,7 @@ fn ocr_seen(
     intent: &Intent,
 ) -> Option<Seen> {
     let elements = elements_from_ocr(boxes);
+    let typed = ctx.typed_secrets();
     let said = words(&intent.text);
     let mut scored: Vec<(&Element, f32)> = elements
         .iter()
@@ -2304,7 +2321,7 @@ fn ocr_seen(
                 n,
                 element_idx: e.idx,
                 score,
-                line: candidates::line(n, e),
+                line: candidates::line_hiding(n, e, &typed),
             }
         })
         .collect();
@@ -2339,6 +2356,12 @@ fn compose_context(win: &WindowInfo, snap: Option<&WindowSnapshot>, target: &Tar
         .and_then(|e| e.value.as_deref())
         .filter(|v| !v.trim().is_empty());
     if let Some(v) = value {
+        // A field named for a secret never shows its value (`candidates::line_hiding`).
+        let v = if secret::names_secret(&target.label) {
+            candidates::HIDDEN
+        } else {
+            v
+        };
         s.push_str(&format!("\nIt already holds: \"{v}\""));
     }
     s
@@ -2385,11 +2408,21 @@ async fn deep_think(
     let before = landed.before.as_ref()?;
     let action = landed.action?;
     let (label, frame) = landed.aimed.clone().unwrap_or_default();
-    let list = candidates::build(before, intent.for_models(), intent.hint, ctx.cfg.max_pick);
+    let typed = ctx.typed_secrets();
+    let list = candidates::build_hiding(
+        before,
+        intent.for_models(),
+        intent.hint,
+        ctx.cfg.max_pick,
+        &typed,
+    );
     let lines: Vec<String> = list.items.iter().map(|c| c.line.clone()).collect();
-    let tried = format!(
-        "{} \"{label}\" did not do it: the window did not change as it should.",
-        action_verb(action)
+    let tried = candidates::hide(
+        &format!(
+            "{} \"{label}\" did not do it: the window did not change as it should.",
+            action_verb(action)
+        ),
+        &typed,
     );
     let (answer, png) = tokio::select! {
         biased;

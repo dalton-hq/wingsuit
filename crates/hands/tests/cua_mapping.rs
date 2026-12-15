@@ -117,6 +117,49 @@ fn password_rows_are_marked_secure() {
     assert!(!snap.elements[4].secure, "an ordinary row is not secure");
 }
 
+/// Fix round 4, Important 2 (a): a text field whose label, title, description, placeholder,
+/// help or identifier names a secret (a plain CVC or one-time-code box) is treated as a
+/// password field, so its value never leaves it. A button that names one is not, nor a text
+/// field whose names name none.
+#[test]
+fn text_rows_named_for_a_secret_are_marked_secure() {
+    let row = |idx: i64, role: &str, key: &str, name: &str| {
+        let mut r = json!({
+            "element_index": idx, "element_token": format!("s00000003:{idx}"), "role": role,
+            "label": "", "depth": 1, "parent_index": 0,
+            "frame": {"x": 1.0, "y": 2.0, "w": 3.0, "h": 4.0}
+        });
+        r[key] = json!(name);
+        r
+    };
+    let mut sc = structured("get_window_state_elements.json");
+    sc["elements"] = json!([
+        sc["elements"][0].clone(),
+        row(1, "AXTextField", "label", "Security code"),
+        row(2, "AXTextField", "title", "CVC"),
+        row(3, "AXTextField", "description", "Your PIN"),
+        row(4, "AXTextField", "placeholder", "One-time code"),
+        row(5, "AXTextField", "help", "Enter the verification code"),
+        row(6, "AXTextField", "automation_id", "otp"),
+        row(7, "AXComboBox", "placeholder", "Password"),
+        row(8, "AXButton", "label", "Forgot password?"),
+        row(9, "AXTextField", "placeholder", "Jane Appleseed"),
+    ]);
+    let mut desc = row(10, "AXTextField", "label", "Card");
+    desc["automation_id"] = json!("card-cvv");
+    sc["elements"].as_array_mut().unwrap().push(desc);
+    let snap = cua::parse_window_state(&sc).unwrap();
+    let secure: Vec<bool> = snap.elements.iter().map(|e| e.secure).collect();
+    assert_eq!(
+        secure,
+        [
+            false, true, true, true, true, true, true, true, false, false, true
+        ],
+        "{:?}",
+        snap.elements
+    );
+}
+
 #[test]
 fn window_state_values_parse() {
     // The `both` read carries the text area's value.
