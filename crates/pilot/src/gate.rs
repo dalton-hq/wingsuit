@@ -40,4 +40,11 @@ impl PauseGate {
         // The sender lives in `self`, so this can only return Ok.
         let _ = rx.wait_for(|paused| !*paused).await;
     }
+
+    /// Returns at once when paused; otherwise waits until `pause`.
+    pub async fn wait_paused(&self) {
+        let mut rx = self.tx.subscribe();
+        // The sender lives in `self`, so this can only return Ok.
+        let _ = rx.wait_for(|paused| *paused).await;
+    }
 }

@@ -487,14 +487,13 @@ fn span_index(h: &H, name: &str) -> usize {
         .unwrap_or_else(|| panic!("no {name} span"))
 }
 
+/// The apps Open steps acted on, one per step: a `driver.action` span with action "open".
+/// The step makes no `OpenApp` call for an app that is already running (Notes is, here).
 fn opens(h: &H) -> Vec<String> {
-    h.driver
-        .calls()
+    spans(h, names::DRIVER_ACTION)
         .into_iter()
-        .filter_map(|c| match c {
-            DriverCall::OpenApp { app, .. } => Some(app),
-            _ => None,
-        })
+        .filter(|s| s.attrs["action"] == "open")
+        .map(|s| s.attrs["label"].as_str().unwrap_or_default().to_string())
         .collect()
 }
 
@@ -1037,9 +1036,9 @@ async fn barge_in_pauses_then_keep_going_resumes() {
     })
     .await;
     send(&h, PilotEvent::BargeIn { t_ns: now_ns() }).await;
-    // The step under way finishes; the next one waits at the gate.
+    // The step under way is still gliding: it holds before its commit point.
     tokio::time::sleep(Duration::from_secs(5)).await;
-    assert_eq!(clicks(&h), vec!["Reply"]);
+    assert!(clicks(&h).is_empty(), "held while the user talks");
     assert_eq!(picks_asked(&h), vec!["click reply"]);
 
     say(&h, 2, "keep going").await;
@@ -1062,13 +1061,13 @@ async fn barge_in_then_stop_word_cancels() {
     })
     .await;
     send(&h, PilotEvent::BargeIn { t_ns: now_ns() }).await;
-    // The step under way lands; the next one waits at the gate.
+    // The step under way was gliding: it holds before its commit point.
     tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(clicks(&h), vec!["Reply"]);
+    assert!(clicks(&h).is_empty(), "held while the user talks");
     say(&h, 2, "wait").await;
     tokio::time::sleep(Duration::from_secs(5)).await;
     idle(&h).await;
-    assert_eq!(clicks(&h), vec!["Reply"], "the second step never ran");
+    assert!(clicks(&h).is_empty(), "neither step ran");
     assert_eq!(spans(&h, names::STOP_ALL_DONE).len(), 1);
 }
 

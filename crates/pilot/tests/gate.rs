@@ -65,3 +65,23 @@ async fn pause_resume_pause_blocks_again() {
             .is_err()
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn wait_paused_returns_once_paused() {
+    let gate = PauseGate::new();
+    let waiter = {
+        let g = gate.clone();
+        tokio::spawn(async move { g.wait_paused().await })
+    };
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(!waiter.is_finished(), "running: keeps waiting");
+    gate.pause();
+    tokio::time::timeout(Duration::from_millis(1), waiter)
+        .await
+        .unwrap()
+        .unwrap();
+    // Already paused: returns at once.
+    tokio::time::timeout(Duration::from_millis(1), gate.wait_paused())
+        .await
+        .unwrap();
+}

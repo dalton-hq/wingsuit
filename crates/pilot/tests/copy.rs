@@ -155,3 +155,14 @@ fn footer_and_consent() {
         "Use Claude for hard steps? Text and, for deep think, screenshots of the window an agent is working in will be sent."
     );
 }
+
+#[test]
+fn keys_label_uses_mac_symbols() {
+    assert_eq!(keys_label("cmd+t"), "⌘T");
+    assert_eq!(keys_label("command+shift+z"), "⌘⇧Z");
+    assert_eq!(keys_label("ctrl+cmd+f"), "⌃⌘F");
+    assert_eq!(keys_label("option+x"), "⌥X");
+    assert_eq!(keys_label("alt+tab"), "⌥TAB");
+    assert_eq!(keys_label("control+="), "⌃=");
+    assert_eq!(keys_label("return"), "RETURN");
+}
