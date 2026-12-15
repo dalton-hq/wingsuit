@@ -1,6 +1,14 @@
 //! VAD, end-of-turn detection and the turn state machine.
 
+pub mod error;
 pub mod mel;
+pub mod models;
+pub mod turn_model;
+pub mod vad;
+
+pub use error::EarsError;
+pub use turn_model::{ScriptedTurn, SmartTurn, TurnModel};
+pub use vad::{ScriptedVad, SileroVad, Vad};
 
 /// PCM sample conversions.
 pub mod pcm {
