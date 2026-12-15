@@ -23,6 +23,7 @@ use crate::gate::PauseGate;
 use crate::lease::LeaseTable;
 use crate::plan::TaskSpec;
 use crate::rollback::UndoLog;
+use crate::text::words;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -95,18 +96,6 @@ pub(crate) fn named_app(windows: &[WindowInfo], hint: &str) -> Option<String> {
     }
     let (_, best) = app_candidates(&apps, hint, 1).into_iter().next()?;
     (!best.is_empty()).then_some(best)
-}
-
-/// Lower case, no punctuation, single spaces.
-fn words(text: &str) -> String {
-    text.split_whitespace()
-        .map(|w| {
-            w.trim_matches(|c: char| !c.is_alphanumeric())
-                .to_lowercase()
-        })
-        .filter(|w| !w.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 // ---------------------------------------------------------------- the manager

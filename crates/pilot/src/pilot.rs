@@ -65,6 +65,7 @@ use crate::step::{
     Intent, MODELS_UP, StepOutcome, Stepped, glide_ms, replay_step, run_step_detailed,
 };
 use crate::teach::{self, TeachOutcome};
+use crate::text::words;
 use crate::ui::{
     MarkIds, NullUi, UiOut, bar_acting, bar_agents, bar_idle, bar_listening, bar_paused,
     bar_thinking, bar_waiting,
@@ -3718,18 +3719,6 @@ fn first_command(text: &str) -> Option<String> {
                 .next()
                 .map_or(s.text, |t| t.text)
         })
-}
-
-/// Lower case, no punctuation, single spaces.
-fn words(text: &str) -> String {
-    text.split_whitespace()
-        .map(|w| {
-            w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'')
-                .to_lowercase()
-        })
-        .filter(|w| !w.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 fn is_stop(text: &str) -> bool {

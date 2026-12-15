@@ -30,6 +30,7 @@ use wingsuit_trace::names;
 use crate::agent::{AgentCtx, AgentInput};
 use crate::copy;
 use crate::fallback::{parse_json, system_prompt};
+use crate::text::words;
 use crate::ui::bar_waiting;
 use crate::vision::user;
 
@@ -100,18 +101,6 @@ pub enum TeachOutcome {
     Cancelled,
     /// The window is on the blackout list: never looked at. The text is on the bar.
     Blocked(String),
-}
-
-/// Lower case, no punctuation, single spaces.
-fn words(text: &str) -> String {
-    text.split_whitespace()
-        .map(|w| {
-            w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'')
-                .to_lowercase()
-        })
-        .filter(|w| !w.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 /// A how-to question: it starts with "how do i", "how to", "how can i", "where is",
