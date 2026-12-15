@@ -1545,6 +1545,10 @@ fn many_apps() -> Arc<FakeDriver> {
             "Google Chrome",
             "Microsoft Word",
             "Firefox",
+            "Adobe Photoshop",
+            "Apple Configurator",
+            "Mozilla Thunderbird",
+            "JetBrains Toolbox",
         ]
         .map(String::from)
         .to_vec(),
@@ -1635,6 +1639,11 @@ async fn open_an_app_by_name_takes_the_app_path() {
         // A multi-word app by its short name: the name without its vendor word.
         ("open chrome", "Google Chrome"),
         ("open word", "Microsoft Word"),
+        // Every vendor word in the pinned list, so a typo there fails here.
+        ("open photoshop", "Adobe Photoshop"),
+        ("open configurator", "Apple Configurator"),
+        ("open thunderbird", "Mozilla Thunderbird"),
+        ("open toolbox", "JetBrains Toolbox"),
         ("launch the Firefox app", "Firefox"),
     ] {
         let h = harness_on(
