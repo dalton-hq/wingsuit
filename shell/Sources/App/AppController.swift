@@ -139,7 +139,9 @@ struct ListenSink {
     /// Closes the mic; its tail is flushed to the transcriber before this returns.
     var closeMic: () -> Void
     var finalize: () -> Void
-    var send: (HotkeyAction, UInt64) -> Void
+    /// Sends to the core; the flag says whether the user made it (a press) or the session did (a
+    /// hands-free timeout).
+    var send: (_ action: HotkeyAction, _ tNs: UInt64, _ userInitiated: Bool) -> Void
 
     /// Runs `effects` in order. True when one opened the mic.
     @discardableResult
@@ -152,7 +154,7 @@ struct ListenSink {
                 opened = true
             case .closeMic: sink.closeMic()
             case .finalize: sink.finalize()
-            case let .send(action): sink.send(action, tNs)
+            case let .send(action): sink.send(action, tNs, userInitiated)
             }
         }
         return opened
@@ -400,11 +402,13 @@ final class AppController: NSObject {
     // MARK: Core
 
     /// Sends to the core. A message the user made that can't go out (the core isn't connected) says so
-    /// on the bar; a stop is held for the next connection instead (CoreConnection).
+    /// on the bar; a stop is held for the next connection instead (CoreConnection). `userInitiated` is
+    /// false for what the app sends on its own (a hands-free session's timeout): that never says so.
     @discardableResult
-    private func send(_ msg: ShellMsg) -> Bool {
+    private func send(_ msg: ShellMsg, userInitiated: Bool = true) -> Bool {
         let delivered = connection.send(msg)
-        if linkProblem == nil, let notice = ConnectionNotice.bar(after: msg, delivered: delivered) {
+        if linkProblem == nil,
+           let notice = ConnectionNotice.bar(after: msg, delivered: delivered, userInitiated: userInitiated) {
             state.bar = notice
             render()
         }
@@ -480,7 +484,7 @@ final class AppController: NSObject {
         openMic: { [weak self] in self?.openMic(userInitiated: $0) },
         closeMic: { [weak self] in self?.mic.stop() },
         finalize: { [weak self] in self?.transcriber.finalize() },
-        send: { [weak self] action, t in self?.send(.hotkey(action: action, tNs: t)) })
+        send: { [weak self] action, t, user in self?.send(.hotkey(action: action, tNs: t), userInitiated: user) })
 
     private func openMic(userInitiated: Bool) {
         switch MicGate.decide(MicCapture.permission, userInitiated: userInitiated) {

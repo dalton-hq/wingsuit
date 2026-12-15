@@ -838,13 +838,18 @@ private func coreConnectionTests() {
 
     test("a send the user made while disconnected says so on the bar") {
         let notice = BarState(kind: .waiting, text: "Not connected to the core")
-        expectEqual(ConnectionNotice.bar(after: .uiAnswer(agent: "A", question: 1, choice: 2), delivered: false), notice)
-        expectEqual(ConnectionNotice.bar(after: .uiConsent(cloud: false), delivered: false), notice)
-        expectEqual(ConnectionNotice.bar(after: .userTyped(text: "hi", tNs: 1), delivered: false), notice)
-        expectEqual(ConnectionNotice.bar(after: .uiAnswer(agent: "A", question: 1, choice: 2), delivered: true), nil)
+        expectEqual(ConnectionNotice.bar(after: .uiAnswer(agent: "A", question: 1, choice: 2), delivered: false, userInitiated: true), notice)
+        expectEqual(ConnectionNotice.bar(after: .uiConsent(cloud: false), delivered: false, userInitiated: true), notice)
+        expectEqual(ConnectionNotice.bar(after: .userTyped(text: "hi", tNs: 1), delivered: false, userInitiated: true), notice)
+        expectEqual(ConnectionNotice.bar(after: .uiAnswer(agent: "A", question: 1, choice: 2), delivered: true, userInitiated: true), nil)
         // Background traffic is dropped quietly.
-        expectEqual(ConnectionNotice.bar(after: .transcriptPartial(utterance: 1, text: "x", tNs: 1), delivered: false), nil)
-        expectEqual(ConnectionNotice.bar(after: .doctorRequest, delivered: false), nil)
+        expectEqual(ConnectionNotice.bar(after: .transcriptPartial(utterance: 1, text: "x", tNs: 1), delivered: false, userInitiated: true), nil)
+        expectEqual(ConnectionNotice.bar(after: .doctorRequest, delivered: false, userInitiated: true), nil)
+        // What the user didn't make says nothing, even a hotkey message (a hands-free timeout's toggle).
+        expectEqual(ConnectionNotice.bar(after: .hotkey(action: .toggle, tNs: 1), delivered: false, userInitiated: true),
+                    notice)
+        expectEqual(ConnectionNotice.bar(after: .hotkey(action: .toggle, tNs: 1), delivered: false, userInitiated: false),
+                    nil)
         expectEqual(ConnectionNotice.bar(for: .mismatch(coreProtocol: 2)),
                     BarState(kind: .waiting, text: "Wingsuit core is a different version. Reinstall."))
         expectEqual(ConnectionNotice.bar(for: .connected), nil)

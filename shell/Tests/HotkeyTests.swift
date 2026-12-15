@@ -261,7 +261,7 @@ func hotkeyTests() {
             openMic: { _ in log.append("open") },
             closeMic: { log.append("close"); log.append("flush tail") },
             finalize: { log.append("finalize") },
-            send: { action, _ in log.append("send \(action)") })
+            send: { action, _, _ in log.append("send \(action)") })
         var session = ListenSession(mode: .hold)
         _ = ListenSink.run(session.pressed(tNs: 0), tNs: 0, userInitiated: true, on: sink)
         _ = ListenSink.run(session.hotkey(.pttDown, tNs: 0), tNs: 0, userInitiated: true, on: sink)
@@ -275,9 +275,32 @@ func hotkeyTests() {
     }
 
     test("the run reports when the mic was opened") {
-        let sink = ListenSink(openMic: { _ in }, closeMic: {}, finalize: {}, send: { _, _ in })
+        let sink = ListenSink(openMic: { _ in }, closeMic: {}, finalize: {}, send: { _, _, _ in })
         var session = ListenSession(mode: .hold)
         expect(ListenSink.run(session.pressed(tNs: 0), tNs: 0, userInitiated: true, on: sink), "a press opens the mic")
+    }
+
+    test("a hands-free session that times out while the core is down puts nothing on the bar") {
+        var bars: [BarState] = []
+        var sent: [(HotkeyAction, Bool)] = []
+        let sink = ListenSink(openMic: { _ in }, closeMic: {}, finalize: {}, send: { action, t, user in
+            sent.append((action, user))
+            // The core is down: nothing is delivered.
+            if let bar = ConnectionNotice.bar(after: .hotkey(action: action, tNs: t), delivered: false,
+                                              userInitiated: user) { bars.append(bar) }
+        })
+        var session = ListenSession(mode: .tap)
+        let start: UInt64 = 1_000 * ms
+        _ = ListenSink.run(session.hotkey(.pttUp, tNs: start), tNs: start, userInitiated: true, on: sink)
+        expectEqual(bars.count, 1, "the tap the user made says the core is down")
+        bars = []
+        sent = []
+        let late = start + ListenSession.quietNs
+        let effects = session.tick(tNs: late)
+        expect(effects.contains(.send(.toggle)), "the timeout sends a toggle: \(effects)")
+        _ = ListenSink.run(effects, tNs: late, userInitiated: false, on: sink)
+        expectEqual(sent.map(\.1), [false], "the session's own toggle is not the user's")
+        expectEqual(bars, [], "nothing on the bar for what the user didn't do")
     }
 
     // MARK: Takeover window
