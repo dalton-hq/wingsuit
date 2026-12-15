@@ -12,8 +12,10 @@
 //! - it writes [`VoxtralOpts::pad`] of silence, which makes `voxtral.c` encode and decode the
 //!   tail at once instead of waiting for more speech (its CLI has no flush);
 //! - it keeps the utterance open while the tail comes in;
-//! - the [`SttEvent::Final`] comes once `quiet` has passed since the last token, never before
-//!   `settle` after the end and never after `deadline` ([`Transcript`] pins the rule).
+//! - the [`SttEvent::Final`] comes once a token has followed the end and then `quiet` has
+//!   passed with none, but never before `settle` after the end. With no token after the end it
+//!   comes at `deadline`, and never later ([`Transcript`] pins the rule). Waiting for a token
+//!   or the deadline keeps a slow tail (a cold GPU, an M1) out of the next utterance.
 //!
 //! Words that come after the Final start the next utterance; they are never added to a closed
 //! one. An utterance with no words ends without a Final and keeps its number, as the shell's
@@ -48,9 +50,10 @@ pub struct VoxtralOpts {
     /// The least time from the end of an utterance to its final: the tail is still being
     /// encoded and decoded.
     pub settle: Duration,
-    /// After the end, the final waits until no token has come for this long.
+    /// Once a token has followed the end, the final waits until none has come for this long.
     pub quiet: Duration,
-    /// The most time from the end of an utterance to its final.
+    /// The most time from the end of an utterance to its final, and when it comes if no token
+    /// follows the end.
     pub deadline: Duration,
     /// Silence written at the end of an utterance, so the tail is decoded without waiting for
     /// more speech: one interval, plus the decoder's delay window, plus a margin.
@@ -64,8 +67,8 @@ impl Default for VoxtralOpts {
         Self {
             interval_s: 1.0,
             settle: Duration::from_millis(400),
-            quiet: Duration::from_millis(200),
-            deadline: Duration::from_millis(1200),
+            quiet: Duration::from_millis(250),
+            deadline: Duration::from_millis(1500),
             pad: Duration::from_millis(1600),
             first_utterance: 1,
         }
@@ -78,7 +81,8 @@ impl Default for VoxtralOpts {
 ///
 /// Text accumulates into the open utterance; [`tick`](Self::tick) reports it as a partial when
 /// it changed. After [`end`](Self::end) the utterance is closing: tokens still join it until
-/// its final is due, at `max(end + settle, last token + quiet)`, capped at `end + deadline`.
+/// its final is due: at `max(end + settle, last token + quiet)` once a token has followed the
+/// end, else at `end + deadline`, and never after `end + deadline`.
 /// A token that arrives once the final was due closes the utterance first and starts the next.
 #[derive(Debug, Clone)]
 pub struct Transcript {
@@ -163,12 +167,15 @@ impl Transcript {
     /// When the closing utterance's final is due.
     fn due(&self) -> Option<u64> {
         let c = self.closing?;
+        let deadline = c.since.saturating_add(self.deadline_ns);
+        let Some(last) = c.last else {
+            return Some(deadline);
+        };
         let settled = c.since.saturating_add(self.settle_ns);
-        let quiet = c.last.map_or(0, |l| l.saturating_add(self.quiet_ns));
         Some(
             settled
-                .max(quiet)
-                .min(c.since.saturating_add(self.deadline_ns)),
+                .max(last.saturating_add(self.quiet_ns))
+                .min(deadline),
         )
     }
 

@@ -286,9 +286,9 @@ fn a_subprocess_that_dies_is_reported_once_and_never_blocks() {
 
 // ---------------------------------------------------------------- when the Final comes
 
-/// The policy, pinned: after `end`, the Final comes once `quiet` has passed since the last
-/// token, but never before `settle` (the tail of the utterance is still being decoded) and
-/// never after `deadline`.
+/// The policy, pinned: after `end`, once a token has followed it, the Final comes when `quiet`
+/// has passed since the last token, but never before `settle` (the tail is still being
+/// decoded). With no token after the end it comes at `deadline`; never later.
 fn policy() -> VoxtralOpts {
     VoxtralOpts {
         settle: Duration::from_millis(400),
@@ -324,15 +324,31 @@ fn final_waits_for_settle_then_quiet() {
 }
 
 #[test]
-fn final_comes_at_settle_when_nothing_more_arrives() {
+fn with_no_token_after_the_end_the_final_waits_for_the_deadline() {
     let mut t = Transcript::new(&policy());
     t.text(" Stop.", 1_000 * MS);
     t.end(1_050 * MS);
-    assert!(finals(&t.tick(1_449 * MS)).is_empty());
+    // The tail may still be on its way (a cold GPU decodes slowly): settle is not enough.
+    assert!(finals(&t.tick(2_249 * MS)).is_empty());
     assert_eq!(
-        finals(&t.tick(1_450 * MS)),
+        finals(&t.tick(2_250 * MS)),
         [(1, "Stop.".to_string())],
-        "settle after the end: 400 ms"
+        "the deadline after the end: 1200 ms"
+    );
+}
+
+#[test]
+fn a_slow_tail_still_joins_its_utterance() {
+    let mut t = Transcript::new(&policy());
+    t.text(" Click", 1_000 * MS);
+    t.end(1_000 * MS);
+    // Nothing for 900 ms (past settle), then the tail.
+    assert!(finals(&t.tick(1_900 * MS)).is_empty());
+    t.text(" reply.", 1_900 * MS);
+    assert!(finals(&t.tick(2_099 * MS)).is_empty());
+    assert_eq!(
+        finals(&t.tick(2_100 * MS)),
+        [(1, "Click reply.".to_string())]
     );
 }
 
@@ -358,10 +374,11 @@ fn text_after_the_final_is_due_goes_to_the_next_utterance() {
     let mut t = Transcript::new(&policy());
     t.text(" Open mail.", 1_000 * MS);
     t.end(1_000 * MS);
-    // Nothing for 600 ms, then the next utterance's words, before any tick: the Final was
-    // due at 1_400, so it goes out first, and the words start utterance 2.
+    t.text(" Now.", 1_100 * MS);
+    // Quiet since 1_100, then the next utterance's words, before any tick: the Final was due
+    // at 1_400 (settle), so it goes out first, and the words start utterance 2.
     let ev = t.text(" Reply", 1_600 * MS);
-    assert_eq!(finals(&ev), [(1, "Open mail.".to_string())]);
+    assert_eq!(finals(&ev), [(1, "Open mail. Now.".to_string())]);
     let ev = t.tick(1_610 * MS);
     assert_eq!(partials(&ev), [(2, "Reply".to_string())]);
 }
@@ -379,10 +396,12 @@ fn an_utterance_with_no_words_ends_without_a_final_and_keeps_its_number() {
 #[test]
 fn a_second_end_while_closing_keeps_the_first() {
     let mut t = Transcript::new(&policy());
-    t.text(" Go.", 1_000 * MS);
+    t.text(" Go", 1_000 * MS);
     t.end(1_000 * MS);
+    t.text(" on.", 1_100 * MS);
+    // Had this end counted, the Final would wait for 1_700.
     t.end(1_300 * MS);
-    assert_eq!(finals(&t.tick(1_400 * MS)), [(1, "Go.".to_string())]);
+    assert_eq!(finals(&t.tick(1_400 * MS)), [(1, "Go on.".to_string())]);
 }
 
 #[test]
