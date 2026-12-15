@@ -7,3 +7,4 @@
 /evals/audio/real/
 config.local.toml
 .env
+/evals/results/
