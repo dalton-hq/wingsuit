@@ -22,6 +22,7 @@ pub mod spans;
 pub mod status;
 pub mod step;
 pub mod teach;
+mod text;
 pub mod ui;
 pub mod verify;
 pub mod vision;

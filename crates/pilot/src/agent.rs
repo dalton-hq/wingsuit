@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 use wingsuit_decide::Router;
 use wingsuit_hands::Driver;
 use wingsuit_llm::router::LlmRouter;
+use wingsuit_proto::screen::WindowRef;
 use wingsuit_trace::Tracer;
 
 use crate::config::PilotConfig;
@@ -43,14 +44,17 @@ pub enum AgentInput {
 pub struct Countdown {
     counting: AtomicBool,
     touched: Notify,
+    /// The window being counted down in.
+    win: std::sync::Mutex<Option<WindowRef>>,
 }
 
 impl Countdown {
-    /// A countdown starts: the returned future completes when [`Countdown::touch`] is called
-    /// before [`Countdown::disarm`].
-    pub fn arm(&self) -> Notified<'_> {
+    /// A countdown starts in `win`: the returned future completes when [`Countdown::touch`]
+    /// is called for that window before [`Countdown::disarm`].
+    pub fn arm(&self, win: WindowRef) -> Notified<'_> {
         // Registered before the flag goes up, so no touch in between is lost.
         let touched = self.touched.notified();
+        *self.win.lock().unwrap_or_else(|e| e.into_inner()) = Some(win);
         self.counting.store(true, Ordering::SeqCst);
         touched
     }
@@ -64,9 +68,11 @@ impl Countdown {
         self.counting.load(Ordering::SeqCst)
     }
 
-    /// Cancels the running countdown, if any. True when one was running.
-    pub fn touch(&self) -> bool {
-        if !self.is_counting() {
+    /// The user touched `win`: cancels the running countdown if it is in that window. True
+    /// when one was.
+    pub fn touch(&self, win: WindowRef) -> bool {
+        let here = *self.win.lock().unwrap_or_else(|e| e.into_inner()) == Some(win);
+        if !self.is_counting() || !here {
             return false;
         }
         self.touched.notify_waiters();

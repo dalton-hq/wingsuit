@@ -943,9 +943,8 @@ async fn attempt(
             }
             Err(DriverError::BackgroundUnsupported(_)) => {
                 clear(ctx, &[cursor]);
-                let text = copy::borrow(&win.app_name);
-                show_waiting(ctx, &text);
-                return StepOutcome::NeedsForeground(text);
+                // The pilot asks to borrow the screen, once the agent is not paused.
+                return StepOutcome::NeedsForeground(copy::borrow(&win.app_name));
             }
             Err(e) => {
                 clear(ctx, &[cursor]);
@@ -1727,7 +1726,7 @@ async fn soft_confirm(
     }
     // A pause wins a tie with the countdown's end: the action never lands while paused. The
     // user touching the window being counted down cancels the step (spec §7.4).
-    let touched = ctx.countdown.arm();
+    let touched = ctx.countdown.arm(win.win);
     let out = tokio::select! {
         biased;
         () = ctx.gate.wait_paused() => {

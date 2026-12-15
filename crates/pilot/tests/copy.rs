@@ -182,6 +182,7 @@ fn fix_round_copy() {
 #[test]
 fn many_agents_copy() {
     assert_eq!(waiting_for("A"), "Waiting for A");
+    assert_eq!(blocked_by("B"), "Blocked by agent B, so I stopped.");
     let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     assert_eq!(undo_which(&names(&["A", "B"])), "Undo which one, A or B?");
     assert_eq!(
@@ -192,4 +193,17 @@ fn many_agents_copy() {
     assert_eq!(cursor_done("A"), "A · done");
     assert!(is_borrow(&borrow("Numbers")));
     assert!(!is_borrow("Which one?"));
+}
+
+#[test]
+fn teach_copy() {
+    assert_eq!(
+        cant_look("1Password"),
+        "I can't look at 1Password. It's on your Never look at list."
+    );
+    assert_eq!(teach_click("Export"), "Click Export");
+    assert_eq!(look_for("Export"), "Look for Export");
+    assert_eq!(NOTHING_TO_SHOW, "I can't find anything here to show you.");
+    assert_eq!(TEACH_DONE, "Done");
+    assert_eq!(no_window("Numbers"), "I can't find a Numbers window.");
 }

@@ -22,7 +22,7 @@ use wingsuit_pilot::copy;
 use wingsuit_pilot::events::PilotEvent;
 use wingsuit_pilot::teach::{self, TeachOutcome, TeachStep};
 use wingsuit_proto::clock::now_ns;
-use wingsuit_proto::messages::{ActivityKind, BarKind, CoreMsg, Mark};
+use wingsuit_proto::messages::{ActivityKind, BarKind, CoreMsg, Mark, StepStatus};
 use wingsuit_proto::screen::{Rect, WindowSnapshot};
 
 // ---------------------------------------------------------------- fixtures
@@ -573,6 +573,19 @@ async fn stop_ends_teach_mode() {
     )
     .await;
     idle(&p).await;
+    // Every teach mark came down, and the lesson's line is no longer at work.
+    let (drawn, cleared) = drawn_and_cleared(&p.ui);
+    assert!(!drawn.is_empty());
+    for id in drawn {
+        assert!(cleared.contains(&id), "mark {id} left up after Stop");
+    }
+    let lines: Vec<StepStatus> = status(&p)
+        .agents
+        .iter()
+        .flat_map(|a| a.steps.iter().map(|l| l.status))
+        .collect();
+    assert!(!lines.is_empty());
+    assert!(lines.iter().all(|s| *s != StepStatus::Active), "{lines:?}");
     // A click after the stop does nothing.
     click_at(&p, center("Reply")).await;
     idle(&p).await;
@@ -606,4 +619,268 @@ async fn a_spoken_how_to_never_fires_mid_sentence() {
     say(&p, 2, "just do it").await;
     idle(&p).await;
     assert!(!actions(&p.fake).is_empty());
+}
+
+// ---------------------------------------------------------------- which window a lesson is in
+
+/// The marks a lesson draws.
+fn lesson_marks(ui: &OrderUi) -> Vec<Mark> {
+    ui.rec
+        .marks()
+        .into_iter()
+        .filter(|m| {
+            matches!(
+                m,
+                Mark::Steps { .. }
+                    | Mark::Circle { .. }
+                    | Mark::Note { .. }
+                    | Mark::Highlight { .. }
+            )
+        })
+        .collect()
+}
+
+const NUMBERS: wingsuit_proto::screen::WindowRef = wingsuit_proto::screen::WindowRef {
+    pid: 5,
+    window_id: 50,
+};
+
+/// Review 37 Important 1: Numbers runs with no window on screen and Mail is in front. A lesson
+/// about Numbers is never drawn over Mail, and "just do it" acts nowhere.
+#[tokio::test(start_paused = true)]
+async fn a_lesson_about_a_windowless_app_never_opens_over_another() {
+    let fake = mail_driver();
+    let mut hidden = WindowSnapshot {
+        info: info(NUMBERS, "Numbers", "com.apple.iWork.Numbers", "Q4", false),
+        elements: vec![el(0, "AXButton", "Export", r(10.0, 10.0))],
+        t_ns: 1,
+    };
+    hidden.info.on_screen = false;
+    fake.add_window(hidden);
+    let p = pilot_harness(fake, false, asker(0.9), PilotConfig::default(), None);
+    type_in(&p, "how do I export in Numbers?").await;
+    idle(&p).await;
+    assert!(lesson_marks(&p.ui).is_empty(), "{:?}", lesson_marks(&p.ui));
+    assert_eq!(snapshots_of(&p.fake, MAIL), 0, "Mail was never looked at");
+    let text = copy::no_window("Numbers");
+    assert_eq!(text, "I can't find a Numbers window.");
+    let last = p.ui.rec.bars().last().cloned().unwrap();
+    assert_eq!(
+        (last.kind, last.text.as_str()),
+        (BarKind::Waiting, text.as_str())
+    );
+
+    type_in(&p, "just do it").await;
+    idle(&p).await;
+    assert!(actions(&p.fake).is_empty(), "{:?}", actions(&p.fake));
+    assert!(lesson_marks(&p.ui).is_empty());
+}
+
+/// A command about the same windowless app says the same thing.
+#[tokio::test(start_paused = true)]
+async fn a_command_about_a_windowless_app_says_it_cannot_find_it() {
+    let fake = mail_driver();
+    let mut hidden = WindowSnapshot {
+        info: info(NUMBERS, "Numbers", "com.apple.iWork.Numbers", "Q4", false),
+        elements: vec![el(0, "AXButton", "Export", r(10.0, 10.0))],
+        t_ns: 1,
+    };
+    hidden.info.on_screen = false;
+    fake.add_window(hidden);
+    let p = pilot_harness(fake, false, asker(0.9), PilotConfig::default(), None);
+    type_in(&p, "click export in Numbers").await;
+    idle(&p).await;
+    assert!(actions(&p.fake).is_empty());
+    let last = p.ui.rec.bars().last().cloned().unwrap();
+    assert_eq!(last.text, copy::no_window("Numbers"));
+}
+
+/// An unnamed lesson with no usable window in front asks which window.
+#[tokio::test(start_paused = true)]
+async fn an_unnamed_lesson_with_no_window_in_front_asks_which() {
+    let fake = Arc::new(FakeDriver::default());
+    let mut m = mail();
+    m.info.focused = false;
+    fake.add_window(m);
+    let p = pilot_harness(fake, false, asker(0.9), PilotConfig::default(), None);
+    type_in(&p, "how do I reply?").await;
+    idle(&p).await;
+    assert!(lesson_marks(&p.ui).is_empty());
+    assert_eq!(snapshots_of(&p.fake, MAIL), 0);
+    let last = p.ui.rec.bars().last().cloned().unwrap();
+    assert_eq!(last.text, copy::WHICH_WINDOW);
+}
+
+// ---------------------------------------------------------------- review 37 minors
+
+/// Every Note drawn: where, and what it says.
+fn note_marks(ui: &OrderUi) -> Vec<(Rect, String)> {
+    ui.rec
+        .marks()
+        .into_iter()
+        .filter_map(|m| match m {
+            Mark::Note { anchor, text } => Some((anchor, text)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Minor 1: a step whose element is not on screen shows its own note at once, anchored to the
+/// window: at the start, and after the user's click.
+#[tokio::test(start_paused = true)]
+async fn a_missing_target_shows_its_own_note_at_once() {
+    let s = step_harness(mail_driver(), false, picker(&[]), PilotConfig::default());
+    let run = spawn_run(&s, vec![step(0, "Export"), step(2, "Flag")]);
+    tokio::time::sleep(ms(10)).await;
+    assert_eq!(
+        note_marks(&s.ui),
+        vec![(mail_win().frame, "Click Export".to_string())]
+    );
+    assert!(circles(&s.ui).is_empty());
+    assert_eq!(s.ui.rec.bars().last().unwrap().text, "Click Export");
+    s.ctx.cancel.cancel();
+    assert_eq!(run.await.unwrap(), TeachOutcome::Cancelled);
+
+    let s = step_harness(mail_driver(), false, picker(&[]), PilotConfig::default());
+    let run = spawn_run(&s, vec![step(1, "Reply"), step(0, "Export")]);
+    until(|| circles(&s.ui).len() == 1).await;
+    let (x, y) = center("Reply");
+    s.tx.send(AgentInput::ShowMe { x, y }).await.unwrap();
+    tokio::time::sleep(ms(10)).await;
+    assert_eq!(
+        note_marks(&s.ui).last().cloned(),
+        Some((mail_win().frame, "Click Export".to_string())),
+        "step 2's own note, not step 1's"
+    );
+    assert_eq!(s.ui.rec.bars().last().unwrap().text, "Click Export");
+    s.ctx.cancel.cancel();
+    assert_eq!(run.await.unwrap(), TeachOutcome::Cancelled);
+}
+
+/// Minor 2: a new request from the user ends the lesson (its marks come down) and runs.
+#[tokio::test(start_paused = true)]
+async fn a_new_request_ends_the_lesson() {
+    let p = teach_pilot(0.9);
+    type_in(&p, "how do I reply?").await;
+    until(|| !circles(&p.ui).is_empty()).await;
+    type_in(&p, "click flag").await;
+    idle(&p).await;
+    assert_eq!(clicks(&p.fake), vec![token_of("Flag")]);
+    let lesson: Vec<u64> =
+        p.ui.rec
+            .msgs()
+            .into_iter()
+            .filter_map(|m| match m {
+                CoreMsg::OverlayDraw {
+                    id,
+                    mark: Mark::Steps { .. } | Mark::Circle { .. } | Mark::Note { .. },
+                    ..
+                } => Some(id),
+                _ => None,
+            })
+            .collect();
+    let (_, cleared) = drawn_and_cleared(&p.ui);
+    assert!(!lesson.is_empty());
+    for id in lesson {
+        assert!(cleared.contains(&id), "lesson mark {id} left up");
+    }
+    assert!(highlights(&p.ui).is_empty(), "the lesson did not finish");
+}
+
+/// Minor 2: an agent's task does not end the lesson; it queues behind it as before.
+#[tokio::test(start_paused = true)]
+async fn an_agent_task_queues_behind_the_lesson() {
+    let p = teach_pilot(0.9);
+    send(&p, PilotEvent::Shell { attached: true }).await;
+    type_in(&p, "how do I reply?").await;
+    until(|| !circles(&p.ui).is_empty()).await;
+    type_task(&p, "t1", "click flag", None).await;
+    tokio::time::sleep(ms(2000)).await;
+    assert!(actions(&p.fake).is_empty(), "the task waits");
+    let (_, cleared) = drawn_and_cleared(&p.ui);
+    assert!(cleared.is_empty(), "the lesson is still up");
+    click_at(&p, center("Reply")).await;
+    idle(&p).await;
+    assert_eq!(highlights(&p.ui), vec![Some("Done".to_string())]);
+    assert_eq!(clicks(&p.fake), vec![token_of("Flag")]);
+}
+
+/// Minor 3: "just do it" while the lesson is still being planned is held, then acts on every
+/// step once the plan exists. The lesson is never shown, and the words never run as a command.
+#[tokio::test(start_paused = true)]
+async fn just_do_it_while_the_lesson_is_planned_acts_on_every_step() {
+    let fake = mail_driver();
+    fake.set_latency_for("snapshot", ms(500));
+    let p = pilot_harness(fake, false, asker(0.9), PilotConfig::default(), None);
+    type_in(&p, "how do I reply?").await;
+    until(|| snapshots_of(&p.fake, MAIL) >= 1).await;
+    type_in(&p, "just do it").await;
+    tokio::time::sleep(ms(5000)).await;
+    assert_eq!(clicks(&p.fake), vec![token_of("Reply")]);
+    assert!(circles(&p.ui).is_empty(), "the lesson was never shown");
+    idle(&p).await;
+}
+
+/// Minor 5: a two-step plan from the Plan role, one click by the user, then "just do it": only
+/// the second step's element is clicked.
+#[tokio::test(start_paused = true)]
+async fn just_do_it_after_one_click_acts_on_the_rest_only() {
+    let answer = json!({"steps": [
+        {"n": 0, "note": "Click Reply"},
+        {"n": 0, "note": "Click Flag"},
+    ]});
+    let local = Arc::new(FakeLlm::new(vec![end_turn(&answer.to_string())]));
+    let router = llm_router(Arc::new(FakeLlm::new(vec![])), local.clone(), false);
+    let (_keep, rx) = tokio::sync::watch::channel(router);
+    let p = llm_pilot_harness(mail_driver(), asker(0.9), PilotConfig::default(), rx);
+    type_in(&p, "how do I reply and flag it?").await;
+    until(|| circles(&p.ui).len() == 1).await;
+    assert_eq!(local.requests().len(), 1, "planned by the Plan role");
+    click_at(&p, center("Reply")).await;
+    until(|| circles(&p.ui).len() == 2).await;
+    type_in(&p, "just do it").await;
+    idle(&p).await;
+    assert_eq!(clicks(&p.fake), vec![token_of("Flag")]);
+}
+
+/// Minor 7: a window with nothing in it has nothing to show.
+#[tokio::test(start_paused = true)]
+async fn nothing_to_show_in_an_empty_window() {
+    let fake = Arc::new(FakeDriver::default());
+    let mut m = mail();
+    m.elements.clear();
+    fake.add_window(m);
+    let p = pilot_harness(fake, false, asker(0.9), PilotConfig::default(), None);
+    type_in(&p, "how do I reply?").await;
+    idle(&p).await;
+    assert!(lesson_marks(&p.ui).is_empty());
+    let last = p.ui.rec.bars().last().cloned().unwrap();
+    assert_eq!(
+        (last.kind, last.text.as_str()),
+        (BarKind::Waiting, copy::NOTHING_TO_SHOW)
+    );
+    assert!(
+        status(&p)
+            .outcomes
+            .iter()
+            .any(|(_, o)| *o
+                == wingsuit_pilot::step::StepOutcome::Failed(copy::NOTHING_TO_SHOW.into())),
+        "{:?}",
+        status(&p).outcomes
+    );
+}
+
+/// Minor 2's limit: once "just do it" acts on the steps, the lesson is over. A new request
+/// then queues behind the acting, as any request does, and never cancels it.
+#[tokio::test(start_paused = true)]
+async fn a_new_request_after_just_do_it_queues_behind_the_acting() {
+    let p = teach_pilot(0.9);
+    type_in(&p, "how do I reply?").await;
+    until(|| !circles(&p.ui).is_empty()).await;
+    p.fake.set_latency_for("snapshot", ms(500));
+    type_in(&p, "just do it").await;
+    tokio::time::sleep(ms(100)).await;
+    type_in(&p, "click flag").await;
+    idle(&p).await;
+    assert_eq!(clicks(&p.fake), vec![token_of("Reply"), token_of("Flag")]);
 }

@@ -16,6 +16,8 @@
 //! log (`agents`). An agent takes a window's lease before it works there; the user's hand in a
 //! leased window cancels a countdown there or pauses that agent alone. A step the app refuses
 //! in the background borrows the screen only after the user's yes, and always gives it back.
+//! Voice edits and dictation take no lease, so the user's hand in that window does not pause
+//! them (tracked for later).
 //!
 //! **Zero stolen focus.** Nothing here activates an app or moves the user's cursor. The
 //! driver delivers everything in the background; the overlay only draws.
@@ -47,7 +49,7 @@ use wingsuit_proto::screen::{ActionKind, Element, WindowInfo, WindowRef, WindowS
 use wingsuit_trace::{SpanGuard, Tracer, names};
 
 use crate::agent::{AgentCtx, AgentInput};
-use crate::agents::{self, AgentManager};
+use crate::agents::{self, AgentManager, Leased};
 use crate::commit::{Phase, is_text_role};
 use crate::config::{ListenMode, PilotConfig};
 use crate::copy;
@@ -65,6 +67,7 @@ use crate::step::{
     Intent, MODELS_UP, StepOutcome, Stepped, glide_ms, replay_step, run_step_detailed,
 };
 use crate::teach::{self, TeachOutcome};
+use crate::text::words;
 use crate::ui::{
     MarkIds, NullUi, UiOut, bar_acting, bar_agents, bar_idle, bar_listening, bar_paused,
     bar_thinking, bar_waiting,
@@ -198,6 +201,8 @@ impl Pilot {
             last_bar: Mutex::new(None),
             group: Mutex::new(None),
             last_agents: Mutex::new(Vec::new()),
+            last_apps: Mutex::new(Vec::new()),
+            undo_ask: Mutex::new(None),
             addressed: Mutex::new(None),
             borrowing: Mutex::new(Vec::new()),
             skills,
@@ -205,7 +210,7 @@ impl Pilot {
             shell: watch::channel(true).0,
             llm,
             ocr,
-            teaching: Mutex::new(None),
+            lesson: Mutex::new(None),
         });
         let (internal_tx, internal_rx) = mpsc::unbounded_channel();
         let controller = Controller {
@@ -315,6 +320,10 @@ struct Shared {
     /// The agents the last request ran on, when it ran on more than one: "undo that" means the
     /// one the user last addressed, else it asks which.
     last_agents: Mutex<Vec<String>>,
+    /// The app each of those agents worked in, for "the Numbers one".
+    last_apps: Mutex<Vec<(String, String)>>,
+    /// "Undo which one, A or B?" is up: the user's next words may answer it.
+    undo_ask: Mutex<Option<UndoAsk>>,
     /// The agent the user last answered, resumed or touched the window of.
     addressed: Mutex<Option<String>>,
     /// Agents waiting for a yes to borrow the screen, oldest first.
@@ -329,12 +338,45 @@ struct Shared {
     /// The current LLM router (`None`: no LLM paths).
     llm: Option<watch::Receiver<Arc<LlmRouter>>>,
     ocr: Option<Arc<dyn Ocr>>,
-    /// The window a lesson is shown in: the user's mouse-downs there go to it as `ShowMe`.
-    teaching: Mutex<Option<WindowRef>>,
+    /// The lesson being planned or shown, if any.
+    lesson: Mutex<Option<Lesson>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// "Undo which one, A or B?", waiting for its answer.
+struct UndoAsk {
+    /// The undo words asked about ("undo everything"): they run for the agent named.
+    text: String,
+    /// The agents it asked about, each with the app it worked in.
+    agents: Vec<(String, String)>,
+}
+
+impl UndoAsk {
+    /// The agent `text` names: its letter ("B", "agent B") or its app ("the Numbers one").
+    fn answer(&self, text: &str) -> Option<String> {
+        let w = words(text);
+        let w = w.strip_prefix("the ").unwrap_or(&w);
+        let w = w.strip_suffix(" one").unwrap_or(w);
+        let w = w.strip_prefix("agent ").unwrap_or(w);
+        self.agents
+            .iter()
+            .find(|(name, app)| {
+                w == name.to_lowercase() || (!app.is_empty() && w == app.to_lowercase())
+            })
+            .map(|(name, _)| name.clone())
+    }
+}
+
+/// A lesson (teach mode), from the moment the turn decides to teach until it ends.
+struct Lesson {
+    /// The window it is shown in, once it is: the user's mouse-downs there go to it as
+    /// `ShowMe`. `None` while its steps are planned.
+    win: Option<WindowRef>,
+    /// Its turn's token: a new request from the user ends the lesson.
+    cancel: CancellationToken,
 }
 
 impl Shared {
@@ -555,15 +597,20 @@ impl Shared {
     fn working(&self, name: &str) {
         self.agent_state(name, AgentState::Working);
         if let Some(g) = self.group() {
-            g.set(name, None, Some(AgentState::Working));
+            g.resumed(name);
         }
     }
 }
 
 // ---------------------------------------------------------------- agents side by side
 
-/// The agents of one request working at once, for the bar: one dot each and a joint summary,
-/// "A clicking reply · B clicking update totals".
+/// The agents of one request working at once, for the bar. While any agent waits on the user,
+/// the bar says so, never the joint summary. Highest first:
+/// 1. an ask (a question, or the ask to borrow the screen) of an agent that is not paused, the
+///    oldest first;
+/// 2. an agent the user paused, with its Resume ("Agent B paused in Numbers");
+/// 3. one dot each and the summary, "A clicking reply · B clicking update totals", which never
+///    says a paused agent is acting.
 struct Group {
     agents: Mutex<Vec<GroupAgent>>,
 }
@@ -573,6 +620,10 @@ struct GroupAgent {
     /// What it is doing, lower case.
     doing: String,
     state: AgentState,
+    /// Its ask on the bar, and when it went up (oldest shows first).
+    ask: Option<(u64, BarState)>,
+    /// The user's hand paused it: its paused bar.
+    held: Option<BarState>,
 }
 
 impl Group {
@@ -585,25 +636,98 @@ impl Group {
                         name: n.clone(),
                         doing: String::new(),
                         state: AgentState::Working,
+                        ask: None,
+                        held: None,
                     })
                     .collect(),
             ),
         }
     }
 
-    fn set(&self, name: &str, doing: Option<String>, state: Option<AgentState>) {
+    fn with(&self, name: &str, f: impl FnOnce(&mut GroupAgent)) {
         if let Some(a) = lock(&self.agents).iter_mut().find(|a| a.name == name) {
+            f(a);
+        }
+    }
+
+    fn set(&self, name: &str, doing: Option<String>, state: Option<AgentState>) {
+        self.with(name, |a| {
             if let Some(doing) = doing {
                 a.doing = doing;
             }
             if let Some(state) = state {
                 a.state = state;
             }
-        }
+        });
+    }
+
+    /// Agent `name` asks the user something: shown ahead of the summary until it moves on.
+    fn ask(&self, name: &str, bar: BarState) {
+        static ASKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = ASKS.fetch_add(1, Ordering::Relaxed);
+        self.with(name, |a| {
+            a.ask = Some((seq, bar));
+            a.doing = copy::WAITING_FOR_YOU.to_string();
+            a.state = AgentState::Waiting;
+        });
+    }
+
+    /// Agent `name` got its answer and works again.
+    fn moved_on(&self, name: &str) {
+        self.with(name, |a| a.ask = None);
+    }
+
+    /// The user's hand paused agent `name`.
+    fn hold(&self, name: &str, bar: BarState) {
+        self.with(name, |a| {
+            a.held = Some(bar);
+            a.state = AgentState::Paused;
+        });
+    }
+
+    /// Agent `name` goes on after a pause: waiting again if its ask is still open.
+    fn resumed(&self, name: &str) {
+        self.with(name, |a| {
+            a.held = None;
+            a.state = if a.ask.is_some() {
+                AgentState::Waiting
+            } else {
+                AgentState::Working
+            };
+        });
+    }
+
+    /// Agent `name`'s share is over: nothing of it is waiting any more.
+    fn ended(&self, name: &str) {
+        self.with(name, |a| {
+            a.ask = None;
+            a.held = None;
+        });
+    }
+
+    /// The agent whose ask is on the bar.
+    fn shown_ask(&self) -> Option<String> {
+        let agents = lock(&self.agents);
+        Self::front_ask(&agents).map(|a| a.name.clone())
+    }
+
+    fn front_ask(agents: &[GroupAgent]) -> Option<&GroupAgent> {
+        agents
+            .iter()
+            .filter(|a| a.state != AgentState::Paused)
+            .filter_map(|a| a.ask.as_ref().map(|(seq, _)| (*seq, a)))
+            .min_by_key(|(seq, _)| *seq)
+            .map(|(_, a)| a)
     }
 
     fn bar(&self) -> BarState {
         let agents = lock(&self.agents);
+        if let Some((_, ask)) = Self::front_ask(&agents).and_then(|a| a.ask.as_ref()) {
+            return ask.clone();
+        }
+        if let Some(held) = agents.iter().find_map(|a| a.held.clone()) {
+            return held;
+        }
         let dots: Vec<AgentDot> = agents
             .iter()
             .map(|a| AgentDot {
@@ -614,7 +738,9 @@ impl Group {
         let summary = agents
             .iter()
             .map(|a| {
-                if a.doing.is_empty() {
+                if a.state == AgentState::Paused {
+                    format!("{} {}", a.name, copy::PAUSED)
+                } else if a.doing.is_empty() {
                     a.name.clone()
                 } else {
                     format!("{} {}", a.name, a.doing)
@@ -635,8 +761,6 @@ struct AgentUi {
     name: String,
     cancel: CancellationToken,
     gate: PauseGate,
-    /// Someone answers this agent (not a probe).
-    listens: bool,
     /// The step line being worked on. `None` for probes, which show a line only once they land.
     line: Mutex<Option<LineRef>>,
     group: Mutex<Option<Arc<Group>>>,
@@ -649,19 +773,12 @@ struct AgentUi {
 }
 
 impl AgentUi {
-    fn new(
-        shared: Arc<Shared>,
-        name: &str,
-        cancel: CancellationToken,
-        gate: PauseGate,
-        listens: bool,
-    ) -> Self {
+    fn new(shared: Arc<Shared>, name: &str, cancel: CancellationToken, gate: PauseGate) -> Self {
         Self {
             shared,
             name: name.to_string(),
             cancel,
             gate,
-            listens,
             line: Mutex::new(None),
             group: Mutex::new(None),
             cursor: Mutex::new(None),
@@ -729,8 +846,21 @@ impl AgentUi {
             .store(lock(&self.cursor).is_some(), Ordering::SeqCst);
     }
 
+    /// Its ask was answered (or declined): the next one, if any, takes the bar.
+    fn answered(&self) {
+        if let Some(g) = self.group() {
+            g.moved_on(&self.name);
+            self.summary(&g);
+        }
+    }
+
     /// The agent is through: its cursor says done (and fades), or goes when it was stopped.
+    /// Nothing of it waits on the user any more.
     fn end(&self, stopped: bool, ttl: u32) {
+        if let Some(g) = self.group() {
+            g.ended(&self.name);
+            self.summary(&g);
+        }
         let waiting = self.waiting.swap(false, Ordering::SeqCst);
         if !stopped {
             self.retag(
@@ -751,6 +881,7 @@ impl AgentUi {
             CoreMsg::Bar(bar) => match bar.kind {
                 BarKind::Acting => {
                     let doing = bar.text.to_lowercase();
+                    group.moved_on(&self.name);
                     group.set(&self.name, Some(doing), Some(AgentState::Working));
                     self.summary(group);
                     true
@@ -760,14 +891,21 @@ impl AgentUi {
                     self.summary(group);
                     true
                 }
-                BarKind::Waiting => {
-                    let doing = copy::WAITING_FOR_YOU.to_string();
-                    group.set(&self.name, Some(doing), Some(AgentState::Waiting));
+                // A question, or the ask to borrow the screen (the paused shape, for its Resume
+                // button).
+                BarKind::Waiting | BarKind::Paused
+                    if bar.kind == BarKind::Waiting || copy::is_borrow(&bar.text) =>
+                {
                     *lock(&self.asked) = Some(bar.clone());
-                    if !self.cancel.is_cancelled() {
-                        self.wait_for_user(None);
+                    if self.cancel.is_cancelled() {
+                        return true;
                     }
-                    false
+                    group.ask(&self.name, bar.clone());
+                    self.wait_for_user(None);
+                    // Ahead of the summary while it waits (unless it is paused: then its ask is
+                    // not up, and its Resume is never a yes).
+                    self.summary(group);
+                    true
                 }
                 _ => false,
             },
@@ -791,7 +929,11 @@ impl AgentUi {
                 }
                 let tag = format!("{} · ", self.name);
                 let doing = label.strip_prefix(&tag).unwrap_or(label).to_lowercase();
-                let state = (!self.gate.is_paused()).then_some(AgentState::Working);
+                let paused = self.gate.is_paused();
+                if !paused {
+                    group.moved_on(&self.name);
+                }
+                let state = (!paused).then_some(AgentState::Working);
                 group.set(&self.name, Some(doing), state);
                 self.shared.ui.send(msg.clone());
                 self.summary(group);
@@ -828,14 +970,6 @@ impl UiOut for AgentUi {
             CoreMsg::Bar(bar) => {
                 if self.cancel.is_cancelled() {
                     return;
-                }
-                // From the moment the ask is up, a yes (or a new request's no) is this
-                // agent's, before the step has even returned (`Turn::borrow`).
-                if self.listens && copy::is_borrow(&bar.text) {
-                    let mut borrowing = lock(&self.shared.borrowing);
-                    if !borrowing.contains(&self.name) {
-                        borrowing.push(self.name.clone());
-                    }
                 }
                 if group.is_none() {
                     *lock(&self.shared.last_bar) = Some(bar.clone());
@@ -902,7 +1036,6 @@ fn seat(
         name,
         cancel.clone(),
         reg.gate.clone(),
-        listens,
     ));
     ctx.ui = ui.clone() as Arc<dyn UiOut>;
     ctx.session = session_of(name);
@@ -1121,6 +1254,9 @@ impl Controller {
                 self.addressed(&agent);
                 self.to_agent(&agent, AgentInput::Answer(choice))
             }
+            // `ui.stop` with an agent stops only that one while others work. One exception: an
+            // agent's task (`wingsuit do`, MCP) that spans apps is one task, so its sub-agents'
+            // tokens are children of the task's: Stop for its agent A stops B, C, … too.
             PilotEvent::Stop { agent, t_ns } => match agent {
                 None => self.stop(t_ns, None),
                 Some(agent) => {
@@ -1128,7 +1264,7 @@ impl Controller {
                     let mine = live.contains(&agent);
                     if mine && live.iter().any(|n| *n != agent) {
                         // The others go on.
-                        self.stop_one(&agent);
+                        self.stop_one(&agent, t_ns);
                     } else if mine || agent == AGENT {
                         self.stop(t_ns, None);
                     }
@@ -1345,7 +1481,7 @@ impl Controller {
             }
             _ => (p.utterance, String::new()),
         };
-        self.request(utterance, text, p.t_ns, Source::Voice, None);
+        self.request(utterance, text, p.t_ns, Source::Voice);
     }
 
     fn typed(&mut self, text: String, t_ns: u64, task: Option<TaskTag>) {
@@ -1363,10 +1499,10 @@ impl Controller {
         } else {
             self.shared.new_request(&text);
         }
-        if !is_stop(&text) && !is_resume(&text) && !self.just_do_it(&text) {
+        if !is_stop(&text) && !is_resume(&text) && !is_just_do_it(&text) {
             self.ack(Some(u), &text);
         }
-        self.request(Some(u), text, t_ns, Source::Typed, None);
+        self.request(Some(u), text, t_ns, Source::Typed);
     }
 
     /// An agent's task (`wingsuit do`, `wingsuit mcp`): queued like any request, but it never
@@ -1437,29 +1573,38 @@ impl Controller {
                 .as_ref()
                 .is_some_and(|u| u.state == TurnState::Open);
         if !user_talking {
-            self.shared.agent_state(AGENT, AgentState::Done);
+            // Every agent the task runs on: their turns return early once cancelled.
+            self.shared.board(|b| {
+                for a in &mut b.status.agents {
+                    a.state = AgentState::Done;
+                }
+            });
             self.shared.bar(rest_bar(&self.cfg));
         }
     }
 
-    /// Stop and resume words, or a new request. True when a turn was started for it.
-    fn request(
-        &mut self,
-        utterance: Option<u64>,
-        text: String,
-        t_ns: u64,
-        source: Source,
-        task: Option<TaskTag>,
-    ) -> bool {
+    /// The user's stop and resume words, or a new request of theirs. True when a turn was
+    /// started for it. Agents' tasks never come here (`tagged`).
+    fn request(&mut self, utterance: Option<u64>, text: String, t_ns: u64, source: Source) -> bool {
         let text = text.trim().to_string();
         if is_stop(&text) {
             self.stop(t_ns, utterance);
             return false;
         }
+        // "Undo which one, A or B?" is up: a bare agent name (or its app) answers it and is
+        // never run as a command. Anything else drops the question and runs as usual.
+        let asked = lock(&self.shared.undo_ask).take();
+        if let (Some(ask), Some(u)) = (asked, utterance)
+            && let Some(agent) = ask.answer(&text)
+        {
+            self.addressed(&agent);
+            self.spawn_turn(u, ask.text, Source::Typed, None);
+            return true;
+        }
         if text.is_empty() || is_resume(&text) {
-            // A yes to an agent that asked to borrow the screen.
-            let borrower = lock(&self.shared.borrowing).first().cloned();
-            if let Some(agent) = borrower.filter(|_| is_resume(&text)) {
+            // A yes to the ask to borrow the screen on the bar now. A resume word meant for a
+            // pause is never one: an agent that is paused has no ask up.
+            if let Some(agent) = self.shown_borrower().filter(|_| is_resume(&text)) {
                 self.to_agent(&agent, AgentInput::Yes);
                 return false;
             }
@@ -1478,19 +1623,33 @@ impl Controller {
         if self.barged {
             self.resume(false);
         }
-        // "Just do it" while a lesson is up: the lesson acts on its own steps.
-        if self.just_do_it(&text) {
-            self.to_agent(AGENT, AgentInput::JustDoIt);
-            self.restore_bar();
+        // "Just do it" while a lesson is up: the lesson acts on its own steps. While its steps
+        // are still planned, it waits in the lesson's inbox and the lesson acts on every step
+        // once they are. With no lesson it means nothing to act on: never run as a command.
+        if is_just_do_it(&text) {
+            if self.just_do_it(&text) {
+                self.to_agent(AGENT, AgentInput::JustDoIt);
+                self.restore_bar();
+            } else if self.agents_busy() {
+                self.restore_bar();
+            } else {
+                self.shared.bar(rest_bar(&self.cfg));
+            }
             return false;
         }
         let Some(u) = utterance else { return false };
+        // A new request from the user ends a lesson: its marks come down, then it runs. An
+        // agent's task never gets here: it queues behind the lesson.
+        if let Some(lesson) = lock(&self.shared.lesson).as_ref() {
+            lesson.cancel.cancel();
+            self.shared.new_request(&text);
+        }
         // A new request is a no to borrowing the screen.
-        let borrowers = lock(&self.shared.borrowing).clone();
+        let borrowers = std::mem::take(&mut *lock(&self.shared.borrowing));
         for agent in borrowers {
             self.to_agent(&agent, AgentInput::Skip);
         }
-        self.spawn_turn(u, text, source, task);
+        self.spawn_turn(u, text, source, None);
         true
     }
 
@@ -1526,6 +1685,7 @@ impl Controller {
         self.shared.agents.stop_all();
         self.barged = false;
         lock(&self.shared.borrowing).clear();
+        *lock(&self.shared.undo_ask) = None;
         *lock(&self.shared.last_bar) = None;
         self.shared.ui.send(CoreMsg::OverlayClear { id: None });
         self.shared.bar(BarState {
@@ -1550,22 +1710,41 @@ impl Controller {
         });
     }
 
-    /// Stops one agent of several: the others go on, and the bar is theirs.
-    fn stop_one(&mut self, agent: &str) {
-        self.shared.tracer.mark(
+    /// Stops one agent of several: the others go on, and the bar is theirs. Traced as a
+    /// stop-all pair tagged with the agent: `stop_all.done` once its contexts have returned.
+    /// Its card and dot say it did not finish (Failed), never Done.
+    fn stop_one(&mut self, agent: &str, t_ns: u64) {
+        let tracer = self.shared.tracer.clone();
+        tracer.mark_at(
             names::STOP_ALL_REQUESTED,
+            t_ns,
             None,
             Some(agent),
             json!({"only": agent}),
         );
-        self.shared.agents.stop(agent);
+        let done = self.shared.agents.stop(agent);
+        let name = agent.to_string();
+        tokio::spawn(async move {
+            for d in done {
+                d.cancelled().await;
+            }
+            tracer.mark(
+                names::STOP_ALL_DONE,
+                None,
+                Some(&name),
+                json!({"only": name}),
+            );
+        });
+        // Its windows are free at once for the agents still working.
+        self.shared.agents.release_all(agent);
         lock(&self.shared.borrowing).retain(|n| n != agent);
-        self.shared.agent_state(agent, AgentState::Done);
+        self.shared.agent_state(agent, AgentState::Failed);
         if let Some(g) = self.shared.group() {
+            g.ended(agent);
             g.set(
                 agent,
                 Some(copy::STOPPED.to_lowercase()),
-                Some(AgentState::Done),
+                Some(AgentState::Failed),
             );
             self.shared.bar(g.bar());
         }
@@ -1606,10 +1785,11 @@ impl Controller {
         }
     }
 
-    /// Resume tapped for one agent: a yes when it asked to borrow the screen; otherwise it
-    /// goes on after the user's hand in its window, or after a barge-in.
+    /// Resume tapped for one agent: a yes when its ask to borrow the screen is the one on the
+    /// bar; otherwise it goes on after the user's hand in its window, or after a barge-in. A
+    /// tap on a paused bar is never a yes: a paused agent has no ask up.
     fn resume_agent(&mut self, agent: &str) {
-        if lock(&self.shared.borrowing).iter().any(|n| n == agent) {
+        if self.shown_borrower().as_deref() == Some(agent) {
             self.to_agent(agent, AgentInput::Yes);
             return;
         }
@@ -1620,6 +1800,20 @@ impl Controller {
         } else if agent == AGENT || self.shared.agents.is_live(agent) {
             self.resume(true);
         }
+    }
+
+    /// The agent whose ask to borrow the screen is on the bar now: listed, and neither paused
+    /// nor held, with no barge-in going on.
+    fn shown_borrower(&self) -> Option<String> {
+        if self.barged {
+            return None;
+        }
+        let borrowing = lock(&self.shared.borrowing).clone();
+        let shown = match self.shared.group() {
+            Some(g) => g.shown_ask(),
+            None => borrowing.first().cloned(),
+        };
+        shown.filter(|a| borrowing.contains(a) && !self.shared.agents.is_paused(a))
     }
 
     fn restore_bar(&self) {
@@ -1642,7 +1836,7 @@ impl Controller {
 
     /// "just do it" while a lesson is up.
     fn just_do_it(&self, text: &str) -> bool {
-        is_just_do_it(text) && lock(&self.shared.teaching).is_some()
+        is_just_do_it(text) && lock(&self.shared.lesson).is_some()
     }
 
     /// The user's own mouse and keys. They end the dictation an edit could change; a click
@@ -1666,7 +1860,8 @@ impl Controller {
                 self.addressed(&agent);
             }
         }
-        if kind == ActivityKind::MouseDown && *lock(&self.shared.teaching) == Some(win) {
+        let lesson = lock(&self.shared.lesson).as_ref().and_then(|l| l.win);
+        if kind == ActivityKind::MouseDown && lesson == Some(win) {
             self.to_agent(AGENT, AgentInput::ShowMe { x, y });
             return;
         }
@@ -1681,16 +1876,20 @@ impl Controller {
         let Some(holder) = self.shared.agents.holder(win) else {
             return;
         };
-        if self.shared.agents.touch(&holder) || !self.shared.agents.hold(&holder) {
+        if self.shared.agents.touch(&holder, win) || !self.shared.agents.hold(&holder) {
             return;
         }
         self.shared.agent_state(&holder, AgentState::Paused);
-        if let Some(g) = self.shared.group() {
-            g.set(&holder, None, Some(AgentState::Paused));
-        }
         let app = self.shared.agent_app(&holder);
-        self.shared
-            .bar(bar_paused(&holder, &copy::paused(&holder, &app)));
+        let paused = bar_paused(&holder, &copy::paused(&holder, &app));
+        match self.shared.group() {
+            // An ask of another agent still outranks it.
+            Some(g) => {
+                g.hold(&holder, paused);
+                self.shared.bar(g.bar());
+            }
+            None => self.shared.bar(paused),
+        }
     }
 
     // ------------------------------------------------------------ tasks
@@ -1778,6 +1977,7 @@ impl Controller {
             text,
             task: id.clone(),
             cant_tell: Mutex::new(None),
+            seat: seat_id,
         };
         self.launch(
             Kind::Turn,
@@ -1908,6 +2108,8 @@ struct Turn {
     task: Option<String>,
     /// A risky step's "can't tell" text: the bar keeps it when the request ends.
     cant_tell: Mutex<Option<String>>,
+    /// This agent context's registration with the agent manager.
+    seat: u64,
 }
 
 /// One item of a request, in the order said.
@@ -2083,10 +2285,15 @@ impl Turn {
                     _ => None,
                 })
                 .collect();
-            let groups = agents::assign(tasks, &windows, self.shared.agents.max_agents());
+            let mut groups = agents::assign(tasks, &windows, self.shared.agents.max_agents());
             if groups.len() > 1 {
                 self.side_by_side(groups, &windows, quick.as_ref()).await;
                 return;
+            }
+            // One agent: its tasks as grouped, so a task with no app of its own runs in the app
+            // of the task before it.
+            if let Some((_, tasks)) = groups.pop() {
+                work = tasks.into_iter().map(Work::Task).collect();
             }
         }
 
@@ -2300,11 +2507,32 @@ impl Turn {
     /// Teach mode: the steps are drawn in the window the question is about and the user does
     /// them. Nothing acts until "just do it"; the steps left then run as ordinary steps.
     async fn teach(&self, windows: &[WindowInfo], q: &QuickAnswers) {
+        *lock(&self.shared.lesson) = Some(Lesson {
+            win: None,
+            cancel: self.cancel().clone(),
+        });
+        self.lesson(windows, q).await;
+        *lock(&self.shared.lesson) = None;
+    }
+
+    async fn lesson(&self, windows: &[WindowInfo], q: &QuickAnswers) {
         let spec = as_command(&self.text);
+        // Only ever the window the question is about: a lesson drawn over another app would
+        // act there on "just do it".
+        let blackout = self.cfg.blackout_list();
         let win = match target_window(windows, &spec, Some(q), None, &self.cfg) {
             Where::Win(w) => w,
-            // The window in front is on the blackout list: say so, never "which window?".
-            _ => match windows.iter().find(|w| w.on_screen && w.focused) {
+            Where::NoWindow(app) => {
+                let text = copy::no_window(&app);
+                self.ui.send(CoreMsg::Bar(bar_waiting(self.name(), &text)));
+                return;
+            }
+            // The window in front is on the blackout list: say so (below), never "which
+            // window?". Any other focused window was one `target_window` turned down.
+            Where::Opened(_) | Where::Nowhere => match windows
+                .iter()
+                .find(|w| w.on_screen && w.focused && !blackout.allows(&w.bundle_id))
+            {
                 Some(w) => w.clone(),
                 None => {
                     self.ui
@@ -2357,16 +2585,23 @@ impl Turn {
             failed(StepOutcome::Failed(text));
             return;
         }
-        *lock(&self.shared.teaching) = Some(win.win);
+        if let Some(lesson) = lock(&self.shared.lesson).as_mut() {
+            lesson.win = Some(win.win);
+        }
         let out = teach::run(&self.ctx, &win, &steps).await;
-        *lock(&self.shared.teaching) = None;
+        // The lesson is over: acting on its steps ("just do it") is an ordinary request, which
+        // a new one queues behind and never ends.
+        *lock(&self.shared.lesson) = None;
         match out {
             TeachOutcome::Finished => {
                 self.shared.set_line(&line, StepStatus::Done, None, None);
                 self.ui.set_line(None);
                 self.finish(None);
             }
-            TeachOutcome::Cancelled => self.ui.set_line(None),
+            TeachOutcome::Cancelled => {
+                self.shared.set_line(&line, StepStatus::Failed, None, None);
+                self.ui.set_line(None);
+            }
             TeachOutcome::Blocked(text) => failed(StepOutcome::Blocked(text)),
             TeachOutcome::JustDoIt(i) => {
                 self.shared.set_line(&line, StepStatus::Done, None, None);
@@ -2459,11 +2694,12 @@ impl Turn {
             .clone()
             .filter(|a| many.contains(a));
         if let Some(agent) = addressed.clone().filter(|a| a != self.name()) {
+            // Under its own token: Stop for that agent stops its undo, not this turn.
             let (mut ctx, _ui, seat_id) = seat(
                 &self.shared,
                 &agent,
                 self.cfg.clone(),
-                self.cancel().clone(),
+                self.cancel().child_token(),
                 false,
             );
             // Its changes, put back in its own session; the bar and the panel stay this turn's.
@@ -2474,6 +2710,21 @@ impl Turn {
         }
         if many.len() > 1 && addressed.is_none() {
             let text = copy::undo_which(&many);
+            let apps = lock(&self.shared.last_apps).clone();
+            let agents = many
+                .iter()
+                .map(|n| {
+                    let app = apps
+                        .iter()
+                        .find(|(a, _)| a == n)
+                        .map(|(_, app)| app.clone());
+                    (n.clone(), app.unwrap_or_default())
+                })
+                .collect();
+            *lock(&self.shared.undo_ask) = Some(UndoAsk {
+                text: self.text.clone(),
+                agents,
+            });
             let line = self
                 .shared
                 .push_line(self.name(), &self.text, StepStatus::Question);
@@ -2543,7 +2794,8 @@ impl Turn {
             let out = StepOutcome::Failed(copy::couldnt_undo(label));
             self.shared.push_outcome(task_id, &self.text, &out);
         }
-        if self.cancel().is_cancelled() {
+        // Stopped: this turn, or (undoing for another agent) that agent alone.
+        if self.cancel().is_cancelled() || ctx.cancel.is_cancelled() {
             return;
         }
         for label in &report.would_undo {
@@ -2661,6 +2913,11 @@ impl Turn {
                     .send(CoreMsg::Bar(bar_waiting(self.name(), copy::WHICH_WINDOW)));
                 Err(StepOutcome::Waiting(copy::WHICH_WINDOW.to_string()))
             }
+            Where::NoWindow(app) => {
+                let text = copy::no_window(&app);
+                self.ui.send(CoreMsg::Bar(bar_waiting(self.name(), &text)));
+                Err(StepOutcome::Waiting(text))
+            }
             // Never the focused window instead: that would type into the wrong app.
             Where::Opened(app) => self.opened_window(&app).await,
         };
@@ -2695,13 +2952,34 @@ impl Turn {
             self.shared
                 .set_line(&line, StepStatus::Active, Some(spec.text.clone()), None);
         }
-        if !leased {
-            let out = StepOutcome::Cancelled;
-            self.shared.set_line(&line, StepStatus::Failed, None, None);
-            self.ui.set_line(None);
-            self.shared
-                .push_outcome(self.task.as_deref(), &spec.text, &out);
-            return (out, None);
+        match leased {
+            Leased::Yes => {}
+            Leased::Cancelled => {
+                let out = StepOutcome::Cancelled;
+                self.shared.set_line(&line, StepStatus::Failed, None, None);
+                self.ui.set_line(None);
+                self.shared
+                    .push_outcome(self.task.as_deref(), &spec.text, &out);
+                return (out, None);
+            }
+            // Waiting would never end: this step ends stuck and its windows go back, so the
+            // agent it waited on goes on.
+            Leased::Blocked(holder) => {
+                self.shared.agents.release_all(self.name());
+                let text = copy::blocked_by(&holder);
+                self.ui.send(CoreMsg::Bar(bar_waiting(self.name(), &text)));
+                let out = StepOutcome::Blocked(text.clone());
+                self.shared.set_line(
+                    &line,
+                    StepStatus::Failed,
+                    Some(text),
+                    Some(AgentState::Waiting),
+                );
+                self.ui.set_line(None);
+                self.shared
+                    .push_outcome(self.task.as_deref(), &spec.text, &out);
+                return (out, None);
+            }
         }
         let intent = Intent {
             utterance: self.utterance,
@@ -2812,11 +3090,11 @@ impl Turn {
                 gated: false,
                 task: self.task.clone(),
                 cant_tell: Mutex::new(None),
+                seat: seat_id,
             };
             let (windows, quick) = (windows.to_vec(), quick.cloned());
             others.push(tokio::spawn(async move {
                 let end = agent.run_tasks(tasks, &windows, quick.as_ref()).await;
-                agent.shared.agents.release_all(agent.name());
                 agent.shared.agents.unregister(seat_id);
                 end
             }));
@@ -2828,6 +3106,10 @@ impl Turn {
             }
         }
         *lock(&self.shared.group) = None;
+        *lock(&self.shared.last_apps) = names
+            .iter()
+            .map(|n| (n.clone(), self.shared.agent_app(n)))
+            .collect();
         // A stop-all: "Stopped" stays up.
         if ends.iter().all(|e| e.stopped) {
             return;
@@ -2878,6 +3160,9 @@ impl Turn {
                 break;
             }
         }
+        // Its share is done: its windows are free for the agents still working.
+        self.shared.agents.release_all(self.name());
+        self.shared.agents.finished(self.seat);
         self.finish(last.as_ref());
         let stopped = self.cancel().is_cancelled();
         self.ui.end(stopped, self.cfg.mark_ttl_ms);
@@ -2899,16 +3184,25 @@ impl Turn {
         }
     }
 
-    /// The app refused input in the background (`borrow` is on the bar). Waits for the user's
-    /// yes (said, typed, or Resume tapped), then runs the step once more with foreground
-    /// delivery allowed for this agent's session alone, and gives the screen back whatever
-    /// happens, a Stop included. Never without a yes: a new request, Skip or Stop is a no, and
-    /// nothing times out into a yes. `None` when declined.
+    /// The app refused input in the background. Once the agent is not paused, asks to borrow
+    /// the screen (a bar with Resume) and waits for the user's yes (said, typed, or Resume
+    /// tapped on that ask), then runs the step once more with foreground delivery allowed for
+    /// this agent's session alone, and gives the screen back whatever happens, a Stop
+    /// included. Never without a yes to an ask that was shown: a new request, Skip or Stop is a
+    /// no, nothing times out into a yes, and nothing sent before the ask answers it. `None`
+    /// when declined.
     async fn borrow(&self, win: &WindowInfo, intent: &Intent) -> Option<Stepped> {
         let name = self.name().to_string();
+        // A pause first: the ask goes up only once the user has let the agent go on.
+        if !self.checkpoint().await {
+            return None;
+        }
         let yes = {
             let mut inbox = self.ctx.inbox.lock().await;
-            // Listed when the ask went up (`AgentUi`); listed here in case it was not shown.
+            // A second yes to an earlier ask never approves this one.
+            while inbox.try_recv().is_ok() {}
+            let ask = copy::borrow(&win.app_name);
+            self.ui.send(CoreMsg::Bar(bar_paused(&name, &ask)));
             {
                 let mut borrowing = lock(&self.shared.borrowing);
                 if !borrowing.contains(&name) {
@@ -2920,18 +3214,21 @@ impl Turn {
                     biased;
                     () = self.cancel().cancelled() => break false,
                     input = inbox.recv() => match input {
-                        Some(AgentInput::Yes | AgentInput::Resume) => break true,
+                        Some(AgentInput::Yes) => break true,
                         Some(AgentInput::Skip) | None => break false,
                         Some(_) => {}
                     },
                 }
             };
             lock(&self.shared.borrowing).retain(|n| *n != name);
+            self.ui.answered();
             yes
         };
         if !yes || self.cancel().is_cancelled() {
             return None;
         }
+        // One lend at a time: another agent's foreground step ends first.
+        let _turn = self.shared.agents.lend(self.cancel()).await?;
         let driver = self.shared.driver.clone();
         let session = self.ctx.session.clone();
         if let Err(e) = driver.set_foreground_allowed(&session, true).await {
@@ -2942,8 +3239,14 @@ impl Turn {
             session,
             armed: true,
         };
-        let stepped = run_step_detailed(&self.ctx, win, intent).await;
+        let mut stepped = run_step_detailed(&self.ctx, win, intent).await;
         lent.give_back().await;
+        // Refused in front too: said plainly, and never asked again unasked.
+        if matches!(stepped.out, StepOutcome::NeedsForeground(_)) {
+            let text = copy::still_refused(&win.app_name);
+            self.ui.send(CoreMsg::Bar(bar_waiting(&name, &text)));
+            stepped.out = StepOutcome::Failed(text);
+        }
         Some(stepped)
     }
 
@@ -3594,6 +3897,8 @@ enum Where {
     Win(WindowInfo),
     /// The app an earlier step opened has no window yet: wait for one.
     Opened(OpenedApp),
+    /// A named app is running but has no window on screen: never the focused one instead.
+    NoWindow(String),
     /// No window fits.
     Nowhere,
 }
@@ -3628,7 +3933,7 @@ fn target_window(
             None => {
                 return match context_app.filter(|c| c.is_named(&app)) {
                     Some(c) => Where::Opened(c.clone()),
-                    None => Where::Nowhere,
+                    None => Where::NoWindow(app),
                 };
             }
         }
@@ -3731,18 +4036,6 @@ fn first_command(text: &str) -> Option<String> {
                 .next()
                 .map_or(s.text, |t| t.text)
         })
-}
-
-/// Lower case, no punctuation, single spaces.
-fn words(text: &str) -> String {
-    text.split_whitespace()
-        .map(|w| {
-            w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'')
-                .to_lowercase()
-        })
-        .filter(|w| !w.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 fn is_stop(text: &str) -> bool {

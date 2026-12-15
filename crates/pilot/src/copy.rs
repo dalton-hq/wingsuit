@@ -141,6 +141,11 @@ pub fn waiting_for(holder: &str) -> String {
     format!("Waiting for {holder}")
 }
 
+/// A step that would wait on an agent that waits on it: "Blocked by agent B, so I stopped."
+pub fn blocked_by(holder: &str) -> String {
+    format!("Blocked by agent {holder}, so I stopped.")
+}
+
 /// "undo that" after several agents worked, with none of them named: "Undo which one, A or B?".
 pub fn undo_which(agents: &[String]) -> String {
     let list = match agents {
@@ -153,6 +158,8 @@ pub fn undo_which(agents: &[String]) -> String {
 
 /// What an agent waiting for the user is doing, on the bar and its cursor.
 pub const WAITING_FOR_YOU: &str = "waiting for you";
+/// A paused agent in the agents' summary: "B paused".
+pub const PAUSED: &str = "paused";
 
 /// A ghost cursor's tag while its agent waits for the user.
 pub fn cursor_waiting(agent: &str) -> String {
@@ -198,6 +205,11 @@ pub fn cant_look(app: &str) -> String {
     format!("I can't look at {app}. It's on your Never look at list.")
 }
 
+/// A named app is running but has no window on screen: "I can't find a Numbers window."
+pub fn no_window(app: &str) -> String {
+    format!("I can't find a {app} window.")
+}
+
 /// A teach step's note when the Plan role gave none: "Click Export".
 pub fn teach_click(label: &str) -> String {
     format!("Click {label}")
@@ -237,6 +249,11 @@ const BORROW_TAIL: &str = " needs the screen for a moment. Say yes or tap Resume
 
 pub fn borrow(app: &str) -> String {
     format!("{app}{BORROW_TAIL}")
+}
+
+/// The app refused the borrowed retry too: "Mail didn't take it, even in front."
+pub fn still_refused(app: &str) -> String {
+    format!("{app} didn't take it, even in front.")
 }
 
 /// `text` is a [`borrow`] ask.

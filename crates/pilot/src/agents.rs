@@ -4,7 +4,8 @@
 //! - [`assign`] splits a request's tasks into one group per app, in the order said. Groups past
 //!   `max_agents` queue on the last agent.
 //! - [`AgentManager`] is what the controller and the running agents share: who is live, the
-//!   window leases (an agent waits for a window another one holds), Stop for one agent or all,
+//!   window leases (an agent waits for a window another one holds, never in a cycle, and gives
+//!   its windows back as soon as its own share ends or it is stopped), Stop for one agent or all,
 //!   and pauses (a barge-in pauses every agent; the user's hand in a leased window pauses its
 //!   holder only).
 
@@ -23,6 +24,7 @@ use crate::gate::PauseGate;
 use crate::lease::LeaseTable;
 use crate::plan::TaskSpec;
 use crate::rollback::UndoLog;
+use crate::text::words;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -34,6 +36,9 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// is the running app its hint names (else the hint itself, for an app not running yet), else a
 /// running app its words name, else the app of the task before it, else the focused app. Groups
 /// past `max_agents` (at least 1) all go to the last agent, in order.
+///
+/// A task grouped by the app of the task before it carries that app as its `app_hint`, so it
+/// runs in that app's window like a task that named it, never in the focused window.
 pub fn assign(
     tasks: Vec<TaskSpec>,
     windows: &[WindowInfo],
@@ -47,16 +52,27 @@ pub fn assign(
         .unwrap_or_default();
     let mut apps: Vec<String> = Vec::new();
     let mut groups: Vec<(String, Vec<TaskSpec>)> = Vec::new();
+    // The previous task's app, as named.
     let mut prev: Option<String> = None;
-    for task in tasks {
-        let app = app_of(&task, windows)
-            .or_else(|| prev.clone())
-            .unwrap_or_else(|| focused.clone());
-        prev = Some(app.clone());
-        let i = match apps.iter().position(|a| *a == app) {
+    for mut task in tasks {
+        let app = match app_of(&task, windows) {
+            Some(app) => app,
+            None => match prev.clone() {
+                Some(app) => {
+                    task.app_hint = Some(app.clone());
+                    app
+                }
+                None => focused.clone(),
+            },
+        };
+        let key = app.to_lowercase();
+        if !app.is_empty() {
+            prev = Some(app);
+        }
+        let i = match apps.iter().position(|a| *a == key) {
             Some(i) => i,
             None => {
-                apps.push(app);
+                apps.push(key);
                 apps.len() - 1
             }
         };
@@ -69,11 +85,10 @@ pub fn assign(
     groups
 }
 
-/// The app a task names, lower case: through its hint, or a running app named in its words.
+/// The app a task names, as named: through its hint, or a running app named in its words.
 fn app_of(task: &TaskSpec, windows: &[WindowInfo]) -> Option<String> {
     if let Some(hint) = task.app_hint.as_deref().filter(|h| !h.trim().is_empty()) {
-        let app = named_app(windows, hint).unwrap_or_else(|| hint.trim().to_string());
-        return Some(app.to_lowercase());
+        return Some(named_app(windows, hint).unwrap_or_else(|| hint.trim().to_string()));
     }
     let said = format!(" {} ", words(&task.text));
     windows
@@ -81,7 +96,7 @@ fn app_of(task: &TaskSpec, windows: &[WindowInfo]) -> Option<String> {
         .filter(|w| w.on_screen && !w.app_name.is_empty())
         .map(|w| &w.app_name)
         .find(|app| said.contains(&format!(" {} ", words(app))))
-        .map(|app| app.to_lowercase())
+        .cloned()
 }
 
 /// The running app `hint` names, if any. An empty name leads the list, so an app only wins
@@ -97,19 +112,47 @@ pub(crate) fn named_app(windows: &[WindowInfo], hint: &str) -> Option<String> {
     (!best.is_empty()).then_some(best)
 }
 
-/// Lower case, no punctuation, single spaces.
-fn words(text: &str) -> String {
-    text.split_whitespace()
-        .map(|w| {
-            w.trim_matches(|c: char| !c.is_alphanumeric())
-                .to_lowercase()
-        })
-        .filter(|w| !w.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
+// ---------------------------------------------------------------- the manager
+
+/// Whether `from` waits, directly or through other waiting agents, on a window `on` holds.
+/// The graph has at most one edge per agent, so the walk ends within `waits.len()` steps.
+fn waits_on(waits: &HashMap<String, WindowRef>, leases: &LeaseTable, from: &str, on: &str) -> bool {
+    let mut cur = from.to_string();
+    for _ in 0..=waits.len() {
+        if cur == on {
+            return true;
+        }
+        let Some(next) = waits.get(&cur).and_then(|w| leases.holder(*w)) else {
+            return false;
+        };
+        cur = next;
+    }
+    false
 }
 
-// ---------------------------------------------------------------- the manager
+/// An agent's entry in the wait-for graph, removed however its wait ends.
+struct Waiting<'a> {
+    waits: &'a Mutex<HashMap<String, WindowRef>>,
+    agent: &'a str,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        lock(self.waits).remove(self.agent);
+    }
+}
+
+/// How [`AgentManager::acquire`] ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Leased {
+    /// The window is this agent's.
+    Yes,
+    /// Stopped or cancelled while it waited.
+    Cancelled,
+    /// The holder (named) waits, directly or through others, on a window this agent holds:
+    /// waiting would never end, so it does not wait.
+    Blocked(String),
+}
 
 /// What a registered agent context gets: its pause gate, its countdown and its undo log.
 pub struct Registration {
@@ -130,6 +173,8 @@ struct Live {
     countdown: Arc<Countdown>,
     /// Paused by the user's hand in its window, not by a barge-in.
     held: bool,
+    /// Cancelled once this context's work is over.
+    done: CancellationToken,
 }
 
 struct Inner {
@@ -145,8 +190,13 @@ struct Inner {
 pub struct AgentManager {
     max_agents: AtomicUsize,
     leases: Arc<Mutex<LeaseTable>>,
+    /// Who waits for which window: the wait-for graph a new wait is checked against. Locked
+    /// before `leases` whenever both are.
+    waits: Mutex<HashMap<String, WindowRef>>,
     /// Woken whenever a lease is given back.
     released: Notify,
+    /// Held while an agent has the screen lent: one foreground lend at a time.
+    lend: tokio::sync::Mutex<()>,
     inner: Mutex<Inner>,
 }
 
@@ -155,7 +205,9 @@ impl AgentManager {
         Self {
             max_agents: AtomicUsize::new(max_agents.max(1)),
             leases: Arc::default(),
+            waits: Mutex::new(HashMap::new()),
             released: Notify::new(),
+            lend: tokio::sync::Mutex::new(()),
             inner: Mutex::new(Inner {
                 root,
                 live: Vec::new(),
@@ -225,6 +277,7 @@ impl AgentManager {
             inbox,
             countdown: countdown.clone(),
             held: false,
+            done: CancellationToken::new(),
         });
         Registration {
             id,
@@ -235,7 +288,16 @@ impl AgentManager {
     }
 
     pub fn unregister(&self, id: u64) {
+        self.finished(id);
         lock(&self.inner).live.retain(|l| l.id != id);
+    }
+
+    /// Context `id`'s work is over, though it stays registered (a turn whose other agents
+    /// still work).
+    pub fn finished(&self, id: u64) {
+        for l in lock(&self.inner).live.iter().filter(|l| l.id == id) {
+            l.done.cancel();
+        }
     }
 
     /// The names of the agents with a live context, in the order they first registered.
@@ -268,11 +330,16 @@ impl AgentManager {
         }
     }
 
-    /// Stops agent `name` only: every context of it.
-    pub fn stop(&self, name: &str) {
-        for l in lock(&self.inner).live.iter().filter(|l| l.name == name) {
+    /// Stops agent `name` only: every context of it. Returns tokens cancelled once each of
+    /// those contexts' work is over.
+    pub fn stop(&self, name: &str) -> Vec<CancellationToken> {
+        let inner = lock(&self.inner);
+        let mut done = Vec::new();
+        for l in inner.live.iter().filter(|l| l.name == name) {
             l.cancel.cancel();
+            done.push(l.done.clone());
         }
+        done
     }
 
     /// Stops every agent: the root is cancelled and replaced, and every pause is lifted (a
@@ -345,6 +412,14 @@ impl AgentManager {
         was
     }
 
+    /// Agent `name` waits at its gate: held by the user's hand, or paused by a barge-in.
+    pub fn is_paused(&self, name: &str) -> bool {
+        lock(&self.inner)
+            .live
+            .iter()
+            .any(|l| l.name == name && !l.cancel.is_cancelled() && (l.held || l.gate.is_paused()))
+    }
+
     pub fn is_held(&self, name: &str) -> bool {
         lock(&self.inner)
             .live
@@ -358,11 +433,12 @@ impl AgentManager {
         inner.all_paused || inner.live.iter().any(|l| l.gate.is_paused())
     }
 
-    /// Cancels agent `name`'s running countdown, if it has one. True when one was running.
-    pub fn touch(&self, name: &str) -> bool {
+    /// The user touched `win`: cancels agent `name`'s countdown running in that window, if
+    /// it has one. True when one was.
+    pub fn touch(&self, name: &str, win: WindowRef) -> bool {
         let mut hit = false;
         for l in lock(&self.inner).live.iter().filter(|l| l.name == name) {
-            hit |= l.countdown.touch();
+            hit |= l.countdown.touch(win);
         }
         hit
     }
@@ -373,15 +449,20 @@ impl AgentManager {
     }
 
     /// Takes the lease on `win` for `agent`, waiting while another agent holds it. `waiting`
-    /// hears the holder's name each time a new one makes `agent` wait. False when `cancel`
-    /// fires first.
+    /// hears the holder's name each time a new one makes `agent` wait. Never waits in a cycle:
+    /// when the holder waits, directly or through others, on a window `agent` holds, it returns
+    /// [`Leased::Blocked`] at once. A stop or cancel of `cancel` ends the wait at once.
     pub async fn acquire(
         &self,
         agent: &str,
         win: WindowRef,
         cancel: &CancellationToken,
         mut waiting: impl FnMut(&str),
-    ) -> bool {
+    ) -> Leased {
+        let _wait = Waiting {
+            waits: &self.waits,
+            agent,
+        };
         let mut last: Option<String> = None;
         loop {
             let released = self.released.notified();
@@ -389,23 +470,46 @@ impl AgentManager {
             // Registered before the table is read, so a release in between is not lost.
             released.as_mut().enable();
             if cancel.is_cancelled() {
-                return false;
+                return Leased::Cancelled;
             }
-            let taken = lock(&self.leases).acquire(agent, win);
-            match taken {
-                Ok(()) => return true,
-                Err(holder) => {
-                    if last.as_deref() != Some(holder.as_str()) {
-                        waiting(&holder);
-                        last = Some(holder);
+            let holder = {
+                // One lock over the check and the new wait: two agents can never both find no
+                // cycle and then wait on each other.
+                let mut waits = lock(&self.waits);
+                let mut leases = lock(&self.leases);
+                match leases.acquire(agent, win) {
+                    Ok(()) => return Leased::Yes,
+                    Err(holder) => {
+                        if waits_on(&waits, &leases, &holder, agent) {
+                            return Leased::Blocked(holder);
+                        }
+                        waits.insert(agent.to_string(), win);
+                        holder
                     }
                 }
+            };
+            if last.as_deref() != Some(holder.as_str()) {
+                waiting(&holder);
+                last = Some(holder);
             }
             tokio::select! {
                 biased;
-                () = cancel.cancelled() => return false,
+                () = cancel.cancelled() => return Leased::Cancelled,
                 () = &mut released => {}
             }
+        }
+    }
+
+    /// The screen's turn: one agent at a time may have it lent. Waits for the agent before it
+    /// to give it back; `None` when `cancel` fires first.
+    pub async fn lend(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => None,
+            turn = self.lend.lock() => Some(turn),
         }
     }
 
