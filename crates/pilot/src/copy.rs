@@ -251,6 +251,12 @@ pub fn borrow(app: &str) -> String {
     format!("{app}{BORROW_TAIL}")
 }
 
+/// A borrow with nobody to say yes (headless, or the shell left): "Open Wingsuit to let Mail use
+/// the screen."
+pub fn borrow_headless(app: &str) -> String {
+    format!("Open Wingsuit to let {app} use the screen.")
+}
+
 /// The app refused the borrowed retry too: "Mail didn't take it, even in front."
 pub fn still_refused(app: &str) -> String {
     format!("{app} didn't take it, even in front.")

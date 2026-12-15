@@ -64,7 +64,7 @@ use crate::skills::{
 use crate::spans::{Span, SpanLabel, segment};
 use crate::status::{AgentStatus, PilotStatus, TASK_HISTORY, TaskRecord};
 use crate::step::{
-    Intent, MODELS_UP, StepOutcome, Stepped, glide_ms, replay_step, run_step_detailed,
+    self, Intent, MODELS_UP, StepOutcome, Stepped, glide_ms, replay_step, run_step_detailed,
 };
 use crate::teach::{self, TeachOutcome};
 use crate::text::words;
@@ -3190,14 +3190,32 @@ impl Turn {
     /// this agent's session alone, and gives the screen back whatever happens, a Stop
     /// included. Never without a yes to an ask that was shown: a new request, Skip or Stop is a
     /// no, nothing times out into a yes, and nothing sent before the ask answers it. `None`
-    /// when declined.
+    /// when declined. With nobody to say yes (headless, or the shell gone before or during the
+    /// ask) it never waits: the step is blocked on the user and the screen is never lent.
     async fn borrow(&self, win: &WindowInfo, intent: &Intent) -> Option<Stepped> {
         let name = self.name().to_string();
+        if self.cfg.headless || !self.shared.shell_attached() {
+            return Some(self.nobody_to_lend(&win.app_name));
+        }
         // A pause first: the ask goes up only once the user has let the agent go on.
         if !self.checkpoint().await {
             return None;
         }
-        let yes = {
+        // Only a shell that leaves from now on ends the ask; one that left during the pause is
+        // caught here, since no change would ever come for it.
+        let mut shell = self.ctx.shell.clone();
+        if let Some(rx) = shell.as_mut() {
+            rx.mark_unchanged();
+        }
+        if !self.shared.shell_attached() {
+            return Some(self.nobody_to_lend(&win.app_name));
+        }
+        enum Reply {
+            Yes,
+            No,
+            Detached,
+        }
+        let reply = {
             let mut inbox = self.ctx.inbox.lock().await;
             // A second yes to an earlier ask never approves this one.
             while inbox.try_recv().is_ok() {}
@@ -3209,23 +3227,28 @@ impl Turn {
                     borrowing.push(name.clone());
                 }
             }
-            let yes = loop {
+            let reply = loop {
+                // A detach first: when it also stops an agent's task, the outcome still says
+                // the user was needed.
                 tokio::select! {
                     biased;
-                    () = self.cancel().cancelled() => break false,
+                    () = step::detached(&mut shell) => break Reply::Detached,
+                    () = self.cancel().cancelled() => break Reply::No,
                     input = inbox.recv() => match input {
-                        Some(AgentInput::Yes) => break true,
-                        Some(AgentInput::Skip) | None => break false,
+                        Some(AgentInput::Yes) => break Reply::Yes,
+                        Some(AgentInput::Skip) | None => break Reply::No,
                         Some(_) => {}
                     },
                 }
             };
             lock(&self.shared.borrowing).retain(|n| *n != name);
             self.ui.answered();
-            yes
+            reply
         };
-        if !yes || self.cancel().is_cancelled() {
-            return None;
+        match reply {
+            Reply::Yes if !self.cancel().is_cancelled() => {}
+            Reply::Detached => return Some(self.nobody_to_lend(&win.app_name)),
+            _ => return None,
         }
         // One lend at a time: another agent's foreground step ends first.
         let _turn = self.shared.agents.lend(self.cancel()).await?;
@@ -3248,6 +3271,14 @@ impl Turn {
             stepped.out = StepOutcome::Failed(text);
         }
         Some(stepped)
+    }
+
+    /// A borrow nobody can say yes to: the bar says what the user would have to do, and the
+    /// step is blocked on them.
+    fn nobody_to_lend(&self, app: &str) -> Stepped {
+        let text = copy::borrow_headless(app);
+        self.ui.send(CoreMsg::Bar(bar_waiting(self.name(), &text)));
+        Stepped::from(StepOutcome::Blocked(text))
     }
 
     /// After typing the user's words: a note under the field, and the words kept for edits.

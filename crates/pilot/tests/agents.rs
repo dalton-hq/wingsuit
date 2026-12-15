@@ -1628,3 +1628,78 @@ async fn cancel_task_updates_every_card_of_it() {
         ]
     );
 }
+
+// ------------------------------------------------- borrow with nobody to ask
+
+/// The outcome of the last step, whoever ran it.
+fn last_outcome(p: &P) -> Option<StepOutcome> {
+    status(p).outcomes.last().map(|(_, o)| o.clone())
+}
+
+/// Pilot re-review Important 3: headless (`wingsuit mcp` or `wingsuit do` without the app),
+/// nobody can say yes, so the borrow never waits: the step is blocked on the user, and the
+/// screen is never lent.
+#[tokio::test(start_paused = true)]
+async fn a_headless_borrow_returns_at_once() {
+    let fake = driver();
+    fake.needs_foreground("click");
+    let p = harness_cfg(
+        fake,
+        PilotConfig {
+            headless: true,
+            ..fast()
+        },
+    );
+    type_in(&p, "click flag").await;
+    tokio::time::timeout(Duration::from_secs(1), idle(&p))
+        .await
+        .expect("never waits for a yes nobody can give");
+    assert!(foreground_calls(&p.fake).is_empty(), "never lent");
+    let text = copy::borrow_headless("Mail");
+    assert_eq!(last_outcome(&p), Some(StepOutcome::Blocked(text.clone())));
+    assert!(
+        !bars_of(&p).iter().any(|b| b.text == copy::borrow("Mail")),
+        "no ask nobody can see"
+    );
+    assert_eq!(bars_of(&p).last().map(|b| b.text.clone()), Some(text));
+}
+
+/// The shell leaves while the borrow ask is up: the ask ends at once, as a no.
+#[tokio::test(start_paused = true)]
+async fn a_detach_during_the_borrow_ask_ends_it() {
+    let fake = driver();
+    fake.needs_foreground("click");
+    let p = harness_cfg(fake, fast());
+    type_in(&p, "click flag").await;
+    let ask = copy::borrow("Mail");
+    until(|| bars_of(&p).iter().any(|b| b.text == ask)).await;
+    send(&p, PilotEvent::Shell { attached: false }).await;
+    tokio::time::timeout(Duration::from_secs(1), idle(&p))
+        .await
+        .expect("the ask ended");
+    assert!(foreground_calls(&p.fake).is_empty(), "never lent");
+    assert_eq!(
+        last_outcome(&p),
+        Some(StepOutcome::Blocked(copy::borrow_headless("Mail")))
+    );
+}
+
+/// The shell left before the background try was refused: the ask is never shown, and
+/// nothing waits for a change that already happened.
+#[tokio::test(start_paused = true)]
+async fn a_borrow_after_the_shell_left_returns_at_once() {
+    let fake = driver();
+    fake.needs_foreground("click");
+    let p = harness_cfg(fake, fast());
+    send(&p, PilotEvent::Shell { attached: false }).await;
+    type_in(&p, "click flag").await;
+    tokio::time::timeout(Duration::from_secs(1), idle(&p))
+        .await
+        .expect("never waits for a yes nobody can give");
+    assert!(foreground_calls(&p.fake).is_empty(), "never lent");
+    assert_eq!(
+        last_outcome(&p),
+        Some(StepOutcome::Blocked(copy::borrow_headless("Mail")))
+    );
+    assert!(!bars_of(&p).iter().any(|b| b.text == copy::borrow("Mail")));
+}

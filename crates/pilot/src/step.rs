@@ -1544,7 +1544,7 @@ fn nobody_to_ask(ctx: &AgentCtx) -> StepOutcome {
 }
 
 /// Returns when the shell, attached until now, leaves. Never without a shell to watch.
-async fn detached(shell: &mut Option<tokio::sync::watch::Receiver<bool>>) {
+pub(crate) async fn detached(shell: &mut Option<tokio::sync::watch::Receiver<bool>>) {
     if let Some(rx) = shell {
         while rx.changed().await.is_ok() {
             if !*rx.borrow_and_update() {
