@@ -538,10 +538,7 @@ async fn a_failed_restore_after_words_went_in_is_not_retried() {
             gap: Duration::from_millis(50),
             end: Err(LlmError::Http("overloaded".into())),
         };
-        let cloud = Arc::new(DeltaLlm::new(vec![
-            failing,
-            script(&["Sounds", " good"]),
-        ]));
+        let cloud = Arc::new(DeltaLlm::new(vec![failing, script(&["Sounds", " good"])]));
         let s = harness(llm_router(
             cloud.clone(),
             Arc::new(DeltaLlm::default()),
@@ -570,7 +567,11 @@ async fn a_failed_restore_after_words_went_in_is_not_retried() {
         );
         let bar = bars(&s.ui).last().cloned().unwrap();
         assert_eq!(bar.text, copy::COMPOSE_PARTIAL, "{shape:?}");
-        assert_eq!(s.ctx.undo.lock().await.len(), 1, "{shape:?}: logged for undo");
+        assert_eq!(
+            s.ctx.undo.lock().await.len(),
+            1,
+            "{shape:?}: logged for undo"
+        );
     }
 }
 

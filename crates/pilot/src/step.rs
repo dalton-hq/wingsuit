@@ -2341,9 +2341,12 @@ fn forced_target(seen: &Seen, intent: &Intent, f: &Forced) -> Option<Target> {
                 .map_or(0, |c| c.n);
             Some(Target::element(n, snap.info.win, el))
         }
-        Aim::Point(x, y, under) => {
-            Some(Target::point(*x, *y, under.as_deref(), intent.for_models().trim()))
-        }
+        Aim::Point(x, y, under) => Some(Target::point(
+            *x,
+            *y,
+            under.as_deref(),
+            intent.for_models().trim(),
+        )),
     }
 }
 

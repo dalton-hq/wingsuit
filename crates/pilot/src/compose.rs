@@ -86,9 +86,7 @@ pub fn is_compose(command: &str) -> bool {
         .collect();
     let plain = format!(" {} ", articles.join(" "));
     let contains = |phrase: &&str| plain.contains(&format!(" {phrase} "));
-    let write_x_a = articles
-        .windows(3)
-        .any(|w| w[0] == "write" && w[2] == "a");
+    let write_x_a = articles.windows(3).any(|w| w[0] == "write" && w[2] == "a");
     (PHRASES.iter().any(contains) || write_x_a) && !QUOTE_MARKERS.iter().any(has)
 }
 

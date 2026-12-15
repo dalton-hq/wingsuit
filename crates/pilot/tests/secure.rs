@@ -200,7 +200,10 @@ async fn a_lone_dictated_password_never_reaches_a_trace() {
     );
     let out = within(run_step(&s.ctx, &login().info, &type_into(SECRET, SECRET))).await;
     assert!(matches!(out, StepOutcome::Done { .. }), "{out:?}");
-    assert_eq!(typed(&s.fake), vec![("m:6".to_string(), SECRET.to_string())]);
+    assert_eq!(
+        typed(&s.fake),
+        vec![("m:6".to_string(), SECRET.to_string())]
+    );
     let spans = s.sink.spans();
     assert!(!spans.is_empty(), "the step was traced");
     for span in spans {
@@ -417,7 +420,11 @@ async fn a_lone_dictation_is_picked_without_its_words() {
         None,
     );
     within(run_step(&s.ctx, &login().info, &type_into(SECRET, SECRET))).await;
-    assert_eq!(cloud.requests().len(), 1, "the unsure pick asked the Plan role");
+    assert_eq!(
+        cloud.requests().len(),
+        1,
+        "the unsure pick asked the Plan role"
+    );
     assert!(!sent(&cloud).contains(SECRET), "{}", sent(&cloud));
     assert!(!sent(&local).contains(SECRET), "{}", sent(&local));
     let picker = format!("{:?}", s.decider.requests());
@@ -442,8 +449,7 @@ async fn a_lone_dictation_never_reaches_deep_think() {
         picker(&[rule("Body", "Body", "type")]),
         cfg,
     );
-    Arc::get_mut(&mut s.ctx).unwrap().llm =
-        Some(llm_router(cloud.clone(), local.clone(), true));
+    Arc::get_mut(&mut s.ctx).unwrap().llm = Some(llm_router(cloud.clone(), local.clone(), true));
     within(run_step(&s.ctx, &mail_win(), &type_into(SECRET, SECRET))).await;
     assert!(!cloud.requests().is_empty(), "deep think was asked");
     assert!(!sent(&cloud).contains(SECRET), "{}", sent(&cloud));

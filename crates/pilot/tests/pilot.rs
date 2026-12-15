@@ -740,7 +740,11 @@ async fn edit_applies_to_last_dictation() {
         ]
     );
     // An edit asks no model, and the dictation's own pick never had its words.
-    assert_eq!(picks_asked(&h), vec![DICTATION_ONLY], "an edit asks no model");
+    assert_eq!(
+        picks_asked(&h),
+        vec![DICTATION_ONLY],
+        "an edit asks no model"
+    );
 }
 
 #[tokio::test(start_paused = true)]
