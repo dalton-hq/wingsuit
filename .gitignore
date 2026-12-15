@@ -1,0 +1,9 @@
+/target/
+/build/
+*.xcuserstate
+.DS_Store
+/shell/build/
+/evals/audio/generated/
+/evals/audio/real/
+config.local.toml
+.env
