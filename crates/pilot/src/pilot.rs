@@ -140,9 +140,18 @@ pub struct PilotHandle {
     pub tx: mpsc::Sender<PilotEvent>,
     pub status: watch::Receiver<PilotStatus>,
     pub join: JoinHandle<()>,
+    agents: Arc<AgentManager>,
 }
 
 impl PilotHandle {
+    /// The agent manager the pilot's agents share (who is live, window leases, pauses). For
+    /// tests that need a window held, or waited for, outside a request; nothing else should
+    /// take leases behind the pilot's back.
+    #[doc(hidden)]
+    pub fn agents(&self) -> &Arc<AgentManager> {
+        &self.agents
+    }
+
     /// Waits until every event sent so far has been taken and `busy` is false. False when
     /// `timeout` passes first.
     pub async fn idle(&self, timeout: Duration) -> bool {
@@ -192,7 +201,7 @@ impl Pilot {
             router,
             ui,
             tracer,
-            agents: AgentManager::new(cfg.max_agents, CancellationToken::new()),
+            agents: Arc::new(AgentManager::new(cfg.max_agents, CancellationToken::new())),
             ids: Arc::new(MarkIds::default()),
             status: status_tx,
             board: Mutex::new(Board::default()),
@@ -212,6 +221,7 @@ impl Pilot {
             ocr,
             lesson: Mutex::new(None),
         });
+        let agents = shared.agents.clone();
         let (internal_tx, internal_rx) = mpsc::unbounded_channel();
         let controller = Controller {
             shared,
@@ -231,7 +241,12 @@ impl Pilot {
             busy: false,
         };
         let join = tokio::spawn(controller.run());
-        PilotHandle { tx, status, join }
+        PilotHandle {
+            tx,
+            status,
+            join,
+            agents,
+        }
     }
 }
 
@@ -305,7 +320,7 @@ struct Shared {
     ui: Arc<dyn UiOut>,
     tracer: Tracer,
     /// Who is working: sessions, tokens, pause gates, inboxes, undo logs and window leases.
-    agents: AgentManager,
+    agents: Arc<AgentManager>,
     ids: Arc<MarkIds>,
     status: watch::Sender<PilotStatus>,
     board: Mutex<Board>,
@@ -2999,8 +3014,10 @@ impl Turn {
                     .push_outcome(self.task.as_deref(), &spec.text, &out);
                 return (out, None);
             }
-            // Waiting would never end: this step ends stuck and its windows go back, so the
-            // agent it waited on goes on.
+            // Waiting would never end: its windows go back at once, so the agent it waited on
+            // goes on, and the step ends Blocked (not Stuck). Blocked stops this agent's
+            // remaining tasks, which is the safer end: the windows they would work in were just
+            // given away.
             Leased::Blocked(holder) => {
                 self.shared.agents.release_all(self.name());
                 let text = copy::blocked_by(&holder);

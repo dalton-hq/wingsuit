@@ -932,50 +932,107 @@ async fn an_agent_task_across_apps_runs_on_two_agents_and_cancels_as_one() {
 
 // ---------------------------------------------------------------- review 38: leases
 
-/// Critical 1, the review's probe: B's last step lands in a window A used. A gives its windows
-/// back when its own share is done, so B goes on and the request ends.
+/// Critical 1, the review's probe, and re-review N2: a later agent that needs a window A used
+/// is not deadlocked. Agents are grouped by app, so no agent of the request steps into A's
+/// window any more; the later agent here is one the test runs, waiting for Mail while A works
+/// there. A gives Mail back when its own share ends, while B (held by the user's hand) keeps the
+/// request open: the waiter gets Mail then, not when the whole request ends.
 #[tokio::test(start_paused = true)]
 async fn a_later_agent_in_a_window_a_used_is_not_deadlocked() {
-    let p = harness();
+    let p = slow_decide();
+    let m = p.pilot.agents().clone();
+    type_in(&p, TWO_APPS).await;
+    until(|| m.holder(MAIL).as_deref() == Some("A")).await;
+    activity(&p, NUMBERS, ActivityKind::MouseDown).await;
+    until(|| agent_state(&p, "B") == Some(AgentState::Paused)).await;
+    let waits = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let (m2, w2) = (m.clone(), waits.clone());
+    let c = tokio::spawn(async move {
+        m2.acquire("C", MAIL, &CancellationToken::new(), move |holder| {
+            w2.lock().unwrap().push(holder.to_string())
+        })
+        .await
+    });
+    tokio::time::sleep(ms(1)).await;
+    assert!(!c.is_finished(), "C waits for A");
+    assert_eq!(waits.lock().unwrap().clone(), vec!["A".to_string()]);
+    until(|| agent_state(&p, "A") == Some(AgentState::Done)).await;
+    // A's share is over and B still holds the request open: C has Mail.
+    tokio::time::timeout(ms(10), c)
+        .await
+        .expect("C got Mail when A's share ended")
+        .unwrap();
+    assert_eq!(m.holder(MAIL).as_deref(), Some("C"));
+    assert_eq!(agent_state(&p, "B"), Some(AgentState::Paused));
+    m.release_all("C");
+    send(&p, PilotEvent::Resume { agent: "B".into() }).await;
+    idle(&p).await;
+    let mut got = clicked_labels(&p);
+    got.sort();
+    assert_eq!(got, vec!["Reply", "Update totals"]);
+}
+
+/// Re-review N2 and N3: the pilot-level end of a lease cycle. A holds Mail from its first
+/// step; agent B holds Numbers and waits for Mail. A's next step needs Numbers: waiting would
+/// never end, so the step ends Blocked by B. A gives its windows back (B gets Mail), and A's
+/// later tasks never run: its windows were just released. One path: B's hold and wait are
+/// made by the test, outside the request, while A's first click is in flight.
+#[tokio::test(start_paused = true)]
+async fn a_lease_cycle_through_the_pilot_ends_blocked_and_stops_the_agent() {
+    let fake = driver();
+    fake.set_latency_for("click", ms(500));
+    let cfg = PilotConfig {
+        max_agents: 1,
+        ..fast()
+    };
+    let p = harness_cfg(fake, cfg);
+    let m = p.pilot.agents().clone();
+    let never = CancellationToken::new();
+    assert_eq!(m.acquire("B", NUMBERS, &never, |_| {}).await, Leased::Yes);
     type_in(
         &p,
-        "reply to Dana in Mail, then update totals in Numbers, then click Totals A",
+        "click flag in Mail, then update totals in Numbers, then reload in Safari",
     )
     .await;
-    // Never stuck on "Waiting for A". If B ends up asking the user, that is not a deadlock:
-    // answer it.
-    if !p.pilot.idle(Duration::from_secs(20)).await {
-        let waits: Vec<String> = status(&p)
-            .agents
-            .iter()
-            .flat_map(|a| a.steps.iter())
-            .filter(|l| l.status == StepStatus::Active)
-            .map(|l| l.text.clone())
-            .collect();
-        assert!(
-            waits.iter().all(|t| *t != copy::waiting_for("A")),
-            "deadlocked: {waits:?}"
-        );
-        send(
-            &p,
-            PilotEvent::Answer {
-                agent: "B".into(),
-                question: 1,
-                choice: 1,
-            },
-        )
-        .await;
-        idle(&p).await;
-    }
-    let st = status(&p);
-    assert!(
-        st.agents
-            .iter()
-            .all(|a| a.steps.iter().all(|l| l.status != StepStatus::Active)),
-        "{:?}",
-        st.agents
+    until(|| m.holder(MAIL).as_deref() == Some("A")).await;
+    let (m2, n2) = (m.clone(), never.clone());
+    let b = tokio::spawn(async move { m2.acquire("B", MAIL, &n2, |_| {}).await });
+    tokio::time::sleep(ms(1)).await;
+    assert!(!b.is_finished(), "B waits for A's Mail");
+    idle(&p).await;
+
+    let text = copy::blocked_by("B");
+    assert_eq!(text, "Blocked by agent B, so I stopped.");
+    let outcomes = status(&p).outcomes;
+    assert_eq!(
+        outcomes,
+        vec![
+            (
+                "click flag in Mail".to_string(),
+                outcomes[0].1.clone()
+            ),
+            (
+                "update totals in Numbers".to_string(),
+                StepOutcome::Blocked(text.clone())
+            ),
+        ],
+        "Blocked, not Stuck: the agent's later tasks never run"
     );
-    assert_eq!(clicked_labels(&p).len(), 3, "{:?}", clicked_labels(&p));
+    assert!(matches!(outcomes[0].1, StepOutcome::Done { .. }), "{outcomes:?}");
+    assert_eq!(clicked_labels(&p), vec!["Flag"]);
+    // Its windows went back: B got Mail.
+    assert_eq!(b.await.unwrap(), Leased::Yes);
+    assert_eq!(m.holder(MAIL).as_deref(), Some("B"));
+    // The bar and the line say so.
+    let last = bars_of(&p).last().cloned().unwrap();
+    assert_eq!((last.kind, last.text.as_str()), (BarKind::Waiting, text.as_str()));
+    let line = status(&p)
+        .agents
+        .iter()
+        .flat_map(|a| a.steps.clone())
+        .find(|l| l.text == text)
+        .expect("the blocked line");
+    assert_eq!(line.status, StepStatus::Failed);
 }
 
 /// Critical 1: an agent's leases go back as soon as its own share ends, not when the whole
