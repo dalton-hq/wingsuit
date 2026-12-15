@@ -115,16 +115,26 @@ enum WindowMatch {
         var frame: CGRect
     }
 
-    /// The index of the best candidate: same title first, then the nearest frame.
+    /// How far each edge of a candidate may be from the target's for a frame match, in points.
+    static let edgeTolerance: CGFloat = 24
+
+    /// The index of the best candidate that is the same window: a title match (same non-empty title)
+    /// first, else a frame within `edgeTolerance` on each edge; the nearest frame breaks ties. nil when
+    /// none qualifies: some other window of the app is never taken for it.
     static func best(_ target: Info, in candidates: [Info]) -> Int? {
         func distance(_ a: CGRect, _ b: CGRect) -> CGFloat {
             abs(a.minX - b.minX) + abs(a.minY - b.minY) + abs(a.width - b.width) + abs(a.height - b.height)
         }
-        return candidates.indices.min { i, j in
-            let si = (candidates[i].title == target.title ? 0 : 100_000) + distance(candidates[i].frame, target.frame)
-            let sj = (candidates[j].title == target.title ? 0 : 100_000) + distance(candidates[j].frame, target.frame)
-            return si < sj
+        func titleMatch(_ c: Info) -> Bool { !target.title.isEmpty && c.title == target.title }
+        func frameMatch(_ c: Info) -> Bool {
+            let a = c.frame, b = target.frame
+            return abs(a.minX - b.minX) <= edgeTolerance && abs(a.maxX - b.maxX) <= edgeTolerance
+                && abs(a.minY - b.minY) <= edgeTolerance && abs(a.maxY - b.maxY) <= edgeTolerance
         }
+        func score(_ c: Info) -> CGFloat { (titleMatch(c) ? 0 : 100_000) + distance(c.frame, target.frame) }
+        return candidates.indices
+            .filter { titleMatch(candidates[$0]) || frameMatch(candidates[$0]) }
+            .min { score(candidates[$0]) < score(candidates[$1]) }
     }
 }
 
@@ -135,7 +145,8 @@ enum WindowJump {
     static let goneBar = BarState(kind: .waiting, text: "That window is gone")
 
     /// The AX window to raise: the best match for the window server's window, or nil when that window
-    /// is gone (not in the window list, or the app has no windows).
+    /// is gone (not in the window list, or none of the app's AX windows matches it, as when it is on
+    /// another Space).
     static func choose(target: WindowMatch.Info?, candidates: [WindowMatch.Info]) -> Int? {
         guard let target, !candidates.isEmpty else { return nil }
         return WindowMatch.best(target, in: candidates)
@@ -149,10 +160,18 @@ enum WindowJump {
         var value: CFTypeRef?
         let windows = AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value) == .success
             ? (value as? [AXUIElement] ?? []) : []
-        guard let index = choose(target: cgInfo(win.windowId), candidates: windows.map(axInfo)) else { return false }
-        AXUIElementPerformAction(windows[index], kAXRaiseAction as CFString)
-        AXUIElementSetAttributeValue(windows[index], kAXMainAttribute as CFString, kCFBooleanTrue)
-        NSRunningApplication(processIdentifier: pid_t(win.pid))?.activate()
+        return perform(target: cgInfo(win.windowId), candidates: windows.map(axInfo)) { index in
+            AXUIElementPerformAction(windows[index], kAXRaiseAction as CFString)
+            AXUIElementSetAttributeValue(windows[index], kAXMainAttribute as CFString, kCFBooleanTrue)
+            NSRunningApplication(processIdentifier: pid_t(win.pid))?.activate()
+        }
+    }
+
+    /// Raises the chosen candidate through `raise`. false: the window is gone and nothing was raised
+    /// (the caller shows `goneBar`).
+    static func perform(target: WindowMatch.Info?, candidates: [WindowMatch.Info], raise: (Int) -> Void) -> Bool {
+        guard let index = choose(target: target, candidates: candidates) else { return false }
+        raise(index)
         return true
     }
 

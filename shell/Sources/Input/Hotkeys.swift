@@ -219,3 +219,44 @@ enum HotkeyNotice {
         registered ? nil : BarState(kind: .waiting, text: taken)
     }
 }
+
+/// Keeps the ⌥Space notice in front of the user: it stands in for an idle bar until the user has
+/// seen it once with the core connected, or opens Setup (which shows it too). A core `bar.state` or a
+/// disconnect replaces it, and it comes back on the next idle bar. Seen means it stayed on screen for
+/// `seenAfterNs` while the core was connected; it is never pulled from under the user, only not shown
+/// again once something else replaces it.
+struct HotkeyNoticeShelf {
+    static let seenAfterNs: UInt64 = 4_000_000_000
+
+    private let notice: BarState?
+    private(set) var pending: Bool
+    /// On screen with the core connected since then.
+    private var shownSinceNs: UInt64?
+
+    init(registered: Bool) {
+        notice = HotkeyNotice.bar(registered: registered)
+        pending = notice != nil
+    }
+
+    /// The bar to draw for the core's (or the app's) `bar`.
+    func shown(_ bar: BarState) -> BarState {
+        guard pending, bar.kind == .idle, let notice else { return bar }
+        return notice
+    }
+
+    /// `bar` (as given to `shown`) was drawn at `nowNs`.
+    mutating func drew(_ bar: BarState, connected: Bool, nowNs: UInt64) {
+        guard pending else { return }
+        if connected, shown(bar) != bar {
+            if shownSinceNs == nil { shownSinceNs = nowNs }
+        } else if let since = shownSinceNs {
+            if nowNs >= since &+ Self.seenAfterNs { pending = false }
+            shownSinceNs = nil
+        }
+    }
+
+    mutating func setupOpened() {
+        pending = false
+        shownSinceNs = nil
+    }
+}

@@ -21,23 +21,42 @@ enum CoreConnectionError: Error, Equatable {
     case pathTooLong(Int)
 }
 
-/// The one-slot outbox for `ui.stop` while the core is unreachable. A stop is never lost: it goes out
-/// right after the next good hello. Repeat stops collapse into one (the first press's time). Stops for
-/// different agents collapse into stop-all, because stopping more is safe and stopping less is not.
+/// The outbox for `ui.stop` while the core is unreachable. A stop is never lost: it goes out right after
+/// the next good hello. It holds up to `maxAgents` agents, one stop each at its first press's time, so
+/// stopping A and B leaves C running. A stop-all, or a ninth agent, turns it into one stop-all (at the
+/// first press's time), because stopping more is safe and stopping less is not.
 struct StopOutbox {
-    private var held: (agent: String?, tNs: UInt64)?
+    static let maxAgents = 8
+
+    private var agents: [(agent: String, tNs: UInt64)] = []
+    private var firstNs: UInt64?
+    private var all = false
 
     mutating func hold(agent: String?, tNs: UInt64) {
-        guard let h = held else {
-            held = (agent, tNs)
+        if firstNs == nil { firstNs = tNs }
+        guard !all else { return }
+        guard let agent else {
+            all = true
             return
         }
-        held = (h.agent == agent ? h.agent : nil, h.tNs)
+        guard !agents.contains(where: { $0.agent == agent }) else { return }
+        guard agents.count < Self.maxAgents else {
+            all = true
+            return
+        }
+        agents.append((agent, tNs))
     }
 
-    mutating func take() -> ShellMsg? {
-        defer { held = nil }
-        return held.map { .uiStop(agent: $0.agent, tNs: $0.tNs) }
+    /// The stops to send, in the order they were pressed, and empties the outbox.
+    mutating func take() -> [ShellMsg] {
+        defer {
+            agents = []
+            firstNs = nil
+            all = false
+        }
+        guard let firstNs else { return [] }
+        if all { return [.uiStop(agent: nil, tNs: firstNs)] }
+        return agents.map { .uiStop(agent: $0.agent, tNs: $0.tNs) }
     }
 }
 
@@ -324,8 +343,9 @@ final class CoreConnection {
         guard fd == sock else { lock.unlock(); return }
         ready = true
         var flushed = false
-        if let stop = outbox.take(), let frame = try? tryEncodeFrame(.json(ProtoCoding.encode(stop))) {
-            flushed = buffer.push(frame, audio: false)
+        for stop in outbox.take() {
+            guard let frame = try? tryEncodeFrame(.json(ProtoCoding.encode(stop))) else { continue }
+            flushed = buffer.push(frame, audio: false) || flushed
         }
         lock.unlock()
         deliverState(.connected)
@@ -396,9 +416,10 @@ enum ConnectionNotice {
     static let pathTooLong = "Wingsuit can't open its core socket: the path is too long."
 
     /// After a send: the notice for a message the user made that was dropped. Background traffic
-    /// (transcripts, activity, OCR, doctor requests) is dropped quietly.
-    static func bar(after msg: ShellMsg, delivered: Bool) -> BarState? {
-        guard !delivered else { return nil }
+    /// (transcripts, activity, OCR, doctor requests) and anything the app sent on its own
+    /// (`userInitiated` false: a hands-free timeout's toggle) are dropped quietly.
+    static func bar(after msg: ShellMsg, delivered: Bool, userInitiated: Bool) -> BarState? {
+        guard !delivered, userInitiated else { return nil }
         switch msg {
         case .uiAnswer, .uiConsent, .userTyped, .uiResume, .uiStuck, .settingsSet, .hotkey, .uiStop:
             return BarState(kind: .waiting, text: notConnected)
@@ -437,6 +458,134 @@ struct Backoff {
     }
 }
 
+/// What the core launcher does next. Pure: `CoreLauncher` runs the effects.
+///
+/// Every launch goes through `decide`: the first look (1 s after the app starts), each retry and each
+/// exit of a core we started. Nothing happens while a core is connected, whoever started it.
+/// - An exit with `alreadyRunningStatus` means another core holds the socket (one we can't talk to,
+///   or one still shutting down): stop launching. Only a later connect, then a drop, starts again.
+/// - A core of another version (`.mismatch`) or a socket that can't work (`.failed`) stops it too.
+/// - No bundled core (a dev run): say so once and never look again. There is nothing to launch.
+struct LaunchPlan {
+    /// `wingsuit run` exits with this when another core already serves the socket (Rust
+    /// `wingsuit_core::server::ALREADY_RUNNING_EXIT`; a test keeps the two equal).
+    static let alreadyRunningStatus: Int32 = 3
+
+    enum Trigger: Equatable {
+        /// The first look or a later retry came due.
+        case retryFired
+        /// A core we started ended with this status (`exitStatus`).
+        case exited(status: Int32)
+    }
+
+    enum SpawnOutcome: Equatable {
+        case started
+        /// No bundled core next to the app: nothing to launch in this run.
+        case noCore
+        /// It could not start this time (the socket directory, the exec).
+        case failed
+    }
+
+    enum Effect: Equatable {
+        /// Fire `.retryFired` after this many seconds. At most one waits at a time.
+        case schedule(TimeInterval)
+        case cancelRetry
+        /// Start the bundled core, then report `spawned(_:)`.
+        case spawn
+        /// Log, once per app run, that there is no bundled core.
+        case reportNoCore
+    }
+
+    /// A retry is scheduled and has not fired or been cancelled.
+    private(set) var retryPending = false
+    private var started = false
+    private var stopping = false
+    /// A core of another version answers, or the socket can't work: launching more won't help.
+    private var halted = false
+    /// Our core exited `alreadyRunningStatus`: another core holds the socket.
+    private var yielded = false
+    private var noCore = false
+    private var backoff = Backoff()
+
+    private var blocked: Bool { !started || stopping || halted || yielded || noCore }
+
+    /// The app started: look after `delay` seconds.
+    mutating func start(after delay: TimeInterval) -> [Effect] {
+        started = true
+        return schedule(delay)
+    }
+
+    /// The one launch decision: the first look, every retry and every exit of our core.
+    mutating func decide(_ trigger: Trigger, connected: Bool, coreRunning: Bool) -> [Effect] {
+        if trigger == .retryFired { retryPending = false }
+        guard !connected, !blocked else { return [] }
+        switch trigger {
+        case .retryFired:
+            // Ours is still starting: leave it alone and look again later.
+            return coreRunning ? schedule() : [.spawn]
+        case .exited(status: Self.alreadyRunningStatus):
+            yielded = true
+            return cancel()
+        case .exited:
+            return schedule()
+        }
+    }
+
+    /// What `.spawn` did.
+    mutating func spawned(_ outcome: SpawnOutcome) -> [Effect] {
+        switch outcome {
+        case .started, .failed:
+            return schedule()
+        case .noCore:
+            noCore = true
+            return cancel() + [.reportNoCore]
+        }
+    }
+
+    /// The connection changed. Connected cancels the retry, starts the backoff over and lifts a
+    /// status-3 or version stop; a drop then retries.
+    mutating func linkChanged(_ state: CoreConnection.State) -> [Effect] {
+        switch state {
+        case .connected:
+            halted = false
+            yielded = false
+            backoff.reset()
+            return cancel()
+        case .disconnected:
+            return schedule()
+        case .mismatch, .failed:
+            halted = true
+            return cancel()
+        }
+    }
+
+    /// The app is quitting: no more launches.
+    mutating func terminate() -> [Effect] {
+        stopping = true
+        return cancel()
+    }
+
+    /// The status a launcher sees for a core's end. A signal reads as 128 + its number, as in a shell,
+    /// so a core killed by SIGQUIT (3) is never taken for `alreadyRunningStatus`.
+    static func exitStatus(reason: Process.TerminationReason, status: Int32) -> Int32 {
+        reason == .uncaughtSignal ? 128 + status : status
+    }
+
+    /// One retry after `delay`, or the next backoff step, unless one already waits or launching is
+    /// stopped. The backoff advances only when a retry is scheduled.
+    private mutating func schedule(_ delay: TimeInterval? = nil) -> [Effect] {
+        guard !blocked, !retryPending else { return [] }
+        retryPending = true
+        return [.schedule(delay ?? backoff.next())]
+    }
+
+    private mutating func cancel() -> [Effect] {
+        guard retryPending else { return [] }
+        retryPending = false
+        return [.cancelRetry]
+    }
+}
+
 /// The connection as the launcher sees it.
 protocol CoreLink: AnyObject {
     var isConnected: Bool { get }
@@ -455,13 +604,21 @@ extension Process: CoreProcess {}
 
 /// Starts the bundled core (`Contents/MacOS/wingsuit-core run --socket <path>`) whenever no core
 /// answers, and keeps trying with backoff until one does: after launch, when the connection drops
-/// (whoever started that core), and when a core it started exits. A core that exits because another
-/// still holds the lock (`AlreadyRunning`, for example the old copy's core during a relaunch) is
-/// retried later like any other. A core of another version stops the retries: reinstalling fixes it.
+/// (whoever started that core), and when a core it started exits. `LaunchPlan` decides; this runs it.
+/// A core that exits 3 (another core holds the socket) stops the launches until a core connects and
+/// drops again. A core of another version stops them too: reinstalling fixes it.
 /// The core is a child process, so it runs on Wingsuit.app's permission grants.
 final class CoreLauncher {
-    /// Starts a core on `socketPath`; `onExit` gets its status (on the main queue). nil: it could not.
-    typealias Spawn = (_ socketPath: String, _ onExit: @escaping (Int32) -> Void) -> CoreProcess?
+    enum SpawnResult {
+        case started(CoreProcess)
+        /// No bundled core next to the app (a dev run).
+        case noCore
+        /// It could not start this time.
+        case failed
+    }
+
+    /// Starts a core on `socketPath`; `onExit` gets its status (`LaunchPlan.exitStatus`, on the main queue).
+    typealias Spawn = (_ socketPath: String, _ onExit: @escaping (Int32) -> Void) -> SpawnResult
     /// Runs `work` after `delay` seconds; the returned closure cancels it.
     typealias Schedule = (_ delay: TimeInterval, _ work: @escaping () -> Void) -> () -> Void
 
@@ -472,10 +629,7 @@ final class CoreLauncher {
     private var process: CoreProcess?
     /// Which launch `process` is, so a stale exit is ignored.
     private var generation = 0
-    private var backoff = Backoff()
-    private var stopping = false
-    /// A core of another version answers, or the socket can't work: launching more won't help.
-    private var halted = false
+    private var plan = LaunchPlan()
     private var cancelPending: (() -> Void)?
 
     init(spawn: @escaping Spawn = CoreLauncher.spawnBundledCore, schedule: @escaping Schedule = CoreLauncher.onMain) {
@@ -502,64 +656,68 @@ final class CoreLauncher {
     /// After `delay` seconds, launches the core unless `link` is up by then, and keeps trying.
     func launchIfNoCore(_ link: CoreLink, after delay: TimeInterval = 1.0) {
         self.link = link
-        retry(after: delay)
+        run(plan.start(after: delay))
     }
 
     /// The connection changed: connected stops the retries and starts the backoff over; a drop retries.
     func linkChanged(_ state: CoreConnection.State) {
-        switch state {
-        case .connected:
-            halted = false
-            backoff.reset()
-            cancelRetry()
-        case .disconnected:
-            retry(after: backoff.next())
-        case .mismatch, .failed:
-            halted = true
-            cancelRetry()
-        }
+        run(plan.linkChanged(state))
     }
 
     /// Stops a core this app launched (not one started from a terminal), and every retry.
     func terminate() {
-        stopping = true
-        cancelRetry()
+        run(plan.terminate())
         guard let p = process, p.isRunning else { return }
         p.terminate()
     }
 
-    /// Schedules one attempt, unless one is already waiting. The delay is taken (and the backoff
-    /// advanced) only when one is scheduled.
-    private func retry(after delay: @autoclosure () -> TimeInterval) {
-        guard !stopping, !halted, link != nil, cancelPending == nil else { return }
-        cancelPending = schedule(delay()) { [weak self] in
-            guard let self else { return }
-            cancelPending = nil
-            attempt()
+    private var connected: Bool { link?.isConnected ?? false }
+
+    private func run(_ effects: [LaunchPlan.Effect]) {
+        for effect in effects {
+            switch effect {
+            case let .schedule(delay):
+                cancelPending = schedule(delay) { [weak self] in self?.fired() }
+            case .cancelRetry:
+                cancelPending?()
+                cancelPending = nil
+            case .spawn:
+                run(plan.spawned(launch()))
+            case .reportNoCore:
+                log.notice("no bundled core next to the app; start one with `wingsuit run`")
+            }
         }
     }
 
-    private func cancelRetry() {
-        cancelPending?()
+    private func fired() {
         cancelPending = nil
+        run(plan.decide(.retryFired, connected: connected, coreRunning: process?.isRunning == true))
     }
 
-    /// No core answers: launch one unless ours is still starting, then look again later.
-    private func attempt() {
-        guard !stopping, !halted, let link, !link.isConnected else { return }
-        if process?.isRunning != true {
-            generation += 1
-            let launch = generation
-            process = spawn(link.socketPath) { [weak self] status in self?.exited(launch, status: status) }
+    private func launch() -> LaunchPlan.SpawnOutcome {
+        guard let link else { return .failed }
+        generation += 1
+        let launch = generation
+        switch spawn(link.socketPath, { [weak self] status in self?.exited(launch, status: status) }) {
+        case let .started(p):
+            process = p
+            return .started
+        case .noCore:
+            return .noCore
+        case .failed:
+            return .failed
         }
-        retry(after: backoff.next())
     }
 
     private func exited(_ launch: Int, status: Int32) {
-        guard launch == generation, !stopping else { return }
+        guard launch == generation else { return }
         process = nil
-        log.error("core exited (status \(status)); trying again")
-        retry(after: backoff.next())
+        if status == LaunchPlan.alreadyRunningStatus {
+            log.notice("core exited \(status): another core already serves the socket")
+        } else {
+            log.error("core exited (status \(status))")
+        }
+        run(plan.decide(.exited(status: status), connected: connected, coreRunning: false))
     }
 
     /// `DispatchQueue.main.asyncAfter`, cancellable.
@@ -570,35 +728,32 @@ final class CoreLauncher {
     }
 
     /// The real spawn: the bundled core next to the app's executable.
-    static func spawnBundledCore(socketPath: String, onExit: @escaping (Int32) -> Void) -> CoreProcess? {
+    static func spawnBundledCore(socketPath: String, onExit: @escaping (Int32) -> Void) -> SpawnResult {
         let log = Log("core")
-        guard (try? CoreConnection.validate(socketPath: socketPath)) != nil else { return nil }
-        guard let exe = Bundle.main.executableURL else { return nil }
+        guard (try? CoreConnection.validate(socketPath: socketPath)) != nil else { return .failed }
+        guard let exe = Bundle.main.executableURL else { return .noCore }
         let core = CoreLauncher.coreURL(nextTo: exe)
-        guard FileManager.default.isExecutableFile(atPath: core.path) else {
-            log.notice("no bundled core at \(core.path); start one with `wingsuit run`")
-            return nil
-        }
+        guard FileManager.default.isExecutableFile(atPath: core.path) else { return .noCore }
         do {
             try CoreLauncher.prepareSocketDirectory(for: socketPath)
         } catch {
             log.error("could not create the socket directory: \(error)")
-            return nil
+            return .failed
         }
         let p = Process()
         p.executableURL = core
         p.arguments = CoreLauncher.arguments(socketPath: socketPath)
         p.terminationHandler = { dead in
-            let status = dead.terminationStatus
+            let status = LaunchPlan.exitStatus(reason: dead.terminationReason, status: dead.terminationStatus)
             DispatchQueue.main.async { onExit(status) }
         }
         do {
             try p.run()
             log.info("launched core pid \(p.processIdentifier)")
-            return p
+            return .started(p)
         } catch {
             log.error("could not launch core: \(error)")
-            return nil
+            return .failed
         }
     }
 }

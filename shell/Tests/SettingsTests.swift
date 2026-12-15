@@ -265,6 +265,36 @@ func settingsTests() {
         expectEqual(WindowMatch.best(target, in: []), nil)
     }
 
+    test("jump to window never raises a different window of the app") {
+        let target = WindowMatch.Info(title: "Q4 totals", frame: CGRect(x: 100, y: 100, width: 800, height: 600))
+        // The target is on another Space: the app's AX windows hold only another of its windows.
+        let other = [WindowMatch.Info(title: "Inbox", frame: CGRect(x: 300, y: 200, width: 800, height: 600))]
+        var raised: [Int] = []
+        let found = WindowJump.perform(target: target, candidates: other) { raised.append($0) }
+        expect(!found, "the gone path runs")
+        expectEqual(raised, [], "nothing is raised")
+        // The target itself is there: that one is raised.
+        expect(WindowJump.perform(target: target, candidates: other + [target]) { raised.append($0) }, "found")
+        expectEqual(raised, [1])
+    }
+
+    test("a window matches by title, or by a frame within 24 pt on each edge") {
+        func info(_ title: String, _ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat) -> WindowMatch.Info {
+            WindowMatch.Info(title: title, frame: CGRect(x: x, y: y, width: w, height: h))
+        }
+        let target = info("Q4 totals", 100, 100, 800, 600)
+        expectEqual(WindowMatch.best(target, in: [info("Q4 totals", 600, 400, 300, 200)]), 0, "same title, moved")
+        expectEqual(WindowMatch.best(target, in: [info("", 76, 124, 824, 576)]), 0, "24 pt off on each edge")
+        expectEqual(WindowMatch.best(target, in: [info("", 100, 100, 825, 600)]), nil, "25 pt off on the right")
+        expectEqual(WindowMatch.best(target, in: [info("Inbox", 100, 75, 800, 600)]), nil, "25 pt off top and bottom")
+        // An empty title (no Screen Recording, or an untitled window) is no title match.
+        let untitled = info("", 100, 100, 800, 600)
+        expectEqual(WindowMatch.best(untitled, in: [info("", 400, 300, 800, 600)]), nil, "empty titles don't match")
+        // The title wins over a nearer frame.
+        expectEqual(WindowMatch.best(target, in: [info("Inbox", 100, 100, 800, 600), info("Q4 totals", 500, 500, 800, 600)]),
+                    1)
+    }
+
     // MARK: Consent
 
     test("consent buttons send ui.consent and the copy is the spec's") {

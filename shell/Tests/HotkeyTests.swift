@@ -261,7 +261,7 @@ func hotkeyTests() {
             openMic: { _ in log.append("open") },
             closeMic: { log.append("close"); log.append("flush tail") },
             finalize: { log.append("finalize") },
-            send: { action, _ in log.append("send \(action)") })
+            send: { action, _, _ in log.append("send \(action)") })
         var session = ListenSession(mode: .hold)
         _ = ListenSink.run(session.pressed(tNs: 0), tNs: 0, userInitiated: true, on: sink)
         _ = ListenSink.run(session.hotkey(.pttDown, tNs: 0), tNs: 0, userInitiated: true, on: sink)
@@ -275,9 +275,32 @@ func hotkeyTests() {
     }
 
     test("the run reports when the mic was opened") {
-        let sink = ListenSink(openMic: { _ in }, closeMic: {}, finalize: {}, send: { _, _ in })
+        let sink = ListenSink(openMic: { _ in }, closeMic: {}, finalize: {}, send: { _, _, _ in })
         var session = ListenSession(mode: .hold)
         expect(ListenSink.run(session.pressed(tNs: 0), tNs: 0, userInitiated: true, on: sink), "a press opens the mic")
+    }
+
+    test("a hands-free session that times out while the core is down puts nothing on the bar") {
+        var bars: [BarState] = []
+        var sent: [(HotkeyAction, Bool)] = []
+        let sink = ListenSink(openMic: { _ in }, closeMic: {}, finalize: {}, send: { action, t, user in
+            sent.append((action, user))
+            // The core is down: nothing is delivered.
+            if let bar = ConnectionNotice.bar(after: .hotkey(action: action, tNs: t), delivered: false,
+                                              userInitiated: user) { bars.append(bar) }
+        })
+        var session = ListenSession(mode: .tap)
+        let start: UInt64 = 1_000 * ms
+        _ = ListenSink.run(session.hotkey(.pttUp, tNs: start), tNs: start, userInitiated: true, on: sink)
+        expectEqual(bars.count, 1, "the tap the user made says the core is down")
+        bars = []
+        sent = []
+        let late = start + ListenSession.quietNs
+        let effects = session.tick(tNs: late)
+        expect(effects.contains(.send(.toggle)), "the timeout sends a toggle: \(effects)")
+        _ = ListenSink.run(effects, tNs: late, userInitiated: false, on: sink)
+        expectEqual(sent.map(\.1), [false], "the session's own toggle is not the user's")
+        expectEqual(bars, [], "nothing on the bar for what the user didn't do")
     }
 
     // MARK: Takeover window
@@ -313,6 +336,39 @@ func hotkeyTests() {
         expectEqual(bar?.text, "⌥Space is taken by another app. Change it in Settings.")
         expectEqual(bar?.kind, .waiting)
         expect(!ConnectionNotice.isNotice(bar!), "a reconnect does not take it down")
+    }
+
+    test("the ⌥Space notice comes back on an idle bar until it was seen with the core connected") {
+        let s: UInt64 = 1_000_000_000
+        let idle = BarState(kind: .idle, text: "")
+        let listening = BarState(kind: .listening, text: "Listening")
+        let notice = HotkeyNotice.bar(registered: false)!
+        var shelf = HotkeyNoticeShelf(registered: false)
+        expectEqual(shelf.shown(idle), notice, "it stands in for an idle bar")
+        expectEqual(shelf.shown(listening), listening, "what the core says wins")
+        // Time with the core down doesn't count.
+        shelf.drew(idle, connected: false, nowNs: 0)
+        shelf.drew(listening, connected: false, nowNs: 10 * s)
+        expectEqual(shelf.shown(idle), notice, "back on idle after a disconnected stretch")
+        // Connected, but the next bar.state wipes it within a second: not seen yet.
+        shelf.drew(idle, connected: true, nowNs: 11 * s)
+        shelf.drew(listening, connected: true, nowNs: 11 * s + s / 2)
+        expectEqual(shelf.shown(idle), notice, "wiped too soon: it comes back on idle")
+        // On screen 4 s with the core connected: seen. It never vanishes from under the user.
+        shelf.drew(idle, connected: true, nowNs: 20 * s)
+        shelf.drew(idle, connected: true, nowNs: 25 * s)
+        expectEqual(shelf.shown(idle), notice, "still on screen until something replaces it")
+        shelf.drew(listening, connected: true, nowNs: 26 * s)
+        expectEqual(shelf.shown(idle), idle, "seen once: idle is idle again")
+    }
+
+    test("opening Setup counts as seeing the ⌥Space notice") {
+        let idle = BarState(kind: .idle, text: "")
+        var shelf = HotkeyNoticeShelf(registered: false)
+        expectEqual(shelf.shown(idle), HotkeyNotice.bar(registered: false)!)
+        shelf.setupOpened()
+        expectEqual(shelf.shown(idle), idle, "Setup shows it instead")
+        expectEqual(HotkeyNoticeShelf(registered: true).shown(idle), idle, "registered: nothing to say")
     }
 
     // MARK: Bar buttons

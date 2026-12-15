@@ -45,6 +45,11 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 const READ_BUF: usize = 64 * 1024;
 
+/// The exit status of `wingsuit run` (and the app's bundled `wingsuit-core run`) when another core
+/// already serves the socket ([`ServerError::AlreadyRunning`]). The app's launcher reads it as "a core
+/// is already there: don't launch again". Every other failure exits with status 1.
+pub const ALREADY_RUNNING_EXIT: u8 = 3;
+
 #[derive(Debug, Error)]
 pub enum ServerError {
     #[error("socket path is {len} bytes; macOS allows at most {}", SUN_PATH_MAX - 1)]
