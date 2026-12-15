@@ -181,6 +181,36 @@ async fn a_password_never_reaches_a_trace() {
     }
 }
 
+/// Fix round 2, Minor 4: the same guard for words said with no command before them, where the
+/// step's own text is the password. No trace span or mark, and no training-log row, holds it.
+#[tokio::test(start_paused = true)]
+async fn a_lone_dictated_password_never_reaches_a_trace() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("training.jsonl");
+    let cfg = PilotConfig {
+        training_log: Some(log.clone()),
+        ..PilotConfig::default()
+    };
+    let fake = login_driver();
+    let s = step_harness_with(
+        fake.clone(),
+        Arc::new(Bullets(fake.clone())),
+        picker(&[rule("password", "Password", "type")]),
+        cfg,
+    );
+    let out = within(run_step(&s.ctx, &login().info, &type_into(SECRET, SECRET))).await;
+    assert!(matches!(out, StepOutcome::Done { .. }), "{out:?}");
+    assert_eq!(typed(&s.fake), vec![("m:6".to_string(), SECRET.to_string())]);
+    let spans = s.sink.spans();
+    assert!(!spans.is_empty(), "the step was traced");
+    for span in spans {
+        let all = format!("{span:?}");
+        assert!(!all.contains(SECRET), "{}: {all}", span.name);
+    }
+    let rows = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(!rows.contains(SECRET), "{rows}");
+}
+
 /// The words after a mid-sentence click into a password field go in through the pilot's own
 /// typing path: "undo that" writes nothing into the field there either.
 #[tokio::test(start_paused = true)]
