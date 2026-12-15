@@ -43,6 +43,8 @@ pub enum Cmd {
     Run(RunArgs),
     /// Do one request from text, headless, and print what each step did.
     Do(DoArgs),
+    /// Serve MCP on stdin and stdout, so other agents can drive Wingsuit with typed tasks.
+    Mcp,
     /// Check that everything Wingsuit needs is installed, running and allowed.
     Doctor(DoctorArgs),
     /// Start, stop or check the model servers, or download the speech models.
@@ -145,6 +147,9 @@ pub async fn run(cli: Cli) -> Result<ExitCode> {
     match cli.cmd {
         Cmd::Run(a) => run_core(a).await,
         Cmd::Do(a) => do_text(a).await,
+        Cmd::Mcp => wingsuit_core::mcp_server::serve_stdio(load_config()?)
+            .await
+            .map(|()| ExitCode::SUCCESS),
         Cmd::Doctor(a) => doctor_cmd(a).await,
         Cmd::Models { cmd } => models(cmd).await,
         Cmd::Config { cmd } => config(cmd),
