@@ -287,6 +287,50 @@ fn a_subprocess_that_dies_is_reported_once_and_never_blocks() {
     assert!(stt.poll().is_empty());
 }
 
+/// Whether `pid` is still in the process table (a zombie still is).
+fn listed(pid: u32) -> bool {
+    std::process::Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "stat="])
+        .output()
+        .is_ok_and(|o| o.status.success() && !o.stdout.trim_ascii().is_empty())
+}
+
+#[test]
+fn dropping_never_blocks_and_the_process_is_still_reaped() {
+    let dir = tempfile::tempdir().unwrap();
+    // Ignores SIGTERM and never reads stdin: closing stdin does not stop it.
+    let path = dir.path().join("voxtral");
+    std::fs::write(
+        &path,
+        "#!/bin/sh\ntrap '' TERM\nprintf ' Hi'\nwhile :; do sleep 0.05; done\n",
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let model = model_dir(dir.path());
+    let mut stt = VoxtralStt::spawn_with(&path, &model, quick_opts()).unwrap();
+    // Its first output: the trap is set.
+    poll_until(&mut stt, Duration::from_secs(10), |ev| {
+        !partials(ev).is_empty()
+    });
+    let pid = stt.pid();
+    assert!(listed(pid));
+
+    let start = Instant::now();
+    drop(stt);
+    let took = start.elapsed();
+    assert!(
+        took < Duration::from_millis(50),
+        "drop runs on the ears thread and must not wait: {took:?}"
+    );
+    // A reaper waits, signals and reaps it: gone from the process table, not a zombie.
+    let start = Instant::now();
+    while listed(pid) && start.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!listed(pid), "pid {pid} was never reaped");
+}
+
 // ---------------------------------------------------------------- when the Final comes
 
 /// The policy, pinned: after `end`, once a token has followed it, the Final comes when `quiet`

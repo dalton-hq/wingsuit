@@ -39,7 +39,8 @@ use crate::stt::{Stt, SttEvent};
 const BYTES_PER_SEC: u64 = 16_000 * 2;
 /// Audio chunks queued for the writer before new ones are dropped (about 8 s of 32 ms chunks).
 const AUDIO_QUEUE: usize = 256;
-/// How long dropping the engine waits for `voxtral.c` to exit on its own before killing it.
+/// How long the reaper waits for `voxtral.c` to exit once its stdin is closed, and again after
+/// SIGTERM, before it kills it.
 const EXIT_GRACE: Duration = Duration::from_millis(500);
 
 /// How `voxtral.c` is run and when an utterance's final comes.
@@ -288,7 +289,8 @@ enum Out {
 
 /// `voxtral.c` running as a subprocess, behind [`Stt`].
 pub struct VoxtralStt {
-    child: Child,
+    /// `None` only once dropped (the reaper has it).
+    child: Option<Child>,
     /// To the writer thread; `None` once the engine is shutting down.
     audio: Option<SyncSender<Vec<u8>>>,
     out: Receiver<Out>,
@@ -342,7 +344,7 @@ impl VoxtralStt {
         let _ = audio.try_send(vec![0; Self::LEAD_SAMPLES * 2]);
         let pad_bytes = u64::try_from(opts.pad.as_millis()).unwrap_or(0) * BYTES_PER_SEC / 1000;
         Ok(Self {
-            child,
+            child: Some(child),
             audio: Some(audio),
             out,
             transcript: Transcript::new(&opts),
@@ -363,6 +365,11 @@ impl VoxtralStt {
             opts.interval_s.to_string().into(),
             "--silent".into(),
         ]
+    }
+
+    /// The subprocess's pid.
+    pub fn pid(&self) -> u32 {
+        self.child.as_ref().map_or(0, Child::id)
     }
 
     /// Audio chunks dropped so far because `voxtral.c` fell behind.
@@ -388,8 +395,8 @@ impl VoxtralStt {
                 Ok(Out::Text(text, t_ns)) => events.extend(self.transcript.text(&text, t_ns)),
                 Ok(Out::WriteFailed(e)) => self.fail(format!("writing audio to voxtral: {e}")),
                 Ok(Out::Closed) | Err(mpsc::TryRecvError::Disconnected) => {
-                    let status = match self.child.try_wait() {
-                        Ok(Some(status)) => format!(" ({status})"),
+                    let status = match self.child.as_mut().map(Child::try_wait) {
+                        Some(Ok(Some(status))) => format!(" ({status})"),
                         _ => String::new(),
                     };
                     self.fail(format!("voxtral exited{status}"));
@@ -415,7 +422,7 @@ impl VoxtralStt {
 impl std::fmt::Debug for VoxtralStt {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VoxtralStt")
-            .field("pid", &self.child.id())
+            .field("pid", &self.pid())
             .field("utterance", &self.transcript.utterance())
             .field("failed", &self.failed)
             .field("dropped", &self.dropped)
@@ -467,18 +474,58 @@ impl Stt for VoxtralStt {
 }
 
 impl Drop for VoxtralStt {
-    /// Closes stdin (`voxtral.c` then finishes and exits), waits a moment, then kills it.
+    /// Closes stdin (`voxtral.c` then finishes and exits) and hands the process to a reaper
+    /// thread. Never waits: this runs on the ears thread.
     fn drop(&mut self) {
         self.audio = None;
-        let start = Instant::now();
-        while start.elapsed() < EXIT_GRACE {
-            if let Ok(Some(_)) = self.child.try_wait() {
+        if let Some(child) = self.child.take() {
+            reap(child);
+        }
+    }
+}
+
+/// Waits for `child` off the caller's thread: [`EXIT_GRACE`] for it to exit on its own, then
+/// SIGTERM and [`EXIT_GRACE`] again, then SIGKILL; it is always reaped, so no zombie is left.
+fn reap(child: Child) {
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(Some(child)));
+    let theirs = shared.clone();
+    let reaper = std::thread::Builder::new()
+        .name("wingsuit-voxtral-reap".into())
+        .spawn(move || {
+            let Some(mut child) = theirs.lock().ok().and_then(|mut c| c.take()) else {
+                return;
+            };
+            if exited_within(&mut child, EXIT_GRACE) {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(5));
+            if let Ok(pid) = libc::pid_t::try_from(child.id()) {
+                // SAFETY: the child is not reaped yet, so its pid can't name another process.
+                unsafe { libc::kill(pid, libc::SIGTERM) };
+            }
+            if exited_within(&mut child, EXIT_GRACE) {
+                return;
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+    if reaper.is_err() {
+        // No thread: SIGKILL ends it at once, and it is reaped here.
+        if let Some(mut child) = shared.lock().ok().and_then(|mut c| c.take()) {
+            let _ = child.kill();
+            let _ = child.wait();
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+    }
+}
+
+/// Whether `child` exits (and is reaped) within `limit`.
+fn exited_within(child: &mut Child, limit: Duration) -> bool {
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return true,
+            Ok(None) if start.elapsed() >= limit => return false,
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+        }
     }
 }
 

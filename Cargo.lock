@@ -2400,6 +2400,7 @@ name = "wingsuit-ears"
 version = "0.1.0"
 dependencies = [
  "hound",
+ "libc",
  "ort",
  "rustfft",
  "serde",
