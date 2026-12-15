@@ -844,3 +844,22 @@ async fn run_task_carries_its_own_settings_and_returns_its_own_outcomes() {
     assert!(none.outcomes.is_empty());
     rt.shutdown().await;
 }
+
+#[tokio::test]
+async fn persistent_run_keeps_skills_in_home() {
+    let env = env().await;
+    let mut r = rig(None, EarsChoice::Off);
+    r.opts.trace = TraceChoice::Sqlite;
+    let rt = Runtime::start(Config::default(), r.opts).await.unwrap();
+    assert!(env.home.path().join("skills.db").exists());
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn in_memory_run_keeps_no_skills() {
+    let env = env().await;
+    let r = rig(None, EarsChoice::Off);
+    let rt = Runtime::start(Config::default(), r.opts).await.unwrap();
+    assert!(!env.home.path().join("skills.db").exists());
+    rt.shutdown().await;
+}
