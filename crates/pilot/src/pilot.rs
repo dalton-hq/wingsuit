@@ -2586,6 +2586,9 @@ impl Turn {
             lesson.win = Some(win.win);
         }
         let out = teach::run(&self.ctx, &win, &steps).await;
+        // The lesson is over: acting on its steps ("just do it") is an ordinary request, which
+        // a new one queues behind and never ends.
+        *lock(&self.shared.lesson) = None;
         match out {
             TeachOutcome::Finished => {
                 self.shared.set_line(&line, StepStatus::Done, None, None);

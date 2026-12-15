@@ -869,3 +869,18 @@ async fn nothing_to_show_in_an_empty_window() {
         status(&p).outcomes
     );
 }
+
+/// Minor 2's limit: once "just do it" acts on the steps, the lesson is over. A new request
+/// then queues behind the acting, as any request does, and never cancels it.
+#[tokio::test(start_paused = true)]
+async fn a_new_request_after_just_do_it_queues_behind_the_acting() {
+    let p = teach_pilot(0.9);
+    type_in(&p, "how do I reply?").await;
+    until(|| !circles(&p.ui).is_empty()).await;
+    p.fake.set_latency_for("snapshot", ms(500));
+    type_in(&p, "just do it").await;
+    tokio::time::sleep(ms(100)).await;
+    type_in(&p, "click flag").await;
+    idle(&p).await;
+    assert_eq!(clicks(&p.fake), vec![token_of("Reply"), token_of("Flag")]);
+}
