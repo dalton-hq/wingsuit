@@ -84,10 +84,15 @@ impl Router {
             parse_pick,
         );
         let (quick, pick) = tokio::join!(quick, pick);
+        let (pick, pick_error) = match pick {
+            Ok(p) => (Some(p), None),
+            Err(e) => (None, Some(e)),
+        };
 
         Ok(Decision {
             quick: quick?,
-            pick: pick.ok(),
+            pick,
+            pick_error,
             t_ns: now_ns(),
         })
     }

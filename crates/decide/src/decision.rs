@@ -113,6 +113,10 @@ pub struct Decision {
     pub quick: QuickAnswers,
     /// `None` when the pick bundle failed; the quick answers still stand.
     pub pick: Option<Pick>,
+    /// Why the pick bundle failed, when it did: a refused connection means the picker is not
+    /// running, which the caller says differently from a slow one.
+    #[serde(skip)]
+    pub pick_error: Option<DecideError>,
     /// When the answers were in (`CLOCK_UPTIME_RAW` ns).
     pub t_ns: u64,
 }

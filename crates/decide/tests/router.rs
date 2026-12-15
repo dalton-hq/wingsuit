@@ -227,6 +227,11 @@ async fn pick_failure_keeps_quick_answers() {
     let d = router.decide(input(&[], &opts)).await.unwrap();
     assert_eq!(d.quick.for_me, 0.1);
     assert_eq!(d.pick, None);
+    assert_eq!(
+        d.pick_error,
+        Some(DecideError::Status(503, "the server is stopping".into())),
+        "the pick's error is kept, so the caller can tell slow from not running"
+    );
 }
 
 #[tokio::test]

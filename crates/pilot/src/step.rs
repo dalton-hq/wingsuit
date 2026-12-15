@@ -1443,10 +1443,15 @@ async fn decide(
     };
     let name = &ctx.cfg.picker_name;
     match res {
-        Ok(d) => match d.pick {
-            Some(pick) => Ok((pick, d.quick.risk)),
+        Ok(d) => match (d.pick, d.pick_error) {
+            (Some(pick), _) => Ok((pick, d.quick.risk)),
+            // Only the pick failed and nothing answers at its endpoint: a separate quick server
+            // is up, the picker is not.
+            (None, Some(DecideError::Unavailable(_))) => {
+                Err(waiting(copy::missing(name, MODELS_UP)))
+            }
             // The router keeps the quick answers when only the pick failed: the picker is up.
-            None => Err(waiting(copy::picker_slow(name))),
+            (None, _) => Err(waiting(copy::picker_slow(name))),
         },
         Err(DecideError::Timeout) => Err(waiting(copy::picker_slow(name))),
         Err(DecideError::Unavailable(_)) => Err(waiting(copy::missing(name, MODELS_UP))),

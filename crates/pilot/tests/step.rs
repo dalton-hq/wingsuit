@@ -765,6 +765,29 @@ async fn a_failed_pick_with_quick_answers_says_slow() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_picker_that_is_not_running_says_so_when_quick_answers() {
+    // A separate quick server answers; the picker refuses the connection. That is not "slow":
+    // the user has to start it.
+    let s = pick("Reply", 0.9, "click");
+    let h = harness_with(
+        FakeDecider::new(move |req| {
+            if req.questions.contains_key("element") {
+                Err(DecideError::Unavailable("connection refused".into()))
+            } else {
+                respond(s, req)
+            }
+        }),
+        PilotConfig::default(),
+    );
+    let out = run(&h, &intent("click reply", Phase::EndOfTurn)).await;
+    assert_eq!(
+        out,
+        StepOutcome::Waiting("Kev isn't running. Run wingsuit models up.".into())
+    );
+    assert!(actions(&h.driver).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
 async fn low_confidence_asks_with_badges_then_uses_answer() {
     let h = harness(pick("Reply", 0.3, "click"));
     let text = "click the reply button";
