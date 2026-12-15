@@ -578,13 +578,14 @@ fn speech_models_check() -> Check {
     }
 }
 
-/// Optional: without credentials every LLM step runs locally.
 /// The Anthropic check. Before consent it only looks offline (no `ant`, no network); once the
 /// cloud is allowed it looks the credentials up once.
 async fn anthropic(cfg: &Config, creds: &CredentialChoice) -> Check {
     anthropic_check(cfg, creds.resolve_if_allowed(cfg).await, creds.present())
 }
 
+/// Optional: without credentials every LLM step runs locally.
+///
 /// `cred` is the full lookup, done only when the cloud is allowed; `present` is the offline look
 /// (never `ant`, never the network), which is all the doctor does before consent.
 fn anthropic_check(cfg: &Config, cred: Option<Credential>, present: bool) -> Check {

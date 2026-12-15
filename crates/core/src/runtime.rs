@@ -159,7 +159,9 @@ pub struct RunOpts {
     /// `(quick, pick)`. `None` builds HTTP deciders from the config.
     pub deciders: Option<(Arc<dyn Decider>, Arc<dyn Decider>)>,
     /// `None` builds the router from the config and the credentials, and rebuilds it when the
-    /// model or privacy settings change. `Some` is kept for the whole run.
+    /// model or privacy settings change. `Some` is kept for the whole run and is **not** behind
+    /// the cloud gate: the caller owns its privacy (only the bench passes one, with no cloud
+    /// client).
     pub llm: Option<Arc<LlmRouter>>,
     /// The clients the config-built router uses in place of the real HTTP ones (tests). The
     /// router is still rebuilt on settings changes, and Anthropic still sits behind the cloud
@@ -214,8 +216,8 @@ pub struct Runtime {
     link: ShellLink,
     push: mpsc::Sender<Pushed>,
     core: JoinHandle<()>,
-    /// The ears thread, joined at shutdown before the tracer is flushed.
-    ears_join: Option<std::thread::JoinHandle<()>>,
+    /// Resolves when the ears thread has ended; awaited at shutdown before the flush.
+    ears_done: Option<oneshot::Receiver<()>>,
     server: Option<JoinHandle<()>>,
     cua: Option<Arc<CuaMcpDriver>>,
     tracer: Tracer,
@@ -354,10 +356,10 @@ impl Runtime {
 
         let llm = Arc::new(llm);
         let (push, push_rx) = mpsc::channel(PUSH_CAPACITY);
-        let (ears, heard, ears_join) = match ears {
+        let (ears, heard, ears_done) = match ears {
             Some(ears) => {
-                let (thread, heard, join) = EarsThread::spawn(ears, pilot.status.clone())?;
-                (Some(thread), Some(heard), Some(join))
+                let (thread, heard, done) = EarsThread::spawn(ears, pilot.status.clone())?;
+                (Some(thread), Some(heard), Some(done))
             }
             None => (None, None, None),
         };
@@ -393,7 +395,7 @@ impl Runtime {
             link,
             push,
             core,
-            ears_join,
+            ears_done,
             server,
             cua,
             tracer,
@@ -521,7 +523,7 @@ impl Runtime {
         let Runtime {
             pilot,
             core,
-            ears_join,
+            ears_done,
             server,
             cua,
             tracer,
@@ -538,11 +540,10 @@ impl Runtime {
         core.abort();
         let _ = core.await;
         // The loop is gone, so the ears drop their backlog; wait out the chunk in hand.
-        if let Some(join) = ears_join {
-            let joined = tokio::task::spawn_blocking(move || join.join());
-            if tokio::time::timeout(EARS_STOP, joined).await.is_err() {
-                tracing::warn!("the ears did not stop in time");
-            }
+        if let Some(done) = ears_done
+            && tokio::time::timeout(EARS_STOP, done).await.is_err()
+        {
+            tracing::warn!("the ears did not stop in time");
         }
         if let Some(server) = server {
             server.abort();
@@ -712,16 +713,20 @@ struct EarsThread {
 
 impl EarsThread {
     /// Starts the thread. It ends when the loop drops this handle or the receiver; the
-    /// returned handle lets [`Runtime::shutdown`] wait for it.
+    /// returned receiver resolves when it has ended, so [`Runtime::shutdown`] can wait for it
+    /// with a time limit and never leave a blocking task behind.
     fn spawn(
         mut ears: Ears,
         status: watch::Receiver<PilotStatus>,
-    ) -> Result<(Self, mpsc::Receiver<Heard>, std::thread::JoinHandle<()>)> {
+    ) -> Result<(Self, mpsc::Receiver<Heard>, oneshot::Receiver<()>)> {
         let (tx, rx) = std::sync::mpsc::channel::<ToEars>();
         let (heard_tx, heard_rx) = mpsc::channel(HEARD_CAPACITY);
-        let join = std::thread::Builder::new()
+        // Dropped when the thread ends, however it ends (a panic too): what shutdown waits on.
+        let (done_tx, done_rx) = oneshot::channel::<()>();
+        std::thread::Builder::new()
             .name("wingsuit-ears".into())
             .spawn(move || {
+                let _done = done_tx;
                 while let Ok(msg) = rx.recv() {
                     // The loop is gone: drop the backlog rather than hear it after shutdown.
                     if heard_tx.is_closed() {
@@ -747,7 +752,7 @@ impl EarsThread {
                 }
             })
             .context("starting the ears thread")?;
-        Ok((EarsThread { tx }, heard_rx, join))
+        Ok((EarsThread { tx }, heard_rx, done_rx))
     }
 }
 

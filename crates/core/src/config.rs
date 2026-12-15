@@ -390,13 +390,13 @@ impl Config {
     fn with_claude_cloud_models(mut self, defaults: &Config) -> Config {
         let m = &mut self.models;
         let d = &defaults.models;
-        for (slot, default) in [
-            (&mut m.llm_compose, &d.llm_compose),
-            (&mut m.llm_plan, &d.llm_plan),
-            (&mut m.llm_deep, &d.llm_deep),
+        for (key, slot, default) in [
+            ("models.llm_compose", &mut m.llm_compose, &d.llm_compose),
+            ("models.llm_plan", &mut m.llm_plan, &d.llm_plan),
+            ("models.llm_deep", &mut m.llm_deep, &d.llm_deep),
         ] {
             if !is_claude_model(slot) {
-                tracing::warn!("a cloud model slot held a non-Claude model; using {default}");
+                tracing::warn!("{key} held a non-Claude model; using {default}");
                 *slot = default.clone();
             }
         }
