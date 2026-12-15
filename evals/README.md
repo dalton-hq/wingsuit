@@ -27,6 +27,16 @@ The runner (`wingsuit eval`) keeps these rules for every command row and every t
   passed or failed, and when the row or task timed out. When setup failed, nothing runs after it.
 - Every teardown is fail-closed (next section). A teardown exits 0 and prints one
   `state.sh: skip: …` (or `make-site.sh: skip: …`) line for each item it left alone.
+- Before any setup, the commands runner skips a row, prints why and opens, captures and changes
+  nothing, when:
+  - its app is on the blackout list (`safety.blackout`, checked with the pilot's own blackout
+    check). The window it finds is checked again before it is captured;
+  - its setup or utterance uses `$MAIL_TEST_ADDRESS` (or it is a `send` row) and
+    `evals.mail_test_address` is empty;
+  - its `setup.open` is not under `~/WingsuitTests/`;
+  - with `--act`, a setting in its `restore.keys` cannot be read first, so it could not be put back.
+- Ctrl-C during `wingsuit eval commands` stops the row in progress, restores it (its settings and
+  its `restore`) and runs no row after it.
 
 ## Teardown, fail-closed
 
@@ -131,6 +141,9 @@ Span texts are substrings of `text` (case-insensitive), in order. Connectives ("
 - `setup.open` is a file or folder under `~/WingsuitTests/`, opened in the row's app. `setup.url` is opened in
   the app (a web URL, a `mailto:` or an `x-apple.systempreferences:` pane). `null` means leave the app as it is.
   Every file named in `setup.open` is in `tasks/fixtures/`. The runner copies that folder to `~/WingsuitTests/` before a run.
+- `setup.before` (optional) is one shell command of the same form that runs before `open` and `url`. It records what
+  is open first, so `restore` can tell the row's window from yours by id: every `mailto:` row has
+  `setup.before = … setup mail-before`.
 - `setup.shell` (optional) is one shell command, always `sh "$WS_EVALS/commands/state.sh" setup <state>`. It runs
   after `open` and `url` and builds whatever else the row needs: playback started before "pause", the Markup toolbar
   open before "highlight", a page of history before "back", the `Wingsuit Scratch` note shown before any Notes row.
@@ -144,9 +157,12 @@ Span texts are substrings of `text` (case-insensitive), in order. Connectives ("
   `Q4.csv` or `welcome.eml` itself, so `restore` can tell the row's document or window from yours by id. A Numbers
   row's setup first starts Numbers in the background (if it isn't running) and waits for the windows it reopens
   to settle, then fails if an unsaved document named `Q4` is open, including one Numbers reopened. Its
-  `restore` closes only the one import whose id setup recorded. A Mail `send` row's setup
-  (`mail-compose`) fails unless Mail's frontmost window is the eval's own compose window, addressed only to
-  `$MAIL_TEST_ADDRESS`.
+  `restore` closes only the one import whose id setup recorded. A Mail row that opens a `mailto:` compose
+  window records Mail's windows first (`setup.before`, `mail-before`), and its `restore mail` closes only a
+  compose window that is not in that record, titled exactly `Wingsuit test` and addressed only to
+  `$MAIL_TEST_ADDRESS`. It never closes anything else, and without a complete record it touches nothing. A Mail
+  `send` row's setup (`mail-compose`) fails unless Mail's frontmost window is the eval's own compose window,
+  addressed only to `$MAIL_TEST_ADDRESS`.
 - **Notes rows never act on a note of yours.** Each Notes row's `setup.shell` makes the Notes folder `Wingsuit Tests`
   and its note `Wingsuit Scratch` if they are missing, records their ids, and shows the note. `restore` resets that
   note by its id. A `Wingsuit Tests` folder the evals did not make (no matching id on record) fails setup.
@@ -157,8 +173,14 @@ Span texts are substrings of `text` (case-insensitive), in order. Connectives ("
   Rows that end or change a window (minimize, close, full screen, zoom, a new tab, a private window, the mini player)
   are `change` rows. The runner calls `restore` after every row whose setup succeeded, whether the check passed or
   failed.
-  - Settings rows carry `{"keys", "how"}`: the defaults keys to read with `defaults read` before the row and compare
-    afterwards, and the human steps to put it back. The runner reports a difference and does not write settings.
+  - Settings rows carry `{"keys", "how"}`: the defaults keys (`KEY` in the global domain, or `DOMAIN KEY`) and the
+    human steps to put them back. A dry run (the default) changes no setting and reads none. With `--act`, the
+    runner records each key's value and type (`defaults read-type`, `defaults read`) before the row, and after the
+    row, whether it was right, wrong, timed out or interrupted, writes back every value that changed
+    (`defaults write`, or `defaults delete` for a key that was unset) and reads it again to check. A key it cannot
+    read first means the row is skipped. Some settings (appearance, accent colour) are written back at once but
+    may need the setting toggled or a new login before every running app shows them; `how` says how to do that by
+    hand.
   - Every other app's `restore` is `{"how", "shell"}`, with `shell` always
     `sh "$WS_EVALS/commands/state.sh" restore <state>`. `how` says in words what the state does.
   - `commands/state.sh` is the one place the AppleScript lives. Every teardown in it is fail-closed. It never
@@ -176,7 +198,8 @@ Span texts are substrings of `text` (case-insensitive), in order. Connectives ("
 - `mode`: `read` (observe or navigate), `change` (edits content or state) or `send` (Mail only).
 - **Mail send mode** commands run against a compose window opened with
   `setup.url = "mailto:$MAIL_TEST_ADDRESS?subject=…"`. The recipient is the literal string `$MAIL_TEST_ADDRESS`.
-  The runner substitutes `evals.mail_test_address` from the local config, and skips these rows when it is empty.
+  The runner substitutes `evals.mail_test_address` from the local config. When it is empty, the runner skips
+  every row whose setup or utterance uses `$MAIL_TEST_ADDRESS`, whatever its mode (mail-013 to mail-020).
   No real address ever appears in the repo.
 - Nothing here buys anything. The only deletes are the exact `creates` names and the empty notes and folders a row
   made in the evals' own Notes folder, under the rules in [Teardown](#teardown-fail-closed).
@@ -236,7 +259,8 @@ Guard rails, enforced by `eval_data.rs`:
 - Every Finder task names `~/WingsuitTests/` in its instruction, so it cannot act on your real folders.
 - No two task files share a block of more than 5 lines of shell, and every `setup`, `check` and `cleanup` string
   and every script passes `sh -n` (a syntax check only, nothing runs).
-- No `sudo`, network fetches, `defaults write` or `networksetup -set`. Settings tasks are read-only: the agent reads
+- No `sudo`, network fetches, `defaults write` or `networksetup -set` in the data or scripts. (The commands runner
+  itself writes back only values it recorded, under `--act`.) Settings tasks are read-only: the agent reads
   a setting in System Settings and writes it into a file, and the check compares the file with the real value.
 - `osascript` appears only to read Notes, Mail, Calendar and Safari state (counts and text) so that a check can tell
   that something new was made, and to tear down what the run created. Notes and Calendar tasks record a count in

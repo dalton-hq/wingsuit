@@ -152,6 +152,19 @@ pub fn write_results(
     Ok(path)
 }
 
+/// What to tell the user when a live run's trace store dropped spans: the eval's numbers are
+/// in its results file, but `traces.db` is missing some of the run. `None` when nothing was
+/// dropped.
+pub fn trace_error(dropped: u64, last_error: Option<String>, db: &Path) -> Option<String> {
+    (dropped > 0).then(|| {
+        format!(
+            "{dropped} spans could not be written to {}: {}",
+            db.display(),
+            last_error.unwrap_or_else(|| "unknown error".into())
+        )
+    })
+}
+
 /// An HTTP decider for `raw` (the setting `models.{what}_endpoint`, or an endpoint given on
 /// the command line) asking `model`, with the config's timeout and `KEV_API_KEY`. In
 /// local-only mode a non-loopback endpoint is refused before anything is built.

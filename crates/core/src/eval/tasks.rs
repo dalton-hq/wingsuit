@@ -37,6 +37,9 @@ const TAKEN: Duration = Duration::from_secs(2);
 /// How long the pilot gets to stop after Esc Esc at a timeout.
 const STOP_WAIT: Duration = Duration::from_secs(5);
 const NS_PER_S: f64 = 1e9;
+/// Why a task was skipped: the pilot never got back to idle after an earlier task.
+pub const PILOT_BUSY: &str =
+    "the pilot is still busy with an earlier task after Esc Esc; this and the rest did not run";
 
 /// One `evals/tasks/NN-name.toml` file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -108,6 +111,8 @@ pub struct TasksReport {
     pub within_target: Accuracy,
     pub p50_s: f64,
     pub p95_s: f64,
+    /// Spans the live run could not write to `traces.db`.
+    pub trace_error: Option<String>,
 }
 
 /// Runs `tasks` one after another through `rt`, counting steps from the spans in `sink` (the
@@ -120,6 +125,9 @@ pub async fn run(
 ) -> TasksReport {
     let env = &opts.env;
     let mut results = Vec::new();
+    // Once the pilot cannot be stopped, no task may start: its steps window would count the
+    // earlier task's actions, and it would act on top of them.
+    let mut stuck = false;
     for t in tasks {
         if opts.only.as_ref().is_some_and(|only| *only != t.id) {
             continue;
@@ -144,6 +152,12 @@ pub async fn run(
             results.push(result);
             continue;
         }
+        if stuck || !rt.pilot().idle(STOP_WAIT).await {
+            stuck = true;
+            result.skipped = Some(PILOT_BUSY.into());
+            results.push(result);
+            continue;
+        }
         let mut failed_setup = None;
         for cmd in &t.setup {
             let out = sh(cmd, env).await;
@@ -158,7 +172,6 @@ pub async fn run(
             continue;
         }
 
-        rt.pilot().idle(STOP_WAIT).await;
         let instruction = env.substitute(&t.instruction);
         let start = now_ns();
         rt.tracer()
@@ -182,7 +195,7 @@ pub async fn run(
                 t_ns: end,
             }))
             .await;
-            rt.pilot().idle(STOP_WAIT).await;
+            stuck = !rt.pilot().idle(STOP_WAIT).await;
         }
         rt.tracer().mark_at(
             names::TASK_DONE,
@@ -228,6 +241,7 @@ pub async fn run(
         results,
         success,
         within_target,
+        trace_error: None,
     }
 }
 
@@ -248,15 +262,17 @@ pub async fn run_live(cfg: Config, opts: &TasksOpts, tasks: &[TaskDef]) -> Resul
         },
     )
     .await?;
-    let report = run(&rt, &sink, opts, tasks).await;
+    let mut report = run(&rt, &sink, opts, tasks).await;
     let run_id = rt.tracer().run_id().to_string();
     rt.shutdown().await;
-    let store = SqliteSink::open(&paths::traces_db())?;
+    let db = paths::traces_db();
+    let store = SqliteSink::open(&db)?;
     for mut s in sink.spans() {
         s.run = run_id.clone();
         store.record(s);
     }
     store.flush();
+    report.trace_error = super::trace_error(store.dropped(), store.last_error(), &db);
     Ok(report)
 }
 
@@ -293,5 +309,8 @@ pub fn render_table(r: &TasksReport) -> String {
         r.p50_s,
         r.p95_s
     );
+    if let Some(e) = &r.trace_error {
+        let _ = writeln!(out, "warning: {e}");
+    }
     out
 }

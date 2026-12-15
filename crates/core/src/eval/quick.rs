@@ -75,10 +75,7 @@ pub fn percentile(ms: &[f64], p: f64) -> f64 {
     if ms.is_empty() {
         return 0.0;
     }
-    let mut sorted = ms.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let rank = ((p / 100.0) * sorted.len() as f64).ceil().max(1.0) as usize;
-    sorted[rank.min(sorted.len()) - 1]
+    wingsuit_trace::metrics::percentile(ms, p)
 }
 
 /// Asks `decider` the quick bundle about every row, in order, and scores the answers.

@@ -389,9 +389,13 @@ fn the_real_spans_data_loads_and_runs() {
 use std::path::Path;
 use std::sync::Arc;
 
+use tokio_util::sync::CancellationToken;
 use wingsuit_core::config::Config;
 use wingsuit_core::eval::EvalEnv;
-use wingsuit_core::eval::commands::{self, CommandRow, CommandsOpts, InputMode, NO_MAIL_ADDRESS};
+use wingsuit_core::eval::commands::{
+    self, CommandRow, CommandsOpts, FakeSettings, InputMode, NO_MAIL_ADDRESS, Opener,
+    RecordingOpener, SettingKey, SettingValue,
+};
 use wingsuit_core::eval::tasks::{self, TaskDef, TasksOpts};
 use wingsuit_core::runtime::{
     CredentialChoice, DriverChoice, EarsChoice, RunOpts, Runtime, TraceChoice,
@@ -471,6 +475,11 @@ fn reply_picker() -> Arc<dyn Decider> {
 
 /// A picker that picks the "Reply" candidate and answers `action` to the action question.
 fn picker_doing(action: &'static str) -> Arc<dyn Decider> {
+    picker_for("Reply", action)
+}
+
+/// A picker that picks the candidate labelled `label` and answers `action`.
+fn picker_for(label: &'static str, action: &'static str) -> Arc<dyn Decider> {
     Arc::new(FakeDecider::new(move |req: &SystemOneRequest| {
         use wingsuit_decide::Question;
         let mut answers = BTreeMap::new();
@@ -479,7 +488,7 @@ fn picker_doing(action: &'static str) -> Arc<dyn Decider> {
                 ("element", Question::Choice { criteria, .. }) => {
                     let best = criteria
                         .iter()
-                        .find(|(_, line)| line.contains("\"Reply\""))
+                        .find(|(_, line)| line.contains(&format!("\"{label}\"")))
                         .map(|(k, _)| k.clone())
                         .unwrap_or_else(|| criteria.keys().next().unwrap().clone());
                     choice_answer(criteria, &best)
@@ -527,6 +536,10 @@ fn command_opts(driver: Arc<FakeDriver>, env: EvalEnv) -> CommandsOpts {
         pilot: PilotConfig::default(),
         env,
         tracer,
+        // Hermetic: nothing is ever opened and no real setting is read or written.
+        opener: Arc::new(RecordingOpener::default()),
+        settings: Arc::new(FakeSettings::default()),
+        interrupt: CancellationToken::new(),
     }
 }
 
@@ -740,6 +753,558 @@ async fn commands_score_shortcuts_by_their_keys() {
     );
 }
 
+#[tokio::test]
+async fn commands_skip_blacked_out_apps_before_any_capture() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = fake_mail_driver();
+    let mut vault = mail_window();
+    vault.info.win = WindowRef {
+        pid: 8,
+        window_id: 10,
+    };
+    vault.info.bundle_id = "com.example.Vault".into();
+    vault.info.app_name = "Vault".into();
+    driver.add_window(vault);
+    let row = command_row(serde_json::json!({
+        "id": "vault-001", "app": "com.example.vault",
+        "setup": {"open": null, "url": "https://example.com",
+                  "shell": "touch \"$WS_EVALS/setup-ran\""},
+        "utterance": "click reply",
+        "expect": {"action": "click", "role": "AXButton", "label": "Reply"},
+        "mode": "read",
+        "restore": {"how": "x", "shell": "touch \"$WS_EVALS/restore-ran\""}
+    }));
+    let opener = Arc::new(RecordingOpener::default());
+    let mut opts = command_opts(driver.clone(), env_in(dir.path(), ""));
+    opts.pilot.blackout = vec!["com.example.Vault".into()];
+    opts.opener = opener.clone();
+    let report = commands::run(&opts, &[row]).await;
+
+    assert!(report.results.is_empty(), "{:?}", report.results);
+    assert_eq!(report.skipped.len(), 1);
+    assert!(
+        report.skipped[0].reason.contains("blackout"),
+        "{:?}",
+        report.skipped
+    );
+    assert!(
+        driver.calls().is_empty(),
+        "no driver call: {:?}",
+        driver.calls()
+    );
+    assert!(opener.calls().is_empty(), "nothing opened");
+    assert!(!dir.path().join("setup-ran").exists());
+    assert!(!dir.path().join("restore-ran").exists());
+}
+
+#[tokio::test]
+async fn commands_never_snapshot_a_blacked_out_window_of_an_allowed_row() {
+    // The row's app is allowed, but its window turns out to belong to a blacked-out bundle
+    // (the case differs): still no snapshot.
+    let dir = tempfile::tempdir().unwrap();
+    let driver = fake_mail_driver();
+    let row = command_row(serde_json::json!({
+        "id": "mail-008", "app": "com.apple.mail",
+        "setup": {"open": null, "url": null, "shell": "true"},
+        "utterance": "click reply",
+        "expect": {"action": "click", "role": "AXButton", "label": "Reply"},
+        "mode": "read"
+    }));
+    let mut opts = command_opts(driver.clone(), env_in(dir.path(), ""));
+    opts.pilot.blackout = vec!["COM.APPLE.MAIL".into()];
+    let report = commands::run(&opts, &[row]).await;
+    assert!(report.skipped[0].reason.contains("blackout"), "{report:?}");
+    assert!(
+        !driver
+            .calls()
+            .iter()
+            .any(|c| matches!(c, DriverCall::Snapshot { .. })),
+        "{:?}",
+        driver.calls()
+    );
+}
+
+#[tokio::test]
+async fn mail_rows_that_use_the_address_are_skipped_without_it() {
+    let dir = tempfile::tempdir().unwrap();
+    // The shipped rows that need the address, sends or not.
+    let all = commands::load(&evals_dir().join("commands/commands.jsonl")).unwrap();
+    let rows: Vec<CommandRow> = all
+        .into_iter()
+        .filter(|r| {
+            r.id.strip_prefix("mail-")
+                .and_then(|n| n.parse::<u32>().ok())
+                .is_some_and(|n| (13..=20).contains(&n))
+        })
+        .collect();
+    assert_eq!(rows.len(), 8);
+    assert!(
+        rows.iter().any(|r| r.mode != commands::RowMode::Send),
+        "mail-017..020 are read and change rows"
+    );
+    let opener = Arc::new(RecordingOpener::default());
+    let driver = fake_mail_driver();
+    let mut opts = command_opts(driver.clone(), env_in(dir.path(), ""));
+    opts.opener = opener.clone();
+    let report = commands::run(&opts, &rows).await;
+    let skipped: Vec<&str> = report.skipped.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(
+        skipped,
+        [
+            "mail-013", "mail-014", "mail-015", "mail-016", "mail-017", "mail-018", "mail-019",
+            "mail-020"
+        ]
+    );
+    assert!(report.skipped.iter().all(|s| s.reason == NO_MAIL_ADDRESS));
+    assert!(report.results.is_empty());
+    assert!(
+        opener.calls().is_empty(),
+        "nothing opened: {:?}",
+        opener.calls()
+    );
+    assert!(driver.calls().is_empty(), "{:?}", driver.calls());
+}
+
+/// Appends every open to a log file, next to what the row's scripts append.
+struct LogOpener(std::path::PathBuf);
+
+#[async_trait::async_trait]
+impl Opener for LogOpener {
+    async fn open(&self, bundle_id: &str, target: &str) -> Result<(), String> {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.0)
+            .unwrap();
+        writeln!(f, "open {bundle_id} {target}").unwrap();
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_read_row_that_mails_the_address_records_mail_first_and_needs_the_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let row = command_row(serde_json::json!({
+        "id": "mail-021", "app": "com.apple.mail",
+        "setup": {"before": "echo before >> \"$WS_EVALS/log\"",
+                  "open": null,
+                  "url": "mailto:$MAIL_TEST_ADDRESS?subject=Wingsuit%20test",
+                  "shell": "echo shell >> \"$WS_EVALS/log\""},
+        "utterance": "attach a file",
+        "expect": {"action": "click", "role": "AXButton", "label": "Reply"},
+        "mode": "read",
+        "restore": {"how": "x", "shell": "echo restore >> \"$WS_EVALS/log\""}
+    }));
+    let log = dir.path().join("log");
+
+    let mut opts = command_opts(fake_mail_driver(), env_in(dir.path(), ""));
+    opts.opener = Arc::new(LogOpener(log.clone()));
+    let report = commands::run(&opts, std::slice::from_ref(&row)).await;
+    assert_eq!(report.skipped[0].reason, NO_MAIL_ADDRESS);
+    assert!(!log.exists(), "nothing ran and nothing opened");
+
+    // With the address: `before` records Mail's windows before the compose window opens.
+    let mut opts = command_opts(fake_mail_driver(), env_in(dir.path(), "evals@example.com"));
+    opts.opener = Arc::new(LogOpener(log.clone()));
+    let report = commands::run(&opts, &[row]).await;
+    assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap(),
+        "before\n\
+         open com.apple.mail mailto:evals@example.com?subject=Wingsuit%20test\n\
+         shell\n\
+         restore\n"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_before_skips_the_row_and_opens_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let row = command_row(serde_json::json!({
+        "id": "mail-022", "app": "com.apple.mail",
+        "setup": {"before": "echo no record; exit 1", "open": null,
+                  "url": "mailto:$MAIL_TEST_ADDRESS?subject=Wingsuit%20test", "shell": null},
+        "utterance": "attach a file",
+        "expect": {"action": "click", "role": "AXButton", "label": "Reply"},
+        "mode": "read",
+        "restore": {"how": "x", "shell": "touch \"$WS_EVALS/restored\""}
+    }));
+    let opener = Arc::new(RecordingOpener::default());
+    let mut opts = command_opts(fake_mail_driver(), env_in(dir.path(), "evals@example.com"));
+    opts.opener = opener.clone();
+    let report = commands::run(&opts, &[row]).await;
+    assert!(report.skipped[0].reason.contains("no record"), "{report:?}");
+    assert!(opener.calls().is_empty());
+    assert!(!dir.path().join("restored").exists());
+}
+
+#[tokio::test]
+async fn setup_open_must_stay_under_wingsuit_tests() {
+    let dir = tempfile::tempdir().unwrap();
+    let row = |id: &str, open: &str| {
+        command_row(serde_json::json!({
+            "id": id, "app": "com.apple.mail",
+            "setup": {"open": open, "url": null, "shell": null},
+            "utterance": "click reply",
+            "expect": {"action": "click", "role": "AXButton", "label": "Reply"},
+            "mode": "read"
+        }))
+    };
+    let rows = vec![
+        row("mail-030", "/etc/hosts"),
+        row("mail-031", "~/WingsuitTests/../Documents/taxes.pdf"),
+        row("mail-032", "~/Documents/taxes.pdf"),
+        row("mail-033", "~/WingsuitTests/notes.txt"),
+    ];
+    let opener = Arc::new(RecordingOpener::default());
+    let mut opts = command_opts(fake_mail_driver(), env_in(dir.path(), ""));
+    opts.opener = opener.clone();
+    let report = commands::run(&opts, &rows).await;
+    let skipped: Vec<&str> = report.skipped.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(skipped, ["mail-030", "mail-031", "mail-032"]);
+    assert!(
+        report
+            .skipped
+            .iter()
+            .all(|s| s.reason.contains("WingsuitTests")),
+        "{:?}",
+        report.skipped
+    );
+    let home = std::env::var("HOME").unwrap();
+    assert_eq!(
+        opener.calls(),
+        [(
+            "com.apple.mail".to_string(),
+            format!("{}/WingsuitTests/notes.txt", home.trim_end_matches('/'))
+        )]
+    );
+}
+
+// ---- settings rows under --act
+
+fn settings_window() -> WindowSnapshot {
+    let mut w = mail_window();
+    w.info.win = WindowRef {
+        pid: 11,
+        window_id: 12,
+    };
+    w.info.bundle_id = "com.apple.systempreferences".into();
+    w.info.app_name = "System Settings".into();
+    w.elements = vec![
+        el(0, "AXRadioButton", "Light"),
+        el(1, "AXRadioButton", "Dark"),
+    ];
+    w
+}
+
+fn style() -> SettingKey {
+    SettingKey::parse("AppleInterfaceStyle").unwrap()
+}
+
+fn autohide() -> SettingKey {
+    SettingKey::parse("com.apple.dock autohide").unwrap()
+}
+
+fn dark_row(id: &str, label: &str) -> CommandRow {
+    command_row(serde_json::json!({
+        "id": id, "app": "com.apple.systempreferences",
+        "setup": {"open": null, "url": null, "shell": "touch \"$WS_EVALS/setup-ran\""},
+        "utterance": "turn on dark mode",
+        "expect": {"action": "click", "role": "AXRadioButton", "label": label},
+        "mode": "change",
+        "restore": {"keys": "AppleInterfaceStyle, com.apple.dock autohide", "how": "click it back"}
+    }))
+}
+
+/// A settings rig: clicking "Dark" changes both settings, as System Settings would.
+fn settings_rig(dir: &Path) -> (CommandsOpts, Arc<FakeDriver>, Arc<FakeSettings>) {
+    let driver = Arc::new(FakeDriver::default());
+    driver.add_window(settings_window());
+    let settings = Arc::new(FakeSettings::default());
+    settings.set(&autohide(), SettingValue::Bool(false));
+    let fx = settings.clone();
+    driver.on_click("m1:1", move |_| {
+        fx.set(&style(), SettingValue::String("Dark".into()));
+        fx.set(&autohide(), SettingValue::Bool(true));
+    });
+    let mut opts = command_opts(driver.clone(), env_in(dir, ""));
+    let picker = picker_for("Dark", "click");
+    opts.router = Arc::new(Router::new(picker.clone(), picker, opts.tracer.clone()));
+    opts.settings = settings.clone();
+    opts.act = true;
+    (opts, driver, settings)
+}
+
+#[test]
+fn setting_keys_parse_as_global_or_domain_and_key() {
+    assert_eq!(style().domain, None);
+    assert_eq!(style().key, "AppleInterfaceStyle");
+    assert_eq!(autohide().domain.as_deref(), Some("com.apple.dock"));
+    assert_eq!(autohide().key, "autohide");
+    assert!(SettingKey::parse("  ").is_none());
+    assert!(SettingKey::parse("a b c").is_none());
+}
+
+#[tokio::test]
+async fn act_restores_the_settings_a_row_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (opts, driver, settings) = settings_rig(dir.path());
+    let report = commands::run(&opts, &[dark_row("settings-014", "Dark")]).await;
+
+    let r = &report.results[0];
+    assert!(r.correct, "{r:?}");
+    assert_eq!(r.outcome, "done", "it acted");
+    assert!(
+        driver
+            .calls()
+            .iter()
+            .any(|c| matches!(c, DriverCall::Click { .. }))
+    );
+    // Both are back as they were: the unset style is unset again.
+    assert_eq!(settings.get(&style()), SettingValue::Unset);
+    assert_eq!(settings.get(&autohide()), SettingValue::Bool(false));
+    assert_eq!(
+        settings.writes(),
+        [
+            (style(), SettingValue::Unset),
+            (autohide(), SettingValue::Bool(false))
+        ]
+    );
+    let note = r.restore.as_deref().unwrap_or_default();
+    assert!(note.contains("restored"), "{r:?}");
+}
+
+#[tokio::test]
+async fn act_writes_nothing_when_nothing_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut opts, _driver, settings) = settings_rig(dir.path());
+    // The pilot clicks "Light", which changes nothing.
+    let picker = picker_for("Light", "click");
+    opts.router = Arc::new(Router::new(picker.clone(), picker, opts.tracer.clone()));
+    let report = commands::run(&opts, &[dark_row("settings-014", "Dark")]).await;
+    assert!(!report.results[0].correct);
+    assert!(settings.writes().is_empty(), "{:?}", settings.writes());
+}
+
+#[tokio::test]
+async fn act_restores_after_a_miss() {
+    let dir = tempfile::tempdir().unwrap();
+    let (opts, _driver, settings) = settings_rig(dir.path());
+    // The row wanted "Light"; the pilot clicked "Dark" and changed both settings.
+    let report = commands::run(&opts, &[dark_row("settings-021", "Light")]).await;
+    assert!(!report.results[0].correct);
+    assert_eq!(settings.get(&style()), SettingValue::Unset);
+    assert_eq!(settings.get(&autohide()), SettingValue::Bool(false));
+}
+
+#[tokio::test]
+async fn act_skips_a_row_whose_setting_cannot_be_read_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let (opts, driver, settings) = settings_rig(dir.path());
+    settings.fail_read(&autohide());
+    let report = commands::run(&opts, &[dark_row("settings-014", "Dark")]).await;
+    assert!(report.results.is_empty(), "{:?}", report.results);
+    assert!(
+        report.skipped[0].reason.contains("com.apple.dock autohide"),
+        "{:?}",
+        report.skipped
+    );
+    assert!(!dir.path().join("setup-ran").exists(), "no setup");
+    assert!(driver.calls().is_empty(), "no step: {:?}", driver.calls());
+    assert!(settings.writes().is_empty());
+}
+
+#[tokio::test]
+async fn a_dry_run_never_touches_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut opts, _driver, settings) = settings_rig(dir.path());
+    opts.act = false;
+    settings.fail_read(&autohide());
+    let report = commands::run(&opts, &[dark_row("settings-014", "Dark")]).await;
+    assert_eq!(report.results.len(), 1, "{report:?}");
+    assert_eq!(settings.reads(), 0);
+    assert!(settings.writes().is_empty());
+}
+
+#[tokio::test]
+async fn act_restores_settings_when_interrupted_and_stops() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut opts, _driver, settings) = settings_rig(dir.path());
+    // A decider that never answers in time: the row is mid-step when Ctrl-C comes.
+    let slow = Arc::new(
+        FakeDecider::new(|_: &SystemOneRequest| Err(DecideError::Timeout))
+            .with_delay(Duration::from_secs(60)),
+    ) as Arc<dyn Decider>;
+    opts.router = Arc::new(Router::new(slow.clone(), slow, opts.tracer.clone()));
+    let token = opts.interrupt.clone();
+    let fx = settings.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // the row has changed a setting, then the user presses Ctrl-C
+        fx.set(&style(), SettingValue::String("Dark".into()));
+        token.cancel();
+    });
+    let mut next = dark_row("settings-015", "Dark");
+    next.setup.shell = Some("touch \"$WS_EVALS/next-ran\"".into());
+    let started = std::time::Instant::now();
+    let report = commands::run(&opts, &[dark_row("settings-014", "Dark"), next]).await;
+    assert!(started.elapsed() < Duration::from_secs(20), "it stopped");
+    assert!(report.interrupted);
+    assert_eq!(report.results.len(), 1);
+    assert!(
+        report.results[0]
+            .reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("interrupted"),
+        "{:?}",
+        report.results[0]
+    );
+    assert_eq!(settings.get(&style()), SettingValue::Unset, "restored");
+    assert!(!dir.path().join("next-ran").exists(), "no row after Ctrl-C");
+}
+
+// ---- scoring
+
+#[tokio::test]
+async fn type_rows_score_the_text_the_pilot_would_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut window = mail_window();
+    window.elements.push(el(3, "AXTextArea", "Message Body"));
+    let driver = Arc::new(FakeDriver::default());
+    driver.add_window(window);
+    let row = |id: &str, text: &str| {
+        command_row(serde_json::json!({
+            "id": id, "app": "com.apple.mail",
+            "setup": {"open": null, "url": null, "shell": "true"},
+            "utterance": "write to Dana that I'm late",
+            "expect": {"action": "type", "role": "AXTextArea", "label": "Message Body", "text": text},
+            "mode": "change"
+        }))
+    };
+    let mut opts = command_opts(driver, env_in(dir.path(), ""));
+    let picker = picker_for("Message Body", "type");
+    opts.router = Arc::new(Router::new(picker.clone(), picker, opts.tracer.clone()));
+    let report = commands::run(
+        &opts,
+        &[
+            row("mail-040", " i'm LATE "),
+            row("mail-041", "Running late"),
+        ],
+    )
+    .await;
+    assert!(report.results[0].correct, "{:?}", report.results[0]);
+    let wrong = &report.results[1];
+    assert!(!wrong.correct);
+    let reason = wrong.reason.as_deref().unwrap_or_default();
+    assert!(
+        reason.contains("text") && reason.contains("I'm late"),
+        "{wrong:?}"
+    );
+}
+
+#[tokio::test]
+async fn open_is_scored_as_a_click_and_a_wrong_role_is_a_miss() {
+    let dir = tempfile::tempdir().unwrap();
+    let row = |id: &str, action: &str, role: &str| {
+        command_row(serde_json::json!({
+            "id": id, "app": "com.apple.mail",
+            "setup": {"open": null, "url": null, "shell": "true"},
+            "utterance": "click reply",
+            "expect": {"action": action, "role": role, "label": "Reply"},
+            "mode": "read"
+        }))
+    };
+    let opts = command_opts(fake_mail_driver(), env_in(dir.path(), ""));
+    let report = commands::run(
+        &opts,
+        &[
+            row("mail-050", "open", "AXButton"),
+            row("mail-051", "click", "AXCheckBox"),
+        ],
+    )
+    .await;
+    assert!(report.results[0].correct, "{:?}", report.results[0]);
+    assert!(!report.results[1].correct);
+    assert!(
+        report.results[1]
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("role"),
+        "{:?}",
+        report.results[1]
+    );
+}
+
+#[tokio::test]
+async fn an_ambiguous_role_lookup_is_noted_on_the_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut window = mail_window();
+    window.elements.push(el(3, "AXStaticText", "Reply"));
+    let driver = Arc::new(FakeDriver::default());
+    driver.add_window(window);
+    let row = command_row(serde_json::json!({
+        "id": "mail-060", "app": "com.apple.mail",
+        "setup": {"open": null, "url": null, "shell": "true"},
+        "utterance": "click reply",
+        "expect": {"action": "click", "role": "AXButton", "label": "Reply"},
+        "mode": "read"
+    }));
+    let report = commands::run(&command_opts(driver, env_in(dir.path(), "")), &[row]).await;
+    let r = &report.results[0];
+    let note = r.note.as_deref().unwrap_or_default();
+    assert!(note.contains("ambiguous"), "{r:?}");
+    assert!(
+        note.contains("AXButton") && note.contains("AXStaticText"),
+        "{r:?}"
+    );
+    // and an unambiguous one has no note
+    let dir = tempfile::tempdir().unwrap();
+    let row = command_row(serde_json::json!({
+        "id": "mail-061", "app": "com.apple.mail",
+        "setup": {"open": null, "url": null, "shell": "true"},
+        "utterance": "click reply",
+        "expect": {"action": "click", "role": "AXButton", "label": "Reply"},
+        "mode": "read"
+    }));
+    let report = commands::run(
+        &command_opts(fake_mail_driver(), env_in(dir.path(), "")),
+        &[row],
+    )
+    .await;
+    assert_eq!(report.results[0].note, None);
+}
+
+#[test]
+fn dropped_trace_writes_are_reported() {
+    let db = Path::new("/x/traces.db");
+    assert_eq!(wingsuit_core::eval::trace_error(0, None, db), None);
+    let e = wingsuit_core::eval::trace_error(3, Some("disk I/O error".into()), db).unwrap();
+    assert!(
+        e.contains("3 spans") && e.contains("disk I/O error") && e.contains("/x/traces.db"),
+        "{e}"
+    );
+}
+
+#[test]
+fn reports_print_a_trace_error_and_an_interrupted_run() {
+    let report = commands::CommandsReport {
+        results: Vec::new(),
+        skipped: Vec::new(),
+        overall: Default::default(),
+        per_app: Default::default(),
+        p50_ms: 0.0,
+        p95_ms: 0.0,
+        action_confusion: Default::default(),
+        interrupted: true,
+        trace_error: Some("2 spans could not be written".into()),
+    };
+    let t = commands::render_table(&report);
+    assert!(t.contains("interrupted") && t.contains("2 spans"), "{t}");
+}
+
 #[test]
 fn fixtures_copy_and_results_write() {
     let src = tempfile::tempdir().unwrap();
@@ -782,6 +1347,10 @@ struct TaskRig {
 }
 
 async fn task_rig() -> TaskRig {
+    task_rig_with(fake_mail_driver()).await
+}
+
+async fn task_rig_with(driver: Arc<FakeDriver>) -> TaskRig {
     let guard = ENV.lock().await;
     let home = tempfile::tempdir().unwrap();
     // SAFETY: every test that touches the environment holds `ENV`.
@@ -799,7 +1368,7 @@ async fn task_rig() -> TaskRig {
         cfg,
         RunOpts {
             socket: None,
-            driver: DriverChoice::Fake(fake_mail_driver()),
+            driver: DriverChoice::Fake(driver),
             deciders: Some((picker.clone(), picker)),
             llm: Some(llm),
             trace: TraceChoice::Memory(sink.clone()),
@@ -916,6 +1485,39 @@ async fn tasks_needing_a_mail_address_are_skipped_without_one() {
             .results
             .is_empty()
     );
+    rig.rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn tasks_stop_when_the_pilot_never_gets_back_to_idle() {
+    // A click that hangs for a minute: the task times out, Esc Esc cannot stop it in time,
+    // and the next task must not start while it is still running.
+    let driver = fake_mail_driver();
+    driver.set_latency_for("click", Duration::from_secs(60));
+    let rig = task_rig_with(driver).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut slow = task(
+        "a-slow",
+        &["true"],
+        "true",
+        Some("touch \"$WS_EVALS/cleaned-a\""),
+    );
+    slow.timeout_s = 1;
+    let next = task("b-next", &["touch \"$WS_EVALS/b-setup\""], "true", None);
+    let opts = TasksOpts {
+        env: env_in(dir.path(), ""),
+        only: None,
+    };
+    let report = tasks::run(&rig.rt, &rig.sink, &opts, &[slow, next]).await;
+    let a = &report.results[0];
+    assert!(a.timed_out && !a.success, "{a:?}");
+    assert!(dir.path().join("cleaned-a").exists(), "cleanup still runs");
+    let b = &report.results[1];
+    assert!(
+        b.skipped.as_deref().unwrap_or_default().contains("busy"),
+        "{b:?}"
+    );
+    assert!(!dir.path().join("b-setup").exists(), "b never started");
     rig.rt.shutdown().await;
 }
 
