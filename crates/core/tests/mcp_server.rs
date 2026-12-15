@@ -1370,3 +1370,99 @@ async fn a_finished_task_stays_in_status_after_the_relay_is_let_go() {
     hang_up(rig).await;
     app.shutdown().await;
 }
+
+/// Re-review 3, Important 1: task ids never repeat across relays, so `status` lists every
+/// finished task once, each under its own id.
+#[tokio::test]
+async fn task_ids_stay_unique_across_relays() {
+    let (guard, home) = home().await;
+    let socket = home.path().join("core.sock");
+    let (app, _app_driver) = runtime("Send", Some(socket.clone()), false).await;
+    let _shell = attached_shell(&socket).await;
+    let (own, own_driver) = runtime("Send", None, true).await;
+    let mut rig = serve_rig(
+        guard,
+        home,
+        own,
+        own_driver.clone(),
+        McpOptions {
+            core_socket: Some(socket),
+            relay_idle: Duration::from_millis(300),
+            ..McpOptions::default()
+        },
+    );
+    rig.client.handshake().await;
+    let mut ids = Vec::new();
+    for agent in [1, 2] {
+        let r = payload(
+            &rig.client
+                .tool(
+                    "do_task",
+                    json!({"text": "click send", "wait": false, "dry_run": true}),
+                )
+                .await,
+        );
+        ids.push(r["task_id"].as_str().unwrap().to_string());
+        assert!(app.pilot().idle(T).await);
+        let deadline = tokio::time::Instant::now() + T;
+        while app.link().agent(agent).is_some() {
+            assert!(tokio::time::Instant::now() < deadline, "the relay was kept");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    assert_ne!(ids[0], ids[1], "{ids:?}");
+    let s = payload(&rig.client.tool("status", json!({})).await);
+    let listed: Vec<&str> = s["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["task_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed, [ids[0].as_str(), ids[1].as_str()], "{s}");
+    hang_up(rig).await;
+    app.shutdown().await;
+}
+
+/// Re-review 3, Minor 1: when the app quits, the tasks that finished on its relay are still
+/// in `status` (now from the server's own core).
+#[tokio::test]
+async fn finished_tasks_outlive_the_app() {
+    let (guard, home) = home().await;
+    let socket = home.path().join("core.sock");
+    let (app, _app_driver) = runtime("Send", Some(socket.clone()), false).await;
+    let _shell = attached_shell(&socket).await;
+    let (own, own_driver) = runtime("Send", None, true).await;
+    let mut rig = serve_rig(
+        guard,
+        home,
+        own,
+        own_driver.clone(),
+        McpOptions {
+            core_socket: Some(socket),
+            ..McpOptions::default()
+        },
+    );
+    rig.client.handshake().await;
+    let r = payload(
+        &rig.client
+            .tool(
+                "do_task",
+                json!({"text": "click send", "wait": false, "dry_run": true}),
+            )
+            .await,
+    );
+    let id = r["task_id"].as_str().unwrap().to_string();
+    assert!(app.pilot().idle(T).await);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    app.shutdown().await;
+    let s = payload(&rig.client.tool("status", json!({})).await);
+    assert!(
+        s["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["task_id"] == id.as_str()),
+        "{id} is gone: {s}"
+    );
+    hang_up(rig).await;
+}

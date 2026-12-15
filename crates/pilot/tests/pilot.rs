@@ -2636,3 +2636,23 @@ async fn cancelling_a_task_keeps_the_bar_the_user_is_talking_into() {
         "the rest bar covered the user's words: {after:?}"
     );
 }
+
+/// Re-review 3, Minor 2: only a shell that was there and leaves stops a task. A second "no
+/// shell" (a refused shell while none is attached) leaves a task that started headless alone.
+#[tokio::test(start_paused = true)]
+async fn a_second_no_shell_event_cancels_nothing() {
+    let h = harness();
+    shell_attached(&h, false).await;
+    h.driver.set_latency_for("click", Duration::from_secs(2));
+    typed_task(&h, "t1", "click reply", None).await;
+    until(|| task_state(&h, "t1") == Some(TaskState::Running)).await;
+    shell_attached(&h, false).await;
+    until(|| task_state(&h, "t1") == Some(TaskState::Done)).await;
+    idle(&h).await;
+    assert_eq!(clicks(&h), ["Reply"]);
+    let outcomes = record(&h, "t1").unwrap().outcomes;
+    assert!(
+        !outcomes.iter().any(|(_, o)| *o == StepOutcome::Cancelled),
+        "{outcomes:?}"
+    );
+}

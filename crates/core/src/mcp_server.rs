@@ -37,6 +37,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -163,6 +164,7 @@ where
         relay_idle: options.relay_idle,
         calls: Mutex::new(HashMap::new()),
         earlier: Mutex::new(Vec::new()),
+        next_task: AtomicU64::new(0),
     });
     // At startup: only look. The relay (or our own core) is made when a task needs it.
     if let Some(path) = &server.core_socket {
@@ -431,6 +433,8 @@ struct Server {
     /// Tasks that finished on relays since let go: a new relay is a new client, and the core
     /// shows a client only its own tasks. The last [`relay::FINISHED_KEPT`], oldest first.
     earlier: Mutex<Vec<TaskLine>>,
+    /// Ids of tasks sent through relays so far.
+    next_task: AtomicU64,
 }
 
 /// The relay, and when it was last in use.
@@ -470,7 +474,9 @@ impl Server {
             held.used = Instant::now();
             return Ok(Some(held.relay.clone()));
         }
-        *slot = None;
+        if let Some(gone) = slot.take() {
+            self.retire(&gone);
+        }
         if !server::core_running(path).await {
             return Ok(None);
         }
@@ -498,13 +504,25 @@ impl Server {
         let in_use = Arc::strong_count(&held.relay) > 1 || !held.relay.is_idle();
         if in_use {
             held.used = Instant::now();
-        } else if !held.relay.is_alive() || held.used.elapsed() >= self.relay_idle {
-            let mut earlier = lock(&self.earlier);
-            earlier.extend(held.relay.finished());
-            let extra = earlier.len().saturating_sub(relay::FINISHED_KEPT);
-            earlier.drain(..extra);
-            *slot = None;
+        } else if (!held.relay.is_alive() || held.used.elapsed() >= self.relay_idle)
+            && let Some(gone) = slot.take()
+        {
+            self.retire(&gone);
         }
+    }
+
+    /// Keeps a relay's finished tasks before it is let go, whether idle or dead.
+    fn retire(&self, held: &Held) {
+        let mut earlier = lock(&self.earlier);
+        earlier.extend(held.relay.finished());
+        let extra = earlier.len().saturating_sub(relay::FINISHED_KEPT);
+        earlier.drain(..extra);
+    }
+
+    /// The next id for a task sent through a relay. Numbered here, not per relay, so ids
+    /// never repeat across the relays this server makes (own-core ids are `local-N`).
+    fn relay_task_id(&self) -> String {
+        format!("t{}", self.next_task.fetch_add(1, Ordering::SeqCst) + 1)
     }
 
     /// The server's own core, started on first use.
@@ -671,7 +689,7 @@ impl Server {
                 )))
             }
             Backend::Relay(relay) => {
-                let ticket = match relay.submit(&text, overrides).await {
+                let ticket = match relay.submit_as(&self.relay_task_id(), &text, overrides) {
                     Ok(t) => t,
                     Err(e) => return Some(Err(e.to_string())),
                 };

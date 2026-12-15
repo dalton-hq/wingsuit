@@ -819,11 +819,13 @@ impl Controller {
             },
             PilotEvent::Config(cfg) => self.cfg = cfg,
             PilotEvent::Shell { attached } => {
-                self.shared.shell.store(attached, Ordering::SeqCst);
-                // An agent's running task can no longer show a countdown or take a Stop: it
-                // stops. Queued ones read the flag when they start. The user's own work runs on.
+                let was = self.shared.shell.swap(attached, Ordering::SeqCst);
+                // A shell that was there leaves: an agent's running task can no longer show a
+                // countdown or take a Stop, so it stops. Queued ones read the flag when they
+                // start. The user's own work runs on. A second "no shell" (a refused shell
+                // while none is attached) changes nothing.
                 let running = lock(&self.shared.board).status.task.clone();
-                if let (false, Some(task)) = (attached, running) {
+                if let (true, false, Some(task)) = (was, attached, running) {
                     self.cancel_task(&task);
                 }
             }
