@@ -214,6 +214,8 @@ pub struct Runtime {
     link: ShellLink,
     push: mpsc::Sender<Pushed>,
     core: JoinHandle<()>,
+    /// The ears thread, joined at shutdown before the tracer is flushed.
+    ears_join: Option<std::thread::JoinHandle<()>>,
     server: Option<JoinHandle<()>>,
     cua: Option<Arc<CuaMcpDriver>>,
     tracer: Tracer,
@@ -352,12 +354,12 @@ impl Runtime {
 
         let llm = Arc::new(llm);
         let (push, push_rx) = mpsc::channel(PUSH_CAPACITY);
-        let (ears, heard) = match ears {
+        let (ears, heard, ears_join) = match ears {
             Some(ears) => {
-                let (thread, heard) = EarsThread::spawn(ears, pilot.status.clone())?;
-                (Some(thread), Some(heard))
+                let (thread, heard, join) = EarsThread::spawn(ears, pilot.status.clone())?;
+                (Some(thread), Some(heard), Some(join))
             }
-            None => (None, None),
+            None => (None, None, None),
         };
         let core = Core {
             cfg,
@@ -391,6 +393,7 @@ impl Runtime {
             link,
             push,
             core,
+            ears_join,
             server,
             cua,
             tracer,
@@ -518,6 +521,7 @@ impl Runtime {
         let Runtime {
             pilot,
             core,
+            ears_join,
             server,
             cua,
             tracer,
@@ -533,6 +537,13 @@ impl Runtime {
         drop(push);
         core.abort();
         let _ = core.await;
+        // The loop is gone, so the ears drop their backlog; wait out the chunk in hand.
+        if let Some(join) = ears_join {
+            let joined = tokio::task::spawn_blocking(move || join.join());
+            if tokio::time::timeout(EARS_STOP, joined).await.is_err() {
+                tracing::warn!("the ears did not stop in time");
+            }
+        }
         if let Some(server) = server {
             server.abort();
             let _ = server.await;
@@ -667,6 +678,13 @@ async fn load_ears(tracer: Tracer) -> Result<Ears> {
 
 // ---------------------------------------------------------------- the ears thread
 
+/// What the ears heard and the loop has not handled yet. When it is full the ears wait, and
+/// the audio queues before them.
+const HEARD_CAPACITY: usize = 256;
+
+/// How long [`Runtime::shutdown`] waits for the ears thread to finish its current chunk.
+const EARS_STOP: Duration = Duration::from_secs(2);
+
 /// To the ears thread, in arrival order.
 enum ToEars {
     Audio(AudioChunk),
@@ -693,17 +711,22 @@ struct EarsThread {
 }
 
 impl EarsThread {
-    /// Starts the thread. It ends when the loop drops this handle or the receiver.
+    /// Starts the thread. It ends when the loop drops this handle or the receiver; the
+    /// returned handle lets [`Runtime::shutdown`] wait for it.
     fn spawn(
         mut ears: Ears,
         status: watch::Receiver<PilotStatus>,
-    ) -> Result<(Self, mpsc::UnboundedReceiver<Heard>)> {
+    ) -> Result<(Self, mpsc::Receiver<Heard>, std::thread::JoinHandle<()>)> {
         let (tx, rx) = std::sync::mpsc::channel::<ToEars>();
-        let (heard_tx, heard_rx) = mpsc::unbounded_channel();
-        std::thread::Builder::new()
+        let (heard_tx, heard_rx) = mpsc::channel(HEARD_CAPACITY);
+        let join = std::thread::Builder::new()
             .name("wingsuit-ears".into())
             .spawn(move || {
                 while let Ok(msg) = rx.recv() {
+                    // The loop is gone: drop the backlog rather than hear it after shutdown.
+                    if heard_tx.is_closed() {
+                        break;
+                    }
                     let heard = match msg {
                         ToEars::Audio(chunk) => {
                             ears.set_busy(status.borrow().busy);
@@ -718,13 +741,13 @@ impl EarsThread {
                         }
                         ToEars::Settle(done) => Heard::Settled(done),
                     };
-                    if heard_tx.send(heard).is_err() {
+                    if heard_tx.blocking_send(heard).is_err() {
                         break;
                     }
                 }
             })
             .context("starting the ears thread")?;
-        Ok((EarsThread { tx }, heard_rx))
+        Ok((EarsThread { tx }, heard_rx, join))
     }
 }
 
@@ -827,13 +850,6 @@ async fn recv<T>(rx: &mut Option<mpsc::Receiver<T>>) -> Option<T> {
     }
 }
 
-async fn recv_heard(rx: &mut Option<mpsc::UnboundedReceiver<Heard>>) -> Option<Heard> {
-    match rx {
-        Some(rx) => rx.recv().await,
-        None => std::future::pending().await,
-    }
-}
-
 /// The loop's next piece of work.
 enum Next {
     In(Inbound),
@@ -846,7 +862,7 @@ impl Core {
         mut self,
         mut inbound: Option<mpsc::Receiver<Inbound>>,
         push: mpsc::Receiver<Pushed>,
-        mut heard: Option<mpsc::UnboundedReceiver<Heard>>,
+        mut heard: Option<mpsc::Receiver<Heard>>,
     ) {
         let mut push = Some(push);
         // Runs until both sources are gone (or the task is aborted by `shutdown`). The ears
@@ -868,7 +884,7 @@ impl Core {
                         continue;
                     }
                 },
-                h = recv_heard(&mut heard) => match h {
+                h = recv(&mut heard) => match h {
                     Some(h) => Next::Heard(h),
                     None => {
                         // The thread is gone (it panicked): final transcripts end turns now.
@@ -890,6 +906,8 @@ impl Core {
     fn lose_ears(&mut self) {
         if self.ears.take().is_some() {
             tracing::warn!("the ears stopped; final transcripts end turns from now on");
+            self.tracer
+                .mark_at("ears.lost", now_ns(), None, None, serde_json::Value::Null);
         }
     }
 

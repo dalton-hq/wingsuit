@@ -459,6 +459,40 @@ async fn ears_settled_waits_for_every_pushed_chunk() {
     rt.shutdown().await;
 }
 
+/// The ears thread is done by the time `shutdown` returns: nothing it hears later can write
+/// spans after the tracer was flushed.
+#[tokio::test]
+async fn the_ears_stop_before_shutdown_returns() {
+    let _env = env().await;
+    // Every chunk is voiced and then silent in turn, so the turn model runs again and again.
+    let script: Vec<f32> = (0..400)
+        .map(|k| if k % 20 < 12 { 0.9 } else { 0.0 })
+        .collect();
+    let ears = EarsChoice::Scripted(
+        Box::new(ScriptedVad::new(script)),
+        Box::new(SlowTurn(Duration::from_millis(50))),
+    );
+    let r = rig(None, ears);
+    let sink = r.sink.clone();
+    let rt = Runtime::start(Config::default(), r.opts).await.unwrap();
+    let t0 = now_ns();
+    for k in 0..400u64 {
+        rt.push_shell(Inbound::Audio(AudioChunk {
+            t_ns: t0 + k * 32_000_000,
+            samples: vec![0; 512],
+        }))
+        .await;
+    }
+    rt.shutdown().await;
+    let at_shutdown = sink.spans().len();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        sink.spans().len(),
+        at_shutdown,
+        "no span is written after shutdown returned"
+    );
+}
+
 /// A turn model that says it started, then panics (a bug in the ears).
 struct PanickingTurn(std::sync::mpsc::Sender<()>);
 
@@ -498,9 +532,9 @@ async fn a_dead_ears_thread_falls_back_to_final_transcripts() {
         .await
         .unwrap();
     assert!(started.is_ok(), "the pause reached the turn model");
-    // Let the thread unwind, then one more chunk finds it gone.
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    shell.send_audio(chunk(30)).await.unwrap();
+    // The loop notices the thread is gone without any more audio, and says so in the trace.
+    let lost = || r.sink.spans().iter().any(|s| s.name == "ears.lost");
+    assert!(until(lost).await, "the trace marks the ears as lost");
     shell
         .send(ShellMsg::TranscriptFinal {
             utterance: 3,
