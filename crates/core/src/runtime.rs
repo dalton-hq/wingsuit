@@ -104,13 +104,16 @@ pub enum CredentialChoice {
     Resolve,
     /// Only these environment variables, and never `ant` (tests).
     Env(HashMap<String, String>),
-    /// Like `Env`, and counts the full lookups ([`CredentialChoice::resolve`]) (tests).
+    /// Like `Env`, and counts the full lookups (tests).
     Counting(HashMap<String, String>, Arc<AtomicUsize>),
 }
 
 impl CredentialChoice {
     /// The credential, if any. `Resolve` may run `ant` for up to 10 s, off the async threads.
-    pub async fn resolve(&self) -> Option<Credential> {
+    ///
+    /// Crate-private on purpose: call it only once the cloud is allowed (consent given and
+    /// local-only off). Outside callers use [`CredentialChoice::resolve_if_allowed`].
+    pub(crate) async fn resolve(&self) -> Option<Credential> {
         match self {
             CredentialChoice::Resolve => tokio::task::spawn_blocking(credentials::resolve)
                 .await

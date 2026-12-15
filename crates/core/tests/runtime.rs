@@ -580,6 +580,64 @@ async fn no_credential_lookup_before_consent() {
     rt.shutdown().await;
 }
 
+/// The settings path follows the same rule as the consent message: no full credential lookup
+/// while the cloud is off, exactly one when a settings change turns it on, and none after.
+#[tokio::test]
+async fn settings_look_credentials_up_only_once_the_cloud_is_allowed() {
+    let env = env().await;
+    let mut r = rig(Some(env.socket()), EarsChoice::Off);
+    let lookups = Arc::new(AtomicUsize::new(0));
+    r.opts.credentials = CredentialChoice::Counting(
+        HashMap::from([(
+            "ANTHROPIC_API_KEY".to_string(),
+            "sk-test-not-real".to_string(),
+        )]),
+        lookups.clone(),
+    );
+    let rt = Runtime::start(Config::default(), r.opts).await.unwrap();
+    let mut shell = connect(&env).await;
+    shell.recv_until(is_settings, T).await.unwrap();
+    let set = |key: &str, value: serde_json::Value| ShellMsg::SettingsSet {
+        key: key.into(),
+        value,
+    };
+
+    shell
+        .send(set("safety.countdown_ms", serde_json::json!(5000)))
+        .await
+        .unwrap();
+    shell.recv_until(is_settings, T).await.unwrap();
+    shell
+        .send(set("privacy.cloud_consent", serde_json::json!(true)))
+        .await
+        .unwrap();
+    shell.recv_until(is_settings, T).await.unwrap();
+    assert_eq!(
+        lookups.load(Ordering::SeqCst),
+        0,
+        "consent with local-only still on looks nothing up"
+    );
+
+    shell
+        .send(set("privacy.local_only", serde_json::json!(false)))
+        .await
+        .unwrap();
+    shell.recv_until(is_settings, T).await.unwrap();
+    assert_eq!(
+        lookups.load(Ordering::SeqCst),
+        1,
+        "the change that allows the cloud looks up once"
+    );
+
+    shell
+        .send(set("safety.countdown_ms", serde_json::json!(3000)))
+        .await
+        .unwrap();
+    shell.recv_until(is_settings, T).await.unwrap();
+    assert_eq!(lookups.load(Ordering::SeqCst), 1, "and keeps what it found");
+    rt.shutdown().await;
+}
+
 /// "Stay local" is remembered: the core asks once, and a decline holds across a reconnect and
 /// a relaunch (the config keeps `privacy.cloud_consent_asked`).
 #[tokio::test]
