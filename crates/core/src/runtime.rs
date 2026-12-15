@@ -538,8 +538,13 @@ fn run_id() -> String {
     format!("run-{}", wingsuit_proto::clock::now_ns())
 }
 
-/// In local-only mode the picker and quick endpoints must be loopback, by the config's own
-/// rule and the LLM crate's policy, both on the raw config string as `url` parses it.
+/// True when `raw` may serve in local-only mode: loopback by the config's own rule and by the
+/// LLM crate's policy, both on the raw string as `url` parses it.
+pub(crate) fn is_local_endpoint(raw: &str) -> bool {
+    is_loopback_url(raw) && Url::parse(raw).is_ok_and(|u| policy::check_url(&u, true).is_ok())
+}
+
+/// In local-only mode the picker and quick endpoints must be loopback ([`is_local_endpoint`]).
 fn check_endpoints(cfg: &Config) -> Result<()> {
     if !cfg.privacy.local_only {
         return Ok(());
@@ -548,31 +553,31 @@ fn check_endpoints(cfg: &Config) -> Result<()> {
         ("models.picker_endpoint", &cfg.models.picker_endpoint),
         ("models.quick_endpoint", &cfg.models.quick_endpoint),
     ] {
-        let loopback = is_loopback_url(raw)
-            && Url::parse(raw).is_ok_and(|u| policy::check_url(&u, true).is_ok());
-        if !loopback {
+        if !is_local_endpoint(raw) {
             return Err(ConfigError::NotLoopback { key: key.into() }.into());
         }
     }
     Ok(())
 }
 
-/// `(quick, pick)` HTTP deciders for the config's endpoints. One decider serves both when
-/// they are the same server and model.
-fn http_deciders(cfg: &Config) -> Result<(Arc<dyn Decider>, Arc<dyn Decider>)> {
+/// An HTTP decider for `url` asking `model`, with the config's timeout and `KEV_API_KEY`.
+/// It checks nothing: the caller has already held `url` to local-only mode.
+pub(crate) fn http_decider_for(cfg: &Config, url: Url, model: &str) -> Arc<dyn Decider> {
+    let timeout = Duration::from_millis(u64::from(cfg.models.decide_timeout_ms) * 2);
+    let key = std::env::var("KEV_API_KEY").ok().filter(|k| !k.is_empty());
+    Arc::new(HttpDecider::new(url, model.to_string(), timeout, key))
+}
+
+/// `(quick, pick)` HTTP deciders for the config's endpoints, refused as a whole when local-only
+/// mode is on and either endpoint is remote. One decider serves both when they are the same
+/// server and model.
+pub(crate) fn http_deciders(cfg: &Config) -> Result<(Arc<dyn Decider>, Arc<dyn Decider>)> {
     check_endpoints(cfg)?;
     let m = &cfg.models;
-    let timeout = Duration::from_millis(u64::from(m.decide_timeout_ms) * 2);
-    let key = std::env::var("KEV_API_KEY").ok().filter(|k| !k.is_empty());
     let make = |what: &str, raw: &str, model: &str| -> Result<Arc<dyn Decider>> {
         let url =
             Url::parse(raw).with_context(|| format!("models.{what}_endpoint is not a URL"))?;
-        Ok(Arc::new(HttpDecider::new(
-            url,
-            model.to_string(),
-            timeout,
-            key.clone(),
-        )))
+        Ok(http_decider_for(cfg, url, model))
     };
     let pick = make("picker", &m.picker_endpoint, &m.picker_model)?;
     let quick = if m.quick_endpoint == m.picker_endpoint && m.quick_model == m.picker_model {

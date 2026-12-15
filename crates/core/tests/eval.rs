@@ -1708,3 +1708,22 @@ fn http_decider_refuses_remote_endpoints_in_local_only() {
             .is_ok()
     );
 }
+
+/// The live router uses the runtime's own endpoint rule, so a remote quick endpoint is refused
+/// in local-only mode with the setting named and the URL left out.
+#[test]
+fn live_router_follows_the_runtimes_endpoint_rule() {
+    let tracer = || Tracer::new("eval-test", Arc::new(MemorySink::new()));
+    let mut cfg = Config::default();
+    assert!(wingsuit_core::eval::live_router(&cfg, tracer()).is_ok());
+    cfg.models.quick_endpoint = "http://[::ffff:8.8.8.8]:8080/v1/systemone".into();
+    let err = wingsuit_core::eval::live_router(&cfg, tracer())
+        .err()
+        .expect("refused");
+    let text = format!("{err:#}");
+    assert!(text.contains("models.quick_endpoint"), "{text}");
+    assert!(!text.contains("8.8.8.8"), "the URL stays out: {text}");
+    cfg.privacy.local_only = false;
+    cfg.privacy.cloud_consent = true;
+    assert!(wingsuit_core::eval::live_router(&cfg, tracer()).is_ok());
+}

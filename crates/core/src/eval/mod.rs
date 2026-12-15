@@ -190,36 +190,21 @@ pub fn http_decider(
 ) -> anyhow::Result<std::sync::Arc<dyn wingsuit_decide::Decider>> {
     let url =
         url::Url::parse(raw).with_context(|| format!("{what} endpoint {raw} is not a URL"))?;
-    if cfg.privacy.local_only {
-        anyhow::ensure!(
-            crate::config::is_loopback_url(raw)
-                && wingsuit_llm::policy::check_url(&url, true).is_ok(),
-            "the {what} endpoint {raw} is not loopback while local-only mode is on"
-        );
-    }
-    let timeout = Duration::from_millis(u64::from(cfg.models.decide_timeout_ms) * 2);
-    let key = std::env::var("KEV_API_KEY").ok().filter(|k| !k.is_empty());
-    Ok(std::sync::Arc::new(wingsuit_decide::HttpDecider::new(
-        url,
-        model.to_string(),
-        timeout,
-        key,
-    )))
+    anyhow::ensure!(
+        !cfg.privacy.local_only || crate::runtime::is_local_endpoint(raw),
+        "the {what} endpoint {raw} is not loopback while local-only mode is on"
+    );
+    Ok(crate::runtime::http_decider_for(cfg, url, model))
 }
 
-/// The picker and quick deciders from the config, behind a [`Router`](wingsuit_decide::Router)
-/// that traces to `tracer`. In local-only mode both endpoints must be loopback.
+/// The picker and quick deciders from the config, built the way the running core builds them,
+/// behind a [`Router`](wingsuit_decide::Router) that traces to `tracer`. In local-only mode
+/// both endpoints must be loopback.
 pub fn live_router(
     cfg: &crate::config::Config,
     tracer: wingsuit_trace::Tracer,
 ) -> anyhow::Result<std::sync::Arc<wingsuit_decide::Router>> {
-    let m = &cfg.models;
-    let pick = http_decider(cfg, "picker", &m.picker_endpoint, &m.picker_model)?;
-    let quick = if m.quick_endpoint == m.picker_endpoint && m.quick_model == m.picker_model {
-        pick.clone()
-    } else {
-        http_decider(cfg, "quick", &m.quick_endpoint, &m.quick_model)?
-    };
+    let (quick, pick) = crate::runtime::http_deciders(cfg)?;
     Ok(std::sync::Arc::new(wingsuit_decide::Router::new(
         quick, pick, tracer,
     )))
