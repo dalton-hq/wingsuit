@@ -142,7 +142,9 @@ Span texts are substrings of `text` (case-insensitive), in order. Connectives ("
   windows is used. A row that needs a menu command first checks that this window is Safari's frontmost.
 - Numbers and Mail rows also set `open` to `null`. Their `setup.shell` records what is open first, then opens
   `Q4.csv` or `welcome.eml` itself, so `restore` can tell the row's document or window from yours by id. A Numbers
-  row's setup fails if an unsaved document named `Q4` is already open. A Mail `send` row's setup
+  row's setup first starts Numbers in the background (if it isn't running) and waits for the windows it reopens
+  to settle, then fails if an unsaved document named `Q4` is open, including one Numbers reopened. Its
+  `restore` closes only the one import whose id setup recorded. A Mail `send` row's setup
   (`mail-compose`) fails unless Mail's frontmost window is the eval's own compose window, addressed only to
   `$MAIL_TEST_ADDRESS`.
 - **Notes rows never act on a note of yours.** Each Notes row's `setup.shell` makes the Notes folder `Wingsuit Tests`

@@ -544,38 +544,78 @@ end run
 AS
 }
 
-# GUARDED. Close, without saving, the Numbers documents named exactly Q4 that have no file and
-# whose id is not in the numbers-before record. A document whose file can't be read is not ours.
+# GUARDED. Close, without saving, the one Numbers document this run opened: the id setup recorded
+# in numbers-ours, and only while it is still a never-saved document named exactly Q4. Nothing is
+# picked by exclusion: Numbers can reopen your own unsaved Q4 at launch, so "every Q4 missing from
+# the before list" could be yours. A missing, empty or multi-line record closes nothing.
 numbers_close_new_q4() {
-  keep="$(record_get numbers-before)" || { skip "no complete record of Numbers' documents before the row: closed nothing"; return 0; }
+  ours="$(record_get numbers-ours)" || ours=""
   record_drop numbers-before
   record_drop numbers-ours
-  osascript - "$keep" <<'AS'
+  if [ -z "$ours" ]; then
+    skip "no complete record of the Numbers import: closed nothing"
+    return 0
+  fi
+  case "$ours" in
+    *"
+"*) skip "the Numbers import record holds more than one id: closed nothing"; return 0 ;;
+  esac
+  osascript - "$ours" <<'AS'
 on run argv
-  set keep to paragraphs of (item 1 of argv)
+  set ours to item 1 of argv
   if application "Numbers" is not running then return
   tell application "Numbers"
-    repeat with i in (id of every document)
-      set i to contents of i
-      try
-        set d to document id i
-        set ours to false
-        considering case
-          if (name of d) is "Q4" and keep does not contain i then set ours to true
-        end considering
-        if ours then
-          if (file of d) is missing value then
-            with timeout of 20 seconds
-              close d saving no
-            end timeout
-          end if
-        end if
-      on error e
-        log "state.sh: skip: Numbers document " & i & " (its file can't be read, so it is not treated as ours): " & e
-      end try
-    end repeat
+    if (id of every document) does not contain ours then
+      log "state.sh: skip: the Numbers import " & ours & " is no longer open"
+      return
+    end if
+    try
+      set d to document id ours
+      set isOurs to false
+      considering case
+        if (name of d) is "Q4" and (file of d) is missing value then set isOurs to true
+      end considering
+      if isOurs then
+        with timeout of 20 seconds
+          close d saving no
+        end timeout
+      else
+        log "state.sh: skip: Numbers document " & ours & " is no longer a never-saved Q4: left open"
+      end if
+    on error e
+      log "state.sh: skip: Numbers document " & ours & " (its file can't be read, so it is not treated as ours): " & e
+    end try
   end tell
 end run
+AS
+}
+
+# Start Numbers in the background (never activated) when it isn't running, then wait until the
+# windows it reopens at launch have settled: the document count holds for 3 s. So an unsaved Q4
+# of yours that Numbers reopens is already open when numbers-before is recorded, and setup refuses.
+numbers_launch_settled() {
+  if [ "$(osascript -e 'application "Numbers" is running' 2>/dev/null)" != "true" ]; then
+    open -g -a Numbers || return 1
+  fi
+  osascript <<'AS'
+set lastCount to -1
+set stable to 0
+repeat 60 times
+  if application "Numbers" is running then
+    try
+      tell application "Numbers" to set n to count of documents
+      if n is lastCount then
+        set stable to stable + 1
+        if stable is greater than or equal to 6 then return
+      else
+        set stable to 0
+        set lastCount to n
+      end if
+    end try
+  end if
+  delay 0.5
+end repeat
+error "Numbers did not settle after launch" number 3
 AS
 }
 
@@ -1414,6 +1454,7 @@ AS
 
   # Numbers: the row's own import of Q4.csv, told apart from yours by its id -------------------
   setup:numbers-before)
+    numbers_launch_settled || die "could not start Numbers in the background"
     record_put numbers-before numbers_unsaved_q4_ids || die "could not read Numbers' open documents"
     [ -z "$(record_get numbers-before)" ] || die "an unsaved Numbers document named Q4 is already open; save or close it first"
     ;;

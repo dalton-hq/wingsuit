@@ -1708,3 +1708,41 @@ fn eval_docs_state_the_contract() {
         "Makefile needs a setup-evals target"
     );
 }
+
+/// The Numbers restore closes only the import setup recorded (`numbers-ours`), never "every
+/// unsaved Q4 missing from the before list": Numbers can reopen your own unsaved Q4 at launch,
+/// after that list was taken. And setup takes the before list only once Numbers is running
+/// and its reopened windows have settled, so a reopened Q4 of yours makes setup refuse.
+#[test]
+fn numbers_restore_closes_only_the_recorded_import() {
+    let text = read_repo("evals/commands/state.sh");
+    let close = function_body(&text, "numbers_close_new_q4")
+        .expect("state.sh: numbers_close_new_q4() is missing");
+    assert!(
+        close.contains("record_get numbers-ours"),
+        "numbers_close_new_q4() must close by the recorded import id"
+    );
+    for banned in ["record_get numbers-before", "does not contain i"] {
+        assert!(
+            !close.contains(banned),
+            "numbers_close_new_q4() must not pick documents by exclusion (`{banned}`)"
+        );
+    }
+    let arm = state_arm(&text, "setup:numbers-before").join("\n");
+    let settle = arm
+        .find("numbers_launch_settled")
+        .expect("setup:numbers-before must start Numbers and let it settle first");
+    let record = arm
+        .find("record_put numbers-before")
+        .expect("setup:numbers-before must record the before list");
+    assert!(
+        settle < record,
+        "Numbers must be running and settled before the before list is taken"
+    );
+    let launch = function_body(&text, "numbers_launch_settled")
+        .expect("state.sh: numbers_launch_settled() is missing");
+    assert!(
+        launch.contains("open -g -a Numbers"),
+        "numbers_launch_settled() starts Numbers in the background, never activating it"
+    );
+}
