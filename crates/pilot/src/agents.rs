@@ -5,7 +5,8 @@
 //!   `max_agents` queue on the last agent.
 //! - [`AgentManager`] is what the controller and the running agents share: who is live, the
 //!   window leases (an agent waits for a window another one holds, never in a cycle, and gives
-//!   its windows back as soon as its own share ends or it is stopped), Stop for one agent or all,
+//!   its windows back as soon as its own share ends, or once it is stopped and its last driver
+//!   call has returned), Stop for one agent or all,
 //!   and pauses (a barge-in pauses every agent; the user's hand in a leased window pauses its
 //!   holder only).
 
@@ -154,6 +155,20 @@ pub enum Leased {
     Blocked(String),
 }
 
+/// One agent's turn with the screen lent ([`AgentManager::lend`]), until dropped.
+pub struct Lend<'a> {
+    lent_to: &'a Mutex<Option<String>>,
+    _turn: tokio::sync::MutexGuard<'a, ()>,
+}
+
+impl Drop for Lend<'_> {
+    fn drop(&mut self) {
+        // Cleared before the turn is given up (fields drop after this): the next agent's
+        // `lend` sets its own name.
+        *lock(self.lent_to) = None;
+    }
+}
+
 /// What a registered agent context gets: its pause gate, its countdown and its undo log.
 pub struct Registration {
     pub id: u64,
@@ -197,6 +212,8 @@ pub struct AgentManager {
     released: Notify,
     /// Held while an agent has the screen lent: one foreground lend at a time.
     lend: tokio::sync::Mutex<()>,
+    /// The agent the screen is lent to, while it is.
+    lent_to: Mutex<Option<String>>,
     inner: Mutex<Inner>,
 }
 
@@ -208,6 +225,7 @@ impl AgentManager {
             waits: Mutex::new(HashMap::new()),
             released: Notify::new(),
             lend: tokio::sync::Mutex::new(()),
+            lent_to: Mutex::new(None),
             inner: Mutex::new(Inner {
                 root,
                 live: Vec::new(),
@@ -500,17 +518,33 @@ impl AgentManager {
         }
     }
 
-    /// The screen's turn: one agent at a time may have it lent. Waits for the agent before it
-    /// to give it back; `None` when `cancel` fires first.
+    /// The screen's turn: one agent at a time may have it lent. `agent` waits for the agent
+    /// before it to give it back, and `waiting` hears that agent's name when it has to; `None`
+    /// when `cancel` fires first. The turn is over when the returned [`Lend`] is dropped.
     pub async fn lend(
         &self,
+        agent: &str,
         cancel: &CancellationToken,
-    ) -> Option<tokio::sync::MutexGuard<'_, ()>> {
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => None,
-            turn = self.lend.lock() => Some(turn),
-        }
+        waiting: impl FnOnce(&str),
+    ) -> Option<Lend<'_>> {
+        let turn = match self.lend.try_lock() {
+            Ok(turn) => turn,
+            Err(_) => {
+                if let Some(holder) = lock(&self.lent_to).clone() {
+                    waiting(&holder);
+                }
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return None,
+                    turn = self.lend.lock() => turn,
+                }
+            }
+        };
+        *lock(&self.lent_to) = Some(agent.to_string());
+        Some(Lend {
+            lent_to: &self.lent_to,
+            _turn: turn,
+        })
     }
 
     /// Gives back every window `agent` holds.

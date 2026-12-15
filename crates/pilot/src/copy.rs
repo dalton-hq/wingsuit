@@ -136,9 +136,10 @@ pub fn waiting_bar(question: &str, n: usize) -> String {
     }
 }
 
-/// A panel line while an agent waits for another agent's window.
+/// A panel line while an agent waits for another agent: for its window, or for its turn with
+/// the screen lent. "Waiting for A."
 pub fn waiting_for(holder: &str) -> String {
-    format!("Waiting for {holder}")
+    format!("Waiting for {holder}.")
 }
 
 /// A step that would wait on an agent that waits on it: "Blocked by agent B, so I stopped."
@@ -208,6 +209,11 @@ pub fn cant_look(app: &str) -> String {
 /// A named app is running but has no window on screen: "I can't find a Numbers window."
 pub fn no_window(app: &str) -> String {
     format!("I can't find a {app} window.")
+}
+
+/// A step about an app that is not running: "Numbers isn't open. Say "open Numbers" first."
+pub fn not_open(app: &str) -> String {
+    format!("{app} isn't open. Say \"open {app}\" first.")
 }
 
 /// A teach step's note when the Plan role gave none: "Click Export".

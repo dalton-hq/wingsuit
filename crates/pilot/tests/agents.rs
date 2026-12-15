@@ -259,6 +259,31 @@ fn assign_groups_tasks_by_app() {
     assert_eq!(got[1].0, "B");
 }
 
+/// Review 37-38 N4: an app named in quotes groups with that app.
+#[test]
+fn assign_groups_an_app_named_in_quotes() {
+    for text in ["click Totals A in 'Numbers'", "click Totals A in “Numbers”"] {
+        // Not the app of the task before it: the app its words name.
+        let tasks = vec![
+            task("reply to Dana in Mail", Some("Mail")),
+            task(text, None),
+        ];
+        let groups = agents::assign(tasks, &windows(), 4);
+        let names: Vec<(String, Vec<String>)> = groups
+            .into_iter()
+            .map(|(n, ts)| (n, ts.into_iter().map(|t| t.text).collect()))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                ("A".to_string(), vec!["reply to Dana in Mail".to_string()]),
+                ("B".to_string(), vec![text.to_string()]),
+            ],
+            "{text}"
+        );
+    }
+}
+
 #[test]
 fn assign_queues_the_rest_on_the_last_agent() {
     let tasks = vec![
@@ -464,7 +489,7 @@ async fn lease_conflict_queues_second() {
     assert!(!b.is_finished(), "B queues behind A");
     assert_eq!(
         waiting.lock().unwrap().clone(),
-        vec!["Waiting for A".to_string()]
+        vec!["Waiting for A.".to_string()]
     );
     assert_eq!(m.holder(MAIL).as_deref(), Some("A"));
     m.release_all("A");
@@ -859,6 +884,78 @@ async fn undo_goes_to_the_agent_the_user_last_looked_at() {
     );
 }
 
+/// The sessions `set_value` went out in, in order.
+fn set_value_sessions(d: &FakeDriver) -> Vec<String> {
+    d.calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::SetValue { session, .. } => Some(session),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Re-review N5 (Minor 10): "undo that" for agent B runs under B's own session and token,
+/// never A's. B typed twice in Mail; the user turned to B. B's undo goes out in B's session,
+/// and Stop for B during it ends B's undo alone: its next put-back never goes out, and the
+/// turn (agent A) is not stopped.
+#[tokio::test(start_paused = true)]
+async fn undo_for_b_runs_under_bs_own_session_and_token() {
+    let decider = picker(&[
+        rule("update totals", "Update totals", "click"),
+        rule("reply", "Reply", "click"),
+        rule("write", "Body", "type"),
+    ]);
+    let p = pilot_harness(driver(), false, decider, fast(), None);
+    let m = p.pilot.agents().clone();
+    type_in(
+        &p,
+        "update totals in Numbers, then click reply in Mail, then write that see you, then write that soon",
+    )
+    .await;
+    idle(&p).await;
+    let typed_by: Vec<String> = p
+        .fake
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::TypeText { session, .. } => Some(session),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(typed_by, vec!["wingsuit-B", "wingsuit-B"], "B typed twice");
+    assert!(set_value_sessions(&p.fake).is_empty());
+    // The user turns to B, then undoes; each put-back is slow.
+    activity(&p, MAIL, ActivityKind::MouseDown).await;
+    p.fake.set_latency_for("set_value", ms(1000));
+    type_in(&p, "undo that").await;
+    until(|| set_value_sessions(&p.fake).len() == 1).await;
+    assert_eq!(
+        set_value_sessions(&p.fake),
+        vec!["wingsuit-B"],
+        "B's session"
+    );
+    assert_eq!(m.live(), vec!["A".to_string(), "B".to_string()]);
+    send(
+        &p,
+        PilotEvent::Stop {
+            agent: Some("B".into()),
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    tokio::time::sleep(ms(1)).await;
+    // Only B's token: the turn goes on.
+    assert_eq!(m.live(), vec!["A".to_string()]);
+    idle(&p).await;
+    assert_eq!(
+        set_value_sessions(&p.fake),
+        vec!["wingsuit-B"],
+        "the second put-back never went out, and nothing went out as A"
+    );
+    assert!(bars_of(&p).iter().all(|b| b.text != copy::STOPPED));
+}
+
 fn tagged(text: &str, id: &str) -> PilotEvent {
     PilotEvent::Typed {
         text: text.into(),
@@ -910,50 +1007,110 @@ async fn an_agent_task_across_apps_runs_on_two_agents_and_cancels_as_one() {
 
 // ---------------------------------------------------------------- review 38: leases
 
-/// Critical 1, the review's probe: B's last step lands in a window A used. A gives its windows
-/// back when its own share is done, so B goes on and the request ends.
+/// Critical 1, the review's probe, and re-review N2: a later agent that needs a window A used
+/// is not deadlocked. Agents are grouped by app, so no agent of the request steps into A's
+/// window any more; the later agent here is one the test runs, waiting for Mail while A works
+/// there. A gives Mail back when its own share ends, while B (held by the user's hand) keeps the
+/// request open: the waiter gets Mail then, not when the whole request ends.
 #[tokio::test(start_paused = true)]
 async fn a_later_agent_in_a_window_a_used_is_not_deadlocked() {
-    let p = harness();
+    let p = slow_decide();
+    let m = p.pilot.agents().clone();
+    type_in(&p, TWO_APPS).await;
+    until(|| m.holder(MAIL).as_deref() == Some("A")).await;
+    activity(&p, NUMBERS, ActivityKind::MouseDown).await;
+    until(|| agent_state(&p, "B") == Some(AgentState::Paused)).await;
+    let waits = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let (m2, w2) = (m.clone(), waits.clone());
+    let c = tokio::spawn(async move {
+        m2.acquire("C", MAIL, &CancellationToken::new(), move |holder| {
+            w2.lock().unwrap().push(holder.to_string())
+        })
+        .await
+    });
+    tokio::time::sleep(ms(1)).await;
+    assert!(!c.is_finished(), "C waits for A");
+    assert_eq!(waits.lock().unwrap().clone(), vec!["A".to_string()]);
+    until(|| agent_state(&p, "A") == Some(AgentState::Done)).await;
+    // A's share is over and B still holds the request open: C has Mail.
+    tokio::time::timeout(ms(10), c)
+        .await
+        .expect("C got Mail when A's share ended")
+        .unwrap();
+    assert_eq!(m.holder(MAIL).as_deref(), Some("C"));
+    assert_eq!(agent_state(&p, "B"), Some(AgentState::Paused));
+    m.release_all("C");
+    send(&p, PilotEvent::Resume { agent: "B".into() }).await;
+    idle(&p).await;
+    let mut got = clicked_labels(&p);
+    got.sort();
+    assert_eq!(got, vec!["Reply", "Update totals"]);
+}
+
+/// Re-review N2 and N3: the pilot-level end of a lease cycle. A holds Mail from its first
+/// step; agent B holds Numbers and waits for Mail. A's next step needs Numbers: waiting would
+/// never end, so the step ends Blocked by B. A gives its windows back (B gets Mail), and A's
+/// later tasks never run: its windows were just released. One path: B's hold and wait are
+/// made by the test, outside the request, while A's first click is in flight.
+#[tokio::test(start_paused = true)]
+async fn a_lease_cycle_through_the_pilot_ends_blocked_and_stops_the_agent() {
+    let fake = driver();
+    fake.set_latency_for("click", ms(500));
+    let cfg = PilotConfig {
+        max_agents: 1,
+        ..fast()
+    };
+    let p = harness_cfg(fake, cfg);
+    let m = p.pilot.agents().clone();
+    let never = CancellationToken::new();
+    assert_eq!(m.acquire("B", NUMBERS, &never, |_| {}).await, Leased::Yes);
     type_in(
         &p,
-        "reply to Dana in Mail, then update totals in Numbers, then click Totals A",
+        "click flag in Mail, then update totals in Numbers, then reload in Safari",
     )
     .await;
-    // Never stuck on "Waiting for A". If B ends up asking the user, that is not a deadlock:
-    // answer it.
-    if !p.pilot.idle(Duration::from_secs(20)).await {
-        let waits: Vec<String> = status(&p)
-            .agents
-            .iter()
-            .flat_map(|a| a.steps.iter())
-            .filter(|l| l.status == StepStatus::Active)
-            .map(|l| l.text.clone())
-            .collect();
-        assert!(
-            waits.iter().all(|t| *t != copy::waiting_for("A")),
-            "deadlocked: {waits:?}"
-        );
-        send(
-            &p,
-            PilotEvent::Answer {
-                agent: "B".into(),
-                question: 1,
-                choice: 1,
-            },
-        )
-        .await;
-        idle(&p).await;
-    }
-    let st = status(&p);
-    assert!(
-        st.agents
-            .iter()
-            .all(|a| a.steps.iter().all(|l| l.status != StepStatus::Active)),
-        "{:?}",
-        st.agents
+    until(|| m.holder(MAIL).as_deref() == Some("A")).await;
+    let (m2, n2) = (m.clone(), never.clone());
+    let b = tokio::spawn(async move { m2.acquire("B", MAIL, &n2, |_| {}).await });
+    tokio::time::sleep(ms(1)).await;
+    assert!(!b.is_finished(), "B waits for A's Mail");
+    idle(&p).await;
+
+    let text = copy::blocked_by("B");
+    assert_eq!(text, "Blocked by agent B, so I stopped.");
+    let outcomes = status(&p).outcomes;
+    assert_eq!(
+        outcomes,
+        vec![
+            ("click flag in Mail".to_string(), outcomes[0].1.clone()),
+            (
+                "update totals in Numbers".to_string(),
+                StepOutcome::Blocked(text.clone())
+            ),
+        ],
+        "Blocked, not Stuck: the agent's later tasks never run"
     );
-    assert_eq!(clicked_labels(&p).len(), 3, "{:?}", clicked_labels(&p));
+    assert!(
+        matches!(outcomes[0].1, StepOutcome::Done { .. }),
+        "{outcomes:?}"
+    );
+    assert_eq!(clicked_labels(&p), vec!["Flag"]);
+    // Its windows went back: B got Mail.
+    assert_eq!(b.await.unwrap(), Leased::Yes);
+    assert_eq!(m.holder(MAIL).as_deref(), Some("B"));
+    // The bar and the line say so.
+    let last = bars_of(&p).last().cloned().unwrap();
+    assert_eq!(
+        (last.kind, last.text.as_str()),
+        (BarKind::Waiting, text.as_str())
+    );
+    let line = status(&p)
+        .agents
+        .iter()
+        .flat_map(|a| a.steps.clone())
+        .find(|l| l.text == text)
+        .expect("the blocked line");
+    assert_eq!(line.status, StepStatus::Failed);
 }
 
 /// Critical 1: an agent's leases go back as soon as its own share ends, not when the whole
@@ -1321,6 +1478,34 @@ async fn yes_to_first_then_wait_for_second(p: &P) {
     until(|| ask_on_bar(p).is_some_and(|a| a != first)).await;
 }
 
+/// Out of scope 3 of the re-review: a declined borrow ask never comes back on the bar once no
+/// borrow is running. Both agents ask; the user declines both (Skip). The request's end shows
+/// no "…Say yes or tap Resume" that nothing would answer.
+#[tokio::test(start_paused = true)]
+async fn a_declined_borrow_ask_never_comes_back() {
+    let fake = driver();
+    fake.needs_foreground("click");
+    let p = harness_cfg(fake, fast());
+    type_in(&p, TWO_APPS).await;
+    for _ in 0..2 {
+        until(|| ask_on_bar(&p).is_some()).await;
+        let agent = ask_on_bar(&p).unwrap();
+        send(
+            &p,
+            PilotEvent::Stuck {
+                agent: agent.clone(),
+                reply: wingsuit_proto::messages::StuckReply::Skip,
+            },
+        )
+        .await;
+        until(|| ask_on_bar(&p).is_none_or(|a| a != agent)).await;
+    }
+    idle(&p).await;
+    assert!(foreground_calls(&p.fake).is_empty(), "never lent");
+    let last = bars_of(&p).last().cloned().unwrap();
+    assert!(!copy::is_borrow(&last.text), "{last:?}");
+}
+
 /// Minor 3: two agents both lent the screen take turns: the second one's foreground retry
 /// waits until the first one's has given the screen back. That wait ends on Stop.
 #[tokio::test(start_paused = true)]
@@ -1364,6 +1549,39 @@ async fn one_foreground_lend_at_a_time() {
     .await;
     idle(&p).await;
     assert_eq!(foreground_calls(&p.fake), vec![true, false]);
+}
+
+/// Out of scope 2 of the re-review: an agent whose yes was given, waiting for its turn behind
+/// another agent's foreground step, says so on its line: "Waiting for A." Its line goes back
+/// to its step once it has the screen.
+#[tokio::test(start_paused = true)]
+async fn a_yes_waiting_for_the_lend_says_whom_it_waits_for() {
+    let fake = driver();
+    fake.needs_foreground("click");
+    fake.set_latency_for("click", ms(300));
+    let p = harness_cfg(fake, fast());
+    type_in(&p, TWO_APPS).await;
+    yes_to_first_then_wait_for_second(&p).await;
+    let first = lends(&p.fake)[0]
+        .0
+        .trim_start_matches("wingsuit-")
+        .to_string();
+    let second = ask_on_bar(&p).unwrap();
+    type_in(&p, "yes").await;
+    let text = copy::waiting_for(&first);
+    assert_eq!(text, format!("Waiting for {first}."));
+    let line_of = |p: &P| {
+        status(p)
+            .agents
+            .into_iter()
+            .find(|a| a.name == second)
+            .and_then(|a| a.steps.last().cloned())
+    };
+    until(|| line_of(&p).is_some_and(|l| l.text == text && l.status == StepStatus::Active)).await;
+    assert_eq!(lends(&p.fake).len(), 1, "still the first's turn");
+    idle(&p).await;
+    assert_ne!(line_of(&p).map(|l| l.text), Some(text));
+    assert_eq!(lends(&p.fake).len(), 4);
 }
 
 // ---------------------------------------------------------------- review 38: what the bar shows
@@ -1438,6 +1656,64 @@ async fn a_question_outranks_the_summary() {
     idle(&p).await;
 }
 
+/// Re-review N1: an ask that comes up after the user's hand paused the agent never replaces
+/// its paused bar or its Paused dot. B is held while it decides, then asks: the bar still says
+/// B is paused, and B's ask shows once it is resumed.
+#[tokio::test(start_paused = true)]
+async fn an_ask_after_a_hold_keeps_the_paused_bar() {
+    let p = slow_decide();
+    type_in(
+        &p,
+        "reply to Dana in Mail, then update which totals in Numbers",
+    )
+    .await;
+    tokio::time::sleep(ms(100)).await;
+    activity(&p, NUMBERS, ActivityKind::MouseDown).await;
+    until(|| agent_state(&p, "B") == Some(AgentState::Paused)).await;
+    // B's question comes up while it is held.
+    until(|| {
+        p.ui.rec
+            .marks()
+            .iter()
+            .any(|m| matches!(m, Mark::Badges { agent, .. } if agent == "B"))
+    })
+    .await;
+    until(|| agent_state(&p, "A") == Some(AgentState::Done)).await;
+    tokio::time::sleep(ms(100)).await;
+    let last = bars_of(&p).last().cloned().unwrap();
+    assert_eq!(
+        (last.kind, last.text.as_str()),
+        (BarKind::Paused, "Agent B paused in Numbers"),
+        "{:?}",
+        bars_of(&p)
+    );
+    assert!(
+        last.agents
+            .iter()
+            .any(|d| d.agent == "B" && d.state == AgentState::Paused),
+        "{last:?}"
+    );
+    assert_eq!(agent_state(&p, "B"), Some(AgentState::Paused));
+    // Resumed: its question takes the bar.
+    send(&p, PilotEvent::Resume { agent: "B".into() }).await;
+    until(|| {
+        bars_of(&p)
+            .last()
+            .is_some_and(|b| b.kind == BarKind::Waiting && b.agents.iter().any(|d| d.agent == "B"))
+    })
+    .await;
+    send(
+        &p,
+        PilotEvent::Answer {
+            agent: "B".into(),
+            question: 1,
+            choice: 1,
+        },
+    )
+    .await;
+    idle(&p).await;
+}
+
 /// Important 1: with two agents asking to borrow the screen, the bar shows one ask at a time,
 /// and a yes goes to the agent whose ask is on the bar.
 #[tokio::test(start_paused = true)]
@@ -1474,7 +1750,7 @@ async fn a_yes_goes_to_the_ask_on_the_bar() {
 /// or the app it worked in. The answer undoes that agent's changes and never runs as a command.
 #[tokio::test(start_paused = true)]
 async fn undo_which_one_takes_a_bare_name() {
-    for answer in ["B", "agent B", "the Numbers one"] {
+    for answer in ["B", "agent B", "the Numbers one", "'B'", "“B”"] {
         let p = harness();
         type_in(&p, TWO_APPS).await;
         idle(&p).await;
@@ -1507,6 +1783,36 @@ async fn undo_which_one_takes_a_bare_name() {
             status(&p).outcomes
         );
     }
+}
+
+/// Re-review N7: the answer to "Undo which one?" never goes through the ack: no Thinking bar
+/// for it, no `ack.shown`, and no new request titled with it. The panel stays the undo's.
+#[tokio::test(start_paused = true)]
+async fn the_undo_answer_skips_the_ack() {
+    let p = harness();
+    type_in(&p, TWO_APPS).await;
+    idle(&p).await;
+    type_in(&p, "undo that").await;
+    idle(&p).await;
+    let acks = marks_named(&p.sink, names::ACK_SHOWN).len();
+    let bars = bars_of(&p).len();
+    type_in(&p, "B").await;
+    idle(&p).await;
+    assert_eq!(marks_named(&p.sink, names::ACK_SHOWN).len(), acks, "no ack");
+    assert!(
+        bars_of(&p)[bars..]
+            .iter()
+            .all(|b| b.kind != BarKind::Thinking),
+        "{:?}",
+        &bars_of(&p)[bars..]
+    );
+    assert_eq!(status(&p).you_said, "undo that", "no request titled B");
+    let want = StepOutcome::Failed(copy::couldnt_undo("Update totals"));
+    assert!(
+        status(&p).outcomes.iter().any(|(_, o)| *o == want),
+        "{:?}",
+        status(&p).outcomes
+    );
 }
 
 /// Important 3: anything else cancels the question and runs as usual.
@@ -1565,6 +1871,51 @@ async fn only_the_countdowns_own_window_cancels_it() {
     assert_eq!(clicked_labels(&p), vec!["Update totals", "Send"]);
 }
 
+/// Re-review N9: Stop for one agent frees its windows only once its in-flight driver call has
+/// returned. Until then another agent's acquire of that window waits: two sessions never act
+/// in one window at once.
+#[tokio::test(start_paused = true)]
+async fn stop_one_frees_its_windows_after_its_in_flight_call() {
+    let fake = driver();
+    fake.set_latency_for("click", ms(1000));
+    let p = harness_cfg(fake, fast());
+    let m = p.pilot.agents().clone();
+    type_in(&p, TWO_APPS).await;
+    // B's click is on its way to the app.
+    until(|| {
+        sessions_of_clicks(&p)
+            .iter()
+            .any(|(s, _)| s == "wingsuit-B")
+    })
+    .await;
+    let sent = Instant::now();
+    send(
+        &p,
+        PilotEvent::Stop {
+            agent: Some("B".into()),
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    let m2 = m.clone();
+    let c = tokio::spawn(async move {
+        let got = m2
+            .acquire("C", NUMBERS, &CancellationToken::new(), |_| {})
+            .await;
+        (got, Instant::now())
+    });
+    tokio::time::sleep(ms(500)).await;
+    assert!(
+        !c.is_finished(),
+        "C took Numbers while B's click was landing"
+    );
+    let (got, at) = c.await.unwrap();
+    assert_eq!(got, Leased::Yes);
+    assert!(at >= sent + ms(900), "{:?}", at - sent);
+    m.release_all("C");
+    idle(&p).await;
+}
+
 /// Minor 5: Stop for one agent traces its own requested/done pair, tagged with that agent, so
 /// the stop-latency metric pairs it; its card never says Done.
 #[tokio::test(start_paused = true)]
@@ -1598,7 +1949,17 @@ async fn stop_one_traces_its_own_pair_and_never_shows_done() {
     assert_eq!(agent_state(&p, "A"), Some(AgentState::Done));
 }
 
-/// Minor 6: cancelling an agent's task updates every card of it, not only A's.
+fn cards(p: &P) -> Vec<(String, AgentState)> {
+    status(p)
+        .agents
+        .into_iter()
+        .map(|a| (a.name, a.state))
+        .collect()
+}
+
+/// Minor 6, and re-review N6: cancelling an agent's task updates every card of it, not only
+/// A's, and a stopped card says it did not finish (Failed, as Stop for one agent does), never
+/// Done.
 #[tokio::test(start_paused = true)]
 async fn cancel_task_updates_every_card_of_it() {
     let p = slow_decide();
@@ -1615,18 +1976,68 @@ async fn cancel_task_updates_every_card_of_it() {
     )
     .await;
     idle(&p).await;
-    let cards: Vec<(String, AgentState)> = status(&p)
-        .agents
-        .into_iter()
-        .map(|a| (a.name, a.state))
-        .collect();
     assert_eq!(
-        cards,
+        cards(&p),
         vec![
-            ("A".to_string(), AgentState::Done),
-            ("B".to_string(), AgentState::Done)
+            ("A".to_string(), AgentState::Failed),
+            ("B".to_string(), AgentState::Failed)
         ]
     );
+}
+
+/// Re-review N6: the cards are set while the user is talking too. Only the bar waits for them.
+#[tokio::test(start_paused = true)]
+async fn cancel_task_sets_the_cards_while_the_user_talks() {
+    let p = slow_decide();
+    send(&p, PilotEvent::Shell { attached: true }).await;
+    send(&p, tagged(TWO_APPS, "t1")).await;
+    until(|| status(&p).agents.len() == 2).await;
+    tokio::time::sleep(ms(100)).await;
+    // The user starts talking: an utterance is open.
+    send(&p, PilotEvent::SpeechStart { t_ns: now_ns() }).await;
+    send(
+        &p,
+        PilotEvent::Partial {
+            utterance: 7,
+            text: "hmm".into(),
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    let before = bars_of(&p).len();
+    send(
+        &p,
+        PilotEvent::CancelTask {
+            task: "t1".into(),
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    until(|| cards(&p).iter().all(|(_, s)| *s == AgentState::Failed)).await;
+    assert_eq!(
+        cards(&p),
+        vec![
+            ("A".to_string(), AgentState::Failed),
+            ("B".to_string(), AgentState::Failed)
+        ]
+    );
+    // The bar is the user's while they talk: no rest bar over their words.
+    assert!(
+        bars_of(&p)[before..]
+            .iter()
+            .all(|b| b.kind != BarKind::Idle),
+        "{:?}",
+        &bars_of(&p)[before..]
+    );
+    send(
+        &p,
+        PilotEvent::Hotkey {
+            action: HotkeyAction::EscEsc,
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    idle(&p).await;
 }
 
 // ------------------------------------------------- borrow with nobody to ask

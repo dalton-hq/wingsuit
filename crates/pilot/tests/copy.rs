@@ -181,7 +181,11 @@ fn fix_round_copy() {
 
 #[test]
 fn many_agents_copy() {
-    assert_eq!(waiting_for("A"), "Waiting for A");
+    assert_eq!(waiting_for("A"), "Waiting for A.");
+    assert_eq!(
+        not_open("Numbers"),
+        "Numbers isn't open. Say \"open Numbers\" first."
+    );
     assert_eq!(blocked_by("B"), "Blocked by agent B, so I stopped.");
     let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     assert_eq!(undo_which(&names(&["A", "B"])), "Undo which one, A or B?");

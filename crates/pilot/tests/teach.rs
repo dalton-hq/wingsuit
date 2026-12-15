@@ -20,6 +20,7 @@ use wingsuit_pilot::agent::AgentInput;
 use wingsuit_pilot::config::PilotConfig;
 use wingsuit_pilot::copy;
 use wingsuit_pilot::events::PilotEvent;
+use wingsuit_pilot::step::StepOutcome;
 use wingsuit_pilot::teach::{self, TeachOutcome, TeachStep};
 use wingsuit_proto::clock::now_ns;
 use wingsuit_proto::messages::{ActivityKind, BarKind, CoreMsg, Mark, StepStatus};
@@ -695,6 +696,75 @@ async fn a_command_about_a_windowless_app_says_it_cannot_find_it() {
     assert_eq!(last.text, copy::no_window("Numbers"));
 }
 
+/// Mail in front; Numbers is installed but not running (no window of it is listed at all).
+fn numbers_not_running() -> P {
+    let fake = mail_driver();
+    fake.set_apps(vec!["Mail".into(), "Numbers".into(), "Safari".into()]);
+    pilot_harness(fake, false, asker(0.9), PilotConfig::default(), None)
+}
+
+/// Out of scope 1 of the 37-38 re-review: a command about an app that is not running never
+/// acts on another app's window (not the focused one, not a quick window). It ends Failed and
+/// says how to open it.
+#[tokio::test(start_paused = true)]
+async fn a_command_about_an_app_not_running_says_it_is_not_open() {
+    let p = numbers_not_running();
+    type_in(&p, "click export in Numbers").await;
+    idle(&p).await;
+    assert!(actions(&p.fake).is_empty(), "{:?}", actions(&p.fake));
+    assert_eq!(snapshots_of(&p.fake, MAIL), 0, "Mail was never looked at");
+    let text = copy::not_open("Numbers");
+    assert_eq!(text, "Numbers isn't open. Say \"open Numbers\" first.");
+    let out = status(&p).outcomes;
+    assert_eq!(
+        out,
+        vec![(
+            "click export in Numbers".to_string(),
+            StepOutcome::Failed(text.clone())
+        )]
+    );
+    let last = p.ui.rec.bars().last().cloned().unwrap();
+    assert_eq!(last.text, text);
+}
+
+/// The same for a lesson: nothing is planned or drawn over Mail, and "just do it" acts
+/// nowhere.
+#[tokio::test(start_paused = true)]
+async fn a_lesson_about_an_app_not_running_says_it_is_not_open() {
+    let p = numbers_not_running();
+    type_in(&p, "how do I export in Numbers?").await;
+    idle(&p).await;
+    assert!(lesson_marks(&p.ui).is_empty(), "{:?}", lesson_marks(&p.ui));
+    assert_eq!(snapshots_of(&p.fake, MAIL), 0, "Mail was never looked at");
+    let last = p.ui.rec.bars().last().cloned().unwrap();
+    assert_eq!(last.text, copy::not_open("Numbers"));
+    type_in(&p, "just do it").await;
+    idle(&p).await;
+    assert!(actions(&p.fake).is_empty(), "{:?}", actions(&p.fake));
+    assert!(lesson_marks(&p.ui).is_empty());
+}
+
+/// "open Numbers" itself still opens it; a place in the window ("in the toolbar") is no app
+/// and still works in the window in front.
+#[tokio::test(start_paused = true)]
+async fn open_and_in_window_places_still_work_with_the_app_list() {
+    let p = numbers_not_running();
+    type_in(&p, "open Numbers").await;
+    idle(&p).await;
+    assert!(
+        p.fake
+            .calls()
+            .iter()
+            .any(|c| matches!(c, DriverCall::OpenApp { app, .. } if app == "Numbers")),
+        "{:?}",
+        p.fake.calls()
+    );
+    let p = numbers_not_running();
+    type_in(&p, "click reply in the toolbar").await;
+    idle(&p).await;
+    assert_eq!(clicks(&p.fake), vec![token_of("Reply")]);
+}
+
 /// An unnamed lesson with no usable window in front asks which window.
 #[tokio::test(start_paused = true)]
 async fn an_unnamed_lesson_with_no_window_in_front_asks_which() {
@@ -819,6 +889,43 @@ async fn just_do_it_while_the_lesson_is_planned_acts_on_every_step() {
     assert_eq!(clicks(&p.fake), vec![token_of("Reply")]);
     assert!(circles(&p.ui).is_empty(), "the lesson was never shown");
     idle(&p).await;
+}
+
+/// Re-review N8: a "just do it" typed after the how-to but before its lesson starts (the
+/// windows are still being listed) is never dropped: the lesson acts on every step.
+#[tokio::test(start_paused = true)]
+async fn just_do_it_before_the_lesson_starts_is_kept() {
+    let fake = mail_driver();
+    fake.set_latency_for("list_windows", ms(500));
+    let p = pilot_harness(fake, false, asker(0.9), PilotConfig::default(), None);
+    type_in(&p, "how do I reply?").await;
+    until(|| !p.fake.calls().is_empty()).await;
+    assert_eq!(
+        p.fake.calls(),
+        vec![DriverCall::ListWindows],
+        "still listing"
+    );
+    type_in(&p, "just do it").await;
+    tokio::time::sleep(ms(5000)).await;
+    assert_eq!(clicks(&p.fake), vec![token_of("Reply")]);
+    assert!(circles(&p.ui).is_empty(), "the lesson was never shown");
+    idle(&p).await;
+}
+
+/// Re-review N8: the same while the how-to waits behind an earlier request. The "just do it"
+/// is the lesson's, never the earlier request's.
+#[tokio::test(start_paused = true)]
+async fn just_do_it_while_the_how_to_is_queued_is_kept() {
+    let fake = mail_driver();
+    fake.set_latency_for("click", ms(1000));
+    let p = pilot_harness(fake, false, asker(0.9), PilotConfig::default(), None);
+    type_in(&p, "click flag").await;
+    until(|| !clicks(&p.fake).is_empty()).await;
+    type_in(&p, "how do I reply?").await;
+    type_in(&p, "just do it").await;
+    idle(&p).await;
+    assert_eq!(clicks(&p.fake), vec![token_of("Flag"), token_of("Reply")]);
+    assert!(circles(&p.ui).is_empty(), "the lesson was never shown");
 }
 
 /// Minor 5: a two-step plan from the Plan role, one click by the user, then "just do it": only

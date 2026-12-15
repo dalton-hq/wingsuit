@@ -1217,7 +1217,7 @@ fn app_words(intent: &Intent) -> Option<String> {
 /// ([`fuzzy_names`]). An app's name inside a longer phrase is not that app ("open the
 /// attachment preview" stays in the window), and neither is a word inside a longer app name
 /// ("open the code" is not Visual Studio Code).
-fn names_an_app(apps: &[String], said: &str) -> bool {
+pub(crate) fn names_an_app(apps: &[String], said: &str) -> bool {
     let mut bare = words(said);
     if bare
         .last()

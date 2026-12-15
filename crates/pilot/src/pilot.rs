@@ -140,9 +140,18 @@ pub struct PilotHandle {
     pub tx: mpsc::Sender<PilotEvent>,
     pub status: watch::Receiver<PilotStatus>,
     pub join: JoinHandle<()>,
+    agents: Arc<AgentManager>,
 }
 
 impl PilotHandle {
+    /// The agent manager the pilot's agents share (who is live, window leases, pauses). For
+    /// tests that need a window held, or waited for, outside a request; nothing else should
+    /// take leases behind the pilot's back.
+    #[doc(hidden)]
+    pub fn agents(&self) -> &Arc<AgentManager> {
+        &self.agents
+    }
+
     /// Waits until every event sent so far has been taken and `busy` is false. False when
     /// `timeout` passes first.
     pub async fn idle(&self, timeout: Duration) -> bool {
@@ -192,7 +201,7 @@ impl Pilot {
             router,
             ui,
             tracer,
-            agents: AgentManager::new(cfg.max_agents, CancellationToken::new()),
+            agents: Arc::new(AgentManager::new(cfg.max_agents, CancellationToken::new())),
             ids: Arc::new(MarkIds::default()),
             status: status_tx,
             board: Mutex::new(Board::default()),
@@ -212,6 +221,7 @@ impl Pilot {
             ocr,
             lesson: Mutex::new(None),
         });
+        let agents = shared.agents.clone();
         let (internal_tx, internal_rx) = mpsc::unbounded_channel();
         let controller = Controller {
             shared,
@@ -231,7 +241,12 @@ impl Pilot {
             busy: false,
         };
         let join = tokio::spawn(controller.run());
-        PilotHandle { tx, status, join }
+        PilotHandle {
+            tx,
+            status,
+            join,
+            agents,
+        }
     }
 }
 
@@ -305,7 +320,7 @@ struct Shared {
     ui: Arc<dyn UiOut>,
     tracer: Tracer,
     /// Who is working: sessions, tokens, pause gates, inboxes, undo logs and window leases.
-    agents: AgentManager,
+    agents: Arc<AgentManager>,
     ids: Arc<MarkIds>,
     status: watch::Sender<PilotStatus>,
     board: Mutex<Board>,
@@ -370,13 +385,28 @@ impl UndoAsk {
     }
 }
 
-/// A lesson (teach mode), from the moment the turn decides to teach until it ends.
+/// A lesson (teach mode), from the moment the user's how-to question is routed to teach (its
+/// turn is queued) until it ends.
 struct Lesson {
+    /// The utterance of the turn it belongs to: only that turn changes or ends it.
+    utterance: u64,
     /// The window it is shown in, once it is: the user's mouse-downs there go to it as
     /// `ShowMe`. `None` while its steps are planned.
     win: Option<WindowRef>,
     /// Its turn's token: a new request from the user ends the lesson.
     cancel: CancellationToken,
+    /// Its turn has started teaching: its inbox takes a "just do it" now.
+    started: bool,
+    /// A "just do it" came before that: the turn takes it when it starts teaching.
+    pending: bool,
+}
+
+/// Turn `utterance`'s lesson is over (or never was): a lesson of another turn stays.
+fn end_lesson(shared: &Shared, utterance: u64) {
+    let mut lesson = lock(&shared.lesson);
+    if lesson.as_ref().is_some_and(|l| l.utterance == utterance) {
+        *lesson = None;
+    }
 }
 
 impl Shared {
@@ -626,6 +656,15 @@ struct GroupAgent {
     held: Option<BarState>,
 }
 
+impl GroupAgent {
+    /// Waiting on the user, unless the user's hand paused it: then its Paused dot stays.
+    fn wait(&mut self) {
+        if self.held.is_none() {
+            self.state = AgentState::Waiting;
+        }
+    }
+}
+
 impl Group {
     fn new(names: &[String]) -> Self {
         Self {
@@ -662,14 +701,21 @@ impl Group {
     }
 
     /// Agent `name` asks the user something: shown ahead of the summary until it moves on.
+    /// An agent the user's hand paused stays paused: its ask waits behind its paused bar and
+    /// comes up when it is resumed.
     fn ask(&self, name: &str, bar: BarState) {
         static ASKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = ASKS.fetch_add(1, Ordering::Relaxed);
         self.with(name, |a| {
             a.ask = Some((seq, bar));
             a.doing = copy::WAITING_FOR_YOU.to_string();
-            a.state = AgentState::Waiting;
+            a.wait();
         });
+    }
+
+    /// Agent `name` waits on the user (a question's badges, the Stuck card), unless it is held.
+    fn waiting(&self, name: &str) {
+        self.with(name, GroupAgent::wait);
     }
 
     /// Agent `name` got its answer and works again.
@@ -944,7 +990,7 @@ impl AgentUi {
                 ..
             } => {
                 self.shared.ui.send(msg.clone());
-                group.set(&self.name, None, Some(AgentState::Waiting));
+                group.waiting(&self.name);
                 self.wait_for_user(Some(anchor.center()));
                 true
             }
@@ -953,7 +999,7 @@ impl AgentUi {
                 ..
             } => {
                 self.shared.ui.send(msg.clone());
-                group.set(&self.name, None, Some(AgentState::Waiting));
+                group.waiting(&self.name);
                 self.wait_for_user(anchor.map(|a| a.center()));
                 true
             }
@@ -1447,8 +1493,10 @@ impl Controller {
             self.stop(t_ns, utterance);
             return;
         }
-        // 1. Ack before anything else.
-        self.ack(utterance, &text);
+        // 1. Ack before anything else. An answer to "Undo which one?" is not a request.
+        if !self.answers_undo(&text) {
+            self.ack(utterance, &text);
+        }
         // 2. Wait up to 300 ms for the final.
         self.pending = Some(Pending {
             utterance,
@@ -1494,15 +1542,26 @@ impl Controller {
         }
         self.typed_seq += 1;
         let u = TYPED_UTTERANCES + self.typed_seq;
-        if self.agents_busy() {
-            self.shared.you_said(&text);
-        } else {
-            self.shared.new_request(&text);
+        // An answer to "Undo which one?" belongs to that undo: no new request, no ack.
+        let answer = self.answers_undo(&text);
+        if !answer {
+            if self.agents_busy() {
+                self.shared.you_said(&text);
+            } else {
+                self.shared.new_request(&text);
+            }
         }
-        if !is_stop(&text) && !is_resume(&text) && !is_just_do_it(&text) {
+        if !is_stop(&text) && !is_resume(&text) && !is_just_do_it(&text) && !answer {
             self.ack(Some(u), &text);
         }
         self.request(Some(u), text, t_ns, Source::Typed);
+    }
+
+    /// `text` answers the "Undo which one?" question that is up.
+    fn answers_undo(&self, text: &str) -> bool {
+        lock(&self.shared.undo_ask)
+            .as_ref()
+            .is_some_and(|ask| ask.answer(text.trim()).is_some())
     }
 
     /// An agent's task (`wingsuit do`, `wingsuit mcp`): queued like any request, but it never
@@ -1548,7 +1607,9 @@ impl Controller {
 
     /// A tagged task is cancelled: that task only. A queued one is dropped; the running one
     /// stops at its next check and clears its own marks. Nothing else the pilot is doing (the
-    /// user's turn, other tasks, the pause) is touched, and it is not a stop-all.
+    /// user's turn, other tasks, the pause) is touched, and it is not a stop-all. Every card of
+    /// the running one that had not finished says so (Failed, as Stop for one agent does),
+    /// whether or not the user is talking; only the bar waits for the user.
     fn cancel_task(&mut self, task: &str) {
         let Some(r) = self
             .running
@@ -1562,6 +1623,18 @@ impl Controller {
         if !running {
             return;
         }
+        // Every agent the task runs on: their turns return early once cancelled, and never
+        // set their cards again.
+        self.shared.board(|b| {
+            for a in b
+                .status
+                .agents
+                .iter_mut()
+                .filter(|a| a.state != AgentState::Done)
+            {
+                a.state = AgentState::Failed;
+            }
+        });
         // Its bar updates are dropped from now on: put the bar back the way a finished turn
         // does, unless the user is talking over the agents.
         *lock(&self.shared.last_bar) = None;
@@ -1573,12 +1646,6 @@ impl Controller {
                 .as_ref()
                 .is_some_and(|u| u.state == TurnState::Open);
         if !user_talking {
-            // Every agent the task runs on: their turns return early once cancelled.
-            self.shared.board(|b| {
-                for a in &mut b.status.agents {
-                    a.state = AgentState::Done;
-                }
-            });
             self.shared.bar(rest_bar(&self.cfg));
         }
     }
@@ -1623,14 +1690,13 @@ impl Controller {
         if self.barged {
             self.resume(false);
         }
-        // "Just do it" while a lesson is up: the lesson acts on its own steps. While its steps
-        // are still planned, it waits in the lesson's inbox and the lesson acts on every step
-        // once they are. With no lesson it means nothing to act on: never run as a command.
+        // "Just do it" while a lesson is up: the lesson acts on its own steps. Before its turn
+        // starts teaching, it is kept on the lesson; while its steps are still planned, it waits
+        // in the lesson's inbox, and the lesson acts on every step once they are. With no lesson
+        // it means nothing to act on: never run as a command.
         if is_just_do_it(&text) {
-            if self.just_do_it(&text) {
-                self.to_agent(AGENT, AgentInput::JustDoIt);
-                self.restore_bar();
-            } else if self.agents_busy() {
+            // A lesson's turn is queued or running, so the bar goes back to it.
+            if self.just_do_it() || self.agents_busy() {
                 self.restore_bar();
             } else {
                 self.shared.bar(rest_bar(&self.cfg));
@@ -1712,7 +1778,8 @@ impl Controller {
 
     /// Stops one agent of several: the others go on, and the bar is theirs. Traced as a
     /// stop-all pair tagged with the agent: `stop_all.done` once its contexts have returned.
-    /// Its card and dot say it did not finish (Failed), never Done.
+    /// Its windows are free for the others once they have, never while a driver call it already
+    /// sent is still landing. Its card and dot say it did not finish (Failed), never Done.
     fn stop_one(&mut self, agent: &str, t_ns: u64) {
         let tracer = self.shared.tracer.clone();
         tracer.mark_at(
@@ -1724,10 +1791,12 @@ impl Controller {
         );
         let done = self.shared.agents.stop(agent);
         let name = agent.to_string();
+        let shared = self.shared.clone();
         tokio::spawn(async move {
             for d in done {
                 d.cancelled().await;
             }
+            shared.agents.release_all(&name);
             tracer.mark(
                 names::STOP_ALL_DONE,
                 None,
@@ -1735,8 +1804,6 @@ impl Controller {
                 json!({"only": name}),
             );
         });
-        // Its windows are free at once for the agents still working.
-        self.shared.agents.release_all(agent);
         lock(&self.shared.borrowing).retain(|n| n != agent);
         self.shared.agent_state(agent, AgentState::Failed);
         if let Some(g) = self.shared.group() {
@@ -1834,9 +1901,21 @@ impl Controller {
         self.shared.agents.send(agent, input);
     }
 
-    /// "just do it" while a lesson is up.
-    fn just_do_it(&self, text: &str) -> bool {
-        is_just_do_it(text) && lock(&self.shared.lesson).is_some()
+    /// "just do it" while a lesson is up: to its turn's inbox once it teaches, else kept on
+    /// the lesson until it does. False with no lesson.
+    fn just_do_it(&self) -> bool {
+        let started = {
+            let mut lesson = lock(&self.shared.lesson);
+            let Some(l) = lesson.as_mut() else {
+                return false;
+            };
+            l.pending |= !l.started;
+            l.started
+        };
+        if started {
+            self.to_agent(AGENT, AgentInput::JustDoIt);
+        }
+        true
     }
 
     /// The user's own mouse and keys. They end the dictation an edit could change; a click
@@ -1962,6 +2041,17 @@ impl Controller {
             .map_or_else(|| self.cfg.clone(), |t| t.apply(&self.cfg));
         let (ctx, ui, seat_id) = seat(&self.shared, AGENT, cfg.clone(), cancel.clone(), true);
         let shared = self.shared.clone();
+        // The user's how-to question is a lesson from now on, even while it waits its turn: a
+        // "just do it" before it starts teaching is kept for it, and a new request ends it.
+        if task.is_none() && teach::is_how_to(&text) {
+            *lock(&self.shared.lesson) = Some(Lesson {
+                utterance,
+                win: None,
+                cancel: cancel.clone(),
+                started: false,
+                pending: false,
+            });
+        }
         let id = task.map(|t| t.id);
         // A tagged task that ends without running says it was cancelled.
         let dropped = id
@@ -2051,6 +2141,13 @@ impl Probe {
         } else {
             None
         };
+        // An app that is not running: the turn end says so, nothing fires anywhere else.
+        if not_open(&self.shared, &windows, &spec, None)
+            .await
+            .is_some()
+        {
+            return;
+        }
         let Where::Win(win) = target_window(&windows, &spec, quick.as_ref(), None, &self.cfg)
         else {
             return;
@@ -2137,15 +2234,18 @@ impl Turn {
     }
 
     async fn run(self, after: Vec<CancellationToken>) {
+        let shared = self.shared.clone();
+        let utterance = self.utterance;
         // Single flight: whatever ran before (a probe, an earlier request) finishes first.
         if !wait_all(&after, self.cancel()).await {
+            end_lesson(&shared, utterance);
             return;
         }
-        let shared = self.shared.clone();
         let name = self.ctx.name.clone();
         self.go().await;
-        // Every window this request held is free again.
+        // Every window this request held is free again, and its lesson (if any) is over.
         shared.agents.release_all(&name);
+        end_lesson(&shared, utterance);
     }
 
     async fn go(mut self) {
@@ -2508,6 +2608,8 @@ impl Turn {
             return None;
         }
         if q.kind != SpeechKind::Question || q.kind_conf < QUESTION_MIN {
+            // Not taught: it runs as a command, which is no lesson.
+            end_lesson(&self.shared, self.utterance);
             return Some(Some(q));
         }
         lock(&self.shared.fired).remove(&self.utterance);
@@ -2518,12 +2620,33 @@ impl Turn {
     /// Teach mode: the steps are drawn in the window the question is about and the user does
     /// them. Nothing acts until "just do it"; the steps left then run as ordinary steps.
     async fn teach(&self, windows: &[WindowInfo], q: &QuickAnswers) {
-        *lock(&self.shared.lesson) = Some(Lesson {
-            win: None,
-            cancel: self.cancel().clone(),
-        });
+        let pending = {
+            let mut lesson = lock(&self.shared.lesson);
+            match lesson.as_mut() {
+                Some(l) if l.utterance == self.utterance => {
+                    l.started = true;
+                    std::mem::take(&mut l.pending)
+                }
+                // Another turn's lesson (this one was ended): never taken over.
+                Some(_) => false,
+                None => {
+                    *lesson = Some(Lesson {
+                        utterance: self.utterance,
+                        win: None,
+                        cancel: self.cancel().clone(),
+                        started: true,
+                        pending: false,
+                    });
+                    false
+                }
+            }
+        };
+        // A "just do it" said before the lesson started: its inbox keeps it across the drain.
+        if pending {
+            self.shared.agents.send(self.name(), AgentInput::JustDoIt);
+        }
         self.lesson(windows, q).await;
-        *lock(&self.shared.lesson) = None;
+        end_lesson(&self.shared, self.utterance);
     }
 
     async fn lesson(&self, windows: &[WindowInfo], q: &QuickAnswers) {
@@ -2531,10 +2654,19 @@ impl Turn {
         // Only ever the window the question is about: a lesson drawn over another app would
         // act there on "just do it".
         let blackout = self.cfg.blackout_list();
-        let win = match target_window(windows, &spec, Some(q), None, &self.cfg) {
+        let place = match not_open(&self.shared, windows, &spec, None).await {
+            Some(app) => Where::NotOpen(app),
+            None => target_window(windows, &spec, Some(q), None, &self.cfg),
+        };
+        let win = match place {
             Where::Win(w) => w,
             Where::NoWindow(app) => {
                 let text = copy::no_window(&app);
+                self.ui.send(CoreMsg::Bar(bar_waiting(self.name(), &text)));
+                return;
+            }
+            Where::NotOpen(app) => {
+                let text = copy::not_open(&app);
                 self.ui.send(CoreMsg::Bar(bar_waiting(self.name(), &text)));
                 return;
             }
@@ -2596,13 +2728,16 @@ impl Turn {
             failed(StepOutcome::Failed(text));
             return;
         }
-        if let Some(lesson) = lock(&self.shared.lesson).as_mut() {
+        if let Some(lesson) = lock(&self.shared.lesson)
+            .as_mut()
+            .filter(|l| l.utterance == self.utterance)
+        {
             lesson.win = Some(win.win);
         }
         let out = teach::run(&self.ctx, &win, &steps).await;
         // The lesson is over: acting on its steps ("just do it") is an ordinary request, which
         // a new one queues behind and never ends.
-        *lock(&self.shared.lesson) = None;
+        end_lesson(&self.shared, self.utterance);
         match out {
             TeachOutcome::Finished => {
                 self.shared.set_line(&line, StepStatus::Done, None, None);
@@ -2915,7 +3050,10 @@ impl Turn {
                 .find(|w| w.win == p.win && w.on_screen)
                 .cloned()
                 .map_or(Where::Nowhere, Where::Win),
-            None => target_window(windows, spec, quick, context_app.as_ref(), &self.cfg),
+            None => match not_open(&self.shared, windows, spec, context_app.as_ref()).await {
+                Some(app) => Where::NotOpen(app),
+                None => target_window(windows, spec, quick, context_app.as_ref(), &self.cfg),
+            },
         };
         let found = match place {
             Where::Win(win) => Ok(win),
@@ -2928,6 +3066,11 @@ impl Turn {
                 let text = copy::no_window(&app);
                 self.ui.send(CoreMsg::Bar(bar_waiting(self.name(), &text)));
                 Err(StepOutcome::Waiting(text))
+            }
+            Where::NotOpen(app) => {
+                let text = copy::not_open(&app);
+                self.ui.send(CoreMsg::Bar(bar_waiting(self.name(), &text)));
+                Err(StepOutcome::Failed(text))
             }
             // Never the focused window instead: that would type into the wrong app.
             Where::Opened(app) => self.opened_window(&app).await,
@@ -2973,8 +3116,10 @@ impl Turn {
                     .push_outcome(self.task.as_deref(), &spec.text, &out);
                 return (out, None);
             }
-            // Waiting would never end: this step ends stuck and its windows go back, so the
-            // agent it waited on goes on.
+            // Waiting would never end: its windows go back at once, so the agent it waited on
+            // goes on, and the step ends Blocked (not Stuck). Blocked stops this agent's
+            // remaining tasks, which is the safer end: the windows they would work in were just
+            // given away.
             Leased::Blocked(holder) => {
                 self.shared.agents.release_all(self.name());
                 let text = copy::blocked_by(&holder);
@@ -3187,10 +3332,16 @@ impl Turn {
                     | StepOutcome::Deferred
             )
         );
+        // The ask to borrow the screen ended with its `borrow()`: never shown again, since
+        // nothing would answer it.
+        let asked = self
+            .ui
+            .asked()
+            .filter(|bar| needs_user && !copy::is_borrow(&bar.text));
         AgentEnd {
             name: self.name().to_string(),
             stopped,
-            asked: if needs_user { self.ui.asked() } else { None },
+            asked,
             cant_tell: lock(&self.cant_tell).take(),
         }
     }
@@ -3261,8 +3412,27 @@ impl Turn {
             Reply::Detached => return Some(self.nobody_to_lend(&win.app_name)),
             _ => return None,
         }
-        // One lend at a time: another agent's foreground step ends first.
-        let _turn = self.shared.agents.lend(self.cancel()).await?;
+        // One lend at a time: another agent's foreground step ends first. Its line says whom
+        // it waits for meanwhile.
+        let line = lock(&self.ui.line).clone();
+        let mut waited = false;
+        let turn = self
+            .shared
+            .agents
+            .lend(&name, self.cancel(), |holder| {
+                waited = true;
+                if let Some(line) = &line {
+                    let text = copy::waiting_for(holder);
+                    self.shared
+                        .set_line(line, StepStatus::Active, Some(text), None);
+                }
+            })
+            .await;
+        if waited && let Some(line) = &line {
+            self.shared
+                .set_line(line, StepStatus::Active, Some(intent.text.clone()), None);
+        }
+        let _turn = turn?;
         let driver = self.shared.driver.clone();
         let session = self.ctx.session.clone();
         if let Err(e) = driver.set_foreground_allowed(&session, true).await {
@@ -3941,8 +4111,33 @@ enum Where {
     Opened(OpenedApp),
     /// A named app is running but has no window on screen: never the focused one instead.
     NoWindow(String),
+    /// A named app is not running at all: never another app's window instead.
+    NotOpen(String),
     /// No window fits.
     Nowhere,
+}
+
+/// The app a task's hint names that is not running at all: no window of it is listed, and the
+/// driver's app list has it. Such a step never runs in another app's window. `None` for "open
+/// X" (it needs no window), for the app an earlier step of this request opened (its window may
+/// still be coming), for a hint that names no app ("in the toolbar", "in the name box"), and
+/// when the app list cannot be read.
+async fn not_open(
+    shared: &Shared,
+    windows: &[WindowInfo],
+    spec: &TaskSpec,
+    context_app: Option<&OpenedApp>,
+) -> Option<String> {
+    let hint = spec.app_hint.as_deref().filter(|h| !h.trim().is_empty())?;
+    if is_open_form(&spec.text) || agents::named_app(windows, hint).is_some() {
+        return None;
+    }
+    if context_app.is_some_and(|c| step::names_an_app(std::slice::from_ref(&c.app), hint)) {
+        return None;
+    }
+    let apps = shared.driver.list_apps().await.ok()?;
+    apps.into_iter()
+        .find(|app| step::names_an_app(std::slice::from_ref(app), hint))
 }
 
 /// Where a task runs:
@@ -4097,5 +4292,31 @@ fn rest_bar(cfg: &PilotConfig) -> BarState {
     match cfg.listen_mode {
         ListenMode::Always => bar_listening(""),
         ListenMode::Hold | ListenMode::Tap => bar_idle(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Re-review N1: the user's hand pauses an agent just before its ask to borrow the screen
+    /// goes up. The ask never replaces the paused bar or the Paused dot; it comes up on resume.
+    #[test]
+    fn a_borrow_ask_after_a_hold_waits_behind_the_paused_bar() {
+        let g = Group::new(&["A".to_string(), "B".to_string()]);
+        let paused = bar_paused("B", &copy::paused("B", "Numbers"));
+        g.hold("B", paused.clone());
+        let ask = bar_paused("B", &copy::borrow("Numbers"));
+        g.ask("B", ask.clone());
+        assert_eq!(g.bar(), paused);
+        assert_eq!(g.shown_ask(), None, "no ask is up: a yes cannot reach it");
+        let state = lock(&g.agents)
+            .iter()
+            .find(|a| a.name == "B")
+            .map(|a| a.state);
+        assert_eq!(state, Some(AgentState::Paused));
+        g.resumed("B");
+        assert_eq!(g.bar(), ask);
+        assert_eq!(g.shown_ask().as_deref(), Some("B"));
     }
 }
