@@ -1,0 +1,122 @@
+//! Provider-neutral request and response types, and the `LlmClient` trait.
+
+use crate::LlmError;
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc::Sender;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    User,
+    Assistant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Part {
+    Text(String),
+    /// Raw PNG bytes; clients base64-encode them for the wire.
+    ImagePng(Vec<u8>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LlmMessage {
+    pub role: Role,
+    pub parts: Vec<Part>,
+}
+
+/// Claude `output_config.effort`. Ollama ignores it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+}
+
+impl Effort {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Effort::Low => "low",
+            Effort::Medium => "medium",
+            Effort::High => "high",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LlmRequest {
+    /// Stable per-role instructions. Keep it byte-stable so prompt caching works; put anything
+    /// volatile in `messages`.
+    pub system: String,
+    pub messages: Vec<LlmMessage>,
+    pub max_tokens: u32,
+    pub effort: Option<Effort>,
+    /// JSON Schema for a structured answer (`output_config.format` / Ollama `format`).
+    pub json_schema: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopReason {
+    EndTurn,
+    MaxTokens,
+    /// The model declined; carries the explanation when one was given.
+    Refusal(Option<String>),
+    Other(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LlmResponse {
+    pub text: String,
+    pub stop: StopReason,
+    /// Whole prompt, including prompt-cache reads and writes.
+    pub input_tokens: u32,
+    pub output_tokens: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LlmEvent {
+    TextDelta(String),
+}
+
+#[async_trait]
+pub trait LlmClient: Send + Sync {
+    async fn complete(&self, model: &str, req: &LlmRequest) -> Result<LlmResponse, LlmError>;
+
+    /// Sends each text delta on `tx` as it arrives, then returns the assembled response. A
+    /// refusal is reported as `Err(LlmError::Refused)` after any deltas that already went out.
+    async fn stream(
+        &self,
+        model: &str,
+        req: &LlmRequest,
+        tx: Sender<LlmEvent>,
+    ) -> Result<LlmResponse, LlmError>;
+
+    fn provider(&self) -> &'static str;
+}
+
+/// Standard base64 with padding. The workspace has no base64 crate and the encoder is tiny.
+pub(crate) fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
