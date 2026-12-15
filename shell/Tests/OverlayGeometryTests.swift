@@ -134,6 +134,43 @@ func overlayGeometryTests() {
         expectEqual(OverlayActions.message(for: piece, tNs: 9), .uiAnswer(agent: "A", question: 106, choice: 2))
     }
 
+    test("an ask with no frames lists its options by the bar, and a line answers like a badge") {
+        let zero = Rect(x: 0, y: 0, w: 0, h: 0)
+        let mark = Mark.badges(agent: "A", badges: [Badge(n: 1, rect: zero), Badge(n: 2, rect: zero)],
+                               question: "Which one?", hint: "Say 1 or 2, or click one", anchor: zero,
+                               options: ["Spotify", "Spotify Helper"])
+        var s = UIState()
+        reduce(&s, .overlayDraw(id: 7, mark: mark, ttlMs: nil), nowNs: 0)
+        let pieces = OverlayLayout.interactivePieces(s.marks, screens: [main1440])
+        expectEqual(Set(pieces.keys), ["7.option.1", "7.option.2"])
+        guard let one = pieces["7.option.1"], let two = pieces["7.option.2"] else { return }
+        expectEqual(one.piece, .option(n: 1, label: "Spotify", agent: "A", markId: 7))
+        expectEqual(OverlayActions.message(for: two.piece, tNs: 3), .uiAnswer(agent: "A", question: 7, choice: 2))
+        // One line under the other, inside one card at the bottom centre, above the bar.
+        let card = OptionsCard.frame(anchor: .zero, question: "Which one?", hint: "Say 1 or 2, or click one",
+                                     options: ["Spotify", "Spotify Helper"], screen: screenTL)
+        expectEqual(card.midX, 720)
+        expect(card.maxY < 900 - Theme.barHeight, "above the bar: \(card)")
+        expect(card.contains(one.frame) && card.contains(two.frame), "lines in the card: \(card) \(one.frame) \(two.frame)")
+        expectEqual(one.frame.height, OptionsCard.rowHeight)
+        expectEqual(two.frame.minY, one.frame.maxY)
+        expectEqual(one.frame.minX, two.frame.minX)
+    }
+
+    test("the options card fits its longest line and grows a row per option") {
+        let short = OptionsCard.size(question: "Which one?", hint: "Say 1 or 2, or click one", options: ["Mail", "Notes"])
+        let long = OptionsCard.size(question: "Which one?", hint: "Say 1 or 2, or click one",
+                                    options: ["Mail", "A very long application name indeed, really"])
+        let three = OptionsCard.size(question: "Which one?", hint: "Say a number, or click one",
+                                     options: ["Mail", "Notes", "Safari"])
+        expect(long.width > short.width, "\(long) > \(short)")
+        expectEqual(three.height - short.height, OptionsCard.rowHeight)
+        // An anchored card stays beside its anchor.
+        let anchored = OptionsCard.frame(anchor: CGRect(x: 100, y: 100, width: 50, height: 20), question: "Which one?",
+                                         hint: "h", options: ["Mail"], screen: screenTL)
+        expectEqual(anchored.minX, 150 + OverlayLayout.gap)
+    }
+
     test("Stop on a confirm toast stops the mark's agent") {
         let b = Mark.confirm(agent: "B", rect: Rect(x: 300, y: 400, w: 60, h: 24), title: "Sending in 3 s",
                              subtitle: "Say stop to cancel", countdownMs: 3000)

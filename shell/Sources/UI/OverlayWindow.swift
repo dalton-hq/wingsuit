@@ -108,7 +108,17 @@ enum OverlayLayout {
         var out: [String: (frame: CGRect, piece: InteractivePiece)] = [:]
         for (id, live) in marks {
             switch live.mark {
-            case let .badges(agent, badges, _, _, _):
+            case let .badges(agent, badges, question, hint, anchor, options) where !options.isEmpty:
+                // Choices with no place on screen: one clickable line each, in a card by the bar.
+                let screen = screenFrameTL(containing: anchor.w > 0 && anchor.h > 0 ? anchor.cgRect : nil,
+                                           screens: screens)
+                let card = OptionsCard.frame(anchor: anchor.cgRect, question: question, hint: hint, options: options,
+                                             screen: screen)
+                for (i, (badge, label)) in zip(badges, options).enumerated() {
+                    out["\(id).option.\(badge.n)"] = (OptionsCard.rowFrame(i, card: card),
+                                                       .option(n: badge.n, label: label, agent: agent, markId: id))
+                }
+            case let .badges(agent, badges, _, _, _, _):
                 for badge in badges {
                     out["\(id).badge.\(badge.n)"] = (badgeFrame(for: badge.rect.cgRect),
                                                      .badge(n: badge.n, agent: agent, markId: id))
@@ -139,6 +149,8 @@ enum OverlayLayout {
 /// its mark, so a click reaches that agent whatever the panel or bar show.
 enum InteractivePiece: Equatable {
     case badge(n: UInt32, agent: String, markId: UInt64)
+    /// One line of an options card: answers exactly as its badge would.
+    case option(n: UInt32, label: String, agent: String, markId: UInt64)
     /// `countdown` starts at the mark's last show, so a redraw under the same id starts it over.
     case confirm(agent: String, title: String, subtitle: String, countdown: Countdown)
     case stuck(agent: String, title: String, subtitle: String)
@@ -197,7 +209,8 @@ enum OverlayActions {
     /// stops the mark's agent. The stuck card has two buttons, see `stuck`.
     static func message(for piece: InteractivePiece, tNs: UInt64) -> ShellMsg? {
         switch piece {
-        case let .badge(n, agent, markId): return .uiAnswer(agent: agent, question: markId, choice: n)
+        case let .badge(n, agent, markId), let .option(n, _, agent, markId):
+            return .uiAnswer(agent: agent, question: markId, choice: n)
         case let .confirm(agent, _, _, _): return .uiStop(agent: agent, tNs: tNs)
         case .stuck: return nil
         }
@@ -310,7 +323,11 @@ struct MarkView: View {
             HighlightMark(target: space.local(rect), caption: caption, screen: space.bounds)
         case let .steps(steps):
             StepsMark(steps: steps, space: space)
-        case let .badges(_, badges, question, hint, anchor):
+        case let .badges(_, badges, question, hint, anchor, options) where !options.isEmpty:
+            OptionsMark(badges: badges, options: options, question: question, hint: hint,
+                        anchor: anchor.w > 0 && anchor.h > 0 ? space.local(anchor) : .zero, space: space,
+                        drawRows: !interactiveInPanels, onBadge: actions.badge)
+        case let .badges(_, badges, question, hint, anchor, _):
             BadgesMark(badges: badges, question: question, hint: hint, anchor: space.local(anchor), space: space,
                        drawBadges: !interactiveInPanels, onBadge: actions.badge)
         case let .confirm(_, rect, title, subtitle, countdownMs):
@@ -497,6 +514,8 @@ final class OverlayController {
         switch piece {
         case let .badge(n, _, _):
             return (card, AnyView(BadgeCircle(n: n, onTap: click)))
+        case let .option(n, label, _, _):
+            return (card, AnyView(OptionRow(n: n, label: label, onTap: click)))
         case let .confirm(_, title, subtitle, countdown):
             let view = ConfirmCard(title: title, subtitle: subtitle, countdownMs: countdown.totalMs,
                                    startNs: countdown.startNs, shadow: false, onStop: click)

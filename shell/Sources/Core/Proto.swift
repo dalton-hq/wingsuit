@@ -336,8 +336,10 @@ enum Mark: Codable, Equatable {
     case arrowNote(target: Rect, text: String)
     case highlight(rect: Rect, caption: String?)
     case steps(steps: [Step])
-    /// `agent` is the agent asking: a badge click answers it.
-    case badges(agent: String, badges: [Badge], question: String, hint: String, anchor: Rect)
+    /// `agent` is the agent asking: a badge click answers it. `options` names each badge, index for
+    /// index, when the choices have no place on screen (apps): the card lists them, and a line answers
+    /// like a badge. Empty (and off the wire) when the badges sit on elements.
+    case badges(agent: String, badges: [Badge], question: String, hint: String, anchor: Rect, options: [String] = [])
     /// `agent` is the agent counting down: the toast's Stop stops it.
     case confirm(agent: String, rect: Rect, title: String, subtitle: String, countdownMs: UInt32)
     case stuck(agent: String, anchor: Rect?, title: String, subtitle: String)
@@ -386,7 +388,8 @@ enum Mark: Codable, Equatable {
                            badges: try c.decode([Badge].self, forKey: "badges"),
                            question: try c.decode(String.self, forKey: "question"),
                            hint: try c.decode(String.self, forKey: "hint"),
-                           anchor: try c.decode(Rect.self, forKey: "anchor"))
+                           anchor: try c.decode(Rect.self, forKey: "anchor"),
+                           options: try c.decodeIfPresent([String].self, forKey: "options") ?? [])
         case "confirm":
             self = .confirm(agent: try c.decode(String.self, forKey: "agent"),
                             rect: try c.decode(Rect.self, forKey: "rect"),
@@ -426,12 +429,13 @@ enum Mark: Codable, Equatable {
             try c.encodeNullable(caption, forKey: "caption")
         case let .steps(steps):
             try c.encode(steps, forKey: "steps")
-        case let .badges(agent, badges, question, hint, anchor):
+        case let .badges(agent, badges, question, hint, anchor, options):
             try c.encode(agent, forKey: "agent")
             try c.encode(badges, forKey: "badges")
             try c.encode(question, forKey: "question")
             try c.encode(hint, forKey: "hint")
             try c.encode(anchor, forKey: "anchor")
+            if !options.isEmpty { try c.encode(options, forKey: "options") }
         case let .confirm(agent, rect, title, subtitle, countdownMs):
             try c.encode(agent, forKey: "agent")
             try c.encode(rect, forKey: "rect")
