@@ -1,0 +1,11 @@
+import Foundation
+
+// Test entry point. Every suite runs in order; the exit code is non-zero if any test failed.
+// Add new suites here.
+let suites: [() -> Void] = [
+    smokeTests,
+    harnessTests,
+    logTests,
+]
+for suite in suites { suite() }
+exit(Harness.finish())
