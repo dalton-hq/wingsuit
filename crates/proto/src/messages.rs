@@ -275,6 +275,11 @@ pub enum Mark {
         question: String,
         hint: String,
         anchor: Rect,
+        /// What each badge is, by name, index for index, when the choices have no place on
+        /// screen (apps): the card lists them as numbered lines, and a click on a line answers
+        /// like a badge. Empty (and left off the wire) when the badges sit on elements.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        options: Vec<String>,
     },
     /// `agent` is the agent counting down: the toast's Stop stops it.
     Confirm {

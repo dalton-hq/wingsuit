@@ -80,6 +80,55 @@ impl Countdown {
     }
 }
 
+/// The numbered asks open now, across agents, oldest first. A number the user says or types
+/// while one is open answers the most recent one (ruling 4).
+#[derive(Debug, Default)]
+pub struct Asks {
+    open: std::sync::Mutex<Vec<(u64, String)>>,
+    seq: AtomicU64,
+}
+
+/// An open ask of one agent, until dropped.
+#[derive(Debug)]
+pub struct AskOpen {
+    asks: Arc<Asks>,
+    id: u64,
+}
+
+impl Drop for AskOpen {
+    fn drop(&mut self) {
+        self.asks
+            .open
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(id, _)| *id != self.id);
+    }
+}
+
+impl Asks {
+    /// Agent `agent` shows an ask: open until the returned guard is dropped.
+    pub fn open(self: &Arc<Self>, agent: &str) -> AskOpen {
+        let id = self.seq.fetch_add(1, Ordering::Relaxed);
+        self.open
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((id, agent.to_string()));
+        AskOpen {
+            asks: self.clone(),
+            id,
+        }
+    }
+
+    /// The agent whose ask was shown last, of those still open.
+    pub fn latest(&self) -> Option<String> {
+        self.open
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last()
+            .map(|(_, agent)| agent.clone())
+    }
+}
+
 /// How many inputs may queue for an agent before senders wait.
 const INBOX: usize = 16;
 
@@ -120,6 +169,9 @@ pub struct AgentCtx {
     /// Whether a shell is attached to show a question and take its answer (`None`: always,
     /// as far as this agent knows). A question open when it turns false ends at once.
     pub shell: Option<watch::Receiver<bool>>,
+    /// The asks open now: this agent's own while it asks. Shared with the controller, which
+    /// routes a spoken or typed number to the most recent one.
+    pub asks: Arc<Asks>,
 }
 
 impl AgentCtx {
@@ -158,6 +210,7 @@ impl AgentCtx {
             ocr: None,
             countdown: Arc::default(),
             shell: None,
+            asks: Arc::default(),
         };
         (ctx, tx)
     }

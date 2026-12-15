@@ -1644,12 +1644,27 @@ async fn ask(ctx: &AgentCtx, win: &WindowInfo, intent: &Intent, seen: &Seen) -> 
             rect: seen.target(*n).and_then(|t| t.frame).unwrap_or_default(),
         })
         .collect();
-    let anchor = badges
-        .iter()
-        .map(|b| b.rect)
-        .filter(|r| r.area() > 0.0)
-        .reduce(union)
-        .unwrap_or(win.frame);
+    // Choices with no place on screen (apps): the card lists them by name, and the shell puts
+    // it by the bar (an empty anchor), not at a window corner with numbers nowhere.
+    let placed = badges.iter().any(|b| b.rect.area() > 0.0);
+    let options: Vec<String> = if placed {
+        Vec::new()
+    } else {
+        numbers[..k]
+            .iter()
+            .filter_map(|n| seen.target(*n).map(|t| t.label))
+            .collect()
+    };
+    let anchor = if placed {
+        badges
+            .iter()
+            .map(|b| b.rect)
+            .filter(|r| r.area() > 0.0)
+            .reduce(union)
+            .unwrap_or(win.frame)
+    } else {
+        Rect::default()
+    };
     let question = copy::which_one(None);
     let id = ctx.ids.next();
     ctx.ui.send(CoreMsg::OverlayDraw {
@@ -1660,10 +1675,13 @@ async fn ask(ctx: &AgentCtx, win: &WindowInfo, intent: &Intent, seen: &Seen) -> 
             question: question.clone(),
             hint: copy::badges_hint(k),
             anchor,
+            options,
         },
         ttl_ms: None,
     });
     show_waiting(ctx, &copy::waiting_bar(&question, k));
+    // Open from now on: a number the user says or types comes here, never as a new request.
+    let _open = ctx.asks.open(&ctx.name);
 
     enum Reply {
         Chose(u32),

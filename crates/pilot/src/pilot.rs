@@ -48,8 +48,9 @@ use wingsuit_proto::messages::{
 use wingsuit_proto::screen::{ActionKind, Element, WindowInfo, WindowRef, WindowSnapshot};
 use wingsuit_trace::{SpanGuard, Tracer, names};
 
-use crate::agent::{AgentCtx, AgentInput};
+use crate::agent::{AgentCtx, AgentInput, Asks};
 use crate::agents::{self, AgentManager, Leased};
+use crate::answer::{AskReply, parse_answer};
 use crate::commit::{Phase, is_text_role};
 use crate::config::{ListenMode, PilotConfig};
 use crate::copy;
@@ -220,6 +221,7 @@ impl Pilot {
             llm,
             ocr,
             lesson: Mutex::new(None),
+            asks: Arc::default(),
         });
         let agents = shared.agents.clone();
         let (internal_tx, internal_rx) = mpsc::unbounded_channel();
@@ -355,6 +357,8 @@ struct Shared {
     ocr: Option<Arc<dyn Ocr>>,
     /// The lesson being planned or shown, if any.
     lesson: Mutex<Option<Lesson>>,
+    /// The numbered asks open now: a number said or typed answers the most recent one.
+    asks: Arc<Asks>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -991,7 +995,8 @@ impl AgentUi {
             } => {
                 self.shared.ui.send(msg.clone());
                 group.waiting(&self.name);
-                self.wait_for_user(Some(anchor.center()));
+                // An ask listed by the bar (no anchor) leaves the cursor where it is.
+                self.wait_for_user((anchor.area() > 0.0).then(|| anchor.center()));
                 true
             }
             CoreMsg::OverlayDraw {
@@ -1093,6 +1098,7 @@ fn seat(
     ctx.ids = shared.ids.clone();
     ctx.ocr = shared.ocr.clone();
     ctx.shell = Some(shared.shell.subscribe());
+    ctx.asks = shared.asks.clone();
     (ctx, ui, reg.id)
 }
 
@@ -1485,16 +1491,20 @@ impl Controller {
             }
             _ => (None, String::new(), false),
         };
+        // An answer to an open ask ("2", "the second one", "never mind") is no request: no ack,
+        // and "cancel" skips the ask rather than stopping everything.
+        let answers_ask = self.ask_reply(&text).is_some();
         // "stop" needs no final and no ack.
-        if is_stop(&text) {
+        if is_stop(&text) && !answers_ask {
             if let Some(utt) = self.utt.as_mut() {
                 utt.state = TurnState::Done;
             }
             self.stop(t_ns, utterance);
             return;
         }
-        // 1. Ack before anything else. An answer to "Undo which one?" is not a request.
-        if !self.answers_undo(&text) {
+        // 1. Ack before anything else. An answer to "Undo which one?" or to an open ask is not a
+        // request.
+        if !self.answers_undo(&text) && !answers_ask {
             self.ack(utterance, &text);
         }
         // 2. Wait up to 300 ms for the final.
@@ -1537,6 +1547,11 @@ impl Controller {
             self.tagged(text, tag);
             return;
         }
+        // An answer to the open ask goes to the agent asking: no new request, no ack.
+        if let Some((agent, reply)) = self.ask_reply(&text) {
+            self.answer_ask(&agent, reply);
+            return;
+        }
         if self.pending.is_some() {
             self.finish_turn();
         }
@@ -1555,6 +1570,27 @@ impl Controller {
             self.ack(Some(u), &text);
         }
         self.request(Some(u), text, t_ns, Source::Typed);
+    }
+
+    /// The agent whose ask `text` answers, and how: the most recently shown of the asks open
+    /// now. `None` with no ask open, or for words that are no answer.
+    fn ask_reply(&self, text: &str) -> Option<(String, AskReply)> {
+        let agent = self.shared.asks.latest()?;
+        parse_answer(text).map(|reply| (agent, reply))
+    }
+
+    /// Sends an answer to agent `agent`'s open ask. A barge-in pause ends: the user has
+    /// answered.
+    fn answer_ask(&mut self, agent: &str, reply: AskReply) {
+        if self.barged {
+            self.resume(false);
+        }
+        self.addressed(agent);
+        let input = match reply {
+            AskReply::Choice(n) => AgentInput::Answer(n),
+            AskReply::Skip => AgentInput::Skip,
+        };
+        self.to_agent(agent, input);
     }
 
     /// `text` answers the "Undo which one?" question that is up.
@@ -1654,6 +1690,11 @@ impl Controller {
     /// started for it. Agents' tasks never come here (`tagged`).
     fn request(&mut self, utterance: Option<u64>, text: String, t_ns: u64, source: Source) -> bool {
         let text = text.trim().to_string();
+        // An answer to the open ask goes to the agent asking, never as a new request.
+        if let Some((agent, reply)) = self.ask_reply(&text) {
+            self.answer_ask(&agent, reply);
+            return false;
+        }
         if is_stop(&text) {
             self.stop(t_ns, utterance);
             return false;
