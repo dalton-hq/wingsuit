@@ -137,7 +137,19 @@ fn pick_element_criteria_are_lines() {
         q["element"],
         Question::Choice {
             instructions: "Which numbered on-screen element should be acted on?".into(),
-            criteria: options.clone(),
+            // 1, 2, 17: numeric order, not the lexicographic 1, 17, 2.
+            criteria: vec![
+                ("1".to_string(), "button \"Get Mail\" · toolbar".to_string()),
+                (
+                    "2".to_string(),
+                    "button \"New Message\" · toolbar".to_string()
+                ),
+                (
+                    "17".to_string(),
+                    "row \"Anna Chen — Q4 totals draft — 9:41 AM\" · message list".to_string(),
+                ),
+            ]
+            .into(),
         }
     );
     assert_eq!(
@@ -297,4 +309,80 @@ fn parse_pick_reads_element_and_action() {
             other => panic!("{what}: {other:?}"),
         }
     }
+}
+
+/// The serialized `criteria` object only, so a key like `"type"` is not confused with the
+/// question's own `type` field.
+fn criteria_json(q: &Question) -> String {
+    let json = serde_json::to_string(q).unwrap();
+    json[json.find("\"criteria\":").unwrap()..].to_string()
+}
+
+/// Position of `needle` in `hay`, for asserting on serialized key order.
+fn at(hay: &str, needle: &str) -> usize {
+    hay.find(needle)
+        .unwrap_or_else(|| panic!("`{needle}` not in {hay}"))
+}
+
+#[test]
+fn element_options_go_out_in_numeric_order() {
+    // 12 options: lexicographic order would be 1, 10, 11, 12, 2, 3, ...
+    let options: BTreeMap<String, String> = (1..=12)
+        .map(|n| (n.to_string(), format!("button {n}")))
+        .collect();
+    let q = pick_questions(&options);
+    // Assert on the string: a parsed `Value` would sort the keys again.
+    let json = serde_json::to_string(&q["element"]).unwrap();
+    let positions: Vec<usize> = (1..=12).map(|n| at(&json, &format!("\"{n}\":"))).collect();
+    assert!(
+        positions.windows(2).all(|w| w[0] < w[1]),
+        "options are not in numeric order: {json}"
+    );
+}
+
+#[test]
+fn non_numeric_element_keys_follow_the_numbers_lexicographically() {
+    let options: BTreeMap<String, String> = ["b", "10", "a", "2", "1"]
+        .into_iter()
+        .map(|k| (k.to_string(), k.to_string()))
+        .collect();
+    let json = serde_json::to_string(&pick_questions(&options)["element"]).unwrap();
+    let order: Vec<usize> = ["1", "2", "10", "a", "b"]
+        .iter()
+        .map(|k| at(&json, &format!("\"{k}\":")))
+        .collect();
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "{json}");
+}
+
+#[test]
+fn action_and_kind_keep_their_pinned_order() {
+    let q = pick_questions(&BTreeMap::new());
+    let json = criteria_json(&q["action"]);
+    let order: Vec<usize> = [
+        "click", "type", "scroll", "open", "select", "drag", "shortcut",
+    ]
+    .iter()
+    .map(|k| at(&json, &format!("\"{k}\":")))
+    .collect();
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "{json}");
+
+    let json = criteria_json(&quick_questions(&[])["kind"]);
+    let order: Vec<usize> = ["command", "dictation", "edit", "question", "chatter"]
+        .iter()
+        .map(|k| at(&json, &format!("\"{k}\":")))
+        .collect();
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "{json}");
+}
+
+#[test]
+fn window_question_is_asked_for_two_to_ten_distinct_titles() {
+    let many = |n: usize| -> Vec<String> { (0..n).map(|i| format!("Window {i}")).collect() };
+    for (n, asked) in [(1, false), (2, true), (10, true), (11, false), (40, false)] {
+        let q = quick_questions(&many(n));
+        assert_eq!(q.contains_key("window"), asked, "{n} titles");
+    }
+    // The cap counts distinct titles, not entries.
+    let mut dup = many(10);
+    dup.extend(many(10));
+    assert!(quick_questions(&dup).contains_key("window"));
 }

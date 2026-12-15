@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use wingsuit_decide::DecideError;
 use wingsuit_decide::wire::{
-    Answer, NoulCriteria, Question, SystemOneRequest, SystemOneResponse, parse_response,
+    Answer, Criteria, NoulCriteria, Question, SystemOneRequest, SystemOneResponse, parse_response,
 };
 
 fn fixtures_dir() -> PathBuf {
@@ -126,7 +126,8 @@ fn request_serializes_like_reference() {
                             "billing".to_string(),
                             "Charges, invoices, payment problems".to_string(),
                         ),
-                    ]),
+                    ])
+                    .into(),
                 },
             ),
             (
@@ -364,7 +365,8 @@ fn probabilities_never_confidence() {
                 criteria: BTreeMap::from([
                     ("a".to_string(), "A".to_string()),
                     ("b".to_string(), "B".to_string()),
-                ]),
+                ])
+                .into(),
             },
         )]),
     };
@@ -431,4 +433,48 @@ fn malformed_answers_are_parse_errors() {
             other => panic!("{what}: {other:?}"),
         }
     }
+}
+
+#[test]
+fn criteria_keep_insertion_order_both_ways() {
+    let c: Criteria = ["3", "1", "20", "2"]
+        .into_iter()
+        .map(|k| (k.to_string(), format!("opt {k}")))
+        .collect();
+    assert_eq!(c.keys().collect::<Vec<_>>(), ["3", "1", "20", "2"]);
+    let json = serde_json::to_string(&c).unwrap();
+    assert_eq!(
+        json,
+        r#"{"3":"opt 3","1":"opt 1","20":"opt 20","2":"opt 2"}"#
+    );
+    let back: Criteria = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, c);
+    assert_eq!(back.get("20").map(String::as_str), Some("opt 20"));
+
+    // A repeated name keeps its first place.
+    let mut d = Criteria::new();
+    d.push("b", "1");
+    d.push("a", "2");
+    d.push("b", "3");
+    assert_eq!(serde_json::to_string(&d).unwrap(), r#"{"b":"3","a":"2"}"#);
+}
+
+#[test]
+fn choice_20_fixture_round_trips_in_sent_order() {
+    // Straight from the text: going through a `Value` would sort the keys.
+    let path = fixtures_dir().join("kev-0.8b/choice-20.request.json");
+    let raw = std::fs::read_to_string(&path).unwrap();
+    let req: SystemOneRequest = serde_json::from_str(&raw).unwrap();
+    let (_, q) = req.questions.iter().next().unwrap();
+    let Question::Choice { criteria, .. } = q else {
+        panic!("choice question")
+    };
+    let want: Vec<String> = (1..=20).map(|n| n.to_string()).collect();
+    assert_eq!(criteria.keys().cloned().collect::<Vec<_>>(), want);
+    let sent = serde_json::to_string(q).unwrap();
+    let pos: Vec<usize> = want
+        .iter()
+        .map(|k| sent.find(&format!("\"{k}\":")).unwrap())
+        .collect();
+    assert!(pos.windows(2).all(|w| w[0] < w[1]), "{sent}");
 }
