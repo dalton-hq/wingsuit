@@ -8,6 +8,8 @@ Date: 2026-12-16 · Owner: L3 · Status: draft for the gate rehearsal
 
 The hook has to work with the sound off, because X autoplays muted. So the first frame is already in motion, and the bar's live text tells the viewer what is happening.
 
+**The hook (bar 1) is H1 from `hooks.md`:** product first, mid-motion. In frame 0, the typed request is already in the bar, the tagged ghost cursor A is gliding toward Reply, and the user's own caret is still typing in Stickies. On lowkey.so, 4 of the top 10 launch posts by X impressions show a tagged demo within 10 s, and the library's median first demo is at 22 s ([lowkey.so guide](https://lowkey.so/guides/most-viewed-launches)). Ours starts at 0.0 s. The 128 BPM grid is unchanged: H1 fills bar 1 exactly as shot 1 did. `hooks.md` has the five candidates and the reasons for the pick.
+
 ## 2. Beat grid
 
 - **Tempo: 128 BPM, 4/4.** One beat is 0.469 s and one bar is 1.875 s, so 16 bars make exactly 30.000 s.
@@ -31,9 +33,9 @@ The input is "typed" because the director (Claude) sends it with `wingsuit do` o
 
 | # | Time (s) | Bars | Input to Wingsuit | On screen | Feature shown |
 |---|---|---|---|---|---|
-| 1 | 0.000–1.875 | 1 | `reply to Dana that I'm in and send it, then update the Q4 totals` (already in the bar) | **The hook.** The frame opens mid-motion: the bar is in **Acting**, the request is in its text, and ghost cursor **A** is already gliding toward Mail's Reply button. The real pointer is small and parked in the bottom-right corner. On the downbeat at 0.94 s, ghost **B** leaves for Numbers. | Typed request; two ghost cursors launching |
+| 1 | 0.000–1.875 | 1 | `reply to Dana that I'm in and send it, then update the Q4 totals` (already in the bar) | **The hook (H1, `hooks.md`).** The frame opens mid-motion: the bar is in **Acting**, the request is in its text, and ghost cursor **A**, with its tag, is already gliding toward Mail's Reply button. The Stickies note in front is already being typed into (`key-poster type` starts before the head trim), so the user's caret moves in frame 0. The real pointer is small and parked in the bottom-right corner. On the downbeat at 0.94 s, ghost **B** leaves for Numbers. The bar text and the tag must be readable at phone width, muted (`hooks.md` §3). | Typed request; two ghost cursors launching; your keyboard stays yours |
 | 2 | 1.875–5.625 | 2–3 | (same request) | Ghost A clicks Reply. Composed text streams into the reply: "Sounds great, I'm in. See you Thursday." The bar shows "Two agents" with one dot per agent. | Background acting; composed text streaming |
-| 3 | 5.625–9.375 | 4–5 | (same request) | Ghost B is in Numbers on `Q4.numbers`. The **ask** mark puts badges 1 and 2 on the Revenue and Costs totals, with the card "Which one?". At 7.5 s (a phrase line), the input `1` arrives. The Revenue total updates and gets a **highlight** with the caption "Updated Q4 Revenue". Meanwhile, text appears in a Stickies note in front, typed by `key-poster` ("my own notes, still typing…"), to show that you keep working. | Ask with badges; highlight; you keep your keyboard |
+| 3 | 5.625–9.375 | 4–5 | (same request) | Ghost B is in Numbers on `Q4.numbers`. The **ask** mark puts badges 1 and 2 on the Revenue and Costs totals, with the card "Which one?". At 7.5 s (a phrase line), the input `1` arrives. The Revenue total updates and gets a **highlight** with the caption "Updated Q4 Revenue". Meanwhile, the Stickies note in front keeps filling with text typed by `key-poster` ("my own notes, still typing…"; it started in shot 1), to show that you keep working. | Ask with badges; highlight; you keep your keyboard |
 | 4 | 9.375–13.125 | 6–7 | (same request) | Back to A in Mail. The **soft confirm**: Send is circled, and the toast reads "Sending in 3 s · Say stop to cancel · Stop". The bar turns sand with a countdown ring. At 11.25 s the input `stop` arrives, and the toast reads "Cancelled. Nothing was sent." | Risky step waits for you; stop works |
 | 5 | 13.125–16.875 | 8–9 | (click the bar; the director clicks it) | The **agents panel** opens: "You said", card A (Mail, its steps checked, "Send: cancelled") and card B (Numbers, done), with **Stop all** at the top and the model-stack footer. At 15.0 s (a phrase line), `key-poster esc-esc` runs, and both cards read "Stopped" within a frame or two. | Agents panel; Esc Esc stops everything |
 | 6 | 16.875–20.625 | 10–11 | `how do I export this as a PDF?` (TextEdit is in front, showing `Launch notes.rtf`) | **Teach mode.** Numbered steps "1 File › 2 Export as PDF…", a circle on File and an arrow-and-note "Start here". At 18.75 s the input is `just do it`. | Teach mode, then "just do it" |
@@ -101,3 +103,29 @@ These are short extra clips, recorded in separate takes with the same Demo setup
 - **The picker has to hit cleanly in a live take.** Run every request in shots 1–8 with `wingsuit do --dry-run` at the rehearsal. Fix any miss with a skill replay or clearer demo data, never by faking the result.
 - **Screen Studio's auto-zoom tracks real clicks, and Wingsuit makes none.** So auto-zoom is off, and the display is scaled up instead.
 - **Shot 8 needs Screen Studio's stop route to work through Wingsuit.** If it doesn't, shot 8 shows Claude's call to `do_task` for a different action, and the user stops the recording with the shortcut. The claim audit records that.
+
+## 8. Only if needed: Higgsfield (B-roll or a cover frame)
+
+The video is a real screen recording, and its claims are about what really happened (`x-post.md` §4). Generated footage never stands in for a product shot. Higgsfield is a fallback for **non-product** material only, and nothing is generated during prep.
+
+**When to use it (the trigger).** Use it only if all of these are true:
+- a shot that is **not** the product can't be filmed for real. The cases are:
+  - a cover frame (the X video thumbnail or the README poster) that the real frames can't supply, because no frame of the take reads well as a still at phone size;
+  - an abstract B-roll insert for the thread or Reddit, such as a wingsuit flyer in the sky behind the end-card text;
+- the shot would not show Wingsuit's UI, a Mac desktop, a cursor or an app. A generated "product shot" would be a fake demo. That is never allowed.
+- the user agrees before anything is generated.
+
+Every B1–B7 clip in §6 is filmed for real. None of them falls under this section.
+
+**Which skill or command.** Use the `higgsfield-generate` skill, run by the subagent that owns the video (plan, "Owners after the gate"):
+- **cover frame or still:** its image default, **GPT Image 2.6**;
+- **B-roll clip:** its video default, **Seedance 2.5** (text-to-video, or image-to-video from a real frame used as the style reference).
+
+Keep the prompt and the model name in `docs/launch/shoot-log.md`.
+
+**Check before using the output in a public post:**
+- **Ownership and commercial use.** Higgsfield's help center says, citing §4.4 of its [Terms of Use](https://higgsfield.ai/terms-of-use-agreement), that it "does not claim ownership of your inputs or outputs, and does not restrict the commercial use of outputs", for all users ([who owns my generations](https://higgsfield.ai/creator-hub/help-center/account-and-privacy/who-owns-my-generations-and-can-i-use-them-commercially), read 2026-12-16). Save the Terms page as a PDF next to the music license (`docs/launch/music-license/`) on the day you generate.
+- **Watermarks.** Some plans embed a watermark at generation, and "paid plans include watermark-free downloads" (same page). A watermarked frame is not used.
+- **Training.** Under the same §4.4, Higgsfield may train on what you upload and generate, unless you have an Enterprise agreement. So the input is a public frame or a plain-text prompt, never a frame with personal data.
+- **Not exclusive.** Others may get "the same or similar outputs" (same page). That is fine for B-roll, but don't use a generated image as a logo or a brand mark.
+- **Disclosure.** Wherever a generated insert appears, the post or the alt text says so ("cover image generated with AI"). The claim audit never counts it as something Wingsuit filmed. r/LocalLLaMA, r/rust and r/opensource remove content that looks AI-generated (`reddit-post.md` §1), so Reddit posts use only the real video.
