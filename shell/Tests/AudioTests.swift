@@ -176,6 +176,19 @@ func audioTests() {
 
     // MARK: Transcript assembly
 
+    test("apple's transcriber runs only while the core's stt.engine says apple") {
+        var sw = SttSwitch()
+        expect(!sw.appleActive, "nothing runs before the core says which engine")
+        expectEqual(sw.set(.voxtral), nil, "voxtral first: apple never started, nothing to stop")
+        expectEqual(sw.set(.apple), .start)
+        expect(sw.appleActive, "apple runs")
+        expectEqual(sw.set(.apple), nil, "said again: already running")
+        expectEqual(sw.set(.voxtral), .stop)
+        expect(!sw.appleActive, "apple stopped")
+        expectEqual(sw.set(.voxtral), nil)
+        expectEqual(sw.set(.apple), .start, "back to apple: it starts again")
+    }
+
     test("partials carry the whole utterance and the final closes it") {
         var a = TranscriptAssembler()
         expectEqual(a.result(text: "open", isFinal: false, endSec: 0.4), .partial(utterance: 1, text: "open"))

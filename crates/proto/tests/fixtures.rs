@@ -5,8 +5,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use wingsuit_proto::frame::{Frame, FrameDecoder, encode};
 use wingsuit_proto::messages::{
-    AgentMsg, AgentUpdate, ClientRole, CoreMsg, PROTOCOL_VERSION, ShellMsg, TaskState, decode_json,
-    encode_msg,
+    AgentMsg, AgentUpdate, ClientRole, CoreMsg, PROTOCOL_VERSION, ShellMsg, SttEngine, TaskState,
+    decode_json, encode_msg,
 };
 
 fn dir(name: &str) -> PathBuf {
@@ -52,7 +52,7 @@ fn every_fixture_roundtrips() {
 #[test]
 fn fixture_counts() {
     assert_eq!(files("shell").len(), 14);
-    assert_eq!(files("core").len(), 20);
+    assert_eq!(files("core").len(), 21);
     assert_eq!(files("agent").len(), 5);
     assert_eq!(files("to_agent").len(), 4);
 }
@@ -72,6 +72,27 @@ fn shell_and_agent_hellos_are_distinct() {
             role: ClientRole::Agent,
             client: "wingsuit-mcp 0.1.0".into(),
         }
+    );
+}
+
+/// Task 44: the core tells the shell which engine transcribes, so the shell runs Apple's
+/// transcriber only while it is the one.
+#[test]
+fn stt_engine_names_the_engine() {
+    let text = std::fs::read(dir("core").join("stt.engine.json")).unwrap();
+    assert_eq!(
+        decode_json::<CoreMsg>(&text).unwrap(),
+        CoreMsg::SttEngine {
+            engine: SttEngine::Voxtral
+        }
+    );
+    let apple = serde_json::to_value(CoreMsg::SttEngine {
+        engine: SttEngine::Apple,
+    })
+    .unwrap();
+    assert_eq!(
+        apple,
+        serde_json::json!({"type": "stt.engine", "engine": "apple"})
     );
 }
 

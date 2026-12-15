@@ -237,6 +237,10 @@ final class AppController: NSObject {
 
     private let mic = MicCapture()
     private let transcriber = Transcriber()
+    /// Which engine transcribes (the core's `stt.engine`). Apple's runs only while it says apple.
+    private var stt = SttSwitch()
+    /// `stt.appleActive`, for the audio thread: the mic feeds Apple's transcriber only while set.
+    private let feedApple = Locked(false)
     private let hotkeys = Hotkeys()
     private let inputTap = InputTap()
     private let speaker = Speaker()
@@ -278,9 +282,9 @@ final class AppController: NSObject {
         connection.onState = { [weak self] in self?.connectionChanged($0) }
         connection.onMessage = { [weak self] in self?.handle($0) }
 
-        mic.onChunk = { [connection, transcriber] tNs, samples in
+        mic.onChunk = { [connection, transcriber, feedApple] tNs, samples in
             connection.sendAudio(tNs: tNs, samples: samples)
-            transcriber.feed(samples, tNs: tNs)
+            if feedApple.with({ $0 }) { transcriber.feed(samples, tNs: tNs) }
         }
         transcriber.onPartial = { [weak self] utterance, text in
             guard let self else { return }
@@ -317,8 +321,6 @@ final class AppController: NSObject {
             return panel.isKeyWindow || (settingsWindow?.isKeyWindow ?? false)
         }
         inputTap.start()
-
-        Task { [transcriber] in await transcriber.warm() }  // the model is warm before the first word
 
         render()
         connection.connect()
@@ -461,7 +463,9 @@ final class AppController: NSObject {
                 self?.send(reply)
             }
         case let .sttFinalize(utterance, throughNs):
-            transcriber.finalize(throughNs: throughNs, utterance: utterance)
+            if stt.appleActive { transcriber.finalize(throughNs: throughNs, utterance: utterance) }
+        case let .sttEngine(engine):
+            switchStt(to: engine)
         case .settings:
             let mode = ListenMode(setting: state.settings["general.listen_mode"])
             // Always on from a snapshot opens the mic only if it is already granted: no prompt here.
@@ -489,14 +493,17 @@ final class AppController: NSObject {
     private lazy var listenSink = ListenSink(
         openMic: { [weak self] in self?.openMic(userInitiated: $0) },
         closeMic: { [weak self] in self?.mic.stop() },
-        finalize: { [weak self] in self?.transcriber.finalize() },
+        finalize: { [weak self] in
+            guard let self, stt.appleActive else { return }
+            transcriber.finalize()
+        },
         send: { [weak self] action, t, user in self?.send(.hotkey(action: action, tNs: t), userInitiated: user) })
 
     private func openMic(userInitiated: Bool) {
         switch MicGate.decide(MicCapture.permission, userInitiated: userInitiated) {
         case .open:
             do { try mic.start() } catch { log.error("mic failed to open: \(error)") }
-            if transcriber.currentStatus != .ready {
+            if stt.appleActive, transcriber.currentStatus != .ready {
                 Task { [transcriber] in await transcriber.warm() }
             }
         case let .note(note):
@@ -505,6 +512,24 @@ final class AppController: NSObject {
             render()
         case .wait:
             log.notice("microphone not authorized (\(MicCapture.permission.rawValue)); waiting for setup")
+        }
+    }
+
+    /// The core's `stt.engine`: Apple's transcriber warms (so the first word is fast) and hears the mic
+    /// only while the core says apple. On voxtral it stops hearing and its session ends; the core
+    /// ignores any transcript it still sends.
+    private func switchStt(to engine: SttEngine) {
+        switch stt.set(engine) {
+        case .start?:
+            log.info("speech to text: apple")
+            feedApple.with { $0 = true }
+            Task { [transcriber] in await transcriber.warm() }
+        case .stop?:
+            log.info("speech to text: \(engine.rawValue), apple's transcriber stops")
+            feedApple.with { $0 = false }
+            Task { [transcriber] in await transcriber.finishAndWait() }
+        case nil:
+            break
         }
     }
 

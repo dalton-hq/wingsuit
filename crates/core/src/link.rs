@@ -176,6 +176,7 @@ fn kind(msg: &CoreMsg) -> &'static str {
         CoreMsg::Latency { .. } => "latency.update",
         CoreMsg::ConsentRequest { .. } => "consent.request",
         CoreMsg::SttFinalize { .. } => "stt.finalize",
+        CoreMsg::SttEngine { .. } => "stt.engine",
         CoreMsg::Doctor { .. } => "doctor.report",
     }
 }

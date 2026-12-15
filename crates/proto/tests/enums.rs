@@ -117,6 +117,17 @@ fn all_step_statuses() -> Vec<StepStatus> {
     all
 }
 
+fn all_stt_engines() -> Vec<SttEngine> {
+    use SttEngine::*;
+    let all = vec![Apple, Voxtral];
+    for v in &all {
+        match v {
+            Apple | Voxtral => {}
+        }
+    }
+    all
+}
+
 #[test]
 fn every_unit_enum_value_roundtrips() {
     roundtrip_all("HotkeyAction", &all_hotkeys());
@@ -126,6 +137,7 @@ fn every_unit_enum_value_roundtrips() {
     roundtrip_all("BarButton", &all_bar_buttons());
     roundtrip_all("AgentState", &all_agent_states());
     roundtrip_all("StepStatus", &all_step_statuses());
+    roundtrip_all("SttEngine", &all_stt_engines());
 }
 
 #[test]
@@ -141,6 +153,7 @@ fn enums_json_has_no_extra_enums() {
             "BarKind",
             "HotkeyAction",
             "StepStatus",
+            "SttEngine",
             "StuckReply"
         ]
     );

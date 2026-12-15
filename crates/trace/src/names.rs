@@ -6,6 +6,8 @@ pub const VAD_SPEECH_END: &str = "vad.speech_end";
 pub const STT_FIRST_PARTIAL: &str = "stt.first_partial";
 pub const STT_PARTIAL: &str = "stt.partial";
 pub const STT_FINAL: &str = "stt.final";
+/// Voxtral could not run and Apple's transcriber took over; `reason` says why.
+pub const STT_FALLBACK: &str = "stt.fallback";
 pub const TURN_END: &str = "turn.end";
 pub const ACK_SHOWN: &str = "ack.shown";
 /// One duration span: starts at the spec's `decide.request`, ends at `decide.response`.

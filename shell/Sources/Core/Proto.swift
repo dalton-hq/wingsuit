@@ -141,6 +141,14 @@ enum ActivityKind: String, Codable, CaseIterable {
     case scroll
 }
 
+/// A speech-to-text engine (`stt.engine`).
+enum SttEngine: String, Codable, CaseIterable {
+    /// Apple's transcriber, here in the shell.
+    case apple
+    /// Voxtral Realtime, in the core.
+    case voxtral
+}
+
 enum StuckReply: String, Codable, CaseIterable {
     case showMe = "show_me"
     case skip
@@ -602,12 +610,16 @@ enum CoreMsg: Codable, Equatable {
     /// Finalize the open utterance if its first sample was captured at or before `throughNs` (the
     /// turn end's audio time). `utterance` is for logs only.
     case sttFinalize(utterance: UInt64, throughNs: UInt64)
+    /// Which engine transcribes: sent after the handshake and on every change. Apple's transcriber
+    /// runs only while it says `apple`.
+    case sttEngine(engine: SttEngine)
     /// The doctor's checks, answering `doctor.request`.
     case doctor(checks: [DoctorCheckMsg])
 
     static let allTypeNames = [
         "hello", "bar.state", "overlay.draw", "overlay.clear", "panel.update", "speak", "ocr.request",
-        "settings.snapshot", "latency.update", "consent.request", "stt.finalize", "doctor.report",
+        "settings.snapshot", "latency.update", "consent.request", "stt.finalize", "stt.engine",
+        "doctor.report",
     ]
 
     var typeName: String {
@@ -623,6 +635,7 @@ enum CoreMsg: Codable, Equatable {
         case .latency: return "latency.update"
         case .consentRequest: return "consent.request"
         case .sttFinalize: return "stt.finalize"
+        case .sttEngine: return "stt.engine"
         case .doctor: return "doctor.report"
         }
     }
@@ -659,6 +672,8 @@ enum CoreMsg: Codable, Equatable {
         case "stt.finalize":
             self = .sttFinalize(utterance: try c.decode(UInt64.self, forKey: "utterance"),
                                 throughNs: try c.decode(UInt64.self, forKey: "through_ns"))
+        case "stt.engine":
+            self = .sttEngine(engine: try c.decode(SttEngine.self, forKey: "engine"))
         case "doctor.report":
             self = .doctor(checks: try c.decode([DoctorCheckMsg].self, forKey: "checks"))
         default:
@@ -698,6 +713,8 @@ enum CoreMsg: Codable, Equatable {
         case let .sttFinalize(utterance, throughNs):
             try c.encode(utterance, forKey: "utterance")
             try c.encode(throughNs, forKey: "through_ns")
+        case let .sttEngine(engine):
+            try c.encode(engine, forKey: "engine")
         case let .doctor(checks):
             try c.encode(checks, forKey: "checks")
         }

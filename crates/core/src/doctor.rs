@@ -8,20 +8,23 @@
 //!
 //! A check with `ok` true and a `fix` is a **warning**: worth knowing, not a failure.
 
+use std::ffi::OsStr;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::{Value, json};
 use url::Url;
 use wingsuit_decide::{DecideError, HttpDecider};
-use wingsuit_ears::models::{ort_dylib_path, silero_path, smart_turn_path};
+use wingsuit_ears::models::{
+    model_dir, ort_dylib_path, silero_path, smart_turn_path, voxtral_binary_in, voxtral_model_in,
+};
 use wingsuit_hands::cua::{CuaMcpDriver, PINNED_VERSION, find_binary};
 use wingsuit_llm::credentials::Credential;
 use wingsuit_proto::messages::DoctorCheckMsg;
 
-use crate::config::{Config, KEV_ENDPOINT, is_loopback_url};
+use crate::config::{Config, KEV_ENDPOINT, SttEngine, is_loopback_url};
 use crate::paths;
 use crate::runtime::CredentialChoice;
 
@@ -38,8 +41,9 @@ pub const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Every check, in the order it runs: `(id, name, required)`. The ids are stable (the setup
 /// window reads them); the names are for people. A check that is not required never blocks
-/// setup: it is optional, or it only ever warns.
-pub const CHECKS: [(&str, &str, bool); 10] = [
+/// setup: it is optional, or it only ever warns. `voxtral` runs only when `models.stt` is
+/// `voxtral`.
+pub const CHECKS: [(&str, &str, bool); 11] = [
     ("cua_driver", "cua-driver", true),
     ("cua_permissions", "permissions", true),
     ("picker", "picker", true),
@@ -48,6 +52,7 @@ pub const CHECKS: [(&str, &str, bool); 10] = [
     ("ollama", "ollama", true),
     ("onnxruntime", "onnx runtime", true),
     ("ears_models", "speech models", true),
+    ("voxtral", "voxtral", false),
     ("anthropic", "anthropic", false),
     ("app_location", "Wingsuit.app", true),
 ];
@@ -55,6 +60,8 @@ pub const CHECKS: [(&str, &str, bool); 10] = [
 pub const FIX_INSTALL_CUA: &str = "Run ./install.sh to install cua-driver 0.76.3.";
 pub const FIX_MODELS_UP: &str = "Run wingsuit models up to start Kev.";
 pub const FIX_FETCH: &str = "Run wingsuit models fetch.";
+pub const FIX_VOXTRAL: &str =
+    "Run scripts/fetch-voxtral.sh to build voxtral.c and download the model (about 9 GB).";
 pub const FIX_GRANTS: &str = "Open Wingsuit.app and grant Accessibility and Screen Recording when it asks (docs/onboarding.md).";
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -209,6 +216,12 @@ pub async fn run_with(cfg: &Config, creds: &CredentialChoice) -> DoctorReport {
     checks.push(bounded("ollama", ollama_check(cfg)).await);
     checks.push(onnx_check());
     checks.push(speech_models_check());
+    if cfg.models.stt == SttEngine::Voxtral {
+        checks.push(voxtral_check_in(
+            &model_dir(),
+            std::env::var_os("PATH").as_deref(),
+        ));
+    }
     checks.push(bounded("anthropic", anthropic(cfg, creds)).await);
     checks.push(app_check());
     DoctorReport { checks }
@@ -575,6 +588,35 @@ fn speech_models_check() -> Check {
             format!("missing {} in {}", missing.join(", "), dir.display()),
             FIX_FETCH,
         )
+    }
+}
+
+/// Voxtral Realtime, when it is the engine: `voxtral.c` (in the models cache, else on
+/// `path_var`) and the model directory under `models`. Missing, it warns: speech falls back to
+/// Apple's transcriber, so it never blocks setup.
+pub fn voxtral_check_in(models: &Path, path_var: Option<&OsStr>) -> Check {
+    let model = voxtral_model_in(models);
+    let binary = voxtral_binary_in(models, path_var);
+    let mut missing = Vec::new();
+    if binary.is_none() {
+        missing.push("voxtral.c".to_string());
+    }
+    if !model.is_dir() {
+        missing.push(format!("the model at {}", model.display()));
+    }
+    match binary {
+        Some(bin) if missing.is_empty() => Check::pass(
+            "voxtral",
+            format!("{} with the model in {}", bin.display(), model.display()),
+        ),
+        _ => Check::warn(
+            "voxtral",
+            format!(
+                "missing {}; speech falls back to Apple's transcriber",
+                missing.join(" and ")
+            ),
+            FIX_VOXTRAL,
+        ),
     }
 }
 
