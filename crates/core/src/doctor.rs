@@ -8,6 +8,7 @@
 //!
 //! A check with `ok` true and a `fix` is a **warning**: worth knowing, not a failure.
 
+use std::future::Future;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -18,6 +19,7 @@ use wingsuit_decide::{DecideError, HttpDecider};
 use wingsuit_ears::models::{ort_dylib_path, silero_path, smart_turn_path};
 use wingsuit_hands::cua::{CuaMcpDriver, PINNED_VERSION, find_binary};
 use wingsuit_llm::credentials::Credential;
+use wingsuit_proto::messages::DoctorCheckMsg;
 
 use crate::config::{Config, KEV_ENDPOINT, is_loopback_url};
 use crate::paths;
@@ -31,6 +33,24 @@ pub const APP_BUNDLE_ID: &str = "dev.wingsuit.app";
 pub const HTTP_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long the whole cua-driver check may take.
 const CUA_TIMEOUT: Duration = Duration::from_secs(25);
+/// How long any other check may take (the `ant` lookup alone may take 10 s).
+pub const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Every check, in the order it runs: `(id, name, required)`. The ids are stable (the setup
+/// window reads them); the names are for people. A check that is not required never blocks
+/// setup: it is optional, or it only ever warns.
+pub const CHECKS: [(&str, &str, bool); 10] = [
+    ("cua_driver", "cua-driver", true),
+    ("cua_permissions", "permissions", true),
+    ("picker", "picker", true),
+    ("picker_model", "picker model", false),
+    ("quick", "quick", false),
+    ("ollama", "ollama", true),
+    ("onnxruntime", "onnx runtime", true),
+    ("ears_models", "speech models", true),
+    ("anthropic", "anthropic", false),
+    ("app_location", "Wingsuit.app", true),
+];
 
 pub const FIX_INSTALL_CUA: &str = "Run ./install.sh to install cua-driver 0.76.3.";
 pub const FIX_MODELS_UP: &str = "Run wingsuit models up to start Kev.";
@@ -39,41 +59,76 @@ pub const FIX_GRANTS: &str = "Open Wingsuit.app and grant Accessibility and Scre
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Check {
+    /// Stable, from [`CHECKS`].
+    pub id: String,
     pub name: String,
     pub ok: bool,
+    /// False when a failure never blocks setup.
+    pub required: bool,
     pub detail: String,
     pub fix: Option<String>,
 }
 
 impl Check {
-    pub fn pass(name: &str, detail: impl Into<String>) -> Self {
+    /// A check `id` from [`CHECKS`], with its name and whether it is required.
+    fn new(id: &str, ok: bool, detail: String, fix: Option<String>) -> Self {
+        let (name, required) = CHECKS
+            .iter()
+            .find(|(i, _, _)| *i == id)
+            .map(|(_, name, required)| (*name, *required))
+            .unwrap_or((id, true));
         Self {
+            id: id.into(),
             name: name.into(),
-            ok: true,
-            detail: detail.into(),
-            fix: None,
+            ok,
+            required,
+            detail,
+            fix,
         }
     }
 
-    pub fn fail(name: &str, detail: impl Into<String>, fix: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            ok: false,
-            detail: detail.into(),
-            fix: Some(fix.into()),
-        }
+    pub fn pass(id: &str, detail: impl Into<String>) -> Self {
+        Self::new(id, true, detail.into(), None)
     }
 
-    pub fn warn(name: &str, detail: impl Into<String>, fix: impl Into<String>) -> Self {
+    pub fn fail(id: &str, detail: impl Into<String>, fix: impl Into<String>) -> Self {
+        Self::new(id, false, detail.into(), Some(fix.into()))
+    }
+
+    pub fn warn(id: &str, detail: impl Into<String>, fix: impl Into<String>) -> Self {
+        Self::new(id, true, detail.into(), Some(fix.into()))
+    }
+
+    /// A check that did not finish within its time: a failure when it is required, else a
+    /// warning.
+    fn timed_out(id: &str) -> Self {
+        let c = Self::fail(
+            id,
+            "did not answer in time",
+            "Run wingsuit doctor in Terminal to see why.",
+        );
         Self {
-            ok: true,
-            ..Self::fail(name, detail, fix)
+            ok: !c.required,
+            ..c
         }
     }
 
     /// Passed, but with something worth doing.
     pub fn is_warning(&self) -> bool {
         self.ok && self.fix.is_some()
+    }
+}
+
+impl From<&Check> for DoctorCheckMsg {
+    fn from(c: &Check) -> Self {
+        DoctorCheckMsg {
+            id: c.id.clone(),
+            name: c.name.clone(),
+            ok: c.ok,
+            required: c.required,
+            detail: c.detail.clone(),
+            fix: c.fix.clone(),
+        }
     }
 }
 
@@ -115,7 +170,7 @@ impl DoctorReport {
         out
     }
 
-    /// `{"ok": bool, "checks": [{name, ok, detail, fix}]}`.
+    /// `{"ok": bool, "checks": [{id, name, ok, required, detail, fix}]}`.
     pub fn to_json(&self) -> Value {
         json!({"ok": self.ok(), "checks": self.checks})
     }
@@ -126,28 +181,44 @@ pub async fn run(cfg: &Config) -> DoctorReport {
     run_with(cfg, &CredentialChoice::Resolve).await
 }
 
-/// [`run`] with the credentials from `creds`. Checks, in order: cua-driver, permissions,
-/// picker, picker model, quick, ollama, onnx runtime, speech models, anthropic, Wingsuit.app.
+/// [`run`] with the credentials from `creds`. The checks run in [`CHECKS`] order, each with
+/// its own time limit, so one that hangs is reported and the rest still run.
 pub async fn run_with(cfg: &Config, creds: &CredentialChoice) -> DoctorReport {
     let mut checks = Vec::new();
-    let (driver, perms) = cua_checks().await;
+    let (driver, perms) = tokio::time::timeout(CUA_TIMEOUT + Duration::from_secs(5), cua_checks())
+        .await
+        .unwrap_or_else(|_| {
+            (
+                Check::timed_out("cua_driver"),
+                Check::timed_out("cua_permissions"),
+            )
+        });
     checks.push(driver);
     checks.push(perms);
-    let picker = picker_check(cfg).await;
+    let picker = bounded("picker", picker_check(cfg)).await;
     let picker_ok = picker.ok;
     checks.push(picker);
     checks.push(picker_model_check(cfg));
-    checks.push(quick_check(cfg, picker_ok).await);
-    checks.push(ollama_check(cfg).await);
+    checks.push(bounded("quick", quick_check(cfg, picker_ok)).await);
+    checks.push(bounded("ollama", ollama_check(cfg)).await);
     checks.push(onnx_check());
     checks.push(speech_models_check());
-    checks.push(anthropic_check(
-        cfg,
-        creds.resolve_if_allowed(cfg).await,
-        creds.present(),
-    ));
+    // Before consent this only looks offline (no `ant`, no network); see `anthropic_check`.
+    checks.push(
+        bounded("anthropic", async {
+            anthropic_check(cfg, creds.resolve_if_allowed(cfg).await, creds.present())
+        })
+        .await,
+    );
     checks.push(app_check());
     DoctorReport { checks }
+}
+
+/// `check`, or [`Check::timed_out`] after [`CHECK_TIMEOUT`].
+async fn bounded(id: &str, check: impl Future<Output = Check>) -> Check {
+    tokio::time::timeout(CHECK_TIMEOUT, check)
+        .await
+        .unwrap_or_else(|_| Check::timed_out(id))
 }
 
 // ---------------------------------------------------------------- cua-driver
@@ -164,14 +235,14 @@ pub fn cua_binary() -> Option<PathBuf> {
 async fn cua_checks() -> (Check, Check) {
     let not_checked = |why: &str| {
         Check::fail(
-            "permissions",
+            "cua_permissions",
             format!("not checked: {why}"),
             format!("{FIX_INSTALL_CUA} Then: {FIX_GRANTS}"),
         )
     };
     let Some(binary) = cua_binary() else {
         return (
-            Check::fail("cua-driver", "not found", FIX_INSTALL_CUA),
+            Check::fail("cua_driver", "not found", FIX_INSTALL_CUA),
             not_checked("cua-driver is not installed"),
         );
     };
@@ -182,7 +253,7 @@ async fn cua_checks() -> (Check, Check) {
             Err(e) => {
                 return (
                     Check::fail(
-                        "cua-driver",
+                        "cua_driver",
                         format!("{} did not start: {e}", binary.display()),
                         FIX_INSTALL_CUA,
                     ),
@@ -197,7 +268,7 @@ async fn cua_checks() -> (Check, Check) {
                     .and_then(Value::as_str)
                     .unwrap_or("unknown");
                 let driver_check = Check::pass(
-                    "cua-driver",
+                    "cua_driver",
                     format!(
                         "{PINNED_VERSION} at {}; embedded daemon answers health_report ({overall})",
                         binary.display()
@@ -205,13 +276,15 @@ async fn cua_checks() -> (Check, Check) {
                 );
                 let perms = match driver.permissions().await {
                     Ok(v) => permissions_check(&v),
-                    Err(e) => Check::fail("permissions", format!("check failed: {e}"), FIX_GRANTS),
+                    Err(e) => {
+                        Check::fail("cua_permissions", format!("check failed: {e}"), FIX_GRANTS)
+                    }
                 };
                 (driver_check, perms)
             }
             // A wrong version is refused before anything is sent; its text says which.
             Err(e) => (
-                Check::fail("cua-driver", e.to_string(), FIX_INSTALL_CUA),
+                Check::fail("cua_driver", e.to_string(), FIX_INSTALL_CUA),
                 not_checked("cua-driver did not answer"),
             ),
         };
@@ -221,7 +294,7 @@ async fn cua_checks() -> (Check, Check) {
     match tokio::time::timeout(CUA_TIMEOUT, run).await {
         Ok(checks) => checks,
         Err(_) => (
-            Check::fail("cua-driver", "did not answer in time", FIX_INSTALL_CUA),
+            Check::fail("cua_driver", "did not answer in time", FIX_INSTALL_CUA),
             not_checked("cua-driver did not answer"),
         ),
     }
@@ -254,22 +327,22 @@ pub fn permissions_check(v: &Value) -> Check {
     );
     if attribution != "host" {
         return Check::fail(
-            "permissions",
+            "cua_permissions",
             detail,
             "cua-driver is not running embedded, so these are not Wingsuit.app's grants. Reinstall with ./install.sh.",
         );
     }
     if !(ax && sr) {
-        return Check::fail("permissions", detail, FIX_GRANTS);
+        return Check::fail("cua_permissions", detail, FIX_GRANTS);
     }
     if !responsible.is_empty() && responsible != APP_BUNDLE_ID {
         return Check::warn(
-            "permissions",
+            "cua_permissions",
             detail,
             "These are not Wingsuit.app's grants. Grant Wingsuit.app Accessibility and Screen Recording too (docs/onboarding.md).",
         );
     }
-    Check::pass("permissions", detail)
+    Check::pass("cua_permissions", detail)
 }
 
 // ---------------------------------------------------------------- model servers
@@ -324,12 +397,12 @@ fn picker_model_check(cfg: &Config) -> Check {
     let kev_default = KEV_ENDPOINT.trim_end_matches("/v1/systemone");
     if m.picker_endpoint.starts_with(kev_default) {
         Check::pass(
-            "picker model",
+            "picker_model",
             format!("Kev ({}) on {}", m.picker_model, where_(KEV_ENDPOINT)),
         )
     } else {
         Check::warn(
-            "picker model",
+            "picker_model",
             format!(
                 "the picker is at {}, not Kev's default {}; Wingsuit's thresholds are tuned for Kev",
                 where_(&m.picker_endpoint),
@@ -469,10 +542,10 @@ pub async fn ollama_check(cfg: &Config) -> Check {
 fn onnx_check() -> Check {
     let dylib = ort_dylib_path();
     if dylib.is_file() {
-        Check::pass("onnx runtime", dylib.display().to_string())
+        Check::pass("onnxruntime", dylib.display().to_string())
     } else {
         Check::fail(
-            "onnx runtime",
+            "onnxruntime",
             format!("not found at {}", dylib.display()),
             "Run brew install onnxruntime (or make setup), or set ORT_DYLIB_PATH.",
         )
@@ -493,12 +566,12 @@ fn speech_models_check() -> Check {
     let dir = paths::models_cache();
     if missing.is_empty() {
         Check::pass(
-            "speech models",
+            "ears_models",
             format!("Silero VAD and Smart Turn in {}", dir.display()),
         )
     } else {
         Check::fail(
-            "speech models",
+            "ears_models",
             format!("missing {} in {}", missing.join(", "), dir.display()),
             FIX_FETCH,
         )
@@ -545,9 +618,9 @@ pub fn app_locations() -> Vec<PathBuf> {
 
 fn app_check() -> Check {
     match app_locations().into_iter().find(|p| p.is_dir()) {
-        Some(p) => Check::pass("Wingsuit.app", p.display().to_string()),
+        Some(p) => Check::pass("app_location", p.display().to_string()),
         None => Check::fail(
-            "Wingsuit.app",
+            "app_location",
             "not in /Applications or ~/Applications",
             "Run ./install.sh to build and install Wingsuit.app.",
         ),
@@ -584,6 +657,28 @@ mod tests {
             local_models(&cfg),
             ["qwen3.5:9b", "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M"]
         );
+    }
+
+    #[test]
+    fn checks_carry_their_stable_id_name_and_required() {
+        let c = Check::fail("cua_driver", "not found", FIX_INSTALL_CUA);
+        assert_eq!(
+            (c.id.as_str(), c.name.as_str(), c.required),
+            ("cua_driver", "cua-driver", true)
+        );
+        let a = Check::warn("anthropic", "none", "optional");
+        assert_eq!((a.name.as_str(), a.required), ("anthropic", false));
+        let msg = DoctorCheckMsg::from(&c);
+        assert_eq!(msg.id, "cua_driver");
+        assert_eq!(msg.fix.as_deref(), Some(FIX_INSTALL_CUA));
+    }
+
+    #[test]
+    fn a_timed_out_check_fails_only_when_required() {
+        let c = Check::timed_out("picker");
+        assert!(!c.ok && c.fix.is_some(), "{c:?}");
+        let q = Check::timed_out("quick");
+        assert!(q.ok && q.is_warning(), "{q:?}");
     }
 
     #[tokio::test]

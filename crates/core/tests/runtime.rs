@@ -652,3 +652,158 @@ async fn headless_push_shell_drives_pilot() {
     assert_eq!(outcomes[0].1.kind(), "done");
     rt.shutdown().await;
 }
+
+// ---------------------------------------------------------------- doctor (Task 43)
+
+/// The doctor's checks can take a while (cua-driver has 25 s); a hermetic run is quick.
+const DOCTOR_T: Duration = Duration::from_secs(20);
+
+/// Points `CUA_DRIVER_BINARY` at `path` until dropped. Hold [`ENV`] (through [`env`]) first.
+struct CuaBinary;
+
+impl CuaBinary {
+    fn set(path: &std::path::Path) -> Self {
+        // SAFETY: the caller holds `ENV`.
+        unsafe { std::env::set_var("CUA_DRIVER_BINARY", path) };
+        CuaBinary
+    }
+}
+
+impl Drop for CuaBinary {
+    fn drop(&mut self) {
+        // SAFETY: the caller still holds `ENV` (the guard outlives this value).
+        unsafe { std::env::remove_var("CUA_DRIVER_BINARY") };
+    }
+}
+
+/// Every model server at 127.0.0.1:1, where nothing listens, so the doctor contacts nothing.
+fn unreachable_models() -> Config {
+    let mut cfg = Config::default();
+    cfg.models.picker_endpoint = "http://127.0.0.1:1/v1/systemone".into();
+    cfg.models.quick_endpoint = "http://127.0.0.1:1/v1/systemone".into();
+    cfg.models.ollama_url = "http://127.0.0.1:1".into();
+    cfg
+}
+
+fn is_doctor(m: &CoreMsg) -> bool {
+    matches!(m, CoreMsg::Doctor { .. })
+}
+
+#[tokio::test]
+async fn doctor_request_gets_report() {
+    let env = env().await;
+    let _cua = CuaBinary::set(std::path::Path::new("/nonexistent"));
+    let r = rig(Some(env.socket()), EarsChoice::Off);
+    let rt = Runtime::start(unreachable_models(), r.opts).await.unwrap();
+    let mut shell = connect(&env).await;
+    shell.recv_until(is_settings, T).await.unwrap();
+
+    shell.send(ShellMsg::DoctorRequest {}).await.unwrap();
+    let Some(CoreMsg::Doctor { checks }) = shell.recv_until(is_doctor, DOCTOR_T).await else {
+        panic!("no doctor.report: {:?}", shell.received());
+    };
+    let ids: Vec<&str> = checks.iter().map(|c| c.id.as_str()).collect();
+    for id in [
+        "cua_driver",
+        "cua_permissions",
+        "picker",
+        "quick",
+        "ollama",
+        "onnxruntime",
+        "ears_models",
+        "anthropic",
+        "app_location",
+    ] {
+        assert!(ids.contains(&id), "no `{id}` check in {ids:?}");
+    }
+    let by = |id: &str| checks.iter().find(|c| c.id == id).unwrap();
+    let cua = by("cua_driver");
+    assert!(!cua.ok, "{cua:?}");
+    assert!(cua.required, "{cua:?}");
+    assert!(
+        cua.fix.as_deref().is_some_and(|f| f.contains("install.sh")),
+        "{cua:?}"
+    );
+    assert!(!by("cua_permissions").ok);
+    let anthropic = by("anthropic");
+    assert!(!anthropic.required, "{anthropic:?}");
+    rt.shutdown().await;
+}
+
+/// A stand-in cua-driver that never serves: it notes each start in `<dir>/log` (and `overlap`
+/// when another copy is still running), waits `secs`, and exits, so the doctor's driver check
+/// fails after that long. Nothing else runs.
+fn slow_fake_cua(dir: &std::path::Path, secs: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let script = dir.join("fake-cua-driver");
+    let lock = dir.join("running");
+    let log = dir.join("log");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nif mkdir '{lock}' 2>/dev/null; then :; else echo overlap >> '{log}'; fi\n\
+             echo run >> '{log}'\nsleep {secs}\nrmdir '{lock}' 2>/dev/null\nexit 1\n",
+            lock = lock.display(),
+            log = log.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+/// The doctor runs off the core loop (settings still answer while it runs), and requests that
+/// arrive during a run coalesce into one more run: never two at once, never a pile-up.
+#[tokio::test]
+async fn doctor_requests_coalesce_off_the_core_loop() {
+    let env = env().await;
+    let fake = tempfile::tempdir().unwrap();
+    let _cua = CuaBinary::set(&slow_fake_cua(fake.path(), "1"));
+    let r = rig(Some(env.socket()), EarsChoice::Off);
+    let rt = Runtime::start(unreachable_models(), r.opts).await.unwrap();
+    let mut shell = connect(&env).await;
+    shell.recv_until(is_settings, T).await.unwrap();
+
+    for _ in 0..3 {
+        shell.send(ShellMsg::DoctorRequest {}).await.unwrap();
+    }
+    shell
+        .send(ShellMsg::SettingsSet {
+            key: "safety.countdown_ms".into(),
+            value: 5000.into(),
+        })
+        .await
+        .unwrap();
+    let first = shell
+        .recv_until(|m| is_settings(m) || is_doctor(m), T)
+        .await;
+    assert!(
+        first.as_ref().is_some_and(is_settings),
+        "the settings echo comes while the doctor is still running: {first:?}"
+    );
+
+    assert!(shell.recv_until(is_doctor, DOCTOR_T).await.is_some());
+    assert!(
+        shell.recv_until(is_doctor, DOCTOR_T).await.is_some(),
+        "the requests sent during the first run get one more run"
+    );
+    assert!(
+        shell
+            .recv_until(is_doctor, Duration::from_millis(2500))
+            .await
+            .is_none(),
+        "three requests, two runs: {:?}",
+        shell.received()
+    );
+    let log = std::fs::read_to_string(fake.path().join("log")).unwrap_or_default();
+    assert_eq!(
+        log.lines().filter(|l| *l == "run").count(),
+        2,
+        "cua-driver ran once per report: {log:?}"
+    );
+    assert!(
+        !log.contains("overlap"),
+        "two doctor runs overlapped: {log:?}"
+    );
+    rt.shutdown().await;
+}

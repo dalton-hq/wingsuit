@@ -6,8 +6,8 @@ import AppKit
 // → transcript messages; the event tap → user.activity; ocr.request → Vision; speak → speech.
 //
 // Nothing here asks for a permission. The mic opens only when the microphone is already authorized
-// and the tap starts only when Input Monitoring is; otherwise `showSetup()` is called (onboarding,
-// Task 43, will ask).
+// and the tap starts only when Input Monitoring is. The setup window (Onboarding/, Task 43) asks, from
+// its own buttons: it opens on first launch and from Setup… in the menu.
 
 // MARK: - Listening modes (spec §7.4), pure
 
@@ -204,6 +204,8 @@ final class AppController: NSObject {
     private var consent: ConsentWindow!
     private var settingsModel: SettingsModel!
     private var settingsWindow: SettingsWindow?
+    private let setupStore = SetupStore()
+    private var setupWindow: SetupWindow?
 
     private let mic = MicCapture()
     private let transcriber = Transcriber()
@@ -283,6 +285,12 @@ final class AppController: NSObject {
         render()
         connection.connect()
         launcher.launchIfNoCore(connection)
+        if shouldShowOnLaunch(completed: setupStore.completed) {
+            showSetup()  // first launch: the user just opened the app
+        } else if let note = SetupActions.missingNote(PermissionProbe.snapshot()) {
+            state.bar = note  // a grant was revoked: say so on the bar, never reopen setup
+            render()
+        }
         log.info("started")
     }
 
@@ -294,14 +302,59 @@ final class AppController: NSObject {
         launcher.terminate()
     }
 
-    /// The first-run setup window (permissions, models). Task 43 builds it. Until then this placeholder
-    /// does the one step the shell cannot work without: it asks for the microphone, once, and only
-    /// because the user asked (⌥Space, the panel's mic or the Setup menu item).
+    /// The setup window, in front. Only on first launch and from Setup… in the menu: both are the
+    /// user's own action. Core messages only update it (`routeToSetup`).
     @objc func showSetup() {
-        log.notice("setup requested (the onboarding window is Task 43)")
+        if setupWindow == nil {
+            let window = SetupWindow(store: setupStore, send: { [weak self] in self?.send($0) },
+                                     onConsent: { [weak self] cloud in self?.answerConsent(cloud) })
+            setupWindow = window
+            if let consent = state.settings["privacy.cloud_consent"]?.boolValue {
+                window.feed(.settings(cloudConsent: consent))
+            }
+        }
+        if let text = state.consent { takeConsent(text) }
+        setupWindow?.present()
+    }
+
+    /// ⌥Space with the microphone not yet asked: macOS's one-time prompt, then the user's next press
+    /// opens the mic.
+    private func askMicrophone() {
         guard MicCapture.permission == .notDetermined else { return }
         AVCaptureDevice.requestAccess(for: .audio) { [log] granted in
             log.notice(granted ? "microphone granted: press ⌥Space again" : "microphone denied")
+        }
+    }
+
+    /// A pending consent request goes to the open setup window instead of the consent card.
+    private func takeConsent(_ text: String) {
+        shownConsent = text
+        consent.orderOut(nil)
+        setupWindow?.feed(.consentRequested(text))
+    }
+
+    /// The setup window's Use Claude / Stay local.
+    private func answerConsent(_ cloud: Bool) {
+        state.consent = nil
+        shownConsent = nil
+        consent.orderOut(nil)
+        send(ConsentActions.answer(useClaude: cloud))
+    }
+
+    /// Core messages the open setup window cares about. Never brings it forward.
+    private func routeToSetup(_ msg: CoreMsg) {
+        guard let setup = setupWindow, setup.isOpen else { return }
+        switch msg {
+        case let .doctor(checks):
+            setup.feed(.doctor(checks, nowNs: nowNs()))
+        case .settings:
+            if let consent = state.settings["privacy.cloud_consent"]?.boolValue {
+                setup.feed(.settings(cloudConsent: consent))
+            }
+        case let .consentRequest(text):
+            takeConsent(text)
+        default:
+            break
         }
     }
 
@@ -353,6 +406,7 @@ final class AppController: NSObject {
         default:
             break
         }
+        routeToSetup(msg)
         render()
     }
 
@@ -384,8 +438,14 @@ final class AppController: NSObject {
             if transcriber.currentStatus != .ready {
                 Task { [transcriber] in await transcriber.warm() }
             }
-        case .ask, .showSetup:
-            showSetup()
+        case .ask:
+            askMicrophone()
+        case .showSetup:
+            // Denied: macOS won't ask again. Say where to turn it on; don't raise a window over the user.
+            if let note = SetupActions.missingNote(PermissionProbe.snapshot()) {
+                state.bar = note
+                render()
+            }
         case .wait:
             log.notice("microphone not authorized (\(MicCapture.permission.rawValue)); waiting for setup")
         }
@@ -446,7 +506,7 @@ final class AppController: NSObject {
         let settings = NSMenuItem(title: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
         settings.target = self
         menu.addItem(settings)
-        let setup = NSMenuItem(title: "Set Up Wingsuit…", action: #selector(showSetup), keyEquivalent: "")
+        let setup = NSMenuItem(title: "Setup…", action: #selector(showSetup), keyEquivalent: "")
         setup.target = self
         menu.addItem(setup)
         menu.addItem(.separator())
