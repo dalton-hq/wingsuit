@@ -76,3 +76,16 @@ func expect(_ cond: Bool, _ msg: @autoclosure () -> String, file: StaticString =
 func expectEqual<T: Equatable>(_ a: T, _ b: T, file: StaticString = #file, line: UInt = #line) {
     if a != b { Harness.current.append(Failure(message: "expected \(a) == \(b)", file: file, line: line)) }
 }
+
+/// `expectEqual` with a note on what is being compared.
+func expectEqual<T: Equatable>(_ a: T, _ b: T, _ msg: String, file: StaticString = #file, line: UInt = #line) {
+    if a != b { Harness.current.append(Failure(message: "\(msg): expected \(a) == \(b)", file: file, line: line)) }
+}
+
+/// Fails the running test when `a` and `b` differ by more than `accuracy`.
+func expectEqual(_ a: Double, _ b: Double, accuracy: Double, _ msg: String = "",
+                 file: StaticString = #file, line: UInt = #line) {
+    if !(abs(a - b) <= accuracy) {
+        Harness.current.append(Failure(message: "\(msg.isEmpty ? "" : msg + ": ")expected \(a) ≈ \(b)", file: file, line: line))
+    }
+}

@@ -47,6 +47,8 @@ struct SetupState: Equatable {
     var consentText: String?
     /// The answer to the current consent request, once given here (nil: not answered).
     var consentAnswer: Bool?
+    /// ⌥Space could not be registered: another app holds it.
+    var hotkeyTaken = false
     /// Every required row was green once. Kept in UserDefaults as `setup.completed`.
     var completed = false
 
@@ -66,6 +68,8 @@ enum SetupEvent: Equatable {
     case consentTapped(cloud: Bool)
     case relaunchTapped
     case doneTapped
+    /// ⌥Space could not be registered.
+    case hotkeyTaken
 }
 
 /// What the window does. None of them brings the window forward: only the user does that (first launch
@@ -105,6 +109,11 @@ enum SetupCopy {
     static let usingClaude = "Using Claude for hard steps"
     static let stayingLocal = "Staying local"
     static let relaunch = "Relaunch Wingsuit"
+
+    /// A notice under the intro, when something outside the list stops Wingsuit from hearing you.
+    static func notice(_ s: SetupState) -> String? {
+        s.hotkeyTaken ? HotkeyNotice.taken : nil
+    }
     static let done = "Done"
 
     static func title(_ item: SetupItem) -> String {
@@ -196,6 +205,8 @@ func reduce(_ s: inout SetupState, _ e: SetupEvent) -> [SetupEffect] {
         out.append(.relaunch)
     case .doneTapped:
         out.append(.close)
+    case .hotkeyTaken:
+        s.hotkeyTaken = true
     }
     if !s.completed && allRequiredGreen(s) {
         s.completed = true

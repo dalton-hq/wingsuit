@@ -80,7 +80,12 @@ struct SetupView: View {
             Text(SetupCopy.intro).font(.system(size: 13)).foregroundStyle(Theme.muted)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.top, 3)
-                .padding(.bottom, 14)
+                .padding(.bottom, SetupCopy.notice(state) == nil ? 14 : 6)
+            if let notice = SetupCopy.notice(state) {
+                Text(notice).font(.system(size: 13, weight: .medium)).foregroundStyle(Theme.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.bottom, 14)
+            }
             VStack(spacing: 6) {
                 ForEach(rows(state), id: \.item) { row in
                     SetupRowView(row: row, onEvent: onEvent)

@@ -136,6 +136,32 @@ struct ListenSession {
 /// Whether opening the mic may go ahead. The microphone prompt only ever follows the user's own
 /// action (⌥Space, the panel's mic, Setup), never launch or a settings snapshot, and macOS shows it
 /// once at most.
+/// Where a listening session's effects land, run strictly in the order the session lists them.
+struct ListenSink {
+    var openMic: (_ userInitiated: Bool) -> Void
+    /// Closes the mic; its tail is flushed to the transcriber before this returns.
+    var closeMic: () -> Void
+    var finalize: () -> Void
+    var send: (HotkeyAction, UInt64) -> Void
+
+    /// Runs `effects` in order. True when one opened the mic.
+    @discardableResult
+    static func run(_ effects: [ListenSession.Effect], tNs: UInt64, userInitiated: Bool, on sink: ListenSink) -> Bool {
+        var opened = false
+        for effect in effects {
+            switch effect {
+            case .openMic:
+                sink.openMic(userInitiated)
+                opened = true
+            case .closeMic: sink.closeMic()
+            case .finalize: sink.finalize()
+            case let .send(action): sink.send(action, tNs)
+            }
+        }
+        return opened
+    }
+}
+
 enum MicGate {
     enum Decision: Equatable {
         case open
@@ -206,6 +232,8 @@ final class AppController: NSObject {
     private var settingsWindow: SettingsWindow?
     private let setupStore = SetupStore()
     private var setupWindow: SetupWindow?
+    /// ⌥Space could not be registered: the setup window says so too.
+    private var hotkeyTaken = false
 
     private let mic = MicCapture()
     private let transcriber = Transcriber()
@@ -250,7 +278,7 @@ final class AppController: NSObject {
 
         mic.onChunk = { [connection, transcriber] tNs, samples in
             connection.sendAudio(tNs: tNs, samples: samples)
-            transcriber.feed(samples)
+            transcriber.feed(samples, tNs: tNs)
         }
         transcriber.onPartial = { [weak self] utterance, text in
             guard let self else { return }
@@ -274,7 +302,10 @@ final class AppController: NSObject {
             guard let self else { return }
             apply(session.hotkey(action, tNs: t), tNs: t, userInitiated: true)
         }
-        hotkeys.start()
+        if let bar = HotkeyNotice.bar(registered: hotkeys.start()) {
+            hotkeyTaken = true
+            state.bar = bar
+        }
 
         inputTap.onKeyDown = { [weak self] keycode, isRepeat, t in
             self?.hotkeys.keyDown(keycode: keycode, isRepeat: isRepeat, tNs: t)
@@ -316,6 +347,7 @@ final class AppController: NSObject {
                                      onConsent: { [weak self] cloud in self?.answerConsent(cloud) })
             setupWindow = window
             if let event = SetupActions.settingsEvent(state.settings) { window.feed(event) }
+            if hotkeyTaken { window.feed(.hotkeyTaken) }
         }
         if let text = state.consent { takeConsent(text) }
         setupWindow?.present()
@@ -416,8 +448,8 @@ final class AppController: NSObject {
             OCR.recognize(request: request, pngPath: pngPath, origin: origin) { [weak self] reply in
                 self?.send(reply)
             }
-        case let .sttFinalize(utterance, _):
-            transcriber.finalize(utterance: utterance)
+        case let .sttFinalize(utterance, throughNs):
+            transcriber.finalize(throughNs: throughNs, utterance: utterance)
         case .settings:
             let mode = ListenMode(setting: state.settings["general.listen_mode"])
             // Always on from a snapshot opens the mic only if it is already granted: no prompt here.
@@ -432,23 +464,21 @@ final class AppController: NSObject {
     // MARK: Listening
 
     private func apply(_ effects: [ListenSession.Effect], tNs: UInt64, userInitiated: Bool) {
-        var opened = false
-        for effect in effects {
-            switch effect {
-            case .openMic:
-                openMic(userInitiated: userInitiated)
-                opened = true
-            case .closeMic: mic.stop()  // flushes the last chunk to the transcriber before finalize
-            case .finalize: transcriber.finalize()
-            case let .send(action): send(.hotkey(action: action, tNs: tNs))
-            }
-        }
+        let opened = ListenSink.run(effects, tNs: tNs, userInitiated: userInitiated, on: listenSink)
         // The session already counted the mic as open (always on before the mic was granted): the
         // user's press is the moment to try again.
         if userInitiated, !opened, session.micOpen, !mic.isRunning { openMic(userInitiated: true) }
         updateQuietTimer()
         updateStatusTitle()
     }
+
+    /// Where listening effects land. The mic closes (flushing its tail to the transcriber) before a
+    /// finalize, because the session lists them in that order and `ListenSink.run` keeps it.
+    private lazy var listenSink = ListenSink(
+        openMic: { [weak self] in self?.openMic(userInitiated: $0) },
+        closeMic: { [weak self] in self?.mic.stop() },
+        finalize: { [weak self] in self?.transcriber.finalize() },
+        send: { [weak self] action, t in self?.send(.hotkey(action: action, tNs: t)) })
 
     private func openMic(userInitiated: Bool) {
         switch MicGate.decide(MicCapture.permission, userInitiated: userInitiated) {

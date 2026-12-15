@@ -19,3 +19,15 @@ code named in each item. Each item says what to do and what must happen.
   shadow under them. With a confirm toast up, click just outside the card (in its shadow, 2–10 pt
   away): the app underneath gets the click. Click Stop: it stops the agent. Check the shadow sits
   under the card with no gap or double edge, and the card's rounded corners show no square edges.
+
+## Input
+
+- [ ] **Takeover pauses the right agent while its marks are up** (`InputTap.window(for:)`,
+  `TakeoverWindow.resolve`). Start a task in a window, and while the ghost cursor or a circle is on
+  screen (so Wingsuit's full-screen overlay is ordered front), click inside that same window. The
+  agent working there pauses and the bar says so. Before the fix the click named Wingsuit's overlay
+  window, which matches no lease, so nothing paused. Click a different app's window too: the agent
+  keeps working.
+- [ ] **A taken ⌥Space is reported** (`HotkeyNotice`). Have another app register ⌥Space (for example
+  set it as a Raycast or Alfred hotkey), then launch Wingsuit. The bar says "⌥Space is taken by another
+  app. Change it in Settings.", and Setup… shows the same line under its intro.

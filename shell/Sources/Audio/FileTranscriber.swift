@@ -7,6 +7,10 @@ import Foundation
 // `t_ms` is milliseconds since the audio started streaming. The core's bench (`read_transcript`,
 // Task 32) reads these lines. With --realtime, chunk k goes in at start + (k+1)·32 ms, like a mic
 // buffer that just filled; without it the file goes in as fast as the analyzer takes it.
+//
+// --no-install never downloads the speech model: a missing model exits 1 with "not installed".
+// --finalize-at <ms> sends a turn end through <ms> of file time once that much audio is fed, the way
+// the core's stt.finalize does, so one run covers two utterances on one analyzer.
 
 enum FileTranscriber {
     private struct Line: Encodable {
@@ -45,7 +49,36 @@ enum FileTranscriber {
     }
 
     /// Runs the whole file and returns the exit code.
-    static func run(path: String, realtime: Bool) async -> Int32 {
+    /// The command-line options after the file path.
+    struct Options: Equatable {
+        var realtime = false
+        var install = true
+        var finalizeAtMs: [UInt64] = []
+
+        init(realtime: Bool = false, install: Bool = true, finalizeAtMs: [UInt64] = []) {
+            self.realtime = realtime
+            self.install = install
+            self.finalizeAtMs = finalizeAtMs
+        }
+
+        init(arguments args: [String]) {
+            realtime = args.contains("--realtime")
+            install = !args.contains("--no-install")
+            for (i, a) in args.enumerated() where a == "--finalize-at" && i + 1 < args.count {
+                if let v = UInt64(args[i + 1]) { finalizeAtMs.append(v) }
+            }
+            finalizeAtMs.sort()
+        }
+    }
+
+    /// The chunk after which a turn end through `ms` of file time is sent: the first chunk whose
+    /// audio reaches past it.
+    static func finalizeChunk(atMs ms: UInt64) -> Int {
+        Int((ms * 1_000_000 + Chunker.chunkNs - 1) / Chunker.chunkNs) - 1
+    }
+
+    static func run(path: String, options: Options) async -> Int32 {
+        let realtime = options.realtime
         setvbuf(stdout, nil, _IOLBF, 0)  // one line at a time, even into a pipe
         let chunks: [[Int16]]
         do {
@@ -56,7 +89,7 @@ enum FileTranscriber {
         }
         let output = DispatchQueue(label: "dev.wingsuit.transcribe-file")
         let transcriber = Transcriber(callbackQueue: output)
-        await transcriber.warm()
+        await transcriber.warm(install: options.install)
         if case let .failed(why) = transcriber.currentStatus {
             FileHandle.standardError.write(Data("transcriber unavailable: \(why)\n".utf8))
             return 1
@@ -71,7 +104,10 @@ enum FileTranscriber {
                 let now = nowNs()
                 if due > now { try? await Task.sleep(nanoseconds: due - now) }
             }
-            transcriber.feed(chunk)
+            transcriber.feed(chunk, tNs: UInt64(k) * Chunker.chunkNs)
+            for ms in options.finalizeAtMs where finalizeChunk(atMs: ms) == k {
+                transcriber.finalize(throughNs: ms * 1_000_000, utterance: 0)
+            }
         }
         await transcriber.finishAndWait()
         fflush(stdout)

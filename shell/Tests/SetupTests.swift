@@ -273,6 +273,14 @@ func setupTests() {
         expectEqual(reduce(&s, .consentTapped(cloud: true)), [])
     }
 
+    test("a taken ⌥Space shows under the intro, with no effect") {
+        var s = SetupState()
+        expectEqual(SetupCopy.notice(s), nil)
+        expectEqual(reduce(&s, .hotkeyTaken), [])
+        expectEqual(SetupCopy.notice(s), "⌥Space is taken by another app. Change it in Settings.")
+        expectEqual(SetupCopy.notice(s), HotkeyNotice.taken, "the bar and the setup window say the same")
+    }
+
     test("relaunch is offered only for requested input monitoring or screen recording") {
         var s = SetupState()
         expect(!relaunchOffered(s), "nothing requested")
