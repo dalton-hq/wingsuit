@@ -32,6 +32,14 @@ impl DecideError {
     }
 }
 
+/// A [`LatestWins`](crate::latest::LatestWins) receiver errors when a newer submission
+/// superseded it, or on `cancel`.
+impl From<tokio::sync::oneshot::error::RecvError> for DecideError {
+    fn from(_: tokio::sync::oneshot::error::RecvError) -> Self {
+        DecideError::Cancelled
+    }
+}
+
 fn status_message(code: u16, body: &str) -> String {
     if let Ok(v) = serde_json::from_str::<Value>(body) {
         if let Some(m) = v.pointer("/error/message").and_then(Value::as_str) {
