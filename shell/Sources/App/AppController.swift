@@ -33,6 +33,9 @@ struct ListenSession {
         case openMic
         /// Close the mic (its tail is flushed to the transcriber first).
         case closeMic
+        /// Tell the core the mic closed. Always right after `closeMic`, so it follows the flushed
+        /// tail: the core ends the open turn on it (`ptt_up` comes before the tail and can't).
+        case micClosed
         /// End the utterance now.
         case finalize
         case send(HotkeyAction)
@@ -126,7 +129,7 @@ struct ListenSession {
 
     private func micEffects(was: Bool, finalize: Bool) -> [Effect] {
         var e: [Effect] = []
-        if was && !micOpen { e.append(.closeMic) }
+        if was && !micOpen { e += [.closeMic, .micClosed] }
         if !was && micOpen { e.append(.openMic) }
         if finalize { e.append(.finalize) }
         return e
@@ -142,6 +145,8 @@ struct ListenSink {
     /// Sends to the core; the flag says whether the user made it (a press) or the session did (a
     /// hands-free timeout).
     var send: (_ action: HotkeyAction, _ tNs: UInt64, _ userInitiated: Bool) -> Void
+    /// Sends `mic.closed` to the core, after the tail `closeMic` flushed.
+    var micClosed: () -> Void = {}
 
     /// Runs `effects` in order. True when one opened the mic.
     @discardableResult
@@ -153,6 +158,7 @@ struct ListenSink {
                 sink.openMic(userInitiated)
                 opened = true
             case .closeMic: sink.closeMic()
+            case .micClosed: sink.micClosed()
             case .finalize: sink.finalize()
             case let .send(action): sink.send(action, tNs, userInitiated)
             }
@@ -497,7 +503,9 @@ final class AppController: NSObject {
             guard let self, stt.appleActive else { return }
             transcriber.finalize()
         },
-        send: { [weak self] action, t, user in self?.send(.hotkey(action: action, tNs: t), userInitiated: user) })
+        send: { [weak self] action, t, user in self?.send(.hotkey(action: action, tNs: t), userInitiated: user) },
+        // Queued behind the tail chunks `closeMic` just sent: one write queue, in order.
+        micClosed: { [weak self] in self?.send(.micClosed(tNs: nowNs()), userInitiated: false) })
 
     private func openMic(userInitiated: Bool) {
         switch MicGate.decide(MicCapture.permission, userInitiated: userInitiated) {

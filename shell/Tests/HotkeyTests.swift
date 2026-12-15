@@ -87,7 +87,7 @@ func hotkeyTests() {
         expectEqual(s.pressed(tNs: 0), [.openMic])  // before we know it is a hold: the first word is not lost
         expect(s.micOpen, "mic open while undecided")
         expectEqual(s.hotkey(.pttDown, tNs: 250 * ms), [.send(.pttDown)])
-        expectEqual(s.hotkey(.pttUp, tNs: 900 * ms), [.send(.pttUp), .closeMic, .finalize])
+        expectEqual(s.hotkey(.pttUp, tNs: 900 * ms), [.send(.pttUp), .closeMic, .micClosed, .finalize])
         expect(!s.micOpen, "mic closed after release")
     }
 
@@ -101,7 +101,7 @@ func hotkeyTests() {
         expectEqual(s.tick(tNs: 30_100 * ms), [])
         expectEqual(s.quietDeadlineNs, 50_000 * ms)
         // 30 s after the last speech: the session ends as if tapped again, so the core's toggles stay paired.
-        expectEqual(s.tick(tNs: 50_000 * ms), [.send(.toggle), .closeMic, .finalize])
+        expectEqual(s.tick(tNs: 50_000 * ms), [.send(.toggle), .closeMic, .micClosed, .finalize])
         expect(!s.handsFree && !s.micOpen, "session over")
         expectEqual(s.quietDeadlineNs, nil)
     }
@@ -111,7 +111,7 @@ func hotkeyTests() {
         _ = s.pressed(tNs: 0)
         _ = s.hotkey(.toggle, tNs: 100 * ms)
         expectEqual(s.pressed(tNs: 5000 * ms), [])  // already open
-        expectEqual(s.hotkey(.toggle, tNs: 5100 * ms), [.send(.toggle), .closeMic, .finalize])
+        expectEqual(s.hotkey(.toggle, tNs: 5100 * ms), [.send(.toggle), .closeMic, .micClosed, .finalize])
         expect(!s.handsFree && !s.micOpen, "session over")
     }
 
@@ -122,7 +122,7 @@ func hotkeyTests() {
         expectEqual(s.hotkey(.pttUp, tNs: 600 * ms), [.send(.toggle)])
         expect(s.handsFree && s.micOpen, "a long press started the session")
         _ = s.pressed(tNs: 1000 * ms)
-        expectEqual(s.hotkey(.toggle, tNs: 1100 * ms), [.send(.toggle), .closeMic, .finalize])
+        expectEqual(s.hotkey(.toggle, tNs: 1100 * ms), [.send(.toggle), .closeMic, .micClosed, .finalize])
     }
 
     test("always on keeps the mic open and finalizes on release without closing") {
@@ -133,7 +133,7 @@ func hotkeyTests() {
         _ = s.hotkey(.pttDown, tNs: 250 * ms)
         expectEqual(s.hotkey(.pttUp, tNs: 900 * ms), [.send(.pttUp), .finalize])
         expect(s.micOpen, "still open")
-        expectEqual(s.setMode(.hold), [.closeMic, .finalize])
+        expectEqual(s.setMode(.hold), [.closeMic, .micClosed, .finalize])
         expect(!s.micOpen, "closed when always is turned off")
     }
 
@@ -272,6 +272,39 @@ func hotkeyTests() {
             fin = log.firstIndex(of: "finalize")
         expect(close != nil && fin != nil && flush! < fin!, "close and flush before finalize: \(log)")
         expect(log.contains("send pttUp"), "the core hears ptt_up: \(log)")
+    }
+
+    test("release sends ptt_up, then the mic's flushed tail, then mic.closed, then finalizes") {
+        // The core ends the turn on mic.closed, so it must come after the last chunk of audio.
+        var log: [String] = []
+        let sink = ListenSink(
+            openMic: { _ in log.append("open") },
+            closeMic: { log.append("tail chunk") },
+            finalize: { log.append("finalize") },
+            send: { action, _, _ in log.append("send \(action)") },
+            micClosed: { log.append("mic.closed") })
+        var session = ListenSession(mode: .hold)
+        _ = ListenSink.run(session.pressed(tNs: 0), tNs: 0, userInitiated: true, on: sink)
+        _ = ListenSink.run(session.hotkey(.pttDown, tNs: 0), tNs: 0, userInitiated: true, on: sink)
+        log = []
+        _ = ListenSink.run(session.hotkey(.pttUp, tNs: 500 * ms), tNs: 500 * ms, userInitiated: true, on: sink)
+        expectEqual(log, ["send pttUp", "tail chunk", "mic.closed", "finalize"])
+    }
+
+    test("always on says nothing about the mic on release: it stays open") {
+        var log: [String] = []
+        let sink = ListenSink(
+            openMic: { _ in log.append("open") },
+            closeMic: { log.append("tail chunk") },
+            finalize: { log.append("finalize") },
+            send: { action, _, _ in log.append("send \(action)") },
+            micClosed: { log.append("mic.closed") })
+        var session = ListenSession(mode: .always)
+        _ = ListenSink.run(session.pressed(tNs: 0), tNs: 0, userInitiated: true, on: sink)
+        _ = ListenSink.run(session.hotkey(.pttDown, tNs: 0), tNs: 0, userInitiated: true, on: sink)
+        log = []
+        _ = ListenSink.run(session.hotkey(.pttUp, tNs: 500 * ms), tNs: 500 * ms, userInitiated: true, on: sink)
+        expectEqual(log, ["send pttUp", "finalize"])
     }
 
     test("the run reports when the mic was opened") {
