@@ -1049,6 +1049,31 @@ async fn barge_in_pauses_then_keep_going_resumes() {
         !picks_asked(&h).contains(&"keep going".to_string()),
         "a resume word is not a request"
     );
+    // The 5 s hold outlived the cursor's TTL, so it was drawn again, in place, before the
+    // click landed.
+    let reply: Vec<(u64, usize)> =
+        h.ui.log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(m, calls, _)| match m {
+                CoreMsg::OverlayDraw {
+                    id,
+                    mark: Mark::GhostCursor { label, .. },
+                    ..
+                } if label.contains("Reply") => Some((*id, *calls)),
+                _ => None,
+            })
+            .collect();
+    assert_eq!(reply.len(), 2, "drawn, then drawn again on resume");
+    assert_eq!(reply[0].0, reply[1].0, "redrawn in place");
+    let before_redraw = &h.driver.calls()[..reply[1].1];
+    assert!(
+        !before_redraw
+            .iter()
+            .any(|c| matches!(c, DriverCall::Click { .. })),
+        "redrawn before the click"
+    );
 }
 
 #[tokio::test(start_paused = true)]
