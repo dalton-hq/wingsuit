@@ -1,0 +1,262 @@
+use std::time::{Duration, Instant};
+
+use wingsuit_hands::driver::{Driver, Effect, ElementRef};
+use wingsuit_hands::error::DriverError;
+use wingsuit_hands::fake::{DriverCall, FakeDriver};
+use wingsuit_proto::screen::{Element, Rect, WindowInfo, WindowRef, WindowSnapshot};
+
+const WIN: WindowRef = WindowRef {
+    pid: 42,
+    window_id: 7,
+};
+
+fn element(idx: u32, token: &str, role: &str, label: &str, value: Option<&str>) -> Element {
+    Element {
+        idx,
+        token: token.into(),
+        role: role.into(),
+        label: label.into(),
+        value: value.map(Into::into),
+        frame: Rect {
+            x: 10.0,
+            y: 10.0 + f64::from(idx) * 20.0,
+            w: 100.0,
+            h: 20.0,
+        },
+        enabled: true,
+        focused: false,
+        path: format!("AXWindow/{role}"),
+    }
+}
+
+fn notes_window() -> WindowSnapshot {
+    WindowSnapshot {
+        info: WindowInfo {
+            win: WIN,
+            app_name: "Notes".into(),
+            bundle_id: "com.apple.Notes".into(),
+            title: "Groceries".into(),
+            frame: Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 400.0,
+                h: 300.0,
+            },
+            on_screen: true,
+            focused: false,
+        },
+        elements: vec![
+            element(0, "s1:0", "AXTextArea", "Body", Some("milk")),
+            element(1, "s1:1", "AXButton", "Done", None),
+        ],
+        t_ns: 0,
+    }
+}
+
+fn eref(snap: &WindowSnapshot, idx: usize) -> ElementRef {
+    ElementRef::from_element(snap.info.win, &snap.elements[idx])
+}
+
+fn fake_with_notes() -> (FakeDriver, WindowSnapshot) {
+    let fake = FakeDriver::default();
+    let snap = notes_window();
+    fake.add_window(snap.clone());
+    (fake, snap)
+}
+
+#[tokio::test]
+async fn records_calls_in_order() {
+    let (fake, snap) = fake_with_notes();
+    let body = eref(&snap, 0);
+    fake.snapshot("A", WIN).await.unwrap();
+    fake.click("A", &body).await.unwrap();
+    fake.type_text("A", &body, " and eggs").await.unwrap();
+    fake.press_keys("A", WIN, "cmd+z").await.unwrap();
+    fake.end_session("A").await.unwrap();
+
+    assert_eq!(
+        fake.calls(),
+        vec![
+            DriverCall::Snapshot {
+                session: "A".into(),
+                win: WIN
+            },
+            DriverCall::Click {
+                session: "A".into(),
+                target: body.clone()
+            },
+            DriverCall::TypeText {
+                session: "A".into(),
+                target: body.clone(),
+                text: " and eggs".into()
+            },
+            DriverCall::PressKeys {
+                session: "A".into(),
+                win: WIN,
+                keys: "cmd+z".into()
+            },
+            DriverCall::EndSession {
+                session: "A".into()
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn type_text_appends_value() {
+    let (fake, snap) = fake_with_notes();
+    let body = eref(&snap, 0);
+    let out = fake.type_text("A", &body, " and eggs").await.unwrap();
+    assert!(out.ok);
+    assert!(out.background);
+    assert_eq!(out.effect, Effect::Confirmed);
+    let after = fake.snapshot("A", WIN).await.unwrap();
+    assert_eq!(after.elements[0].value.as_deref(), Some("milk and eggs"));
+
+    // An element without a value starts from empty.
+    let done = eref(&snap, 1);
+    fake.type_text("A", &done, "x").await.unwrap();
+    assert_eq!(
+        fake.snapshot_of(WIN).unwrap().elements[1].value.as_deref(),
+        Some("x")
+    );
+
+    // set_value replaces instead of appending.
+    fake.set_value("A", &body, "milk").await.unwrap();
+    assert_eq!(
+        fake.snapshot_of(WIN).unwrap().elements[0].value.as_deref(),
+        Some("milk")
+    );
+}
+
+#[tokio::test]
+async fn click_effect_mutates_snapshot() {
+    let (fake, snap) = fake_with_notes();
+    fake.on_click("s1:1", |s: &mut WindowSnapshot| {
+        s.info.title = "Groceries (done)".into();
+        s.elements.pop();
+    });
+    let out = fake.click("A", &eref(&snap, 1)).await.unwrap();
+    assert!(out.ok);
+    let after = fake.snapshot_of(WIN).unwrap();
+    assert_eq!(after.info.title, "Groceries (done)");
+    assert_eq!(after.elements.len(), 1);
+
+    // Clicking an element with no registered effect leaves the window alone.
+    fake.click("A", &eref(&snap, 0)).await.unwrap();
+    assert_eq!(fake.snapshot_of(WIN).unwrap(), after);
+}
+
+#[tokio::test]
+async fn click_unknown_token_is_stale() {
+    let (fake, snap) = fake_with_notes();
+    let mut gone = eref(&snap, 1);
+    gone.token = "s0:99".into();
+    assert!(matches!(
+        fake.click("A", &gone).await,
+        Err(DriverError::StaleElement(_))
+    ));
+}
+
+#[tokio::test]
+async fn fail_next_once() {
+    let (fake, _) = fake_with_notes();
+    fake.fail_next(DriverError::Timeout);
+    assert_eq!(fake.list_windows().await, Err(DriverError::Timeout));
+    assert_eq!(fake.list_windows().await.unwrap().len(), 1);
+    // The failed call is still recorded.
+    assert_eq!(
+        fake.calls(),
+        vec![DriverCall::ListWindows, DriverCall::ListWindows]
+    );
+}
+
+#[tokio::test]
+async fn fail_on_targets_method_only() {
+    let (fake, snap) = fake_with_notes();
+    let done = eref(&snap, 1);
+    fake.fail_on("click", DriverError::StaleElement("s1:1".into()));
+    fake.fail_on("click", DriverError::BackgroundUnsupported("x".into()));
+
+    // Snapshot calls are not affected by a queued click failure.
+    assert!(fake.snapshot("A", WIN).await.is_ok());
+    assert!(fake.snapshot("A", WIN).await.is_ok());
+
+    assert_eq!(
+        fake.click("A", &done).await,
+        Err(DriverError::StaleElement("s1:1".into()))
+    );
+    assert_eq!(
+        fake.click("A", &done).await,
+        Err(DriverError::BackgroundUnsupported("x".into()))
+    );
+    assert!(fake.click("A", &done).await.is_ok());
+}
+
+#[tokio::test]
+async fn unknown_window_not_found() {
+    let fake = FakeDriver::default();
+    let other = WindowRef {
+        pid: 1,
+        window_id: 2,
+    };
+    assert!(matches!(
+        fake.snapshot("A", other).await,
+        Err(DriverError::NotFound(_))
+    ));
+    assert!(matches!(
+        fake.press_keys("A", other, "return").await,
+        Err(DriverError::NotFound(_))
+    ));
+    assert!(matches!(
+        fake.capture_png("A", other).await,
+        Err(DriverError::NotFound(_))
+    ));
+    assert!(fake.snapshot_of(other).is_none());
+}
+
+#[tokio::test]
+async fn latency_applied() {
+    let (fake, _) = fake_with_notes();
+    fake.set_latency(Duration::from_millis(60));
+    let t0 = Instant::now();
+    fake.snapshot("A", WIN).await.unwrap();
+    assert!(t0.elapsed() >= Duration::from_millis(60));
+}
+
+#[tokio::test]
+async fn open_app_creates_window() {
+    let (fake, _) = fake_with_notes();
+    let info = fake.open_app("A", "TextEdit").await.unwrap();
+    assert_eq!(info.app_name, "TextEdit");
+    assert_ne!(info.win, WIN);
+    let snap = fake.snapshot("A", info.win).await.unwrap();
+    assert!(snap.elements.is_empty());
+    assert_eq!(fake.list_windows().await.unwrap().len(), 2);
+
+    // A second open returns the existing window instead of making another.
+    let again = fake.open_app("A", "TextEdit").await.unwrap();
+    assert_eq!(again.win, info.win);
+    let notes = fake.open_app("A", "Notes").await.unwrap();
+    assert_eq!(notes.win, WIN);
+    assert_eq!(fake.list_windows().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn apps_and_capture() {
+    let (fake, _) = fake_with_notes();
+    fake.set_apps(vec!["Notes".into(), "Mail".into()]);
+    assert_eq!(fake.list_apps().await.unwrap(), vec!["Notes", "Mail"]);
+    let png = fake.capture_png("A", WIN).await.unwrap();
+    assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+}
+
+#[tokio::test]
+async fn usable_as_trait_object() {
+    let (fake, snap) = fake_with_notes();
+    let d: std::sync::Arc<dyn Driver> = std::sync::Arc::new(fake);
+    let out = d.scroll("A", &eref(&snap, 0), -5).await.unwrap();
+    assert!(out.ok);
+    let out = d.click_point("A", WIN, 50.0, 50.0).await.unwrap();
+    assert!(out.ok);
+}
