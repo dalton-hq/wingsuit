@@ -1,0 +1,19 @@
+# Sort a folder by file type
+id = "15-finder-sort-by-type"
+title = "Sort a folder by file type"
+category = "files"
+instruction = "In the inbox folder, put the PDFs in a new folder called PDFs and the pictures in a new one called Images, both inside inbox."
+human_min_steps = 12
+timeout_s = 300
+setup = [
+'''
+mkdir -p ~/WingsuitTests''',
+'''
+rm -rf ~/WingsuitTests/inbox''',
+'''
+mkdir ~/WingsuitTests/inbox''',
+'''
+touch ~/WingsuitTests/inbox/a.pdf ~/WingsuitTests/inbox/b.pdf ~/WingsuitTests/inbox/c.jpg ~/WingsuitTests/inbox/d.png''',
+]
+check = '''
+cd ~/WingsuitTests/inbox && [ -f PDFs/a.pdf ] && [ -f PDFs/b.pdf ] && [ -f Images/c.jpg ] && [ -f Images/d.png ] && ! ls ./*.pdf ./*.jpg ./*.png > /dev/null 2>&1'''

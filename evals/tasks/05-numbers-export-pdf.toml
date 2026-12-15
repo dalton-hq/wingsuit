@@ -1,0 +1,17 @@
+# Export a spreadsheet as a PDF
+id = "05-numbers-export-pdf"
+title = "Export a spreadsheet as a PDF"
+category = "office"
+instruction = "Open Q4.csv in Numbers and export it as a PDF named q4.pdf in my WingsuitTests folder."
+human_min_steps = 8
+timeout_s = 300
+setup = [
+'''
+mkdir -p ~/WingsuitTests''',
+'''
+printf 'Month,Revenue,Costs\nOct,1200,800\nNov,1500,900\nDec,1800,1000\n' > ~/WingsuitTests/Q4.csv''',
+'''
+rm -f ~/WingsuitTests/q4.pdf''',
+]
+check = '''
+[ -f ~/WingsuitTests/q4.pdf ] && file ~/WingsuitTests/q4.pdf | grep -q 'PDF''''

@@ -68,29 +68,61 @@ Span texts are substrings of `text` (case-insensitive), in order. Connectives ("
 ## `commands/commands.jsonl`
 
 ```json
-{"id": "mail-001", "app": "com.apple.mail",
- "setup": {"open": "~/WingsuitTests/draft.eml", "url": null},
+{"id": "mail-009", "app": "com.apple.mail",
+ "setup": {"open": "~/WingsuitTests/welcome.eml", "url": null},
  "utterance": "click reply",
  "expect": {"action": "click", "role": "AXButton", "label": "Reply"},
  "mode": "read"}
 ```
 
 - 200 commands, 20 per app: Finder, Safari, Mail, Notes, TextEdit, Calendar, System Settings, Music, Numbers, Preview.
-- `expect.label` is matched case-insensitively. Where an app's label varies by macOS version or state,
-  `expect.label_any` lists the accepted alternatives instead.
-- `mode`: `read` (observe or navigate only), `change` (edits app state) or `send` (Mail only).
-- Send-mode Mail commands refer to the recipient as the literal string `"$MAIL_TEST_ADDRESS"`. The runner
-  substitutes `evals.mail_test_address` from the user's local config. Real addresses never go in the repo,
-  and the runner skips send-mode commands when the setting is empty.
-- Every `change`-mode System Settings entry carries `"restore": {"keys": "...", "how": "..."}`, which the runner uses to put the setting back.
-- Nothing here buys anything. Setup paths are under `~/WingsuitTests/`.
+  Ids are `<app>-NNN` (`finder`, `safari`, `mail`, `notes`, `textedit`, `calendar`, `settings`, `music`, `numbers`, `preview`).
+- `setup.open` is a file or folder under `~/WingsuitTests/`, opened in the row's app. `setup.url` is opened in
+  the app (a web URL, a `mailto:` or an `x-apple.systempreferences:` pane). `null` means leave the app as it is.
+  Every file named in `setup.open` is in `tasks/fixtures/`. The runner copies that folder to `~/WingsuitTests/` before a run.
+- `expect.action` is an `ActionKind` (`click`, `type`, `scroll`, `open`, `select`, `drag`, `shortcut`, `focus`).
+  - Element actions carry `role` (an `AX…` role) and either `label` or `label_any`. Labels match case-insensitively.
+    Where an app's label varies by macOS version or state, `label_any` lists the accepted alternatives (2 or more).
+    The labels were written from knowledge of the macOS 26 built-in apps and were **not** checked against live windows.
+  - `type` also carries `text`, the text to enter. `type` and `scroll` may omit the label: they match on role alone
+    (a document body or a scroll area has no useful label).
+  - `shortcut` carries `keys` (for example `cmd+shift+n`) and no element.
+- `mode`: `read` (observe or navigate), `change` (edits content or state) or `send` (Mail only).
+- **Mail send mode** commands run against a compose window opened with
+  `setup.url = "mailto:$MAIL_TEST_ADDRESS?subject=…"`. The recipient is the literal string `$MAIL_TEST_ADDRESS`.
+  The runner substitutes `evals.mail_test_address` from the local config, and skips these rows when it is empty.
+  No real address ever appears in the repo.
+- Every `change`-mode System Settings entry carries `"restore": {"keys": "...", "how": "..."}`:
+  the defaults key or switch to record before the command, and how to put it back afterwards.
+- Nothing here buys anything or deletes anything.
 
 ## `tasks/NN-name.toml`
 
-One file per multi-step task: `id`, `title`, `category` (`office`, `files`, `browser`, `settings`,
-`multi_app`), `setup` (shell commands that create files under `~/WingsuitTests/`), `instruction`
-(the utterance), `check` (a shell command that exits 0 on success), `human_min_steps`, `timeout_s`
-(default 300). Seed documents live in `tasks/fixtures/`.
+One file per multi-step task. The `id` equals the file name without `.toml`.
 
-Guard rails: setup and check commands only touch `~/WingsuitTests/`. They never purchase anything, never
-delete outside that folder and never send mail except to `$MAIL_TEST_ADDRESS`. Settings tasks are read-only.
+| Field | Meaning |
+|---|---|
+| `title`, `category` | `category` is `office`, `files`, `browser`, `settings` or `multi_app` (8, 7, 6, 3 and 6 tasks) |
+| `instruction` | The utterance, sent to the runtime as typed text |
+| `setup` | Array of shell commands that build the starting state under `~/WingsuitTests/` |
+| `check` | A shell command that exits 0 on success |
+| `human_min_steps` | The fewest steps a person needs, for the step-efficiency report |
+| `timeout_s` | Per-task limit in seconds (300 unless the task is small) |
+| `requires` | Optional. `["mail_test_address"]` means the task is skipped when `evals.mail_test_address` is empty |
+
+The runner exports two variables to every `setup` and `check` command, and substitutes the first in `instruction`:
+
+- `MAIL_TEST_ADDRESS`: `evals.mail_test_address` from the local config (empty when unset).
+- `WS_FIXTURES`: the absolute path of `evals/tasks/fixtures/`.
+
+Guard rails, enforced by `eval_data.rs`:
+
+- Setup and check commands only touch `~/WingsuitTests/`: every `rm` names that folder. They never purchase
+  anything, never delete anywhere else, and send mail only to `$MAIL_TEST_ADDRESS`.
+- No `sudo`, network fetches, `defaults write` or `networksetup -set`. Settings tasks are read-only: the agent reads
+  a setting in System Settings and writes it into a file, and the check compares the file with the real value.
+- `osascript` appears only to read Notes, Mail, Calendar and Safari state (counts and text) so that a check can tell
+  that something new was made. Notes and Calendar tasks record a count in `setup` and expect it to grow, so repeated
+  runs do not pass on stale data. Nothing in `check` deletes a note, event or message.
+- The first `osascript` call to Safari, Notes, Mail or Calendar may raise a one-time Automation permission prompt.
+  Grant it once, ahead of a run (`make setup`).

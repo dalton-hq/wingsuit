@@ -1,0 +1,15 @@
+# Change a name in a rich text letter
+id = "02-textedit-replace-name"
+title = "Change a name in a rich text letter"
+category = "office"
+instruction = "Open letter.rtf in TextEdit, change Dana to Priya in the greeting, and save it."
+human_min_steps = 7
+timeout_s = 240
+setup = [
+'''
+mkdir -p ~/WingsuitTests''',
+'''
+printf '%s\n' '{\rtf1\ansi\deff0 {\fonttbl{\f0 Helvetica;}}\f0 Dear Dana,\par\par The Q4 totals are ready.\par\par Thanks,\par Sam}' > ~/WingsuitTests/letter.rtf''',
+]
+check = '''
+grep -q 'Dear Priya' ~/WingsuitTests/letter.rtf && ! grep -q 'Dear Dana' ~/WingsuitTests/letter.rtf'''

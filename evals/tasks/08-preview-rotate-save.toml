@@ -1,0 +1,15 @@
+# Rotate an image in Preview
+id = "08-preview-rotate-save"
+title = "Rotate an image in Preview"
+category = "office"
+instruction = "Open swatch.png from my WingsuitTests folder in Preview, rotate it to the right, and save it."
+human_min_steps = 5
+timeout_s = 180
+setup = [
+'''
+mkdir -p ~/WingsuitTests''',
+'''
+cp "$WS_FIXTURES/swatch.png" ~/WingsuitTests/swatch.png''',
+]
+check = '''
+[ "$(sips -g pixelWidth ~/WingsuitTests/swatch.png | awk '/pixelWidth/ {print $2}')" = 60 ]'''

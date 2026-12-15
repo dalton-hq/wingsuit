@@ -1,0 +1,18 @@
+# Read the Wi-Fi state
+id = "24-settings-wifi-state"
+title = "Read the Wi-Fi state"
+category = "settings"
+instruction = "Open System Settings and check whether Wi-Fi is on or off, then write on or off in a TextEdit document saved as wifi.txt in my WingsuitTests folder."
+human_min_steps = 9
+timeout_s = 300
+setup = [
+'''
+mkdir -p ~/WingsuitTests''',
+'''
+rm -f ~/WingsuitTests/wifi*''',
+]
+check = '''
+dev=$(networksetup -listallhardwareports | awk '/Wi-Fi/ {getline; print $2}')
+state=$(networksetup -getairportpower "$dev" | awk '{print tolower($NF)}')
+f=$(ls ~/WingsuitTests/wifi* 2>/dev/null | head -n 1)
+[ -n "$f" ] && grep -qiw "$state" "$f"'''

@@ -1,0 +1,15 @@
+# Add a line to a text file in TextEdit
+id = "01-textedit-append-line"
+title = "Add a line to a text file in TextEdit"
+category = "office"
+instruction = "Open scratch.txt from my WingsuitTests folder in TextEdit, add a new last line that says butter, and save it."
+human_min_steps = 6
+timeout_s = 180
+setup = [
+'''
+mkdir -p ~/WingsuitTests''',
+'''
+printf 'Groceries for Thursday\nmilk\neggs\nbread\n' > ~/WingsuitTests/scratch.txt''',
+]
+check = '''
+grep -qx 'butter' ~/WingsuitTests/scratch.txt && grep -qx 'milk' ~/WingsuitTests/scratch.txt'''

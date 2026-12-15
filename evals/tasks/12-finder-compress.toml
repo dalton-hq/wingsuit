@@ -1,0 +1,21 @@
+# Compress a folder
+id = "12-finder-compress"
+title = "Compress a folder"
+category = "files"
+instruction = "Compress the reports folder into a zip file."
+human_min_steps = 3
+timeout_s = 120
+setup = [
+'''
+mkdir -p ~/WingsuitTests''',
+'''
+rm -rf ~/WingsuitTests/reports ~/WingsuitTests/reports.zip''',
+'''
+mkdir ~/WingsuitTests/reports''',
+'''
+printf 'jan\n' > ~/WingsuitTests/reports/jan.txt''',
+'''
+printf 'feb\n' > ~/WingsuitTests/reports/feb.txt''',
+]
+check = '''
+[ -f ~/WingsuitTests/reports.zip ] && unzip -l ~/WingsuitTests/reports.zip | grep -q 'jan.txt''''

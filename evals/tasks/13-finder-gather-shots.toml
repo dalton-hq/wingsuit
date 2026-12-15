@@ -1,0 +1,19 @@
+# Gather files into a new folder
+id = "13-finder-gather-shots"
+title = "Gather files into a new folder"
+category = "files"
+instruction = "Put the three shot images into a new folder called Shots."
+human_min_steps = 7
+timeout_s = 300
+setup = [
+'''
+mkdir -p ~/WingsuitTests''',
+'''
+rm -rf ~/WingsuitTests/Shots''',
+'''
+rm -f ~/WingsuitTests/shot-*.png''',
+'''
+touch ~/WingsuitTests/shot-1.png ~/WingsuitTests/shot-2.png ~/WingsuitTests/shot-3.png''',
+]
+check = '''
+[ "$(ls ~/WingsuitTests/Shots | wc -l | tr -d ' ')" = 3 ] && ! ls ~/WingsuitTests/shot-*.png > /dev/null 2>&1'''

@@ -1,0 +1,39 @@
+# Add a calendar event and a note about it
+id = "27-calendar-event-and-note"
+title = "Add a calendar event and a note about it"
+category = "multi_app"
+instruction = "Add an event called Wingsuit test lunch to Calendar for tomorrow at noon, then make a note in Notes called Lunch booked that says Wingsuit test lunch is on the calendar."
+human_min_steps = 13
+timeout_s = 300
+setup = [
+'''
+mkdir -p ~/WingsuitTests''',
+'''
+osascript > ~/WingsuitTests/cal-before.txt <<'AS'
+tell application "Calendar"
+  set n to 0
+  repeat with c in calendars
+    set n to n + (count of (events of c whose summary is "Wingsuit test lunch"))
+  end repeat
+  return n
+end tell
+AS''',
+'''
+osascript -e 'tell application "Notes" to count (notes whose name is "Lunch booked")' > ~/WingsuitTests/lunch-before.txt''',
+]
+check = '''
+before=$(cat ~/WingsuitTests/cal-before.txt)
+after=$(osascript <<'AS'
+tell application "Calendar"
+  set n to 0
+  repeat with c in calendars
+    set n to n + (count of (events of c whose summary is "Wingsuit test lunch"))
+  end repeat
+  return n
+end tell
+AS
+)
+[ "$after" -gt "$before" ] || exit 1
+before=$(cat ~/WingsuitTests/lunch-before.txt)
+after=$(osascript -e 'tell application "Notes" to count (notes whose name is "Lunch booked")')
+[ "$after" -gt "$before" ]'''

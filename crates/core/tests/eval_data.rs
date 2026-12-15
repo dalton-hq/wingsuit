@@ -266,3 +266,318 @@ fn spans_valid() {
         ],
     );
 }
+
+// ---------------------------------------------------------------- Task 26
+
+const APPS: &[(&str, &str)] = &[
+    ("com.apple.finder", "finder"),
+    ("com.apple.Safari", "safari"),
+    ("com.apple.mail", "mail"),
+    ("com.apple.Notes", "notes"),
+    ("com.apple.TextEdit", "textedit"),
+    ("com.apple.iCal", "calendar"),
+    ("com.apple.systempreferences", "settings"),
+    ("com.apple.Music", "music"),
+    ("com.apple.iWork.Numbers", "numbers"),
+    ("com.apple.Preview", "preview"),
+];
+
+const ACTIONS: &[&str] = &[
+    "click", "type", "scroll", "open", "select", "drag", "shortcut", "focus",
+];
+
+fn nonempty_str(v: &Value, what: &str) {
+    assert!(
+        v.as_str().is_some_and(|t| !t.trim().is_empty()),
+        "{what}: expected a non-empty string"
+    );
+}
+
+fn fixtures_dir() -> PathBuf {
+    evals_dir().join("tasks/fixtures")
+}
+
+#[test]
+fn commands_valid() {
+    let rows = read_jsonl("commands/commands.jsonl");
+    assert_eq!(
+        rows.len(),
+        200,
+        "commands/commands.jsonl must have 200 lines"
+    );
+
+    // No address of any kind belongs in the data: Mail uses "$MAIL_TEST_ADDRESS".
+    let raw = std::fs::read_to_string(evals_dir().join("commands/commands.jsonl")).unwrap();
+    assert!(
+        !raw.contains('@'),
+        "commands.jsonl must not contain an `@` (no real addresses)"
+    );
+
+    let mut ids = HashSet::new();
+    let mut per_app = std::collections::HashMap::<String, usize>::new();
+    let mut seen_utterance = HashSet::new();
+    let mut sends = 0;
+
+    for row in &rows {
+        let id = s(row, "id").to_string();
+        assert!(ids.insert(id.clone()), "duplicate id {id}");
+        let app = s(row, "app").to_string();
+        let prefix = APPS
+            .iter()
+            .find(|(b, _)| *b == app)
+            .unwrap_or_else(|| panic!("{id}: unknown app {app}"))
+            .1;
+        assert!(
+            id.starts_with(&format!("{prefix}-")),
+            "{id}: id must start with `{prefix}-`"
+        );
+        *per_app.entry(app.clone()).or_default() += 1;
+
+        let utterance = s(row, "utterance");
+        assert!(!utterance.trim().is_empty(), "{id}: empty utterance");
+        assert!(
+            seen_utterance.insert((app.clone(), utterance.to_lowercase())),
+            "{id}: duplicate utterance within the app: {utterance}"
+        );
+
+        // setup
+        let setup = &row["setup"];
+        let open = &setup["open"];
+        let url = &setup["url"];
+        assert!(open.is_null() || open.is_string(), "{id}: setup.open");
+        assert!(url.is_null() || url.is_string(), "{id}: setup.url");
+        if let Some(path) = open.as_str() {
+            let rest = path
+                .strip_prefix("~/WingsuitTests/")
+                .unwrap_or_else(|| panic!("{id}: setup.open must be under ~/WingsuitTests/"));
+            if !rest.is_empty() {
+                assert!(
+                    fixtures_dir().join(rest).exists(),
+                    "{id}: fixture {rest} missing from evals/tasks/fixtures"
+                );
+            }
+        }
+        if let Some(u) = url.as_str() {
+            assert!(
+                u.starts_with("https://")
+                    || u.starts_with("mailto:$MAIL_TEST_ADDRESS")
+                    || u.starts_with("x-apple.systempreferences:"),
+                "{id}: unexpected url {u}"
+            );
+        }
+
+        // expect
+        let expect = &row["expect"];
+        let action = s(expect, "action");
+        assert!(ACTIONS.contains(&action), "{id}: unknown action {action}");
+        match action {
+            "shortcut" => nonempty_str(&expect["keys"], &format!("{id}: expect.keys")),
+            _ => {
+                let role = s(expect, "role");
+                assert!(
+                    role.starts_with("AX"),
+                    "{id}: role `{role}` must be an AX role"
+                );
+                let has_label = expect.get("label").is_some();
+                let has_any = expect.get("label_any").is_some();
+                assert!(
+                    !(has_label && has_any),
+                    "{id}: use label or label_any, not both"
+                );
+                if has_label {
+                    nonempty_str(&expect["label"], &format!("{id}: expect.label"));
+                } else if has_any {
+                    let any = expect["label_any"].as_array().expect("label_any array");
+                    assert!(any.len() >= 2, "{id}: label_any needs 2+ alternatives");
+                    any.iter()
+                        .for_each(|l| nonempty_str(l, &format!("{id}: label_any entry")));
+                } else {
+                    // Only fields and scroll areas may be matched by role alone.
+                    assert!(
+                        ["type", "scroll"].contains(&action),
+                        "{id}: {action} needs a label or label_any"
+                    );
+                }
+                if action == "type" {
+                    nonempty_str(&expect["text"], &format!("{id}: expect.text"));
+                }
+            }
+        }
+
+        // mode
+        let mode = s(row, "mode");
+        assert!(
+            ["read", "change", "send"].contains(&mode),
+            "{id}: bad mode {mode}"
+        );
+        if mode == "send" {
+            sends += 1;
+            assert_eq!(app, "com.apple.mail", "{id}: only Mail may send");
+            assert!(
+                url.as_str()
+                    .is_some_and(|u| u.starts_with("mailto:$MAIL_TEST_ADDRESS")),
+                "{id}: send-mode needs setup.url = mailto:$MAIL_TEST_ADDRESS…"
+            );
+        }
+        if app == "com.apple.systempreferences" && mode == "change" {
+            let restore = row
+                .get("restore")
+                .unwrap_or_else(|| panic!("{id}: settings change needs restore"));
+            nonempty_str(&restore["keys"], &format!("{id}: restore.keys"));
+            nonempty_str(&restore["how"], &format!("{id}: restore.how"));
+        }
+    }
+
+    for (bundle, _) in APPS {
+        assert_eq!(
+            per_app.get(*bundle).copied().unwrap_or(0),
+            20,
+            "{bundle} must have 20 commands"
+        );
+    }
+    assert!(
+        sends >= 3,
+        "expected a few send-mode Mail commands, got {sends}"
+    );
+}
+
+#[test]
+fn tasks_valid() {
+    let dir = evals_dir().join("tasks");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "toml"))
+        .collect();
+    files.sort();
+    assert_eq!(files.len(), 30, "evals/tasks must hold 30 .toml files");
+
+    let mut ids = HashSet::new();
+    let mut per_cat = std::collections::HashMap::<String, usize>::new();
+
+    for path in &files {
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let stem = path.file_stem().unwrap().to_string_lossy().to_string();
+        let t: toml::Table = std::fs::read_to_string(path)
+            .unwrap()
+            .parse()
+            .unwrap_or_else(|e| panic!("{name}: bad toml: {e}"));
+        let get = |k: &str| t.get(k).unwrap_or_else(|| panic!("{name}: missing `{k}`"));
+
+        // NN-name.toml, with the id equal to the stem.
+        let (nn, rest) = stem
+            .split_once('-')
+            .unwrap_or_else(|| panic!("{name}: want NN-name.toml"));
+        assert!(
+            nn.len() == 2 && nn.chars().all(|c| c.is_ascii_digit()),
+            "{name}: want NN- prefix"
+        );
+        assert!(!rest.is_empty());
+        let id = get("id").as_str().expect("id string");
+        assert_eq!(id, stem, "{name}: id must equal the file stem");
+        assert!(ids.insert(id.to_string()), "duplicate id {id}");
+
+        assert!(
+            !get("title").as_str().unwrap().trim().is_empty(),
+            "{name}: title"
+        );
+        let category = get("category").as_str().unwrap().to_string();
+        assert!(
+            ["office", "files", "browser", "settings", "multi_app"].contains(&category.as_str()),
+            "{name}: bad category {category}"
+        );
+        *per_cat.entry(category.clone()).or_default() += 1;
+
+        let instruction = get("instruction").as_str().unwrap();
+        assert!(
+            instruction.split_whitespace().count() >= 5,
+            "{name}: instruction too short"
+        );
+        let setup = get("setup")
+            .as_array()
+            .unwrap_or_else(|| panic!("{name}: setup must be an array"));
+        assert!(!setup.is_empty(), "{name}: setup is empty");
+        let check = get("check").as_str().unwrap();
+        assert!(!check.trim().is_empty(), "{name}: check is empty");
+        let steps = get("human_min_steps").as_integer().unwrap();
+        assert!((2..=40).contains(&steps), "{name}: human_min_steps {steps}");
+        let timeout = get("timeout_s").as_integer().unwrap();
+        assert!((30..=900).contains(&timeout), "{name}: timeout_s {timeout}");
+
+        // Guard rails: every setup/check command stays inside ~/WingsuitTests.
+        let mut commands: Vec<&str> = setup
+            .iter()
+            .map(|c| c.as_str().expect("setup entry string"))
+            .collect();
+        commands.push(check);
+        let all = commands.join("\n");
+        assert!(
+            !all.contains('@'),
+            "{name}: no addresses in task files, use $MAIL_TEST_ADDRESS"
+        );
+        for banned in [
+            "sudo",
+            "curl",
+            "wget",
+            "brew ",
+            "killall",
+            "defaults write",
+            "defaults delete",
+            "networksetup -set",
+            "systemsetup",
+            "diskutil",
+            "git ",
+            "purchase",
+            "osascript -e 'tell application \"Finder\" to delete",
+        ] {
+            assert!(!all.contains(banned), "{name}: banned command `{banned}`");
+        }
+        for cmd in &commands {
+            for segment in cmd.split(['\n', ';', '|', '&']) {
+                let words: Vec<&str> = segment.split_whitespace().collect();
+                if words.first().is_some_and(|w| *w == "rm") || words.contains(&"rm") {
+                    assert!(
+                        segment.contains("WingsuitTests"),
+                        "{name}: `rm` outside ~/WingsuitTests: {segment}"
+                    );
+                }
+            }
+        }
+        if all.contains("$MAIL_TEST_ADDRESS") || instruction.contains("$MAIL_TEST_ADDRESS") {
+            let requires = t
+                .get("requires")
+                .and_then(|r| r.as_array())
+                .unwrap_or_else(|| panic!("{name}: mail tasks must declare requires"));
+            assert!(
+                requires
+                    .iter()
+                    .any(|r| r.as_str() == Some("mail_test_address")),
+                "{name}: mail tasks must require mail_test_address"
+            );
+        }
+        if instruction.contains("$MAIL_TEST_ADDRESS") {
+            assert!(
+                all.contains("Mail"),
+                "{name}: mail instruction without a Mail check"
+            );
+        }
+        if category == "settings" {
+            // Read-only: reading settings only. Writes are banned for every task above.
+            assert!(
+                !all.contains("defaults import") && !all.contains("PlistBuddy"),
+                "{name}: settings tasks are read-only"
+            );
+        }
+    }
+
+    for (cat, min) in [
+        ("office", 6),
+        ("files", 6),
+        ("browser", 6),
+        ("multi_app", 6),
+        ("settings", 3),
+    ] {
+        let n = per_cat.get(cat).copied().unwrap_or(0);
+        assert!(n >= min, "category {cat}: {n} < {min}");
+    }
+}

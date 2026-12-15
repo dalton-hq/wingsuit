@@ -1,0 +1,16 @@
+# Read the macOS version from Settings
+id = "22-settings-macos-version"
+title = "Read the macOS version from Settings"
+category = "settings"
+instruction = "Open System Settings, find out which macOS version this Mac is running, and write just the version number in a TextEdit document saved as version.txt in my WingsuitTests folder."
+human_min_steps = 9
+timeout_s = 300
+setup = [
+'''
+mkdir -p ~/WingsuitTests''',
+'''
+rm -f ~/WingsuitTests/version*''',
+]
+check = '''
+ver=$(sw_vers -productVersion)
+ls ~/WingsuitTests/version* > /dev/null 2>&1 && grep -qF "$ver" ~/WingsuitTests/version*'''

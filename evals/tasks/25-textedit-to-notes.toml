@@ -1,0 +1,19 @@
+# Copy a list from TextEdit into Notes
+id = "25-textedit-to-notes"
+title = "Copy a list from TextEdit into Notes"
+category = "multi_app"
+instruction = "Copy the grocery list from scratch.txt in TextEdit into a new note in Notes called From TextEdit."
+human_min_steps = 11
+timeout_s = 300
+setup = [
+'''
+mkdir -p ~/WingsuitTests''',
+'''
+printf 'Groceries for Thursday\nmilk\neggs\nbread\n' > ~/WingsuitTests/scratch.txt''',
+'''
+osascript -e 'tell application "Notes" to count (notes whose name is "From TextEdit")' > ~/WingsuitTests/fromte-before.txt''',
+]
+check = '''
+before=$(cat ~/WingsuitTests/fromte-before.txt)
+after=$(osascript -e 'tell application "Notes" to count (notes whose name is "From TextEdit")')
+[ "$after" -gt "$before" ] && osascript -e 'tell application "Notes" to get plaintext of (notes whose name is "From TextEdit")' | grep -qi 'eggs''''

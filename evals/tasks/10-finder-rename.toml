@@ -1,0 +1,17 @@
+# Rename a file
+id = "10-finder-rename"
+title = "Rename a file"
+category = "files"
+instruction = "Rename draft-v1.txt to final.txt in my WingsuitTests folder."
+human_min_steps = 4
+timeout_s = 120
+setup = [
+'''
+mkdir -p ~/WingsuitTests''',
+'''
+rm -f ~/WingsuitTests/final.txt''',
+'''
+printf 'draft\n' > ~/WingsuitTests/draft-v1.txt''',
+]
+check = '''
+[ -f ~/WingsuitTests/final.txt ] && [ ! -e ~/WingsuitTests/draft-v1.txt ]'''
