@@ -34,7 +34,12 @@ enum SetupActions {
             (!perms.screenRecording, .screenRecording),
         ]
         guard let item = off.first(where: { $0.0 })?.1 else { return nil }
-        return BarState(kind: .waiting, text: "\(SetupCopy.title(item)) is off", detail: "Open Setup… in the Wingsuit menu")
+        return offNote(item)
+    }
+
+    /// "<Permission> is off / Open Setup… in the Wingsuit menu", for the bar.
+    static func offNote(_ item: SetupItem) -> BarState {
+        BarState(kind: .waiting, text: "\(SetupCopy.title(item)) is off", detail: "Open Setup… in the Wingsuit menu")
     }
 }
 
@@ -118,8 +123,8 @@ struct SetupView: View {
     }
 
     private var footerNote: String {
-        if allRequiredGreen(state) { return "All set. Setup stays in the menu as Setup…" }
         if relaunchOffered(state) { return "Relaunch once, after the last grant." }
+        if allRequiredGreen(state) { return "All set. Setup stays in the menu as Setup…" }
         return "Checks again every second."
     }
 }

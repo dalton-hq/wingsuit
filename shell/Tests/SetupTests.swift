@@ -124,7 +124,9 @@ func setupTests() {
     }
 
     test("polling never emits a request or openPane") {
-        var rng = SystemRandomNumberGenerator()
+        // Seeded, so a failure can be replayed: SHELL_TEST_SEED=<seed> make -C shell test FILTER=polling
+        let seed = testSeed()
+        var rng = SeededGenerator(seed: seed)
         var s = SetupState()
         // Every row has been tapped once, so a request effect would be an open-pane one.
         for item in SetupItem.allCases { _ = reduce(&s, .grantTapped(item)) }
@@ -135,9 +137,10 @@ func setupTests() {
             let snap = PermissionSnapshot(mic: mics.randomElement(using: &rng)!, accessibility: .random(using: &rng),
                                           inputMonitoring: .random(using: &rng), screenRecording: .random(using: &rng))
             let effects = reduce(&s, .polled(snap, nowNs: t))
-            expect(!effects.contains(where: isRequestOrPane), "poll emitted \(effects)")
-            expect(effects.allSatisfy { $0 == .sendDoctorRequest || $0 == .persistCompleted }, "poll emitted \(effects)")
-            expectEqual(s.perms, snap)
+            expect(!effects.contains(where: isRequestOrPane), "seed \(seed): poll emitted \(effects)")
+            expect(effects.allSatisfy { $0 == .sendDoctorRequest || $0 == .persistCompleted },
+                   "seed \(seed): poll emitted \(effects)")
+            expectEqual(s.perms, snap, "seed \(seed)")
         }
     }
 
@@ -346,7 +349,8 @@ func setupTests() {
         for item in SetupItem.allCases { _ = reduce(&s, .grantTapped(item)) }
         let background: [SetupEvent] = [
             .polled(none, nowNs: 1), .polled(all, nowNs: 9_000_000_000), .doctor(cuaGood + [signedIn], nowNs: 3),
-            .doctor([], nowNs: 4), .settings(cloudConsent: true), .consentRequested("x"),
+            .doctor([], nowNs: 4), .settings(cloudConsent: true), .consentRequested("x"), .consentAnswered(true),
+            .link(up: false, nowNs: 8_000_000_000), .link(up: true, nowNs: 9_000_000_000), .polled(all, nowNs: 60_000_000_000),
         ]
         for e in background {
             let effects = reduce(&s, e)
@@ -385,5 +389,220 @@ func setupTests() {
         store.completed = true
         expect(SetupStore(defaults: defaults).completed, "kept")
         expectEqual(defaults.values, ["setup.completed": true])
+    }
+
+    // MARK: Swift fix round 2 (Task 43 review)
+
+    test("only a Grant tap in Setup asks macOS for a permission") {
+        // Every event but a Grant tap, from states with nothing granted and every row tapped: no
+        // request effect ever comes out.
+        var tapped = SetupState()
+        for item in SetupItem.allCases { _ = reduce(&tapped, .grantTapped(item)) }
+        let others: [SetupEvent] = [
+            .opened(nowNs: 1), .polled(none, nowNs: 2), .polled(all, nowNs: 3), .doctor(cuaGood + [signedIn], nowNs: 4),
+            .settings(cloudConsent: false, asked: false), .consentRequested("x"), .consentAnswered(false),
+            .checkAgainTapped, .consentTapped(cloud: true), .consentTapped(cloud: false), .relaunchTapped,
+            .doneTapped, .hotkeyTaken, .link(up: false, nowNs: 8_000_000_000), .link(up: true, nowNs: 9_000_000_000),
+        ]
+        for start in [SetupState(), tapped] {
+            for e in others {
+                var s = start
+                let effects = reduce(&s, e)
+                expect(!effects.contains(where: isRequestOrPane), "\(e) emitted \(effects)")
+            }
+        }
+        var s = SetupState()
+        expectEqual(reduce(&s, .grantTapped(.microphone)), [.requestMicrophone])
+
+        // The prompting calls live in PermissionProbe.swift and nowhere else in the shell.
+        let prompting = ["requestAccess(", "CGRequestScreenCaptureAccess", "CGRequestListenEventAccess",
+                         "kAXTrustedCheckOptionPrompt", "IOHIDRequestAccess", "requestAuthorization("]
+        let sources = repoRoot.appendingPathComponent("shell/Sources")
+        let files = FileManager.default.enumerator(at: sources, includingPropertiesForKeys: nil)?
+            .compactMap { $0 as? URL }.filter { $0.pathExtension == "swift" } ?? []
+        expect(files.count > 10, "found the sources: \(files.count)")
+        var callers: Set<String> = []
+        for file in files {
+            let text = try String(contentsOf: file, encoding: .utf8)
+            if prompting.contains(where: text.contains) { callers.insert(file.lastPathComponent) }
+        }
+        expectEqual(callers, ["PermissionProbe.swift"])
+    }
+
+    test("a consent request while setup is open goes to setup") {
+        var r = ConsentRoute()
+        expectEqual(r.requested("Q"), [.showCard("Q")])
+        // Setup… opens: the card goes and the window takes the question.
+        expectEqual(r.setupOpened(settings: nil), [.hideCard, .feedSetup(.consentRequested("Q"))])
+        // A request that arrives while it is open never shows the card.
+        expectEqual(r.requested("Q2"), [.feedSetup(.consentRequested("Q2"))])
+        // Answered in the window: nothing comes back when it closes.
+        expectEqual(r.answered(cloud: false), [.feedSetup(.consentAnswered(false))])
+        expectEqual(r.setupClosed(), [])
+        expectEqual(r.pending, nil)
+    }
+
+    test("a consent request survives the setup window closing") {
+        // First launch: the request arrives into the open window, and the user presses Done (or closes
+        // it) without answering. The card comes back on the bar.
+        var r = ConsentRoute()
+        expectEqual(r.setupOpened(settings: nil), [])
+        expectEqual(r.requested("Q"), [.feedSetup(.consentRequested("Q"))])
+        expectEqual(r.setupClosed(), [.showCard("Q")])
+        expectEqual(r.setupClosed(), [], "closing twice shows nothing new")
+        expectEqual(r.requested("Q"), [], "the same request again: the card is already up")
+        // Answered on the card.
+        expectEqual(r.answered(cloud: true), [.hideCard])
+        expectEqual(r.setupClosed(), [])
+    }
+
+    test("setup shows the bar's consent answer and can't withdraw it") {
+        // The window saw the request while open, then closed; the user answered on the bar.
+        var window = allGreen()
+        _ = reduce(&window, .doctor(cuaGood + [signedIn], nowNs: 2))
+        _ = reduce(&window, .consentRequested("Q"))
+        var r = ConsentRoute()
+        _ = r.requested("Q")
+        expectEqual(r.answered(cloud: true), [.hideCard])
+        // Setup… reopens before the core's new snapshot arrives: the stale settings, then the answer.
+        let stale = SetupEvent.settings(cloudConsent: false, asked: false)
+        let effects = r.setupOpened(settings: stale)
+        expectEqual(effects, [.feedSetup(stale), .feedSetup(.consentAnswered(true))])
+        for case let .feedSetup(e) in effects { _ = reduce(&window, e) }
+        let claude = row(window, .claude)
+        expectEqual(claude.dot, .green)
+        expectEqual(claude.detail, "Using Claude for hard steps")
+        expectEqual(claude.button, nil)
+        expectEqual(claude.altButton, nil)
+        expectEqual(reduce(&window, .consentTapped(cloud: false)), [], "no way to withdraw it")
+
+        // Stay local on the bar: the window says so and offers only Use Claude.
+        var local = allGreen()
+        _ = reduce(&local, .doctor(cuaGood + [signedIn], nowNs: 2))
+        _ = reduce(&local, .consentRequested("Q"))
+        var r2 = ConsentRoute()
+        _ = r2.requested("Q")
+        _ = r2.answered(cloud: false)
+        for case let .feedSetup(e) in r2.setupOpened(settings: stale) { _ = reduce(&local, e) }
+        expectEqual(row(local, .claude).detail, "Staying local")
+        expectEqual(row(local, .claude).button, "Use Claude")
+        expectEqual(row(local, .claude).altButton, nil)
+
+        // Once the core's snapshot carries the answer, the snapshot alone says it.
+        let carried = SetupEvent.settings(cloudConsent: true, asked: true)
+        expectEqual(r.setupClosed(), [])
+        expectEqual(r.settings(carried), [], "closed: nothing to feed")
+        expectEqual(r.setupOpened(settings: carried), [.feedSetup(carried)])
+        expectEqual(r.settings(carried), [.feedSetup(carried)], "open: settings go to the window")
+    }
+
+    test("a snapshot that carries the answer replaces the window's own") {
+        // Answered Use Claude here, later turned off in Settings: the snapshot wins.
+        var s = allGreen()
+        _ = reduce(&s, .doctor(cuaGood + [signedIn], nowNs: 2))
+        _ = reduce(&s, .consentRequested("Q"))
+        _ = reduce(&s, .consentTapped(cloud: true))
+        _ = reduce(&s, .settings(cloudConsent: false, asked: true))
+        expectEqual(row(s, .claude).detail, "Staying local")
+        // A stale snapshot (from before the answer reached the core) doesn't undo it.
+        var t = allGreen()
+        _ = reduce(&t, .doctor(cuaGood + [signedIn], nowNs: 2))
+        _ = reduce(&t, .consentRequested("Q"))
+        _ = reduce(&t, .consentTapped(cloud: true))
+        _ = reduce(&t, .settings(cloudConsent: false, asked: false))
+        expectEqual(row(t, .claude).detail, "Using Claude for hard steps")
+    }
+
+    test("relaunch waits for the old copy to exit, with the pid and path quoted") {
+        let cmd = RelaunchCommand.arguments(waitingFor: 4321, bundlePath: "/Users/a b/It's/Wingsuit.app")
+        expectEqual(cmd, ["/bin/sh", "-c",
+                          "while kill -0 '4321' 2>/dev/null; do sleep 0.1; done; exec /usr/bin/open -n '/Users/a b/It'\\''s/Wingsuit.app'"])
+        // The quoting survives a real shell (printf only: nothing is opened).
+        for odd in ["/Users/a b/It's/Wingsuit.app", "$(touch /nope)", "a\"b`c`;d", "'", ""] {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/sh")
+            p.arguments = ["-c", "printf '%s' " + RelaunchCommand.quote(odd)]
+            let out = Pipe()
+            p.standardOutput = out
+            try p.run()
+            p.waitUntilExit()
+            let printed = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)
+            expectEqual(printed, odd)
+        }
+    }
+
+    test("a red cua-driver row always says why") {
+        var s = SetupState()
+        // A failing check with no fix.
+        _ = reduce(&s, .doctor([check("cua_driver", ok: false), check("cua_permissions", ok: true)], nowNs: 1))
+        expectEqual(row(s, .cuaDriver).dot, .red)
+        expectEqual(row(s, .cuaDriver).detail, SetupCopy.cuaFallback)
+        // A report with neither cua check.
+        _ = reduce(&s, .doctor([signedIn], nowNs: 2))
+        expectEqual(row(s, .cuaDriver).detail, SetupCopy.cuaFallback)
+        expect(SetupCopy.cuaFallback.contains("wingsuit doctor"), "the fallback points somewhere useful")
+    }
+
+    test("a core that isn't running says so instead of Checking… forever") {
+        // No report within 5 s of opening.
+        var s = SetupState()
+        _ = reduce(&s, .opened(nowNs: 1_000_000_000))
+        _ = reduce(&s, .polled(none, nowNs: 5_999_999_999))
+        expectEqual(row(s, .cuaDriver).detail, "Checking…")
+        _ = reduce(&s, .polled(none, nowNs: 6_000_000_000))
+        expectEqual(row(s, .cuaDriver).dot, .red)
+        expectEqual(row(s, .cuaDriver).detail, "Wingsuit's core isn't running.")
+        expectEqual(row(s, .cuaDriver).button, nil)
+        _ = reduce(&s, .doctor(cuaGood, nowNs: 7_000_000_000))
+        expectEqual(row(s, .cuaDriver).dot, .green)
+
+        // The connection drops: the row says so at once, and the doctor is asked when it is back.
+        expectEqual(reduce(&s, .link(up: false, nowNs: 8_000_000_000)), [])
+        expectEqual(row(s, .cuaDriver).dot, .red)
+        expectEqual(row(s, .cuaDriver).detail, "Wingsuit's core isn't running.")
+        expectEqual(reduce(&s, .link(up: true, nowNs: 9_000_000_000)), [.sendDoctorRequest])
+        expectEqual(row(s, .cuaDriver).dot, .green)
+        expectEqual(reduce(&s, .link(up: true, nowNs: 9_000_000_000)), [], "already up: nothing to ask")
+
+        // Connected before the first report: ask now rather than wait for the next poll.
+        var fresh = SetupState()
+        _ = reduce(&fresh, .opened(nowNs: 1_000_000_000))
+        _ = reduce(&fresh, .polled(none, nowNs: 7_000_000_000))
+        expectEqual(row(fresh, .cuaDriver).detail, "Wingsuit's core isn't running.")
+        expectEqual(reduce(&fresh, .link(up: true, nowNs: 9_000_000_000)), [.sendDoctorRequest])
+        // The wait for its report starts over.
+        expectEqual(row(fresh, .cuaDriver).detail, "Checking…")
+        _ = reduce(&fresh, .polled(none, nowNs: 13_999_999_999))
+        expectEqual(row(fresh, .cuaDriver).detail, "Checking…")
+        _ = reduce(&fresh, .polled(none, nowNs: 14_000_000_000))
+        expectEqual(row(fresh, .cuaDriver).detail, "Wingsuit's core isn't running.")
+    }
+
+    test("a completed, all-green setup polls the doctor every 30 s, and at once on a change") {
+        var s = allGreen()
+        expect(s.completed, "completed")
+        expectEqual(reduce(&s, .opened(nowNs: 10_000_000_000)), [.sendDoctorRequest])
+        expectEqual(reduce(&s, .polled(all, nowNs: 16_000_000_000)), [])
+        expectEqual(reduce(&s, .polled(all, nowNs: 39_999_999_999)), [])
+        expectEqual(reduce(&s, .polled(all, nowNs: 40_000_000_000)), [.sendDoctorRequest])
+        let noAX = PermissionSnapshot(mic: .authorized, accessibility: false, inputMonitoring: true, screenRecording: true)
+        expectEqual(reduce(&s, .polled(noAX, nowNs: 41_000_000_000)), [.sendDoctorRequest])
+        // Not green any more: back to every 5 s.
+        expectEqual(reduce(&s, .polled(noAX, nowNs: 46_000_000_000)), [.sendDoctorRequest])
+    }
+
+    test("accessibility granted in this session offers the relaunch") {
+        var s = SetupState()
+        _ = reduce(&s, .polled(PermissionSnapshot(mic: .authorized, accessibility: false, inputMonitoring: true,
+                                                  screenRecording: true), nowNs: 1))
+        expect(!relaunchOffered(s), "still off")
+        _ = reduce(&s, .doctor(cuaGood, nowNs: 2))
+        _ = reduce(&s, .polled(all, nowNs: 3))
+        expect(allRequiredGreen(s), "every row green")
+        expect(relaunchOffered(s), "the embedded cua-driver reads Accessibility only at start")
+
+        var before = SetupState()
+        _ = reduce(&before, .polled(all, nowNs: 1))
+        expect(!relaunchOffered(before), "granted before this session: no relaunch")
     }
 }

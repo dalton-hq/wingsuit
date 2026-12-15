@@ -49,6 +49,15 @@ struct SetupState: Equatable {
     var consentAnswer: Bool?
     /// ⌥Space could not be registered: another app holds it.
     var hotkeyTaken = false
+    /// The connection to the core dropped and is not back.
+    var linkDown = false
+    /// Since when the first report is awaited: the window opened, or the core came back. nil before.
+    var awaitingSinceNs: UInt64?
+    /// No doctor report came within `setupDoctorIntervalNs` of that.
+    var doctorOverdue = false
+    /// A poll in this process saw Accessibility off. If it turns on, the embedded cua-driver, which
+    /// reads its grants only at start, needs a relaunch.
+    var accessibilitySeenOff = false
     /// Every required row was green once. Kept in UserDefaults as `setup.completed`.
     var completed = false
 
@@ -63,6 +72,10 @@ enum SetupEvent: Equatable {
     case doctor([DoctorCheckMsg], nowNs: UInt64)
     case settings(cloudConsent: Bool, asked: Bool = false)
     case consentRequested(String)
+    /// The consent request was answered somewhere else (the bar's card).
+    case consentAnswered(Bool)
+    /// The connection to the core went down or came back.
+    case link(up: Bool, nowNs: UInt64)
     case grantTapped(SetupItem)
     case checkAgainTapped
     case consentTapped(cloud: Bool)
@@ -109,6 +122,9 @@ enum SetupCopy {
     static let usingClaude = "Using Claude for hard steps"
     static let stayingLocal = "Staying local"
     static let relaunch = "Relaunch Wingsuit"
+    static let coreDown = "Wingsuit's core isn't running."
+    /// A red cua-driver row whose check gave no fix.
+    static let cuaFallback = "cua-driver didn't pass its check. Run wingsuit doctor in Terminal to see why."
 
     /// A notice under the intro, when something outside the list stops Wingsuit from hearing you.
     static func notice(_ s: SetupState) -> String? {
@@ -163,6 +179,8 @@ struct SetupRow: Equatable {
 
 /// The doctor is asked again after this long without a report, while the window polls.
 let setupDoctorIntervalNs: UInt64 = 5_000_000_000
+/// The same, once setup is completed and every required row is green.
+let setupDoctorIdleIntervalNs: UInt64 = 30_000_000_000
 
 // MARK: - Reducer
 
@@ -171,25 +189,54 @@ func reduce(_ s: inout SetupState, _ e: SetupEvent) -> [SetupEffect] {
     switch e {
     case let .opened(now):
         s.lastDoctorNs = now
+        s.awaitingSinceNs = now
         out.append(.sendDoctorRequest)
     case let .polled(snapshot, now):
         let changed = snapshot != s.perms
         s.perms = snapshot
-        if changed || now >= s.lastDoctorNs &+ setupDoctorIntervalNs {
+        if !snapshot.accessibility { s.accessibilitySeenOff = true }
+        if s.doctor == nil, let since = s.awaitingSinceNs, now >= since &+ setupDoctorIntervalNs {
+            s.doctorOverdue = true
+        }
+        // Once everything is done, the doctor (which starts a cua-driver each run) is asked rarely.
+        let interval = s.completed && allRequiredGreen(s) ? setupDoctorIdleIntervalNs : setupDoctorIntervalNs
+        if changed || now >= s.lastDoctorNs &+ interval {
             s.lastDoctorNs = now
             out.append(.sendDoctorRequest)
         }
     case let .doctor(checks, now):
         s.doctor = checks
+        s.doctorOverdue = false
         s.lastDoctorNs = max(s.lastDoctorNs, now)
         // A warning (`ok` with a fix) is the doctor's "no credentials": not signed in.
         s.signedIn = checks.first { $0.id == "anthropic" }.map { $0.ok && $0.fix == nil }
     case let .settings(cloudConsent, asked):
         s.cloudConsent = cloudConsent
         s.consentAsked = asked
+        // The core marks the question asked once it has an answer: from then on the snapshot is the
+        // answer, newer than any given here. (A snapshot from before the answer leaves it alone.)
+        if asked {
+            s.consentAnswer = nil
+            s.consentText = nil
+        }
     case let .consentRequested(text):
         s.consentText = text
         s.consentAnswer = nil
+    case let .consentAnswered(cloud):
+        s.consentAnswer = cloud
+        s.consentText = nil
+    case let .link(up, now):
+        let wasDown = s.linkDown
+        s.linkDown = !up
+        // Back (or up before the first report): ask now rather than at the next poll.
+        if up && (wasDown || s.doctor == nil) {
+            s.lastDoctorNs = now
+            if s.doctor == nil {
+                s.awaitingSinceNs = now
+                s.doctorOverdue = false
+            }
+            out.append(.sendDoctorRequest)
+        }
     case let .grantTapped(item):
         out += grant(&s, item)
     case .checkAgainTapped:
@@ -265,6 +312,11 @@ private func row(_ item: SetupItem, _ s: SetupState) -> SetupRow {
     case .screenRecording:
         permission(&r, granted: s.perms.screenRecording, requested: s.requested.contains(item), relaunch: true)
     case .cuaDriver:
+        if s.linkDown || (s.doctor == nil && s.doctorOverdue) {
+            r.dot = .red
+            r.detail = SetupCopy.coreDown
+            break
+        }
         guard let checks = s.doctor else {
             r.detail = SetupCopy.checking
             break
@@ -274,7 +326,7 @@ private func row(_ item: SetupItem, _ s: SetupState) -> SetupRow {
             r.dot = .green
         } else {
             r.dot = .red
-            r.detail = cua.compactMap { $0 }.first { !$0.ok }?.fix
+            r.detail = cua.compactMap { $0 }.first { !$0.ok }?.fix ?? SetupCopy.cuaFallback
             r.button = SetupCopy.checkAgain
         }
     case .claude:
@@ -333,10 +385,12 @@ private func stayingLocal(_ s: SetupState) -> Bool {
 }
 
 /// Input Monitoring and Screen Recording take effect only after a relaunch: offer one when either was
-/// requested here and still reads off.
+/// requested here and still reads off. Accessibility works for Wingsuit at once, but the embedded
+/// cua-driver reads it only at start: offer one too when it turned on in this process.
 func relaunchOffered(_ s: SetupState) -> Bool {
     (s.requested.contains(.inputMonitoring) && !s.perms.inputMonitoring)
         || (s.requested.contains(.screenRecording) && !s.perms.screenRecording)
+        || (s.accessibilitySeenOff && s.perms.accessibility)
 }
 
 func allRequiredGreen(_ s: SetupState) -> Bool {

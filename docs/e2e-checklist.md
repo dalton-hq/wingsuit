@@ -31,3 +31,20 @@ code named in each item. Each item says what to do and what must happen.
 - [ ] **A taken ⌥Space is reported** (`HotkeyNotice`). Have another app register ⌥Space (for example
   set it as a Raycast or Alfred hotkey), then launch Wingsuit. The bar says "⌥Space is taken by another
   app. Change it in Settings.", and Setup… shows the same line under its intro.
+
+## Setup
+
+Run these on a fresh grant state (`tccutil reset All dev.wingsuit.app`) with the user present.
+
+- [ ] **⌥Space before the Microphone grant never prompts** (`MicGate`). Before pressing any Grant
+  button, press ⌥Space and click the panel's mic. No macOS dialog appears; the bar says "Microphone is
+  off / Open Setup… in the Wingsuit menu". The Microphone dialog appears only from Setup's Grant.
+- [ ] **The consent card survives Setup closing** (`ConsentRoute`). Signed in to Claude, first launch:
+  the question shows in Setup's Claude row. Press Done (or close the window) without answering: the card
+  comes back above the bar. Answer Use Claude on the card, then open Setup… again: the row says "Using
+  Claude for hard steps" with no Stay local button.
+- [ ] **Relaunch leaves one working copy with a core** (`RelaunchCommand`, `CoreLauncher`). Press
+  Relaunch Wingsuit. The old copy quits first, then one new copy opens; within a few seconds the bar
+  works, ⌥Space registers (no "taken" note), and `pgrep -fl wingsuit-core` shows exactly one core.
+- [ ] **Accessibility granted in Setup offers the relaunch** (`relaunchOffered`). With the other rows
+  green, grant Accessibility last: Relaunch Wingsuit shows beside Done.

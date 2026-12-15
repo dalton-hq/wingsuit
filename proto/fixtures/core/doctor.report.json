@@ -12,7 +12,7 @@
     {
       "id": "anthropic",
       "name": "anthropic",
-      "ok": false,
+      "ok": true,
       "required": false,
       "detail": "no credentials; every LLM step runs locally",
       "fix": "Optional: run ant auth login, or set ANTHROPIC_API_KEY."

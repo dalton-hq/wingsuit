@@ -72,6 +72,10 @@ pub struct Check {
 impl Check {
     /// A check `id` from [`CHECKS`], with its name and whether it is required.
     fn new(id: &str, ok: bool, detail: String, fix: Option<String>) -> Self {
+        debug_assert!(
+            CHECKS.iter().any(|(i, _, _)| *i == id),
+            "check id `{id}` is not in CHECKS"
+        );
         let (name, required) = CHECKS
             .iter()
             .find(|(i, _, _)| *i == id)
@@ -630,6 +634,14 @@ fn app_check() -> Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A typo in a check id would otherwise make a silently "required" check.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "not in CHECKS")]
+    fn an_unknown_check_id_panics_in_debug() {
+        let _ = Check::pass("no_such_check", "x");
+    }
 
     #[test]
     fn where_shows_only_host_and_port() {

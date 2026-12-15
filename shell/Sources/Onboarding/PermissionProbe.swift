@@ -3,10 +3,11 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 
-// The only place the shell asks macOS for a permission (docs/reference/apple-shell-apis.md §6).
-// `snapshot()` makes only the silent checks and is safe to call every second. `perform` makes the
-// prompt calls, and only ever runs because the user pressed a button in the setup window. Tests,
-// snapshots and dev runs never call either.
+// The only place the shell asks macOS for a permission (docs/reference/apple-shell-apis.md §6); a
+// test checks that no other source file makes a prompting call. `snapshot()` makes only the silent
+// checks and is safe to call every second. `perform` makes the prompt calls, and only ever runs
+// because the user pressed a button in the setup window: ⌥Space and the panel's mic never ask, they
+// put a note on the bar (MicGate). Tests, snapshots and dev runs never call either.
 
 enum PermissionProbe {
     /// The silent checks: none of these prompts.
@@ -44,17 +45,35 @@ enum PermissionProbe {
         }
     }
 
-    /// Starts a fresh copy of the app, then quits this one. Only from the user's "Relaunch Wingsuit".
+    /// Starts a fresh copy of the app once this one has exited, then quits this one. Only from the
+    /// user's "Relaunch Wingsuit". A detached shell waits for this pid to go, so the new copy never
+    /// meets this one (its ⌥Space registration, its core).
     static func relaunch() {
-        let open = Process()
-        open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        open.arguments = ["-n", Bundle.main.bundlePath]
+        let sh = Process()
+        let args = RelaunchCommand.arguments(waitingFor: ProcessInfo.processInfo.processIdentifier,
+                                             bundlePath: Bundle.main.bundlePath)
+        sh.executableURL = URL(fileURLWithPath: args[0])
+        sh.arguments = Array(args.dropFirst())
         do {
-            try open.run()
+            try sh.run()
         } catch {
             Log("setup").error("relaunch failed: \(error)")
             return
         }
         NSApp.terminate(nil)
+    }
+}
+
+/// The relaunch's command line, pure: `/bin/sh -c` waits while the old pid lives, then opens a new
+/// copy. The pid and the path are single-quoted for the shell.
+enum RelaunchCommand {
+    static func arguments(waitingFor pid: Int32, bundlePath: String) -> [String] {
+        ["/bin/sh", "-c",
+         "while kill -0 \(quote(String(pid))) 2>/dev/null; do sleep 0.1; done; exec /usr/bin/open -n \(quote(bundlePath))"]
+    }
+
+    /// `s` as one single-quoted shell word: each `'` becomes `'\''`.
+    static func quote(_ s: String) -> String {
+        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 }

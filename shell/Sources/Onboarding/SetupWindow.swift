@@ -39,6 +39,8 @@ final class SetupWindow: NSWindow, NSWindowDelegate {
     private let store: SetupStore
     private let send: (ShellMsg) -> Void
     private let onConsent: (Bool) -> Void
+    /// The window closed (its close button or Done): AppController brings an unanswered consent back.
+    var onClose: () -> Void = {}
     private var poll: Timer?
 
     /// `send` goes to the core; `onConsent` answers the consent request (AppController clears its own
@@ -87,6 +89,7 @@ final class SetupWindow: NSWindow, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         poll?.invalidate()
         poll = nil
+        onClose()
     }
 
     private func run(_ effect: SetupEffect) {
