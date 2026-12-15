@@ -260,3 +260,45 @@ async fn usable_as_trait_object() {
     let out = d.click_point("A", WIN, 50.0, 50.0).await.unwrap();
     assert!(out.ok);
 }
+
+/// A click effect that calls back into the fake (here: opening a sheet as a
+/// second window) must not deadlock. The click runs on its own thread so a
+/// regression fails the test after a timeout instead of hanging the suite.
+#[test]
+fn click_effect_may_call_back_into_the_fake() {
+    const SHEET: WindowRef = WindowRef {
+        pid: 42,
+        window_id: 8,
+    };
+    let (fake, snap) = fake_with_notes();
+    let fake = std::sync::Arc::new(fake);
+    let inner = fake.clone();
+    fake.on_click("s1:1", move |s: &mut WindowSnapshot| {
+        s.info.title = "Groceries (sheet open)".into();
+        let mut sheet = notes_window();
+        sheet.info.win = SHEET;
+        sheet.info.title = "Sheet".into();
+        inner.add_window(sheet);
+        // Reading the fake from inside the effect works too.
+        assert_eq!(inner.calls().len(), 1);
+    });
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let driver = fake.clone();
+    let target = eref(&snap, 1);
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let _ = tx.send(rt.block_on(driver.click("A", &target)));
+    });
+    let out = rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("click deadlocked: the on_click effect ran while the fake's lock was held");
+    assert!(out.unwrap().ok);
+    assert_eq!(
+        fake.snapshot_of(WIN).unwrap().info.title,
+        "Groceries (sheet open)"
+    );
+    assert_eq!(fake.snapshot_of(SHEET).unwrap().info.title, "Sheet");
+}

@@ -137,6 +137,8 @@ impl FakeDriver {
     }
 
     /// Run `effect` on the clicked element's window whenever `token` is clicked.
+    /// The effect gets a copy and runs outside the fake's lock, so it may call
+    /// back into the fake; the copy replaces the window when it returns.
     pub fn on_click(
         &self,
         token: &str,
@@ -269,12 +271,26 @@ impl Driver for FakeDriver {
             target: target.clone(),
         })
         .await?;
-        let effect = self.lock().on_click.get(&target.token).cloned();
-        self.with_element(target, |snap, _| {
-            if let Some(effect) = effect {
-                effect(snap);
+        // The effect runs on a copy, outside the lock, so it may call back
+        // into the fake (open a sheet, read `calls()`) without deadlocking.
+        // Its result replaces the clicked window afterwards.
+        let (mut snap, effect) = {
+            let s = self.lock();
+            let snap = s
+                .windows
+                .get(&target.win)
+                .ok_or_else(|| not_found(target.win))?;
+            if !snap.elements.iter().any(|e| e.token == target.token) {
+                return Err(DriverError::StaleElement(target.token.clone()));
             }
-        })?;
+            (snap.clone(), s.on_click.get(&target.token).cloned())
+        };
+        if let Some(effect) = effect {
+            effect(&mut snap);
+            if let Some(slot) = self.lock().windows.get_mut(&target.win) {
+                *slot = snap;
+            }
+        }
         Ok(outcome(Effect::Confirmed, "clicked"))
     }
 
