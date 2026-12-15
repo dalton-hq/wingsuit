@@ -1397,7 +1397,9 @@ enum Answer {
 }
 
 /// Numbered badges over the top candidates and "Which one? 1–4" on the bar, then waits for an
-/// answer. Mid-sentence it never asks (the user is still talking): it defers instead.
+/// answer. Mid-sentence it never asks (the user is still talking): it defers instead. With no
+/// shell to show the question or take its answer (headless, or the shell left while it was
+/// open) it never waits: the step ends as "no answer", blocked on the user.
 async fn ask(ctx: &AgentCtx, win: &WindowInfo, intent: &Intent, seen: &Seen) -> Answer {
     if intent.phase == Phase::MidSentence {
         return Answer::Ended(StepOutcome::Deferred);
@@ -1405,6 +1407,14 @@ async fn ask(ctx: &AgentCtx, win: &WindowInfo, intent: &Intent, seen: &Seen) -> 
     let numbers = seen.numbers();
     if numbers.is_empty() {
         return Answer::Ended(StepOutcome::Failed("nothing on screen to pick".into()));
+    }
+    if ctx.cfg.headless {
+        return Answer::Ended(nobody_to_ask(ctx));
+    }
+    // Only a shell that leaves from now on ends this question.
+    let mut shell = ctx.shell.clone();
+    if let Some(rx) = shell.as_mut() {
+        rx.mark_unchanged();
     }
     let mut inbox = ctx.inbox.lock().await;
     // Anything sent before the question was shown does not answer it.
@@ -1439,13 +1449,22 @@ async fn ask(ctx: &AgentCtx, win: &WindowInfo, intent: &Intent, seen: &Seen) -> 
     });
     show_waiting(ctx, &copy::waiting_bar(&question, k));
 
+    enum Reply {
+        Chose(u32),
+        Skipped,
+        Detached,
+        Stopped,
+    }
     let answer = loop {
+        // A detach first: when it also stops an agent's task, the outcome still says the user
+        // was needed. Either way nothing is acted on.
         tokio::select! {
             biased;
-            () = ctx.cancel.cancelled() => break None,
+            () = detached(&mut shell) => break Reply::Detached,
+            () = ctx.cancel.cancelled() => break Reply::Stopped,
             msg = inbox.recv() => match msg {
-                Some(AgentInput::Answer(n)) if seen.target(n).is_some() => break Some(Ok(n)),
-                Some(AgentInput::Skip) | None => break Some(Err(())),
+                Some(AgentInput::Answer(n)) if seen.target(n).is_some() => break Reply::Chose(n),
+                Some(AgentInput::Skip) | None => break Reply::Skipped,
                 // A number that is not on the list, or input meant for something else.
                 Some(_) => {}
             },
@@ -1453,13 +1472,33 @@ async fn ask(ctx: &AgentCtx, win: &WindowInfo, intent: &Intent, seen: &Seen) -> 
     };
     clear(ctx, &[id]);
     match answer {
-        Some(Ok(n)) => Answer::Chose(n),
-        Some(Err(())) => {
+        Reply::Chose(n) => Answer::Chose(n),
+        Reply::Skipped => {
             ctx.ui.send(CoreMsg::Bar(bar_idle()));
             Answer::Ended(StepOutcome::Asked { answered: false })
         }
-        None => Answer::Ended(cancelled(ctx, &[])),
+        Reply::Detached => Answer::Ended(nobody_to_ask(ctx)),
+        Reply::Stopped => Answer::Ended(cancelled(ctx, &[])),
     }
+}
+
+/// A question nobody can answer (no shell): the user is needed, and the outcome says so.
+fn nobody_to_ask(ctx: &AgentCtx) -> StepOutcome {
+    let text = copy::HEADLESS_ASK.to_string();
+    show_waiting(ctx, &text);
+    StepOutcome::Blocked(text)
+}
+
+/// Returns when the shell, attached until now, leaves. Never without a shell to watch.
+async fn detached(shell: &mut Option<tokio::sync::watch::Receiver<bool>>) {
+    if let Some(rx) = shell {
+        while rx.changed().await.is_ok() {
+            if !*rx.borrow_and_update() {
+                return;
+            }
+        }
+    }
+    std::future::pending().await
 }
 
 fn union(a: Rect, b: Rect) -> Rect {

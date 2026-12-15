@@ -12,6 +12,8 @@ pub const NO_SHORTCUT: &str = "I don't know the shortcut for that.";
 pub const WHICH_WINDOW: &str = "Which window?";
 /// A risky step with no shell attached to show its countdown (`wingsuit mcp` without the app).
 pub const HEADLESS_RISKY: &str = "Open Wingsuit to confirm a send, delete, pay or post.";
+/// A question ("Which one?") with no shell to show it or take the answer: the user is needed.
+pub const HEADLESS_ASK: &str = "Open Wingsuit to pick which one.";
 /// An agent's task that is only a stop or resume word: those are the user's to say.
 pub const SAY_IT_YOURSELF: &str = "Say that to Wingsuit yourself.";
 pub const NOTHING_TO_UNDO: &str = "Nothing to undo.";

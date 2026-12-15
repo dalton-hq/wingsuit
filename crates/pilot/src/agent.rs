@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use wingsuit_decide::Router;
 use wingsuit_hands::Driver;
@@ -69,6 +69,9 @@ pub struct AgentCtx {
     pub llm: Option<Arc<LlmRouter>>,
     /// Text recognition for windows whose accessibility tree is nearly empty.
     pub ocr: Option<Arc<dyn Ocr>>,
+    /// Whether a shell is attached to show a question and take its answer (`None`: always,
+    /// as far as this agent knows). A question open when it turns false ends at once.
+    pub shell: Option<watch::Receiver<bool>>,
 }
 
 impl AgentCtx {
@@ -105,6 +108,7 @@ impl AgentCtx {
             loops: std::sync::Mutex::new(LoopDetector::new(loop_limit)),
             llm: None,
             ocr: None,
+            shell: None,
         };
         (ctx, tx)
     }

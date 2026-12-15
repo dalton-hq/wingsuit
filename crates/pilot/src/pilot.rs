@@ -23,7 +23,6 @@
 //! replays it without the decider, through the same commit rules, cursor, gate and stop.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -199,7 +198,7 @@ impl Pilot {
             leases: Arc::default(),
             skills,
             recorded: Mutex::new(None),
-            shell: AtomicBool::new(true),
+            shell: watch::channel(true).0,
             llm,
             ocr,
         });
@@ -315,8 +314,9 @@ struct Shared {
     /// `(undo task, skill id)` of the last skill recorded or replayed: a rollback of that task
     /// forgets it.
     recorded: Mutex<Option<(u64, i64)>>,
-    /// A shell is attached to show the overlay and take a Stop (`PilotEvent::Shell`).
-    shell: AtomicBool,
+    /// A shell is attached to show the overlay and take a Stop (`PilotEvent::Shell`). Agents
+    /// watch it: a question open when it leaves ends at once.
+    shell: watch::Sender<bool>,
     /// The current LLM router (`None`: no LLM paths).
     llm: Option<watch::Receiver<Arc<LlmRouter>>>,
     ocr: Option<Arc<dyn Ocr>>,
@@ -469,7 +469,7 @@ impl Shared {
     }
 
     fn shell_attached(&self) -> bool {
-        self.shell.load(Ordering::SeqCst)
+        *self.shell.borrow()
     }
 
     /// A tagged task arrived. Done tasks beyond [`TASK_HISTORY`] are forgotten, oldest first.
@@ -593,6 +593,7 @@ fn agent_ctx(
     ctx.undo = shared.undo.clone();
     ctx.leases = shared.leases.clone();
     ctx.ocr = shared.ocr.clone();
+    ctx.shell = Some(shared.shell.subscribe());
     (ctx, tx)
 }
 
@@ -820,7 +821,7 @@ impl Controller {
             },
             PilotEvent::Config(cfg) => self.cfg = cfg,
             PilotEvent::Shell { attached } => {
-                let was = self.shared.shell.swap(attached, Ordering::SeqCst);
+                let was = self.shared.shell.send_replace(attached);
                 // A shell that was there leaves: an agent's running task can no longer show a
                 // countdown or take a Stop, so it stops. Queued ones read the flag when they
                 // start. The user's own work runs on. A second "no shell" (a refused shell
