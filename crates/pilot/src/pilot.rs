@@ -1,0 +1,1646 @@
+//! The conversation controller: turns speech, typing and hotkeys into agent steps.
+//!
+//! One loop owns the conversation: utterances, the turn end, stop and barge-in. It never waits
+//! on a model or the driver, so Esc Esc is handled the moment it arrives. The work runs in
+//! tasks:
+//!
+//! - A **probe** tries the first command span mid-sentence once it is stable, under its own
+//!   child token. Only safe steps fire then (`run_step` with `Phase::MidSentence`); the next
+//!   partial that no longer agrees with it cancels it, up to its commit point.
+//! - A **turn** runs the request at the end of the turn: the `for_me` gate (Always mode only),
+//!   then each task through `run_step` in agent "A", and voice edits of the last dictation.
+//!
+//! **Single flight.** Every task first waits for every task started before it. So a decide
+//! (or, later, an LLM) call is never in flight while another one starts, and agent "A" does one
+//! thing at a time.
+//!
+//! **Zero stolen focus.** Nothing here activates an app or moves the user's cursor. The
+//! driver delivers everything in the background; the overlay only draws.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use serde_json::json;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, sleep, sleep_until};
+use tokio_util::sync::CancellationToken;
+use wingsuit_decide::{DecideError, DecideInput, QuickAnswers, Router, SpeechKind};
+use wingsuit_eyes::candidates::app_candidates;
+use wingsuit_hands::{Driver, DriverError, ElementRef};
+use wingsuit_llm::router::LlmRouter;
+use wingsuit_proto::messages::{
+    ActivityKind, AgentState, BarState, CoreMsg, HotkeyAction, Mark, StepLine, StepStatus,
+    StuckReply,
+};
+use wingsuit_proto::screen::{ActionKind, Element, WindowInfo, WindowRef, WindowSnapshot};
+use wingsuit_trace::{Tracer, names};
+
+use crate::agent::{AgentCtx, AgentInput};
+use crate::commit::Phase;
+use crate::config::{ListenMode, PilotConfig};
+use crate::copy;
+use crate::dictation::{keystrokes, parse_edit, try_apply};
+use crate::events::PilotEvent;
+use crate::gate::PauseGate;
+use crate::plan::{self, TaskSpec, command_key, shortcut_for};
+use crate::spans::{Span, SpanLabel, segment};
+use crate::status::{AgentStatus, PilotStatus};
+use crate::step::{Intent, StepOutcome, run_step};
+use crate::ui::{MarkIds, UiOut, bar_acting, bar_idle, bar_listening, bar_thinking, bar_waiting};
+
+/// The one agent until many agents arrive (Task 38).
+const AGENT: &str = "A";
+/// Events that may queue before senders wait.
+const EVENTS: usize = 64;
+/// How long a turn end waits for the utterance's final transcript.
+const FINAL_WAIT: Duration = Duration::from_millis(300);
+/// Below this `for_me`, an utterance in Always mode is not for the pilot. Deliberately low:
+/// Kev's `for_me` sits at 0.43–0.70 whatever is said (`systemone.md` §8 item 2). Raise it only
+/// when `evals/quick/` shows a model that separates the cases.
+const FOR_ME_MIN: f32 = 0.3;
+/// At or above this, a `chatter` answer means the utterance is not for the pilot.
+const CHATTER_MIN: f32 = 0.7;
+/// A quick `window` answer at or above this picks the window.
+const WINDOW_MIN: f32 = 0.6;
+/// A whole utterance made of one of these stops (or, after a barge-in, cancels) the agents.
+const STOP_WORDS: [&str; 5] = ["stop", "cancel", "wait", "no", "don't"];
+/// A whole utterance made of one of these resumes paused agents.
+const RESUME_WORDS: [&str; 6] = [
+    "keep going",
+    "go on",
+    "continue",
+    "resume",
+    "yes",
+    "go ahead",
+];
+/// Typed requests get utterance numbers from here up, clear of the shell's.
+const TYPED_UTTERANCES: u64 = 1 << 48;
+/// The key a voice edit backs up with.
+const DELETE_KEY: &str = "delete";
+/// How often `idle` looks again.
+const IDLE_TICK: Duration = Duration::from_millis(1);
+/// A wait that never ends in practice.
+const FAR: Duration = Duration::from_secs(3600);
+
+// ---------------------------------------------------------------- public face
+
+/// What the pilot needs. `llm` is held for the LLM paths (Task 36).
+pub struct PilotDeps {
+    pub driver: Arc<dyn Driver>,
+    pub router: Arc<Router>,
+    pub ui: Arc<dyn UiOut>,
+    pub tracer: Tracer,
+    pub cfg: Arc<PilotConfig>,
+    pub llm: Option<Arc<LlmRouter>>,
+}
+
+pub struct PilotHandle {
+    pub tx: mpsc::Sender<PilotEvent>,
+    pub status: watch::Receiver<PilotStatus>,
+    pub join: JoinHandle<()>,
+}
+
+impl PilotHandle {
+    /// Waits until every event sent so far has been taken and `busy` is false. False when
+    /// `timeout` passes first.
+    pub async fn idle(&self, timeout: Duration) -> bool {
+        let mut status = self.status.clone();
+        let drained = |tx: &mpsc::Sender<PilotEvent>| tx.capacity() == tx.max_capacity();
+        tokio::time::timeout(timeout, async {
+            loop {
+                if drained(&self.tx) && !status.borrow_and_update().busy {
+                    // The loop sets `busy` in the same breath as it takes an event; look once
+                    // more after it had the chance to.
+                    sleep(IDLE_TICK).await;
+                    if drained(&self.tx) && !status.borrow().busy {
+                        return;
+                    }
+                    continue;
+                }
+                tokio::select! {
+                    _ = status.changed() => {}
+                    () = sleep(IDLE_TICK) => {}
+                }
+            }
+        })
+        .await
+        .is_ok()
+    }
+}
+
+pub struct Pilot;
+
+impl Pilot {
+    /// Starts the controller loop. It runs until `Shutdown`, or until every sender is gone.
+    pub fn spawn(deps: PilotDeps) -> PilotHandle {
+        let PilotDeps {
+            driver,
+            router,
+            ui,
+            tracer,
+            cfg,
+            llm: _,
+        } = deps;
+        let (tx, rx) = mpsc::channel(EVENTS);
+        let (status_tx, status) = watch::channel(PilotStatus::default());
+        // One driver session for agent A, named the way every agent session is.
+        let (probe_ctx, _) = AgentCtx::new(
+            AGENT,
+            driver.clone(),
+            router.clone(),
+            ui.clone(),
+            tracer.clone(),
+            cfg.clone(),
+        );
+        let shared = Arc::new(Shared {
+            driver,
+            router,
+            ui,
+            tracer,
+            session: probe_ctx.session,
+            gate: PauseGate::new(),
+            ids: Arc::new(MarkIds::default()),
+            status: status_tx,
+            board: Mutex::new(Board::default()),
+            fired: Mutex::new(HashMap::new()),
+            dictated: Mutex::new(None),
+            last_bar: Mutex::new(None),
+        });
+        let (internal_tx, internal_rx) = mpsc::unbounded_channel();
+        let controller = Controller {
+            shared,
+            cfg,
+            rx,
+            internal_tx,
+            internal_rx,
+            root: CancellationToken::new(),
+            running: Vec::new(),
+            next_id: 0,
+            utt: None,
+            pending: None,
+            typed_seq: 0,
+            barged: false,
+            stopping: 0,
+            show_me: false,
+            busy: false,
+        };
+        let join = tokio::spawn(controller.run());
+        PilotHandle { tx, status, join }
+    }
+}
+
+// ---------------------------------------------------------------- shared state
+
+/// A mid-sentence step that landed.
+#[derive(Debug, Clone)]
+struct Fired {
+    /// `command_key` of the span it ran.
+    key: String,
+    outcome: StepOutcome,
+}
+
+/// The last words typed from the user's dictation, and where.
+#[derive(Debug, Clone)]
+struct Dictated {
+    win: WindowInfo,
+    /// The field's label, to find it again.
+    label: String,
+    text: String,
+}
+
+/// The status, plus a generation that changes when a new request starts, so a line handed out
+/// for an older request is never updated in the new one.
+#[derive(Default)]
+struct Board {
+    status: PilotStatus,
+    generation: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LineRef {
+    generation: u64,
+    idx: usize,
+}
+
+/// What the loop and its tasks share.
+struct Shared {
+    driver: Arc<dyn Driver>,
+    router: Arc<Router>,
+    ui: Arc<dyn UiOut>,
+    tracer: Tracer,
+    session: String,
+    /// Every agent's pause gate: a barge-in pauses them all.
+    gate: PauseGate,
+    ids: Arc<MarkIds>,
+    status: watch::Sender<PilotStatus>,
+    board: Mutex<Board>,
+    /// Mid-sentence fires, by utterance. At most one each.
+    fired: Mutex<HashMap<u64, Fired>>,
+    dictated: Mutex<Option<Dictated>>,
+    /// The last bar an agent asked for, shown again when it resumes.
+    last_bar: Mutex<Option<BarState>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Shared {
+    fn bar(&self, bar: BarState) {
+        self.ui.send(CoreMsg::Bar(bar));
+    }
+
+    fn board(&self, f: impl FnOnce(&mut Board)) {
+        let mut board = lock(&self.board);
+        f(&mut board);
+        self.status.send_replace(board.status.clone());
+    }
+
+    fn agent(status: &mut PilotStatus) -> &mut AgentStatus {
+        if let Some(i) = status.agents.iter().position(|a| a.name == AGENT) {
+            return &mut status.agents[i];
+        }
+        status.agents.push(AgentStatus {
+            name: AGENT.to_string(),
+            app: String::new(),
+            win: None,
+            state: AgentState::Working,
+            title: String::new(),
+            steps: Vec::new(),
+        });
+        status.agents.last_mut().expect("just pushed")
+    }
+
+    /// A new request: a fresh panel.
+    fn new_request(&self, you_said: &str) {
+        self.board(|b| {
+            b.generation += 1;
+            b.status.you_said = you_said.to_string();
+            b.status.agents.clear();
+            b.status.outcomes.clear();
+        });
+    }
+
+    fn you_said(&self, text: &str) {
+        self.board(|b| b.status.you_said = text.to_string());
+    }
+
+    fn set_busy(&self, busy: bool) {
+        self.board(|b| b.status.busy = busy);
+    }
+
+    fn card(&self, win: &WindowInfo) {
+        self.board(|b| {
+            let a = Self::agent(&mut b.status);
+            a.app = win.app_name.clone();
+            a.win = Some(win.win);
+            a.title = win.title.clone();
+        });
+    }
+
+    fn agent_state(&self, state: AgentState) {
+        self.board(|b| {
+            if let Some(a) = b.status.agents.iter_mut().find(|a| a.name == AGENT) {
+                a.state = state;
+            }
+        });
+    }
+
+    fn push_line(&self, text: &str, status: StepStatus) -> LineRef {
+        let mut line = None;
+        self.board(|b| {
+            let generation = b.generation;
+            let a = Self::agent(&mut b.status);
+            a.state = AgentState::Working;
+            a.steps.push(StepLine {
+                text: text.to_string(),
+                status,
+            });
+            line = Some(LineRef {
+                generation,
+                idx: a.steps.len() - 1,
+            });
+        });
+        line.expect("set above")
+    }
+
+    /// Updates a line of this request (`text` too, when given) and the agent's state.
+    fn set_line(
+        &self,
+        line: LineRef,
+        status: StepStatus,
+        text: Option<String>,
+        state: Option<AgentState>,
+    ) {
+        self.board(|b| {
+            if b.generation != line.generation {
+                return;
+            }
+            let a = Self::agent(&mut b.status);
+            if let Some(l) = a.steps.get_mut(line.idx) {
+                l.status = status;
+                if let Some(text) = text {
+                    l.text = text;
+                }
+            }
+            if let Some(state) = state {
+                a.state = state;
+            }
+        });
+    }
+
+    fn push_outcome(&self, text: &str, out: &StepOutcome) {
+        self.board(|b| b.status.outcomes.push((text.to_string(), out.clone())));
+    }
+
+    fn agent_win(&self) -> Option<WindowRef> {
+        lock(&self.board)
+            .status
+            .agents
+            .iter()
+            .find(|a| a.name == AGENT)
+            .and_then(|a| a.win)
+    }
+}
+
+/// Agent A's way to the screen. It keeps the panel's step line in step with what `run_step`
+/// shows, holds the agent's bar back while it is paused, and drops its bar updates once it is
+/// stopped, so "Stopped" stays up.
+struct AgentUi {
+    shared: Arc<Shared>,
+    cancel: CancellationToken,
+    /// The step line being worked on. `None` for probes, which show a line only once they land.
+    line: Mutex<Option<LineRef>>,
+}
+
+impl AgentUi {
+    fn set_line(&self, line: Option<LineRef>) {
+        *lock(&self.line) = line;
+    }
+}
+
+impl UiOut for AgentUi {
+    fn send(&self, msg: CoreMsg) {
+        let line = *lock(&self.line);
+        match &msg {
+            CoreMsg::Bar(bar) => {
+                if self.cancel.is_cancelled() {
+                    return;
+                }
+                *lock(&self.shared.last_bar) = Some(bar.clone());
+                if self.shared.gate.is_paused() {
+                    return;
+                }
+            }
+            CoreMsg::OverlayDraw { mark, .. } => {
+                let now = match mark {
+                    Mark::Confirm { .. } => Some((StepStatus::Countdown, AgentState::Confirm)),
+                    Mark::Badges { .. } => Some((StepStatus::Question, AgentState::Waiting)),
+                    Mark::GhostCursor { .. } => Some((StepStatus::Active, AgentState::Working)),
+                    _ => None,
+                };
+                if let (Some(line), Some((status, state))) = (line, now) {
+                    self.shared.set_line(line, status, None, Some(state));
+                }
+            }
+            _ => {}
+        }
+        self.shared.ui.send(msg);
+    }
+}
+
+/// Agent A's context for one task, sharing the session, the gate and the mark ids.
+fn agent_ctx(
+    shared: &Shared,
+    cfg: Arc<PilotConfig>,
+    cancel: CancellationToken,
+    ui: Arc<AgentUi>,
+) -> (AgentCtx, mpsc::Sender<AgentInput>) {
+    let (mut ctx, tx) = AgentCtx::new(
+        AGENT,
+        shared.driver.clone(),
+        shared.router.clone(),
+        ui as Arc<dyn UiOut>,
+        shared.tracer.clone(),
+        cfg,
+    );
+    ctx.session = shared.session.clone();
+    ctx.cancel = cancel;
+    ctx.gate = shared.gate.clone();
+    ctx.ids = shared.ids.clone();
+    (ctx, tx)
+}
+
+// ---------------------------------------------------------------- the loop
+
+enum Internal {
+    /// A probe or turn task returned.
+    Finished(u64),
+    /// Every task a stop-all cancelled has returned.
+    Stopped,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Probe,
+    Turn,
+}
+
+struct Running {
+    id: u64,
+    kind: Kind,
+    /// For probes: the `command_key` it is trying.
+    key: Option<String>,
+    cancel: CancellationToken,
+    /// Cancelled when the task returns: anyone may wait on it.
+    finished: CancellationToken,
+    inbox: Option<mpsc::Sender<AgentInput>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnState {
+    /// Still talking.
+    Open,
+    /// The turn ended; waiting for the final.
+    Ending,
+    /// Handled.
+    Done,
+}
+
+struct Utt {
+    id: u64,
+    partial: String,
+    final_text: Option<String>,
+    state: TurnState,
+    /// `command_key` of the last partial's first command span.
+    last_first: Option<String>,
+}
+
+impl Utt {
+    fn new(id: u64) -> Self {
+        Self {
+            id,
+            partial: String::new(),
+            final_text: None,
+            state: TurnState::Open,
+            last_first: None,
+        }
+    }
+
+    fn text(&self) -> &str {
+        self.final_text.as_deref().unwrap_or(&self.partial)
+    }
+}
+
+/// A turn end waiting for its final.
+struct Pending {
+    /// `None` when the turn ended before any words of a new utterance arrived.
+    utterance: Option<u64>,
+    t_ns: u64,
+    deadline: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Voice,
+    Typed,
+}
+
+struct Controller {
+    shared: Arc<Shared>,
+    cfg: Arc<PilotConfig>,
+    rx: mpsc::Receiver<PilotEvent>,
+    internal_tx: mpsc::UnboundedSender<Internal>,
+    internal_rx: mpsc::UnboundedReceiver<Internal>,
+    /// Agent A's token. Every probe and turn token is its child; a stop cancels and replaces it.
+    root: CancellationToken,
+    running: Vec<Running>,
+    next_id: u64,
+    utt: Option<Utt>,
+    pending: Option<Pending>,
+    typed_seq: u64,
+    /// A barge-in paused the agents until the new turn ends.
+    barged: bool,
+    /// Stop-alls still waiting for their tasks to return.
+    stopping: usize,
+    /// The user picked "Show me": their next click in the agent's window is the answer.
+    show_me: bool,
+    busy: bool,
+}
+
+impl Controller {
+    async fn run(mut self) {
+        loop {
+            let deadline = self
+                .pending
+                .as_ref()
+                .map_or_else(|| Instant::now() + FAR, |p| p.deadline);
+            let has_deadline = self.pending.is_some();
+            tokio::select! {
+                biased;
+                Some(msg) = self.internal_rx.recv() => self.internal(msg),
+                ev = self.rx.recv() => match ev {
+                    None | Some(PilotEvent::Shutdown) => break,
+                    Some(ev) => self.event(ev),
+                },
+                () = sleep_until(deadline), if has_deadline => self.finish_turn(),
+            }
+            self.publish_busy();
+        }
+        self.shutdown().await;
+    }
+
+    fn publish_busy(&mut self) {
+        let busy = self.pending.is_some() || !self.running.is_empty() || self.stopping > 0;
+        if busy != self.busy {
+            self.busy = busy;
+            self.shared.set_busy(busy);
+        }
+    }
+
+    async fn shutdown(mut self) {
+        self.root.cancel();
+        self.shared.gate.resume();
+        for r in &self.running {
+            r.finished.cancelled().await;
+        }
+        self.running.clear();
+        self.pending = None;
+        self.publish_busy();
+    }
+
+    fn internal(&mut self, msg: Internal) {
+        match msg {
+            Internal::Finished(id) => self.running.retain(|r| r.id != id),
+            Internal::Stopped => self.stopping = self.stopping.saturating_sub(1),
+        }
+    }
+
+    fn event(&mut self, ev: PilotEvent) {
+        match ev {
+            PilotEvent::Partial {
+                utterance, text, ..
+            } => self.partial(utterance, text),
+            PilotEvent::Final {
+                utterance, text, ..
+            } => self.final_text(utterance, text),
+            PilotEvent::SpeechStart { .. } => {
+                if !self.agents_busy() {
+                    self.shared.bar(bar_listening(""));
+                }
+            }
+            PilotEvent::TurnEnd { t_ns, .. } => self.turn_end(t_ns),
+            PilotEvent::BargeIn { .. } => self.barge_in(),
+            PilotEvent::Typed { text, t_ns } => self.typed(text, t_ns),
+            PilotEvent::Hotkey {
+                action: HotkeyAction::EscEsc,
+                t_ns,
+            } => self.stop(t_ns, None),
+            // Push-to-talk drives the mic in the shell and the ears; nothing to do here.
+            PilotEvent::Hotkey { .. } => {}
+            PilotEvent::Activity {
+                win, kind, x, y, ..
+            } => self.activity(win, kind, x, y),
+            PilotEvent::Answer { agent, choice, .. } => {
+                self.to_agent(&agent, AgentInput::Answer(choice))
+            }
+            PilotEvent::Stop { agent, t_ns } => {
+                if agent.as_deref().is_none_or(|a| a == AGENT) {
+                    self.stop(t_ns, None);
+                }
+            }
+            PilotEvent::Resume { agent } => {
+                if agent == AGENT {
+                    self.resume();
+                    self.to_agent(&agent, AgentInput::Resume);
+                }
+            }
+            PilotEvent::Stuck { agent, reply } => match reply {
+                StuckReply::Skip => self.to_agent(&agent, AgentInput::Skip),
+                StuckReply::ShowMe => self.show_me = agent == AGENT,
+            },
+            PilotEvent::Config(cfg) => self.cfg = cfg,
+            PilotEvent::Shutdown => {}
+        }
+    }
+
+    fn next_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    /// A turn is running or queued.
+    fn agents_busy(&self) -> bool {
+        self.running.iter().any(|r| r.kind == Kind::Turn)
+    }
+
+    // ------------------------------------------------------------ utterances
+
+    /// Makes `u` the current utterance. A turn still waiting on an older one is handled first,
+    /// with what it has.
+    fn enter_utterance(&mut self, u: u64) {
+        if self.utt.as_ref().is_some_and(|x| x.id == u) {
+            return;
+        }
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.utterance.is_some_and(|pu| pu != u))
+        {
+            self.finish_turn();
+        }
+        let mut utt = Utt::new(u);
+        // A turn that ended before this utterance's first words belongs to it.
+        if let Some(p) = self.pending.as_mut().filter(|p| p.utterance.is_none()) {
+            p.utterance = Some(u);
+            utt.state = TurnState::Ending;
+        }
+        self.utt = Some(utt);
+        if !self.agents_busy() {
+            self.shared.new_request("");
+        }
+        lock(&self.shared.fired).retain(|k, _| *k == u);
+    }
+
+    fn partial(&mut self, u: u64, text: String) {
+        self.enter_utterance(u);
+        let barged = self.barged;
+        let busy = self.agents_busy();
+        let Some(utt) = self.utt.as_mut() else { return };
+        if utt.state == TurnState::Done {
+            return;
+        }
+        utt.partial = text.clone();
+        let open = utt.state == TurnState::Open;
+        let first = first_command(&text).map(|s| command_key(&s));
+        let prev = std::mem::replace(&mut utt.last_first, first.clone());
+        self.shared.you_said(&text);
+        if !busy || barged {
+            self.shared.bar(bar_listening(&text));
+        }
+
+        // The next partial cancels a probe it no longer agrees with.
+        for r in &self.running {
+            if r.kind == Kind::Probe && r.key != first {
+                r.cancel.cancel();
+            }
+        }
+        let Some(key) = first else { return };
+        let stable = prev.as_deref() == Some(key.as_str());
+        let fired = lock(&self.shared.fired).contains_key(&u);
+        let probing = self.running.iter().any(|r| {
+            r.kind == Kind::Probe && r.key.as_deref() == Some(&key) && !r.cancel.is_cancelled()
+        });
+        if !open || !stable || fired || probing || busy || is_stop(&key) || is_resume(&key) {
+            return;
+        }
+        let span = first_command(&text).expect("a first command span");
+        self.spawn_probe(u, span, key);
+    }
+
+    fn final_text(&mut self, u: u64, text: String) {
+        self.enter_utterance(u);
+        let Some(utt) = self.utt.as_mut() else { return };
+        if utt.state == TurnState::Done {
+            return;
+        }
+        utt.final_text = Some(text.clone());
+        self.shared.you_said(&text);
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.utterance == Some(u))
+        {
+            self.finish_turn();
+        }
+    }
+
+    fn turn_end(&mut self, t_ns: u64) {
+        if self.pending.is_some() {
+            return;
+        }
+        let (utterance, text, has_final) = match self.utt.as_mut() {
+            Some(utt) if utt.state == TurnState::Open => {
+                utt.state = TurnState::Ending;
+                (
+                    Some(utt.id),
+                    utt.text().to_string(),
+                    utt.final_text.is_some(),
+                )
+            }
+            _ => (None, String::new(), false),
+        };
+        // "stop" needs no final and no ack.
+        if is_stop(&text) {
+            if let Some(utt) = self.utt.as_mut() {
+                utt.state = TurnState::Done;
+            }
+            self.stop(t_ns, utterance);
+            return;
+        }
+        // 1. Ack before anything else.
+        self.ack(utterance, &text);
+        // 2. Wait up to 300 ms for the final.
+        self.pending = Some(Pending {
+            utterance,
+            t_ns,
+            deadline: Instant::now() + FINAL_WAIT,
+        });
+        if has_final {
+            self.finish_turn();
+        }
+    }
+
+    /// "Finding Q4 totals" on the bar, and `ack.shown`.
+    fn ack(&self, utterance: Option<u64>, text: &str) {
+        let first = first_command(text).unwrap_or_default();
+        self.shared.bar(bar_thinking(&copy::thinking(&first)));
+        self.shared
+            .tracer
+            .mark(names::ACK_SHOWN, utterance, Some(AGENT), json!({}));
+    }
+
+    /// The turn's words are in (or the wait is over): handle them.
+    fn finish_turn(&mut self) {
+        let Some(p) = self.pending.take() else {
+            return;
+        };
+        let (utterance, text) = match self.utt.as_mut() {
+            Some(utt) if p.utterance == Some(utt.id) => {
+                utt.state = TurnState::Done;
+                (Some(utt.id), utt.text().to_string())
+            }
+            _ => (p.utterance, String::new()),
+        };
+        self.request(utterance, text, p.t_ns, Source::Voice);
+    }
+
+    fn typed(&mut self, text: String, t_ns: u64) {
+        if self.pending.is_some() {
+            self.finish_turn();
+        }
+        self.typed_seq += 1;
+        let u = TYPED_UTTERANCES + self.typed_seq;
+        if self.agents_busy() {
+            self.shared.you_said(&text);
+        } else {
+            self.shared.new_request(&text);
+        }
+        if !is_stop(&text) && !is_resume(&text) {
+            self.ack(Some(u), &text);
+        }
+        self.request(Some(u), text, t_ns, Source::Typed);
+    }
+
+    /// Stop and resume words, or a new request.
+    fn request(&mut self, utterance: Option<u64>, text: String, t_ns: u64, source: Source) {
+        let text = text.trim().to_string();
+        if is_stop(&text) {
+            self.stop(t_ns, utterance);
+            return;
+        }
+        if text.is_empty() || is_resume(&text) {
+            if self.barged || self.shared.gate.is_paused() {
+                self.resume();
+            } else if self.agents_busy() {
+                // Nothing to resume: put the agent's bar back over the ack.
+                self.restore_bar();
+            } else {
+                self.shared.bar(rest_bar(&self.cfg));
+            }
+            return;
+        }
+        // Anything else resumes the agents and runs as a new request.
+        if self.barged {
+            self.resume();
+        }
+        let Some(u) = utterance else { return };
+        self.spawn_turn(u, text, source);
+    }
+
+    // ------------------------------------------------------------ stop, barge-in, resume
+
+    /// Cancels every agent token, clears the overlay and says "Stopped". `stop_all.done` is
+    /// traced once every task it cancelled has returned.
+    fn stop(&mut self, t_ns: u64, utterance: Option<u64>) {
+        let tracer = self.shared.tracer.clone();
+        tracer.mark_at(
+            names::STOP_ALL_REQUESTED,
+            t_ns,
+            utterance,
+            None,
+            json!({"tasks": self.running.len()}),
+        );
+        if let Some(p) = self.pending.take()
+            && let Some(utt) = self.utt.as_mut().filter(|u| Some(u.id) == p.utterance)
+        {
+            utt.state = TurnState::Done;
+        }
+        self.root.cancel();
+        self.root = CancellationToken::new();
+        self.barged = false;
+        self.shared.gate.resume();
+        *lock(&self.shared.last_bar) = None;
+        self.shared.ui.send(CoreMsg::OverlayClear { id: None });
+        self.shared.bar(BarState {
+            text: copy::STOPPED.to_string(),
+            ..bar_idle()
+        });
+
+        let waits: Vec<CancellationToken> =
+            self.running.iter().map(|r| r.finished.clone()).collect();
+        if waits.is_empty() {
+            tracer.mark(names::STOP_ALL_DONE, utterance, None, json!({}));
+            return;
+        }
+        self.stopping += 1;
+        let itx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            for w in waits {
+                w.cancelled().await;
+            }
+            tracer.mark(names::STOP_ALL_DONE, utterance, None, json!({}));
+            let _ = itx.send(Internal::Stopped);
+        });
+    }
+
+    /// The user spoke over working agents: pause them all until the new turn ends.
+    fn barge_in(&mut self) {
+        if !self.agents_busy() {
+            return;
+        }
+        self.barged = true;
+        self.shared.gate.pause();
+        self.shared.agent_state(AgentState::Paused);
+        self.shared.bar(bar_listening(""));
+    }
+
+    fn resume(&mut self) {
+        let was_paused = self.barged || self.shared.gate.is_paused();
+        self.barged = false;
+        self.shared.gate.resume();
+        if was_paused && self.agents_busy() {
+            self.shared.agent_state(AgentState::Working);
+            self.restore_bar();
+        }
+    }
+
+    fn restore_bar(&self) {
+        if let Some(bar) = lock(&self.shared.last_bar).clone() {
+            self.shared.bar(bar);
+        }
+    }
+
+    /// Input for the agent's running step (the oldest live turn).
+    fn to_agent(&self, agent: &str, input: AgentInput) {
+        if agent != AGENT {
+            return;
+        }
+        if let Some(tx) = self
+            .running
+            .iter()
+            .filter(|r| r.kind == Kind::Turn && !r.cancel.is_cancelled())
+            .find_map(|r| r.inbox.as_ref())
+        {
+            // A full inbox means the agent is not listening; dropping is right.
+            let _ = tx.try_send(input);
+        }
+    }
+
+    /// The user's own mouse and keys. Takeover and lease pauses come with many agents (Task
+    /// 38); here they answer "Show me" and end the dictation an edit could change.
+    fn activity(&mut self, win: WindowRef, kind: ActivityKind, x: f64, y: f64) {
+        if kind == ActivityKind::MouseDown && self.show_me && self.shared.agent_win() == Some(win) {
+            self.show_me = false;
+            self.to_agent(AGENT, AgentInput::ShowMe { x, y });
+        }
+        if matches!(kind, ActivityKind::MouseDown | ActivityKind::KeyDown) {
+            let mut dictated = lock(&self.shared.dictated);
+            if dictated.as_ref().is_some_and(|d| d.win.win == win) {
+                *dictated = None;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ tasks
+
+    /// Starts `job` after every task already running, and registers it.
+    fn launch<F>(
+        &mut self,
+        kind: Kind,
+        key: Option<String>,
+        cancel: CancellationToken,
+        inbox: Option<mpsc::Sender<AgentInput>>,
+        job: impl FnOnce(Vec<CancellationToken>) -> F,
+    ) where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let id = self.next_id();
+        let after: Vec<CancellationToken> =
+            self.running.iter().map(|r| r.finished.clone()).collect();
+        let finished = CancellationToken::new();
+        let done = finished.clone();
+        let itx = self.internal_tx.clone();
+        let work = tokio::spawn(job(after));
+        tokio::spawn(async move {
+            // A panicking task still counts as returned.
+            let _ = work.await;
+            done.cancel();
+            let _ = itx.send(Internal::Finished(id));
+        });
+        self.running.push(Running {
+            id,
+            kind,
+            key,
+            cancel,
+            finished,
+            inbox,
+        });
+    }
+
+    fn spawn_probe(&mut self, utterance: u64, text: String, key: String) {
+        let cancel = self.root.child_token();
+        let probe = Probe {
+            shared: self.shared.clone(),
+            cfg: self.cfg.clone(),
+            cancel: cancel.clone(),
+            utterance,
+            text,
+            key: key.clone(),
+        };
+        self.launch(Kind::Probe, Some(key), cancel, None, move |after| {
+            probe.run(after)
+        });
+    }
+
+    fn spawn_turn(&mut self, utterance: u64, text: String, source: Source) {
+        let cancel = self.root.child_token();
+        let ui = Arc::new(AgentUi {
+            shared: self.shared.clone(),
+            cancel: cancel.clone(),
+            line: Mutex::new(None),
+        });
+        let (ctx, inbox) = agent_ctx(&self.shared, self.cfg.clone(), cancel.clone(), ui.clone());
+        let turn = Turn {
+            shared: self.shared.clone(),
+            cfg: self.cfg.clone(),
+            ctx,
+            ui,
+            utterance,
+            text,
+            gated: source == Source::Voice && self.cfg.listen_mode == ListenMode::Always,
+        };
+        self.launch(Kind::Turn, None, cancel, Some(inbox), move |after| {
+            turn.run(after)
+        });
+    }
+}
+
+// ---------------------------------------------------------------- probe
+
+/// Tries the first command span mid-sentence. Only safe steps fire then; anything else defers
+/// to the end of the turn.
+struct Probe {
+    shared: Arc<Shared>,
+    cfg: Arc<PilotConfig>,
+    cancel: CancellationToken,
+    utterance: u64,
+    text: String,
+    key: String,
+}
+
+impl Probe {
+    async fn run(self, after: Vec<CancellationToken>) {
+        if !wait_all(&after, &self.cancel).await {
+            return;
+        }
+        // At most one fire per utterance, even after waiting on an earlier probe.
+        if lock(&self.shared.fired).contains_key(&self.utterance) {
+            return;
+        }
+        let Ok(windows) = list_windows(&self.shared, &self.cancel).await else {
+            return;
+        };
+        let spec = plan::split(&[Span {
+            label: SpanLabel::Command,
+            text: self.text.clone(),
+        }])
+        .into_iter()
+        .next()
+        .expect("one command, one task");
+        let quick = if self.cfg.listen_mode == ListenMode::Always {
+            // Never act on words that may not be for us. Unsure means wait for the turn end.
+            match quick(
+                &self.shared,
+                &self.cfg,
+                &self.cancel,
+                self.utterance,
+                &self.text,
+                &windows,
+            )
+            .await
+            {
+                Ok(q) if !ignored(&q) => Some(q),
+                _ => return,
+            }
+        } else {
+            None
+        };
+        let Some(win) = target_window(&windows, &spec, quick.as_ref(), None, &self.cfg) else {
+            return;
+        };
+        let ui = Arc::new(AgentUi {
+            shared: self.shared.clone(),
+            cancel: self.cancel.clone(),
+            line: Mutex::new(None),
+        });
+        let (ctx, _inbox) = agent_ctx(&self.shared, self.cfg.clone(), self.cancel.clone(), ui);
+        let intent = Intent {
+            utterance: self.utterance,
+            text: spec.text.clone(),
+            hint: plan::hint_for(&spec.text, false),
+            dictation: None,
+            keys: shortcut_for(&spec.text).map(str::to_string),
+            phase: Phase::MidSentence,
+        };
+        let out = run_step(&ctx, &win, &intent).await;
+        if let StepOutcome::Done { action, label, .. } = &out {
+            lock(&self.shared.fired).insert(
+                self.utterance,
+                Fired {
+                    key: self.key.clone(),
+                    outcome: out.clone(),
+                },
+            );
+            self.shared.card(&win);
+            let line = self.shared.push_line(&spec.text, StepStatus::Done);
+            self.shared.set_line(
+                line,
+                StepStatus::Done,
+                Some(copy::step_text(*action, label)),
+                Some(AgentState::Done),
+            );
+            self.shared.push_outcome(&spec.text, &out);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- turn
+
+/// One request, run at the end of the turn by agent A.
+struct Turn {
+    shared: Arc<Shared>,
+    cfg: Arc<PilotConfig>,
+    ctx: AgentCtx,
+    ui: Arc<AgentUi>,
+    utterance: u64,
+    text: String,
+    /// Ask whether the words were for us (voice in Always mode).
+    gated: bool,
+}
+
+/// One item of a request, in the order said.
+enum Work {
+    Task(TaskSpec),
+    /// A voice edit of the last dictation.
+    Edit(String),
+}
+
+impl Turn {
+    fn cancel(&self) -> &CancellationToken {
+        &self.ctx.cancel
+    }
+
+    async fn run(self, after: Vec<CancellationToken>) {
+        // Single flight: whatever ran before (a probe, an earlier request) finishes first.
+        if !wait_all(&after, self.cancel()).await {
+            return;
+        }
+        // 3. Segment and plan. Skip what already fired mid-sentence.
+        let mut work = plan_work(&segment(&self.text));
+        let fired = lock(&self.shared.fired).get(&self.utterance).cloned();
+        let mut context_app = None;
+        if let Some(f) = &fired {
+            if let Some(Work::Task(t)) = work.first()
+                && command_key(&t.text) == f.key
+            {
+                work.remove(0);
+            }
+            if let StepOutcome::Done {
+                action: ActionKind::Open,
+                label,
+                ..
+            } = &f.outcome
+            {
+                context_app = Some(label.clone());
+            }
+        }
+        if work.is_empty() {
+            self.finish(None);
+            return;
+        }
+        let mut windows = match list_windows(&self.shared, self.cancel()).await {
+            Ok(w) => w,
+            Err(None) => return,
+            Err(Some(e)) => {
+                let out = StepOutcome::Failed(e.to_string());
+                self.shared.push_outcome(&self.text, &out);
+                self.finish(Some(&out));
+                return;
+            }
+        };
+        // 4. In Always mode, were these words for us? Hold, Tap and typed input skip this: the
+        // hotkey (or the keyboard) is the signal. A question still runs as a command until
+        // teach mode (Task 37).
+        let quick = if self.gated {
+            match quick(
+                &self.shared,
+                &self.cfg,
+                self.cancel(),
+                self.utterance,
+                &self.text,
+                &windows,
+            )
+            .await
+            {
+                Ok(q) if ignored(&q) => {
+                    self.ui.send(CoreMsg::Bar(rest_bar(&self.cfg)));
+                    return;
+                }
+                Ok(q) => Some(q),
+                Err(None) => return,
+                // No quick answers: the picker is down or slow, and the step will say so.
+                Err(Some(_)) => None,
+            }
+        } else {
+            None
+        };
+
+        // 5. In order, one at a time; a step that does not land ends the plan.
+        let n = work.len();
+        let mut last = None;
+        for (i, item) in work.into_iter().enumerate() {
+            if self.cancel().is_cancelled() {
+                break;
+            }
+            let spec = match item {
+                Work::Edit(text) => match self.edit(&text, i, n).await {
+                    Some(out) => {
+                        let go_on = matches!(out, StepOutcome::Done { .. });
+                        last = Some(out);
+                        if go_on {
+                            continue;
+                        }
+                        break;
+                    }
+                    // Not an edit of this buffer: a command.
+                    None => as_command(&text),
+                },
+                Work::Task(spec) => spec,
+            };
+            if i > 0 {
+                match list_windows(&self.shared, self.cancel()).await {
+                    Ok(w) => windows = w,
+                    Err(None) => break,
+                    Err(Some(_)) => {}
+                }
+            }
+            let out = self
+                .task(&spec, i, n, &windows, quick.as_ref(), &mut context_app)
+                .await;
+            let go_on = matches!(out, StepOutcome::Done { .. } | StepOutcome::WouldDo { .. });
+            last = Some(out);
+            if !go_on {
+                break;
+            }
+        }
+        self.finish(last.as_ref());
+    }
+
+    /// The bar and the card once the request is over.
+    fn finish(&self, last: Option<&StepOutcome>) {
+        if self.cancel().is_cancelled() {
+            return;
+        }
+        match last {
+            None | Some(StepOutcome::Done { .. } | StepOutcome::WouldDo { .. }) => {
+                self.shared.agent_state(AgentState::Done);
+                self.ui.send(CoreMsg::Bar(rest_bar(&self.cfg)));
+            }
+            Some(StepOutcome::Failed(text)) => {
+                self.shared.agent_state(AgentState::Failed);
+                self.ui.send(CoreMsg::Bar(bar_waiting(AGENT, text)));
+            }
+            Some(StepOutcome::Asked { .. } | StepOutcome::Cancelled) => {
+                self.shared.agent_state(AgentState::Done);
+            }
+            // The step's own text is on the bar.
+            Some(
+                StepOutcome::Waiting(_)
+                | StepOutcome::Blocked(_)
+                | StepOutcome::NeedsForeground(_)
+                | StepOutcome::Deferred,
+            ) => self.shared.agent_state(AgentState::Waiting),
+        }
+    }
+
+    async fn task(
+        &self,
+        spec: &TaskSpec,
+        i: usize,
+        n: usize,
+        windows: &[WindowInfo],
+        quick: Option<&QuickAnswers>,
+        context_app: &mut Option<String>,
+    ) -> StepOutcome {
+        let line = self.shared.push_line(&spec.text, StepStatus::Active);
+        self.ui.set_line(Some(line));
+        self.ui
+            .send(CoreMsg::Bar(bar_acting(AGENT, &spec.text, i + 1, n)));
+
+        let Some(win) = target_window(windows, spec, quick, context_app.as_deref(), &self.cfg)
+        else {
+            let out = StepOutcome::Waiting(copy::WHICH_WINDOW.to_string());
+            self.ui
+                .send(CoreMsg::Bar(bar_waiting(AGENT, copy::WHICH_WINDOW)));
+            self.shared
+                .set_line(line, StepStatus::Question, None, Some(AgentState::Waiting));
+            self.shared.push_outcome(&spec.text, &out);
+            return out;
+        };
+        self.shared.card(&win);
+        let intent = Intent {
+            utterance: self.utterance,
+            text: spec.text.clone(),
+            hint: plan::hint_for(&spec.text, spec.dictation.is_some()),
+            dictation: spec.dictation.clone(),
+            keys: shortcut_for(&spec.text).map(str::to_string),
+            phase: Phase::EndOfTurn,
+        };
+        let out = run_step(&self.ctx, &win, &intent).await;
+        // 6. A step that waited mid-sentence asks now: `run_step` at the end of the turn puts
+        // up the badges itself, so a `Deferred` here only marks the line as a question.
+        let (status, text) = match &out {
+            StepOutcome::Done { action, label, .. } => {
+                if *action == ActionKind::Open {
+                    *context_app = Some(label.clone());
+                }
+                match (&spec.dictation, *action) {
+                    (Some(words), ActionKind::Type) => self.dictated(&win, label, words).await,
+                    // The caret moved somewhere else: an edit no longer means the last words.
+                    _ => *lock(&self.shared.dictated) = None,
+                }
+                (StepStatus::Done, Some(copy::step_text(*action, label)))
+            }
+            StepOutcome::WouldDo { action, label, .. } => {
+                (StepStatus::Done, Some(copy::step_text(*action, label)))
+            }
+            StepOutcome::Deferred | StepOutcome::NeedsForeground(_) => (StepStatus::Question, None),
+            StepOutcome::Asked { .. }
+            | StepOutcome::Cancelled
+            | StepOutcome::Waiting(_)
+            | StepOutcome::Blocked(_)
+            | StepOutcome::Failed(_) => (StepStatus::Failed, None),
+        };
+        self.shared.set_line(line, status, text, None);
+        self.ui.set_line(None);
+        self.shared.push_outcome(&spec.text, &out);
+        out
+    }
+
+    /// After typing the user's words: a note under the field, and the words kept for edits.
+    async fn dictated(&self, win: &WindowInfo, label: &str, words: &str) {
+        if let Ok(snap) = snapshot(&self.shared, &self.ctx, win.win, self.utterance).await
+            && let Some(field) = find_field(&snap, label)
+        {
+            self.ui.send(CoreMsg::OverlayDraw {
+                id: self.shared.ids.next(),
+                mark: Mark::Note {
+                    anchor: field.frame,
+                    text: copy::DICTATION_NOTE.to_string(),
+                },
+                ttl_ms: Some(self.cfg.mark_ttl_ms),
+            });
+        }
+        *lock(&self.shared.dictated) = Some(Dictated {
+            win: win.clone(),
+            label: label.to_string(),
+            text: words.to_string(),
+        });
+    }
+
+    /// A voice edit of the last dictation. `None` when it is not an edit of that text, so it
+    /// runs as a command instead.
+    async fn edit(&self, text: &str, i: usize, n: usize) -> Option<StepOutcome> {
+        let op = parse_edit(text)?;
+        let last = lock(&self.shared.dictated).clone()?;
+        let after = try_apply(&last.text, &op)?;
+
+        let line = self.shared.push_line(text, StepStatus::Active);
+        self.ui.set_line(Some(line));
+        self.ui
+            .send(CoreMsg::Bar(bar_acting(AGENT, text, i + 1, n)));
+        let out = self.apply_edit(&last, &after).await;
+        let status = match out {
+            StepOutcome::Done { .. } => StepStatus::Done,
+            _ => StepStatus::Failed,
+        };
+        self.shared.set_line(line, status, None, None);
+        self.ui.set_line(None);
+        Some(out)
+    }
+
+    async fn apply_edit(&self, last: &Dictated, after: &str) -> StepOutcome {
+        tokio::select! {
+            biased;
+            () = self.cancel().cancelled() => return StepOutcome::Cancelled,
+            () = self.shared.gate.wait() => {}
+        }
+        if self.cancel().is_cancelled() {
+            return StepOutcome::Cancelled;
+        }
+        if !self.cfg.blackout_list().allows(&last.win.bundle_id) {
+            let text = copy::blackout(&last.win.app_name);
+            self.ui.send(CoreMsg::Bar(bar_waiting(AGENT, &text)));
+            return StepOutcome::Blocked(text);
+        }
+        let (back, typed) = keystrokes(&last.text, after);
+        let s = self.shared.session.as_str();
+        let d = &self.shared.driver;
+        let span = self
+            .shared
+            .tracer
+            .start(names::DRIVER_ACTION)
+            .utterance(self.utterance)
+            .agent(AGENT)
+            .attr("action", json!("type"))
+            .attr("label", json!(last.label))
+            .attr("agent", json!(AGENT))
+            .attr("deletes", json!(back));
+        // Past this point the keys are sent and allowed to finish.
+        let res: Result<(), DriverError> = async {
+            for _ in 0..back {
+                d.press_keys(s, last.win.win, DELETE_KEY).await?;
+            }
+            if !typed.is_empty() {
+                let snap = snapshot(&self.shared, &self.ctx, last.win.win, self.utterance).await?;
+                let field = find_field(&snap, &last.label)
+                    .ok_or_else(|| DriverError::NotFound(last.label.clone()))?;
+                d.type_text(s, &ElementRef::from_element(snap.info.win, field), &typed)
+                    .await?;
+            }
+            Ok(())
+        }
+        .await;
+        match res {
+            Ok(()) => {
+                span.end();
+                if let Some(d) = lock(&self.shared.dictated).as_mut() {
+                    d.text = after.to_string();
+                }
+                StepOutcome::Done {
+                    action: ActionKind::Type,
+                    label: last.label.clone(),
+                    n: 0,
+                    changed: true,
+                }
+            }
+            Err(e) => {
+                span.attr("error", json!(e.to_string())).end();
+                StepOutcome::Failed(e.to_string())
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- helpers
+
+/// Waits for every token in `after`. False when `cancel` fires first.
+async fn wait_all(after: &[CancellationToken], cancel: &CancellationToken) -> bool {
+    for f in after {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return false,
+            () = f.cancelled() => {}
+        }
+    }
+    !cancel.is_cancelled()
+}
+
+/// The windows, or `Err(None)` when cancelled.
+async fn list_windows(
+    shared: &Shared,
+    cancel: &CancellationToken,
+) -> Result<Vec<WindowInfo>, Option<DriverError>> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(None),
+        r = shared.driver.list_windows() => r.map_err(Some),
+    }
+}
+
+async fn snapshot(
+    shared: &Shared,
+    ctx: &AgentCtx,
+    win: WindowRef,
+    utterance: u64,
+) -> Result<WindowSnapshot, DriverError> {
+    let span = shared
+        .tracer
+        .start(names::DRIVER_SNAPSHOT)
+        .utterance(utterance)
+        .agent(AGENT);
+    let out = shared.driver.snapshot(&ctx.session, win).await;
+    match &out {
+        Ok(s) => span.attr("elements", json!(s.elements.len())).end(),
+        Err(e) => span.attr("error", json!(e.to_string())).end(),
+    }
+    out
+}
+
+/// The field the user's words went into: by label, the focused one first.
+fn find_field<'a>(snap: &'a WindowSnapshot, label: &str) -> Option<&'a Element> {
+    let mut same = snap.elements.iter().filter(|e| e.label == label);
+    let first = same.clone().next();
+    same.find(|e| e.focused).or(first)
+}
+
+/// The quick bundle about `text`, with the titles of the windows it may mean. `Err(None)` when
+/// cancelled. Never holds a decide open past the timeout or a stop.
+async fn quick(
+    shared: &Shared,
+    cfg: &PilotConfig,
+    cancel: &CancellationToken,
+    utterance: u64,
+    text: &str,
+    windows: &[WindowInfo],
+) -> Result<QuickAnswers, Option<DecideError>> {
+    let blackout = cfg.blackout_list();
+    let allowed: Vec<&WindowInfo> = windows
+        .iter()
+        .filter(|w| w.on_screen && blackout.allows(&w.bundle_id))
+        .collect();
+    let mut titles: Vec<String> = Vec::new();
+    for w in &allowed {
+        if !w.title.is_empty() && !titles.contains(&w.title) {
+            titles.push(w.title.clone());
+        }
+    }
+    let screen = allowed
+        .iter()
+        .find(|w| w.focused)
+        .map(|w| format!("App: {} — window \"{}\"", w.app_name, w.title))
+        .unwrap_or_default();
+    let options = BTreeMap::new();
+    let input = DecideInput {
+        transcript: text,
+        utterance,
+        window_titles: &titles,
+        options: &options,
+        screen_text: &screen,
+    };
+    let timeout = sleep(Duration::from_millis(u64::from(cfg.decide_timeout_ms)));
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(None),
+        () = timeout => Err(Some(DecideError::Timeout)),
+        r = shared.router.decide(input) => r.map(|d| d.quick).map_err(Some),
+    }
+}
+
+/// Not for the pilot: `for_me` under the bar, or chatter the model is sure of.
+fn ignored(q: &QuickAnswers) -> bool {
+    q.for_me < FOR_ME_MIN || (q.kind == SpeechKind::Chatter && q.kind_conf >= CHATTER_MIN)
+}
+
+/// Where a task runs:
+/// 1. the front window of the running app its words name (matched through `app_candidates`);
+/// 2. the front window of the app an earlier step of this request opened;
+/// 3. the window a quick `window` answer names at 0.6 or more;
+/// 4. the focused, on-screen window that is not blacked out.
+///
+/// A named app on the blackout list still wins: the step then says it does not look there.
+fn target_window(
+    windows: &[WindowInfo],
+    spec: &TaskSpec,
+    quick: Option<&QuickAnswers>,
+    context_app: Option<&str>,
+    cfg: &PilotConfig,
+) -> Option<WindowInfo> {
+    let blackout = cfg.blackout_list();
+    let allowed = |w: &&WindowInfo| w.on_screen && blackout.allows(&w.bundle_id);
+    if let Some(app) = spec
+        .app_hint
+        .as_deref()
+        .and_then(|hint| named_app(windows, hint))
+        && let Some(w) = front_window(windows, &app)
+    {
+        return Some(w.clone());
+    }
+    if let Some(w) = context_app.and_then(|app| front_window(windows, app)) {
+        return Some(w.clone());
+    }
+    if let Some((title, p)) = quick.and_then(|q| q.window.as_ref())
+        && *p >= WINDOW_MIN
+        && let Some(w) = windows.iter().filter(allowed).find(|w| w.title == *title)
+    {
+        return Some(w.clone());
+    }
+    windows.iter().filter(allowed).find(|w| w.focused).cloned()
+}
+
+/// The running app `hint` names, if any. An empty name leads the list, so an app only wins
+/// when some word of the hint matches it.
+fn named_app(windows: &[WindowInfo], hint: &str) -> Option<String> {
+    let mut apps = vec![String::new()];
+    for w in windows {
+        if !apps.contains(&w.app_name) {
+            apps.push(w.app_name.clone());
+        }
+    }
+    let (_, best) = app_candidates(&apps, hint, 1).into_iter().next()?;
+    (!best.is_empty()).then_some(best)
+}
+
+/// An app's front window: its focused one, else its first on-screen one, else any.
+fn front_window<'a>(windows: &'a [WindowInfo], app: &str) -> Option<&'a WindowInfo> {
+    let mine = || windows.iter().filter(move |w| w.app_name == app);
+    mine()
+        .find(|w| w.focused && w.on_screen)
+        .or_else(|| mine().find(|w| w.on_screen))
+        .or_else(|| mine().next())
+}
+
+/// Tasks and edits in the order said.
+fn plan_work(spans: &[Span]) -> Vec<Work> {
+    let mut work = Vec::new();
+    for run in spans.split_inclusive(|s| s.label == SpanLabel::Edit) {
+        let (tasks, edit) = match run.split_last() {
+            Some((last, rest)) if last.label == SpanLabel::Edit => (rest, Some(last)),
+            _ => (run, None),
+        };
+        work.extend(plan::split(tasks).into_iter().map(Work::Task));
+        if let Some(edit) = edit {
+            work.push(Work::Edit(edit.text.clone()));
+        }
+    }
+    work
+}
+
+/// An edit that does not apply, as a command.
+fn as_command(text: &str) -> TaskSpec {
+    plan::split(&[Span {
+        label: SpanLabel::Command,
+        text: text.to_string(),
+    }])
+    .into_iter()
+    .next()
+    .unwrap_or_else(|| TaskSpec {
+        text: text.to_string(),
+        dictation: None,
+        app_hint: None,
+    })
+}
+
+/// The first command span's text, without a dangling connector.
+fn first_command(text: &str) -> Option<String> {
+    segment(text)
+        .into_iter()
+        .find(|s| s.label == SpanLabel::Command)
+        .map(|s| {
+            plan::split(std::slice::from_ref(&s))
+                .into_iter()
+                .next()
+                .map_or(s.text, |t| t.text)
+        })
+}
+
+/// Lower case, no punctuation, single spaces.
+fn words(text: &str) -> String {
+    text.split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'')
+                .to_lowercase()
+        })
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn is_stop(text: &str) -> bool {
+    STOP_WORDS.contains(&words(text).as_str())
+}
+
+fn is_resume(text: &str) -> bool {
+    RESUME_WORDS.contains(&words(text).as_str())
+}
+
+/// Where the bar rests: listening in Always mode, a dot otherwise.
+fn rest_bar(cfg: &PilotConfig) -> BarState {
+    match cfg.listen_mode {
+        ListenMode::Always => bar_listening(""),
+        ListenMode::Hold | ListenMode::Tap => bar_idle(),
+    }
+}

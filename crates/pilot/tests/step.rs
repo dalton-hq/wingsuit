@@ -311,6 +311,7 @@ fn intent(text: &str, phase: Phase) -> Intent {
         text: text.into(),
         hint: None,
         dictation: None,
+        keys: None,
         phase,
     }
 }
@@ -1149,4 +1150,88 @@ async fn not_found_fails() {
     let out = run(&h, &intent("click reply", Phase::EndOfTurn)).await;
     assert!(matches!(out, StepOutcome::Failed(_)), "{out:?}");
     assert_eq!(clicks(&h.driver).len(), 1);
+}
+
+// ---------------------------------------------------------------- controller rulings (Task 31)
+
+fn pressed(driver: &FakeDriver) -> Vec<String> {
+    driver
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::PressKeys { keys, .. } => Some(keys),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn shortcut_presses_intent_keys() {
+    let h = harness(pick("Save draft", 0.9, "shortcut"));
+    let mut i = intent("save", Phase::EndOfTurn);
+    i.hint = Some(ActionKind::Shortcut);
+    i.keys = Some("cmd+s".into());
+    let out = run(&h, &i).await;
+    assert!(
+        matches!(
+            out,
+            StepOutcome::Done {
+                action: ActionKind::Shortcut,
+                ..
+            }
+        ),
+        "{out:?}"
+    );
+    assert_eq!(pressed(&h.driver), vec!["cmd+s".to_string()]);
+    assert!(clicks(&h.driver).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn shortcut_without_keys_fails_and_never_presses_the_label() {
+    let h = harness(pick("Save draft", 0.9, "shortcut"));
+    let out = run(&h, &intent("save", Phase::EndOfTurn)).await;
+    assert_eq!(out, StepOutcome::Failed(copy::NO_SHORTCUT.into()));
+    assert!(pressed(&h.driver).is_empty(), "never presses the label");
+    assert!(actions(&h.driver).is_empty());
+    assert!(
+        !marks(&h)
+            .iter()
+            .any(|m| matches!(m, Mark::GhostCursor { .. })),
+        "fails before anything is shown"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn shortcut_risk_floor_sees_the_keys() {
+    // "Flag" is harmless; ⌘↩ sends. The keys alone put it behind the countdown.
+    let h = harness(pick("Flag", 0.9, "shortcut"));
+    let mut i = intent("send it", Phase::EndOfTurn);
+    i.keys = Some("cmd+return".into());
+    let task = spawn(&h, mail_win(), i);
+    tokio::time::sleep(ms(180 + 2900)).await;
+    assert_eq!(confirms(&h).len(), 1, "in the countdown");
+    assert!(pressed(&h.driver).is_empty(), "nothing pressed yet");
+    let out = task.await.unwrap();
+    assert!(matches!(out, StepOutcome::Done { .. }), "{out:?}");
+    assert_eq!(pressed(&h.driver), vec!["cmd+return".to_string()]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn type_without_dictation_focuses_the_field() {
+    let h = harness(pick("Your reply", 0.9, "type"));
+    let mut i = intent("write to Dana", Phase::EndOfTurn);
+    i.hint = Some(ActionKind::Type);
+    let out = run(&h, &i).await;
+    assert!(
+        matches!(&out, StepOutcome::Done { action: ActionKind::Type, label, .. } if label == "Your reply"),
+        "{out:?}"
+    );
+    assert_eq!(clicks(&h.driver), vec![token_of("Your reply")]);
+    assert!(
+        !h.driver
+            .calls()
+            .iter()
+            .any(|c| matches!(c, DriverCall::TypeText { .. })),
+        "never types the label"
+    );
 }

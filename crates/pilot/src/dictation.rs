@@ -165,3 +165,15 @@ fn apply_unchecked(buffer: &str, op: &EditOp) -> String {
         }
     }
 }
+
+/// How to turn `before` into `after` at the end of a field: the number of backspaces back to
+/// their common prefix, then the text to type. Counts characters, not bytes.
+pub fn keystrokes(before: &str, after: &str) -> (usize, String) {
+    let common = before
+        .chars()
+        .zip(after.chars())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let back = before.chars().count() - common;
+    (back, after.chars().skip(common).collect())
+}

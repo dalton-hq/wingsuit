@@ -8,6 +8,8 @@ pub const CONFIRM_SUBTITLE: &str = "Say stop to cancel";
 pub const STUCK_SUBTITLE: &str = "Point at it, or tell me where it is.";
 pub const DICTATION_NOTE: &str = "Typed from your words, not rewritten";
 pub const STOPPED: &str = "Stopped";
+pub const NO_SHORTCUT: &str = "I don't know the shortcut for that.";
+pub const WHICH_WINDOW: &str = "Which window?";
 pub const CONSENT: &str = "Use Claude for hard steps? Text and, for deep think, screenshots of the window an agent is working in will be sent.";
 
 fn capitalize(s: &str) -> String {

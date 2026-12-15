@@ -1,0 +1,1212 @@
+//! The conversation controller: partials, turn ends, dictation, edits, stop-all and barge-in.
+//!
+//! Every test runs on paused tokio time. Ordering is asserted through the `MemorySink` record
+//! order and the fakes' recorded calls, never through wall-clock gaps: spans read the real
+//! clock, and the machine running these may be heavily loaded.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::time::Instant;
+use wingsuit_decide::{
+    Answer, DecideError, FakeDecider, Question, Router, SystemOneRequest, SystemOneResponse,
+};
+use wingsuit_hands::Driver;
+use wingsuit_hands::fake::{DriverCall, FakeDriver};
+use wingsuit_pilot::config::{ListenMode, PilotConfig};
+use wingsuit_pilot::copy;
+use wingsuit_pilot::events::PilotEvent;
+use wingsuit_pilot::pilot::{Pilot, PilotDeps, PilotHandle};
+use wingsuit_pilot::status::{AgentStatus, PilotStatus};
+use wingsuit_pilot::step::StepOutcome;
+use wingsuit_pilot::ui::UiOut;
+use wingsuit_proto::clock::now_ns;
+use wingsuit_proto::messages::{
+    AgentCard, AgentState, BarKind, BarState, CoreMsg, HotkeyAction, Mark, PanelState, StepLine,
+    StepStatus,
+};
+use wingsuit_proto::screen::{ActionKind, Element, Rect, WindowInfo, WindowRef, WindowSnapshot};
+use wingsuit_trace::{MemorySink, Span, Tracer, names};
+
+// ---------------------------------------------------------------- fixture
+
+fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+fn el(prefix: &str, idx: u32, role: &str, label: &str, frame: Rect) -> Element {
+    Element {
+        idx,
+        token: format!("{prefix}:{idx}"),
+        role: role.into(),
+        label: label.into(),
+        value: None,
+        frame,
+        enabled: true,
+        focused: false,
+        path: format!("0/{idx}"),
+    }
+}
+
+fn r(x: f64, y: f64) -> Rect {
+    Rect {
+        x,
+        y,
+        w: 80.0,
+        h: 24.0,
+    }
+}
+
+fn frame() -> Rect {
+    Rect {
+        x: 0.0,
+        y: 0.0,
+        w: 800.0,
+        h: 600.0,
+    }
+}
+
+const MAIL: WindowRef = WindowRef {
+    pid: 1,
+    window_id: 2,
+};
+const NOTES: WindowRef = WindowRef {
+    pid: 3,
+    window_id: 4,
+};
+const VAULT: WindowRef = WindowRef {
+    pid: 7,
+    window_id: 70,
+};
+
+const REPLY_AREA: Rect = Rect {
+    x: 20.0,
+    y: 200.0,
+    w: 600.0,
+    h: 200.0,
+};
+
+/// The PDF's Mail window: the focused one.
+fn mail() -> WindowSnapshot {
+    let mut area = el("s1", 3, "AXTextArea", "Your reply", REPLY_AREA);
+    area.value = Some("Hi Dana, ".into());
+    area.focused = true;
+    WindowSnapshot {
+        info: WindowInfo {
+            win: MAIL,
+            app_name: "Mail".into(),
+            bundle_id: "com.apple.mail".into(),
+            title: "Re: Thursday".into(),
+            frame: frame(),
+            on_screen: true,
+            focused: true,
+        },
+        elements: vec![
+            el("s1", 0, "AXButton", "Save draft", r(100.0, 20.0)),
+            el("s1", 1, "AXButton", "Send", r(200.0, 20.0)),
+            el("s1", 2, "AXStaticText", "Dana", r(20.0, 60.0)),
+            area,
+            el("s1", 4, "AXButton", "Reply", r(300.0, 20.0)),
+            el("s1", 5, "AXButton", "Flag", r(400.0, 20.0)),
+        ],
+        t_ns: 1,
+    }
+}
+
+/// A Notes window behind Mail.
+fn notes() -> WindowSnapshot {
+    WindowSnapshot {
+        info: WindowInfo {
+            win: NOTES,
+            app_name: "Notes".into(),
+            bundle_id: "com.apple.Notes".into(),
+            title: "Groceries".into(),
+            frame: frame(),
+            on_screen: true,
+            focused: false,
+        },
+        elements: vec![el(
+            "n1",
+            0,
+            "AXTextArea",
+            "Note body",
+            Rect {
+                x: 10.0,
+                y: 100.0,
+                w: 500.0,
+                h: 300.0,
+            },
+        )],
+        t_ns: 1,
+    }
+}
+
+/// On the blackout list.
+fn vault(focused: bool) -> WindowSnapshot {
+    WindowSnapshot {
+        info: WindowInfo {
+            win: VAULT,
+            app_name: "1Password".into(),
+            bundle_id: "com.1password.1password".into(),
+            title: "Vault".into(),
+            frame: frame(),
+            on_screen: true,
+            focused,
+        },
+        elements: vec![el("v1", 0, "AXButton", "Copy password", r(10.0, 10.0))],
+        t_ns: 1,
+    }
+}
+
+fn label_of(token: &str) -> String {
+    mail()
+        .elements
+        .into_iter()
+        .chain(notes().elements)
+        .find(|e| e.token == token)
+        .map(|e| e.label)
+        .unwrap_or_else(|| token.to_string())
+}
+
+// ---------------------------------------------------------------- scripted decider
+
+/// The fake picker. Picks follow the first rule whose words appear in what the user said;
+/// quick answers come from the fields.
+#[derive(Clone)]
+struct Brain {
+    for_me: f32,
+    kind: &'static str,
+    kind_conf: f32,
+    /// The `window` answer, when that question is asked.
+    window: Option<(&'static str, f32)>,
+    /// `(said, label, conf, action)`. `label` may list alternatives (`"A|B"`): the first one on
+    /// screen is picked.
+    rules: Vec<(&'static str, &'static str, f32, &'static str)>,
+}
+
+fn brain() -> Brain {
+    Brain {
+        for_me: 0.9,
+        kind: "command",
+        kind_conf: 0.9,
+        window: None,
+        rules: vec![
+            ("open notes", "Notes", 0.9, "open"),
+            ("click reply", "Reply", 0.9, "click"),
+            ("click flag", "Flag", 0.9, "click"),
+            ("send it", "Send", 0.9, "click"),
+            ("write to dana", "Your reply", 0.9, "type"),
+            ("dear dana", "Your reply", 0.9, "type"),
+            ("hello world", "Your reply", 0.9, "type"),
+            ("change theme", "Flag", 0.9, "click"),
+            ("which one", "Reply", 0.3, "click"),
+            ("note body", "Note body", 0.9, "click"),
+            ("write", "Note body|Your reply", 0.9, "type"),
+        ],
+    }
+}
+
+/// What the user said, from the state (`User said: "…"\nScreen:\n…`).
+fn said(state: &str) -> String {
+    let rest = state.strip_prefix("User said: \"").unwrap_or(state);
+    let end = rest.rfind("\"\nScreen:").unwrap_or(rest.len());
+    rest[..end].to_lowercase()
+}
+
+fn choice(criteria: &wingsuit_decide::wire::Criteria, best: &str, p: f32) -> Answer {
+    let rest = if criteria.len() > 1 {
+        (1.0 - p) / (criteria.len() - 1) as f32
+    } else {
+        0.0
+    };
+    Answer::Choice {
+        best: best.to_string(),
+        probs: criteria
+            .keys()
+            .map(|k| (k.clone(), if k == best { p } else { rest.min(p - 0.01) }))
+            .collect(),
+    }
+}
+
+fn respond(b: &Brain, req: &SystemOneRequest) -> Result<SystemOneResponse, DecideError> {
+    let heard = said(&req.state);
+    let rule = b.rules.iter().find(|(s, ..)| heard.contains(s));
+    let mut answers = std::collections::BTreeMap::new();
+    for (id, q) in &req.questions {
+        let a = match (id.as_str(), q) {
+            ("element", Question::Choice { criteria, .. }) => {
+                let found = rule.and_then(|(_, labels, conf, _)| {
+                    labels.split('|').find_map(|label| {
+                        criteria
+                            .iter()
+                            .find(|(_, line)| line.contains(&format!("\"{label}\"")))
+                            .map(|(k, _)| (k.clone(), *conf))
+                    })
+                });
+                let (best, conf) =
+                    found.unwrap_or_else(|| (criteria.keys().next().unwrap().clone(), 0.3));
+                choice(criteria, &best, conf)
+            }
+            ("action", Question::Choice { criteria, .. }) => {
+                choice(criteria, rule.map_or("click", |r| r.3), 0.95)
+            }
+            ("kind", Question::Choice { criteria, .. }) => choice(criteria, b.kind, b.kind_conf),
+            ("window", Question::Choice { criteria, .. }) => match b.window {
+                Some((title, p)) if criteria.get(title).is_some() => choice(criteria, title, p),
+                _ => choice(criteria, &criteria.keys().next().unwrap().clone(), 0.4),
+            },
+            (_, Question::Choice { criteria, .. }) => {
+                choice(criteria, &criteria.keys().next().unwrap().clone(), 0.9)
+            }
+            ("for_me", Question::Noul { .. }) => Answer::Noul { yes: b.for_me },
+            (_, Question::Noul { .. }) => Answer::Noul { yes: 0.1 },
+            (_, Question::Score { criteria, .. }) => Answer::Score {
+                best: 1,
+                probs: (0..criteria.len())
+                    .map(|i| if i == 1 { 0.8 } else { 0.05 })
+                    .collect(),
+            },
+        };
+        answers.insert(id.clone(), a);
+    }
+    Ok(SystemOneResponse {
+        answers,
+        server_ms: None,
+    })
+}
+
+// ---------------------------------------------------------------- harness
+
+/// Keeps every message, with how many driver calls and decide requests had happened when it
+/// was sent.
+struct ProbeUi {
+    driver: Arc<FakeDriver>,
+    decider: Arc<FakeDecider>,
+    log: Mutex<Vec<(CoreMsg, usize, usize)>>,
+}
+
+impl UiOut for ProbeUi {
+    fn send(&self, msg: CoreMsg) {
+        let calls = self.driver.calls().len();
+        let asked = self.decider.requests().len();
+        self.log.lock().unwrap().push((msg, calls, asked));
+    }
+}
+
+struct H {
+    driver: Arc<FakeDriver>,
+    decider: Arc<FakeDecider>,
+    ui: Arc<ProbeUi>,
+    sink: Arc<MemorySink>,
+    pilot: PilotHandle,
+}
+
+fn harness_full(b: Brain, cfg: PilotConfig, delay: Duration, windows: Vec<WindowSnapshot>) -> H {
+    let driver = Arc::new(FakeDriver::default());
+    for w in windows {
+        driver.add_window(w);
+    }
+    driver.set_apps(vec!["Mail".into(), "Notes".into(), "Safari".into()]);
+    let decider = Arc::new(FakeDecider::new(move |req| respond(&b, req)).with_delay(delay));
+    let sink = Arc::new(MemorySink::new());
+    let tracer = Tracer::new("test", sink.clone());
+    let router = Arc::new(Router::new(
+        decider.clone(),
+        decider.clone(),
+        tracer.clone(),
+    ));
+    let ui = Arc::new(ProbeUi {
+        driver: driver.clone(),
+        decider: decider.clone(),
+        log: Mutex::new(Vec::new()),
+    });
+    let pilot = Pilot::spawn(PilotDeps {
+        driver: driver.clone() as Arc<dyn Driver>,
+        router,
+        ui: ui.clone() as Arc<dyn UiOut>,
+        tracer,
+        cfg: Arc::new(cfg),
+        llm: None,
+    });
+    H {
+        driver,
+        decider,
+        ui,
+        sink,
+        pilot,
+    }
+}
+
+fn harness_with(b: Brain, cfg: PilotConfig) -> H {
+    harness_full(b, cfg, Duration::ZERO, vec![mail(), notes(), vault(false)])
+}
+
+fn harness() -> H {
+    harness_with(brain(), PilotConfig::default())
+}
+
+fn always() -> PilotConfig {
+    PilotConfig {
+        listen_mode: ListenMode::Always,
+        ..PilotConfig::default()
+    }
+}
+
+async fn send(h: &H, ev: PilotEvent) {
+    h.pilot.tx.send(ev).await.unwrap();
+}
+
+async fn partial(h: &H, utterance: u64, text: &str) {
+    send(
+        h,
+        PilotEvent::Partial {
+            utterance,
+            text: text.into(),
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    // Let the controller take it before the next event.
+    tokio::task::yield_now().await;
+}
+
+async fn fin(h: &H, utterance: u64, text: &str) {
+    send(
+        h,
+        PilotEvent::Final {
+            utterance,
+            text: text.into(),
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+}
+
+async fn turn_end(h: &H) -> u64 {
+    let t_ns = now_ns();
+    send(
+        h,
+        PilotEvent::TurnEnd {
+            t_ns,
+            forced: false,
+        },
+    )
+    .await;
+    t_ns
+}
+
+async fn typed(h: &H, text: &str) {
+    send(
+        h,
+        PilotEvent::Typed {
+            text: text.into(),
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+}
+
+/// Says `text` as one utterance: a partial, its final, then the turn end.
+async fn say(h: &H, utterance: u64, text: &str) {
+    partial(h, utterance, text).await;
+    fin(h, utterance, text).await;
+    turn_end(h).await;
+}
+
+async fn idle(h: &H) {
+    assert!(
+        h.pilot.idle(Duration::from_secs(60)).await,
+        "the pilot never went idle"
+    );
+}
+
+/// Polls (in paused time) until `cond` holds.
+async fn until(cond: impl Fn() -> bool) {
+    for _ in 0..20_000 {
+        if cond() {
+            return;
+        }
+        tokio::time::sleep(ms(1)).await;
+    }
+    panic!("condition never held");
+}
+
+fn status(h: &H) -> PilotStatus {
+    h.pilot.status.borrow().clone()
+}
+
+fn msgs(h: &H) -> Vec<CoreMsg> {
+    h.ui.log
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(m, ..)| m.clone())
+        .collect()
+}
+
+fn bars(h: &H) -> Vec<BarState> {
+    msgs(h)
+        .into_iter()
+        .filter_map(|m| match m {
+            CoreMsg::Bar(b) => Some(b),
+            _ => None,
+        })
+        .collect()
+}
+
+fn marks(h: &H) -> Vec<Mark> {
+    msgs(h)
+        .into_iter()
+        .filter_map(|m| match m {
+            CoreMsg::OverlayDraw { mark, .. } => Some(mark),
+            _ => None,
+        })
+        .collect()
+}
+
+fn confirms(h: &H) -> usize {
+    marks(h)
+        .iter()
+        .filter(|m| matches!(m, Mark::Confirm { .. }))
+        .count()
+}
+
+fn spans(h: &H, name: &str) -> Vec<Span> {
+    h.sink
+        .spans()
+        .into_iter()
+        .filter(|s| s.name == name)
+        .collect()
+}
+
+fn span_index(h: &H, name: &str) -> usize {
+    h.sink
+        .spans()
+        .iter()
+        .position(|s| s.name == name)
+        .unwrap_or_else(|| panic!("no {name} span"))
+}
+
+fn opens(h: &H) -> Vec<String> {
+    h.driver
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::OpenApp { app, .. } => Some(app),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Clicked element labels, in order.
+fn clicks(h: &H) -> Vec<String> {
+    h.driver
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::Click { target, .. } => Some(label_of(&target.token)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `(element label, text)` for every `type_text`.
+fn typed_texts(h: &H) -> Vec<(String, String)> {
+    h.driver
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::TypeText { target, text, .. } => Some((label_of(&target.token), text)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn pressed(h: &H) -> Vec<String> {
+    h.driver
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::PressKeys { keys, .. } => Some(keys),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Transcripts of the pick bundles asked (the ones with an `element` question).
+fn picks_asked(h: &H) -> Vec<String> {
+    h.decider
+        .requests()
+        .into_iter()
+        .filter(|r| r.questions.contains_key("element"))
+        .map(|r| said(&r.state))
+        .collect()
+}
+
+fn line(text: &str, status: StepStatus) -> StepLine {
+    StepLine {
+        text: text.into(),
+        status,
+    }
+}
+
+// ---------------------------------------------------------------- turn end
+
+#[tokio::test(start_paused = true)]
+async fn ack_shown_at_turn_end_before_decide() {
+    let h = harness();
+    partial(&h, 1, "click reply").await;
+    turn_end(&h).await;
+    idle(&h).await;
+
+    assert_eq!(clicks(&h), vec!["Reply"]);
+    let ack = &spans(&h, names::ACK_SHOWN)[0];
+    assert_eq!(ack.utterance, Some(1));
+    assert!(span_index(&h, names::ACK_SHOWN) < span_index(&h, names::DECIDE));
+
+    // The Thinking bar went out before any driver call or decide request.
+    let log = h.ui.log.lock().unwrap().clone();
+    let (bar, calls, asked) = log
+        .iter()
+        .find_map(|(m, c, a)| match m {
+            CoreMsg::Bar(b) if b.kind == BarKind::Thinking => Some((b.clone(), *c, *a)),
+            _ => None,
+        })
+        .expect("a Thinking bar");
+    assert_eq!(bar.text, copy::thinking("click reply"));
+    assert_eq!((calls, asked), (0, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn turn_end_waits_for_the_final() {
+    let h = harness();
+    partial(&h, 1, "click").await;
+    turn_end(&h).await;
+    tokio::time::sleep(ms(100)).await;
+    fin(&h, 1, "click flag").await;
+    idle(&h).await;
+    assert_eq!(clicks(&h), vec!["Flag"], "the final, not the partial");
+    assert_eq!(picks_asked(&h), vec!["click flag"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn turn_end_uses_latest_partial_after_300ms() {
+    let h = harness();
+    partial(&h, 1, "click reply").await;
+    let start = Instant::now();
+    turn_end(&h).await;
+    until(|| !h.decider.requests().is_empty()).await;
+    assert!(start.elapsed() >= ms(300), "{:?}", start.elapsed());
+    idle(&h).await;
+    assert_eq!(clicks(&h), vec!["Reply"]);
+}
+
+// ---------------------------------------------------------------- mid-sentence
+
+#[tokio::test(start_paused = true)]
+async fn retracted_partial_does_not_fire() {
+    let h = harness();
+    partial(&h, 1, "open notes").await;
+    partial(&h, 1, "open nothing yet").await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    idle(&h).await;
+    assert!(opens(&h).is_empty());
+    assert!(h.decider.requests().is_empty(), "nothing was stable");
+
+    // A probe already under way is cancelled by the partial that retracts it.
+    let h = harness_full(
+        brain(),
+        PilotConfig::default(),
+        ms(500),
+        vec![mail(), notes()],
+    );
+    partial(&h, 1, "open notes").await;
+    partial(&h, 1, "open notes").await;
+    until(|| !h.decider.requests().is_empty()).await;
+    partial(&h, 1, "open nothing yet").await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    idle(&h).await;
+    assert!(opens(&h).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn safe_step_fires_once_per_utterance() {
+    let h = harness();
+    partial(&h, 1, "open notes").await;
+    partial(&h, 1, "open notes").await;
+    until(|| opens(&h) == vec!["Notes"]).await;
+    partial(&h, 1, "open notes and").await;
+    turn_end(&h).await;
+    idle(&h).await;
+    assert_eq!(opens(&h), vec!["Notes"], "exactly one OpenApp");
+    let st = status(&h);
+    assert!(
+        st.outcomes.iter().any(|(text, out)| text == "open notes"
+            && matches!(out, StepOutcome::Done { action: ActionKind::Open, label, .. } if label == "Notes")),
+        "{:?}",
+        st.outcomes
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn mid_sentence_state_change_waits_for_turn_end() {
+    let h = harness();
+    partial(&h, 1, "click reply").await;
+    partial(&h, 1, "click reply").await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(clicks(&h).is_empty(), "a click is a state change: it waits");
+    turn_end(&h).await;
+    idle(&h).await;
+    assert_eq!(clicks(&h), vec!["Reply"]);
+}
+
+// ---------------------------------------------------------------- dictation and edits
+
+#[tokio::test(start_paused = true)]
+async fn dictation_typed_verbatim() {
+    let h = harness();
+    say(&h, 1, "write to Dana that I'm late").await;
+    idle(&h).await;
+    assert_eq!(
+        typed_texts(&h),
+        vec![("Your reply".to_string(), "I'm late".to_string())]
+    );
+    // The note under the field says these were the user's own words.
+    let note = marks(&h)
+        .into_iter()
+        .find(|m| matches!(m, Mark::Note { .. }))
+        .expect("a dictation note");
+    assert_eq!(
+        note,
+        Mark::Note {
+            anchor: REPLY_AREA,
+            text: copy::DICTATION_NOTE.into(),
+        }
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn edit_applies_to_last_dictation() {
+    let h = harness();
+    say(&h, 1, "Dear Dana,").await;
+    idle(&h).await;
+    assert_eq!(
+        typed_texts(&h),
+        vec![("Your reply".to_string(), "Dear Dana,".to_string())]
+    );
+    say(&h, 2, "make that a colon").await;
+    idle(&h).await;
+    assert_eq!(pressed(&h), vec!["delete"], "one delete");
+    assert_eq!(
+        typed_texts(&h),
+        vec![
+            ("Your reply".to_string(), "Dear Dana,".to_string()),
+            ("Your reply".to_string(), ":".to_string()),
+        ]
+    );
+    assert_eq!(picks_asked(&h), vec!["dear dana,"], "an edit asks no model");
+}
+
+#[tokio::test(start_paused = true)]
+async fn change_x_to_y_without_match_runs_as_command() {
+    let h = harness();
+    say(&h, 1, "hello world").await;
+    idle(&h).await;
+    say(&h, 2, "change theme to dark").await;
+    idle(&h).await;
+    assert!(pressed(&h).is_empty(), "no backspaces: not an edit");
+    assert_eq!(
+        typed_texts(&h),
+        vec![("Your reply".to_string(), "hello world".to_string())]
+    );
+    assert_eq!(clicks(&h), vec!["Flag"], "it ran as a command");
+    assert!(picks_asked(&h).contains(&"change theme to dark".to_string()));
+}
+
+// ---------------------------------------------------------------- stop
+
+#[tokio::test(start_paused = true)]
+async fn esc_esc_stops_all_within_100ms() {
+    let h = harness();
+    typed(&h, "send it").await;
+    until(|| confirms(&h) == 1).await;
+
+    let start = Instant::now();
+    let t_ns = now_ns();
+    send(
+        &h,
+        PilotEvent::Hotkey {
+            action: HotkeyAction::EscEsc,
+            t_ns,
+        },
+    )
+    .await;
+    until(|| !spans(&h, names::STOP_ALL_DONE).is_empty()).await;
+    assert!(
+        start.elapsed() < ms(100),
+        "stopped after {:?}",
+        start.elapsed()
+    );
+
+    let requested = &spans(&h, names::STOP_ALL_REQUESTED)[0];
+    assert_eq!(requested.start_ns, t_ns, "traced at the event's t_ns");
+    assert!(span_index(&h, names::STOP_ALL_REQUESTED) < span_index(&h, names::STOP_ALL_DONE));
+
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    idle(&h).await;
+    assert!(clicks(&h).is_empty(), "the send never landed");
+    assert!(msgs(&h).contains(&CoreMsg::OverlayClear { id: None }));
+    let last = bars(&h).last().cloned().unwrap();
+    assert_eq!(
+        (last.kind, last.text.as_str()),
+        (BarKind::Idle, copy::STOPPED)
+    );
+    assert!(
+        status(&h)
+            .outcomes
+            .iter()
+            .any(|(t, o)| t == "send it" && *o == StepOutcome::Cancelled)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_utterance_stops() {
+    let h = harness();
+    typed(&h, "send it").await;
+    until(|| confirms(&h) == 1).await;
+    partial(&h, 7, "stop").await;
+    let t_ns = turn_end(&h).await;
+    until(|| !spans(&h, names::STOP_ALL_DONE).is_empty()).await;
+    assert_eq!(spans(&h, names::STOP_ALL_REQUESTED)[0].start_ns, t_ns);
+
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    idle(&h).await;
+    assert!(clicks(&h).is_empty());
+    assert!(
+        !picks_asked(&h).contains(&"stop".to_string()),
+        "stop is never a command"
+    );
+    let last = bars(&h).last().cloned().unwrap();
+    assert_eq!(last.text, copy::STOPPED);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_button_stops_all() {
+    let h = harness();
+    typed(&h, "send it").await;
+    until(|| confirms(&h) == 1).await;
+    send(
+        &h,
+        PilotEvent::Stop {
+            agent: None,
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    idle(&h).await;
+    assert!(clicks(&h).is_empty());
+    assert_eq!(spans(&h, names::STOP_ALL_DONE).len(), 1);
+}
+
+// ---------------------------------------------------------------- for me?
+
+#[tokio::test(start_paused = true)]
+async fn not_for_me_ignored_in_always_mode() {
+    let quiet = Brain {
+        for_me: 0.1,
+        ..brain()
+    };
+    let h = harness_with(quiet.clone(), always());
+    // Not even a mid-sentence probe acts on it.
+    partial(&h, 1, "open notes").await;
+    partial(&h, 1, "open notes").await;
+    tokio::time::sleep(ms(500)).await;
+    turn_end(&h).await;
+    idle(&h).await;
+    say(&h, 2, "click reply").await;
+    idle(&h).await;
+    assert!(opens(&h).is_empty());
+    assert!(clicks(&h).is_empty());
+    assert!(picks_asked(&h).is_empty(), "never picked");
+    assert_eq!(bars(&h).last().unwrap().kind, BarKind::Listening);
+
+    // Chatter, however sure the model is that it was meant for us.
+    let chatter = Brain {
+        kind: "chatter",
+        kind_conf: 0.8,
+        ..brain()
+    };
+    let h = harness_with(chatter, always());
+    say(&h, 1, "click reply").await;
+    idle(&h).await;
+    assert!(clicks(&h).is_empty());
+
+    // The bar is low on purpose: Kev's for_me sits at 0.43–0.70 whatever is said.
+    let unsure = Brain {
+        for_me: 0.45,
+        ..brain()
+    };
+    let h = harness_with(unsure, always());
+    say(&h, 1, "click reply").await;
+    idle(&h).await;
+    assert_eq!(clicks(&h), vec!["Reply"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn hold_and_tap_modes_skip_for_me() {
+    let quiet = Brain {
+        for_me: 0.1,
+        kind: "chatter",
+        kind_conf: 0.9,
+        ..brain()
+    };
+    for mode in [ListenMode::Hold, ListenMode::Tap] {
+        let h = harness_with(
+            quiet.clone(),
+            PilotConfig {
+                listen_mode: mode,
+                ..PilotConfig::default()
+            },
+        );
+        say(&h, 1, "click reply").await;
+        idle(&h).await;
+        assert_eq!(clicks(&h), vec!["Reply"], "{mode:?}");
+    }
+    // Typed input skips it too, in any mode.
+    let h = harness_with(quiet, always());
+    typed(&h, "click reply").await;
+    idle(&h).await;
+    assert_eq!(clicks(&h), vec!["Reply"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn config_event_changes_the_mode() {
+    let quiet = Brain {
+        for_me: 0.1,
+        ..brain()
+    };
+    let h = harness_with(quiet, PilotConfig::default());
+    send(&h, PilotEvent::Config(Arc::new(always()))).await;
+    say(&h, 1, "click reply").await;
+    idle(&h).await;
+    assert!(clicks(&h).is_empty(), "Always mode now gates on for_me");
+}
+
+// ---------------------------------------------------------------- plans and windows
+
+#[tokio::test(start_paused = true)]
+async fn then_steps_run_in_order() {
+    let h = harness();
+    typed(&h, "click reply then click flag").await;
+    idle(&h).await;
+    assert_eq!(clicks(&h), vec!["Reply", "Flag"]);
+    let labels: Vec<String> = spans(&h, names::DRIVER_ACTION)
+        .into_iter()
+        .map(|s| s.attrs["label"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(labels, vec!["Reply", "Flag"]);
+    let acting: Vec<(String, Option<String>)> = bars(&h)
+        .into_iter()
+        .filter(|b| b.kind == BarKind::Acting)
+        .map(|b| (b.text, b.detail))
+        .collect();
+    assert_eq!(
+        acting,
+        vec![
+            ("click reply".to_string(), Some("1 / 2".to_string())),
+            ("click flag".to_string(), Some("2 / 2".to_string())),
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_step_ends_the_plan() {
+    let h = harness();
+    h.driver.fail_on(
+        "click",
+        wingsuit_hands::DriverError::NotFound("gone".into()),
+    );
+    typed(&h, "click reply then click flag").await;
+    idle(&h).await;
+    assert_eq!(clicks(&h), vec!["Reply"], "never went on to Flag");
+    let st = status(&h);
+    assert_eq!(st.outcomes.len(), 1);
+    assert!(matches!(st.outcomes[0].1, StepOutcome::Failed(_)));
+    assert_eq!(st.agents[0].steps[0].status, StepStatus::Failed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn step_after_open_works_in_the_opened_app() {
+    let h = harness();
+    typed(&h, "open notes then write that hello").await;
+    idle(&h).await;
+    assert_eq!(opens(&h), vec!["Notes"]);
+    assert_eq!(
+        typed_texts(&h),
+        vec![("Note body".to_string(), "hello".to_string())]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn named_app_targets_its_window() {
+    let h = harness();
+    typed(&h, "click note body in Notes").await;
+    idle(&h).await;
+    assert_eq!(clicks(&h), vec!["Note body"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn quick_window_answer_picks_the_window() {
+    let b = Brain {
+        window: Some(("Groceries", 0.8)),
+        ..brain()
+    };
+    let h = harness_with(b, always());
+    say(&h, 1, "write that hello").await;
+    idle(&h).await;
+    assert_eq!(
+        typed_texts(&h),
+        vec![("Note body".to_string(), "hello".to_string())]
+    );
+    // The blacked-out window's title was never sent anywhere.
+    for r in h.decider.requests() {
+        if let Some(Question::Choice { criteria, .. }) = r.questions.get("window") {
+            assert!(criteria.get("Vault").is_none());
+        }
+        assert!(!r.state.contains("Vault"));
+    }
+
+    // Below 0.6 the focused window stands.
+    let b = Brain {
+        window: Some(("Groceries", 0.5)),
+        ..brain()
+    };
+    let h = harness_with(b, always());
+    say(&h, 1, "write that hello").await;
+    idle(&h).await;
+    assert_eq!(
+        typed_texts(&h),
+        vec![("Your reply".to_string(), "hello".to_string())]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn which_window_when_none_fits() {
+    let h = harness_full(
+        brain(),
+        PilotConfig::default(),
+        Duration::ZERO,
+        vec![vault(true)],
+    );
+    typed(&h, "click reply").await;
+    idle(&h).await;
+    assert!(h.decider.requests().is_empty());
+    assert!(
+        !h.driver
+            .calls()
+            .iter()
+            .any(|c| matches!(c, DriverCall::Snapshot { .. })),
+        "the blacked-out window is never looked at"
+    );
+    let st = status(&h);
+    assert_eq!(
+        st.outcomes,
+        vec![(
+            "click reply".to_string(),
+            StepOutcome::Waiting(copy::WHICH_WINDOW.into())
+        )]
+    );
+    let last = bars(&h).last().cloned().unwrap();
+    assert_eq!(
+        (last.kind, last.text.as_str()),
+        (BarKind::Waiting, copy::WHICH_WINDOW)
+    );
+}
+
+// ---------------------------------------------------------------- barge-in and answers
+
+#[tokio::test(start_paused = true)]
+async fn barge_in_pauses_then_keep_going_resumes() {
+    let h = harness();
+    typed(&h, "click reply then click flag").await;
+    until(|| {
+        marks(&h)
+            .iter()
+            .any(|m| matches!(m, Mark::GhostCursor { .. }))
+    })
+    .await;
+    send(&h, PilotEvent::BargeIn { t_ns: now_ns() }).await;
+    // The step under way finishes; the next one waits at the gate.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(clicks(&h), vec!["Reply"]);
+    assert_eq!(picks_asked(&h), vec!["click reply"]);
+
+    say(&h, 2, "keep going").await;
+    idle(&h).await;
+    assert_eq!(clicks(&h), vec!["Reply", "Flag"]);
+    assert!(
+        !picks_asked(&h).contains(&"keep going".to_string()),
+        "a resume word is not a request"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn barge_in_then_stop_word_cancels() {
+    let h = harness();
+    typed(&h, "click reply then click flag").await;
+    until(|| {
+        marks(&h)
+            .iter()
+            .any(|m| matches!(m, Mark::GhostCursor { .. }))
+    })
+    .await;
+    send(&h, PilotEvent::BargeIn { t_ns: now_ns() }).await;
+    // The step under way lands; the next one waits at the gate.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(clicks(&h), vec!["Reply"]);
+    say(&h, 2, "wait").await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    idle(&h).await;
+    assert_eq!(clicks(&h), vec!["Reply"], "the second step never ran");
+    assert_eq!(spans(&h, names::STOP_ALL_DONE).len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn barge_in_then_new_request_runs_after() {
+    let h = harness();
+    typed(&h, "click reply then click flag").await;
+    until(|| {
+        marks(&h)
+            .iter()
+            .any(|m| matches!(m, Mark::GhostCursor { .. }))
+    })
+    .await;
+    send(&h, PilotEvent::BargeIn { t_ns: now_ns() }).await;
+    say(&h, 2, "open notes").await;
+    idle(&h).await;
+    assert_eq!(clicks(&h), vec!["Reply", "Flag"], "the agents resumed");
+    assert_eq!(opens(&h), vec!["Notes"], "and the new request ran");
+}
+
+#[tokio::test(start_paused = true)]
+async fn answer_reaches_the_asking_agent() {
+    let h = harness();
+    typed(&h, "click which one").await;
+    until(|| marks(&h).iter().any(|m| matches!(m, Mark::Badges { .. }))).await;
+    let st = status(&h);
+    assert_eq!(st.agents[0].steps[0].status, StepStatus::Question);
+    send(
+        &h,
+        PilotEvent::Answer {
+            agent: "A".into(),
+            question: 1,
+            choice: 2,
+        },
+    )
+    .await;
+    idle(&h).await;
+    assert_eq!(clicks(&h).len(), 1);
+}
+
+// ---------------------------------------------------------------- typed, panel, shutdown
+
+#[tokio::test(start_paused = true)]
+async fn typed_text_runs_same_pipeline() {
+    let h = harness();
+    let start = Instant::now();
+    typed(&h, "click reply").await;
+    idle(&h).await;
+    assert!(
+        start.elapsed() < ms(300),
+        "no wait for a final: {:?}",
+        start.elapsed()
+    );
+    assert_eq!(clicks(&h), vec!["Reply"]);
+    assert!(span_index(&h, names::ACK_SHOWN) < span_index(&h, names::DECIDE));
+    let thinking = bars(&h)
+        .into_iter()
+        .find(|b| b.kind == BarKind::Thinking)
+        .unwrap();
+    assert_eq!(thinking.text, copy::thinking("click reply"));
+    let st = status(&h);
+    assert_eq!(st.you_said, "click reply");
+    assert!(matches!(
+        &st.outcomes[..],
+        [(t, StepOutcome::Done { action: ActionKind::Click, .. })] if t == "click reply"
+    ));
+    assert!(!st.busy);
+}
+
+#[tokio::test(start_paused = true)]
+async fn panel_shows_you_said_and_steps() {
+    let h = harness();
+    let text = "click reply then send it";
+    typed(&h, text).await;
+    until(|| confirms(&h) == 1).await;
+    let st = status(&h);
+    assert!(st.busy);
+    assert_eq!(st.you_said, text);
+    assert_eq!(st.agents.len(), 1);
+    assert_eq!(st.agents[0].state, AgentState::Confirm);
+    assert_eq!(
+        st.agents[0].steps,
+        vec![
+            line("Clicking Reply", StepStatus::Done),
+            line("send it", StepStatus::Countdown),
+        ]
+    );
+
+    idle(&h).await;
+    let st = status(&h);
+    let steps = vec![
+        line("Clicking Reply", StepStatus::Done),
+        line("Clicking Send", StepStatus::Done),
+    ];
+    assert_eq!(
+        st.agents,
+        vec![AgentStatus {
+            name: "A".into(),
+            app: "Mail".into(),
+            win: Some(MAIL),
+            state: AgentState::Done,
+            title: "Re: Thursday".into(),
+            steps: steps.clone(),
+        }]
+    );
+    assert_eq!(
+        st.to_panel("footer"),
+        PanelState {
+            you_said: text.into(),
+            agents: vec![AgentCard {
+                agent: "A".into(),
+                app: "Mail".into(),
+                win: Some(MAIL),
+                title: "Re: Thursday".into(),
+                state: AgentState::Done,
+                steps,
+                question: None,
+            }],
+            footer: "footer".into(),
+        }
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_ends_the_loop() {
+    let h = harness();
+    typed(&h, "send it").await;
+    until(|| confirms(&h) == 1).await;
+    send(&h, PilotEvent::Shutdown).await;
+    tokio::time::timeout(Duration::from_secs(1), h.pilot.join)
+        .await
+        .expect("the loop ended")
+        .unwrap();
+    assert!(
+        !h.driver
+            .calls()
+            .iter()
+            .any(|c| matches!(c, DriverCall::Click { .. })),
+        "shutdown cancels what was running"
+    );
+}

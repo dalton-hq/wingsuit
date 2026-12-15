@@ -44,6 +44,8 @@ pub struct Intent {
     pub hint: Option<ActionKind>,
     /// Words to type exactly as said.
     pub dictation: Option<String>,
+    /// The chord a `Shortcut` presses (`plan::shortcut_for`).
+    pub keys: Option<String>,
     pub phase: Phase,
 }
 
@@ -195,8 +197,11 @@ async fn step(
             return StepOutcome::Failed("the answer matches no candidate".into());
         };
 
-        // 6. Commit rules.
-        let keys = (action == ActionKind::Shortcut).then_some(target.label.as_str());
+        // 6. Commit rules. A shortcut's keys come from the words, never the element's label, and
+        // the risk floor sees them.
+        let keys = (action == ActionKind::Shortcut)
+            .then_some(intent.keys.as_deref())
+            .flatten();
         let class = commit::classify(
             action,
             &target.role,
@@ -218,6 +223,9 @@ async fn step(
         }
         if matches!(action, ActionKind::Drag | ActionKind::Focus) {
             return StepOutcome::Failed(format!("{} is not supported", action_verb(action)));
+        }
+        if action == ActionKind::Shortcut && keys.is_none() {
+            return StepOutcome::Failed(copy::NO_SHORTCUT.to_string());
         }
 
         // 7. Dry run.
@@ -776,12 +784,16 @@ async fn act(
     let d = &ctx.driver;
     let res = match (action, &target.element) {
         (ActionKind::Open, _) => d.open_app(s, &target.label).await.map(|_| None),
-        (ActionKind::Shortcut, _) => d.press_keys(s, win.win, &target.label).await.map(Some),
+        (ActionKind::Shortcut, _) => match intent.keys.as_deref() {
+            Some(keys) => d.press_keys(s, win.win, keys).await.map(Some),
+            None => Err(DriverError::NotFound(copy::NO_SHORTCUT.to_string())),
+        },
         (ActionKind::Click | ActionKind::Select, Some(el)) => d.click(s, el).await.map(Some),
-        (ActionKind::Type, Some(el)) => {
-            let text = intent.dictation.as_deref().unwrap_or(&target.label);
-            d.type_text(s, el, text).await.map(Some)
-        }
+        // With no words to type, typing means "put the caret there": the user dictates next.
+        (ActionKind::Type, Some(el)) => match intent.dictation.as_deref() {
+            Some(text) => d.type_text(s, el, text).await.map(Some),
+            None => d.click(s, el).await.map(Some),
+        },
         (ActionKind::Scroll, Some(el)) => d.scroll(s, el, SCROLL_LINES).await.map(Some),
         _ => Err(DriverError::NotFound(format!(
             "no {} target",
