@@ -203,7 +203,9 @@ timed out. `cleanup` deletes what the task made outside `~/WingsuitTests/` throu
 `sh "$WS_EVALS/commands/state.sh" cleanup notes|calendar|mail "<exact name>"…`, with exactly the names in the
 task's `creates`, under the rules in [Teardown](#teardown-fail-closed). Notes tasks run `state.sh setup notes-folder`
 first and ask for the note in the `Wingsuit Tests` folder. Numbers tasks run `state.sh setup numbers-before` first and
-`state.sh restore numbers` in `cleanup`, so only the task's own `Q4` import is closed. Setups remove leftovers with
+`state.sh restore numbers` in `cleanup`. The agent opens `Q4.csv` itself, so no id is recorded: cleanup closes the
+one never-saved `Q4` that was not open at setup and still starts with the fixture's header row, and closes nothing if
+there is none or more than one. Setups remove leftovers with
 `sh "$WS_EVALS/commands/state.sh" clear <path>…`, which refuses anything not strictly under `~/WingsuitTests/`.
 
 The runner exports three variables to every `setup`, `check`, `cleanup` and row `shell`, and substitutes the first in `instruction`:

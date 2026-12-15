@@ -1722,7 +1722,13 @@ fn numbers_restore_closes_only_the_recorded_import() {
         close.contains("record_get numbers-ours"),
         "numbers_close_new_q4() must close by the recorded import id"
     );
-    for banned in ["record_get numbers-before", "does not contain i"] {
+    // A task's agent opens Q4.csv itself, so no id was recorded: restore then adopts the one
+    // new never-saved Q4 holding the fixture header (numbers_find_ours, one try), or nothing.
+    assert!(
+        close.contains("numbers_find_ours 1"),
+        "with no recorded id, numbers_close_new_q4() adopts the task's import through numbers_find_ours (one try)"
+    );
+    for banned in ["does not contain i"] {
         assert!(
             !close.contains(banned),
             "numbers_close_new_q4() must not pick documents by exclusion (`{banned}`)"

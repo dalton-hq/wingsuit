@@ -475,15 +475,18 @@ end tell
 AS
 }
 
-# Wait for the Q4 import that setup opened: the one never-saved Q4 whose id is not in the
-# numbers-before record and whose first table starts with Q4.csv's header row (so an unsaved Q4
-# of yours that Numbers reopens late is never taken for the import). Prints its id.
+# numbers_find_ours [tries]: wait for the Q4 import (setup's, or a task agent's): the one
+# never-saved Q4 whose id is not in the numbers-before record and whose first table starts with
+# Q4.csv's header row (so an unsaved Q4 of yours that Numbers reopens late is never taken for the
+# import). Polls every 0.5 s, 40 tries by default. Prints its id; fails on none or more than one.
 numbers_find_ours() {
   keep="$(record_get numbers-before)" || return 1
-  osascript - "$keep" <<'AS'
+  tries="${1:-40}"
+  case "$tries" in ''|*[!0-9]*) return 1 ;; esac
+  osascript - "$keep" "$tries" <<'AS'
 on run argv
   set keep to paragraphs of (item 1 of argv)
-  repeat 40 times
+  repeat ((item 2 of argv) as integer) times
     if application "Numbers" is running then
       tell application "Numbers"
         set found to {}
@@ -557,16 +560,22 @@ end run
 AS
 }
 
-# GUARDED. Close, without saving, the one Numbers document this run opened: the id setup recorded
-# in numbers-ours, and only while it is still a never-saved document named exactly Q4. Nothing is
-# picked by exclusion: Numbers can reopen your own unsaved Q4 at launch, so "every Q4 missing from
-# the before list" could be yours. A missing, empty or multi-line record closes nothing.
+# GUARDED. Close, without saving, the one Numbers document this run opened, and only while it is
+# still a never-saved document named exactly Q4:
+# - a commands row: the id setup recorded in numbers-ours;
+# - a task, whose agent opened Q4.csv itself so no id was recorded: the one new never-saved Q4
+#   holding Q4.csv's header row (numbers_find_ours, one try; none or several close nothing).
+# Nothing is picked by exclusion alone: Numbers can reopen your own unsaved Q4 at launch, so
+# "every Q4 missing from the before list" could be yours. A multi-line id closes nothing.
 numbers_close_new_q4() {
   ours="$(record_get numbers-ours)" || ours=""
+  if [ -z "$ours" ]; then
+    ours="$(numbers_find_ours 1 2>/dev/null)" || ours=""
+  fi
   record_drop numbers-before
   record_drop numbers-ours
   if [ -z "$ours" ]; then
-    skip "no complete record of the Numbers import: closed nothing"
+    skip "no recorded or unambiguous Numbers import: closed nothing"
     return 0
   fi
   case "$ours" in
@@ -578,7 +587,13 @@ on run argv
   set ours to item 1 of argv
   if application "Numbers" is not running then return
   tell application "Numbers"
-    if (id of every document) does not contain ours then
+    try
+      set openIds to id of every document
+    on error e
+      log "state.sh: skip: could not list Numbers' documents, so closed nothing: " & e
+      return
+    end try
+    if openIds does not contain ours then
       log "state.sh: skip: the Numbers import " & ours & " is no longer open"
       return
     end if
@@ -616,7 +631,9 @@ set stable to 0
 repeat 60 times
   if application "Numbers" is running then
     try
-      tell application "Numbers" to set n to count of documents
+      with timeout of 5 seconds
+        tell application "Numbers" to set n to count of documents
+      end timeout
       if n is lastCount then
         set stable to stable + 1
         if stable is greater than or equal to 6 then return
@@ -1467,6 +1484,7 @@ AS
 
   # Numbers: the row's own import of Q4.csv, told apart from yours by its id -------------------
   setup:numbers-before)
+    record_drop numbers-ours
     numbers_launch_settled || die "could not start Numbers in the background"
     record_put numbers-before numbers_unsaved_q4_ids || die "could not read Numbers' open documents"
     [ -z "$(record_get numbers-before)" ] || die "an unsaved Numbers document named Q4 is already open; save or close it first"
