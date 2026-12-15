@@ -616,8 +616,11 @@ async fn a_voxtral_that_dies_falls_back_once_and_is_not_restarted() {
     assert_eq!(marks.len(), 1, "{marks:?}");
     let reason = marks[0].attrs["reason"].as_str().unwrap_or_default();
     assert!(reason.contains("voxtral"), "{reason}");
-    // The shell may have connected before Voxtral was up (then it heard apple first).
-    let heard = engines(&shell);
+    // The shell may have connected before Voxtral was up (then it heard apple first), and
+    // the handshake's announcement can repeat the engine just started: what counts is each
+    // change, and the shell ignores a repeat.
+    let mut heard = engines(&shell);
+    heard.dedup();
     assert!(
         heard.ends_with(&[SttEngine::Voxtral, SttEngine::Apple]),
         "{heard:?}"
@@ -636,9 +639,11 @@ async fn a_voxtral_that_hangs_falls_back_to_apple_as_stalled() {
     // Alive, but it never reads its audio and never prints (a hung GPU).
     env.install_voxtral("exec sleep 60");
     let mut r = rig(&env.socket(), 0);
+    // Its start allowance covers the burst below (sent in milliseconds) with room to spare,
+    // so the queue is full and dropping before any stall clock can trip.
     r.opts.voxtral = VoxtralOpts {
         stall: Duration::from_millis(200),
-        start: Duration::from_millis(500),
+        start: Duration::from_secs(3),
         ..wide()
     };
     let rt = Runtime::start(voxtral_config(), r.opts).await.unwrap();
@@ -647,25 +652,11 @@ async fn a_voxtral_that_hangs_falls_back_to_apple_as_stalled() {
         .recv_until(|m| engine_of(m) == Some(SttEngine::Voxtral), T)
         .await
         .expect("voxtral first");
-    // More than its stdin pipe and its queue hold.
-    let mut back = None;
-    for _ in 0..40 {
-        send_audio(&mut shell, now_ns(), 50).await;
-        back = shell
-            .recv_until(
-                |m| engine_of(m) == Some(SttEngine::Apple),
-                Duration::from_millis(100),
-            )
-            .await;
-        if back.is_some() {
-            break;
-        }
-    }
-    if back.is_none() {
-        back = shell
-            .recv_until(|m| engine_of(m) == Some(SttEngine::Apple), T)
-            .await;
-    }
+    // More than its stdin pipe (64 KB) and its queue (256 chunks) hold, in one burst.
+    send_audio(&mut shell, now_ns(), 400).await;
+    let back = shell
+        .recv_until(|m| engine_of(m) == Some(SttEngine::Apple), T)
+        .await;
     assert!(back.is_some(), "back to apple: {:?}", shell.received());
     let marks = spans_named(&r.sink, "stt.fallback");
     assert_eq!(marks.len(), 1, "{marks:?}");

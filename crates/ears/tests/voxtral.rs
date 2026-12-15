@@ -443,8 +443,10 @@ fn starting_is_not_a_stall_and_its_audio_is_buffered_up_to_a_cap() {
         ),
     );
     let model = model_dir(dir.path());
-    // The watchdog would trip at once, but the start allowance covers the load.
-    let opts = watchdog(20, Duration::from_secs(600));
+    // The watchdog would trip within its second of no progress, but the start allowance
+    // covers the load. (After the load the fake drains the queue: a second is far more than a
+    // loaded machine needs for its first read.)
+    let opts = watchdog(1_000, Duration::from_secs(600));
     let mut stt = VoxtralStt::spawn_with(&bin, &model, opts).unwrap();
     stt.speech_start();
     // Far more than the pipe and the queue hold: the rest is dropped and counted.
@@ -453,7 +455,8 @@ fn starting_is_not_a_stall_and_its_audio_is_buffered_up_to_a_cap() {
         events.extend(stt.push(&chunk(k * 32 * MS)));
         events.extend(stt.poll());
     }
-    std::thread::sleep(Duration::from_millis(200));
+    // Longer than the stall: had it not been starting, the watchdog would have tripped.
+    std::thread::sleep(Duration::from_millis(1_200));
     events.extend(stt.poll());
     assert_eq!(stt.failure(), None, "still starting");
     let dropped = stt.dropped();
