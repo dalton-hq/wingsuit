@@ -241,8 +241,6 @@ func protoTests() {
 
 // MARK: - CoreConnection against a real Unix socket in a temp dir (no network)
 
-/// A Unix socket server standing in for the core. It accepts clients one after another, records the
-/// frames of the current one, greets each with `hello` (the core's handshake) and can send frames.
 /// A core connection as the launcher sees it.
 private final class FakeLink: CoreLink {
     var isConnected = false
@@ -295,6 +293,8 @@ private final class FakeClock {
     }
 }
 
+/// A Unix socket server standing in for the core. It accepts clients one after another, records the
+/// frames of the current one, greets each with `hello` (the core's handshake) and can send frames.
 private final class TestCoreServer {
     let path: String
     /// The core's greeting; nil sends nothing on accept.
