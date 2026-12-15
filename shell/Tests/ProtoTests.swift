@@ -638,7 +638,7 @@ private func coreConnectionTests() {
             expectEqual(path, link.socketPath)
             let core = FakeCore(onExit: onExit)
             cores.append(core)
-            return core
+            return .started(core)
         }, schedule: clock.schedule)
 
         // The old copy's core still answers when the new copy looks: nothing is launched.
@@ -652,7 +652,7 @@ private func coreConnectionTests() {
         launcher.linkChanged(.disconnected)
         clock.runNext()
         expectEqual(cores.count, 1)
-        // That core loses the race for the old core's lock and exits AlreadyRunning: retry later.
+        // That core fails (status 1, not the already-running 3): retry later.
         cores[0].exit(status: 1)
         clock.runNext()
         expectEqual(cores.count, 2)
@@ -678,18 +678,148 @@ private func coreConnectionTests() {
         expectEqual(clock.pending, 0)
     }
 
+    test("the launcher stops for good when its core exits 3, until a connect and a drop") {
+        let link = FakeLink()
+        let clock = FakeClock()
+        var cores: [FakeCore] = []
+        let launcher = CoreLauncher(spawn: { _, onExit in
+            let core = FakeCore(onExit: onExit)
+            cores.append(core)
+            return .started(core)
+        }, schedule: clock.schedule)
+        launcher.launchIfNoCore(link)
+        clock.runNext()
+        expectEqual(cores.count, 1)
+        // A core we can't talk to holds the socket: ours exits 3 and nothing is scheduled.
+        cores[0].exit(status: 3)
+        expectEqual(clock.pending, 0, "no retry after status 3")
+        expectEqual(cores.count, 1)
+        // That core goes away after a connect: the normal path runs again.
+        link.isConnected = true
+        launcher.linkChanged(.connected)
+        link.isConnected = false
+        launcher.linkChanged(.disconnected)
+        clock.runNext()
+        expectEqual(cores.count, 2, "launched again after a connect and a drop")
+    }
+
+    test("the launcher with no bundled core looks once and schedules nothing") {
+        let link = FakeLink()
+        let clock = FakeClock()
+        var looks = 0
+        let launcher = CoreLauncher(spawn: { _, _ in
+            looks += 1
+            return .noCore
+        }, schedule: clock.schedule)
+        launcher.launchIfNoCore(link)
+        clock.runNext()
+        expectEqual(looks, 1)
+        expectEqual(clock.pending, 0, "nothing to launch: no 30 s retries")
+        launcher.linkChanged(.connected)
+        launcher.linkChanged(.disconnected)
+        expectEqual(clock.pending, 0)
+        expectEqual(looks, 1)
+    }
+
     test("a core of another version stops the launch retries") {
         let link = FakeLink()
         let clock = FakeClock()
         var spawned = 0
         let launcher = CoreLauncher(spawn: { _, onExit in
             spawned += 1
-            return FakeCore(onExit: onExit)
+            return .started(FakeCore(onExit: onExit))
         }, schedule: clock.schedule)
         launcher.launchIfNoCore(link)
         launcher.linkChanged(.mismatch(coreProtocol: 2))
         expectEqual(clock.pending, 0)
         expectEqual(spawned, 0)
+    }
+
+    // MARK: The launch decision (pure)
+
+    test("a core that exits 3 is never launched again, and no retry waits") {
+        var plan = LaunchPlan()
+        expectEqual(plan.start(after: 1), [.schedule(1)])
+        expectEqual(plan.decide(.retryFired, connected: false, coreRunning: false), [.spawn])
+        expectEqual(plan.spawned(.started), [.schedule(1)])
+        // It finds another core on the socket (one we can't talk to) and exits 3 before the retry fires.
+        expectEqual(plan.decide(.exited(status: LaunchPlan.alreadyRunningStatus), connected: false, coreRunning: false),
+                    [.cancelRetry])
+        expect(!plan.retryPending, "no retry waits")
+        // Nothing starts it again: a stale retry, another exit, a drop.
+        expectEqual(plan.decide(.retryFired, connected: false, coreRunning: false), [])
+        expectEqual(plan.decide(.exited(status: 1), connected: false, coreRunning: false), [])
+        expectEqual(plan.linkChanged(.disconnected), [])
+        expectEqual(plan.linkChanged(.mismatch(coreProtocol: 2)), [])
+        expect(!plan.retryPending, "still nothing waits")
+    }
+
+    test("a death or a retry while connected does nothing") {
+        var plan = LaunchPlan()
+        _ = plan.start(after: 1)
+        _ = plan.decide(.retryFired, connected: false, coreRunning: false)
+        _ = plan.spawned(.started)
+        expect(plan.retryPending, "a look-again waits after the launch")
+        // A core started from a terminal answered first; the retry fires before the link says so.
+        expectEqual(plan.decide(.retryFired, connected: true, coreRunning: true), [])
+        expect(!plan.retryPending, "nothing scheduled")
+        // Our core exits while connected, whatever the status: nothing.
+        expectEqual(plan.decide(.exited(status: 1), connected: true, coreRunning: false), [])
+        expectEqual(plan.decide(.exited(status: LaunchPlan.alreadyRunningStatus), connected: true, coreRunning: false), [])
+        expect(!plan.retryPending, "still nothing scheduled")
+        // It didn't stop the launcher either: when the terminal core goes, the normal path runs.
+        expectEqual(plan.linkChanged(.connected), [])
+        expectEqual(plan.linkChanged(.disconnected), [.schedule(1)])
+    }
+
+    test("a connect cancels the pending retry") {
+        var plan = LaunchPlan()
+        _ = plan.start(after: 1)
+        expect(plan.retryPending, "the first look waits")
+        expectEqual(plan.linkChanged(.connected), [.cancelRetry])
+        expect(!plan.retryPending, "cancelled")
+    }
+
+    test("a disconnect after a status-3 stop allows launching again") {
+        var plan = LaunchPlan()
+        _ = plan.start(after: 1)
+        _ = plan.decide(.retryFired, connected: false, coreRunning: false)
+        _ = plan.spawned(.started)
+        _ = plan.decide(.exited(status: LaunchPlan.alreadyRunningStatus), connected: false, coreRunning: false)
+        // The other core shows up and later goes away: launching is allowed again, from the start.
+        expectEqual(plan.linkChanged(.connected), [])
+        expectEqual(plan.linkChanged(.disconnected), [.schedule(1)])
+        expectEqual(plan.decide(.retryFired, connected: false, coreRunning: false), [.spawn])
+    }
+
+    test("with no bundled core the launcher says so once and schedules nothing") {
+        var plan = LaunchPlan()
+        var effects = plan.start(after: 1)
+        effects += plan.decide(.retryFired, connected: false, coreRunning: false)
+        effects += plan.spawned(.noCore)
+        expect(!plan.retryPending, "nothing to launch: no retry")
+        // A core started from a terminal comes and goes, twice.
+        for _ in 0..<2 {
+            effects += plan.linkChanged(.connected)
+            effects += plan.linkChanged(.disconnected)
+            effects += plan.decide(.retryFired, connected: false, coreRunning: false)
+        }
+        expectEqual(effects.filter { $0 == .reportNoCore }.count, 1, "logged once")
+        expectEqual(effects.filter { $0 == .spawn }.count, 1, "looked for the core once")
+        expect(!plan.retryPending, "nothing scheduled")
+    }
+
+    test("the launcher's already-running status is the core's") {
+        let server = try String(contentsOf: repoRoot.appendingPathComponent("crates/core/src/server.rs"), encoding: .utf8)
+        expect(server.contains("pub const ALREADY_RUNNING_EXIT: u8 = \(LaunchPlan.alreadyRunningStatus);"),
+               "Rust ALREADY_RUNNING_EXIT is \(LaunchPlan.alreadyRunningStatus)")
+        expectEqual(LaunchPlan.alreadyRunningStatus, 3)
+    }
+
+    test("a core killed by a signal never reads as an exit status") {
+        expectEqual(LaunchPlan.exitStatus(reason: .exit, status: 3), 3)
+        expectEqual(LaunchPlan.exitStatus(reason: .uncaughtSignal, status: 3), 131, "SIGQUIT is not AlreadyRunning")
+        expectEqual(LaunchPlan.exitStatus(reason: .uncaughtSignal, status: 15), 143)
     }
 
     test("the socket directory is created 0700, and a failure is reported") {
