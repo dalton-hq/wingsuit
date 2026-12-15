@@ -172,7 +172,7 @@ fn pick(label: &'static str, conf: f32, action: &'static str) -> Script {
     }
 }
 
-fn choice(criteria: &std::collections::BTreeMap<String, String>, best: &str, p: f32) -> Answer {
+fn choice(criteria: &wingsuit_decide::wire::Criteria, best: &str, p: f32) -> Answer {
     let rest = if criteria.len() > 1 {
         (1.0 - p) / (criteria.len() - 1) as f32
     } else {
@@ -625,8 +625,12 @@ async fn decide_state_holds_app_window_and_focus_only() {
         panic!("element is a choice");
     };
     let list = build(&mail(), "click reply", None, 40);
-    assert_eq!(*criteria, list.options());
-    assert!(criteria.values().any(|l| l.contains("button \"Reply\"")));
+    let sent: std::collections::BTreeMap<String, String> = criteria
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    assert_eq!(sent, list.options());
+    assert!(criteria.iter().any(|(_, l)| l.contains("button \"Reply\"")));
 }
 
 #[tokio::test(start_paused = true)]
