@@ -135,6 +135,11 @@ pub fn waiting_for(holder: &str) -> String {
     format!("Waiting for {holder}")
 }
 
+/// A step that would wait on an agent that waits on it: "Blocked by agent B, so I stopped."
+pub fn blocked_by(holder: &str) -> String {
+    format!("Blocked by agent {holder}, so I stopped.")
+}
+
 /// "undo that" after several agents worked, with none of them named: "Undo which one, A or B?".
 pub fn undo_which(agents: &[String]) -> String {
     let list = match agents {

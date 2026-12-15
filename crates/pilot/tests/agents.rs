@@ -17,14 +17,16 @@ use wingsuit_decide::{
     Answer, DecideError, FakeDecider, Question, SystemOneRequest, SystemOneResponse,
 };
 use wingsuit_hands::fake::{DriverCall, FakeDriver};
-use wingsuit_pilot::agents::{self, AgentManager};
+use wingsuit_pilot::agents::{self, AgentManager, Leased};
 use wingsuit_pilot::config::PilotConfig;
 use wingsuit_pilot::copy;
 use wingsuit_pilot::events::PilotEvent;
 use wingsuit_pilot::plan::TaskSpec;
 use wingsuit_pilot::step::StepOutcome;
 use wingsuit_proto::clock::now_ns;
-use wingsuit_proto::messages::{ActivityKind, AgentState, BarKind, BarState, HotkeyAction, Mark};
+use wingsuit_proto::messages::{
+    ActivityKind, AgentState, BarKind, BarState, HotkeyAction, Mark, StepStatus,
+};
 use wingsuit_proto::screen::{WindowInfo, WindowRef, WindowSnapshot};
 use wingsuit_trace::names;
 
@@ -130,6 +132,7 @@ const RULES: &[(&str, &str, f32)] = &[
     ("reply to dana", "Reply", 0.9),
     ("which totals", "Totals A", 0.3),
     ("update totals", "Update totals", 0.9),
+    ("click totals a", "Totals A", 0.9),
     ("send it", "Send", 0.9),
     ("click flag", "Flag", 0.9),
     ("reload", "Reload", 0.9),
@@ -444,9 +447,10 @@ async fn a_question_shows_waiting_for_you_and_its_answer_reaches_that_agent() {
 #[tokio::test(start_paused = true)]
 async fn lease_conflict_queues_second() {
     let m = Arc::new(AgentManager::new(4, CancellationToken::new()));
-    assert!(
+    assert_eq!(
         m.acquire("A", MAIL, &CancellationToken::new(), |_| {})
-            .await
+            .await,
+        Leased::Yes
     );
     let waiting = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let (m2, w2) = (m.clone(), waiting.clone());
@@ -464,7 +468,7 @@ async fn lease_conflict_queues_second() {
     );
     assert_eq!(m.holder(MAIL).as_deref(), Some("A"));
     m.release_all("A");
-    assert!(b.await.unwrap());
+    assert_eq!(b.await.unwrap(), Leased::Yes);
     assert_eq!(m.holder(MAIL).as_deref(), Some("B"));
 
     // A stop ends the wait without the lease.
@@ -473,7 +477,7 @@ async fn lease_conflict_queues_second() {
     let c = tokio::spawn(async move { m3.acquire("C", MAIL, &c3, |_| {}).await });
     tokio::time::sleep(ms(100)).await;
     cancel.cancel();
-    assert!(!c.await.unwrap());
+    assert_eq!(c.await.unwrap(), Leased::Cancelled);
     assert_eq!(m.holder(MAIL).as_deref(), Some("B"));
 }
 
@@ -902,4 +906,153 @@ async fn an_agent_task_across_apps_runs_on_two_agents_and_cancels_as_one() {
     .await;
     idle(&p).await;
     assert!(clicked_labels(&p).is_empty(), "{:?}", clicked_labels(&p));
+}
+
+// ---------------------------------------------------------------- review 38: leases
+
+/// Critical 1, the review's probe: B's last step lands in a window A used. A gives its windows
+/// back when its own share is done, so B goes on and the request ends.
+#[tokio::test(start_paused = true)]
+async fn a_later_agent_in_a_window_a_used_is_not_deadlocked() {
+    let p = harness();
+    type_in(
+        &p,
+        "reply to Dana in Mail, then update totals in Numbers, then click Totals A",
+    )
+    .await;
+    // Never stuck on "Waiting for A". If B ends up asking the user, that is not a deadlock:
+    // answer it.
+    if !p.pilot.idle(Duration::from_secs(20)).await {
+        let waits: Vec<String> = status(&p)
+            .agents
+            .iter()
+            .flat_map(|a| a.steps.iter())
+            .filter(|l| l.status == StepStatus::Active)
+            .map(|l| l.text.clone())
+            .collect();
+        assert!(
+            waits.iter().all(|t| *t != copy::waiting_for("A")),
+            "deadlocked: {waits:?}"
+        );
+        send(
+            &p,
+            PilotEvent::Answer {
+                agent: "B".into(),
+                question: 1,
+                choice: 1,
+            },
+        )
+        .await;
+        idle(&p).await;
+    }
+    let st = status(&p);
+    assert!(
+        st.agents
+            .iter()
+            .all(|a| a.steps.iter().all(|l| l.status != StepStatus::Active)),
+        "{:?}",
+        st.agents
+    );
+    assert_eq!(clicked_labels(&p).len(), 3, "{:?}", clicked_labels(&p));
+}
+
+/// Critical 1: an agent's leases go back as soon as its own share ends, not when the whole
+/// request does. A is done while B is held: the user's hand in Mail is no longer A's business.
+#[tokio::test(start_paused = true)]
+async fn an_agent_gives_its_windows_back_when_its_share_ends() {
+    let p = slow_decide();
+    type_in(&p, TWO_APPS).await;
+    tokio::time::sleep(ms(100)).await;
+    activity(&p, NUMBERS, ActivityKind::MouseDown).await;
+    until(|| agent_state(&p, "B") == Some(AgentState::Paused)).await;
+    until(|| agent_state(&p, "A") == Some(AgentState::Done)).await;
+    activity(&p, MAIL, ActivityKind::MouseDown).await;
+    tokio::time::sleep(ms(100)).await;
+    let a_paused = copy::paused("A", "Mail");
+    assert!(
+        bars_of(&p).iter().all(|b| b.text != a_paused),
+        "A still held Mail: {:?}",
+        bars_of(&p)
+    );
+    assert_eq!(agent_state(&p, "A"), Some(AgentState::Done));
+    send(&p, PilotEvent::Resume { agent: "B".into() }).await;
+    idle(&p).await;
+}
+
+/// Critical 1: waiting on a holder that waits (directly or through others) on the requester
+/// would never end. The requester does not wait: it is blocked by that holder, and once it
+/// gives its windows back the other one goes on.
+#[tokio::test(start_paused = true)]
+async fn a_lease_cycle_never_waits() {
+    let m = Arc::new(AgentManager::new(4, CancellationToken::new()));
+    let never = CancellationToken::new();
+    assert_eq!(m.acquire("A", MAIL, &never, |_| {}).await, Leased::Yes);
+    assert_eq!(m.acquire("B", NUMBERS, &never, |_| {}).await, Leased::Yes);
+    let m2 = m.clone();
+    let b = tokio::spawn(async move {
+        m2.acquire("B", MAIL, &CancellationToken::new(), |_| {})
+            .await
+    });
+    tokio::time::sleep(ms(100)).await;
+    assert!(!b.is_finished(), "B waits for A");
+    // A wants B's window: waiting would be a cycle.
+    let a = tokio::time::timeout(ms(10), m.acquire("A", NUMBERS, &never, |_| {}))
+        .await
+        .expect("A never waits in a cycle");
+    assert_eq!(a, Leased::Blocked("B".into()));
+    // A's step ends stuck and gives its windows back: B finishes.
+    m.release_all("A");
+    assert_eq!(b.await.unwrap(), Leased::Yes);
+    assert_eq!(m.holder(MAIL).as_deref(), Some("B"));
+}
+
+/// The same through a third agent: A → B → C → A.
+#[tokio::test(start_paused = true)]
+async fn a_lease_cycle_through_three_agents_never_waits() {
+    let m = Arc::new(AgentManager::new(4, CancellationToken::new()));
+    let never = CancellationToken::new();
+    for (agent, win) in [("A", MAIL), ("B", NUMBERS), ("C", SAFARI)] {
+        assert_eq!(m.acquire(agent, win, &never, |_| {}).await, Leased::Yes);
+    }
+    let waits = [("B", SAFARI), ("C", MAIL)].map(|(agent, win)| {
+        let m = m.clone();
+        tokio::spawn(async move {
+            m.acquire(agent, win, &CancellationToken::new(), |_| {})
+                .await
+        })
+    });
+    tokio::time::sleep(ms(100)).await;
+    let a = tokio::time::timeout(ms(10), m.acquire("A", NUMBERS, &never, |_| {}))
+        .await
+        .expect("A never waits in a cycle");
+    assert_eq!(a, Leased::Blocked("B".into()));
+    m.release_all("A");
+    let [b, c] = waits;
+    assert_eq!(c.await.unwrap(), Leased::Yes);
+    m.release_all("C");
+    assert_eq!(b.await.unwrap(), Leased::Yes);
+}
+
+/// Critical 1: a wait for a window ends at once when that agent is stopped.
+#[tokio::test(start_paused = true)]
+async fn stop_during_an_acquire_wait_ends_it() {
+    let m = Arc::new(AgentManager::new(4, CancellationToken::new()));
+    assert_eq!(
+        m.acquire("A", MAIL, &CancellationToken::new(), |_| {})
+            .await,
+        Leased::Yes
+    );
+    let tb = m.root().child_token();
+    let _seat = m.register("B", tb.clone(), None);
+    let m2 = m.clone();
+    let b = tokio::spawn(async move { m2.acquire("B", MAIL, &tb, |_| {}).await });
+    tokio::time::sleep(ms(100)).await;
+    assert!(!b.is_finished());
+    m.stop("B");
+    let got = tokio::time::timeout(ms(1), b)
+        .await
+        .expect("ends at once")
+        .unwrap();
+    assert_eq!(got, Leased::Cancelled);
+    assert_eq!(m.holder(MAIL).as_deref(), Some("A"));
 }

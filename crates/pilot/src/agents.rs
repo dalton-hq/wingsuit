@@ -4,7 +4,8 @@
 //! - [`assign`] splits a request's tasks into one group per app, in the order said. Groups past
 //!   `max_agents` queue on the last agent.
 //! - [`AgentManager`] is what the controller and the running agents share: who is live, the
-//!   window leases (an agent waits for a window another one holds), Stop for one agent or all,
+//!   window leases (an agent waits for a window another one holds, never in a cycle, and gives
+//!   its windows back as soon as its own share ends or it is stopped), Stop for one agent or all,
 //!   and pauses (a barge-in pauses every agent; the user's hand in a leased window pauses its
 //!   holder only).
 
@@ -100,6 +101,46 @@ pub(crate) fn named_app(windows: &[WindowInfo], hint: &str) -> Option<String> {
 
 // ---------------------------------------------------------------- the manager
 
+/// Whether `from` waits, directly or through other waiting agents, on a window `on` holds.
+/// The graph has at most one edge per agent, so the walk ends within `waits.len()` steps.
+fn waits_on(waits: &HashMap<String, WindowRef>, leases: &LeaseTable, from: &str, on: &str) -> bool {
+    let mut cur = from.to_string();
+    for _ in 0..=waits.len() {
+        if cur == on {
+            return true;
+        }
+        let Some(next) = waits.get(&cur).and_then(|w| leases.holder(*w)) else {
+            return false;
+        };
+        cur = next;
+    }
+    false
+}
+
+/// An agent's entry in the wait-for graph, removed however its wait ends.
+struct Waiting<'a> {
+    waits: &'a Mutex<HashMap<String, WindowRef>>,
+    agent: &'a str,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        lock(self.waits).remove(self.agent);
+    }
+}
+
+/// How [`AgentManager::acquire`] ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Leased {
+    /// The window is this agent's.
+    Yes,
+    /// Stopped or cancelled while it waited.
+    Cancelled,
+    /// The holder (named) waits, directly or through others, on a window this agent holds:
+    /// waiting would never end, so it does not wait.
+    Blocked(String),
+}
+
 /// What a registered agent context gets: its pause gate, its countdown and its undo log.
 pub struct Registration {
     pub id: u64,
@@ -134,6 +175,9 @@ struct Inner {
 pub struct AgentManager {
     max_agents: AtomicUsize,
     leases: Arc<Mutex<LeaseTable>>,
+    /// Who waits for which window: the wait-for graph a new wait is checked against. Locked
+    /// before `leases` whenever both are.
+    waits: Mutex<HashMap<String, WindowRef>>,
     /// Woken whenever a lease is given back.
     released: Notify,
     inner: Mutex<Inner>,
@@ -144,6 +188,7 @@ impl AgentManager {
         Self {
             max_agents: AtomicUsize::new(max_agents.max(1)),
             leases: Arc::default(),
+            waits: Mutex::new(HashMap::new()),
             released: Notify::new(),
             inner: Mutex::new(Inner {
                 root,
@@ -362,15 +407,20 @@ impl AgentManager {
     }
 
     /// Takes the lease on `win` for `agent`, waiting while another agent holds it. `waiting`
-    /// hears the holder's name each time a new one makes `agent` wait. False when `cancel`
-    /// fires first.
+    /// hears the holder's name each time a new one makes `agent` wait. Never waits in a cycle:
+    /// when the holder waits, directly or through others, on a window `agent` holds, it returns
+    /// [`Leased::Blocked`] at once. A stop or cancel of `cancel` ends the wait at once.
     pub async fn acquire(
         &self,
         agent: &str,
         win: WindowRef,
         cancel: &CancellationToken,
         mut waiting: impl FnMut(&str),
-    ) -> bool {
+    ) -> Leased {
+        let _wait = Waiting {
+            waits: &self.waits,
+            agent,
+        };
         let mut last: Option<String> = None;
         loop {
             let released = self.released.notified();
@@ -378,21 +428,31 @@ impl AgentManager {
             // Registered before the table is read, so a release in between is not lost.
             released.as_mut().enable();
             if cancel.is_cancelled() {
-                return false;
+                return Leased::Cancelled;
             }
-            let taken = lock(&self.leases).acquire(agent, win);
-            match taken {
-                Ok(()) => return true,
-                Err(holder) => {
-                    if last.as_deref() != Some(holder.as_str()) {
-                        waiting(&holder);
-                        last = Some(holder);
+            let holder = {
+                // One lock over the check and the new wait: two agents can never both find no
+                // cycle and then wait on each other.
+                let mut waits = lock(&self.waits);
+                let mut leases = lock(&self.leases);
+                match leases.acquire(agent, win) {
+                    Ok(()) => return Leased::Yes,
+                    Err(holder) => {
+                        if waits_on(&waits, &leases, &holder, agent) {
+                            return Leased::Blocked(holder);
+                        }
+                        waits.insert(agent.to_string(), win);
+                        holder
                     }
                 }
+            };
+            if last.as_deref() != Some(holder.as_str()) {
+                waiting(&holder);
+                last = Some(holder);
             }
             tokio::select! {
                 biased;
-                () = cancel.cancelled() => return false,
+                () = cancel.cancelled() => return Leased::Cancelled,
                 () = &mut released => {}
             }
         }

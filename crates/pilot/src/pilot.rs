@@ -47,7 +47,7 @@ use wingsuit_proto::screen::{ActionKind, Element, WindowInfo, WindowRef, WindowS
 use wingsuit_trace::{SpanGuard, Tracer, names};
 
 use crate::agent::{AgentCtx, AgentInput};
-use crate::agents::{self, AgentManager};
+use crate::agents::{self, AgentManager, Leased};
 use crate::commit::{Phase, is_text_role};
 use crate::config::{ListenMode, PilotConfig};
 use crate::copy;
@@ -1580,6 +1580,8 @@ impl Controller {
             json!({"only": agent}),
         );
         self.shared.agents.stop(agent);
+        // Its windows are free at once for the agents still working.
+        self.shared.agents.release_all(agent);
         lock(&self.shared.borrowing).retain(|n| n != agent);
         self.shared.agent_state(agent, AgentState::Done);
         if let Some(g) = self.shared.group() {
@@ -2747,13 +2749,34 @@ impl Turn {
             self.shared
                 .set_line(&line, StepStatus::Active, Some(spec.text.clone()), None);
         }
-        if !leased {
-            let out = StepOutcome::Cancelled;
-            self.shared.set_line(&line, StepStatus::Failed, None, None);
-            self.ui.set_line(None);
-            self.shared
-                .push_outcome(self.task.as_deref(), &spec.text, &out);
-            return (out, None);
+        match leased {
+            Leased::Yes => {}
+            Leased::Cancelled => {
+                let out = StepOutcome::Cancelled;
+                self.shared.set_line(&line, StepStatus::Failed, None, None);
+                self.ui.set_line(None);
+                self.shared
+                    .push_outcome(self.task.as_deref(), &spec.text, &out);
+                return (out, None);
+            }
+            // Waiting would never end: this step ends stuck and its windows go back, so the
+            // agent it waited on goes on.
+            Leased::Blocked(holder) => {
+                self.shared.agents.release_all(self.name());
+                let text = copy::blocked_by(&holder);
+                self.ui.send(CoreMsg::Bar(bar_waiting(self.name(), &text)));
+                let out = StepOutcome::Blocked(text.clone());
+                self.shared.set_line(
+                    &line,
+                    StepStatus::Failed,
+                    Some(text),
+                    Some(AgentState::Waiting),
+                );
+                self.ui.set_line(None);
+                self.shared
+                    .push_outcome(self.task.as_deref(), &spec.text, &out);
+                return (out, None);
+            }
         }
         let intent = Intent {
             utterance: self.utterance,
@@ -2868,7 +2891,6 @@ impl Turn {
             let (windows, quick) = (windows.to_vec(), quick.cloned());
             others.push(tokio::spawn(async move {
                 let end = agent.run_tasks(tasks, &windows, quick.as_ref()).await;
-                agent.shared.agents.release_all(agent.name());
                 agent.shared.agents.unregister(seat_id);
                 end
             }));
@@ -2930,6 +2952,8 @@ impl Turn {
                 break;
             }
         }
+        // Its share is done: its windows are free for the agents still working.
+        self.shared.agents.release_all(self.name());
         self.finish(last.as_ref());
         let stopped = self.cancel().is_cancelled();
         self.ui.end(stopped, self.cfg.mark_ttl_ms);
