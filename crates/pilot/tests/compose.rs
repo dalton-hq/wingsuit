@@ -86,6 +86,9 @@ fn is_compose_rules() {
         "draft reply to Dana",
         "draft my message to the team",
         "Draft the note for Monday",
+        // Fix round 4, Minor 2: the verb after "please" or "can you".
+        "please draft the email to Sam",
+        "can you draft my message to the team",
     ] {
         assert!(is_compose(yes), "{yes}");
     }
@@ -113,6 +116,11 @@ fn is_compose_rules() {
         "open the draft",
         "send the draft email",
         "draft",
+        // Fix round 4, Minor 2: "draft" after another verb is the noun.
+        "delete draft email",
+        "send draft reply",
+        "open draft email",
+        "discard draft message",
     ] {
         assert!(!is_compose(no), "{no}");
     }

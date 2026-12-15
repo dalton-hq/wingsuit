@@ -60,8 +60,10 @@ const PHRASES: [&str; 7] = [
 ];
 /// What "draft [the|my] …" composes: "draft the email to Sam", "draft reply to Dana".
 const DRAFT_FIELDS: [&str; 4] = ["email", "reply", "note", "message"];
-/// Words before "draft" that make it the noun: "delete *the* draft", "send *the* draft email".
-const DRAFT_DETS: [&str; 6] = ["the", "a", "my", "this", "that", "your"];
+/// What may come before the verb "draft": nothing, "please" or "can you" ("*please* draft
+/// the email to Sam"). After anything else it is the noun: "delete draft email", "send the
+/// draft".
+const DRAFT_LEADS: [&[&str]; 4] = [&[], &["please"], &["can", "you"], &["can", "you", "please"]];
 /// Output budget: room for adaptive thinking before the text.
 const MAX_TOKENS: u32 = 2048;
 /// Deltas that may queue before the model waits for the typing.
@@ -69,7 +71,8 @@ const DELTAS: usize = 64;
 
 /// Whether a command asks for composed text: it contains one of the compose phrases, "write"
 /// with one word between it and "a" ("write her a note"), or the verb "draft" before [the|my]
-/// and a field noun ("draft the email to Sam", "draft reply to Dana"), and no quote marker
+/// and a field noun ("draft the email to Sam", "draft reply to Dana"; the verb only at the
+/// start, or after "please" or "can you"), and no quote marker
 /// (with a marker, the user's own words follow and are typed as said). All are matched as
 /// whole words, with "an" read as "a": "write an apology" contains "write a", but "click
 /// Drafts" and "delete the draft" do not contain "draft a".
@@ -92,9 +95,9 @@ pub fn is_compose(command: &str) -> bool {
     let plain = format!(" {} ", articles.join(" "));
     let contains = |phrase: &&str| plain.contains(&format!(" {phrase} "));
     let write_x_a = articles.windows(3).any(|w| w[0] == "write" && w[2] == "a");
-    // "draft [the|my] email": the verb, not "the draft" or "send the draft email".
+    // "draft [the|my] email": the verb, not "the draft" or "delete draft email".
     let draft_field = articles.iter().enumerate().any(|(i, w)| {
-        let verb = *w == "draft" && (i == 0 || !DRAFT_DETS.contains(&articles[i - 1]));
+        let verb = *w == "draft" && DRAFT_LEADS.iter().any(|lead| articles[..i] == **lead);
         let rest = &articles[i + 1..];
         let rest = match rest {
             [det, rest @ ..] if ["the", "my"].contains(det) => rest,
