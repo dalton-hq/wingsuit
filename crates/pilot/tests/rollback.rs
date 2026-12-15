@@ -341,6 +341,41 @@ async fn pause_holds_between_restores() {
     assert_eq!(report.undone, 2);
 }
 
+/// T35 re-review Minor 1: the user pauses during "undo everything", edits the field, and
+/// resumes. The field is read again before the restore lands: their edit is kept, and the
+/// field is reported like any field changed since.
+#[tokio::test(start_paused = true)]
+async fn a_field_edited_during_a_pause_is_not_restored() {
+    let s = step_harness(
+        mail_driver(),
+        false,
+        picker(&rules()),
+        PilotConfig::default(),
+    );
+    s.ctx.undo.lock().await.push(value_change("Body", "Hi"));
+    let ctx = s.ctx.clone();
+    let task = tokio::spawn(async move {
+        let mut log = ctx.undo.lock().await;
+        log.rollback(&ctx, Scope::Task).await
+    });
+    // The field was read and the cursor is gliding to it: pause now.
+    until(|| !cursors(&s.ui).is_empty()).await;
+    s.ctx.gate.pause();
+    tokio::time::sleep(ms(5_000)).await;
+    let mut now = s.fake.snapshot_of(MAIL).unwrap();
+    now.elements[5].value = Some("Hi Dana, see you tomorrow".into());
+    s.fake.add_window(now);
+    s.ctx.gate.resume();
+    let report = task.await.unwrap();
+    assert!(set_values(&s.fake).is_empty(), "{:?}", set_values(&s.fake));
+    assert_eq!(report.undone, 0);
+    assert_eq!(report.not_undone, vec!["Body".to_string()]);
+    assert_eq!(
+        value_of(&s.fake, "Body").as_deref(),
+        Some("Hi Dana, see you tomorrow")
+    );
+}
+
 #[test]
 fn undo_phrases() {
     assert_eq!(undo_scope("undo that"), Some(Scope::LastStep));

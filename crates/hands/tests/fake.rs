@@ -26,6 +26,7 @@ fn element(idx: u32, token: &str, role: &str, label: &str, value: Option<&str>) 
         enabled: true,
         focused: false,
         path: format!("AXWindow/{role}"),
+        secure: false,
     }
 }
 

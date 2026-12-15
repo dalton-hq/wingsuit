@@ -57,8 +57,8 @@ use wingsuit_proto::screen::{ActionKind, Element, Rect, WindowInfo, WindowRef, W
 use wingsuit_trace::names;
 
 use crate::agent::{AgentCtx, AgentInput};
-use crate::commit::{self, ActionClass, Phase, Verdict, is_text_role};
-use crate::compose::{self, COMPOSE_FAILED, Field};
+use crate::commit::{self, ActionClass, Phase, Verdict};
+use crate::compose::{self, Field};
 use crate::confirm::{ConfirmOutcome, countdown};
 use crate::copy;
 use crate::fallback::{self, DeepAnswer, LLM_PICK_CONF, LLM_PICK_MIN};
@@ -219,6 +219,8 @@ pub(crate) struct Stepped {
     /// A risky or confirmed action whose check failed: the bar's "can't tell" text. It was
     /// never tried again.
     pub cant_tell: Option<String>,
+    /// The step aimed the user's words at a password field: its request is never learned.
+    pub secret: bool,
 }
 
 impl From<StepOutcome> for Stepped {
@@ -235,6 +237,7 @@ impl From<StepOutcome> for Stepped {
             class: None,
             confirmed: false,
             cant_tell: None,
+            secret: false,
         }
     }
 }
@@ -281,8 +284,8 @@ struct Forced {
 enum Aim {
     /// An element of the window, found again by (role, label, path).
     Element(Selector),
-    /// A point in global screen points.
-    Point(f64, f64),
+    /// A point in global screen points, with the OCR text under it when there is any.
+    Point(f64, f64, Option<String>),
 }
 
 /// What an attempt did, filled in as it goes.
@@ -308,6 +311,9 @@ struct Landed {
     confirmed: bool,
     /// The action the attempt chose.
     action: Option<ActionKind>,
+    /// The attempt aimed the user's words at a password field: nothing of it may be logged or
+    /// learned.
+    secret: bool,
 }
 
 /// The step: attempts, the one retry after a failed check, loops and the Stuck card.
@@ -321,6 +327,7 @@ async fn run(
     let mut first_fp = None;
     let mut forced: Option<Forced> = None;
     let mut deep_tried = false;
+    let mut secret = false;
     loop {
         let mut row = None;
         let mut landed = Landed::default();
@@ -336,6 +343,12 @@ async fn run(
         )
         .await;
         first_fp = first_fp.or(landed.fingerprint);
+        // Words aimed at a password field: the training log never gets the row (the words are
+        // in its transcript).
+        secret |= landed.secret;
+        if secret {
+            row = None;
+        }
         let replayed = skill.is_some();
         let stuck_now = match landed.halt {
             Some(Halt::Mismatch) => {
@@ -404,6 +417,7 @@ async fn run(
             class: landed.class,
             confirmed: landed.confirmed,
             cant_tell,
+            secret,
         };
     }
 }
@@ -494,7 +508,8 @@ async fn attempt(
 
     // 4. Decide, or take the skill's element.
     let (action, mut n, mut conf, risk_score, mut chosen) = match (skill, forced) {
-        // Deep think's answer: no model call, the same commit rules after it.
+        // Deep think's answer: no model call, the same commit rules after it. No score was made
+        // for it: its own label's rule floor decides what is risky.
         (None, Some(f)) => match forced_target(&seen, intent, f) {
             Some(target) => (f.action, Some(target.n), DEEP_CONF, 0, Some(target)),
             None => {
@@ -514,7 +529,7 @@ async fn attempt(
             (ActionKind::Click, Some(1), DEEP_CONF, 0, None)
         }
         (None, None) => {
-            let (pick, risk_score) = match decide(ctx, win, intent, &seen).await {
+            let (pick, mut risk_score) = match decide(ctx, win, intent, &seen).await {
                 Ok(d) => d,
                 Err(out) => return out,
             };
@@ -548,6 +563,11 @@ async fn attempt(
                     p = fallback::llm_pick_with(llm, &intent.text, list, &ctx.cfg.instructions) => p,
                 };
                 if let Some(m) = picked {
+                    // Another element: the picker's risk score was for its own pick. The new
+                    // one is scored by its own label's rule floor.
+                    if n != Some(m) {
+                        risk_score = 0;
+                    }
                     n = Some(m);
                     conf = LLM_PICK_CONF;
                 }
@@ -592,8 +612,10 @@ async fn attempt(
         let Some(target) = target else {
             return StepOutcome::Failed("the answer matches no candidate".into());
         };
-        // Composed text goes only into a text field: anything else asks.
-        if compose && !is_text_role(&target.role) {
+        landed.secret |= target.secure && action == ActionKind::Type && intent.dictation.is_some();
+        // Composed text goes only into a text field, never a password field: anything else
+        // asks.
+        if compose && !compose::takes_text(&target.role, target.secure) {
             if asked {
                 return StepOutcome::Asked { answered: true };
             }
@@ -615,6 +637,12 @@ async fn attempt(
             intent.dictation.is_some() || compose,
             &t,
         );
+        // A point only pixels located, with no text under it: nothing says it is safe.
+        let class = if target.unread {
+            ActionClass::Risky
+        } else {
+            class
+        };
         // A replay has no model to score its risk: what the step was when it was recorded is
         // its floor.
         let class = skill.map_or(class, |sk| replay_class(class, sk));
@@ -800,14 +828,16 @@ async fn attempt(
             landed.aimed = Some((target.label.clone(), target.frame));
             landed.before = seen.snapshot().cloned();
             return match res {
-                Ok(typed) => StepOutcome::Done {
+                // Stopped: whatever went in stays (and is logged for "undo that").
+                Ok(c) if c.stopped => cancelled(ctx, &[cursor]),
+                Ok(c) => StepOutcome::Done {
                     action,
                     label: target.label,
                     n: target.n,
-                    changed: typed > 0,
+                    changed: c.typed > 0,
                 },
                 Err(_) if ctx.cancel.is_cancelled() => cancelled(ctx, &[cursor]),
-                Err(_) => StepOutcome::Failed(COMPOSE_FAILED.to_string()),
+                Err(f) => StepOutcome::Failed(f.shown.to_string()),
             };
         }
 
@@ -854,7 +884,9 @@ async fn attempt(
                 landed.before = seen.snapshot().cloned();
                 // Never repeat what may already have landed for good: a risky action, or one the
                 // user confirmed (a second Send behind a second countdown).
+                // Nor a password: typed twice, it is wrong.
                 landed.retry = current.element.is_some()
+                    && !current.secure
                     && class != ActionClass::Risky
                     && verdict != Verdict::FireAfterConfirm
                     && (matches!(action, ActionKind::Click | ActionKind::Select)
@@ -939,10 +971,12 @@ enum Seen {
         ocr: WindowSnapshot,
         list: CandidateList,
     },
-    /// A point only the Deep role could find, in global screen points.
+    /// A point only the Deep role could find, in global screen points. `under` is the OCR text
+    /// under it, when there is any: what the point is, for the commit rules.
     Point {
         snap: WindowSnapshot,
         label: String,
+        under: Option<String>,
         x: f64,
         y: f64,
     },
@@ -961,6 +995,11 @@ struct Target {
     path: Option<String>,
     /// Where to click when there is no element to click: OCR text, or a Deep-role point.
     point: Option<(f64, f64)>,
+    /// A password field ([`verify::is_secure`]).
+    secure: bool,
+    /// A point only pixels located, with no text under it: nothing says what it is, so it is
+    /// Risky and always counts down.
+    unread: bool,
 }
 
 impl Target {
@@ -973,6 +1012,8 @@ impl Target {
             element: Some(ElementRef::from_element(win, el)),
             path: Some(el.path.clone()),
             point: None,
+            secure: verify::is_secure(el),
+            unread: false,
         }
     }
 
@@ -986,6 +1027,23 @@ impl Target {
             element: None,
             path: None,
             point: Some(frame.center()),
+            secure: false,
+            unread: false,
+        }
+    }
+
+    /// A point only pixels located (a Holo or Claude point): labelled by the OCR text under it
+    /// when there is any, else by the user's words and `unread`.
+    fn point(x: f64, y: f64, under: Option<&str>, said: &str) -> Self {
+        let at = Rect {
+            x,
+            y,
+            w: 0.0,
+            h: 0.0,
+        };
+        Self {
+            unread: under.is_none(),
+            ..Self::pixels(1, under.unwrap_or(said), POINT_ROLE, at)
         }
     }
 
@@ -1016,7 +1074,9 @@ impl Seen {
                 list.items.iter().map(|c| c.line.clone()).collect()
             }
             Seen::Apps(apps) => apps.iter().map(|(n, a)| app_line(*n, a)).collect(),
-            Seen::Point { label, .. } => vec![point_line(label)],
+            Seen::Point { label, under, .. } => {
+                vec![point_line(under.as_deref().unwrap_or(label))]
+            }
         }
     }
 
@@ -1028,7 +1088,10 @@ impl Seen {
                 .iter()
                 .map(|(n, a)| (n.to_string(), app_line(*n, a)))
                 .collect(),
-            Seen::Point { label, .. } => BTreeMap::from([("1".to_string(), point_line(label))]),
+            Seen::Point { label, under, .. } => BTreeMap::from([(
+                "1".to_string(),
+                point_line(under.as_deref().unwrap_or(label)),
+            )]),
         }
     }
 
@@ -1055,15 +1118,9 @@ impl Seen {
                 let el = ocr.elements.iter().find(|e| e.idx == c.element_idx)?;
                 Some(Target::pixels(n, &el.label, &el.role, el.frame))
             }
-            Seen::Point { label, x, y, .. } => (n == 1).then(|| {
-                let at = Rect {
-                    x: *x,
-                    y: *y,
-                    w: 0.0,
-                    h: 0.0,
-                };
-                Target::pixels(1, label, POINT_ROLE, at)
-            }),
+            Seen::Point {
+                label, under, x, y, ..
+            } => (n == 1).then(|| Target::point(*x, *y, under.as_deref(), label)),
             Seen::Apps(apps) => apps.iter().find(|(m, _)| *m == n).map(|(_, a)| Target {
                 n,
                 label: a.clone(),
@@ -1072,6 +1129,8 @@ impl Seen {
                 element: None,
                 path: None,
                 point: None,
+                secure: false,
+                unread: false,
             }),
         }
     }
@@ -1393,7 +1452,9 @@ enum Answer {
 }
 
 /// Numbered badges over the top candidates and "Which one? 1–4" on the bar, then waits for an
-/// answer. Mid-sentence it never asks (the user is still talking): it defers instead.
+/// answer. Mid-sentence it never asks (the user is still talking): it defers instead. With no
+/// shell to show the question or take its answer (headless, or the shell left while it was
+/// open) it never waits: the step ends as "no answer", blocked on the user.
 async fn ask(ctx: &AgentCtx, win: &WindowInfo, intent: &Intent, seen: &Seen) -> Answer {
     if intent.phase == Phase::MidSentence {
         return Answer::Ended(StepOutcome::Deferred);
@@ -1401,6 +1462,14 @@ async fn ask(ctx: &AgentCtx, win: &WindowInfo, intent: &Intent, seen: &Seen) -> 
     let numbers = seen.numbers();
     if numbers.is_empty() {
         return Answer::Ended(StepOutcome::Failed("nothing on screen to pick".into()));
+    }
+    if ctx.cfg.headless {
+        return Answer::Ended(nobody_to_ask(ctx));
+    }
+    // Only a shell that leaves from now on ends this question.
+    let mut shell = ctx.shell.clone();
+    if let Some(rx) = shell.as_mut() {
+        rx.mark_unchanged();
     }
     let mut inbox = ctx.inbox.lock().await;
     // Anything sent before the question was shown does not answer it.
@@ -1435,13 +1504,22 @@ async fn ask(ctx: &AgentCtx, win: &WindowInfo, intent: &Intent, seen: &Seen) -> 
     });
     show_waiting(ctx, &copy::waiting_bar(&question, k));
 
+    enum Reply {
+        Chose(u32),
+        Skipped,
+        Detached,
+        Stopped,
+    }
     let answer = loop {
+        // A detach first: when it also stops an agent's task, the outcome still says the user
+        // was needed. Either way nothing is acted on.
         tokio::select! {
             biased;
-            () = ctx.cancel.cancelled() => break None,
+            () = detached(&mut shell) => break Reply::Detached,
+            () = ctx.cancel.cancelled() => break Reply::Stopped,
             msg = inbox.recv() => match msg {
-                Some(AgentInput::Answer(n)) if seen.target(n).is_some() => break Some(Ok(n)),
-                Some(AgentInput::Skip) | None => break Some(Err(())),
+                Some(AgentInput::Answer(n)) if seen.target(n).is_some() => break Reply::Chose(n),
+                Some(AgentInput::Skip) | None => break Reply::Skipped,
                 // A number that is not on the list, or input meant for something else.
                 Some(_) => {}
             },
@@ -1449,13 +1527,33 @@ async fn ask(ctx: &AgentCtx, win: &WindowInfo, intent: &Intent, seen: &Seen) -> 
     };
     clear(ctx, &[id]);
     match answer {
-        Some(Ok(n)) => Answer::Chose(n),
-        Some(Err(())) => {
+        Reply::Chose(n) => Answer::Chose(n),
+        Reply::Skipped => {
             ctx.ui.send(CoreMsg::Bar(bar_idle()));
             Answer::Ended(StepOutcome::Asked { answered: false })
         }
-        None => Answer::Ended(cancelled(ctx, &[])),
+        Reply::Detached => Answer::Ended(nobody_to_ask(ctx)),
+        Reply::Stopped => Answer::Ended(cancelled(ctx, &[])),
     }
+}
+
+/// A question nobody can answer (no shell): the user is needed, and the outcome says so.
+fn nobody_to_ask(ctx: &AgentCtx) -> StepOutcome {
+    let text = copy::HEADLESS_ASK.to_string();
+    show_waiting(ctx, &text);
+    StepOutcome::Blocked(text)
+}
+
+/// Returns when the shell, attached until now, leaves. Never without a shell to watch.
+async fn detached(shell: &mut Option<tokio::sync::watch::Receiver<bool>>) {
+    if let Some(rx) = shell {
+        while rx.changed().await.is_ok() {
+            if !*rx.borrow_and_update() {
+                return;
+            }
+        }
+    }
+    std::future::pending().await
 }
 
 fn union(a: Rect, b: Rect) -> Rect {
@@ -1816,7 +1914,7 @@ fn typed_in(
     text: &str,
 ) -> Option<bool> {
     let (was, now) = field_values(before, Some(after), target);
-    verify::typed(was, now, text, verify::is_secure_role(&target.role))
+    verify::typed(was, now, text, target.secure)
 }
 
 /// The value `target` held before the action and holds after it, each when it can be read.
@@ -1848,9 +1946,9 @@ fn field_values<'a>(
 }
 
 /// Logs what the action changed, for rollback: typed text with the field's value from before
-/// and the value the agent left, both as read (never guessed: a value that could not be read
-/// makes it something that cannot be undone); a state change or a risky action as something
-/// that cannot be undone. Safe actions (a scroll, a tab, a field focus) change nothing worth
+/// and the value the agent left, both as read (never guessed: a value that could not be read,
+/// or a password field's, makes it something that cannot be undone); a state change or a risky
+/// action as something that cannot be undone. Safe actions (a scroll, a tab, a field focus) change nothing worth
 /// undoing.
 #[allow(clippy::too_many_arguments)]
 async fn record_undo(
@@ -1864,6 +1962,11 @@ async fn record_undo(
     target: &Target,
 ) {
     let kind = match (action, &target.element, target.selector()) {
+        // A password field reads back bullets: its value is never read for undo, and never
+        // written back.
+        (ActionKind::Type, Some(_), _) if intent.dictation.is_some() && target.secure => {
+            UndoKind::Irreversible(target.label.clone())
+        }
         (ActionKind::Type, Some(el), Some(sel)) if intent.dictation.is_some() => {
             match before.map(|b| field_values(b, after, target)) {
                 Some((Some(was), Some(now))) => UndoKind::ValueChange {
@@ -2061,17 +2164,19 @@ async fn vision_fallback(
         return Ok(None);
     };
     let frame = snap.info.frame;
+    let mut read = Vec::new();
     if let Some(ocr) = ctx.ocr.clone() {
         let boxes = tokio::select! {
             biased;
             () = ctx.cancel.cancelled() => return Err(cancelled(ctx, &[])),
             b = ocr.recognize(&png, frame) => b,
         };
-        if let Ok(boxes) = boxes
-            && let Some(seen) = ocr_seen(ctx, snap, &boxes, intent)
-        {
-            trace_vision(ctx, intent, "ocr");
-            return Ok(Some(seen));
+        if let Ok(boxes) = boxes {
+            if let Some(seen) = ocr_seen(ctx, snap, &boxes, intent) {
+                trace_vision(ctx, intent, "ocr");
+                return Ok(Some(seen));
+            }
+            read = boxes;
         }
     }
     let Some(llm) = ctx.llm.clone() else {
@@ -2087,10 +2192,34 @@ async fn vision_fallback(
         Seen::Point {
             snap: snap.clone(),
             label: intent.text.trim().to_string(),
+            under: text_at(&read, x, y),
             x,
             y,
         }
     }))
+}
+
+/// The OCR text under a point: the smallest box that holds it.
+fn text_at(boxes: &[wingsuit_proto::messages::TextBox], x: f64, y: f64) -> Option<String> {
+    boxes
+        .iter()
+        .filter(|b| b.frame.contains(x, y) && !b.text.trim().is_empty())
+        .min_by(|a, b| a.frame.area().total_cmp(&b.frame.area()))
+        .map(|b| b.text.trim().to_string())
+}
+
+/// The OCR text under a point of `win`, read from `png` (the window as deep think saw it).
+/// `None` without OCR or a screenshot, or when it reads nothing there.
+async fn read_under(
+    ctx: &AgentCtx,
+    png: Option<&[u8]>,
+    frame: Rect,
+    x: f64,
+    y: f64,
+) -> Option<String> {
+    let (ocr, png) = (ctx.ocr.clone()?, png?);
+    let boxes = ocr.recognize(png, frame).await.ok()?;
+    text_at(&boxes, x, y)
 }
 
 fn trace_vision(ctx: &AgentCtx, intent: &Intent, via: &str) {
@@ -2184,14 +2313,8 @@ fn forced_target(seen: &Seen, intent: &Intent, f: &Forced) -> Option<Target> {
                 .map_or(0, |c| c.n);
             Some(Target::element(n, snap.info.win, el))
         }
-        Aim::Point(x, y) => {
-            let at = Rect {
-                x: *x,
-                y: *y,
-                w: 0.0,
-                h: 0.0,
-            };
-            Some(Target::pixels(1, intent.text.trim(), POINT_ROLE, at))
+        Aim::Point(x, y, under) => {
+            Some(Target::point(*x, *y, under.as_deref(), intent.text.trim()))
         }
     }
 }
@@ -2219,17 +2342,19 @@ async fn deep_think(
         "{} \"{label}\" did not do it: the window did not change as it should.",
         action_verb(action)
     );
-    let answer = tokio::select! {
+    let (answer, png) = tokio::select! {
         biased;
         () = ctx.cancel.cancelled() => return None,
         a = async {
             let png = verify::capture(ctx, win).await;
-            fallback::deep_on_stuck(
-                ctx, &llm, before.info.frame, &intent.text, &tried, &lines, png,
+            let answer = fallback::deep_on_stuck(
+                ctx, &llm, before.info.frame, &intent.text, &tried, &lines, png.clone(),
             )
-            .await
-        } => a?,
+            .await;
+            (answer, png)
+        } => a,
     };
+    let answer = answer?;
     ctx.tracer.mark(
         DEEP_THINK,
         Some(intent.utterance),
@@ -2245,7 +2370,16 @@ async fn deep_think(
         DeepAnswer::Point(x, y) => {
             let again = frame.is_some_and(|f| f.contains(x, y));
             let clicks = matches!(action, ActionKind::Click | ActionKind::Select);
-            (clicks && !again).then_some(Aim::Point(x, y))?
+            if !clicks || again {
+                return None;
+            }
+            // What is under the point says what clicking it does.
+            let under = tokio::select! {
+                biased;
+                () = ctx.cancel.cancelled() => return None,
+                t = read_under(ctx, png.as_deref(), before.info.frame, x, y) => t,
+            };
+            Aim::Point(x, y, under)
         }
     };
     Some(Forced { action, aim })

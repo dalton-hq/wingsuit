@@ -69,6 +69,7 @@ use crate::ui::{
     MarkIds, NullUi, UiOut, bar_acting, bar_agents, bar_idle, bar_listening, bar_paused,
     bar_thinking, bar_waiting,
 };
+use crate::verify;
 use crate::vision::Ocr;
 
 /// The agent every request starts on. A request across apps adds B, C, … (`agents::assign`).
@@ -201,7 +202,7 @@ impl Pilot {
             borrowing: Mutex::new(Vec::new()),
             skills,
             recorded: Mutex::new(None),
-            shell: AtomicBool::new(true),
+            shell: watch::channel(true).0,
             llm,
             ocr,
             teaching: Mutex::new(None),
@@ -322,8 +323,9 @@ struct Shared {
     /// `(undo task, skill id)` of the last skill recorded or replayed: a rollback of that task
     /// forgets it.
     recorded: Mutex<Option<(u64, i64)>>,
-    /// A shell is attached to show the overlay and take a Stop (`PilotEvent::Shell`).
-    shell: AtomicBool,
+    /// A shell is attached to show the overlay and take a Stop (`PilotEvent::Shell`). Agents
+    /// watch it: a question open when it leaves ends at once.
+    shell: watch::Sender<bool>,
     /// The current LLM router (`None`: no LLM paths).
     llm: Option<watch::Receiver<Arc<LlmRouter>>>,
     ocr: Option<Arc<dyn Ocr>>,
@@ -484,7 +486,7 @@ impl Shared {
     }
 
     fn shell_attached(&self) -> bool {
-        self.shell.load(Ordering::SeqCst)
+        *self.shell.borrow()
     }
 
     /// A tagged task arrived. Done tasks beyond [`TASK_HISTORY`] are forgotten, oldest first.
@@ -911,6 +913,7 @@ fn seat(
     ctx.leases = shared.agents.leases();
     ctx.ids = shared.ids.clone();
     ctx.ocr = shared.ocr.clone();
+    ctx.shell = Some(shared.shell.subscribe());
     (ctx, ui, reg.id)
 }
 
@@ -1144,7 +1147,7 @@ impl Controller {
                 self.cfg = cfg;
             }
             PilotEvent::Shell { attached } => {
-                let was = self.shared.shell.swap(attached, Ordering::SeqCst);
+                let was = self.shared.shell.send_replace(attached);
                 // A shell that was there leaves: an agent's running task can no longer show a
                 // countdown or take a Stop, so it stops. Queued ones read the flag when they
                 // start. The user's own work runs on. A second "no shell" (a refused shell
@@ -2945,10 +2948,15 @@ impl Turn {
     }
 
     /// After typing the user's words: a note under the field, and the words kept for edits.
+    /// Words typed into a password field are never kept.
     async fn dictated(&self, win: &WindowInfo, label: &str, words: &str) {
         if let Ok(snap) = snapshot(&self.shared, &self.ctx, win.win, self.utterance).await
             && let Some(field) = find_field(&snap, label)
         {
+            if verify::is_secure(field) {
+                *lock(&self.shared.dictated) = None;
+                return;
+            }
             self.ui.send(CoreMsg::OverlayDraw {
                 id: self.shared.ids.next(),
                 mark: Mark::Note {
@@ -3148,9 +3156,11 @@ impl Turn {
             keyed.stop = Some(KeyStop::Cancelled);
             return keyed;
         }
+        let mut secure = false;
         let field = match snapshot(&self.shared, &self.ctx, win.win, self.utterance).await {
             Ok(snap) => find_field(&snap, label)
                 .map(|f| {
+                    secure = verify::is_secure(f);
                     let was = before.unwrap_or_else(|| f.value.clone());
                     (
                         ElementRef::from_element(snap.info.win, f),
@@ -3216,6 +3226,8 @@ impl Turn {
                             .and_then(|e| e.value.clone())
                     });
                 let kind = match (was, now) {
+                    // A password field reads back bullets: never written back.
+                    _ if secure => UndoKind::Irreversible(label.to_string()),
                     (Some(before), Some(after)) => UndoKind::ValueChange {
                         target: field.clone(),
                         sel,
@@ -3382,7 +3394,8 @@ impl Learned {
         let sel = stepped.sel.clone()?;
         Some(Self {
             app: app_key(win),
-            allowed: cfg.blackout_list().allows(&win.bundle_id),
+            // Words typed into a password field are in the request's text: never stored.
+            allowed: cfg.blackout_list().allows(&win.bundle_id) && !stepped.secret,
             step: SkillStep {
                 action: *action,
                 role: sel.role,

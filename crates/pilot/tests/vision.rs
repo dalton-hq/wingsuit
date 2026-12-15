@@ -337,3 +337,101 @@ async fn rich_windows_skip_the_vision_fallback() {
     assert_eq!(ocr.calls(), 0);
     assert_eq!(clicks(&s.fake), vec![token_of("Save")]);
 }
+
+// ---------------------------------------------------------------- what a point lands on
+
+/// Clicks a Holo point in the web window and returns once the click has landed, checking that
+/// a countdown came first and held the click for its length.
+async fn counts_down_before_the_point(s: &S, said: &str) -> StepOutcome {
+    let ctx = s.ctx.clone();
+    let said = said.to_string();
+    let task =
+        tokio::spawn(
+            async move { run_step(&ctx, &win("com.example.webmail"), &intent(&said)).await },
+        );
+    until(|| confirms(&s.ui) > 0 || !points(&s.fake).is_empty()).await;
+    assert!(points(&s.fake).is_empty(), "clicked with no countdown");
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(
+        points(&s.fake).is_empty(),
+        "nothing lands during the countdown"
+    );
+    task.await.unwrap()
+}
+
+/// T36 Important 2, ruling F1: a Holo point over the text "Delete conversation" is classified
+/// by that text: the rule floor makes it Risky, so it counts down, and the text is its label.
+#[tokio::test(start_paused = true)]
+async fn a_holo_point_over_delete_text_counts_down() {
+    let ocr = Arc::new(FakeOcr::new(vec![
+        text_box("Inbox", 20.0, 100.0),
+        text_box("Delete conversation", 380.0, 140.0),
+    ]));
+    let local = Arc::new(FakeLlm::new(vec![end_turn(r#"{"point_2d": [500, 250]}"#)]));
+    let s = llm_step_harness(
+        web_driver("com.example.webmail"),
+        picker(&[rule("red", "Menu", "click")]),
+        unleased_ok(),
+        Some(llm_router(Arc::new(FakeLlm::new(vec![])), local, false)),
+        Some(ocr as Arc<dyn Ocr>),
+    );
+    let out = counts_down_before_the_point(&s, "click the red one").await;
+    assert!(
+        matches!(&out, StepOutcome::Done { label, .. } if label == "Delete conversation"),
+        "{out:?}"
+    );
+    assert_eq!(points(&s.fake), vec![(400.0, 150.0)]);
+}
+
+/// Ruling F2: a point with no text under it is Risky: it always counts down.
+#[tokio::test(start_paused = true)]
+async fn a_point_with_no_text_under_it_counts_down() {
+    let ocr = Arc::new(FakeOcr::new(vec![text_box("Inbox", 20.0, 100.0)]));
+    let local = Arc::new(FakeLlm::new(vec![end_turn(r#"{"point_2d": [500, 250]}"#)]));
+    let s = llm_step_harness(
+        web_driver("com.example.webmail"),
+        picker(&[rule("red", "Menu", "click")]),
+        unleased_ok(),
+        Some(llm_router(Arc::new(FakeLlm::new(vec![])), local, false)),
+        Some(ocr as Arc<dyn Ocr>),
+    );
+    let out = counts_down_before_the_point(&s, "click the red one").await;
+    assert!(matches!(out, StepOutcome::Done { .. }), "{out:?}");
+    assert_eq!(points(&s.fake), vec![(400.0, 150.0)]);
+}
+
+/// Deep think's point is classified the same way: over "Delete conversation" it counts down.
+#[tokio::test(start_paused = true)]
+async fn deep_thinks_point_over_delete_text_counts_down() {
+    let fake = mail_driver();
+    let ocr = Arc::new(FakeOcr::new(vec![text_box(
+        "Delete conversation",
+        380.0,
+        140.0,
+    )]));
+    let local = Arc::new(FakeLlm::new(vec![end_turn(r#"{"point_2d": [500, 250]}"#)]));
+    let s = llm_step_harness_with(
+        fake.clone(),
+        true,
+        picker(&[rule("save", "Save", "click")]),
+        unleased_ok(),
+        Some(llm_router(Arc::new(FakeLlm::new(vec![])), local, false)),
+        Some(ocr as Arc<dyn Ocr>),
+    );
+    let ctx = s.ctx.clone();
+    let task = tokio::spawn(async move { run_step(&ctx, &mail_win(), &intent("save")).await });
+    // Save fails twice, then deep think points elsewhere.
+    until(|| clicks(&fake).len() == 2 && (confirms(&s.ui) > 0 || !points(&fake).is_empty())).await;
+    assert!(points(&fake).is_empty(), "clicked with no countdown");
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(
+        points(&fake).is_empty(),
+        "nothing lands during the countdown"
+    );
+    let out = task.await.unwrap();
+    assert!(
+        matches!(&out, StepOutcome::Done { label, .. } if label == "Delete conversation"),
+        "{out:?}"
+    );
+    assert_eq!(points(&fake), vec![(400.0, 150.0)]);
+}

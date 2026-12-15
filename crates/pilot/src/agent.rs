@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use tokio::sync::futures::Notified;
-use tokio::sync::{Mutex, Notify, mpsc};
+use tokio::sync::{Mutex, Notify, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use wingsuit_decide::Router;
 use wingsuit_hands::Driver;
@@ -111,6 +111,9 @@ pub struct AgentCtx {
     pub ocr: Option<Arc<dyn Ocr>>,
     /// The soft confirm counting down now, for the user's touch to cancel.
     pub countdown: Arc<Countdown>,
+    /// Whether a shell is attached to show a question and take its answer (`None`: always,
+    /// as far as this agent knows). A question open when it turns false ends at once.
+    pub shell: Option<watch::Receiver<bool>>,
 }
 
 impl AgentCtx {
@@ -148,6 +151,7 @@ impl AgentCtx {
             llm: None,
             ocr: None,
             countdown: Arc::default(),
+            shell: None,
         };
         (ctx, tx)
     }

@@ -17,6 +17,7 @@ pub fn elements_from_ocr(boxes: &[TextBox]) -> Vec<Element> {
             enabled: true,
             focused: false,
             path: "ocr".into(),
+            secure: false,
         })
         .collect()
 }

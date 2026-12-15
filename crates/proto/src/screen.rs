@@ -63,6 +63,11 @@ pub struct Element {
     pub enabled: bool,
     pub focused: bool,
     pub path: String,
+    /// A password field (the driver's `is_password`, or subrole `AXSecureTextField`). Its role
+    /// is kept as sent (usually `AXTextField`); what is typed into it must never leave it.
+    /// Left out of the JSON when false, so older peers parse it unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub secure: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

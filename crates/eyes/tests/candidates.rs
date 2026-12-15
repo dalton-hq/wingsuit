@@ -12,6 +12,7 @@ fn el(idx: u32, role: &str, label: &str, value: Option<&str>, frame: Rect) -> El
         enabled: true,
         focused: false,
         path: format!("0/{idx}"),
+        secure: false,
     }
 }
 

@@ -476,3 +476,89 @@ async fn deep_think_never_repeats_the_failed_click() {
     s.tx.send(AgentInput::Skip).await.unwrap();
     assert_eq!(task.await.unwrap(), StepOutcome::Stuck { skipped: true });
 }
+
+// ---------------------------------------------------------------- a swapped target's risk
+
+/// T36 Minor 2: the picker scored its own pick (Save) as high risk; the LLM's second opinion
+/// takes Flag instead. Flag is scored by its own label's rule floor, never by Save's score: it
+/// fires with no countdown.
+#[tokio::test(start_paused = true)]
+async fn an_llm_pick_never_keeps_the_risk_score_of_another_element() {
+    let flag = n_of("click flag", Some(ActionKind::Click), "Flag");
+    let cloud = Arc::new(FakeLlm::new(vec![json_answer(json!({"n": flag}))]));
+    let s = llm_step_harness(
+        mail_driver(),
+        picker_tuned(
+            &[rule("flag", "Save", "click")],
+            Tune {
+                p: 0.3,
+                risk_level: 4,
+                ..Tune::default()
+            },
+        ),
+        PilotConfig::default(),
+        Some(llm_router(
+            cloud.clone(),
+            Arc::new(FakeLlm::new(vec![])),
+            true,
+        )),
+        None,
+    );
+    let out = run_step(
+        &s.ctx,
+        &mail_win(),
+        &intent("click flag", Some(ActionKind::Click)),
+    )
+    .await;
+    assert!(
+        matches!(&out, StepOutcome::Done { label, .. } if label == "Flag"),
+        "{out:?}"
+    );
+    assert_eq!(confirms(&s.ui), 0, "scored as Flag, not as Save");
+    assert_eq!(clicks(&s.fake), vec![token_of("Flag")]);
+}
+
+/// The same for deep think's element: it is scored by its own label. "Delete draft" is Risky
+/// by the rule floor, so it counts down, though the failed pick was safe.
+#[tokio::test(start_paused = true)]
+async fn deep_thinks_element_is_scored_by_its_own_label() {
+    let fake = mail_driver();
+    let mut m = mail();
+    m.elements
+        .push(el(6, "AXButton", "Delete draft", r(500.0, 20.0)));
+    fake.add_window(m.clone());
+    fake.on_click("m:6", |snap| snap.info.title = "Deleted".into());
+    let list = candidates::build(&m, "save", None, PilotConfig::default().max_pick);
+    let delete = list
+        .items
+        .iter()
+        .find(|c| c.line.contains("\"Delete draft\""))
+        .unwrap()
+        .n;
+    let cloud = Arc::new(FakeLlm::new(vec![json_answer(
+        json!({"n": delete, "x": null, "y": null}),
+    )]));
+    let s = llm_step_harness_with(
+        fake.clone(),
+        true,
+        picker(&[rule("save", "Save", "click")]),
+        PilotConfig::default(),
+        Some(llm_router(
+            cloud.clone(),
+            Arc::new(FakeLlm::new(vec![])),
+            true,
+        )),
+        None,
+    );
+    let ctx = s.ctx.clone();
+    let task =
+        tokio::spawn(async move { run_step(&ctx, &mail_win(), &intent("save", None)).await });
+    until(|| confirms(&s.ui) > 0 || clicks(&fake).len() > 2).await;
+    assert_eq!(clicks(&fake).len(), 2, "no click before the countdown");
+    let out = task.await.unwrap();
+    assert!(
+        matches!(&out, StepOutcome::Done { label, .. } if label == "Delete draft"),
+        "{out:?}"
+    );
+    assert_eq!(clicks(&fake).last().map(String::as_str), Some("m:6"));
+}

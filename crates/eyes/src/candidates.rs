@@ -95,7 +95,8 @@ fn text_score_tokens(tokens: &[String], said: &[String]) -> f32 {
 
 fn element_tokens(el: &Element) -> Vec<String> {
     let mut t = words(&el.label);
-    if let Some(v) = &el.value {
+    // A password field's value is never matched against (or sent with) anything.
+    if let Some(v) = el.value.as_ref().filter(|_| !el.secure) {
         t.extend(words(v));
     }
     t
@@ -187,14 +188,19 @@ fn clip(s: &str, max: usize) -> String {
     }
 }
 
-/// `{n}. {role} "{label}"`, then ` = "{value}"` and ` · focused` when they apply.
+/// `{n}. {role} "{label}"`, then ` = "{value}"` and ` · focused` when they apply. A secure
+/// (password) field never shows its value: the line goes to the picker and to models.
 pub fn line(n: u32, el: &Element) -> String {
     let mut s = format!(
         "{n}. {} \"{}\"",
         short_role(&el.role),
         clip(&el.label, MAX_LABEL_CHARS)
     );
-    if let Some(v) = el.value.as_deref().filter(|v| !v.trim().is_empty()) {
+    if let Some(v) = el
+        .value
+        .as_deref()
+        .filter(|v| !el.secure && !v.trim().is_empty())
+    {
         s.push_str(&format!(" = \"{}\"", clip(v, MAX_VALUE_CHARS)));
     }
     if el.focused {

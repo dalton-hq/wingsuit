@@ -701,6 +701,7 @@ fn bench_window() -> WindowSnapshot {
                 enabled: true,
                 focused: false,
                 path: format!("0/{i}"),
+                secure: false,
             })
             .collect(),
         t_ns: 1,

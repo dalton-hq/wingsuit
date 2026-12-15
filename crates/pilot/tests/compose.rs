@@ -17,6 +17,7 @@ use wingsuit_pilot::agent::AgentInput;
 use wingsuit_pilot::commit::Phase;
 use wingsuit_pilot::compose::{self, COMPOSE_FAILED, compose_into, is_compose};
 use wingsuit_pilot::config::PilotConfig;
+use wingsuit_pilot::copy;
 use wingsuit_pilot::rollback::Scope;
 use wingsuit_pilot::step::{Intent, StepOutcome, run_step};
 use wingsuit_proto::messages::Mark;
@@ -70,6 +71,13 @@ fn is_compose_rules() {
         "write a reply",
         "leave a note about the deadline",
         "Write A short thank-you",
+        // T36 Important 1: the phrase is contained, not a whole word.
+        "write an email to Sam about Friday",
+        "write an apology to Dana",
+        "write me a short bio",
+        "write me an intro for the talk",
+        "draft an answer to the landlord",
+        "write a reply",
     ] {
         assert!(is_compose(yes), "{yes}");
     }
@@ -83,6 +91,14 @@ fn is_compose_rules() {
         "type hello",
         "open notes",
         "rewrite",
+        "rewrite all of it",
+        // A phrase is whole words: Mail's Drafts mailbox is no compose request.
+        "click drafts",
+        "open the composer",
+        "write about it later",
+        // A quote marker still wins: the user's own words follow.
+        "write an email saying I'm late",
+        "write me a note that says hi",
     ] {
         assert!(!is_compose(no), "{no}");
     }
@@ -166,7 +182,7 @@ async fn ghost_cursor_shows_writing_before_first_word() {
 
 #[tokio::test(start_paused = true)]
 async fn refusal_restores_field_value() {
-    // Haiku refuses mid-stream; the one client retry (Opus, cloud mode) refuses too.
+    // Haiku refuses mid-stream. A refusal is never retried (T36 Minor 3).
     let cloud = Arc::new(DeltaLlm::new(vec![refused(), refused()]));
     let s = harness(llm_router(
         cloud.clone(),
@@ -187,7 +203,7 @@ async fn refusal_restores_field_value() {
             .all(|(tok, v)| *tok == token_of("Body") && v == "Hi Dana, ")
     );
     assert_eq!(value_of(&s.fake, "Body").unwrap(), "Hi Dana, ");
-    assert_eq!(cloud.models(), vec!["claude-haiku-5-5", "claude-opus-5-5"]);
+    assert_eq!(cloud.models(), vec!["claude-haiku-5-5"]);
     assert_eq!(
         COMPOSE_FAILED,
         "I couldn't write that. Say it yourself or try again."
@@ -460,4 +476,121 @@ async fn undo_of_a_compose_into_an_unreadable_field_writes_nothing() {
     assert_eq!(report.undone, 0, "{report:?}");
     assert_eq!(report.not_undone, ["Body"], "{report:?}");
     assert!(set_values(&s.fake).is_empty(), "{:?}", set_values(&s.fake));
+}
+
+/// T36 Important 3: the model fails after the first word, in a field whose value could not be
+/// read. Nothing can put it back, so no retry types after it: the step says some text was left,
+/// and "undo that" knows of it (it cannot be undone).
+#[tokio::test(start_paused = true)]
+async fn a_failed_compose_into_an_unreadable_field_is_not_retried() {
+    let failing = Script {
+        deltas: vec!["I'm", " in,", " see"],
+        gap: Duration::from_millis(50),
+        end: Err(LlmError::Http("overloaded".into())),
+    };
+    let cloud = Arc::new(DeltaLlm::new(vec![failing, script(&["Sounds", " good"])]));
+    let s = unreadable_body_harness(cloud.clone());
+    s.ctx.undo.lock().await.begin_task();
+    let out = run_step(&s.ctx, &mail_win(), &intent("write a note about lunch")).await;
+    assert_eq!(out, StepOutcome::Failed(copy::COMPOSE_PARTIAL.to_string()));
+    assert_eq!(
+        copy::COMPOSE_PARTIAL,
+        "I couldn't finish writing that. Some text was left in the field."
+    );
+    assert!(!typed(&s.fake).is_empty(), "words went in");
+    assert_eq!(cloud.requests().len(), 1, "never retried");
+    assert!(set_values(&s.fake).is_empty());
+    let bar = bars(&s.ui).last().cloned().unwrap();
+    assert_eq!(bar.text, copy::COMPOSE_PARTIAL);
+    let report = s
+        .ctx
+        .undo
+        .lock()
+        .await
+        .rollback(&s.ctx, Scope::LastStep)
+        .await;
+    assert_eq!(report.not_undone, vec!["Body".to_string()]);
+    assert!(set_values(&s.fake).is_empty());
+}
+
+/// T36 Minor 1: a Stop during compose ends the step as `Cancelled` (not a finished step), and
+/// the "Writing" cursor is taken down, as any stopped step's is.
+#[tokio::test(start_paused = true)]
+async fn stop_during_compose_is_cancelled_and_clears_the_cursor() {
+    let cloud = Arc::new(DeltaLlm::new(vec![Script {
+        deltas: vec!["I'm", " in,", " see", " you", " there", " soon"],
+        gap: Duration::from_millis(100),
+        end: Ok(StopReason::EndTurn),
+    }]));
+    let s = harness(llm_router(cloud, Arc::new(DeltaLlm::default()), true));
+    let ctx = s.ctx.clone();
+    let task = tokio::spawn(async move {
+        run_step(&ctx, &mail_win(), &intent("write a note about lunch")).await
+    });
+    until(|| typed(&s.fake).len() == 2).await;
+    s.ctx.cancel.cancel();
+    assert_eq!(task.await.unwrap(), StepOutcome::Cancelled);
+    let msgs = s.ui.rec.msgs();
+    let cursor = msgs
+        .iter()
+        .find_map(|m| match m {
+            wingsuit_proto::messages::CoreMsg::OverlayDraw {
+                id,
+                mark: Mark::GhostCursor { .. },
+                ..
+            } => Some(*id),
+            _ => None,
+        })
+        .expect("a cursor");
+    assert!(
+        msgs.iter().any(|m| matches!(
+            m,
+            wingsuit_proto::messages::CoreMsg::OverlayClear { id: Some(i) } if *i == cursor
+        )),
+        "the cursor is cleared"
+    );
+}
+
+/// T36 Minor 3: a refusal is never retried on another model (a `reasoning_extraction` refusal
+/// must not be, and a refusal carries no category to tell it apart).
+#[tokio::test(start_paused = true)]
+async fn a_refusal_is_never_retried() {
+    for refusal in [
+        Ok(StopReason::Refusal(None)),
+        Err(LlmError::Refused(Some("reasoning_extraction".into()))),
+    ] {
+        let cloud = Arc::new(DeltaLlm::new(vec![
+            Script {
+                deltas: vec![],
+                gap: Duration::ZERO,
+                end: refusal,
+            },
+            script(&["All", " good"]),
+        ]));
+        let s = harness(llm_router(
+            cloud.clone(),
+            Arc::new(DeltaLlm::default()),
+            true,
+        ));
+        let res = compose_into(&s.ctx, &body(), "write a note", "").await;
+        assert!(res.is_err(), "{res:?}");
+        assert_eq!(cloud.requests().len(), 1, "never retried");
+        assert!(typed(&s.fake).is_empty());
+    }
+}
+
+/// T36 Minor 7: called directly, compose never streams into something that takes no text.
+#[tokio::test(start_paused = true)]
+async fn compose_into_refuses_a_button() {
+    let cloud = Arc::new(DeltaLlm::new(vec![script(&["Hello"])]));
+    let s = harness(llm_router(
+        cloud.clone(),
+        Arc::new(DeltaLlm::default()),
+        true,
+    ));
+    let send = ElementRef::from_element(MAIL, &element("Send"));
+    let res = compose_into(&s.ctx, &send, "write a note", "").await;
+    assert!(res.is_err(), "{res:?}");
+    assert!(cloud.requests().is_empty());
+    assert!(typed(&s.fake).is_empty());
 }

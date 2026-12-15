@@ -6,7 +6,7 @@
 
 use wingsuit_eyes::diff::diff;
 use wingsuit_eyes::pixels::change_fraction;
-use wingsuit_proto::screen::{WindowInfo, WindowSnapshot};
+use wingsuit_proto::screen::{Element, WindowInfo, WindowSnapshot};
 
 use crate::agent::AgentCtx;
 
@@ -57,7 +57,15 @@ pub fn typed(before: Option<&str>, after: Option<&str>, text: &str, secure: bool
     })
 }
 
-/// A password field (`AXSecureTextField`, or the `secure text field` spelling).
+/// A password field: the driver marked it secure (macOS reports most of them as `AXTextField`
+/// with the subrole `AXSecureTextField`), or its role says so. The one test the pilot uses: such
+/// a field reads back bullets, is never typed into twice, is never undone by writing into it,
+/// and what goes into it is never logged, learned or sent anywhere.
+pub fn is_secure(el: &Element) -> bool {
+    el.secure || is_secure_role(&el.role)
+}
+
+/// A password field's role (`AXSecureTextField`, or the `secure text field` spelling).
 pub fn is_secure_role(role: &str) -> bool {
     let norm: String = role
         .chars()

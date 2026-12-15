@@ -49,6 +49,7 @@ pub fn el(idx: u32, role: &str, label: &str, frame: Rect) -> Element {
         enabled: true,
         focused: false,
         path: format!("0/{idx}"),
+        secure: false,
     }
 }
 
@@ -474,6 +475,86 @@ impl Driver for Blind {
         allowed: bool,
     ) -> Result<(), DriverError> {
         self.fake.set_foreground_allowed(session, allowed).await
+    }
+}
+
+/// Delegates to a [`FakeDriver`], but a secure field reads back bullets, one per character, as
+/// a real password field does; `type_text` reports `unverifiable`.
+pub struct Bullets(pub Arc<FakeDriver>);
+
+#[async_trait]
+impl Driver for Bullets {
+    async fn list_windows(&self) -> Result<Vec<WindowInfo>, DriverError> {
+        self.0.list_windows().await
+    }
+    async fn list_apps(&self) -> Result<Vec<String>, DriverError> {
+        self.0.list_apps().await
+    }
+    async fn snapshot(&self, session: &str, win: WindowRef) -> Result<WindowSnapshot, DriverError> {
+        let mut snap = self.0.snapshot(session, win).await?;
+        for e in snap.elements.iter_mut().filter(|e| e.secure) {
+            e.value = e.value.as_ref().map(|v| "•".repeat(v.chars().count()));
+        }
+        Ok(snap)
+    }
+    async fn click(
+        &self,
+        session: &str,
+        target: &ElementRef,
+    ) -> Result<ActionOutcome, DriverError> {
+        self.0.click(session, target).await
+    }
+    async fn click_point(
+        &self,
+        session: &str,
+        win: WindowRef,
+        x: f64,
+        y: f64,
+    ) -> Result<ActionOutcome, DriverError> {
+        self.0.click_point(session, win, x, y).await
+    }
+    async fn type_text(
+        &self,
+        session: &str,
+        target: &ElementRef,
+        text: &str,
+    ) -> Result<ActionOutcome, DriverError> {
+        let mut o = self.0.type_text(session, target, text).await?;
+        o.effect = Effect::Unverifiable;
+        Ok(o)
+    }
+    async fn press_keys(
+        &self,
+        session: &str,
+        win: WindowRef,
+        keys: &str,
+    ) -> Result<ActionOutcome, DriverError> {
+        self.0.press_keys(session, win, keys).await
+    }
+    async fn scroll(
+        &self,
+        session: &str,
+        target: &ElementRef,
+        dy: i32,
+    ) -> Result<ActionOutcome, DriverError> {
+        self.0.scroll(session, target, dy).await
+    }
+    async fn set_value(
+        &self,
+        session: &str,
+        target: &ElementRef,
+        value: &str,
+    ) -> Result<ActionOutcome, DriverError> {
+        self.0.set_value(session, target, value).await
+    }
+    async fn open_app(&self, session: &str, app: &str) -> Result<WindowInfo, DriverError> {
+        self.0.open_app(session, app).await
+    }
+    async fn capture_png(&self, session: &str, win: WindowRef) -> Result<Vec<u8>, DriverError> {
+        self.0.capture_png(session, win).await
+    }
+    async fn end_session(&self, session: &str) -> Result<(), DriverError> {
+        self.0.end_session(session).await
     }
 }
 

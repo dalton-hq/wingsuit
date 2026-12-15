@@ -6,6 +6,9 @@
 //! Its steps are selectors (role, label, path): replay finds each element again in a fresh
 //! snapshot, and only when exactly one element matches. The pilot never records or looks up a
 //! skill for an app on the blackout list.
+//!
+//! Known gap: the set of skills whose forget failed lives in this process only, so another core
+//! on the same database (a headless `wingsuit mcp`) may still replay one until the delete lands.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -136,11 +139,13 @@ pub enum SkillError {
 ///
 /// A skill whose forget failed (the database was locked by another core, say) is never
 /// replayed: its id stays in memory and the forget is tried again at the start of every later
-/// call, until it goes through.
+/// call, once and without waiting on the lock, until it goes through.
 pub struct SkillStore {
     conn: Mutex<Connection>,
     /// Skills to forget whose delete has not gone through yet. Never replayed.
     unforgotten: Mutex<BTreeSet<i64>>,
+    /// How long an ordinary call waits on another process's lock.
+    busy: Mutex<Duration>,
 }
 
 impl SkillStore {
@@ -163,12 +168,15 @@ impl SkillStore {
         Ok(Self {
             conn: Mutex::new(conn),
             unforgotten: Mutex::default(),
+            busy: Mutex::new(BUSY_TIMEOUT),
         })
     }
 
     /// How long a call waits on another process's lock before it fails (2 s from `open`).
     pub fn set_busy_timeout(&self, timeout: Duration) -> Result<(), SkillError> {
-        self.conn().busy_timeout(timeout)?;
+        let conn = self.conn();
+        conn.busy_timeout(timeout)?;
+        *self.busy.lock().unwrap_or_else(|e| e.into_inner()) = timeout;
         Ok(())
     }
 
@@ -180,15 +188,20 @@ impl SkillStore {
         self.unforgotten.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The connection, after another try at every forget that failed before.
+    /// The connection, after one more try at every forget that failed before. Each try is made
+    /// once and never waits on another process's lock (the connection is held meanwhile): one
+    /// that fails is left for the next call.
     fn ready(&self) -> MutexGuard<'_, Connection> {
         let conn = self.conn();
         let mut pending = self.unforgotten();
-        if !pending.is_empty() {
+        if !pending.is_empty() && conn.busy_timeout(Duration::ZERO).is_ok() {
             pending.retain(|id| {
                 conn.execute("DELETE FROM skills WHERE id = ?1", params![id])
                     .is_err()
             });
+            let busy = *self.busy.lock().unwrap_or_else(|e| e.into_inner());
+            // A failure here leaves calls failing fast on a lock: still correct.
+            let _ = conn.busy_timeout(busy);
         }
         conn
     }
