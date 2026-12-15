@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# Sign a binary or an app bundle with the "Wingsuit Dev" identity, without prompts.
+#
+#   shell/scripts/sign.sh <bundle-or-binary> [identifier] [entitlements]
+#
+# - Unlocks the dedicated keychain (~/Library/Keychains/wingsuit-dev.keychain-db)
+#   with its stored password, then signs by the identity's SHA-1, not its name,
+#   with --keychain, so codesign never looks at keys in the login keychain.
+# - Uses --force --options runtime --timestamp=none (no network).
+# - A bundle is signed inside out: Mach-O files and frameworks at the top of
+#   Contents/Frameworks, Contents/Helpers and Contents/MacOS (except the main
+#   executable) first, then the bundle. Executables in Contents/MacOS also get
+#   the entitlements, because the Rust core loads ONNX Runtime itself.
+# - With no identity (before `make setup`) it signs ad-hoc and says so in one
+#   line. Ad-hoc signatures change on every build, so macOS forgets grants.
+# - Every codesign/security call is killed after WINGSUIT_SIGN_TIMEOUT seconds
+#   (default 30). A hang means a password prompt appeared; it is not retried.
+# - Quiet on success.
+set -euo pipefail
+
+here="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=_signing-common.sh
+source "$here/_signing-common.sh"
+
+if [[ $# -lt 1 || $# -gt 3 || -z "${1:-}" ]]; then
+  echo "usage: sign.sh <bundle-or-binary> [identifier] [entitlements]" >&2
+  exit 2
+fi
+target="$1"
+ident="${2:-}"
+ents="${3:-}"
+[[ -e "$target" ]] || { echo "sign.sh: no such file: $target" >&2; exit 2; }
+[[ -z "$ents" || -f "$ents" ]] || { echo "sign.sh: no such entitlements file: $ents" >&2; exit 2; }
+
+sha=""
+if ws_is_dedicated_keychain "$WS_KEYCHAIN" && [[ -f "$WS_KEYCHAIN" && -r "$WS_PASS_FILE" ]]; then
+  rc=0
+  ws_unlock || rc=$?
+  if [[ $rc -eq 142 ]]; then ws_hang_message "security unlock-keychain"; exit 3; fi
+  if [[ $rc -eq 0 ]]; then
+    rc=0
+    sha="$(ws_identity_sha1)" || rc=$?
+    if [[ $rc -eq 142 ]]; then ws_hang_message "security find-identity"; exit 3; fi
+  fi
+  # codesign finds the identity only through the search list. If something
+  # dropped the dev keychain from it, put it back (other entries are kept).
+  if [[ -n "$sha" ]] && ! ws_on_search_list; then
+    echo "sign.sh: the dev keychain was missing from the keychain search list; adding it back." >&2
+    rc=0
+    ws_add_to_search_list || rc=$?
+    if [[ $rc -eq 142 ]]; then ws_hang_message "security list-keychains"; exit 3; fi
+    [[ $rc -eq 0 ]] || sha=""
+  fi
+fi
+
+if [[ -n "$sha" ]]; then
+  base=(--force --options runtime --timestamp=none --keychain "$WS_KEYCHAIN" --sign "$sha")
+else
+  echo "sign.sh: no \"$WS_IDENTITY_NAME\" identity, signing ad-hoc: macOS permission grants will not survive rebuilds until you run 'make setup'." >&2
+  base=(--force --sign -)
+fi
+
+# sign_one PATH [EXTRA ARGS...]
+sign_one() {
+  local path="$1"; shift
+  local rc=0 out
+  out="$(ws_guard /usr/bin/codesign "${base[@]}" "$@" "$path" 2>&1)" || rc=$?
+  if [[ $rc -eq 142 ]]; then ws_hang_message "codesign $path"; exit 3; fi
+  if [[ $rc -ne 0 ]]; then
+    printf '%s\n' "$out" >&2
+    echo "sign.sh: codesign failed ($rc) on $path" >&2
+    exit 1
+  fi
+}
+
+is_macho() { [[ "$(/usr/bin/file -b "$1")" == *Mach-O* ]]; }
+
+if [[ -d "$target" && -f "$target/Contents/Info.plist" ]]; then
+  plist="$target/Contents/Info.plist"
+  main_exec="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$plist" 2>/dev/null || true)"
+  bundle_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist" 2>/dev/null || true)"
+  prefix=()
+  [[ -n "${ident:-$bundle_id}" ]] && prefix=(--prefix "${ident:-$bundle_id}.")
+  for dir in Frameworks Helpers MacOS; do
+    [[ -d "$target/Contents/$dir" ]] || continue
+    for item in "$target/Contents/$dir"/*; do
+      [[ -e "$item" ]] || continue
+      name="$(basename "$item")"
+      [[ "$dir" == MacOS && "$name" == "$main_exec" ]] && continue
+      if [[ -d "$item" ]]; then
+        case "$name" in *.framework) sign_one "$item" ;; esac
+      elif is_macho "$item"; then
+        if [[ "$dir" != Frameworks && -n "$ents" ]]; then
+          sign_one "$item" ${prefix[@]+"${prefix[@]}"} --entitlements "$ents"
+        else
+          sign_one "$item" ${prefix[@]+"${prefix[@]}"}
+        fi
+      fi
+    done
+  done
+fi
+
+extra=()
+[[ -n "$ident" ]] && extra+=(--identifier "$ident")
+[[ -n "$ents" ]] && extra+=(--entitlements "$ents")
+sign_one "$target" ${extra[@]+"${extra[@]}"}
