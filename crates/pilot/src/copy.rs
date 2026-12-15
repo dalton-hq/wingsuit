@@ -256,6 +256,12 @@ pub fn missing(what: &str, fix: &str) -> String {
     format!("{what} isn't running. {fix}")
 }
 
+/// The picker is up but did not answer in time (a timeout, or a pick that failed while the
+/// quick answers came back): "Kev is slow to answer right now. Try again."
+pub fn picker_slow(name: &str) -> String {
+    format!("{name} is slow to answer right now. Try again.")
+}
+
 /// What follows the app's name in [`borrow`].
 const BORROW_TAIL: &str = " needs the screen for a moment. Say yes or tap Resume.";
 

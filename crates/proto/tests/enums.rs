@@ -128,6 +128,17 @@ fn all_stt_engines() -> Vec<SttEngine> {
     all
 }
 
+fn all_ui_intents() -> Vec<UiIntentKind> {
+    use UiIntentKind::*;
+    let all = vec![PanelOpen, PanelTyping];
+    for v in &all {
+        match v {
+            PanelOpen | PanelTyping => {}
+        }
+    }
+    all
+}
+
 #[test]
 fn every_unit_enum_value_roundtrips() {
     roundtrip_all("HotkeyAction", &all_hotkeys());
@@ -138,6 +149,7 @@ fn every_unit_enum_value_roundtrips() {
     roundtrip_all("AgentState", &all_agent_states());
     roundtrip_all("StepStatus", &all_step_statuses());
     roundtrip_all("SttEngine", &all_stt_engines());
+    roundtrip_all("UiIntentKind", &all_ui_intents());
 }
 
 #[test]
@@ -154,7 +166,8 @@ fn enums_json_has_no_extra_enums() {
             "HotkeyAction",
             "StepStatus",
             "SttEngine",
-            "StuckReply"
+            "StuckReply",
+            "UiIntentKind"
         ]
     );
 }

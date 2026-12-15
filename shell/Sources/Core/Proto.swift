@@ -149,6 +149,12 @@ enum SttEngine: String, Codable, CaseIterable {
     case voxtral
 }
 
+/// What a `ui.intent` says the user just did: the core warms the picker up on it.
+enum UiIntentKind: String, Codable, CaseIterable {
+    case panelOpen = "panel_open"
+    case panelTyping = "panel_typing"
+}
+
 enum StuckReply: String, Codable, CaseIterable {
     case showMe = "show_me"
     case skip
@@ -463,10 +469,13 @@ enum ShellMsg: Codable, Equatable {
     case ocrResult(request: UInt64, boxes: [TextBox])
     /// Asks the core for a `doctor.report`.
     case doctorRequest
+    /// The user is about to ask through the panel; the core may warm the picker up.
+    case uiIntent(kind: UiIntentKind, tNs: UInt64)
 
     static let allTypeNames = [
         "hello", "transcript.partial", "transcript.final", "user.typed", "hotkey", "user.activity", "ui.answer",
         "ui.stop", "ui.resume", "ui.stuck", "ui.consent", "settings.set", "ocr.result", "doctor.request",
+        "ui.intent",
     ]
 
     var typeName: String {
@@ -485,6 +494,7 @@ enum ShellMsg: Codable, Equatable {
         case .settingsSet: return "settings.set"
         case .ocrResult: return "ocr.result"
         case .doctorRequest: return "doctor.request"
+        case .uiIntent: return "ui.intent"
         }
     }
 
@@ -537,6 +547,9 @@ enum ShellMsg: Codable, Equatable {
                               boxes: try c.decode([TextBox].self, forKey: "boxes"))
         case "doctor.request":
             self = .doctorRequest
+        case "ui.intent":
+            self = .uiIntent(kind: try c.decode(UiIntentKind.self, forKey: "kind"),
+                             tNs: try c.decode(UInt64.self, forKey: "t_ns"))
         default:
             throw DecodingError.dataCorruptedError(forKey: "type", in: c, debugDescription: "unknown shell message \(type)")
         }
@@ -587,6 +600,9 @@ enum ShellMsg: Codable, Equatable {
             try c.encode(boxes, forKey: "boxes")
         case .doctorRequest:
             break
+        case let .uiIntent(kind, tNs):
+            try c.encode(kind, forKey: "kind")
+            try c.encode(tNs, forKey: "t_ns")
         }
     }
 }

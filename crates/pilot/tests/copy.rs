@@ -115,6 +115,10 @@ fn status_lines() {
         "Kev isn't running. Run wingsuit models up."
     );
     assert_eq!(
+        picker_slow("Kev"),
+        "Kev is slow to answer right now. Try again."
+    );
+    assert_eq!(
         borrow("Mail"),
         "Mail needs the screen for a moment. Say yes or tap Resume."
     );

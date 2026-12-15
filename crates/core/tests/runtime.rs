@@ -25,7 +25,9 @@ use wingsuit_hands::fake::{DriverCall, FakeDriver};
 use wingsuit_pilot::copy;
 use wingsuit_proto::clock::now_ns;
 use wingsuit_proto::frame::AudioChunk;
-use wingsuit_proto::messages::{BarKind, CoreMsg, Mark, ShellMsg, TaskOverrides};
+use wingsuit_proto::messages::{
+    BarKind, CoreMsg, HotkeyAction, Mark, ShellMsg, TaskOverrides, UiIntentKind,
+};
 use wingsuit_proto::screen::{Element, Rect, WindowInfo, WindowRef, WindowSnapshot};
 use wingsuit_trace::MemorySink;
 
@@ -1370,5 +1372,179 @@ async fn llm_router_swaps_while_running() {
         .filter(|c| matches!(c, DriverCall::TypeText { .. }))
         .count();
     assert!(typed >= 5, "{typed}");
+    rt.shutdown().await;
+}
+
+// ---------------------------------------------------------------- picker warm-up on intent
+
+/// The warm-up bundles a decider was asked (the state of `sidecars::warm_up_request`).
+fn warm_ups(d: &FakeDecider) -> usize {
+    d.requests()
+        .iter()
+        .filter(|r| r.state == wingsuit_core::sidecars::warm_up_request().state)
+        .count()
+}
+
+fn warm_marks(sink: &MemorySink) -> Vec<serde_json::Value> {
+    sink.spans()
+        .into_iter()
+        .filter(|s| s.name == wingsuit_core::warm::PICKER_WARM)
+        .map(|s| s.attrs)
+        .collect()
+}
+
+/// A rig whose one decider (quick and pick) the test can count.
+fn counted_rig() -> (Rig, Arc<FakeDecider>) {
+    let mut r = rig(None, EarsChoice::Off);
+    let d = Arc::new(FakeDecider::new(respond));
+    r.opts.deciders = Some((d.clone() as Arc<dyn Decider>, d.clone() as Arc<dyn Decider>));
+    (r, d)
+}
+
+async fn push(rt: &Runtime, msg: ShellMsg) {
+    rt.push_shell(Inbound::Msg(msg)).await;
+}
+
+#[tokio::test]
+async fn the_talk_hotkey_going_down_warms_the_picker_once() {
+    let _env = env().await;
+    let (r, d) = counted_rig();
+    let sink = r.sink.clone();
+    let rt = Runtime::start(Config::default(), r.opts).await.unwrap();
+    push(
+        &rt,
+        ShellMsg::Hotkey {
+            action: HotkeyAction::PttDown,
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    assert!(
+        until(|| warm_marks(&sink).len() == 1).await,
+        "a picker.warm mark"
+    );
+    assert_eq!(warm_ups(&d), 1);
+    assert_eq!(warm_marks(&sink)[0]["ok"], serde_json::json!(true));
+    // Letting go of the hotkey is no new intent, and a second press within 20 s sends none.
+    for action in [HotkeyAction::PttUp, HotkeyAction::PttDown] {
+        push(
+            &rt,
+            ShellMsg::Hotkey {
+                action,
+                t_ns: now_ns(),
+            },
+        )
+        .await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(warm_ups(&d), 1);
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_panel_opening_and_typing_within_20_s_warm_once() {
+    let _env = env().await;
+    let (r, d) = counted_rig();
+    let sink = r.sink.clone();
+    let rt = Runtime::start(Config::default(), r.opts).await.unwrap();
+    for kind in [UiIntentKind::PanelOpen, UiIntentKind::PanelTyping] {
+        push(
+            &rt,
+            ShellMsg::UiIntent {
+                kind,
+                t_ns: now_ns(),
+            },
+        )
+        .await;
+    }
+    assert!(until(|| !warm_marks(&sink).is_empty()).await);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(warm_ups(&d), 1);
+    assert_eq!(warm_marks(&sink).len(), 1);
+    // Nothing else follows from an intent: no step, no driver call.
+    assert!(r.driver.calls().is_empty(), "{:?}", r.driver.calls());
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_recent_decide_suppresses_the_warm_up() {
+    let _env = env().await;
+    let (r, d) = counted_rig();
+    let sink = r.sink.clone();
+    let rt = Runtime::start(Config::default(), r.opts).await.unwrap();
+    push(
+        &rt,
+        ShellMsg::UserTyped {
+            text: "click reply".into(),
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    assert!(until(|| clicks(&r.driver) == ["Reply"]).await);
+    assert!(rt.pilot().idle(T).await);
+    push(
+        &rt,
+        ShellMsg::UiIntent {
+            kind: UiIntentKind::PanelOpen,
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    push(
+        &rt,
+        ShellMsg::Hotkey {
+            action: HotkeyAction::PttDown,
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(warm_ups(&d), 0, "Kev just answered: it is warm");
+    assert!(warm_marks(&sink).is_empty());
+    rt.shutdown().await;
+}
+
+/// Through the real HTTP decider, at a loopback port nothing listens on.
+#[tokio::test]
+async fn a_refused_warm_up_only_marks() {
+    let env = env().await;
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let mut cfg = Config::default();
+    cfg.models.picker_endpoint = format!("http://127.0.0.1:{port}/v1/systemone");
+    cfg.models.quick_endpoint = cfg.models.picker_endpoint.clone();
+    let mut r = rig(Some(env.socket()), EarsChoice::Off);
+    r.opts.deciders = None;
+    let sink = r.sink.clone();
+    let rt = Runtime::start(cfg, r.opts).await.unwrap();
+    let mut shell = connect(&env).await;
+    shell.recv_until(is_settings, T).await.unwrap();
+    let before = shell.received().len();
+    shell
+        .send(ShellMsg::Hotkey {
+            action: HotkeyAction::PttDown,
+            t_ns: now_ns(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        until(|| warm_marks(&sink).len() == 1).await,
+        "a picker.warm mark"
+    );
+    let mark = &warm_marks(&sink)[0];
+    assert_eq!(mark["ok"], serde_json::json!(false));
+    assert!(mark["ms"].is_u64(), "{mark}");
+    // Nothing reaches the bar: a failed warm-up is only a mark.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let _ = shell.recv_until(|_| false, Duration::from_millis(50)).await;
+    let after: Vec<CoreMsg> = shell.received()[before..].to_vec();
+    assert!(
+        !after
+            .iter()
+            .any(|m| matches!(m, CoreMsg::Bar(b) if b.kind == BarKind::Waiting)),
+        "{after:?}"
+    );
     rt.shutdown().await;
 }

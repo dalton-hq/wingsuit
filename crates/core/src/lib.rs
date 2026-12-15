@@ -15,3 +15,4 @@ pub mod sidecars;
 pub mod sources;
 pub mod sysinfo;
 pub mod testing;
+pub mod warm;

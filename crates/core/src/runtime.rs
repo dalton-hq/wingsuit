@@ -47,7 +47,8 @@ use wingsuit_pilot::vision::Ocr;
 use wingsuit_proto::clock::now_ns;
 use wingsuit_proto::frame::AudioChunk;
 use wingsuit_proto::messages::{
-    AgentMsg, AgentUpdate, BarKind, BarState, CoreMsg, ShellMsg, TaskOverrides, TaskState, TextBox,
+    AgentMsg, AgentUpdate, BarKind, BarState, CoreMsg, HotkeyAction, ShellMsg, TaskOverrides,
+    TaskState, TextBox, UiIntentKind,
 };
 use wingsuit_proto::screen::Rect;
 use wingsuit_trace::{MemorySink, SqliteSink, Tracer, names};
@@ -55,6 +56,7 @@ use wingsuit_trace::{MemorySink, SqliteSink, Tracer, names};
 use crate::config::{Config, ConfigError, is_loopback_url};
 use crate::convert::{self, cloud_allowed, llm_config, pilot_config};
 use crate::link::{Inbound, ShellLink};
+use crate::warm::{self, Warmer};
 use crate::{doctor, paths, server};
 
 mod stt;
@@ -328,6 +330,8 @@ impl Runtime {
         } else {
             None
         };
+        // Every decide is noted, so a warm-up on intent goes only to a picker gone quiet.
+        let (warmer, quick, pick) = Warmer::wrap(quick, pick, tracer.clone());
         let router = Arc::new(Router::new(quick, pick, tracer.clone()));
         // Published again on every rebuild: each step takes the router current when it starts.
         let (llm, llm_rx) = watch::channel(llm);
@@ -390,6 +394,7 @@ impl Runtime {
             doctor_task: None,
             headless: opts.headless,
             stt: stt::SttState::default(),
+            warmer,
         };
         core.choose_stt();
         let core = tokio::spawn(core.run(inbound, push_rx, heard));
@@ -823,6 +828,8 @@ fn system_bar(text: &str) -> CoreMsg {
 
 struct Core {
     cfg: Config,
+    /// Warms the picker when the user is about to ask (see `warm`).
+    warmer: Arc<Warmer>,
     config_path: PathBuf,
     link: ShellLink,
     pilot: mpsc::Sender<PilotEvent>,
@@ -1108,6 +1115,7 @@ impl Core {
         for ev in events {
             match ev {
                 EarEvent::SpeechStart { t_ns } => {
+                    self.warm("speech");
                     self.tell_pilot(PilotEvent::SpeechStart { t_ns }).await;
                 }
                 EarEvent::TurnEnd { t_ns, forced, .. } => {
@@ -1135,6 +1143,13 @@ impl Core {
                     );
                 }
             }
+        }
+    }
+
+    /// Warms the picker up in the background, when the rules allow (see `warm`).
+    fn warm(&self, cause: &'static str) {
+        if warm::warm_allowed(&self.cfg) {
+            self.warmer.warm(cause);
         }
     }
 
@@ -1169,6 +1184,9 @@ impl Core {
                 task: None,
             },
             ShellMsg::Hotkey { action, t_ns } => {
+                if matches!(action, HotkeyAction::PttDown | HotkeyAction::Toggle) {
+                    self.warm("hotkey");
+                }
                 self.stt_hotkey(action);
                 PilotEvent::Hotkey { action, t_ns }
             }
@@ -1208,6 +1226,12 @@ impl Core {
             }
             ShellMsg::Hello { .. } => return,
             ShellMsg::DoctorRequest {} => return self.doctor(),
+            ShellMsg::UiIntent { kind, .. } => {
+                return self.warm(match kind {
+                    UiIntentKind::PanelOpen => "panel_open",
+                    UiIntentKind::PanelTyping => "panel_typing",
+                });
+            }
         };
         self.tell_pilot(ev).await;
     }

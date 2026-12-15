@@ -75,6 +75,18 @@ pub enum ShellMsg {
     /// Asks the core to run its doctor checks; the answer is a `doctor.report`.
     #[serde(rename = "doctor.request")]
     DoctorRequest {},
+    /// The user is about to ask through the panel (it opened, or the first key landed in its
+    /// field). The core may warm the picker up; nothing else follows from it.
+    #[serde(rename = "ui.intent")]
+    UiIntent { kind: UiIntentKind, t_ns: u64 },
+}
+
+/// What a `ui.intent` says the user just did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiIntentKind {
+    PanelOpen,
+    PanelTyping,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
