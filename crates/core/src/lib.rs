@@ -4,6 +4,7 @@ pub mod bench;
 pub mod config;
 pub mod convert;
 pub mod doctor;
+pub mod e2e;
 pub mod eval;
 pub mod link;
 pub mod mcp_server;
