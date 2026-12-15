@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use wingsuit_ears::EarsError;
 use wingsuit_ears::models;
 use wingsuit_ears::stt::{Stt, SttEvent};
-use wingsuit_ears::voxtral::{Transcript, VoxtralOpts, VoxtralStt};
+use wingsuit_ears::voxtral::{self, Transcript, VoxtralOpts, VoxtralStt};
 use wingsuit_proto::frame::AudioChunk;
 
 mod common;
@@ -329,6 +329,170 @@ fn dropping_never_blocks_and_the_process_is_still_reaped() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(!listed(pid), "pid {pid} was never reaped");
+}
+
+/// A fake made from `script` alone (no argument or stdin capture).
+fn raw_fake(dir: &Path, script: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("voxtral");
+    std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+/// Pushes audio and polls until `stt` fails or `limit` runs out; every event seen.
+fn feed_until_failed(stt: &mut VoxtralStt, limit: Duration) -> Vec<SttEvent> {
+    let start = Instant::now();
+    let mut all = Vec::new();
+    while start.elapsed() < limit && stt.failure().is_none() {
+        for k in 0..20 {
+            all.extend(stt.push(&chunk(k * 32 * MS)));
+        }
+        all.extend(stt.poll());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    all
+}
+
+/// A watchdog that trips quickly, and a start allowance that never ends in a test.
+fn watchdog(stall_ms: u64, start: Duration) -> VoxtralOpts {
+    VoxtralOpts {
+        stall: Duration::from_millis(stall_ms),
+        start,
+        ..quick_opts()
+    }
+}
+
+#[test]
+fn the_watchdog_defaults() {
+    let o = VoxtralOpts::default();
+    assert_eq!(o.stall, Duration::from_secs(3));
+    assert_eq!(o.start, Duration::from_secs(20));
+    assert_eq!(
+        (o.stall, o.start),
+        (voxtral::VOXTRAL_STALL, voxtral::VOXTRAL_START)
+    );
+}
+
+#[test]
+fn a_voxtral_that_reads_no_audio_is_stalled_once_its_start_allowance_is_over() {
+    let dir = tempfile::tempdir().unwrap();
+    // Alive, but it never reads stdin (a hung GPU): the pipe and then the queue fill up.
+    let bin = raw_fake(dir.path(), "exec sleep 60");
+    let model = model_dir(dir.path());
+    let opts = watchdog(100, Duration::from_millis(300));
+    let mut stt = VoxtralStt::spawn_with(&bin, &model, opts).unwrap();
+    feed_until_failed(&mut stt, Duration::from_secs(20));
+    assert_eq!(stt.failure().as_deref(), Some("stalled"));
+    let why = stt.stall_reason().unwrap_or_default();
+    assert!(why.contains("read") || why.contains("full"), "{why}");
+    assert!(stt.dropped() > 0, "the queue filled: {}", stt.dropped());
+    assert!(!stt.pending());
+}
+
+#[test]
+fn a_voxtral_that_stops_printing_while_speech_comes_is_stalled() {
+    let dir = tempfile::tempdir().unwrap();
+    // It reads every byte, but after its first word it never prints again.
+    let bin = raw_fake(dir.path(), "printf ' Hi'; cat > /dev/null");
+    let model = model_dir(dir.path());
+    let opts = watchdog(150, Duration::from_secs(600));
+    let mut stt = VoxtralStt::spawn_with(&bin, &model, opts).unwrap();
+    stt.push(&chunk(0));
+    poll_until(&mut stt, Duration::from_secs(20), |ev| {
+        !partials(ev).is_empty()
+    });
+    // Silence prints nothing, and that is no stall: only speech is owed words.
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(600) {
+        stt.push(&chunk(0));
+        stt.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(stt.failure(), None);
+    // The ears hear speech, audio keeps coming, and nothing is printed.
+    stt.speech_start();
+    feed_until_failed(&mut stt, Duration::from_secs(20));
+    assert_eq!(stt.failure().as_deref(), Some("stalled"));
+    assert!(
+        stt.stall_reason()
+            .unwrap_or_default()
+            .contains("printed nothing"),
+        "{:?}",
+        stt.stall_reason()
+    );
+}
+
+#[test]
+fn starting_is_not_a_stall_and_its_audio_is_buffered_up_to_a_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("go");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    // It "loads the model" (reads no audio) until the test says go, then works.
+    let bin = raw_fake(
+        dir.path(),
+        &format!(
+            "read go < '{}'\nprintf ' Ready'\ncat > /dev/null",
+            fifo.display()
+        ),
+    );
+    let model = model_dir(dir.path());
+    // The watchdog would trip at once, but the start allowance covers the load.
+    let opts = watchdog(20, Duration::from_secs(600));
+    let mut stt = VoxtralStt::spawn_with(&bin, &model, opts).unwrap();
+    stt.speech_start();
+    // Far more than the pipe and the queue hold: the rest is dropped and counted.
+    let mut events = Vec::new();
+    for k in 0..600 {
+        events.extend(stt.push(&chunk(k * 32 * MS)));
+        events.extend(stt.poll());
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    events.extend(stt.poll());
+    assert_eq!(stt.failure(), None, "still starting");
+    let dropped = stt.dropped();
+    assert!(dropped > 0, "past the cap");
+    assert!(dropped < 600, "up to the cap it was buffered: {dropped}");
+
+    // Loaded: the buffered audio goes in, the first word comes out.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&fifo)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, b"go\n"))
+        .unwrap();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(20)
+        && !(partials(&events).iter().any(|(_, t)| t == "Ready")
+            && events
+                .iter()
+                .any(|e| matches!(e, SttEvent::AudioDropped { .. })))
+    {
+        events.extend(stt.push(&chunk(0)));
+        events.extend(stt.poll());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(stt.failure(), None, "{events:?}");
+    assert!(
+        partials(&events).iter().any(|(_, t)| t == "Ready"),
+        "{events:?}"
+    );
+    // The drops are reported once the queue moves again: never silently.
+    let reported: u64 = events
+        .iter()
+        .filter_map(|e| match e {
+            SttEvent::AudioDropped { chunks, .. } => Some(*chunks),
+            _ => None,
+        })
+        .sum();
+    // (A few more may have been dropped while it drained.)
+    assert!(stt.dropped() >= dropped);
+    assert_eq!(reported, stt.dropped(), "{events:?}");
 }
 
 // ---------------------------------------------------------------- when the Final comes

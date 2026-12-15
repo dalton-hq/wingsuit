@@ -610,6 +610,54 @@ async fn a_voxtral_that_dies_falls_back_once_and_is_not_restarted() {
 }
 
 #[tokio::test]
+async fn a_voxtral_that_hangs_falls_back_to_apple_as_stalled() {
+    let env = env().await;
+    // Alive, but it never reads its audio and never prints (a hung GPU).
+    env.install_voxtral("exec sleep 60");
+    let mut r = rig(&env.socket(), 0);
+    r.opts.voxtral = VoxtralOpts {
+        stall: Duration::from_millis(200),
+        start: Duration::from_millis(500),
+        ..wide()
+    };
+    let rt = Runtime::start(voxtral_config(), r.opts).await.unwrap();
+    let mut shell = connect(&env).await;
+    shell
+        .recv_until(|m| engine_of(m) == Some(SttEngine::Voxtral), T)
+        .await
+        .expect("voxtral first");
+    // More than its stdin pipe and its queue hold.
+    let mut back = None;
+    for _ in 0..40 {
+        send_audio(&mut shell, now_ns(), 50).await;
+        back = shell
+            .recv_until(
+                |m| engine_of(m) == Some(SttEngine::Apple),
+                Duration::from_millis(100),
+            )
+            .await;
+        if back.is_some() {
+            break;
+        }
+    }
+    if back.is_none() {
+        back = shell
+            .recv_until(|m| engine_of(m) == Some(SttEngine::Apple), T)
+            .await;
+    }
+    assert!(back.is_some(), "back to apple: {:?}", shell.received());
+    let marks = spans_named(&r.sink, "stt.fallback");
+    assert_eq!(marks.len(), 1, "{marks:?}");
+    assert_eq!(marks[0].attrs["reason"], "stalled", "{marks:?}");
+    assert!(
+        marks[0].attrs["dropped"].as_u64().is_some_and(|d| d > 0),
+        "the dropped audio is counted in the mark: {marks:?}"
+    );
+    assert_eq!(env.starts(), 1, "no retry");
+    rt.shutdown().await;
+}
+
+#[tokio::test]
 async fn switching_stt_in_settings_takes_effect_live() {
     let env = env().await;
     env.install_voxtral("");

@@ -726,7 +726,12 @@ enum Heard {
     /// Voxtral is running.
     SttStarted { generation: u64 },
     /// Voxtral would not start, or stopped working.
-    SttFailed { generation: u64, reason: String },
+    SttFailed {
+        generation: u64,
+        reason: String,
+        /// Audio chunks it dropped (its queue was full).
+        dropped: u64,
+    },
 }
 
 /// The ears on their own thread: VAD on every chunk and Smart Turn at every pause (15–60 ms)
@@ -1108,8 +1113,12 @@ impl Core {
             }
             Heard::Stt(events) => return self.stt_events(events).await,
             Heard::SttStarted { generation } => return self.stt_started(generation),
-            Heard::SttFailed { generation, reason } => {
-                return self.stt_failed(generation, &reason);
+            Heard::SttFailed {
+                generation,
+                reason,
+                dropped,
+            } => {
+                return self.stt_failed(generation, &reason, dropped);
             }
         };
         for ev in events {

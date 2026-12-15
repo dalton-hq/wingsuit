@@ -31,6 +31,9 @@ pub enum SttEvent {
         count: usize,
         t_ns: u64,
     },
+    /// `chunks` of audio were dropped because the engine fell behind (or was still loading)
+    /// and its buffer was full. Reported once the audio moves again.
+    AudioDropped { chunks: u64, t_ns: u64 },
 }
 
 /// A streaming speech-to-text engine. Every call returns at once: an engine that needs time
@@ -63,5 +66,10 @@ pub trait Stt: Send {
     /// Why the engine stopped working, once it has. A failed engine hears nothing more.
     fn failure(&mut self) -> Option<String> {
         None
+    }
+
+    /// Audio chunks dropped so far because the engine fell behind.
+    fn dropped(&self) -> u64 {
+        0
     }
 }

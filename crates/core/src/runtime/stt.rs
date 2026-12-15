@@ -112,7 +112,11 @@ impl EarsStt {
                 self.engine = Some(engine);
                 self.out.push(Heard::SttStarted { generation });
             }
-            Err(reason) => self.out.push(Heard::SttFailed { generation, reason }),
+            Err(reason) => self.out.push(Heard::SttFailed {
+                generation,
+                reason,
+                dropped: 0,
+            }),
         }
     }
 
@@ -205,13 +209,17 @@ impl EarsStt {
         if closed {
             self.release();
         }
-        let failure = self.engine.as_mut().and_then(|e| e.failure());
-        if let Some(reason) = failure {
+        let failure = self
+            .engine
+            .as_mut()
+            .and_then(|e| Some((e.failure()?, e.dropped())));
+        if let Some((reason, dropped)) = failure {
             self.engine = None;
             self.release();
             self.out.push(Heard::SttFailed {
                 generation: self.generation,
                 reason,
+                dropped,
             });
         }
     }
@@ -321,7 +329,7 @@ impl Core {
             } else {
                 "Voxtral needs the ears, and they are off"
             };
-            self.stt_fallback(why);
+            self.stt_fallback(why, 0);
             return;
         }
         let generation = self.stt.generation;
@@ -354,15 +362,16 @@ impl Core {
         }
     }
 
-    /// Voxtral can't run: Apple transcribes from now on, until the setting changes again.
-    pub(super) fn stt_fallback(&mut self, reason: &str) {
-        tracing::warn!("speech to text falls back to Apple's: {reason}");
+    /// Voxtral can't run: Apple transcribes from now on, until the setting changes again. The
+    /// mark counts the audio Voxtral dropped (`stalled`: it stopped reading or printing).
+    pub(super) fn stt_fallback(&mut self, reason: &str, dropped: u64) {
+        tracing::warn!("speech to text falls back to Apple's: {reason} ({dropped} chunks dropped)");
         self.tracer.mark_at(
             names::STT_FALLBACK,
             now_ns(),
             None,
             None,
-            serde_json::json!({ "reason": reason }),
+            serde_json::json!({ "reason": reason, "dropped": dropped }),
         );
         self.stt.starting = None;
         if self.stt.active == Active::Voxtral {
@@ -381,16 +390,16 @@ impl Core {
     }
 
     /// Voxtral would not start, or died.
-    pub(super) fn stt_failed(&mut self, generation: u64, reason: &str) {
+    pub(super) fn stt_failed(&mut self, generation: u64, reason: &str, dropped: u64) {
         if generation == self.stt.generation && self.cfg.models.stt == SttSetting::Voxtral {
-            self.stt_fallback(reason);
+            self.stt_fallback(reason, dropped);
         }
     }
 
     /// The ears are gone, and Voxtral with them.
     pub(super) fn stt_lost_ears(&mut self) {
         if self.stt.voxtral() || self.stt.starting.is_some() {
-            self.stt_fallback("the ears stopped");
+            self.stt_fallback("the ears stopped", 0);
         }
     }
 
@@ -416,6 +425,16 @@ impl Core {
                 } => {
                     self.stt.numbers.core(utterance);
                     self.transcript_final(utterance, text, t_ns).await;
+                }
+                // Audio Voxtral had no room for (it was loading, or fell behind).
+                SttEvent::AudioDropped { chunks, t_ns } => {
+                    self.tracer.mark_at(
+                        names::STT_DROPPED,
+                        t_ns,
+                        None,
+                        None,
+                        serde_json::json!({ "chunks": chunks }),
+                    );
                 }
                 // The closed utterance's tail: counted, never shown or acted on.
                 SttEvent::LateWords {
