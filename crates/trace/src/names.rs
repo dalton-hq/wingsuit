@@ -1,0 +1,25 @@
+//! Span names, shared by every recorder and by the metrics.
+
+pub const AUDIO_FRAME: &str = "audio.frame";
+pub const VAD_SPEECH_START: &str = "vad.speech_start";
+pub const VAD_SPEECH_END: &str = "vad.speech_end";
+pub const STT_FIRST_PARTIAL: &str = "stt.first_partial";
+pub const STT_PARTIAL: &str = "stt.partial";
+pub const STT_FINAL: &str = "stt.final";
+pub const TURN_END: &str = "turn.end";
+pub const ACK_SHOWN: &str = "ack.shown";
+/// One duration span: starts at the spec's `decide.request`, ends at `decide.response`.
+pub const DECIDE: &str = "decide";
+pub const CANDIDATES: &str = "candidates.built";
+pub const DRIVER_SNAPSHOT: &str = "driver.snapshot";
+pub const OVERLAY_SHOWN: &str = "overlay.shown";
+pub const DRIVER_ACTION: &str = "driver.action";
+pub const VERIFY: &str = "verify.done";
+pub const LLM_FIRST_TOKEN: &str = "llm.first_token";
+pub const LLM_DONE: &str = "llm.done";
+pub const CONFIRM_START: &str = "confirm.start";
+pub const STOP_ALL_REQUESTED: &str = "stop_all.requested";
+pub const STOP_ALL_DONE: &str = "stop_all.done";
+pub const TRUTH_UTTERANCE_END: &str = "truth.utterance_end";
+pub const TASK_START: &str = "task.start";
+pub const TASK_DONE: &str = "task.done";

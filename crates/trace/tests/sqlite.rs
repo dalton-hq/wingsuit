@@ -1,0 +1,56 @@
+use serde_json::json;
+use std::sync::Arc;
+use wingsuit_trace::sqlite::{self, SqliteSink};
+use wingsuit_trace::{Span, SpanSink};
+
+fn span(run: &str, name: &str, s: u64, e: u64, u: Option<u64>) -> Span {
+    Span {
+        run: run.into(),
+        name: name.into(),
+        start_ns: s,
+        end_ns: e,
+        utterance: u,
+        agent: u.map(|_| "ag".to_string()),
+        attrs: json!({"n": name}),
+    }
+}
+
+#[test]
+fn roundtrip_via_tempfile() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.db");
+    let sink = SqliteSink::open(&path).unwrap();
+    let spans = vec![
+        span("r1", "a", 1, 1, Some(1)),
+        span("r1", "b", 2, 5, None),
+        span("r1", "c", 6, 6, Some(2)),
+    ];
+    for s in &spans {
+        sink.record(s.clone());
+    }
+    sink.flush();
+    let loaded = sqlite::load(&path, Some("r1")).unwrap();
+    assert_eq!(loaded, spans);
+}
+
+#[test]
+fn runs_lists_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.db");
+    let sink: Arc<SqliteSink> = Arc::new(SqliteSink::open(&path).unwrap());
+    sink.record(span("r1", "a", 1, 1, None));
+    sink.record(span("r1", "b", 2, 2, None));
+    sink.record(span("r2", "a", 3, 3, None));
+    sink.flush();
+    let mut runs = sqlite::runs(&path).unwrap();
+    runs.sort();
+    assert_eq!(runs, vec![("r1".to_string(), 2), ("r2".to_string(), 1)]);
+    assert_eq!(sqlite::load(&path, None).unwrap().len(), 3);
+}
+
+#[test]
+fn open_bad_path_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("no/such/dir/t.db");
+    assert!(SqliteSink::open(&path).is_err());
+}
