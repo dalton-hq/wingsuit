@@ -11,7 +11,7 @@ Before changing anything, read:
 
 ## Rules
 - **TDD.** Write the failing test first, see it fail, then write the code. Every feature has tests.
-- **Hermetic tests.** `make test` (`cargo test --workspace`) must never drive real apps, open the mic or call the network. Use the fakes (`FakeDriver`, `FakeDecider`, `FakeLlm`, a fake shell peer). Tests that touch the real desktop or real models are `#[ignore]` and run through `make e2e`, `make eval` or `cargo test -- --ignored`.
+- **Hermetic tests.** `make test` (`cargo test --workspace`) must never drive real apps, open the mic or call the network. Use the fakes (`FakeDriver`, `FakeDecider`, `FakeLlm`, a fake shell peer). Tests that touch the real desktop, sidecars (Kev, Laya, Ollama, cua-driver) or the network are `#[ignore]` and run through `make e2e`, `make eval` or `cargo test -- --ignored`. Local ONNX model tests (Silero, Smart Turn) run when the files are in `~/Library/Caches/Wingsuit/models/` (`scripts/fetch-models.sh`) and skip with a printed note otherwise.
 - **Dependencies.** Add external crates only through `[workspace.dependencies]` in the root `Cargo.toml`, and only with permissive licenses. `make deny` fails on GPL or AGPL. Never use cua's AGPL perception extension.
 - **Docker.** Use `docker compose`, never `docker-compose`.
 - **One clock.** Timestamps are `CLOCK_UPTIME_RAW` nanoseconds (`wingsuit_proto::clock::now_ns()` in Rust, `clock_gettime_nsec_np(CLOCK_UPTIME_RAW)` in Swift).
