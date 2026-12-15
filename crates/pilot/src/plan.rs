@@ -27,10 +27,15 @@ pub fn split(spans: &[Span]) -> Vec<TaskSpec> {
         match span.label {
             SpanLabel::Edit => {}
             SpanLabel::Command => {
-                let text = trim_connector(&span.text);
-                let dictation = spans
+                let mut text = trim_connector(&span.text);
+                let mut dictation = spans
                     .next_if(|next| next.label == SpanLabel::Dictation)
                     .map(|d| d.text.clone());
+                if dictation.is_none()
+                    && let Some((command, words)) = type_words(&text)
+                {
+                    (text, dictation) = (command, Some(words));
+                }
                 tasks.push(TaskSpec {
                     app_hint: app_hint(&text),
                     text,
@@ -45,6 +50,45 @@ pub fn split(spans: &[Span]) -> Vec<TaskSpec> {
         }
     }
     tasks
+}
+
+/// Last words of a place to type into: "in the name *box*", "into the *body*".
+const FIELD_NOUNS: [&str; 22] = [
+    "box", "field", "body", "note", "subject", "title", "bar", "form", "message", "document",
+    "doc", "letter", "cell", "line", "area", "input", "editor", "email", "comment", "address",
+    "url", "search",
+];
+
+/// "type hello world" → ("type", "hello world"); "type Dana in the name box" →
+/// ("type in the name box", "Dana"). A trailing "in …"/"into …" stays with the command only
+/// when it ends in a field noun, so "type see you in the morning" keeps all its words.
+/// `None` when the command is not "type" followed by words.
+fn type_words(text: &str) -> Option<(String, String)> {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.len() < 2 || !words[0].eq_ignore_ascii_case("type") {
+        return None;
+    }
+    let bare = |w: &str| {
+        w.trim_matches(|c: char| !c.is_alphanumeric())
+            .to_lowercase()
+    };
+    let place = (1..words.len()).rev().find(|&i| {
+        let prep = bare(words[i]);
+        (prep == "in" || prep == "into")
+            && words.len() - i <= 5
+            && words.len() - i >= 2
+            && FIELD_NOUNS.contains(&bare(words[words.len() - 1]).as_str())
+    });
+    let end = place.unwrap_or(words.len());
+    let typed = words[1..end].join(" ");
+    if typed.is_empty() {
+        return None;
+    }
+    let command = match place {
+        Some(i) => format!("{} {}", words[0], words[i..].join(" ")),
+        None => words[0].to_string(),
+    };
+    Some((command, typed))
 }
 
 /// Words that join commands. Left at the end of a command, they only mean more is coming.
