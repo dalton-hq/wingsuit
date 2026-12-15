@@ -488,15 +488,48 @@ private func coreConnectionTests() {
         }
     }
 
-    test("stop outbox collapses stops for different agents into stop all") {
+    test("stop outbox holds one stop per agent, each at its first press") {
         var box = StopOutbox()
         box.hold(agent: "A", tNs: 5)
         box.hold(agent: "A", tNs: 6)
-        expectEqual(box.take(), .uiStop(agent: "A", tNs: 5))
-        expectEqual(box.take(), nil)
+        expectEqual(box.take(), [.uiStop(agent: "A", tNs: 5)])
+        expectEqual(box.take(), [])
         box.hold(agent: "A", tNs: 7)
         box.hold(agent: "B", tNs: 8)
-        expectEqual(box.take(), .uiStop(agent: nil, tNs: 7))
+        box.hold(agent: "A", tNs: 9)
+        expectEqual(box.take(), [.uiStop(agent: "A", tNs: 7), .uiStop(agent: "B", tNs: 8)], "C keeps running")
+        expectEqual(box.take(), [])
+    }
+
+    test("a stop-all or a ninth agent turns the outbox into one stop-all") {
+        var box = StopOutbox()
+        box.hold(agent: "A", tNs: 1)
+        box.hold(agent: nil, tNs: 2)
+        box.hold(agent: "B", tNs: 3)
+        expectEqual(box.take(), [.uiStop(agent: nil, tNs: 1)], "stop-all covers A and B; the first press's time")
+        expectEqual(StopOutbox.maxAgents, 8)
+        let eight = (1...8).map { "agent\($0)" }
+        for (i, a) in eight.enumerated() { box.hold(agent: a, tNs: UInt64(10 + i)) }
+        expectEqual(box.take(), eight.enumerated().map { .uiStop(agent: $1, tNs: UInt64(10 + $0)) }, "eight fit")
+        for (i, a) in (eight + ["agent9"]).enumerated() { box.hold(agent: a, tNs: UInt64(20 + i)) }
+        expectEqual(box.take(), [.uiStop(agent: nil, tNs: 20)], "the ninth overflows into stop-all")
+    }
+
+    test("per-agent stops held while disconnected go out one per agent after the reconnect") {
+        let path = tempSocketPath("stops.sock")
+        unlink(path)
+        let conn = CoreConnection(socketPath: path, appVersion: "1")
+        conn.retryInterval = 0.05
+        conn.connect()
+        defer { conn.close() }
+        expect(conn.send(.uiStop(agent: "A", tNs: 10)), "held")
+        expect(conn.send(.uiStop(agent: "B", tNs: 11)), "held")
+        let server = try TestCoreServer(path: path)
+        defer { server.stop() }
+        spinMain(timeout: 3) { server.messages().filter(isStop).count >= 2 }
+        spinMain(timeout: 0.2) { false }
+        expectEqual(server.messages(), [.hello(protocol: protocolVersion, appVersion: "1"),
+                                        .uiStop(agent: "A", tNs: 10), .uiStop(agent: "B", tNs: 11)])
     }
 
     test("core connection retries until the core is up, and after it drops") {

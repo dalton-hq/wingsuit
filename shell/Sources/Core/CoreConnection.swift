@@ -21,23 +21,42 @@ enum CoreConnectionError: Error, Equatable {
     case pathTooLong(Int)
 }
 
-/// The one-slot outbox for `ui.stop` while the core is unreachable. A stop is never lost: it goes out
-/// right after the next good hello. Repeat stops collapse into one (the first press's time). Stops for
-/// different agents collapse into stop-all, because stopping more is safe and stopping less is not.
+/// The outbox for `ui.stop` while the core is unreachable. A stop is never lost: it goes out right after
+/// the next good hello. It holds up to `maxAgents` agents, one stop each at its first press's time, so
+/// stopping A and B leaves C running. A stop-all, or a ninth agent, turns it into one stop-all (at the
+/// first press's time), because stopping more is safe and stopping less is not.
 struct StopOutbox {
-    private var held: (agent: String?, tNs: UInt64)?
+    static let maxAgents = 8
+
+    private var agents: [(agent: String, tNs: UInt64)] = []
+    private var firstNs: UInt64?
+    private var all = false
 
     mutating func hold(agent: String?, tNs: UInt64) {
-        guard let h = held else {
-            held = (agent, tNs)
+        if firstNs == nil { firstNs = tNs }
+        guard !all else { return }
+        guard let agent else {
+            all = true
             return
         }
-        held = (h.agent == agent ? h.agent : nil, h.tNs)
+        guard !agents.contains(where: { $0.agent == agent }) else { return }
+        guard agents.count < Self.maxAgents else {
+            all = true
+            return
+        }
+        agents.append((agent, tNs))
     }
 
-    mutating func take() -> ShellMsg? {
-        defer { held = nil }
-        return held.map { .uiStop(agent: $0.agent, tNs: $0.tNs) }
+    /// The stops to send, in the order they were pressed, and empties the outbox.
+    mutating func take() -> [ShellMsg] {
+        defer {
+            agents = []
+            firstNs = nil
+            all = false
+        }
+        guard let firstNs else { return [] }
+        if all { return [.uiStop(agent: nil, tNs: firstNs)] }
+        return agents.map { .uiStop(agent: $0.agent, tNs: $0.tNs) }
     }
 }
 
@@ -324,8 +343,9 @@ final class CoreConnection {
         guard fd == sock else { lock.unlock(); return }
         ready = true
         var flushed = false
-        if let stop = outbox.take(), let frame = try? tryEncodeFrame(.json(ProtoCoding.encode(stop))) {
-            flushed = buffer.push(frame, audio: false)
+        for stop in outbox.take() {
+            guard let frame = try? tryEncodeFrame(.json(ProtoCoding.encode(stop))) else { continue }
+            flushed = buffer.push(frame, audio: false) || flushed
         }
         lock.unlock()
         deliverState(.connected)
