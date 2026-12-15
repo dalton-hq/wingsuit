@@ -1,13 +1,14 @@
 use serde_json::{Value, json};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use url::Url;
 use wingsuit_llm::http::Timeouts;
 use wingsuit_llm::ollama::OllamaClient;
 use wingsuit_llm::{LlmClient, LlmError, LlmEvent, LlmMessage, LlmRequest, Part, Role, StopReason};
-use wiremock::matchers::{method, path};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::matchers::{body_partial_json, method, path};
+use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 mod common;
 
@@ -470,4 +471,342 @@ async fn stalled_error_body_cannot_hang_stream() {
         .await
         .expect("stream() must not wait for a stalled error body");
     assert!(matches!(res, Err(LlmError::Status(503, _))), "{res:?}");
+}
+
+// ---- model lease ---------------------------------------------------------------------------
+//
+// qwen and Holo are never resident together, even with several requests in flight. These tests
+// record when each request reaches the mock, so they can prove the ordering without sleeping
+// for a fixed time.
+
+type Log = Arc<Mutex<Vec<(&'static str, Instant)>>>;
+
+/// How long the mock holds back a "slow" reply. Any unload that arrives sooner than this after
+/// the chat request it follows was sent while that chat was still in flight.
+const SLOW: Duration = Duration::from_millis(600);
+const LIMIT: Duration = Duration::from_secs(10);
+
+fn labels(log: &Log) -> Vec<&'static str> {
+    log.lock().unwrap().iter().map(|(l, _)| *l).collect()
+}
+
+fn when(log: &Log, label: &str) -> Instant {
+    log.lock()
+        .unwrap()
+        .iter()
+        .find(|(l, _)| *l == label)
+        .unwrap_or_else(|| panic!("no `{label}` request in {:?}", labels(log)))
+        .1
+}
+
+/// Waits (bounded) until the mock has seen `label`.
+async fn seen(log: &Log, label: &str) {
+    tokio::time::timeout(LIMIT, async {
+        while !labels(log).contains(&label) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("mock never saw `{label}`: {:?}", labels(log)));
+}
+
+/// A mock route for `model`: a chat request (`think: false`) or an unload (`keep_alive: 0`).
+async fn route(
+    server: &MockServer,
+    log: &Log,
+    label: &'static str,
+    matcher: Value,
+    status: u16,
+    body: Vec<u8>,
+    delay: Duration,
+) {
+    let log = Arc::clone(log);
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .and(body_partial_json(matcher))
+        .respond_with(move |_: &Request| {
+            log.lock().unwrap().push((label, Instant::now()));
+            ResponseTemplate::new(status)
+                .set_body_raw(body.clone(), "application/x-ndjson")
+                .set_delay(delay)
+        })
+        .mount(server)
+        .await;
+}
+
+fn chat(model: &str) -> Value {
+    json!({"model": model, "think": false})
+}
+
+fn unload(model: &str) -> Value {
+    json!({"model": model, "keep_alive": 0})
+}
+
+fn stream_body() -> Vec<u8> {
+    fixture("chat-stream-qwen3.5-9b-nothink-warm.ndjson")
+}
+
+/// Mounts chat and unload routes for qwen and Holo. `qwen_delay` slows qwen's chat reply.
+async fn two_models(server: &MockServer, qwen_delay: Duration) -> Log {
+    let log: Log = Arc::default();
+    route(
+        server,
+        &log,
+        "qwen chat",
+        chat(QWEN),
+        200,
+        stream_body(),
+        qwen_delay,
+    )
+    .await;
+    route(
+        server,
+        &log,
+        "qwen unload",
+        unload(QWEN),
+        200,
+        fixture("chat-unload.json"),
+        Duration::ZERO,
+    )
+    .await;
+    route(
+        server,
+        &log,
+        "holo chat",
+        chat(HOLO),
+        200,
+        stream_body(),
+        Duration::ZERO,
+    )
+    .await;
+    route(
+        server,
+        &log,
+        "holo unload",
+        unload(HOLO),
+        200,
+        fixture("chat-unload-holo.json"),
+        Duration::ZERO,
+    )
+    .await;
+    log
+}
+
+fn run_stream(
+    c: &Arc<OllamaClient>,
+    model: &'static str,
+) -> tokio::task::JoinHandle<Result<wingsuit_llm::LlmResponse, LlmError>> {
+    let c = Arc::clone(c);
+    tokio::spawn(async move {
+        let (tx, _rx) = mpsc::channel(64);
+        c.stream(model, &req(), tx).await
+    })
+}
+
+async fn finish(h: tokio::task::JoinHandle<Result<wingsuit_llm::LlmResponse, LlmError>>) {
+    tokio::time::timeout(LIMIT, h)
+        .await
+        .expect("request hung")
+        .expect("task panicked")
+        .expect("request failed");
+}
+
+#[tokio::test]
+async fn concurrent_switch_never_overlaps() {
+    let server = MockServer::start().await;
+    let log = two_models(&server, SLOW).await;
+    let c = Arc::new(client(&server));
+
+    let qwen = run_stream(&c, QWEN);
+    seen(&log, "qwen chat").await;
+    // qwen is mid-flight now. Holo must wait for it.
+    let holo = run_stream(&c, HOLO);
+    finish(qwen).await;
+    finish(holo).await;
+
+    assert_eq!(labels(&log), ["qwen chat", "qwen unload", "holo chat"]);
+    // qwen's reply is held back for SLOW, so an unload that follows it by less than SLOW was sent
+    // while qwen was still streaming.
+    let held = when(&log, "qwen unload") - when(&log, "qwen chat");
+    assert!(
+        held >= SLOW,
+        "qwen was unloaded {held:?} into a {SLOW:?} stream"
+    );
+    assert!(when(&log, "holo chat") >= when(&log, "qwen unload"));
+}
+
+#[tokio::test]
+async fn same_model_requests_run_concurrently() {
+    let server = MockServer::start().await;
+    let log = two_models(&server, SLOW).await;
+    let c = Arc::new(client(&server));
+
+    let a = run_stream(&c, QWEN);
+    let b = run_stream(&c, QWEN);
+    finish(a).await;
+    finish(b).await;
+
+    let l = log.lock().unwrap().clone();
+    assert_eq!(l.len(), 2, "{l:?}");
+    assert!(l.iter().all(|(label, _)| *label == "qwen chat"));
+    // The second request reached the mock while the first was still being held back.
+    let gap = l[1].1 - l[0].1;
+    assert!(
+        gap < SLOW,
+        "requests were serialised: second arrived {gap:?} later"
+    );
+}
+
+#[tokio::test]
+async fn dropped_stream_releases_lease() {
+    let server = MockServer::start().await;
+    let log = two_models(&server, Duration::from_secs(30)).await;
+    let c = Arc::new(client(&server));
+
+    let qwen = run_stream(&c, QWEN);
+    seen(&log, "qwen chat").await;
+    qwen.abort();
+    let _ = qwen.await;
+
+    let holo = run_stream(&c, HOLO);
+    finish(holo).await;
+    assert_eq!(labels(&log), ["qwen chat", "qwen unload", "holo chat"]);
+}
+
+#[tokio::test]
+async fn dropped_receiver_releases_lease() {
+    let server = MockServer::start().await;
+    let log = two_models(&server, Duration::ZERO).await;
+    let c = Arc::new(client(&server));
+
+    let (tx, rx) = mpsc::channel(1);
+    drop(rx);
+    let res = tokio::time::timeout(LIMIT, c.stream(QWEN, &req(), tx))
+        .await
+        .expect("stream hung");
+    assert!(res.is_err(), "a dropped consumer ends the stream: {res:?}");
+
+    finish(run_stream(&c, HOLO)).await;
+    assert_eq!(labels(&log), ["qwen chat", "qwen unload", "holo chat"]);
+}
+
+#[tokio::test]
+async fn unload_failure_still_switches() {
+    let server = MockServer::start().await;
+    let log: Log = Arc::default();
+    route(
+        &server,
+        &log,
+        "qwen chat",
+        chat(QWEN),
+        200,
+        stream_body(),
+        Duration::ZERO,
+    )
+    .await;
+    route(
+        &server,
+        &log,
+        "qwen unload",
+        unload(QWEN),
+        500,
+        b"{\"error\":\"boom\"}".to_vec(),
+        Duration::ZERO,
+    )
+    .await;
+    route(
+        &server,
+        &log,
+        "holo chat",
+        chat(HOLO),
+        200,
+        stream_body(),
+        Duration::ZERO,
+    )
+    .await;
+    let c = Arc::new(client(&server));
+
+    finish(run_stream(&c, QWEN)).await;
+    finish(run_stream(&c, HOLO)).await;
+    assert_eq!(labels(&log), ["qwen chat", "qwen unload", "holo chat"]);
+}
+
+#[tokio::test]
+async fn hung_unload_times_out_and_still_switches() {
+    let server = MockServer::start().await;
+    let log: Log = Arc::default();
+    route(
+        &server,
+        &log,
+        "qwen chat",
+        chat(QWEN),
+        200,
+        stream_body(),
+        Duration::ZERO,
+    )
+    .await;
+    route(
+        &server,
+        &log,
+        "qwen unload",
+        unload(QWEN),
+        200,
+        fixture("chat-unload.json"),
+        Duration::from_secs(30),
+    )
+    .await;
+    route(
+        &server,
+        &log,
+        "holo chat",
+        chat(HOLO),
+        200,
+        stream_body(),
+        Duration::ZERO,
+    )
+    .await;
+    let c = Arc::new(client(&server).with_unload_timeout(Duration::from_millis(200)));
+
+    finish(run_stream(&c, QWEN)).await;
+    let started = Instant::now();
+    finish(run_stream(&c, HOLO)).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the unload's own timeout applies"
+    );
+    assert_eq!(labels(&log), ["qwen chat", "qwen unload", "holo chat"]);
+}
+
+#[tokio::test]
+async fn waiting_requests_are_served_in_arrival_order() {
+    let server = MockServer::start().await;
+    let log = two_models(&server, SLOW).await;
+    let c = Arc::new(client(&server));
+
+    let a = run_stream(&c, QWEN);
+    seen(&log, "qwen chat").await;
+    let b = run_stream(&c, HOLO);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // C wants the loaded model, but B is already waiting for it to be released: C may not
+    // overtake B, or a steady stream of qwen requests would starve Holo for ever.
+    let cc = run_stream(&c, QWEN);
+    finish(a).await;
+    finish(b).await;
+    finish(cc).await;
+
+    assert_eq!(
+        labels(&log),
+        [
+            "qwen chat",
+            "qwen unload",
+            "holo chat",
+            "holo unload",
+            "qwen chat"
+        ]
+    );
+    let held = when(&log, "qwen unload") - when(&log, "qwen chat");
+    assert!(
+        held >= SLOW,
+        "qwen was unloaded {held:?} into a {SLOW:?} stream"
+    );
 }
