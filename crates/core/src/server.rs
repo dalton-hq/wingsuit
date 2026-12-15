@@ -4,7 +4,13 @@
 //! active shell only once the shell answers `hello` with the same protocol version, so a
 //! probe (or a wrong-version shell) never displaces a working one. A newer shell that
 //! completes the exchange replaces the old one.
+//!
+//! An **agent client** (`wingsuit mcp` relaying through this core) answers the same `hello`
+//! with the agent role instead. It joins beside the shell and never replaces it: it gets its
+//! own queue on the link, never hears audio, the bar or the overlay, and may only submit tasks,
+//! stop and ask for the status. At most [`MAX_AGENT_CLIENTS`] are connected at once.
 
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
@@ -12,6 +18,7 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use serde::Serialize;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
@@ -20,7 +27,10 @@ use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 use tokio::time::timeout;
 use wingsuit_proto::frame::{self, Frame, FrameDecoder};
-use wingsuit_proto::messages::{CoreMsg, PROTOCOL_VERSION, ShellMsg, decode_json, encode_msg};
+use wingsuit_proto::messages::{
+    AgentMsg, AgentUpdate, ClientRole, CoreMsg, MAX_AGENT_CLIENTS, PROTOCOL_VERSION, ShellMsg,
+    decode_json, encode_msg,
+};
 
 use crate::link::{Inbound, OUTBOUND_CAPACITY, ShellLink};
 
@@ -111,6 +121,30 @@ fn take_lock(socket: &Path) -> Result<File, ServerError> {
     }
 }
 
+/// What is at a socket path.
+enum Probe {
+    /// Something accepted (or is too busy to refuse): a core is running there.
+    Running,
+    /// A socket file nobody serves: a dead core's.
+    Stale,
+    Absent,
+}
+
+async fn probe(path: &Path) -> io::Result<Probe> {
+    match timeout(PROBE_TIMEOUT, UnixStream::connect(path)).await {
+        Ok(Ok(_)) | Err(_) => Ok(Probe::Running),
+        Ok(Err(e)) if e.kind() == io::ErrorKind::ConnectionRefused => Ok(Probe::Stale),
+        Ok(Err(e)) if e.kind() == io::ErrorKind::NotFound => Ok(Probe::Absent),
+        Ok(Err(e)) => Err(e),
+    }
+}
+
+/// Whether a core answers on `path`. The probe connection says nothing, so the core takes it
+/// for a probe and never for a shell.
+pub async fn core_running(path: &Path) -> bool {
+    matches!(probe(path).await, Ok(Probe::Running))
+}
+
 /// Refuses a live core and removes a dead one's socket file. Never removes anything that
 /// is not a socket.
 async fn clear_stale(path: &Path) -> Result<(), ServerError> {
@@ -120,18 +154,16 @@ async fn clear_stale(path: &Path) -> Result<(), ServerError> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e.into()),
     }
-    match timeout(PROBE_TIMEOUT, UnixStream::connect(path)).await {
-        // Something accepted (or is too busy to refuse): a core is running there.
-        Ok(Ok(_)) | Err(_) => Err(ServerError::AlreadyRunning),
-        Ok(Err(e)) if e.kind() == io::ErrorKind::ConnectionRefused => {
+    match probe(path).await? {
+        Probe::Running => Err(ServerError::AlreadyRunning),
+        Probe::Stale => {
             tracing::info!(path = %path.display(), "removing a stale core socket");
             match fs::remove_file(path) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
                 _ => Ok(()),
             }
         }
-        Ok(Err(e)) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Ok(Err(e)) => Err(e.into()),
+        Probe::Absent => Ok(()),
     }
 }
 
@@ -152,10 +184,14 @@ impl Drop for SocketFile {
 enum Ctl {
     /// A shell completed the hello exchange.
     Ready(Handshaken),
+    /// An agent client completed the hello exchange.
+    Agent(Handshaken),
     /// A shell sent something other than a matching hello; it has been closed.
     Refused,
     /// Connection `epoch` ended.
     Closed { epoch: u64 },
+    /// Agent client `client` hung up.
+    AgentClosed { client: u64 },
 }
 
 struct Handshaken {
@@ -188,6 +224,8 @@ async fn run(
     let mut handshakes = JoinSet::new();
     let mut active: Option<Active> = None;
     let mut epoch = 0u64;
+    let mut agents: HashMap<u64, Active> = HashMap::new();
+    let mut next_client = 0u64;
 
     loop {
         tokio::select! {
@@ -211,7 +249,8 @@ async fn run(
                     if inbound.send(Inbound::Connected).await.is_err() {
                         break;
                     }
-                    let writer = tokio::spawn(write_loop(conn.write, out_rx, epoch, ctl_tx.clone()));
+                    let closed = Ctl::Closed { epoch };
+                    let writer = tokio::spawn(write_loop(conn.write, out_rx, closed, ctl_tx.clone()));
                     let reader = tokio::spawn(read_loop(
                         conn.read,
                         conn.decoder,
@@ -223,6 +262,39 @@ async fn run(
                         epoch,
                         tasks: [writer.abort_handle(), reader.abort_handle()],
                     });
+                }
+                Ctl::Agent(conn) => {
+                    if agents.len() >= MAX_AGENT_CLIENTS {
+                        let why = format!("{MAX_AGENT_CLIENTS} agents are connected already");
+                        tracing::warn!("refusing an agent client: {why}");
+                        tokio::spawn(refuse_agent(conn.write, why));
+                        continue;
+                    }
+                    next_client += 1;
+                    let client = next_client;
+                    let (out_tx, out_rx) = mpsc::channel(OUTBOUND_CAPACITY);
+                    let _ = out_tx.try_send(AgentUpdate::Ready { client });
+                    link.attach_agent(client, out_tx);
+                    let closed = Ctl::AgentClosed { client };
+                    let writer = tokio::spawn(write_loop(conn.write, out_rx, closed, ctl_tx.clone()));
+                    let reader = tokio::spawn(agent_read_loop(
+                        conn.read,
+                        conn.decoder,
+                        client,
+                        inbound.clone(),
+                        ctl_tx.clone(),
+                    ));
+                    tracing::info!(client, "agent client connected");
+                    agents.insert(client, Active {
+                        epoch: client,
+                        tasks: [writer.abort_handle(), reader.abort_handle()],
+                    });
+                }
+                Ctl::AgentClosed { client } => {
+                    if agents.remove(&client).is_some() {
+                        link.detach_agent(client);
+                        tracing::info!(client, "agent client left");
+                    }
                 }
                 Ctl::Refused => {
                     // Only news when no other shell is connected.
@@ -244,6 +316,9 @@ async fn run(
         }
     }
     link.detach();
+    for (client, _) in agents.drain() {
+        link.detach_agent(client);
+    }
 }
 
 /// Sends the core's hello and waits for the shell's.
@@ -261,7 +336,7 @@ async fn handshake(stream: UnixStream, ctl: mpsc::Sender<Ctl>) {
             match decoder.next_frame() {
                 Ok(Some(first)) => return Some((first_hello(first), read, write, decoder)),
                 Ok(None) => {}
-                Err(e) => return Some((Err(e.to_string()), read, write, decoder)),
+                Err(e) => return Some((Err(Refusal::Shell(e.to_string())), read, write, decoder)),
             }
             match read.read(&mut buf).await {
                 Ok(0) | Err(_) => return None,
@@ -272,12 +347,23 @@ async fn handshake(stream: UnixStream, ctl: mpsc::Sender<Ctl>) {
     .await;
 
     let msg = match outcome {
-        Ok(Some((Ok(()), read, write, decoder))) => Ctl::Ready(Handshaken {
-            read,
-            write,
-            decoder,
-        }),
-        Ok(Some((Err(why), ..))) => {
+        Ok(Some((Ok(role), read, write, decoder))) => {
+            let conn = Handshaken {
+                read,
+                write,
+                decoder,
+            };
+            match role {
+                Role::Shell => Ctl::Ready(conn),
+                Role::Agent => Ctl::Agent(conn),
+            }
+        }
+        Ok(Some((Err(Refusal::Agent(why)), _, write, _))) => {
+            tracing::warn!("refusing an agent client: {why}");
+            refuse_agent(write, why).await;
+            return;
+        }
+        Ok(Some((Err(Refusal::Shell(why)), ..))) => {
             tracing::warn!("refusing a shell: {why}");
             Ctl::Refused
         }
@@ -287,11 +373,39 @@ async fn handshake(stream: UnixStream, ctl: mpsc::Sender<Ctl>) {
     let _ = ctl.send(msg).await;
 }
 
-/// `Ok` when the first frame is a `hello` with our protocol version.
-fn first_hello(frame: Frame) -> Result<(), String> {
+/// Who said hello.
+enum Role {
+    Shell,
+    Agent,
+}
+
+/// Why a first message was refused, and whom to tell.
+enum Refusal {
+    Shell(String),
+    Agent(String),
+}
+
+/// The role when the first frame is a `hello` with our protocol version. An agent's hello
+/// carries a role, so it never parses as a shell's (and the other way round).
+fn first_hello(frame: Frame) -> Result<Role, Refusal> {
     let Frame::Json(bytes) = frame else {
-        return Err("audio before hello".into());
+        return Err(Refusal::Shell("audio before hello".into()));
     };
+    if let Ok(AgentMsg::Hello {
+        protocol,
+        role: ClientRole::Agent,
+        client,
+    }) = decode_json::<AgentMsg>(&bytes)
+    {
+        return if protocol == PROTOCOL_VERSION {
+            tracing::info!(%client, "agent client said hello");
+            Ok(Role::Agent)
+        } else {
+            Err(Refusal::Agent(format!(
+                "agent {client} speaks protocol {protocol}, core speaks {PROTOCOL_VERSION}"
+            )))
+        };
+    }
     match decode_json::<ShellMsg>(&bytes) {
         Ok(ShellMsg::Hello {
             protocol,
@@ -299,16 +413,67 @@ fn first_hello(frame: Frame) -> Result<(), String> {
         }) => {
             if protocol == PROTOCOL_VERSION {
                 tracing::info!(%app_version, "shell connected");
-                Ok(())
+                Ok(Role::Shell)
             } else {
-                Err(format!(
+                Err(Refusal::Shell(format!(
                     "shell {app_version} speaks protocol {protocol}, core speaks {PROTOCOL_VERSION}"
-                ))
+                )))
             }
         }
-        Ok(_) => Err("first message was not hello".into()),
-        Err(e) => Err(e.to_string()),
+        Ok(_) => Err(Refusal::Shell("first message was not hello".into())),
+        Err(e) => Err(Refusal::Shell(e.to_string())),
     }
+}
+
+/// Tells an agent client why it was not taken, and hangs up.
+async fn refuse_agent(mut write: OwnedWriteHalf, reason: String) {
+    let _ = write
+        .write_all(&encode_msg(&AgentUpdate::Refused { reason }))
+        .await;
+    let _ = write.shutdown().await;
+}
+
+/// Reads an agent client's messages. Audio and repeated hellos are dropped: an agent may only
+/// submit tasks, stop and ask for the status.
+async fn agent_read_loop(
+    mut read: OwnedReadHalf,
+    mut decoder: FrameDecoder,
+    client: u64,
+    inbound: mpsc::Sender<Inbound>,
+    ctl: mpsc::Sender<Ctl>,
+) {
+    let mut buf = vec![0u8; READ_BUF];
+    'conn: loop {
+        loop {
+            let msg = match decoder.next_frame() {
+                Ok(Some(Frame::Json(bytes))) => match decode_json::<AgentMsg>(&bytes) {
+                    Ok(AgentMsg::Hello { .. }) => continue,
+                    Ok(msg) => msg,
+                    Err(e) => {
+                        tracing::warn!(client, "skipping an agent message: {e}");
+                        continue;
+                    }
+                },
+                Ok(Some(Frame::Audio(_))) => {
+                    tracing::debug!(client, "dropping audio from an agent client");
+                    continue;
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    tracing::warn!(client, "agent stream out of sync, closing: {e}");
+                    break 'conn;
+                }
+            };
+            if inbound.send(Inbound::Agent { client, msg }).await.is_err() {
+                break 'conn;
+            }
+        }
+        match read.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => decoder.push(&buf[..n]),
+        }
+    }
+    let _ = ctl.send(Ctl::AgentClosed { client }).await;
 }
 
 async fn read_loop(
@@ -350,10 +515,11 @@ async fn read_loop(
     let _ = ctl.send(Ctl::Closed { epoch }).await;
 }
 
-async fn write_loop(
+/// Writes a connection's queue. `closed` goes to the server loop if a write fails.
+async fn write_loop<M: Serialize>(
     mut write: OwnedWriteHalf,
-    mut out: mpsc::Receiver<CoreMsg>,
-    epoch: u64,
+    mut out: mpsc::Receiver<M>,
+    closed: Ctl,
     ctl: mpsc::Sender<Ctl>,
 ) {
     while let Some(msg) = out.recv().await {
@@ -366,7 +532,7 @@ async fn write_loop(
             }
         };
         if write.write_all(&bytes).await.is_err() {
-            let _ = ctl.send(Ctl::Closed { epoch }).await;
+            let _ = ctl.send(closed).await;
             return;
         }
     }

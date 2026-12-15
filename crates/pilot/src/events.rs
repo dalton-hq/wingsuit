@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use wingsuit_proto::messages::{ActivityKind, HotkeyAction, StuckReply};
+use wingsuit_proto::messages::{ActivityKind, HotkeyAction, StuckReply, TaskOverrides};
 use wingsuit_proto::screen::WindowRef;
 
 use crate::config::PilotConfig;
@@ -34,9 +34,17 @@ pub enum PilotEvent {
     BargeIn {
         t_ns: u64,
     },
-    /// Typed instead of said: a final and a turn end in one.
+    /// Typed instead of said: a final and a turn end in one. `task` names it and carries its
+    /// own settings, which apply to it only (`wingsuit do`, `wingsuit mcp`).
     Typed {
         text: String,
+        t_ns: u64,
+        task: Option<TaskTag>,
+    },
+    /// Cancels one tagged task: stopped like the Stop button when it is running, dropped when
+    /// it is still queued. An unknown or finished task is nothing to cancel.
+    CancelTask {
+        task: String,
         t_ns: u64,
     },
     Hotkey {
@@ -72,4 +80,24 @@ pub enum PilotEvent {
     /// New settings for the steps that start from now on.
     Config(Arc<PilotConfig>),
     Shutdown,
+}
+
+/// A typed task's id and its own settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskTag {
+    pub id: String,
+    pub overrides: TaskOverrides,
+}
+
+impl TaskTag {
+    /// `cfg` with this task's overrides applied.
+    pub fn apply(&self, cfg: &Arc<PilotConfig>) -> Arc<PilotConfig> {
+        match self.overrides.dry_run {
+            Some(dry_run) if dry_run != cfg.dry_run => Arc::new(PilotConfig {
+                dry_run,
+                ..(**cfg).clone()
+            }),
+            _ => cfg.clone(),
+        }
+    }
 }

@@ -9,7 +9,9 @@ use wingsuit_pilot::commit::Thresholds;
 use wingsuit_pilot::config::{ListenMode as PilotListenMode, PilotConfig};
 use wingsuit_pilot::copy;
 use wingsuit_pilot::risk::RiskCategory;
+use wingsuit_pilot::status::PilotStatus;
 use wingsuit_pilot::step::StepOutcome;
+use wingsuit_proto::messages::{self as proto, AgentSummary, StatusReport};
 use wingsuit_proto::screen::ActionKind;
 
 use crate::config::{Config, ListenMode, SttEngine};
@@ -196,6 +198,61 @@ impl OutcomeLine {
 /// [`OutcomeLine::new`] as a JSON line.
 pub fn outcome_json(task: &str, outcome: &StepOutcome) -> String {
     OutcomeLine::new(task, outcome).to_json_line()
+}
+
+impl From<OutcomeLine> for proto::OutcomeLine {
+    fn from(l: OutcomeLine) -> Self {
+        Self {
+            task: l.task,
+            outcome: l.outcome.to_string(),
+            action: l.action.map(str::to_string),
+            label: l.label,
+            n: l.n,
+            changed: l.changed,
+            reason: l.reason,
+        }
+    }
+}
+
+/// `(step text, outcome)` pairs as wire outcome lines.
+pub fn outcome_lines(outcomes: &[(String, StepOutcome)]) -> Vec<proto::OutcomeLine> {
+    outcomes
+        .iter()
+        .map(|(task, outcome)| OutcomeLine::new(task, outcome).into())
+        .collect()
+}
+
+/// A wire outcome line as `wingsuit do --json` prints it: the fields it lacks are left out.
+pub fn outcome_value(line: &proto::OutcomeLine) -> serde_json::Value {
+    let mut v = serde_json::to_value(line).expect("plain data always serializes");
+    if let Some(map) = v.as_object_mut() {
+        map.retain(|_, field| !field.is_null());
+    }
+    v
+}
+
+/// Every agent's card, without its window.
+pub fn agent_summaries(s: &PilotStatus) -> Vec<AgentSummary> {
+    s.agents
+        .iter()
+        .map(|a| AgentSummary {
+            name: a.name.clone(),
+            app: a.app.clone(),
+            title: a.title.clone(),
+            state: a.state,
+            steps: a.steps.clone(),
+        })
+        .collect()
+}
+
+/// What the pilot is doing, for an agent client (the MCP `status` tool).
+pub fn status_report(s: &PilotStatus) -> StatusReport {
+    StatusReport {
+        busy: s.busy,
+        you_said: s.you_said.clone(),
+        agents: agent_summaries(s),
+        outcomes: outcome_lines(&s.outcomes),
+    }
 }
 
 /// True for the outcomes that count as success for `wingsuit do`.

@@ -8,6 +8,7 @@ pub mod eval;
 pub mod link;
 pub mod mcp_server;
 pub mod paths;
+pub mod relay;
 pub mod runtime;
 pub mod server;
 pub mod sidecars;

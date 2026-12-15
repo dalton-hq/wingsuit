@@ -1,0 +1,4 @@
+{
+  "type": "agent.refused",
+  "reason": "4 agents are connected already"
+}

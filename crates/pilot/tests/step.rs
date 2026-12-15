@@ -488,6 +488,10 @@ fn config_defaults_match_brief() {
     assert_eq!(c.picker_name, "Kev");
     assert!(!c.speak_confirms);
     assert_eq!(c.training_log, None);
+    assert!(
+        !c.headless,
+        "a shell is attached unless the runtime says otherwise"
+    );
 }
 
 #[test]
@@ -2159,4 +2163,48 @@ async fn short_step_draws_the_cursor_once() {
     let out = run(&h, &intent("click reply", Phase::EndOfTurn)).await;
     assert!(matches!(out, StepOutcome::Done { .. }), "{out:?}");
     assert_eq!(cursor_draws(&h).len(), 1);
+}
+
+// ---------------------------------------------------------------- no shell attached
+
+fn headless() -> PilotConfig {
+    PilotConfig {
+        headless: true,
+        ..PilotConfig::default()
+    }
+}
+
+/// With no shell attached, a risky step ends `Blocked` before anything is drawn or clicked:
+/// no ghost cursor, no countdown nobody can see.
+#[tokio::test(start_paused = true)]
+async fn headless_blocks_a_risky_step_before_anything_is_shown() {
+    let h = harness_with(decider(pick("Send", 0.9, "click")), headless());
+    let out = run(&h, &intent("send it", Phase::EndOfTurn)).await;
+    assert_eq!(out, StepOutcome::Blocked(copy::HEADLESS_RISKY.into()));
+    assert!(clicks(&h.driver).is_empty());
+    assert!(actions(&h.driver).is_empty());
+    assert!(marks(&h).is_empty(), "{:?}", marks(&h));
+    assert_eq!(bars(&h).last().unwrap().text, copy::HEADLESS_RISKY);
+}
+
+/// Safe and state-change steps run headless as before.
+#[tokio::test(start_paused = true)]
+async fn headless_runs_safe_and_state_change_steps() {
+    let h = harness_with(decider(pick("Reply", 0.9, "click")), headless());
+    let out = run(&h, &intent("click reply", Phase::EndOfTurn)).await;
+    assert!(matches!(out, StepOutcome::Done { .. }), "{out:?}");
+    assert_eq!(clicks(&h.driver), vec![token_of("Reply")]);
+}
+
+/// A dry run never acts, so it still says what it would do.
+#[tokio::test(start_paused = true)]
+async fn headless_dry_run_still_says_what_it_would_do() {
+    let cfg = PilotConfig {
+        dry_run: true,
+        ..headless()
+    };
+    let h = harness_with(decider(pick("Send", 0.9, "click")), cfg);
+    let out = run(&h, &intent("send it", Phase::EndOfTurn)).await;
+    assert!(matches!(out, StepOutcome::WouldDo { .. }), "{out:?}");
+    assert!(clicks(&h.driver).is_empty());
 }

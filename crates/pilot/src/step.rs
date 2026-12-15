@@ -321,6 +321,13 @@ async fn step(
             };
         }
 
+        // No shell to show a countdown or take a Stop: a risky step never lands unseen.
+        if ctx.cfg.headless && class == ActionClass::Risky {
+            let text = copy::HEADLESS_RISKY.to_string();
+            show_waiting(ctx, &text);
+            return StepOutcome::Blocked(text);
+        }
+
         // An app that is already running needs no launch (and is no change). Read now, before
         // the commit point, so a stop during the read starts nothing.
         let mut was_running = match action {

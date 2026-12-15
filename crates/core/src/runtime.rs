@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -34,17 +34,22 @@ use wingsuit_llm::credentials::{self, Credential};
 use wingsuit_llm::ollama::OllamaClient;
 use wingsuit_llm::router::LlmRouter;
 use wingsuit_llm::{LlmClient, LlmError, LlmEvent, LlmRequest, LlmResponse, policy};
+use wingsuit_pilot::config::PilotConfig;
 use wingsuit_pilot::copy;
-use wingsuit_pilot::events::PilotEvent;
+use wingsuit_pilot::events::{PilotEvent, TaskTag};
 use wingsuit_pilot::pilot::{Pilot, PilotDeps, PilotHandle};
 use wingsuit_pilot::status::PilotStatus;
+use wingsuit_pilot::step::StepOutcome;
 use wingsuit_pilot::ui::UiOut;
+use wingsuit_proto::clock::now_ns;
 use wingsuit_proto::frame::AudioChunk;
-use wingsuit_proto::messages::{BarKind, BarState, CoreMsg, ShellMsg};
+use wingsuit_proto::messages::{
+    AgentMsg, AgentUpdate, BarKind, BarState, CoreMsg, ShellMsg, TaskOverrides, TaskState,
+};
 use wingsuit_trace::{MemorySink, SqliteSink, Tracer, names};
 
 use crate::config::{Config, ConfigError, is_loopback_url};
-use crate::convert::{cloud_allowed, llm_config, pilot_config};
+use crate::convert::{self, cloud_allowed, llm_config, pilot_config};
 use crate::link::{Inbound, ShellLink};
 use crate::{doctor, paths, server};
 
@@ -151,6 +156,9 @@ pub struct RunOpts {
     pub trace: TraceChoice,
     pub ears: EarsChoice,
     pub credentials: CredentialChoice,
+    /// No shell will ever show this runtime's overlay or take its Stop (`wingsuit mcp` with the
+    /// app not running). The pilot then refuses every risky commit.
+    pub headless: bool,
 }
 
 /// The real thing: the default socket, cua-driver, HTTP deciders, SQLite traces, the ONNX
@@ -165,8 +173,18 @@ impl Default for RunOpts {
             trace: TraceChoice::Sqlite,
             ears: EarsChoice::Models,
             credentials: CredentialChoice::Resolve,
+            headless: false,
         }
     }
+}
+
+/// What a submitted task did.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskReport {
+    /// `(step text, outcome)` for each of the task's own steps, in order.
+    pub outcomes: Vec<(String, StepOutcome)>,
+    /// False when the wait ran out (or the pilot went away) first.
+    pub finished: bool,
 }
 
 // ---------------------------------------------------------------- runtime
@@ -180,6 +198,7 @@ pub struct Runtime {
     cua: Option<Arc<CuaMcpDriver>>,
     tracer: Tracer,
     llm: Arc<RwLock<Arc<LlmRouter>>>,
+    next_task: AtomicU64,
 }
 
 impl Runtime {
@@ -270,7 +289,10 @@ impl Runtime {
             router,
             ui: Arc::new(link.clone()) as Arc<dyn UiOut>,
             tracer: tracer.clone(),
-            cfg: Arc::new(pilot_config(&cfg)),
+            cfg: Arc::new(PilotConfig {
+                headless: opts.headless,
+                ..pilot_config(&cfg)
+            }),
             llm: Some(llm.clone()),
         });
 
@@ -296,6 +318,7 @@ impl Runtime {
             shell_utterance: None,
             doctor: Arc::new(Mutex::new(DoctorRuns::default())),
             doctor_task: None,
+            headless: opts.headless,
         };
         let core = tokio::spawn(core.run(inbound, push_rx));
 
@@ -308,6 +331,7 @@ impl Runtime {
             cua,
             tracer,
             llm,
+            next_task: AtomicU64::new(0),
         })
     }
 
@@ -333,6 +357,80 @@ impl Runtime {
     /// Hands the core an event as if the shell had sent it (headless sources: files, `do`).
     pub async fn push_shell(&self, ev: Inbound) {
         let _ = self.push.send(ev).await;
+    }
+
+    /// A fresh id for a task submitted from this process.
+    pub fn task_id(&self) -> String {
+        format!(
+            "local-{}",
+            self.next_task.fetch_add(1, Ordering::SeqCst) + 1
+        )
+    }
+
+    /// Types `text` to the pilot as task `id`, with its own settings. They travel with the
+    /// text, so they apply to this task only, however close the next one follows.
+    pub async fn submit_as(&self, id: &str, text: &str, overrides: TaskOverrides) {
+        self.push_shell(Inbound::Task {
+            id: id.to_string(),
+            text: text.to_string(),
+            overrides,
+            t_ns: now_ns(),
+        })
+        .await;
+    }
+
+    /// [`Self::submit_as`] with a fresh id, which it returns.
+    pub async fn submit(&self, text: &str, overrides: TaskOverrides) -> String {
+        let id = self.task_id();
+        self.submit_as(&id, text, overrides).await;
+        id
+    }
+
+    /// Waits up to `timeout` for task `id` to be done, and returns its own outcomes (those so
+    /// far, when the wait runs out).
+    pub async fn wait_task(&self, id: &str, timeout: Duration) -> TaskReport {
+        let mut status = self.pilot.status.clone();
+        let done = |s: &PilotStatus| {
+            s.tasks
+                .iter()
+                .any(|r| r.id == id && r.state == TaskState::Done)
+        };
+        let finished = matches!(
+            tokio::time::timeout(timeout, status.wait_for(done)).await,
+            Ok(Ok(_))
+        );
+        let outcomes = self
+            .pilot
+            .status
+            .borrow()
+            .tasks
+            .iter()
+            .find(|r| r.id == id)
+            .map(|r| r.outcomes.clone())
+            .unwrap_or_default();
+        TaskReport { outcomes, finished }
+    }
+
+    /// Submits `text` and waits for its outcome: `wingsuit do`, and `do_task` in a
+    /// `wingsuit mcp` that runs its own core.
+    pub async fn run_task(
+        &self,
+        text: &str,
+        overrides: TaskOverrides,
+        timeout: Duration,
+    ) -> TaskReport {
+        let id = self.submit(text, overrides).await;
+        self.wait_task(&id, timeout).await
+    }
+
+    /// Cancels task `id`: stopped if it is running, dropped if it is queued. Ordered after its
+    /// submission, so a cancel never overtakes the task it cancels.
+    pub async fn cancel_task(&self, id: &str) {
+        self.push_shell(Inbound::CancelTask {
+            id: id.to_string(),
+            t_ns: now_ns(),
+        })
+        .await;
     }
 
     /// Stops the pilot, the shell socket and the cua-driver daemon, and flushes the traces.
@@ -516,6 +614,8 @@ struct Core {
     doctor: Arc<Mutex<DoctorRuns>>,
     /// The running doctor task, stopped when the loop stops.
     doctor_task: Option<AbortOnDrop>,
+    /// See [`RunOpts::headless`]; kept across settings changes.
+    headless: bool,
 }
 
 /// The doctor's runs for `doctor.request`: one at a time, off the loop.
@@ -610,6 +710,69 @@ impl Core {
             Inbound::Disconnected => {}
             Inbound::Audio(chunk) => self.audio(&chunk).await,
             Inbound::Msg(msg) => self.msg(msg).await,
+            Inbound::Task {
+                id,
+                text,
+                overrides,
+                t_ns,
+            } => {
+                let task = Some(TaskTag { id, overrides });
+                self.tell_pilot(PilotEvent::Typed { text, t_ns, task })
+                    .await;
+            }
+            Inbound::CancelTask { id, t_ns } => {
+                self.tell_pilot(PilotEvent::CancelTask { task: id, t_ns })
+                    .await;
+            }
+            Inbound::Agent { client, msg } => self.agent(client, msg).await,
+        }
+    }
+
+    /// An agent client may only submit tasks, stop, and ask for the status. Its tasks run in
+    /// the same pilot as the user's voice, so the overlay shows them and Stop stops them.
+    async fn agent(&mut self, client: u64, msg: AgentMsg) {
+        match msg {
+            AgentMsg::Hello { .. } => {}
+            AgentMsg::TaskSubmit {
+                task,
+                text,
+                overrides,
+                t_ns,
+            } => {
+                // Gone already: nobody to tell, and nothing to run for it.
+                let Some(tx) = self.link.agent(client) else {
+                    return;
+                };
+                let id = agent_task_id(client, &task);
+                tokio::spawn(forward_task(
+                    tx,
+                    self.status.clone(),
+                    self.pilot.clone(),
+                    id.clone(),
+                    task,
+                ));
+                let task = Some(TaskTag { id, overrides });
+                self.tell_pilot(PilotEvent::Typed { text, t_ns, task })
+                    .await;
+            }
+            AgentMsg::TaskStop {
+                task: Some(task),
+                t_ns,
+                ..
+            } => {
+                let task = agent_task_id(client, &task);
+                self.tell_pilot(PilotEvent::CancelTask { task, t_ns }).await;
+            }
+            AgentMsg::TaskStop {
+                task: None,
+                agent,
+                t_ns,
+            } => self.tell_pilot(PilotEvent::Stop { agent, t_ns }).await,
+            AgentMsg::StatusGet { request } => {
+                let status = convert::status_report(&self.status.borrow());
+                self.link
+                    .send_agent(client, AgentUpdate::Status { request, status });
+            }
         }
     }
 
@@ -697,7 +860,11 @@ impl Core {
                 }
                 return;
             }
-            ShellMsg::UserTyped { text, t_ns } => PilotEvent::Typed { text, t_ns },
+            ShellMsg::UserTyped { text, t_ns } => PilotEvent::Typed {
+                text,
+                t_ns,
+                task: None,
+            },
             ShellMsg::Hotkey { action, t_ns } => PilotEvent::Hotkey { action, t_ns },
             ShellMsg::UserActivity {
                 win,
@@ -845,10 +1012,72 @@ impl Core {
                 }
             }
         }
-        let pilot_cfg = Arc::new(pilot_config(&self.cfg));
+        let pilot_cfg = Arc::new(PilotConfig {
+            headless: self.headless,
+            ..pilot_config(&self.cfg)
+        });
         self.tell_pilot(PilotEvent::Config(pilot_cfg)).await;
         self.snapshot();
     }
+}
+
+/// The pilot's id for agent client `client`'s task `task`: clients never share ids.
+fn agent_task_id(client: u64, task: &str) -> String {
+    format!("agent{client}/{task}")
+}
+
+/// Sends agent client `tx` an update whenever its task `task` (the pilot's `id`) changes,
+/// until it is done. A client that hangs up first has the task cancelled: nothing it asked
+/// for runs after it is gone.
+async fn forward_task(
+    tx: mpsc::Sender<AgentUpdate>,
+    mut status: tokio::sync::watch::Receiver<PilotStatus>,
+    pilot: mpsc::Sender<PilotEvent>,
+    id: String,
+    task: String,
+) {
+    let mut sent: Option<(TaskState, usize, usize)> = None;
+    loop {
+        let update = {
+            let s = status.borrow_and_update();
+            s.tasks.iter().find(|r| r.id == id).map(|r| {
+                let steps = s.agents.iter().map(|a| a.steps.len()).sum::<usize>();
+                (
+                    (r.state, r.outcomes.len(), steps),
+                    AgentUpdate::TaskUpdate {
+                        task: task.clone(),
+                        state: r.state,
+                        outcomes: convert::outcome_lines(&r.outcomes),
+                        agents: convert::agent_summaries(&s),
+                    },
+                )
+            })
+        };
+        if let Some((key, update)) = update
+            && sent != Some(key)
+        {
+            sent = Some(key);
+            if key.0 == TaskState::Done {
+                // The last update always goes: the client waits for it.
+                let _ = tx.send(update).await;
+                return;
+            }
+            // A full queue drops a progress update; the next change still goes.
+            if let Err(mpsc::error::TrySendError::Closed(_)) = tx.try_send(update) {
+                break;
+            }
+        }
+        tokio::select! {
+            changed = status.changed() => if changed.is_err() { return },
+            () = tx.closed() => break,
+        }
+    }
+    let _ = pilot
+        .send(PilotEvent::CancelTask {
+            task: id,
+            t_ns: now_ns(),
+        })
+        .await;
 }
 
 // ---------------------------------------------------------------- swappable parts

@@ -1,0 +1,9 @@
+{
+  "type": "task.submit",
+  "task": "t1",
+  "text": "click send",
+  "overrides": {
+    "dry_run": true
+  },
+  "t_ns": 61002000000
+}

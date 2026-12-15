@@ -805,6 +805,7 @@ async fn task_rig() -> TaskRig {
             trace: TraceChoice::Memory(sink.clone()),
             ears: EarsChoice::Off,
             credentials: CredentialChoice::Env(Default::default()),
+            headless: false,
         },
     )
     .await

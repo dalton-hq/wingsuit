@@ -3,7 +3,6 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -16,11 +15,9 @@ use wingsuit_core::doctor::{self, DoctorReport};
 use wingsuit_core::link::Inbound;
 use wingsuit_core::runtime::{EarsChoice, RunOpts, Runtime};
 use wingsuit_core::{bench, eval, paths, sidecars, sources};
-use wingsuit_pilot::config::PilotConfig;
-use wingsuit_pilot::events::PilotEvent;
 use wingsuit_pilot::step::StepOutcome;
 use wingsuit_proto::clock::now_ns;
-use wingsuit_proto::messages::ShellMsg;
+use wingsuit_proto::messages::TaskOverrides;
 use wingsuit_trace::{metrics, report, sqlite};
 
 /// How long `run` waits for the pilot to finish after headless input runs out.
@@ -340,10 +337,6 @@ async fn run_core(a: RunArgs) -> Result<ExitCode> {
 
 async fn do_text(a: DoArgs) -> Result<ExitCode> {
     let cfg = load_config()?;
-    let pilot_cfg = PilotConfig {
-        dry_run: a.dry_run,
-        ..convert::pilot_config(&cfg)
-    };
     let rt = Runtime::start(
         cfg,
         RunOpts {
@@ -353,43 +346,25 @@ async fn do_text(a: DoArgs) -> Result<ExitCode> {
         },
     )
     .await?;
-    let _ = rt
-        .pilot()
-        .tx
-        .send(PilotEvent::Config(Arc::new(pilot_cfg)))
+    // The same submit-then-wait as `wingsuit mcp`'s do_task: the dry run travels with the
+    // text, and only this task's outcomes come back.
+    let overrides = TaskOverrides {
+        dry_run: Some(a.dry_run),
+    };
+    let report = rt
+        .run_task(&a.text, overrides, Duration::from_secs(a.timeout_s))
         .await;
-    rt.push_shell(Inbound::Msg(ShellMsg::UserTyped {
-        text: a.text.clone(),
-        t_ns: now_ns(),
-    }))
-    .await;
-
-    let limit = Duration::from_secs(a.timeout_s);
-    let started = tokio::time::Instant::now();
-    let mut status = rt.pilot().status.clone();
-    let text = a.text.clone();
-    let taken = tokio::time::timeout(
-        limit,
-        status.wait_for(|s| s.busy || !s.outcomes.is_empty() || s.you_said == text),
-    )
-    .await
-    .is_ok();
-    let finished = taken
-        && rt
-            .pilot()
-            .idle(limit.saturating_sub(started.elapsed()))
-            .await;
-    let outcomes = rt.pilot().status.borrow().outcomes.clone();
     rt.shutdown().await;
 
-    for (task, outcome) in &outcomes {
+    let outcomes = &report.outcomes;
+    for (task, outcome) in outcomes {
         if a.json {
             println!("{}", convert::outcome_json(task, outcome));
         } else {
             println!("{}", human_line(task, outcome));
         }
     }
-    if !finished {
+    if !report.finished {
         eprintln!("wingsuit: gave up after {} s", a.timeout_s);
         return Ok(ExitCode::from(2));
     }

@@ -10,6 +10,8 @@ pub const DICTATION_NOTE: &str = "Typed from your words, not rewritten";
 pub const STOPPED: &str = "Stopped";
 pub const NO_SHORTCUT: &str = "I don't know the shortcut for that.";
 pub const WHICH_WINDOW: &str = "Which window?";
+/// A risky step with no shell attached to show its countdown (`wingsuit mcp` without the app).
+pub const HEADLESS_RISKY: &str = "Open Wingsuit to confirm a send, delete, pay or post.";
 pub const CONSENT: &str = "Use Claude for hard steps? Text and, for deep think, screenshots of the window an agent is working in will be sent.";
 
 fn capitalize(s: &str) -> String {

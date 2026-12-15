@@ -4,7 +4,10 @@ use std::path::PathBuf;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use wingsuit_proto::frame::{Frame, FrameDecoder, encode};
-use wingsuit_proto::messages::{CoreMsg, PROTOCOL_VERSION, ShellMsg, decode_json, encode_msg};
+use wingsuit_proto::messages::{
+    AgentMsg, AgentUpdate, ClientRole, CoreMsg, PROTOCOL_VERSION, ShellMsg, TaskState, decode_json,
+    encode_msg,
+};
 
 fn dir(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -42,12 +45,46 @@ fn roundtrip<T: DeserializeOwned + Serialize + PartialEq + std::fmt::Debug>(name
 fn every_fixture_roundtrips() {
     roundtrip::<ShellMsg>("shell");
     roundtrip::<CoreMsg>("core");
+    roundtrip::<AgentMsg>("agent");
+    roundtrip::<AgentUpdate>("to_agent");
 }
 
 #[test]
 fn fixture_counts() {
     assert_eq!(files("shell").len(), 14);
     assert_eq!(files("core").len(), 20);
+    assert_eq!(files("agent").len(), 5);
+    assert_eq!(files("to_agent").len(), 4);
+}
+
+/// A shell's hello and an agent's hello never parse as each other, so the server can tell
+/// the two roles apart by the first message.
+#[test]
+fn shell_and_agent_hellos_are_distinct() {
+    let shell = std::fs::read(dir("shell").join("hello.json")).unwrap();
+    let agent = std::fs::read(dir("agent").join("hello.json")).unwrap();
+    assert!(decode_json::<AgentMsg>(&shell).is_err());
+    assert!(decode_json::<ShellMsg>(&agent).is_err());
+    assert_eq!(
+        decode_json::<AgentMsg>(&agent).unwrap(),
+        AgentMsg::Hello {
+            protocol: PROTOCOL_VERSION,
+            role: ClientRole::Agent,
+            client: "wingsuit-mcp 0.1.0".into(),
+        }
+    );
+}
+
+#[test]
+fn task_states_are_snake_case() {
+    for (state, wire) in [
+        (TaskState::Queued, "queued"),
+        (TaskState::Running, "running"),
+        (TaskState::Done, "done"),
+    ] {
+        assert_eq!(serde_json::to_value(state).unwrap(), wire);
+    }
+    assert_eq!(serde_json::to_value(ClientRole::Agent).unwrap(), "agent");
 }
 
 #[test]

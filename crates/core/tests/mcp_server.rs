@@ -13,15 +13,18 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf};
 use tokio::task::JoinHandle;
 use wingsuit_core::config::Config;
-use wingsuit_core::convert::{self, pilot_config};
+use wingsuit_core::convert;
 use wingsuit_core::mcp_server::{McpOptions, serve, serve_with};
 use wingsuit_core::runtime::{
     CredentialChoice, DriverChoice, EarsChoice, RunOpts, Runtime, TraceChoice,
 };
+use wingsuit_core::testing::FakeShell;
 use wingsuit_decide::{
     Answer, DecideError, Decider, FakeDecider, Question, SystemOneRequest, SystemOneResponse,
 };
 use wingsuit_hands::fake::{DriverCall, FakeDriver};
+use wingsuit_pilot::copy;
+use wingsuit_proto::messages::{CoreMsg, Mark};
 use wingsuit_proto::screen::{Element, Rect, WindowInfo, WindowRef, WindowSnapshot};
 use wingsuit_trace::MemorySink;
 
@@ -106,12 +109,18 @@ fn choice(criteria: &wingsuit_decide::wire::Criteria, best: &str, p: f32) -> Ans
     }
 }
 
-/// A picker that clicks the element whose label is `target`.
+/// A picker that clicks the element the user named ("click flag" clicks Flag), or `target`
+/// when the words name none.
 fn respond(
     target: &'static str,
 ) -> impl Fn(&SystemOneRequest) -> Result<SystemOneResponse, DecideError> {
     move |req| {
-        let needle = format!("\"{target}\"");
+        let said = req.state.lines().next().unwrap_or_default().to_lowercase();
+        let named = ["Send", "Reply", "Flag", "Save draft"]
+            .into_iter()
+            .find(|l| said.contains(&l.to_lowercase()))
+            .unwrap_or(target);
+        let needle = format!("\"{named}\"");
         let mut answers = BTreeMap::new();
         for (id, q) in &req.questions {
             let a = match (id.as_str(), q) {
@@ -172,6 +181,11 @@ async fn rig(target: &'static str) -> Rig {
 }
 
 async fn rig_with(target: &'static str, options: Option<McpOptions>) -> Rig {
+    rig_full(target, options, false).await
+}
+
+/// Takes the env lock and points `WINGSUIT_HOME` at a fresh short dir.
+async fn home() -> (tokio::sync::MutexGuard<'static, ()>, tempfile::TempDir) {
     let guard = ENV.lock().await;
     let home = tempfile::Builder::new()
         .prefix("wsmcp-")
@@ -179,6 +193,16 @@ async fn rig_with(target: &'static str, options: Option<McpOptions>) -> Rig {
         .unwrap();
     // SAFETY: every test holds `ENV`.
     unsafe { std::env::set_var("WINGSUIT_HOME", home.path()) };
+    (guard, home)
+}
+
+/// A runtime on fakes. `socket`: the app's core, serving a shell; `None`: the MCP server's
+/// own core, `headless` when no shell will ever show it.
+async fn runtime(
+    target: &'static str,
+    socket: Option<std::path::PathBuf>,
+    headless: bool,
+) -> (Runtime, Arc<FakeDriver>) {
     let driver = Arc::new(FakeDriver::default());
     driver.add_window(mail());
     driver.set_apps(vec!["Mail".into()]);
@@ -186,17 +210,24 @@ async fn rig_with(target: &'static str, options: Option<McpOptions>) -> Rig {
     let rt = Runtime::start(
         Config::default(),
         RunOpts {
-            socket: None,
+            socket,
             driver: DriverChoice::Fake(driver.clone()),
             deciders: Some((decider.clone(), decider)),
             llm: None,
             trace: TraceChoice::Memory(Arc::new(MemorySink::new())),
             ears: EarsChoice::Off,
             credentials: CredentialChoice::Env(HashMap::new()),
+            headless,
         },
     )
     .await
     .unwrap();
+    (rt, driver)
+}
+
+async fn rig_full(target: &'static str, options: Option<McpOptions>, headless: bool) -> Rig {
+    let (guard, home) = home().await;
+    let (rt, driver) = runtime(target, None, headless).await;
 
     let (theirs, ours) = tokio::io::duplex(64 * 1024);
     let (server_read, server_write) = tokio::io::split(theirs);
@@ -206,6 +237,31 @@ async fn rig_with(target: &'static str, options: Option<McpOptions>) -> Rig {
             None => serve(server_read, server_write, rt).await,
         }
     });
+    let (read, write) = tokio::io::split(ours);
+    Rig {
+        _guard: guard,
+        _home: home,
+        driver,
+        client: Client {
+            read: BufReader::new(read),
+            write,
+            next_id: 1,
+        },
+        server,
+    }
+}
+
+/// The server on `rt` with `options`, and a client.
+fn serve_rig(
+    guard: tokio::sync::MutexGuard<'static, ()>,
+    home: tempfile::TempDir,
+    rt: Runtime,
+    driver: Arc<FakeDriver>,
+    options: McpOptions,
+) -> Rig {
+    let (theirs, ours) = tokio::io::duplex(64 * 1024);
+    let (server_read, server_write) = tokio::io::split(theirs);
+    let server = tokio::spawn(serve_with(server_read, server_write, rt, options));
     let (read, write) = tokio::io::split(ours);
     Rig {
         _guard: guard,
@@ -424,10 +480,14 @@ async fn do_task_returns_outcomes() {
     // A second task gets its own outcomes, not the first one's.
     let again = payload(
         &rig.client
-            .tool("do_task", json!({"text": "click reply"}))
+            .tool("do_task", json!({"text": "click flag"}))
             .await,
     );
-    assert_eq!(again["outcomes"].as_array().unwrap().len(), 1, "{again}");
+    let again = again["outcomes"].as_array().unwrap();
+    assert_eq!(again.len(), 1, "{again:?}");
+    assert_eq!(again[0]["task"], "click flag");
+    assert_eq!(again[0]["label"], "Flag");
+    assert_eq!(clicks(&rig.driver), ["Reply", "Flag"]);
     hang_up(rig).await;
 }
 
@@ -463,7 +523,12 @@ async fn do_task_without_wait_returns_at_once() {
         .await;
     assert_eq!(r["result"]["isError"], false, "{r}");
     let out = payload(&r);
-    assert_eq!(out["outcomes"], json!([]), "{out}");
+    assert_eq!(out["accepted"], true, "{out}");
+    assert!(
+        out["task_id"].as_str().is_some_and(|t| !t.is_empty()),
+        "{out}"
+    );
+    assert!(out.get("outcomes").is_none(), "no outcomes yet: {out}");
     // Sending is risky: it sits in its countdown, and `status` shows the agent.
     let s = until_status(&mut rig.client, |s| {
         s["busy"] == true && !s["agents"].as_array().unwrap().is_empty()
@@ -811,13 +876,267 @@ async fn until_status_or_skip(rig: &mut Rig) {
     }
 }
 
-#[tokio::test]
-async fn options_default_to_the_pilots_own_settings() {
-    // `serve` uses the default settings; `serve_with` takes the user's.
+#[test]
+fn options_default_to_five_minutes_and_no_relay() {
     let o = McpOptions::default();
     assert_eq!(o.wait_timeout, Duration::from_secs(300));
+    assert_eq!(o.core_socket, None, "tests never find a real app");
+}
+
+#[test]
+fn the_server_speaks_the_drivers_mcp_revision() {
     assert_eq!(
-        o.base.countdown_ms,
-        pilot_config(&Config::default()).countdown_ms
+        wingsuit_core::mcp_server::PROTOCOL_VERSION,
+        wingsuit_hands::mcp::PROTOCOL_VERSION
     );
+}
+
+// ---------------------------------------------------------------- fix round 1
+
+/// Reads `n` replies, by id.
+async fn replies(client: &mut Client, n: usize) -> HashMap<u64, Value> {
+    let mut out = HashMap::new();
+    for _ in 0..n {
+        let r = client.recv().await;
+        out.insert(r["id"].as_u64().unwrap(), r);
+    }
+    out
+}
+
+fn call(id: u64, name: &str, args: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}})
+}
+
+/// Important 1: a dry run's setting travels with its text, so a task right behind it can
+/// never turn it into a real send.
+#[tokio::test]
+async fn pipelined_calls_keep_their_own_dry_run() {
+    let mut rig = rig("Reply").await;
+    rig.client.handshake().await;
+    // Back to back, without waiting for either answer.
+    rig.client
+        .send(call(
+            101,
+            "do_task",
+            json!({"text": "click send", "dry_run": true, "wait": false}),
+        ))
+        .await;
+    rig.client
+        .send(call(102, "do_task", json!({"text": "click reply"})))
+        .await;
+    let got = replies(&mut rig.client, 2).await;
+    assert_eq!(payload(&got[&101])["accepted"], true, "{got:?}");
+    let second = payload(&got[&102]);
+    let outcomes = second["outcomes"].as_array().unwrap();
+    assert_eq!(outcomes.len(), 1, "only its own outcome: {second}");
+    assert_eq!(outcomes[0]["task"], "click reply");
+    assert_eq!(outcomes[0]["outcome"], "done");
+    // The reply task ran after the dry run: had the send been real, it would be here.
+    assert_eq!(clicks(&rig.driver), ["Reply"], "send is never clicked");
+    hang_up(rig).await;
+}
+
+/// Minor 3: concurrent waiting calls each get only their own outcomes.
+#[tokio::test]
+async fn each_waiting_call_returns_only_its_own_outcomes() {
+    let mut rig = rig("Reply").await;
+    rig.client.handshake().await;
+    rig.client
+        .send(call(201, "do_task", json!({"text": "click reply"})))
+        .await;
+    rig.client
+        .send(call(202, "do_task", json!({"text": "click flag"})))
+        .await;
+    let got = replies(&mut rig.client, 2).await;
+    let labels = |id: u64| -> Vec<String> {
+        payload(&got[&id])["outcomes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["label"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(labels(201), ["Reply"]);
+    assert_eq!(labels(202), ["Flag"]);
+    hang_up(rig).await;
+}
+
+/// Important 2b: with no shell attached, a send is refused, never counted down unseen.
+#[tokio::test]
+async fn headless_send_is_blocked_and_says_where_to_confirm() {
+    let mut rig = rig_full("Send", None, true).await;
+    rig.client.handshake().await;
+    let r = rig
+        .client
+        .tool("do_task", json!({"text": "click send"}))
+        .await;
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    let out = payload(&r);
+    assert_eq!(out["outcomes"][0]["outcome"], "blocked", "{out}");
+    assert_eq!(out["outcomes"][0]["reason"], copy::HEADLESS_RISKY);
+    // Safe and state-change steps run as before.
+    let r = payload(
+        &rig.client
+            .tool("do_task", json!({"text": "click reply"}))
+            .await,
+    );
+    assert_eq!(r["outcomes"][0]["outcome"], "done", "{r}");
+    assert_eq!(clicks(&rig.driver), ["Reply"], "send never clicked");
+    hang_up(rig).await;
+}
+
+/// Minor 1: cancelling a waiting do_task stops its task, and the cancelled id gets no reply.
+#[tokio::test]
+async fn cancelling_a_call_stops_its_task_and_sends_no_reply() {
+    let mut rig = rig("Send").await;
+    rig.client.handshake().await;
+    rig.client
+        .send(call(301, "do_task", json!({"text": "click send"})))
+        .await;
+    until_status_or_skip(&mut rig).await;
+    rig.client
+        .send(json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 301, "reason": "user pressed Esc"}}))
+        .await;
+    until_status(&mut rig.client, |s| s["busy"] == false).await;
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    assert!(clicks(&rig.driver).is_empty(), "{:?}", rig.driver.calls());
+    // The next line is the ping's answer: nothing came for 301.
+    let pong = rig.client.call("ping", json!({})).await;
+    assert!(pong["result"].is_object());
+    hang_up(rig).await;
+}
+
+/// Cancelling a queued call drops only that task; the running one goes on.
+#[tokio::test]
+async fn cancelling_a_queued_call_leaves_the_running_task_alone() {
+    let mut rig = rig("Send").await;
+    rig.client.handshake().await;
+    rig.client
+        .send(call(401, "do_task", json!({"text": "click send"})))
+        .await;
+    until_status_or_skip(&mut rig).await;
+    rig.client
+        .send(call(402, "do_task", json!({"text": "click reply"})))
+        .await;
+    rig.client
+        .send(json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 402}}))
+        .await;
+    let r = rig.client.recv().await;
+    assert_eq!(r["id"], 401, "only the send answers: {r}");
+    assert_eq!(payload(&r)["outcomes"][0]["outcome"], "done", "{r}");
+    // Had the reply only been unanswered rather than dropped, it would run now.
+    until_status(&mut rig.client, |s| s["busy"] == false).await;
+    assert_eq!(clicks(&rig.driver), ["Send"], "the reply never ran");
+    let pong = rig.client.call("ping", json!({})).await;
+    assert!(pong["result"].is_object(), "nothing came for 402");
+    hang_up(rig).await;
+}
+
+/// Important 2a: with the app running, do_task goes through its core: the user's overlay
+/// shows it and the user's Stop stops it. Nothing runs in the server's own core.
+#[tokio::test]
+async fn with_the_app_running_tasks_go_through_its_core() {
+    let (guard, home) = home().await;
+    let socket = home.path().join("core.sock");
+    let (app, app_driver) = runtime("Reply", Some(socket.clone()), false).await;
+    let mut shell = FakeShell::connect(&socket).await.unwrap();
+    shell.hello().await.unwrap();
+    let (own, own_driver) = runtime("Reply", None, true).await;
+    let mut rig = serve_rig(
+        guard,
+        home,
+        own,
+        own_driver.clone(),
+        McpOptions {
+            core_socket: Some(socket),
+            ..McpOptions::default()
+        },
+    );
+    rig.client.handshake().await;
+
+    let out = payload(
+        &rig.client
+            .tool("do_task", json!({"text": "click reply"}))
+            .await,
+    );
+    assert_eq!(out["outcomes"][0]["outcome"], "done", "{out}");
+    assert_eq!(out["outcomes"][0]["label"], "Reply");
+    assert_eq!(clicks(&app_driver), ["Reply"]);
+    assert!(own_driver.calls().is_empty(), "{:?}", own_driver.calls());
+    let ghost = |m: &CoreMsg| {
+        matches!(
+            m,
+            CoreMsg::OverlayDraw {
+                mark: Mark::GhostCursor { .. },
+                ..
+            }
+        )
+    };
+    assert!(shell.received().iter().any(ghost), "on the user's overlay");
+
+    // A send counts down on the user's screen, and the user's Stop stops it.
+    rig.client
+        .send(call(501, "do_task", json!({"text": "click send"})))
+        .await;
+    let confirm = |m: &CoreMsg| {
+        matches!(
+            m,
+            CoreMsg::OverlayDraw {
+                mark: Mark::Confirm { .. },
+                ..
+            }
+        )
+    };
+    assert!(shell.recv_until(confirm, T).await.is_some());
+    let s = payload(&rig.client.tool("status", json!({})).await);
+    assert_eq!(s["busy"], true, "status comes from the app's core: {s}");
+    shell
+        .send(wingsuit_proto::messages::ShellMsg::UiStop {
+            agent: None,
+            t_ns: wingsuit_proto::clock::now_ns(),
+        })
+        .await
+        .unwrap();
+    let r = rig.client.recv().await;
+    assert_eq!(r["id"], 501);
+    assert_eq!(payload(&r)["outcomes"][0]["outcome"], "cancelled", "{r}");
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    assert_eq!(clicks(&app_driver), ["Reply"], "the send never landed");
+    hang_up(rig).await;
+    app.shutdown().await;
+}
+
+/// The check runs before every do_task: an app that starts later takes the next task.
+#[tokio::test]
+async fn an_app_that_starts_later_takes_the_next_task() {
+    let (guard, home) = home().await;
+    let socket = home.path().join("core.sock");
+    let (own, own_driver) = runtime("Reply", None, true).await;
+    let mut rig = serve_rig(
+        guard,
+        home,
+        own,
+        own_driver.clone(),
+        McpOptions {
+            core_socket: Some(socket.clone()),
+            ..McpOptions::default()
+        },
+    );
+    rig.client.handshake().await;
+    rig.client
+        .tool("do_task", json!({"text": "click reply"}))
+        .await;
+    assert_eq!(clicks(&own_driver), ["Reply"], "no app: its own core");
+
+    let (app, app_driver) = runtime("Reply", Some(socket), false).await;
+    let out = payload(
+        &rig.client
+            .tool("do_task", json!({"text": "click flag"}))
+            .await,
+    );
+    assert_eq!(out["outcomes"][0]["label"], "Flag", "{out}");
+    assert_eq!(clicks(&app_driver), ["Flag"]);
+    assert_eq!(clicks(&own_driver), ["Reply"]);
+    hang_up(rig).await;
+    app.shutdown().await;
 }

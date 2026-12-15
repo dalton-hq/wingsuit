@@ -25,7 +25,7 @@ use wingsuit_hands::fake::{DriverCall, FakeDriver};
 use wingsuit_pilot::copy;
 use wingsuit_proto::clock::now_ns;
 use wingsuit_proto::frame::AudioChunk;
-use wingsuit_proto::messages::{BarKind, CoreMsg, Mark, ShellMsg};
+use wingsuit_proto::messages::{BarKind, CoreMsg, Mark, ShellMsg, TaskOverrides};
 use wingsuit_proto::screen::{Element, Rect, WindowInfo, WindowRef, WindowSnapshot};
 use wingsuit_trace::MemorySink;
 
@@ -194,6 +194,7 @@ fn rig(socket: Option<PathBuf>, ears: EarsChoice) -> Rig {
         trace: TraceChoice::Memory(sink.clone()),
         ears,
         credentials: CredentialChoice::Env(HashMap::new()),
+        headless: false,
     };
     Rig { driver, sink, opts }
 }
@@ -805,5 +806,41 @@ async fn doctor_requests_coalesce_off_the_core_loop() {
         !log.contains("overlap"),
         "two doctor runs overlapped: {log:?}"
     );
+    rt.shutdown().await;
+}
+
+// ---------------------------------------------------------------- tasks (`do`, `mcp`)
+
+/// Submit-then-wait, as `wingsuit do` and `wingsuit mcp` share it: a task's dry run travels
+/// with it, and each task gets back only its own outcomes.
+#[tokio::test]
+async fn run_task_carries_its_own_settings_and_returns_its_own_outcomes() {
+    let _env = env().await;
+    let r = rig(None, EarsChoice::Off);
+    let rt = Runtime::start(Config::default(), r.opts).await.unwrap();
+    let dry = rt
+        .submit(
+            "click reply",
+            TaskOverrides {
+                dry_run: Some(true),
+            },
+        )
+        .await;
+    let real = rt
+        .run_task("click reply", TaskOverrides::default(), T)
+        .await;
+    assert!(real.finished, "{real:?}");
+    assert_eq!(real.outcomes.len(), 1, "{real:?}");
+    assert_eq!(real.outcomes[0].1.kind(), "done");
+    let dry = rt.wait_task(&dry, T).await;
+    assert!(dry.finished, "{dry:?}");
+    assert_eq!(dry.outcomes.len(), 1, "{dry:?}");
+    assert_eq!(dry.outcomes[0].1.kind(), "would_do");
+    assert_eq!(clicks(&r.driver), ["Reply"]);
+
+    // An id the pilot never got: the wait runs out with nothing.
+    let none = rt.wait_task("local-999", Duration::from_millis(50)).await;
+    assert!(!none.finished);
+    assert!(none.outcomes.is_empty());
     rt.shutdown().await;
 }
