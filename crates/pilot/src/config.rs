@@ -57,6 +57,9 @@ pub struct PilotConfig {
     /// No shell is attached to show the overlay or take a Stop (`wingsuit mcp` without the app
     /// running). Every risky commit is then refused: nothing risky lands unseen.
     pub headless: bool,
+    /// The user's own instructions for the LLM (`instructions.custom`). They follow each role's
+    /// stable prompt.
+    pub instructions: String,
 }
 
 impl Default for PilotConfig {
@@ -79,6 +82,7 @@ impl Default for PilotConfig {
             speak_confirms: false,
             training_log: None,
             headless: false,
+            instructions: String::new(),
         }
     }
 }

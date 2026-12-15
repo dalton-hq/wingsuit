@@ -190,6 +190,7 @@ pub async fn bench_run(opts: BenchOpts) -> Result<String> {
             driver: DriverChoice::Fake(driver),
             deciders,
             llm: Some(llm),
+            llm_clients: None,
             trace: TraceChoice::Memory(sink.clone()),
             ears: opts.ears,
             credentials: CredentialChoice::Env(Default::default()),

@@ -802,6 +802,7 @@ async fn task_rig() -> TaskRig {
             driver: DriverChoice::Fake(fake_mail_driver()),
             deciders: Some((picker.clone(), picker)),
             llm: Some(llm),
+            llm_clients: None,
             trace: TraceChoice::Memory(sink.clone()),
             ears: EarsChoice::Off,
             credentials: CredentialChoice::Env(Default::default()),

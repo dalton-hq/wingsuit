@@ -13,7 +13,7 @@ use std::time::Duration;
 use wingsuit_core::config::Config;
 use wingsuit_core::relay::{Relay, RelayError};
 use wingsuit_core::runtime::{
-    CredentialChoice, DriverChoice, EarsChoice, RunOpts, Runtime, TraceChoice,
+    CredentialChoice, DriverChoice, EarsChoice, LlmClients, RunOpts, Runtime, TraceChoice,
 };
 use wingsuit_core::testing::FakeShell;
 use wingsuit_decide::{
@@ -24,6 +24,15 @@ use wingsuit_proto::clock::now_ns;
 use wingsuit_proto::messages::{CoreMsg, Mark, ShellMsg, TaskOverrides};
 use wingsuit_proto::screen::{Element, Rect, WindowInfo, WindowRef, WindowSnapshot};
 use wingsuit_trace::MemorySink;
+
+/// Refusing LLM clients: no fallback path may reach a real Ollama on loopback.
+fn no_llm() -> Option<LlmClients> {
+    let refuse = || Arc::new(wingsuit_llm::fake::FakeLlm::new(Vec::new()));
+    Some(LlmClients {
+        anthropic: refuse(),
+        ollama: refuse(),
+    })
+}
 
 const T: Duration = Duration::from_secs(10);
 
@@ -184,6 +193,7 @@ async fn app() -> App {
             driver: DriverChoice::Fake(driver.clone()),
             deciders: Some((decider.clone(), decider)),
             llm: None,
+            llm_clients: no_llm(),
             trace: TraceChoice::Memory(Arc::new(MemorySink::new())),
             ears: EarsChoice::Off,
             credentials: CredentialChoice::Env(HashMap::new()),

@@ -65,6 +65,7 @@ pub fn pilot_config(cfg: &Config) -> PilotConfig {
             .general
             .training_log
             .then(|| paths::logs_dir().join(TRAINING_LOG)),
+        instructions: cfg.instructions.custom.clone(),
         ..PilotConfig::default()
     }
 }

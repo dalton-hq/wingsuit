@@ -1,0 +1,412 @@
+//! Task 36: composed text. The LLM's words stream into a text field a whole word at a time,
+//! behind the ghost cursor; a refusal or an error puts the field back; Stop stops at once.
+//!
+//! Hermetic: `FakeLlm`, a delta-exact `DeltaLlm`, `FakeDriver` and `FakeDecider`, on paused time.
+
+mod common;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::*;
+use wingsuit_hands::ElementRef;
+use wingsuit_hands::fake::DriverCall;
+use wingsuit_llm::fake::FakeLlm;
+use wingsuit_llm::{LlmClient, LlmError, Part, StopReason};
+use wingsuit_pilot::agent::AgentInput;
+use wingsuit_pilot::commit::Phase;
+use wingsuit_pilot::compose::{self, COMPOSE_FAILED, compose_into, is_compose};
+use wingsuit_pilot::config::PilotConfig;
+use wingsuit_pilot::rollback::Scope;
+use wingsuit_pilot::step::{Intent, StepOutcome, run_step};
+use wingsuit_proto::messages::Mark;
+use wingsuit_proto::screen::ActionKind;
+
+fn body() -> ElementRef {
+    ElementRef::from_element(MAIL, &element("Body"))
+}
+
+fn intent(text: &str) -> Intent {
+    Intent {
+        utterance: 1,
+        text: text.into(),
+        hint: Some(ActionKind::Type),
+        dictation: None,
+        keys: None,
+        phase: Phase::EndOfTurn,
+    }
+}
+
+fn harness(llm: Arc<wingsuit_llm::router::LlmRouter>) -> S {
+    llm_step_harness(
+        mail_driver(),
+        picker(&[
+            rule("note", "Body", "type"),
+            rule("button", "Send", "click"),
+        ]),
+        PilotConfig::default(),
+        Some(llm),
+        None,
+    )
+}
+
+/// Words stream (and go in), then the model refuses.
+fn refused() -> Script {
+    Script {
+        deltas: vec!["Sure", " thing", " here"],
+        gap: Duration::from_millis(50),
+        end: Ok(StopReason::Refusal(None)),
+    }
+}
+
+#[test]
+fn is_compose_rules() {
+    for yes in [
+        "write a note about lunch",
+        "draft a reply to Dana",
+        "compose an email to the team",
+        "reply with something friendly",
+        "say something about the weather",
+        "write a reply",
+        "leave a note about the deadline",
+        "Write A short thank-you",
+    ] {
+        assert!(is_compose(yes), "{yes}");
+    }
+    for no in [
+        // A quote marker: the user's own words follow, typed as said.
+        "write a note saying I'm late",
+        "reply that I'm in",
+        "draft the message the text is ready",
+        // No compose phrase at all.
+        "click send",
+        "type hello",
+        "open notes",
+        "rewrite",
+    ] {
+        assert!(!is_compose(no), "{no}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn streams_words_into_field() {
+    let cloud = Arc::new(DeltaLlm::new(vec![script(&[
+        "I'm", " in,", " see", " you",
+    ])]));
+    let local = Arc::new(DeltaLlm::default());
+    let s = harness(llm_router(cloud.clone(), local.clone(), true));
+
+    let n = compose_into(&s.ctx, &body(), "reply that I'm in", "App: Mail")
+        .await
+        .unwrap();
+
+    let typed = typed(&s.fake);
+    let texts: Vec<&str> = typed.iter().map(|(_, t)| t.as_str()).collect();
+    assert_eq!(texts.concat(), "I'm in, see you");
+    assert_eq!(n, "I'm in, see you".chars().count());
+    // Whole words only: every run but the last ends on whitespace, and none starts with it.
+    for t in &texts[..texts.len() - 1] {
+        assert!(t.ends_with(' '), "{texts:?}");
+    }
+    for t in &texts {
+        assert!(!t.starts_with(' '), "{texts:?}");
+    }
+    assert!(
+        texts.len() >= 3,
+        "streamed, not typed at the end: {texts:?}"
+    );
+    assert!(typed.iter().all(|(tok, _)| *tok == token_of("Body")));
+    assert_eq!(
+        value_of(&s.fake, "Body").unwrap(),
+        "Hi Dana, I'm in, see you"
+    );
+    // Cloud compose: the compose model, single turn, the context and the request.
+    assert_eq!(cloud.models(), vec!["claude-haiku-5-5"]);
+    let (_, req) = &cloud.requests()[0];
+    assert_eq!(req.messages.len(), 1);
+    let Part::Text(text) = &req.messages[0].parts[0] else {
+        panic!("text first")
+    };
+    assert!(text.contains("App: Mail") && text.contains("reply that I'm in"));
+    assert!(local.requests().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn ghost_cursor_shows_writing_before_first_word() {
+    let cloud = Arc::new(DeltaLlm::new(vec![script(&["See", " you", " soon"])]));
+    let s = harness(llm_router(cloud, Arc::new(DeltaLlm::default()), true));
+    compose_into(&s.ctx, &body(), "say bye", "").await.unwrap();
+
+    let first_type = s
+        .fake
+        .calls()
+        .iter()
+        .position(|c| matches!(c, DriverCall::TypeText { .. }))
+        .unwrap();
+    let at = s.ui.calls_at_cursor.lock().unwrap().clone();
+    assert!(
+        !at.is_empty() && at[0] <= first_type,
+        "{at:?} vs {first_type}"
+    );
+    let (x, y) = frame_of("Body").center();
+    let cursor = cursors(&s.ui).into_iter().next().unwrap();
+    let Mark::GhostCursor {
+        x: cx,
+        y: cy,
+        label,
+        ..
+    } = cursor
+    else {
+        unreachable!()
+    };
+    assert_eq!((cx, cy), (x, y));
+    assert_eq!(label, format!("A · {}", compose::WRITING));
+    assert_eq!(compose::WRITING, "Writing");
+}
+
+#[tokio::test(start_paused = true)]
+async fn refusal_restores_field_value() {
+    // Haiku refuses mid-stream; the one client retry (Opus, cloud mode) refuses too.
+    let cloud = Arc::new(DeltaLlm::new(vec![refused(), refused()]));
+    let s = harness(llm_router(
+        cloud.clone(),
+        Arc::new(DeltaLlm::default()),
+        true,
+    ));
+
+    let err = compose_into(&s.ctx, &body(), "write a note", "")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, LlmError::Refused(_)), "{err:?}");
+    // Words went in, and the field was put back with `set_value` to its value from before.
+    assert!(!typed(&s.fake).is_empty());
+    let sets = set_values(&s.fake);
+    assert!(!sets.is_empty());
+    assert!(
+        sets.iter()
+            .all(|(tok, v)| *tok == token_of("Body") && v == "Hi Dana, ")
+    );
+    assert_eq!(value_of(&s.fake, "Body").unwrap(), "Hi Dana, ");
+    assert_eq!(cloud.models(), vec!["claude-haiku-5-5", "claude-opus-5-5"]);
+    assert_eq!(
+        COMPOSE_FAILED,
+        "I couldn't write that. Say it yourself or try again."
+    );
+    assert_eq!(bars(&s.ui).last().unwrap().text, COMPOSE_FAILED);
+}
+
+#[tokio::test(start_paused = true)]
+async fn refusal_before_any_word_types_nothing() {
+    // The refusal is read before buffered deltas: text that streamed before it never goes in.
+    let early = || Script {
+        deltas: vec!["Sure", " thing"],
+        gap: Duration::ZERO,
+        end: Ok(StopReason::Refusal(None)),
+    };
+    let cloud = Arc::new(DeltaLlm::new(vec![early(), early()]));
+    let s = harness(llm_router(cloud, Arc::new(DeltaLlm::default()), true));
+    assert!(
+        compose_into(&s.ctx, &body(), "write a note", "")
+            .await
+            .is_err()
+    );
+    assert!(typed(&s.fake).is_empty());
+    assert!(set_values(&s.fake).is_empty(), "nothing to put back");
+    assert_eq!(value_of(&s.fake, "Body").unwrap(), "Hi Dana, ");
+}
+
+#[tokio::test(start_paused = true)]
+async fn max_tokens_is_a_failure_and_the_retry_can_land() {
+    let cloud = Arc::new(DeltaLlm::new(vec![
+        Script {
+            deltas: vec!["Half", " a"],
+            gap: Duration::ZERO,
+            end: Ok(StopReason::MaxTokens),
+        },
+        script(&["All", " good"]),
+    ]));
+    let s = harness(llm_router(
+        cloud.clone(),
+        Arc::new(DeltaLlm::default()),
+        true,
+    ));
+    compose_into(&s.ctx, &body(), "write a note", "")
+        .await
+        .unwrap();
+    assert_eq!(value_of(&s.fake, "Body").unwrap(), "Hi Dana, All good");
+    assert_eq!(cloud.models(), vec!["claude-haiku-5-5", "claude-opus-5-5"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn local_only_uses_local_model_id() {
+    let cloud = Arc::new(FakeLlm::new(vec![end_turn("never")]));
+    let local = Arc::new(FakeLlm::new(vec![end_turn("On my way")]));
+    let s = harness(llm_router(cloud.clone(), local.clone(), false));
+    compose_into(&s.ctx, &body(), "write a note", "")
+        .await
+        .unwrap();
+    let models: Vec<String> = local.requests().into_iter().map(|(m, _)| m).collect();
+    assert_eq!(models, vec!["qwen3.5:9b"]);
+    assert!(cloud.requests().is_empty());
+    assert_eq!(value_of(&s.fake, "Body").unwrap(), "Hi Dana, On my way");
+}
+
+#[tokio::test(start_paused = true)]
+async fn local_only_failure_never_calls_the_cloud() {
+    let cloud = Arc::new(FakeLlm::new(vec![end_turn("never")]));
+    let local = Arc::new(FakeLlm::new(vec![
+        Err(LlmError::Http("ollama down".into())),
+        Err(LlmError::Http("ollama down".into())),
+    ]));
+    let s = harness(llm_router(cloud.clone(), local.clone(), false));
+    assert!(
+        compose_into(&s.ctx, &body(), "write a note", "")
+            .await
+            .is_err()
+    );
+    // The retry stays local: `local_compose`, never Anthropic.
+    let models: Vec<String> = local.requests().into_iter().map(|(m, _)| m).collect();
+    assert_eq!(models, vec!["qwen3.5:9b", "qwen3.5:9b"]);
+    assert!(cloud.requests().is_empty());
+    assert!(typed(&s.fake).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_after_two_words_types_nothing_more() {
+    let cloud = Arc::new(DeltaLlm::new(vec![Script {
+        deltas: vec!["I'm", " in,", " see", " you", " there", " soon"],
+        gap: Duration::from_millis(100),
+        end: Ok(StopReason::EndTurn),
+    }]));
+    let s = harness(llm_router(cloud, Arc::new(DeltaLlm::default()), true));
+    let ctx = s.ctx.clone();
+    let task = tokio::spawn(async move { compose_into(&ctx, &body(), "write a note", "").await });
+    until(|| typed(&s.fake).len() == 2).await;
+    s.ctx.cancel.cancel();
+    let _ = task.await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    assert_eq!(typed(&s.fake).len(), 2, "nothing typed after Stop");
+    assert!(set_values(&s.fake).is_empty(), "the field is left as it is");
+    // "undo that" (a later request) can still put it back: the value from before is logged.
+    assert_eq!(s.ctx.undo.lock().await.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn undo_that_restores_a_composed_field() {
+    let cloud = Arc::new(DeltaLlm::new(vec![script(&["Running", " late"])]));
+    let s = harness(llm_router(cloud, Arc::new(DeltaLlm::default()), true));
+    s.ctx.undo.lock().await.begin_task();
+    s.ctx.undo.lock().await.begin_step();
+    compose_into(&s.ctx, &body(), "write a note", "")
+        .await
+        .unwrap();
+    assert_eq!(value_of(&s.fake, "Body").unwrap(), "Hi Dana, Running late");
+
+    let report = s
+        .ctx
+        .undo
+        .lock()
+        .await
+        .rollback(&s.ctx, Scope::LastStep)
+        .await;
+    assert_eq!(report.undone, 1);
+    assert_eq!(value_of(&s.fake, "Body").unwrap(), "Hi Dana, ");
+}
+
+#[tokio::test(start_paused = true)]
+async fn compose_step_types_into_the_picked_field() {
+    let cloud = Arc::new(DeltaLlm::new(vec![script(&["Lunch", " at", " noon?"])]));
+    let s = harness(llm_router(
+        cloud.clone(),
+        Arc::new(DeltaLlm::default()),
+        true,
+    ));
+    let out = run_step(&s.ctx, &mail_win(), &intent("write a note about lunch")).await;
+    assert!(
+        matches!(&out, StepOutcome::Done { action: ActionKind::Type, label, .. } if label == "Body"),
+        "{out:?}"
+    );
+    assert_eq!(
+        value_of(&s.fake, "Body").unwrap(),
+        "Hi Dana, Lunch at noon?"
+    );
+    // The context names the window; the instruction is the user's words.
+    let (_, req) = &cloud.requests()[0];
+    let Part::Text(text) = &req.messages[0].parts[0] else {
+        panic!()
+    };
+    assert!(text.contains("Re: Thursday"), "{text}");
+    assert!(text.contains("write a note about lunch"), "{text}");
+    // No click: the words went straight in.
+    assert!(clicks(&s.fake).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn compose_asks_when_the_pick_is_not_a_text_field() {
+    let cloud = Arc::new(DeltaLlm::new(vec![script(&["Never"])]));
+    let s = harness(llm_router(
+        cloud.clone(),
+        Arc::new(DeltaLlm::default()),
+        true,
+    ));
+    let ctx = s.ctx.clone();
+    let task = tokio::spawn(async move {
+        run_step(&ctx, &mail_win(), &intent("say something about the button")).await
+    });
+    until(|| {
+        s.ui.rec
+            .marks()
+            .iter()
+            .any(|m| matches!(m, Mark::Badges { .. }))
+    })
+    .await;
+    s.tx.send(AgentInput::Skip).await.unwrap();
+    assert_eq!(task.await.unwrap(), StepOutcome::Asked { answered: false });
+    assert!(typed(&s.fake).is_empty());
+    assert!(clicks(&s.fake).is_empty());
+    assert!(cloud.requests().is_empty(), "no model call for a button");
+}
+
+#[tokio::test(start_paused = true)]
+async fn compose_into_a_blackout_window_sends_nothing() {
+    let cloud = Arc::new(FakeLlm::new(vec![end_turn("never")]));
+    let s = harness(llm_router(
+        cloud.clone(),
+        Arc::new(DeltaLlm::default()),
+        true,
+    ));
+    let vault_field = ElementRef::from_element(VAULT, &vault().elements[0]);
+    assert!(
+        compose_into(&s.ctx, &vault_field, "write a note", "secret")
+            .await
+            .is_err()
+    );
+    assert!(cloud.requests().is_empty());
+    assert!(typed(&s.fake).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn custom_instructions_follow_the_stable_prompt() {
+    let cloud = Arc::new(FakeLlm::new(vec![end_turn("Ok")]));
+    let s = llm_step_harness(
+        mail_driver(),
+        picker(&[]),
+        PilotConfig {
+            instructions: "Sign every note with -- D.".into(),
+            ..PilotConfig::default()
+        },
+        Some(llm_router(
+            cloud.clone() as Arc<dyn LlmClient>,
+            Arc::new(DeltaLlm::default()),
+            true,
+        )),
+        None,
+    );
+    compose_into(&s.ctx, &body(), "write a note", "")
+        .await
+        .unwrap();
+    let (_, req) = &cloud.requests()[0];
+    assert!(req.system.starts_with(compose::PROMPT));
+    assert!(req.system.ends_with("Sign every note with -- D."));
+}
