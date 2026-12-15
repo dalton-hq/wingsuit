@@ -103,3 +103,20 @@ doctor:
 # Starts Kev (and Laya when models.quick_endpoint is on port 8081) and waits until they answer.
 models-up:
 	$(CARGO) run --release -p wingsuit -- models up
+
+# The latency bench (M0). Renders the speech fixtures once (`say -o` plays nothing), plays them
+# through the ears and types each text into the core against a fake driver, then writes
+# build/latency.html. STT is Wingsuit.app's file transcriber when it is built, else none
+# (`make bench BENCH_STT=none` forces none). --decide uses the configured picker and falls back
+# to an instant fake when it is not answering; the bench never starts Kev.
+.PHONY: bench
+BENCH_STT ?= auto
+bench:
+	@if [ -z "$$(ls -A evals/audio/generated 2>/dev/null)" ]; then evals/audio/generate.sh; fi
+	@stt="$(BENCH_STT)"; \
+	if [ "$$stt" = auto ]; then \
+	  if [ -x shell/build/Wingsuit.app/Contents/MacOS/Wingsuit ]; then stt=apple; else stt=none; fi; \
+	fi; \
+	echo "wingsuit bench run --stt $$stt --decide"; \
+	$(CARGO) run --release -p wingsuit -- bench run --stt $$stt --decide
+	$(CARGO) run --release -p wingsuit -- bench report --last --html build/latency.html

@@ -20,7 +20,10 @@ pub const TOLERANCE_NS: u64 = 100_000_000;
 /// - lies inside a mid-turn pause, or
 /// - is more than 100 ms before the next true turn end.
 ///
-/// A `turn.end` before every utterance's start is ignored.
+/// A `turn.end` is placed at the audio it decided on (`attrs.audio_t_ns`, which the ears
+/// record), not at the decision time (that adds the turn model's inference time); spans
+/// without the attr fall back to their start. A `turn.end` before every utterance's start is
+/// ignored.
 pub fn early_cut_in_rate(spans: &[Span]) -> (usize, usize) {
     #[derive(Default)]
     struct Group {
@@ -61,7 +64,7 @@ pub fn early_cut_in_rate(spans: &[Span]) -> (usize, usize) {
 
     let mut early = vec![false; groups.len()];
     for end in spans.iter().filter(|s| s.name == names::TURN_END) {
-        let t = end.start_ns;
+        let t = audio_time(end);
         // the utterance that started last at or before this turn end
         let Some(i) = groups.iter().rposition(|(_, g)| g.first_ns <= t) else {
             continue;
@@ -75,4 +78,12 @@ pub fn early_cut_in_rate(spans: &[Span]) -> (usize, usize) {
         }
     }
     (early.iter().filter(|&&e| e).count(), groups.len())
+}
+
+/// Where in the audio a `turn.end` decided: `attrs.audio_t_ns`, else the span's start.
+fn audio_time(end: &Span) -> u64 {
+    end.attrs
+        .get("audio_t_ns")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(end.start_ns)
 }
