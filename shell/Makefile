@@ -5,6 +5,7 @@
 #   test     shell/build/shell-tests, run   (Sources minus App/main.swift, plus Tests/*.swift, -D TESTING)
 #   app      shell/build/Wingsuit.app, signed through scripts/sign.sh or ad-hoc
 #   run-app  launch the app in the background (no activation)
+#   snapshots render every bar state, mark, panel and settings page to build/snapshots/*.png
 #   clean
 SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
@@ -50,7 +51,7 @@ APP_MAIN     := Sources/App/main.swift
 SOURCES      := $(shell find Sources -name '*.swift' | sort)
 TEST_SOURCES := $(filter-out $(APP_MAIN),$(SOURCES)) $(sort $(wildcard Tests/*.swift))
 
-.PHONY: build test app run-app clean
+.PHONY: build test app run-app snapshots clean
 
 build: $(BUILD)/Wingsuit
 
@@ -101,6 +102,11 @@ app: $(BUILD)/Wingsuit Resources/Info.plist $(ENTITLEMENTS)
 # Background launch: no activation, no stolen focus. Quit with: osascript -e 'quit app "Wingsuit"'
 run-app: app
 	open -g $(APP)
+
+# Offscreen render (ImageRenderer): no window is shown and nothing is activated.
+snapshots: $(BUILD)/Wingsuit
+	rm -rf $(BUILD)/snapshots
+	$(BUILD)/Wingsuit --snapshot $(BUILD)/snapshots
 
 clean:
 	rm -rf $(BUILD)

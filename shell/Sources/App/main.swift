@@ -11,6 +11,21 @@ final class WingsuitApp: NSObject, NSApplicationDelegate {
     private let launcher = CoreLauncher()
 
     static func main() {
+        // Command-line modes run and exit before any app setup: no status item, no window, no activation.
+        let args = CommandLine.arguments
+        if let i = args.firstIndex(of: "--snapshot") {
+            let out = i + 1 < args.count ? args[i + 1] : "build/snapshots"
+            NSApplication.shared.setActivationPolicy(.prohibited)
+            do {
+                let files = try MainActor.assumeIsolated { try Snapshot.run(outDir: URL(fileURLWithPath: out)) }
+                for file in files { print(file.path) }
+                exit(0)
+            } catch {
+                FileHandle.standardError.write(Data("snapshot failed: \(error)\n".utf8))
+                exit(1)
+            }
+        }
+
         let app = NSApplication.shared
         let delegate = WingsuitApp()
         app.delegate = delegate
