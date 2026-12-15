@@ -2,7 +2,7 @@
 id = "15-finder-sort-by-type"
 title = "Sort a folder by file type"
 category = "files"
-instruction = "In the inbox folder, put the PDFs in a new folder called PDFs and the pictures in a new one called Images, both inside inbox."
+instruction = "In Finder, open ~/WingsuitTests/inbox, put the PDFs in a new folder called PDFs and the pictures in a new one called Images, both inside ~/WingsuitTests/inbox."
 human_min_steps = 12
 timeout_s = 300
 setup = [

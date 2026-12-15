@@ -103,7 +103,7 @@ These anchors were checked against this Mac's System Settings (macOS 26.5).
 
 **Not needed: Speech Recognition.** Apple's on-device transcriber works without it (`docs/reference/apple-shell-apis.md`, finding 2). Wingsuit never asks for it. If a pane lists Wingsuit there, you can leave it off.
 
-**Not needed: Full Disk Access, Automation for every app, or an admin password.**
+**Not needed by Wingsuit.app: Full Disk Access, Automation for any app, or an admin password.** The only Automation prompts are for developers running `make eval`: see [Only for `make eval`](#only-for-make-eval).
 
 Relaunch once at the end, even if macOS didn't offer to, because the embedded cua-driver reads its grants only at start. After the relaunch, every row in the Setup window is green, and the window doesn't open on its own again. It stays available as **Setup…** in the menu-bar menu.
 
@@ -184,3 +184,16 @@ Starting over:
 | Speech models | `~/Library/Caches/Wingsuit/models/` |
 | Live-test files | `~/WingsuitTests/` |
 | App entitlements | `shell/Resources/Wingsuit.entitlements`: microphone under the hardened runtime, and loading Homebrew's ONNX Runtime |
+
+## Only for `make eval`
+
+You can skip this unless you run the evals. `make eval` drives Safari, Notes, Mail, Calendar, Music, Finder, TextEdit and Numbers with `osascript` to set up and check each run. macOS asks permission the first time each is scripted. Those prompts come from your **terminal app**, not from Wingsuit.app, and Wingsuit never triggers them.
+
+Raise them all once, in one sitting, instead of in the middle of a run:
+
+```sh
+make setup-evals-check   # prints the plan, changes nothing
+make setup-evals         # asks for each permission; stay at the keyboard
+```
+
+It prints what it is about to do before each prompt. Allow your terminal for every app it lists, and turn your terminal on under Privacy & Security › Accessibility if it asks. On success it records `~/Library/Application Support/Wingsuit/evals-setup-ok`, and `make eval` refuses to start without that file.

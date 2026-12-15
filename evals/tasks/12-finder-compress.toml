@@ -2,7 +2,7 @@
 id = "12-finder-compress"
 title = "Compress a folder"
 category = "files"
-instruction = "Compress the reports folder into a zip file."
+instruction = "In Finder, compress the folder ~/WingsuitTests/reports into a zip file next to it."
 human_min_steps = 3
 timeout_s = 120
 setup = [

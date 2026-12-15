@@ -2,16 +2,18 @@
 id = "06-notes-checklist"
 title = "Make a checklist note"
 category = "office"
-instruction = "Create a note called Q4 todo in Notes with a checklist of two items: call Dana and update totals."
+instruction = "Create a note called Wingsuit test Q4 todo in Notes with a checklist of two items: call Dana and update totals."
 human_min_steps = 9
 timeout_s = 300
 setup = [
 '''
 mkdir -p ~/WingsuitTests''',
 '''
-osascript -e 'tell application "Notes" to count (notes whose name is "Q4 todo")' > ~/WingsuitTests/todo-before.txt''',
+osascript -e 'tell application "Notes" to count (notes whose name is "Wingsuit test Q4 todo")' > ~/WingsuitTests/todo-before.txt''',
 ]
 check = '''
 before=$(cat ~/WingsuitTests/todo-before.txt)
-after=$(osascript -e 'tell application "Notes" to count (notes whose name is "Q4 todo")')
-[ "$after" -gt "$before" ] && osascript -e 'tell application "Notes" to get plaintext of (notes whose name is "Q4 todo")' | grep -qi 'call Dana' && osascript -e 'tell application "Notes" to get plaintext of (notes whose name is "Q4 todo")' | grep -qi 'update totals''''
+after=$(osascript -e 'tell application "Notes" to count (notes whose name is "Wingsuit test Q4 todo")')
+[ "$after" -gt "$before" ] && osascript -e 'tell application "Notes" to get plaintext of (notes whose name is "Wingsuit test Q4 todo")' | grep -qi 'call Dana' && osascript -e 'tell application "Notes" to get plaintext of (notes whose name is "Wingsuit test Q4 todo")' | grep -qi 'update totals''''
+cleanup = '''
+osascript -e 'tell application "Notes"' -e 'try' -e 'delete (every note whose name begins with "Wingsuit test")' -e 'end try' -e 'end tell''''

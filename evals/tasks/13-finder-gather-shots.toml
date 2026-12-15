@@ -2,7 +2,7 @@
 id = "13-finder-gather-shots"
 title = "Gather files into a new folder"
 category = "files"
-instruction = "Put the three shot images into a new folder called Shots."
+instruction = "In Finder, put the three shot images (shot-1.png, shot-2.png and shot-3.png) in ~/WingsuitTests/ into a new folder called Shots, also in ~/WingsuitTests/."
 human_min_steps = 7
 timeout_s = 300
 setup = [
