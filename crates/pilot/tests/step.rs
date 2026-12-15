@@ -1687,6 +1687,38 @@ async fn open_a_running_app_makes_no_driver_call() {
     assert!(actions(&h.driver).is_empty(), "{:?}", h.driver.calls());
 }
 
+/// Re-review 2, Minor 1: whether the app runs is read again after a pause, so an app whose
+/// windows closed while the step was held is opened rather than reported as already open.
+#[tokio::test(start_paused = true)]
+async fn open_rereads_the_running_app_after_a_pause() {
+    let h = harness_on(
+        mail_with_tabs(),
+        decider(pick("Mail", 0.9, "open")),
+        PilotConfig::default(),
+    );
+    let task = spawn(&h, mail_win(), intent("open mail", Phase::EndOfTurn));
+    // Past the read, inside the glide: a barge-in holds the step before the commit point.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    h.ctx.gate.pause();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    // Meanwhile the user closes Mail's last window.
+    h.driver.set_on_screen("Mail", false);
+    h.ctx.gate.resume();
+    let out = task.await.unwrap();
+    assert!(
+        matches!(
+            &out,
+            StepOutcome::Done {
+                action: ActionKind::Open,
+                ..
+            }
+        ),
+        "{out:?}"
+    );
+    // Before the fix the stale "running" read skipped the launch.
+    assert_eq!(opened(&h.driver), vec!["Mail".to_string()]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn training_log_error_is_traced_and_never_fails_the_step() {
     let dir = tempfile::tempdir().unwrap();

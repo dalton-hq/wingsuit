@@ -38,7 +38,7 @@ use wingsuit_proto::screen::{ActionKind, Element, WindowInfo, WindowRef, WindowS
 use wingsuit_trace::{SpanGuard, Tracer, names};
 
 use crate::agent::{AgentCtx, AgentInput};
-use crate::commit::Phase;
+use crate::commit::{Phase, is_text_role};
 use crate::config::{ListenMode, PilotConfig};
 use crate::copy;
 use crate::dictation::{keystrokes, parse_edit, try_apply};
@@ -1661,22 +1661,31 @@ impl Turn {
                 return keyed;
             }
         };
-        // Show it before it lands: the cursor at the field, then the glide.
+        // The snapshot took a round trip, and a Stop may have landed meanwhile: never draw
+        // after "Stopped".
+        if self.cancel().is_cancelled() {
+            keyed.stop = Some(KeyStop::Cancelled);
+            return keyed;
+        }
+        // Show it before it lands: the cursor at the field, then the glide. From here on every
+        // way out that types nothing clears the cursor, so it never lingers where nothing landed.
         let cursor = show.then(|| self.ids_next());
         if let Some(id) = cursor {
             self.draw_typing_cursor(id, label, frame.center());
             tokio::select! {
                 biased;
                 () = self.cancel().cancelled() => {
+                    self.clear_cursor(cursor);
                     keyed.stop = Some(KeyStop::Cancelled);
                     return keyed;
                 }
                 () = sleep(Duration::from_millis(glide_ms(self.cfg.cursor_speed_ms))) => {}
             }
         }
-        // The snapshot took a round trip: look once more before the words go in.
+        // Look once more before the words go in.
         let held = self.shared.gate.is_paused();
         if !self.checkpoint().await {
+            self.clear_cursor(cursor);
             keyed.stop = Some(KeyStop::Cancelled);
             return keyed;
         }
@@ -1686,14 +1695,27 @@ impl Turn {
         }
         match d.type_text(s, &field, typed).await {
             Ok(o) if o.ok => keyed.typed = true,
-            Ok(_) => keyed.stop = Some(refused()),
-            Err(e) => keyed.stop = Some(KeyStop::Failed(e.to_string())),
+            Ok(_) => {
+                self.clear_cursor(cursor);
+                keyed.stop = Some(refused());
+            }
+            Err(e) => {
+                self.clear_cursor(cursor);
+                keyed.stop = Some(KeyStop::Failed(e.to_string()));
+            }
         }
         keyed
     }
 
     fn ids_next(&self) -> u64 {
         self.shared.ids.next()
+    }
+
+    /// Takes down a typing cursor whose words never went in.
+    fn clear_cursor(&self, cursor: Option<u64>) {
+        if let Some(id) = cursor {
+            self.ui.send(CoreMsg::OverlayClear { id: Some(id) });
+        }
     }
 
     /// The ghost cursor at a field the user's words are about to go into.
@@ -1746,6 +1768,11 @@ impl Turn {
                 Err(Some(_)) => {}
             }
             if Instant::now() >= deadline {
+                // A pause that began while that listing was out has not been counted yet: hold
+                // for it (the loop's top) rather than run out while the user talks.
+                if self.shared.gate.is_paused() {
+                    continue;
+                }
                 return Err(StepOutcome::Failed(copy::opened_no_window(&app.app)));
             }
         }
@@ -1827,18 +1854,6 @@ fn after_fire(f: &Fired, words: String) -> Work {
         }
         _ => Work::Task(dictation()),
     }
-}
-
-/// A role words can be typed into: a text field, text area or search field (`AXTextField`
-/// or `text field` spellings alike).
-fn is_text_role(role: &str) -> bool {
-    let norm: String = role
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .collect::<String>()
-        .to_lowercase();
-    let norm = norm.strip_prefix("ax").unwrap_or(&norm);
-    matches!(norm, "textfield" | "textarea" | "searchfield")
 }
 
 // ---------------------------------------------------------------- helpers

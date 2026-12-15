@@ -110,7 +110,10 @@ struct State {
     fail_next: Option<DriverError>,
     fail_on: HashMap<&'static str, VecDeque<DriverError>>,
     latency: Duration,
+    /// Per method, a latency that replaces `latency`.
+    latency_for: HashMap<&'static str, Duration>,
     calls: Vec<DriverCall>,
+    call_times: Vec<tokio::time::Instant>,
     opened: u32,
     on_open: HashMap<String, OnOpen>,
     /// Windows that join `windows` once their time comes (tokio time).
@@ -213,6 +216,16 @@ impl FakeDriver {
             .insert(token.to_string(), Arc::new(effect));
     }
 
+    /// Shows or hides every window of `app` (by name, any case), as if the user closed or
+    /// minimised them: `list_windows` reports them with `on_screen` set to `on_screen`.
+    pub fn set_on_screen(&self, app: &str, on_screen: bool) {
+        for snap in self.lock().windows.values_mut() {
+            if snap.info.app_name.eq_ignore_ascii_case(app) {
+                snap.info.on_screen = on_screen;
+            }
+        }
+    }
+
     pub fn set_apps(&self, apps: Vec<String>) {
         self.lock().apps = apps;
     }
@@ -248,8 +261,19 @@ impl FakeDriver {
         self.lock().latency = latency;
     }
 
+    /// Calls of `method` sleep this long instead of the common latency.
+    pub fn set_latency_for(&self, method: &'static str, latency: Duration) {
+        self.lock().latency_for.insert(method, latency);
+    }
+
     pub fn calls(&self) -> Vec<DriverCall> {
         self.lock().calls.clone()
+    }
+
+    /// When each call in [`calls`](Self::calls) was entered, on tokio's clock (so paused-time
+    /// tests can check gaps), index for index.
+    pub fn call_times(&self) -> Vec<tokio::time::Instant> {
+        self.lock().call_times.clone()
     }
 
     /// The window's current state, without recording a call.
@@ -263,7 +287,13 @@ impl FakeDriver {
         let (latency, refused) = {
             let mut s = self.lock();
             s.calls.push(call.clone());
-            (s.latency, s.refused(call.method()))
+            s.call_times.push(tokio::time::Instant::now());
+            let latency = s
+                .latency_for
+                .get(call.method())
+                .copied()
+                .unwrap_or(s.latency);
+            (latency, s.refused(call.method()))
         };
         if !latency.is_zero() {
             tokio::time::sleep(latency).await;

@@ -323,7 +323,7 @@ async fn step(
 
         // An app that is already running needs no launch (and is no change). Read now, before
         // the commit point, so a stop during the read starts nothing.
-        let was_running = match action {
+        let mut was_running = match action {
             ActionKind::Open => tokio::select! {
                 biased;
                 () = ctx.cancel.cancelled() => return cancelled(ctx, &[]),
@@ -363,6 +363,19 @@ async fn step(
                 () = ctx.gate.wait() => {}
             }
             if std::mem::take(&mut held) {
+                // The app may have closed (or opened) its windows while the step was held: read
+                // again, still before the commit point and still raced against a stop.
+                if was_running.is_some() {
+                    tokio::select! {
+                        biased;
+                        () = ctx.cancel.cancelled() => {
+                            let ids: Vec<u64> =
+                                [Some(cursor), confirm_id].into_iter().flatten().collect();
+                            return cancelled(ctx, &ids);
+                        }
+                        running = app_running(ctx, &target.label) => was_running = Some(running),
+                    }
+                }
                 // In place, with a fresh TTL; the confirm (if any) is redrawn by its restart.
                 draw_cursor(ctx, cursor, win, intent, &target, action);
                 drawn_at = Instant::now();

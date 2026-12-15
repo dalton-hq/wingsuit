@@ -284,6 +284,8 @@ struct ProbeUi {
     driver: Arc<FakeDriver>,
     decider: Arc<FakeDecider>,
     log: Mutex<Vec<(CoreMsg, usize, usize)>>,
+    /// When each `log` entry was sent, on tokio's clock, index for index.
+    times: Mutex<Vec<tokio::time::Instant>>,
 }
 
 impl UiOut for ProbeUi {
@@ -291,6 +293,7 @@ impl UiOut for ProbeUi {
         let calls = self.driver.calls().len();
         let asked = self.decider.requests().len();
         self.log.lock().unwrap().push((msg, calls, asked));
+        self.times.lock().unwrap().push(tokio::time::Instant::now());
     }
 }
 
@@ -320,6 +323,7 @@ fn harness_full(b: Brain, cfg: PilotConfig, delay: Duration, windows: Vec<Window
         driver: driver.clone(),
         decider: decider.clone(),
         log: Mutex::new(Vec::new()),
+        times: Mutex::new(Vec::new()),
     });
     let pilot = Pilot::spawn(PilotDeps {
         driver: driver.clone() as Arc<dyn Driver>,
@@ -1863,6 +1867,127 @@ async fn dictation_after_a_fire_shows_the_cursor_first() {
     );
 }
 
+/// Re-review 2, Important 1: a Stop while dictation reads the field draws no cursor after
+/// "Stopped" (and nothing is typed).
+#[tokio::test(start_paused = true)]
+async fn stop_during_the_dictation_snapshot_draws_no_cursor() {
+    let mut b = brain();
+    b.rules
+        .insert(0, ("write to dana", "Your reply", 0.9, "click"));
+    let h = harness_with(b, PilotConfig::default());
+    partial(&h, 1, "write to Dana").await;
+    partial(&h, 1, "write to Dana").await;
+    until(|| clicks(&h) == vec!["Your reply"]).await;
+    h.driver.set_latency(ms(50));
+    let snaps = || {
+        h.driver
+            .calls()
+            .iter()
+            .filter(|c| matches!(c, DriverCall::Snapshot { .. }))
+            .count()
+    };
+    let before = snaps();
+    fin(&h, 1, "write to Dana that I'm late").await;
+    turn_end(&h).await;
+    until(|| snaps() > before).await;
+    esc_esc(&h).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    idle(&h).await;
+    let log = h.ui.log.lock().unwrap().clone();
+    let stopped = log
+        .iter()
+        .position(|(m, _, _)| matches!(m, CoreMsg::Bar(b) if b.text == copy::STOPPED))
+        .expect("Stopped shown");
+    let late: Vec<_> = log[stopped..]
+        .iter()
+        .filter_map(|(m, _, _)| match m {
+            CoreMsg::OverlayDraw {
+                id,
+                mark: Mark::GhostCursor { .. },
+                ttl_ms,
+            } => Some((*id, *ttl_ms)),
+            _ => None,
+        })
+        .collect();
+    assert!(typed_texts(&h).is_empty(), "nothing typed");
+    assert!(late.is_empty(), "cursor drawn after Stopped: {late:?}");
+}
+
+/// Re-review 2, Minor 3: the words go in at least one glide after the cursor reaches the field.
+#[tokio::test(start_paused = true)]
+async fn dictation_types_a_glide_after_the_cursor() {
+    let mut b = brain();
+    b.rules
+        .insert(0, ("write to dana", "Your reply", 0.9, "click"));
+    let cfg = PilotConfig::default();
+    let glide = Duration::from_millis(u64::from(cfg.cursor_speed_ms));
+    let h = harness_with(b, cfg);
+    partial(&h, 1, "write to Dana").await;
+    partial(&h, 1, "write to Dana").await;
+    until(|| clicks(&h) == vec!["Your reply"]).await;
+    let drawn_from = h.ui.log.lock().unwrap().len();
+    fin(&h, 1, "write to Dana that I'm late").await;
+    turn_end(&h).await;
+    idle(&h).await;
+    let (cx, cy) = REPLY_AREA.center();
+    let log = h.ui.log.lock().unwrap().clone();
+    let times = h.ui.times.lock().unwrap().clone();
+    let drawn = (drawn_from..log.len())
+        .find(|&i| {
+            matches!(&log[i].0, CoreMsg::OverlayDraw { mark: Mark::GhostCursor { x, y, .. }, .. }
+                if *x == cx && *y == cy)
+        })
+        .expect("a cursor at the field");
+    let calls = h.driver.calls();
+    let typing = calls
+        .iter()
+        .position(|c| matches!(c, DriverCall::TypeText { .. }))
+        .expect("typed");
+    let typed_at = h.driver.call_times()[typing];
+    assert!(
+        typed_at.duration_since(times[drawn]) >= glide,
+        "typed {:?} after the cursor, glide is {glide:?}",
+        typed_at.duration_since(times[drawn])
+    );
+}
+
+/// Re-review 2: a refused `type_text` clears the cursor it drew (nothing landed there).
+#[tokio::test(start_paused = true)]
+async fn refused_dictation_clears_its_cursor() {
+    let mut b = brain();
+    b.rules
+        .insert(0, ("write to dana", "Your reply", 0.9, "click"));
+    let h = harness_with(b, PilotConfig::default());
+    partial(&h, 1, "write to Dana").await;
+    partial(&h, 1, "write to Dana").await;
+    until(|| clicks(&h) == vec!["Your reply"]).await;
+    h.driver.refuse_nth("type_text", 1);
+    let from = h.ui.log.lock().unwrap().len();
+    fin(&h, 1, "write to Dana that I'm late").await;
+    turn_end(&h).await;
+    idle(&h).await;
+    let log = h.ui.log.lock().unwrap().clone();
+    let (cx, cy) = REPLY_AREA.center();
+    let id = log[from..]
+        .iter()
+        .find_map(|(m, _, _)| match m {
+            CoreMsg::OverlayDraw {
+                id,
+                mark: Mark::GhostCursor { x, y, .. },
+                ..
+            } if *x == cx && *y == cy => Some(*id),
+            _ => None,
+        })
+        .expect("a cursor at the field");
+    assert!(
+        log[from..].iter().any(|(m, _, _)| matches!(
+            m,
+            CoreMsg::OverlayClear { id: Some(c) } if *c == id
+        )),
+        "the cursor at the field is cleared"
+    );
+}
+
 /// M1: a barge-in holds the wait for an opened app's window; it does not run out meanwhile.
 #[tokio::test(start_paused = true)]
 async fn barge_in_holds_the_open_wait() {
@@ -1876,6 +2001,64 @@ async fn barge_in_holds_the_open_wait() {
     send(&h, PilotEvent::BargeIn { t_ns: now_ns() }).await;
     tokio::time::sleep(Duration::from_secs(10)).await;
     assert!(typed_texts(&h).is_empty(), "paused");
+    assert!(
+        !status(&h)
+            .outcomes
+            .iter()
+            .any(|(_, o)| matches!(o, StepOutcome::Failed(_))),
+        "the wait did not run out while paused: {:?}",
+        status(&h).outcomes
+    );
+    say(&h, 2, "keep going").await;
+    idle(&h).await;
+    assert_eq!(
+        typed_texts(&h),
+        vec![("Note body".to_string(), "hello".to_string())]
+    );
+}
+
+/// Re-review 2, Minor 4: a pause that starts during a window listing whose answer comes back
+/// past the wait's deadline still holds the wait; it does not fail while the user talks.
+#[tokio::test(start_paused = true)]
+async fn pause_during_the_last_listing_holds_the_open_wait() {
+    // Notes' window comes 20 s after the launch, long after the 5 s wait would end.
+    let h = cold_notes(OnOpen::Later {
+        snapshot: notes(),
+        after: Duration::from_secs(20),
+    });
+    // Every listing takes longer than the whole 5 s wait, so the wait's first listing is its
+    // last, and its answer always comes back past the deadline.
+    h.driver
+        .set_latency_for("list_windows", Duration::from_secs(6));
+    typed(&h, "open notes then write that hello").await;
+    // After the launch: the step's own check is one listing and finding the next step's window
+    // another; the wait's first poll is the third.
+    let wait_listing_entered = || {
+        let calls = h.driver.calls();
+        calls
+            .iter()
+            .position(|c| matches!(c, DriverCall::OpenApp { .. }))
+            .is_some_and(|open| {
+                calls[open..]
+                    .iter()
+                    .filter(|c| matches!(c, DriverCall::ListWindows))
+                    .count()
+                    >= 3
+            })
+    };
+    let mut waited = Duration::ZERO;
+    while !wait_listing_entered() {
+        assert!(
+            waited < Duration::from_secs(60),
+            "the wait never listed windows: {:?}",
+            h.driver.calls()
+        );
+        tokio::time::sleep(ms(10)).await;
+        waited += ms(10);
+    }
+    // The user starts talking while that listing is out.
+    send(&h, PilotEvent::BargeIn { t_ns: now_ns() }).await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
     assert!(
         !status(&h)
             .outcomes
