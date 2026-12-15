@@ -10,8 +10,10 @@ use crate::{
 };
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::Mutex;
+use tokio::sync::Notify;
 use tokio::sync::mpsc::Sender;
 use url::Url;
 
@@ -20,15 +22,105 @@ use url::Url;
 pub const NUM_CTX: u32 = 8192;
 /// Models stay loaded this long after each request unless the caller says otherwise.
 pub const DEFAULT_KEEP_ALIVE: &str = "5m";
+/// Freeing memory is best effort, so the unload that precedes a model switch gets its own short
+/// timeout instead of the (much longer) request timeout.
+pub const UNLOAD_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct OllamaClient {
     http: reqwest::Client,
     endpoint: Url,
     keep_alive: Value,
     timeouts: Timeouts,
-    /// The model this client last asked Ollama to run. Switching to another model unloads this
-    /// one first, so qwen and Holo are never resident together.
-    loaded: Mutex<Option<String>>,
+    unload_timeout: Duration,
+    /// Who may talk to Ollama about which model. See [`Leases`].
+    leases: Arc<Leases>,
+}
+
+/// Wingsuit never keeps two local models resident together (a 16 GB Mac can't hold both), so
+/// every request holds a *lease* on its model for as long as it runs, including the whole stream.
+///
+/// - A request for the model that is already loaded joins at once, so requests for the same model
+///   run concurrently.
+/// - A request for another model waits until every lease on the current model is released, then
+///   unloads it and takes over.
+/// - Waiting requests are served in arrival order. A request for the loaded model does not
+///   overtake one that is already waiting for a different model, so neither model can starve.
+struct Leases {
+    state: Mutex<LeaseState>,
+    /// Woken whenever the state changes. Waiters re-check under the lock, so a wake-up that finds
+    /// nothing to do is harmless.
+    changed: Notify,
+}
+
+#[derive(Default)]
+struct LeaseState {
+    /// The model this client last asked Ollama to run; set when a request starts.
+    loaded: Option<String>,
+    /// Leases held on `loaded`.
+    active: usize,
+    /// A waiter is unloading `loaded` right now. Nobody else is admitted meanwhile.
+    switching: bool,
+    /// Waiting requests, oldest first.
+    queue: VecDeque<(u64, String)>,
+    next_ticket: u64,
+}
+
+impl Leases {
+    fn lock(&self) -> std::sync::MutexGuard<'_, LeaseState> {
+        // The state is plain data and every update is a few assignments, so it is consistent even
+        // if a holder panicked.
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Held for the life of one request. Dropping it (the request finished, failed, or its future was
+/// dropped mid-stream) gives the model back.
+struct Lease {
+    leases: Arc<Leases>,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let mut s = self.leases.lock();
+        s.active = s.active.saturating_sub(1);
+        drop(s);
+        self.leases.changed.notify_waiters();
+    }
+}
+
+/// A place in the queue. Dropped (admitted, or the waiting future was cancelled) it leaves the
+/// queue, so a cancelled waiter never blocks the ones behind it.
+struct Ticket<'a> {
+    leases: &'a Leases,
+    id: u64,
+}
+
+impl Drop for Ticket<'_> {
+    fn drop(&mut self) {
+        self.leases.lock().queue.retain(|(id, _)| *id != self.id);
+        self.leases.changed.notify_waiters();
+    }
+}
+
+/// Marks a switch in progress. If the switching request is cancelled mid-unload, the flag is
+/// cleared (the loaded model is unchanged) and the next waiter retries the switch.
+struct Switching<'a>(&'a Leases);
+
+impl Drop for Switching<'_> {
+    fn drop(&mut self) {
+        self.0.lock().switching = false;
+        self.0.changed.notify_waiters();
+    }
+}
+
+enum Admission {
+    /// The model is ours.
+    Granted,
+    /// Another model is loaded and idle: unload it, then the model is ours.
+    Switch {
+        prev: String,
+    },
+    Wait,
 }
 
 impl OllamaClient {
@@ -48,8 +140,18 @@ impl OllamaClient {
             endpoint: endpoint_url(&base, &["api", "chat"]),
             keep_alive: keep_alive_value(keep_alive.as_deref().unwrap_or(DEFAULT_KEEP_ALIVE)),
             timeouts,
-            loaded: Mutex::new(None),
+            unload_timeout: UNLOAD_TIMEOUT,
+            leases: Arc::new(Leases {
+                state: Mutex::default(),
+                changed: Notify::new(),
+            }),
         }
+    }
+
+    /// How long the unload before a model switch may take (default [`UNLOAD_TIMEOUT`]).
+    pub fn with_unload_timeout(mut self, timeout: Duration) -> Self {
+        self.unload_timeout = timeout;
+        self
     }
 
     pub fn with_timeouts(mut self, timeouts: Timeouts) -> Self {
@@ -61,13 +163,17 @@ impl OllamaClient {
     /// Unloads `model` now (`keep_alive: 0`). Calls to `complete` and `stream` do this on their
     /// own for the previously used model when the model changes.
     pub async fn unload(&self, model: &str) -> Result<(), LlmError> {
+        self.unload_within(model, self.timeouts.total).await
+    }
+
+    async fn unload_within(&self, model: &str, timeout: Duration) -> Result<(), LlmError> {
         policy::check_url(&self.endpoint, true)?;
         let body = json!({"model": model, "messages": [], "keep_alive": 0});
         let resp = self
             .http
             .post(self.endpoint.clone())
             .json(&body)
-            .timeout(self.timeouts.total)
+            .timeout(timeout)
             .send()
             .await
             .map_err(map_reqwest)?;
@@ -80,17 +186,92 @@ impl OllamaClient {
         }
     }
 
-    /// Wingsuit never keeps qwen and Holo loaded together (a 16 GB Mac can't hold both). When a
-    /// request names a different model than the last one, unload the last one first. The unload is
-    /// best effort: failing to free memory must not fail the user's request.
-    async fn switch_to(&self, model: &str) {
-        let mut loaded = self.loaded.lock().await;
-        if let Some(prev) = loaded.as_deref()
-            && prev != model
+    /// Takes a lease on `model` for one request; see [`Leases`]. The caller must keep the returned
+    /// guard until the request, including its whole stream, is over.
+    ///
+    /// Cancel safe: dropping this future leaves the queue and any switch it had started.
+    async fn lease(&self, model: &str) -> Lease {
+        let leases = &self.leases;
+
+        // Fast path: the model is loaded and nobody is waiting, so join at once.
         {
-            let _ = self.unload(prev).await;
+            let mut s = leases.lock();
+            if s.queue.is_empty() && !s.switching && s.loaded.as_deref() == Some(model) {
+                s.active += 1;
+                return Lease {
+                    leases: Arc::clone(leases),
+                };
+            }
         }
-        *loaded = Some(model.to_string());
+
+        let ticket = {
+            let mut s = leases.lock();
+            let id = s.next_ticket;
+            s.next_ticket += 1;
+            s.queue.push_back((id, model.to_string()));
+            Ticket { leases, id }
+        };
+
+        loop {
+            // Register for wake-ups before looking at the state, so a change between the check
+            // and the `.await` is not lost.
+            let changed = leases.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+
+            let admission = Self::admit(&mut leases.lock(), ticket.id, model);
+            match admission {
+                Admission::Granted => {
+                    drop(ticket); // leaves the queue and wakes the request behind us
+                    return Lease {
+                        leases: Arc::clone(leases),
+                    };
+                }
+                Admission::Switch { prev } => {
+                    let switching = Switching(leases);
+                    // No lock is held across the unload. A failed or slow unload must not fail
+                    // or block the request: Ollama keeps `prev` resident at worst.
+                    if let Err(e) = self.unload_within(&prev, self.unload_timeout).await {
+                        eprintln!("wingsuit-llm: unloading {prev} before {model} failed: {e}");
+                    }
+                    {
+                        let mut s = leases.lock();
+                        s.loaded = Some(model.to_string());
+                        s.active = 1;
+                    }
+                    drop(switching); // clears the flag and wakes the queue
+                    drop(ticket);
+                    return Lease {
+                        leases: Arc::clone(leases),
+                    };
+                }
+                Admission::Wait => changed.await,
+            }
+        }
+    }
+
+    /// Decides what the request with this ticket may do now. Only the oldest waiter is admitted.
+    fn admit(s: &mut LeaseState, ticket: u64, model: &str) -> Admission {
+        if s.switching || s.queue.front().map(|(id, _)| *id) != Some(ticket) {
+            return Admission::Wait;
+        }
+        match s.loaded.as_deref() {
+            Some(loaded) if loaded == model => {
+                s.active += 1;
+                Admission::Granted
+            }
+            Some(_) if s.active > 0 => Admission::Wait,
+            Some(prev) => {
+                let prev = prev.to_string();
+                s.switching = true;
+                Admission::Switch { prev }
+            }
+            None => {
+                s.loaded = Some(model.to_string());
+                s.active = 1;
+                Admission::Granted
+            }
+        }
     }
 
     fn request(
@@ -111,7 +292,7 @@ impl LlmClient for OllamaClient {
         let rb = self
             .request(model, req, false)?
             .timeout(self.timeouts.total);
-        self.switch_to(model).await;
+        let _lease = self.lease(model).await;
         let resp = rb.send().await.map_err(map_reqwest)?;
         let status = resp.status();
         let text = resp.text().await.map_err(map_reqwest)?;
@@ -141,7 +322,7 @@ impl LlmClient for OllamaClient {
         tx: Sender<LlmEvent>,
     ) -> Result<LlmResponse, LlmError> {
         let rb = self.request(model, req, true)?;
-        self.switch_to(model).await;
+        let _lease = self.lease(model).await;
         let resp = open_stream(rb, &self.timeouts, status_error).await?;
         let mut chunks = Chunks::new(resp, &self.timeouts);
         let mut lines = LineBuffer::default();
