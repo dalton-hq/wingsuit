@@ -3311,8 +3311,27 @@ impl Turn {
             Reply::Detached => return Some(self.nobody_to_lend(&win.app_name)),
             _ => return None,
         }
-        // One lend at a time: another agent's foreground step ends first.
-        let _turn = self.shared.agents.lend(self.cancel()).await?;
+        // One lend at a time: another agent's foreground step ends first. Its line says whom
+        // it waits for meanwhile.
+        let line = lock(&self.ui.line).clone();
+        let mut waited = false;
+        let turn = self
+            .shared
+            .agents
+            .lend(&name, self.cancel(), |holder| {
+                waited = true;
+                if let Some(line) = &line {
+                    let text = copy::waiting_for(holder);
+                    self.shared
+                        .set_line(line, StepStatus::Active, Some(text), None);
+                }
+            })
+            .await;
+        if waited && let Some(line) = &line {
+            self.shared
+                .set_line(line, StepStatus::Active, Some(intent.text.clone()), None);
+        }
+        let _turn = turn?;
         let driver = self.shared.driver.clone();
         let session = self.ctx.session.clone();
         if let Err(e) = driver.set_foreground_allowed(&session, true).await {

@@ -136,9 +136,10 @@ pub fn waiting_bar(question: &str, n: usize) -> String {
     }
 }
 
-/// A panel line while an agent waits for another agent's window.
+/// A panel line while an agent waits for another agent: for its window, or for its turn with
+/// the screen lent. "Waiting for A."
 pub fn waiting_for(holder: &str) -> String {
-    format!("Waiting for {holder}")
+    format!("Waiting for {holder}.")
 }
 
 /// A step that would wait on an agent that waits on it: "Blocked by agent B, so I stopped."

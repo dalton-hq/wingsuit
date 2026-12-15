@@ -486,7 +486,7 @@ async fn lease_conflict_queues_second() {
     assert!(!b.is_finished(), "B queues behind A");
     assert_eq!(
         waiting.lock().unwrap().clone(),
-        vec!["Waiting for A".to_string()]
+        vec!["Waiting for A.".to_string()]
     );
     assert_eq!(m.holder(MAIL).as_deref(), Some("A"));
     m.release_all("A");
@@ -1539,6 +1539,37 @@ async fn one_foreground_lend_at_a_time() {
     .await;
     idle(&p).await;
     assert_eq!(foreground_calls(&p.fake), vec![true, false]);
+}
+
+/// Out of scope 2 of the re-review: an agent whose yes was given, waiting for its turn behind
+/// another agent's foreground step, says so on its line: "Waiting for A." Its line goes back
+/// to its step once it has the screen.
+#[tokio::test(start_paused = true)]
+async fn a_yes_waiting_for_the_lend_says_whom_it_waits_for() {
+    let fake = driver();
+    fake.needs_foreground("click");
+    fake.set_latency_for("click", ms(300));
+    let p = harness_cfg(fake, fast());
+    type_in(&p, TWO_APPS).await;
+    yes_to_first_then_wait_for_second(&p).await;
+    let first = lends(&p.fake)[0].0.trim_start_matches("wingsuit-").to_string();
+    let second = ask_on_bar(&p).unwrap();
+    type_in(&p, "yes").await;
+    let text = copy::waiting_for(&first);
+    assert_eq!(text, format!("Waiting for {first}."));
+    let line_of = |p: &P| {
+        status(p)
+            .agents
+            .into_iter()
+            .find(|a| a.name == second)
+            .and_then(|a| a.steps.last().cloned())
+    };
+    until(|| line_of(&p).is_some_and(|l| l.text == text && l.status == StepStatus::Active))
+        .await;
+    assert_eq!(lends(&p.fake).len(), 1, "still the first's turn");
+    idle(&p).await;
+    assert_ne!(line_of(&p).map(|l| l.text), Some(text));
+    assert_eq!(lends(&p.fake).len(), 4);
 }
 
 // ---------------------------------------------------------------- review 38: what the bar shows
