@@ -12,14 +12,18 @@ mod common;
 use std::sync::Arc;
 
 use common::*;
+use serde_json::json;
 use wingsuit_hands::ElementRef;
 use wingsuit_hands::fake::FakeDriver;
+use wingsuit_llm::fake::FakeLlm;
 use wingsuit_pilot::agent::AgentInput;
 use wingsuit_pilot::commit::Phase;
 use wingsuit_pilot::compose::compose_into;
 use wingsuit_pilot::config::PilotConfig;
 use wingsuit_pilot::events::PilotEvent;
+use wingsuit_pilot::plan;
 use wingsuit_pilot::rollback::Scope;
+use wingsuit_pilot::spans::segment;
 use wingsuit_pilot::step::{Intent, StepOutcome, run_step};
 use wingsuit_proto::clock::now_ns;
 use wingsuit_proto::messages::Mark;
@@ -295,4 +299,123 @@ async fn compose_never_writes_into_a_secure_field() {
     assert!(res.is_err(), "{res:?}");
     assert!(typed(&s.fake).is_empty());
     assert!(cloud.requests().is_empty() && local.requests().is_empty());
+}
+
+// ---------------------------------------------------------------- words before the field is known
+
+/// Every request a recording client got, as text.
+fn sent(llm: &FakeLlm) -> String {
+    format!("{:?}", llm.requests())
+}
+
+/// Fix round 2, Important 2, part a: a request the rules leave as one task, with two command
+/// verbs, would go whole to the Plan role for a split. One that names a secret field never
+/// does, as whole words in any case: the rule split stands.
+#[test]
+fn a_request_naming_a_secret_field_is_never_split_by_the_llm() {
+    let one = |t: &str| plan::split(&segment(t));
+    for text in [
+        "set the password to hunter2 before you click continue",
+        "set the Passcode to 1234 before you save",
+        "set the passphrase to horse battery before you save",
+        "set my PIN to 4321 before you save",
+        "fill in the security code 123 before you send it",
+        "set the CVV to 123 before you save",
+        "set the cvc to 123 before you save",
+    ] {
+        assert!(!plan::needs_llm_split(&one(text), text), "{text}");
+    }
+    // Whole words only: a pinned note or a passwordless sign-in is no secret field.
+    for text in [
+        "save the pinned note before you send it",
+        "save the passwords list before you send it",
+        "set security to high before you save",
+    ] {
+        assert!(plan::needs_llm_split(&one(text), text), "{text}");
+    }
+}
+
+/// Part a through the pilot, with cloud consent: the password in a two-verb request never
+/// reaches a model. The brief's own sentence ("sign in by typing … and click continue") is
+/// split by the rules into words said with no command before them, which is part b.
+#[tokio::test(start_paused = true)]
+async fn a_password_said_before_its_field_never_reaches_a_model() {
+    for text in [
+        "set the password to hunter2 before you click continue",
+        "sign in by typing hunter2 in the password and click continue",
+    ] {
+        let split = json!({"steps": [
+            {"app": null, "instruction": "set the password to hunter2"},
+            {"app": null, "instruction": "click continue"}
+        ]});
+        let cloud = Arc::new(FakeLlm::new(vec![end_turn(&split.to_string())]));
+        let local = Arc::new(FakeLlm::new(vec![]));
+        let (_tx, rx) = tokio::sync::watch::channel(llm_router(cloud.clone(), local.clone(), true));
+        let cfg = PilotConfig {
+            headless: true,
+            ..PilotConfig::default()
+        };
+        let p = llm_pilot_harness(
+            login_driver(),
+            picker(&[rule("password", "Password", "type")]),
+            cfg,
+            rx,
+        );
+        type_in(&p, text).await;
+        idle(&p).await;
+        assert!(!sent(&cloud).contains(SECRET), "{text}: {}", sent(&cloud));
+        assert!(!sent(&local).contains(SECRET), "{text}: {}", sent(&local));
+    }
+}
+
+/// Part b: words said with no command before them are the step's own text, and they may be a
+/// password for a field not yet known. An unsure pick still asks the Plan role, by role and
+/// position only: neither that request nor the picker's holds the words.
+#[tokio::test(start_paused = true)]
+async fn a_lone_dictation_is_picked_without_its_words() {
+    let cloud = Arc::new(FakeLlm::new(vec![end_turn(r#"{"n": 1}"#)]));
+    let local = Arc::new(FakeLlm::new(vec![]));
+    let cfg = PilotConfig {
+        headless: true,
+        ..PilotConfig::default()
+    };
+    let s = llm_step_harness(
+        login_driver(),
+        unsure_picker(&[rule("password", "Password", "type")], 0.3),
+        cfg,
+        Some(llm_router(cloud.clone(), local.clone(), true)),
+        None,
+    );
+    within(run_step(&s.ctx, &login().info, &type_into(SECRET, SECRET))).await;
+    assert_eq!(cloud.requests().len(), 1, "the unsure pick asked the Plan role");
+    assert!(!sent(&cloud).contains(SECRET), "{}", sent(&cloud));
+    assert!(!sent(&local).contains(SECRET), "{}", sent(&local));
+    let picker = format!("{:?}", s.decider.requests());
+    assert!(!picker.contains(SECRET), "{picker}");
+}
+
+/// Part b, deep think: the lone dictation's words do not land, the step is stuck, and the Deep
+/// role is asked what to try. That request never holds the words either.
+#[tokio::test(start_paused = true)]
+async fn a_lone_dictation_never_reaches_deep_think() {
+    let cloud = Arc::new(FakeLlm::new(vec![]));
+    let local = Arc::new(FakeLlm::new(vec![]));
+    let cfg = PilotConfig {
+        headless: true,
+        capture_only_leased: false,
+        ..PilotConfig::default()
+    };
+    let fake = mail_driver();
+    let mut s = step_harness_with(
+        fake.clone(),
+        Arc::new(Deaf(fake.clone())),
+        picker(&[rule("Body", "Body", "type")]),
+        cfg,
+    );
+    Arc::get_mut(&mut s.ctx).unwrap().llm =
+        Some(llm_router(cloud.clone(), local.clone(), true));
+    within(run_step(&s.ctx, &mail_win(), &type_into(SECRET, SECRET))).await;
+    assert!(!cloud.requests().is_empty(), "deep think was asked");
+    assert!(!sent(&cloud).contains(SECRET), "{}", sent(&cloud));
+    assert!(!sent(&local).contains(SECRET), "{}", sent(&local));
 }

@@ -85,6 +85,21 @@ pub struct Intent {
     pub phase: Phase,
 }
 
+/// What a model is told a step of words said with no command before them is about.
+pub const DICTATION_ONLY: &str = "type into the focused text field";
+
+impl Intent {
+    /// The step's text as any model (the picker, the Plan or Deep role) may see it. When the
+    /// text is its own dictated words, they may be a password for a field not yet known: no
+    /// model gets them, and the step is picked by role and position only ([`DICTATION_ONLY`]).
+    pub fn for_models(&self) -> &str {
+        match &self.dictation {
+            Some(words) if words.trim() == self.text.trim() => DICTATION_ONLY,
+            _ => &self.text,
+        }
+    }
+}
+
 /// What a step did. As JSON it is externally tagged in snake case: `{"done": {…}}`,
 /// `{"waiting": "…"}`, `"cancelled"`; the tag is [`StepOutcome::kind`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -560,7 +575,7 @@ async fn attempt(
                 let picked = tokio::select! {
                     biased;
                     () = ctx.cancel.cancelled() => return StepOutcome::Cancelled,
-                    p = fallback::llm_pick_with(llm, &intent.text, list, &ctx.cfg.instructions) => p,
+                    p = fallback::llm_pick_with(llm, intent.for_models(), list, &ctx.cfg.instructions) => p,
                 };
                 if let Some(m) = picked {
                     // Another element: the picker's risk score was for its own pick. The new
@@ -1370,7 +1385,7 @@ fn replay_target(seen: &Seen, intent: &Intent, skill: &SkillStep) -> Option<Targ
 
 fn build_list(ctx: &AgentCtx, snap: &WindowSnapshot, intent: &Intent) -> CandidateList {
     let span = ctx.tracer.start(names::CANDIDATES);
-    let list = candidates::build(snap, &intent.text, intent.hint, ctx.cfg.max_pick);
+    let list = candidates::build(snap, intent.for_models(), intent.hint, ctx.cfg.max_pick);
     span.utterance(intent.utterance)
         .agent(&ctx.name)
         .attr("count", json!(list.items.len()))
@@ -1401,7 +1416,7 @@ async fn decide(
     let options = seen.options();
     let screen = screen_text(win, seen.snapshot());
     let input = DecideInput {
-        transcript: &intent.text,
+        transcript: intent.for_models(),
         utterance: intent.utterance,
         window_titles: &[],
         options: &options,
@@ -2185,7 +2200,7 @@ async fn vision_fallback(
     let point = tokio::select! {
         biased;
         () = ctx.cancel.cancelled() => return Err(cancelled(ctx, &[])),
-        p = vision::deep_point(ctx, &llm, frame, &intent.text, &png) => p,
+        p = vision::deep_point(ctx, &llm, frame, intent.for_models(), &png) => p,
     };
     Ok(point.map(|(x, y)| {
         trace_vision(ctx, intent, "deep");
@@ -2314,7 +2329,7 @@ fn forced_target(seen: &Seen, intent: &Intent, f: &Forced) -> Option<Target> {
             Some(Target::element(n, snap.info.win, el))
         }
         Aim::Point(x, y, under) => {
-            Some(Target::point(*x, *y, under.as_deref(), intent.text.trim()))
+            Some(Target::point(*x, *y, under.as_deref(), intent.for_models().trim()))
         }
     }
 }
@@ -2336,7 +2351,7 @@ async fn deep_think(
     let before = landed.before.as_ref()?;
     let action = landed.action?;
     let (label, frame) = landed.aimed.clone().unwrap_or_default();
-    let list = candidates::build(before, &intent.text, intent.hint, ctx.cfg.max_pick);
+    let list = candidates::build(before, intent.for_models(), intent.hint, ctx.cfg.max_pick);
     let lines: Vec<String> = list.items.iter().map(|c| c.line.clone()).collect();
     let tried = format!(
         "{} \"{label}\" did not do it: the window did not change as it should.",
@@ -2348,7 +2363,7 @@ async fn deep_think(
         a = async {
             let png = verify::capture(ctx, win).await;
             let answer = fallback::deep_on_stuck(
-                ctx, &llm, before.info.frame, &intent.text, &tried, &lines, png.clone(),
+                ctx, &llm, before.info.frame, intent.for_models(), &tried, &lines, png.clone(),
             )
             .await;
             (answer, png)
