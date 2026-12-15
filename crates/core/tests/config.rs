@@ -561,7 +561,10 @@ fn local_only_rejects_lookalike_hosts() {
         "http://evil.example.com\\@localhost/",
         "http://evil.example.com\\@127.0.0.1:8080/",
         "http://evil.example.com\\@[::1]/",
+        // `url` strips the tab, so this one connects to localhost with a username;
+        // it is rejected anyway (control character, userinfo).
         "http://evil.example.com\t@localhost/",
+        // Only http and https are allowed.
         "ftp://localhost/",
     ] {
         assert!(
