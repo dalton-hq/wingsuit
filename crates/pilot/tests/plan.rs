@@ -188,3 +188,16 @@ fn keystrokes_count_characters_not_bytes() {
     assert_eq!(keystrokes("café", "cafe"), (1, "e".to_string()));
     assert_eq!(keystrokes("naïve 👍", "naïve"), (2, String::new()));
 }
+
+#[test]
+fn command_key_normalises() {
+    use wingsuit_pilot::plan::command_key;
+    assert_eq!(command_key("Open Notes."), "open notes");
+    assert_eq!(command_key("open  notes"), "open notes");
+    assert_eq!(command_key("Scroll down!"), "scroll down");
+    assert_eq!(command_key("open notes and"), "open notes");
+    assert_eq!(command_key("open notes, then"), "open notes");
+    for p in ['.', '?', '!', ',', ';', ':'] {
+        assert_eq!(command_key(&format!("Open Notes{p}")), "open notes", "{p}");
+    }
+}

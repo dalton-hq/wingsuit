@@ -68,9 +68,18 @@ fn trim_connector(text: &str) -> String {
         .to_string()
 }
 
-/// How a command is compared with another: trimmed, lower case, no dangling connector.
+/// Trailing punctuation a command key ignores: finals are punctuated, partials often not.
+const KEY_PUNCT: [char; 6] = ['.', '?', '!', ',', ';', ':'];
+
+/// How a command is compared with another: no dangling connector, no trailing punctuation,
+/// single spaces, lower case. "Open  Notes." and "open notes and" are both "open notes".
 pub fn command_key(text: &str) -> String {
-    trim_connector(text).to_lowercase()
+    trim_connector(text)
+        .trim_end_matches(KEY_PUNCT)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
 }
 
 /// The app a command names, if it names one: the object of "open", "launch" or "switch to",

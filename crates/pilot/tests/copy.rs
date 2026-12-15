@@ -155,3 +155,15 @@ fn footer_and_consent() {
         "Use Claude for hard steps? Text and, for deep think, screenshots of the window an agent is working in will be sent."
     );
 }
+
+#[test]
+fn fix_round_copy() {
+    assert_eq!(
+        keys_not_delivered("Mail"),
+        "Mail didn't take a key, so I stopped the edit."
+    );
+    assert_eq!(
+        opened_no_window("Notes"),
+        "Notes opened but has no window yet."
+    );
+}

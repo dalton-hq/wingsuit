@@ -12,7 +12,7 @@ use wingsuit_decide::{
     Answer, DecideError, FakeDecider, Question, Router, SystemOneRequest, SystemOneResponse,
 };
 use wingsuit_hands::Driver;
-use wingsuit_hands::fake::{DriverCall, FakeDriver};
+use wingsuit_hands::fake::{DriverCall, FakeDriver, OnOpen};
 use wingsuit_pilot::config::{ListenMode, PilotConfig};
 use wingsuit_pilot::copy;
 use wingsuit_pilot::events::PilotEvent;
@@ -201,6 +201,7 @@ fn brain() -> Brain {
             ("change theme", "Flag", 0.9, "click"),
             ("which one", "Reply", 0.3, "click"),
             ("note body", "Note body", 0.9, "click"),
+            ("scroll down", "Your reply", 0.9, "scroll"),
             ("write", "Note body|Your reply", 0.9, "type"),
         ],
     }
@@ -1209,4 +1210,419 @@ async fn shutdown_ends_the_loop() {
             .any(|c| matches!(c, DriverCall::Click { .. })),
         "shutdown cancels what was running"
     );
+}
+
+// ---------------------------------------------------------------- fix round 1
+
+/// Driver calls that act on an app, as opposed to looking at it.
+fn actions(calls: &[DriverCall]) -> usize {
+    calls
+        .iter()
+        .filter(|c| {
+            !matches!(
+                c,
+                DriverCall::ListWindows
+                    | DriverCall::ListApps
+                    | DriverCall::Snapshot { .. }
+                    | DriverCall::CapturePng { .. }
+                    | DriverCall::EndSession { .. }
+            )
+        })
+        .count()
+}
+
+fn scrolls(h: &H) -> usize {
+    h.driver
+        .calls()
+        .iter()
+        .filter(|c| matches!(c, DriverCall::Scroll { .. }))
+        .count()
+}
+
+/// Ruling 1: a stop while the user is still talking closes that utterance. Its later partials
+/// never probe and its turn end runs nothing.
+#[tokio::test(start_paused = true)]
+async fn stop_mid_utterance_closes_the_utterance() {
+    for stop in [
+        PilotEvent::Hotkey {
+            action: HotkeyAction::EscEsc,
+            t_ns: 0,
+        },
+        PilotEvent::Stop {
+            agent: None,
+            t_ns: 0,
+        },
+    ] {
+        let h = harness_full(
+            brain(),
+            PilotConfig::default(),
+            ms(500),
+            vec![mail(), notes()],
+        );
+        partial(&h, 1, "open notes").await;
+        partial(&h, 1, "open notes").await;
+        // The probe is mid-decide when the user stops.
+        until(|| !h.decider.requests().is_empty()).await;
+        send(&h, stop.clone()).await;
+        until(|| !spans(&h, names::STOP_ALL_DONE).is_empty()).await;
+        let at_stop = h.driver.calls().len();
+        let asked_at_stop = h.decider.requests().len();
+
+        partial(&h, 1, "open notes").await;
+        partial(&h, 1, "open notes and click reply").await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        fin(&h, 1, "open notes and click reply").await;
+        turn_end(&h).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        idle(&h).await;
+
+        let after = &h.driver.calls()[at_stop..];
+        assert_eq!(
+            actions(after),
+            0,
+            "{stop:?}: acted after the stop: {after:?}"
+        );
+        assert_eq!(h.decider.requests().len(), asked_at_stop, "{stop:?}");
+        assert!(opens(&h).is_empty());
+        let last = bars(&h).last().cloned().unwrap();
+        assert_eq!(
+            (last.kind, last.text.as_str()),
+            (BarKind::Idle, copy::STOPPED),
+            "{stop:?}"
+        );
+        assert!(
+            !bars(&h).iter().any(|b| b.kind == BarKind::Thinking),
+            "the stopped turn shows no ack"
+        );
+
+        // The next utterance starts afresh.
+        say(&h, 2, "click reply").await;
+        idle(&h).await;
+        assert_eq!(clicks(&h), vec!["Reply"], "{stop:?}");
+    }
+}
+
+/// Ruling 2: a mid-sentence fire covers only its own command. The words said after it are
+/// still typed.
+#[tokio::test(start_paused = true)]
+async fn fired_probe_keeps_the_dictation() {
+    let mut b = brain();
+    // A click on the text area is safe, so it fires mid-sentence.
+    b.rules
+        .insert(0, ("write to dana", "Your reply", 0.9, "click"));
+    let h = harness_with(b, PilotConfig::default());
+    partial(&h, 1, "write to Dana").await;
+    partial(&h, 1, "write to Dana").await;
+    until(|| clicks(&h) == vec!["Your reply"]).await;
+    partial(&h, 1, "write to Dana that I'm late").await;
+    fin(&h, 1, "write to Dana that I'm late").await;
+    turn_end(&h).await;
+    idle(&h).await;
+
+    assert_eq!(clicks(&h), vec!["Your reply"], "the click is not repeated");
+    assert_eq!(
+        typed_texts(&h),
+        vec![("Your reply".to_string(), "I'm late".to_string())]
+    );
+    assert!(
+        marks(&h)
+            .iter()
+            .any(|m| matches!(m, Mark::Note { anchor, .. } if *anchor == REPLY_AREA)),
+        "the dictation note"
+    );
+    assert_eq!(
+        picks_asked(&h),
+        vec!["write to dana"],
+        "typing asks no model"
+    );
+
+    // The typed words are the buffer an edit changes.
+    say(&h, 2, "change late to early").await;
+    idle(&h).await;
+    assert_eq!(pressed(&h).len(), 4, "backs up over \"late\"");
+}
+
+/// Ruling 3: a punctuated or capitalised final is the same command as the partial that fired.
+#[tokio::test(start_paused = true)]
+async fn punctuated_final_does_not_repeat_the_fire() {
+    let h = harness();
+    partial(&h, 1, "open notes").await;
+    partial(&h, 1, "open notes").await;
+    until(|| opens(&h) == vec!["Notes"]).await;
+    fin(&h, 1, "Open  Notes.").await;
+    turn_end(&h).await;
+    idle(&h).await;
+    assert_eq!(opens(&h), vec!["Notes"], "open runs once");
+
+    let h = harness();
+    partial(&h, 1, "scroll down").await;
+    partial(&h, 1, "scroll down").await;
+    until(|| scrolls(&h) == 1).await;
+    fin(&h, 1, "Scroll down!").await;
+    turn_end(&h).await;
+    idle(&h).await;
+    assert_eq!(scrolls(&h), 1, "scroll runs once");
+}
+
+/// Ruling 4: the next utterance starting inside the 300 ms final wait does not erase the fire
+/// the previous turn still has to read.
+#[tokio::test(start_paused = true)]
+async fn next_utterance_inside_final_wait_keeps_the_fire() {
+    let h = harness();
+    partial(&h, 1, "open notes").await;
+    partial(&h, 1, "open notes").await;
+    until(|| opens(&h) == vec!["Notes"]).await;
+    turn_end(&h).await;
+    tokio::time::sleep(ms(100)).await;
+    partial(&h, 2, "hmm").await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    idle(&h).await;
+    assert_eq!(opens(&h), vec!["Notes"], "the fired step is not run again");
+
+    // The next utterance's own fire is its own: it runs once, and the first stays done.
+    partial(&h, 2, "scroll down").await;
+    partial(&h, 2, "scroll down").await;
+    until(|| scrolls(&h) == 1).await;
+    fin(&h, 2, "Scroll down.").await;
+    turn_end(&h).await;
+    idle(&h).await;
+    assert_eq!(scrolls(&h), 1);
+    assert_eq!(opens(&h), vec!["Notes"]);
+}
+
+/// Sets up "hello world" as the dictation in Mail's reply field.
+async fn dictate_hello_world(h: &H) {
+    say(h, 1, "hello world").await;
+    idle(h).await;
+    assert_eq!(
+        typed_texts(h),
+        vec![("Your reply".to_string(), "hello world".to_string())]
+    );
+}
+
+fn presses(h: &H) -> usize {
+    pressed(h).len()
+}
+
+/// Ruling 5: a voice edit stops between keystrokes. Stop after the 2nd of 5 deletes leaves
+/// exactly 2, and nothing is typed after it.
+#[tokio::test(start_paused = true)]
+async fn stop_ends_an_edit_between_keys() {
+    let h = harness();
+    dictate_hello_world(&h).await;
+    h.driver.set_latency(ms(20));
+    // "world" → "there": 5 deletes, then "there".
+    say(&h, 2, "change world to there").await;
+    until(|| presses(&h) == 2).await;
+    let start = Instant::now();
+    send(
+        &h,
+        PilotEvent::Hotkey {
+            action: HotkeyAction::EscEsc,
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    until(|| !spans(&h, names::STOP_ALL_DONE).is_empty()).await;
+    assert!(
+        start.elapsed() < ms(100),
+        "stopped after {:?}",
+        start.elapsed()
+    );
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    idle(&h).await;
+    assert_eq!(presses(&h), 2, "no key after the stop");
+    assert_eq!(typed_texts(&h).len(), 1, "nothing typed after the stop");
+    let last = bars(&h).last().cloned().unwrap();
+    assert_eq!(last.text, copy::STOPPED);
+
+    // The buffer is what the field holds now: "hello wor". Deleting the last word backs up
+    // over "wor" and the space: 4 keys.
+    h.driver.set_latency(Duration::ZERO);
+    say(&h, 3, "delete the last word").await;
+    idle(&h).await;
+    assert_eq!(presses(&h), 2 + 4);
+}
+
+/// Ruling 5: a barge-in pauses an edit between keys, and "keep going" finishes it.
+#[tokio::test(start_paused = true)]
+async fn barge_in_pauses_an_edit_between_keys() {
+    let h = harness();
+    dictate_hello_world(&h).await;
+    h.driver.set_latency(ms(20));
+    say(&h, 2, "change world to there").await;
+    until(|| presses(&h) == 2).await;
+    send(&h, PilotEvent::BargeIn { t_ns: now_ns() }).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(presses(&h), 2, "paused between keys");
+    say(&h, 3, "keep going").await;
+    idle(&h).await;
+    assert_eq!(presses(&h), 5);
+    assert_eq!(
+        typed_texts(&h).last().cloned(),
+        Some(("Your reply".to_string(), "there".to_string()))
+    );
+}
+
+/// Ruling 6: a key the driver did not deliver ends the edit. The buffer keeps only the keys
+/// that landed, and the step fails with a plain reason.
+#[tokio::test(start_paused = true)]
+async fn undelivered_key_fails_the_edit() {
+    let h = harness();
+    dictate_hello_world(&h).await;
+    h.driver.refuse_nth("press_keys", 3);
+    say(&h, 2, "change world to there").await;
+    idle(&h).await;
+    assert_eq!(presses(&h), 3, "stopped at the refused key");
+    assert_eq!(typed_texts(&h).len(), 1, "nothing typed");
+    let st = status(&h);
+    assert_eq!(st.agents[0].steps[0].status, StepStatus::Failed);
+    assert_eq!(st.agents[0].state, AgentState::Failed);
+    let last = bars(&h).last().cloned().unwrap();
+    assert_eq!(
+        (last.kind, last.text.as_str()),
+        (BarKind::Waiting, copy::keys_not_delivered("Mail").as_str())
+    );
+
+    // 2 deletes landed: the field holds "hello wor".
+    say(&h, 3, "delete the last word").await;
+    idle(&h).await;
+    assert_eq!(presses(&h), 3 + 4);
+}
+
+/// Mail is the only window; Notes is not running yet.
+fn cold_notes(how: OnOpen) -> H {
+    let h = harness_full(
+        brain(),
+        PilotConfig::default(),
+        Duration::ZERO,
+        vec![mail()],
+    );
+    h.driver.on_open("Notes", how);
+    h
+}
+
+/// Ruling 7: after a cold launch, the next step waits for the opened app's window.
+#[tokio::test(start_paused = true)]
+async fn step_after_open_waits_for_the_window() {
+    let h = cold_notes(OnOpen::Later {
+        snapshot: notes(),
+        after: Duration::from_secs(2),
+    });
+    let start = Instant::now();
+    typed(&h, "open notes then write that hello").await;
+    until(|| !typed_texts(&h).is_empty()).await;
+    assert!(
+        start.elapsed() >= Duration::from_secs(2),
+        "{:?}",
+        start.elapsed()
+    );
+    idle(&h).await;
+    assert_eq!(opens(&h), vec!["Notes"]);
+    assert_eq!(
+        typed_texts(&h),
+        vec![("Note body".to_string(), "hello".to_string())],
+        "never typed into Mail"
+    );
+}
+
+/// Ruling 7: when the opened app shows no usable window, the step fails plainly and never
+/// falls back to the focused window. An off-screen helper window does not count.
+#[tokio::test(start_paused = true)]
+async fn step_after_open_without_window_fails() {
+    let mut helper = notes();
+    helper.info.on_screen = false;
+    let h = cold_notes(OnOpen::Later {
+        snapshot: helper,
+        after: ms(100),
+    });
+    let start = Instant::now();
+    typed(&h, "open notes then write that hello").await;
+    idle(&h).await;
+    assert!(
+        start.elapsed() >= Duration::from_secs(5),
+        "{:?}",
+        start.elapsed()
+    );
+    assert_eq!(opens(&h), vec!["Notes"]);
+    assert!(typed_texts(&h).is_empty(), "nothing typed anywhere");
+    assert!(clicks(&h).is_empty());
+    let want = copy::opened_no_window("Notes");
+    assert_eq!(want, "Notes opened but has no window yet.");
+    let st = status(&h);
+    assert_eq!(
+        st.outcomes.last().unwrap().1,
+        StepOutcome::Failed(want.clone())
+    );
+    assert_eq!(st.agents[0].steps[1].status, StepStatus::Failed);
+    let last = bars(&h).last().cloned().unwrap();
+    assert_eq!((last.kind, last.text), (BarKind::Waiting, want));
+
+    // Stop ends the wait at once.
+    let h = cold_notes(OnOpen::Never);
+    typed(&h, "open notes then write that hello").await;
+    until(|| opens(&h) == vec!["Notes"]).await;
+    tokio::time::sleep(ms(500)).await;
+    let start = Instant::now();
+    send(
+        &h,
+        PilotEvent::Stop {
+            agent: None,
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    until(|| !spans(&h, names::STOP_ALL_DONE).is_empty()).await;
+    assert!(start.elapsed() < ms(100), "{:?}", start.elapsed());
+    idle(&h).await;
+    assert!(typed_texts(&h).is_empty());
+}
+
+/// Choice 3: a fired app counts for later steps only when the final kept that fire.
+#[tokio::test(start_paused = true)]
+async fn contradicted_fire_does_not_pick_the_window() {
+    let h = harness();
+    partial(&h, 1, "open notes").await;
+    partial(&h, 1, "open notes").await;
+    until(|| opens(&h) == vec!["Notes"]).await;
+    fin(&h, 1, "write that hello").await;
+    turn_end(&h).await;
+    idle(&h).await;
+    assert_eq!(
+        typed_texts(&h),
+        vec![("Your reply".to_string(), "hello".to_string())],
+        "the focused window, not the fired app's"
+    );
+}
+
+/// Minor 7: Stop while the turn's decide is in flight stops at once, and nothing lands.
+#[tokio::test(start_paused = true)]
+async fn stop_mid_decide_stops_within_100ms() {
+    let h = harness_full(
+        brain(),
+        PilotConfig::default(),
+        ms(800),
+        vec![mail(), notes()],
+    );
+    typed(&h, "click reply").await;
+    until(|| !h.decider.requests().is_empty()).await;
+    let start = Instant::now();
+    send(
+        &h,
+        PilotEvent::Hotkey {
+            action: HotkeyAction::EscEsc,
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    until(|| !spans(&h, names::STOP_ALL_DONE).is_empty()).await;
+    assert!(
+        start.elapsed() < ms(100),
+        "stopped after {:?}",
+        start.elapsed()
+    );
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    idle(&h).await;
+    assert_eq!(actions(&h.driver.calls()), 0, "nothing landed");
+    assert_eq!(bars(&h).last().unwrap().text, copy::STOPPED);
 }

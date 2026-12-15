@@ -137,6 +137,16 @@ pub fn blackout(app: &str) -> String {
     format!("I don't look at {app}. It's on your Never look at list.")
 }
 
+/// A voice edit whose key the app did not take.
+pub fn keys_not_delivered(app: &str) -> String {
+    format!("{app} didn't take a key, so I stopped the edit.")
+}
+
+/// An app a step opened that shows no window to work in.
+pub fn opened_no_window(app: &str) -> String {
+    format!("{app} opened but has no window yet.")
+}
+
 pub fn missing(what: &str, fix: &str) -> String {
     format!("{what} isn't running. {fix}")
 }
