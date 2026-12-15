@@ -119,4 +119,17 @@ pub trait Driver: Send + Sync {
     async fn capture_png(&self, session: &str, win: WindowRef) -> Result<Vec<u8>, DriverError>;
 
     async fn end_session(&self, session: &str) -> Result<(), DriverError>;
+
+    /// Lets `session`'s later actions be delivered in the foreground (`allowed`), or puts it
+    /// back to background only. Only ever after the user said yes to "borrow the screen", and
+    /// always switched off again after the one retry. A driver without a foreground route
+    /// keeps everything in the background.
+    async fn set_foreground_allowed(
+        &self,
+        session: &str,
+        allowed: bool,
+    ) -> Result<(), DriverError> {
+        let _ = (session, allowed);
+        Ok(())
+    }
 }

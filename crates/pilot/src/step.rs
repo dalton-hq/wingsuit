@@ -221,6 +221,24 @@ pub(crate) struct Stepped {
     pub cant_tell: Option<String>,
 }
 
+impl From<StepOutcome> for Stepped {
+    /// An outcome with nothing landed.
+    fn from(out: StepOutcome) -> Self {
+        Self {
+            out,
+            role: None,
+            opened: None,
+            sel: None,
+            verified: false,
+            fingerprint: None,
+            replayed: false,
+            class: None,
+            confirmed: false,
+            cant_tell: None,
+        }
+    }
+}
+
 /// [`run_step`], with the landed element's role and the opened app's window.
 pub(crate) async fn run_step_detailed(
     ctx: &AgentCtx,
@@ -1609,10 +1627,16 @@ async fn soft_confirm(
             text: copy::spoken_confirm(&verb, object.as_deref()),
         });
     }
-    // A pause wins a tie with the countdown's end: the action never lands while paused.
+    // A pause wins a tie with the countdown's end: the action never lands while paused. The
+    // user touching the window being counted down cancels the step (spec §7.4).
+    let touched = ctx.countdown.arm();
     let out = tokio::select! {
         biased;
-        () = ctx.gate.wait_paused() => return Confirmed::Paused,
+        () = ctx.gate.wait_paused() => {
+            ctx.countdown.disarm();
+            return Confirmed::Paused;
+        }
+        () = touched => ConfirmOutcome::Cancelled,
         out = countdown(
             Duration::from_millis(u64::from(ms)),
             COUNTDOWN_TICK,
@@ -1620,6 +1644,7 @@ async fn soft_confirm(
             |_| {},
         ) => out,
     };
+    ctx.countdown.disarm();
     clear(ctx, &[id]);
     match out {
         ConfirmOutcome::Proceed => Confirmed::Proceed,

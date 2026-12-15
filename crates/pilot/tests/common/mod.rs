@@ -372,6 +372,13 @@ impl Driver for AxPress {
     async fn end_session(&self, session: &str) -> Result<(), DriverError> {
         self.0.end_session(session).await
     }
+    async fn set_foreground_allowed(
+        &self,
+        session: &str,
+        allowed: bool,
+    ) -> Result<(), DriverError> {
+        self.0.set_foreground_allowed(session, allowed).await
+    }
 }
 
 /// Delegates to a [`FakeDriver`], but the values of the fields named in `hidden` cannot be
@@ -460,6 +467,13 @@ impl Driver for Blind {
     }
     async fn end_session(&self, session: &str) -> Result<(), DriverError> {
         self.fake.end_session(session).await
+    }
+    async fn set_foreground_allowed(
+        &self,
+        session: &str,
+        allowed: bool,
+    ) -> Result<(), DriverError> {
+        self.fake.set_foreground_allowed(session, allowed).await
     }
 }
 

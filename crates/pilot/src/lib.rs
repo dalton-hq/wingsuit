@@ -1,6 +1,7 @@
 //! Commit rules, spans, agents, leases, confirms, loop detection and skills.
 
 pub mod agent;
+pub mod agents;
 pub mod commit;
 pub mod compose;
 pub mod config;

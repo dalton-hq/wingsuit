@@ -130,6 +130,34 @@ pub fn waiting_bar(question: &str, n: usize) -> String {
     }
 }
 
+/// A panel line while an agent waits for another agent's window.
+pub fn waiting_for(holder: &str) -> String {
+    format!("Waiting for {holder}")
+}
+
+/// "undo that" after several agents worked, with none of them named: "Undo which one, A or B?".
+pub fn undo_which(agents: &[String]) -> String {
+    let list = match agents {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
+    };
+    format!("Undo which one, {list}?")
+}
+
+/// What an agent waiting for the user is doing, on the bar and its cursor.
+pub const WAITING_FOR_YOU: &str = "waiting for you";
+
+/// A ghost cursor's tag while its agent waits for the user.
+pub fn cursor_waiting(agent: &str) -> String {
+    format!("{agent} · {WAITING_FOR_YOU}")
+}
+
+/// A ghost cursor's tag once its agent is done.
+pub fn cursor_done(agent: &str) -> String {
+    format!("{agent} · done")
+}
+
 pub fn paused(agent: &str, app: &str) -> String {
     format!("Agent {agent} paused in {app}")
 }
@@ -198,8 +226,16 @@ pub fn missing(what: &str, fix: &str) -> String {
     format!("{what} isn't running. {fix}")
 }
 
+/// What follows the app's name in [`borrow`].
+const BORROW_TAIL: &str = " needs the screen for a moment. Say yes or tap Resume.";
+
 pub fn borrow(app: &str) -> String {
-    format!("{app} needs the screen for a moment. Say yes or tap Resume.")
+    format!("{app}{BORROW_TAIL}")
+}
+
+/// `text` is a [`borrow`] ask.
+pub fn is_borrow(text: &str) -> bool {
+    text.ends_with(BORROW_TAIL)
 }
 
 /// Agent names run A, B, … Z, AA, AB, …

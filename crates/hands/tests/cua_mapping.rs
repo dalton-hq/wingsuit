@@ -685,6 +685,56 @@ async fn action_args_background_and_no_wait() {
     }
 }
 
+/// `delivery_mode:"foreground"` (`cua-driver-mcp.md` §7) goes out only on the session that was
+/// allowed it, only while it is allowed, and always with the window it needs. The switch itself
+/// is local: it sends nothing to cua-driver.
+#[tokio::test]
+async fn foreground_only_on_the_allowed_session_while_allowed() {
+    let fake = FakeCua::new(&[]);
+    let d = fake.driver();
+    d.click("A", &text_area()).await.unwrap();
+    let before = fake.tool_calls().len();
+    d.set_foreground_allowed("A", true).await.unwrap();
+    assert_eq!(
+        fake.tool_calls().len(),
+        before,
+        "no driver call for the switch"
+    );
+
+    d.click("A", &text_area()).await.unwrap();
+    let click = fake.last_args("click");
+    assert_eq!(click["delivery_mode"], "foreground");
+    assert_eq!(click["pid"], 58107, "foreground needs the window");
+    assert_eq!(click["window_id"], 94013);
+    assert!(click.get("foreground_fallback").is_none());
+    d.type_text("A", &text_area(), "hi").await.unwrap();
+    let typed = fake.last_args("type_text");
+    assert_eq!(typed["delivery_mode"], "foreground");
+    assert_eq!(typed["window_id"], 94013);
+    d.press_keys("A", TEXTEDIT, "return").await.unwrap();
+    assert_eq!(fake.last_args("press_key")["delivery_mode"], "foreground");
+    // set_value's schema has no delivery_mode: never sent, even now.
+    d.set_value("A", &text_area(), "x").await.unwrap();
+    assert!(fake.last_args("set_value").get("delivery_mode").is_none());
+
+    // Another agent's session stays in the background.
+    d.click("B", &text_area()).await.unwrap();
+    assert_background_no_wait_for(&fake.last_args("click"), "B");
+
+    d.set_foreground_allowed("A", false).await.unwrap();
+    d.click("A", &text_area()).await.unwrap();
+    assert_background_no_wait(&fake.last_args("click"), "click");
+    for (_, tool, args) in fake.tool_calls() {
+        assert!(args.get("foreground_fallback").is_none(), "{tool}");
+    }
+}
+
+fn assert_background_no_wait_for(args: &Value, session: &str) {
+    assert_eq!(args["delivery_mode"], "background", "{args}");
+    assert_eq!(args["post_action_wait"], "none", "{args}");
+    assert_eq!(args["session"], session, "{args}");
+}
+
 /// TextEdit's fixture window: (x, y, width, height) in screen points.
 const TEXTEDIT_BOUNDS: (f64, f64, f64, f64) = (195.0, 92.0, 656.0, 422.0);
 

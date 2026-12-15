@@ -1,7 +1,7 @@
 //! An in-memory [`Driver`] for tests: scripted windows, recorded calls and
 //! injectable failures and latency.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -62,6 +62,10 @@ pub enum DriverCall {
     EndSession {
         session: String,
     },
+    SetForegroundAllowed {
+        session: String,
+        allowed: bool,
+    },
 }
 
 impl DriverCall {
@@ -80,6 +84,25 @@ impl DriverCall {
             Self::OpenApp { .. } => "open_app",
             Self::CapturePng { .. } => "capture_png",
             Self::EndSession { .. } => "end_session",
+            Self::SetForegroundAllowed { .. } => "set_foreground_allowed",
+        }
+    }
+
+    /// The session the call ran in, if it has one.
+    pub fn session(&self) -> Option<&str> {
+        match self {
+            Self::ListWindows | Self::ListApps => None,
+            Self::Snapshot { session, .. }
+            | Self::Click { session, .. }
+            | Self::ClickPoint { session, .. }
+            | Self::TypeText { session, .. }
+            | Self::PressKeys { session, .. }
+            | Self::Scroll { session, .. }
+            | Self::SetValue { session, .. }
+            | Self::OpenApp { session, .. }
+            | Self::CapturePng { session, .. }
+            | Self::EndSession { session }
+            | Self::SetForegroundAllowed { session, .. } => Some(session),
         }
     }
 }
@@ -122,6 +145,11 @@ struct State {
     launched: Vec<String>,
     /// Per method: calls still to go until one is refused (`ok: false`).
     refuse: HashMap<&'static str, Vec<usize>>,
+    /// Sessions whose actions may be delivered in the foreground.
+    foreground: HashSet<String>,
+    /// Methods the app takes only in the foreground: in the background they fail with
+    /// `BackgroundUnsupported`.
+    needs_foreground: HashSet<&'static str>,
 }
 
 impl State {
@@ -256,6 +284,17 @@ impl FakeDriver {
         self.lock().refuse.entry(method).or_default().push(nth);
     }
 
+    /// Calls of `method` fail with `BackgroundUnsupported` unless their session was allowed the
+    /// foreground (`set_foreground_allowed`), like an app that refuses background input.
+    pub fn needs_foreground(&self, method: &'static str) {
+        self.lock().needs_foreground.insert(method);
+    }
+
+    /// Whether `session` may act in the foreground now.
+    pub fn foreground_allowed(&self, session: &str) -> bool {
+        self.lock().foreground.contains(session)
+    }
+
     /// Every call sleeps this long before doing anything.
     pub fn set_latency(&self, latency: Duration) {
         self.lock().latency = latency;
@@ -308,6 +347,13 @@ impl FakeDriver {
             .and_then(VecDeque::pop_front)
         {
             return Err(err);
+        }
+        if s.needs_foreground.contains(call.method())
+            && !call.session().is_some_and(|x| s.foreground.contains(x))
+        {
+            return Err(DriverError::BackgroundUnsupported(
+                call.method().to_string(),
+            ));
         }
         Ok(!refused)
     }
@@ -585,5 +631,24 @@ impl Driver for FakeDriver {
         })
         .await
         .map(|_| ())
+    }
+
+    async fn set_foreground_allowed(
+        &self,
+        session: &str,
+        allowed: bool,
+    ) -> Result<(), DriverError> {
+        self.enter(DriverCall::SetForegroundAllowed {
+            session: session.into(),
+            allowed,
+        })
+        .await?;
+        let mut s = self.lock();
+        if allowed {
+            s.foreground.insert(session.to_string());
+        } else {
+            s.foreground.remove(session);
+        }
+        Ok(())
     }
 }

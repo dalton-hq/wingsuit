@@ -47,6 +47,7 @@ pub fn pilot_config(cfg: &Config) -> PilotConfig {
         mark_ttl_ms: cfg.bar.mark_ttl_ms,
         decide_timeout_ms: cfg.models.decide_timeout_ms,
         loop_limit: cfg.agents.loop_limit as usize,
+        max_agents: cfg.agents.max_agents as usize,
         capture_only_leased: s.capture_only_leased,
         blackout: s.blackout.clone(),
         listen_mode: match cfg.general.listen_mode {
@@ -380,6 +381,9 @@ mod tests {
         assert_eq!(p.listen_mode, PilotListenMode::Always);
         assert_eq!(p.cursor_speed_ms, 0);
         assert_eq!(p.loop_limit, 5);
+        assert_eq!(p.max_agents, 4);
+        cfg.agents.max_agents = 2;
+        assert_eq!(pilot_config(&cfg).max_agents, 2);
         assert_eq!(p.blackout, cfg.safety.blackout);
         assert_eq!(p.picker_name, "Kev");
         assert!(!p.dry_run);
