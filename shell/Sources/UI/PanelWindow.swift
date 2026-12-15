@@ -92,6 +92,7 @@ final class PanelWindow: NSPanel {
         let visible = (screen ?? NSScreen.main)?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
         setFrame(PanelPlacement.frame(size: host.fittingSize, barFrame: barFrame, visible: visible), display: true)
         makeKeyAndOrderFront(nil)  // a non-activating panel: the user's app stays frontmost
+        send(PanelActions.opened(tNs: nowNs()))
     }
 
     func update(_ panel: PanelState?, countdowns: [String: Countdown] = [:]) {

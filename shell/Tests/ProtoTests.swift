@@ -118,6 +118,12 @@ func protoTests() {
         let request = try ProtoCoding.decode(
             ShellMsg.self, from: Data(contentsOf: fixturesDir.appendingPathComponent("shell/doctor.request.json")))
         expectEqual(request, .doctorRequest)
+        let intent = try ProtoCoding.decode(
+            ShellMsg.self, from: Data(contentsOf: fixturesDir.appendingPathComponent("shell/ui.intent.json")))
+        expectEqual(intent, .uiIntent(kind: .panelOpen, tNs: 47_640_000_000))
+        let typing = jsonDict(try ProtoCoding.encode(ShellMsg.uiIntent(kind: .panelTyping, tNs: 5)))
+        expect(typing == ["type": "ui.intent", "kind": "panel_typing", "t_ns": 5] as NSDictionary,
+               "\(String(describing: typing))")
     }
 
     test("none encodes as explicit null") {
@@ -148,6 +154,7 @@ func protoTests() {
             "AgentState": enumRoundtrip(AgentState.self),
             "StepStatus": enumRoundtrip(StepStatus.self),
             "SttEngine": enumRoundtrip(SttEngine.self),
+            "UiIntentKind": enumRoundtrip(UiIntentKind.self),
         ]
         expectEqual(Set(enums.keys), Set(checks.keys))
         for (name, values) in enums.sorted(by: { $0.key < $1.key }) {
@@ -933,6 +940,8 @@ private func coreConnectionTests() {
         // Background traffic is dropped quietly.
         expectEqual(ConnectionNotice.bar(after: .transcriptPartial(utterance: 1, text: "x", tNs: 1), delivered: false, userInitiated: true), nil)
         expectEqual(ConnectionNotice.bar(after: .doctorRequest, delivered: false, userInitiated: true), nil)
+        // A warm-up hint is background traffic too: opening the panel while the core is away says nothing.
+        expectEqual(ConnectionNotice.bar(after: .uiIntent(kind: .panelOpen, tNs: 1), delivered: false, userInitiated: true), nil)
         // What the user didn't make says nothing, even a hotkey message (a hands-free timeout's toggle).
         expectEqual(ConnectionNotice.bar(after: .hotkey(action: .toggle, tNs: 1), delivered: false, userInitiated: true),
                     notice)

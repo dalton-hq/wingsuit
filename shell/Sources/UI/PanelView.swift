@@ -41,6 +41,14 @@ enum PanelActions {
 
     /// The mic button works like a tap on ⌥ Space.
     static func mic(tNs: UInt64) -> ShellMsg { .hotkey(action: .toggle, tNs: tNs) }
+
+    /// The panel opened: the user is about to ask, so the core may warm the picker up.
+    static func opened(tNs: UInt64) -> ShellMsg { .uiIntent(kind: .panelOpen, tNs: tNs) }
+
+    /// The first key into the empty field says the same. Later keys and clearing say nothing.
+    static func typing(from old: String, to new: String, tNs: UInt64) -> ShellMsg? {
+        old.isEmpty && !new.isEmpty ? .uiIntent(kind: .panelTyping, tNs: tNs) : nil
+    }
 }
 
 enum StepGlyph: Equatable {
@@ -250,6 +258,9 @@ struct InputRow: View {
                         .textFieldStyle(.plain)
                         .font(.system(size: 14.5))
                         .focused($focused)
+                        .onChange(of: text) { old, new in
+                            if let msg = PanelActions.typing(from: old, to: new, tNs: nowNs()) { send(msg) }
+                        }
                         .onSubmit {
                             if let msg = PanelActions.typed(text, tNs: nowNs()) {
                                 send(msg)

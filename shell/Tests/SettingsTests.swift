@@ -231,6 +231,15 @@ func settingsTests() {
         expectEqual(PanelActions.mic(tNs: 3), .hotkey(action: .toggle, tNs: 3))
     }
 
+    test("the panel tells the core the user is about to ask, so it can warm the picker") {
+        expectEqual(PanelActions.opened(tNs: 4), .uiIntent(kind: .panelOpen, tNs: 4))
+        // Only the first key into an empty field; later keys and clearing send nothing.
+        expectEqual(PanelActions.typing(from: "", to: "o", tNs: 6), .uiIntent(kind: .panelTyping, tNs: 6))
+        expectEqual(PanelActions.typing(from: "o", to: "op", tNs: 7), nil)
+        expectEqual(PanelActions.typing(from: "op", to: "", tNs: 8), nil)
+        expectEqual(PanelActions.typing(from: "", to: "", tNs: 9), nil)
+    }
+
     test("panel step glyphs follow step status") {
         expectEqual(StepGlyph(.done), .check)
         expectEqual(StepGlyph(.active), .spinner)
