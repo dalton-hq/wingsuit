@@ -1142,19 +1142,48 @@ fn the_table_prints_every_restore_note() {
     );
 }
 
-#[tokio::test]
-async fn eval_scripts_run_in_their_own_process_group() {
-    // Ctrl-C goes to the terminal's process group; a restore in its own group finishes.
-    let dir = tempfile::tempdir().unwrap();
-    let out = wingsuit_core::eval::sh(
-        "ps -o pgid= -p $$; ps -o pgid= -p $PPID",
-        &env_in(dir.path(), ""),
-    )
-    .await;
+/// The script's process group and the runner's, as `ps` prints them.
+fn groups(out: &wingsuit_core::eval::ShOutcome) -> (String, String) {
     assert!(out.ok, "{out:?}");
-    let groups: Vec<&str> = out.output.lines().map(str::trim).collect();
-    assert_eq!(groups.len(), 2, "{out:?}");
-    assert_ne!(groups[0], groups[1], "the script shares the runner's group");
+    let g: Vec<&str> = out.output.lines().map(str::trim).collect();
+    assert_eq!(g.len(), 2, "{out:?}");
+    (g[0].to_string(), g[1].to_string())
+}
+
+#[tokio::test]
+async fn only_restore_scripts_run_in_their_own_process_group() {
+    // Ctrl-C goes to the terminal's process group. A restore in its own group finishes; any
+    // other script stops with the runner, as `eval tasks` (no Ctrl-C handler) expects.
+    let dir = tempfile::tempdir().unwrap();
+    let env = env_in(dir.path(), "");
+    let probe = "ps -o pgid= -p $$; ps -o pgid= -p $PPID";
+    let (script, runner) = groups(&wingsuit_core::eval::sh_restore(probe, &env).await);
+    assert_ne!(script, runner, "a restore shares the runner's group");
+    let (script, runner) = groups(&wingsuit_core::eval::sh(probe, &env).await);
+    assert_eq!(script, runner, "a plain script left the runner's group");
+}
+
+#[tokio::test]
+async fn a_failed_read_before_restore_still_says_what_to_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut opts, _driver, settings) = settings_rig(dir.path());
+    // Recorded fine before the row; unreadable by the time the restore looks, so nothing is
+    // written back and only the failed reads can ask for a look at the screen.
+    let fx = settings.clone();
+    let picker = Arc::new(FakeDecider::new(move |req: &SystemOneRequest| {
+        fx.fail_read(&style());
+        fx.fail_read(&autohide());
+        pick("Dark", "click", req)
+    })) as Arc<dyn Decider>;
+    opts.router = Arc::new(Router::new(picker.clone(), picker, opts.tracer.clone()));
+    let report = commands::run(&opts, &[dark_row("settings-014", "Dark")]).await;
+    let note = report.results[0].restore.as_deref().unwrap_or_default();
+    assert!(
+        note.contains("could not read com.apple.dock autohide"),
+        "{note}"
+    );
+    assert!(settings.writes().is_empty(), "{:?}", settings.writes());
+    assert!(note.contains("check the screen: click it back"), "{note}");
 }
 
 #[tokio::test(start_paused = true)]

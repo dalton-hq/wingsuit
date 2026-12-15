@@ -44,7 +44,7 @@ use wingsuit_trace::Tracer;
 
 use super::quick::percentile;
 use super::score::{Accuracy, Confusion};
-use super::{EvalEnv, ShOutcome, load_jsonl, sh};
+use super::{EvalEnv, ShOutcome, load_jsonl, sh, sh_restore};
 
 /// Why a send-mode row (or a task that mails) was skipped.
 pub const NO_MAIL_ADDRESS: &str = "no evals.mail_test_address";
@@ -333,7 +333,7 @@ pub async fn run(opts: &CommandsOpts, rows: &[CommandRow]) -> CommandsReport {
         let how = row.restore.as_ref().map(|r| r.how.as_str());
         let mut notes = restore_settings(opts, &before, how).await;
         if let Some(shell) = row.restore.as_ref().and_then(|r| r.shell.as_deref()) {
-            let r = sh(shell, &opts.env).await;
+            let r = sh_restore(shell, &opts.env).await;
             if !r.ok {
                 notes.push(format!("restore failed: {}", r.output));
             }
@@ -419,11 +419,13 @@ async fn restore_settings(
     how: Option<&str>,
 ) -> Vec<String> {
     let mut notes = Vec::new();
-    let mut wrote = false;
+    // Whether a setting may be off on screen: written back, or unreadable now.
+    let mut check = false;
     for (key, was) in before {
         let now = match opts.settings.read(key).await {
             Ok(now) => now,
             Err(e) => {
+                check = true;
                 notes.push(format!("could not read {key} to restore it to {was}: {e}"));
                 continue;
             }
@@ -431,7 +433,7 @@ async fn restore_settings(
         if &now == was {
             continue;
         }
-        wrote = true;
+        check = true;
         let back = match opts.settings.write(key, was).await {
             Ok(()) => opts.settings.read(key).await,
             Err(e) => Err(e),
@@ -442,7 +444,7 @@ async fn restore_settings(
             Err(e) => format!("restore failed: {key} back to {was}: {e}"),
         });
     }
-    if wrote {
+    if check {
         match how.map(str::trim).filter(|h| !h.is_empty()) {
             Some(how) => notes.push(format!("check the screen: {how}")),
             None => notes.push("check the screen: the setting may show its old value".into()),
@@ -1057,9 +1059,11 @@ pub struct Defaults;
 
 impl Defaults {
     async fn run(args: &[&str]) -> Result<(bool, String, String), String> {
+        // Its own process group, like a restore script: Ctrl-C never cuts a write-back short.
         let out = tokio::process::Command::new("defaults")
             .args(args)
             .stdin(std::process::Stdio::null())
+            .process_group(0)
             .output()
             .await
             .map_err(|e| format!("defaults: {e}"))?;

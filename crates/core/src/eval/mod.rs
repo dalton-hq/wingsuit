@@ -78,17 +78,28 @@ pub struct ShOutcome {
 pub const SCRIPT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Runs `script` with `sh -c`, the eval variables exported and stdin closed. A script that
-/// cannot start or runs past [`SCRIPT_TIMEOUT`] is a failure, never an error.
+/// cannot start or runs past [`SCRIPT_TIMEOUT`] is a failure, never an error. It stays in the
+/// terminal's process group, so a Ctrl-C stops it with the runner.
 pub async fn sh(script: &str, env: &EvalEnv) -> ShOutcome {
+    run_sh(script, env, false).await
+}
+
+/// [`sh`] for a restore: in its own process group, so a Ctrl-C at the terminal never kills a
+/// restore that is already running. The runner that calls it handles Ctrl-C itself.
+pub async fn sh_restore(script: &str, env: &EvalEnv) -> ShOutcome {
+    run_sh(script, env, true).await
+}
+
+async fn run_sh(script: &str, env: &EvalEnv, own_group: bool) -> ShOutcome {
     let mut cmd = tokio::process::Command::new("sh");
     cmd.arg("-c")
         .arg(script)
         .envs(env.vars())
         .stdin(Stdio::null())
-        // Its own process group: a Ctrl-C at the terminal stops the runner, which then runs
-        // the restore, and never kills a restore that is already running.
-        .process_group(0)
         .kill_on_drop(true);
+    if own_group {
+        cmd.process_group(0);
+    }
     match tokio::time::timeout(SCRIPT_TIMEOUT, cmd.output()).await {
         Ok(Ok(out)) => {
             let mut text = String::from_utf8_lossy(&out.stdout).trim().to_string();
