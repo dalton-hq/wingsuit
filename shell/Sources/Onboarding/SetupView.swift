@@ -18,6 +18,12 @@ enum SetupActions {
         }
     }
 
+    /// The setup window's view of a settings snapshot (flattened keys). nil before the first snapshot.
+    static func settingsEvent(_ settings: [String: JSONValue]) -> SetupEvent? {
+        guard let consent = settings["privacy.cloud_consent"]?.boolValue else { return nil }
+        return .settings(cloudConsent: consent, asked: settings["privacy.cloud_consent_asked"]?.boolValue ?? false)
+    }
+
     /// After setup was completed once, a permission that is off again is named on the bar instead of
     /// reopening the window. Not asked yet (the mic before its first use) is not "off".
     static func missingNote(_ perms: PermissionSnapshot) -> BarState? {

@@ -598,7 +598,8 @@ impl Core {
         match ev {
             Inbound::Connected => {
                 self.snapshot();
-                if self.cred_present && !self.cfg.privacy.cloud_consent {
+                let privacy = &self.cfg.privacy;
+                if self.cred_present && !privacy.cloud_consent && !privacy.cloud_consent_asked {
                     self.link.send(CoreMsg::ConsentRequest {
                         text: copy::CONSENT.to_string(),
                     });
@@ -777,9 +778,13 @@ impl Core {
 
     async fn set(&mut self, key: &str, value: serde_json::Value) {
         let mut next = self.cfg.clone();
-        let applied = next
-            .set_key(key, value)
-            .and_then(|()| next.save(&self.config_path));
+        let applied = next.set_key(key, value).and_then(|()| {
+            // The General checkbox answers the consent question too.
+            if key == "privacy.cloud_consent" {
+                next.privacy.cloud_consent_asked = true;
+            }
+            next.save(&self.config_path)
+        });
         match applied {
             Ok(()) => self.apply(next).await,
             Err(e) => {
@@ -799,10 +804,14 @@ impl Core {
             }
             next.privacy.cloud_consent = true;
             next.privacy.local_only = false;
+            next.privacy.cloud_consent_asked = true;
         } else if let Err(e) = next.set_key("privacy.cloud_consent", serde_json::Value::Bool(false))
         {
             self.link.send(system_bar(&e.to_string()));
             return;
+        } else {
+            // "Stay local" is an answer: don't ask again on the next connection.
+            next.privacy.cloud_consent_asked = true;
         }
         match next.save(&self.config_path) {
             Ok(()) => self.apply(next).await,

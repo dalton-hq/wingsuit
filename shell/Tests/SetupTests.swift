@@ -226,7 +226,35 @@ func setupTests() {
         _ = reduce(&no, .consentTapped(cloud: false))
         expectEqual(row(no, .claude).dot, .green)
         expectEqual(row(no, .claude).detail, "Staying local")
-        expectEqual(row(no, .claude).button, nil)
+        // The user can change their mind from the row.
+        expectEqual(row(no, .claude).button, "Use Claude")
+        expectEqual(row(no, .claude).altButton, nil)
+    }
+
+    test("stay local is remembered across a relaunch") {
+        // A fresh process: no consent.request comes (the core remembers the decline), only the
+        // snapshot with privacy.cloud_consent_asked.
+        let snapshot = JSONValue.object([
+            "privacy": .object(["local_only": .bool(true), "cloud_consent": .bool(false),
+                                "cloud_consent_asked": .bool(true)]),
+        ])
+        let event = SetupActions.settingsEvent(flattenSettings(snapshot))
+        expectEqual(event, .settings(cloudConsent: false, asked: true))
+        var s = allGreen()
+        _ = reduce(&s, .doctor(cuaGood + [signedIn], nowNs: 2))
+        if let event { _ = reduce(&s, event) }
+        expectEqual(row(s, .claude).dot, .green)
+        expectEqual(row(s, .claude).detail, "Staying local")
+        expectEqual(row(s, .claude).button, "Use Claude")
+        expectEqual(reduce(&s, .consentTapped(cloud: true)), [.sendConsent(true)])
+        expectEqual(row(s, .claude).detail, "Using Claude for hard steps")
+
+        // Never asked: the row still asks.
+        var fresh = allGreen()
+        _ = reduce(&fresh, .doctor(cuaGood + [signedIn], nowNs: 2))
+        _ = reduce(&fresh, .settings(cloudConsent: false, asked: false))
+        expectEqual(row(fresh, .claude).dot, .amber)
+        expectEqual(SetupActions.settingsEvent([:]), nil)
     }
 
     test("consent tap sends ui.consent once per request") {
@@ -234,6 +262,9 @@ func setupTests() {
         _ = reduce(&s, .doctor(cuaGood + [signedIn], nowNs: 2))
         _ = reduce(&s, .consentRequested("Use Claude for hard steps? Details."))
         expectEqual(reduce(&s, .consentTapped(cloud: false)), [.sendConsent(false)])
+        expectEqual(reduce(&s, .consentTapped(cloud: false)), [])
+        // Use Claude after Stay local is a change of mind, sent once.
+        expectEqual(reduce(&s, .consentTapped(cloud: true)), [.sendConsent(true)])
         expectEqual(reduce(&s, .consentTapped(cloud: true)), [])
         expectEqual(reduce(&s, .consentTapped(cloud: false)), [])
         _ = reduce(&s, .consentRequested("Use Claude for hard steps? Again."))

@@ -33,6 +33,7 @@ private let coreConfigKeys = [
     "safety.blackout",
     "privacy.local_only",
     "privacy.cloud_consent",
+    "privacy.cloud_consent_asked",
     "bar.corner",
     "bar.cursor_speed_ms",
     "bar.mark_ttl_ms",
@@ -57,8 +58,11 @@ func settingsTests() {
 
     test("every control maps to a config key") {
         let keys = SettingsControl.allCases.map { settingsKey(for: $0) }
-        expectEqual(Set(keys), Set(coreConfigKeys))
-        expectEqual(keys.count, coreConfigKeys.count)  // one control per key, none twice
+        // The core's record that consent was answered has no control: the consent card, Setup and
+        // the General checkbox set it through the core.
+        expectEqual(SettingsControl.coreOnlyKeys, ["privacy.cloud_consent_asked"])
+        expectEqual(Set(keys).union(SettingsControl.coreOnlyKeys), Set(coreConfigKeys))
+        expectEqual(keys.count + SettingsControl.coreOnlyKeys.count, coreConfigKeys.count)  // none twice
         // Every control is on some page, once.
         let placed = SettingsSection.allCases.flatMap { $0.rows.flatMap(\.controls) }
         expectEqual(Set(placed), Set(SettingsControl.allCases))

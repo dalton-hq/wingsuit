@@ -309,9 +309,7 @@ final class AppController: NSObject {
             let window = SetupWindow(store: setupStore, send: { [weak self] in self?.send($0) },
                                      onConsent: { [weak self] cloud in self?.answerConsent(cloud) })
             setupWindow = window
-            if let consent = state.settings["privacy.cloud_consent"]?.boolValue {
-                window.feed(.settings(cloudConsent: consent))
-            }
+            if let event = SetupActions.settingsEvent(state.settings) { window.feed(event) }
         }
         if let text = state.consent { takeConsent(text) }
         setupWindow?.present()
@@ -348,9 +346,7 @@ final class AppController: NSObject {
         case let .doctor(checks):
             setup.feed(.doctor(checks, nowNs: nowNs()))
         case .settings:
-            if let consent = state.settings["privacy.cloud_consent"]?.boolValue {
-                setup.feed(.settings(cloudConsent: consent))
-            }
+            if let event = SetupActions.settingsEvent(state.settings) { setup.feed(event) }
         case let .consentRequest(text):
             takeConsent(text)
         default:
