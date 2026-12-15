@@ -1,0 +1,15 @@
+{
+  "type": "overlay.draw",
+  "id": 104,
+  "mark": {
+    "kind": "highlight",
+    "rect": {
+      "x": 120.0,
+      "y": 200.0,
+      "w": 700.0,
+      "h": 400.0
+    },
+    "caption": null
+  },
+  "ttl_ms": 4000
+}

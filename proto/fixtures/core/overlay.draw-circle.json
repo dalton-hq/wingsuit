@@ -1,0 +1,14 @@
+{
+  "type": "overlay.draw",
+  "id": 102,
+  "mark": {
+    "kind": "circle",
+    "rect": {
+      "x": 812.0,
+      "y": 112.0,
+      "w": 60.0,
+      "h": 24.0
+    }
+  },
+  "ttl_ms": 4000
+}

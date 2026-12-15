@@ -2,6 +2,7 @@
 
 pub mod clock;
 pub mod frame;
+pub mod messages;
 pub mod screen;
 
 use thiserror::Error;

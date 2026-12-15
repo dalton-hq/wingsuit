@@ -1,0 +1,18 @@
+{
+  "type": "bar.state",
+  "kind": "confirm",
+  "text": "Sending in 3 s",
+  "detail": "Say stop to cancel",
+  "agents": [
+    {
+      "agent": "A",
+      "state": "confirm"
+    },
+    {
+      "agent": "B",
+      "state": "working"
+    }
+  ],
+  "button": "stop",
+  "countdown_ms": 3000
+}

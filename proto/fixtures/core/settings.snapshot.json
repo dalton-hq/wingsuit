@@ -1,0 +1,13 @@
+{
+  "type": "settings.snapshot",
+  "settings": {
+    "privacy": {
+      "local_only": true,
+      "cloud_consent": false
+    },
+    "safety": {
+      "countdown_ms": 3000,
+      "capture_only_leased": true
+    }
+  }
+}

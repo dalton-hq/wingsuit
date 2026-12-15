@@ -1,0 +1,60 @@
+{
+  "type": "panel.update",
+  "you_said": "reply to Dana that I'm in and send it, then update the Q4 totals",
+  "agents": [
+    {
+      "agent": "A",
+      "app": "Mail",
+      "win": {
+        "pid": 412,
+        "window_id": 9001
+      },
+      "title": "Re: Q4 planning",
+      "state": "confirm",
+      "steps": [
+        {
+          "text": "Opened the reply to Dana",
+          "status": "done"
+        },
+        {
+          "text": "Wrote \"I'm in\"",
+          "status": "done"
+        },
+        {
+          "text": "Sending in 3 s",
+          "status": "countdown"
+        }
+      ],
+      "question": null
+    },
+    {
+      "agent": "B",
+      "app": "Numbers",
+      "win": {
+        "pid": 530,
+        "window_id": 9107
+      },
+      "title": "Q4 totals",
+      "state": "waiting",
+      "steps": [
+        {
+          "text": "Found the Q4 table",
+          "status": "done"
+        },
+        {
+          "text": "Which column should I update?",
+          "status": "question"
+        }
+      ],
+      "question": {
+        "id": 3,
+        "text": "Which column should I update?",
+        "options": [
+          "Revenue",
+          "Costs"
+        ]
+      }
+    }
+  ],
+  "footer": "Say stop to cancel · ⌥Space to talk"
+}

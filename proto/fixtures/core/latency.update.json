@@ -1,0 +1,19 @@
+{
+  "type": "latency.update",
+  "rows": [
+    {
+      "metric": "speech_to_first_action",
+      "n": 24,
+      "p50_ms": 812.5,
+      "p95_ms": 1490.0,
+      "target_ms": 1000.0
+    },
+    {
+      "metric": "capture",
+      "n": 120,
+      "p50_ms": 38.0,
+      "p95_ms": 71.5,
+      "target_ms": null
+    }
+  ]
+}

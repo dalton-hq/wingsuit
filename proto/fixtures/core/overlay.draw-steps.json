@@ -1,0 +1,25 @@
+{
+  "type": "overlay.draw",
+  "id": 105,
+  "mark": {
+    "kind": "steps",
+    "steps": [
+      {
+        "n": 1,
+        "label": "Open the reply",
+        "rect": {
+          "x": 120.0,
+          "y": 200.0,
+          "w": 700.0,
+          "h": 400.0
+        }
+      },
+      {
+        "n": 2,
+        "label": "Press Send",
+        "rect": null
+      }
+    ]
+  },
+  "ttl_ms": null
+}
