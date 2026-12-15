@@ -1,0 +1,222 @@
+//! The short, ranked, numbered list of things a decision model can pick from.
+
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+
+use strsim::jaro_winkler;
+use wingsuit_proto::screen::{ActionKind, Element, Rect, WindowRef, WindowSnapshot};
+
+use crate::roles::{ACTIONABLE_ROLES, short_role};
+use crate::text::words;
+
+const MAX_LABEL_CHARS: usize = 60;
+const MAX_VALUE_CHARS: usize = 40;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Candidate {
+    /// 1-based number the model and the user refer to.
+    pub n: u32,
+    /// `Element::idx` in the snapshot this came from.
+    pub element_idx: u32,
+    pub score: f32,
+    pub line: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CandidateList {
+    pub win: WindowRef,
+    pub items: Vec<Candidate>,
+}
+
+impl CandidateList {
+    /// Newline-joined lines, cut only at whole lines so the result is at most
+    /// `max_chars` characters.
+    pub fn render(&self, max_chars: usize) -> String {
+        let mut out = String::new();
+        let mut used = 0usize;
+        for (i, c) in self.items.iter().enumerate() {
+            let len = c.line.chars().count() + usize::from(i > 0);
+            if used + len > max_chars {
+                break;
+            }
+            if i > 0 {
+                out.push('\n');
+            }
+            out.push_str(&c.line);
+            used += len;
+        }
+        out
+    }
+
+    pub fn by_n(&self, n: u32) -> Option<&Candidate> {
+        self.items.iter().find(|c| c.n == n)
+    }
+
+    /// `"7"` → the line for candidate 7.
+    pub fn options(&self) -> BTreeMap<String, String> {
+        self.items
+            .iter()
+            .map(|c| (c.n.to_string(), c.line.clone()))
+            .collect()
+    }
+}
+
+/// Enabled, has area, and has a role worth offering.
+pub fn actionable(el: &Element) -> bool {
+    el.enabled && el.frame.area() > 0.0 && ACTIONABLE_ROLES.contains(&el.role.as_str())
+}
+
+/// How well one on-screen token matches the spoken words (best over words).
+fn token_match(t: &str, said: &[String]) -> f32 {
+    said.iter()
+        .map(|w| {
+            if t == w {
+                1.0
+            } else if t.chars().count() >= 3
+                && w.chars().count() >= 3
+                && (t.starts_with(w.as_str()) || w.starts_with(t))
+            {
+                0.8
+            } else if jaro_winkler(t, w) >= 0.9 {
+                0.6
+            } else {
+                0.0
+            }
+        })
+        .fold(0.0, f32::max)
+}
+
+fn text_score_tokens(tokens: &[String], said: &[String]) -> f32 {
+    let m: Vec<f32> = tokens.iter().map(|t| token_match(t, said)).collect();
+    let best = m.iter().copied().fold(0.0, f32::max);
+    let hits = m.iter().filter(|x| **x > 0.0).count();
+    best + 0.25 * hits as f32 / tokens.len().max(1) as f32
+}
+
+fn element_tokens(el: &Element) -> Vec<String> {
+    let mut t = words(&el.label);
+    if let Some(v) = &el.value {
+        t.extend(words(v));
+    }
+    t
+}
+
+fn text_score(el: &Element, said: &[String]) -> f32 {
+    text_score_tokens(&element_tokens(el), said)
+}
+
+fn prior(el: &Element, hint: Option<ActionKind>) -> f32 {
+    match (hint, el.role.as_str()) {
+        (Some(ActionKind::Type), "AXTextField" | "AXTextArea") => 0.3,
+        (Some(ActionKind::Click), "AXButton" | "AXMenuItem" | "AXLink") => 0.2,
+        (Some(ActionKind::Scroll), "AXScrollArea") => 0.3,
+        _ => 0.0,
+    }
+}
+
+/// Text match + action prior (+0.05 when focused).
+pub fn score(el: &Element, said: &[String], hint: Option<ActionKind>) -> f32 {
+    text_score(el, said) + prior(el, hint) + if el.focused { 0.05 } else { 0.0 }
+}
+
+fn reading_order(a: &Rect, b: &Rect) -> Ordering {
+    a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x))
+}
+
+/// Elements the picker may choose. A scroll area is only offered when the
+/// hint says the user wants to scroll.
+fn eligible(el: &Element, hint: Option<ActionKind>) -> bool {
+    actionable(el)
+        || (hint == Some(ActionKind::Scroll)
+            && el.role == "AXScrollArea"
+            && el.enabled
+            && el.frame.area() > 0.0)
+}
+
+pub fn build(
+    snap: &WindowSnapshot,
+    transcript: &str,
+    hint: Option<ActionKind>,
+    max: usize,
+) -> CandidateList {
+    let said = words(transcript);
+    let mut scored: Vec<(&Element, f32, f32)> = snap
+        .elements
+        .iter()
+        .filter(|e| eligible(e, hint) && e.frame.intersects(&snap.info.frame))
+        .map(|e| (e, score(e, &said, hint), text_score(e, &said)))
+        .collect();
+    let any_text = scored.iter().any(|(_, _, t)| *t > 0.0);
+    scored.sort_by(|a, b| {
+        let by_score = if any_text {
+            b.1.total_cmp(&a.1)
+        } else {
+            Ordering::Equal
+        };
+        by_score.then_with(|| reading_order(&a.0.frame, &b.0.frame))
+    });
+    let items = scored
+        .into_iter()
+        .take(max)
+        .enumerate()
+        .map(|(i, (e, s, _))| {
+            let n = i as u32 + 1;
+            Candidate {
+                n,
+                element_idx: e.idx,
+                score: s,
+                line: line(n, e),
+            }
+        })
+        .collect();
+    CandidateList {
+        win: snap.info.win,
+        items,
+    }
+}
+
+/// Collapse whitespace runs, then cut to `max` chars, ending in `…` when cut.
+fn clip(s: &str, max: usize) -> String {
+    let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max {
+        flat
+    } else {
+        let mut cut: String = flat.chars().take(max - 1).collect();
+        cut.push('…');
+        cut
+    }
+}
+
+/// `{n}. {role} "{label}"`, then ` = "{value}"` and ` · focused` when they apply.
+pub fn line(n: u32, el: &Element) -> String {
+    let mut s = format!(
+        "{n}. {} \"{}\"",
+        short_role(&el.role),
+        clip(&el.label, MAX_LABEL_CHARS)
+    );
+    if let Some(v) = el.value.as_deref().filter(|v| !v.trim().is_empty()) {
+        s.push_str(&format!(" = \"{}\"", clip(v, MAX_VALUE_CHARS)));
+    }
+    if el.focused {
+        s.push_str(" · focused");
+    }
+    s
+}
+
+/// Numbered app names for "open X", ranked like on-screen elements; ties keep
+/// the input order.
+pub fn app_candidates(apps: &[String], transcript: &str, max: usize) -> Vec<(u32, String)> {
+    let said = words(transcript);
+    let mut scored: Vec<(usize, f32)> = apps
+        .iter()
+        .enumerate()
+        .map(|(i, a)| (i, text_score_tokens(&words(a), &said)))
+        .collect();
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    scored
+        .into_iter()
+        .take(max)
+        .enumerate()
+        .map(|(i, (idx, _))| (i as u32 + 1, apps[idx].clone()))
+        .collect()
+}
