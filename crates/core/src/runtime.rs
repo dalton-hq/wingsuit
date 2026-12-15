@@ -26,7 +26,7 @@ use wingsuit_decide::{
     DecideError, Decider, HttpDecider, Router, SystemOneRequest, SystemOneResponse,
 };
 use wingsuit_ears::models::{silero_path, smart_turn_path};
-use wingsuit_ears::{EarEvent, Ears, SileroVad, SmartTurn, TurnConfig, TurnModel, Vad};
+use wingsuit_ears::{EarEvent, Ears, SileroVad, SmartTurn, SttEvent, TurnConfig, TurnModel, Vad};
 use wingsuit_hands::Driver;
 use wingsuit_hands::cua::{CuaMcpDriver, find_binary};
 use wingsuit_hands::fake::FakeDriver;
@@ -56,6 +56,8 @@ use crate::config::{Config, ConfigError, is_loopback_url};
 use crate::convert::{self, cloud_allowed, llm_config, pilot_config};
 use crate::link::{Inbound, ShellLink};
 use crate::{doctor, paths, server};
+
+mod stt;
 
 /// The bar when Silero or Smart Turn can't be loaded.
 pub const SPEECH_MODELS_MISSING: &str = "Speech models are missing. Run wingsuit models fetch.";
@@ -363,7 +365,7 @@ impl Runtime {
             }
             None => (None, None, None),
         };
-        let core = Core {
+        let mut core = Core {
             cfg,
             config_path: home.join("config.toml"),
             link: link.clone(),
@@ -387,7 +389,9 @@ impl Runtime {
             doctor: Arc::new(Mutex::new(DoctorRuns::default())),
             doctor_task: None,
             headless: opts.headless,
+            stt: stt::SttState::default(),
         };
+        core.choose_stt();
         let core = tokio::spawn(core.run(inbound, push_rx, heard));
 
         Ok(Runtime {
@@ -691,6 +695,15 @@ enum ToEars {
     Audio(AudioChunk),
     /// Answered once every chunk sent before it was heard.
     Settle(oneshot::Sender<()>),
+    /// Start Voxtral beside the ears (see `stt`).
+    SttStart {
+        generation: u64,
+        first_utterance: u64,
+    },
+    /// Stop Voxtral.
+    SttStop,
+    /// Close Voxtral's utterance (push-to-talk released).
+    SttEnd,
 }
 
 /// From the ears thread, in the order it heard them.
@@ -702,6 +715,12 @@ enum Heard {
     },
     /// The loop answers it once it has handled every event before it.
     Settled(oneshot::Sender<()>),
+    /// What Voxtral heard.
+    Stt(Vec<SttEvent>),
+    /// Voxtral is running.
+    SttStarted { generation: u64 },
+    /// Voxtral would not start, or stopped working.
+    SttFailed { generation: u64, reason: String },
 }
 
 /// The ears on their own thread: VAD on every chunk and Smart Turn at every pause (15–60 ms)
@@ -727,26 +746,52 @@ impl EarsThread {
             .name("wingsuit-ears".into())
             .spawn(move || {
                 let _done = done_tx;
-                while let Ok(msg) = rx.recv() {
+                // Voxtral, when it runs: it hears each chunk before the ears do, and a turn end
+                // waits on this thread for Voxtral's final (see `stt`).
+                let mut stt = stt::EarsStt::default();
+                while let Ok(msg) = stt.recv(&rx) {
                     // The loop is gone: drop the backlog rather than hear it after shutdown.
                     if heard_tx.is_closed() {
                         break;
                     }
                     let heard = match msg {
-                        ToEars::Audio(chunk) => {
+                        Some(ToEars::Audio(chunk)) => {
                             ears.set_busy(status.borrow().busy);
+                            stt.audio(&chunk);
                             let events = ears.push(&chunk);
-                            if events.is_empty() {
-                                continue;
-                            }
-                            Heard::Events {
+                            stt.heard(&events);
+                            (!events.is_empty()).then(|| Heard::Events {
                                 events,
                                 utterance: ears.utterance(),
-                            }
+                            })
                         }
-                        ToEars::Settle(done) => Heard::Settled(done),
+                        Some(ToEars::Settle(done)) => Some(Heard::Settled(done)),
+                        Some(ToEars::SttStart {
+                            generation,
+                            first_utterance,
+                        }) => {
+                            stt.start(generation, first_utterance);
+                            None
+                        }
+                        Some(ToEars::SttStop) => {
+                            stt.stop();
+                            None
+                        }
+                        Some(ToEars::SttEnd) => {
+                            stt.end();
+                            None
+                        }
+                        None => None,
                     };
-                    if heard_tx.blocking_send(heard).is_err() {
+                    if let Some(heard) = heard {
+                        stt.pass(heard);
+                    }
+                    stt.poll();
+                    if stt
+                        .take()
+                        .into_iter()
+                        .any(|h| heard_tx.blocking_send(h).is_err())
+                    {
                         break;
                     }
                 }
@@ -816,6 +861,8 @@ struct Core {
     doctor_task: Option<AbortOnDrop>,
     /// See [`RunOpts::headless`]; kept across settings changes.
     headless: bool,
+    /// Which engine transcribes (see `stt`).
+    stt: stt::SttState,
 }
 
 /// The doctor's runs for `doctor.request`: one at a time, off the loop.
@@ -913,6 +960,7 @@ impl Core {
             tracing::warn!("the ears stopped; final transcripts end turns from now on");
             self.tracer
                 .mark_at("ears.lost", now_ns(), None, None, serde_json::Value::Null);
+            self.stt_lost_ears();
         }
     }
 
@@ -946,6 +994,7 @@ impl Core {
                 // Before anything else, so an agent's task that follows sees the shell.
                 self.tell_pilot(PilotEvent::Shell { attached: true }).await;
                 self.snapshot();
+                self.announce_stt();
                 let privacy = &self.cfg.privacy;
                 if self.cred_present && !privacy.cloud_consent && !privacy.cloud_consent_asked {
                     self.link.send(CoreMsg::ConsentRequest {
@@ -1050,6 +1099,11 @@ impl Core {
                 let _ = done.send(());
                 return;
             }
+            Heard::Stt(events) => return self.stt_events(events).await,
+            Heard::SttStarted { generation } => return self.stt_started(generation),
+            Heard::SttFailed { generation, reason } => {
+                return self.stt_failed(generation, &reason);
+            }
         };
         for ev in events {
             match ev {
@@ -1058,10 +1112,13 @@ impl Core {
                 }
                 EarEvent::TurnEnd { t_ns, forced, .. } => {
                     self.tell_pilot(PilotEvent::TurnEnd { t_ns, forced }).await;
-                    self.link.send(CoreMsg::SttFinalize {
-                        utterance: self.shell_utterance.unwrap_or(ears_utterance),
-                        through_ns: t_ns,
-                    });
+                    // Voxtral's utterance was closed on the ears thread already.
+                    if !self.stt.voxtral() {
+                        self.link.send(CoreMsg::SttFinalize {
+                            utterance: self.shell_utterance.unwrap_or(ears_utterance),
+                            through_ns: t_ns,
+                        });
+                    }
                 }
                 EarEvent::BargeIn { t_ns } => {
                     self.tell_pilot(PilotEvent::BargeIn { t_ns }).await;
@@ -1084,53 +1141,37 @@ impl Core {
     async fn msg(&mut self, msg: ShellMsg) {
         let ev = match msg {
             ShellMsg::TranscriptPartial {
-                utterance,
+                utterance: shell,
                 text,
                 t_ns,
             } => {
-                self.shell_utterance = Some(utterance);
-                if self.seen.insert(utterance) {
-                    if self.seen.len() > SEEN_UTTERANCES {
-                        self.seen.pop_first();
-                    }
-                    self.mark(names::STT_FIRST_PARTIAL, t_ns, utterance);
-                }
-                self.mark(names::STT_PARTIAL, t_ns, utterance);
-                PilotEvent::Partial {
-                    utterance,
-                    text,
-                    t_ns,
-                }
+                // `None`: Voxtral transcribes, and the shell's words are not what counts.
+                let Some(utterance) = self.shell_transcript(shell) else {
+                    return;
+                };
+                self.shell_utterance = Some(shell);
+                return self.transcript_partial(utterance, text, t_ns).await;
             }
             ShellMsg::TranscriptFinal {
-                utterance,
+                utterance: shell,
                 text,
                 t_ns,
             } => {
-                self.shell_utterance = Some(utterance);
-                self.mark(names::STT_FINAL, t_ns, utterance);
-                self.tell_pilot(PilotEvent::Final {
-                    utterance,
-                    text,
-                    t_ns,
-                })
-                .await;
-                if self.ears.is_none() {
-                    // No ears: the final transcript is the turn end.
-                    self.tell_pilot(PilotEvent::TurnEnd {
-                        t_ns,
-                        forced: false,
-                    })
-                    .await;
-                }
-                return;
+                let Some(utterance) = self.shell_transcript(shell) else {
+                    return;
+                };
+                self.shell_utterance = Some(shell);
+                return self.transcript_final(utterance, text, t_ns).await;
             }
             ShellMsg::UserTyped { text, t_ns } => PilotEvent::Typed {
                 text,
                 t_ns,
                 task: None,
             },
-            ShellMsg::Hotkey { action, t_ns } => PilotEvent::Hotkey { action, t_ns },
+            ShellMsg::Hotkey { action, t_ns } => {
+                self.stt_hotkey(action);
+                PilotEvent::Hotkey { action, t_ns }
+            }
             ShellMsg::UserActivity {
                 win,
                 kind,
@@ -1169,6 +1210,42 @@ impl Core {
             ShellMsg::DoctorRequest {} => return self.doctor(),
         };
         self.tell_pilot(ev).await;
+    }
+
+    /// A partial transcript, from the shell or Voxtral.
+    async fn transcript_partial(&mut self, utterance: u64, text: String, t_ns: u64) {
+        if self.seen.insert(utterance) {
+            if self.seen.len() > SEEN_UTTERANCES {
+                self.seen.pop_first();
+            }
+            self.mark(names::STT_FIRST_PARTIAL, t_ns, utterance);
+        }
+        self.mark(names::STT_PARTIAL, t_ns, utterance);
+        self.tell_pilot(PilotEvent::Partial {
+            utterance,
+            text,
+            t_ns,
+        })
+        .await;
+    }
+
+    /// A final transcript, from the shell or Voxtral.
+    async fn transcript_final(&mut self, utterance: u64, text: String, t_ns: u64) {
+        self.mark(names::STT_FINAL, t_ns, utterance);
+        self.tell_pilot(PilotEvent::Final {
+            utterance,
+            text,
+            t_ns,
+        })
+        .await;
+        if self.ears.is_none() {
+            // No ears: the final transcript is the turn end.
+            self.tell_pilot(PilotEvent::TurnEnd {
+                t_ns,
+                forced: false,
+            })
+            .await;
+        }
     }
 
     /// Answers `doctor.request` with a `doctor.report`, off this loop: the checks can take
@@ -1294,6 +1371,9 @@ impl Core {
                     }
                 }
             }
+        }
+        if prev.models.stt != self.cfg.models.stt {
+            self.choose_stt();
         }
         let pilot_cfg = Arc::new(PilotConfig {
             headless: self.headless,
