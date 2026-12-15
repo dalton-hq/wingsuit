@@ -49,6 +49,39 @@ where
     (!token.is_empty()).then(|| Credential::Bearer(token.to_string()))
 }
 
+/// Whether credentials look present, **offline**: an `ANTHROPIC_API_KEY` or
+/// `ANTHROPIC_AUTH_TOKEN` in the environment, or an `ant auth login` profile folder
+/// (`$XDG_CONFIG_HOME/anthropic`, else `~/.config/anthropic`). It never runs `ant`, which can
+/// refresh a token over the network, so it is safe before the user consents to the cloud.
+/// A false "yes" only means the consent question is asked; consenting then runs [`resolve`].
+pub fn present_offline() -> bool {
+    present_with(
+        |k| std::env::var(k).ok(),
+        |p| std::fs::read_dir(p).is_ok_and(|mut d| d.next().is_some()),
+    )
+}
+
+/// [`present_offline`] with the environment and the profile-folder check passed in.
+pub fn present_with<E, D>(env: E, has_profile_dir: D) -> bool
+where
+    E: Fn(&str) -> Option<String>,
+    D: Fn(&std::path::Path) -> bool,
+{
+    let set = |k: &str| env(k).is_some_and(|v| !v.trim().is_empty());
+    if set("ANTHROPIC_API_KEY") || set("ANTHROPIC_AUTH_TOKEN") {
+        return true;
+    }
+    let base = env("XDG_CONFIG_HOME")
+        .filter(|v| !v.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            env("HOME")
+                .filter(|v| !v.trim().is_empty())
+                .map(|h| std::path::PathBuf::from(h).join(".config"))
+        });
+    base.is_some_and(|b| has_profile_dir(&b.join("anthropic")))
+}
+
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn run_command(program: &str, args: &[&str]) -> Option<String> {
@@ -73,5 +106,44 @@ fn run_command(program: &str, args: &[&str]) -> Option<String> {
             let _ = child.wait();
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+
+    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let m: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |k| m.get(k).cloned()
+    }
+
+    #[test]
+    fn present_with_an_env_key_or_token() {
+        assert!(present_with(env(&[("ANTHROPIC_API_KEY", "sk")]), |_| false));
+        assert!(present_with(env(&[("ANTHROPIC_AUTH_TOKEN", "t")]), |_| {
+            false
+        }));
+        assert!(!present_with(env(&[("ANTHROPIC_API_KEY", "  ")]), |_| {
+            false
+        }));
+    }
+
+    #[test]
+    fn present_with_an_ant_profile_dir_and_never_runs_ant() {
+        let want = PathBuf::from("/h/.config/anthropic");
+        assert!(present_with(env(&[("HOME", "/h")]), |p: &Path| p == want));
+        let xdg = PathBuf::from("/x/anthropic");
+        assert!(present_with(
+            env(&[("HOME", "/h"), ("XDG_CONFIG_HOME", "/x")]),
+            |p: &Path| p == xdg
+        ));
+        assert!(!present_with(env(&[("HOME", "/h")]), |_| false));
+        assert!(!present_with(env(&[]), |_| true), "no HOME, no profile dir");
     }
 }

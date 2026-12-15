@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -96,6 +96,8 @@ pub enum CredentialChoice {
     Resolve,
     /// Only these environment variables, and never `ant` (tests).
     Env(HashMap<String, String>),
+    /// Like `Env`, and counts the full lookups ([`CredentialChoice::resolve`]) (tests).
+    Counting(HashMap<String, String>, Arc<AtomicUsize>),
 }
 
 impl CredentialChoice {
@@ -109,6 +111,31 @@ impl CredentialChoice {
             CredentialChoice::Env(vars) => {
                 credentials::resolve_with(|k| vars.get(k).cloned(), |_, _| None)
             }
+            CredentialChoice::Counting(vars, n) => {
+                n.fetch_add(1, Ordering::SeqCst);
+                credentials::resolve_with(|k| vars.get(k).cloned(), |_, _| None)
+            }
+        }
+    }
+
+    /// Whether credentials look present, offline: never runs `ant` and never touches the
+    /// network, so it is what to ask before the user consents to the cloud.
+    pub fn present(&self) -> bool {
+        match self {
+            CredentialChoice::Resolve => credentials::present_offline(),
+            CredentialChoice::Env(vars) | CredentialChoice::Counting(vars, _) => {
+                credentials::present_with(|k| vars.get(k).cloned(), |_| false)
+            }
+        }
+    }
+
+    /// The full lookup only when the cloud is allowed; otherwise nothing, so nothing can
+    /// leave loopback before consent.
+    pub async fn resolve_if_allowed(&self, cfg: &Config) -> Option<Credential> {
+        if cloud_allowed(cfg) {
+            self.resolve().await
+        } else {
+            None
         }
     }
 }
@@ -172,7 +199,9 @@ impl Runtime {
             TraceChoice::Memory(sink) => Tracer::new(run_id(), sink),
         };
 
-        let cred = opts.credentials.resolve().await;
+        // Before consent, only an offline look: `ant` can refresh a token over the network.
+        let cred = opts.credentials.resolve_if_allowed(&cfg).await;
+        let cred_present = cred.is_some() || opts.credentials.present();
         let gate = Arc::new(AtomicBool::new(cloud_allowed(&cfg)));
         let llm = match opts.llm {
             Some(llm) => llm,
@@ -259,6 +288,7 @@ impl Runtime {
             missing_shown: false,
             credentials: opts.credentials,
             cred,
+            cred_present,
             gate,
             llm: llm.clone(),
             swaps,
@@ -467,7 +497,10 @@ struct Core {
     /// The missing-models bar was shown for audio already.
     missing_shown: bool,
     credentials: CredentialChoice,
+    /// Resolved only once the cloud is allowed (see [`CredentialChoice::resolve_if_allowed`]).
     cred: Option<Credential>,
+    /// Credentials look present (found offline): ask for consent on connect.
+    cred_present: bool,
     /// Open while the cloud is allowed.
     gate: Arc<AtomicBool>,
     llm: Arc<RwLock<Arc<LlmRouter>>>,
@@ -529,7 +562,7 @@ impl Core {
         match ev {
             Inbound::Connected => {
                 self.snapshot();
-                if self.cred.is_some() && !self.cfg.privacy.cloud_consent {
+                if self.cred_present && !self.cfg.privacy.cloud_consent {
                     self.link.send(CoreMsg::ConsentRequest {
                         text: copy::CONSENT.to_string(),
                     });
@@ -713,6 +746,12 @@ impl Core {
         let cfg = &self.cfg;
         // Close first, so nothing reaches the cloud while the rest is rebuilt.
         self.gate.store(cloud_allowed(cfg), Ordering::SeqCst);
+        // The cloud just became allowed without a consent message (a settings change): look the
+        // credentials up now, never earlier.
+        if cloud_allowed(cfg) && self.cred.is_none() {
+            self.cred = self.credentials.resolve().await;
+        }
+        let cfg = &self.cfg;
         if prev.models != cfg.models || prev.privacy != cfg.privacy {
             match build_llm(cfg, self.cred.clone(), &self.gate) {
                 Ok(llm) => *self.llm.write().unwrap_or_else(|e| e.into_inner()) = llm,

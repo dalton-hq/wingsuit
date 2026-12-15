@@ -5,6 +5,8 @@
 //! Credentials come from an empty environment, so `ant` is never run.
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use wingsuit_core::config::Config;
 use wingsuit_core::doctor::{self, DoctorReport};
@@ -31,7 +33,14 @@ async fn doctor_reports_missing_sidecars() {
     cfg.models.quick_endpoint = "http://127.0.0.1:1/v1/systemone".into();
     cfg.models.ollama_url = "http://127.0.0.1:1".into();
 
-    let report = doctor::run_with(&cfg, &CredentialChoice::Env(HashMap::new())).await;
+    let lookups = Arc::new(AtomicUsize::new(0));
+    let report = doctor::run_with(
+        &cfg,
+        &CredentialChoice::Counting(HashMap::new(), lookups.clone()),
+    )
+    .await;
+    // No cloud consent, so the doctor only looks for credentials offline (never `ant`).
+    assert_eq!(lookups.load(Ordering::SeqCst), 0);
 
     let names: Vec<&str> = report.checks.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(

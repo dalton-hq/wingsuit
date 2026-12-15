@@ -141,7 +141,11 @@ pub async fn run_with(cfg: &Config, creds: &CredentialChoice) -> DoctorReport {
     checks.push(ollama_check(cfg).await);
     checks.push(onnx_check());
     checks.push(speech_models_check());
-    checks.push(anthropic_check(cfg, creds.resolve().await));
+    checks.push(anthropic_check(
+        cfg,
+        creds.resolve_if_allowed(cfg).await,
+        creds.present(),
+    ));
     checks.push(app_check());
     DoctorReport { checks }
 }
@@ -502,7 +506,9 @@ fn speech_models_check() -> Check {
 }
 
 /// Optional: without credentials every LLM step runs locally.
-fn anthropic_check(cfg: &Config, cred: Option<Credential>) -> Check {
+/// `cred` is the full lookup, done only when the cloud is allowed; `present` is the offline look
+/// (never `ant`, never the network), which is all the doctor does before consent.
+fn anthropic_check(cfg: &Config, cred: Option<Credential>, present: bool) -> Check {
     let consent = if cfg.privacy.cloud_consent && !cfg.privacy.local_only {
         "cloud consent given"
     } else {
@@ -516,6 +522,10 @@ fn anthropic_check(cfg: &Config, cred: Option<Credential>) -> Check {
         Some(Credential::Bearer(_)) => {
             Check::pass("anthropic", format!("signed in with ant; {consent}"))
         }
+        None if present && !(cfg.privacy.cloud_consent && !cfg.privacy.local_only) => Check::pass(
+            "anthropic",
+            format!("credentials found (not checked, so nothing leaves this Mac); {consent}"),
+        ),
         None => Check::warn(
             "anthropic",
             "no credentials; every LLM step runs locally",

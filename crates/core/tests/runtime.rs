@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use wingsuit_core::config::Config;
@@ -503,6 +504,50 @@ async fn consent_requested_when_credentials_and_no_consent() {
     assert_eq!(settings["privacy"]["local_only"], false);
     let saved = Config::load_or(&env.config_path(), Config::default()).unwrap();
     assert!(saved.privacy.cloud_consent && !saved.privacy.local_only);
+    rt.shutdown().await;
+}
+
+/// Before consent, credentials are only looked for offline (env vars, the `ant` profile
+/// folder): `ant auth print-credentials` can refresh a token over the network, and nothing may
+/// leave loopback before the user consents. The full lookup runs on consent.
+#[tokio::test]
+async fn no_credential_lookup_before_consent() {
+    let env = env().await;
+    let mut r = rig(Some(env.socket()), EarsChoice::Off);
+    let lookups = Arc::new(AtomicUsize::new(0));
+    r.opts.credentials = CredentialChoice::Counting(
+        HashMap::from([(
+            "ANTHROPIC_API_KEY".to_string(),
+            "sk-test-not-real".to_string(),
+        )]),
+        lookups.clone(),
+    );
+    let rt = Runtime::start(Config::default(), r.opts).await.unwrap();
+    let mut shell = connect(&env).await;
+    shell.recv_until(is_settings, T).await.unwrap();
+    assert!(
+        shell
+            .recv_until(|m| matches!(m, CoreMsg::ConsentRequest { .. }), T)
+            .await
+            .is_some(),
+        "credentials found offline still ask for consent"
+    );
+    assert_eq!(
+        lookups.load(Ordering::SeqCst),
+        0,
+        "no full lookup before consent"
+    );
+
+    shell
+        .send(ShellMsg::UiConsent { cloud: true })
+        .await
+        .unwrap();
+    shell.recv_until(is_settings, T).await.unwrap();
+    assert_eq!(
+        lookups.load(Ordering::SeqCst),
+        1,
+        "consent does the full lookup"
+    );
     rt.shutdown().await;
 }
 
