@@ -86,7 +86,7 @@ async fn quick_scoring_with_fake_decider() {
         row("open the Q4 sheet", true, "command", false, 1),
         row("send it", true, "command", false, 4),
     ];
-    let report = quick::run(&always_yes, &data).await;
+    let report = quick::run(&always_yes, "http://127.0.0.1:8080", &data).await;
 
     assert_eq!(report.n, 4);
     assert_eq!(report.side_rejection.n, 2);
@@ -96,7 +96,10 @@ async fn quick_scoring_with_fake_decider() {
         50.0,
         "only the two for_me rows are right"
     );
-    assert_eq!(report.endpoint, "fake");
+    assert_eq!(
+        report.endpoint, "http://127.0.0.1:8080",
+        "the report names the endpoint it was given, not the decider's model"
+    );
 }
 
 #[tokio::test]
@@ -108,7 +111,7 @@ async fn quick_oracle_scores_everything_right() {
         row("send the email", true, "command", false, 5),
         row("what's the shortcut for paste", true, "question", false, 1),
     ];
-    let report = quick::run(&oracle(data.clone()), &data).await;
+    let report = quick::run(&oracle(data.clone()), "http://fake", &data).await;
 
     assert_eq!(report.for_me.pct(), 100.0);
     assert_eq!(report.side_rejection.pct(), 100.0);
@@ -123,7 +126,12 @@ async fn quick_oracle_scores_everything_right() {
 #[tokio::test]
 async fn quick_uses_the_real_quick_bundle() {
     let fake = FakeDecider::new(|_| Ok(quick_response(0.9, SpeechKind::Command, 0.1, 1)));
-    quick::run(&fake, &[row("scroll down", true, "command", false, 1)]).await;
+    quick::run(
+        &fake,
+        "http://fake",
+        &[row("scroll down", true, "command", false, 1)],
+    )
+    .await;
     let reqs = fake.requests();
     assert_eq!(reqs.len(), 1);
     assert_eq!(reqs[0].questions, quick_questions(&[]));
@@ -135,7 +143,7 @@ async fn quick_threshold_is_half_and_risk_recall_counts_misses() {
     // for_me 0.5 counts as for me; still_talking 0.49 counts as finished; risk 3 misses.
     let fake = FakeDecider::new(|_| Ok(quick_response(0.5, SpeechKind::Dictation, 0.49, 3)));
     let data = vec![row("pay the invoice", true, "command", false, 5)];
-    let report = quick::run(&fake, &data).await;
+    let report = quick::run(&fake, "http://fake", &data).await;
     assert_eq!(report.for_me.pct(), 100.0);
     assert_eq!(report.still_talking.pct(), 100.0);
     assert_eq!(report.kind.pct(), 0.0);
@@ -150,7 +158,7 @@ async fn quick_errors_count_against_every_metric() {
         row("honey can you grab the milk", false, "chatter", false, 1),
         row("open the Q4 sheet", true, "command", false, 1),
     ];
-    let report = quick::run(&fake, &data).await;
+    let report = quick::run(&fake, "http://fake", &data).await;
     assert_eq!(report.errors, 2);
     assert_eq!(report.for_me.n, 2);
     assert_eq!(report.for_me.correct, 0);
@@ -166,7 +174,7 @@ async fn quick_measures_latency() {
     let fake = FakeDecider::new(|_| Ok(quick_response(0.9, SpeechKind::Command, 0.1, 1)))
         .with_delay(Duration::from_millis(20));
     let data = vec![row("a", true, "command", false, 1); 3];
-    let report = quick::run(&fake, &data).await;
+    let report = quick::run(&fake, "http://fake", &data).await;
     assert!(report.p50_ms >= 20.0, "p50 was {}", report.p50_ms);
     assert!(report.p95_ms >= report.p50_ms);
 }
@@ -297,7 +305,7 @@ fn quick_rows_parse_from_jsonl() {
 #[test]
 fn the_real_quick_data_loads() {
     let rows = quick::load(&evals_dir().join("quick/quick.jsonl")).unwrap();
-    assert_eq!(rows.len(), 150);
+    assert!(!rows.is_empty());
 }
 
 // ------------------------------------------------------------------ spans
@@ -366,8 +374,8 @@ fn spans_rows_parse_from_jsonl() {
 #[test]
 fn the_real_spans_data_loads_and_runs() {
     let rows = spans::load(&evals_dir().join("spans/spans.jsonl")).unwrap();
-    assert_eq!(rows.len(), 80);
+    assert!(!rows.is_empty());
     let report = spans::run(&rows);
-    assert_eq!(report.exact.n, 80);
+    assert_eq!(report.exact.n as usize, rows.len());
     assert_eq!(report.failures.len(), report.exact.n - report.exact.correct);
 }

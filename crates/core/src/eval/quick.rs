@@ -23,8 +23,11 @@ use wingsuit_proto::clock::now_ns;
 
 /// Probability at or above which a yes/no answer counts as yes.
 pub const YES_AT: f32 = 0.5;
-/// Risk level at or above which a request counts as risky.
-pub const RISKY_AT: u8 = 4;
+/// Risk level at or above which a request counts as risky: the pilot's own cutoff, so the
+/// eval measures what production confirms on.
+pub fn risky_at() -> u8 {
+    wingsuit_pilot::commit::Thresholds::default().risky_score
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct QuickRow {
@@ -79,7 +82,9 @@ pub fn percentile(ms: &[f64], p: f64) -> f64 {
 }
 
 /// Asks `decider` the quick bundle about every row, in order, and scores the answers.
-pub async fn run(decider: &dyn Decider, data: &[QuickRow]) -> QuickReport {
+/// `endpoint` labels the report (the URL that goes into `models.quick_endpoint`); the
+/// decider's own `name()` is a model name, so two endpoints serving one model would collide.
+pub async fn run(decider: &dyn Decider, endpoint: &str, data: &[QuickRow]) -> QuickReport {
     let questions = quick_questions(&[]);
     let mut for_me = Accuracy::default();
     let mut side_rejection = Accuracy::default();
@@ -130,13 +135,13 @@ pub async fn run(decider: &dyn Decider, data: &[QuickRow]) -> QuickReport {
     }
 
     QuickReport {
-        endpoint: decider.name().to_string(),
+        endpoint: endpoint.to_string(),
         n: data.len(),
         for_me,
         side_rejection,
         kind,
         still_talking,
-        risk_recall: recall_at(risks, RISKY_AT),
+        risk_recall: recall_at(risks, risky_at()),
         errors,
         p50_ms: percentile(&latencies, 50.0),
         p95_ms: percentile(&latencies, 95.0),
