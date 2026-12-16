@@ -2,6 +2,10 @@
 //!
 //! Opening a web page needs no model and no look at a window. [`parse`] reads the words (pure);
 //! [`Opener`] hands the address to the browser in the background.
+//!
+//! Local-only mode does not block this rule. An address or a Wikipedia lookup the user asks
+//! for is their own browsing, in their own browser: Wingsuit itself sends nothing off this Mac.
+//! Local only covers what Wingsuit sends; a page you ask it to open is your browser's request.
 
 use std::time::Duration;
 
@@ -36,6 +40,8 @@ pub struct WebRequest {
 /// The web request these words are, when they are nothing else: an address to open, or
 /// something to look up on Wikipedia, with an optional browser. `None` for anything with more
 /// to it (a follow-up, typing, a file name, an app) and for words that name a secret field.
+/// It reads the words whatever the privacy mode: the page is the user's browsing, not
+/// something Wingsuit sends (see the module).
 pub fn parse(text: &str) -> Option<WebRequest> {
     if secret::names_secret(text) {
         return None;
