@@ -698,7 +698,7 @@ async fn attempt(
             vision_fallback(ctx, win, intent, &snap).await
         } else if is_sparse {
             sparse_win = true;
-            ocr_merged(ctx, win, intent, &snap).await
+            ocr_merged(ctx, win, intent, &snap, seen.menus()).await
         } else {
             Ok(None)
         };
@@ -709,6 +709,18 @@ async fn attempt(
         }
     }
 
+    // The words name a menu command that is greyed out, and nothing else: say so, rather than
+    // guess at something that only shares a word. After the look at the pixels: text on screen the
+    // words name is something to click.
+    if fresh
+        && !compose
+        && intent.phase == Phase::EndOfTurn
+        && intent.dictation.is_none()
+        && intent.keys.is_none()
+        && let Some(text) = greyed_out(win, intent, &seen)
+    {
+        return StepOutcome::Failed(text);
+    }
     // Whether the Plan role has had its say on this attempt (it is asked once).
     let mut llm_tried = false;
     // 4. Decide, or take the skill's element.
@@ -1518,6 +1530,9 @@ enum Seen {
         snap: WindowSnapshot,
         ocr: WindowSnapshot,
         list: CandidateList,
+        /// The app's menu-bar commands, as in [`Seen::Window`] (none when the text stands in
+        /// for a window that shows nothing).
+        menus: Menus,
     },
     /// A point only the Deep role could find, in global screen points. `under` is the OCR text
     /// under it, when there is any: what the point is, for the commit rules.
@@ -1680,19 +1695,23 @@ impl Seen {
     /// The app's menu-bar commands, as read for this step.
     fn menus(&self) -> &[MenuCommand] {
         match self {
-            Seen::Window { menus, .. } => &menus.all,
+            Seen::Window { menus, .. } | Seen::Ocr { menus, .. } => &menus.all,
             _ => &[],
         }
     }
 
     /// Whether candidate `n` is a menu command.
     fn is_menu(&self, n: u32) -> bool {
-        matches!(self, Seen::Window { menus, .. } if menus.listed.iter().any(|(m, ..)| *m == n))
+        matches!(
+            self,
+            Seen::Window { menus, .. } | Seen::Ocr { menus, .. }
+                if menus.listed.iter().any(|(m, ..)| *m == n)
+        )
     }
 
     fn target(&self, n: u32) -> Option<Target> {
         match self {
-            Seen::Window { menus, .. } if self.is_menu(n) => {
+            Seen::Window { menus, .. } | Seen::Ocr { menus, .. } if self.is_menu(n) => {
                 let (_, cmd, frame) = menus.listed.iter().find(|(m, ..)| *m == n)?;
                 Some(Target {
                     n,
@@ -1713,7 +1732,9 @@ impl Seen {
                 Some(Target::element(n, snap.info.win, el))
             }
             // Text the OCR read is clicked at its centre; a tree element by its token.
-            Seen::Ocr { snap, ocr, list } => {
+            Seen::Ocr {
+                snap, ocr, list, ..
+            } => {
                 let c = list.by_n(n)?;
                 let el = ocr.elements.iter().find(|e| e.idx == c.element_idx)?;
                 Some(if ocr::is_ocr(el) {
@@ -2141,9 +2162,20 @@ async fn observe(
         });
     }
     let all = read_menus(ctx, win.win, intent).await;
+    let (list, menus) = list_with_menus(ctx, &snap, intent, all).await;
+    Ok(Seen::Window { snap, list, menus })
+}
+
+/// The window's candidates with the menu commands the words touch among them.
+async fn list_with_menus(
+    ctx: &AgentCtx,
+    snap: &WindowSnapshot,
+    intent: &Intent,
+    all: Vec<MenuCommand>,
+) -> (CandidateList, Menus) {
     let span = ctx.tracer.start(names::CANDIDATES);
     let (list, listed) = candidates::build_with_menus(
-        &snap,
+        snap,
         intent.for_models(),
         intent.hint,
         ctx.cfg.max_pick,
@@ -2161,10 +2193,10 @@ async fn observe(
         listed: Vec::new(),
     };
     for (n, cmd) in listed {
-        let frame = title_frame(ctx, win.win, &cmd).await;
+        let frame = title_frame(ctx, snap.info.win, &cmd).await;
         menus.listed.push((n, cmd, frame));
     }
-    Ok(Seen::Window { snap, list, menus })
+    (list, menus)
 }
 
 /// The app's menu-bar commands, or none when they cannot be read (the step goes on with the
@@ -2191,6 +2223,31 @@ async fn read_menus(ctx: &AgentCtx, win: WindowRef, intent: &Intent) -> Vec<Menu
 async fn title_frame(ctx: &AgentCtx, win: WindowRef, cmd: &MenuCommand) -> Option<Rect> {
     let top = cmd.path.first()?;
     ctx.driver.menu_title_frame(win, top).await
+}
+
+/// The message for words that name a greyed-out menu command and touch nothing enabled, in
+/// the window or its menus. The app's own name is no match: "About Spotify" is not what "flip
+/// shuffle on spotify" asks for.
+fn greyed_out(win: &WindowInfo, intent: &Intent, seen: &Seen) -> Option<String> {
+    let shown = match seen {
+        Seen::Window { snap, .. } => snap,
+        Seen::Ocr { ocr, .. } => ocr,
+        _ => return None,
+    };
+    let said = intent.for_models();
+    let title = menus::greyed_out(seen.menus(), said)?.path.last()?;
+    let app: Vec<String> = app_names(&win.app_name)
+        .iter()
+        .flat_map(|n| n.split(' ').map(str::to_string))
+        .collect();
+    let rest = wingsuit_eyes::text::words(said)
+        .into_iter()
+        .filter(|w| !app.iter().any(|a| w.strip_suffix("'s").unwrap_or(w) == a))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let enabled =
+        !menus::rank(seen.menus(), &rest, 1).is_empty() || candidates::any_match(shown, &rest);
+    (!enabled).then(|| copy::greyed_out(title, &win.app_name))
 }
 
 /// The pick for the one enabled menu command the step's words name by its title (the
@@ -3517,6 +3574,7 @@ async fn ocr_merged(
     win: &WindowInfo,
     intent: &Intent,
     snap: &WindowSnapshot,
+    menus: &[MenuCommand],
 ) -> Result<Option<Seen>, StepOutcome> {
     let Some(engine) = ctx.ocr.clone() else {
         return Ok(None);
@@ -3542,12 +3600,15 @@ async fn ocr_merged(
         _ => return Ok(None),
     };
     let merged = sparse::merge_ocr(snap, &boxes);
-    let list = build_list(ctx, &merged, intent);
+    // The screen's text joins the menu commands, never replaces them: a CEF app's window says
+    // little, and its menus are what works.
+    let (list, menus) = list_with_menus(ctx, &merged, intent, menus.to_vec()).await;
     trace_vision(ctx, intent, "ocr_merge");
     Ok(Some(Seen::Ocr {
         snap: snap.clone(),
         ocr: merged,
         list,
+        menus,
     }))
 }
 
@@ -3686,6 +3747,7 @@ fn ocr_seen(
         snap: snap.clone(),
         ocr,
         list,
+        menus: Menus::default(),
     })
 }
 

@@ -383,6 +383,12 @@ pub const DRIVE_CONFUSED: &str = "I couldn't make sense of the model's answer, s
 pub const DRIVE_NO_MODEL: &str = "I couldn't reach the model, so I stopped.";
 /// The loop's model aimed at a password field: it never types one.
 pub const DRIVE_NO_PASSWORDS: &str = "I don't type passwords.";
+/// The menu command the words name is greyed out: a fact about the app, so nothing to retry.
+pub fn greyed_out(item: &str, app: &str) -> String {
+    let item = item.trim_end_matches(['…', '.']).trim_end();
+    format!("{item} is greyed out in {app} right now.")
+}
+
 /// The app's menus cannot be pressed in the background.
 pub const DRIVE_NO_MENUS: &str = "Its menus can't be used in the background.";
 /// The loop's model tried to close a window, quit an app or undo when the user did not ask.

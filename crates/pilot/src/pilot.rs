@@ -65,7 +65,7 @@ use crate::rollback::{Scope, UndoEntry, UndoKind, undo_scope};
 use crate::skills::{
     SKILLS_ERROR, Selector, Skill, SkillError, SkillStep, SkillStore, app_key, fingerprint,
 };
-use crate::spans::{Span, SpanLabel, segment};
+use crate::spans::{Span, SpanLabel, segment, segment_in};
 use crate::status::{AgentStatus, PilotStatus, TASK_HISTORY, TaskRecord};
 use crate::step::{
     self, Intent, MODELS_UP, StepOutcome, Stepped, glide_ms, replay_step, run_step_detailed,
@@ -1520,7 +1520,7 @@ impl Controller {
             return;
         }
         let span = first_command(&text).expect("a first command span");
-        self.spawn_probe(u, span, key);
+        self.spawn_probe(u, text, span, key);
     }
 
     fn final_text(&mut self, u: u64, text: String) {
@@ -2119,7 +2119,7 @@ impl Controller {
         });
     }
 
-    fn spawn_probe(&mut self, utterance: u64, text: String, key: String) {
+    fn spawn_probe(&mut self, utterance: u64, said: String, text: String, key: String) {
         let cancel = self.shared.agents.root().child_token();
         let (mut ctx, _ui, seat_id) =
             seat(&self.shared, AGENT, self.cfg.clone(), cancel.clone(), false);
@@ -2130,6 +2130,7 @@ impl Controller {
             cfg: self.cfg.clone(),
             ctx,
             utterance,
+            said,
             text,
             key: key.clone(),
         };
@@ -2214,6 +2215,9 @@ struct Probe {
     /// Agent A's context for it, under its own token.
     ctx: AgentCtx,
     utterance: u64,
+    /// Everything heard so far.
+    said: String,
+    /// Its first command.
     text: String,
     key: String,
 }
@@ -2234,6 +2238,12 @@ impl Probe {
         let Ok(windows) = list_windows(&self.shared, &self.ctx.cancel).await else {
             return;
         };
+        // A reason before the command ("spotify's kinda loud, knock it down") is part of it,
+        // and names where it goes: nothing of it fires without it.
+        if segment_in(&self.said, |words| names_running_app(&windows, words)) != segment(&self.said)
+        {
+            return;
+        }
         let spec = plan::split(&[Span {
             label: SpanLabel::Command,
             text: self.text.clone(),
@@ -2416,7 +2426,11 @@ impl Turn {
         }
         // 3. Segment and plan, before any model hears the words. Skip what already fired
         // mid-sentence.
-        let mut work = plan_work(&segment(&self.text));
+        let spans = match reason_apps(&self.shared, self.cancel(), &self.text).await {
+            Some(windows) => segment_in(&self.text, |words| names_running_app(&windows, words)),
+            None => segment(&self.text),
+        };
+        let mut work = plan_work(&spans);
         // A value for a password field that no rule could take out of the words: nothing of
         // the request runs or goes to a model.
         if let Some(held) = work.iter().find_map(|w| match w {
@@ -5108,6 +5122,31 @@ fn opens_the_app(text: &str, hint: &str) -> bool {
             step::names_an_app(&[hint.to_string()], object)
                 || step::names_an_app(&[object.to_string()], hint)
         })
+}
+
+/// The windows to read running apps from, only when `text` holds a reason that could join a
+/// command (`spans::segment_in`): most words need no window list to be split.
+async fn reason_apps(
+    shared: &Shared,
+    cancel: &CancellationToken,
+    text: &str,
+) -> Option<Vec<WindowInfo>> {
+    if segment_in(text, |_| true) == segment(text) {
+        return None;
+    }
+    list_windows(shared, cancel).await.ok()
+}
+
+/// Whether the words name an app that has a window, on screen or not
+/// ([`step::app_named_in`]).
+fn names_running_app(windows: &[WindowInfo], words: &str) -> bool {
+    let mut apps: Vec<String> = Vec::new();
+    for w in windows {
+        if !apps.contains(&w.app_name) {
+            apps.push(w.app_name.clone());
+        }
+    }
+    step::app_named_in(&apps, &crate::text::unfilled(words)).is_some()
 }
 
 /// Tasks and edits in the order said.

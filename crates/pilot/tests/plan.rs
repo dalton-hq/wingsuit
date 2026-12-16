@@ -2,7 +2,7 @@
 
 use wingsuit_pilot::dictation::keystrokes;
 use wingsuit_pilot::plan::{Secret, TaskSpec, names_secret, needs_llm_split, shortcut_for, split};
-use wingsuit_pilot::spans::{Span, SpanLabel, segment};
+use wingsuit_pilot::spans::{Span, SpanLabel, segment, segment_in};
 
 fn span(label: SpanLabel, text: &str) -> Span {
     Span {
@@ -629,4 +629,30 @@ fn the_secret_nouns_include_codes_and_ids() {
     for no in ["the code", "one time only", "verification", "2FA"] {
         assert!(!names_secret(no), "{no}");
     }
+}
+
+/// QA 2026-12-16 (s12): the reason and the command are one task, with nothing to type.
+#[test]
+fn a_reason_and_its_command_are_one_task() {
+    let said = "spotify's kinda loud, knock it down a notch";
+    assert_eq!(
+        split(&segment_in(said, |c| c.contains("spotify"))),
+        vec![task(said, None, None)]
+    );
+}
+
+/// "flip" and "toggle" mean click, and so do "turn on" and "turn off".
+#[test]
+fn flipping_a_switch_is_a_click() {
+    use wingsuit_pilot::plan::hint_for;
+    use wingsuit_proto::screen::ActionKind;
+    for said in [
+        "flip shuffle on spotify will ya",
+        "toggle shuffle",
+        "turn on shuffle",
+        "turn off repeat",
+    ] {
+        assert_eq!(hint_for(said, false), Some(ActionKind::Click), "{said}");
+    }
+    assert_eq!(hint_for("turn it down", false), None);
 }
