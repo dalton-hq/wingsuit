@@ -215,3 +215,15 @@ fn teach_copy() {
     assert_eq!(TEACH_DONE, "Done");
     assert_eq!(no_window("Numbers"), "I can't find a Numbers window.");
 }
+
+#[test]
+fn a_greyed_out_item_says_so() {
+    assert_eq!(
+        greyed_out("Shuffle", "Spotify"),
+        "Shuffle is greyed out in Spotify right now."
+    );
+    assert_eq!(
+        greyed_out("Export Playlist\u{2026}", "Spotify"),
+        "Export Playlist is greyed out in Spotify right now."
+    );
+}
