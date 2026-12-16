@@ -100,6 +100,7 @@ class Take:
     prepare: list[str] = field(default_factory=list)
     lead_in_s: float = 1.5
     tail_s: float = 3.0
+    front: str | None = None
     steps: list[Step] = field(default_factory=list)
 
 
@@ -119,7 +120,7 @@ class Takes:
 
 
 STEP_KEYS = {f for f in Step.__dataclass_fields__}
-TAKE_KEYS = {"src", "about", "windows", "note", "prepare", "lead_in_s", "tail_s", "step"}
+TAKE_KEYS = {"src", "about", "windows", "note", "prepare", "lead_in_s", "tail_s", "front", "step"}
 
 
 def load_takes(path: Path = HERE / "takes.toml", repo: Path = REPO) -> Takes:
@@ -166,6 +167,7 @@ def load_takes(path: Path = HERE / "takes.toml", repo: Path = REPO) -> Takes:
             prepare=list(t.get("prepare") or []),
             lead_in_s=float(t.get("lead_in_s", 1.5)),
             tail_s=float(t.get("tail_s", 3.0)),
+            front=t.get("front"),
             steps=steps,
         )
 
@@ -529,18 +531,20 @@ class ScreencaptureRecorder(Recorder):
         if self.display:
             cmd.append(f"-D{self.display}")
         self.path = path.with_suffix(".mov")
-        self.proc = subprocess.Popen(cmd + [str(self.path)], stdin=subprocess.PIPE)
+        self.proc = subprocess.Popen(cmd + [str(self.path)], stdin=subprocess.DEVNULL)
 
     def stop(self) -> tuple[Path, float]:
         assert self.proc and self.path
+        # Ctrl-C is how screencapture -v is told to stop and save; the file ends about now.
         t = self.clock.now()
+        self.proc.send_signal(signal.SIGINT)
         try:
-            self.proc.stdin.write(b"\n")
-            self.proc.stdin.flush()
-            self.proc.wait(timeout=20)
-        except (BrokenPipeError, subprocess.TimeoutExpired):
-            self.proc.send_signal(signal.SIGINT)
-            self.proc.wait(timeout=20)
+            self.proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            self.proc.terminate()
+            self.proc.wait(timeout=10)
+        if not self.path.is_file():
+            raise RuntimeError(f"screencapture wrote no file at {self.path}; was Screen Recording allowed for this terminal?")
         return self.path, t
 
 
@@ -655,6 +659,13 @@ class _Request:
         return not self.thread.is_alive()
 
 
+def bring_forward(take: Take, env: Env) -> None:
+    """Pressing Enter puts the terminal in front; this hands the front back to the take's app
+    (Stickies for your caret, TextEdit for teach mode). It's the shoot's stage, not Wingsuit."""
+    if take.front:
+        env.run(["open", "-b", take.front])
+
+
 def run_take(take: Take, env: Env, recorder: Recorder) -> TakeResult:
     clock = env.clock
     events: list[Event] = []
@@ -670,11 +681,13 @@ def run_take(take: Take, env: Env, recorder: Recorder) -> TakeResult:
     env.raw_dir.mkdir(parents=True, exist_ok=True)
     recorder.start(env.raw_dir / f"{take.src}.mov")
     t_start = clock.now()
+    bring_forward(take, env)
     clock.sleep(take.lead_in_s)
 
     for i, step in enumerate(take.steps, 1):
         if step.cue:
             env.ask(f"[{take.id}] {step.cue} ")
+            bring_forward(take, env)
         t = clock.now()
         if step.kind == "say":
             with lock:
@@ -900,6 +913,8 @@ PRIVACY = """Before we record, make the screen safe to show:
   2. Turn on Do Not Disturb; hide desktop icons; auto-hide the Dock.
   3. Put the pill at the bottom centre. Countdown 3 s.
   4. Check the menu bar and any browser tab for anything personal.
+  5. Keep this terminal out of the shot: on a second display (the main one is recorded), or
+     in a corner outside --region. After each Enter the take's app is brought back to the front.
 Nothing is sent: every file is made up and lives in ~/WingsuitTests."""
 
 

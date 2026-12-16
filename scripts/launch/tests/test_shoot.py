@@ -122,6 +122,15 @@ class TakesFileTest(unittest.TestCase):
         says = [s.say for tid in takes.sets["full"].takes for s in takes.takes[tid].steps if s.say]
         self.assertEqual(says, [FULL_REQUEST, "1", "stop", "how do I make this a PDF?", "just do it"])
 
+    def test_takes_with_keys_or_teach_mode_name_the_app_in_front(self):
+        takes = shoot.load_takes()
+        self.assertEqual(takes.takes["full-1"].front, "com.apple.Stickies")
+        self.assertEqual(takes.takes["full-2"].front, "com.apple.TextEdit")
+        for t in takes.takes.values():
+            for s in t.steps:
+                if s.keys:
+                    self.assertEqual(s.frontmost, t.front, t.id)
+
     def test_windows_open_in_the_background_except_teach_mode(self):
         takes = shoot.load_takes()
         fronts = [(t.id, w.app) for t in takes.takes.values() for w in t.windows if w.front]
@@ -422,6 +431,12 @@ class FullFakeRunTest(unittest.TestCase):
         self.assertIn("An ask happened: yes", log)
         self.assertIn("[confirm after shoot]", log)
         self.assertIn("## The cut", log)
+
+    def test_after_each_enter_the_takes_app_is_back_in_front(self):
+        fronts = [c[2] for c in self.f.commands if c[:2] == ["open", "-b"]]
+        # take 1: after the start and its three cues; take 2: after the start and its cue
+        self.assertEqual(fronts, ["com.apple.Stickies"] * 4 + ["com.apple.TextEdit"] * 2)
+        self.assertFalse(any(c[:2] == ["open", "-b"] and "Terminal" in c[2] for c in self.f.commands))
 
     def test_the_privacy_checklist_comes_first(self):
         self.assertTrue(self.f.said[0].startswith("Before we record"))

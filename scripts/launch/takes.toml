@@ -8,6 +8,9 @@
 # windows are opened with `open -g`, so nothing is activated. A window with `front = true` is
 # opened in front instead (only teach mode needs that: it explains the app you're in).
 #
+# `front` is the app (bundle id) put back in front after every Enter you press in the terminal:
+# Stickies, so your caret types there and key-poster may post; TextEdit, so teach mode explains it.
+#
 # Steps run in order once the recorder is going:
 #   say = "..."        typed to Wingsuit through `wingsuit do --json "..."` (through the app while
 #                      it's open, so the pill shows it). It runs in the background; the next step
@@ -52,6 +55,7 @@ windows = [
   { app = "Finder", path = "." },
 ]
 note = "Put one empty Stickies note frontmost, bottom right: the caret types there while Wingsuit works."
+front = "com.apple.Stickies"
 lead_in_s = 1.5
 tail_s = 3.0
 
@@ -97,6 +101,7 @@ windows = [
   # Teach mode explains the app you're in, so TextEdit opens in front for this take.
   { app = "TextEdit", path = "Launch notes.rtf", front = true },
 ]
+front = "com.apple.TextEdit"
 lead_in_s = 1.5
 tail_s = 3.0
 
@@ -140,6 +145,7 @@ windows = [
   { app = "Finder", path = "." },
 ]
 note = "Put one empty Stickies note frontmost, bottom right: the caret types there while Wingsuit works."
+front = "com.apple.Stickies"
 lead_in_s = 1.5
 tail_s = 2.0
 
