@@ -3,6 +3,11 @@
 //! Opening a web page needs no model and no look at a window. [`parse`] reads the words (pure);
 //! [`Opener`] hands the address to the browser in the background.
 
+use std::time::Duration;
+
+use async_trait::async_trait;
+use tokio::process::Command;
+use tokio::time::timeout;
 use wingsuit_proto::secret;
 
 use crate::spans::COMMAND_VERBS;
@@ -217,6 +222,131 @@ impl<'a> Said<'a> {
             return Some(browser);
         }
         None
+    }
+}
+
+impl Browser {
+    /// What the user reads.
+    pub fn name(self) -> &'static str {
+        match self {
+            Browser::Safari => "Safari",
+            Browser::Chrome => "Chrome",
+            Browser::Firefox => "Firefox",
+            Browser::Arc => "Arc",
+            Browser::Brave => "Brave",
+            Browser::Edge => "Edge",
+        }
+    }
+
+    /// The application's name, for `open -a`.
+    fn app(self) -> &'static str {
+        match self {
+            Browser::Chrome => "Google Chrome",
+            Browser::Brave => "Brave Browser",
+            Browser::Edge => "Microsoft Edge",
+            _ => self.name(),
+        }
+    }
+
+    fn from_bundle_id(id: &str) -> Option<Browser> {
+        match id.to_ascii_lowercase().as_str() {
+            "com.apple.safari" => Some(Browser::Safari),
+            "com.google.chrome" => Some(Browser::Chrome),
+            "org.mozilla.firefox" => Some(Browser::Firefox),
+            "company.thebrowser.browser" => Some(Browser::Arc),
+            "com.brave.browser" => Some(Browser::Brave),
+            "com.microsoft.edgemac" => Some(Browser::Edge),
+            _ => None,
+        }
+    }
+}
+
+impl WebRequest {
+    /// The address's host, as the user would say it: no `www.`.
+    pub fn host(&self) -> &str {
+        let rest = self.url.split_once("://").map_or("", |(_, rest)| rest);
+        let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+        host.strip_prefix("www.").unwrap_or(host)
+    }
+}
+
+// ---------------------------------------------------------------- opening
+
+/// The rule's name in `decide.rule`.
+pub const RULE: &str = "web";
+
+/// Hands a page to a browser without bringing anything to the front.
+#[async_trait]
+pub trait Opener: Send + Sync {
+    /// Opens `url` in `browser` (`None`: the default one), in the background.
+    async fn open(&self, url: &str, browser: Option<Browser>) -> Result<(), String>;
+
+    /// The user's default browser, when it is one of these.
+    async fn default_browser(&self) -> Option<Browser> {
+        None
+    }
+}
+
+/// How long `open` (or the preference read) gets to return.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The real thing: LaunchServices, through `/usr/bin/open -g`.
+#[derive(Debug, Default)]
+pub struct MacOpener;
+
+#[async_trait]
+impl Opener for MacOpener {
+    async fn open(&self, url: &str, browser: Option<Browser>) -> Result<(), String> {
+        run("/usr/bin/open", &open_args(url, browser))
+            .await
+            .map(drop)
+    }
+
+    async fn default_browser(&self) -> Option<Browser> {
+        let home = std::env::var("HOME").ok()?;
+        let plist = format!(
+            "{home}/Library/Preferences/com.apple.LaunchServices/com.apple.launchservices.secure.plist"
+        );
+        let args = ["-extract", "LSHandlers", "json", "-o", "-", &plist].map(String::from);
+        let json = run("/usr/bin/plutil", &args).await.ok()?;
+        default_from_handlers(&json)
+    }
+}
+
+/// Runs one system tool with its arguments (no shell) and returns what it printed.
+async fn run(tool: &str, args: &[String]) -> Result<String, String> {
+    let child = Command::new(tool).args(args).kill_on_drop(true).output();
+    let out = timeout(OPEN_TIMEOUT, child)
+        .await
+        .map_err(|_| "timed out".to_string())?
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+/// The arguments of `/usr/bin/open`: `-g` never brings the browser forward. No shell reads them.
+fn open_args(url: &str, browser: Option<Browser>) -> Vec<String> {
+    let app = browser.into_iter().flat_map(|b| ["-a", b.app()]);
+    std::iter::once("-g")
+        .chain(app)
+        .chain(std::iter::once(url))
+        .map(String::from)
+        .collect()
+}
+
+/// The browser LaunchServices' handler list (as JSON) gives web pages to. With no entry for
+/// `https` it is Safari; `None` for a browser not in [`Browser`], or a list that won't read.
+fn default_from_handlers(json: &str) -> Option<Browser> {
+    let handlers: Vec<serde_json::Value> = serde_json::from_str(json).ok()?;
+    let https = handlers
+        .iter()
+        .find(|h| h["LSHandlerURLScheme"].as_str() == Some("https"));
+    match https {
+        Some(h) => Browser::from_bundle_id(h["LSHandlerRoleAll"].as_str()?),
+        None => Some(Browser::Safari),
     }
 }
 
@@ -685,6 +815,46 @@ mod tests {
                 "{said:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_host_is_what_the_user_said() {
+        let host = |said| parse(said).map(|r| r.host().to_string());
+        assert_eq!(host("open www.rust-lang.org"), Some("rust-lang.org".into()));
+        assert_eq!(host("open github.com/a/b"), Some("github.com".into()));
+        assert_eq!(host("open localhost:3000"), Some("localhost:3000".into()));
+    }
+
+    #[test]
+    fn a_page_is_opened_in_the_background() {
+        assert_eq!(
+            open_args("https://example.com", None),
+            ["-g", "https://example.com"]
+        );
+        assert_eq!(
+            open_args("https://example.com", Some(Chrome)),
+            ["-g", "-a", "Google Chrome", "https://example.com"]
+        );
+        assert_eq!(
+            open_args("https://example.com", Some(Brave))[2],
+            "Brave Browser"
+        );
+        assert_eq!(
+            open_args("https://example.com", Some(Edge))[2],
+            "Microsoft Edge"
+        );
+    }
+
+    #[test]
+    fn the_default_browser_is_read_from_the_handler_list() {
+        let chrome = r#"[{"LSHandlerURLScheme":"mailto","LSHandlerRoleAll":"com.apple.mail"},
+            {"LSHandlerURLScheme":"https","LSHandlerRoleAll":"com.google.chrome"}]"#;
+        assert_eq!(default_from_handlers(chrome), Some(Chrome));
+        let none = r#"[{"LSHandlerContentType":"public.html","LSHandlerRoleAll":"x"}]"#;
+        assert_eq!(default_from_handlers(none), Some(Safari));
+        let other = r#"[{"LSHandlerURLScheme":"https","LSHandlerRoleAll":"com.example.other"}]"#;
+        assert_eq!(default_from_handlers(other), None);
+        assert_eq!(default_from_handlers("not json"), None);
     }
 
     #[test]
