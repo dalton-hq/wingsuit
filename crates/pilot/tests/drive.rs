@@ -1033,6 +1033,10 @@ fn the_router_sends_goals_to_the_loop_and_keeps_simple_commands_fast() {
         // Asked of someone else, not of the pilot.
         "how are you doing today",
         "is that you at the door?",
+        // Saying what the speaker will do is dictation, save or not.
+        "I'll fix the deck tonight and save",
+        "ok now save",
+        "hi Dana, can you fix the deck when you get a sec",
     ];
     let goals = [
         "make a note with my grocery list: eggs, milk and that oat stuff",
@@ -1062,6 +1066,14 @@ fn the_router_sends_goals_to_the_loop_and_keeps_simple_commands_fast() {
         "how is the upload going in that window",
         "is spotify in dark mode",
         "are the notes in this doc numbered",
+        // QA 2026-12-16: a change, then a save, said like a teammate, is one goal.
+        "oh and butter, stick it at the bottom of that grocery doc n save",
+        "i can barely read that letter in textedit, bump the font up a bit and save",
+        "theres a typo in the launch note, 'recieve'… fix it n save pls",
+        "add up the numbers in the expenses doc and write Total: whatever it comes to at the bottom, then save",
+        "priya's taking over from dana on the handoff doc… swap the name everywhere, leave the rest, save",
+        // A later clause that asks for a change.
+        "the intro reads weird, swap the first two lines",
     ];
     for text in fast {
         let tasks = split(&segment(text));

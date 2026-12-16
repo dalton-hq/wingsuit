@@ -1721,6 +1721,60 @@ const STOP_WORDS: [&str; 40] = [
 ];
 /// Content words that make a command a goal on their own.
 const LONG: usize = 9;
+/// Verbs that, opening a later clause ("the intro reads weird, swap the first two lines"), ask
+/// for a change to what is up, on top of [`GOAL_VERBS`].
+const CHANGE_VERBS: [&str; 14] = [
+    "fix", "swap", "replace", "change", "add", "write", "insert", "remove", "stick", "put", "move",
+    "fill", "update", "correct",
+];
+/// Words that join a clause to the one before ("… n save", "…, then save").
+const JOINS: [&str; 6] = ["and", "n", "&", "then", "also", "so"];
+/// Words after a closing "save" that change nothing ("save it pls").
+const SAVE_TAIL: [&str; 6] = ["it", "pls", "please", "thx", "thanks", "that"];
+/// The speaker saying what they will do: dictation, whatever verb follows.
+const OWN_PLANS: [&str; 3] = ["i'll", "we'll", "ill"];
+
+/// "… and save", "… n save it pls", "…, then save": a change, then a save, is one goal.
+fn ends_in_save(words: &[String]) -> bool {
+    let mut w = words;
+    while let [rest @ .., last] = w
+        && SAVE_TAIL.contains(&last.as_str())
+    {
+        w = rest;
+    }
+    let [rest @ .., save] = w else {
+        return false;
+    };
+    let rest = match rest {
+        [r @ .., join] if JOINS.contains(&join.as_str()) => r,
+        _ => rest,
+    };
+    save == "save" && rest.len() >= 3 && !plans_own(rest) && !says_you(rest)
+}
+
+/// Whether the words say what the speaker will do ("I'll fix it tonight").
+fn plans_own(words: &[String]) -> bool {
+    words.iter().any(|w| OWN_PLANS.contains(&w.as_str()))
+        || words
+            .windows(2)
+            .any(|w| (w[0] == "i" || w[0] == "we") && w[1] == "will")
+}
+
+/// A clause after the first that asks for a change ("oh and butter, stick it at the bottom").
+fn later_clause_asks(text: &str) -> bool {
+    let text = text.replace("...", "…");
+    text.split([',', ';', '…']).skip(1).any(|clause| {
+        let words = said_words(clause);
+        let mut w = unfilled(&words);
+        while w.first().is_some_and(|x| JOINS.contains(&x.as_str())) {
+            w = unfilled(&w[1..]);
+        }
+        w.first().is_some_and(|first| {
+            GOAL_VERBS.contains(&first.as_str()) || CHANGE_VERBS.contains(&first.as_str())
+        }) && !says_you(w)
+            && !plans_own(w)
+    })
+}
 
 /// Lower-case words, apostrophes made straight.
 fn said_words(text: &str) -> Vec<String> {
@@ -1857,6 +1911,25 @@ pub fn wants_loop(text: &str, tasks: &[crate::plan::TaskSpec]) -> bool {
     };
     if tell_me || is_question(rest) || (led && (!dictated || is_request(rest))) {
         return true;
+    }
+    // A change and a save, or a change asked in a clause the rules heard as dictation, in one
+    // app: one goal. Two apps named go to agents side by side instead.
+    let mut apps: Vec<String> = tasks
+        .iter()
+        .filter_map(|t| t.app_hint.as_deref().map(str::to_lowercase))
+        .collect();
+    apps.sort();
+    apps.dedup();
+    if apps.len() <= 1 && !plans_own(all) {
+        let dictated_change = tasks.iter().any(|t| {
+            t.dictation
+                .as_deref()
+                .is_some_and(|d| d.trim() == t.text.trim())
+                && later_clause_asks(&t.text)
+        });
+        if dictated_change || ends_in_save(all) {
+            return true;
+        }
     }
     for t in tasks {
         let words = said_words(&t.text);
