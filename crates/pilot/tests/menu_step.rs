@@ -51,8 +51,9 @@ fn row(i: i64, role: &str, subrole: Option<&str>, parent: Option<i64>, frame: [f
     r
 }
 
-/// Spotify's window as cua-driver reads it: 13 elements, nothing named, and the only
-/// actionable ones its three traffic lights.
+/// Spotify's window as cua-driver read it on the user's Mac: 13 elements (the window, its
+/// three traffic lights with only a subrole, the menu bar and its eight items). The traffic
+/// lights are the only actionable ones; the picker saw them as `button ""` ×3.
 fn spotify_window() -> WindowSnapshot {
     let win = [100.0, 50.0, 1200.0, 800.0];
     let mut rows = vec![row(0, "AXWindow", Some("AXStandardWindow"), None, win)];
@@ -77,13 +78,25 @@ fn spotify_window() -> WindowSnapshot {
         Some(0),
         [128.0, 58.0, 14.0, 14.0],
     ));
-    for i in 4..13 {
-        let role = match i {
-            4 => "AXWebArea",
-            5 | 6 => "AXScrollArea",
-            _ => "AXGroup",
-        };
-        rows.push(row(i, role, None, Some(0), win));
+    // The rest of the 13, as read on the user's Mac: the menu bar and its items, which are
+    // no candidates (the menu commands come from `menu_commands`).
+    rows[0]["title"] = json!("Spotify Premium");
+    let mut bar = row(4, "AXMenuBar", None, None, [0.0, 0.0, 1512.0, 39.0]);
+    bar["title"] = json!("_NS:321");
+    rows.push(bar);
+    let titles = [
+        "Apple", "Spotify", "File", "Edit", "View", "Playback", "Window", "Help",
+    ];
+    for (i, t) in titles.iter().enumerate() {
+        let mut item = row(
+            5 + i as i64,
+            "AXMenuBarItem",
+            None,
+            Some(4),
+            [0.0, 0.0, 40.0, 39.0],
+        );
+        item["title"] = json!(t);
+        rows.push(item);
     }
     let mut snap = parse_window_state(&json!({
         "pid": SPOTIFY.pid,
