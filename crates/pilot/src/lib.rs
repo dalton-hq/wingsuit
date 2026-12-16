@@ -3,6 +3,7 @@
 pub mod agent;
 pub mod agents;
 pub mod answer;
+pub mod calc;
 pub mod commit;
 pub mod compose;
 pub mod config;
@@ -11,6 +12,7 @@ pub mod copy;
 pub mod dictation;
 pub mod drive;
 pub mod events;
+pub mod facts;
 pub mod fallback;
 pub mod gate;
 pub mod lease;

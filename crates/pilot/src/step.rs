@@ -172,6 +172,10 @@ pub enum StepOutcome {
     Stuck {
         skipped: bool,
     },
+    /// A question was answered: `text` is the answer, in plain words. Nothing was pressed.
+    Answered {
+        text: String,
+    },
 }
 
 impl StepOutcome {
@@ -188,6 +192,7 @@ impl StepOutcome {
             StepOutcome::NeedsForeground(_) => "needs_foreground",
             StepOutcome::Failed(_) => "failed",
             StepOutcome::Stuck { .. } => "stuck",
+            StepOutcome::Answered { .. } => "answered",
         }
     }
 }

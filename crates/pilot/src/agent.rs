@@ -14,6 +14,7 @@ use wingsuit_proto::screen::WindowRef;
 use wingsuit_trace::Tracer;
 
 use crate::config::PilotConfig;
+use crate::facts::MacFacts;
 use crate::gate::PauseGate;
 use crate::lease::LeaseTable;
 use crate::loopdet::LoopDetector;
@@ -165,6 +166,8 @@ pub struct AgentCtx {
     pub llm: Option<Arc<LlmRouter>>,
     /// Text recognition for windows whose accessibility tree is nearly empty.
     pub ocr: Option<Arc<dyn Ocr>>,
+    /// Facts about this Mac, for the task loop's `<this_mac>` block.
+    pub facts: Option<Arc<dyn MacFacts>>,
     /// The soft confirm counting down now, for the user's touch to cancel.
     pub countdown: Arc<Countdown>,
     /// What this run knows about screen capture. A controller shares it between a request's
@@ -219,6 +222,7 @@ impl AgentCtx {
             loops: std::sync::Mutex::new(LoopDetector::new(loop_limit)),
             llm: None,
             ocr: None,
+            facts: None,
             countdown: Arc::default(),
             capture: Arc::default(),
             shell: None,

@@ -360,6 +360,7 @@ impl Runtime {
             llm: Some(llm_rx),
             ocr: ocr.clone().map(|o| o as Arc<dyn Ocr>),
             skills,
+            facts: Some(Arc::new(wingsuit_pilot::facts::SystemFacts::new())),
         });
         // A core that serves a shell starts with none attached: until one connects, an agent's
         // risky steps are refused rather than counted down unseen. A core with no socket says

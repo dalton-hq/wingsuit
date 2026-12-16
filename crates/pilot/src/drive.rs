@@ -57,6 +57,9 @@ const MAX_ELEMENTS: usize = 60;
 const MAX_TEXT_LINES: usize = 40;
 /// The most menu commands offered.
 const MAX_MENUS: usize = 80;
+/// For a question: the answer is read, rarely pressed, so fewer elements and menus.
+const QUESTION_ELEMENTS: usize = 30;
+const QUESTION_MENUS: usize = 20;
 /// The most other windows listed.
 const MAX_WINDOWS: usize = 12;
 /// The most OCR lines in one observation.
@@ -142,13 +145,15 @@ pub struct Driven {
 }
 
 impl Driven {
-    /// The request's outcome, as a step's: `Done` (labelled with the answer, or the goal),
-    /// `Asked`, `Failed` with the stop's words, `Cancelled`, or the ending action's own.
+    /// The request's outcome, as a step's: `Answered` with the answer to a question, `Done`
+    /// (labelled with the goal), `Asked`, `Failed` with the stop's words, `Cancelled`, or the
+    /// ending action's own.
     pub fn outcome(&self, goal: &Goal) -> StepOutcome {
         match &self.end {
-            DriveEnd::Done { answer } => StepOutcome::Done {
+            DriveEnd::Done { answer: Some(text) } => StepOutcome::Answered { text: text.clone() },
+            DriveEnd::Done { answer: None } => StepOutcome::Done {
                 action: ActionKind::Click,
-                label: answer.clone().unwrap_or_else(|| goal.text.clone()),
+                label: goal.text.clone(),
                 n: 0,
                 changed: self.actions > 0,
             },
@@ -348,8 +353,8 @@ fn other_text(snap: &WindowSnapshot, list: &CandidateList, typed: &[String]) -> 
 }
 
 /// Menu commands worth offering: enabled ones, those sharing a word with the goal first, in
-/// the app's order otherwise.
-fn offered_menus(all: Vec<MenuCommand>, goal: &str) -> Vec<MenuCommand> {
+/// the app's order otherwise; at most `max`.
+fn offered_menus(all: Vec<MenuCommand>, goal: &str, max: usize) -> Vec<MenuCommand> {
     let said: Vec<String> = crate::text::words(goal)
         .split(' ')
         .filter(|w| w.len() > 2)
@@ -365,7 +370,7 @@ fn offered_menus(all: Vec<MenuCommand>, goal: &str) -> Vec<MenuCommand> {
     let enabled: Vec<MenuCommand> = all.into_iter().filter(|m| m.enabled).collect();
     let (mut first, rest): (Vec<_>, Vec<_>) = enabled.into_iter().partition(hits);
     first.extend(rest);
-    first.truncate(MAX_MENUS);
+    first.truncate(max);
     first
 }
 
@@ -399,10 +404,17 @@ async fn observe(
         }
     };
     let typed = ctx.typed_secrets();
-    let list = candidates::build_hiding(&snap, &goal.text, None, MAX_ELEMENTS, &typed);
+    let question = is_question(&said_words(&goal.text));
+    let (max_elements, max_menus) = if question {
+        (QUESTION_ELEMENTS, QUESTION_MENUS)
+    } else {
+        (MAX_ELEMENTS, MAX_MENUS)
+    };
+    let list = candidates::build_hiding(&snap, &goal.text, None, max_elements, &typed);
     let menus = offered_menus(
         ctx.driver.menu_commands(win.win).await.unwrap_or_default(),
         &goal.text,
+        max_menus,
     );
     let blackout = ctx.cfg.blackout_list();
     let others: Vec<String> = ctx
@@ -454,6 +466,10 @@ async fn observe(
     }
     if !others.is_empty() {
         text.push_str(&format!("<windows>\n{}\n</windows>\n", others.join("\n")));
+    }
+    // What this Mac is: a question about it ends in one turn.
+    if let Some(facts) = &ctx.facts {
+        text.push_str(&facts.read().await.block());
     }
     // A thin tree: the pixels' words join it, read on this Mac.
     let thin = sparse::actionable_count(&snap) < 3 || sparse::is_sparse(&snap);

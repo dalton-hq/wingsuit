@@ -1,0 +1,18 @@
+{
+  "type": "task.update",
+  "task": "t2",
+  "state": "done",
+  "outcomes": [
+    {
+      "task": "what's 18% of 245",
+      "outcome": "answered",
+      "action": null,
+      "label": null,
+      "n": null,
+      "changed": null,
+      "reason": null,
+      "answer": "18% of 245 is 44.1"
+    }
+  ],
+  "agents": []
+}

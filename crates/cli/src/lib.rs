@@ -399,14 +399,18 @@ async fn do_text(a: DoArgs) -> Result<ExitCode> {
     ))
 }
 
-/// "done      click reply: click Reply".
+/// "done      click reply: click Reply". An answer follows on its own line.
 fn human_line(line: &proto::OutcomeLine) -> String {
     let what = match (&line.action, &line.label, &line.reason) {
         (Some(action), Some(label), _) => format!(": {action} {label}"),
         (_, _, Some(reason)) => format!(": {reason}"),
         _ => String::new(),
     };
-    format!("{:<10}{}{what}", line.outcome, line.task)
+    let head = format!("{:<10}{}{what}", line.outcome, line.task);
+    match &line.answer {
+        Some(answer) => format!("{head}\n{answer}"),
+        None => head,
+    }
 }
 
 // ---------------------------------------------------------------- doctor, models
@@ -799,5 +803,15 @@ mod tests {
             "failed    x: no Reply"
         );
         assert_eq!(line("x", &StepOutcome::Cancelled), "cancelled x");
+        // An answer is its own line, as said, under the request.
+        assert_eq!(
+            line(
+                "what is 1299 times 3",
+                &StepOutcome::Answered {
+                    text: "1299 × 3 is 3,897".into()
+                }
+            ),
+            "answered  what is 1299 times 3\n1299 × 3 is 3,897"
+        );
     }
 }

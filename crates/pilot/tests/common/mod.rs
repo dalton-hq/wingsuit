@@ -1056,6 +1056,7 @@ pub fn pilot_harness_with(
         llm: None,
         ocr: None,
         skills: skills.clone(),
+        facts: None,
     });
     P {
         fake,
@@ -1174,6 +1175,19 @@ pub fn llm_pilot_harness_with(
     llm: tokio::sync::watch::Receiver<Arc<LlmRouter>>,
     skills: Option<Arc<SkillStore>>,
 ) -> P {
+    llm_pilot_harness_facts(fake, driver, decider, cfg, llm, skills, None)
+}
+
+/// [`llm_pilot_harness_with`] that knows this Mac's `facts`.
+pub fn llm_pilot_harness_facts(
+    fake: Arc<FakeDriver>,
+    driver: Arc<dyn Driver>,
+    decider: FakeDecider,
+    cfg: PilotConfig,
+    llm: tokio::sync::watch::Receiver<Arc<LlmRouter>>,
+    skills: Option<Arc<SkillStore>>,
+    facts: Option<Arc<dyn wingsuit_pilot::facts::MacFacts>>,
+) -> P {
     let decider = Arc::new(decider);
     let sink = Arc::new(MemorySink::new());
     let tracer = Tracer::new("test", sink.clone());
@@ -1192,6 +1206,7 @@ pub fn llm_pilot_harness_with(
         llm: Some(llm),
         ocr: None,
         skills: skills.clone(),
+        facts,
     });
     P {
         fake,

@@ -135,7 +135,7 @@ pub fn model_name(model: &str) -> String {
 }
 
 /// One line of `wingsuit do --json`: `task`, `outcome` and, when the outcome has them,
-/// `action`, `label`, `n`, `changed`, `reason`, in that order. This shape is the CLI's public
+/// `action`, `label`, `n`, `changed`, `reason`, `answer`, in that order. This shape is the CLI's public
 /// contract, independent of the pilot's enum.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct OutcomeLine {
@@ -151,6 +151,8 @@ pub struct OutcomeLine {
     pub changed: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
 }
 
 impl OutcomeLine {
@@ -163,6 +165,7 @@ impl OutcomeLine {
             n: None,
             changed: None,
             reason: None,
+            answer: None,
         };
         match outcome {
             StepOutcome::Done {
@@ -191,6 +194,7 @@ impl OutcomeLine {
             StepOutcome::Stuck { skipped } => {
                 line.reason = Some(if *skipped { "skipped" } else { "shown" }.into());
             }
+            StepOutcome::Answered { text } => line.answer = Some(text.clone()),
             StepOutcome::Deferred | StepOutcome::Cancelled => {}
         }
         line
@@ -217,6 +221,7 @@ impl From<OutcomeLine> for proto::OutcomeLine {
             n: l.n,
             changed: l.changed,
             reason: l.reason,
+            answer: l.answer,
         }
     }
 }
@@ -321,6 +326,8 @@ pub fn wire_json_line(line: &proto::OutcomeLine) -> String {
         changed: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        answer: Option<&'a str>,
     }
     serde_json::to_string(&Line {
         task: &line.task,
@@ -330,20 +337,21 @@ pub fn wire_json_line(line: &proto::OutcomeLine) -> String {
         n: line.n,
         changed: line.changed,
         reason: line.reason.as_deref(),
+        answer: line.answer.as_deref(),
     })
     .expect("plain data always serializes")
 }
 
 /// True for wire outcomes that count as success for `wingsuit do`.
 pub fn wire_outcome_ok(line: &proto::OutcomeLine) -> bool {
-    matches!(line.outcome.as_str(), "done" | "would_do")
+    matches!(line.outcome.as_str(), "done" | "would_do" | "answered")
 }
 
 /// True for the outcomes that count as success for `wingsuit do`.
 pub fn outcome_ok(outcome: &StepOutcome) -> bool {
     matches!(
         outcome,
-        StepOutcome::Done { .. } | StepOutcome::WouldDo { .. }
+        StepOutcome::Done { .. } | StepOutcome::WouldDo { .. } | StepOutcome::Answered { .. }
     )
 }
 
@@ -474,6 +482,24 @@ mod tests {
         assert!(!outcome_ok(&StepOutcome::Deferred));
     }
 
+    /// An answer is its own outcome, never a click: the caller reads it in `answer`.
+    #[test]
+    fn an_answer_prints_as_an_answer() {
+        let ans = StepOutcome::Answered {
+            text: "18% of 245 is 44.1".into(),
+        };
+        assert_eq!(
+            outcome_json("what's 18% of 245", &ans),
+            r#"{"task":"what's 18% of 245","outcome":"answered","answer":"18% of 245 is 44.1"}"#
+        );
+        assert!(outcome_ok(&ans));
+        let wire: proto::OutcomeLine = OutcomeLine::new("q", &ans).into();
+        assert_eq!(wire.answer.as_deref(), Some("18% of 245 is 44.1"));
+        assert_eq!(wire_json_line(&wire), outcome_json("q", &ans));
+        assert!(wire_outcome_ok(&wire));
+        assert_eq!(outcome_value(&wire)["answer"], "18% of 245 is 44.1");
+    }
+
     /// `wingsuit do --json` prints the same line whether the step ran here or in the app.
     #[test]
     fn a_wire_line_prints_like_its_step() {
@@ -492,6 +518,7 @@ mod tests {
             StepOutcome::Blocked(copy::HEADLESS_RISKY.into()),
             StepOutcome::Cancelled,
             StepOutcome::Deferred,
+            StepOutcome::Answered { text: "4".into() },
         ];
         for out in steps {
             let wire: proto::OutcomeLine = OutcomeLine::new("x", &out).into();

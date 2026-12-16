@@ -506,6 +506,27 @@ async fn do_task_returns_outcomes() {
     hang_up(rig).await;
 }
 
+/// A question's answer reaches the MCP caller: in its outcome line and on its own.
+#[tokio::test]
+async fn do_task_returns_an_answer() {
+    let mut rig = rig("Reply").await;
+    rig.client.handshake().await;
+    let r = rig
+        .client
+        .tool("do_task", json!({"text": "what is 1299 times 3"}))
+        .await;
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    let out = payload(&r);
+    let outcomes = out["outcomes"].as_array().unwrap();
+    assert_eq!(outcomes.len(), 1, "{out}");
+    assert_eq!(outcomes[0]["outcome"], "answered");
+    assert_eq!(outcomes[0]["answer"], "1299 × 3 is 3897");
+    assert!(outcomes[0].get("action").is_none(), "{out}");
+    assert_eq!(out["answer"], "1299 × 3 is 3897");
+    assert!(clicks(&rig.driver).is_empty());
+    hang_up(rig).await;
+}
+
 #[tokio::test]
 async fn do_task_dry_run_acts_on_nothing_and_the_next_task_acts() {
     let mut rig = rig("Reply").await;
