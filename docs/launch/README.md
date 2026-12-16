@@ -5,7 +5,7 @@
 1. Answer any macOS alert on screen yourself, put on Do Not Disturb, and hide every app that isn't in the shot.
 2. `scripts/launch/shoot.sh --preflight`: fix any line marked `fix` (it says how), until it prints `ready`.
 3. `scripts/launch/shoot.sh --rehearse`: every request as a dry run; anything flagged would ask or fail. If the full set flags, use `--set simple` below.
-4. `scripts/launch/shoot.sh --repo-url github.com/<github-user>/wingsuit` (add `--set simple` for the safer set): follow its prompts, press Enter on each cue.
+4. `scripts/launch/shoot.sh --repo-url github.com/<github-user>/wingsuit` (add `--set simple` for the safer set): follow its prompts: press Enter on each cue, and type the word a cue asks for (`1`, `stop`, `just do it`) in the pill.
 5. Watch `docs/launch/media/wingsuit-launch-16x9.mp4` and `-1x1.mp4` with the sound on and off, then confirm the posts' **[confirm after shoot]** lines against `docs/launch/shoot-log.md`.
 
 ## What's here
