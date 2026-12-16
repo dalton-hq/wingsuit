@@ -632,6 +632,34 @@ def cmd_open(d, args):
         )
 
 
+def default_browser():
+    """The bundle id of the app that opens web links, lowercased, from LaunchServices' handler
+    list (https first, then http). None when there is no entry: macOS then uses Safari."""
+    import plistlib
+    path = Path.home() / "Library/Preferences/com.apple.LaunchServices/com.apple.launchservices.secure.plist"
+    try:
+        with open(path, "rb") as f:
+            rows = plistlib.load(f).get("LSHandlers", [])
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        return None
+    for scheme in ("https", "http"):
+        for row in rows:
+            if row.get("LSHandlerURLScheme") == scheme and row.get("LSHandlerRoleAll"):
+                return str(row["LSHandlerRoleAll"]).lower()
+    return None
+
+
+def need_default_browser(app):
+    """Skip unless `app` (only Safari for now) opens web links: a page with no browser named
+    would otherwise open among your own tabs."""
+    want = {"safari": "com.apple.safari"}.get(app.lower())
+    if want is None:
+        die(USAGE, "need-default-browser Safari")
+    have = default_browser()
+    if have not in (None, want):
+        die(SKIP, f"your default browser is {have}, not {app}: the page would open among your tabs")
+
+
 def cmd_safari_window(d):
     """A Safari window of the task's own, so a page never lands among your tabs."""
     note(d, "Safari")
@@ -815,6 +843,8 @@ def main(argv):
         cmd_open(desk(), args)
     elif verb == "safari-window":
         cmd_safari_window(desk())
+    elif verb == "need-default-browser":
+        need_default_browser(args[0])
     elif verb == "note":
         note(desk(), args[0])
     elif verb == "need-no-window":

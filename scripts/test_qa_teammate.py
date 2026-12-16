@@ -486,6 +486,33 @@ class RealDeskOverFixtures(Sandbox):
         self.assertTrue(clicks)
         self.assertEqual(clicks[0]["element_token"], "s00000003:2")
 
+    def handlers(self, *pairs):
+        import plistlib
+        prefs = self.home / "Library" / "Preferences" / "com.apple.LaunchServices"
+        prefs.mkdir(parents=True, exist_ok=True)
+        rows = [{"LSHandlerURLScheme": scheme, "LSHandlerRoleAll": app} for scheme, app in pairs]
+        with open(prefs / "com.apple.launchservices.secure.plist", "wb") as f:
+            plistlib.dump({"LSHandlers": rows}, f, fmt=plistlib.FMT_BINARY)
+
+    def test_another_default_browser_means_skip(self):
+        # A page with no browser named opens in yours: the task would land among your tabs.
+        self.handlers(("mailto", "com.apple.mail"), ("https", "company.thebrowser.dia"))
+        r = self.qa("need-default-browser", "Safari")
+        self.assertEqual(r.returncode, 75, r.stderr)
+        self.assertIn("company.thebrowser.dia", r.stderr)
+
+    def test_safari_as_the_default_browser_goes_on(self):
+        self.handlers(("https", "com.apple.Safari"))
+        self.assertEqual(self.qa("need-default-browser", "Safari").returncode, 0)
+
+    def test_no_handler_list_means_safari(self):
+        self.assertEqual(self.qa("need-default-browser", "Safari").returncode, 0)
+
+    def test_the_http_handler_counts_when_https_has_none(self):
+        self.handlers(("http", "org.mozilla.firefox"))
+        r = self.qa("need-default-browser", "Safari")
+        self.assertEqual(r.returncode, 75, r.stderr)
+
     def test_a_window_of_yours_means_skip(self):
         r = self.qa("need-no-window", "TextEdit")
         self.assertEqual(r.returncode, 75, r.stderr)
