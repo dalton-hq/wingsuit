@@ -1720,3 +1720,31 @@ async fn a_goal_that_names_an_app_runs_there_with_a_blackout_app_focused() {
     assert_eq!(llm.requests().len(), 1);
     assert_eq!(snapshots_of(&p.fake, VAULT), 0);
 }
+
+// ---------------------------------------------------------------- minor fixes
+
+#[tokio::test(start_paused = true)]
+async fn a_blackout_app_is_never_launched_by_the_loop() {
+    for app in ["1Password", "Bitwarden"] {
+        let llm = ScriptLlm::new(vec![says(turn(
+            "Opening",
+            vec![act(json!({"do": "open", "app": app}))],
+            false,
+        ))]);
+        let h = harness(PilotConfig::default(), llm, vec![]);
+        let out = drive(
+            &h.s.ctx,
+            &mail_win(),
+            &goal("open my vault"),
+            h.host.as_ref(),
+        )
+        .await;
+        assert!(
+            matches!(out.end, DriveEnd::Ended(StepOutcome::Blocked(_))),
+            "{app}: {:?}",
+            out.end
+        );
+        assert!(opened(&h.s.fake).is_empty(), "{app} was launched");
+        assert_eq!(out.win.win, MAIL);
+    }
+}

@@ -846,6 +846,33 @@ async fn app_window(ctx: &AgentCtx, app: &str, opened: Option<WindowInfo>) -> Op
     }
 }
 
+/// The apps of the built-in blackout list by name, for an app that is not running yet.
+const PRIVATE_APPS: [(&str, &str); 6] = [
+    ("1password", "com.1password.1password"),
+    ("1password 7", "com.agilebits.onepassword7"),
+    ("bitwarden", "com.bitwarden.desktop"),
+    ("keychain access", "com.apple.keychainaccess"),
+    ("keychain", "com.apple.keychainaccess"),
+    ("passwords", "com.apple.Passwords"),
+];
+
+/// Whether `app` is on the blackout list: by a running window's bundle id, else by the
+/// built-in list's names.
+async fn private_app(ctx: &AgentCtx, app: &str) -> bool {
+    let blackout = ctx.cfg.blackout_list();
+    let name = app.trim();
+    let running = ctx.driver.list_windows().await.unwrap_or_default();
+    if let Some(w) = running
+        .iter()
+        .find(|w| w.app_name.eq_ignore_ascii_case(name))
+    {
+        return !blackout.allows(&w.bundle_id);
+    }
+    PRIVATE_APPS
+        .iter()
+        .any(|(n, id)| n.eq_ignore_ascii_case(name) && !blackout.allows(id))
+}
+
 /// Runs one action through the step's pipeline. `win` moves when the action opened (or
 /// switched to) another app.
 #[allow(clippy::too_many_arguments)]
@@ -1043,6 +1070,14 @@ async fn act_one(
             let Some(app) = act.app.clone().filter(|a| !a.trim().is_empty()) else {
                 return Did::failed("it needs the app's name");
             };
+            // A private app is never launched on the model's say-so, let alone looked at.
+            if private_app(ctx, &app).await {
+                return Did::end(
+                    false,
+                    "stopped: that app is private",
+                    DriveEnd::Ended(StepOutcome::Blocked(copy::drive_blackout(&app))),
+                );
+            }
             let i = Intent {
                 hint: Some(ActionKind::Open),
                 ..intent(format!("open {app}"))
