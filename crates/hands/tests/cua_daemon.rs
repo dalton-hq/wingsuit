@@ -140,7 +140,10 @@ async fn a_pid_that_is_not_our_daemon_is_never_signalled() {
         "/usr/bin/vim notes.txt".to_string(),
         serve(&other),
         serve(&longer),
-        format!("/bin/cua-driver mcp --embedded --socket {}", socket.display()),
+        format!(
+            "/bin/cua-driver mcp --embedded --socket {}",
+            socket.display()
+        ),
         format!("/bin/cat serve --socket {}", socket.display()),
     ] {
         std::fs::write(dir.path().join("cua.pid"), format!("{PID}")).unwrap();
@@ -207,6 +210,12 @@ async fn starting_stops_the_stale_daemon_and_leaves_a_pid_file_until_shutdown() 
 async fn the_system_table_reads_a_live_command_line() {
     let procs = daemon::SystemProcesses;
     let me = i32::try_from(std::process::id()).unwrap();
-    assert!(procs.command(me).await.expect("alive").contains("cua_daemon"));
+    assert!(
+        procs
+            .command(me)
+            .await
+            .expect("alive")
+            .contains("cua_daemon")
+    );
     assert_eq!(procs.command(i32::MAX - 1).await, None);
 }

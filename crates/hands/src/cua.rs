@@ -72,6 +72,15 @@ pub const MENU_AX_TIMEOUT: Duration = Duration::from_millis(250);
 pub const MENU_BUDGET: Duration = Duration::from_millis(600);
 /// How long an app's menu read is reused (pinned). Any action on the app drops it.
 pub const MENU_TTL: Duration = Duration::from_secs(3);
+/// A window capture that has not answered by now never will in time for its step. Shorter than
+/// the pilot's own deadline, so it is the driver that drops the stuck connection.
+pub const CAPTURE_TIMEOUT: Duration = Duration::from_millis(1800);
+/// The codes with which cua-driver skips a capture because macOS has not confirmed that this
+/// app may record the screen without its window picker.
+pub const CAPTURE_CONSENT_CODES: [&str; 2] = [
+    "direct_capture_consent_required",
+    "direct_capture_consent_unreadable",
+];
 
 pub type ConnectFuture = Pin<Box<dyn Future<Output = Result<McpClient, DriverError>> + Send>>;
 type Connector = Arc<dyn Fn() -> ConnectFuture + Send + Sync>;
@@ -158,6 +167,7 @@ pub fn map_error_code(code: &str) -> DriverError {
         "permissions_pending" | "permission_required" | "automation_consent_required" => {
             DriverError::Permission(c)
         }
+        consent if CAPTURE_CONSENT_CODES.contains(&consent) => DriverError::Permission(c),
         "background_unavailable"
         | "popup_menu_would_raise_window"
         | "context_menu_would_raise_window"
@@ -560,6 +570,17 @@ pub fn image_from_result(result: &Value) -> Result<Vec<u8>, DriverError> {
     base64_decode(data).ok_or_else(|| DriverError::Protocol("bad base64 image".into()))
 }
 
+/// A consent code anywhere in a capture's structured result: the driver can answer without an
+/// image and without calling it an error.
+fn consent_code(value: &Value) -> Option<&str> {
+    match value {
+        Value::String(s) => CAPTURE_CONSENT_CODES.contains(&s.as_str()).then_some(s),
+        Value::Array(a) => a.iter().find_map(consent_code),
+        Value::Object(m) => m.values().find_map(consent_code),
+        _ => None,
+    }
+}
+
 /// `"cmd+z"` -> `hotkey {keys:["cmd","z"]}`; `"return"` -> `press_key {key:"return"}`.
 /// Chords go through `hotkey`, which resolves menu key-equivalents correctly
 /// in the background; `press_key` with modifiers does not.
@@ -756,9 +777,11 @@ impl CuaMcpDriver {
         }
     }
 
-    /// `check_permissions {}` (read-only; never prompts).
+    /// `check_permissions {prompt: false}`: read-only. Without it the tool raises the dialogs
+    /// for missing grants (embedded mode ignores it, and never raises any).
     pub async fn permissions(&self) -> Result<Value, DriverError> {
-        self.call(None, "check_permissions", json!({})).await
+        self.call(None, "check_permissions", json!({"prompt": false}))
+            .await
     }
 
     /// `health_report {}`.
@@ -839,6 +862,16 @@ impl CuaMcpDriver {
                 }
             }
         }
+    }
+
+    /// Closes the session's connection, which runs one call at a time: a call stuck on it would
+    /// hold up every later one. The next call opens a fresh connection.
+    async fn drop_session(&self, label: &str) {
+        self.captures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(s, _), _| s != label);
+        self.sessions.lock().await.remove(label);
     }
 
     /// The raw `tools/call` result on the session's (or the control) connection.
@@ -994,21 +1027,26 @@ impl CuaMcpDriver {
         session: &str,
         win: WindowRef,
     ) -> Result<(Value, Option<Capture>), DriverError> {
-        let result = self
-            .raw(
-                Some(session),
-                "get_window_state",
-                json!({
-                    "pid": win.pid,
-                    "window_id": win.window_id,
-                    "include_accessibility_tree": false,
-                    "include_screenshot": true,
-                    "screenshot_format": "png",
-                    "max_image_dimension": 0,
-                    "session": session,
-                }),
-            )
-            .await?;
+        let call = self.raw(
+            Some(session),
+            "get_window_state",
+            json!({
+                "pid": win.pid,
+                "window_id": win.window_id,
+                "include_accessibility_tree": false,
+                "include_screenshot": true,
+                "screenshot_format": "png",
+                "max_image_dimension": 0,
+                "session": session,
+            }),
+        );
+        let result = match tokio::time::timeout(CAPTURE_TIMEOUT, call).await {
+            Ok(result) => result?,
+            Err(_) => {
+                self.drop_session(session).await;
+                return Err(DriverError::Timeout);
+            }
+        };
         let structured = check_result(&result)?;
         let capture = parse_capture(&structured);
         let mut captures = self.captures.lock().unwrap_or_else(|e| e.into_inner());
@@ -1307,7 +1345,12 @@ impl Driver for CuaMcpDriver {
 
     async fn capture_png(&self, session: &str, win: WindowRef) -> Result<Vec<u8>, DriverError> {
         let (result, _) = self.take_capture(session, win).await?;
-        image_from_result(&result)
+        image_from_result(&result).map_err(|e| {
+            match result.get("structuredContent").and_then(consent_code) {
+                Some(code) => DriverError::Permission(code.to_string()),
+                None => e,
+            }
+        })
     }
 
     async fn end_session(&self, session: &str) -> Result<(), DriverError> {
