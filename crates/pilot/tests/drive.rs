@@ -2602,3 +2602,151 @@ async fn words_not_for_the_pilot_leave_a_loop_question_waiting() {
     );
     assert!(typed(&p.fake).is_empty());
 }
+
+// ---------------------------------------------------------------- the deadline and pauses
+
+/// [`harness`] with the cloud model, whose goals have 90 s and whose turns have 10 s.
+fn cloud_harness(llm: Arc<ScriptLlm>) -> Harness {
+    let fake = mail_driver();
+    fake.add_window(notes());
+    let m = Menus::new(fake.clone(), vec![], new_note);
+    let router = llm_router(llm, ScriptLlm::new(vec![]), true);
+    let s = llm_step_harness_with_driver(fake, m.clone(), PilotConfig::default(), router);
+    Harness {
+        s,
+        menus: m,
+        host: Arc::new(RecHost::default()),
+    }
+}
+
+/// `n` turns of `secs` each that only wait, then one that says done.
+fn waiting_turns(n: usize, secs: u64) -> Vec<(Duration, Turn)> {
+    let mut turns: Vec<(Duration, Turn)> = (0..n)
+        .map(|_| {
+            (
+                Duration::from_secs(secs),
+                says(turn("Waiting", vec![act(json!({"do": "wait"}))], false)),
+            )
+        })
+        .collect();
+    turns.push((Duration::from_secs(secs), says(turn("Done", vec![], true))));
+    turns
+}
+
+/// Runs a goal, pausing it `after` it starts and resuming `held` later.
+async fn drive_paused(h: &Harness, text: &str, after: Duration, held: Duration) -> DriveEnd {
+    let ctx = h.s.ctx.clone();
+    let host = h.host.clone();
+    let text = text.to_string();
+    let run = tokio::spawn(async move {
+        drive(&ctx, &mail_win(), &goal(&text), host.as_ref())
+            .await
+            .end
+    });
+    tokio::time::sleep(after).await;
+    h.s.ctx.gate.pause();
+    tokio::time::sleep(held).await;
+    h.s.ctx.gate.resume();
+    run.await.unwrap()
+}
+
+/// Review I3: a cloud goal paused 20 s in for 75 s goes on where it was. The next model turn
+/// runs and the goal finishes: the paused time is not the goal's.
+#[tokio::test(start_paused = true)]
+async fn a_pause_does_not_use_up_the_goals_time() {
+    let llm = ScriptLlm::slow(waiting_turns(3, 8));
+    let h = cloud_harness(llm.clone());
+    let end = drive_paused(
+        &h,
+        "anything",
+        Duration::from_secs(20),
+        Duration::from_secs(75),
+    )
+    .await;
+    assert_eq!(end, DriveEnd::Done { answer: None });
+    assert_eq!(llm.requests().len(), 4);
+}
+
+/// The same when the pause holds the step of an action, inside the batch.
+#[tokio::test(start_paused = true)]
+async fn a_pause_during_an_action_does_not_use_up_the_goals_time() {
+    let llm = ScriptLlm::slow(vec![
+        (
+            Duration::from_secs(5),
+            Box::new(|seen: &str| {
+                let n = n_of(seen, "Save");
+                let click = || act(json!({"do": "click", "n": n}));
+                turn("Saving", vec![click(), act(json!({"do": "wait"}))], false).to_string()
+            }) as Turn,
+        ),
+        (Duration::from_secs(5), says(turn("Done", vec![], true))),
+    ]);
+    let h = cloud_harness(llm.clone());
+    let end = drive_paused(
+        &h,
+        "save it",
+        Duration::from_secs(2),
+        Duration::from_secs(120),
+    )
+    .await;
+    assert_eq!(end, DriveEnd::Done { answer: None });
+    assert_eq!(clicks(&h.s.fake), vec![token_of("Save")]);
+    assert_eq!(llm.requests().len(), 2);
+}
+
+/// The total still applies to the time the goal works, before and after a pause.
+#[tokio::test(start_paused = true)]
+async fn the_total_still_applies_to_working_time() {
+    let llm = ScriptLlm::slow(waiting_turns(12, 9));
+    let h = cloud_harness(llm.clone());
+    let started = tokio::time::Instant::now();
+    let end = drive_paused(
+        &h,
+        "anything",
+        Duration::from_secs(20),
+        Duration::from_secs(75),
+    )
+    .await;
+    assert_eq!(end, DriveEnd::Stopped(copy::DRIVE_TOO_LONG.into()));
+    // The 75 s on top of the 90 s of work, give or take the turn it was cut in.
+    let took = started.elapsed();
+    assert!(
+        (Duration::from_secs(155)..=Duration::from_secs(166)).contains(&took),
+        "{took:?}"
+    );
+}
+
+/// A risky step's countdown waits on the user (to say stop): not the goal's time either.
+#[tokio::test(start_paused = true)]
+async fn a_countdown_does_not_use_up_the_goals_time() {
+    let cfg = PilotConfig {
+        drive: DriveLimits {
+            local_total_ms: 2_000,
+            ..DriveLimits::default()
+        },
+        ..PilotConfig::default()
+    };
+    assert!(cfg.countdown_ms > cfg.drive.local_total_ms);
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Send");
+            turn(
+                "Sending it",
+                vec![act(json!({"do": "click", "n": n}))],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = harness(cfg, llm.clone(), vec![]);
+    let out = drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("send it to Dana"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    assert_eq!(clicks(&h.s.fake), vec![token_of("Send")]);
+}

@@ -19,7 +19,8 @@
 //! **Stop.** The model says `done` (or asks), the user stops or barges in (the cancel token and
 //! the pause gate), the same action meets the same screen once too often (`LoopDetector`), or a
 //! limit is reached ([`DriveLimits`](crate::config::DriveLimits): turns, actions, a deadline
-//! per model call, and one for the whole goal). Every stop says what happened in plain words.
+//! per model call, and one for the whole goal, which does not run while the user holds the
+//! agent: a pause, or a countdown). Every stop says what happened in plain words.
 //!
 //! Local-only mode reaches only Ollama: the router's `pick` never returns the cloud client
 //! without consent.
@@ -42,6 +43,7 @@ use crate::agent::AgentCtx;
 use crate::commit::{self, Phase};
 use crate::copy;
 use crate::fallback::{parse_json, system_prompt};
+use crate::gate::PauseGate;
 use crate::risk::RiskCategory;
 use crate::skills::Selector;
 use crate::step::{self, Aim, Intent, StepOutcome};
@@ -1371,6 +1373,41 @@ fn show_end(ctx: &AgentCtx, end: &DriveEnd) {
     }
 }
 
+/// When a goal's time is up. The time the user holds the agent (a pause, a countdown:
+/// [`PauseGate::held_for`]) is not the goal's, and moves the end back by as much.
+struct Deadline<'a> {
+    gate: &'a PauseGate,
+    /// The end with nothing held.
+    ends: Instant,
+    /// What the gate had held before the goal.
+    before: Duration,
+}
+
+impl<'a> Deadline<'a> {
+    fn new(gate: &'a PauseGate, total: Duration) -> Self {
+        Self {
+            gate,
+            ends: Instant::now() + total,
+            before: gate.held_for(),
+        }
+    }
+
+    fn at(&self) -> Instant {
+        self.ends + self.gate.held_for().saturating_sub(self.before)
+    }
+
+    fn passed(&self) -> bool {
+        Instant::now() >= self.at()
+    }
+
+    /// Returns once the time is up.
+    async fn wait(&self) {
+        while !self.passed() {
+            tokio::time::sleep_until(self.at()).await;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run(
     ctx: &AgentCtx,
@@ -1400,13 +1437,13 @@ async fn run(
     } else {
         limits.local_total_ms
     };
-    let ends = Instant::now() + Duration::from_millis(u64::from(total));
+    let ends = Deadline::new(&ctx.gate, Duration::from_millis(u64::from(total)));
     let too_long = || DriveEnd::Stopped(copy::DRIVE_TOO_LONG.into());
     loop {
         if *turns >= limits.max_turns {
             return DriveEnd::Stopped(copy::DRIVE_BUDGET.into());
         }
-        if Instant::now() >= ends {
+        if ends.passed() {
             return too_long();
         }
         // A pause (barge-in, or the user taking the window back) holds the loop here; Stop
@@ -1454,7 +1491,7 @@ async fn run(
         let (plan, model, ms) = tokio::select! {
             biased;
             d = decide(ctx, &llm, text, turn == 1) => d,
-            () = tokio::time::sleep_until(ends) => {
+            () = ends.wait() => {
                 span.attr("outcome", json!("too long")).end();
                 return too_long();
             }
@@ -1496,7 +1533,7 @@ async fn run(
             if *actions >= limits.max_actions {
                 return DriveEnd::Stopped(copy::DRIVE_BUDGET.into());
             }
-            if Instant::now() >= ends {
+            if ends.passed() {
                 return too_long();
             }
             *actions += 1;

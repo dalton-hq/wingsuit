@@ -85,3 +85,24 @@ async fn wait_paused_returns_once_paused() {
         .await
         .unwrap();
 }
+
+/// The time held for the user: pauses and holds, an overlap counted once, one still on
+/// included.
+#[tokio::test(start_paused = true)]
+async fn held_time_counts_pauses_and_holds_once() {
+    let secs = Duration::from_secs;
+    let gate = PauseGate::new();
+    assert_eq!(gate.held_for(), Duration::ZERO);
+    let hold = gate.hold();
+    tokio::time::sleep(secs(2)).await;
+    gate.pause();
+    gate.pause();
+    tokio::time::sleep(secs(3)).await;
+    drop(hold);
+    tokio::time::sleep(secs(4)).await;
+    assert_eq!(gate.held_for(), secs(9));
+    gate.resume();
+    gate.resume();
+    tokio::time::sleep(secs(5)).await;
+    assert_eq!(gate.held_for(), secs(9));
+}

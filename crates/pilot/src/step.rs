@@ -2771,6 +2771,8 @@ async fn soft_confirm(
     // A pause wins a tie with the countdown's end: the action never lands while paused. The
     // user touching the window being counted down cancels the step (spec §7.4).
     let touched = ctx.countdown.arm(win.win);
+    // The countdown is the user's time to say stop, not the goal's.
+    let _held = ctx.gate.hold();
     let out = tokio::select! {
         biased;
         () = ctx.gate.wait_paused() => {
