@@ -14,6 +14,8 @@ final class PanelModel: ObservableObject {
     @Published var pose = PanelMotion.shown
     /// The side of the pill it opened on: it grows out of the edge facing the pill.
     @Published var side: AttachSide = .above
+    /// The screen's room: past it the activity scrolls (`PillAttach.maxCardHeight`).
+    @Published var maxHeight: CGFloat?
 }
 
 private struct PanelRoot: View {
@@ -23,7 +25,8 @@ private struct PanelRoot: View {
     var openSettings: () -> Void
 
     var body: some View {
-        PanelView(panel: model.panel, countdowns: model.countdowns, send: send, jump: jump, openSettings: openSettings)
+        PanelView(panel: model.panel, countdowns: model.countdowns, send: send, jump: jump, openSettings: openSettings,
+                  maxHeight: model.maxHeight)
             .pose(model.pose, side: model.side)
             .padding(PanelMetrics.windowMargin)  // room for the shadow inside the window
             .fixedSize()
@@ -113,12 +116,13 @@ final class PanelWindow: NSPanel, PillAttached {
         if model.side != side { model.side = side }
         let m = PanelMetrics.windowMargin
         let f = card.insetBy(dx: -m, dy: -m)
-        if f == (mover.target ?? frame) { return }
-        if isVisible, animated || mover.isMoving, f.size == frame.size {
-            mover.move(to: f, spring: PillMotion.snap(reduceMotion: SystemMotion.reduce))
-        } else {
+        switch AttachMove.decide(current: frame, moving: mover.target, to: f, visible: isVisible, animated: animated) {
+        case .stay: return
+        case .jump:
             mover.stop()
             setFrame(f, display: true)
+        case .spring:
+            mover.move(to: f, spring: PillMotion.snap(reduceMotion: SystemMotion.reduce))
         }
     }
 
@@ -137,6 +141,11 @@ final class PanelWindow: NSPanel, PillAttached {
             model.pose = PanelMotion.shown
             onLayout()  // the cards it held apart close up
         }
+    }
+
+    /// The room the screen leaves it: past it the activity scrolls, so the input row stays on screen.
+    func setMaxHeight(_ height: CGFloat) {
+        if model.maxHeight != height { model.maxHeight = height }
     }
 
     func update(_ panel: PanelState?, countdowns: [String: Countdown] = [:]) {

@@ -294,7 +294,15 @@ final class AppController: NSObject {
             if case let .uiConsent(cloud) = msg { answerConsent(cloud) } else { send(msg) }
         })
         consent.onLayout = { [weak self] in self?.layoutAttached(animated: true) }
-        settingsModel = SettingsModel(send: { [weak self] in self?.send($0) })
+        settingsModel = SettingsModel(send: { [weak self] msg in
+            guard let self else { return }
+            // Picking a starting corner (even the one already set) sends the pill back to it.
+            if case let .settingsSet(key, value) = msg, key == PillPositions.cornerKey,
+               let corner = value.stringValue.flatMap(BarCorner.init(rawValue:)) {
+                pill.cornerPicked(corner)
+            }
+            send(msg)
+        })
 
         connection.onState = { [weak self] in self?.connectionChanged($0) }
         connection.onMessage = { [weak self] in self?.handle($0) }
@@ -595,7 +603,8 @@ final class AppController: NSObject {
         pill.setShown(PillVisibility.shown(setupOpen: setupWindow?.isOpen ?? false))
         overlay.update(state)
         panel.update(state.panel, countdowns: confirmCountdowns(state))
-        toast.update(ToastRules.from(bar: state.bar))
+        let setupOpen = setupWindow?.isOpen ?? false
+        toast.update(PillVisibility.cardsShown(setupOpen: setupOpen) ? ToastRules.from(bar: state.bar) : nil)
         layoutAttached(animated: true)
         settingsModel.update(from: state)
         updateStatusTitle()
@@ -614,6 +623,7 @@ final class AppController: NSObject {
         guard let pill else { return }
         let anchor = pill.pillFrame
         let visible = PillWindow.visibleFrame(for: anchor)
+        panel.setMaxHeight(PillAttach.maxCardHeight(in: visible))
         let cards: [PillAttached] = ([toast, consent, panel] as [PillAttached?]).compactMap { $0 }.filter(\.isAttached)
         let placed = PillAttach.stack(cards.map(\.cardSize), pill: anchor, visible: visible)
         for (card, p) in zip(cards, placed) { card.attach(card: p.frame, side: p.side, animated: animated) }

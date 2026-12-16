@@ -78,6 +78,11 @@ enum PanelMetrics {
     static let headerHeight: CGFloat = 26
     static let iconButton: CGFloat = 26
     static let iconRadius: CGFloat = 8
+    /// Everything but the activity: padding, header, input row, hints and a footer line. The
+    /// activity scrolls in what is left under a cap.
+    static let chrome: CGFloat = 150
+    /// The activity never shrinks below this, however small the screen.
+    static let minActivity: CGFloat = 80
     /// Room in the panel's window for its shadow (blur 50, y 18).
     static let windowMargin: CGFloat = 40
 }
@@ -97,6 +102,8 @@ struct PanelView: View {
     var jump: (WindowRef) -> Void = { _ in }
     /// The header's gear.
     var openSettings: () -> Void = {}
+    /// The tallest the panel may be (the screen's room); the activity scrolls past it. nil: no cap.
+    var maxHeight: CGFloat? = nil
     /// Activity (the list button) shows or hides what was said and the agents.
     @State var showActivity = true
 
@@ -106,7 +113,15 @@ struct PanelView: View {
         VStack(alignment: .leading, spacing: 0) {
             header.padding(.horizontal, 4).padding(.top, 2).padding(.bottom, 10)
             if showActivity {
-                activity
+                if let maxHeight {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 0) { activity }
+                    }
+                    .scrollIndicators(.automatic)
+                    .frame(maxHeight: max(PanelMetrics.minActivity, maxHeight - PanelMetrics.chrome))
+                } else {
+                    activity
+                }
             }
             InputRow(send: send)
             hints.padding(.horizontal, 4).padding(.top, 8)

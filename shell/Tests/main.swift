@@ -16,6 +16,8 @@ let suites: [() -> Void] = [
     setupTests,
     glassTests,
     pillTests,
+    pillFixTests,
+    panelCapTests,
 ]
 for suite in suites { suite() }
 exit(Harness.finish())
