@@ -312,7 +312,8 @@ async fn cua_checks() -> (Check, Check) {
 
 /// Reads `check_permissions {}`'s structured result. Passes when the grants are the host's
 /// (`source.attribution == "host"`, i.e. embedded) and both are granted. Grants that belong
-/// to some other app than Wingsuit.app (a terminal running the doctor) pass with a warning.
+/// to some other app than Wingsuit.app (a terminal running the doctor) pass with a warning,
+/// granted or not: they are not the app's.
 pub fn permissions_check(v: &Value) -> Check {
     let attribution = v
         .pointer("/source/attribution")
@@ -342,15 +343,17 @@ pub fn permissions_check(v: &Value) -> Check {
             "cua-driver is not running embedded, so these are not Wingsuit.app's grants. Reinstall with ./install.sh.",
         );
     }
-    if !(ax && sr) {
-        return Check::fail("cua_permissions", detail, FIX_GRANTS);
-    }
+    // Run from a terminal, the grants checked are the terminal's: they say nothing about
+    // Wingsuit.app's, granted or not, so they never fail the doctor.
     if !responsible.is_empty() && responsible != APP_BUNDLE_ID {
         return Check::warn(
             "cua_permissions",
             detail,
-            "These are not Wingsuit.app's grants. Grant Wingsuit.app Accessibility and Screen Recording too (docs/onboarding.md).",
+            "These are not Wingsuit.app's grants. Its own show in its Setup window (menu bar icon, then Setup…).",
         );
+    }
+    if !(ax && sr) {
+        return Check::fail("cua_permissions", detail, FIX_GRANTS);
     }
     Check::pass("cua_permissions", detail)
 }

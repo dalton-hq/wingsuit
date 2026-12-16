@@ -177,6 +177,23 @@ fn permissions_fixture() -> serde_json::Value {
     v["response"]["result"]["structuredContent"].clone()
 }
 
+/// `wingsuit doctor` run from Terminal checks Terminal's grants, not Wingsuit.app's. Terminal
+/// lacking them says nothing about the app: a warning that points at the app, never a FAIL.
+#[test]
+fn a_terminals_missing_grants_warn_and_point_at_the_app() {
+    let mut v = permissions_fixture();
+    v["source"]["responsible_bundle_id"] = "com.apple.Terminal".into();
+    v["accessibility"] = false.into();
+    v["screen_recording"] = false.into();
+    let c = doctor::permissions_check(&v);
+    assert!(c.ok && c.is_warning(), "{c:?}");
+    assert!(c.detail.contains("com.apple.Terminal"), "{c:?}");
+    assert!(
+        c.fix.as_deref().is_some_and(|f| f.contains("Setup")),
+        "it says where the app's own grants show: {c:?}"
+    );
+}
+
 #[test]
 fn permissions_need_host_attribution_and_both_grants() {
     // The fixture's grants belong to some other host app: they pass, with a warning.
