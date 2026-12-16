@@ -21,8 +21,10 @@ use wingsuit_llm::{
 use wingsuit_pilot::config::{DriveLimits, PilotConfig};
 use wingsuit_pilot::copy;
 use wingsuit_pilot::drive::{DriveEnd, DriveHost, Goal, drive, parse_turn};
+use wingsuit_pilot::events::PilotEvent;
 use wingsuit_pilot::facts::{Battery, Facts, MacFacts};
 use wingsuit_pilot::step::StepOutcome;
+use wingsuit_proto::clock::now_ns;
 use wingsuit_proto::messages::{BarKind, CoreMsg};
 use wingsuit_proto::screen::{MenuCommand, Rect, WindowInfo, WindowRef, WindowSnapshot};
 
@@ -1654,6 +1656,48 @@ async fn a_calculation_after_a_stale_loop_question_is_answered_at_once() {
             text: "15% of 80 is 12".into()
         })
     );
+}
+
+/// Nothing of a calculation or a fact question fires mid-sentence: no part of one is a command,
+/// so a "Calculate" control is never clicked ahead of the answer.
+#[tokio::test(start_paused = true)]
+async fn a_calculation_or_fact_never_fires_mid_sentence() {
+    for said in [
+        "calculate 12 squared",
+        "compute 3 plus 4",
+        "what's 18% of 245",
+        "work out 120 split three ways",
+        "can you tell me what time it is",
+    ] {
+        let llm = ScriptLlm::new(vec![]);
+        let (p, _) = pilot_with_facts(
+            llm.clone(),
+            vec![],
+            picker(&[rule("calculate", "Note", "click")]),
+            Some(test_mac()),
+        );
+        send(
+            &p,
+            PilotEvent::Partial {
+                utterance: 1,
+                text: said.into(),
+                t_ns: now_ns(),
+            },
+        )
+        .await;
+        send(
+            &p,
+            PilotEvent::Partial {
+                utterance: 1,
+                text: said.into(),
+                t_ns: now_ns(),
+            },
+        )
+        .await;
+        idle(&p).await;
+        assert!(clicks(&p.fake).is_empty(), "{said}");
+        assert!(p.decider.requests().is_empty(), "{said}");
+    }
 }
 
 /// The computer's name is the user's: the loop's model reads it only when the goal asks about
