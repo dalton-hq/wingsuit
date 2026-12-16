@@ -159,8 +159,9 @@ async fn unsure_pick_takes_the_llm_answer_in_top3() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn unsure_pick_outside_top3_asks() {
-    // "Body" is last by score for "click flag": not in the top 3.
+async fn unsure_pick_outside_top3_is_not_taken() {
+    // "Body" is last by score for "click flag": not in the top 3. The LLM's answer is dropped,
+    // and the picker's own pick is tried and checked instead of asking (ruling 3).
     let body = n_of("click flag", Some(ActionKind::Click), "Body");
     let cloud = Arc::new(FakeLlm::new(vec![json_answer(json!({"n": body}))]));
     let s = llm_step_harness(
@@ -174,25 +175,25 @@ async fn unsure_pick_outside_top3_asks() {
         )),
         None,
     );
-    let ctx = s.ctx.clone();
-    let task = tokio::spawn(async move {
-        run_step(
-            &ctx,
-            &mail_win(),
-            &intent("click flag", Some(ActionKind::Click)),
-        )
-        .await
-    });
-    until(|| {
-        s.ui.rec
+    let out = run_step(
+        &s.ctx,
+        &mail_win(),
+        &intent("click flag", Some(ActionKind::Click)),
+    )
+    .await;
+    assert!(
+        matches!(&out, StepOutcome::Done { label, .. } if label == "Save"),
+        "{out:?}"
+    );
+    assert_eq!(clicks(&s.fake), vec![token_of("Save")], "never Body");
+    assert!(
+        !s.ui
+            .rec
             .marks()
             .iter()
-            .any(|m| matches!(m, Mark::Badges { .. }))
-    })
-    .await;
-    s.tx.send(AgentInput::Skip).await.unwrap();
-    assert_eq!(task.await.unwrap(), StepOutcome::Asked { answered: false });
-    assert!(clicks(&s.fake).is_empty());
+            .any(|m| matches!(m, Mark::Badges { .. })),
+        "no ask"
+    );
     assert_eq!(cloud.requests().len(), 1);
 }
 

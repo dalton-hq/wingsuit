@@ -130,7 +130,8 @@ fn brain(rules: &'static [(&'static str, &'static str, f32)]) -> FakeDecider {
 
 const RULES: &[(&str, &str, f32)] = &[
     ("reply to dana", "Reply", 0.9),
-    ("which totals", "Totals A", 0.3),
+    // Too unsure to guess (below 0.2): it asks.
+    ("which totals", "Totals A", 0.1),
     ("update totals", "Update totals", 0.9),
     ("click totals a", "Totals A", 0.9),
     ("send it", "Send", 0.9),

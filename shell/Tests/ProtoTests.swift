@@ -72,6 +72,26 @@ func protoTests() {
         expectEqual(markKinds, Set(Mark.allKindNames))
     }
 
+    test("badges carry their options by name, and leave them off the wire when there are none") {
+        let listed = try ProtoCoding.decode(
+            CoreMsg.self, from: Data(contentsOf: fixturesDir.appendingPathComponent("core/overlay.draw-badges-options.json")))
+        guard case let .overlayDraw(_, .badges(_, badges, _, _, anchor, options), _) = listed else {
+            return expect(false, "not badges: \(listed)")
+        }
+        expectEqual(options, ["Notion", "Motion"])
+        expectEqual(badges.map(\.n), [1, 2])
+        expectEqual(anchor, Rect(x: 0, y: 0, w: 0, h: 0))
+        let plain = try ProtoCoding.decode(
+            CoreMsg.self, from: Data(contentsOf: fixturesDir.appendingPathComponent("core/overlay.draw-badges.json")))
+        guard case let .overlayDraw(_, .badges(_, _, _, _, _, none), _) = plain else {
+            return expect(false, "not badges: \(plain)")
+        }
+        expectEqual(none, [])
+        let encoded = jsonDict(try ProtoCoding.encode(plain))
+        let mark = encoded?["mark"] as? NSDictionary
+        expect(mark?["options"] == nil, "no options key: \(String(describing: mark))")
+    }
+
     test("fixture fields land in the right swift fields") {
         let hotkey = try ProtoCoding.decode(
             ShellMsg.self, from: Data(contentsOf: fixturesDir.appendingPathComponent("shell/hotkey.json")))
@@ -95,7 +115,7 @@ func protoTests() {
         expect(apple == ["type": "stt.engine", "engine": "apple"] as NSDictionary, "\(String(describing: apple))")
         let badges = try ProtoCoding.decode(
             CoreMsg.self, from: Data(contentsOf: fixturesDir.appendingPathComponent("core/overlay.draw-badges.json")))
-        guard case let .overlayDraw(_, .badges(badgesAgent, _, _, _, _), _) = badges else {
+        guard case let .overlayDraw(_, .badges(badgesAgent, _, _, _, _, _), _) = badges else {
             return expect(false, "not badges: \(badges)")
         }
         expectEqual(badgesAgent, "A")

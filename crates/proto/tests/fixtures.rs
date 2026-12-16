@@ -52,7 +52,7 @@ fn every_fixture_roundtrips() {
 #[test]
 fn fixture_counts() {
     assert_eq!(files("shell").len(), 16);
-    assert_eq!(files("core").len(), 21);
+    assert_eq!(files("core").len(), 22);
     assert_eq!(files("agent").len(), 5);
     assert_eq!(files("to_agent").len(), 4);
 }
@@ -161,4 +161,32 @@ fn none_serializes_as_null() {
     .unwrap();
     assert_eq!(v["agent"], serde_json::Value::Null);
     assert!(v.as_object().unwrap().contains_key("agent"));
+}
+
+/// An ask about things with no on-screen position (apps) lists them by name, one per badge;
+/// an ask about elements leaves `options` out of the wire entirely.
+#[test]
+fn badges_carry_their_options_only_when_there_are_any() {
+    use wingsuit_proto::messages::Mark;
+    let text = std::fs::read(dir("core").join("overlay.draw-badges-options.json")).unwrap();
+    let CoreMsg::OverlayDraw {
+        mark: Mark::Badges {
+            badges, options, ..
+        },
+        ..
+    } = decode_json::<CoreMsg>(&text).unwrap()
+    else {
+        panic!("not badges");
+    };
+    assert_eq!(options, vec!["Notion".to_string(), "Motion".to_string()]);
+    assert_eq!(badges.len(), options.len());
+    let old = std::fs::read(dir("core").join("overlay.draw-badges.json")).unwrap();
+    let CoreMsg::OverlayDraw {
+        mark: Mark::Badges { options, .. },
+        ..
+    } = decode_json::<CoreMsg>(&old).unwrap()
+    else {
+        panic!("not badges");
+    };
+    assert!(options.is_empty());
 }

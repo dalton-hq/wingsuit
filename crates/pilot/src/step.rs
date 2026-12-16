@@ -180,6 +180,15 @@ const REFIND_RADIUS: f64 = 8.0;
 const APP_SIMILARITY: f64 = 0.8;
 /// A spoken name shorter than this (in chars) matches an app only exactly.
 const APP_FUZZY_MIN_CHARS: usize = 4;
+/// What a name scores when it starts with the spoken words, or holds them word for word.
+const APP_PREFIX_SCORE: f64 = 0.9;
+/// How far ahead of the next app the best one must be for the rule to take it (pinned).
+const APP_LEAD: f64 = 0.15;
+/// Other names apps go by: (what people say, the app's name), lowercased (pinned).
+const APP_ALIASES: [(&str, &str); 2] = [
+    ("vs code", "visual studio code"),
+    ("vscode", "visual studio code"),
+];
 /// Vendor words an app's short name drops: "Google Chrome" is also "Chrome" (pinned).
 const APP_VENDORS: [&str; 6] = [
     "google",
@@ -201,6 +210,8 @@ pub(crate) const MODELS_UP: &str = "Run wingsuit models up.";
 pub const DECIDE_PATIENCE: u32 = 5;
 /// The role given to app candidates.
 const APP_ROLE: &str = "app";
+/// The `decide.rule` name of an app picked by its name.
+const APP_RULE: &str = "app_name";
 /// Labels in the decide state are cut to this many characters.
 const MAX_STATE_LABEL: usize = 60;
 /// Traced when the user shows the element the step could not find: the answer.
@@ -219,6 +230,12 @@ const POINT_ROLE: &str = "point";
 const VISION_MARK: &str = "vision.fallback";
 /// Traced when deep think answers before the Stuck card.
 const DEEP_THINK: &str = "stuck.deep_think";
+/// Traced when an unsure, safe pick is tried rather than asked: `{"try": 1 | 2, "conf": …}`.
+const GUESS_MARK: &str = "step.guess";
+/// The most guesses an unsure, safe step makes before it asks (pinned).
+const MAX_GUESSES: u8 = 2;
+/// Below this picker confidence the step has no guess worth trying: it asks.
+const GUESS_MIN: f32 = LLM_PICK_MIN;
 
 /// Runs one step in `win` for `intent`. See the module docs for the order and the commit point.
 pub async fn run_step(ctx: &AgentCtx, win: &WindowInfo, intent: &Intent) -> StepOutcome {
@@ -557,7 +574,16 @@ async fn attempt(
             (ActionKind::Click, Some(1), DEEP_CONF, 0, None)
         }
         (None, None) => {
-            let (pick, mut risk_score) = match decide(ctx, win, intent, &seen).await {
+            // An app the words clearly name is opened with no model call (ruling 1).
+            let ruled = match &seen {
+                Seen::Apps(apps) => app_rule(ctx, intent, apps),
+                _ => None,
+            };
+            let decided = match ruled {
+                Some(pick) => Ok((pick, 0)),
+                None => decide(ctx, win, intent, &seen).await,
+            };
+            let (pick, mut risk_score) = match decided {
                 Ok(d) => d,
                 Err(out) => return out,
             };
@@ -581,9 +607,18 @@ async fn attempt(
                 _ => pick.element_conf,
             };
             let mut n = pick.element_n;
-            // Unsure: a second opinion from the Plan role, taken only within the top 3.
+            // Unsure: a second opinion from the Plan role, taken only within the top 3. At the
+            // end of a turn it is asked about any pick too unsure to fire on its own, before a
+            // guess or an ask (ruling 2); typed words fire from the ask threshold up.
+            let t = ctx.cfg.thresholds;
+            let fires_at =
+                if intent.phase == Phase::EndOfTurn && !compose && intent.dictation.is_none() {
+                    t.state.max(t.ask)
+                } else {
+                    t.ask
+                };
             if let (Some(llm), Seen::Window { list, .. }) = (&ctx.llm, &seen)
-                && (LLM_PICK_MIN..ctx.cfg.thresholds.ask).contains(&conf)
+                && (LLM_PICK_MIN..fires_at).contains(&conf)
             {
                 let picked = tokio::select! {
                     biased;
@@ -619,10 +654,31 @@ async fn attempt(
     let mut asked = false;
     let mut must_ask = false;
     let mut stale = 0u8;
+    // A safe pick the step is unsure of is tried, checked, and the next candidate tried when the
+    // check fails, before any ask (ruling 3): only a click, select or open the check can see,
+    // at the end of the turn, on a pick the picker had some idea about.
+    let guessable = intent.phase == Phase::EndOfTurn
+        && skill.is_none()
+        && forced.is_none()
+        && !compose
+        && intent.dictation.is_none()
+        && matches!(
+            action,
+            ActionKind::Click | ActionKind::Select | ActionKind::Open
+        )
+        && matches!(seen, Seen::Window { .. } | Seen::Apps(_))
+        && conf >= GUESS_MIN;
+    let mut guesses = 0u8;
+    let mut tried: Vec<u32> = Vec::new();
     loop {
-        // 5. Ask when there is no element, or the pick is unsure.
+        // 5. Ask when there is no element, or the pick is unsure: unless it can be guessed.
         let mut target = chosen.take().or_else(|| n.and_then(|n| seen.target(n)));
-        if target.is_none() || conf < t.ask || must_ask {
+        let can_guess =
+            guessable && !asked && !must_ask && guesses < MAX_GUESSES && target.is_some();
+        let mut guessing = false;
+        if (target.is_none() || conf < t.ask || must_ask) && can_guess {
+            guessing = true;
+        } else if target.is_none() || conf < t.ask || must_ask {
             match ask(ctx, win, intent, &seen).await {
                 Answer::Chose(a) => {
                     n = Some(a);
@@ -674,7 +730,22 @@ async fn attempt(
         // A replay has no model to score its risk: what the step was when it was recorded is
         // its floor.
         let class = skill.map_or(class, |sk| replay_class(class, sk));
-        let verdict = commit::verdict(class, conf, intent.phase, &t);
+        let verdict = match commit::verdict(class, conf, intent.phase, &t) {
+            // Unsure, but safe and checkable: try it rather than ask. A risky one never guesses.
+            Verdict::Ask if can_guess && class != ActionClass::Risky => {
+                guessing = true;
+                Verdict::Fire
+            }
+            v => v,
+        };
+        if guessing && verdict == Verdict::Fire {
+            ctx.tracer.mark(
+                GUESS_MARK,
+                Some(intent.utterance),
+                Some(&ctx.name),
+                json!({"try": guesses + 1, "conf": conf}),
+            );
+        }
         match verdict {
             Verdict::Wait => return StepOutcome::Deferred,
             Verdict::Ask if asked => return StepOutcome::Asked { answered: true },
@@ -955,6 +1026,15 @@ async fn attempt(
                     &current,
                 )
                 .await;
+                // A guess the check says did nothing: the next candidate, then the ask.
+                if guessing && passed == Some(false) {
+                    clear(ctx, &[cursor]);
+                    guesses += 1;
+                    tried.push(current.n);
+                    n = seen.numbers().into_iter().find(|m| !tried.contains(m));
+                    must_ask = n.is_none() || guesses >= MAX_GUESSES;
+                    continue;
+                }
                 return StepOutcome::Done {
                     action,
                     label: current.label,
@@ -1224,13 +1304,10 @@ fn app_words(intent: &Intent) -> Option<String> {
     }
 }
 
-/// Whether `said` as a whole names one of `apps`. Stopwords ("the", "my", …) are gone already
-/// (`words`), and a trailing "app", "application" or "window" is dropped. What is left must be
-/// the app's name or its short name (any case), or fuzzily alike to one of them
-/// ([`fuzzy_names`]). An app's name inside a longer phrase is not that app ("open the
-/// attachment preview" stays in the window), and neither is a word inside a longer app name
-/// ("open the code" is not Visual Studio Code).
-pub(crate) fn names_an_app(apps: &[String], said: &str) -> bool {
+/// What the user called the app: the words after "open", with stopwords ("the", "my", …)
+/// gone already (`words`) and a trailing "app", "application" or "window" dropped ("Spotify.app"
+/// is "spotify app", so it is dropped too).
+fn bare_app_words(said: &str) -> String {
     let mut bare = words(said);
     if bare
         .last()
@@ -1238,24 +1315,114 @@ pub(crate) fn names_an_app(apps: &[String], said: &str) -> bool {
     {
         bare.pop();
     }
-    let bare = bare.join(" ");
+    bare.join(" ")
+}
+
+/// The names `app` answers to, lowercased: its name, its short name (without a vendor word:
+/// "Google Chrome" is also "chrome") and its aliases ([`APP_ALIASES`]).
+fn app_names(app: &str) -> Vec<String> {
+    let name = words(app);
+    let full = name.join(" ");
+    let mut names = vec![full.clone()];
+    if let [vendor, rest @ ..] = name.as_slice()
+        && !rest.is_empty()
+        && APP_VENDORS.contains(&vendor.as_str())
+    {
+        names.push(rest.join(" "));
+    }
+    names.extend(
+        APP_ALIASES
+            .iter()
+            .filter(|(_, of)| *of == full)
+            .map(|(alias, _)| alias.to_string()),
+    );
+    names.retain(|n| !n.is_empty());
+    names
+}
+
+/// Whether `said` as a whole names one of `apps`. What is left of it ([`bare_app_words`]) must
+/// be one of an app's names ([`app_names`], any case), or fuzzily alike to one of them
+/// ([`fuzzy_names`]). An app's name inside a longer phrase is not that app ("open the
+/// attachment preview" stays in the window), and neither is a word inside a longer app name
+/// ("open the code" is not Visual Studio Code).
+pub(crate) fn names_an_app(apps: &[String], said: &str) -> bool {
+    let bare = bare_app_words(said);
     if bare.is_empty() {
         return false;
     }
     apps.iter().any(|app| {
-        let name = words(app);
-        let short = match name.as_slice() {
-            [vendor, rest @ ..] if !rest.is_empty() && APP_VENDORS.contains(&vendor.as_str()) => {
-                Some(rest.join(" "))
-            }
-            _ => None,
-        };
-        [Some(name.join(" ")), short]
-            .into_iter()
-            .flatten()
-            .filter(|n| !n.is_empty())
-            .any(|n| bare == n || fuzzy_names(&bare, &n))
+        app_names(app)
+            .iter()
+            .any(|n| bare == *n || fuzzy_names(&bare, n))
     })
+}
+
+/// How well `bare` names `app`: `(exact, score)`. Exact is one of its names; a name that starts
+/// with the words, or holds them word for word, scores [`APP_PREFIX_SCORE`]; anything else is
+/// how alike they are ([`similarity`]).
+fn app_score(bare: &str, app: &str) -> (bool, f64) {
+    let said: Vec<&str> = bare.split(' ').collect();
+    let mut best = (false, 0.0f64);
+    for name in app_names(app) {
+        if name == bare {
+            return (true, 1.0);
+        }
+        let parts: Vec<&str> = name.split(' ').collect();
+        let score = if name.starts_with(bare) || parts.windows(said.len()).any(|w| w == said) {
+            APP_PREFIX_SCORE
+        } else {
+            similarity(bare, &name)
+        };
+        best.1 = best.1.max(score);
+    }
+    best
+}
+
+/// The one app `said` clearly names, decided by rule with no model (ruling 1): the only exact
+/// name, or else the best score when it is at least [`APP_SIMILARITY`] and [`APP_LEAD`] ahead
+/// of the next. Two exact names, or close scores, are a tie: `None`, and the picker decides.
+pub(crate) fn app_by_rule(apps: &[String], said: &str) -> Option<String> {
+    let bare = bare_app_words(said);
+    if bare.is_empty() {
+        return None;
+    }
+    let scored: Vec<(&String, (bool, f64))> =
+        apps.iter().map(|a| (a, app_score(&bare, a))).collect();
+    let mut exact = scored.iter().filter(|(_, (e, _))| *e);
+    if let Some((app, _)) = exact.next() {
+        return exact.next().is_none().then(|| (*app).clone());
+    }
+    let mut best: Option<(&String, f64)> = None;
+    let mut second = 0.0f64;
+    for (app, (_, score)) in &scored {
+        match best {
+            Some((_, b)) if *score <= b => second = second.max(*score),
+            _ => {
+                second = best.map_or(second, |(_, b)| second.max(b));
+                best = Some((app, *score));
+            }
+        }
+    }
+    let (app, score) = best?;
+    (score >= APP_SIMILARITY && score - second >= APP_LEAD).then(|| app.clone())
+}
+
+/// The apps for the picker (or the ask), best named first and numbered from 1, at most `max`.
+/// Equal scores keep the installed order.
+fn rank_apps(apps: &[String], said: &str, max: usize) -> Vec<(u32, String)> {
+    let bare = bare_app_words(said);
+    let mut scored: Vec<(usize, f64)> = apps
+        .iter()
+        .enumerate()
+        .map(|(i, a)| (i, app_score(&bare, a).1))
+        .collect();
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    scored
+        .into_iter()
+        .take(max)
+        .enumerate()
+        .map(|(i, (idx, _))| (i as u32 + 1, apps[idx].clone()))
+        .collect()
 }
 
 /// A near miss ("safri" → Safari): at least [`APP_SIMILARITY`] alike, but never when one is a
@@ -1268,7 +1435,8 @@ fn fuzzy_names(said: &str, name: &str) -> bool {
         && similarity(said, name) >= APP_SIMILARITY
 }
 
-/// 1 − (edit distance ÷ the longer length), over chars. Empty text is like nothing.
+/// 1 − (edit distance ÷ the longer length), over chars. The distance counts a swap of two
+/// neighbours as one edit ("spotfiy" is one edit from "spotify"). Empty text is like nothing.
 fn similarity(a: &str, b: &str) -> f64 {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
@@ -1276,14 +1444,20 @@ fn similarity(a: &str, b: &str) -> f64 {
     if a.is_empty() || b.is_empty() {
         return 0.0;
     }
+    // Optimal string alignment: rows i-2, i-1 and i of the distance table.
+    let mut before: Vec<usize> = Vec::new();
     let mut prev: Vec<usize> = (0..=b.len()).collect();
-    for (i, ca) in a.iter().enumerate() {
+    for i in 0..a.len() {
         let mut cur = vec![i + 1; b.len() + 1];
-        for (j, cb) in b.iter().enumerate() {
-            let sub = prev[j] + usize::from(ca != cb);
-            cur[j + 1] = sub.min(prev[j + 1] + 1).min(cur[j] + 1);
+        for j in 0..b.len() {
+            let sub = prev[j] + usize::from(a[i] != b[j]);
+            let mut d = sub.min(prev[j + 1] + 1).min(cur[j] + 1);
+            if i > 0 && j > 0 && a[i] == b[j - 1] && a[i - 1] == b[j] {
+                d = d.min(before[j - 1] + 1);
+            }
+            cur[j + 1] = d;
         }
-        prev = cur;
+        before = std::mem::replace(&mut prev, cur);
     }
     1.0 - prev[b.len()] as f64 / longest as f64
 }
@@ -1295,6 +1469,31 @@ async fn app_list(ctx: &AgentCtx, intent: &Intent) -> Option<Vec<String>> {
     let said = app_words(intent)?;
     let apps = ctx.driver.list_apps().await.ok()?;
     names_an_app(&apps, &said).then_some(apps)
+}
+
+/// The pick for the app `apps` (ranked, best first) clearly names, by rule: traced as
+/// `decide.rule` with the app's name, never the words said.
+fn app_rule(
+    ctx: &AgentCtx,
+    intent: &Intent,
+    apps: &[(u32, String)],
+) -> Option<wingsuit_decide::Pick> {
+    let said = app_words(intent)?;
+    let names: Vec<String> = apps.iter().map(|(_, a)| a.clone()).collect();
+    let app = app_by_rule(&names, &said)?;
+    let (n, _) = apps.iter().find(|(_, a)| *a == app)?;
+    ctx.tracer.mark(
+        names::DECIDE_RULE,
+        Some(intent.utterance),
+        Some(&ctx.name),
+        json!({"rule": APP_RULE, "app": app}),
+    );
+    Some(wingsuit_decide::Pick {
+        element_n: Some(*n),
+        element_conf: 1.0,
+        action: wingsuit_decide::ActionKind::Open,
+        action_conf: 1.0,
+    })
 }
 
 /// Whether `app` has an on-screen window. A running app with only off-screen windows (the
@@ -1327,7 +1526,8 @@ async fn observe(
 ) -> Result<Seen, DriverError> {
     if apps && let Some(apps) = app_list(ctx, intent).await {
         let span = ctx.tracer.start(names::CANDIDATES);
-        let ranked = candidates::app_candidates(&apps, &intent.text, APP_OPTIONS);
+        let said = app_words(intent).unwrap_or_default();
+        let ranked = rank_apps(&apps, &said, APP_OPTIONS);
         span.utterance(intent.utterance)
             .agent(&ctx.name)
             .attr("count", json!(ranked.len()))
@@ -1534,12 +1734,27 @@ async fn ask(ctx: &AgentCtx, win: &WindowInfo, intent: &Intent, seen: &Seen) -> 
             rect: seen.target(*n).and_then(|t| t.frame).unwrap_or_default(),
         })
         .collect();
-    let anchor = badges
-        .iter()
-        .map(|b| b.rect)
-        .filter(|r| r.area() > 0.0)
-        .reduce(union)
-        .unwrap_or(win.frame);
+    // Choices with no place on screen (apps): the card lists them by name, and the shell puts
+    // it by the bar (an empty anchor), not at a window corner with numbers nowhere.
+    let placed = badges.iter().any(|b| b.rect.area() > 0.0);
+    let options: Vec<String> = if placed {
+        Vec::new()
+    } else {
+        numbers[..k]
+            .iter()
+            .filter_map(|n| seen.target(*n).map(|t| t.label))
+            .collect()
+    };
+    let anchor = if placed {
+        badges
+            .iter()
+            .map(|b| b.rect)
+            .filter(|r| r.area() > 0.0)
+            .reduce(union)
+            .unwrap_or(win.frame)
+    } else {
+        Rect::default()
+    };
     let question = copy::which_one(None);
     let id = ctx.ids.next();
     ctx.ui.send(CoreMsg::OverlayDraw {
@@ -1550,10 +1765,13 @@ async fn ask(ctx: &AgentCtx, win: &WindowInfo, intent: &Intent, seen: &Seen) -> 
             question: question.clone(),
             hint: copy::badges_hint(k),
             anchor,
+            options,
         },
         ttl_ms: None,
     });
     show_waiting(ctx, &copy::waiting_bar(&question, k));
+    // Open from now on: a number the user says or types comes here, never as a new request.
+    let _open = ctx.asks.open(&ctx.name);
 
     enum Reply {
         Chose(u32),

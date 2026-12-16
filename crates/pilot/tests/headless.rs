@@ -48,7 +48,7 @@ async fn a_headless_ask_returns_at_once() {
     let s = step_harness(
         mail_driver(),
         false,
-        unsure_picker(&[rule("reply", "Reply", "click")], 0.3),
+        unsure_picker(&[rule("reply", "Reply", "click")], 0.1),
         cfg,
     );
     let out = tokio::time::timeout(
@@ -71,7 +71,7 @@ async fn a_detach_during_an_open_ask_ends_it() {
     let p = pilot_harness(
         mail_driver(),
         false,
-        unsure_picker(&[rule("reply", "Reply", "click")], 0.3),
+        unsure_picker(&[rule("reply", "Reply", "click")], 0.1),
         PilotConfig::default(),
         None,
     );
@@ -97,7 +97,7 @@ async fn a_detach_ends_the_users_own_open_ask() {
     let p = pilot_harness(
         mail_driver(),
         false,
-        unsure_picker(&[rule("reply", "Reply", "click")], 0.3),
+        unsure_picker(&[rule("reply", "Reply", "click")], 0.1),
         PilotConfig::default(),
         None,
     );
@@ -135,7 +135,7 @@ fn watched(
 #[tokio::test(start_paused = true)]
 async fn an_ask_after_the_shell_left_returns_at_once() {
     let (s, _shell) = watched(
-        unsure_picker(&[rule("reply", "Reply", "click")], 0.3),
+        unsure_picker(&[rule("reply", "Reply", "click")], 0.1),
         false,
         false,
     );

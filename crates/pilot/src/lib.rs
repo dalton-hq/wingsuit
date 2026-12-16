@@ -2,6 +2,7 @@
 
 pub mod agent;
 pub mod agents;
+pub mod answer;
 pub mod commit;
 pub mod compose;
 pub mod config;

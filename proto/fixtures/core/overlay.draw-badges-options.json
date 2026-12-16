@@ -1,0 +1,41 @@
+{
+  "type": "overlay.draw",
+  "id": 107,
+  "mark": {
+    "kind": "badges",
+    "agent": "A",
+    "badges": [
+      {
+        "n": 1,
+        "rect": {
+          "x": 0.0,
+          "y": 0.0,
+          "w": 0.0,
+          "h": 0.0
+        }
+      },
+      {
+        "n": 2,
+        "rect": {
+          "x": 0.0,
+          "y": 0.0,
+          "w": 0.0,
+          "h": 0.0
+        }
+      }
+    ],
+    "question": "Which one?",
+    "hint": "Say 1 or 2, or click one",
+    "anchor": {
+      "x": 0.0,
+      "y": 0.0,
+      "w": 0.0,
+      "h": 0.0
+    },
+    "options": [
+      "Notion",
+      "Motion"
+    ]
+  },
+  "ttl_ms": null
+}
