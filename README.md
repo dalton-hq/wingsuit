@@ -136,7 +136,7 @@ Wingsuit does not need Speech Recognition, Full Disk Access, an admin password, 
 
 ## Privacy
 
-- **Local-only by default** (`privacy.local_only = true`). In this mode the core only contacts loopback addresses, in the HTTP layer and in every model client, and a test checks it. The cloud LLM roles are off. The cua-driver that Wingsuit runs has its telemetry and its update check turned off.
+- **Local-only by default** (`privacy.local_only = true`). In this mode the core only contacts loopback addresses, in the HTTP layer and in every model client, and a test checks it. The cloud LLM roles are off. The cua-driver that Wingsuit runs has its telemetry and its update check turned off. Local only covers what Wingsuit sends; a page you ask it to open is your browser's request.
 - **Cloud is opt-in, twice.** You sign in (`ant auth login` or `ANTHROPIC_API_KEY`), and then you agree to Wingsuit's one-time question: *Use Claude for hard steps? Text and, for deep think, screenshots of the window an agent is working in will be sent.* Only after both does Wingsuit send anything to Claude. You can switch back in Settings.
 - **What is sent when you agree:** text for composed replies and plans, and, for deep think only, a screenshot of the window an agent is working in. The picker and the quick questions stay local unless you choose a hosted picker yourself.
 - **Blackout list.** Apps on the "Never look at" list are never captured, read or sent anywhere. The defaults are 1Password (both versions), Bitwarden, Keychain Access and Passwords. You can add more in Settings.

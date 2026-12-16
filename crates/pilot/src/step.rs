@@ -1878,43 +1878,49 @@ pub(crate) fn names_an_app(apps: &[String], said: &str) -> bool {
     })
 }
 
-/// App names that are everyday words too ("add up the numbers", "take notes"): named anywhere
-/// in a request, they count as the app only when marked as one ([`APP_MARKERS`], or "notes's")
-/// (pinned, lowercase).
-const COMMON_WORD_APPS: [&str; 22] = [
-    "notes",
-    "numbers",
-    "pages",
-    "music",
-    "photos",
-    "messages",
-    "mail",
-    "reminders",
-    "calendar",
-    "maps",
-    "news",
-    "books",
-    "preview",
-    "contacts",
-    "clock",
-    "weather",
-    "stocks",
-    "home",
-    "shortcuts",
-    "terminal",
-    "podcasts",
-    "freeform",
+/// One-word app names that are no everyday English word: named anywhere in a request, they
+/// are the app. Every other one-word name ("cursor", "slack", "arc", "notes") is a word people
+/// say about other things, and counts only when marked as an app's ([`APP_MARKERS`], or
+/// "cursor's"). Names of more than one word need no mark (pinned, lowercase).
+const DISTINCTIVE_APPS: [&str; 24] = [
+    "spotify",
+    "textedit",
+    "xcode",
+    "figma",
+    "whatsapp",
+    "telegram",
+    "safari",
+    "chrome",
+    "finder",
+    "calculator",
+    "firefox",
+    "vscode",
+    "photoshop",
+    "powerpoint",
+    "facetime",
+    "quicktime",
+    "garageband",
+    "imovie",
+    "iterm",
+    "iterm2",
+    "ghostty",
+    "intellij",
+    "pycharm",
+    "webstorm",
 ];
-/// Words that mark the next word as an app's name: "on spotify", "in notes" (pinned). One
-/// "the", "my" or "that" may stand between.
+/// Words that mark the next word as an app's name: the places ("in notes", "on spotify", "go to
+/// slack") and the verbs that take an app ("quit cursor") (pinned). One "the", "my" or "that"
+/// may stand between.
 const APP_MARKERS: [&str; 9] = [
-    "in", "on", "into", "to", "from", "with", "using", "via", "open",
+    "in", "on", "into", "to", "open", "launch", "quit", "hide", "close",
 ];
 
 /// The one app of `apps` the request names as whole words anywhere: its name, short name or
 /// alias ([`app_names`]), the possessive too ("spotify's kinda loud", "flip shuffle on spotify
-/// will ya"). Never inside another word, never fuzzy. A name that is an everyday word
-/// ([`COMMON_WORD_APPS`]) counts only when marked as an app's. Two apps named: `None`.
+/// will ya"). Never inside another word, never fuzzy. A one-word name that is not distinctive
+/// ([`DISTINCTIVE_APPS`]) counts only when marked as an app's (also as what the words open
+/// with: "slack is being noisy"): "move the cursor" is not the Cursor app. Two apps named:
+/// `None`.
 pub(crate) fn app_named_in(apps: &[String], said: &str) -> Option<String> {
     // Each word said, and whether it was possessive ("spotify's", "notes'").
     let said: Vec<(String, bool)> = crate::text::words(&said.replace('’', "'"))
@@ -1927,24 +1933,31 @@ pub(crate) fn app_named_in(apps: &[String], said: &str) -> Option<String> {
             },
         )
         .collect();
-    let marker = |i: usize| APP_MARKERS.contains(&said[i].0.as_str());
+    let word = |i: usize| said.get(i).map_or("", |(w, _)| w.as_str());
+    let marker = |i: usize| APP_MARKERS.contains(&word(i));
     let marked = |at: usize, end: usize| {
+        // "i need to zoom in" is the verb, not the Zoom app.
+        if word(at) == "zoom" && matches!(word(end), "in" | "out") {
+            return said[end - 1].1;
+        }
+        // "slack is being noisy" is "slack's being noisy": the app the words are about.
         said[end - 1].1
+            || (at == 0 && word(end) == "is")
             || at.checked_sub(1).is_some_and(|i| {
                 marker(i)
-                    || (matches!(said[i].0.as_str(), "the" | "my" | "that")
+                    || (matches!(word(i), "the" | "my" | "that")
                         && i.checked_sub(1).is_some_and(marker))
             })
     };
     let names_it = |app: &String| {
         app_names(app).iter().any(|name| {
             let n: Vec<&str> = name.split(' ').collect();
-            let common = COMMON_WORD_APPS.contains(&name.as_str());
+            let anywhere = n.len() > 1 || DISTINCTIVE_APPS.contains(&name.as_str());
             (0..said.len()).any(|at| {
                 let end = at + n.len();
                 end <= said.len()
                     && said[at..end].iter().zip(&n).all(|((w, _), n)| w == n)
-                    && (!common || marked(at, end))
+                    && (anywhere || marked(at, end))
             })
         })
     };
@@ -2758,6 +2771,8 @@ async fn soft_confirm(
     // A pause wins a tie with the countdown's end: the action never lands while paused. The
     // user touching the window being counted down cancels the step (spec §7.4).
     let touched = ctx.countdown.arm(win.win);
+    // The countdown is the user's time to say stop, not the goal's.
+    let _held = ctx.gate.hold();
     let out = tokio::select! {
         biased;
         () = ctx.gate.wait_paused() => {
@@ -4039,6 +4054,79 @@ mod tests {
             ("copy from textedit into spotify", None),
         ] {
             assert_eq!(app_named_in(&running, said).as_deref(), want, "{said}");
+        }
+    }
+
+    /// Review I2: an everyday word that is also a running app's name never takes the task
+    /// from the window in front (TextEdit here) unless it is marked as an app.
+    #[test]
+    fn an_everyday_word_is_the_app_only_when_marked() {
+        for (app, said, want) in [
+            ("Cursor", "move the cursor to the end of the line", false),
+            ("Cursor", "open cursor", true),
+            ("Cursor", "in cursor, run the tests", true),
+            ("Cursor", "cursor's frozen", true),
+            ("Cursor", "switch to cursor", true),
+            ("Cursor", "go to cursor", true),
+            ("Cursor", "quit cursor", true),
+            ("Cursor", "hide cursor", true),
+            ("Cursor", "close cursor", true),
+            ("Cursor", "launch cursor", true),
+            ("Slack", "type cut him some slack in the reply", false),
+            ("Slack", "check slack", false),
+            ("Slack", "post it in slack", true),
+            ("Slack", "paste it into slack", true),
+            ("Slack", "slack is being noisy", true),
+            ("Cursor", "the cursor is stuck", false),
+            ("Arc", "draw an arc", false),
+            ("Things", "add things to the list", false),
+            ("Bear", "bear with me", false),
+            ("Notion", "i have no notion why", false),
+            ("Linear", "make the gradient linear", false),
+            ("Signal", "the signal is weak", false),
+            ("Discord", "there's some discord on the team", false),
+            ("Warp", "warp the image a bit", false),
+            ("Spark", "that might spark joy", false),
+            ("Craft", "craft a reply", false),
+            ("Zoom", "zoom in", false),
+            ("Zoom", "i need to zoom in", false),
+            ("Zoom", "switch to zoom", true),
+            ("Microsoft Word", "fix the last word", false),
+            ("Microsoft Word", "paste it in word", true),
+            ("Home", "i'm working from home", false),
+        ] {
+            let running = apps(&["TextEdit", app]);
+            assert_eq!(
+                app_named_in(&running, said).as_deref(),
+                want.then_some(app),
+                "{said}"
+            );
+        }
+    }
+
+    /// Distinctive names, and names of more than one word, need no mark.
+    #[test]
+    fn a_distinctive_name_is_the_app_anywhere() {
+        for app in [
+            "Spotify",
+            "TextEdit",
+            "Xcode",
+            "Figma",
+            "WhatsApp",
+            "Telegram",
+            "Safari",
+            "Chrome",
+            "Finder",
+            "Calculator",
+            "Visual Studio Code",
+            "App Store",
+        ] {
+            let said = format!("is {} still busy", app.to_lowercase());
+            assert_eq!(
+                app_named_in(&apps(&[app]), &said).as_deref(),
+                Some(app),
+                "{said}"
+            );
         }
     }
 

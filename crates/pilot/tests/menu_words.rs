@@ -388,3 +388,85 @@ fn intent(text: &str) -> Intent {
         phase: Phase::EndOfTurn,
     }
 }
+
+const EDIT: WindowRef = WindowRef {
+    pid: 600,
+    window_id: 6,
+};
+const CURSOR: WindowRef = WindowRef {
+    pid: 700,
+    window_id: 7,
+};
+
+/// A focused TextEdit document with Cursor's window behind it.
+fn textedit_and_cursor() -> Arc<FakeDriver> {
+    let d = Arc::new(FakeDriver::default());
+    for (win, app, bundle, focused) in [
+        (EDIT, "TextEdit", "com.apple.TextEdit", true),
+        (CURSOR, "Cursor", "com.todesktop.cursor", false),
+    ] {
+        let mut body = el(1, "AXTextArea", "Body", r(20.0, 40.0));
+        body.focused = focused;
+        d.add_window(WindowSnapshot {
+            info: info(win, app, bundle, "draft", focused),
+            elements: vec![body],
+            t_ns: 0,
+        });
+    }
+    d
+}
+
+/// Review I2: "the cursor" in a command is not the Cursor app.
+#[tokio::test(start_paused = true)]
+async fn an_everyday_word_never_takes_the_task_from_the_window_in_front() {
+    let p = pilot_harness(
+        textedit_and_cursor(),
+        false,
+        first_pick(),
+        PilotConfig::default(),
+        None,
+    );
+    type_in(&p, "move the cursor to the end of the line").await;
+    idle(&p).await;
+    assert_eq!(
+        snapshots_of(&p.fake, CURSOR),
+        0,
+        "{:?}",
+        status(&p).outcomes
+    );
+    assert!(snapshots_of(&p.fake, EDIT) > 0);
+}
+
+/// An app said as the subject of the reason ("slack is being noisy") is the app, as
+/// "slack's being noisy" is: the command goes there, and the reason is not typed.
+#[tokio::test(start_paused = true)]
+async fn an_app_that_is_the_subject_of_the_reason_gets_the_command() {
+    let d = textedit_and_cursor();
+    const SLACK: WindowRef = WindowRef {
+        pid: 800,
+        window_id: 8,
+    };
+    d.add_window(WindowSnapshot {
+        info: info(
+            SLACK,
+            "Slack",
+            "com.tinyspeck.slackmacgap",
+            "general",
+            false,
+        ),
+        elements: vec![el(1, "AXTextArea", "Body", r(20.0, 40.0))],
+        t_ns: 0,
+    });
+    d.set_menus(EDIT.pid, vec![cmd(&["TextEdit", "Quit TextEdit"], true)]);
+    d.set_menus(SLACK.pid, vec![cmd(&["Slack", "Quit Slack"], true)]);
+    let p = pilot_harness(d, false, first_pick(), PilotConfig::default(), None);
+    type_in(&p, "slack is being noisy, quit it").await;
+    idle(&p).await;
+    assert_eq!(
+        presses(&p.fake),
+        vec![path(&["Slack", "Quit Slack"])],
+        "{:?}",
+        status(&p).outcomes
+    );
+    assert!(typed(&p.fake).is_empty());
+}
