@@ -1,0 +1,33 @@
+id = "g04-font-14"
+title = "Set a font size"
+category = "office"
+kind = "goal"
+wording = "casual"
+tags = ["textedit"]
+instruction = "set the font in that proposal doc to 14 pt and save it"
+human_min_steps = 5
+timeout_s = 300
+check_grace_s = 15
+setup = [
+'''
+qa need-no-window TextEdit''',
+'''
+qa claim proposal.rtf''',
+'''
+cat > "$T/proposal.rtf" <<'RTF'
+{\rtf1\ansi\ansicpg1252\cocoartf2700
+{\fonttbl\f0\fswiss\fcharset0 Helvetica;}
+\f0\fs24 Proposal\
+Move the standup to 10:30.\
+Try it for two weeks.}
+RTF''',
+'''
+qa open TextEdit "$T/proposal.rtf"''',
+]
+check = '''
+grep -q 'fs28' "$T/proposal.rtf" && ! grep -q 'fs24' "$T/proposal.rtf"'''
+cleanup = '''
+qa close TextEdit
+qa drop'''
+fake_solve = '''
+printf '%s\n' '{\rtf1 \fs28 Proposal}' > "$T/proposal.rtf"'''

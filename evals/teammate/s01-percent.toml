@@ -1,0 +1,18 @@
+id = "s01-percent"
+title = "A percentage, asked out loud"
+category = "calc"
+kind = "simple"
+wording = "casual"
+tags = ["question", "calculator"]
+instruction = "what's 18% of 245"
+human_min_steps = 1
+timeout_s = 60
+setup = [
+'''
+true''',
+]
+check = '''
+qa answer-has --fixed 44.1'''
+cleanup = '''
+qa drop'''
+fake_answer = "18% of 245 is 44.1."

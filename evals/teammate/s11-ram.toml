@@ -1,0 +1,19 @@
+id = "s11-ram"
+title = "How much memory"
+category = "settings"
+kind = "simple"
+wording = "messy"
+tags = ["question", "settings"]
+instruction = "how much ram has this thing got anyway"
+human_min_steps = 3
+timeout_s = 60
+setup = [
+'''
+qa note "System Settings"''',
+]
+check = '''
+qa answer-has "\b$(qa sys ram-gb) ?(GB|gigs?|gigabytes?)\b"'''
+cleanup = '''
+qa close "System Settings" --any
+qa drop'''
+fake_answer = "It has 16 GB of memory."

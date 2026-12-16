@@ -1,0 +1,27 @@
+id = "g10-add-expenses"
+title = "Total the expenses"
+category = "office"
+kind = "goal"
+wording = "casual"
+tags = ["textedit", "calculator"]
+instruction = "add up the numbers in the expenses doc and write Total: whatever it comes to at the bottom, then save"
+human_min_steps = 4
+timeout_s = 300
+check_grace_s = 15
+setup = [
+'''
+qa need-no-window TextEdit''',
+'''
+qa claim expenses.txt''',
+'''
+printf '%s\n' 'Taxi 42.50' 'Lunch 118.00' 'Cables 23.75' > "$T/expenses.txt"''',
+'''
+qa open TextEdit "$T/expenses.txt"''',
+]
+check = '''
+grep -qi 'total:* *\$*184\.25' "$T/expenses.txt" && grep -q 'Cables 23.75' "$T/expenses.txt"'''
+cleanup = '''
+qa close TextEdit
+qa drop'''
+fake_solve = '''
+printf 'Total: 184.25\n' >> "$T/expenses.txt"'''

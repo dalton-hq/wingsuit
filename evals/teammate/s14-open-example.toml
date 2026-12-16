@@ -1,0 +1,20 @@
+id = "s14-open-example"
+title = "Open a page"
+category = "browser"
+kind = "simple"
+wording = "plain"
+tags = ["safari", "network"]
+instruction = "open example.com in safari"
+human_min_steps = 2
+timeout_s = 60
+setup = [
+'''
+qa safari-window''',
+]
+check = '''
+qa titles Safari --new | grep -qx 'Example Domain''''
+cleanup = '''
+qa close Safari --title 'Start Page' --title 'Example Domain'
+qa drop'''
+fake_solve = '''
+qa fake window Safari "Example Domain"'''

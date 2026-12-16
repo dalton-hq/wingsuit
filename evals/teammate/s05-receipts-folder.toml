@@ -1,0 +1,24 @@
+id = "s05-receipts-folder"
+title = "A folder, after a change of mind"
+category = "files"
+kind = "simple"
+wording = "messy"
+tags = ["finder"]
+instruction = "make me a folder called receipts on the desktop… actually put it in WingsuitTests"
+human_min_steps = 2
+timeout_s = 60
+setup = [
+'''
+qa need-no-window Finder''',
+'''
+qa claim receipts''',
+'''
+qa open Finder "$T"''',
+]
+check = '''
+[ -d "$T/receipts" ]'''
+cleanup = '''
+qa close Finder
+qa drop'''
+fake_solve = '''
+mkdir "$T/receipts"'''

@@ -1,0 +1,27 @@
+id = "g11-handoff-name"
+title = "Replace a name everywhere"
+category = "office"
+kind = "goal"
+wording = "messy"
+tags = ["textedit"]
+instruction = "priya's taking over from dana on the handoff doc… swap the name everywhere, leave the rest, save"
+human_min_steps = 8
+timeout_s = 300
+check_grace_s = 15
+setup = [
+'''
+qa need-no-window TextEdit''',
+'''
+qa claim handoff.txt''',
+'''
+printf '%s\n' 'Handoff' 'Owner: Dana' 'Ask Dana about the staging keys.' 'Dana signs off the release.' 'Deadline stays Friday.' > "$T/handoff.txt"''',
+'''
+qa open TextEdit "$T/handoff.txt"''',
+]
+check = '''
+[ "$(cat "$T/handoff.txt")" = "$(printf '%s\n' 'Handoff' 'Owner: Priya' 'Ask Priya about the staging keys.' 'Priya signs off the release.' 'Deadline stays Friday.')" ]'''
+cleanup = '''
+qa close TextEdit
+qa drop'''
+fake_solve = '''
+printf '%s\n' 'Handoff' 'Owner: Priya' 'Ask Priya about the staging keys.' 'Priya signs off the release.' 'Deadline stays Friday.' > "$T/handoff.txt"'''

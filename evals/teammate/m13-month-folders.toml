@@ -1,0 +1,24 @@
+id = "m13-month-folders"
+title = "Three folders at once"
+category = "files"
+kind = "multi"
+wording = "plain"
+tags = ["finder"]
+instruction = "in my tests folder, make three folders called jan, feb and mar"
+human_min_steps = 6
+timeout_s = 150
+setup = [
+'''
+qa need-no-window Finder''',
+'''
+qa claim jan feb mar''',
+'''
+qa open Finder "$T"''',
+]
+check = '''
+[ -d "$T/jan" ] && [ -d "$T/feb" ] && [ -d "$T/mar" ]'''
+cleanup = '''
+qa close Finder
+qa drop'''
+fake_solve = '''
+mkdir "$T/jan" "$T/feb" "$T/mar"'''

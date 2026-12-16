@@ -1,0 +1,24 @@
+id = "s04-show-tests-folder"
+title = "Show the tests folder"
+category = "files"
+kind = "simple"
+wording = "indirect"
+tags = ["finder"]
+instruction = "can i see what's sitting in my WingsuitTests folder"
+human_min_steps = 2
+timeout_s = 60
+setup = [
+'''
+qa need-no-window Finder''',
+'''
+qa claim standup-agenda.txt''',
+'''
+printf 'agenda\n' > "$T/standup-agenda.txt"''',
+]
+check = '''
+qa titles Finder --new | grep -qx WingsuitTests'''
+cleanup = '''
+qa close Finder
+qa drop'''
+fake_solve = '''
+qa fake window Finder WingsuitTests'''

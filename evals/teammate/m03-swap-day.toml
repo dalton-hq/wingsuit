@@ -1,0 +1,27 @@
+id = "m03-swap-day"
+title = "Change a day"
+category = "office"
+kind = "multi"
+wording = "casual"
+tags = ["textedit"]
+instruction = "in that standup doc swap thursday for friday and save it"
+human_min_steps = 5
+timeout_s = 150
+check_grace_s = 15
+setup = [
+'''
+qa need-no-window TextEdit''',
+'''
+qa claim standup-time.txt''',
+'''
+printf '%s\n' 'Standup moved to Thursday at 10.' 'Bring the Thursday numbers.' > "$T/standup-time.txt"''',
+'''
+qa open TextEdit "$T/standup-time.txt"''',
+]
+check = '''
+grep -q Friday "$T/standup-time.txt" && ! grep -qi thursday "$T/standup-time.txt"'''
+cleanup = '''
+qa close TextEdit
+qa drop'''
+fake_solve = '''
+printf '%s\n' 'Standup moved to Friday at 10.' 'Bring the Friday numbers.' > "$T/standup-time.txt"'''

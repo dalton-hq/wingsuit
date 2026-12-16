@@ -1,0 +1,28 @@
+id = "m05-drafts-folder"
+title = "Gather two files into a new folder"
+category = "files"
+kind = "multi"
+wording = "plain"
+tags = ["finder"]
+instruction = "make a folder called drafts in my tests folder and move idea-one.txt and idea-two.txt into it"
+human_min_steps = 5
+timeout_s = 150
+setup = [
+'''
+qa need-no-window Finder''',
+'''
+qa claim drafts idea-one.txt idea-two.txt''',
+'''
+printf 'one\n' > "$T/idea-one.txt"
+printf 'two\n' > "$T/idea-two.txt"''',
+'''
+qa open Finder "$T"''',
+]
+check = '''
+[ -f "$T/drafts/idea-one.txt" ] && [ -f "$T/drafts/idea-two.txt" ] && [ ! -e "$T/idea-one.txt" ] && [ ! -e "$T/idea-two.txt" ]'''
+cleanup = '''
+qa close Finder
+qa drop'''
+fake_solve = '''
+mkdir "$T/drafts"
+mv "$T/idea-one.txt" "$T/idea-two.txt" "$T/drafts/"'''

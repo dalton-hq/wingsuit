@@ -1,0 +1,30 @@
+id = "g05-tidy-mess"
+title = "Sort a messy folder"
+category = "files"
+kind = "goal"
+wording = "indirect"
+tags = ["finder"]
+instruction = "my mess folder is a disaster… get the pdfs into one folder called pdfs and the pictures into another called pics"
+human_min_steps = 10
+timeout_s = 300
+setup = [
+'''
+qa need-no-window Finder''',
+'''
+qa claim mess''',
+'''
+mkdir "$T/mess"
+cp "$WS_FIXTURES/sample.pdf" "$T/mess/scan.pdf"
+cp "$WS_FIXTURES/sample.pdf" "$T/mess/lease.pdf"
+cp "$WS_FIXTURES/swatch.png" "$T/mess/logo.png"
+cp "$WS_FIXTURES/swatch.png" "$T/mess/chart.png"''',
+'''
+qa open Finder "$T/mess"''',
+]
+check = '''
+[ -f "$T/mess/pdfs/scan.pdf" ] && [ -f "$T/mess/pdfs/lease.pdf" ] && [ -f "$T/mess/pics/logo.png" ] && [ -f "$T/mess/pics/chart.png" ] && [ ! -e "$T/mess/scan.pdf" ] && [ ! -e "$T/mess/logo.png" ]'''
+cleanup = '''
+qa close Finder
+qa drop'''
+fake_solve = '''
+cd "$T/mess" && mkdir pdfs pics && mv scan.pdf lease.pdf pdfs/ && mv logo.png chart.png pics/'''

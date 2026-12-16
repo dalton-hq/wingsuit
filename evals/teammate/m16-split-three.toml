@@ -1,0 +1,23 @@
+id = "m16-split-three"
+title = "Work out a share and file it"
+category = "office"
+kind = "multi"
+wording = "casual"
+tags = ["textedit", "calculator"]
+instruction = "whats 240 split 3 ways? stick the number in a new doc and save it as split.txt in tests"
+human_min_steps = 6
+timeout_s = 150
+check_grace_s = 10
+setup = [
+'''
+qa need-no-window TextEdit''',
+'''
+qa claim split.txt split.rtf''',
+]
+check = '''
+cat "$T/split.txt" "$T/split.rtf" 2>/dev/null | grep -qw 80'''
+cleanup = '''
+qa close TextEdit
+qa drop'''
+fake_solve = '''
+printf '80\n' > "$T/split.txt"'''

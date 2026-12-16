@@ -1,0 +1,29 @@
+id = "g02-rename-screenshots"
+title = "Rename screenshots in order"
+category = "files"
+kind = "goal"
+wording = "casual"
+tags = ["finder"]
+instruction = "rename the three screenshots in the shots folder to march-1, march-2 and march-3, oldest first"
+human_min_steps = 9
+timeout_s = 300
+setup = [
+'''
+qa need-no-window Finder''',
+'''
+qa claim shots''',
+'''
+mkdir "$T/shots"
+printf first > "$T/shots/Screenshot 2026-03-02 at 09.00.00.png"
+printf second > "$T/shots/Screenshot 2026-03-09 at 14.30.00.png"
+printf third > "$T/shots/Screenshot 2026-03-21 at 18.05.00.png"''',
+'''
+qa open Finder "$T/shots"''',
+]
+check = '''
+[ "$(cat "$T/shots/march-1.png")" = first ] && [ "$(cat "$T/shots/march-2.png")" = second ] && [ "$(cat "$T/shots/march-3.png")" = third ]'''
+cleanup = '''
+qa close Finder
+qa drop'''
+fake_solve = '''
+cd "$T/shots" && mv Screenshot\ 2026-03-02* march-1.png && mv Screenshot\ 2026-03-09* march-2.png && mv Screenshot\ 2026-03-21* march-3.png'''

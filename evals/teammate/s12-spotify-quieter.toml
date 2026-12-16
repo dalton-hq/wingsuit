@@ -1,0 +1,19 @@
+id = "s12-spotify-quieter"
+title = "Spotify a notch down"
+category = "media"
+kind = "simple"
+wording = "indirect"
+tags = ["spotify", "self-report"]
+instruction = "spotify's kinda loud, knock it down a notch"
+human_min_steps = 1
+timeout_s = 60
+setup = [
+'''
+qa spotify-ready''',
+]
+check = '''
+qa did "Volume Down"'''
+cleanup = '''
+if qa did "Volume Down"; then qa press Spotify Playback "Volume Up"; fi
+qa drop'''
+fake_did = ["Playback › Volume Down"]

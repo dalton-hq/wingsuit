@@ -1,0 +1,21 @@
+id = "m11-wiki-bridge"
+title = "Open an encyclopedia page"
+category = "browser"
+kind = "multi"
+wording = "casual"
+tags = ["safari", "network"]
+instruction = "pull up the wikipedia page for the golden gate bridge"
+human_min_steps = 2
+timeout_s = 150
+check_grace_s = 10
+setup = [
+'''
+qa safari-window''',
+]
+check = '''
+qa titles Safari --new | grep -q '^Golden Gate Bridge - Wikipedia''''
+cleanup = '''
+qa close Safari --title 'Start Page' --title 'Golden Gate Bridge - Wikipedia'
+qa drop'''
+fake_solve = '''
+qa fake window Safari "Golden Gate Bridge - Wikipedia"'''

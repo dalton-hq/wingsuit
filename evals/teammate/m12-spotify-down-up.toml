@@ -1,0 +1,19 @@
+id = "m12-spotify-down-up"
+title = "Down a notch, then back"
+category = "media"
+kind = "multi"
+wording = "messy"
+tags = ["spotify", "self-report"]
+instruction = "turn spotify down a notch… nah wait, put it back up"
+human_min_steps = 2
+timeout_s = 150
+setup = [
+'''
+qa spotify-ready''',
+]
+check = '''
+qa did "Volume Down" && qa did "Volume Up"'''
+cleanup = '''
+if qa did "Volume Down" && ! qa did "Volume Up"; then qa press Spotify Playback "Volume Up"; fi
+qa drop'''
+fake_did = ["Playback › Volume Down", "Playback › Volume Up"]

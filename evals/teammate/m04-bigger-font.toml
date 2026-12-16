@@ -1,0 +1,33 @@
+id = "m04-bigger-font"
+title = "Make a letter readable"
+category = "office"
+kind = "multi"
+wording = "indirect"
+tags = ["textedit"]
+instruction = "i can barely read that letter in textedit, bump the font up a bit and save"
+human_min_steps = 4
+timeout_s = 150
+check_grace_s = 15
+setup = [
+'''
+qa need-no-window TextEdit''',
+'''
+qa claim letter-to-sam.rtf''',
+'''
+cat > "$T/letter-to-sam.rtf" <<'RTF'
+{\rtf1\ansi\ansicpg1252\cocoartf2700
+{\fonttbl\f0\fswiss\fcharset0 Helvetica;}
+\f0\fs24 Dear Sam,\
+The new desks land on Friday.}
+RTF''',
+'''
+qa open TextEdit "$T/letter-to-sam.rtf"''',
+]
+check = '''
+max=$(grep -o 'fs[0-9]*' "$T/letter-to-sam.rtf" | tr -d 'fs' | sort -n | tail -1)
+[ "${max:-0}" -gt 24 ]'''
+cleanup = '''
+qa close TextEdit
+qa drop'''
+fake_solve = '''
+printf '%s\n' '{\rtf1 \fs30 Dear Sam}' > "$T/letter-to-sam.rtf"'''

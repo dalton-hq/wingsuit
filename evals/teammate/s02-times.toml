@@ -1,0 +1,18 @@
+id = "s02-times"
+title = "A multiplication"
+category = "calc"
+kind = "simple"
+wording = "plain"
+tags = ["question", "calculator"]
+instruction = "what is 1299 times 3"
+human_min_steps = 1
+timeout_s = 60
+setup = [
+'''
+true''',
+]
+check = '''
+qa answer-has --fixed 3897'''
+cleanup = '''
+qa drop'''
+fake_answer = "That's 3,897."

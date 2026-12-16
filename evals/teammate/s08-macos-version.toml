@@ -1,0 +1,19 @@
+id = "s08-macos-version"
+title = "Which macOS this is"
+category = "settings"
+kind = "simple"
+wording = "indirect"
+tags = ["question", "settings"]
+instruction = "which macos am i even on"
+human_min_steps = 3
+timeout_s = 60
+setup = [
+'''
+qa note "System Settings"''',
+]
+check = '''
+qa answer-has --fixed "$(qa sys version)"'''
+cleanup = '''
+qa close "System Settings" --any
+qa drop'''
+fake_answer = "You're on macOS 26.5."

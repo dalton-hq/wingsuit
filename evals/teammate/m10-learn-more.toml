@@ -1,0 +1,23 @@
+id = "m10-learn-more"
+title = "Follow the link on a page"
+category = "browser"
+kind = "multi"
+wording = "messy"
+tags = ["safari", "network"]
+instruction = "ok so on that example.com page, hit the learn more link thingy"
+human_min_steps = 1
+timeout_s = 150
+check_grace_s = 10
+setup = [
+'''
+qa safari-window''',
+'''
+qa open Safari https://example.com --title 'Example Domain'''',
+]
+check = '''
+qa titles Safari --new | grep -qx 'Example Domains''''
+cleanup = '''
+qa close Safari --title 'Start Page' --title 'Example Domain' --title 'Example Domains' --title 'example.com'
+qa drop'''
+fake_solve = '''
+qa fake window Safari "Example Domains"'''
