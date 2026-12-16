@@ -965,6 +965,13 @@ fn the_router_sends_goals_to_the_loop_and_keeps_simple_commands_fast() {
         "hello Dana",
         // Two commands the rules cannot split: the Plan role splits them into fast steps.
         "save the draft before you send it",
+        // Dictated to someone else: a lead with no request after it is still dictation.
+        "Can you pick up milk on the way home?",
+        "hey are you free tomorrow?",
+        "let me know when you land",
+        "I need to leave early today",
+        "let's meet at 5",
+        "can you send me the deck when you get a sec",
     ];
     let goals = [
         "make a note with my grocery list: eggs, milk and that oat stuff",
@@ -983,6 +990,9 @@ fn the_router_sends_goals_to_the_loop_and_keeps_simple_commands_fast() {
         "could you archive all the newsletters from this week",
         "please clean up my desktop",
         "go through my inbox and flag anything from my boss that needs a reply today",
+        "tell me the total on the Acme invoice",
+        "hey what's the total on the Acme thing",
+        "do me a favor and rename these files by date",
     ];
     for text in fast {
         let tasks = split(&segment(text));

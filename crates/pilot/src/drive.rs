@@ -1479,13 +1479,56 @@ fn asks_for_something(words: &[String]) -> bool {
     }
 }
 
+/// Whether the words speak to "you": dictated to someone, not asked of the pilot.
+fn says_you(words: &[String]) -> bool {
+    words
+        .iter()
+        .any(|x| matches!(x.as_str(), "you" | "your" | "u" | "you're" | "ya"))
+}
+
 /// A question for an answer on screen, not one dictated to someone ("are you free?").
 fn is_question(words: &[String]) -> bool {
     let w = unfilled(words);
-    QUESTIONS.iter().any(|q| starts_with(w, q))
-        && !w
+    QUESTIONS.iter().any(|q| starts_with(w, q)) && !says_you(w)
+}
+
+/// The words after any leads and fillers ("yo can you please …", "do me a favor and …").
+fn unled(mut words: &[String]) -> &[String] {
+    loop {
+        let w = unfilled(words);
+        let w = match w.first().map(String::as_str) {
+            Some("and") => &w[1..],
+            _ => w,
+        };
+        let lead = LEADS
             .iter()
-            .any(|x| matches!(x.as_str(), "you" | "your" | "u" | "you're" | "ya"))
+            .filter(|l| starts_with(w, l))
+            .map(|l| l.split(' ').count())
+            .max();
+        match lead {
+            Some(n) => words = &w[n..],
+            None => return w,
+        }
+    }
+}
+
+/// Verbs that, with "me" or "us" after them, ask someone else to send the speaker something
+/// ("can you send me the deck"): dictation, not a request to the pilot.
+const TO_ME_VERBS: [&str; 5] = ["send", "forward", "email", "text", "call"];
+
+/// Whether the words after a lead ask the pilot for something: a command verb the rules know,
+/// a goal verb, or a verb that takes an object with one after it.
+fn is_request(words: &[String]) -> bool {
+    let w = unfilled(words);
+    let Some(first) = w.first() else {
+        return false;
+    };
+    if TO_ME_VERBS.contains(&first.as_str())
+        && w.get(1).is_some_and(|x| matches!(x.as_str(), "me" | "us"))
+    {
+        return false;
+    }
+    crate::spans::COMMAND_VERBS.contains(&first.as_str()) || asks_for_something(w)
 }
 
 /// Whether a request goes to the task loop instead of the fast path (rules, shortcuts, skills,
@@ -1509,10 +1552,22 @@ pub fn wants_loop(text: &str, tasks: &[crate::plan::TaskSpec]) -> bool {
     }
     let all = said_words(text);
     let all = unfilled(&all);
-    if LEADS.iter().any(|l| starts_with(all, l))
-        || TELL_ME.iter().any(|p| holds(all, p))
-        || is_question(all)
-    {
+    let rest = unled(all);
+    let led = rest.len() < all.len();
+    // Words the rules heard as dictation only: a lead or a "tell me" sends them to the loop
+    // only when a request follows ("can you jot…"), not words dictated to someone ("can you
+    // pick up milk", "let me know when you land").
+    let dictated = tasks.iter().all(|t| {
+        t.dictation
+            .as_deref()
+            .is_some_and(|d| d.trim() == t.text.trim())
+    });
+    let tell_me = if dictated {
+        TELL_ME.iter().any(|p| starts_with(rest, p)) && !says_you(rest)
+    } else {
+        TELL_ME.iter().any(|p| holds(all, p))
+    };
+    if tell_me || is_question(rest) || (led && (!dictated || is_request(rest))) {
         return true;
     }
     for t in tasks {
