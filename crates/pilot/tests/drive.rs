@@ -776,12 +776,58 @@ async fn open_switches_the_loop_to_that_apps_window() {
 
 #[tokio::test(start_paused = true)]
 async fn a_slow_model_hits_the_deadline() {
+    // Past even the first turn's room to load the model.
+    let llm = ScriptLlm::slow(vec![(
+        Duration::from_secs(60),
+        says(turn("Done", vec![], true)),
+    )]);
+    let h = harness(PilotConfig::default(), llm, vec![]);
+    let out = drive(&h.s.ctx, &notes_win(), &goal("anything"), h.host.as_ref()).await;
+    assert_eq!(out.end, DriveEnd::Stopped(copy::DRIVE_SLOW.into()));
+}
+
+/// QA 2026-12-16: every goal stopped at "The model took too long" while qwen3.5:9b loaded
+/// (about 16 s cold on a 16 GB Mac). The first local turn has room to load the model.
+#[tokio::test(start_paused = true)]
+async fn the_first_local_turn_has_room_to_load_the_model() {
     let llm = ScriptLlm::slow(vec![(
         Duration::from_secs(30),
         says(turn("Done", vec![], true)),
     )]);
     let h = harness(PilotConfig::default(), llm, vec![]);
     let out = drive(&h.s.ctx, &notes_win(), &goal("anything"), h.host.as_ref()).await;
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+}
+
+/// Once the model is loaded, a turn as slow as a cold load is too slow.
+#[tokio::test(start_paused = true)]
+async fn a_later_slow_turn_still_hits_the_deadline() {
+    let llm = ScriptLlm::slow(vec![
+        (
+            Duration::from_secs(1),
+            says(turn("Waiting", vec![act(json!({"do": "wait"}))], false)),
+        ),
+        (Duration::from_secs(30), says(turn("Done", vec![], true))),
+    ]);
+    let h = harness(PilotConfig::default(), llm, vec![]);
+    let out = drive(&h.s.ctx, &notes_win(), &goal("anything"), h.host.as_ref()).await;
+    assert_eq!(out.end, DriveEnd::Stopped(copy::DRIVE_SLOW.into()));
+}
+
+/// The cloud gets no such room: its models are always loaded.
+#[tokio::test(start_paused = true)]
+async fn the_first_cloud_turn_has_no_load_allowance() {
+    let cloud = ScriptLlm::slow(vec![(
+        Duration::from_secs(30),
+        says(turn("Done", vec![], true)),
+    )]);
+    let fake = mail_driver();
+    fake.add_window(notes());
+    let m = Menus::new(fake.clone(), vec![], new_note);
+    let router = llm_router(cloud, ScriptLlm::new(vec![]), true);
+    let s = llm_step_harness_with_driver(fake, m, PilotConfig::default(), router);
+    let host = RecHost::default();
+    let out = drive(&s.ctx, &notes_win(), &goal("anything"), &host).await;
     assert_eq!(out.end, DriveEnd::Stopped(copy::DRIVE_SLOW.into()));
 }
 

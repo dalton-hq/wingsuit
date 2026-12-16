@@ -32,6 +32,10 @@ pub struct DriveLimits {
     pub max_actions: usize,
     /// How long one model call may take on the local model (Ollama).
     pub local_ms: u32,
+    /// How long a goal's first model call may take on the local model: Ollama may have to load
+    /// the model first (a 9B model takes about 15 s cold on a 16 GB Mac). Never less than
+    /// `local_ms`.
+    pub local_first_ms: u32,
     /// How long one model call may take in the cloud.
     pub cloud_ms: u32,
     /// How many past actions (with their outcomes) each turn shows the model.
@@ -48,6 +52,7 @@ impl Default for DriveLimits {
             max_turns: 15,
             max_actions: 40,
             local_ms: 20_000,
+            local_first_ms: 45_000,
             cloud_ms: 10_000,
             history: 8,
             local_total_ms: 180_000,

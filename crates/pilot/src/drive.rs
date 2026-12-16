@@ -553,11 +553,15 @@ enum NoPlan {
     Cancelled,
 }
 
-fn deadline(ctx: &AgentCtx, llm: &LlmRouter) -> Duration {
+/// How long one model call may take. A goal's first local call has room to load the model.
+fn deadline(ctx: &AgentCtx, llm: &LlmRouter, first: bool) -> Duration {
+    let limits = &ctx.cfg.drive;
     let ms = if llm.uses_cloud() {
-        ctx.cfg.drive.cloud_ms
+        limits.cloud_ms
+    } else if first {
+        limits.local_first_ms.max(limits.local_ms)
     } else {
-        ctx.cfg.drive.local_ms
+        limits.local_ms
     };
     Duration::from_millis(u64::from(ms))
 }
@@ -580,6 +584,7 @@ async fn decide(
     ctx: &AgentCtx,
     llm: &LlmRouter,
     text: String,
+    first: bool,
 ) -> (Result<TurnAnswer, NoPlan>, String, u64) {
     let (client, model) = llm.pick(LlmRole::Plan);
     let started = Instant::now();
@@ -587,7 +592,7 @@ async fn decide(
         role: Role::User,
         parts: vec![Part::Text(text)],
     }];
-    let limit = deadline(ctx, llm);
+    let limit = deadline(ctx, llm, first);
     for attempt in 0..2 {
         let req = LlmRequest {
             system: system_prompt(DRIVE_PROMPT, &ctx.cfg.instructions),
@@ -1448,7 +1453,7 @@ async fn run(
             .attr("turn", json!(turn));
         let (plan, model, ms) = tokio::select! {
             biased;
-            d = decide(ctx, &llm, text) => d,
+            d = decide(ctx, &llm, text, turn == 1) => d,
             () = tokio::time::sleep_until(ends) => {
                 span.attr("outcome", json!("too long")).end();
                 return too_long();
