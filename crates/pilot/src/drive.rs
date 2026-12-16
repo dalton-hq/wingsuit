@@ -1739,6 +1739,12 @@ fn says_you(words: &[String]) -> bool {
 /// A question for an answer on screen, not one dictated to someone ("are you free?").
 fn is_question(words: &[String]) -> bool {
     let w = unfilled(words);
+    // "remind me what's on the list": the question after it is the question. "remind me to
+    // call mom" asks nothing.
+    let w = match w {
+        [remind, me, rest @ ..] if remind == "remind" && (me == "me" || me == "us") => rest,
+        _ => w,
+    };
     QUESTIONS.iter().any(|q| starts_with(w, q)) && !says_you(w)
 }
 
