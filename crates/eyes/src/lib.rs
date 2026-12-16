@@ -6,6 +6,7 @@ pub mod diff;
 pub mod ocr;
 pub mod pixels;
 pub mod roles;
+pub mod sparse;
 pub mod text;
 
 /// Errors from the eyes crate.

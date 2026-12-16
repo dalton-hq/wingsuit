@@ -197,11 +197,16 @@ async fn unsure_pick_outside_top3_is_not_taken() {
     assert_eq!(cloud.requests().len(), 1);
 }
 
+/// Ruling 3: asking is the last resort, so even a very unsure pick (below 0.2) gets the LLM's
+/// second opinion. Here the LLM has none either, and vision cannot look (the window is not
+/// leased), so the safe pick is guessed; that guess does nothing visible (a real AXPress), nor
+/// does the next one: then it asks.
 #[tokio::test(start_paused = true)]
-async fn very_unsure_pick_asks_without_the_llm() {
-    let cloud = Arc::new(FakeLlm::new(vec![json_answer(json!({"n": 1}))]));
-    let s = llm_step_harness(
+async fn very_unsure_pick_asks_after_the_llm_and_the_guesses() {
+    let cloud = Arc::new(FakeLlm::new(vec![json_answer(json!({"n": null}))]));
+    let s = llm_step_harness_with(
         mail_driver(),
+        true,
         unsure_picker(&[rule("flag", "Save", "click")], 0.1),
         PilotConfig::default(),
         Some(llm_router(
@@ -227,12 +232,10 @@ async fn very_unsure_pick_asks_without_the_llm() {
             .any(|m| matches!(m, Mark::Badges { .. }))
     })
     .await;
+    assert_eq!(clicks(&s.fake).len(), 2, "two guesses before the ask");
     s.tx.send(AgentInput::Skip).await.unwrap();
     assert_eq!(task.await.unwrap(), StepOutcome::Asked { answered: false });
-    assert!(
-        cloud.requests().is_empty(),
-        "below 0.2 the LLM is not asked"
-    );
+    assert_eq!(cloud.requests().len(), 1, "below 0.2 the LLM is asked too");
 }
 
 // ---------------------------------------------------------------- plan split

@@ -1143,6 +1143,61 @@ async fn open_app_never_activates() {
     );
 }
 
+/// `list_apps` from the fixture, with Calculator running as pid 59129 (the cold launch's pid).
+fn apps_with_calculator_running() -> Value {
+    let mut apps = result("list_apps.json");
+    for app in apps["structuredContent"]["apps"].as_array_mut().unwrap() {
+        if app["name"] == "Calculator" {
+            app["pid"] = json!(59129);
+            app["running"] = json!(true);
+        }
+    }
+    apps
+}
+
+fn no_windows() -> Value {
+    json!({"content": [], "structuredContent": {"current_space_id": 1, "windows": []}})
+}
+
+/// The trace: "open spotify" took 7354 ms and failed with "no window for Spotify", though
+/// Spotify had launched. A running app with no window yet is opened: after at most 1.5 s of
+/// waiting for its window, `open_app` returns it with no window (`window_id` 0, off screen).
+#[tokio::test(start_paused = true)]
+async fn open_app_running_without_a_window_is_opened() {
+    let fake = FakeCua::new(&[("launch_app", "launch_app_cold.json")]);
+    fake.set("list_windows", no_windows());
+    fake.set("list_apps", apps_with_calculator_running());
+    let d = fake.driver();
+    let start = tokio::time::Instant::now();
+    let w = d.open_app("A", "Calculator").await.unwrap();
+    assert!(
+        start.elapsed() <= std::time::Duration::from_millis(1500),
+        "{:?}",
+        start.elapsed()
+    );
+    assert_eq!(w.win.pid, 59129);
+    assert_eq!(w.win.window_id, 0, "no window yet");
+    assert!(!w.on_screen);
+    assert_eq!(w.app_name, "Calculator");
+    assert_eq!(w.bundle_id, "com.apple.calculator");
+    let tools: Vec<String> = fake.tool_calls().into_iter().map(|(_, t, _)| t).collect();
+    assert!(!tools.iter().any(|t| t == "bring_to_front"), "{tools:?}");
+}
+
+/// Only an app that never started fails, and it says so plainly.
+#[tokio::test(start_paused = true)]
+async fn open_app_that_never_started_fails() {
+    let fake = FakeCua::new(&[("launch_app", "launch_app_cold.json")]);
+    fake.set("list_windows", no_windows());
+    // The fixture's list_apps has Calculator not running (pid 0).
+    let d = fake.driver();
+    let err = d.open_app("A", "Calculator").await.unwrap_err();
+    assert!(
+        matches!(&err, DriverError::NotFound(m) if m == "Calculator didn't start"),
+        "{err:?}"
+    );
+}
+
 #[tokio::test]
 async fn capture_png_inline() {
     let fake = FakeCua::new(&[("get_window_state", "get_window_state_capture_inline.json")]);

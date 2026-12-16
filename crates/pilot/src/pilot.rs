@@ -2490,12 +2490,21 @@ impl Turn {
         let mut learned: Vec<Option<Learned>> = Vec::new();
 
         // 5. In order, one at a time; a step that does not land ends the plan. A Stuck step
-        // the user skipped (or showed) goes on with the next.
+        // the user skipped (or showed) goes on with the next, and so does a step that ended at
+        // a question, for the steps that do not depend on it (`Held`).
         let n = work.len();
         let mut last = None;
+        let mut held = Held::default();
         for (i, item) in work.into_iter().enumerate() {
             if self.cancel().is_cancelled() {
                 break;
+            }
+            let own = match &item {
+                Work::Task(spec) | Work::TaskIn(spec, _) => Some(spec),
+                Work::Dictate { .. } | Work::Edit(_) => None,
+            };
+            if held.blocks(own, &windows) {
+                continue;
             }
             let (spec, pinned) = match item {
                 Work::Dictate { win, label, words } => {
@@ -2548,10 +2557,7 @@ impl Turn {
             // Any mismatch: the normal loop from this step on.
             replaying &= learn.as_ref().is_some_and(|l| l.replayed);
             learned.push(learn);
-            let go_on = matches!(
-                out,
-                StepOutcome::Done { .. } | StepOutcome::WouldDo { .. } | StepOutcome::Stuck { .. }
-            );
+            let go_on = held.after(&out, &spec, &windows);
             last = Some(out);
             if !go_on {
                 break;
@@ -3399,9 +3405,13 @@ impl Turn {
         let mut windows = windows.to_vec();
         let mut context_app = None;
         let mut last = None;
+        let mut held = Held::default();
         for (i, spec) in tasks.iter().enumerate() {
             if self.cancel().is_cancelled() {
                 break;
+            }
+            if held.blocks(Some(spec), &windows) {
+                continue;
             }
             if i > 0 {
                 match list_windows(&self.shared, self.cancel()).await {
@@ -3413,10 +3423,7 @@ impl Turn {
             let (out, _) = self
                 .task(spec, i, n, &windows, quick, None, &mut context_app, None)
                 .await;
-            let go_on = matches!(
-                out,
-                StepOutcome::Done { .. } | StepOutcome::WouldDo { .. } | StepOutcome::Stuck { .. }
-            );
+            let go_on = held.after(&out, spec, &windows);
             last = Some(out);
             if !go_on {
                 break;
@@ -4206,6 +4213,60 @@ async fn quick(
 /// Not for the pilot: `for_me` under the bar, or chatter the model is sure of.
 fn ignored(q: &QuickAnswers) -> bool {
     q.for_me < FOR_ME_MIN || (q.kind == SpeechKind::Chatter && q.kind_conf >= CHATTER_MIN)
+}
+
+/// The apps of a plan's steps that ended at a question (ruling 5). A later step in another app
+/// does not depend on them, so the plan goes on with it; a step in one of their apps, a step
+/// with no app, or words to type may need what they would have done, and does not run. The
+/// planner's dependency information is the app each task runs in (`agents::assign`): a step
+/// that asked with no app to go by ends the plan, as before.
+#[derive(Default)]
+struct Held {
+    apps: Vec<String>,
+}
+
+impl Held {
+    /// After a step: whether the plan goes on. Done, would-do and Stuck go on (Stuck always
+    /// did); a question goes on only when its app is known.
+    fn after(&mut self, out: &StepOutcome, spec: &TaskSpec, windows: &[WindowInfo]) -> bool {
+        match out {
+            StepOutcome::Done { .. } | StepOutcome::WouldDo { .. } | StepOutcome::Stuck { .. } => {
+                true
+            }
+            StepOutcome::Asked { .. } => match task_app(spec, windows) {
+                Some(app) => {
+                    self.apps.push(app);
+                    true
+                }
+                None => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Whether a step (`None`: words to type, or an edit) may depend on a held one.
+    fn blocks(&self, spec: Option<&TaskSpec>, windows: &[WindowInfo]) -> bool {
+        !self.apps.is_empty()
+            && spec
+                .and_then(|s| task_app(s, windows))
+                .is_none_or(|app| self.apps.contains(&app))
+    }
+}
+
+/// The app a task runs in, lowercased: the running app its hint names (else the hint), else the
+/// focused app, as `agents::assign` groups it. `None` when there is neither.
+fn task_app(spec: &TaskSpec, windows: &[WindowInfo]) -> Option<String> {
+    let app = match spec.app_hint.as_deref().map(str::trim) {
+        Some(hint) if !hint.is_empty() => {
+            agents::named_app(windows, hint).unwrap_or_else(|| hint.to_string())
+        }
+        _ => windows
+            .iter()
+            .find(|w| w.on_screen && w.focused)
+            .map(|w| w.app_name.clone())?,
+    };
+    let app = app.trim().to_lowercase();
+    (!app.is_empty()).then_some(app)
 }
 
 /// Where a task runs.

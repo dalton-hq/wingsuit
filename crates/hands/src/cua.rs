@@ -51,7 +51,10 @@ const BACKGROUND: &str = "background";
 /// session the user lent the screen to.
 const FOREGROUND: &str = "foreground";
 const SOCKET_WAIT: Duration = Duration::from_secs(10);
-const OPEN_POLLS: u32 = 20;
+/// After a launch, how long `open_app` waits for the app's window: 6 × 250 ms = 1.5 s. A running
+/// app with no window by then is opened all the same (Electron apps often show theirs late, or
+/// on another Space).
+const OPEN_POLLS: u32 = 6;
 const OPEN_POLL_EVERY: Duration = Duration::from_millis(250);
 const APPS_REFRESH_MIN: Duration = Duration::from_secs(2);
 
@@ -1178,7 +1181,42 @@ impl Driver for CuaMcpDriver {
                 return Ok(with_bundle(w));
             }
         }
-        Err(DriverError::NotFound(format!("no window for {app}")))
+        // Still no window. The app is opened if it runs (its window may come late, or on
+        // another Space): it comes back with no window (`window_id` 0, off screen). Only an app
+        // that never started fails. Nothing here raises or activates it.
+        let name = match s(&launched, "name") {
+            n if n.is_empty() => app.to_string(),
+            n => n,
+        };
+        let running = match self.refresh_apps().await {
+            Ok(apps) => apps.iter().find_map(|a| {
+                let up = a.get("running").and_then(Value::as_bool).unwrap_or(false);
+                let a_pid = int(a.get("pid")).unwrap_or(0);
+                let same = a_pid == pid
+                    || (!bundle_id.is_empty() && s(a, "bundle_id") == bundle_id)
+                    || s(a, "name").eq_ignore_ascii_case(&name);
+                (up && same && a_pid > 0).then_some(a_pid)
+            }),
+            // The app list cannot be read: launch_app's own word decides.
+            Err(_) => launched
+                .get("launch_state")
+                .and_then(|l| l.get("process_running"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true)
+                .then_some(pid),
+        };
+        let Some(pid) = running.and_then(|p| i32::try_from(p).ok()) else {
+            return Err(DriverError::NotFound(format!("{name} didn't start")));
+        };
+        Ok(WindowInfo {
+            win: WindowRef { pid, window_id: 0 },
+            app_name: name,
+            bundle_id,
+            title: String::new(),
+            frame: Rect::default(),
+            on_screen: false,
+            focused: false,
+        })
     }
 
     async fn capture_png(&self, session: &str, win: WindowRef) -> Result<Vec<u8>, DriverError> {

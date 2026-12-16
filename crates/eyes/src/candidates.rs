@@ -129,9 +129,11 @@ fn reading_order(a: &Rect, b: &Rect) -> Ordering {
 }
 
 /// Elements the picker may choose. A scroll area is only offered when the
-/// hint says the user wants to scroll.
+/// hint says the user wants to scroll. OCR text is always offered.
 fn eligible(el: &Element, hint: Option<ActionKind>) -> bool {
     actionable(el)
+        // Text the OCR read in a sparse window ([`crate::sparse::merge_ocr`]) is clicked too.
+        || (crate::ocr::is_ocr(el) && el.frame.area() > 0.0 && !el.label.trim().is_empty())
         || (hint == Some(ActionKind::Scroll)
             && el.role == "AXScrollArea"
             && el.enabled

@@ -130,8 +130,9 @@ fn brain(rules: &'static [(&'static str, &'static str, f32)]) -> FakeDecider {
 
 const RULES: &[(&str, &str, f32)] = &[
     ("reply to dana", "Reply", 0.9),
-    // Too unsure to guess (below 0.2): it asks.
-    ("which totals", "Totals A", 0.1),
+    // Ruling 3b: with no LLM or vision configured, a safe pick is guessed from 0.05 up. Below
+    // that every option is out: it asks.
+    ("which totals", "Totals A", 0.04),
     ("update totals", "Update totals", 0.9),
     ("click totals a", "Totals A", 0.9),
     ("send it", "Send", 0.9),
