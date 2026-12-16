@@ -31,7 +31,7 @@ use wingsuit_ears::{EarEvent, Ears, SileroVad, SmartTurn, SttEvent, TurnConfig, 
 use wingsuit_hands::Driver;
 use wingsuit_hands::cua::CuaMcpDriver;
 use wingsuit_hands::fake::FakeDriver;
-use wingsuit_llm::anthropic::AnthropicClient;
+use wingsuit_llm::anthropic::{AnthropicClient, CredentialSource};
 use wingsuit_llm::credentials::{self, Credential};
 use wingsuit_llm::ollama::OllamaClient;
 use wingsuit_llm::router::LlmRouter;
@@ -124,10 +124,21 @@ impl CredentialChoice {
     /// local-only off). Outside callers use [`CredentialChoice::resolve_if_allowed`].
     pub(crate) async fn resolve(&self) -> Option<Credential> {
         match self {
-            CredentialChoice::Resolve => tokio::task::spawn_blocking(credentials::resolve)
-                .await
-                .ok()
-                .flatten(),
+            CredentialChoice::Resolve => {
+                let choice = self.clone();
+                tokio::task::spawn_blocking(move || choice.lookup())
+                    .await
+                    .ok()
+                    .flatten()
+            }
+            _ => self.lookup(),
+        }
+    }
+
+    /// The lookup itself. `Resolve` blocks while `ant` runs.
+    fn lookup(&self) -> Option<Credential> {
+        match self {
+            CredentialChoice::Resolve => credentials::resolve(),
             CredentialChoice::Env(vars) => {
                 credentials::resolve_with(|k| vars.get(k).cloned(), |_, _| None)
             }
@@ -266,7 +277,13 @@ impl Runtime {
         let llm_injected = opts.llm.is_some();
         let llm = match opts.llm {
             Some(llm) => llm,
-            None => build_llm(&cfg, cred.clone(), &gate, clients.as_ref())?,
+            None => build_llm(
+                &cfg,
+                cred.clone(),
+                &opts.credentials,
+                &gate,
+                clients.as_ref(),
+            )?,
         };
 
         let (quick, pick, swaps) = match opts.deciders {
@@ -651,6 +668,7 @@ pub(crate) fn http_deciders(cfg: &Config) -> Result<(Arc<dyn Decider>, Arc<dyn D
 fn build_llm(
     cfg: &Config,
     cred: Option<Credential>,
+    credentials: &CredentialChoice,
     gate: &Arc<AtomicBool>,
     clients: Option<&LlmClients>,
 ) -> Result<Arc<LlmRouter>> {
@@ -670,7 +688,7 @@ fn build_llm(
                 Some(c) => c.anthropic.clone(),
                 None => {
                     let base = Url::parse(ANTHROPIC_API).expect("constant URL");
-                    Arc::new(AnthropicClient::new(base, cred, false))
+                    Arc::new(cloud_client(base, cred, credentials, gate))
                 }
             };
             Some(Arc::new(CloudGate {
@@ -686,6 +704,34 @@ fn build_llm(
         ollama,
         use_cloud,
     )))
+}
+
+/// The Anthropic client the router uses. Its bearer token is short-lived, so after a 401 it
+/// looks `credentials` up again, for as long as `gate` is open.
+fn cloud_client(
+    base: Url,
+    cred: Credential,
+    credentials: &CredentialChoice,
+    gate: &Arc<AtomicBool>,
+) -> AnthropicClient {
+    let credentials = credentials.clone();
+    AnthropicClient::new(base, cred, false)
+        .with_refresh(while_open(gate.clone(), move || credentials.lookup()))
+}
+
+/// `lookup` for as long as the cloud is allowed, both before it and after it: `ant` can take
+/// seconds, and nothing is retried once consent is withdrawn.
+fn while_open(
+    gate: Arc<AtomicBool>,
+    lookup: impl Fn() -> Option<Credential> + Send + Sync + 'static,
+) -> CredentialSource {
+    Arc::new(move || {
+        let open = || gate.load(Ordering::SeqCst);
+        if !open() {
+            return None;
+        }
+        lookup().filter(|_| open())
+    })
 }
 
 async fn load_ears(tracer: Tracer) -> Result<Ears> {
@@ -1502,7 +1548,13 @@ impl Core {
         let cfg = &self.cfg;
         if prev.models != cfg.models || prev.privacy != cfg.privacy {
             if !self.llm_injected {
-                match build_llm(cfg, self.cred.clone(), &self.gate, self.clients.as_ref()) {
+                match build_llm(
+                    cfg,
+                    self.cred.clone(),
+                    &self.credentials,
+                    &self.gate,
+                    self.clients.as_ref(),
+                ) {
                     Ok(llm) => {
                         self.llm.send_replace(llm);
                     }
@@ -1842,6 +1894,81 @@ mod tests {
         cfg.privacy.cloud_consent = true;
         cfg.privacy.local_only = false;
         assert!(check_endpoints(&cfg).is_ok());
+    }
+
+    /// A loopback API that rejects `Bearer old` as expired and answers anything else.
+    async fn api_with_an_expired_token() -> wiremock::MockServer {
+        use wiremock::matchers::{header, method};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(header("authorization", "Bearer old"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn"
+            })))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// The router's cloud client, asked once, starting from the expired token.
+    async fn ask_with_an_expired_token(
+        gate_open: bool,
+    ) -> (Result<LlmResponse, LlmError>, usize, usize) {
+        let server = api_with_an_expired_token().await;
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let credentials = CredentialChoice::Counting(
+            HashMap::from([("ANTHROPIC_AUTH_TOKEN".to_string(), "new".to_string())]),
+            lookups.clone(),
+        );
+        let client = cloud_client(
+            Url::parse(&server.uri()).unwrap(),
+            Credential::Bearer("old".into()),
+            &credentials,
+            &Arc::new(AtomicBool::new(gate_open)),
+        );
+        let req = LlmRequest {
+            system: String::new(),
+            messages: vec![wingsuit_llm::LlmMessage {
+                role: wingsuit_llm::Role::User,
+                parts: vec![wingsuit_llm::Part::Text("hi".into())],
+            }],
+            max_tokens: 16,
+            effort: None,
+            json_schema: None,
+        };
+        let got = client.complete("claude-haiku-5-5", &req).await;
+        let requests = server.received_requests().await.unwrap().len();
+        (got, lookups.load(Ordering::SeqCst), requests)
+    }
+
+    #[tokio::test]
+    async fn the_cloud_client_looks_an_expired_token_up_again() {
+        let (got, lookups, requests) = ask_with_an_expired_token(true).await;
+        assert_eq!(got.unwrap().text, "ok");
+        assert_eq!((lookups, requests), (1, 2));
+    }
+
+    #[tokio::test]
+    async fn an_expired_token_is_not_looked_up_once_the_cloud_is_off() {
+        let (got, lookups, requests) = ask_with_an_expired_token(false).await;
+        assert!(matches!(got, Err(LlmError::Status(401, _))), "{got:?}");
+        assert_eq!((lookups, requests), (0, 1));
+    }
+
+    #[test]
+    fn a_lookup_that_outlasts_consent_gives_nothing() {
+        let open = Arc::new(AtomicBool::new(true));
+        let during = open.clone();
+        let source = while_open(open.clone(), move || {
+            during.store(false, Ordering::SeqCst);
+            Some(Credential::Bearer("t".into()))
+        });
+        assert_eq!(source(), None);
     }
 
     #[test]
