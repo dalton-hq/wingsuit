@@ -23,6 +23,9 @@
 #                      depends on Wingsuit (badges are up, the countdown is showing). With no say or
 #                      keys, the Enter press itself is the stamped moment.
 #
+# `fit = "end"` on a step that starts a shot: when the request takes longer than the shot, the shot
+# shows its last seconds, ending half a second after Wingsuit finished, so the result lands on screen.
+#
 # `shot = N` says the step starts shot N of the set's edit list (counted from 1), landing on beat
 # `beat` of that shot (default 0). The cut then starts that shot `beat` beats (plus the lead) before
 # the step's stamp. A footage shot that no step starts continues from the shot before it.
@@ -164,23 +167,28 @@ wait = "done"
 say = "write March 12 to 14, Lisbon in dates.txt"
 shot = 2
 wait = "done"
+fit = "end"
 
 [[take.simple-1.step]]
 say = "make an Archive folder in WingsuitTests launch and move both old drafts into it"
 shot = 3
 wait = "done"
+fit = "end"
 
 [[take.simple-1.step]]
 say = "rename plan.txt to launch-plan.txt"
 shot = 4
 wait = "done"
+fit = "end"
 
 [[take.simple-1.step]]
 say = "show the ruler in TextEdit"
 shot = 5
 wait = "done"
+fit = "end"
 
 [[take.simple-1.step]]
 say = "what's the second step in launch-plan.txt?"
 shot = 6
 wait = "done"
+fit = "end"

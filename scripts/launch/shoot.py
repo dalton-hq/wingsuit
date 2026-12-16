@@ -239,7 +239,7 @@ class FakeClock(Clock):
         self.t += max(0.0, s)
 
 
-def sh(cmd: list[str], env: dict | None = None, timeout: float = 120) -> tuple[int, str]:
+def sh(cmd: list[str], env: dict | None = None, timeout: float = 180) -> tuple[int, str]:
     """Runs a command; (exit code, stdout and stderr). A missing command is exit 127."""
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=timeout, stdin=subprocess.DEVNULL)
@@ -265,6 +265,8 @@ class Env:
     say: Callable[[str], None] = print
     disk_free_gb: Callable[[Path], float] | None = None
     settle_s: float = SETTLE_S
+    # Names each recording, so a second try of a take never overwrites the first.
+    label: Callable[[], str] = lambda: time.strftime("%Y%m%d-%H%M%S")
 
     @property
     def demo_dir(self) -> Path:
@@ -679,7 +681,7 @@ def run_take(take: Take, env: Env, recorder: Recorder) -> TakeResult:
     env.ask(f"Take {take.id} ({take.about}) is set. Press Enter to start recording: ")
 
     env.raw_dir.mkdir(parents=True, exist_ok=True)
-    recorder.start(env.raw_dir / f"{take.src}.mov")
+    recorder.start(env.raw_dir / f"{take.src}-{env.label()}.mov")
     t_start = clock.now()
     bring_forward(take, env)
     clock.sleep(take.lead_in_s)
@@ -927,18 +929,33 @@ def run_shoot(
     edit_path: Path | None = None,
     log_path: Path | None = None,
     cut: Callable[[Path], int] | None = None,
+    only: list[str] | None = None,
 ) -> int:
     check_set(takes, set_name)
     s = takes.sets[set_name]
     edit_path = edit_path or s.edit_list
     log_path = log_path or env.repo / "docs" / "launch" / "shoot-log.md"
+    stamps = env.raw_dir / f"stamps-{set_name}.json"
+    results: dict[str, TakeResult] = {}
+    if only:
+        for tid in only:
+            if tid not in s.takes:
+                raise TakesError(f"--only {tid}: the {set_name} set's takes are {', '.join(s.takes)}")
+        if not stamps.is_file():
+            raise TakesError(f"--only needs an earlier run of the whole {set_name} set (no {stamps})")
+        results = {d["take"]: TakeResult.from_json(d) for d in json.loads(stamps.read_text())["takes"]}
     env.say(PRIVACY)
     env.ask("Press Enter when the screen is ready: ")
-    results: dict[str, TakeResult] = {}
     for tid in s.takes:
+        if only and tid not in only:
+            continue
         results[tid] = run_take(takes.takes[tid], env, recorder)
         env.say(f"{tid}: recorded {results[tid].duration:.1f} s to {results[tid].file}")
-    stamps = env.raw_dir / f"stamps-{set_name}.json"
+    results = {tid: results[tid] for tid in s.takes if tid in results}
+    missing = [tid for tid in s.takes if tid not in results]
+    if missing:
+        raise TakesError(f"no recording for {', '.join(missing)}: run the whole set once")
+    env.raw_dir.mkdir(parents=True, exist_ok=True)
     stamps.write_text(json.dumps({"set": set_name, "takes": [r.to_json() for r in results.values()]}, indent=2))
     return finish(takes, set_name, results, env, edit_path, log_path, recorder_name, cut)
 
@@ -984,6 +1001,7 @@ def main(argv: list[str] | None = None, env: Env | None = None, recorder: Record
     ap.add_argument("--repo-url", help="the end card's URL (cut-video.sh --var repo_url=...)")
     ap.add_argument("--preset", default="slow", help="x264 preset for the cut (veryfast for a draft)")
     ap.add_argument("--no-cut", action="store_true", help="fill the edit list and the log, but don't cut")
+    ap.add_argument("--only", help="record only these takes again (comma-separated, e.g. full-1); the others keep their last recording")
     a = ap.parse_args(argv)
 
     env = env or Env()
@@ -1016,7 +1034,12 @@ def main(argv: list[str] | None = None, env: Env | None = None, recorder: Record
                 recorder = ScreencaptureRecorder(env.clock, a.region, a.display)
             else:
                 recorder = ScreenStudioRecorder(env)
-        return run_shoot(takes, a.set, env, recorder, a.recorder, edit_path, log_path, cut)
+        only = [t.strip() for t in a.only.split(",") if t.strip()] if a.only else None
+        if only:  # fail before anything is recorded
+            stamps = env.raw_dir / f"stamps-{a.set}.json"
+            if not stamps.is_file():
+                raise TakesError(f"--only needs an earlier run of the whole {a.set} set (no {stamps})")
+        return run_shoot(takes, a.set, env, recorder, a.recorder, edit_path, log_path, cut, only)
     except (TakesError, edl.EditError, RuntimeError) as e:
         print(f"shoot: {e}", file=sys.stderr)
         return 2

@@ -104,6 +104,7 @@ class Fakes:
             ask=lambda prompt: "",
             say=self.said.append,
             disk_free_gb=lambda p: 50.0,
+            label=lambda: "T1",
         )
         args.update(kw)
         return shoot.Env(**args)
@@ -334,8 +335,37 @@ class FullFakeRunTest(unittest.TestCase):
     def test_it_finishes(self):
         self.assertEqual(self.code, 0, "\n".join(self.f.said))
 
-    def test_one_recording_per_take(self):
-        self.assertEqual(self.recorder.started, ["take-1.mov", "take-2.mov", "take-3.mov"])
+    def test_one_recording_per_take_never_overwritten(self):
+        self.assertEqual(self.recorder.started, ["take-1-T1.mov", "take-2-T1.mov", "take-3-T1.mov"])
+
+    def test_only_one_take_again_keeps_the_others(self):
+        f = Fakes()  # its own logs and stamps, so the class's run stays as it was
+        (f.tmp / "raw").mkdir()
+        shutil.copy(self.f.tmp / "raw" / "stamps-full.json", f.tmp / "raw" / "stamps-full.json")
+        work = f.tmp / "only"
+        work.mkdir()
+        shutil.copy(REPO / "docs" / "launch" / "edit-list.json", work / "edit.json")
+        clock = shoot.FakeClock(5000.0)
+        env = f.env(clock=clock, label=lambda: "T2")
+        rec = FakeRecorder(clock)
+        with mock.patch.dict(os.environ, f.environ):
+            code = shoot.main(
+                ["--only", "full-2", "--edit-list", str(work / "edit.json"), "--log", str(work / "log.md"), "--no-cut"],
+                env=env,
+                recorder=rec,
+            )
+        self.assertEqual(code, 0, "\n".join(f.said))
+        self.assertEqual(rec.started, ["take-2-T2.mov"])
+        edit = json.loads((work / "edit.json").read_text())
+        self.assertTrue(edit["shots"][0]["src"].endswith("take-1-T1.mov"))
+        self.assertTrue(edit["shots"][5]["src"].endswith("take-2-T2.mov"))
+        stamps = json.loads((f.tmp / "raw" / "stamps-full.json").read_text())
+        self.assertEqual([t["take"] for t in stamps["takes"]], ["full-1", "full-2", "full-3"])
+
+    def test_only_needs_an_earlier_run(self):
+        f = Fakes()
+        code = shoot.main(["--only", "full-2", "--no-cut"], env=f.env())
+        self.assertEqual(code, 2)
 
     def test_requests_go_through_wingsuit_do_json_not_dry_run(self):
         calls = [json.loads(x) for x in self.f.stub_log.read_text().splitlines()]
@@ -476,7 +506,7 @@ class SimpleSetTest(unittest.TestCase):
         self.assertIn("open Calculator", caps)
         self.assertIn("cut it to 30 seconds", caps)  # the answer, from Wingsuit's own line
         for s in edit["shots"][:-1]:
-            self.assertTrue(s["src"].endswith("take-1.mov"))
+            self.assertTrue(s["src"].endswith("take-1-T1.mov"))
 
 
 class FillTest(unittest.TestCase):
@@ -516,6 +546,24 @@ class FillTest(unittest.TestCase):
         shot5 = filled["shots"][4]["captions"]
         self.assertIn({"text": "Esc Esc", "label": "Keys", "at": 4}, shot5)
         self.assertIn({"text": "Stopped", "label": "Wingsuit", "at": 6}, shot5)
+
+    def test_fit_end_shows_the_result_landing(self):
+        takes = shoot.load_takes()
+        edit = json.loads((REPO / "docs" / "launch" / "edit-list-simple.json").read_text())
+        steps = takes.takes["simple-1"].steps
+        events, t = [], 2.0
+        for i, st in enumerate(steps, 1):
+            if st.say:
+                events += [{"kind": "say", "t": t, "step": i, "text": st.say}, {"kind": "done", "t": t + 12.0, "step": i, "exit": 0}]
+                t += 13.0
+        res = {"simple-1": self.result("simple-1", t + 2.0, events)}
+        filled, warnings = shoot.fill_edit_list(edit, takes, "simple", res)
+        self.assertEqual(warnings, [])
+        shot2 = filled["shots"][1]  # 3 bars; the request took 12 s
+        say2 = next(e for e in events if e["kind"] == "say" and e["text"] == steps[2].say)
+        self.assertAlmostEqual(shot2["in"] + 12 * BEAT, say2["t"] + 12.0 + 0.5, places=2)
+        self.assertEqual(shot2["captions"][0], {"text": steps[2].say, "label": "Typed", "at": 0})
+        self.assertEqual(filled["shots"][0]["in"], 1.75)  # the hook is a trim from the moment it's typed
 
     def test_a_short_take_holds_and_says_so(self):
         res = self.results()
