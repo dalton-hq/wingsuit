@@ -363,6 +363,7 @@ fn actions(driver: &FakeDriver) -> Vec<DriverCall> {
                     | DriverCall::ListApps
                     | DriverCall::Snapshot { .. }
                     | DriverCall::CapturePng { .. }
+                    | DriverCall::MenuCommands { .. }
             )
         })
         .collect()
@@ -1324,6 +1325,7 @@ async fn shortcut_risk_floor_sees_the_keys() {
     assert_eq!(pressed(&h.driver), vec!["cmd+return".to_string()]);
 }
 
+/// No words to type: typing is a click, which puts the caret in the field.
 #[tokio::test(start_paused = true)]
 async fn type_without_dictation_focuses_the_field() {
     let h = harness(pick("Your reply", 0.9, "type"));
@@ -1331,7 +1333,7 @@ async fn type_without_dictation_focuses_the_field() {
     i.hint = Some(ActionKind::Type);
     let out = run(&h, &i).await;
     assert!(
-        matches!(&out, StepOutcome::Done { action: ActionKind::Type, label, .. } if label == "Your reply"),
+        matches!(&out, StepOutcome::Done { action: ActionKind::Click, label, .. } if label == "Your reply"),
         "{out:?}"
     );
     assert_eq!(clicks(&h.driver), vec![token_of("Your reply")]);
