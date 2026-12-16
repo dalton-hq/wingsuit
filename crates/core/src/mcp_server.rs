@@ -805,7 +805,8 @@ fn accepted(id: &str) -> Reply {
 }
 
 /// `{outcomes, agents}` for one task: its own steps, in the `do --json` shape, and the agents
-/// (their cards from our own core; only their states from the app's). Not finished:
+/// (their cards from our own core; only their states from the app's), with `answer` when a
+/// step answered a question. Not finished:
 /// `timed_out`, or `error` when the app went away.
 fn task_reply(
     outcomes: &[OutcomeLine],
@@ -817,6 +818,14 @@ fn task_reply(
         "outcomes": outcomes.iter().map(convert::outcome_value).collect::<Vec<_>>(),
         "agents": agents,
     });
+    // A question's answer, on its own: what the caller asked for.
+    let answers: Vec<&str> = outcomes
+        .iter()
+        .filter_map(|o| o.answer.as_deref())
+        .collect();
+    if !answers.is_empty() {
+        value["answer"] = json!(answers.join("\n"));
+    }
     if !finished {
         match gone {
             Some(why) => value["error"] = json!(why),
@@ -879,7 +888,7 @@ fn tool_list() -> Value {
     json!([
         {
             "name": "do_task",
-            "description": "Do one request in the user's apps, like saying it to Wingsuit: \"click reply\", \"open Notes\", \"type hello\". Works in the background without taking focus. With Wingsuit open the user sees each step and can stop it, and risky steps (send, delete, pay, post) wait for the user's confirm; while Wingsuit is not open, risky steps are refused. Returns the outcome of each of this task's steps and the agents' cards. Cancelling the call stops the task.",
+            "description": "Do one request in the user's apps, like saying it to Wingsuit: \"click reply\", \"open Notes\", \"type hello\". Works in the background without taking focus. With Wingsuit open the user sees each step and can stop it, and risky steps (send, delete, pay, post) wait for the user's confirm; while Wingsuit is not open, risky steps are refused. Asks too: \"what's 18% of 245\", \"which macOS is this\". Returns the outcome of each of this task's steps, the answer to a question in `answer`, and the agents' cards. Cancelling the call stops the task.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
