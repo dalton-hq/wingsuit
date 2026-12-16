@@ -381,6 +381,9 @@ struct Forced {
     conf: f32,
     /// One of the task loop's actions: never composed, never retried, no Stuck card.
     drive: bool,
+    /// The loop judged it risky on its own (a Return that may send): it counts down as this
+    /// category whatever its label says.
+    risk: Option<RiskCategory>,
 }
 
 /// What a forced action is aimed at.
@@ -935,8 +938,9 @@ async fn attempt(
             intent.dictation.is_some() || compose,
             &t,
         );
-        // A point only pixels located, with no text under it: nothing says it is safe.
-        let class = if target.unread {
+        // A point only pixels located, with no text under it: nothing says it is safe. Nor
+        // does a loop action the loop itself judged risky.
+        let class = if target.unread || forced.is_some_and(|f| f.risk.is_some()) {
             ActionClass::Risky
         } else {
             class
@@ -1069,7 +1073,11 @@ async fn attempt(
         // during the countdown freezes it, and it starts over in full on resume because the
         // user's attention was elsewhere.
         let confirm = (verdict == Verdict::FireAfterConfirm)
-            .then(|| risk::category(&target.label, keys).unwrap_or(RiskCategory::Other))
+            .then(|| {
+                risk::category(&target.label, keys)
+                    .or(forced.and_then(|f| f.risk))
+                    .unwrap_or(RiskCategory::Other)
+            })
             .filter(|cat| ctx.cfg.needs_confirm(*cat));
         let mut confirm_id = None;
         // Whether the step was held by a pause: the cursor's TTL may have run out meanwhile.
@@ -1387,13 +1395,15 @@ pub(crate) struct DriveActed {
 /// on: the commit rules (the risk floor and the countdown), the ghost cursor, background
 /// delivery, the check after it and the undo log. The model chose it, so it is taken at full
 /// confidence; it is never retried, composed or followed by the Stuck card: the loop looks
-/// again and decides.
+/// again and decides. `risk` makes it risky in that category whatever its label says (a Return
+/// that may send).
 pub(crate) async fn drive_action(
     ctx: &AgentCtx,
     win: &WindowInfo,
     intent: &Intent,
     action: ActionKind,
     aim: Aim,
+    risk: Option<RiskCategory>,
 ) -> DriveActed {
     ctx.undo.lock().await.begin_step();
     let forced = Forced {
@@ -1401,6 +1411,7 @@ pub(crate) async fn drive_action(
         aim,
         conf: 1.0,
         drive: true,
+        risk,
     };
     let mut row = None;
     let mut landed = Landed::default();
@@ -3682,6 +3693,7 @@ async fn deep_think(
         aim,
         conf: DEEP_CONF,
         drive: false,
+        risk: None,
     })
 }
 

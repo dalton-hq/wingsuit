@@ -1428,3 +1428,150 @@ async fn stop_drops_a_loop_question() {
     assert_eq!(llm.requests().len(), 1);
     assert_eq!(typed(&p.fake).len(), 1);
 }
+
+// ---------------------------------------------------------------- a loop Return is a send
+
+const CHAT: WindowRef = WindowRef {
+    pid: 11,
+    window_id: 110,
+};
+const DOC: WindowRef = WindowRef {
+    pid: 12,
+    window_id: 120,
+};
+
+/// A Messages-like chat: a single-line message field with focus, and a Send button.
+fn chat() -> WindowSnapshot {
+    let mut field = el(1, "AXTextField", "Message", r(20.0, 500.0));
+    field.focused = true;
+    WindowSnapshot {
+        info: info(CHAT, "Messages", "com.apple.MobileSMS", "Sam", true),
+        elements: vec![el(0, "AXButton", "Send", r(700.0, 500.0)), field],
+        t_ns: 1,
+    }
+}
+
+/// A TextEdit document: one multi-line body with focus.
+fn doc() -> WindowSnapshot {
+    let mut body = el(
+        1,
+        "AXTextArea",
+        "Body",
+        Rect {
+            x: 20.0,
+            y: 40.0,
+            w: 700.0,
+            h: 500.0,
+        },
+    );
+    body.focused = true;
+    body.value = Some("Dear Sam,".into());
+    WindowSnapshot {
+        info: info(DOC, "TextEdit", "com.apple.TextEdit", "Letter", true),
+        elements: vec![el(0, "AXButton", "Bold", r(20.0, 10.0)), body],
+        t_ns: 1,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_loop_return_in_a_chat_counts_down_as_a_send() {
+    let llm = ScriptLlm::new(vec![Box::new(|seen: &str| {
+        let n = n_of(seen, "Message");
+        turn(
+            "Telling Sam",
+            vec![
+                act(json!({"do": "type", "n": n, "text": "running late"})),
+                act(json!({"do": "key", "keys": "return"})),
+            ],
+            false,
+        )
+        .to_string()
+    })]);
+    let h = harness(PilotConfig::default(), llm, vec![]);
+    h.s.fake.add_window(chat());
+    let ctx = h.s.ctx.clone();
+    let host = h.host.clone();
+    let run = tokio::spawn(async move {
+        drive(
+            &ctx,
+            &chat().info,
+            &goal("tell Sam I'm running late"),
+            host.as_ref(),
+        )
+        .await
+    });
+    until(|| confirms(&h.s.ui) == 1).await;
+    // The words went in; the Return waits for the countdown.
+    assert_eq!(typed(&h.s.fake).len(), 1);
+    assert!(pressed(&h.s.fake).is_empty());
+    let title = h.s.ui.rec.bars().pop().unwrap().text;
+    assert!(title.starts_with("Sending"), "{title}");
+    h.s.ctx.cancel.cancel();
+    let out = run.await.unwrap();
+    assert_eq!(out.end, DriveEnd::Cancelled);
+    assert!(pressed(&h.s.fake).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn typed_text_with_a_new_line_in_a_chat_counts_down_as_a_send() {
+    let llm = ScriptLlm::new(vec![Box::new(|seen: &str| {
+        let n = n_of(seen, "Message");
+        turn(
+            "Telling Sam",
+            vec![act(json!({"do": "type", "n": n, "text": "running late\n"}))],
+            false,
+        )
+        .to_string()
+    })]);
+    let h = harness(PilotConfig::default(), llm, vec![]);
+    h.s.fake.add_window(chat());
+    let ctx = h.s.ctx.clone();
+    let host = h.host.clone();
+    let run = tokio::spawn(async move {
+        drive(
+            &ctx,
+            &chat().info,
+            &goal("tell Sam I'm running late"),
+            host.as_ref(),
+        )
+        .await
+    });
+    until(|| confirms(&h.s.ui) == 1).await;
+    assert!(typed(&h.s.fake).is_empty());
+    h.s.ctx.cancel.cancel();
+    let out = run.await.unwrap();
+    assert_eq!(out.end, DriveEnd::Cancelled);
+    assert!(typed(&h.s.fake).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_loop_return_in_a_document_is_a_new_line_with_no_countdown() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Body");
+            turn(
+                "Writing",
+                vec![
+                    act(json!({"do": "key", "keys": "return"})),
+                    act(json!({"do": "type", "n": n, "text": "Thanks for lunch.\nSee you soon."})),
+                ],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = harness(PilotConfig::default(), llm, vec![]);
+    h.s.fake.add_window(doc());
+    let out = drive(
+        &h.s.ctx,
+        &doc().info,
+        &goal("add a line thanking Sam for lunch"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    assert_eq!(confirms(&h.s.ui), 0);
+    assert_eq!(pressed(&h.s.fake), vec!["return".to_string()]);
+    assert_eq!(typed(&h.s.fake).len(), 1);
+}

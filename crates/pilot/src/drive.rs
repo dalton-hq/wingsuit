@@ -42,6 +42,7 @@ use crate::agent::AgentCtx;
 use crate::commit::{self, Phase};
 use crate::copy;
 use crate::fallback::{parse_json, system_prompt};
+use crate::risk::RiskCategory;
 use crate::skills::Selector;
 use crate::step::{self, Aim, Intent, StepOutcome};
 use crate::ui::{bar_driving, bar_waiting};
@@ -726,6 +727,49 @@ fn says_close(goal: &Goal) -> bool {
         .any(|w| CLOSE_WORDS.contains(&w.as_str()))
 }
 
+/// Apps where Return in a multi-line text area starts a new line and never sends: documents,
+/// notes and code.
+const DOCUMENT_APPS: [&str; 14] = [
+    "com.apple.TextEdit",
+    "com.apple.iWork.Pages",
+    "com.apple.Notes",
+    "com.apple.Stickies",
+    "com.microsoft.Word",
+    "com.barebones.bbedit",
+    "com.apple.dt.Xcode",
+    "com.microsoft.VSCode",
+    "com.sublimetext.4",
+    "md.obsidian",
+    "net.shinyfrog.bear",
+    "com.ulyssesapp.mac",
+    "pro.writer.mac",
+    "com.apple.ScriptEditor2",
+];
+
+/// Whether `keys` is a Return or Enter with no modifier.
+fn is_bare_return(keys: &str) -> bool {
+    matches!(
+        keys.trim().to_lowercase().as_str(),
+        "return" | "enter" | "↩" | "⏎" | "⌤" | "kp_enter" | "keypad_enter"
+    )
+}
+
+/// Whether a Return the loop chose (a key, or a new line in typed text) may send what is in
+/// `field`: anywhere but a multi-line text area of a document app. In a chat or compose field
+/// Return sends, so it counts down like a Send.
+fn return_may_send(win: &WindowInfo, field: Option<&Element>) -> bool {
+    let multi_line = field.is_some_and(|e| {
+        let role: String = e
+            .role
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>()
+            .to_lowercase();
+        role == "axtextarea" || role == "textarea"
+    });
+    !(multi_line && DOCUMENT_APPS.contains(&win.bundle_id.as_str()))
+}
+
 /// The element candidate `n` stands for.
 fn element(obs: &Observed, n: u32) -> Option<&Element> {
     let c = obs.list.by_n(n)?;
@@ -829,6 +873,8 @@ async fn act_one(
         };
         element(obs, n).ok_or_else(|| Did::failed(format!("{n} is not in the list")))
     };
+    // A Return the loop chose that may send: it counts down like a Send.
+    let mut risk = None;
     let (action, aim, intent) = match act.verb {
         Verb::Wait => {
             tokio::select! {
@@ -914,7 +960,15 @@ async fn act_one(
                 .iter()
                 .find(|c| c.element_idx == el.idx)
                 .map(|c| c.n);
-            let mut i = intent(el.label.clone());
+            // A new line is a Return: in a chat it sends.
+            if text.contains(['\n', '\r']) && return_may_send(win, Some(el)) {
+                risk = Some(RiskCategory::Send);
+            }
+            let mut i = intent(if risk.is_some() {
+                "it".to_string()
+            } else {
+                el.label.clone()
+            });
             i.dictation = Some(text);
             (ActionKind::Type, Aim::Element(Selector::of(el)), i)
         }
@@ -925,7 +979,15 @@ async fn act_one(
             if closes_keys(&keys) && !says_close(goal) {
                 return Did::failed(copy::DRIVE_NO_CLOSE);
             }
-            let mut i = intent(copy::keys_label(&keys));
+            let focused = obs.snap.elements.iter().find(|e| e.focused);
+            if is_bare_return(&keys) && return_may_send(win, focused) {
+                risk = Some(RiskCategory::Send);
+            }
+            let mut i = intent(if risk.is_some() {
+                "it".to_string()
+            } else {
+                copy::keys_label(&keys)
+            });
             i.keys = Some(keys);
             (ActionKind::Shortcut, Aim::Keys, i)
         }
@@ -988,7 +1050,7 @@ async fn act_one(
             (ActionKind::Open, Aim::App(app), i)
         }
     };
-    let acted = step::drive_action(ctx, win, &intent, action, aim).await;
+    let acted = step::drive_action(ctx, win, &intent, action, aim, risk).await;
     if acted.looped {
         return Did::end(
             false,
