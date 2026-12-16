@@ -18,7 +18,7 @@ Scope: what the Rust core needs to spawn `cua-driver`, speak MCP to it over stdi
    - Consequence: roll back typed text by restoring the value you recorded before typing (`set_value`, or select plus delete), not with ⌘Z. Use `hotkey`, not `press_key` with modifiers, for menu chords.
 5. **The default action latency is mostly a 300 ms wait for new windows.** Pass `post_action_wait:"none"` on actions; Wingsuit verifies with its own AX diff anyway. Measured: token click 0.15 s instead of 0.49 s, `press_key` 0.095 s. Launch-time env knobs exist (section 12).
 6. **Action results can contain other apps' window titles.** The post-action window watch attributes any window that opens during the watch to the action, including windows the user opened. Observed: `"Action opened new window(s): <browser> (\"<tab title>\")"`. Never forward `summary`/`content` text to an LLM unfiltered; the blackout rules must apply to it.
-7. **Telemetry is on by default**, as are a background GitHub update check and an install event. Set `CUA_DRIVER_RS_TELEMETRY_ENABLED=0` in the child's environment. The env var does **not** reach a standalone daemon that LaunchServices auto-launched; that is one more reason to use embedded mode.
+7. **Telemetry is on by default**, as are a background GitHub update check and an install event. Set `CUA_DRIVER_RS_TELEMETRY_ENABLED=0` and `CUA_DRIVER_RS_UPDATE_CHECK=0` in the environment of **every** cua-driver process: `serve`, each `mcp` proxy, `mcp --direct` and `stop` (section 7, "Keeping the driver off the network"). Neither env var reaches a standalone daemon that LaunchServices auto-launched; that is one more reason to use embedded mode.
 8. **Releases are very fast.** 0.73.7 shipped on 2026-12-08 and 0.76.3 on 2026-12-15. The officially "published" version (installer default, Homebrew cask, update check) is still **0.73.7**; 0.76.1 to 0.76.3 are small fixes (KWin, `launch_app` from an SDK host, keys to Open/Save sheets). Pin one exact version and keep the fixtures as contract tests (section 1).
 
 ---
@@ -86,7 +86,8 @@ cua-driver needs **Accessibility** and **Screen Recording**, both granted to whi
 
 ```bash
 # 1. daemon (spawn directly from Wingsuit's process tree, never via `open`/NSWorkspace)
-CUA_DRIVER_EMBEDDED=1 CUA_DRIVER_HOST_BUNDLE_ID=<wingsuit bundle id> CUA_DRIVER_RS_TELEMETRY_ENABLED=0 \
+export CUA_DRIVER_RS_TELEMETRY_ENABLED=0 CUA_DRIVER_RS_UPDATE_CHECK=0   # all three steps
+CUA_DRIVER_EMBEDDED=1 CUA_DRIVER_HOST_BUNDLE_ID=<wingsuit bundle id> \
   cua-driver serve --embedded --no-overlay --socket "$HOME/Library/Application Support/Wingsuit/cua.sock"
 # 2. wait until the socket file exists, then one MCP proxy per agent:
 CUA_DRIVER_EMBEDDED=1 cua-driver mcp --embedded --socket "$HOME/Library/Application Support/Wingsuit/cua.sock"
@@ -469,6 +470,23 @@ All calls pass `"session":"<agent>"` (see section 9). On an embedded daemon each
    - Multi-agent on a single-instance app: `creates_new_application_instance:true`, with optional `additional_arguments` (e.g. `["-ApplePersistenceIgnoreState","YES"]`), gives a separate process.
    - **Never** use `open -a`, `osascript … activate`, or `bring_to_front`: they activate the app. `bring_to_front` is only for an approved "borrow the screen".
 9. **Batch known steps.** One `run_steps` call with `observe:{}` replaces N actions plus a re-read. The driver nudges toward this in `hint` after two direct actions in a row. Inside a batch, cursor and window waits are shortened (120 ms / 100 ms).
+
+### Keeping the driver off the network
+
+Local-only mode promises that nothing leaves the Mac, and cua-driver is part of the core's process tree. `crates/hands/src/cua.rs` sets both variables in `EMBEDDED_ENV` (the daemon, the proxies, `stop`) and `DIRECT_ENV`.
+
+| Variable | Turns off | Accepted "off" values |
+|---|---|---|
+| `CUA_DRIVER_RS_TELEMETRY_ENABLED` | product telemetry, including the first-run registration any command (`stop` too) can start | `0`, `false`, `no`, `off` |
+| `CUA_DRIVER_RS_UPDATE_CHECK` | the background "is there a newer release?" lookup that `serve`, `mcp` and `doctor` start | `0`, `false`, `no`, `off` |
+
+Read from the source at tag `cua-driver-rs-v0.76.3` (`cua-driver/src/version_check.rs`, `telemetry.rs`, `main.rs`). The saved setting `update_check_enabled = false` in `~/.cua-driver/config.json` also works, but it is the user's own file, so Wingsuit does not write it.
+
+Checked on 2026-12-16 with a private embedded daemon and one proxy, a throwaway `HOME` (so no cached answer) and telemetry off, for 30 s each:
+
+- Without `CUA_DRIVER_RS_UPDATE_CHECK`, with `HTTPS_PROXY` pointing at a local listener that hangs up: the driver asked to `CONNECT` to `cua.ai`, `api.github.com` and `github.com`.
+- With it, same setup: no request at all.
+- With it and no proxy: `lsof -i` saw no internet socket. `lsof` alone can miss a short connection, so the proxy run is the stronger one.
 
 Frontmost check, from the task: `osascript -e 'tell application "System Events" to get name of first process whose frontmost is true'` was the same before and after every background `launch_app`, `click`, `type_text`, `press_key`, `hotkey`, `invoke_menu`, `set_value`, `scroll` and `run_steps` here. One reading changed: Claude → Notion Calendar around an AXPress on the probe window's close button. The target was a background TextEdit window and the user was switching apps during the run, so I attribute that change to the user.
 

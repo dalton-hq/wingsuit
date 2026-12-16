@@ -2430,6 +2430,7 @@ dependencies = [
  "async-trait",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
  "tokio",
  "wingsuit-proto",

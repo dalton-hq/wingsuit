@@ -34,13 +34,20 @@ use crate::mcp::McpClient;
 pub const PINNED_VERSION: &str = "0.76.3";
 /// Where the installer puts the binary.
 pub const APP_BINARY: &str = "/Applications/CuaDriver.app/Contents/MacOS/cua-driver";
-/// Environment for the embedded daemon and its proxies.
-pub const EMBEDDED_ENV: [(&str, &str); 3] = [
+/// Environment for the embedded daemon, its proxies and `stop`. Telemetry and the GitHub
+/// update check are both on by default, and local-only mode lets nothing leave the Mac
+/// (`cua-driver-mcp.md` §7).
+pub const EMBEDDED_ENV: [(&str, &str); 4] = [
     ("CUA_DRIVER_EMBEDDED", "1"),
     ("CUA_DRIVER_HOST_BUNDLE_ID", "dev.wingsuit.app"),
     ("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0"),
+    ("CUA_DRIVER_RS_UPDATE_CHECK", "0"),
 ];
-const DIRECT_ENV: [(&str, &str); 1] = [("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")];
+/// The same two switches for `mcp --direct`.
+pub const DIRECT_ENV: [(&str, &str); 2] = [
+    ("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0"),
+    ("CUA_DRIVER_RS_UPDATE_CHECK", "0"),
+];
 /// `sun_path` is 104 bytes on macOS, including the NUL.
 const MAX_SOCKET_PATH: usize = 103;
 /// The action argument that picks the delivery route (`cua-driver-mcp.md` §7).
@@ -716,6 +723,7 @@ impl CuaMcpDriver {
             .arg("stop")
             .arg("--socket")
             .arg(&daemon.socket)
+            .envs(EMBEDDED_ENV)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
