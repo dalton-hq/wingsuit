@@ -14,6 +14,7 @@ pub mod drive;
 pub mod events;
 pub mod facts;
 pub mod fallback;
+pub mod files;
 pub mod gate;
 pub mod lease;
 pub mod loopdet;

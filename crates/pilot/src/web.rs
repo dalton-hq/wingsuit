@@ -7,6 +7,7 @@
 //! for is their own browsing, in their own browser: Wingsuit itself sends nothing off this Mac.
 //! Local only covers what Wingsuit sends; a page you ask it to open is your browser's request.
 
+use std::path::Path;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -14,6 +15,7 @@ use tokio::process::Command;
 use tokio::time::timeout;
 use wingsuit_proto::secret;
 
+use crate::files;
 use crate::spans::COMMAND_VERBS;
 
 /// A browser the user can name.
@@ -298,6 +300,11 @@ pub trait Opener: Send + Sync {
     /// Opens `url` in `browser` (`None`: the default one), in the background.
     async fn open(&self, url: &str, browser: Option<Browser>) -> Result<(), String>;
 
+    /// Opens the file at `path` in `app` (`None`: the file's own), in the background (`files`).
+    async fn open_file(&self, _path: &Path, _app: Option<&str>) -> Result<(), String> {
+        Err("this opener opens no files".into())
+    }
+
     /// The user's default browser, when it is one of these.
     async fn default_browser(&self) -> Option<Browser> {
         None
@@ -317,6 +324,11 @@ impl Opener for MacOpener {
         run("/usr/bin/open", &open_args(url, browser))
             .await
             .map(drop)
+    }
+
+    async fn open_file(&self, path: &Path, app: Option<&str>) -> Result<(), String> {
+        let args = files::open_args(path, app).ok_or("not a whole path")?;
+        run("/usr/bin/open", &args).await.map(drop)
     }
 
     async fn default_browser(&self) -> Option<Browser> {

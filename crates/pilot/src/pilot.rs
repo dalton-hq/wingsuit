@@ -58,6 +58,7 @@ use crate::dictation::{keystrokes, parse_edit, try_apply};
 use crate::drive;
 use crate::events::{PilotEvent, TaskTag};
 use crate::facts::MacFacts;
+use crate::files::{self, FilePlan, Files};
 use crate::gate::PauseGate;
 use crate::notice::NoticeUi;
 use crate::plan::{self, Secret, TaskSpec, command_key, shortcut_for};
@@ -202,6 +203,16 @@ impl Pilot {
     /// [`Pilot::spawn`] with `opener`: a request that only opens a web page goes straight to
     /// the browser (`web`). Without one, it is a step like any other.
     pub fn spawn_opening(deps: PilotDeps, opener: Option<Arc<dyn Opener>>) -> PilotHandle {
+        Pilot::spawn_finding(deps, opener, None)
+    }
+
+    /// [`Pilot::spawn_opening`] with `files`: "open that X file" is found in the user's folders
+    /// and opened too (`files`).
+    pub fn spawn_finding(
+        deps: PilotDeps,
+        opener: Option<Arc<dyn Opener>>,
+        files: Option<Arc<dyn Files>>,
+    ) -> PilotHandle {
         let PilotDeps {
             driver,
             router,
@@ -240,6 +251,7 @@ impl Pilot {
             ocr,
             facts,
             opener,
+            files,
             lesson: Mutex::new(None),
             asks: Arc::default(),
             capture: Mutex::default(),
@@ -380,6 +392,8 @@ struct Shared {
     facts: Option<Arc<dyn MacFacts>>,
     /// Opens web pages by rule (`web`); without it there is no such rule.
     opener: Option<Arc<dyn Opener>>,
+    /// The user's folders, for "open that X file" (`files`); it opens through `opener`.
+    files: Option<Arc<dyn Files>>,
     /// The lesson being planned or shown, if any.
     lesson: Mutex<Option<Lesson>>,
     /// The numbered asks open now: a number said or typed answers the most recent one.
@@ -459,6 +473,13 @@ fn end_lesson(shared: &Shared, utterance: u64) {
 }
 
 impl Shared {
+    /// The file rule's plan for these words (`files`), when there is such a rule.
+    async fn file_to_open(&self, text: &str, cfg: &PilotConfig) -> Option<FilePlan> {
+        self.opener.as_ref()?;
+        let found = self.files.as_deref()?;
+        files::plan(text, found, self.driver.as_ref(), &cfg.blackout_list()).await
+    }
+
     /// The LLM router as it is now. A request takes it once, when it starts.
     fn llm(&self) -> Option<Arc<LlmRouter>> {
         self.llm.as_ref().map(|rx| rx.borrow().clone())
@@ -2235,6 +2256,15 @@ impl Probe {
         if self.shared.opener.is_some() && web::parse(&self.text).is_some() {
             return;
         }
+        // So is a file to open (`files`).
+        if self
+            .shared
+            .file_to_open(&self.text, &self.cfg)
+            .await
+            .is_some()
+        {
+            return;
+        }
         let Ok(windows) = list_windows(&self.shared, &self.ctx.cancel).await else {
             return;
         };
@@ -2513,6 +2543,10 @@ impl Turn {
         });
         // Only a web page to open: by rule, before any model and the task loop (`web`).
         if !secret && self.open_web().await {
+            return;
+        }
+        // Only one named file to open: by rule too (`files`).
+        if !secret && self.open_file().await {
             return;
         }
         // A how-to question about the current app is shown, not acted on (teach mode). Only
@@ -4407,20 +4441,7 @@ impl Turn {
         if self.gated && !self.for_me().await {
             return true;
         }
-        lock(&self.shared.fired).remove(&self.utterance);
-        self.ctx.undo.lock().await.begin_task();
-        lock(&self.shared.last_agents).clear();
-        self.ctx.tracer.mark(
-            names::DECIDE_RULE,
-            Some(self.utterance),
-            Some(self.name()),
-            json!({"rule": web::RULE}),
-        );
-        let line = self
-            .shared
-            .push_line(self.name(), &self.text, StepStatus::Active);
-        self.ui
-            .send(CoreMsg::Bar(bar_acting(self.name(), &self.text, 1, 1)));
+        let line = self.begin_open(web::RULE).await;
         let browser = match page.browser {
             Some(browser) => Some(browser),
             None => opener.default_browser().await,
@@ -4459,6 +4480,87 @@ impl Turn {
                 Err(_) => StepOutcome::Failed(copy::web_failed(page.browser)),
             }
         };
+        self.end_open(line, out);
+        true
+    }
+
+    /// A request that only opens one named file (`files`): found in the user's folders and
+    /// opened in the background, with no model. False when the words are anything else, or no
+    /// one file answers to them.
+    async fn open_file(&self) -> bool {
+        let Some(opener) = self.shared.opener.clone() else {
+            return false;
+        };
+        let Some(FilePlan { path, name, app }) =
+            self.shared.file_to_open(&self.text, &self.cfg).await
+        else {
+            return false;
+        };
+        // Overheard words are not a request.
+        if self.gated && !self.for_me().await {
+            return true;
+        }
+        let line = self.begin_open(files::RULE).await;
+        let label = copy::file_label(&name, app.as_deref());
+        let out = if !self.checkpoint().await {
+            StepOutcome::Cancelled
+        } else if self.cfg.dry_run {
+            StepOutcome::WouldDo {
+                action: ActionKind::Open,
+                label,
+                n: 0,
+            }
+        } else {
+            let span = self
+                .ctx
+                .tracer
+                .start(names::DRIVER_ACTION)
+                .utterance(self.utterance)
+                .agent(self.name());
+            let opened = opener.open_file(&path, app.as_deref()).await;
+            span.attr("action", json!("open"))
+                .attr("ok", json!(opened.is_ok()))
+                .end();
+            match opened {
+                Ok(()) => {
+                    // The caret is somewhere else now: an edit no longer means the last words.
+                    *lock(&self.shared.dictated) = None;
+                    StepOutcome::Done {
+                        action: ActionKind::Open,
+                        label,
+                        n: 0,
+                        changed: true,
+                    }
+                }
+                Err(_) => StepOutcome::Failed(copy::file_failed(&name)),
+            }
+        };
+        self.end_open(line, out);
+        true
+    }
+
+    /// What a rule that opens something does before it: the request is the rule's from here,
+    /// traced under `rule`, on a panel line and the bar.
+    async fn begin_open(&self, rule: &str) -> LineRef {
+        lock(&self.shared.fired).remove(&self.utterance);
+        self.ctx.undo.lock().await.begin_task();
+        lock(&self.shared.last_agents).clear();
+        self.ctx.tracer.mark(
+            names::DECIDE_RULE,
+            Some(self.utterance),
+            Some(self.name()),
+            json!({"rule": rule}),
+        );
+        let line = self
+            .shared
+            .push_line(self.name(), &self.text, StepStatus::Active);
+        self.ui
+            .send(CoreMsg::Bar(bar_acting(self.name(), &self.text, 1, 1)));
+        line
+    }
+
+    /// How an opening came out: its line, its outcome and the request's end.
+    fn end_open(&self, line: LineRef, out: StepOutcome) {
         let (status, text) = match &out {
             StepOutcome::Done { action, label, .. }
             | StepOutcome::WouldDo { action, label, .. } => {
@@ -4470,7 +4572,6 @@ impl Turn {
         self.shared
             .push_outcome(self.task.as_deref(), &self.text, &out);
         self.finish(Some(&out));
-        true
     }
 }
 

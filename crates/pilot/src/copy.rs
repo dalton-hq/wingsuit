@@ -442,6 +442,16 @@ pub fn web_label(host: &str, browser: Option<Browser>) -> String {
     )
 }
 
+/// What was opened by the file rule.
+pub fn file_label(name: &str, app: Option<&str>) -> String {
+    format!("{name} in {}", app.unwrap_or("its app"))
+}
+
+/// `open` refused a file.
+pub fn file_failed(name: &str) -> String {
+    format!("Couldn't open {name}.")
+}
+
 /// `open` refused: most often the browser isn't installed.
 pub fn web_failed(browser: Option<Browser>) -> String {
     match browser {
