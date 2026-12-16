@@ -1,0 +1,64 @@
+{
+  "bpm": 128,
+  "bars": 16,
+  "fps": 60,
+  "music": "music.wav",
+  "out": "render/placeholder-launch",
+  "max_speed": 2.0,
+  "vars": {"repo_url": "<repo-url>"},
+  "shots": [
+    {
+      "name": "title",
+      "bars": 1,
+      "card": {
+        "mark": true,
+        "lines": [
+          {"text": "Wingsuit", "style": "title", "at": 0},
+          {"text": "Placeholder footage test", "style": "body", "at": 2}
+        ]
+      }
+    },
+    {
+      "name": "trim",
+      "bars": 2,
+      "src": "footage/take-1.mov",
+      "in": 2.0,
+      "captions": [
+        {"text": "reply to Dana that I'm in and send it, then update the Q4 totals", "label": "You typed", "at": 0}
+      ]
+    },
+    {"name": "speed", "bars": 2, "src": "footage/take-2.mov", "in": 1.0, "out": 6.625, "fit": "speed"},
+    {"name": "ramp", "bars": 2, "src": "footage/take-3.mov", "in": 0.0, "out": 5.5, "fit": "ramp"},
+    {"name": "hold", "bars": 1, "src": "footage/take-1.mov", "in": 10.0, "out": 11.0, "fit": "hold"},
+    {
+      "name": "punch-in",
+      "bars": 2,
+      "src": "footage/take-2.mov",
+      "in": 8.0,
+      "crop": [360, 225, 720, 450],
+      "captions": [
+        {"text": "Which one?", "label": "Wingsuit", "at": 0},
+        {"text": "1", "label": "You typed", "at": 4}
+      ]
+    },
+    {
+      "name": "long",
+      "bars": 4,
+      "src": "footage/take-3.mov",
+      "in": 8.0,
+      "captions": [{"text": "how do I export this as a PDF?", "label": "You typed", "at": 0, "until": 8}]
+    },
+    {
+      "name": "end",
+      "bars": 2,
+      "card": {
+        "mark": true,
+        "lines": [
+          {"text": "Wingsuit", "style": "title", "at": 0},
+          {"text": "The open-source computer-use fleet for your Mac", "style": "body", "at": 2},
+          {"text": "{repo_url}", "style": "url", "at": 4}
+        ]
+      }
+    }
+  ]
+}
