@@ -1,0 +1,37 @@
+#!/usr/bin/env python3
+"""A stand-in `wingsuit` for the shoot tests. It never acts: it prints canned `do --json` lines.
+
+  STUB_LINES   a JSON file: {"request text": [line, ...]}; a request it doesn't know fails
+  STUB_LOG     appends one JSON line per call (its arguments)
+  STUB_DOCTOR  the exit code of `doctor` (default 0)
+"""
+import json
+import os
+import sys
+
+args = sys.argv[1:]
+if os.environ.get("STUB_LOG"):
+    with open(os.environ["STUB_LOG"], "a") as f:
+        f.write(json.dumps(args) + "\n")
+if args[:1] == ["doctor"]:
+    code = int(os.environ.get("STUB_DOCTOR", "0"))
+    print("ok   everything" if code == 0 else "fail the driver isn't running")
+    sys.exit(code)
+if args[:1] != ["do"]:
+    print("stub wingsuit only does do and doctor", file=sys.stderr)
+    sys.exit(2)
+dry = "--dry-run" in args
+text = args[-1]
+canned = json.load(open(os.environ["STUB_LINES"])) if os.environ.get("STUB_LINES") else {}
+if text not in canned:
+    print(json.dumps({"task": text, "outcome": "failed", "reason": "stub: no canned lines"}))
+    sys.exit(1)
+ok = True
+for line in canned[text]:
+    line = dict(line)
+    if dry and line.get("outcome") == "done":
+        line["outcome"] = "would_do"
+        line.pop("changed", None)
+    ok = ok and line.get("outcome") in ("done", "would_do")
+    print(json.dumps(line))
+sys.exit(0 if ok else 1)
