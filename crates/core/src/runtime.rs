@@ -29,7 +29,7 @@ use wingsuit_ears::models::{silero_path, smart_turn_path};
 use wingsuit_ears::voxtral::VoxtralOpts;
 use wingsuit_ears::{EarEvent, Ears, SileroVad, SmartTurn, SttEvent, TurnConfig, TurnModel, Vad};
 use wingsuit_hands::Driver;
-use wingsuit_hands::cua::{CuaMcpDriver, find_binary};
+use wingsuit_hands::cua::CuaMcpDriver;
 use wingsuit_hands::fake::FakeDriver;
 use wingsuit_llm::anthropic::AnthropicClient;
 use wingsuit_llm::credentials::{self, Credential};
@@ -60,7 +60,10 @@ use crate::link::{Inbound, ShellLink};
 use crate::warm::{self, Warmer};
 use crate::{doctor, paths, server};
 
+mod driver_down;
 mod stt;
+
+pub use driver_down::{CUA_DID_NOT_START, CUA_MISSING, CUA_WRONG_VERSION};
 
 /// The bar when Silero or Smart Turn can't be loaded.
 pub const SPEECH_MODELS_MISSING: &str = "Speech models are missing. Run wingsuit models fetch.";
@@ -293,17 +296,17 @@ impl Runtime {
             None => (ShellLink::default(), None, None),
         };
 
-        let (driver, cua): (Arc<dyn Driver>, _) = match opts.driver {
-            DriverChoice::Fake(d) => (d, None),
+        // Without a working driver the core stays up and says why (see `driver_down`).
+        let (driver, cua, driver_down): (Arc<dyn Driver>, _, _) = match opts.driver {
+            DriverChoice::Fake(d) => (d, None, None),
             DriverChoice::Cua => {
-                let binary = find_binary()
-                    .context("cua-driver is not installed. Run ./install.sh to install 0.76.3")?;
-                let d = Arc::new(
-                    CuaMcpDriver::start(binary, home.join(cua_socket(opts.socket.is_some())))
-                        .await
-                        .context("starting the embedded cua-driver daemon")?,
-                );
-                (d.clone() as Arc<dyn Driver>, Some(d))
+                match driver_down::start(home.join(cua_socket(opts.socket.is_some()))).await {
+                    Ok(d) => {
+                        let d = Arc::new(d);
+                        (d.clone() as Arc<dyn Driver>, Some(d), None)
+                    }
+                    Err(why) => (Arc::new(driver_down::NoDriver(why)), None, Some(why)),
+                }
             }
         };
 
@@ -385,6 +388,7 @@ impl Runtime {
             ears,
             ears_missing,
             missing_shown: false,
+            driver_down,
             credentials: opts.credentials,
             cred,
             cred_present,
@@ -865,6 +869,8 @@ struct Core {
     ears_missing: bool,
     /// The missing-models bar was shown for audio already.
     missing_shown: bool,
+    /// Why there is no working driver, when there is none (see `driver_down`).
+    driver_down: Option<&'static str>,
     credentials: CredentialChoice,
     /// Resolved only once the cloud is allowed (see [`CredentialChoice::resolve_if_allowed`]).
     cred: Option<Credential>,
@@ -1060,6 +1066,10 @@ impl Core {
                 }
                 if self.ears_missing {
                     self.link.send(system_bar(SPEECH_MODELS_MISSING));
+                }
+                // Last, so it is the bar left showing: nothing works without the driver.
+                if let Some(why) = self.driver_down {
+                    self.link.send(system_bar(why));
                 }
             }
             Inbound::Disconnected => {
@@ -1369,10 +1379,14 @@ impl Core {
         let link = self.link.clone();
         let creds = self.credentials.clone();
         let mut cfg = self.cfg.clone();
+        let driver_down = self.driver_down.is_some();
         let task = tokio::spawn(async move {
             let _reset = DoctorReset(runs.clone());
             loop {
-                let report = doctor::run_with(&cfg, &creds).await;
+                let mut report = doctor::run_with(&cfg, &creds).await;
+                if driver_down {
+                    driver_down::since_fixed(&mut report.checks);
+                }
                 let checks: Vec<DoctorCheckMsg> = report.checks.iter().map(Into::into).collect();
                 // Who gets this report, and whether another run follows, in one step: an agent
                 // asking from now on starts a run of its own.
