@@ -16,6 +16,8 @@ final class PanelModel: ObservableObject {
     @Published var side: AttachSide = .above
     /// The screen's room: past it the activity scrolls (`PillAttach.maxCardHeight`).
     @Published var maxHeight: CGFloat?
+    /// The header's status: the link and the agents (`LinkWatch.panelStatus`).
+    @Published var status: String?
 }
 
 private struct PanelRoot: View {
@@ -26,7 +28,7 @@ private struct PanelRoot: View {
 
     var body: some View {
         PanelView(panel: model.panel, countdowns: model.countdowns, send: send, jump: jump, openSettings: openSettings,
-                  maxHeight: model.maxHeight)
+                  maxHeight: model.maxHeight, status: model.status)
             .pose(model.pose, side: model.side)
             .padding(PanelMetrics.windowMargin)  // room for the shadow inside the window
             .fixedSize()
@@ -148,8 +150,9 @@ final class PanelWindow: NSPanel, PillAttached {
         if model.maxHeight != height { model.maxHeight = height }
     }
 
-    func update(_ panel: PanelState?, countdowns: [String: Countdown] = [:]) {
+    func update(_ panel: PanelState?, countdowns: [String: Countdown] = [:], status: String? = nil) {
         if model.countdowns != countdowns { model.countdowns = countdowns }
+        if model.status != status { model.status = status }
         guard model.panel != panel else { return }
         model.panel = panel
         if isVisible {

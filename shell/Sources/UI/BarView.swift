@@ -64,6 +64,8 @@ struct BarContent: View {
     var state: BarState
     /// The confirm ring's countdown (`barCountdown`); nil draws it still.
     var countdown: Countdown? = nil
+    /// A waiting bar that is a problem (not a question) draws a warm dot in place of the ring.
+    var tone: PillTone = .normal
     var onButton: (BarButton) -> Void = { _ in }
 
     /// Around a trailing button: centred in the pill's height.
@@ -116,7 +118,7 @@ struct BarContent: View {
                 label(state.text)
                 trailingButton
             case .waiting:
-                Circle().strokeBorder(Theme.secondary, lineWidth: 1.4).frame(width: 8, height: 8)
+                WaitingDot(tone: tone).frame(width: 8, height: 8)
                 let line = BarText.waitingLine(state)
                 HStack(spacing: 6) {
                     label(line.question, weight: .semibold)
@@ -167,6 +169,21 @@ struct BarContent: View {
 }
 
 // MARK: - Pieces
+
+/// The waiting bar's dot: a hollow ring for a question, a filled amber dot with a soft glow for a
+/// problem only the user can fix (the toasts' warning dot).
+struct WaitingDot: View {
+    var tone: PillTone
+
+    var body: some View {
+        switch tone {
+        case .normal:
+            Circle().strokeBorder(Theme.secondary, lineWidth: 1.4)
+        case .problem:
+            Circle().fill(Theme.amber).padding(0.5).shadow(color: Theme.amber.opacity(0.8), radius: 3)
+        }
+    }
+}
 
 /// Five soft bars. While listening they breathe; still otherwise.
 struct Waveform: View {

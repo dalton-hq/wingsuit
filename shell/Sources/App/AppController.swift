@@ -265,6 +265,10 @@ final class AppController: NSObject {
     private var coreUp: Bool?
     /// A connection problem only the user can fix (a core of another version): it stays on the bar.
     private var linkProblem: BarState?
+    /// The link as the user sees it: the panel's status, and the pill when the core is away.
+    private var link = LinkWatch(nowNs: nowNs())
+    /// Renders when the core has been away long enough to say so.
+    private var linkTimer: Timer?
 
     func start() {
         buildStatusItem()
@@ -477,6 +481,7 @@ final class AppController: NSObject {
     private func connectionChanged(_ link: CoreConnection.State) {
         log.info("core link: \(link)")
         launcher.linkChanged(link)
+        self.link.changed(link, nowNs: nowNs())
         let up = link == .connected
         coreUp = up
         if let setup = setupWindow, setup.isOpen { setup.feed(.link(up: up, nowNs: nowNs())) }
@@ -598,11 +603,18 @@ final class AppController: NSObject {
     // MARK: UI
 
     private func render() {
-        pill.show(hotkeyNotice.shown(state.bar), countdown: barCountdown(state), micOpen: mic.isRunning)
-        hotkeyNotice.drew(state.bar, connected: state.connected, nowNs: nowNs())
+        let now = nowNs()
+        // A core that is away says so on an idle pill, after a short grace.
+        let bar = link.shown(state.bar, nowNs: now)
+        let shown = hotkeyNotice.shown(bar)
+        pill.show(shown, countdown: barCountdown(state), micOpen: mic.isRunning,
+                  tone: PillTone.of(shown, failedAgents: PillTone.failedAgents(state.panel)))
+        hotkeyNotice.drew(bar, connected: state.connected, nowNs: now)
         pill.setShown(PillVisibility.shown(setupOpen: setupWindow?.isOpen ?? false))
         overlay.update(state)
-        panel.update(state.panel, countdowns: confirmCountdowns(state))
+        panel.update(state.panel, countdowns: confirmCountdowns(state),
+                     status: link.panelStatus(agents: state.panel?.agents.count ?? 0, nowNs: now))
+        scheduleLinkNotice(nowNs: now)
         let setupOpen = setupWindow?.isOpen ?? false
         toast.update(PillVisibility.cardsShown(setupOpen: setupOpen) ? ToastRules.from(bar: state.bar) : nil)
         layoutAttached(animated: true)
@@ -628,6 +640,16 @@ final class AppController: NSObject {
         let placed = PillAttach.stack(cards.map(\.cardSize), pill: anchor, visible: visible)
         for (card, p) in zip(cards, placed) { card.attach(card: p.frame, side: p.side, animated: animated) }
         overlay?.setPill(pill.isVisible ? placed.reduce(anchor) { $0.union($1.frame) } : nil)
+    }
+
+    /// Renders again when a core that is away has been away long enough to say so.
+    private func scheduleLinkNotice(nowNs now: UInt64) {
+        linkTimer?.invalidate()
+        linkTimer = nil
+        guard let due = link.noticeDueNs(nowNs: now) else { return }
+        linkTimer = mainTimer(after: Double(due - now) / 1e9 + 0.01, repeats: false) { [weak self] in
+            self?.render()
+        }
     }
 
     /// Fades marks when their time is up.

@@ -104,6 +104,8 @@ struct PanelView: View {
     var openSettings: () -> Void = {}
     /// The tallest the panel may be (the screen's room); the activity scrolls past it. nil: no cap.
     var maxHeight: CGFloat? = nil
+    /// The header's status (`LinkWatch.panelStatus`); nil reads only the agents.
+    var status: String? = nil
     /// Activity (the list button) shows or hides what was said and the agents.
     @State var showActivity = true
 
@@ -163,7 +165,7 @@ struct PanelView: View {
         return HStack(spacing: 8) {
             GlideMark().frame(width: 16, height: 16)
             Text("Wingsuit").font(.system(size: 13, weight: .semibold)).tracking(0.1).foregroundStyle(Theme.text)
-            Text(PanelText.status(agents: n)).font(.system(size: 11.5)).foregroundStyle(Theme.secondary)
+            Text(status ?? PanelText.status(agents: n)).font(.system(size: 11.5)).foregroundStyle(Theme.secondary)
                 .padding(.leading, -2)
             Spacer(minLength: 6)
             if n > 0 {

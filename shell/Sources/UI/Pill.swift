@@ -48,6 +48,7 @@ struct PillView: View {
     /// The confirm ring's countdown (`barCountdown`).
     var countdown: Countdown? = nil
     var micOpen = false
+    var tone: PillTone = .normal
     var width: CGFloat? = nil
     var anchor: PillAnchor = .center
     var onDock: (DockButton) -> Void = { _ in }
@@ -63,7 +64,7 @@ struct PillView: View {
                 if state.kind == .idle {
                     DockRow(micOpen: micOpen, onButton: onDock)
                 } else {
-                    BarContent(state: state, countdown: countdown, onButton: onBar)
+                    BarContent(state: state, countdown: countdown, tone: tone, onButton: onBar)
                         .contentShape(Capsule())
                         .onTapGesture { onTap() }
                 }
@@ -85,6 +86,7 @@ final class PillModel: ObservableObject {
     @Published var state = BarState(kind: .idle, text: "")
     @Published var countdown: Countdown?
     @Published var micOpen = false
+    @Published var tone: PillTone = .normal
     @Published var width: CGFloat = DockLayout.size.width
     @Published var anchor: PillAnchor = .center
 }
@@ -96,7 +98,8 @@ private struct PillRoot: View {
     var onTap: () -> Void
 
     var body: some View {
-        PillView(state: model.state, countdown: model.countdown, micOpen: model.micOpen, width: model.width,
+        PillView(state: model.state, countdown: model.countdown, micOpen: model.micOpen, tone: model.tone,
+                 width: model.width,
                  anchor: model.anchor, onDock: onDock, onBar: onBar, onTap: onTap)
             .environment(\.glassShadow, false)  // the window's own shadow: it never takes clicks
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: model.anchor.alignment)
@@ -391,8 +394,9 @@ final class PillWindow: NSPanel {
     // MARK: Showing a state
 
     /// Shows `state`: the pill morphs to its measured width, growing from its anchor.
-    func show(_ state: BarState, countdown: Countdown?, micOpen: Bool) {
+    func show(_ state: BarState, countdown: Countdown?, micOpen: Bool, tone: PillTone = .normal) {
         if model.micOpen != micOpen { model.micOpen = micOpen }
+        if model.tone != tone { model.tone = tone }
         if model.countdown != countdown { model.countdown = countdown }
         guard model.state != state else { return }
         if dragging {  // the pill lives where the user holds it
