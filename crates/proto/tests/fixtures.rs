@@ -6,8 +6,7 @@ use serde::de::DeserializeOwned;
 use wingsuit_proto::frame::{Frame, FrameDecoder, encode};
 use wingsuit_proto::messages::{
     AgentMsg, AgentUpdate, ClientRole, CoreMsg, NoFields, PROTOCOL_VERSION, ShellMsg, SttEngine,
-    TaskState,
-    decode_json, encode_msg,
+    TaskState, decode_json, encode_msg,
 };
 
 fn dir(name: &str) -> PathBuf {

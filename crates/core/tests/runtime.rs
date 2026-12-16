@@ -1092,7 +1092,10 @@ async fn doctor_request_gets_report() {
     let mut shell = connect(&env).await;
     shell.recv_until(is_settings, T).await.unwrap();
 
-    shell.send(ShellMsg::DoctorRequest(NoFields {})).await.unwrap();
+    shell
+        .send(ShellMsg::DoctorRequest(NoFields {}))
+        .await
+        .unwrap();
     let Some(CoreMsg::Doctor { checks }) = shell.recv_until(is_doctor, DOCTOR_T).await else {
         panic!("no doctor.report: {:?}", shell.received());
     };
@@ -1164,7 +1167,10 @@ async fn doctor_requests_coalesce_off_the_core_loop() {
     shell.recv_until(is_settings, T).await.unwrap();
 
     for _ in 0..3 {
-        shell.send(ShellMsg::DoctorRequest(NoFields {})).await.unwrap();
+        shell
+            .send(ShellMsg::DoctorRequest(NoFields {}))
+            .await
+            .unwrap();
     }
     shell
         .send(ShellMsg::SettingsSet {

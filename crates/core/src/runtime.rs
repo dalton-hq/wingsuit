@@ -914,7 +914,10 @@ struct DoctorRuns {
 enum DoctorAsker {
     Shell,
     /// An agent client (`wingsuit doctor` reading the app's own grants), by its `request`.
-    Agent { client: u64, request: String },
+    Agent {
+        client: u64,
+        request: String,
+    },
 }
 
 impl DoctorRuns {
