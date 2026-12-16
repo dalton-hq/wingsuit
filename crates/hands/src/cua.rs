@@ -295,7 +295,15 @@ struct RawWindow {
     z: Option<i64>,
 }
 
+/// The windows front to back: by `z_index`, highest first (the array order is not z-order,
+/// `cua-driver-mcp.md` §3); an unknown `z_index` last, equal ones in array order.
 fn raw_windows(windows: &Value) -> Result<Vec<RawWindow>, DriverError> {
+    let mut list = raw_windows_unordered(windows)?;
+    list.sort_by_key(|w| std::cmp::Reverse(w.z.unwrap_or(i64::MIN)));
+    Ok(list)
+}
+
+fn raw_windows_unordered(windows: &Value) -> Result<Vec<RawWindow>, DriverError> {
     let Some(list) = windows.as_array() else {
         return Ok(Vec::new());
     };

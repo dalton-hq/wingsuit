@@ -59,6 +59,7 @@ pub struct ActionOutcome {
 /// (element tokens, connections) apart.
 #[async_trait]
 pub trait Driver: Send + Sync {
+    /// Every window, front to back (z-order).
     async fn list_windows(&self) -> Result<Vec<WindowInfo>, DriverError>;
 
     /// Running and installed app names.
