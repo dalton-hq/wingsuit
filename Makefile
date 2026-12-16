@@ -81,7 +81,7 @@ run-app:
 	$(MAKE) -C shell run-app
 
 # Build from source and install Wingsuit.app, cua-driver and the speech models. `./install.sh --dry-run`
-# prints every step and changes nothing. Options: --with-kev, --with-laya, --pull-models.
+# prints every step and changes nothing. Options: --no-kev, --with-kev, --with-laya, --pull-models.
 .PHONY: install dashboard
 install:
 	./install.sh
