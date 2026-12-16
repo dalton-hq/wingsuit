@@ -227,5 +227,21 @@ class LoadTest(unittest.TestCase):
             edl.load(tmp / "bad.json")
 
 
+class LaunchEditListTest(unittest.TestCase):
+    """docs/launch/edit-list.json, the real cut: it must stay valid while it is edited."""
+
+    def test_the_launch_edit_list_fills_16_bars_and_ends_on_the_card(self):
+        path = Path(__file__).resolve().parents[3] / "docs" / "launch" / "edit-list.json"
+        p = edl.load(path)
+        self.assertAlmostEqual(p.length, 30.0)
+        self.assertEqual(len(p.shots), 9)
+        self.assertEqual(p.shots[-1].kind, "card")
+        self.assertAlmostEqual(p.shots[-1].start, 28.125)  # the music's last hit
+        self.assertEqual(p.music, path.parent / "media" / "music.wav")
+        self.assertIn("<repo-url>", p.shots[-1].card["lines"][-1]["text"])
+        for c in p.captions:
+            self.assertLessEqual(len(c.text), 80, c.text)  # readable at phone width
+
+
 if __name__ == "__main__":
     unittest.main()
