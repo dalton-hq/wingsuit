@@ -2382,6 +2382,9 @@ impl Turn {
         let had_ask = pending.is_some();
         if let Some(ask) = pending.filter(|_| answers) {
             if self.gated && !self.for_me().await {
+                // Not for the pilot: the question stays up, still waiting for its answer.
+                self.ui
+                    .send(CoreMsg::Bar(bar_waiting(self.name(), &ask.question)));
                 return;
             }
             *lock(&self.shared.drive_ask) = None;

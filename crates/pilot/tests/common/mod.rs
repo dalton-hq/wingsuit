@@ -214,7 +214,7 @@ fn respond(rules: &[Rule], req: &SystemOneRequest) -> Result<SystemOneResponse, 
     respond_tuned(rules, Tune::default(), req)
 }
 
-fn respond_tuned(
+pub fn respond_tuned(
     rules: &[Rule],
     tune: Tune,
     req: &SystemOneRequest,

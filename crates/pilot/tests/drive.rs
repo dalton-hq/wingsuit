@@ -1021,6 +1021,15 @@ fn pilot_with(
     menus: Vec<MenuCommand>,
     decider: wingsuit_decide::FakeDecider,
 ) -> (P, Arc<Menus>) {
+    pilot_cfg(llm, menus, decider, PilotConfig::default())
+}
+
+fn pilot_cfg(
+    llm: Arc<ScriptLlm>,
+    menus: Vec<MenuCommand>,
+    decider: wingsuit_decide::FakeDecider,
+    cfg: PilotConfig,
+) -> (P, Arc<Menus>) {
     let fake = mail_driver();
     fake.add_window(notes());
     // Notes is the focused window; Mail is behind it.
@@ -1041,14 +1050,7 @@ fn pilot_with(
     );
     let (_tx, rx) = tokio::sync::watch::channel(router);
     std::mem::forget(_tx);
-    let p = llm_pilot_harness_with(
-        fake,
-        menus.clone(),
-        decider,
-        PilotConfig::default(),
-        rx,
-        None,
-    );
+    let p = llm_pilot_harness_with(fake, menus.clone(), decider, cfg, rx, None);
     (p, menus)
 }
 
@@ -1182,6 +1184,14 @@ async fn the_users_reply_to_a_loop_question_goes_on_with_the_same_goal() {
     type_in(&p, "groceries").await;
     idle(&p).await;
     assert_eq!(llm.requests().len(), 2);
+    // The closure's asserts run in the pilot's task: checked here too, where they fail the test.
+    let seen = llm.seen(1);
+    assert!(seen.contains("add eggs to my list"), "{seen}");
+    assert!(
+        seen.contains("You asked: Which list, groceries or chores?"),
+        "{seen}"
+    );
+    assert!(seen.contains("They answered: groceries"), "{seen}");
     // "groceries" was never typed as dictation.
     assert!(typed(&p.fake).is_empty());
 }
@@ -1892,4 +1902,49 @@ async fn the_prompt_describes_windows_the_way_the_observation_sends_them() {
         DRIVE_PROMPT.contains("- windows: the apps of the other windows on screen, by name."),
         "{DRIVE_PROMPT}"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn words_not_for_the_pilot_leave_a_loop_question_waiting() {
+    let llm = ScriptLlm::new(vec![asks_which_list(), says(turn("Done", vec![], true))]);
+    // Always mode: only the overheard line is not for the pilot.
+    let decider = wingsuit_decide::FakeDecider::new(|req| {
+        let for_me = if req.state.contains("overheard") {
+            0.05
+        } else {
+            0.9
+        };
+        respond_tuned(
+            &[],
+            Tune {
+                for_me,
+                ..Tune::default()
+            },
+            req,
+        )
+    });
+    let cfg = PilotConfig {
+        listen_mode: wingsuit_pilot::config::ListenMode::Always,
+        ..PilotConfig::default()
+    };
+    let (p, _) = pilot_cfg(llm.clone(), vec![], decider, cfg);
+    say(&p, 1, "yo add eggs to my list").await;
+    idle(&p).await;
+    assert_eq!(llm.requests().len(), 1);
+    say(&p, 2, "overheard some chatter nearby").await;
+    idle(&p).await;
+    // The question is still up, and the next words answer it.
+    assert_eq!(
+        p.ui.rec.bars().pop().unwrap().text,
+        "Which list, groceries or chores?"
+    );
+    say(&p, 3, "groceries").await;
+    idle(&p).await;
+    assert_eq!(llm.requests().len(), 2);
+    assert!(
+        llm.seen(1).contains("They answered: groceries"),
+        "{}",
+        llm.seen(1)
+    );
+    assert!(typed(&p.fake).is_empty());
 }
