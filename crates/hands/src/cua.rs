@@ -24,6 +24,7 @@ use serde_json::{Map, Value, json};
 use tokio::process::{Child, Command};
 use wingsuit_proto::clock::now_ns;
 use wingsuit_proto::screen::{Element, Rect, WindowInfo, WindowRef, WindowSnapshot};
+use wingsuit_proto::secret::names_secret;
 
 use crate::driver::{ActionOutcome, Driver, Effect, ElementRef};
 use crate::error::DriverError;
@@ -349,6 +350,50 @@ fn is_password(e: &Value) -> bool {
         || e.get("subrole").and_then(Value::as_str) == Some("AXSecureTextField")
 }
 
+/// Rows that take typed text.
+const TEXT_ROLES: [&str; 3] = ["AXTextField", "AXTextArea", "AXComboBox"];
+/// Every name a row may carry: the label, title, description, placeholder, help and
+/// identifier.
+const NAME_KEYS: [&str; 8] = [
+    "label",
+    "title",
+    "description",
+    "placeholder",
+    "placeholder_value",
+    "help",
+    "automation_id",
+    "identifier",
+];
+
+/// A name as words: an identifier's `-`, `_`, `.` and camelCase split ("card-cvv", "otpInput").
+fn spaced(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 4);
+    let mut lower = false;
+    for c in name.chars() {
+        if matches!(c, '-' | '_' | '.') {
+            out.push(' ');
+        } else {
+            if lower && c.is_uppercase() {
+                out.push(' ');
+            }
+            out.push(c);
+        }
+        lower = c.is_lowercase();
+    }
+    out
+}
+
+/// A text row any of whose names names a secret (`wingsuit_proto::secret`): a plain CVC, PIN or
+/// one-time-code box. It is treated as a password field, so its value never leaves it.
+fn named_secret(e: &Value) -> bool {
+    let role = e.get("role").and_then(Value::as_str).unwrap_or("");
+    TEXT_ROLES.contains(&role)
+        && NAME_KEYS
+            .iter()
+            .filter_map(|k| e.get(*k).and_then(Value::as_str))
+            .any(|name| names_secret(&spaced(name)))
+}
+
 /// `get_window_state`'s `structuredContent` (elements format) as a snapshot.
 /// `idx` is the document order. Observations (rows without a token) are not
 /// elements and are left out. Unknown fields are ignored.
@@ -401,7 +446,7 @@ pub fn parse_window_state(structured: &Value) -> Result<WindowSnapshot, DriverEr
             enabled: e.get("enabled").and_then(Value::as_bool).unwrap_or(true),
             focused: e.get("focused").and_then(Value::as_bool).unwrap_or(false),
             path: path_of(e),
-            secure: is_password(e),
+            secure: is_password(e) || named_secret(e),
         })
         .collect();
 

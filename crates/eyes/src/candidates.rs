@@ -5,12 +5,16 @@ use std::collections::BTreeMap;
 
 use strsim::jaro_winkler;
 use wingsuit_proto::screen::{ActionKind, Element, Rect, WindowRef, WindowSnapshot};
+use wingsuit_proto::secret::names_secret;
 
 use crate::roles::{ACTIONABLE_ROLES, short_role};
 use crate::text::words;
 
 const MAX_LABEL_CHARS: usize = 60;
 const MAX_VALUE_CHARS: usize = 40;
+
+/// What a hidden value or label reads as in every line a model or a log sees.
+pub const HIDDEN: &str = "(hidden)";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Candidate {
@@ -134,11 +138,24 @@ fn eligible(el: &Element, hint: Option<ActionKind>) -> bool {
             && el.frame.area() > 0.0)
 }
 
+/// [`build_hiding`] with no secret typed earlier in the run.
 pub fn build(
     snap: &WindowSnapshot,
     transcript: &str,
     hint: Option<ActionKind>,
     max: usize,
+) -> CandidateList {
+    build_hiding(snap, transcript, hint, max, &[])
+}
+
+/// The ranked, numbered list. Its lines never show a value or label that holds one of `typed`,
+/// the secrets the pilot typed earlier in this run ([`line_hiding`]).
+pub fn build_hiding(
+    snap: &WindowSnapshot,
+    transcript: &str,
+    hint: Option<ActionKind>,
+    max: usize,
+    typed: &[String],
 ) -> CandidateList {
     let said = words(transcript);
     let mut scored: Vec<(&Element, f32, f32)> = snap
@@ -166,7 +183,7 @@ pub fn build(
                 n,
                 element_idx: e.idx,
                 score: s,
-                line: line(n, e),
+                line: line_hiding(n, e, typed),
             }
         })
         .collect();
@@ -188,20 +205,53 @@ fn clip(s: &str, max: usize) -> String {
     }
 }
 
-/// `{n}. {role} "{label}"`, then ` = "{value}"` and ` · focused` when they apply. A secure
-/// (password) field never shows its value: the line goes to the picker and to models.
+/// [`line_hiding`] with no secret typed earlier in the run.
 pub fn line(n: u32, el: &Element) -> String {
-    let mut s = format!(
-        "{n}. {} \"{}\"",
-        short_role(&el.role),
+    line_hiding(n, el, &[])
+}
+
+/// Whether `text` holds one of `typed`, the secrets typed earlier in the run.
+fn holds(text: &str, typed: &[String]) -> bool {
+    typed
+        .iter()
+        .any(|t| !t.is_empty() && text.contains(t.as_str()))
+}
+
+/// `text` with every one of `typed`, the secrets typed earlier in the run, masked as
+/// [`HIDDEN`]: for free text built from a snapshot (the focused field's name, a field's value).
+pub fn hide(text: &str, typed: &[String]) -> String {
+    let mut out = text.to_string();
+    for t in typed.iter().filter(|t| !t.is_empty()) {
+        out = out.replace(t.as_str(), HIDDEN);
+    }
+    out
+}
+
+/// `{n}. {role} "{label}"`, then ` = "{value}"` and ` · focused` when they apply. The line goes
+/// to the picker, to models and to the training log, so:
+/// - a secure (password) field never shows its value;
+/// - a field whose name names a secret ([`names_secret`]: a plain CVC or PIN box) shows its
+///   value as [`HIDDEN`];
+/// - a value or label that holds one of `typed`, the secrets the pilot typed earlier in this
+///   run, shows as [`HIDDEN`].
+pub fn line_hiding(n: u32, el: &Element, typed: &[String]) -> String {
+    let label = if holds(&el.label, typed) {
+        HIDDEN.to_string()
+    } else {
         clip(&el.label, MAX_LABEL_CHARS)
-    );
+    };
+    let mut s = format!("{n}. {} \"{label}\"", short_role(&el.role));
     if let Some(v) = el
         .value
         .as_deref()
         .filter(|v| !el.secure && !v.trim().is_empty())
     {
-        s.push_str(&format!(" = \"{}\"", clip(v, MAX_VALUE_CHARS)));
+        let v = if names_secret(&el.label) || holds(v, typed) {
+            HIDDEN.to_string()
+        } else {
+            clip(v, MAX_VALUE_CHARS)
+        };
+        s.push_str(&format!(" = \"{v}\""));
     }
     if el.focused {
         s.push_str(" · focused");

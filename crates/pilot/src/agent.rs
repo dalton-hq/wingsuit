@@ -172,6 +172,10 @@ pub struct AgentCtx {
     /// The asks open now: this agent's own while it asks. Shared with the controller, which
     /// routes a spoken or typed number to the most recent one.
     pub asks: Arc<Asks>,
+    /// The secrets this context typed (a value taken out of a command, or words typed into a
+    /// password field), so no later line, screen text or log shows them. In memory only, for
+    /// this context's run: never persisted, logged or traced.
+    typed: std::sync::Mutex<Vec<String>>,
 }
 
 impl AgentCtx {
@@ -211,7 +215,22 @@ impl AgentCtx {
             countdown: Arc::default(),
             shell: None,
             asks: Arc::default(),
+            typed: std::sync::Mutex::default(),
         };
         (ctx, tx)
+    }
+
+    /// Remembers `words` as a secret typed in this run ([`AgentCtx::typed_secrets`]).
+    pub fn typed_secret(&self, words: &str) {
+        let mut typed = self.typed.lock().unwrap_or_else(|e| e.into_inner());
+        if !words.is_empty() && !typed.iter().any(|t| t == words) {
+            typed.push(words.to_string());
+        }
+    }
+
+    /// The secrets typed in this run: no line, screen text or log built from a snapshot after
+    /// them shows them (`wingsuit_eyes::candidates::line_hiding`).
+    pub fn typed_secrets(&self) -> Vec<String> {
+        self.typed.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }

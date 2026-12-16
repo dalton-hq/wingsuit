@@ -4,6 +4,7 @@ pub mod clock;
 pub mod frame;
 pub mod messages;
 pub mod screen;
+pub mod secret;
 
 use thiserror::Error;
 
