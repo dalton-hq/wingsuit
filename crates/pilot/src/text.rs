@@ -98,7 +98,7 @@ pub(crate) fn unfilled(text: &str) -> String {
             .iter()
             .map(|f| f.split(' ').count())
             .zip(TRAILING_FILLERS)
-            .find(|(n, f)| to >= from + n + 1 && fits(to - n, f))
+            .find(|(n, f)| to > from + n && fits(to - n, f))
         {
             Some((n, _)) => to -= n,
             None => break,

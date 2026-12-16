@@ -93,6 +93,7 @@ use crate::plan;
 use crate::risk::{self, RiskCategory};
 use crate::rollback::{UndoEntry, UndoKind};
 use crate::skills::{Selector, SkillStep, fingerprint};
+use crate::sysprompt;
 use crate::ui::{bar_acting, bar_confirm, bar_idle, bar_thinking, bar_waiting};
 use crate::verify;
 use crate::vision;
@@ -598,11 +599,16 @@ async fn attempt(
         return StepOutcome::Cancelled;
     }
 
-    // 2. Blackout: no driver call of any kind for this window.
+    // 2. Blackout: no driver call of any kind for this window. A macOS prompt is the user's to
+    // answer: no driver call either.
     if !ctx.cfg.blackout_list().allows(&win.bundle_id) {
         let text = copy::blackout(&win.app_name);
         show_waiting(ctx, &text);
         return StepOutcome::Blocked(text);
+    }
+    if sysprompt::is_prompt(win) {
+        show_waiting(ctx, copy::MACOS_PROMPT);
+        return StepOutcome::Blocked(copy::MACOS_PROMPT.to_string());
     }
 
     // 3. Snapshot and list (or the app list, for "open X"; a skill step is always in the
@@ -616,6 +622,11 @@ async fn attempt(
         Ok(seen) => seen,
         Err(e) => return StepOutcome::Failed(e.to_string()),
     };
+    // A window that asks to Allow access is a macOS prompt too, whatever app shows it.
+    if seen.snapshot().is_some_and(sysprompt::asks_to_allow) {
+        show_waiting(ctx, copy::MACOS_PROMPT);
+        return StepOutcome::Blocked(copy::MACOS_PROMPT.to_string());
+    }
     landed.fingerprint = seen.snapshot().map(fingerprint);
     let fresh = skill.is_none() && forced.is_none();
     // A menu command the words name by its title is pressed with no model call, and no look
@@ -1867,6 +1878,26 @@ pub(crate) fn app_named_in(apps: &[String], said: &str) -> Option<String> {
     let mut named = apps.iter().filter(|a| names_it(a));
     let first = named.next()?;
     named.all(|a| a == first).then(|| first.clone())
+}
+
+/// Whether `said` names `app` as whole words anywhere: its name, short name or alias, the
+/// possessive too. No everyday-word rule: for checking that the user asked for an app.
+pub(crate) fn mentions_app(app: &str, said: &str) -> bool {
+    let said: Vec<String> = crate::text::words(&said.replace('’', "'"))
+        .split(' ')
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            w.strip_suffix("'s")
+                .or_else(|| w.strip_suffix('\''))
+                .unwrap_or(w)
+                .to_string()
+        })
+        .collect();
+    app_names(app).iter().any(|name| {
+        let n: Vec<&str> = name.split(' ').collect();
+        said.windows(n.len())
+            .any(|w| w.iter().zip(&n).all(|(a, b)| a == b))
+    })
 }
 
 /// How well `bare` names `app`: `(exact, score)`. Exact is one of its names; a name that starts

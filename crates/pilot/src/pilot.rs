@@ -4456,9 +4456,10 @@ async fn quick(
     windows: &[WindowInfo],
 ) -> Result<QuickAnswers, Option<DecideError>> {
     let blackout = cfg.blackout_list();
+    // A macOS prompt is never listed to a model, not even by its title.
     let allowed: Vec<&WindowInfo> = windows
         .iter()
-        .filter(|w| w.on_screen && blackout.allows(&w.bundle_id))
+        .filter(|w| w.on_screen && blackout.allows(&w.bundle_id) && !sysprompt::is_prompt(w))
         .collect();
     let mut titles: Vec<String> = Vec::new();
     for w in &allowed {

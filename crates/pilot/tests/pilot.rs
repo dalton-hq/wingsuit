@@ -2702,3 +2702,37 @@ async fn a_second_no_shell_event_cancels_nothing() {
         "{outcomes:?}"
     );
 }
+
+/// QA 2026-12-16: the screen-capture alert focused in front. Its title never reaches the
+/// quick gate, and the words still land in the frontmost usable window, never "Which window?".
+#[tokio::test(start_paused = true)]
+async fn a_focused_macos_alert_is_passed_over_and_never_listed() {
+    let mut alert = vault(true);
+    alert.info.win = WindowRef {
+        pid: 90,
+        window_id: 900,
+    };
+    alert.info.app_name = "UserNotificationCenter".into();
+    alert.info.bundle_id = "com.apple.UserNotificationCenter".into();
+    alert.info.title = "Screen capture alert".into();
+    alert.elements = vec![el("a1", 0, "AXButton", "Allow", r(10.0, 10.0))];
+    let mut m = mail();
+    m.info.focused = false;
+    let h = harness_full(brain(), always(), Duration::ZERO, vec![alert, m]);
+    say(&h, 1, "click reply").await;
+    idle(&h).await;
+    assert_eq!(clicks(&h), vec!["Reply"]);
+    for r in h.decider.requests() {
+        if let Some(Question::Choice { criteria, .. }) = r.questions.get("window") {
+            assert!(criteria.get("Screen capture alert").is_none());
+        }
+        assert!(!r.state.contains("UserNotificationCenter"), "{}", r.state);
+    }
+    assert!(
+        !h.driver
+            .calls()
+            .iter()
+            .any(|c| matches!(c, DriverCall::Snapshot { win, .. } if win.window_id == 900)),
+        "the alert is never looked at"
+    );
+}
