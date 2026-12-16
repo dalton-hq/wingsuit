@@ -1,10 +1,11 @@
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use url::Url;
-use wingsuit_llm::anthropic::AnthropicClient;
+use wingsuit_llm::anthropic::{AnthropicClient, CredentialSource};
 use wingsuit_llm::credentials::{Credential, resolve_with};
 use wingsuit_llm::http::Timeouts;
 use wingsuit_llm::{
@@ -595,6 +596,227 @@ async fn dropped_receiver_stops_the_stream() {
     drop(rx);
     let err = client(&server).stream(HAIKU, &req(), tx).await.unwrap_err();
     assert!(matches!(err, LlmError::Http(_)), "{err:?}");
+}
+
+// ---- an expired bearer token -------------------------------------------------------------
+
+/// Answers `Bearer <token>` with a 401 `authentication_error`, after `delay`.
+async fn mount_expired(server: &MockServer, token: &str, delay: Duration) {
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            format!("Bearer {token}").as_str(),
+        ))
+        .respond_with(expired().set_delay(delay))
+        .mount(server)
+        .await;
+}
+
+fn expired() -> ResponseTemplate {
+    ResponseTemplate::new(401).set_body_json(serde_json::json!({
+        "type": "error",
+        "error": {"type": "authentication_error", "message": "OAuth token has expired"}
+    }))
+}
+
+/// A source that answers `fresh` and counts how often it is asked.
+fn source(fresh: Option<&'static str>) -> (CredentialSource, Arc<AtomicUsize>) {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let n = asked.clone();
+    let source: CredentialSource = Arc::new(move || {
+        n.fetch_add(1, Ordering::SeqCst);
+        fresh.map(|t| Credential::Bearer(t.into()))
+    });
+    (source, asked)
+}
+
+fn refreshing(server: &MockServer, cred: Credential, source: CredentialSource) -> AnthropicClient {
+    AnthropicClient::new(Url::parse(&server.uri()).unwrap(), cred, true).with_refresh(source)
+}
+
+fn old() -> Credential {
+    Credential::Bearer("old".into())
+}
+
+async fn sent_tokens(server: &MockServer) -> Vec<String> {
+    let requests = server.received_requests().await.unwrap();
+    requests
+        .iter()
+        .map(|r| header(r, "authorization").unwrap_or("none").to_string())
+        .collect()
+}
+
+fn assert_expired(err: LlmError) {
+    assert!(
+        matches!(&err, LlmError::Status(401, m) if m.starts_with("authentication_error")),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_401_on_a_bearer_token_is_retried_once_with_a_fresh_one() {
+    let server = MockServer::start().await;
+    mount_expired(&server, "old", Duration::ZERO).await;
+    mount_json(&server, json_fixture("msg-haiku-composed-text.json")).await;
+    let (source, asked) = source(Some("new"));
+    let c = refreshing(&server, old(), source);
+
+    c.complete(HAIKU, &req()).await.unwrap();
+    assert_eq!(sent_tokens(&server).await, ["Bearer old", "Bearer new"]);
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests[0].body, requests[1].body, "the same request");
+
+    // The fresh token is kept for the next call.
+    c.complete(HAIKU, &req()).await.unwrap();
+    assert_eq!(sent_tokens(&server).await[2..], ["Bearer new"]);
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_second_401_is_the_error_and_nothing_loops() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(expired())
+        .mount(&server)
+        .await;
+    let (source, asked) = source(Some("new"));
+    let c = refreshing(&server, old(), source);
+
+    assert_expired(c.complete(HAIKU, &req()).await.unwrap_err());
+    assert_eq!(sent_tokens(&server).await, ["Bearer old", "Bearer new"]);
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_401_on_an_api_key_is_never_retried() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(expired())
+        .mount(&server)
+        .await;
+    let (source, asked) = source(Some("new"));
+    let c = refreshing(&server, Credential::ApiKey("wrong".into()), source);
+
+    assert_expired(c.complete(HAIKU, &req()).await.unwrap_err());
+    let (tx, _rx) = mpsc::channel(4);
+    assert_expired(c.stream(HAIKU, &req(), tx).await.unwrap_err());
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn with_no_fresh_token_the_401_stands() {
+    let server = MockServer::start().await;
+    mount_expired(&server, "old", Duration::ZERO).await;
+    let (source, asked) = source(None);
+    let c = refreshing(&server, old(), source);
+
+    assert_expired(c.complete(HAIKU, &req()).await.unwrap_err());
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn only_a_401_asks_for_a_fresh_token() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&server)
+        .await;
+    let (source, asked) = source(Some("new"));
+    let c = refreshing(&server, old(), source);
+
+    let err = c.complete(HAIKU, &req()).await.unwrap_err();
+    assert!(matches!(err, LlmError::Status(403, _)), "{err:?}");
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_streaming_401_is_retried_the_same_way() {
+    let server = MockServer::start().await;
+    mount_expired(&server, "old", Duration::ZERO).await;
+    mount_sse(&server, "sse-haiku-composed-text.sse").await;
+    let (source, asked) = source(Some("new"));
+    let c = refreshing(&server, old(), source);
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let resp = c.stream(HAIKU, &req(), tx).await.unwrap();
+    let mut deltas = String::new();
+    while let Some(LlmEvent::TextDelta(d)) = rx.recv().await {
+        deltas.push_str(&d);
+    }
+    assert!(!resp.text.is_empty());
+    assert_eq!(deltas, resp.text, "each delta once");
+    assert_eq!(sent_tokens(&server).await, ["Bearer old", "Bearer new"]);
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_stream_that_started_is_never_retried() {
+    let server = MockServer::start().await;
+    // A 200 whose stream then carries the 401's error type.
+    let body = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"expired\"}}\n\n";
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+        .mount(&server)
+        .await;
+    let (source, asked) = source(Some("new"));
+    let c = refreshing(&server, old(), source);
+
+    let (tx, _rx) = mpsc::channel(4);
+    assert_expired(c.stream(HAIKU, &req(), tx).await.unwrap_err());
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn requests_that_expire_together_look_up_once() {
+    let server = MockServer::start().await;
+    // Slow 401s, so both requests are out with the old token before either hears back.
+    mount_expired(&server, "old", Duration::from_millis(200)).await;
+    mount_json(&server, json_fixture("msg-haiku-composed-text.json")).await;
+    let (source, asked) = source(Some("new"));
+    let c = refreshing(&server, old(), source);
+
+    let r = req();
+    let (a, b) = tokio::join!(c.complete(HAIKU, &r), c.complete(HAIKU, &r));
+    a.unwrap();
+    b.unwrap();
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    assert_eq!(server.received_requests().await.unwrap().len(), 4);
+}
+
+/// `ant` can block for 10 s, so the source never runs on an async worker.
+#[tokio::test]
+async fn the_source_runs_off_the_async_thread() {
+    let server = MockServer::start().await;
+    mount_expired(&server, "old", Duration::ZERO).await;
+    mount_json(&server, json_fixture("msg-haiku-composed-text.json")).await;
+    // `tokio::test` runs this task on the test's own thread.
+    let here = std::thread::current().id();
+    let c = refreshing(
+        &server,
+        old(),
+        Arc::new(move || {
+            assert_ne!(std::thread::current().id(), here);
+            Some(Credential::Bearer("new".into()))
+        }),
+    );
+    c.complete(HAIKU, &req()).await.unwrap();
+}
+
+/// Local-only mode refuses before any I/O, `ant` included.
+#[tokio::test]
+async fn a_blocked_request_never_asks_for_a_token() {
+    let (source, asked) = source(Some("new"));
+    let base = Url::parse("http://0.0.0.0:1").unwrap();
+    let c = AnthropicClient::new(base, old(), true).with_refresh(source);
+    let err = c.complete(HAIKU, &req()).await.unwrap_err();
+    assert!(matches!(err, LlmError::Blocked(_)), "{err:?}");
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
 }
 
 // ---- credentials -------------------------------------------------------------------------
