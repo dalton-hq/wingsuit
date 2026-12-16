@@ -50,6 +50,9 @@ SETTLE_S = 150.0  # wingsuit do gives up after 120 s on its own
 QUIET_OUTCOMES = ("done", "would_do")
 
 
+STAMP_KINDS = ("say", "you", "keys", "cue")
+
+
 class TakesError(ValueError):
     """takes.toml (or its edit list) is wrong; the message says where."""
 
@@ -67,6 +70,7 @@ class Window:
 @dataclass
 class Step:
     say: str | None = None
+    you_type: str | None = None
     keys: list[str] | None = None
     frontmost: str | None = None
     background: bool = False
@@ -84,6 +88,8 @@ class Step:
     def kind(self) -> str:
         if self.say is not None:
             return "say"
+        if self.you_type is not None:
+            return "you"
         if self.keys is not None:
             return "keys"
         if self.cue is not None:
@@ -143,8 +149,10 @@ def load_takes(path: Path = HERE / "takes.toml", repo: Path = REPO) -> Takes:
             if unknown:
                 raise TakesError(f"take {tid} step {i}: unknown keys {sorted(unknown)}")
             step = Step(**s)
-            if step.say is not None and step.keys is not None:
-                raise TakesError(f"take {tid} step {i}: a step says or presses keys, not both")
+            if sum(x is not None for x in (step.say, step.keys, step.you_type)) > 1:
+                raise TakesError(f"take {tid} step {i}: a step has one of say, you_type or keys")
+            if step.you_type is not None and not step.cue:
+                raise TakesError(f"take {tid} step {i}: you_type needs a cue telling you when to type it")
             if step.keys is not None and not step.frontmost:
                 raise TakesError(f"take {tid} step {i}: keys need frontmost (the app key-poster may type into)")
             if step.wait not in (None, "done"):
@@ -492,6 +500,9 @@ def rehearse(takes: Takes, set_name: str, env: Env) -> list[str]:
         env.say(f"\n== {tid}: {take.about}")
         set_stage(take, env)
         for i, step in enumerate(take.steps, 1):
+            if step.kind == "you":
+                env.say(f'-- you type "{step.you_type}" in the pill live; the dry run skips it')
+                continue
             if step.kind != "say":
                 continue
             if step.cue:
@@ -751,8 +762,11 @@ def run_take(take: Take, env: Env, recorder: Recorder) -> TakeResult:
 
     for i, step in enumerate(take.steps, 1):
         if step.cue:
-            env.ask(f"[{take.id}] {step.cue} ")
+            reply = env.ask(f"[{take.id}] {step.cue} (s to skip) ")
             bring_forward(take, env)
+            if (reply or "").strip().lower() == "s":
+                env.say(f"[{take.id}] skipped step {i}")
+                continue
         t = clock.now()
         if step.kind == "say":
             with lock:
@@ -783,6 +797,11 @@ def run_take(take: Take, env: Env, recorder: Recorder) -> TakeResult:
                 t = clock.now()
             with lock:
                 events.append(Event("keys", t, i, text=caption))
+        elif step.kind == "you":
+            # You type it in the pill right after your Enter (an answer or a stop only counts
+            # there: Wingsuit refuses them from `wingsuit do`). Your Enter is the stamp.
+            with lock:
+                events.append(Event("you", t, i, text=step.you_type))
         elif step.kind == "cue":
             with lock:
                 events.append(Event("cue", t, i))
@@ -839,13 +858,18 @@ def fill_edit_list(edit: dict, takes: Takes, set_name: str, results: dict[str, T
         dur = _beats(shot) * beat
         for k in ("out", "fit"):
             shot.pop(k, None)
+        stamp = None
         if n in anchors:
             tid, step_no, step = anchors[n]
-            res = results[tid]
-            mine = [e for e in res.events if e.step == step_no]
-            stamp = next((e.t for e in mine if e.kind in ("say", "keys", "cue")), None)
+            mine = [e for e in results[tid].events if e.step == step_no]
+            stamp = next((e.t for e in mine if e.kind in STAMP_KINDS), None)
+            if stamp is None and (prev is None or prev[0] != tid):
+                raise TakesError(f"shot {n}: take {tid} step {step_no} left no stamp, and no shot before it is from {tid}")
             if stamp is None:
-                raise TakesError(f"shot {n}: take {tid} step {step_no} left no stamp")
+                warnings.append(f"shot {n}: its step was skipped, so it continues the shot before it")
+        if stamp is not None:
+            tid, step_no, step = anchors[n]
+            res = results[tid]
             t_in = stamp - step.beat * beat - takes.lead_s
             done = next((e.t for e in mine if e.kind == "done"), None)
             if step.fit == "end" and done is not None and done + 0.5 > t_in + dur:
@@ -855,7 +879,7 @@ def fill_edit_list(edit: dict, takes: Takes, set_name: str, results: dict[str, T
                 raise TakesError(f"shot {n}: no step starts it and no shot comes before it")
             tid, t_in = prev[0], prev[1] + prev[2]
             res = results[tid]
-        anchor_step = anchors[n][1] if n in anchors else None
+        anchor_step = anchors[n][1] if stamp is not None else None
 
         if t_in < 0:
             warnings.append(f"shot {n}: its moment came {-t_in:.2f} s too early in {tid}; it starts at 0")
@@ -886,7 +910,7 @@ def captions_for(res: TakeResult, t_in: float, dur: float, beat: float, take: Ta
     for e in res.events:
         # The caption goes up on the beat at or just before its moment.
         b = math.floor((e.t - t_in) / beat + 1e-6)
-        if e.step == anchor_step and e.kind in ("say", "keys") and b < 0:
+        if e.step == anchor_step and e.kind in ("say", "you", "keys") and b < 0:
             b = 0
         if b < 0 or b >= n_beats:
             continue
@@ -894,6 +918,8 @@ def captions_for(res: TakeResult, t_in: float, dur: float, beat: float, take: Ta
         other = 0 if e.step == anchor_step else 1
         if e.kind == "say" and step.caption is not False:
             items.append((other, b, 0, "Typed", step.say))
+        elif e.kind == "you" and step.caption is not False:
+            items.append((other, b, 0, "Typed", step.you_type))
         elif e.kind == "keys" and isinstance(step.caption, str):
             items.append((other, b, 0, "Keys", step.caption))
         elif e.kind == "line":
@@ -939,7 +965,9 @@ def shoot_log(set_name: str, takes: Takes, results: dict[str, TakeResult], edit:
         for e in res.events:
             step = take.steps[e.step - 1]
             if e.kind == "say":
-                what = f'typed "{e.text}"'
+                what = f'typed "{e.text}" (wingsuit do)'
+            elif e.kind == "you":
+                what = f'you typed "{e.text}" in the pill (stamped at your Enter)'
             elif e.kind == "keys":
                 what = f"keys {' '.join(step.keys or [])}"
             elif e.kind == "cue":

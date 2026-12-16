@@ -15,13 +15,17 @@
 #   say = "..."        typed to Wingsuit through `wingsuit do --json "..."` (through the app while
 #                      it's open, so the pill shows it). It runs in the background; the next step
 #                      starts after `wait_s` seconds, or once it has finished with `wait = "done"`.
+#   you_type = "..."  you type it in the pill yourself, right after the cue's Enter (the Enter is
+#                      the stamp). Answers ("1") and "stop" must be: Wingsuit takes them only from
+#                      you, never from `wingsuit do` (a "stop" there is refused, a "1" is a new task).
 #   keys = [...]       `key-poster` arguments, e.g. ["esc-esc"] or ["type", "text"]. `frontmost`
 #                      is the app that must be in front (key-poster refuses otherwise).
 #                      `background = true` doesn't wait for it to finish.
 #   pause_s = N        just wait.
 #   cue = "..."        print this and wait for Enter before the step runs, for moments whose timing
 #                      depends on Wingsuit (badges are up, the countdown is showing). With no say or
-#                      keys, the Enter press itself is the stamped moment.
+#                      keys, the Enter press itself is the stamped moment. Type s and Enter to skip
+#                      the step (the moment never came); its shot then continues the one before.
 #
 # `fit = "end"` on a step that starts a shot: when the request takes longer than the shot, the shot
 # shows its last seconds, ending half a second after Wingsuit finished, so the result lands on screen.
@@ -81,15 +85,15 @@ expect = ["asked"]
 wait_s = 1.0
 
 [[take.full-1.step]]
-cue = "When the badges 1 and 2 are up on the options, press Enter to answer 1."
-say = "1"
+cue = "When the badges 1 and 2 are up on the options, press Enter here, then type 1 in the pill."
+you_type = "1"
 shot = 3
 beat = 4
 wait_s = 0.5
 
 [[take.full-1.step]]
-cue = "When the countdown shows on Send, press Enter to say stop."
-say = "stop"
+cue = "When the countdown shows on Send, press Enter here, then type stop in the pill."
+you_type = "stop"
 shot = 4
 beat = 4
 wait_s = 1.0
@@ -120,10 +124,12 @@ say = "how do I make this a PDF?"
 shot = 6
 
 [[take.full-2.step]]
-cue = "When the numbered steps are showing, press Enter for 'just do it'."
-say = "just do it"
+cue = "When the numbered steps are showing, press Enter here, then type just do it in the pill."
+you_type = "just do it"
 shot = 7
-wait = "done"
+
+[[take.full-2.step]]
+cue = "Press Enter when Launch notes.pdf is saved."
 
 # ----------------------------------------------------------------------------
 

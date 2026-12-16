@@ -123,8 +123,19 @@ class TakesFileTest(unittest.TestCase):
 
     def test_the_full_set_uses_the_shoot_plans_exact_wording(self):
         takes = shoot.load_takes()
-        says = [s.say for tid in takes.sets["full"].takes for s in takes.takes[tid].steps if s.say]
-        self.assertEqual(says, [FULL_REQUEST, "1", "stop", "how do I make this a PDF?", "just do it"])
+        words = [s.say or s.you_type for tid in takes.sets["full"].takes for s in takes.takes[tid].steps if s.say or s.you_type]
+        self.assertEqual(words, [FULL_REQUEST, "1", "stop", "how do I make this a PDF?", "just do it"])
+
+    def test_answers_and_stops_are_typed_in_the_pill_by_you(self):
+        # wingsuit do sends a tagged task: it never answers an open ask, and its "stop" is refused
+        # ("Say that to Wingsuit yourself."), so those are yours to type, on a cue.
+        takes = shoot.load_takes()
+        for tid in takes.sets["full"].takes:
+            for st in takes.takes[tid].steps:
+                if st.say:
+                    self.assertNotIn(st.say.strip().lower(), ("1", "2", "stop", "just do it", "cancel"))
+                if st.you_type:
+                    self.assertTrue(st.cue, st)
 
     def test_takes_with_keys_or_teach_mode_name_the_app_in_front(self):
         takes = shoot.load_takes()
@@ -416,7 +427,7 @@ class FullFakeRunTest(unittest.TestCase):
 
     def test_requests_go_through_wingsuit_do_json_not_dry_run(self):
         calls = [json.loads(x) for x in self.f.stub_log.read_text().splitlines()]
-        self.assertEqual([c[-1] for c in calls], [FULL_REQUEST, "1", "stop", "how do I make this a PDF?", "just do it"])
+        self.assertEqual([c[-1] for c in calls], [FULL_REQUEST, "how do I make this a PDF?"])
         for c in calls:
             self.assertEqual(c[:2], ["do", "--json"])
 
@@ -430,11 +441,12 @@ class FullFakeRunTest(unittest.TestCase):
 
     def test_stamps_are_relative_to_each_recordings_start(self):
         take1 = next(t for t in self.stamps["takes"] if t["take"] == "full-1")
-        say = [e for e in take1["events"] if e["kind"] == "say"]
+        say = [e for e in take1["events"] if e["kind"] in ("say", "you")]
         # lead-in 1.5 s; the request at once; "1" after a 1 s wait and a 4 s cue
         self.assertAlmostEqual(say[0]["t"], 1.5, delta=0.02)
         self.assertAlmostEqual(say[1]["t"], 6.5, delta=0.02)
         self.assertAlmostEqual(say[2]["t"], 11.0, delta=0.02)
+        self.assertEqual([e["kind"] for e in say], ["say", "you", "you"])
         lines = [e for e in take1["events"] if e["kind"] == "line" and e["step"] == 2]
         self.assertEqual([ln["line"]["outcome"] for ln in lines], ["asked", "done", "cancelled"])
 
@@ -446,7 +458,7 @@ class FullFakeRunTest(unittest.TestCase):
             for i, step in enumerate(takes.takes[tid].steps, 1):
                 if step.shot is None:
                     continue
-                stamp = next(e["t"] for e in events[tid] if e["step"] == i and e["kind"] in ("say", "keys", "cue"))
+                stamp = next(e["t"] for e in events[tid] if e["step"] == i and e["kind"] in ("say", "keys", "cue", "you"))
                 shot = self.edit["shots"][step.shot - 1]
                 self.assertEqual(shot["src"], files[tid])
                 length = next(t["duration"] for t in self.stamps["takes"] if t["take"] == tid)
@@ -462,7 +474,7 @@ class FullFakeRunTest(unittest.TestCase):
 
     def test_no_caption_the_stub_didnt_print(self):
         printed = printed_words(CANNED)
-        typed = {s.say for t in shoot.load_takes().takes.values() for s in t.steps if s.say}
+        typed = {s.say or s.you_type for t in shoot.load_takes().takes.values() for s in t.steps if s.say or s.you_type}
         caps = [c for s in self.edit["shots"] for c in s.get("captions", [])]
         self.assertTrue(caps)
         for c in caps:
@@ -478,7 +490,8 @@ class FullFakeRunTest(unittest.TestCase):
         for planned in ("Which one?", "Sending in 3 s · Say stop to cancel"):
             self.assertNotIn(planned, texts, "a planned caption the run never produced")
         self.assertIn(FULL_REQUEST, texts)
-        self.assertIn("Stopped", texts)
+        self.assertIn("Cancelled", texts)  # the request's own line
+        self.assertIn("stop", texts)  # you typed it in the pill, on its cue
 
     def test_the_card_is_untouched(self):
         self.assertIn("card", self.edit["shots"][-1])
@@ -504,7 +517,7 @@ class FullFakeRunTest(unittest.TestCase):
         log = (self.work / "shoot-log.md").read_text()
         self.assertIn("# Shoot log", log)
         self.assertIn("## full-1", log)
-        self.assertIn('typed "1"', log)
+        self.assertIn('you typed "1" in the pill', log)
         self.assertIn("An ask happened: yes", log)
         self.assertIn("[confirm after shoot]", log)
         self.assertIn("## The cut", log)
@@ -513,8 +526,8 @@ class FullFakeRunTest(unittest.TestCase):
 
     def test_after_each_enter_the_takes_app_is_back_in_front(self):
         fronts = [c[2] for c in self.f.commands if c[:2] == ["open", "-b"]]
-        # take 1: after the start and its three cues; take 2: after the start and its cue
-        self.assertEqual(fronts, ["com.apple.Stickies"] * 4 + ["com.apple.TextEdit"] * 2)
+        # take 1: after the start and its three cues; take 2: after the start and its two cues
+        self.assertEqual(fronts, ["com.apple.Stickies"] * 4 + ["com.apple.TextEdit"] * 3)
         self.assertFalse(any(c[:2] == ["open", "-b"] and "Terminal" in c[2] for c in self.f.commands))
 
     def test_the_privacy_checklist_comes_first(self):
@@ -641,6 +654,24 @@ class FakeRecorderNoMedia(shoot.Recorder):
         return self.path, t
 
 
+class CueSkipTest(unittest.TestCase):
+    def test_s_at_a_cue_skips_the_step(self):
+        f = Fakes()
+        clock = shoot.FakeClock()
+        env = f.env(clock=clock)
+        env.ask = lambda prompt: "s" if "type 1" in prompt else ""
+        rec = FakeRecorderNoMedia(clock)
+        env.probe = lambda path: rec.duration
+        take = shoot.Take(id="k", src="take-k", steps=[
+            shoot.Step(say=FULL_REQUEST, shot=1),
+            shoot.Step(cue="Press Enter, then type 1 in the pill.", you_type="1", shot=3),
+        ])
+        with mock.patch.dict(os.environ, f.environ):
+            res = shoot.run_take(take, env, rec)
+        self.assertEqual([e.kind for e in res.events if e.step == 2], [])
+        self.assertTrue(any(e.kind == "say" for e in res.events))
+
+
 class FillTest(unittest.TestCase):
     """fill_edit_list on hand-made stamps, no media."""
 
@@ -655,14 +686,14 @@ class FillTest(unittest.TestCase):
         return {
             "full-1": self.result("full-1", d1, [
                 {"kind": "say", "t": 2.0, "step": 2, "text": FULL_REQUEST},
-                {"kind": "say", "t": 12.0, "step": 3, "text": "1"},
-                {"kind": "say", "t": 18.0, "step": 4, "text": "stop"},
+                {"kind": "you", "t": 12.0, "step": 3, "text": "1"},
+                {"kind": "you", "t": 18.0, "step": 4, "text": "stop"},
                 {"kind": "keys", "t": 22.0, "step": 5, "text": "Esc Esc"},
                 {"kind": "line", "t": 23.0, "step": 2, "line": {"task": "x", "outcome": "stopped"}},
             ]),
             "full-2": self.result("full-2", 20.0, [
                 {"kind": "say", "t": 2.0, "step": 1, "text": "how do I make this a PDF?"},
-                {"kind": "say", "t": 9.0, "step": 2, "text": "just do it"},
+                {"kind": "you", "t": 9.0, "step": 2, "text": "just do it"},
             ]),
             "full-3": self.result("full-3", 15.0, [{"kind": "cue", "t": 3.0, "step": 1}]),
         }
@@ -696,6 +727,15 @@ class FillTest(unittest.TestCase):
         self.assertAlmostEqual(shot2["in"] + 12 * BEAT, say2["t"] + 12.0 + 0.5, places=2)
         self.assertEqual(shot2["captions"][0], {"text": steps[2].say, "label": "Typed", "at": 0})
         self.assertEqual(filled["shots"][0]["in"], 1.75)  # the hook is a trim from the moment it's typed
+
+    def test_a_skipped_cue_lets_its_shot_continue_the_one_before(self):
+        res = self.results()
+        res["full-1"].events = [e for e in res["full-1"].events if e.step != 3]  # no badges came: you typed s
+        filled, warnings = shoot.fill_edit_list(self.edit, self.takes, "full", res)
+        s2, s3 = filled["shots"][1], filled["shots"][2]
+        self.assertAlmostEqual(s3["in"], s2["in"] + 8 * BEAT, places=3)
+        self.assertTrue(any("shot 3" in w and "skipped" in w for w in warnings), warnings)
+        self.assertNotIn("1", [c["text"] for c in s3["captions"]])
 
     def test_a_short_take_holds_and_says_so(self):
         res = self.results()
