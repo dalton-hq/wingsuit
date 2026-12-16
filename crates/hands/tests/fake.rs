@@ -416,3 +416,105 @@ async fn an_app_that_refuses_background_input_takes_it_only_in_the_foreground() 
     // Other methods are unaffected.
     assert!(d.type_text("B", &eref(&snap, 0), " eggs").await.is_ok());
 }
+
+// ---------------------------------------------------------------- menus
+
+fn menu(path: &[&str], enabled: bool) -> wingsuit_proto::screen::MenuCommand {
+    wingsuit_proto::screen::MenuCommand {
+        path: path.iter().map(|s| s.to_string()).collect(),
+        enabled,
+        shortcut: None,
+    }
+}
+
+fn strings(p: &[&str]) -> Vec<String> {
+    p.iter().map(|s| s.to_string()).collect()
+}
+
+#[tokio::test]
+async fn scripted_menus_are_read_and_pressed() {
+    let d = FakeDriver::default();
+    d.add_window(notes_window());
+    assert!(
+        d.menu_commands(WIN).await.unwrap().is_empty(),
+        "none scripted"
+    );
+    d.set_menus(
+        WIN.pid,
+        vec![
+            menu(&["Playback", "Play"], true),
+            menu(&["Playback", "Next"], false),
+        ],
+    );
+    let title = Rect {
+        x: 240.0,
+        y: 0.0,
+        w: 70.0,
+        h: 24.0,
+    };
+    d.set_menu_title_frame(WIN.pid, "Playback", title);
+    assert_eq!(d.menu_commands(WIN).await.unwrap().len(), 2);
+    assert_eq!(d.menu_title_frame(WIN, "Playback").await, Some(title));
+    assert_eq!(d.menu_title_frame(WIN, "File").await, None);
+
+    // Play becomes Pause, as Spotify's does.
+    d.on_menu_press(&["Playback", "Play"], |menus, _win| {
+        for m in menus.iter_mut() {
+            if m.path == ["Playback", "Play"] {
+                m.path[1] = "Pause".into();
+            }
+        }
+    });
+    let out = d
+        .press_menu("s", WIN, &strings(&["Playback", "Play"]))
+        .await
+        .unwrap();
+    assert!(out.ok && out.background);
+    assert_eq!(out.effect, Effect::Unverifiable);
+    let now = d.menu_commands(WIN).await.unwrap();
+    assert!(now.iter().any(|m| m.path == ["Playback", "Pause"]));
+    assert!(d.calls().contains(&DriverCall::PressMenu {
+        session: "s".into(),
+        win: WIN,
+        path: strings(&["Playback", "Play"]),
+    }));
+    assert!(d.calls().contains(&DriverCall::MenuCommands { win: WIN }));
+
+    // Disabled or missing: refused as not found.
+    for p in [&["Playback", "Next"][..], &["Playback", "Stop"]] {
+        assert!(matches!(
+            d.press_menu("s", WIN, &strings(p)).await,
+            Err(DriverError::NotFound(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn a_menu_press_can_change_the_window_and_fail_like_any_call() {
+    let d = FakeDriver::default();
+    d.add_window(notes_window());
+    d.set_menus(WIN.pid, vec![menu(&["File", "New Note"], true)]);
+    d.on_menu_press(&["File", "New Note"], |_menus, win| {
+        if let Some(win) = win {
+            win.info.title = "New Note".into();
+        }
+    });
+    d.press_menu("s", WIN, &strings(&["File", "New Note"]))
+        .await
+        .unwrap();
+    assert_eq!(d.snapshot_of(WIN).unwrap().info.title, "New Note");
+    d.fail_on(
+        "press_menu",
+        DriverError::Permission("accessibility".into()),
+    );
+    assert!(matches!(
+        d.press_menu("s", WIN, &strings(&["File", "New Note"]))
+            .await,
+        Err(DriverError::Permission(_))
+    ));
+    d.fail_on("menu_commands", DriverError::Timeout);
+    assert!(matches!(
+        d.menu_commands(WIN).await,
+        Err(DriverError::Timeout)
+    ));
+}
