@@ -8,6 +8,8 @@ Date: 2026-12-16 · Status: final drafts. The user posts from their own account.
 - `<video>`: `docs/launch/media/wingsuit-launch-16x9.mp4` (or the 1:1 version, which reads better in Reddit's mobile feed);
 - `<N…>`: numbers from the shoot log or a milestone report, with their label, never made up.
 
+Lines marked **[confirm after shoot]** are confirmed against `docs/launch/shoot-log.md`, which `scripts/launch/shoot.sh` writes from the real run.
+
 ## 0. Read this first
 
 1. **Put every draft in your own words before you post it.** These were written by an agent, and these subreddits remove posts that read as AI-written:

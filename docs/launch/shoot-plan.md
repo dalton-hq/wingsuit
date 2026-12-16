@@ -6,6 +6,31 @@ This plan replaces the content of `storyboard.md` §3 and §5 (Mail, Numbers, a 
 
 Anything marked **[confirm after shoot]** depends on how Wingsuit behaves in the live take. Check it in the rehearsal, and change the caption or the post if it differs.
 
+## 0. The one command
+
+```
+scripts/launch/shoot.sh --preflight      # read-only: is everything ready? prints a fix line for anything that isn't
+scripts/launch/shoot.sh --rehearse       # every request as a dry run (wingsuit do --dry-run --json); flags asks and failures
+scripts/launch/shoot.sh --repo-url github.com/<github-user>/wingsuit
+```
+
+The last line is the whole shoot. It prints a privacy checklist and waits for Enter. Then, for each take in `scripts/launch/takes.toml`, it rebuilds the demo files, opens the take's windows with `open -g`, waits for Enter, starts the recorder, sends the requests (`wingsuit do --json`, through the app, so the pill shows them) and the keys (`key-poster`), and stops the recorder. A few moments depend on Wingsuit (the badges are up, the countdown is showing): for those it prints a cue and waits for your Enter. Afterwards it stamps every event relative to the recording's start, writes `docs/launch/shoot-log.md`, fills `edit-list.json`'s `src` and `in` from the stamps (every cut stays on the beat grid) and runs `cut-video.sh`.
+
+| Flag | What it does |
+|---|---|
+| `--set full` (default) | §1–2's three takes: the fleet with an ask and a countdown, teach mode, Claude over MCP |
+| `--set simple` | A safer set that uses only what Wingsuit does today without asking: open an app, a note in TextEdit, filing and renaming demo files in Finder, a menu command, a question about a demo file. Its cut is `edit-list-simple.json`. |
+| `--recorder screencapture` (default) | macOS's own `screencapture -v` of the main display (`--region x,y,w,h` or `--display N` to narrow it). The first time, macOS may ask to allow Screen Recording for your terminal: that's yours to answer. |
+| `--recorder screen-studio` | You press Record and Stop in Screen Studio when the script says so; it finds the newest raw recording in Screen Studio's project (read-only) or asks for the exported file. |
+| `--recorder none` | The takes are already recorded: refill the edit list from the last run's stamps (`~/Movies/WingsuitLaunch/raw/stamps-<set>.json`) and cut again. Use it after you edit a caption or a shot. |
+| `--preset veryfast`, `--no-cut` | A quick draft cut; or stop after the shoot log and the edit list. |
+
+**Captions are only what happened.** The edit list's planned captions are replaced on every run: a caption is the exact request typed, the keys pressed ("Esc Esc"), or words from Wingsuit's own JSON lines (a label, a reason, an answer, "Stopped"). If Wingsuit never printed "Which one?", no caption says so. `wingsuit do --json` prints a request's lines when the request ends, so Wingsuit's captions land at that moment; the shoot log has every line with its time.
+
+**[confirm after shoot]**: confirm each marked line in the posts against `docs/launch/shoot-log.md`.
+
+The rest of this plan is the detail behind the command.
+
 ## 1. What the video shows
 
 One typed request starts a small fleet. Two agents work at once with ghost cursors while your own caret keeps typing in Stickies. One asks a numbered question, one stops at a countdown before "Send", and Esc Esc stops everything. Then teach mode, then Claude driving Wingsuit over MCP, then the end card.
@@ -87,11 +112,11 @@ Each take starts from a fresh `demo-setup.sh`. Record more than you need: live r
 | 3 | 8 | 20–40 s | 3 | Claude's call and the outcome both fit on screen at once |
 | B-roll | — | 5 s each | 1–2 | `storyboard.md` §6, with B1 (Screen Studio making-of) dropped |
 
-Write a shoot log (`docs/launch/shoot-log.md`): for each take, the file, the timecode where each shot starts, which steps were real time, and anything that went differently from this plan.
+`shoot.sh` writes the shoot log (`docs/launch/shoot-log.md`): for each take, the file, every event's time, every line Wingsuit printed, the cut's in points and captions. Add anything that went differently from this plan by hand.
 
 ## 6. How the screen is recorded
 
-**Recommended: Screen Studio**, full display, 60 fps, cursor visible.
+`shoot.sh` records with macOS's `screencapture -v` by default (nothing to install; it may ask once for Screen Recording). For a nicer raw file, use `--recorder screen-studio`: **Screen Studio**, full display, 60 fps, cursor visible.
 
 What was checked from disk only (Screen Studio was not opened, 2026-12-16):
 - `/Applications/Screen Studio.app` is version 3.7.5 (`com.timpler.screenstudio`), and it isn't running.
@@ -110,7 +135,7 @@ Whatever records, the user grants any permission prompt; nothing in this plan tr
 ## 7. From raw takes to the final video
 
 1. Put the takes in `~/Movies/WingsuitLaunch/raw/`.
-2. In `docs/launch/edit-list.json`, set each shot's `src` and `in` (the timecode where its bar starts, from the shoot log). A trimmed shot plays in real time. A shot only gets `"fit": "speed"` or `"ramp"` (with an `out`) over dead waiting, never across a glide, the countdown, the stop or the teach steps. `max_speed` is 2.0. A `hold` freezes the last frame.
+2. `shoot.sh` sets each shot's `src` and `in` in `docs/launch/edit-list.json` from the stamps. To adjust a shot by hand, edit the file and run `cut-video.sh` directly (step 4); `shoot.sh --recorder none` would refill it from the stamps. A trimmed shot plays in real time. A shot only gets `"fit": "speed"` or `"ramp"` (with an `out`) over dead waiting, never across a glide, the countdown, the stop or the teach steps. `max_speed` is 2.0. A `hold` freezes the last frame.
 3. Change any caption whose text differs from what the pill really said.
 4. Cut it:
    ```
