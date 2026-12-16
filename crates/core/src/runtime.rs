@@ -160,6 +160,16 @@ impl CredentialChoice {
         }
     }
 
+    /// Whether the only credential in sight is an `ant` profile (offline).
+    pub fn needs_ant(&self) -> bool {
+        match self {
+            CredentialChoice::Resolve => credentials::needs_ant_offline(),
+            CredentialChoice::Env(vars) | CredentialChoice::Counting(vars, _) => {
+                credentials::needs_ant_with(|k| vars.get(k).cloned(), |_| false)
+            }
+        }
+    }
+
     /// The full lookup only when the cloud is allowed; otherwise nothing, so nothing can
     /// leave loopback before consent.
     pub async fn resolve_if_allowed(&self, cfg: &Config) -> Option<Credential> {

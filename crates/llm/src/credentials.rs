@@ -102,29 +102,50 @@ where
 /// refresh a token over the network, so it is safe before the user consents to the cloud.
 /// A false "yes" only means the consent question is asked; consenting then runs [`resolve`].
 pub fn present_offline() -> bool {
-    present_with(
-        |k| std::env::var(k).ok(),
-        |p| std::fs::read_dir(p).is_ok_and(|mut d| d.next().is_some()),
-    )
+    present_with(|k| std::env::var(k).ok(), has_files)
+}
+
+/// Whether the only credential in sight is an `ant` profile, which takes `ant` to read
+/// (**offline**, like [`present_offline`]).
+pub fn needs_ant_offline() -> bool {
+    needs_ant_with(|k| std::env::var(k).ok(), has_files)
+}
+
+fn has_files(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_some())
 }
 
 /// [`present_offline`] with the environment and the profile-folder check passed in.
 pub fn present_with<E, D>(env: E, has_profile_dir: D) -> bool
 where
     E: Fn(&str) -> Option<String>,
-    D: Fn(&std::path::Path) -> bool,
+    D: Fn(&Path) -> bool,
 {
+    env_credential(&env) || profile(&env, has_profile_dir)
+}
+
+/// [`needs_ant_offline`] with the environment and the profile-folder check passed in.
+pub fn needs_ant_with<E, D>(env: E, has_profile_dir: D) -> bool
+where
+    E: Fn(&str) -> Option<String>,
+    D: Fn(&Path) -> bool,
+{
+    !env_credential(&env) && profile(&env, has_profile_dir)
+}
+
+fn env_credential(env: &impl Fn(&str) -> Option<String>) -> bool {
     let set = |k: &str| env(k).is_some_and(|v| !v.trim().is_empty());
-    if set("ANTHROPIC_API_KEY") || set("ANTHROPIC_AUTH_TOKEN") {
-        return true;
-    }
+    set("ANTHROPIC_API_KEY") || set("ANTHROPIC_AUTH_TOKEN")
+}
+
+fn profile(env: &impl Fn(&str) -> Option<String>, has_profile_dir: impl Fn(&Path) -> bool) -> bool {
     let base = env("XDG_CONFIG_HOME")
         .filter(|v| !v.trim().is_empty())
-        .map(std::path::PathBuf::from)
+        .map(PathBuf::from)
         .or_else(|| {
             env("HOME")
                 .filter(|v| !v.trim().is_empty())
-                .map(|h| std::path::PathBuf::from(h).join(".config"))
+                .map(|h| PathBuf::from(h).join(".config"))
         });
     base.is_some_and(|b| has_profile_dir(&b.join("anthropic")))
 }
@@ -193,6 +214,16 @@ mod tests {
         assert!(!present_with(env(&[("ANTHROPIC_API_KEY", "  ")]), |_| {
             false
         }));
+    }
+
+    #[test]
+    fn only_a_profile_with_no_env_credential_needs_ant() {
+        assert!(needs_ant_with(env(&[("HOME", "/h")]), |_| true));
+        assert!(!needs_ant_with(env(&[("HOME", "/h")]), |_| false));
+        for set in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"] {
+            let pairs = [("HOME", "/h"), (set, "x")];
+            assert!(!needs_ant_with(env(&pairs), |_| true), "{set}");
+        }
     }
 
     #[test]
@@ -266,7 +297,12 @@ mod tests {
         assert_eq!(got, None);
         assert_eq!(
             *asked.borrow(),
-            ["/usr/bin/ant", "/opt/homebrew/bin/ant", "/usr/local/bin/ant"].map(PathBuf::from)
+            [
+                "/usr/bin/ant",
+                "/opt/homebrew/bin/ant",
+                "/usr/local/bin/ant"
+            ]
+            .map(PathBuf::from)
         );
     }
 

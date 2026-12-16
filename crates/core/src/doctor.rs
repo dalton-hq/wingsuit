@@ -28,7 +28,7 @@ use wingsuit_ears::models::{
     voxtral_model_missing,
 };
 use wingsuit_hands::cua::{CuaMcpDriver, PINNED_VERSION, find_binary};
-use wingsuit_llm::credentials::Credential;
+use wingsuit_llm::credentials::{Credential, locate_ant};
 use wingsuit_proto::messages::DoctorCheckMsg;
 
 use crate::config::{Config, KEV_ENDPOINT, SttEngine, is_loopback_url};
@@ -860,20 +860,41 @@ pub fn voxtral_check_in(models: &Path) -> Check {
 /// The Anthropic check. Before consent it only looks offline (no `ant`, no network); once the
 /// cloud is allowed it looks the credentials up once.
 async fn anthropic(cfg: &Config, creds: &CredentialChoice) -> Check {
-    anthropic_check(cfg, creds.resolve_if_allowed(cfg).await, creds.present())
+    anthropic_check(
+        cfg,
+        creds.resolve_if_allowed(cfg).await,
+        creds.present(),
+        creds.needs_ant(),
+        locate_ant().as_deref(),
+    )
 }
 
 /// Optional: without credentials every LLM step runs locally.
 ///
 /// `cred` is the full lookup, done only when the cloud is allowed; `present` is the offline look
-/// (never `ant`, never the network), which is all the doctor does before consent.
-fn anthropic_check(cfg: &Config, cred: Option<Credential>, present: bool) -> Check {
+/// (never `ant`, never the network), which is all the doctor does before consent. `needs_ant`
+/// says an `ant` profile is the only credential in sight, and `ant` is the program found, if any.
+fn anthropic_check(
+    cfg: &Config,
+    cred: Option<Credential>,
+    present: bool,
+    needs_ant: bool,
+    ant: Option<&Path>,
+) -> Check {
     let consent = if cfg.privacy.cloud_consent && !cfg.privacy.local_only {
         "cloud consent given"
     } else {
         "not used until you consent"
     };
-    match cred {
+    if needs_ant && ant.is_none() {
+        return Check::warn(
+            "anthropic",
+            "an ant profile, but no ant program on PATH, in /opt/homebrew/bin, /usr/local/bin \
+             or ~/.local/bin; every LLM step runs locally",
+            "Optional: install ant in one of those places, or set ANTHROPIC_API_KEY.",
+        );
+    }
+    let mut check = match cred {
         Some(Credential::ApiKey(_)) => Check::pass(
             "anthropic",
             format!("API key from ANTHROPIC_API_KEY; {consent}"),
@@ -890,7 +911,11 @@ fn anthropic_check(cfg: &Config, cred: Option<Credential>, present: bool) -> Che
             "no credentials; every LLM step runs locally",
             "Optional: run ant auth login, or set ANTHROPIC_API_KEY.",
         ),
+    };
+    if let Some(ant) = ant {
+        check.detail = format!("{}; ant at {}", check.detail, ant.display());
     }
+    check
 }
 
 /// Where `install.sh` puts the app.
@@ -953,6 +978,59 @@ mod tests {
         assert_eq!(lookups.load(Ordering::SeqCst), 1);
         assert!(check.ok, "{check:?}");
         assert!(check.detail.starts_with("API key"), "{check:?}");
+    }
+
+    fn allowed() -> Config {
+        let mut cfg = Config::default();
+        cfg.privacy.cloud_consent = true;
+        cfg.privacy.local_only = false;
+        cfg
+    }
+
+    /// A profile folder is no use without the program that reads it.
+    #[test]
+    fn a_profile_with_no_ant_program_warns() {
+        for cfg in [Config::default(), allowed()] {
+            let present = true;
+            let check = anthropic_check(&cfg, None, present, true, None);
+            assert!(check.is_warning(), "{check:?}");
+            assert!(
+                check
+                    .detail
+                    .starts_with("an ant profile, but no ant program"),
+                "{check:?}"
+            );
+            assert!(
+                check
+                    .fix
+                    .as_deref()
+                    .is_some_and(|f| f.contains("install ant"))
+            );
+        }
+    }
+
+    #[test]
+    fn the_anthropic_line_says_where_ant_is() {
+        let ant = Path::new("/opt/homebrew/bin/ant");
+        let found = "; ant at /opt/homebrew/bin/ant";
+        let before = anthropic_check(&Config::default(), None, true, true, Some(ant));
+        assert!(before.fix.is_none(), "{before:?}");
+        assert!(before.detail.ends_with(found), "{before:?}");
+        let token = Some(Credential::Bearer("t".into()));
+        let signed_in = anthropic_check(&allowed(), token, true, true, Some(ant));
+        assert!(signed_in.detail.starts_with("signed in with ant"));
+        assert!(signed_in.detail.ends_with(found), "{signed_in:?}");
+        let none = anthropic_check(&Config::default(), None, false, false, Some(ant));
+        assert!(none.detail.starts_with("no credentials"), "{none:?}");
+        assert!(none.detail.ends_with(found), "{none:?}");
+    }
+
+    /// An API key needs no `ant`, so its absence is not worth a word.
+    #[test]
+    fn a_key_without_ant_is_fine() {
+        let check = anthropic_check(&Config::default(), None, true, false, None);
+        assert!(check.fix.is_none(), "{check:?}");
+        assert!(!check.detail.contains("ant program"), "{check:?}");
     }
 
     /// A typo in a check id would otherwise make a silently "required" check.

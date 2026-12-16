@@ -7,6 +7,7 @@
 //! never started.
 
 use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::process::{Command, Output};
@@ -208,6 +209,44 @@ fn with_the_app_not_running_the_doctor_says_so() {
     );
     assert!(!text.contains("grants of"), "{text}");
     assert!(!text.contains("not checked: cua-driver"), "{text}");
+}
+
+/// The anthropic line says which `ant` it found, and finding it never runs it. The profile and
+/// the program are fakes in a temporary home.
+#[test]
+fn the_anthropic_line_says_where_ant_is_without_running_it() {
+    let home = home();
+    unreachable_models(home.path());
+    let profile = home.path().join(".config/anthropic");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(profile.join("active_config"), "default").unwrap();
+    let bin = home.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let ant = bin.join("ant");
+    let ran = home.path().join("ant-ran");
+    std::fs::write(&ant, format!("#!/bin/sh\n: > '{}'\n", ran.display())).unwrap();
+    std::fs::set_permissions(&ant, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let o = Command::new(env!("CARGO_BIN_EXE_wingsuit"))
+        .arg("doctor")
+        .env("WINGSUIT_HOME", home.path())
+        .env("HOME", home.path())
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("CUA_DRIVER_BINARY", "/nonexistent")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("ANTHROPIC_AUTH_TOKEN")
+        .output()
+        .expect("run wingsuit");
+    let text = String::from_utf8_lossy(&o.stdout);
+    let (anthropic, fix) = line(&text, "anthropic");
+    assert!(
+        anthropic.ends_with(&format!("; ant at {}", ant.display())),
+        "{text}"
+    );
+    assert!(anthropic.contains("credentials found"), "{text}");
+    assert_eq!(fix, None, "{text}");
+    assert!(!ran.exists(), "doctor ran ant");
 }
 
 /// A user without `wingsuit` on PATH can still paste every command a fix names.
