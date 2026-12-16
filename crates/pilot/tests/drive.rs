@@ -21,6 +21,7 @@ use wingsuit_llm::{
 use wingsuit_pilot::config::{DriveLimits, PilotConfig};
 use wingsuit_pilot::copy;
 use wingsuit_pilot::drive::{DriveEnd, DriveHost, Goal, drive, parse_turn};
+use wingsuit_pilot::facts::{Battery, Facts, MacFacts};
 use wingsuit_pilot::step::StepOutcome;
 use wingsuit_proto::messages::{BarKind, CoreMsg};
 use wingsuit_proto::screen::{MenuCommand, Rect, WindowInfo, WindowRef, WindowSnapshot};
@@ -1004,6 +1005,15 @@ fn pilot_with(
     menus: Vec<MenuCommand>,
     decider: wingsuit_decide::FakeDecider,
 ) -> (P, Arc<Menus>) {
+    pilot_with_facts(llm, menus, decider, None)
+}
+
+fn pilot_with_facts(
+    llm: Arc<ScriptLlm>,
+    menus: Vec<MenuCommand>,
+    decider: wingsuit_decide::FakeDecider,
+    facts: Option<Arc<dyn MacFacts>>,
+) -> (P, Arc<Menus>) {
     let fake = mail_driver();
     fake.add_window(notes());
     // Notes is the focused window; Mail is behind it.
@@ -1024,13 +1034,14 @@ fn pilot_with(
     );
     let (_tx, rx) = tokio::sync::watch::channel(router);
     std::mem::forget(_tx);
-    let p = llm_pilot_harness_with(
+    let p = llm_pilot_harness_facts(
         fake,
         menus.clone(),
         decider,
         PilotConfig::default(),
         rx,
         None,
+        facts,
     );
     (p, menus)
 }
@@ -1445,4 +1456,150 @@ async fn an_answer_ends_as_answered_not_a_click() {
             text: "You're on macOS Tahoe 26.1.".into()
         }
     );
+}
+
+// ---------------------------------------------------------------- answers at once
+
+struct FakeFacts(Facts);
+
+#[async_trait]
+impl MacFacts for FakeFacts {
+    async fn read(&self) -> Facts {
+        self.0.clone()
+    }
+}
+
+fn test_mac() -> Arc<dyn MacFacts> {
+    Arc::new(FakeFacts(Facts {
+        os_name: Some("macOS".into()),
+        os_version: Some("26.5".into()),
+        computer_name: Some("Test Mac".into()),
+        model: Some("Mac15,6 (Apple M3 Pro)".into()),
+        memory_bytes: Some(16 * (1 << 30)),
+        free_bytes: Some(212_000_000_000),
+        dark: Some(true),
+        date: Some("Wednesday, December 16, 2026".into()),
+        time: Some("4:52 AM".into()),
+        zone: Some("IST".into()),
+        battery: Some(Battery {
+            percent: 85,
+            charging: false,
+        }),
+    }))
+}
+
+/// A calculation is answered at once: no model, no picker, no window, well under 50 ms.
+#[tokio::test]
+async fn arithmetic_is_answered_at_once_with_no_model_or_window() {
+    let llm = ScriptLlm::new(vec![]);
+    let (p, _) = pilot_with_facts(llm.clone(), vec![], picker(&[]), Some(test_mac()));
+    for (said, want) in [
+        ("what's 18% of 245", "18% of 245 is 44.1"),
+        ("what is 1299 times 3", "1299 × 3 is 3897"),
+    ] {
+        let id = format!("t-{said}");
+        let started = std::time::Instant::now();
+        type_task(&p, &id, said, None).await;
+        idle(&p).await;
+        let took = started.elapsed();
+        assert!(took < Duration::from_millis(50), "{said}: {took:?}");
+        assert_eq!(
+            task_outcomes(&p, &id),
+            vec![(
+                said.to_string(),
+                StepOutcome::Answered { text: want.into() }
+            )]
+        );
+        // The answer stays on the bar.
+        let last = bars(&p.ui).pop().unwrap();
+        assert_eq!(last.text, want);
+    }
+    assert!(llm.requests().is_empty());
+    assert!(p.decider.requests().is_empty());
+    assert!(clicks(&p.fake).is_empty() && typed(&p.fake).is_empty());
+}
+
+/// A sum inside a command that types is the command's, never an answer.
+#[tokio::test(start_paused = true)]
+async fn a_sum_to_type_is_not_answered() {
+    let llm = ScriptLlm::new(vec![]);
+    let (p, _) = pilot_with_facts(llm, vec![], picker(&[]), Some(test_mac()));
+    type_task(&p, "t1", "type 3+4 in the doc", None).await;
+    idle(&p).await;
+    assert!(
+        !task_outcomes(&p, "t1")
+            .iter()
+            .any(|(_, o)| matches!(o, StepOutcome::Answered { .. })),
+        "{:?}",
+        task_outcomes(&p, "t1")
+    );
+}
+
+/// A question about this Mac is answered from its facts, with no model.
+#[tokio::test(start_paused = true)]
+async fn a_question_about_this_mac_is_answered_from_its_facts() {
+    let llm = ScriptLlm::new(vec![]);
+    let (p, _) = pilot_with_facts(llm.clone(), vec![], picker(&[]), Some(test_mac()));
+    for (said, want) in [
+        ("which macos am i even on", "You're on macOS Tahoe 26.5."),
+        (
+            "what is this computer called?",
+            "This Mac is called Test Mac.",
+        ),
+        (
+            "how much ram has this thing got anyway",
+            "This Mac has 16 GB of memory.",
+        ),
+        (
+            "is this thing in light mode or dark mode rn",
+            "It's in dark mode.",
+        ),
+    ] {
+        type_task(&p, said, said, None).await;
+        idle(&p).await;
+        assert_eq!(
+            task_outcomes(&p, said),
+            vec![(
+                said.to_string(),
+                StepOutcome::Answered { text: want.into() }
+            )]
+        );
+    }
+    assert!(llm.requests().is_empty());
+    // The computer's name is never traced.
+    let traced = format!("{:?}", p.sink.spans());
+    assert!(!traced.contains("Test Mac"), "{traced}");
+}
+
+/// A question the table misses goes to the loop, which reads this Mac's facts in the turn's
+/// user message (the system prompt stays byte-stable) and can answer in one turn.
+#[tokio::test(start_paused = true)]
+async fn the_loop_reads_this_mac_and_answers_in_one_turn() {
+    let llm = ScriptLlm::new(vec![says(json!({
+        "note": "Reading it", "actions": [], "done": true,
+        "answer": "Yes: it has 16 GB of memory.", "ask": null
+    }))]);
+    let (p, _) = pilot_with_facts(llm.clone(), vec![], picker(&[]), Some(test_mac()));
+    let said = "is there enough memory on here for a 9b model?";
+    type_task(&p, "t1", said, None).await;
+    idle(&p).await;
+    assert_eq!(llm.requests().len(), 1);
+    let seen = llm.seen(0);
+    assert!(seen.contains("<this_mac>"), "{seen}");
+    assert!(seen.contains("Memory: 16 GB"), "{seen}");
+    assert!(seen.contains("System: macOS Tahoe 26.5"), "{seen}");
+    let req = &llm.requests()[0].1;
+    assert!(req.system.starts_with(wingsuit_pilot::drive::DRIVE_PROMPT));
+    assert!(!req.system.contains("<this_mac>"));
+    assert_eq!(
+        task_outcomes(&p, "t1"),
+        vec![(
+            said.to_string(),
+            StepOutcome::Answered {
+                text: "Yes: it has 16 GB of memory.".into()
+            }
+        )]
+    );
+    let traced = format!("{:?}", p.sink.spans());
+    assert!(!traced.contains("Test Mac"), "{traced}");
 }

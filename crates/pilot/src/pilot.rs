@@ -57,6 +57,7 @@ use crate::copy;
 use crate::dictation::{keystrokes, parse_edit, try_apply};
 use crate::drive;
 use crate::events::{PilotEvent, TaskTag};
+use crate::facts::MacFacts;
 use crate::gate::PauseGate;
 use crate::plan::{self, Secret, TaskSpec, command_key, shortcut_for};
 use crate::rollback::{Scope, UndoEntry, UndoKind, undo_scope};
@@ -136,6 +137,8 @@ pub struct PilotDeps {
     pub llm: Option<watch::Receiver<Arc<LlmRouter>>>,
     pub ocr: Option<Arc<dyn Ocr>>,
     pub skills: Option<Arc<SkillStore>>,
+    /// Facts about this Mac, for questions answered at once and the loop's `<this_mac>`.
+    pub facts: Option<Arc<dyn MacFacts>>,
 }
 
 pub struct PilotHandle {
@@ -195,6 +198,7 @@ impl Pilot {
             llm,
             ocr,
             skills,
+            facts,
         } = deps;
         let (tx, rx) = mpsc::channel(EVENTS);
         let (status_tx, status) = watch::channel(PilotStatus::default());
@@ -221,6 +225,7 @@ impl Pilot {
             shell: watch::channel(true).0,
             llm,
             ocr,
+            facts,
             lesson: Mutex::new(None),
             asks: Arc::default(),
             drive_ask: Mutex::new(None),
@@ -357,6 +362,7 @@ struct Shared {
     /// The current LLM router (`None`: no LLM paths).
     llm: Option<watch::Receiver<Arc<LlmRouter>>>,
     ocr: Option<Arc<dyn Ocr>>,
+    facts: Option<Arc<dyn MacFacts>>,
     /// The lesson being planned or shown, if any.
     lesson: Mutex<Option<Lesson>>,
     /// The numbered asks open now: a number said or typed answers the most recent one.
@@ -1125,6 +1131,7 @@ fn seat(
     ctx.leases = shared.agents.leases();
     ctx.ids = shared.ids.clone();
     ctx.ocr = shared.ocr.clone();
+    ctx.facts = shared.facts.clone();
     ctx.shell = Some(shared.shell.subscribe());
     ctx.asks = shared.asks.clone();
     (ctx, ui, reg.id)
@@ -2350,6 +2357,23 @@ impl Turn {
             self.undo(scope).await;
             return;
         }
+        // A calculation, or a question about this Mac: answered at once, with no model and no
+        // window.
+        if let Some(text) = self.at_once().await {
+            if self.gated && !self.for_me().await {
+                return;
+            }
+            let line = self
+                .shared
+                .push_line(self.name(), &self.text, StepStatus::Active);
+            self.shared
+                .set_line(&line, StepStatus::Done, Some(text.clone()), None);
+            let out = StepOutcome::Answered { text };
+            self.shared
+                .push_outcome(self.task.as_deref(), &self.text, &out);
+            self.finish(Some(&out));
+            return;
+        }
         // 3. Segment and plan, before any model hears the words. Skip what already fired
         // mid-sentence.
         let mut work = plan_work(&segment(&self.text));
@@ -3447,6 +3471,25 @@ impl Turn {
         (out, learned)
     }
 
+    /// The answer to a request that is only a calculation or a question about this Mac. Never
+    /// for words to type ("type 3+4 in the doc" is a command and its words), an edit, a
+    /// secret, or a request of several parts.
+    async fn at_once(&self) -> Option<String> {
+        let spans = segment(&self.text);
+        if plan::names_secret(&self.text)
+            || spans.len() != 1
+            || spans.iter().any(|s| s.label == SpanLabel::Edit)
+        {
+            return None;
+        }
+        if let Some(text) = crate::calc::answer(&self.text) {
+            return Some(text);
+        }
+        let asked = crate::facts::ask(&self.text)?;
+        let facts = self.shared.facts.as_ref()?.read().await;
+        crate::facts::answer(asked, &facts)
+    }
+
     /// A goal for the task loop, from `start` (`None`: no window to start in). One panel line
     /// for the goal, then one per action. Returns the outcome to finish the request with.
     async fn drive_goal(&self, text: String, start: Option<WindowInfo>) -> StepOutcome {
@@ -3470,9 +3513,9 @@ impl Turn {
             }
         };
         let (status, state) = match &out {
-            StepOutcome::Done { .. } | StepOutcome::WouldDo { .. } | StepOutcome::Answered { .. } => {
-                (StepStatus::Done, None)
-            }
+            StepOutcome::Done { .. }
+            | StepOutcome::WouldDo { .. }
+            | StepOutcome::Answered { .. } => (StepStatus::Done, None),
             StepOutcome::Asked { .. } | StepOutcome::Waiting(_) => {
                 (StepStatus::Question, Some(AgentState::Waiting))
             }

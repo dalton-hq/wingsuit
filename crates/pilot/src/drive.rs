@@ -147,9 +147,7 @@ impl Driven {
     /// ending action's own.
     pub fn outcome(&self, goal: &Goal) -> StepOutcome {
         match &self.end {
-            DriveEnd::Done {
-                answer: Some(text),
-            } => StepOutcome::Answered { text: text.clone() },
+            DriveEnd::Done { answer: Some(text) } => StepOutcome::Answered { text: text.clone() },
             DriveEnd::Done { answer: None } => StepOutcome::Done {
                 action: ActionKind::Click,
                 label: goal.text.clone(),
@@ -458,6 +456,10 @@ async fn observe(
     }
     if !others.is_empty() {
         text.push_str(&format!("<windows>\n{}\n</windows>\n", others.join("\n")));
+    }
+    // What this Mac is: a question about it ends in one turn.
+    if let Some(facts) = &ctx.facts {
+        text.push_str(&facts.read().await.block());
     }
     // A thin tree: the pixels' words join it, read on this Mac.
     let thin = sparse::actionable_count(&snap) < 3 || sparse::is_sparse(&snap);

@@ -132,6 +132,125 @@ impl Facts {
     }
 }
 
+// ---------------------------------------------------------------- this Mac
+
+/// How long the slow facts (all but the clock) are kept.
+const CACHE: std::time::Duration = std::time::Duration::from_secs(60);
+/// The longest one command may take.
+const COMMAND: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// This Mac's facts, read with commands that never prompt. The clock is read every time; the
+/// rest is kept for a minute.
+#[derive(Debug, Default)]
+pub struct SystemFacts {
+    cached: tokio::sync::Mutex<Option<(std::time::Instant, Facts)>>,
+}
+
+impl SystemFacts {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// One command's output, trimmed. `None` when it failed or took too long.
+async fn run(cmd: &str, args: &[&str]) -> Option<String> {
+    let out = tokio::time::timeout(
+        COMMAND,
+        tokio::process::Command::new(cmd)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+/// `pmset -g batt`: "… -InternalBattery-0 (id=…)\t85%; charging; …". `None` with no battery.
+pub fn parse_battery(text: &str) -> Option<Battery> {
+    let line = text.lines().find(|l| l.contains("InternalBattery"))?;
+    let pct = line.split('\t').nth(1).unwrap_or(line);
+    let percent = pct
+        .split('%')
+        .next()?
+        .trim()
+        .rsplit(' ')
+        .next()?
+        .parse()
+        .ok()?;
+    let state = pct.split(';').nth(1).map(str::trim).unwrap_or("");
+    let charging = state == "charging" || state == "charged" || state == "finishing charge";
+    Some(Battery { percent, charging })
+}
+
+/// `df -k <dir>`: the second line's fourth column, in KiB, as bytes.
+pub fn parse_df(text: &str) -> Option<u64> {
+    let line = text.lines().nth(1)?;
+    let kib: u64 = line.split_whitespace().nth(3)?.parse().ok()?;
+    Some(kib * 1024)
+}
+
+async fn slow_facts() -> Facts {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+    let df_args = ["-k", home.as_str()];
+    let (name, version, computer, hw, chip, mem, df, style, batt) = tokio::join!(
+        run("/usr/bin/sw_vers", &["-productName"]),
+        run("/usr/bin/sw_vers", &["-productVersion"]),
+        run("/usr/sbin/scutil", &["--get", "ComputerName"]),
+        run("/usr/sbin/sysctl", &["-n", "hw.model"]),
+        run("/usr/sbin/sysctl", &["-n", "machdep.cpu.brand_string"]),
+        run("/usr/sbin/sysctl", &["-n", "hw.memsize"]),
+        run("/bin/df", &df_args),
+        // Fails (no key) in light mode.
+        run("/usr/bin/defaults", &["read", "-g", "AppleInterfaceStyle"]),
+        run("/usr/bin/pmset", &["-g", "batt"]),
+    );
+    let model = match (hw, chip) {
+        (Some(hw), Some(chip)) => Some(format!("{hw} ({chip})")),
+        (hw, chip) => hw.or(chip),
+    };
+    Facts {
+        os_name: name,
+        os_version: version,
+        computer_name: computer,
+        model,
+        memory_bytes: mem.and_then(|m| m.parse().ok()),
+        free_bytes: df.as_deref().and_then(parse_df),
+        dark: Some(style.is_some_and(|s| s.eq_ignore_ascii_case("dark"))),
+        battery: batt.as_deref().and_then(parse_battery),
+        ..Facts::default()
+    }
+}
+
+#[async_trait]
+impl MacFacts for SystemFacts {
+    async fn read(&self) -> Facts {
+        let mut cached = self.cached.lock().await;
+        let mut facts = match cached.as_ref() {
+            Some((at, f)) if at.elapsed() < CACHE => f.clone(),
+            _ => {
+                let f = slow_facts().await;
+                *cached = Some((std::time::Instant::now(), f.clone()));
+                f
+            }
+        };
+        drop(cached);
+        if let Some(now) = run("/bin/date", &["+%A, %B %-d, %Y|%-I:%M %p|%Z"]).await {
+            let mut parts = now.split('|').map(str::to_string);
+            facts.date = parts.next();
+            facts.time = parts.next();
+            facts.zone = parts.next();
+        }
+        facts
+    }
+}
+
 // ---------------------------------------------------------------- questions
 
 /// Which fact a question asks for.
@@ -355,6 +474,30 @@ mod tests {
             Some("It's in light mode.")
         );
         assert_eq!(none.block(), "");
+    }
+
+    #[test]
+    fn pmset_and_df_are_read() {
+        let batt = "Now drawing from 'AC Power'\n -InternalBattery-0 (id=4653155)\t85%; charging; 0:42 remaining present: true";
+        assert_eq!(
+            parse_battery(batt),
+            Some(Battery {
+                percent: 85,
+                charging: true
+            })
+        );
+        let on_battery = "Now drawing from 'Battery Power'\n -InternalBattery-0 (id=1)\t7%; discharging; 0:20 remaining present: true";
+        assert_eq!(
+            parse_battery(on_battery),
+            Some(Battery {
+                percent: 7,
+                charging: false
+            })
+        );
+        assert_eq!(parse_battery("Now drawing from 'AC Power'"), None);
+        let df = "Filesystem 1024-blocks Used Available Capacity iused ifree %iused Mounted on\n/dev/disk3s5 971350180 700000000 207421875 78% 1 2 0% /System/Volumes/Data";
+        assert_eq!(parse_df(df), Some(207_421_875 * 1024));
+        assert_eq!(parse_df("nonsense"), None);
     }
 
     #[test]

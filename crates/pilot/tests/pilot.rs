@@ -340,6 +340,7 @@ fn harness_full(b: Brain, cfg: PilotConfig, delay: Duration, windows: Vec<Window
         llm: None,
         ocr: None,
         skills: None,
+        facts: None,
     });
     H {
         driver,
