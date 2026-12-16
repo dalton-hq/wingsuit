@@ -653,7 +653,10 @@ fn build_llm(
         Url::parse(&cfg.models.ollama_url).context("models.ollama_url is not a URL")?;
     let ollama: Arc<dyn LlmClient> = match clients {
         Some(c) => c.ollama.clone(),
-        None => Arc::new(OllamaClient::new(ollama_url, None)),
+        // On a Mac under 32 GB the 9B models free their memory sooner (`SMALL_MAC_KEEP_ALIVE`).
+        None => Arc::new(
+            OllamaClient::new(ollama_url, None).with_memory(crate::sysinfo::total_ram_bytes()),
+        ),
     };
     let use_cloud = cloud_allowed(cfg);
     let anthropic = match cred {

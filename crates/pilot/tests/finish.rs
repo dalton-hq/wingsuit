@@ -203,7 +203,11 @@ async fn a_vision_miss_then_guesses_then_the_ask() {
         run_step(&ctx, &spotify_win(), &intent("play my liked songs")).await
     });
     until(|| !badges(&s).is_empty()).await;
-    assert_eq!(local.requests().len(), 1, "vision ran first");
+    // Vision first, then the Plan role's pick (it has no answer either: no script left).
+    let reqs = local.requests();
+    assert_eq!(reqs.len(), 2, "vision, then the Plan role");
+    assert_eq!(reqs[0].0, HOLO);
+    assert_ne!(reqs[1].0, HOLO);
     assert_eq!(
         clicks(&s.fake).len(),
         2,

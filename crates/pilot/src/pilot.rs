@@ -936,6 +936,14 @@ impl AgentUi {
                     self.summary(group);
                     true
                 }
+                // A model thinking for this agent ("Thinking it over…"): its part of the joint
+                // bar, never one agent's bar over the group's.
+                BarKind::Thinking => {
+                    let doing = bar.text.to_lowercase();
+                    group.set(&self.name, Some(doing), Some(AgentState::Working));
+                    self.summary(group);
+                    true
+                }
                 // A step's rest bar: the others may still be working.
                 BarKind::Idle | BarKind::Listening => {
                     self.summary(group);
@@ -2108,6 +2116,7 @@ impl Controller {
             text,
             task: id.clone(),
             cant_tell: Mutex::new(None),
+            ran_in: Mutex::new(None),
             seat: seat_id,
         };
         self.launch(
@@ -2246,6 +2255,9 @@ struct Turn {
     task: Option<String>,
     /// A risky step's "can't tell" text: the bar keeps it when the request ends.
     cant_tell: Mutex<Option<String>>,
+    /// The app of the window the last task ran in (`None` when it found none): what a skipped
+    /// question holds (`Held`).
+    ran_in: Mutex<Option<String>>,
     /// This agent context's registration with the agent manager.
     seat: u64,
 }
@@ -2557,7 +2569,8 @@ impl Turn {
             // Any mismatch: the normal loop from this step on.
             replaying &= learn.as_ref().is_some_and(|l| l.replayed);
             learned.push(learn);
-            let go_on = held.after(&out, &spec, &windows);
+            let ran_in = lock(&self.ran_in).take();
+            let go_on = held.after(&out, &spec, &windows, ran_in.as_deref());
             last = Some(out);
             if !go_on {
                 break;
@@ -3148,6 +3161,30 @@ impl Turn {
         context_app: &mut Option<OpenedApp>,
         skill: Option<&SkillStep>,
     ) -> (StepOutcome, Option<Learned>) {
+        // A step in an app that is not running opens it first, the way "open X" does: in the
+        // background, never activating it. The step then waits for that app's window, as
+        // "open X, then …" does, and never runs in another app's window.
+        if pinned.is_none()
+            && let Some(app) = not_open(&self.shared, windows, spec, context_app.as_ref()).await
+        {
+            let open = TaskSpec {
+                text: format!("open {app}"),
+                dictation: None,
+                app_hint: Some(app),
+                secret: plan::Secret::None,
+            };
+            let (out, _) =
+                Box::pin(self.task(&open, i, n, windows, quick, None, context_app, None)).await;
+            if !matches!(
+                out,
+                StepOutcome::Done {
+                    action: ActionKind::Open,
+                    ..
+                }
+            ) {
+                return (out, None);
+            }
+        }
         let line = self
             .shared
             .push_line(self.name(), &spec.text, StepStatus::Active);
@@ -3162,10 +3199,7 @@ impl Turn {
                 .find(|w| w.win == p.win && w.on_screen)
                 .cloned()
                 .map_or(Where::Nowhere, Where::Win),
-            None => match not_open(&self.shared, windows, spec, context_app.as_ref()).await {
-                Some(app) => Where::NotOpen(app),
-                None => target_window(windows, spec, quick, context_app.as_ref(), &self.cfg),
-            },
+            None => target_window(windows, spec, quick, context_app.as_ref(), &self.cfg),
         };
         let found = match place {
             Where::Win(win) => Ok(win),
@@ -3202,6 +3236,7 @@ impl Turn {
             }
         };
         self.shared.card(self.name(), &win);
+        *lock(&self.ran_in) = Some(win.app_name.clone());
         // The window is this agent's while it works there: another agent waits its turn.
         let mut waited = false;
         let leased = self
@@ -3358,6 +3393,7 @@ impl Turn {
                 gated: false,
                 task: self.task.clone(),
                 cant_tell: Mutex::new(None),
+                ran_in: Mutex::new(None),
                 seat: seat_id,
             };
             let (windows, quick) = (windows.to_vec(), quick.cloned());
@@ -3423,7 +3459,8 @@ impl Turn {
             let (out, _) = self
                 .task(spec, i, n, &windows, quick, None, &mut context_app, None)
                 .await;
-            let go_on = held.after(&out, spec, &windows);
+            let ran_in = lock(&self.ran_in).take();
+            let go_on = held.after(&out, spec, &windows, ran_in.as_deref());
             last = Some(out);
             if !go_on {
                 break;
@@ -4215,11 +4252,12 @@ fn ignored(q: &QuickAnswers) -> bool {
     q.for_me < FOR_ME_MIN || (q.kind == SpeechKind::Chatter && q.kind_conf >= CHATTER_MIN)
 }
 
-/// The apps of a plan's steps that ended at a question (ruling 5). A later step in another app
-/// does not depend on them, so the plan goes on with it; a step in one of their apps, a step
-/// with no app, or words to type may need what they would have done, and does not run. The
-/// planner's dependency information is the app each task runs in (`agents::assign`): a step
-/// that asked with no app to go by ends the plan, as before.
+/// The apps of a plan's steps that ended at a question (ruling 5): the app of the window each
+/// one ran in, which need not be the app in front (agents work in background windows). A later
+/// step that names another app does not depend on them, so the plan goes on with it; a step in
+/// one of their apps, a step that names no app, or words to type may need what they would have
+/// done, and does not run. The planner's dependency information is the app each task runs in
+/// (`agents::assign`): a step that asked with no app to go by ends the plan, as before.
 #[derive(Default)]
 struct Held {
     apps: Vec<String>,
@@ -4228,12 +4266,23 @@ struct Held {
 impl Held {
     /// After a step: whether the plan goes on. Done, would-do and Stuck go on (Stuck always
     /// did); a question goes on only when its app is known.
-    fn after(&mut self, out: &StepOutcome, spec: &TaskSpec, windows: &[WindowInfo]) -> bool {
+    /// `ran_in` is the app of the window the step ran in, when it found one.
+    fn after(
+        &mut self,
+        out: &StepOutcome,
+        spec: &TaskSpec,
+        windows: &[WindowInfo],
+        ran_in: Option<&str>,
+    ) -> bool {
         match out {
             StepOutcome::Done { .. } | StepOutcome::WouldDo { .. } | StepOutcome::Stuck { .. } => {
                 true
             }
-            StepOutcome::Asked { .. } => match task_app(spec, windows) {
+            StepOutcome::Asked { .. } => match ran_in
+                .map(|app| app.trim().to_lowercase())
+                .filter(|app| !app.is_empty())
+                .or_else(|| task_app(spec, windows))
+            {
                 Some(app) => {
                     self.apps.push(app);
                     true
@@ -4244,12 +4293,18 @@ impl Held {
         }
     }
 
-    /// Whether a step (`None`: words to type, or an edit) may depend on a held one.
+    /// Whether a step (`None`: words to type, or an edit) may depend on a held one. A step that
+    /// names no app may: the app in front says nothing about where the plan was working.
     fn blocks(&self, spec: Option<&TaskSpec>, windows: &[WindowInfo]) -> bool {
-        !self.apps.is_empty()
-            && spec
-                .and_then(|s| task_app(s, windows))
-                .is_none_or(|app| self.apps.contains(&app))
+        if self.apps.is_empty() {
+            return false;
+        }
+        let Some(spec) =
+            spec.filter(|s| s.app_hint.as_deref().is_some_and(|h| !h.trim().is_empty()))
+        else {
+            return true;
+        };
+        task_app(spec, windows).is_none_or(|app| self.apps.contains(&app))
     }
 }
 
@@ -4496,5 +4551,71 @@ mod tests {
         g.resumed("B");
         assert_eq!(g.bar(), ask);
         assert_eq!(g.shown_ask().as_deref(), Some("B"));
+    }
+
+    fn window(app: &str, id: u32, focused: bool) -> WindowInfo {
+        WindowInfo {
+            win: WindowRef {
+                pid: id as i32,
+                window_id: id,
+            },
+            app_name: app.into(),
+            bundle_id: String::new(),
+            title: String::new(),
+            frame: wingsuit_proto::screen::Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 800.0,
+                h: 600.0,
+            },
+            on_screen: true,
+            focused,
+        }
+    }
+
+    fn spec(text: &str, app: Option<&str>) -> TaskSpec {
+        TaskSpec {
+            text: text.into(),
+            dictation: None,
+            app_hint: app.map(str::to_string),
+            secret: plan::Secret::None,
+        }
+    }
+
+    /// Finish-tasks review, Important 3: the user works in Notes while the plan works in Mail.
+    /// A skipped question in Mail holds Mail, and a later step with no app of its own may need
+    /// it: it never runs, whatever app is in front.
+    #[test]
+    fn a_step_with_no_app_after_a_skipped_question_does_not_run() {
+        let windows = [window("Notes", 1, true), window("Mail", 2, false)];
+        let mut held = Held::default();
+        let asked = spec("find the invoice from Acme", Some("Mail"));
+        let skipped = StepOutcome::Asked { answered: false };
+        assert!(held.after(&skipped, &asked, &windows, Some("Mail")));
+        let next = spec("reply that it's paid", None);
+        assert!(
+            held.blocks(Some(&next), &windows),
+            "depends on the held step"
+        );
+        assert!(held.blocks(Some(&spec("flag it", Some("Mail"))), &windows));
+        assert!(!held.blocks(Some(&spec("open notes", Some("Notes"))), &windows));
+        assert!(held.blocks(None, &windows), "words to type");
+    }
+
+    /// The app held is the one the asked step ran in, not the app in front: a step with no hint
+    /// that ran in Mail (an app an earlier step opened) holds Mail.
+    #[test]
+    fn a_skipped_question_holds_the_app_it_ran_in() {
+        let windows = [window("Notes", 1, true), window("Mail", 2, false)];
+        let mut held = Held::default();
+        let skipped = StepOutcome::Asked { answered: false };
+        assert!(held.after(
+            &skipped,
+            &spec("click the thing", None),
+            &windows,
+            Some("Mail")
+        ));
+        assert!(held.blocks(Some(&spec("flag it", Some("Mail"))), &windows));
+        assert!(!held.blocks(Some(&spec("pin it", Some("Notes"))), &windows));
     }
 }

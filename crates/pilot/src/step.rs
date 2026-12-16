@@ -40,8 +40,18 @@
 //! **Asking is the last resort.** An unsure step tries, in order: a rule (apps by name), the
 //! picker, the Plan role's pick, vision (the Deep role's point in the window's pixels, traced
 //! as `decide.vision`; never for a risky pick or a window it may not capture), then up to two
-//! verified guesses (`decide.guess`; from 0.2 up, or 0.05 up with no vision to turn to). Only a
-//! risky, ambiguous step, or one where all of these failed, asks.
+//! verified guesses (`decide.guess`; from 0.2 up, or 0.05 up once vision is out or with none to
+//! turn to). Only a risky, ambiguous step, or one where all of these failed, asks.
+//!
+//! - In a sparse window the step goes to vision before the Plan role; when vision misses (no
+//!   answer, no capture, past its deadline, or a pick whose check fails) the Plan role still
+//!   gets its say before the guesses.
+//! - The first guess is the picker's own pick; a second is only a candidate whose own label the
+//!   words name.
+//! - Each Plan-role pick and each vision call has a deadline (`llm_pick_timeout_ms`,
+//!   `vision_timeout_ms`); past it the step moves on. The bar says "Thinking it over…" or
+//!   "Looking at the screen…" while one runs.
+//! - With the picker down, its notice goes up and the Plan role picks from the same list.
 //!
 //! Nothing here activates an app or moves the user's cursor: the ghost cursor is an overlay mark.
 
@@ -63,7 +73,7 @@ use wingsuit_eyes::text::words;
 use wingsuit_hands::{DriverError, Effect, ElementRef};
 use wingsuit_llm::router::LlmRole;
 use wingsuit_proto::clock::now_ns;
-use wingsuit_proto::messages::{AgentState, Badge, CoreMsg, Mark};
+use wingsuit_proto::messages::{AgentDot, AgentState, Badge, BarButton, BarState, CoreMsg, Mark};
 use wingsuit_proto::screen::{ActionKind, Element, Rect, WindowInfo, WindowRef, WindowSnapshot};
 use wingsuit_proto::secret;
 use wingsuit_trace::names;
@@ -79,7 +89,7 @@ use crate::plan;
 use crate::risk::{self, RiskCategory};
 use crate::rollback::{UndoEntry, UndoKind};
 use crate::skills::{Selector, SkillStep, fingerprint};
-use crate::ui::{bar_confirm, bar_idle, bar_thinking, bar_waiting};
+use crate::ui::{bar_acting, bar_confirm, bar_idle, bar_thinking, bar_waiting};
 use crate::verify;
 use crate::vision;
 
@@ -577,6 +587,8 @@ async fn attempt(
         }
     }
 
+    // Whether the Plan role has had its say on this attempt (it is asked once).
+    let mut llm_tried = false;
     // 4. Decide, or take the skill's element.
     let (action, mut n, mut conf, mut risk_score, mut chosen) = match (skill, forced) {
         // Deep think's answer: no model call, the same commit rules after it. No score was made
@@ -611,6 +623,16 @@ async fn attempt(
             };
             let (pick, mut risk_score) = match decided {
                 Ok(d) => d,
+                // The picker is down: its notice stays up, and the Plan role may still finish the
+                // step from the same list.
+                Err(out) if picker_down(ctx, &out) => {
+                    llm_tried = true;
+                    match picker_down_pick(ctx, intent, &seen).await {
+                        Ok(Some(pick)) => (pick, 0),
+                        Ok(None) => return out,
+                        Err(stopped) => return stopped,
+                    }
+                }
                 Err(out) => return out,
             };
             let action = match seen {
@@ -651,7 +673,9 @@ async fn attempt(
             if let (Some(llm), Some(list)) = (&ctx.llm, seen.list())
                 && conf < fire_threshold(ctx, intent, compose)
                 && !to_vision
+                && !llm_tried
             {
+                llm_tried = true;
                 let picked = tokio::select! {
                     biased;
                     () = ctx.cancel.cancelled() => return StepOutcome::Cancelled,
@@ -693,8 +717,13 @@ async fn attempt(
     // pixels, when this agent may take them. Its point picks the candidate under it, or is a
     // point to click; either is checked like a guess.
     let sees = fresh && vision_ready(ctx, win, intent, compose, &seen, action);
-    let mut vision_pending = false;
+    // A pick from vision or a late Plan-role pick, checked like a guess: when its check fails,
+    // the next rung takes over.
+    let mut pending: Option<Rung> = None;
     let mut vision_n = None;
+    // Vision was tried and is out: it found nothing, could not capture, ran past its deadline,
+    // or its pick failed its check. The guesses then go as low as with no vision at all.
+    let mut vision_out = false;
     if sees
         && conf < fire_threshold(ctx, intent, compose)
         && !risky_pick(&seen, n, risk_score, action, intent, compose, &t)
@@ -709,7 +738,28 @@ async fn attempt(
                 n = under;
                 conf = DEEP_CONF;
                 chosen = Some(target);
-                vision_pending = true;
+                pending = Some(Rung::Vision);
+                if let Some(row) = row.as_mut() {
+                    row.n = n;
+                    row.conf = conf;
+                }
+            }
+            Ok(None) => vision_out = true,
+            Err(out) => return out,
+        }
+    }
+    // Vision is out and the Plan role has not had its say (a sparse window went straight to
+    // vision): its pick from the same list comes before any guess (ruling 3b).
+    if vision_out && !llm_tried {
+        llm_tried = true;
+        match late_llm_pick(ctx, intent, &seen, &[]).await {
+            Ok(Some(m)) => {
+                if Some(m) != kev_n {
+                    risk_score = 0;
+                }
+                n = Some(m);
+                conf = LLM_PICK_CONF;
+                pending = Some(Rung::Llm);
                 if let Some(row) = row.as_mut() {
                     row.n = n;
                     row.conf = conf;
@@ -722,9 +772,9 @@ async fn attempt(
     // A safe pick the step is unsure of is tried, checked, and the next candidate tried when the
     // check fails, before any ask (ruling 3): only a click, select or open the check can see,
     // at the end of the turn, on a pick the picker had some idea about. With no vision to turn
-    // to, the floor is lower: a wrong safe click is undoable, a question may not be answerable.
-    let floor = if sees { GUESS_MIN } else { GUESS_MIN_BLIND };
-    let guessable = intent.phase == Phase::EndOfTurn
+    // to, or once vision is out, the floor is lower: a wrong safe click is undoable, a question
+    // may not be answerable.
+    let guess_kind = intent.phase == Phase::EndOfTurn
         && fresh
         && !compose
         && intent.dictation.is_none()
@@ -732,12 +782,21 @@ async fn attempt(
             action,
             ActionKind::Click | ActionKind::Select | ActionKind::Open
         )
-        && matches!(seen, Seen::Window { .. } | Seen::Ocr { .. } | Seen::Apps(_))
-        && kev_conf >= floor;
+        && matches!(seen, Seen::Window { .. } | Seen::Ocr { .. } | Seen::Apps(_));
+    let guessable_at = |vision_out: bool| {
+        let floor = if sees && !vision_out {
+            GUESS_MIN
+        } else {
+            GUESS_MIN_BLIND
+        };
+        guess_kind && kev_conf >= floor
+    };
+    let mut guessable = guessable_at(vision_out);
     let mut guesses = 0u8;
     let mut tried: Vec<u32> = Vec::new();
     loop {
-        let vision_try = std::mem::take(&mut vision_pending);
+        let rung = pending.take();
+        let vision_try = rung.is_some();
         // 5. Ask when there is no element, or the pick is unsure: unless it can be guessed.
         let mut target = chosen.take().or_else(|| n.and_then(|n| seen.target(n)));
         let can_guess = guessable
@@ -1122,21 +1181,45 @@ async fn attempt(
                 // A guess the check says did nothing: the next candidate, then the ask.
                 if guessing && passed == Some(false) {
                     clear(ctx, &[cursor]);
-                    if vision_try {
-                        // Vision's pick did nothing: the pickers' own, guessed from the top.
-                        tried.extend(vision_n);
-                        conf = kev_conf;
-                        risk_score = kev_risk;
-                        n = kev_n
-                            .filter(|k| !tried.contains(k))
-                            .or_else(|| seen.numbers().into_iter().find(|m| !tried.contains(m)));
-                        must_ask = n.is_none() || !guessable;
-                    } else {
-                        guesses += 1;
-                        tried.push(current.n);
-                        n = seen.numbers().into_iter().find(|m| !tried.contains(m));
-                        must_ask = n.is_none() || guesses >= MAX_GUESSES;
+                    match rung {
+                        Some(Rung::Vision) => {
+                            // Vision's pick did nothing: vision is out. The Plan role's pick,
+                            // when it has not had its say, then the guesses.
+                            tried.extend(vision_n);
+                            vision_out = true;
+                            guessable = guessable_at(vision_out);
+                            if !llm_tried {
+                                llm_tried = true;
+                                match late_llm_pick(ctx, intent, &seen, &tried).await {
+                                    Ok(Some(m)) => {
+                                        risk_score = if Some(m) == kev_n { kev_risk } else { 0 };
+                                        n = Some(m);
+                                        conf = LLM_PICK_CONF;
+                                        pending = Some(Rung::Llm);
+                                        must_ask = false;
+                                        continue;
+                                    }
+                                    Ok(None) => {}
+                                    Err(out) => return out,
+                                }
+                            }
+                        }
+                        Some(Rung::Llm) => tried.push(current.n),
+                        None => {
+                            guesses += 1;
+                            tried.push(current.n);
+                            n = next_guess(&seen, intent, &tried);
+                            must_ask = n.is_none() || guesses >= MAX_GUESSES;
+                            continue;
+                        }
                     }
+                    // The pickers' own pick, guessed from the top; then one whose label matches.
+                    conf = kev_conf;
+                    risk_score = kev_risk;
+                    n = kev_n
+                        .filter(|k| !tried.contains(k))
+                        .or_else(|| next_guess(&seen, intent, &tried));
+                    must_ask = n.is_none() || !guessable;
                     continue;
                 }
                 return StepOutcome::Done {
@@ -2622,7 +2705,8 @@ fn risky_pick(
 }
 
 /// The Plan role's pick ([`fallback::llm_pick_with`]), traced as `decide.llm` with the model,
-/// its timing and what came of it.
+/// its timing and what came of it. The bar says it is thinking while it runs; past
+/// `llm_pick_timeout_ms` it gives up (`outcome: timeout`) and the step moves on to the next rung.
 async fn llm_pick(
     ctx: &AgentCtx,
     llm: &wingsuit_llm::router::LlmRouter,
@@ -2639,13 +2723,151 @@ async fn llm_pick(
         .attr("model", json!(model))
         .attr("conf", json!(conf))
         .attr("outcome", json!("stopped"));
-    let picked =
-        fallback::llm_pick_with(llm, intent.for_models(), list, &ctx.cfg.instructions).await;
-    let outcome = if picked.is_some() { "picked" } else { "none" };
+    show_model_bar(ctx, copy::THINKING_IT_OVER);
+    let deadline = Duration::from_millis(u64::from(ctx.cfg.llm_pick_timeout_ms));
+    let picked = tokio::time::timeout(
+        deadline,
+        fallback::llm_pick_with(llm, intent.for_models(), list, &ctx.cfg.instructions),
+    )
+    .await;
+    show_step_bar(ctx, intent);
+    let (picked, outcome) = match picked {
+        Ok(Some(n)) => (Some(n), "picked"),
+        Ok(None) => (None, "none"),
+        Err(_) => (None, "timeout"),
+    };
     span.attr("outcome", json!(outcome))
         .attr("n", json!(picked))
         .end();
     picked
+}
+
+/// Where a pick checked like a guess came from: when its check fails, the next rung takes over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rung {
+    Vision,
+    Llm,
+}
+
+/// Whether the step ended on the picker being down (`copy::missing`).
+fn picker_down(ctx: &AgentCtx, out: &StepOutcome) -> bool {
+    matches!(out, StepOutcome::Waiting(text) if *text == copy::missing(&ctx.cfg.picker_name, MODELS_UP))
+}
+
+/// The picker is down: the Plan role's pick over the same list's top candidates stands in for
+/// it, at the LLM pick's confidence. `Ok(None)` with no LLM, no list, or no answer. A stop ends it.
+async fn picker_down_pick(
+    ctx: &AgentCtx,
+    intent: &Intent,
+    seen: &Seen,
+) -> Result<Option<wingsuit_decide::Pick>, StepOutcome> {
+    let (Some(llm), Some(list)) = (&ctx.llm, seen.list()) else {
+        return Ok(None);
+    };
+    let picked = tokio::select! {
+        biased;
+        () = ctx.cancel.cancelled() => return Err(StepOutcome::Cancelled),
+        p = llm_pick(ctx, llm, intent, list, 0.0) => p,
+    };
+    Ok(picked.map(|n| wingsuit_decide::Pick {
+        element_n: Some(n),
+        element_conf: LLM_PICK_CONF,
+        action: decide_action(intent.hint),
+        action_conf: 1.0,
+    }))
+}
+
+/// The action the words suggest, as the picker would have answered it: a click by default.
+fn decide_action(hint: Option<ActionKind>) -> wingsuit_decide::ActionKind {
+    use wingsuit_decide::ActionKind as A;
+    match hint {
+        Some(ActionKind::Type) => A::Type,
+        Some(ActionKind::Scroll) => A::Scroll,
+        Some(ActionKind::Open) => A::Open,
+        Some(ActionKind::Select) => A::Select,
+        Some(ActionKind::Drag) => A::Drag,
+        Some(ActionKind::Shortcut) => A::Shortcut,
+        Some(ActionKind::Click | ActionKind::Focus) | None => A::Click,
+    }
+}
+
+/// The Plan role's pick once vision is out, when it has not had its say: never one already
+/// tried. `Ok(None)` with no LLM, no list or no new answer. A stop ends it.
+async fn late_llm_pick(
+    ctx: &AgentCtx,
+    intent: &Intent,
+    seen: &Seen,
+    tried: &[u32],
+) -> Result<Option<u32>, StepOutcome> {
+    let (Some(llm), Some(list)) = (&ctx.llm, seen.list()) else {
+        return Ok(None);
+    };
+    let picked = tokio::select! {
+        biased;
+        () = ctx.cancel.cancelled() => return Err(cancelled(ctx, &[])),
+        p = llm_pick(ctx, llm, intent, list, 0.0) => p,
+    };
+    Ok(picked.filter(|m| !tried.contains(m)))
+}
+
+/// The next guess after the picker's own: the best-listed candidate not tried yet whose own
+/// label matches the step's words. A candidate nobody chose and nothing names is never guessed.
+fn next_guess(seen: &Seen, intent: &Intent, tried: &[u32]) -> Option<u32> {
+    let said = words(intent.for_models());
+    seen.numbers()
+        .into_iter()
+        .filter(|m| !tried.contains(m))
+        .find(|m| {
+            seen.target(*m)
+                .is_some_and(|t| label_matches(&t.label, &said))
+        })
+}
+
+/// Whether one of `label`'s words is one of the words said, or one starts the other (3 letters
+/// up): "Liked Songs" for "play my liked songs", "Settings" for "open the setting".
+fn label_matches(label: &str, said: &[String]) -> bool {
+    words(label).iter().any(|l| {
+        said.iter().any(|w| {
+            l == w
+                || (l.chars().count() >= 3
+                    && w.chars().count() >= 3
+                    && (l.starts_with(w.as_str()) || w.starts_with(l.as_str())))
+        })
+    })
+}
+
+/// The bar while a model thinks: what it is doing, with the agent's dot and Stop, so a cold
+/// model never leaves the user with a silent bar.
+fn show_model_bar(ctx: &AgentCtx, text: &str) {
+    ctx.ui.send(CoreMsg::Bar(BarState {
+        agents: vec![AgentDot {
+            agent: ctx.name.clone(),
+            state: AgentState::Working,
+        }],
+        button: Some(BarButton::Stop),
+        ..bar_thinking(text)
+    }));
+}
+
+/// The bar back on the step once a model has answered: its words, the dot and Stop.
+fn show_step_bar(ctx: &AgentCtx, intent: &Intent) {
+    ctx.ui.send(CoreMsg::Bar(BarState {
+        detail: None,
+        ..bar_acting(&ctx.name, &intent.text, 1, 1)
+    }));
+}
+
+/// One vision call, cut off at `vision_timeout_ms`: `None` past it, as for no answer.
+async fn deep_point_within(
+    ctx: &AgentCtx,
+    llm: &wingsuit_llm::router::LlmRouter,
+    frame: Rect,
+    goal: &str,
+    png: &[u8],
+) -> Result<Option<(f64, f64)>, tokio::time::error::Elapsed> {
+    show_model_bar(ctx, copy::LOOKING_AT_SCREEN);
+    let deadline = Duration::from_millis(u64::from(ctx.cfg.vision_timeout_ms));
+    tokio::time::timeout(deadline, vision::deep_point(ctx, llm, frame, goal, png)).await
 }
 
 /// Vision before an ask (ruling 1): the Deep role's point in the window's pixels, with the
@@ -2681,9 +2903,16 @@ async fn look(
     let point = tokio::select! {
         biased;
         () = ctx.cancel.cancelled() => return Err(cancelled(ctx, &[])),
-        p = vision::deep_point(ctx, &llm, snap.info.frame, intent.for_models(), &png) => p,
+        p = deep_point_within(ctx, &llm, snap.info.frame, intent.for_models(), &png) => p,
     };
-    let Some((x, y)) = point else {
+    show_step_bar(ctx, intent);
+    let Some((x, y)) = (match point {
+        Ok(p) => p,
+        Err(_) => {
+            span.attr("outcome", json!("timeout")).end();
+            return Ok(None);
+        }
+    }) else {
         span.attr("outcome", json!("none")).end();
         return Ok(None);
     };
@@ -2794,9 +3023,10 @@ async fn vision_fallback(
     let point = tokio::select! {
         biased;
         () = ctx.cancel.cancelled() => return Err(cancelled(ctx, &[])),
-        p = vision::deep_point(ctx, &llm, frame, intent.for_models(), &png) => p,
+        p = deep_point_within(ctx, &llm, frame, intent.for_models(), &png) => p,
     };
-    Ok(point.map(|(x, y)| {
+    show_step_bar(ctx, intent);
+    Ok(point.ok().flatten().map(|(x, y)| {
         trace_vision(ctx, intent, "deep");
         Seen::Point {
             snap: snap.clone(),
