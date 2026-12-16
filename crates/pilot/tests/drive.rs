@@ -1601,6 +1601,27 @@ async fn arithmetic_is_answered_at_once_with_no_model_or_window() {
     assert!(clicks(&p.fake).is_empty() && typed(&p.fake).is_empty());
 }
 
+/// The computer's name is the user's: the loop's model reads it only when the goal asks about
+/// the name.
+#[tokio::test(start_paused = true)]
+async fn the_loop_reads_the_computer_name_only_when_the_goal_asks_for_it() {
+    for (said, named) in [
+        ("is there enough memory on here for a 9b model?", false),
+        ("yo rename the screenshots on my computer by name", false),
+        ("is there a surname in the computer name?", true),
+        ("can you check the hostname against the wiki", true),
+    ] {
+        let llm = ScriptLlm::new(vec![says(turn("Done", vec![], true))]);
+        let (p, _) = pilot_with_facts(llm.clone(), vec![], picker(&[]), Some(test_mac()));
+        type_task(&p, "t1", said, None).await;
+        idle(&p).await;
+        assert_eq!(llm.requests().len(), 1, "{said}");
+        let seen = llm.seen(0);
+        assert!(seen.contains("Memory: 16 GB"), "{seen}");
+        assert_eq!(seen.contains("Test Mac"), named, "{said}: {seen}");
+    }
+}
+
 /// A sum inside a command that types is the command's, never an answer.
 #[tokio::test(start_paused = true)]
 async fn a_sum_to_type_is_not_answered() {

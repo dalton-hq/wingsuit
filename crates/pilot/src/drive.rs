@@ -471,7 +471,7 @@ async fn observe(
     }
     // What this Mac is: a question about it ends in one turn.
     if let Some(facts) = &ctx.facts {
-        text.push_str(&facts.read().await.block());
+        text.push_str(&facts.read().await.block(&goal.text));
     }
     // A thin tree: the pixels' words join it, read on this Mac.
     let thin = sparse::actionable_count(&snap) < 3 || sparse::is_sparse(&snap);

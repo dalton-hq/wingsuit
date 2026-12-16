@@ -5,8 +5,8 @@
 //! (`sw_vers`, `sysctl`, `scutil --get ComputerName`, `defaults read -g`, `pmset -g batt`,
 //! `df`), cached for a minute, the battery and the appearance for 5 s. Tests use a fake.
 //!
-//! The computer's name is the user's: it goes into an answer or the loop's `<this_mac>` block,
-//! never into a trace or a log.
+//! The computer's name is the user's: it goes into an answer, or into the loop's `<this_mac>`
+//! block when the goal asks about the name, and never into a trace or a log.
 
 use async_trait::async_trait;
 
@@ -86,13 +86,17 @@ impl Facts {
         })
     }
 
-    /// The facts as the task loop reads them: a short `<this_mac>` block, one fact a line.
-    pub fn block(&self) -> String {
+    /// The facts as the task loop reads them for `goal`: a short `<this_mac>` block, one fact
+    /// a line. The computer's name (often the user's own) is in it only when the goal asks
+    /// about the name.
+    pub fn block(&self, goal: &str) -> String {
         let mut lines = Vec::new();
         if let Some(os) = self.os() {
             lines.push(format!("System: {os}"));
         }
-        if let Some(name) = &self.computer_name {
+        if let Some(name) = &self.computer_name
+            && asks_name(goal)
+        {
             lines.push(format!("Computer name: {name}"));
         }
         if let Some(model) = &self.model {
@@ -130,6 +134,34 @@ impl Facts {
         }
         format!("<this_mac>\n{}\n</this_mac>\n", lines.join("\n"))
     }
+}
+
+/// Whether `goal`'s words are about this Mac's name: "computer name", "what's this mac
+/// called", "the name of this computer", "hostname".
+fn asks_name(goal: &str) -> bool {
+    let said = crate::text::words(goal).replace(['’', '‘'], "'");
+    let w: Vec<&str> = said.split(' ').collect();
+    let at = |i: usize| w.get(i).copied().unwrap_or("");
+    let mac = |x: &str| {
+        matches!(
+            x.strip_suffix("'s").unwrap_or(x),
+            "mac" | "macbook" | "computer" | "machine" | "laptop"
+        )
+    };
+    let called = |x: &str| matches!(x, "name" | "called" | "named");
+    (0..w.len()).any(|i| {
+        at(i) == "hostname"
+            || (at(i) == "host" && at(i + 1) == "name")
+            // "computer name", "this mac called".
+            || (mac(at(i)) && called(at(i + 1)))
+            // "what this computer is called".
+            || (mac(at(i)) && at(i + 1) == "is" && called(at(i + 2)))
+            // "the name of this computer".
+            || (at(i) == "name"
+                && at(i + 1) == "of"
+                && matches!(at(i + 2), "this" | "the" | "my")
+                && mac(at(i + 3)))
+    })
 }
 
 // ---------------------------------------------------------------- this Mac
@@ -751,7 +783,7 @@ mod tests {
             answer(Ask::Appearance, &light).as_deref(),
             Some("It's in light mode.")
         );
-        assert_eq!(none.block(), "");
+        assert_eq!(none.block(""), "");
     }
 
     /// Reads this Mac for real (commands that never prompt). The computer name is only checked
@@ -874,6 +906,38 @@ mod tests {
         assert_eq!(much_later.computer_name.as_deref(), Some("Other Mac"));
     }
 
+    /// The loop's model reads the computer's name only when the goal is about the name.
+    #[test]
+    fn the_block_holds_the_computer_name_only_when_the_goal_asks() {
+        let facts = fake();
+        for goal in [
+            "write the computer name in a doc",
+            "put this computer's name at the top",
+            "what's this mac called, then email it to Sam",
+            "find out what my computer is called and note it",
+            "what is the name of this computer? save it",
+            "copy the hostname into the form",
+            "what's the host name here",
+        ] {
+            let block = facts.block(goal);
+            assert!(
+                block.contains("Computer name: Test Mac\n"),
+                "{goal}: {block}"
+            );
+        }
+        for goal in [
+            "which macos am i on",
+            "rename the three notes by date",
+            "name the file on my computer report.txt",
+            "call Dana from this mac",
+            "",
+        ] {
+            let block = facts.block(goal);
+            assert!(!block.contains("Test Mac"), "{goal}: {block}");
+            assert!(block.contains("Memory: 16 GB\n"), "{goal}: {block}");
+        }
+    }
+
     #[test]
     fn pmset_and_df_are_read() {
         let batt = "Now drawing from 'AC Power'\n -InternalBattery-0 (id=4653155)\t85%; charging; 0:42 remaining present: true";
@@ -908,7 +972,7 @@ mod tests {
 
     #[test]
     fn the_block_lists_each_fact_on_a_line() {
-        let block = fake().block();
+        let block = fake().block("what's this mac called");
         assert!(block.starts_with("<this_mac>\n"), "{block}");
         assert!(block.contains("System: macOS Tahoe 26.5\n"), "{block}");
         assert!(block.contains("Computer name: Test Mac\n"), "{block}");
