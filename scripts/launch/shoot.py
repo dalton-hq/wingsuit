@@ -570,7 +570,9 @@ class ScreencaptureRecorder(Recorder):
         if self.display:
             cmd.append(f"-D{self.display}")
         self.path = path.with_suffix(".mov")
-        self.proc = subprocess.Popen(cmd + [str(self.path)], stdin=subprocess.DEVNULL)
+        # It stops on any character from stdin, so it gets a pipe that stays open and silent
+        # (an empty stdin would be an instant EOF); Ctrl-C is what stops it.
+        self.proc = subprocess.Popen(cmd + [str(self.path)], stdin=subprocess.PIPE)
 
     def stop(self) -> tuple[Path, float]:
         assert self.proc and self.path
@@ -582,6 +584,8 @@ class ScreencaptureRecorder(Recorder):
         except subprocess.TimeoutExpired:
             self.proc.terminate()
             self.proc.wait(timeout=10)
+        if self.proc.stdin:
+            self.proc.stdin.close()
         if not self.path.is_file():
             raise RuntimeError(f"screencapture wrote no file at {self.path}; was Screen Recording allowed for this terminal?")
         return self.path, t
