@@ -26,6 +26,7 @@ use wingsuit_proto::clock::now_ns;
 use wingsuit_proto::screen::{Element, MenuCommand, Rect, WindowInfo, WindowRef, WindowSnapshot};
 use wingsuit_proto::secret::names_secret;
 
+use crate::daemon::{self, ProcessTable, SystemProcesses};
 use crate::driver::{ActionOutcome, Driver, Effect, ElementRef};
 use crate::error::DriverError;
 use crate::mcp::McpClient;
@@ -108,13 +109,23 @@ pub fn find_binary_with(
         })
 }
 
-/// `serve --embedded --no-overlay --socket <socket>`.
+/// `serve --embedded --no-overlay --no-automation-prompts --socket <socket> --pid-file
+/// <pid file>`. Without `--no-automation-prompts` some background actions raise a macOS
+/// Automation prompt; with it they are refused (`automation_consent_required`).
 pub fn daemon_args(socket: &Path) -> Vec<OsString> {
-    let mut v: Vec<OsString> = ["serve", "--embedded", "--no-overlay", "--socket"]
-        .into_iter()
-        .map(OsString::from)
-        .collect();
+    let mut v: Vec<OsString> = [
+        "serve",
+        "--embedded",
+        "--no-overlay",
+        "--no-automation-prompts",
+        "--socket",
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
     v.push(socket.as_os_str().to_owned());
+    v.push("--pid-file".into());
+    v.push(daemon::pid_file(socket).into_os_string());
     v
 }
 
@@ -645,6 +656,15 @@ pub struct CuaMcpDriver {
 impl CuaMcpDriver {
     /// Spawn the embedded daemon on `socket` and connect proxies to it.
     pub async fn start(binary: PathBuf, socket: PathBuf) -> Result<Self, DriverError> {
+        Self::start_with(binary, socket, &SystemProcesses).await
+    }
+
+    /// [`CuaMcpDriver::start`], looking for a stale daemon in `procs` (tests pass a fake).
+    pub async fn start_with(
+        binary: PathBuf,
+        socket: PathBuf,
+        procs: &dyn ProcessTable,
+    ) -> Result<Self, DriverError> {
         let socket_len = socket
             .to_str()
             .ok_or_else(|| DriverError::Io("socket path is not UTF-8".into()))?
@@ -657,8 +677,9 @@ impl CuaMcpDriver {
         if let Some(dir) = socket.parent() {
             std::fs::create_dir_all(dir).map_err(|e| DriverError::Io(e.to_string()))?;
         }
+        // A daemon or a socket file left by a core that did not shut down cleanly.
+        daemon::stop_stale(procs, &binary, &socket).await;
         if socket.exists() {
-            // A leftover from a daemon that did not shut down cleanly.
             std::fs::remove_file(&socket).map_err(|e| DriverError::Io(e.to_string()))?;
         }
         let mut child = Command::new(&binary)
@@ -686,6 +707,13 @@ impl CuaMcpDriver {
                 return Err(DriverError::Timeout);
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // cua-driver writes its own pid file; if it did not, the next start still needs one.
+        let pid_file = daemon::pid_file(&socket);
+        if !pid_file.exists()
+            && let Some(pid) = child.id()
+        {
+            let _ = std::fs::write(&pid_file, pid.to_string());
         }
 
         let proxy_binary = binary.clone();
@@ -745,23 +773,14 @@ impl CuaMcpDriver {
         let Some(mut daemon) = self.daemon.take() else {
             return;
         };
-        let stop = Command::new(&daemon.binary)
-            .arg("stop")
-            .arg("--socket")
-            .arg(&daemon.socket)
-            .envs(EMBEDDED_ENV)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .status();
-        let _ = tokio::time::timeout(Duration::from_secs(3), stop).await;
+        SystemProcesses.stop(&daemon.binary, &daemon.socket).await;
         if tokio::time::timeout(Duration::from_secs(3), daemon.child.wait())
             .await
             .is_err()
         {
             let _ = daemon.child.start_kill();
         }
+        let _ = std::fs::remove_file(daemon::pid_file(&daemon.socket));
         let _ = std::fs::remove_file(&daemon.socket);
     }
 
@@ -1353,9 +1372,10 @@ impl Driver for CuaMcpDriver {
 
 impl Drop for CuaMcpDriver {
     fn drop(&mut self) {
-        // The daemon child is killed on drop; remove its socket so the next
+        // The daemon child is killed on drop; remove its pid file and socket so the next
         // start does not mistake it for a live daemon.
         if let Some(d) = &self.daemon {
+            let _ = std::fs::remove_file(daemon::pid_file(&d.socket));
             let _ = std::fs::remove_file(&d.socket);
         }
     }

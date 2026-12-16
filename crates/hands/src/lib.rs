@@ -3,6 +3,7 @@
 #[cfg(target_os = "macos")]
 pub mod ax;
 pub mod cua;
+pub mod daemon;
 pub mod driver;
 pub mod error;
 pub mod fake;

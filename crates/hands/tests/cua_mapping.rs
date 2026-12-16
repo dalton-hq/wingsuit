@@ -465,8 +465,11 @@ fn embedded_daemon_and_proxy_args() {
             "serve",
             "--embedded",
             "--no-overlay",
+            "--no-automation-prompts",
             "--socket",
-            "/tmp/w/cua.sock"
+            "/tmp/w/cua.sock",
+            "--pid-file",
+            "/tmp/w/cua.pid"
         ])
     );
     assert_eq!(
@@ -505,8 +508,8 @@ async fn start_runs_daemon_and_proxy_with_the_documented_args() {
              echo \"$*\" >> '{log}'\n\
              echo \"env $CUA_DRIVER_EMBEDDED $CUA_DRIVER_HOST_BUNDLE_ID $CUA_DRIVER_RS_TELEMETRY_ENABLED\" >> '{log}'\n\
              if [ \"$1\" = serve ]; then\n\
-               for a; do last=$a; done\n\
-               : > \"$last\"\n\
+               while [ \"$1\" != --socket ]; do shift; done\n\
+               : > \"$2\"\n\
                exec sleep 30\n\
              fi\n",
             log = log.display()

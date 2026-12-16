@@ -34,8 +34,8 @@ fn noting_driver(dir: &Path) -> PathBuf {
             "#!/bin/sh\n\
              case \"$1\" in\n\
              serve) env > '{d}/serve.env'; echo $$ > '{d}/pid'\n\
-               for last; do :; done\n\
-               : > \"$last\"; exec sleep 30 ;;\n\
+               while [ \"$1\" != --socket ]; do shift; done\n\
+               : > \"$2\"; exec sleep 30 ;;\n\
              stop) env > '{d}/stop.env'; kill \"$(cat '{d}/pid')\" ;;\n\
              esac\n"
         ),
