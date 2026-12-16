@@ -8,6 +8,7 @@ pub mod e2e;
 pub mod eval;
 pub mod link;
 pub mod mcp_server;
+pub mod parent;
 pub mod paths;
 pub mod relay;
 pub mod runtime;
