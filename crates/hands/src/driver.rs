@@ -2,7 +2,7 @@
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use wingsuit_proto::screen::{Element, Rect, WindowInfo, WindowRef, WindowSnapshot};
+use wingsuit_proto::screen::{Element, MenuCommand, Rect, WindowInfo, WindowRef, WindowSnapshot};
 
 use crate::error::DriverError;
 
@@ -131,5 +131,22 @@ pub trait Driver: Send + Sync {
     ) -> Result<(), DriverError> {
         let _ = (session, allowed);
         Ok(())
+    }
+
+    /// The menu-bar commands of `win`'s app, read without opening a menu or activating the app.
+    async fn menu_commands(&self, win: WindowRef) -> Result<Vec<MenuCommand>, DriverError> {
+        let _ = win;
+        Ok(Vec::new())
+    }
+
+    /// Presses the menu item at `path` in `win`'s app, in the background, never activating it.
+    async fn press_menu(
+        &self,
+        session: &str,
+        win: WindowRef,
+        path: &[String],
+    ) -> Result<ActionOutcome, DriverError> {
+        let _ = (session, win, path);
+        Err(DriverError::BackgroundUnsupported("menus".into()))
     }
 }

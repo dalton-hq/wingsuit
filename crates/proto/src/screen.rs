@@ -72,6 +72,16 @@ pub struct Element {
     pub secure: bool,
 }
 
+/// One command in an app's menu bar, read without opening a menu or activating the app.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MenuCommand {
+    /// From the top-level menu to the item, e.g. ["Playback", "Play"].
+    pub path: Vec<String>,
+    pub enabled: bool,
+    /// The item's key equivalent as a chord ("cmd+n"), when it has one.
+    pub shortcut: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WindowSnapshot {
     pub info: WindowInfo,
