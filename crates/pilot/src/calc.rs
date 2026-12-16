@@ -324,8 +324,9 @@ impl Expr {
     }
 }
 
-/// expr := term (('+'|'-') term)*; term := power (('*'|'/') power)*;
-/// power := unary ('^' power)?; unary := '-' unary | number | '(' expr ')'.
+/// expr := term (('+'|'-') term)*; term := unary (('*'|'/') unary)*;
+/// unary := '-' unary | power; power := primary ('^' unary)?; primary := number | '(' expr ')'.
+/// So "-2^2" is -(2^2), and "2^-2" still reads.
 struct Parser<'a> {
     toks: &'a [Tok],
     at: usize,
@@ -351,25 +352,29 @@ impl Parser<'_> {
     }
 
     fn term(&mut self) -> Option<Expr> {
-        let mut e = self.power()?;
+        let mut e = self.unary()?;
         while let Some(op) = self.op(&['*', '/']) {
-            e = Expr::Bin(op, Box::new(e), Box::new(self.power()?));
+            e = Expr::Bin(op, Box::new(e), Box::new(self.unary()?));
         }
         Some(e)
-    }
-
-    fn power(&mut self) -> Option<Expr> {
-        let base = self.unary()?;
-        if self.op(&['^']).is_some() {
-            return Some(Expr::Bin('^', Box::new(base), Box::new(self.power()?)));
-        }
-        Some(base)
     }
 
     fn unary(&mut self) -> Option<Expr> {
         if self.op(&['-']).is_some() {
             return Some(Expr::Neg(Box::new(self.unary()?)));
         }
+        self.power()
+    }
+
+    fn power(&mut self) -> Option<Expr> {
+        let base = self.primary()?;
+        if self.op(&['^']).is_some() {
+            return Some(Expr::Bin('^', Box::new(base), Box::new(self.unary()?)));
+        }
+        Some(base)
+    }
+
+    fn primary(&mut self) -> Option<Expr> {
         match self.toks.get(self.at)? {
             Tok::Num(v) => {
                 self.at += 1;
@@ -451,6 +456,24 @@ mod tests {
             ("what is 7 / 3", "7 ÷ 3 is 2.3333"),
             ("what's 12500 times 4", "12500 × 4 is 50,000"),
             ("Hey, what's 1/0?", "1 ÷ 0 has no answer"),
+        ];
+        for (said, want) in table {
+            assert_eq!(answer(said).as_deref(), Some(want), "{said}");
+        }
+    }
+
+    /// A leading minus applies after the power, as it is usually read.
+    #[test]
+    fn a_power_binds_tighter_than_a_leading_minus() {
+        let table = [
+            ("-2^2", "-2² is -4"),
+            ("minus 3 squared", "-3² is -9"),
+            ("(-2)^2", "(-2)² is 4"),
+            ("-2^3", "-2³ is -8"),
+            ("2^-2", "2^-2 is 0.25"),
+            ("10 - 3^2", "10 − 3² is 1"),
+            ("-2 * 3", "-2 × 3 is -6"),
+            ("--2^2", "--2² is 4"),
         ];
         for (said, want) in table {
             assert_eq!(answer(said).as_deref(), Some(want), "{said}");
