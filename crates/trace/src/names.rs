@@ -42,3 +42,8 @@ pub const STOP_ALL_DONE: &str = "stop_all.done";
 pub const TRUTH_UTTERANCE_END: &str = "truth.utterance_end";
 pub const TASK_START: &str = "task.start";
 pub const TASK_DONE: &str = "task.done";
+/// One turn of the task loop: observe, one model call, its actions. Attrs: `model`, `ms` (the
+/// model call), `actions`, `done`, `turn`.
+pub const DRIVE_TURN: &str = "drive.turn";
+/// One action of the task loop. Attrs: `do`, `outcome`.
+pub const DRIVE_ACTION: &str = "drive.action";

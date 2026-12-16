@@ -26,4 +26,5 @@ png.workspace = true
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true
+url.workspace = true
 

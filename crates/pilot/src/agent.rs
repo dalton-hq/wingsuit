@@ -172,6 +172,9 @@ pub struct AgentCtx {
     /// The asks open now: this agent's own while it asks. Shared with the controller, which
     /// routes a spoken or typed number to the most recent one.
     pub asks: Arc<Asks>,
+    /// A step that would ask (or put up the Stuck card) hands its words to the task loop
+    /// instead (`drive.rs`), when this agent has an LLM. Off unless the controller sets it.
+    pub hand_off: bool,
     /// The secrets this context typed (a value taken out of a command, or words typed into a
     /// password field), so no later line, screen text or log shows them. In memory only, for
     /// this context's run: never persisted, logged or traced.
@@ -215,6 +218,7 @@ impl AgentCtx {
             countdown: Arc::default(),
             shell: None,
             asks: Arc::default(),
+            hand_off: false,
             typed: std::sync::Mutex::default(),
         };
         (ctx, tx)

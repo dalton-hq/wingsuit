@@ -22,6 +22,34 @@ pub enum ListenMode {
     Always,
 }
 
+/// The task loop's limits (`drive.rs`): it stops at whichever it reaches first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DriveLimits {
+    /// Model turns (observe, decide, act) per goal.
+    pub max_turns: usize,
+    /// Actions per goal, across turns.
+    pub max_actions: usize,
+    /// How long one model call may take on the local model (Ollama).
+    pub local_ms: u32,
+    /// How long one model call may take in the cloud.
+    pub cloud_ms: u32,
+    /// How many past actions (with their outcomes) each turn shows the model.
+    pub history: usize,
+}
+
+impl Default for DriveLimits {
+    fn default() -> Self {
+        Self {
+            max_turns: 15,
+            max_actions: 40,
+            local_ms: 20_000,
+            cloud_ms: 10_000,
+            history: 8,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PilotConfig {
     pub thresholds: Thresholds,
@@ -69,6 +97,8 @@ pub struct PilotConfig {
     /// The user's own instructions for the LLM (`instructions.custom`). They follow each role's
     /// stable prompt.
     pub instructions: String,
+    /// The task loop's limits.
+    pub drive: DriveLimits,
 }
 
 impl Default for PilotConfig {
@@ -95,6 +125,7 @@ impl Default for PilotConfig {
             training_log: None,
             headless: false,
             instructions: String::new(),
+            drive: DriveLimits::default(),
         }
     }
 }
