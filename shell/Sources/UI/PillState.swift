@@ -169,14 +169,17 @@ struct PillNote: Equatable {
     private var untilNs: UInt64 = 0
 
     /// The bar went from `previous` to `next`. `quietMarks`: no card that waits on the user is up.
-    mutating func barChanged(from previous: BarState, to next: BarState, nowNs: UInt64, quietMarks: Bool) {
+    /// `failedAgents`: the panel's failed (or stopped) agents; work by one of them isn't done.
+    mutating func barChanged(from previous: BarState, to next: BarState, nowNs: UInt64, quietMarks: Bool,
+                             failedAgents: Set<String>) {
         guard next.kind == .idle else {
             text = nil
             return
         }
         if !next.text.isEmpty {
             text = next.text
-        } else if [.acting, .agents, .confirm].contains(previous.kind), quietMarks {
+        } else if [.acting, .agents, .confirm].contains(previous.kind), quietMarks,
+                  !previous.agents.contains(where: { failedAgents.contains($0.agent) }) {
             text = Self.done
         } else {
             text = nil

@@ -94,7 +94,7 @@ func polishTests() {
         var note = PillNote()
         let acting = BarState(kind: .acting, text: "Opening Q4 totals", detail: "1 / 3", button: .stop)
         let idle = BarState(kind: .idle, text: "")
-        note.barChanged(from: acting, to: idle, nowNs: 100, quietMarks: true)
+        note.barChanged(from: acting, to: idle, nowNs: 100, quietMarks: true, failedAgents: [])
         expectEqual(note.shown(idle, nowNs: 100), BarState(kind: .idle, text: PillNote.done))
         expectEqual(note.shown(idle, nowNs: 100 + PillNote.showNs - 1).text, PillNote.done)
         expectEqual(note.shown(idle, nowNs: 100 + PillNote.showNs), idle, "then the three buttons")
@@ -106,7 +106,7 @@ func polishTests() {
         var note = PillNote()
         let thinking = BarState(kind: .thinking, text: "Finding Q4 totals")
         let stopped = BarState(kind: .idle, text: "Stopped")
-        note.barChanged(from: thinking, to: stopped, nowNs: 0, quietMarks: true)
+        note.barChanged(from: thinking, to: stopped, nowNs: 0, quietMarks: true, failedAgents: [])
         expectEqual(note.shown(stopped, nowNs: 1), stopped)
         expectEqual(note.shown(stopped, nowNs: PillNote.showNs), BarState(kind: .idle, text: ""))
     }
@@ -114,18 +114,29 @@ func polishTests() {
     test("no Done when the work didn't run, ended on a question, or left a card up") {
         let idle = BarState(kind: .idle, text: "")
         var a = PillNote()
-        a.barChanged(from: BarState(kind: .listening, text: "open"), to: idle, nowNs: 0, quietMarks: true)
+        a.barChanged(from: BarState(kind: .listening, text: "open"), to: idle, nowNs: 0, quietMarks: true, failedAgents: [])
         expectEqual(a.shown(idle, nowNs: 1), idle, "listening that ended is not work done")
         var b = PillNote()
         b.barChanged(from: BarState(kind: .acting, text: "Clicking Save", button: .stop), to: idle, nowNs: 0,
-                     quietMarks: false)
+                     quietMarks: false, failedAgents: [])
         expectEqual(b.shown(idle, nowNs: 1), idle, "a stuck card or a question is up: not done")
         var c = PillNote()
         c.barChanged(from: BarState(kind: .acting, text: "Clicking Save", button: .stop), to: idle, nowNs: 0,
-                     quietMarks: true)
-        c.barChanged(from: idle, to: BarState(kind: .listening, text: ""), nowNs: 5, quietMarks: true)
+                     quietMarks: true, failedAgents: [])
+        c.barChanged(from: idle, to: BarState(kind: .listening, text: ""), nowNs: 5, quietMarks: true, failedAgents: [])
         expectEqual(c.shown(BarState(kind: .listening, text: ""), nowNs: 6).kind, .listening, "a new state wins")
         expectEqual(c.shown(idle, nowNs: 7), idle, "and the note is gone")
+    }
+
+    test("no Done when the agent that was working was stopped or failed") {
+        let idle = BarState(kind: .idle, text: "")
+        let confirm = BarState(kind: .confirm, text: "Sending to Dana in 3 s",
+                               agents: [AgentDot(agent: "A", state: .confirm)], button: .stop, countdownMs: 3000)
+        var note = PillNote()
+        note.barChanged(from: confirm, to: idle, nowNs: 0, quietMarks: true, failedAgents: ["A"])
+        expectEqual(note.shown(idle, nowNs: 1), idle, "A's Stop: its card says failed, the pill says nothing")
+        note.barChanged(from: confirm, to: idle, nowNs: 0, quietMarks: true, failedAgents: ["B"])
+        expectEqual(note.shown(idle, nowNs: 1).text, PillNote.done, "another agent's old failure doesn't count")
     }
 
     test("an idle pill with words is a note: a check for Done, its words, no buttons") {

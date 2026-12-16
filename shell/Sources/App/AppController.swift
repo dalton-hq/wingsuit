@@ -512,7 +512,8 @@ final class AppController: NSObject {
                 default: return false
                 }
             }
-            note.barChanged(from: before, to: state.bar, nowNs: now, quietMarks: !waitingOnUser)
+            note.barChanged(from: before, to: state.bar, nowNs: now, quietMarks: !waitingOnUser,
+                            failedAgents: PillTone.failedAgents(state.panel))
         }
         switch msg {
         case let .speak(text):
