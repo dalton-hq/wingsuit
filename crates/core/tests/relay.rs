@@ -84,6 +84,7 @@ fn opts(
         ears: EarsChoice::Off,
         credentials: CredentialChoice::Env(HashMap::new()),
         headless,
+        voxtral: Default::default(),
     }
 }
 

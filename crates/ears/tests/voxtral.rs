@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use wingsuit_ears::EarsError;
 use wingsuit_ears::models;
 use wingsuit_ears::stt::{Stt, SttEvent};
-use wingsuit_ears::voxtral::{Transcript, VoxtralOpts, VoxtralStt};
+use wingsuit_ears::voxtral::{self, Transcript, VoxtralOpts, VoxtralStt};
 use wingsuit_proto::frame::AudioChunk;
 
 mod common;
@@ -181,10 +181,11 @@ printf '.'",
 #[test]
 fn utterances_increment_on_final() {
     let dir = tempfile::tempdir().unwrap();
-    // The first utterance's words, a pause, then the next one's.
+    // The first utterance's words; the next one's only once the second chunk is in (the lead,
+    // a chunk and the padding are 1_984 bytes), so they never race the first one's final.
     let bin = fake_voxtral(
         dir.path(),
-        "printf ' One two.'; sleep 1; printf ' Three'; sleep 0.03; printf ' four.'",
+        "printf ' One two.'; head -c 2500 > /dev/null; printf ' Three four.'",
     );
     let model = model_dir(dir.path());
     let opts = VoxtralOpts {
@@ -201,7 +202,9 @@ fn utterances_increment_on_final() {
     let closed = poll_until(&mut stt, Duration::from_secs(5), has_final);
     assert_eq!(finals(&closed), [(7, "One two.".to_string())]);
 
-    // Words after the Final belong to the next utterance, never to the closed one.
+    // Words after the Final belong to the next utterance (the ears heard it start), never
+    // to the closed one.
+    stt.speech_start();
     stt.push(&chunk(2_000 * MS));
     let next = poll_until(&mut stt, Duration::from_secs(5), |ev| {
         partials(ev).last().is_some_and(|(_, t)| t == "Three four.")
@@ -284,6 +287,217 @@ fn a_subprocess_that_dies_is_reported_once_and_never_blocks() {
     assert!(stt.poll().is_empty());
 }
 
+/// Whether `pid` is still in the process table (a zombie still is).
+fn listed(pid: u32) -> bool {
+    std::process::Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "stat="])
+        .output()
+        .is_ok_and(|o| o.status.success() && !o.stdout.trim_ascii().is_empty())
+}
+
+#[test]
+fn dropping_never_blocks_and_the_process_is_still_reaped() {
+    let dir = tempfile::tempdir().unwrap();
+    // Ignores SIGTERM and never reads stdin: closing stdin does not stop it.
+    let path = dir.path().join("voxtral");
+    std::fs::write(
+        &path,
+        "#!/bin/sh\ntrap '' TERM\nprintf ' Hi'\nwhile :; do sleep 0.05; done\n",
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let model = model_dir(dir.path());
+    let mut stt = VoxtralStt::spawn_with(&path, &model, quick_opts()).unwrap();
+    // Its first output: the trap is set.
+    poll_until(&mut stt, Duration::from_secs(10), |ev| {
+        !partials(ev).is_empty()
+    });
+    let pid = stt.pid();
+    assert!(listed(pid));
+
+    let start = Instant::now();
+    drop(stt);
+    let took = start.elapsed();
+    assert!(
+        took < Duration::from_millis(50),
+        "drop runs on the ears thread and must not wait: {took:?}"
+    );
+    // A reaper waits, signals and reaps it: gone from the process table, not a zombie.
+    let start = Instant::now();
+    while listed(pid) && start.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!listed(pid), "pid {pid} was never reaped");
+}
+
+/// A fake made from `script` alone (no argument or stdin capture).
+fn raw_fake(dir: &Path, script: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("voxtral");
+    std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+/// Pushes audio and polls until `stt` fails or `limit` runs out; every event seen.
+fn feed_until_failed(stt: &mut VoxtralStt, limit: Duration) -> Vec<SttEvent> {
+    let start = Instant::now();
+    let mut all = Vec::new();
+    while start.elapsed() < limit && stt.failure().is_none() {
+        for k in 0..20 {
+            all.extend(stt.push(&chunk(k * 32 * MS)));
+        }
+        all.extend(stt.poll());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    all
+}
+
+/// A watchdog that trips quickly, and a start allowance that never ends in a test.
+fn watchdog(stall_ms: u64, start: Duration) -> VoxtralOpts {
+    VoxtralOpts {
+        stall: Duration::from_millis(stall_ms),
+        start,
+        ..quick_opts()
+    }
+}
+
+#[test]
+fn the_watchdog_defaults() {
+    let o = VoxtralOpts::default();
+    assert_eq!(o.stall, Duration::from_secs(3));
+    assert_eq!(o.start, Duration::from_secs(20));
+    assert_eq!(
+        (o.stall, o.start),
+        (voxtral::VOXTRAL_STALL, voxtral::VOXTRAL_START)
+    );
+}
+
+#[test]
+fn a_voxtral_that_reads_no_audio_is_stalled_once_its_start_allowance_is_over() {
+    let dir = tempfile::tempdir().unwrap();
+    // Alive, but it never reads stdin (a hung GPU): the pipe and then the queue fill up.
+    let bin = raw_fake(dir.path(), "exec sleep 60");
+    let model = model_dir(dir.path());
+    let opts = watchdog(100, Duration::from_millis(300));
+    let mut stt = VoxtralStt::spawn_with(&bin, &model, opts).unwrap();
+    feed_until_failed(&mut stt, Duration::from_secs(20));
+    assert_eq!(stt.failure().as_deref(), Some("stalled"));
+    let why = stt.stall_reason().unwrap_or_default();
+    assert!(why.contains("read") || why.contains("full"), "{why}");
+    assert!(stt.dropped() > 0, "the queue filled: {}", stt.dropped());
+    assert!(!stt.pending());
+}
+
+#[test]
+fn a_voxtral_that_stops_printing_while_speech_comes_is_stalled() {
+    let dir = tempfile::tempdir().unwrap();
+    // It reads every byte, but after its first word it never prints again.
+    let bin = raw_fake(dir.path(), "printf ' Hi'; cat > /dev/null");
+    let model = model_dir(dir.path());
+    let opts = watchdog(150, Duration::from_secs(600));
+    let mut stt = VoxtralStt::spawn_with(&bin, &model, opts).unwrap();
+    stt.push(&chunk(0));
+    poll_until(&mut stt, Duration::from_secs(20), |ev| {
+        !partials(ev).is_empty()
+    });
+    // Silence prints nothing, and that is no stall: only speech is owed words.
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(600) {
+        stt.push(&chunk(0));
+        stt.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(stt.failure(), None);
+    // The ears hear speech, audio keeps coming, and nothing is printed.
+    stt.speech_start();
+    feed_until_failed(&mut stt, Duration::from_secs(20));
+    assert_eq!(stt.failure().as_deref(), Some("stalled"));
+    assert!(
+        stt.stall_reason()
+            .unwrap_or_default()
+            .contains("printed nothing"),
+        "{:?}",
+        stt.stall_reason()
+    );
+}
+
+#[test]
+fn starting_is_not_a_stall_and_its_audio_is_buffered_up_to_a_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("go");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    // It "loads the model" (reads no audio) until the test says go, then works.
+    let bin = raw_fake(
+        dir.path(),
+        &format!(
+            "read go < '{}'\nprintf ' Ready'\ncat > /dev/null",
+            fifo.display()
+        ),
+    );
+    let model = model_dir(dir.path());
+    // The watchdog would trip within its second of no progress, but the start allowance
+    // covers the load. (After the load the fake drains the queue: a second is far more than a
+    // loaded machine needs for its first read.)
+    let opts = watchdog(1_000, Duration::from_secs(600));
+    let mut stt = VoxtralStt::spawn_with(&bin, &model, opts).unwrap();
+    stt.speech_start();
+    // Far more than the pipe and the queue hold: the rest is dropped and counted.
+    let mut events = Vec::new();
+    for k in 0..600 {
+        events.extend(stt.push(&chunk(k * 32 * MS)));
+        events.extend(stt.poll());
+    }
+    // Longer than the stall: had it not been starting, the watchdog would have tripped.
+    std::thread::sleep(Duration::from_millis(1_200));
+    events.extend(stt.poll());
+    assert_eq!(stt.failure(), None, "still starting");
+    let dropped = stt.dropped();
+    assert!(dropped > 0, "past the cap");
+    assert!(dropped < 600, "up to the cap it was buffered: {dropped}");
+
+    // Loaded: the buffered audio goes in, the first word comes out.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&fifo)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, b"go\n"))
+        .unwrap();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(20)
+        && !(partials(&events).iter().any(|(_, t)| t == "Ready")
+            && events
+                .iter()
+                .any(|e| matches!(e, SttEvent::AudioDropped { .. })))
+    {
+        events.extend(stt.push(&chunk(0)));
+        events.extend(stt.poll());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(stt.failure(), None, "{events:?}");
+    assert!(
+        partials(&events).iter().any(|(_, t)| t == "Ready"),
+        "{events:?}"
+    );
+    // The drops are reported once the queue moves again: never silently.
+    let reported: u64 = events
+        .iter()
+        .filter_map(|e| match e {
+            SttEvent::AudioDropped { chunks, .. } => Some(*chunks),
+            _ => None,
+        })
+        .sum();
+    // (A few more may have been dropped while it drained.)
+    assert!(stt.dropped() >= dropped);
+    assert_eq!(reported, stt.dropped(), "{events:?}");
+}
+
 // ---------------------------------------------------------------- when the Final comes
 
 /// The policy, pinned: after `end`, once a token has followed it, the Final comes when `quiet`
@@ -319,7 +533,7 @@ fn final_waits_for_settle_then_quiet() {
     let SttEvent::Final { t_ns, .. } = ev.last().unwrap() else {
         unreachable!()
     };
-    assert_eq!(*t_ns, 1_550 * MS, "the Final is stamped when it came due");
+    assert_eq!(*t_ns, 1_550 * MS, "the Final is stamped when it is sent");
     assert_eq!(t.utterance(), 2);
 }
 
@@ -369,28 +583,140 @@ fn final_never_waits_past_the_deadline() {
     assert_eq!(finals(&ev)[0].0, 1);
 }
 
+fn late_words(events: &[SttEvent]) -> Vec<(u64, usize)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            SttEvent::LateWords {
+                utterance, count, ..
+            } => Some((*utterance, *count)),
+            _ => None,
+        })
+        .collect()
+}
+
 #[test]
-fn text_after_the_final_is_due_goes_to_the_next_utterance() {
+fn text_after_the_final_and_before_speech_starts_is_dropped() {
     let mut t = Transcript::new(&policy());
+    t.speech_start(900 * MS);
     t.text(" Open mail.", 1_000 * MS);
     t.end(1_000 * MS);
     t.text(" Now.", 1_100 * MS);
-    // Quiet since 1_100, then the next utterance's words, before any tick: the Final was due
-    // at 1_400 (settle), so it goes out first, and the words start utterance 2.
+    // Quiet since 1_100: the Final was due at 1_400 (settle), so it goes out first. The words
+    // after it are the closed utterance's slow tail, and no speech has started since: they
+    // are dropped, never put in front of the next command.
     let ev = t.text(" Reply", 1_600 * MS);
     assert_eq!(finals(&ev), [(1, "Open mail. Now.".to_string())]);
     let ev = t.tick(1_610 * MS);
+    assert!(partials(&ev).is_empty(), "{ev:?}");
+    // Only counted, for the trace: no words.
+    assert_eq!(late_words(&ev), [(1, 1)]);
+    t.text(" and more", 1_700 * MS);
+    assert_eq!(late_words(&t.tick(1_710 * MS)), [(1, 2)]);
+    assert!(t.tick(1_720 * MS).is_empty(), "each word is counted once");
+
+    // The ears hear speech start: what comes after it is the next utterance.
+    t.speech_start(3_000 * MS);
+    // A piece printed before the speech started, read only now, is still late.
+    t.text(" stale", 2_900 * MS);
+    t.text(" Open notes.", 3_500 * MS);
+    let ev = t.tick(3_510 * MS);
+    assert_eq!(partials(&ev), [(2, "Open notes.".to_string())]);
+    assert_eq!(late_words(&ev), [(1, 1)]);
+}
+
+#[test]
+fn speech_that_starts_while_closing_keeps_its_words() {
+    let mut t = Transcript::new(&policy());
+    t.speech_start(900 * MS);
+    t.text(" Open", 1_000 * MS);
+    t.end(1_000 * MS);
+    t.text(" mail.", 1_100 * MS);
+    // The user speaks again before the Final (always-listening mode).
+    t.speech_start(1_200 * MS);
+    let ev = t.text(" Reply", 1_600 * MS);
+    assert_eq!(finals(&ev), [(1, "Open mail.".to_string())]);
+    let ev = t.tick(1_610 * MS);
     assert_eq!(partials(&ev), [(2, "Reply".to_string())]);
+    assert!(late_words(&ev).is_empty());
+    // That speech has not been finalized: its own end waits for its final.
+    t.end(2_000 * MS);
+    assert!(t.pending());
 }
 
 #[test]
 fn an_utterance_with_no_words_ends_without_a_final_and_keeps_its_number() {
     let mut t = Transcript::new(&policy());
+    t.speech_start(900 * MS);
     t.end(1_000 * MS);
     assert!(t.tick(5_000 * MS).is_empty());
     assert_eq!(t.utterance(), 1);
+    // Words after it and before new speech are its own, too late: dropped.
+    t.text(" Cough", 5_010 * MS);
+    assert_eq!(late_words(&t.tick(5_020 * MS)), [(1, 1)]);
+    t.speech_start(5_050 * MS);
     t.text(" Late", 5_100 * MS);
     assert_eq!(partials(&t.tick(5_100 * MS)), [(1, "Late".to_string())]);
+}
+
+// ---------------------------------------------------------------- what the turn end waits for
+
+#[test]
+fn a_final_is_pending_only_for_speech_that_has_not_been_finalized() {
+    let mut t = Transcript::new(&policy());
+    assert!(!t.pending(), "nothing heard");
+    // Audio closed with no speech heard (noise, a second turn end): nothing to wait for.
+    t.end(500 * MS);
+    assert!(!t.pending());
+    t.tick(2_000 * MS);
+
+    t.speech_start(2_100 * MS);
+    assert!(!t.pending(), "speech, but the utterance is still open");
+    t.text(" Open", 2_200 * MS);
+    t.end(2_500 * MS);
+    assert!(
+        t.pending(),
+        "speech since the last final, closing, no final yet"
+    );
+    t.text(" mail.", 2_600 * MS);
+    assert_eq!(finals(&t.tick(2_900 * MS)), [(1, "Open mail.".to_string())]);
+    assert!(!t.pending(), "finalized");
+    // Another end with no new speech: nothing pending.
+    t.end(3_000 * MS);
+    assert!(!t.pending());
+    t.tick(5_000 * MS);
+
+    // Speech whose utterance closes without words (a cough) stops being pending too.
+    t.speech_start(6_000 * MS);
+    t.end(6_100 * MS);
+    assert!(t.pending());
+    assert!(t.tick(7_300 * MS).is_empty());
+    assert!(!t.pending(), "closed at the deadline, with no final");
+}
+
+#[test]
+fn the_final_is_stamped_when_it_is_sent() {
+    let mut t = Transcript::new(&policy());
+    t.text(" Stop.", 1_000 * MS);
+    t.end(1_000 * MS);
+    t.text(" now", 1_100 * MS);
+    // Due at 1_400 (settle); the poll that sends it comes later.
+    let ev = t.tick(1_480 * MS);
+    let Some(SttEvent::Final { t_ns, .. }) = ev.last() else {
+        panic!("{ev:?}")
+    };
+    assert_eq!(*t_ns, 1_480 * MS, "when it was sent, not when it was due");
+    // Sent by a token that came after it was due: stamped with that token's time.
+    t.speech_start(1_500 * MS);
+    t.text(" Go", 1_600 * MS);
+    t.end(1_600 * MS);
+    t.text(" on.", 1_700 * MS);
+    // Due at 2_000 (settle); this late token sends it.
+    let ev = t.text(" next", 2_100 * MS);
+    let Some(SttEvent::Final { t_ns, .. }) = ev.last() else {
+        panic!("{ev:?}")
+    };
+    assert_eq!(*t_ns, 2_100 * MS);
 }
 
 #[test]
@@ -428,37 +754,59 @@ fn voxtral_paths_live_in_the_models_dir() {
         models::voxtral_model_in(models),
         models.join("voxtral").join("model")
     );
-    // Nothing installed, and nothing on PATH: no binary.
-    let empty = tempfile::tempdir().unwrap();
-    assert_eq!(
-        models::voxtral_binary_in(models, Some(empty.path().as_os_str())),
-        None
-    );
-    // One on PATH is found...
-    let on_path = fake_voxtral(empty.path(), "");
-    assert_eq!(
-        models::voxtral_binary_in(models, Some(empty.path().as_os_str())),
-        Some(on_path)
-    );
-    // ...but the one in the models dir comes first.
+    // Nothing installed: no binary.
+    assert_eq!(models::voxtral_binary_in(models), None);
+    // Only the one in the models dir counts (any `voxtral` on PATH could be anything).
     std::fs::create_dir_all(models.join("voxtral")).unwrap();
     let ours = fake_voxtral(&models.join("voxtral"), "");
-    assert_eq!(
-        models::voxtral_binary_in(models, Some(empty.path().as_os_str())),
-        Some(ours)
-    );
+    assert_eq!(models::voxtral_binary_in(models), Some(ours));
     // A file that is not executable is not a binary.
     let plain = tempfile::tempdir().unwrap();
-    std::fs::write(plain.path().join("voxtral"), "").unwrap();
-    assert_eq!(
-        models::voxtral_binary_in(plain.path(), Some(plain.path().as_os_str())),
-        None
-    );
+    std::fs::create_dir_all(plain.path().join("voxtral")).unwrap();
+    std::fs::write(plain.path().join("voxtral").join("voxtral"), "").unwrap();
+    assert_eq!(models::voxtral_binary_in(plain.path()), None);
     // The defaults resolve against the models dir the ONNX models use.
     assert_eq!(
         models::voxtral_model(),
         models::voxtral_model_in(&models::model_dir())
     );
+}
+
+#[test]
+fn voxtral_is_installed_only_with_the_binary_and_every_model_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let models = dir.path();
+    assert!(!models::voxtral_installed_in(models));
+    // The fetch script makes the model dir first: an empty one is not a model.
+    let model = models::voxtral_model_in(models);
+    std::fs::create_dir_all(&model).unwrap();
+    fake_voxtral(&models.join("voxtral"), "");
+    assert!(!models::voxtral_installed_in(models));
+    assert_eq!(
+        models::voxtral_model_missing(&model),
+        ["consolidated.safetensors", "params.json", "tekken.json"]
+    );
+    for f in ["params.json", "tekken.json"] {
+        std::fs::write(model.join(f), "{}").unwrap();
+    }
+    assert!(
+        !models::voxtral_installed_in(models),
+        "the weights are missing"
+    );
+    assert_eq!(
+        models::voxtral_model_missing(&model),
+        ["consolidated.safetensors"]
+    );
+    std::fs::write(model.join("consolidated.safetensors"), "w").unwrap();
+    assert!(models::voxtral_installed_in(models));
+    assert!(models::voxtral_model_missing(&model).is_empty());
+    // An empty file is a download that never finished.
+    std::fs::write(model.join("tekken.json"), "").unwrap();
+    assert!(!models::voxtral_installed_in(models));
+    std::fs::write(model.join("tekken.json"), "{}").unwrap();
+    // And the binary must be there too.
+    std::fs::remove_file(models.join("voxtral").join("voxtral")).unwrap();
+    assert!(!models::voxtral_installed_in(models));
 }
 
 // ---------------------------------------------------------------- live

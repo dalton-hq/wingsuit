@@ -26,6 +26,7 @@ use wingsuit_decide::{
     DecideError, Decider, HttpDecider, Router, SystemOneRequest, SystemOneResponse,
 };
 use wingsuit_ears::models::{silero_path, smart_turn_path};
+use wingsuit_ears::voxtral::VoxtralOpts;
 use wingsuit_ears::{EarEvent, Ears, SileroVad, SmartTurn, SttEvent, TurnConfig, TurnModel, Vad};
 use wingsuit_hands::Driver;
 use wingsuit_hands::cua::{CuaMcpDriver, find_binary};
@@ -177,6 +178,9 @@ pub struct RunOpts {
     /// No shell will ever show this runtime's overlay or take its Stop (`wingsuit mcp` with the
     /// app not running). The pilot then refuses every risky commit.
     pub headless: bool,
+    /// How Voxtral runs when `models.stt = "voxtral"` (its final's timing, its watchdog). Tests
+    /// widen the wall-clock windows so a loaded machine can't miss them.
+    pub voxtral: VoxtralOpts,
 }
 
 /// The real thing: the default socket, cua-driver, HTTP deciders, SQLite traces, the ONNX
@@ -193,6 +197,7 @@ impl Default for RunOpts {
             ears: EarsChoice::Models,
             credentials: CredentialChoice::Resolve,
             headless: false,
+            voxtral: VoxtralOpts::default(),
         }
     }
 }
@@ -364,7 +369,8 @@ impl Runtime {
         let (push, push_rx) = mpsc::channel(PUSH_CAPACITY);
         let (ears, heard, ears_done) = match ears {
             Some(ears) => {
-                let (thread, heard, done) = EarsThread::spawn(ears, pilot.status.clone())?;
+                let (thread, heard, done) =
+                    EarsThread::spawn(ears, pilot.status.clone(), opts.voxtral.clone())?;
                 (Some(thread), Some(heard), Some(done))
             }
             None => (None, None, None),
@@ -729,7 +735,12 @@ enum Heard {
     /// Voxtral is running.
     SttStarted { generation: u64 },
     /// Voxtral would not start, or stopped working.
-    SttFailed { generation: u64, reason: String },
+    SttFailed {
+        generation: u64,
+        reason: String,
+        /// Audio chunks it dropped (its queue was full).
+        dropped: u64,
+    },
 }
 
 /// The ears on their own thread: VAD on every chunk and Smart Turn at every pause (15–60 ms)
@@ -746,6 +757,7 @@ impl EarsThread {
     fn spawn(
         mut ears: Ears,
         status: watch::Receiver<PilotStatus>,
+        voxtral: VoxtralOpts,
     ) -> Result<(Self, mpsc::Receiver<Heard>, oneshot::Receiver<()>)> {
         let (tx, rx) = std::sync::mpsc::channel::<ToEars>();
         let (heard_tx, heard_rx) = mpsc::channel(HEARD_CAPACITY);
@@ -757,7 +769,7 @@ impl EarsThread {
                 let _done = done_tx;
                 // Voxtral, when it runs: it hears each chunk before the ears do, and a turn end
                 // waits on this thread for Voxtral's final (see `stt`).
-                let mut stt = stt::EarsStt::default();
+                let mut stt = stt::EarsStt::new(voxtral);
                 while let Ok(msg) = stt.recv(&rx) {
                     // The loop is gone: drop the backlog rather than hear it after shutdown.
                     if heard_tx.is_closed() {
@@ -1132,8 +1144,12 @@ impl Core {
             }
             Heard::Stt(events) => return self.stt_events(events).await,
             Heard::SttStarted { generation } => return self.stt_started(generation),
-            Heard::SttFailed { generation, reason } => {
-                return self.stt_failed(generation, &reason);
+            Heard::SttFailed {
+                generation,
+                reason,
+                dropped,
+            } => {
+                return self.stt_failed(generation, &reason, dropped);
             }
         };
         for ev in events {

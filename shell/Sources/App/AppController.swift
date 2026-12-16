@@ -251,6 +251,8 @@ final class AppController: NSObject {
     private var stt = SttSwitch()
     /// `stt.appleActive`, for the audio thread: the mic feeds Apple's transcriber only while set.
     private let feedApple = Locked(false)
+    /// Warming and ending Apple's transcriber, in the order they were asked for.
+    private let sttJobs = SerialTasks()
     private let hotkeys = Hotkeys()
     private let inputTap = InputTap()
     private let speaker = Speaker()
@@ -537,7 +539,7 @@ final class AppController: NSObject {
         case .open:
             do { try mic.start() } catch { log.error("mic failed to open: \(error)") }
             if stt.appleActive, transcriber.currentStatus != .ready {
-                Task { [transcriber] in await transcriber.warm() }
+                sttJobs.run { [transcriber] in await transcriber.warm() }
             }
         case let .note(note):
             // Say where to turn it on; never ask macOS here, and never raise a window over the user.
@@ -556,11 +558,11 @@ final class AppController: NSObject {
         case .start?:
             log.info("speech to text: apple")
             feedApple.with { $0 = true }
-            Task { [transcriber] in await transcriber.warm() }
+            sttJobs.run { [transcriber] in await transcriber.warm() }
         case .stop?:
             log.info("speech to text: \(engine.rawValue), apple's transcriber stops")
             feedApple.with { $0 = false }
-            Task { [transcriber] in await transcriber.finishAndWait() }
+            sttJobs.run { [transcriber] in await transcriber.finishAndWait() }
         case nil:
             break
         }

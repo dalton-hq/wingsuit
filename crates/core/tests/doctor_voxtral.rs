@@ -14,7 +14,8 @@ fn find<'a>(report: &'a DoctorReport, id: &str) -> Option<&'a doctor::Check> {
     report.checks.iter().find(|c| c.id == id)
 }
 
-fn install(models: &Path) {
+/// The binary, and the model directory the fetch script makes first (empty).
+fn install_binary(models: &Path) {
     use std::os::unix::fs::PermissionsExt;
     let dir = models.join("voxtral");
     std::fs::create_dir_all(dir.join("model")).unwrap();
@@ -22,13 +23,18 @@ fn install(models: &Path) {
     std::fs::set_permissions(dir.join("voxtral"), std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+fn install(models: &Path) {
+    install_binary(models);
+    for f in ["consolidated.safetensors", "params.json", "tekken.json"] {
+        std::fs::write(models.join("voxtral/model").join(f), "x").unwrap();
+    }
+}
+
 #[test]
 fn voxtral_check_names_what_is_missing() {
     let models = tempfile::tempdir().unwrap();
-    let empty = tempfile::tempdir().unwrap();
-    let path = Some(empty.path().as_os_str());
 
-    let c = doctor::voxtral_check_in(models.path(), path);
+    let c = doctor::voxtral_check_in(models.path());
     assert_eq!((c.id.as_str(), c.name.as_str()), ("voxtral", "voxtral"));
     assert!(
         !c.required,
@@ -45,8 +51,15 @@ fn voxtral_check_names_what_is_missing() {
         "{c:?}"
     );
 
+    // The build worked and the download didn't: an empty model dir is not a model.
+    install_binary(models.path());
+    let c = doctor::voxtral_check_in(models.path());
+    assert!(c.is_warning(), "{c:?}");
+    assert!(!c.detail.contains("voxtral.c"), "{c:?}");
+    assert!(c.detail.contains("consolidated.safetensors"), "{c:?}");
+
     install(models.path());
-    let c = doctor::voxtral_check_in(models.path(), path);
+    let c = doctor::voxtral_check_in(models.path());
     assert!(c.ok && !c.is_warning(), "{c:?}");
     assert!(c.detail.contains("voxtral"), "{c:?}");
 }
@@ -80,7 +93,7 @@ async fn the_doctor_checks_voxtral_only_when_it_is_the_engine() {
         "voxtral",
         "right after the speech models: {ids:?}"
     );
-    // The model is missing whatever is on PATH, so this is a warning here.
+    // Nothing is installed in the temp models dir, so this is a warning here.
     let c = find(&report, "voxtral").unwrap();
     assert!(c.is_warning(), "{c:?}");
     assert!(report.render().contains("voxtral"));

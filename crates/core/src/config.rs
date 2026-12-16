@@ -330,22 +330,31 @@ impl Default for Config {
 }
 
 impl Config {
-    /// The defaults for a Mac with `bytes` of RAM: Kev-4B and Voxtral from 32 GiB up,
-    /// Kev-0.8B and Apple's transcriber below.
-    pub fn defaults_for_ram(bytes: u64) -> Config {
+    /// The defaults for a Mac with `bytes` of RAM: Kev-4B from 32 GiB up, Kev-0.8B below.
+    /// Voxtral is the speech-to-text default from 32 GiB up only when `voxtral_installed`
+    /// (nothing installs it on its own, and a default that is missing would fall back to Apple's
+    /// transcriber on every start); otherwise Apple's.
+    pub fn defaults_for_ram(bytes: u64, voxtral_installed: bool) -> Config {
         let mut c = Config::default();
         if bytes >= BIG_MAC_RAM {
             c.models.picker_model = KEV_LARGE.into();
             c.models.quick_model = KEV_LARGE.into();
-            c.models.stt = SttEngine::Voxtral;
+            if voxtral_installed {
+                c.models.stt = SttEngine::Voxtral;
+            }
         }
         c
     }
 
-    /// Loads `path`. A missing file gives the defaults for this Mac's RAM; keys the file
-    /// leaves out take those defaults too.
+    /// Loads `path`. A missing file gives the defaults for this Mac's RAM and whether Voxtral
+    /// is installed (the runtime's own check); keys the file leaves out take those defaults
+    /// too. A `models.stt` the file sets is kept as written.
     pub fn load_or_default(path: &Path) -> Result<Config, ConfigError> {
-        Self::load_or(path, Self::defaults_for_ram(total_ram_bytes()))
+        let defaults = Self::defaults_for_ram(
+            total_ram_bytes(),
+            wingsuit_ears::models::voxtral_installed(),
+        );
+        Self::load_or(path, defaults)
     }
 
     /// Loads `path` over `defaults`: a missing file gives `defaults`, and keys the file

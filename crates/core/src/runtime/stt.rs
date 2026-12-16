@@ -7,13 +7,19 @@
 //!   transcripts do. The turn end (or a push-to-talk release) closes its utterance instead of
 //!   `stt.finalize`, and whatever the shell still sends is ignored.
 //!
-//! **The turn end waits for Voxtral's final.** `voxtral.c` decodes about one interval behind
-//! the audio, so at the turn end the last words (often all of a short command) are still
-//! coming, and the pilot waits only 300 ms for a final. So the ears thread holds the turn end
-//! (and everything the ears hear after it, in order) until Voxtral's final comes, at most
-//! [`HOLD_MAX`]: the pilot then gets the final and the turn end together and acts on the
-//! whole utterance. That is the added end-of-turn latency: the final's own wait
-//! ([`VoxtralOpts`]: 0.4 s at the least, 1.5 s at the most).
+//! **The turn end waits for Voxtral's final, when one is coming.** `voxtral.c` decodes about
+//! one interval behind the audio, so at the turn end the last words (often all of a short
+//! command) are still coming, and the pilot waits only 300 ms for a final. So when speech
+//! heard since the last final is still being finalized ([`Stt::pending`]), the ears thread
+//! holds the turn end (and everything the ears hear after it, in order) until Voxtral's final
+//! comes or the utterance closes with no words, at most the final's deadline plus a margin:
+//! the pilot then gets the final and the turn end together and acts on the whole utterance.
+//! With nothing pending the turn end goes on at once. The added end-of-turn latency is 0 then,
+//! and otherwise the final's own wait ([`VoxtralOpts`]: 0.4 s at the least, 1.5 s at the most).
+//!
+//! The ears' speech starts reach Voxtral too: words it prints after an utterance closed and
+//! before the next speech start are that utterance's tail, dropped with an `stt.late_words`
+//! mark, so they never lead the next command.
 //!
 //! The shell runs Apple's transcriber only while `stt.engine` says `apple`. It hears `apple`
 //! until Voxtral is really running. When Voxtral can't run (no binary or model, no ears, the
@@ -23,7 +29,7 @@
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use wingsuit_ears::models::{voxtral_binary, voxtral_model};
+use wingsuit_ears::models::{voxtral_binary, voxtral_model, voxtral_model_missing};
 use wingsuit_ears::voxtral::{VoxtralOpts, VoxtralStt};
 use wingsuit_ears::{EarEvent, Stt, SttEvent};
 use wingsuit_proto::clock::now_ns;
@@ -38,15 +44,17 @@ use crate::config::SttEngine as SttSetting;
 /// closed while a final is still due).
 const POLL: Duration = Duration::from_millis(20);
 
-/// The longest a turn end waits for Voxtral's final: its deadline (1.5 s) and a margin. An
-/// utterance with no words has no final, so this is when its turn end goes on.
-const HOLD_MAX: Duration = Duration::from_millis(1600);
+/// How much longer than Voxtral's final deadline a turn end waits for it at most: a margin for
+/// the poll. An utterance with no words has no final, so the hold is what lets it go on.
+const HOLD_MARGIN: Duration = Duration::from_millis(100);
 
 // ---------------------------------------------------------------- the ears thread's side
 
 /// The engine on the ears thread, if one runs there.
 #[derive(Default)]
 pub(super) struct EarsStt {
+    /// How Voxtral runs; each start sets its own first utterance.
+    opts: VoxtralOpts,
     engine: Option<Box<dyn Stt>>,
     /// The engine's generation, echoed in what the thread reports.
     generation: u64,
@@ -57,6 +65,18 @@ pub(super) struct EarsStt {
 }
 
 impl EarsStt {
+    pub(super) fn new(opts: VoxtralOpts) -> Self {
+        Self {
+            opts,
+            ..Self::default()
+        }
+    }
+
+    /// The longest a turn end waits for Voxtral's final.
+    fn hold_max(&self) -> Duration {
+        self.opts.deadline + HOLD_MARGIN
+    }
+
     /// The next message. While an engine runs it waits at most [`POLL`] (`Ok(None)`), so
     /// output due without audio still goes out. `Err` when the loop is gone.
     pub(super) fn recv(&self, rx: &Receiver<ToEars>) -> Result<Option<ToEars>, ()> {
@@ -74,13 +94,29 @@ impl EarsStt {
     /// [`Heard::SttStarted`] or [`Heard::SttFailed`].
     pub(super) fn start(&mut self, generation: u64, first_utterance: u64) {
         self.engine = None;
+        let opts = VoxtralOpts {
+            first_utterance,
+            ..self.opts.clone()
+        };
+        self.start_with(generation, start_voxtral(opts));
+    }
+
+    /// [`start`](Self::start) with the engine already started (or not). A turn end held for
+    /// the engine it replaces goes on.
+    fn start_with(&mut self, generation: u64, engine: Result<Box<dyn Stt>, String>) {
+        self.engine = None;
+        self.release();
         self.generation = generation;
-        match start_voxtral(first_utterance) {
+        match engine {
             Ok(engine) => {
                 self.engine = Some(engine);
                 self.out.push(Heard::SttStarted { generation });
             }
-            Err(reason) => self.out.push(Heard::SttFailed { generation, reason }),
+            Err(reason) => self.out.push(Heard::SttFailed {
+                generation,
+                reason,
+                dropped: 0,
+            }),
         }
     }
 
@@ -90,12 +126,14 @@ impl EarsStt {
         self.release();
     }
 
-    /// What the ears heard (or a settle request), for the loop. A turn end while Voxtral runs
-    /// waits for its final, and whatever follows waits behind it.
+    /// What the ears heard (or a settle request), for the loop. A turn end waits for Voxtral's
+    /// final only when speech is pending in it (see [`Stt::pending`]), and whatever follows
+    /// waits behind it. With nothing pending it goes on at once.
     pub(super) fn pass(&mut self, heard: Heard) {
         let turn_end = matches!(&heard, Heard::Events { events, .. }
             if events.iter().any(|e| matches!(e, EarEvent::TurnEnd { .. })));
-        if self.held_since.is_none() && !(turn_end && self.engine.is_some()) {
+        let pending = self.engine.as_ref().is_some_and(|e| e.pending());
+        if self.held_since.is_none() && !(turn_end && pending) {
             self.out.push(heard);
             return;
         }
@@ -117,10 +155,19 @@ impl EarsStt {
         }
     }
 
-    /// The ears' events for a chunk: a turn end closes the utterance.
+    /// The ears' events for a chunk, in order: a speech start opens the next utterance (words
+    /// before it are the last one's tail), a turn end closes the utterance.
     pub(super) fn heard(&mut self, events: &[EarEvent]) {
-        if events.iter().any(|e| matches!(e, EarEvent::TurnEnd { .. })) {
-            self.end();
+        for ev in events {
+            match ev {
+                EarEvent::SpeechStart { .. } => {
+                    if let Some(e) = self.engine.as_mut() {
+                        e.speech_start();
+                    }
+                }
+                EarEvent::TurnEnd { .. } => self.end(),
+                _ => {}
+            }
         }
     }
 
@@ -131,13 +178,19 @@ impl EarsStt {
         }
     }
 
-    /// What came due without audio, and a held turn end whose wait is over.
+    /// What came due without audio, and a held turn end whose wait is over: nothing is
+    /// pending any more (the utterance closed with no words), or the hold ran out.
     pub(super) fn poll(&mut self) {
         if let Some(e) = self.engine.as_mut() {
             let events = e.poll();
             self.report(events);
         }
-        if self.held_since.is_some_and(|t| t.elapsed() >= HOLD_MAX) {
+        let hold_max = self.hold_max();
+        let pending = self.engine.as_ref().is_some_and(|e| e.pending());
+        if self
+            .held_since
+            .is_some_and(|t| !pending || t.elapsed() >= hold_max)
+        {
             self.release();
         }
     }
@@ -156,33 +209,36 @@ impl EarsStt {
         if closed {
             self.release();
         }
-        let failure = self.engine.as_mut().and_then(|e| e.failure());
-        if let Some(reason) = failure {
+        let failure = self
+            .engine
+            .as_mut()
+            .and_then(|e| Some((e.failure()?, e.dropped())));
+        if let Some((reason, dropped)) = failure {
             self.engine = None;
             self.release();
             self.out.push(Heard::SttFailed {
                 generation: self.generation,
                 reason,
+                dropped,
             });
         }
     }
 }
 
-/// Voxtral from the models cache: the model directory and the binary must be there.
-fn start_voxtral(first_utterance: u64) -> Result<Box<dyn Stt>, String> {
+/// Voxtral from the models cache: the binary and every model file must be there (the check
+/// the doctor and the RAM defaults make).
+fn start_voxtral(opts: VoxtralOpts) -> Result<Box<dyn Stt>, String> {
     let model = voxtral_model();
-    if !model.is_dir() {
+    let missing = voxtral_model_missing(&model);
+    if !missing.is_empty() {
         return Err(format!(
-            "the Voxtral model is missing at {} (run scripts/fetch-voxtral.sh)",
+            "the Voxtral model is missing {} at {} (run scripts/fetch-voxtral.sh)",
+            missing.join(", "),
             model.display()
         ));
     }
     let Some(binary) = voxtral_binary() else {
         return Err("voxtral.c is not installed (run scripts/fetch-voxtral.sh)".into());
-    };
-    let opts = VoxtralOpts {
-        first_utterance,
-        ..VoxtralOpts::default()
     };
     VoxtralStt::spawn_with(&binary, &model, opts)
         .map(|s| Box::new(s) as Box<dyn Stt>)
@@ -276,7 +332,7 @@ impl Core {
             } else {
                 "Voxtral needs the ears, and they are off"
             };
-            self.stt_fallback(why);
+            self.stt_fallback(why, 0);
             return;
         }
         let generation = self.stt.generation;
@@ -309,15 +365,16 @@ impl Core {
         }
     }
 
-    /// Voxtral can't run: Apple transcribes from now on, until the setting changes again.
-    pub(super) fn stt_fallback(&mut self, reason: &str) {
-        tracing::warn!("speech to text falls back to Apple's: {reason}");
+    /// Voxtral can't run: Apple transcribes from now on, until the setting changes again. The
+    /// mark counts the audio Voxtral dropped (`stalled`: it stopped reading or printing).
+    pub(super) fn stt_fallback(&mut self, reason: &str, dropped: u64) {
+        tracing::warn!("speech to text falls back to Apple's: {reason} ({dropped} chunks dropped)");
         self.tracer.mark_at(
             names::STT_FALLBACK,
             now_ns(),
             None,
             None,
-            serde_json::json!({ "reason": reason }),
+            serde_json::json!({ "reason": reason, "dropped": dropped }),
         );
         self.stt.starting = None;
         if self.stt.active == Active::Voxtral {
@@ -336,16 +393,16 @@ impl Core {
     }
 
     /// Voxtral would not start, or died.
-    pub(super) fn stt_failed(&mut self, generation: u64, reason: &str) {
+    pub(super) fn stt_failed(&mut self, generation: u64, reason: &str, dropped: u64) {
         if generation == self.stt.generation && self.cfg.models.stt == SttSetting::Voxtral {
-            self.stt_fallback(reason);
+            self.stt_fallback(reason, dropped);
         }
     }
 
     /// The ears are gone, and Voxtral with them.
     pub(super) fn stt_lost_ears(&mut self) {
         if self.stt.voxtral() || self.stt.starting.is_some() {
-            self.stt_fallback("the ears stopped");
+            self.stt_fallback("the ears stopped", 0);
         }
     }
 
@@ -371,6 +428,30 @@ impl Core {
                 } => {
                     self.stt.numbers.core(utterance);
                     self.transcript_final(utterance, text, t_ns).await;
+                }
+                // Audio Voxtral had no room for (it was loading, or fell behind).
+                SttEvent::AudioDropped { chunks, t_ns } => {
+                    self.tracer.mark_at(
+                        names::STT_DROPPED,
+                        t_ns,
+                        None,
+                        None,
+                        serde_json::json!({ "chunks": chunks }),
+                    );
+                }
+                // The closed utterance's tail: counted, never shown or acted on.
+                SttEvent::LateWords {
+                    utterance,
+                    count,
+                    t_ns,
+                } => {
+                    self.tracer.mark_at(
+                        names::STT_LATE_WORDS,
+                        t_ns,
+                        Some(utterance),
+                        None,
+                        serde_json::json!({ "count": count }),
+                    );
                 }
             }
         }
@@ -401,26 +482,42 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
+    /// What a scripted engine returns next, and what it was told.
+    #[derive(Default)]
+    struct Script {
+        next: Vec<SttEvent>,
+        pending: bool,
+        calls: Vec<&'static str>,
+    }
+
     /// An engine whose next poll returns what the test put there.
-    struct Scripted(Arc<Mutex<Vec<SttEvent>>>);
+    struct Scripted(Arc<Mutex<Script>>);
 
     impl Stt for Scripted {
         fn push(&mut self, _chunk: &AudioChunk) -> Vec<SttEvent> {
             Vec::new()
         }
-        fn end_utterance(&mut self) {}
+        fn end_utterance(&mut self) {
+            self.0.lock().unwrap().calls.push("end");
+        }
+        fn speech_start(&mut self) {
+            self.0.lock().unwrap().calls.push("speech_start");
+        }
+        fn pending(&self) -> bool {
+            self.0.lock().unwrap().pending
+        }
         fn poll(&mut self) -> Vec<SttEvent> {
-            std::mem::take(&mut *self.0.lock().unwrap())
+            std::mem::take(&mut self.0.lock().unwrap().next)
         }
     }
 
-    fn with_engine() -> (EarsStt, Arc<Mutex<Vec<SttEvent>>>) {
-        let next = Arc::new(Mutex::new(Vec::new()));
+    fn with_engine() -> (EarsStt, Arc<Mutex<Script>>) {
+        let script = Arc::new(Mutex::new(Script::default()));
         let stt = EarsStt {
-            engine: Some(Box::new(Scripted(next.clone()))),
+            engine: Some(Box::new(Scripted(script.clone()))),
             ..EarsStt::default()
         };
-        (stt, next)
+        (stt, script)
     }
 
     fn turn_end() -> Heard {
@@ -461,18 +558,23 @@ mod tests {
 
     #[test]
     fn a_turn_end_waits_for_the_final_and_what_follows_waits_behind_it() {
-        let (mut stt, next) = with_engine();
+        let (mut stt, script) = with_engine();
+        script.lock().unwrap().pending = true;
         stt.pass(turn_end());
         stt.pass(speech_start());
         let (tx, _rx) = tokio::sync::oneshot::channel();
         stt.pass(Heard::Settled(tx));
         stt.poll();
         assert!(stt.take().is_empty(), "all held until the final");
-        next.lock().unwrap().push(SttEvent::Final {
-            utterance: 1,
-            text: "Click reply.".into(),
-            t_ns: 7,
-        });
+        {
+            let mut s = script.lock().unwrap();
+            s.pending = false;
+            s.next.push(SttEvent::Final {
+                utterance: 1,
+                text: "Click reply.".into(),
+                t_ns: 7,
+            });
+        }
         stt.poll();
         assert_eq!(
             kinds(&stt.take()),
@@ -484,14 +586,54 @@ mod tests {
     }
 
     #[test]
-    fn a_turn_end_with_no_final_goes_on_after_hold_max() {
-        let (mut stt, _next) = with_engine();
+    fn a_turn_end_with_nothing_pending_goes_on_at_once() {
+        // Voxtral runs, but no speech since its last final is waiting to be finalized (the
+        // final beat the turn end, a second turn end, noise it heard no speech in).
+        let (mut stt, _script) = with_engine();
+        stt.pass(turn_end());
+        assert_eq!(kinds(&stt.take()), ["turn_end"], "no wait at all");
+        stt.pass(speech_start());
+        assert_eq!(kinds(&stt.take()), ["speech_start"]);
+    }
+
+    #[test]
+    fn a_turn_end_goes_on_once_its_utterance_closes_without_a_final() {
+        let (mut stt, script) = with_engine();
+        script.lock().unwrap().pending = true;
         stt.pass(turn_end());
         stt.poll();
         assert!(stt.take().is_empty());
-        stt.held_since = Some(Instant::now() - HOLD_MAX);
+        // The utterance closed with no words (a cough): no final will come.
+        script.lock().unwrap().pending = false;
         stt.poll();
         assert_eq!(kinds(&stt.take()), ["turn_end"]);
+    }
+
+    #[test]
+    fn a_turn_end_with_no_final_goes_on_after_the_hold() {
+        let (mut stt, script) = with_engine();
+        script.lock().unwrap().pending = true;
+        stt.pass(turn_end());
+        stt.poll();
+        assert!(stt.take().is_empty());
+        stt.held_since = Some(Instant::now() - stt.hold_max());
+        stt.poll();
+        assert_eq!(kinds(&stt.take()), ["turn_end"]);
+    }
+
+    #[test]
+    fn the_ears_speech_start_and_turn_end_reach_the_engine_in_order() {
+        let (mut stt, script) = with_engine();
+        stt.heard(&[
+            EarEvent::TurnEnd {
+                t_ns: 1,
+                prob: 1.0,
+                forced: false,
+            },
+            EarEvent::SpeechStart { t_ns: 2 },
+        ]);
+        stt.heard(&[EarEvent::SpeechResume { t_ns: 3 }]);
+        assert_eq!(script.lock().unwrap().calls, ["end", "speech_start"]);
     }
 
     #[test]
@@ -503,10 +645,20 @@ mod tests {
 
     #[test]
     fn stopping_voxtral_hands_on_a_held_turn_end() {
-        let (mut stt, _next) = with_engine();
+        let (mut stt, script) = with_engine();
+        script.lock().unwrap().pending = true;
         stt.pass(turn_end());
         stt.stop();
         assert_eq!(kinds(&stt.take()), ["turn_end"]);
+    }
+
+    #[test]
+    fn starting_again_hands_on_a_held_turn_end() {
+        let (mut stt, script) = with_engine();
+        script.lock().unwrap().pending = true;
+        stt.pass(turn_end());
+        stt.start_with(2, Err("no model".into()));
+        assert_eq!(kinds(&stt.take()), ["turn_end", "failed"]);
     }
 
     #[test]

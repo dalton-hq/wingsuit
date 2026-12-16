@@ -208,6 +208,7 @@ fn rig(socket: Option<PathBuf>, ears: EarsChoice) -> Rig {
         ears,
         credentials: CredentialChoice::Env(HashMap::new()),
         headless: false,
+        voxtral: Default::default(),
     };
     Rig { driver, sink, opts }
 }

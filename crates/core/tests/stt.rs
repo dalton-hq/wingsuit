@@ -19,6 +19,7 @@ use wingsuit_core::testing::FakeShell;
 use wingsuit_decide::{
     Answer, DecideError, Decider, FakeDecider, Question, SystemOneRequest, SystemOneResponse,
 };
+use wingsuit_ears::voxtral::VoxtralOpts;
 use wingsuit_ears::{ScriptedTurn, ScriptedVad};
 use wingsuit_hands::fake::{DriverCall, FakeDriver};
 use wingsuit_proto::clock::now_ns;
@@ -27,7 +28,9 @@ use wingsuit_proto::messages::{CoreMsg, HotkeyAction, ShellMsg, SttEngine};
 use wingsuit_proto::screen::{Element, Rect, WindowInfo, WindowRef, WindowSnapshot};
 use wingsuit_trace::MemorySink;
 
-const T: Duration = Duration::from_secs(5);
+/// The most a step may take. Generous: the fakes are processes, and a loaded machine (the whole
+/// workspace's tests at once) can take seconds to schedule them. A passing step returns at once.
+const T: Duration = Duration::from_secs(20);
 
 static ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -170,6 +173,9 @@ impl Env {
         use std::os::unix::fs::PermissionsExt;
         let dir = self.voxtral_dir();
         std::fs::create_dir_all(dir.join("model")).unwrap();
+        for f in ["consolidated.safetensors", "params.json", "tekken.json"] {
+            std::fs::write(dir.join("model").join(f), "x").unwrap();
+        }
         let bin = dir.join("voxtral");
         let script = format!(
             "#!/bin/sh\necho start >> '{starts}'\necho $$ > '{pid}'\n{body}\ncat > /dev/null\n",
@@ -198,6 +204,7 @@ impl Drop for Env {
         // SAFETY: the test still holds `ENV`.
         unsafe {
             std::env::remove_var("WINGSUIT_MODELS_DIR");
+            std::env::remove_var("WINGSUIT_HOME");
         }
     }
 }
@@ -254,8 +261,18 @@ fn rig(socket: &Path, voiced: usize) -> Rig {
         ),
         credentials: CredentialChoice::Env(HashMap::new()),
         headless: false,
+        voxtral: wide(),
     };
     Rig { driver, sink, opts }
+}
+
+/// Voxtral's real timings, but a final deadline far past anything a loaded machine takes to
+/// run the fake: whether its words come in time is never a race here.
+fn wide() -> VoxtralOpts {
+    VoxtralOpts {
+        deadline: Duration::from_secs(30),
+        ..VoxtralOpts::default()
+    }
 }
 
 fn voxtral_config() -> Config {
@@ -347,9 +364,9 @@ async fn the_shell_hears_apple_after_the_handshake_by_default() {
 #[tokio::test]
 async fn voxtral_transcribes_and_the_shell_transcript_is_ignored() {
     let env = env().await;
-    // Its words come at once, so a loaded machine can't push them past the final's deadline.
-    // (The push-to-talk test has words that wait for audio.)
-    env.install_voxtral("printf ' Click'; sleep 0.05; printf ' reply.'");
+    // Its words come once the end-of-utterance padding is in (see the next test), so they
+    // always follow the turn end and never race the final's window.
+    env.install_voxtral("head -c 40000 > /dev/null\nprintf ' Click reply.'");
     let r = rig(&env.socket(), 12);
     let rt = Runtime::start(voxtral_config(), r.opts).await.unwrap();
     let mut shell = connect(&env).await;
@@ -407,7 +424,9 @@ async fn the_turn_end_waits_for_words_that_come_after_it() {
     // Its words come only once the end-of-utterance padding arrives: more than the 320-byte
     // lead and the 30 chunks (30 KB) of audio. That is a short command whose every word is
     // decoded after the turn end. The pilot waits only 300 ms for a final on its own.
-    env.install_voxtral("head -c 40000 > /dev/null\nprintf ' Click'; sleep 0.05; printf ' reply.'");
+    // The tail is one write: a wall-clock gap between its tokens would race the final's
+    // window under load (`a_slow_tail_still_joins_its_utterance` covers gaps, with set times).
+    env.install_voxtral("head -c 40000 > /dev/null\nprintf ' Click reply.'");
     let r = rig(&env.socket(), 12);
     let rt = Runtime::start(voxtral_config(), r.opts).await.unwrap();
     let mut shell = connect(&env).await;
@@ -430,6 +449,58 @@ async fn the_turn_end_waits_for_words_that_come_after_it() {
         "{spans:?}"
     );
     assert!(at("stt.final") < at("ack.shown"), "{spans:?}");
+    // And it acted on the whole utterance, not on its first word ("Click" alone would also
+    // click Reply here, so the words are checked too).
+    assert_eq!(rt.pilot().status.borrow().you_said, "Click reply.");
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn words_after_the_final_and_before_new_speech_are_dropped_and_marked() {
+    let env = env().await;
+    // The command's words come after the turn end, as in the test above. Then, only once the
+    // test sends more audio (after the final is out), a slow tail: no speech has started since,
+    // so it belongs to the closed utterance and must not lead the next command.
+    env.install_voxtral(
+        "head -c 40000 > /dev/null\nprintf ' Click reply.'\nhead -c 90000 > /dev/null\nprintf ' Stale words.'",
+    );
+    let r = rig(&env.socket(), 12);
+    let rt = Runtime::start(voxtral_config(), r.opts).await.unwrap();
+    let mut shell = connect(&env).await;
+    shell
+        .recv_until(|m| engine_of(m) == Some(SttEngine::Voxtral), T)
+        .await
+        .expect("voxtral");
+    send_audio(&mut shell, now_ns(), 30).await;
+    let sink = r.sink.clone();
+    assert!(
+        until(move || !spans_named(&sink, "stt.final").is_empty()).await,
+        "{:?}",
+        r.sink.spans()
+    );
+    // Silence: the ears hear no new speech, and the fake prints its tail.
+    send_audio(&mut shell, now_ns(), 150).await;
+    let sink = r.sink.clone();
+    assert!(
+        until(move || !spans_named(&sink, "stt.late_words").is_empty()).await,
+        "{:?}",
+        r.sink.spans()
+    );
+    let mark = spans_named(&r.sink, "stt.late_words").remove(0);
+    assert_eq!(mark.attrs["count"], 2, "{mark:?}");
+    assert_eq!(mark.utterance, Some(1));
+    // Only the count: the words are nowhere in the trace or the pilot.
+    assert!(!format!("{:?}", r.sink.spans()).contains("Stale"));
+    rt.ears_settled().await;
+    assert_eq!(rt.pilot().status.borrow().you_said, "Click reply.");
+    assert_eq!(
+        spans_named(&r.sink, "stt.partial")
+            .iter()
+            .filter(|s| s.utterance != Some(1))
+            .count(),
+        0,
+        "no next utterance was started by the tail"
+    );
     rt.shutdown().await;
 }
 
@@ -438,7 +509,9 @@ async fn push_to_talk_release_ends_the_voxtral_utterance() {
     let env = env().await;
     env.install_voxtral("head -c 2000 > /dev/null\nprintf ' Open mail.'");
     // No speech for the VAD: only the release can end this utterance.
-    let r = rig(&env.socket(), 0);
+    let mut r = rig(&env.socket(), 0);
+    // Every word comes before the release, so the final comes at the deadline: no race.
+    r.opts.voxtral = VoxtralOpts::default();
     let rt = Runtime::start(voxtral_config(), r.opts).await.unwrap();
     let mut shell = connect(&env).await;
     shell
@@ -501,6 +574,23 @@ async fn missing_voxtral_falls_back_to_apple_with_a_trace_mark() {
 }
 
 #[tokio::test]
+async fn a_model_dir_missing_a_file_is_not_installed() {
+    let env = env().await;
+    // The build worked, one download did not.
+    env.install_voxtral("");
+    std::fs::remove_file(env.voxtral_dir().join("model/tekken.json")).unwrap();
+    let r = rig(&env.socket(), 0);
+    let rt = Runtime::start(voxtral_config(), r.opts).await.unwrap();
+    let sink = r.sink.clone();
+    assert!(until(move || !spans_named(&sink, "stt.fallback").is_empty()).await);
+    let mark = spans_named(&r.sink, "stt.fallback").remove(0);
+    let reason = mark.attrs["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("tekken.json"), "{reason}");
+    assert_eq!(env.starts(), 0, "never spawned");
+    rt.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_voxtral_that_dies_falls_back_once_and_is_not_restarted() {
     let env = env().await;
     // It hears a little, then dies.
@@ -526,8 +616,11 @@ async fn a_voxtral_that_dies_falls_back_once_and_is_not_restarted() {
     assert_eq!(marks.len(), 1, "{marks:?}");
     let reason = marks[0].attrs["reason"].as_str().unwrap_or_default();
     assert!(reason.contains("voxtral"), "{reason}");
-    // The shell may have connected before Voxtral was up (then it heard apple first).
-    let heard = engines(&shell);
+    // The shell may have connected before Voxtral was up (then it heard apple first), and
+    // the handshake's announcement can repeat the engine just started: what counts is each
+    // change, and the shell ignores a repeat.
+    let mut heard = engines(&shell);
+    heard.dedup();
     assert!(
         heard.ends_with(&[SttEngine::Voxtral, SttEngine::Apple]),
         "{heard:?}"
@@ -537,6 +630,42 @@ async fn a_voxtral_that_dies_falls_back_once_and_is_not_restarted() {
         1,
         "{heard:?}"
     );
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_voxtral_that_hangs_falls_back_to_apple_as_stalled() {
+    let env = env().await;
+    // Alive, but it never reads its audio and never prints (a hung GPU).
+    env.install_voxtral("exec sleep 60");
+    let mut r = rig(&env.socket(), 0);
+    // Its start allowance covers the burst below (sent in milliseconds) with room to spare,
+    // so the queue is full and dropping before any stall clock can trip.
+    r.opts.voxtral = VoxtralOpts {
+        stall: Duration::from_millis(200),
+        start: Duration::from_secs(3),
+        ..wide()
+    };
+    let rt = Runtime::start(voxtral_config(), r.opts).await.unwrap();
+    let mut shell = connect(&env).await;
+    shell
+        .recv_until(|m| engine_of(m) == Some(SttEngine::Voxtral), T)
+        .await
+        .expect("voxtral first");
+    // More than its stdin pipe (64 KB) and its queue (256 chunks) hold, in one burst.
+    send_audio(&mut shell, now_ns(), 400).await;
+    let back = shell
+        .recv_until(|m| engine_of(m) == Some(SttEngine::Apple), T)
+        .await;
+    assert!(back.is_some(), "back to apple: {:?}", shell.received());
+    let marks = spans_named(&r.sink, "stt.fallback");
+    assert_eq!(marks.len(), 1, "{marks:?}");
+    assert_eq!(marks[0].attrs["reason"], "stalled", "{marks:?}");
+    assert!(
+        marks[0].attrs["dropped"].as_u64().is_some_and(|d| d > 0),
+        "the dropped audio is counted in the mark: {marks:?}"
+    );
+    assert_eq!(env.starts(), 1, "no retry");
     rt.shutdown().await;
 }
 

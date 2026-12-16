@@ -189,6 +189,22 @@ func audioTests() {
         expectEqual(sw.set(.apple), .start, "back to apple: it starts again")
     }
 
+    test("stt switches run one after another, in the order they came") {
+        // apple → voxtral → apple: the session's end (slow) must finish before the warm-up, or
+        // the transcriber ends up cold while the mic feeds it.
+        let jobs = SerialTasks()
+        let log = Locked<[String]>([])
+        let done = DispatchSemaphore(value: 0)
+        jobs.run {
+            try? await Task.sleep(nanoseconds: 50 * ms)
+            log.with { $0.append("finishAndWait") }
+        }
+        jobs.run { log.with { $0.append("warm") } }
+        jobs.run { done.signal() }
+        expect(done.wait(timeout: .now() + 10) == .success, "the jobs ran")
+        expectEqual(log.with { $0 }, ["finishAndWait", "warm"])
+    }
+
     test("partials carry the whole utterance and the final closes it") {
         var a = TranscriptAssembler()
         expectEqual(a.result(text: "open", isFinal: false, endSec: 0.4), .partial(utterance: 1, text: "open"))

@@ -65,6 +65,7 @@ async fn ocr_roundtrip_via_fake_shell() {
             ears: EarsChoice::Off,
             credentials: CredentialChoice::Env(HashMap::new()),
             headless: false,
+            voxtral: Default::default(),
         },
     )
     .await

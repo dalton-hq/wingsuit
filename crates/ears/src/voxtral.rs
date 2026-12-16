@@ -17,14 +17,17 @@
 //!   comes at `deadline`, and never later ([`Transcript`] pins the rule). Waiting for a token
 //!   or the deadline keeps a slow tail (a cold GPU, an M1) out of the next utterance.
 //!
-//! Words that come after the Final start the next utterance; they are never added to a closed
-//! one. An utterance with no words ends without a Final and keeps its number, as the shell's
-//! transcriber does.
+//! Words that come after the Final are never added to the closed utterance. Before the ears
+//! hear the next speech start they are its slow tail, and are dropped (only counted, as
+//! [`SttEvent::LateWords`]); after it, they start the next utterance. An utterance with no
+//! words ends without a Final and keeps its number, as the shell's transcriber does.
 
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
 use std::time::{Duration, Instant};
 
@@ -36,9 +39,20 @@ use crate::stt::{Stt, SttEvent};
 
 /// 16 kHz mono s16le: bytes per second of audio.
 const BYTES_PER_SEC: u64 = 16_000 * 2;
-/// Audio chunks queued for the writer before new ones are dropped (about 8 s of 32 ms chunks).
-const AUDIO_QUEUE: usize = 256;
-/// How long dropping the engine waits for `voxtral.c` to exit on its own before killing it.
+/// Audio chunks queued for the writer before new ones are dropped (about 8 s of 32 ms chunks):
+/// the buffer's cap while `voxtral.c` loads or falls behind.
+pub const AUDIO_QUEUE: usize = 256;
+/// How long `voxtral.c` may go without progress before it counts as stalled: no stdout while
+/// it owes words for speech the ears heard, a write to its stdin that does not finish, or a
+/// full audio queue.
+pub const VOXTRAL_STALL: Duration = Duration::from_secs(3);
+/// How long a new `voxtral.c` may take before its first output (loading about 9 GB from a cold
+/// cache) before the stall rules apply. Audio sent meanwhile waits in the queue, up to its cap
+/// ([`AUDIO_QUEUE`] chunks); past that it is dropped and counted.
+pub const VOXTRAL_START: Duration = Duration::from_secs(20);
+
+/// How long the reaper waits for `voxtral.c` to exit once its stdin is closed, and again after
+/// SIGTERM, before it kills it.
 const EXIT_GRACE: Duration = Duration::from_millis(500);
 
 /// How `voxtral.c` is run and when an utterance's final comes.
@@ -60,6 +74,10 @@ pub struct VoxtralOpts {
     pub pad: Duration,
     /// The first utterance's number.
     pub first_utterance: u64,
+    /// [`VOXTRAL_STALL`].
+    pub stall: Duration,
+    /// [`VOXTRAL_START`].
+    pub start: Duration,
 }
 
 impl Default for VoxtralOpts {
@@ -71,6 +89,8 @@ impl Default for VoxtralOpts {
             deadline: Duration::from_millis(1500),
             pad: Duration::from_millis(1600),
             first_utterance: 1,
+            stall: VOXTRAL_STALL,
+            start: VOXTRAL_START,
         }
     }
 }
@@ -82,8 +102,14 @@ impl Default for VoxtralOpts {
 /// Text accumulates into the open utterance; [`tick`](Self::tick) reports it as a partial when
 /// it changed. After [`end`](Self::end) the utterance is closing: tokens still join it until
 /// its final is due: at `max(end + settle, last token + quiet)` once a token has followed the
-/// end, else at `end + deadline`, and never after `end + deadline`.
-/// A token that arrives once the final was due closes the utterance first and starts the next.
+/// end, else at `end + deadline`, and never after `end + deadline`. The final is stamped when
+/// it is sent (the tick or token that finds it due), so latency is measured as it was.
+///
+/// **Late words.** A token that arrives once the final was due closes the utterance first. If
+/// the ears have heard no speech start since that utterance's end (or the token was printed
+/// before the speech started), it is the closed utterance's slow tail: it is dropped and only
+/// counted ([`SttEvent::LateWords`]), so it never starts the next command. Words after the
+/// next speech start open the next utterance.
 #[derive(Debug, Clone)]
 pub struct Transcript {
     settle_ns: u64,
@@ -97,6 +123,15 @@ pub struct Transcript {
     /// When the latest token came.
     last_ns: u64,
     closing: Option<Closing>,
+    /// When the ears last heard speech start.
+    speech: Option<u64>,
+    /// When the last closed utterance ended: speech after it is not finalized yet.
+    closed_end: u64,
+    /// Tokens are dropped as late until one comes after a fresh speech start.
+    late: bool,
+    /// Late words not reported yet, and the utterance they belong to.
+    late_count: usize,
+    late_utterance: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -122,6 +157,11 @@ impl Transcript {
             sent: String::new(),
             last_ns: 0,
             closing: None,
+            speech: None,
+            closed_end: 0,
+            late: false,
+            late_count: 0,
+            late_utterance: 0,
         }
     }
 
@@ -135,6 +175,14 @@ impl Transcript {
     pub fn text(&mut self, piece: &str, t_ns: u64) -> Vec<SttEvent> {
         let mut out = Vec::new();
         self.close_if_due(t_ns, &mut out);
+        if self.late && !piece.trim().is_empty() {
+            if self.fresh_speech().is_some_and(|s| t_ns >= s) {
+                self.late = false;
+            } else {
+                self.late_count += piece.split_whitespace().count();
+                return out;
+            }
+        }
         if !piece.is_empty() {
             self.raw.push_str(piece);
             self.last_ns = t_ns;
@@ -155,13 +203,36 @@ impl Transcript {
         }
     }
 
-    /// What is due at `now_ns`: the open utterance's partial if its text changed, and its final
-    /// if that is due.
+    /// The ears heard speech start at `t_ns`.
+    pub fn speech_start(&mut self, t_ns: u64) {
+        self.speech = Some(t_ns);
+    }
+
+    /// An utterance is closing with speech in it that has not been finalized: its final (or
+    /// its close with no words) is still to come.
+    pub fn pending(&self) -> bool {
+        self.closing.is_some() && self.fresh_speech().is_some()
+    }
+
+    /// What is due at `now_ns`: the open utterance's partial if its text changed, its final if
+    /// that is due, and a count of late words dropped since the last tick.
     pub fn tick(&mut self, now_ns: u64) -> Vec<SttEvent> {
         let mut out = Vec::new();
         self.partial(&mut out);
         self.close_if_due(now_ns, &mut out);
+        if self.late_count > 0 {
+            out.push(SttEvent::LateWords {
+                utterance: self.late_utterance,
+                count: std::mem::take(&mut self.late_count),
+                t_ns: now_ns,
+            });
+        }
         out
+    }
+
+    /// The latest speech start since the last closed utterance ended.
+    fn fresh_speech(&self) -> Option<u64> {
+        self.speech.filter(|&s| s > self.closed_end)
     }
 
     /// When the closing utterance's final is due.
@@ -180,19 +251,24 @@ impl Transcript {
     }
 
     fn close_if_due(&mut self, now_ns: u64, out: &mut Vec<SttEvent>) {
-        let Some(due) = self.due().filter(|&d| d <= now_ns) else {
+        if self.due().is_none_or(|d| d > now_ns) {
+            return;
+        }
+        let Some(closing) = self.closing.take() else {
             return;
         };
         self.partial(out);
         let text = tidy(&self.raw);
-        self.closing = None;
         self.raw.clear();
         self.sent.clear();
+        self.closed_end = closing.since;
+        self.late = true;
+        self.late_utterance = self.utterance;
         if !text.is_empty() {
             out.push(SttEvent::Final {
                 utterance: self.utterance,
                 text,
-                t_ns: due,
+                t_ns: now_ns,
             });
             self.utterance += 1;
         }
@@ -231,7 +307,8 @@ enum Out {
 
 /// `voxtral.c` running as a subprocess, behind [`Stt`].
 pub struct VoxtralStt {
-    child: Child,
+    /// `None` only once dropped (the reaper has it).
+    child: Option<Child>,
     /// To the writer thread; `None` once the engine is shutting down.
     audio: Option<SyncSender<Vec<u8>>>,
     out: Receiver<Out>,
@@ -242,6 +319,53 @@ pub struct VoxtralStt {
     failed: Option<String>,
     /// Chunks dropped because the writer had fallen behind.
     dropped: u64,
+    /// The watchdog's clocks.
+    watch: Watch,
+    stall_reason: Option<&'static str>,
+}
+
+/// What the watchdog looks at. Times are `now_ns()`.
+#[derive(Debug)]
+struct Watch {
+    stall_ns: u64,
+    /// When the start allowance runs out.
+    start_until: u64,
+    /// When the first stdout byte came.
+    first_out: Option<u64>,
+    /// When the writer's current write to stdin began; 0 while it is not writing.
+    writing: Arc<AtomicU64>,
+    /// Since when the queue has been full.
+    full_since: Option<u64>,
+    /// The first speech start since the last stdout byte: words are owed.
+    owed_since: Option<u64>,
+    /// Chunks dropped in the current full spell, and dropped chunks not reported yet.
+    spell: u64,
+    unreported: u64,
+}
+
+impl Watch {
+    /// Why the engine counts as stalled at `now`, if it does. Nothing does while it starts:
+    /// until its first output, or [`VoxtralOpts::start`] after the spawn. After that each clock
+    /// counts from when the start ended at the earliest.
+    fn stalled(&self, now: u64) -> Option<&'static str> {
+        let live = match self.first_out {
+            Some(t) => t.min(self.start_until),
+            None if now >= self.start_until => self.start_until,
+            None => return None,
+        };
+        let over = |since: u64| now.saturating_sub(since.max(live)) >= self.stall_ns;
+        let writing = self.writing.load(Ordering::Relaxed);
+        if writing != 0 && over(writing) {
+            return Some("voxtral.c has not read its audio");
+        }
+        if self.full_since.is_some_and(over) {
+            return Some("the audio queue stayed full");
+        }
+        if self.owed_since.is_some_and(over) {
+            return Some("voxtral.c printed nothing for the speech it heard");
+        }
+        None
+    }
 }
 
 impl VoxtralStt {
@@ -273,9 +397,11 @@ impl VoxtralStt {
             let _ = child.wait();
             return Err(EarsError::Stt("voxtral has no stdin or stdout".into()));
         };
+        let spawned = now_ns();
         let (out_tx, out) = mpsc::channel();
         let (audio, audio_rx) = mpsc::sync_channel::<Vec<u8>>(AUDIO_QUEUE);
-        let threads = spawn_writer(stdin, audio_rx, out_tx.clone())
+        let writing = Arc::new(AtomicU64::new(0));
+        let threads = spawn_writer(stdin, audio_rx, out_tx.clone(), writing.clone())
             .and_then(|()| spawn_reader(stdout, out_tx));
         if let Err(e) = threads {
             let _ = child.kill();
@@ -285,7 +411,7 @@ impl VoxtralStt {
         let _ = audio.try_send(vec![0; Self::LEAD_SAMPLES * 2]);
         let pad_bytes = u64::try_from(opts.pad.as_millis()).unwrap_or(0) * BYTES_PER_SEC / 1000;
         Ok(Self {
-            child,
+            child: Some(child),
             audio: Some(audio),
             out,
             transcript: Transcript::new(&opts),
@@ -293,6 +419,17 @@ impl VoxtralStt {
             heard_since_end: false,
             failed: None,
             dropped: 0,
+            watch: Watch {
+                stall_ns: nanos(opts.stall),
+                start_until: spawned.saturating_add(nanos(opts.start)),
+                first_out: None,
+                writing,
+                full_since: None,
+                owed_since: None,
+                spell: 0,
+                unreported: 0,
+            },
+            stall_reason: None,
         })
     }
 
@@ -308,6 +445,11 @@ impl VoxtralStt {
         ]
     }
 
+    /// The subprocess's pid.
+    pub fn pid(&self) -> u32 {
+        self.child.as_ref().map_or(0, Child::id)
+    }
+
     /// Audio chunks dropped so far because `voxtral.c` fell behind.
     pub fn dropped(&self) -> u64 {
         self.dropped
@@ -315,9 +457,18 @@ impl VoxtralStt {
 
     fn send(&mut self, bytes: Vec<u8>) {
         let Some(audio) = &self.audio else { return };
+        let w = &mut self.watch;
         match audio.try_send(bytes) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) => self.dropped += 1,
+            Ok(()) => {
+                // The queue moves again: the spell's drops get reported.
+                w.full_since = None;
+                w.unreported += std::mem::take(&mut w.spell);
+            }
+            Err(TrySendError::Full(_)) => {
+                self.dropped += 1;
+                w.spell += 1;
+                w.full_since.get_or_insert_with(now_ns);
+            }
             // The writer is gone; it said why through `out`.
             Err(TrySendError::Disconnected(_)) => {}
         }
@@ -328,11 +479,18 @@ impl VoxtralStt {
         let mut events = Vec::new();
         loop {
             match self.out.try_recv() {
-                Ok(Out::Text(text, t_ns)) => events.extend(self.transcript.text(&text, t_ns)),
+                Ok(Out::Text(text, t_ns)) => {
+                    let w = &mut self.watch;
+                    w.first_out.get_or_insert(t_ns);
+                    if w.owed_since.is_some_and(|s| t_ns >= s) {
+                        w.owed_since = None;
+                    }
+                    events.extend(self.transcript.text(&text, t_ns));
+                }
                 Ok(Out::WriteFailed(e)) => self.fail(format!("writing audio to voxtral: {e}")),
                 Ok(Out::Closed) | Err(mpsc::TryRecvError::Disconnected) => {
-                    let status = match self.child.try_wait() {
-                        Ok(Some(status)) => format!(" ({status})"),
+                    let status = match self.child.as_mut().map(Child::try_wait) {
+                        Some(Ok(Some(status))) => format!(" ({status})"),
                         _ => String::new(),
                     };
                     self.fail(format!("voxtral exited{status}"));
@@ -341,10 +499,28 @@ impl VoxtralStt {
                 Err(mpsc::TryRecvError::Empty) => break,
             }
         }
-        if self.failed.is_none() {
-            events.extend(self.transcript.tick(now_ns()));
+        if self.failed.is_some() {
+            return events;
+        }
+        let now = now_ns();
+        if let Some(why) = self.watch.stalled(now) {
+            self.stall_reason = Some(why);
+            self.fail("stalled".into());
+            return events;
+        }
+        events.extend(self.transcript.tick(now));
+        if self.watch.unreported > 0 {
+            events.push(SttEvent::AudioDropped {
+                chunks: std::mem::take(&mut self.watch.unreported),
+                t_ns: now,
+            });
         }
         events
+    }
+
+    /// Why the watchdog failed the engine, when it did (the failure itself says `stalled`).
+    pub fn stall_reason(&self) -> Option<&'static str> {
+        self.stall_reason
     }
 
     fn fail(&mut self, why: String) {
@@ -358,7 +534,7 @@ impl VoxtralStt {
 impl std::fmt::Debug for VoxtralStt {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VoxtralStt")
-            .field("pid", &self.child.id())
+            .field("pid", &self.pid())
             .field("utterance", &self.transcript.utterance())
             .field("failed", &self.failed)
             .field("dropped", &self.dropped)
@@ -389,6 +565,21 @@ impl Stt for VoxtralStt {
         self.transcript.end(now_ns());
     }
 
+    fn speech_start(&mut self) {
+        let now = now_ns();
+        self.transcript.speech_start(now);
+        // Speech is owed words: printing nothing for it is a stall.
+        self.watch.owed_since.get_or_insert(now);
+    }
+
+    fn dropped(&self) -> u64 {
+        self.dropped
+    }
+
+    fn pending(&self) -> bool {
+        self.failed.is_none() && self.transcript.pending()
+    }
+
     fn poll(&mut self) -> Vec<SttEvent> {
         if self.failed.is_some() {
             return Vec::new();
@@ -402,25 +593,68 @@ impl Stt for VoxtralStt {
 }
 
 impl Drop for VoxtralStt {
-    /// Closes stdin (`voxtral.c` then finishes and exits), waits a moment, then kills it.
+    /// Closes stdin (`voxtral.c` then finishes and exits) and hands the process to a reaper
+    /// thread. Never waits: this runs on the ears thread.
     fn drop(&mut self) {
         self.audio = None;
-        let start = Instant::now();
-        while start.elapsed() < EXIT_GRACE {
-            if let Ok(Some(_)) = self.child.try_wait() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(5));
+        if let Some(child) = self.child.take() {
+            reap(child);
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 
+/// Waits for `child` off the caller's thread: [`EXIT_GRACE`] for it to exit on its own, then
+/// SIGTERM and [`EXIT_GRACE`] again, then SIGKILL; it is always reaped, so no zombie is left.
+fn reap(child: Child) {
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(Some(child)));
+    let theirs = shared.clone();
+    let reaper = std::thread::Builder::new()
+        .name("wingsuit-voxtral-reap".into())
+        .spawn(move || {
+            let Some(mut child) = theirs.lock().ok().and_then(|mut c| c.take()) else {
+                return;
+            };
+            if exited_within(&mut child, EXIT_GRACE) {
+                return;
+            }
+            if let Ok(pid) = libc::pid_t::try_from(child.id()) {
+                // SAFETY: the child is not reaped yet, so its pid can't name another process.
+                unsafe { libc::kill(pid, libc::SIGTERM) };
+            }
+            if exited_within(&mut child, EXIT_GRACE) {
+                return;
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+    if reaper.is_err() {
+        // No thread: SIGKILL ends it at once, and it is reaped here.
+        if let Some(mut child) = shared.lock().ok().and_then(|mut c| c.take()) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Whether `child` exits (and is reaped) within `limit`.
+fn exited_within(child: &mut Child, limit: Duration) -> bool {
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return true,
+            Ok(None) if start.elapsed() >= limit => return false,
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+}
+
+/// Feeds stdin from the queue. `writing` holds when the current `write` began (0 between
+/// writes), so the watchdog sees a `voxtral.c` that stopped reading.
 fn spawn_writer(
     mut stdin: std::process::ChildStdin,
     audio: Receiver<Vec<u8>>,
     out: Sender<Out>,
+    writing: Arc<AtomicU64>,
 ) -> std::io::Result<()> {
     std::thread::Builder::new()
         .name("wingsuit-voxtral-in".into())
@@ -428,10 +662,23 @@ fn spawn_writer(
             // Ends when the engine drops its sender (after the queue is written) or a write
             // fails; stdin closes with it.
             while let Ok(bytes) = audio.recv() {
-                if let Err(e) = stdin.write_all(&bytes) {
-                    let _ = out.send(Out::WriteFailed(e.to_string()));
-                    return;
+                let mut rest = &bytes[..];
+                while !rest.is_empty() {
+                    writing.store(now_ns().max(1), Ordering::Relaxed);
+                    match stdin.write(rest) {
+                        Ok(0) => {
+                            let _ = out.send(Out::WriteFailed("stdin took nothing".into()));
+                            return;
+                        }
+                        Ok(n) => rest = &rest[n..],
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(e) => {
+                            let _ = out.send(Out::WriteFailed(e.to_string()));
+                            return;
+                        }
+                    }
                 }
+                writing.store(0, Ordering::Relaxed);
             }
         })
         .map(|_| ())
@@ -450,8 +697,10 @@ fn spawn_reader(mut stdout: std::process::ChildStdout, out: Sender<Out>) -> std:
                         return;
                     }
                     Ok(n) => {
+                        // Every read counts as output for the watchdog, even an incomplete
+                        // character.
                         let text = utf8.push(&buf[..n]);
-                        if !text.is_empty() && out.send(Out::Text(text, now_ns())).is_err() {
+                        if out.send(Out::Text(text, now_ns())).is_err() {
                             return;
                         }
                     }

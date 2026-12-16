@@ -17,12 +17,23 @@ pub enum SttEvent {
         text: String,
         t_ns: u64,
     },
-    /// The utterance's final text. The next words start the next utterance.
+    /// The utterance's final text, sent at `t_ns`. The next words start the next utterance.
     Final {
         utterance: u64,
         text: String,
         t_ns: u64,
     },
+    /// `count` words came after `utterance`'s final (or after it closed with none) and before
+    /// the next speech started: its slow tail. They were dropped, so they never join the next
+    /// command; only their number is reported, for the trace.
+    LateWords {
+        utterance: u64,
+        count: usize,
+        t_ns: u64,
+    },
+    /// `chunks` of audio were dropped because the engine fell behind (or was still loading)
+    /// and its buffer was full. Reported once the audio moves again.
+    AudioDropped { chunks: u64, t_ns: u64 },
 }
 
 /// A streaming speech-to-text engine. Every call returns at once: an engine that needs time
@@ -36,6 +47,16 @@ pub trait Stt: Send {
     /// [`push`](Self::push) or [`poll`](Self::poll).
     fn end_utterance(&mut self);
 
+    /// The ears heard speech start. Words that come after an utterance closed and before this
+    /// are that utterance's tail, and are dropped.
+    fn speech_start(&mut self) {}
+
+    /// An utterance with speech in it has ended and its final is still to come: the turn end
+    /// is worth holding for it. False when nothing was heard since the last final.
+    fn pending(&self) -> bool {
+        false
+    }
+
     /// Whatever has been heard since the last call, without new audio (the mic may be closed
     /// while an utterance's final is still due).
     fn poll(&mut self) -> Vec<SttEvent> {
@@ -45,5 +66,10 @@ pub trait Stt: Send {
     /// Why the engine stopped working, once it has. A failed engine hears nothing more.
     fn failure(&mut self) -> Option<String> {
         None
+    }
+
+    /// Audio chunks dropped so far because the engine fell behind.
+    fn dropped(&self) -> u64 {
+        0
     }
 }
