@@ -5,7 +5,6 @@ import SwiftUI
 // `settings.set { key, value }` with the dotted key from wingsuit-core's `config::KEYS`; the core
 // owns the file and answers with `settings.snapshot`. Controls are drawn in SwiftUI (accent checks,
 // an accent-wash segmented control, an accent slider) on glass, so snapshots can render them too.
-// Shell-only settings (`ShellSetting`, such as Show the dock) live in the shell's UserDefaults.
 
 // MARK: - Controls and keys
 
@@ -180,8 +179,6 @@ struct SettingsRow: Equatable {
     var title: String
     var subtitle: String
     var controls: [SettingsControl]
-    /// A shell-only toggle in place of core controls.
-    var shell: ShellSetting? = nil
 }
 
 struct SettingsGroup: Equatable {
@@ -214,10 +211,6 @@ enum SettingsSection: String, CaseIterable {
         switch self {
         case .general:
             return [
-                SettingsGroup(heading: "Dock", rows: [
-                    SettingsRow(title: "Show the dock", subtitle: "The panel, the mic and Settings, one click away",
-                                controls: [], shell: .showDock),
-                ]),
                 SettingsGroup(heading: "Agents", rows: [
                     row("Agents at once", "How many can work at the same time", .maxAgents),
                     row("Tries before asking", "It stops and asks after this many loops", .loopLimit),
@@ -272,7 +265,7 @@ enum SettingsSection: String, CaseIterable {
         case .bar:
             return [
                 SettingsGroup(heading: "Bar and overlay", rows: [
-                    row("Bar position", "Or drag the bar to any corner", .barCorner),
+                    row("Starting corner", "Where the pill starts. Drag it anywhere", .barCorner),
                     row("Cursor speed", "How fast ghost cursors glide", .cursorSpeed),
                     row("Marks fade after", "Badges, confirm and stuck stay until answered", .markTtl),
                 ]),
@@ -415,16 +408,12 @@ final class SettingsModel: ObservableObject {
     @Published var latency: [LatencyRow]
     /// The page shown. Models and safety first, as on page 5; "Fix it" on a toast opens it too.
     @Published var section: SettingsSection = .models
-    /// Settings only the shell keeps (UserDefaults).
-    let shell: ShellSettings
     var send: (ShellMsg) -> Void
 
     init(values: [String: JSONValue] = [:], latency: [LatencyRow] = [],
-         shell: ShellSettings = ShellSettings(defaults: MemoryBoolDefaults()),
          send: @escaping (ShellMsg) -> Void = { _ in }) {
         self.values = values
         self.latency = latency
-        self.shell = shell
         self.send = send
     }
 
@@ -540,9 +529,6 @@ struct SettingsRowView: View {
                 ForEach(row.controls, id: \.self) { control in
                     SettingsControlView(control: control, model: model, pickApp: pickApp)
                 }
-                if let setting = row.shell {
-                    ShellToggle(setting: setting, settings: model.shell)
-                }
                 if row.controls == [.pickerEndpoint],
                    let chip = SettingsOptions.modelChip(model.value(.pickerModel)?.stringValue ?? "") {
                     Text(chip)
@@ -606,16 +592,6 @@ struct SettingsControlView: View {
 }
 
 // MARK: - Drawn controls
-
-/// A shell-only setting's checkbox.
-struct ShellToggle: View {
-    var setting: ShellSetting
-    @ObservedObject var settings: ShellSettings
-
-    var body: some View {
-        CheckBox(label: "On", isOn: settings.value(setting)) { settings.toggle(setting) }
-    }
-}
 
 struct CheckBox: View {
     var label: String

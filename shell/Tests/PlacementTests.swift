@@ -23,25 +23,6 @@ func placementTests() {
         expectEqual(barOrigin(corner: .topRight, size: size, visible: visible, inset: 0), CGPoint(x: 1140, y: 839))
     }
 
-    test("drop near top-left snaps top-left") {
-        expectEqual(snapCorner(drop: CGPoint(x: 120, y: 840), in: screen), .topLeft)
-    }
-
-    test("drop near bottom middle snaps bottomCenter") {
-        expectEqual(snapCorner(drop: CGPoint(x: 760, y: 140), in: screen), .bottomCenter)
-    }
-
-    test("drops snap to the nearest of the five anchors") {
-        expectEqual(snapCorner(drop: CGPoint(x: 1400, y: 880), in: screen), .topRight)
-        expectEqual(snapCorner(drop: CGPoint(x: 200, y: 60), in: screen), .bottomLeft)
-        expectEqual(snapCorner(drop: CGPoint(x: 1300, y: 200), in: screen), .bottomRight)
-        // Top middle has no anchor: it goes to the nearer top corner.
-        expectEqual(snapCorner(drop: CGPoint(x: 700, y: 890), in: screen), .topLeft)
-        // A second screen to the right works in its own frame.
-        let second = CGRect(x: 1440, y: -147, width: 2560, height: 1440)
-        expectEqual(snapCorner(drop: CGPoint(x: 1440 + 1280, y: -100), in: second), .bottomCenter)
-    }
-
     test("corner raw values are the config's bar.corner strings") {
         expectEqual(BarCorner.allCases.map(\.rawValue),
                     ["bottom_center", "bottom_left", "bottom_right", "top_left", "top_right"])

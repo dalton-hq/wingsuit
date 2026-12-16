@@ -1,7 +1,7 @@
 import SwiftUI
 
 // Toasts (glass doc § Sizes): a 30 pt glass capsule with a dot, the message and an optional action
-// link. They sit above the dock. The only one today is the picker being down: the core's
+// link. They open from the pill (the first card in its stack) and follow it. The only one today is the picker being down: the core's
 // `copy::missing` waiting bar ("Kev isn't running. Run wingsuit models up."). Its "Fix it" opens
 // Settings at the Models section; it never starts a process.
 

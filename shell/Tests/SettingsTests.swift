@@ -128,21 +128,6 @@ func settingsTests() {
         expectEqual(lookups, 2)
     }
 
-    test("a growing panel stays inside the visible frame") {
-        let visible = CGRect(x: 0, y: 80, width: 1440, height: 795)
-        // Above a bottom bar, its bottom edge stays put while it grows; it never runs off the top.
-        let open = CGRect(x: 440, y: 130, width: 560, height: 400)
-        let grown = PanelPlacement.grown(open, to: CGSize(width: 560, height: 900), visible: visible)
-        expect(grown.maxY <= visible.maxY - PanelPlacement.margin, "top on screen: \(grown)")
-        expect(grown.minY >= visible.minY + PanelPlacement.margin, "bottom on screen: \(grown)")
-        let small = PanelPlacement.grown(open, to: CGSize(width: 560, height: 500), visible: visible)
-        expectEqual(small, CGRect(x: 440, y: 130, width: 560, height: 500))
-        // Below a top bar, the top edge stays put.
-        let top = CGRect(x: 440, y: 500, width: 560, height: 300)  // in the upper half, under a top bar
-        let down = PanelPlacement.grown(top, to: CGSize(width: 560, height: 350), visible: visible)
-        expectEqual(down.maxY, top.maxY)
-    }
-
     test("jump to window does nothing when the window is gone") {
         let target = WindowMatch.Info(title: "Q4 totals", frame: CGRect(x: 100, y: 100, width: 800, height: 600))
         let one = [WindowMatch.Info(title: "Inbox", frame: CGRect(x: 0, y: 0, width: 300, height: 300))]
@@ -267,19 +252,6 @@ func settingsTests() {
         // A countdown step reads "Sending in 3 s · say stop to cancel", the tail muted.
         expectEqual(PanelText.stepTail(.countdown), "· say stop to cancel")
         expectEqual(PanelText.stepTail(.done), nil)
-    }
-
-    test("the panel opens above a bottom bar and below a top bar, on screen") {
-        let visible = CGRect(x: 0, y: 70, width: 1440, height: 805)  // AppKit, Dock at the bottom
-        let size = CGSize(width: 560, height: 500)
-        let bottomBar = CGRect(x: 600, y: 98, width: 240, height: 60)
-        let above = PanelPlacement.frame(size: size, barFrame: bottomBar, visible: visible)
-        expectEqual(above.minY, bottomBar.maxY + PanelPlacement.gap)
-        expectEqual(above.midX, bottomBar.midX)
-        let topBar = CGRect(x: 1180, y: 800, width: 240, height: 60)
-        let below = PanelPlacement.frame(size: size, barFrame: topBar, visible: visible)
-        expectEqual(below.maxY, topBar.minY - PanelPlacement.gap)
-        expect(below.maxX <= visible.maxX, "kept on screen: \(below)")
     }
 
     test("jump to window picks the AX window that matches the core's window") {

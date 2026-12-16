@@ -1,8 +1,8 @@
 import AVFoundation
 import AppKit
 
-// Wires the shell together: core connection → UI state → bar, overlay, panel, settings, consent and
-// the menu-bar icon; ⌥Space and Esc Esc → listening session → mic → (core audio frames + transcriber)
+// Wires the shell together: core connection → UI state → the pill, overlay, panel, settings, consent
+// and the menu-bar icon; ⌥Space and Esc Esc → listening session → mic → (core audio frames + transcriber)
 // → transcript messages; the event tap → user.activity; ocr.request → Vision; speak → speech.
 //
 // Nothing here asks for a permission. The mic opens only when the microphone is already authorized
@@ -228,13 +228,12 @@ final class AppController: NSObject {
     private var state = UIState()
 
     private var statusItem: NSStatusItem?
-    private var bar: BarWindow!
+    /// The one always-present surface: the three buttons when idle, the bar's states otherwise. The
+    /// user drags it anywhere; the panel, toasts and cards with no target open from it.
+    private var pill: PillWindow!
+    private var toast: ToastWindow!
     private var overlay: OverlayController!
     private var panel: PanelWindow!
-    /// The glass dock above the macOS Dock: the panel, the mic and Settings, one click away.
-    private var dock: DockWindow!
-    /// Settings only the shell keeps (Show the dock), in UserDefaults.
-    private let shellSettings = ShellSettings()
     private var consent: ConsentWindow!
     private var settingsModel: SettingsModel!
     private var settingsWindow: SettingsWindow?
@@ -270,15 +269,18 @@ final class AppController: NSObject {
     func start() {
         buildStatusItem()
 
-        bar = BarWindow()
-        bar.onTap = { [weak self] in self?.togglePanel() }
-        bar.onButton = { [weak self] button in
+        pill = PillWindow()
+        pill.onTap = { [weak self] in self?.togglePanel() }
+        pill.onBar = { [weak self] button in
             guard let self, let msg = BarActions.message(for: button, bar: state.bar, tNs: nowNs()) else { return }
             send(msg)
         }
-        bar.onCornerChange = { [weak self] corner in
-            self?.send(.settingsSet(key: "bar.corner", value: .string(corner.rawValue)))
-        }
+        pill.onDock = { [weak self] in self?.perform(DockActions.action(for: $0, tNs: nowNs())) }
+        // Dragged or snapping: the cards move with it; a morph: they spring to their new places.
+        pill.onMove = { [weak self] _, rigid in self?.layoutAttached(animated: !rigid) }
+        toast = ToastWindow()
+        toast.onAction = { [weak self] in self?.perform($0) }
+        toast.onLayout = { [weak self] in self?.layoutAttached(animated: true) }
         overlay = OverlayController(send: { [weak self] in self?.sendFromUI($0) })
         panel = PanelWindow(send: { [weak self] in self?.sendFromUI($0) })
         panel.onWindowGone = { [weak self] in
@@ -286,14 +288,13 @@ final class AppController: NSObject {
             self?.render()
         }
         panel.onOpenSettings = { [weak self] in self?.perform(.openSettings(nil)) }
-        dock = DockWindow()
-        dock.onAction = { [weak self] in self?.perform($0) }
-        shellSettings.onChange = { [weak self] _ in self?.render() }
+        panel.onLayout = { [weak self] in self?.layoutAttached(animated: false) }
         consent = ConsentWindow(send: { [weak self] msg in
             guard let self else { return }
             if case let .uiConsent(cloud) = msg { answerConsent(cloud) } else { send(msg) }
         })
-        settingsModel = SettingsModel(shell: shellSettings, send: { [weak self] in self?.send($0) })
+        consent.onLayout = { [weak self] in self?.layoutAttached(animated: true) }
+        settingsModel = SettingsModel(send: { [weak self] in self?.send($0) })
 
         connection.onState = { [weak self] in self?.connectionChanged($0) }
         connection.onMessage = { [weak self] in self?.handle($0) }
@@ -370,7 +371,7 @@ final class AppController: NSObject {
             window.onClose = { [weak self] in
                 guard let self else { return }
                 route(consentRoute.setupClosed())
-                // The dock comes back. windowWillClose runs while the window is still visible: wait a turn.
+                // The pill comes back. windowWillClose runs while the window is still visible: wait a turn.
                 DispatchQueue.main.async { [weak self] in self?.render() }
             }
             setupWindow = window
@@ -384,7 +385,7 @@ final class AppController: NSObject {
         if hotkeyNotice.pending {
             hotkeyNotice.setupOpened()  // the window says it too
         }
-        render()  // the dock steps aside while setup is open
+        render()  // the pill steps aside while setup is open
     }
 
     /// Use Claude / Stay local, from the card or the setup window.
@@ -398,8 +399,8 @@ final class AppController: NSObject {
     private func route(_ effects: [ConsentRoute.Effect]) {
         for effect in effects {
             switch effect {
-            case let .showCard(text): consent.show(text: text, barFrame: bar.frame, screen: bar.screen)
-            case .hideCard: consent.orderOut(nil)
+            case let .showCard(text): consent.show(text: text)
+            case .hideCard: consent.dismiss()
             case let .feedSetup(event): setupWindow?.feed(event)
             }
         }
@@ -423,14 +424,14 @@ final class AppController: NSObject {
         showSettings(section: nil)
     }
 
-    /// The user clicked Settings… (the menu, the dock's or the panel's gear, a toast's Fix it):
+    /// The user clicked Settings… (the menu, the pill's or the panel's gear, a toast's Fix it):
     /// bringing it forward, and activating Wingsuit for it, is theirs to ask.
     private func showSettings(section: SettingsSection?) {
         if settingsWindow == nil { settingsWindow = SettingsWindow(model: settingsModel) }
         settingsWindow?.show(section: section)
     }
 
-    /// A click on the dock, a toast or the panel's header.
+    /// A click on the pill's buttons, a toast or the panel's header.
     private func perform(_ action: ShellAction) {
         switch action {
         case .togglePanel: togglePanel()
@@ -500,6 +501,10 @@ final class AppController: NSObject {
         case let .sttEngine(engine):
             switchStt(to: engine)
         case .settings:
+            // bar.corner is where the pill starts; a new one picked in Settings moves it there.
+            if let corner = state.settings["bar.corner"]?.stringValue.flatMap(BarCorner.init(rawValue:)) {
+                pill.startingCorner(corner)
+            }
             let mode = ListenMode(setting: state.settings["general.listen_mode"])
             // Always on from a snapshot opens the mic only if it is already granted: no prompt here.
             if mode != session.mode { apply(session.setMode(mode), tNs: now, userInitiated: false) }
@@ -585,23 +590,34 @@ final class AppController: NSObject {
     // MARK: UI
 
     private func render() {
-        bar.show(hotkeyNotice.shown(state.bar), countdown: barCountdown(state))
+        pill.show(hotkeyNotice.shown(state.bar), countdown: barCountdown(state), micOpen: mic.isRunning)
         hotkeyNotice.drew(state.bar, connected: state.connected, nowNs: nowNs())
+        pill.setShown(PillVisibility.shown(setupOpen: setupWindow?.isOpen ?? false))
         overlay.update(state)
         panel.update(state.panel, countdowns: confirmCountdowns(state))
-        dock.update(toast: ToastRules.from(bar: state.bar), micOpen: mic.isRunning)
-        dock.setShown(DockVisibility.visible(setting: shellSettings.showDock, setupOpen: setupWindow?.isOpen ?? false,
-                                             confirming: DockVisibility.confirming(state)))
+        toast.update(ToastRules.from(bar: state.bar))
+        layoutAttached(animated: true)
         settingsModel.update(from: state)
         updateStatusTitle()
         scheduleExpiry()
     }
 
-    /// Above the dock when it is shown; beside the bar when it is not.
+    /// Opens the panel from the pill, on the side with room, or closes it.
     private func togglePanel() {
-        let docked = dock.isVisible
-        panel.toggle(dock: docked ? dock.anchorFrame : nil, barFrame: bar.frame,
-                     screen: docked ? (dock.screen ?? bar.screen) : bar.screen)
+        panel.toggle()
+    }
+
+    /// Stacks the cards attached to the pill (the toast, the consent card, the panel, nearest first) on
+    /// the side of the pill with room, and tells the overlay where its cards with no target go: beyond
+    /// them. `animated`: cards spring to new places; otherwise they move with the pill at once.
+    private func layoutAttached(animated: Bool) {
+        guard let pill else { return }
+        let anchor = pill.pillFrame
+        let visible = PillWindow.visibleFrame(for: anchor)
+        let cards: [PillAttached] = ([toast, consent, panel] as [PillAttached?]).compactMap { $0 }.filter(\.isAttached)
+        let placed = PillAttach.stack(cards.map(\.cardSize), pill: anchor, visible: visible)
+        for (card, p) in zip(cards, placed) { card.attach(card: p.frame, side: p.side, animated: animated) }
+        overlay?.setPill(pill.isVisible ? placed.reduce(anchor) { $0.union($1.frame) } : nil)
     }
 
     /// Fades marks when their time is up.
@@ -638,7 +654,7 @@ final class AppController: NSObject {
     private func updateStatusTitle() {
         let title = StatusTitle.text(activeAgents: StatusTitle.activeAgents(state.panel), micOpen: mic.isRunning)
         if statusItem?.button?.title != title { statusItem?.button?.title = title }
-        dock?.update(toast: ToastRules.from(bar: state.bar), micOpen: mic.isRunning)
+        pill?.setMicOpen(mic.isRunning)
     }
 }
 

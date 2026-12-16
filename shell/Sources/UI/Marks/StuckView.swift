@@ -20,10 +20,11 @@ struct StuckCard: View {
         return CGSize(width: 16 + text + 32 + buttons + 11, height: height)
     }
 
-    /// Beside its anchor when it has one, else bottom centre above the bar.
-    static func frame(anchor: CGRect?, title: String, subtitle: String = "", screen: CGRect) -> CGRect {
+    /// Beside its anchor when it has one, else it opens from the pill.
+    static func frame(anchor: CGRect?, title: String, subtitle: String = "", screen: CGRect,
+                      pill: CGRect? = nil) -> CGRect {
         let size = StuckCard.size(title: title, subtitle: subtitle)
-        guard let anchor else { return OverlayLayout.unanchoredFrame(size: size, screen: screen) }
+        guard let anchor else { return OverlayLayout.unanchoredFrame(size: size, screen: screen, pill: pill) }
         return OverlayLayout.sideCardFrame(target: anchor, size: size, screen: screen)
     }
 

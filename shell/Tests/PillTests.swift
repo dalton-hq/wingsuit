@@ -284,4 +284,156 @@ func pillTests() {
         expectEqual(s.frame(from: a, to: b, at: 0), a)
         expectEqual(s.frame(from: a, to: b, at: s.settle + 0.1), b)
     }
+
+    // MARK: The pill
+
+    test("idle is exactly the three-button pill") {
+        MainActor.assumeIsolated {
+            let idleState = BarState(kind: .idle, text: "")
+            expectEqual(PillMetrics.width(for: idleState), DockLayout.size.width)
+            expectEqual(PillMetrics.height, DockLayout.height)
+            expectEqual(renderedSize(PillView(state: idleState)), DockLayout.size)
+        }
+    }
+
+    test("each bar state's width is its content's, measured before the pill animates to it") {
+        MainActor.assumeIsolated {
+            for sample in SnapshotSamples.bars where sample.state.kind != .idle {
+                let w = PillMetrics.width(for: sample.state)
+                expect(w > DockLayout.size.width, "\(sample.name) widens: \(w)")
+                expectEqual(w, w.rounded(.up), "\(sample.name) whole points")
+                let natural = renderedSize(BarContent(state: sample.state)).width
+                expect(natural <= w && w - natural < 1, "\(sample.name): content \(natural), pill \(w)")
+                expectEqual(renderedSize(PillView(state: sample.state, width: w)),
+                            CGSize(width: w, height: DockLayout.height), sample.name)
+            }
+        }
+    }
+
+    test("longer words make a wider pill, up to the label's cap") {
+        MainActor.assumeIsolated {
+            let short = PillMetrics.width(for: BarState(kind: .thinking, text: "Finding"))
+            let long = PillMetrics.width(for: BarState(kind: .thinking, text: "Finding the Q4 totals in Numbers"))
+            expect(long > short, "\(long) > \(short)")
+            let huge = PillMetrics.width(for: BarState(kind: .thinking, text: String(repeating: "word ", count: 80)))
+            expect(huge <= 380 + 12 + 8 + 2 * Theme.barPadding + 1, "capped: \(huge)")
+        }
+    }
+
+    test("there is no separate idle-circle window: the pill is the one always-present window") {
+        let ui = repoRoot.appendingPathComponent("shell/Sources/UI")
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: ui.path)) ?? []
+        let source = files.filter { $0.hasSuffix(".swift") }
+            .compactMap { try? String(contentsOf: ui.appendingPathComponent($0), encoding: .utf8) }
+            .joined(separator: "\n")
+        expect(!source.contains("class BarWindow"), "BarWindow is gone")
+        expect(!source.contains("class DockWindow"), "DockWindow is gone")
+        expect(source.contains("final class PillWindow: NSPanel"), "PillWindow")
+        let app = (try? String(contentsOf: repoRoot.appendingPathComponent("shell/Sources/App/AppController.swift"),
+                               encoding: .utf8)) ?? ""
+        expect(app.contains("PillWindow()"), "the app makes the pill")
+        expect(!app.contains("BarWindow") && !app.contains("DockWindow"), "and nothing else")
+    }
+
+    test("the pill's buttons and its states take clicks as before") {
+        expectEqual(DockActions.action(for: .panel, tNs: 5), .togglePanel)
+        expectEqual(DockActions.action(for: .mic, tNs: 5), .send(.hotkey(action: .toggle, tNs: 5)))
+        expectEqual(DockActions.action(for: .settings, tNs: 5), .openSettings(nil))
+    }
+
+    // MARK: Motion of attached cards
+
+    test("an attached card grows out of the pill from the side it opens on") {
+        expectEqual(PanelMotion.anchor(for: .above), .bottom)
+        expectEqual(PanelMotion.anchor(for: .below), .top)
+        expectEqual(PanelMotion.anchor(for: .left), .trailing)
+        expectEqual(PanelMotion.anchor(for: .right), .leading)
+        let open = PanelMotion.open(reduceMotion: false)
+        expectEqual(open.hidden(toward: .above).offsetY, 14)
+        expectEqual(open.hidden(toward: .below).offsetY, -14)
+        expectEqual(open.hidden(toward: .left).offsetX, 14)
+        expectEqual(open.hidden(toward: .left).offsetY, 0)
+        expectEqual(open.hidden(toward: .right).offsetX, -14)
+        // Reduce Motion: a fade from wherever it is.
+        let fade = PanelMotion.open(reduceMotion: true)
+        for side in AttachSide.allCases {
+            expectEqual(fade.hidden(toward: side), PanelMotion.Pose(scale: 1, offsetY: 0, opacity: 0, blur: 0))
+        }
+    }
+
+    test("the morph is a spring in the brief's range; Reduce Motion only fades") {
+        let change = BarMotion.change(reduceMotion: false)
+        expect((0.35...0.42).contains(change.widthSpring ?? 0), "width spring \(String(describing: change.widthSpring))")
+        expectEqual(BarMotion.change(reduceMotion: true).widthSpring, nil)
+        expectEqual(PillMotion.snap(reduceMotion: false), PillSpring.snap)
+        expectEqual(PillMotion.snap(reduceMotion: true), nil)
+    }
+
+
+    // MARK: Overlay cards with no target
+
+    test("the stuck card and the options card open from the pill, and follow it") {
+        struct OneScreen: ScreenLike { var frame: CGRect }
+        let screens: [any ScreenLike] = [OneScreen(frame: screen)]
+        func live(_ m: Mark) -> LiveMark { LiveMark(mark: m, expiresAtNs: nil) }
+        let marks: [UInt64: LiveMark] = [
+            3: live(.stuck(agent: "A", anchor: nil, title: "I tried twice and can't find Save.",
+                           subtitle: "Point at it, or tell me where it is.")),
+            4: live(.badges(agent: "A", badges: [Badge(n: 1, rect: Rect(x: 0, y: 0, w: 0, h: 0)),
+                                                Badge(n: 2, rect: Rect(x: 0, y: 0, w: 0, h: 0))],
+                            question: "Which one?", hint: "Say 1 or 2", anchor: Rect(x: 0, y: 0, w: 0, h: 0),
+                            options: ["Mail", "Notes"])),
+        ]
+        // The pill top right, in global top-left coordinates: the cards open below it.
+        let top = CGRect(x: 1300, y: 41, width: idle.width, height: idle.height)
+        let a = OverlayLayout.interactiveFrames(marks, screens: screens, pill: top)
+        let stuck = a["3.stuck"] ?? .zero
+        expectEqual(stuck.minY, top.maxY + PillAttach.gap)
+        expectEqual(stuck.maxX, 1440 - PillAttach.margin)
+        let option = a["4.option.1"] ?? .zero
+        expect(option.minY > top.maxY, "the options card is below the pill too: \(option)")
+        // Drag the pill down the left side: they follow it.
+        let moved = CGRect(x: 16, y: 500, width: idle.width, height: idle.height)
+        let b = OverlayLayout.interactiveFrames(marks, screens: screens, pill: moved)
+        expectEqual(b["3.stuck"]?.maxY, moved.minY - PillAttach.gap)
+        expectEqual(b["3.stuck"]?.minX, PillAttach.margin)
+        // Targets keep their marks: a badge on an element stays on it, wherever the pill is.
+        let badge = Badge(n: 1, rect: Rect(x: 200, y: 300, w: 80, h: 30))
+        let onTarget: [UInt64: LiveMark] = [5: live(.badges(agent: "A", badges: [badge], question: "Which one?",
+                                                             hint: "", anchor: Rect(x: 200, y: 300, w: 80, h: 30)))]
+        expectEqual(OverlayLayout.interactiveFrames(onTarget, screens: screens, pill: top)["5.badge.1"],
+                    OverlayLayout.badgeFrame(for: badge.rect.cgRect))
+    }
+
+    // MARK: Settings
+
+    test("the dock toggle is gone; bar.corner is the starting corner") {
+        let all = SettingsSection.allCases.flatMap(\.rows)
+        expect(!all.contains { $0.title == "Show the dock" }, "no Show the dock")
+        let corner = all.first { $0.controls == [.barCorner] }
+        expectEqual(corner?.title, "Starting corner")
+        expectEqual(settingsKey(for: .barCorner), "bar.corner")
+    }
+
+    // MARK: Snapshots
+
+    test("snapshots render the pill in every state and the cards attached in several spots") {
+        let names = MainActor.assumeIsolated { Snapshot.plannedNames() }
+        let wanted = BarKind.allCases.map { "pill-\($0.rawValue)" }
+            + ["pills", "pill-mic-open", "attached-bottom-center", "attached-top-right", "attached-left"]
+        for name in wanted {
+            expect(names.contains("\(name)-dark"), "\(name)-dark")
+            expect(names.contains("\(name)-light"), "\(name)-light")
+        }
+        expect(!names.contains { $0.hasPrefix("bar-") || $0.hasPrefix("dock") }, "no idle circle or dock snapshots")
+    }
+}
+
+/// The size a view renders at, in points.
+@MainActor
+func renderedSize<V: View>(_ view: V) -> CGSize {
+    let renderer = ImageRenderer(content: view.environment(\.motion, false).environment(\.snapshot, true))
+    renderer.scale = 1
+    guard let image = renderer.cgImage else { return .zero }
+    return CGSize(width: image.width, height: image.height)
 }

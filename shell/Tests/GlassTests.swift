@@ -4,7 +4,7 @@ import Foundation
 import SwiftUI
 
 // The Glass redesign (docs/superpowers/specs/2026-12-16-glass-redesign-design.md): tokens, the mark,
-// motion, the dock, the toast and the shell-only "Show the dock" setting. All pure.
+// motion, the dock row and the toast. All pure.
 
 func glassTests() {
     // MARK: Tokens
@@ -140,12 +140,12 @@ func glassTests() {
 
     // MARK: Motion
 
-    test("the panel opens with the doc's spring, from the bottom centre") {
+    test("the panel opens with the doc's spring, from the pill") {
         let open = PanelMotion.open(reduceMotion: false)
         expectEqual(open.curve, .spring(response: 0.42, damping: 0.78))
         expectEqual(open.hidden, PanelMotion.Pose(scale: 0.92, offsetY: 14, opacity: 0, blur: 4))
         expectEqual(PanelMotion.shown, PanelMotion.Pose(scale: 1, offsetY: 0, opacity: 1, blur: 0))
-        expectEqual(PanelMotion.anchor, .bottom)
+        expectEqual(PanelMotion.anchor(for: .above), .bottom)
         let close = PanelMotion.close(reduceMotion: false)
         expectEqual(close.curve, .easeIn(0.22))
         expectEqual(close.hidden, open.hidden)
@@ -178,77 +178,6 @@ func glassTests() {
         expectEqual(DockButton.allCases.map(\.label), ["Open Wingsuit", "Talk", "Settings"])
     }
 
-    test("the dock sits centred, 10 pt above the visible frame's bottom") {
-        let visible = CGRect(x: 0, y: 80, width: 1440, height: 795)
-        let f = DockPlacement.frame(size: DockLayout.size, visible: visible)
-        expectEqual(f.midX, 720)
-        expectEqual(f.minY, 90)
-        expectEqual(f.size, DockLayout.size)
-        // A second screen to the right, with its Dock elsewhere.
-        let second = CGRect(x: 1440, y: -147, width: 2560, height: 1415)
-        let g = DockPlacement.frame(size: DockLayout.size, visible: second)
-        expectEqual(g.midX, 1440 + 1280)
-        expectEqual(g.minY, -137)
-    }
-
-    test("the dock goes on the screen with the mouse, else the main screen") {
-        let frames = [CGRect(x: 0, y: 0, width: 1440, height: 900), CGRect(x: 1440, y: 0, width: 2560, height: 1440)]
-        expectEqual(DockPlacement.screenIndex(mouse: CGPoint(x: 2000, y: 500), frames: frames, main: 0), 1)
-        expectEqual(DockPlacement.screenIndex(mouse: CGPoint(x: 100, y: 100), frames: frames, main: 1), 0)
-        expectEqual(DockPlacement.screenIndex(mouse: CGPoint(x: -500, y: 100), frames: frames, main: 1), 1)
-        expectEqual(DockPlacement.screenIndex(mouse: CGPoint(x: -500, y: 100), frames: frames, main: nil), 0)
-        expectEqual(DockPlacement.screenIndex(mouse: .zero, frames: [], main: nil), nil)
-    }
-
-    test("the dock hides for setup, a confirm, or the setting off") {
-        expect(DockVisibility.visible(setting: true, setupOpen: false, confirming: false), "shown")
-        expect(!DockVisibility.visible(setting: false, setupOpen: false, confirming: false), "setting off")
-        expect(!DockVisibility.visible(setting: true, setupOpen: true, confirming: false), "setup open")
-        expect(!DockVisibility.visible(setting: true, setupOpen: false, confirming: true), "confirm")
-    }
-
-    test("a confirm bar or a confirm mark counts as confirming") {
-        var s = UIState()
-        expect(!DockVisibility.confirming(s), "idle")
-        s.bar = BarState(kind: .confirm, text: "Sending in 3 s", button: .stop, countdownMs: 3000)
-        expect(DockVisibility.confirming(s), "confirm bar")
-        s.bar = BarState(kind: .idle, text: "")
-        s.marks[7] = LiveMark(mark: .confirm(agent: "A", rect: Rect(x: 0, y: 0, w: 10, h: 10), title: "Deleting",
-                                             subtitle: "", countdownMs: 3000), expiresAtNs: nil)
-        expect(DockVisibility.confirming(s), "confirm mark")
-    }
-
-    test("the dock's buttons: the panel, the hotkey's toggle, Settings") {
-        expectEqual(DockActions.action(for: .panel, tNs: 5), .togglePanel)
-        expectEqual(DockActions.action(for: .mic, tNs: 5), .send(.hotkey(action: .toggle, tNs: 5)))
-        expectEqual(DockActions.action(for: .settings, tNs: 5), .openSettings(nil))
-    }
-
-    test("the panel opens above the dock, centred on it, on screen") {
-        let visible = CGRect(x: 0, y: 80, width: 1440, height: 795)
-        let dock = DockPlacement.frame(size: DockLayout.size, visible: visible)
-        let m: CGFloat = 30
-        let window = CGSize(width: 360 + 2 * m, height: 200 + 2 * m)
-        let f = PanelPlacement.aboveDock(windowSize: window, margin: m, dock: dock, visible: visible)
-        expectEqual(f.midX, dock.midX)
-        expectEqual(f.minY + m, dock.maxY + PanelPlacement.gap)  // the visible panel, not its shadow room
-        // Near a screen edge it stays inside the visible frame.
-        let edge = CGRect(x: 1300, y: dock.minY, width: dock.width, height: dock.height)
-        let g = PanelPlacement.aboveDock(windowSize: window, margin: m, dock: edge, visible: visible)
-        expect(g.maxX - m <= visible.maxX - PanelPlacement.margin, "kept on screen: \(g)")
-    }
-
-    test("with the dock shown the panel anchors to it; without, to the bar") {
-        let visible = CGRect(x: 0, y: 80, width: 1440, height: 795)
-        let dock = DockPlacement.frame(size: DockLayout.size, visible: visible)
-        let bar = CGRect(x: 1100, y: 800, width: 240, height: 56)
-        let window = CGSize(width: 420, height: 260)
-        expectEqual(PanelPlacement.anchored(windowSize: window, margin: 30, dock: dock, bar: bar, visible: visible),
-                    PanelPlacement.aboveDock(windowSize: window, margin: 30, dock: dock, visible: visible))
-        expectEqual(PanelPlacement.anchored(windowSize: window, margin: 30, dock: nil, bar: bar, visible: visible),
-                    PanelPlacement.frame(size: window, barFrame: bar, visible: visible))
-    }
-
     // MARK: Toast
 
     test("the picker-down note becomes a toast whose Fix it opens Settings › Models") {
@@ -272,22 +201,6 @@ func glassTests() {
 
     // MARK: Settings
 
-    test("Show the dock is a shell-only toggle in General, on by default") {
-        let general = SettingsSection.general.rows
-        let row = general.first { $0.shell == .showDock }
-        expectEqual(row?.title, "Show the dock")
-        expectEqual(row?.controls, [])
-        let defaults = MemoryBoolDefaults()
-        let shell = ShellSettings(defaults: defaults)
-        expect(shell.showDock, "on by default")
-        var changes: [Bool] = []
-        shell.onChange = { changes.append($0.showDock) }
-        shell.showDock = false
-        expectEqual(defaults.bool(forKey: ShellSettings.dockHiddenKey), true)
-        expect(!ShellSettings(defaults: defaults).showDock, "remembered")
-        expectEqual(changes, [false])
-    }
-
     test("Settings can open at a section") {
         let model = SettingsModel()
         expectEqual(model.section, .models)
@@ -297,9 +210,9 @@ func glassTests() {
 
     // MARK: Snapshots
 
-    test("snapshots cover the dock, the toast and both appearances") {
+    test("snapshots cover the pill, the toast and both appearances") {
         let names = MainActor.assumeIsolated { Snapshot.plannedNames() }
-        for name in ["bar-idle", "panel", "dock", "toast", "dock-stack", "settings-general", "mark-badges", "setup-fresh"] {
+        for name in ["pill-idle", "panel", "toast", "settings-general", "mark-badges", "setup-fresh"] {
             expect(names.contains("\(name)-dark"), "\(name)-dark")
             expect(names.contains("\(name)-light"), "\(name)-light")
         }

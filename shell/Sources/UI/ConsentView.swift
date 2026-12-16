@@ -58,41 +58,21 @@ struct ConsentView: View {
     }
 }
 
-/// A small non-activating panel holding the consent card, above the bar. It never becomes key.
-final class ConsentWindow: NSPanel {
+/// The consent card: a question with no on-screen target, so it opens from the pill and follows it.
+/// A non-activating panel that never becomes key.
+final class ConsentWindow: CardPanel {
     var send: (ShellMsg) -> Void
 
     init(send: @escaping (ShellMsg) -> Void) {
         self.send = send
-        super.init(contentRect: NSRect(x: 0, y: 0, width: ConsentView.width, height: 160),
-                   styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
-        isFloatingPanel = true
-        level = .statusBar
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
-        hidesOnDeactivate = false
-        isOpaque = false
-        backgroundColor = .clear
-        hasShadow = true  // the system shadow follows the glass's shape
-        isReleasedWhenClosed = false
+        super.init()
     }
 
-    override var canBecomeKey: Bool { false }
-    override var canBecomeMain: Bool { false }
-
-    /// Shows `text` beside the bar until answered.
-    func show(text: String, barFrame: CGRect, screen: NSScreen?) {
-        let root = ConsentView(text: text) { [weak self] useClaude in
+    /// Shows `text` beside the pill until answered.
+    func show(text: String) {
+        present(ConsentView(text: text) { [weak self] useClaude in
             self?.send(ConsentActions.answer(useClaude: useClaude))
-            self?.orderOut(nil)
-        }
-        .environment(\.glassShadow, false)
-        .padding(1)
-        .fixedSize()
-        let host = FirstClickHostingView(rootView: AnyView(root))
-        contentView = host
-        let visible = (screen ?? NSScreen.main)?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
-        setFrame(PanelPlacement.frame(size: host.fittingSize, barFrame: barFrame, visible: visible), display: true)
-        invalidateShadow()
-        orderFrontRegardless()
+            self?.dismiss()
+        })
     }
 }

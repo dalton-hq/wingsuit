@@ -61,14 +61,15 @@ struct StepsMark: View {
         let size = StepsStrip.size(steps)
         let first = steps.compactMap(\.rect).first.map(space.local)
         let strip = first.map { OverlayLayout.belowFrame(target: $0, size: size, screen: space.bounds) }
-            ?? OverlayLayout.unanchoredFrame(size: size, screen: space.bounds)
+            ?? OverlayLayout.unanchoredFrame(size: size, screen: space.bounds, pill: space.pill)
+        let showStrip = first != nil || space.drawsUnanchored  // a strip with no target: by the pill only
         ZStack(alignment: .topLeading) {
             ForEach(Array(steps.enumerated()), id: \.offset) { _, step in
                 if let rect = step.rect {
                     NumberDisc(n: step.n).placed(in: OverlayLayout.badgeFrame(for: space.local(rect)).insetBy(dx: -1, dy: -1))
                 }
             }
-            StepsStrip(steps: steps).placed(in: strip)
+            if showStrip { StepsStrip(steps: steps).placed(in: strip) }
         }
         .allowsHitTesting(false)
     }

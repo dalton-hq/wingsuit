@@ -392,30 +392,72 @@ enum PanelSamples {
     }
 }
 
-// MARK: - Snapshots: the dock, the toast and the stack they make with the panel
+// MARK: - Snapshots: the pill with the mic open, the toast, and cards attached to the pill
 
-enum DockSamples {
+enum PillSamples {
     static let toast = ToastRules.from(bar: BarState(kind: .waiting, text: "Kev isn't running. Run wingsuit models up."))!
+    /// A small screen for the attached scenes: no menu bar or Dock, the visible frame is all of it.
+    static let screen = CGRect(x: 0, y: 0, width: 980, height: 640)
 
     static func views() -> [(String, AnyView)] {
         [
-            ("dock", AnyView(DockView().padding(40).background(SnapshotCanvas()))),
-            ("dock-mic-open", AnyView(DockView(micOpen: true).padding(40).background(SnapshotCanvas()))),
+            ("pill-mic-open", AnyView(PillView(state: BarState(kind: .idle, text: ""), micOpen: true)
+                .padding(40).background(SnapshotCanvas()))),
             ("toast", AnyView(ToastView(toast: toast).padding(40).background(SnapshotCanvas()))),
-            ("dock-stack", AnyView(stack)),
+            // The panel and the toast open above a pill at the bottom...
+            ("attached-bottom-center", AnyView(AttachedScene(
+                pill: CGRect(origin: barOrigin(corner: .bottomCenter, size: DockLayout.size, visible: screen),
+                             size: DockLayout.size),
+                state: BarState(kind: .idle, text: ""), panel: nil, toast: true, stuck: false))),
+            // ...below one dragged to the top right, with the stuck card beyond them...
+            ("attached-top-right", AnyView(AttachedScene(
+                pill: CGRect(origin: barOrigin(corner: .topRight, size: DockLayout.size, visible: screen),
+                             size: DockLayout.size),
+                state: BarState(kind: .idle, text: ""), panel: nil, toast: true, stuck: true))),
+            // ...and to the left of one at the right edge, where neither above nor below has room.
+            ("attached-left", AnyView(AttachedScene(
+                pill: CGRect(x: screen.maxX - PillSnap.side - DockLayout.size.width, y: 300,
+                             width: DockLayout.size.width, height: DockLayout.size.height),
+                state: SnapshotSamples.bars.first { $0.state.kind == .acting }!.state,
+                panel: PanelSamples.panel, toast: false, stuck: false))),
         ]
     }
+}
 
-    /// Like the mockup's scene: the panel grown out of the dock, a toast between them.
-    private static var stack: some View {
-        VStack(spacing: DockLayout.toastGap) {
-            PanelView(panel: nil)
-            ToastView(toast: toast)
-            DockView()
+/// A small screen with the pill on it and the cards attached to it, placed by the app's own geometry
+/// (`PillMorph`, `PillAttach`), so the snapshot shows where they really open.
+struct AttachedScene: View {
+    var pill: CGRect
+    var state: BarState
+    var panel: PanelState?
+    var toast: Bool
+    var stuck: Bool
+
+    var body: some View {
+        let screen = PillSamples.screen
+        let shown = PillMorph.frame(home: pill, width: MainActor.assumeIsolated { PillMetrics.width(for: state) },
+                                    visible: screen)
+        let anchor = PillMorph.anchor(home: pill, visible: screen)
+        var sizes: [CGSize] = []
+        if toast { sizes.append(measure(ToastView(toast: PillSamples.toast))) }
+        sizes.append(measure(PanelView(panel: panel)))
+        let placed = PillAttach.stack(sizes, pill: shown, visible: screen)
+        let stuckTitle = "I tried twice and can't find Save.", stuckSubtitle = "Point at it, or tell me where it is."
+        let everything = placed.reduce(shown) { $0.union($1.frame) }
+        let stuckFrame = PillAttach.place(size: StuckCard.size(title: stuckTitle, subtitle: stuckSubtitle),
+                                          pill: everything, visible: screen).frame
+        func tl(_ r: CGRect) -> CGRect { CGRect(x: r.minX, y: screen.maxY - r.maxY, width: r.width, height: r.height) }
+        return ZStack(alignment: .topLeading) {
+            SnapshotCanvas()
+            if toast { ToastView(toast: PillSamples.toast).placed(in: tl(placed[0].frame)) }
+            PanelView(panel: panel).placed(in: tl(placed[placed.count - 1].frame))
+            if stuck { StuckCard(title: stuckTitle, subtitle: stuckSubtitle).placed(in: tl(stuckFrame)) }
+            PillView(state: state, width: shown.width, anchor: anchor).placed(in: tl(shown))
         }
-        .padding(.horizontal, 60)
-        .padding(.top, 60)
-        .padding(.bottom, 24)
-        .background(SnapshotCanvas())
+        .frame(width: screen.width, height: screen.height, alignment: .topLeading)
+    }
+
+    private func measure<V: View>(_ view: V) -> CGSize {
+        MainActor.assumeIsolated { NSHostingView(rootView: view.environment(\.snapshot, true)).fittingSize }
     }
 }
