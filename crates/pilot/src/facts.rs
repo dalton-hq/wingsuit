@@ -3,10 +3,10 @@
 //!
 //! [`MacFacts`] is the source; [`SystemFacts`] reads this Mac with commands that never prompt
 //! (`sw_vers`, `sysctl`, `scutil --get ComputerName`, `defaults read -g`, `pmset -g batt`,
-//! `df`), cached for a minute. Tests use a fake.
+//! `df`), cached for a minute, the battery and the appearance for 5 s. Tests use a fake.
 //!
-//! The computer's name is the user's: it goes into an answer or the loop's `<this_mac>` block,
-//! never into a trace or a log.
+//! The computer's name is the user's: it goes into an answer, or into the loop's `<this_mac>`
+//! block when the goal asks about the name, and never into a trace or a log.
 
 use async_trait::async_trait;
 
@@ -86,13 +86,17 @@ impl Facts {
         })
     }
 
-    /// The facts as the task loop reads them: a short `<this_mac>` block, one fact a line.
-    pub fn block(&self) -> String {
+    /// The facts as the task loop reads them for `goal`: a short `<this_mac>` block, one fact
+    /// a line. The computer's name (often the user's own) is in it only when the goal asks
+    /// about the name.
+    pub fn block(&self, goal: &str) -> String {
         let mut lines = Vec::new();
         if let Some(os) = self.os() {
             lines.push(format!("System: {os}"));
         }
-        if let Some(name) = &self.computer_name {
+        if let Some(name) = &self.computer_name
+            && asks_name(goal)
+        {
             lines.push(format!("Computer name: {name}"));
         }
         if let Some(model) = &self.model {
@@ -132,44 +136,173 @@ impl Facts {
     }
 }
 
+/// Whether `goal`'s words are about this Mac's name: "computer name", "what's this mac
+/// called", "the name of this computer", "hostname".
+fn asks_name(goal: &str) -> bool {
+    let said = crate::text::words(goal).replace(['’', '‘'], "'");
+    let w: Vec<&str> = said.split(' ').collect();
+    let at = |i: usize| w.get(i).copied().unwrap_or("");
+    let mac = |x: &str| {
+        matches!(
+            x.strip_suffix("'s").unwrap_or(x),
+            "mac" | "macbook" | "computer" | "machine" | "laptop"
+        )
+    };
+    let called = |x: &str| matches!(x, "name" | "called" | "named");
+    (0..w.len()).any(|i| {
+        at(i) == "hostname"
+            || (at(i) == "host" && at(i + 1) == "name")
+            // "computer name", "this mac called".
+            || (mac(at(i)) && called(at(i + 1)))
+            // "what this computer is called".
+            || (mac(at(i)) && at(i + 1) == "is" && called(at(i + 2)))
+            // "the name of this computer".
+            || (at(i) == "name"
+                && at(i + 1) == "of"
+                && matches!(at(i + 2), "this" | "the" | "my")
+                && mac(at(i + 3)))
+    })
+}
+
 // ---------------------------------------------------------------- this Mac
 
-/// How long the slow facts (all but the clock) are kept.
+/// How long the slow facts (all but the clock, the battery and the appearance) are kept.
 const CACHE: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long the battery and the appearance are kept: "is it charging", asked right after
+/// plugging in, is about now.
+const LIVE: std::time::Duration = std::time::Duration::from_secs(5);
 /// The longest one command may take.
 const COMMAND: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// What one command answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reply {
+    pub ok: bool,
+    /// Standard output, trimmed.
+    pub out: String,
+    /// Standard error, trimmed.
+    pub err: String,
+}
+
+/// Runs the commands the facts are read with. Tests script it.
+#[async_trait]
+pub trait Commands: Send + Sync {
+    /// `None` when `cmd` could not be run or took too long.
+    async fn run(&self, cmd: &str, args: &[&str]) -> Option<Reply>;
+}
+
+/// The commands on this Mac.
+struct Shell;
+
+#[async_trait]
+impl Commands for Shell {
+    async fn run(&self, cmd: &str, args: &[&str]) -> Option<Reply> {
+        let out = tokio::time::timeout(
+            COMMAND,
+            tokio::process::Command::new(cmd)
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        Some(Reply {
+            ok: out.status.success(),
+            out: String::from_utf8_lossy(&out.stdout).trim().to_string(),
+            err: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        })
+    }
+}
+
+/// Facts read at a time, and kept for a while.
+type Kept = tokio::sync::Mutex<Option<(tokio::time::Instant, Facts)>>;
+
 /// This Mac's facts, read with commands that never prompt. The clock is read every time; the
-/// rest is kept for a minute.
-#[derive(Debug, Default)]
+/// battery and the appearance are kept for 5 s, the rest for a minute.
 pub struct SystemFacts {
-    cached: tokio::sync::Mutex<Option<(std::time::Instant, Facts)>>,
+    commands: std::sync::Arc<dyn Commands>,
+    slow: Kept,
+    live: Kept,
+}
+
+impl Default for SystemFacts {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SystemFacts {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_commands(std::sync::Arc::new(Shell))
+    }
+
+    /// [`SystemFacts`] that reads through `commands`.
+    pub fn with_commands(commands: std::sync::Arc<dyn Commands>) -> Self {
+        Self {
+            commands,
+            slow: Kept::default(),
+            live: Kept::default(),
+        }
+    }
+
+    /// One command's output. `None` when it failed, said nothing or took too long.
+    async fn output(&self, cmd: &str, args: &[&str]) -> Option<String> {
+        let reply = self.commands.run(cmd, args).await?;
+        (reply.ok && !reply.out.is_empty()).then_some(reply.out)
+    }
+
+    async fn slow_facts(&self) -> Facts {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+        let df_args = ["-k", home.as_str()];
+        let (name, version, computer, hw, chip, mem, df) = tokio::join!(
+            self.output("/usr/bin/sw_vers", &["-productName"]),
+            self.output("/usr/bin/sw_vers", &["-productVersion"]),
+            self.output("/usr/sbin/scutil", &["--get", "ComputerName"]),
+            self.output("/usr/sbin/sysctl", &["-n", "hw.model"]),
+            self.output("/usr/sbin/sysctl", &["-n", "machdep.cpu.brand_string"]),
+            self.output("/usr/sbin/sysctl", &["-n", "hw.memsize"]),
+            self.output("/bin/df", &df_args),
+        );
+        let model = match (hw, chip) {
+            (Some(hw), Some(chip)) => Some(format!("{hw} ({chip})")),
+            (hw, chip) => hw.or(chip),
+        };
+        Facts {
+            os_name: name,
+            os_version: version,
+            computer_name: computer,
+            model,
+            memory_bytes: mem.and_then(|m| m.parse().ok()),
+            free_bytes: df.as_deref().and_then(parse_df),
+            ..Facts::default()
+        }
+    }
+
+    /// The facts that change under the user's hand: only `dark` and `battery` are set.
+    async fn live_facts(&self) -> Facts {
+        let (style, batt) = tokio::join!(
+            self.commands
+                .run("/usr/bin/defaults", &["read", "-g", "AppleInterfaceStyle"]),
+            self.output("/usr/bin/pmset", &["-g", "batt"]),
+        );
+        Facts {
+            dark: appearance(style),
+            battery: batt.as_deref().and_then(parse_battery),
+            ..Facts::default()
+        }
     }
 }
 
-/// One command's output, trimmed. `None` when it failed or took too long.
-async fn run(cmd: &str, args: &[&str]) -> Option<String> {
-    let out = tokio::time::timeout(
-        COMMAND,
-        tokio::process::Command::new(cmd)
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    if !out.status.success() {
-        return None;
+/// `defaults read -g AppleInterfaceStyle`: "Dark" in dark mode, and no such key in light mode.
+/// Anything else (a timeout, another failure) says nothing.
+fn appearance(reply: Option<Reply>) -> Option<bool> {
+    let reply = reply?;
+    if reply.ok {
+        return reply.out.eq_ignore_ascii_case("dark").then_some(true);
     }
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!text.is_empty()).then_some(text)
+    reply.err.contains("does not exist").then_some(false)
 }
 
 /// `pmset -g batt`: "… -InternalBattery-0 (id=…)\t85%; charging; …". `None` with no battery.
@@ -197,52 +330,30 @@ pub fn parse_df(text: &str) -> Option<u64> {
     Some(kib * 1024)
 }
 
-async fn slow_facts() -> Facts {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
-    let df_args = ["-k", home.as_str()];
-    let (name, version, computer, hw, chip, mem, df, style, batt) = tokio::join!(
-        run("/usr/bin/sw_vers", &["-productName"]),
-        run("/usr/bin/sw_vers", &["-productVersion"]),
-        run("/usr/sbin/scutil", &["--get", "ComputerName"]),
-        run("/usr/sbin/sysctl", &["-n", "hw.model"]),
-        run("/usr/sbin/sysctl", &["-n", "machdep.cpu.brand_string"]),
-        run("/usr/sbin/sysctl", &["-n", "hw.memsize"]),
-        run("/bin/df", &df_args),
-        // Fails (no key) in light mode.
-        run("/usr/bin/defaults", &["read", "-g", "AppleInterfaceStyle"]),
-        run("/usr/bin/pmset", &["-g", "batt"]),
-    );
-    let model = match (hw, chip) {
-        (Some(hw), Some(chip)) => Some(format!("{hw} ({chip})")),
-        (hw, chip) => hw.or(chip),
-    };
-    Facts {
-        os_name: name,
-        os_version: version,
-        computer_name: computer,
-        model,
-        memory_bytes: mem.and_then(|m| m.parse().ok()),
-        free_bytes: df.as_deref().and_then(parse_df),
-        dark: Some(style.is_some_and(|s| s.eq_ignore_ascii_case("dark"))),
-        battery: batt.as_deref().and_then(parse_battery),
-        ..Facts::default()
+/// `kept`, read again with `read` once older than `ttl`.
+async fn fresh(kept: &Kept, ttl: std::time::Duration, read: impl Future<Output = Facts>) -> Facts {
+    let mut kept = kept.lock().await;
+    match kept.as_ref() {
+        Some((at, f)) if at.elapsed() < ttl => f.clone(),
+        _ => {
+            let f = read.await;
+            *kept = Some((tokio::time::Instant::now(), f.clone()));
+            f
+        }
     }
 }
 
 #[async_trait]
 impl MacFacts for SystemFacts {
     async fn read(&self) -> Facts {
-        let mut cached = self.cached.lock().await;
-        let mut facts = match cached.as_ref() {
-            Some((at, f)) if at.elapsed() < CACHE => f.clone(),
-            _ => {
-                let f = slow_facts().await;
-                *cached = Some((std::time::Instant::now(), f.clone()));
-                f
-            }
-        };
-        drop(cached);
-        if let Some(now) = run("/bin/date", &["+%A, %B %-d, %Y|%-I:%M %p|%Z"]).await {
+        let mut facts = fresh(&self.slow, CACHE, self.slow_facts()).await;
+        let live = fresh(&self.live, LIVE, self.live_facts()).await;
+        facts.dark = live.dark;
+        facts.battery = live.battery;
+        if let Some(now) = self
+            .output("/bin/date", &["+%A, %B %-d, %Y|%-I:%M %p|%Z"])
+            .await
+        {
             let mut parts = now.split('|').map(str::to_string);
             facts.date = parts.next();
             facts.time = parts.next();
@@ -268,22 +379,167 @@ pub enum Ask {
     Battery,
 }
 
-/// Words that make a request a command, not a question about this Mac.
-const DOING: [&str; 26] = [
-    "open", "type", "write", "save", "put", "stick", "set", "change", "switch", "turn", "make",
-    "click", "press", "add", "send", "copy", "paste", "create", "delete", "remove", "enable",
-    "disable", "close", "rename", "move", "free",
+/// The words a question about this Mac may be made of, whatever it asks for: how it asks,
+/// its lead-ins and fillers, and the words for this Mac. Any other word names something else.
+const PLAIN: &[&str] = &[
+    // Asking.
+    "what",
+    "what's",
+    "whats",
+    "which",
+    "how",
+    "how's",
+    "hows",
+    "is",
+    "am",
+    "are",
+    "do",
+    "does",
+    "tell", // Lead-ins and fillers.
+    "hey",
+    "wingsuit",
+    "yo",
+    "ok",
+    "okay",
+    "so",
+    "um",
+    "umm",
+    "uh",
+    "uhh",
+    "please",
+    "pls",
+    "thanks",
+    "thx",
+    "can",
+    "could",
+    "would",
+    "will",
+    "you",
+    "u",
+    "me",
+    "for",
+    "quick",
+    "real",
+    "right",
+    "now",
+    "rn",
+    "asap",
+    "just",
+    "even",
+    "anyway",
+    "actually",
+    "currently",
+    "exactly",
+    "again", // This Mac, and the small words around it.
+    "mac",
+    "mac's",
+    "macbook",
+    "computer",
+    "computer's",
+    "machine",
+    "laptop",
+    "laptop's",
+    "thing",
+    "this",
+    "it",
+    "the",
+    "a",
+    "my",
+    "i",
+    "on",
+    "here",
+    "in",
+    "at",
+    "of",
+    "have",
+    "has",
+    "got",
+    "running",
+    "using",
 ];
 /// The longest question answered here, in words.
 const MAX_WORDS: usize = 14;
 
-/// The fact `text` asks for, when it is only a question about this Mac.
+impl Ask {
+    /// The words for this fact, allowed beside [`PLAIN`].
+    fn words(self) -> &'static [&'static str] {
+        match self {
+            Ask::Os => &[
+                "macos",
+                "osx",
+                "os",
+                "x",
+                "version",
+                "system",
+                "software",
+                "operating",
+            ],
+            Ask::Name => &["called", "name"],
+            Ask::Model => &["model"],
+            Ask::Memory => &["ram", "memory", "much", "total", "installed"],
+            Ask::Space => &[
+                "space",
+                "storage",
+                "disk",
+                "much",
+                "left",
+                "free",
+                "available",
+            ],
+            Ask::Appearance => &[
+                "dark",
+                "light",
+                "mode",
+                "or",
+                "appearance",
+                "theme",
+                "enabled",
+            ],
+            Ask::Time => &["time", "zone", "today"],
+            Ask::Date => &["date", "day", "today", "today's", "todays"],
+            Ask::Battery => &[
+                "battery",
+                "charging",
+                "charged",
+                "level",
+                "percent",
+                "percentage",
+                "life",
+                "much",
+                "left",
+            ],
+        }
+    }
+}
+
+/// The fact `text` asks for, when the whole of it is a question about this Mac: a word that
+/// names something else (an app, another device, a place, a person, a thing on screen) or
+/// makes it a command leaves it to the usual path.
 pub fn ask(text: &str) -> Option<Ask> {
     let said = crate::text::words(text).replace(['’', '‘'], "'");
     let w: Vec<&str> = said.split(' ').filter(|w| !w.is_empty()).collect();
-    if w.is_empty() || w.len() > MAX_WORDS || w.iter().any(|x| DOING.contains(x)) {
+    if w.is_empty() || w.len() > MAX_WORDS {
         return None;
     }
+    let asked = topic(&w, &said, text)?;
+    if !w
+        .iter()
+        .all(|x| PLAIN.contains(x) || asked.words().contains(x))
+    {
+        return None;
+    }
+    // "the date on this" points at a thing on screen.
+    let points = ["on this", "of this", "on it"]
+        .iter()
+        .any(|p| said.ends_with(p));
+    if points && matches!(asked, Ask::Time | Ask::Date) {
+        return None;
+    }
+    Some(asked)
+}
+
+/// The fact the words are about, by their key words.
+fn topic(w: &[&str], said: &str, text: &str) -> Option<Ask> {
     let has = |x: &str| w.contains(&x);
     let any = |xs: &[&str]| xs.iter().any(|x| w.contains(x));
     let phrase = |p: &str| format!(" {said} ").contains(&format!(" {p} "));
@@ -315,10 +571,20 @@ pub fn ask(text: &str) -> Option<Ask> {
     if any(&["space", "storage", "disk"]) && any(&["left", "free", "much", "have", "got"]) {
         return Some(Ask::Space);
     }
-    if (has("called") || has("name")) && any(&["mac", "computer", "machine", "laptop"]) {
+    let mac = any(&[
+        "mac",
+        "mac's",
+        "macbook",
+        "computer",
+        "computer's",
+        "machine",
+        "laptop",
+        "laptop's",
+    ]);
+    if (has("called") || has("name")) && mac {
         return Some(Ask::Name);
     }
-    if has("model") && this_mac || phrase("which mac") || phrase("what mac") {
+    if has("model") && (this_mac || mac) || phrase("which mac") || phrase("what mac") {
         return Some(Ask::Model);
     }
     if phrase("what time") || phrase("the time") || phrase("time is it") || phrase("time zone") {
@@ -430,6 +696,9 @@ mod tests {
             ),
             ("how's the battery", "The battery is at 85% and charging."),
             ("what mac is this", "This Mac is a Mac15,6 (Apple M3 Pro)."),
+            ("how much ram do i have", "This Mac has 16 GB of memory."),
+            ("what's my computer called", "This Mac is called Test Mac."),
+            ("how's my battery", "The battery is at 85% and charging."),
         ];
         for (said, want) in table {
             let asked = ask(said).unwrap_or_else(|| panic!("no fact for {said:?}"));
@@ -452,8 +721,48 @@ mod tests {
             "what did we say the venue costs again? it's in the offsite doc i left up",
             "save it as version.txt",
             "",
+            // A question about something else: an object, a place, a person or an app.
+            "what time is my meeting with Dana",
+            "what's the time in Tokyo",
+            "how much memory is Chrome using",
+            "what's the date on this invoice",
+            "how's the battery on my AirPods",
+            "what time does the store close",
+            "is spotify in dark mode",
+            "is my phone in light mode",
+            "what's the time difference",
+            "what's the date of the offsite",
+            "how much space is left in my dropbox",
+            "what's the battery on the iphone at",
+            "which version of the software is Figma on",
+            "what's the model number on this receipt",
+            "what's my name",
+            "do i have a date with Sam",
+            "what's the date on this",
         ] {
             assert_eq!(ask(said), None, "{said}");
+        }
+    }
+
+    /// Fillers and close wordings around a question about this Mac keep it one.
+    #[test]
+    fn fillers_around_a_fact_question_keep_it_one() {
+        let table = [
+            ("hey, what time is it right now?", Ask::Time),
+            ("can you tell me what time it is", Ask::Time),
+            ("so what's today's date", Ask::Date),
+            ("what time zone am i in", Ask::Time),
+            ("um how much free space do i have on my mac", Ask::Space),
+            ("how much battery do i have left", Ask::Battery),
+            ("is dark mode on?", Ask::Appearance),
+            ("what appearance am i using", Ask::Appearance),
+            ("what's the name of my computer", Ask::Name),
+            ("what model is this macbook", Ask::Model),
+            ("how much memory is in this thing", Ask::Memory),
+            ("which version of macos am i running", Ask::Os),
+        ];
+        for (said, want) in table {
+            assert_eq!(ask(said), Some(want), "{said}");
         }
     }
 
@@ -474,7 +783,7 @@ mod tests {
             answer(Ask::Appearance, &light).as_deref(),
             Some("It's in light mode.")
         );
-        assert_eq!(none.block(), "");
+        assert_eq!(none.block(""), "");
     }
 
     /// Reads this Mac for real (commands that never prompt). The computer name is only checked
@@ -506,6 +815,127 @@ mod tests {
         assert!(f.os_version.is_some() && f.memory_bytes.is_some() && f.dark.is_some());
         assert!(f.computer_name.is_some() && f.free_bytes.is_some() && f.time.is_some());
         assert_eq!(again.os_version, f.os_version);
+    }
+
+    /// This Mac's commands, scripted.
+    #[derive(Default)]
+    struct Scripted {
+        style: std::sync::Mutex<Option<Reply>>,
+        battery: std::sync::Mutex<String>,
+        computer: std::sync::Mutex<String>,
+    }
+
+    fn said(out: &str) -> Option<Reply> {
+        Some(Reply {
+            ok: true,
+            out: out.into(),
+            err: String::new(),
+        })
+    }
+
+    fn failed(err: &str) -> Option<Reply> {
+        Some(Reply {
+            ok: false,
+            out: String::new(),
+            err: err.into(),
+        })
+    }
+
+    #[async_trait]
+    impl Commands for Scripted {
+        async fn run(&self, cmd: &str, args: &[&str]) -> Option<Reply> {
+            match cmd {
+                "/usr/bin/defaults" => self.style.lock().unwrap().clone(),
+                "/usr/bin/pmset" => said(&self.battery.lock().unwrap()),
+                "/usr/sbin/scutil" => said(&self.computer.lock().unwrap()),
+                "/usr/bin/sw_vers" if args == ["-productVersion"] => said("26.5"),
+                _ => None,
+            }
+        }
+    }
+
+    const NO_KEY: &str = "2026-12-16 04:52:00.000 defaults[1:2] \nThe domain/default pair of \
+                          (kCFPreferencesAnyApplication, AppleInterfaceStyle) does not exist";
+
+    /// Light mode is only the missing key: a command that timed out, or failed any other way,
+    /// says nothing about the appearance.
+    #[tokio::test]
+    async fn the_appearance_is_never_guessed() {
+        for (reply, dark) in [
+            (said("Dark"), Some(true)),
+            (failed(NO_KEY), Some(false)),
+            (None, None),
+            (failed("Could not connect to the preferences daemon"), None),
+            (said("Purple"), None),
+        ] {
+            let commands = std::sync::Arc::new(Scripted::default());
+            *commands.style.lock().unwrap() = reply.clone();
+            let f = SystemFacts::with_commands(commands).read().await;
+            assert_eq!(f.dark, dark, "{reply:?}");
+            assert_eq!(answer(Ask::Appearance, &f).is_some(), dark.is_some());
+        }
+    }
+
+    /// The battery and the appearance change under the user's hand: kept for 5 s. The rest is
+    /// kept for a minute.
+    #[tokio::test(start_paused = true)]
+    async fn the_battery_and_appearance_are_read_again_after_five_seconds() {
+        use std::time::Duration;
+        let commands = std::sync::Arc::new(Scripted::default());
+        let batt = |state: &str| format!(" -InternalBattery-0 (id=1)\t50%; {state}; x");
+        *commands.style.lock().unwrap() = failed(NO_KEY);
+        *commands.battery.lock().unwrap() = batt("discharging");
+        *commands.computer.lock().unwrap() = "Test Mac".into();
+        let facts = SystemFacts::with_commands(commands.clone());
+        let charging = |f: &Facts| f.battery.map(|b| b.charging);
+        let first = facts.read().await;
+        assert_eq!((charging(&first), first.dark), (Some(false), Some(false)));
+        // Plugged in, dark mode on, the Mac renamed.
+        *commands.style.lock().unwrap() = said("Dark");
+        *commands.battery.lock().unwrap() = batt("charging");
+        *commands.computer.lock().unwrap() = "Other Mac".into();
+        tokio::time::advance(Duration::from_secs(4)).await;
+        let soon = facts.read().await;
+        assert_eq!((charging(&soon), soon.dark), (Some(false), Some(false)));
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let later = facts.read().await;
+        assert_eq!((charging(&later), later.dark), (Some(true), Some(true)));
+        assert_eq!(later.computer_name.as_deref(), Some("Test Mac"));
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let much_later = facts.read().await;
+        assert_eq!(much_later.computer_name.as_deref(), Some("Other Mac"));
+    }
+
+    /// The loop's model reads the computer's name only when the goal is about the name.
+    #[test]
+    fn the_block_holds_the_computer_name_only_when_the_goal_asks() {
+        let facts = fake();
+        for goal in [
+            "write the computer name in a doc",
+            "put this computer's name at the top",
+            "what's this mac called, then email it to Sam",
+            "find out what my computer is called and note it",
+            "what is the name of this computer? save it",
+            "copy the hostname into the form",
+            "what's the host name here",
+        ] {
+            let block = facts.block(goal);
+            assert!(
+                block.contains("Computer name: Test Mac\n"),
+                "{goal}: {block}"
+            );
+        }
+        for goal in [
+            "which macos am i on",
+            "rename the three notes by date",
+            "name the file on my computer report.txt",
+            "call Dana from this mac",
+            "",
+        ] {
+            let block = facts.block(goal);
+            assert!(!block.contains("Test Mac"), "{goal}: {block}");
+            assert!(block.contains("Memory: 16 GB\n"), "{goal}: {block}");
+        }
     }
 
     #[test]
@@ -542,7 +972,7 @@ mod tests {
 
     #[test]
     fn the_block_lists_each_fact_on_a_line() {
-        let block = fake().block();
+        let block = fake().block("what's this mac called");
         assert!(block.starts_with("<this_mac>\n"), "{block}");
         assert!(block.contains("System: macOS Tahoe 26.5\n"), "{block}");
         assert!(block.contains("Computer name: Test Mac\n"), "{block}");

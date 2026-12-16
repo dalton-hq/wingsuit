@@ -21,8 +21,10 @@ use wingsuit_llm::{
 use wingsuit_pilot::config::{DriveLimits, PilotConfig};
 use wingsuit_pilot::copy;
 use wingsuit_pilot::drive::{DriveEnd, DriveHost, Goal, drive, parse_turn};
+use wingsuit_pilot::events::PilotEvent;
 use wingsuit_pilot::facts::{Battery, Facts, MacFacts};
 use wingsuit_pilot::step::StepOutcome;
+use wingsuit_proto::clock::now_ns;
 use wingsuit_proto::messages::{BarKind, CoreMsg};
 use wingsuit_proto::screen::{MenuCommand, Rect, WindowInfo, WindowRef, WindowSnapshot};
 
@@ -1604,6 +1606,124 @@ async fn arithmetic_is_answered_at_once_with_no_model_or_window() {
     assert!(llm.requests().is_empty());
     assert!(p.decider.requests().is_empty());
     assert!(clicks(&p.fake).is_empty() && typed(&p.fake).is_empty());
+}
+
+/// While the loop waits for a reply, words that read as a calculation or a fact are that
+/// reply: they reach the loop and are not answered in its place.
+#[tokio::test(start_paused = true)]
+async fn a_reply_that_reads_as_an_answer_goes_to_the_loop_question() {
+    for (reply, not_said) in [
+        ("what's 15% of 80", "15% of 80 is 12"),
+        ("calculate 12 squared", "12² is 144"),
+        ("what time is it", "It's 4:52 AM IST."),
+    ] {
+        let llm = ScriptLlm::new(vec![
+            says(
+                json!({"note": "Checking", "actions": [], "done": false, "answer": null,
+                       "ask": "What tip should I add?"}),
+            ),
+            says(turn("Done", vec![], true)),
+        ]);
+        let (p, _) = pilot_with_facts(llm.clone(), vec![], picker(&[]), Some(test_mac()));
+        type_in(&p, "yo add eggs to my list").await;
+        idle(&p).await;
+        type_in(&p, reply).await;
+        idle(&p).await;
+        assert_eq!(llm.requests().len(), 2, "{reply}");
+        let seen = llm.seen(1);
+        assert!(seen.contains(&format!("They answered: {reply}")), "{seen}");
+        let st = status(&p);
+        assert!(
+            st.outcomes.iter().all(|(_, o)| *o
+                != StepOutcome::Answered {
+                    text: not_said.into()
+                }),
+            "{reply}: {:?}",
+            st.outcomes
+        );
+    }
+}
+
+/// Once the loop's question is stale, a calculation is answered at once again.
+#[tokio::test(start_paused = true)]
+async fn a_calculation_after_a_stale_loop_question_is_answered_at_once() {
+    let llm = ScriptLlm::new(vec![asks_which_list()]);
+    let (p, _) = pilot_with_facts(llm.clone(), vec![], picker(&[]), Some(test_mac()));
+    type_in(&p, "yo add eggs to my list").await;
+    idle(&p).await;
+    tokio::time::advance(Duration::from_secs(60)).await;
+    type_in(&p, "what's 15% of 80").await;
+    idle(&p).await;
+    assert_eq!(llm.requests().len(), 1);
+    assert_eq!(
+        status(&p).outcomes.last().map(|(_, o)| o.clone()),
+        Some(StepOutcome::Answered {
+            text: "15% of 80 is 12".into()
+        })
+    );
+}
+
+/// Nothing of a calculation or a fact question fires mid-sentence: no part of one is a command,
+/// so a "Calculate" control is never clicked ahead of the answer.
+#[tokio::test(start_paused = true)]
+async fn a_calculation_or_fact_never_fires_mid_sentence() {
+    for said in [
+        "calculate 12 squared",
+        "compute 3 plus 4",
+        "what's 18% of 245",
+        "work out 120 split three ways",
+        "can you tell me what time it is",
+    ] {
+        let llm = ScriptLlm::new(vec![]);
+        let (p, _) = pilot_with_facts(
+            llm.clone(),
+            vec![],
+            picker(&[rule("calculate", "Note", "click")]),
+            Some(test_mac()),
+        );
+        send(
+            &p,
+            PilotEvent::Partial {
+                utterance: 1,
+                text: said.into(),
+                t_ns: now_ns(),
+            },
+        )
+        .await;
+        send(
+            &p,
+            PilotEvent::Partial {
+                utterance: 1,
+                text: said.into(),
+                t_ns: now_ns(),
+            },
+        )
+        .await;
+        idle(&p).await;
+        assert!(clicks(&p.fake).is_empty(), "{said}");
+        assert!(p.decider.requests().is_empty(), "{said}");
+    }
+}
+
+/// The computer's name is the user's: the loop's model reads it only when the goal asks about
+/// the name.
+#[tokio::test(start_paused = true)]
+async fn the_loop_reads_the_computer_name_only_when_the_goal_asks_for_it() {
+    for (said, named) in [
+        ("is there enough memory on here for a 9b model?", false),
+        ("yo rename the screenshots on my computer by name", false),
+        ("is there a surname in the computer name?", true),
+        ("can you check the hostname against the wiki", true),
+    ] {
+        let llm = ScriptLlm::new(vec![says(turn("Done", vec![], true))]);
+        let (p, _) = pilot_with_facts(llm.clone(), vec![], picker(&[]), Some(test_mac()));
+        type_task(&p, "t1", said, None).await;
+        idle(&p).await;
+        assert_eq!(llm.requests().len(), 1, "{said}");
+        let seen = llm.seen(0);
+        assert!(seen.contains("Memory: 16 GB"), "{seen}");
+        assert_eq!(seen.contains("Test Mac"), named, "{said}: {seen}");
+    }
 }
 
 /// A sum inside a command that types is the command's, never an answer.

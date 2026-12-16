@@ -194,6 +194,9 @@ fn strip_ends(toks: &mut Vec<Tok>) {
 fn special(toks: &[Tok]) -> Option<String> {
     use Tok::{Num, Pct, Word};
     let w = |t: &Tok, any: &[&str]| matches!(t, Word(x) if any.contains(&x.as_str()));
+    if toks.iter().any(|t| matches!(t, Num(v) if !showable(*v))) {
+        return None;
+    }
     let fmt = |v: f64| number(v, false);
     match toks {
         [Num(p), Pct, of, Num(m)] if w(of, &["of"]) => Some(format!(
@@ -256,7 +259,7 @@ fn general(toks: &[Tok]) -> Option<String> {
         return None;
     }
     let shown = e.show();
-    match e.eval() {
+    match e.eval()? {
         Value::Zero => Some(format!("{shown} has no answer")),
         Value::Num(v) => Some(format!("{shown} is {}", result(v)?)),
     }
@@ -277,28 +280,30 @@ enum Value {
 }
 
 impl Expr {
-    fn eval(&self) -> Value {
-        match self {
-            Expr::Num(v) => Value::Num(*v),
-            Expr::Paren(e) => e.eval(),
-            Expr::Neg(e) => match e.eval() {
-                Value::Num(v) => Value::Num(-v),
-                z => z,
+    /// `None` when a number on the way cannot be shown exactly ([`showable`]).
+    fn eval(&self) -> Option<Value> {
+        let v = match self {
+            Expr::Num(v) => *v,
+            Expr::Paren(e) => return e.eval(),
+            Expr::Neg(e) => match e.eval()? {
+                Value::Num(v) => -v,
+                z => return Some(z),
             },
             Expr::Bin(op, a, b) => {
-                let (Value::Num(a), Value::Num(b)) = (a.eval(), b.eval()) else {
-                    return Value::Zero;
+                let (Value::Num(a), Value::Num(b)) = (a.eval()?, b.eval()?) else {
+                    return Some(Value::Zero);
                 };
-                Value::Num(match op {
+                match op {
                     '+' => a + b,
                     '-' => a - b,
                     '*' => a * b,
-                    '/' if b == 0.0 => return Value::Zero,
+                    '/' if b == 0.0 => return Some(Value::Zero),
                     '/' => a / b,
                     _ => a.powf(b),
-                })
+                }
             }
-        }
+        };
+        showable(v).then_some(Value::Num(v))
     }
 
     fn show(&self) -> String {
@@ -324,8 +329,9 @@ impl Expr {
     }
 }
 
-/// expr := term (('+'|'-') term)*; term := power (('*'|'/') power)*;
-/// power := unary ('^' power)?; unary := '-' unary | number | '(' expr ')'.
+/// expr := term (('+'|'-') term)*; term := unary (('*'|'/') unary)*;
+/// unary := '-' unary | power; power := primary ('^' unary)?; primary := number | '(' expr ')'.
+/// So "-2^2" is -(2^2), and "2^-2" still reads.
 struct Parser<'a> {
     toks: &'a [Tok],
     at: usize,
@@ -351,25 +357,29 @@ impl Parser<'_> {
     }
 
     fn term(&mut self) -> Option<Expr> {
-        let mut e = self.power()?;
+        let mut e = self.unary()?;
         while let Some(op) = self.op(&['*', '/']) {
-            e = Expr::Bin(op, Box::new(e), Box::new(self.power()?));
+            e = Expr::Bin(op, Box::new(e), Box::new(self.unary()?));
         }
         Some(e)
-    }
-
-    fn power(&mut self) -> Option<Expr> {
-        let base = self.unary()?;
-        if self.op(&['^']).is_some() {
-            return Some(Expr::Bin('^', Box::new(base), Box::new(self.power()?)));
-        }
-        Some(base)
     }
 
     fn unary(&mut self) -> Option<Expr> {
         if self.op(&['-']).is_some() {
             return Some(Expr::Neg(Box::new(self.unary()?)));
         }
+        self.power()
+    }
+
+    fn power(&mut self) -> Option<Expr> {
+        let base = self.primary()?;
+        if self.op(&['^']).is_some() {
+            return Some(Expr::Bin('^', Box::new(base), Box::new(self.unary()?)));
+        }
+        Some(base)
+    }
+
+    fn primary(&mut self) -> Option<Expr> {
         match self.toks.get(self.at)? {
             Tok::Num(v) => {
                 self.at += 1;
@@ -389,9 +399,20 @@ impl Parser<'_> {
     }
 }
 
+/// The largest magnitude answered: every whole number up to it is exact in an f64.
+const LARGEST: f64 = 1e15;
+/// The smallest magnitude answered, but for zero: four decimals still show it.
+const SMALLEST: f64 = 1e-4;
+
+/// Whether `v` can be said without losing it: finite (scaled to four decimals too), not past
+/// [`LARGEST`], and not rounded away to zero.
+fn showable(v: f64) -> bool {
+    v == 0.0 || (SMALLEST..=LARGEST).contains(&v.abs())
+}
+
 /// A result as said: at most 4 decimals, no float noise, thousands commas from 10,000.
 fn result(v: f64) -> Option<String> {
-    v.is_finite().then(|| number(v, true))
+    showable(v).then(|| number(v, true))
 }
 
 fn number(v: f64, commas: bool) -> String {
@@ -451,6 +472,56 @@ mod tests {
             ("what is 7 / 3", "7 ÷ 3 is 2.3333"),
             ("what's 12500 times 4", "12500 × 4 is 50,000"),
             ("Hey, what's 1/0?", "1 ÷ 0 has no answer"),
+        ];
+        for (said, want) in table {
+            assert_eq!(answer(said).as_deref(), Some(want), "{said}");
+        }
+    }
+
+    /// A leading minus applies after the power, as it is usually read.
+    #[test]
+    fn a_power_binds_tighter_than_a_leading_minus() {
+        let table = [
+            ("-2^2", "-2² is -4"),
+            ("minus 3 squared", "-3² is -9"),
+            ("(-2)^2", "(-2)² is 4"),
+            ("-2^3", "-2³ is -8"),
+            ("2^-2", "2^-2 is 0.25"),
+            ("10 - 3^2", "10 − 3² is 1"),
+            ("-2 * 3", "-2 × 3 is -6"),
+            ("--2^2", "--2² is 4"),
+        ];
+        for (said, want) in table {
+            assert_eq!(answer(said).as_deref(), Some(want), "{said}");
+        }
+    }
+
+    /// Numbers a float cannot show exactly, or that four decimals would round away, are not
+    /// answered here.
+    #[test]
+    fn numbers_past_what_can_be_shown_exactly_are_left_alone() {
+        for said in [
+            "10^305",
+            "what's 10^400",
+            "1/30000",
+            "0.00001 + 1",
+            "12345678901234567 * 3",
+            "99999999 * 999999999",
+            "10^16 - 10^16",
+            "0.00001% of 500",
+            "what's 5% of 10000000000000000",
+            "15% tip on 0.00002",
+            "split 10000000000000000 2 ways",
+        ] {
+            assert_eq!(answer(said), None, "{said}");
+        }
+        let table = [
+            ("18% of 245", "18% of 245 is 44.1"),
+            ("1299 x 3", "1299 × 3 is 3897"),
+            ("1/10000", "1 ÷ 10000 is 0.0001"),
+            ("5 - 5", "5 − 5 is 0"),
+            ("10^15", "10^15 is 1,000,000,000,000,000"),
+            ("1/0", "1 ÷ 0 has no answer"),
         ];
         for (said, want) in table {
             assert_eq!(answer(said).as_deref(), Some(want), "{said}");
