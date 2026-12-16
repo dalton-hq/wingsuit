@@ -3,6 +3,7 @@
 use wingsuit_proto::screen::ActionKind;
 
 use crate::spans::COMMAND_VERBS;
+use crate::web::Browser;
 
 pub const CONFIRM_SUBTITLE: &str = "Say stop to cancel";
 pub const STUCK_SUBTITLE: &str = "Point at it, or tell me where it is.";
@@ -408,4 +409,20 @@ pub fn quoted(text: &str) -> String {
 /// An app the loop opened that is on the blackout list.
 pub fn drive_blackout(app: &str) -> String {
     format!("{app} is on your Never look at list, so I stopped there.")
+}
+
+/// The step's words for a page opened by rule: "example.com in Safari".
+pub fn web_label(host: &str, browser: Option<Browser>) -> String {
+    format!(
+        "{host} in {}",
+        browser.map_or("your browser", Browser::name)
+    )
+}
+
+/// `open` refused: most often the browser isn't installed.
+pub fn web_failed(browser: Option<Browser>) -> String {
+    match browser {
+        Some(b) => format!("Couldn't open that page in {}.", b.name()),
+        None => "Couldn't open that page.".to_string(),
+    }
 }
