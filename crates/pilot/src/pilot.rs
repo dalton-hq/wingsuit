@@ -379,7 +379,7 @@ struct DriveAsk {
 }
 
 /// How long a task loop's question waits for its reply.
-const DRIVE_ASK_TTL: Duration = Duration::from_secs(300);
+const DRIVE_ASK_TTL: Duration = Duration::from_secs(45);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -2365,16 +2365,26 @@ impl Turn {
             self.finish(Some(&out));
             return;
         }
-        // The task loop asked a question: these words answer it, and the loop goes on.
-        let pending = lock(&self.shared.drive_ask).take();
-        if let Some(ask) = pending.filter(|a| Instant::now() < a.until)
-            && self.ctx.llm.is_some()
-            && !plan::names_secret(&self.text)
-            && self.task.is_none()
-        {
+        // The task loop asked a question: these words answer it, and the loop goes on. Only
+        // while the question is still on the bar, for a short while, and only when the words
+        // are not a request of their own ("open Safari"): then the question is over and they
+        // run as said. Words not for the pilot (Always mode) leave it waiting.
+        let pending = lock(&self.shared.drive_ask).clone();
+        let answers = match &pending {
+            Some(ask) => {
+                self.task.is_none()
+                    && self.ctx.llm.is_some()
+                    && !plan::names_secret(&self.text)
+                    && self.answers_drive_ask(ask, &work).await
+            }
+            None => false,
+        };
+        let had_ask = pending.is_some();
+        if let Some(ask) = pending.filter(|_| answers) {
             if self.gated && !self.for_me().await {
                 return;
             }
+            *lock(&self.shared.drive_ask) = None;
             lock(&self.shared.fired).remove(&self.utterance);
             self.ctx.undo.lock().await.begin_task();
             let goal = format!(
@@ -2394,6 +2404,10 @@ impl Turn {
             let out = self.drive_goal(goal, start).await;
             self.finish(Some(&out));
             return;
+        }
+        // Not an answer: the loop's question is over.
+        if had_ask && self.task.is_none() {
+            *lock(&self.shared.drive_ask) = None;
         }
         // A value taken out of the words for a password field: the words as said hold it, so
         // they are never learned, and the quick gate hears the tasks instead.
@@ -2655,6 +2669,58 @@ impl Turn {
             self.learn(n, &learned, replay.as_ref(), undo_task);
         }
         self.finish(last.as_ref());
+    }
+
+    /// Whether these words answer the task loop's question `ask`: it is still on the bar and
+    /// within [`DRIVE_ASK_TTL`], and the words are not a request of their own (a command the
+    /// rules know, an app named, a shortcut, a menu command or a skill of the asking window's
+    /// app, or a goal for the loop by themselves).
+    async fn answers_drive_ask(&self, ask: &DriveAsk, work: &[Work]) -> bool {
+        if Instant::now() >= ask.until {
+            return false;
+        }
+        let shown = lock(&self.shared.last_bar)
+            .as_ref()
+            .is_some_and(|b| b.text == ask.question);
+        if !shown {
+            return false;
+        }
+        let tasks: Vec<TaskSpec> = work
+            .iter()
+            .filter_map(|w| match w {
+                Work::Task(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+        if tasks.len() != work.len() {
+            return false;
+        }
+        let command = tasks.iter().any(|t| {
+            t.app_hint.is_some()
+                || t.dictation
+                    .as_deref()
+                    .is_none_or(|d| d.trim() != t.text.trim())
+        });
+        if command
+            || plan::shortcut_for(&self.text).is_some()
+            || drive::wants_loop(&self.text, &tasks)
+        {
+            return false;
+        }
+        if !self.cfg.blackout_list().allows(&ask.win.bundle_id) {
+            return true;
+        }
+        if let Some(store) = self.shared.skills.as_ref()
+            && store.has(&app_key(&ask.win), &self.text).unwrap_or(false)
+        {
+            return false;
+        }
+        let menus = tokio::select! {
+            biased;
+            () = self.cancel().cancelled() => return false,
+            m = self.ctx.driver.menu_commands(ask.win.win) => m.unwrap_or_default(),
+        };
+        crate::menu::menu_by_rule(&menus, &self.text).is_none()
     }
 
     /// The skill for this request on the screen its first task starts in. Never looked up (or

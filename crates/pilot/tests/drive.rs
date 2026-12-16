@@ -1625,3 +1625,54 @@ async fn a_batch_ends_after_open_so_the_new_window_is_observed_first() {
     assert!(typed(&h.s.fake).is_empty());
     assert_eq!(out.actions, 1);
 }
+
+// ---------------------------------------------------------------- a loop question's reply
+
+fn asks_which_list() -> Turn {
+    says(
+        json!({"note": "Checking", "actions": [], "done": false, "answer": null,
+               "ask": "Which list, groceries or chores?"}),
+    )
+}
+
+fn opened(d: &FakeDriver) -> Vec<String> {
+    d.calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::OpenApp { app, .. } => Some(app),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_command_after_a_loop_question_runs_as_its_own_request() {
+    let llm = ScriptLlm::new(vec![asks_which_list()]);
+    let (p, _) = pilot_with(llm.clone(), vec![], picker(&[]));
+    p.fake
+        .set_apps(vec!["Safari".into(), "Notes".into(), "Mail".into()]);
+    type_in(&p, "yo add eggs to my list").await;
+    idle(&p).await;
+    type_in(&p, "open Safari").await;
+    idle(&p).await;
+    // Safari opened on the fast path; the loop was never asked again.
+    assert_eq!(llm.requests().len(), 1);
+    assert_eq!(opened(&p.fake), vec!["Safari".to_string()]);
+    // The question is over: plain words later are a new request too.
+    type_in(&p, "groceries").await;
+    idle(&p).await;
+    assert_eq!(llm.requests().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reply_after_a_minute_is_a_new_request() {
+    let llm = ScriptLlm::new(vec![asks_which_list()]);
+    let (p, _) = pilot_with(llm.clone(), vec![], picker(&[rule("see", "Note", "type")]));
+    type_in(&p, "yo add eggs to my list").await;
+    idle(&p).await;
+    tokio::time::advance(Duration::from_secs(60)).await;
+    type_in(&p, "see you at five").await;
+    idle(&p).await;
+    assert_eq!(llm.requests().len(), 1);
+    assert_eq!(typed(&p.fake).len(), 1);
+}
