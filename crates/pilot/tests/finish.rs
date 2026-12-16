@@ -1,5 +1,6 @@
 //! Finish the task, don't ask: vision before any ask, sparse windows read with OCR, asking only
-//! as the true last resort, and "open X" that succeeds when X runs.
+//! as the true last resort, "open X" that succeeds when X runs, and plans that go on past a
+//! step that asked.
 //!
 //! Every test runs on paused tokio time with the fakes: no real app, mic, model or network.
 
@@ -442,4 +443,113 @@ async fn open_an_app_that_never_starts_fails_plainly() {
     );
     let last = p.ui.rec.bars().last().cloned().unwrap();
     assert_eq!((last.kind, last.text), (BarKind::Waiting, want));
+}
+
+// ---------------------------------------------------------------- ruling 5: plans keep going
+
+/// A risky pick the picker is unsure of: the step asks.
+fn risky_unsure() -> wingsuit_decide::FakeDecider {
+    picker_tuned(
+        &[rule("thing", "Save", "click")],
+        Tune {
+            p: 0.3,
+            risk_level: 3,
+            ..Tune::default()
+        },
+    )
+}
+
+/// One agent for the whole request: its steps run one after another, in order.
+fn one_agent() -> PilotConfig {
+    PilotConfig {
+        max_agents: 1,
+        ..PilotConfig::default()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_skipped_ask_goes_on_to_an_independent_step() {
+    // The steps are in different apps (the planner's grouping): opening Notes needs nothing the
+    // click in Mail would have done.
+    let p = pilot_harness(
+        with_apps(&["Mail", "Notes"]),
+        false,
+        risky_unsure(),
+        one_agent(),
+        None,
+    );
+    type_in(&p, "click the thing then open notes").await;
+    until(|| {
+        p.ui.rec
+            .marks()
+            .iter()
+            .any(|m| matches!(m, Mark::Badges { .. }))
+    })
+    .await;
+    type_in(&p, "never mind").await;
+    idle(&p).await;
+    assert_eq!(opened(&p.fake), vec!["Notes".to_string()], "it went on");
+    let st = status(&p);
+    let outs: Vec<&StepOutcome> = st.outcomes.iter().map(|(_, o)| o).collect();
+    assert_eq!(outs[0], &StepOutcome::Asked { answered: false }, "{outs:?}");
+    assert!(
+        matches!(
+            outs[1],
+            StepOutcome::Done {
+                action: ActionKind::Open,
+                ..
+            }
+        ),
+        "{outs:?}"
+    );
+    assert_eq!(st.agents[0].steps[0].status, StepStatus::Failed, "reported");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stuck_step_goes_on_to_an_independent_step() {
+    // A real AXPress that changes nothing: the click is stuck, then Notes opens.
+    let p = pilot_harness(
+        with_apps(&["Mail", "Notes"]),
+        true,
+        picker(&[rule("save", "Save", "click")]),
+        one_agent(),
+        None,
+    );
+    type_in(&p, "click save then open notes").await;
+    until(|| !stucks(&p.ui).is_empty()).await;
+    send(
+        &p,
+        wingsuit_pilot::events::PilotEvent::Stuck {
+            agent: "A".into(),
+            reply: wingsuit_proto::messages::StuckReply::Skip,
+        },
+    )
+    .await;
+    idle(&p).await;
+    assert_eq!(opened(&p.fake), vec!["Notes".to_string()]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_step_that_depends_on_a_skipped_ask_does_not_run() {
+    // "then click reply" names no app of its own: it may need what the first step would have
+    // done, so the plan stops there, as before.
+    let p = pilot_harness(
+        with_apps(&["Mail", "Notes"]),
+        false,
+        risky_unsure(),
+        one_agent(),
+        None,
+    );
+    type_in(&p, "click the thing then click reply").await;
+    until(|| {
+        p.ui.rec
+            .marks()
+            .iter()
+            .any(|m| matches!(m, Mark::Badges { .. }))
+    })
+    .await;
+    type_in(&p, "never mind").await;
+    idle(&p).await;
+    assert!(clicks(&p.fake).is_empty());
+    assert_eq!(status(&p).outcomes.len(), 1, "{:?}", status(&p).outcomes);
 }
