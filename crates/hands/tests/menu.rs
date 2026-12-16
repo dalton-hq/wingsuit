@@ -170,6 +170,7 @@ fn spotify() -> Vec<Node> {
                 sub(item("Open Recent"), vec![item("Liked Songs")]),
                 sub(item("Share"), vec![item("Mail")]),
                 sub(item("Recent Folders"), vec![item("Code")]),
+                sub(item("Revert To"), vec![item("Last Opened")]),
             ],
         ),
         top(
@@ -243,6 +244,7 @@ fn reads_commands_down_to_depth_three_skipping_what_it_must() {
         "open:Share",
         "open:Open Recent",
         "open:Recent Folders",
+        "open:Revert To",
         "open:Theme",
     ] {
         assert!(

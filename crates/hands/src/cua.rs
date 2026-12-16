@@ -884,7 +884,8 @@ impl CuaMcpDriver {
             .forget(pid);
     }
 
-    /// App `pid`'s menu bar: the cached read, or a fresh one (on a blocking thread).
+    /// App `pid`'s menu bar: the cached read, or a fresh one (on a blocking thread). Only a
+    /// complete read is cached.
     async fn menu_read(&self, pid: i32) -> Result<MenuRead, DriverError> {
         if let Some(read) = self
             .menus
@@ -895,10 +896,15 @@ impl CuaMcpDriver {
             return Ok(read);
         }
         let read = read_menus_blocking(pid).await?;
-        self.menus
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .put(pid, read.clone(), Instant::now());
+        // A read cut short by the budget (the app was busy) is used once, not kept: the next
+        // step reads again.
+        if read.complete {
+            self.menus.lock().unwrap_or_else(|e| e.into_inner()).put(
+                pid,
+                read.clone(),
+                Instant::now(),
+            );
+        }
         Ok(read)
     }
 

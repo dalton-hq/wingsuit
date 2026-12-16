@@ -20,8 +20,9 @@ use crate::error::DriverError;
 
 /// The deepest command read: top › item › sub-item.
 pub const MAX_DEPTH: usize = 3;
-/// Submenus never opened: they run slow app code (Services, Share) or list documents.
-pub const SKIPPED_SUBMENUS: [&str; 7] = [
+/// Submenus never opened: they run slow app code (Services, Share) or list documents (and a
+/// document's versions: TextEdit's Revert To).
+pub const SKIPPED_SUBMENUS: [&str; 8] = [
     "Services",
     "Share",
     "Open Recent",
@@ -29,6 +30,7 @@ pub const SKIPPED_SUBMENUS: [&str; 7] = [
     "Always Open With",
     "Recent Items",
     "Recent Folders",
+    "Revert To",
 ];
 /// The first menu-bar item: the system's, not the app's.
 const APPLE_MENU: &str = "Apple";

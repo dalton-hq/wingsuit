@@ -25,6 +25,8 @@ const UTF8: u32 = 0x0800_0100;
 const NUMBER_SINT64: CFIndex = 4;
 const AX_VALUE_CGPOINT: u32 = 1;
 const AX_VALUE_CGSIZE: u32 = 2;
+/// The shortest wait given to one AX message near the end of a read's budget.
+const MIN_WAIT: Duration = Duration::from_millis(20);
 
 const AX_SUCCESS: AXError = 0;
 const AX_ERROR_INVALID_UI_ELEMENT: AXError = -25202;
@@ -249,6 +251,8 @@ pub struct AxMenus {
     app: Cf,
     timeout: Duration,
     attrs: Cf,
+    /// When the whole read must be done: no message waits past it.
+    deadline: Option<Instant>,
 }
 
 impl AxMenus {
@@ -278,11 +282,29 @@ impl AxMenus {
             app,
             timeout,
             attrs,
+            deadline: None,
         })
     }
 
+    /// No AX message waits past `deadline`: each one's timeout is cut to the time left.
+    pub fn until(mut self, deadline: Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
+    }
+
+    /// The timeout for the next message: the per-message one, or the time left if less.
+    fn wait(&self) -> Duration {
+        match self.deadline {
+            Some(d) => self
+                .timeout
+                .min(d.saturating_duration_since(Instant::now()))
+                .max(MIN_WAIT),
+            None => self.timeout,
+        }
+    }
+
     fn children(&self, el: &Cf) -> Result<Vec<Cf>, DriverError> {
-        set_timeout(el, self.timeout);
+        set_timeout(el, self.wait());
         Ok(attr(el, "AXChildren")?
             .map(|a| array_items(a.0))
             .unwrap_or_default())
@@ -290,7 +312,7 @@ impl AxMenus {
 
     /// Presses `item` (`AXPress`).
     pub fn press(&self, item: &Cf) -> Result<ActionOutcome, DriverError> {
-        set_timeout(item, self.timeout);
+        set_timeout(item, self.wait());
         let action = Cf::string("AXPress");
         // SAFETY: live element and action name.
         let code = unsafe { AXUIElementPerformAction(item.0, action.0) };
@@ -316,7 +338,7 @@ impl MenuSource for AxMenus {
     }
 
     fn info(&mut self, item: &Cf) -> Result<ItemInfo, DriverError> {
-        set_timeout(item, self.timeout);
+        set_timeout(item, self.wait());
         let mut out: CFTypeRef = std::ptr::null();
         // SAFETY: live element and attribute array; `out` receives a +1 array on success.
         let code =
@@ -368,7 +390,7 @@ impl MenuSource for AxMenus {
         array_items(windows.0)
             .iter()
             .filter_map(|w| {
-                set_timeout(w, self.timeout);
+                set_timeout(w, self.wait());
                 attr(w, "AXTitle").ok().flatten()
             })
             .filter_map(|t| borrowed_string(t.0))
@@ -388,8 +410,8 @@ impl MenuSource for AxMenus {
 /// Reads app `pid`'s menu-bar commands, `timeout` per AX message and `budget` in all; past the
 /// budget, what was read so far.
 pub fn read_menus(pid: i32, timeout: Duration, budget: Duration) -> Result<MenuRead, DriverError> {
-    let mut src = AxMenus::new(pid, timeout)?;
     let deadline = Instant::now() + budget;
+    let mut src = AxMenus::new(pid, timeout)?.until(deadline);
     menu::read(&mut src, &mut || Instant::now() >= deadline)
 }
 
