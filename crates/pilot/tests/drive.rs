@@ -2257,6 +2257,76 @@ async fn a_loop_return_in_a_document_is_a_new_line_with_no_countdown() {
     assert_eq!(typed(&h.s.fake).len(), 1);
 }
 
+/// Xcode as observed: the editor (a document text area) has the focus, and the assistant's
+/// single-line field is beside it.
+fn editor_with_assistant() -> WindowSnapshot {
+    let mut editor = el(
+        0,
+        "AXTextArea",
+        "Editor",
+        Rect {
+            x: 20.0,
+            y: 40.0,
+            w: 500.0,
+            h: 500.0,
+        },
+    );
+    editor.focused = true;
+    editor.value = Some("fn main() {}".into());
+    let ask = el(1, "AXTextField", "Ask assistant", r(600.0, 500.0));
+    WindowSnapshot {
+        info: info(DOC, "Xcode", "com.apple.dt.Xcode", "main.swift", true),
+        elements: vec![editor, ask],
+        t_ns: 1,
+    }
+}
+
+/// Review M1: the batch moved to the assistant's field, so its Return sends, whatever had
+/// the focus when the window was observed. With or without a number on the `type`.
+#[tokio::test(start_paused = true)]
+async fn a_return_after_the_batch_moved_to_a_chat_field_counts_down() {
+    for numbered in [true, false] {
+        let llm = ScriptLlm::new(vec![Box::new(move |seen: &str| {
+            let n = n_of(seen, "Ask assistant");
+            let mut type_it = json!({"do": "type", "text": "explain main"});
+            if numbered {
+                type_it["n"] = json!(n);
+            }
+            turn(
+                "Asking",
+                vec![
+                    act(json!({"do": "click", "n": n})),
+                    act(type_it),
+                    act(json!({"do": "key", "keys": "return"})),
+                ],
+                false,
+            )
+            .to_string()
+        })]);
+        let h = harness(PilotConfig::default(), llm, vec![]);
+        h.s.fake.add_window(editor_with_assistant());
+        let ctx = h.s.ctx.clone();
+        let host = h.host.clone();
+        let run = tokio::spawn(async move {
+            drive(
+                &ctx,
+                &editor_with_assistant().info,
+                &goal("ask the assistant to explain main"),
+                host.as_ref(),
+            )
+            .await
+        });
+        until(|| confirms(&h.s.ui) == 1 || run.is_finished()).await;
+        assert_eq!(confirms(&h.s.ui), 1, "numbered: {numbered}");
+        // The words went into the field clicked, and the Return waits.
+        assert_eq!(typed(&h.s.fake).len(), 1);
+        assert_eq!(typed(&h.s.fake)[0].0, "m:1", "numbered: {numbered}");
+        assert!(pressed(&h.s.fake).is_empty());
+        h.s.ctx.cancel.cancel();
+        assert_eq!(run.await.unwrap().end, DriveEnd::Cancelled);
+    }
+}
+
 // ---------------------------------------------------------------- a new window ends the batch
 
 #[tokio::test(start_paused = true)]

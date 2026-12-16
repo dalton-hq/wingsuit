@@ -1112,7 +1112,8 @@ async fn act_one(
                     Ok(el) => el,
                     Err(did) => return did,
                 },
-                // The focused field; else the one this batch just clicked; else the only one.
+                // The field this batch just clicked or typed into; else the one that had the
+                // focus when observed; else the only one.
                 None => {
                     let fields: Vec<&Element> = obs
                         .list
@@ -1121,12 +1122,15 @@ async fn act_one(
                         .filter_map(|c| element(obs, c.n))
                         .filter(|e| commit::is_text_role(&e.role))
                         .collect();
-                    let found = obs
-                        .snap
-                        .elements
-                        .iter()
-                        .find(|e| e.focused && commit::is_text_role(&e.role))
-                        .or_else(|| scratch.field.and_then(|n| element(obs, n)))
+                    let found = scratch
+                        .field
+                        .and_then(|n| element(obs, n))
+                        .or_else(|| {
+                            obs.snap
+                                .elements
+                                .iter()
+                                .find(|e| e.focused && commit::is_text_role(&e.role))
+                        })
                         .or_else(|| (fields.len() == 1).then(|| fields[0]));
                     match found {
                         Some(el) => el,
@@ -1165,8 +1169,13 @@ async fn act_one(
             if keys_kind(&keys).is_some_and(|k| !k.asked(goal)) {
                 return Did::failed(copy::DRIVE_NOT_ASKED);
             }
-            let focused = obs.snap.elements.iter().find(|e| e.focused);
-            if is_bare_return(&keys) && return_may_send(win, focused) {
+            // Where the Return lands: the field this batch moved to, else the one that had
+            // the focus when the window was observed.
+            let field = scratch
+                .field
+                .and_then(|n| element(obs, n))
+                .or_else(|| obs.snap.elements.iter().find(|e| e.focused));
+            if is_bare_return(&keys) && return_may_send(win, field) {
                 risk = Some(RiskCategory::Send);
             }
             let mut i = intent(if risk.is_some() {
