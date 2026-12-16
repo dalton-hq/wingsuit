@@ -48,7 +48,8 @@ SWIFT_FLAGS  += -vfsoverlay $(OVERLAY) -Xcc -ivfsoverlay -Xcc $(OVERLAY)
 endif
 
 APP_MAIN     := Sources/App/main.swift
-SOURCES      := $(shell find Sources -name '*.swift' | sort)
+# Sources/Tools/ holds the e2e tools (see the tools block below), never the app.
+SOURCES      := $(shell find Sources -path Sources/Tools -prune -o -name '*.swift' -print | sort)
 TEST_SOURCES := $(filter-out $(APP_MAIN),$(SOURCES)) $(sort $(wildcard Tests/*.swift))
 
 .PHONY: build test app run-app snapshots clean
@@ -110,3 +111,35 @@ snapshots: $(BUILD)/Wingsuit
 
 clean:
 	rm -rf $(BUILD)
+
+# --- e2e tools (Task 40) ------------------------------------------------------------------------
+# Two command-line tools for `make e2e`, built apart from the app and never bundled into it:
+#   tools        build/frontmost-sampler  prints "{t_ns} {bundle_id}" each time the frontmost app changes
+#                build/key-poster         posts Esc Esc, or types text, into the app that must be frontmost
+#   tools-test   build/tools-tests, run   their pure parts (Sources/Tools/ToolSupport.swift)
+TOOLS_DIR    := Sources/Tools
+TOOL_SUPPORT := $(TOOLS_DIR)/ToolSupport.swift
+TOOL_FLAGS   := $(filter-out -module-name Wingsuit,$(SWIFT_FLAGS))
+TOOL_TESTS   := $(sort $(wildcard Tests/Tools/*.swift))
+
+.PHONY: tools tools-test
+tools: $(BUILD)/frontmost-sampler $(BUILD)/key-poster
+
+$(BUILD)/frontmost-sampler: $(TOOLS_DIR)/FrontmostSampler.swift $(TOOL_SUPPORT) $(OVERLAY_DEPS) Makefile
+	@mkdir -p $(BUILD)
+	$(SWIFTC) $(TOOL_FLAGS) -module-name FrontmostSampler -parse-as-library $(TOOLS_DIR)/FrontmostSampler.swift $(TOOL_SUPPORT) -o $@
+
+$(BUILD)/key-poster: $(TOOLS_DIR)/KeyPoster.swift $(TOOL_SUPPORT) $(OVERLAY_DEPS) Makefile
+	@mkdir -p $(BUILD)
+	$(SWIFTC) $(TOOL_FLAGS) -module-name KeyPoster -parse-as-library $(TOOLS_DIR)/KeyPoster.swift $(TOOL_SUPPORT) -o $@
+
+# Tests/Tools/main.swift is top-level code, so no -parse-as-library.
+$(BUILD)/tools-tests: $(TOOL_SUPPORT) Tests/Harness.swift $(TOOL_TESTS) $(OVERLAY_DEPS) Makefile
+	@mkdir -p $(BUILD)
+	$(SWIFTC) $(TOOL_FLAGS) -module-name ToolsTests -D TESTING $(TOOL_SUPPORT) Tests/Harness.swift $(TOOL_TESTS) -o $@
+
+tools-test: $(BUILD)/tools-tests
+	SHELL_TEST_FILTER='$(FILTER)' $(BUILD)/tools-tests $(REPO_ROOT)
+
+# `make -C shell test` runs the tools' tests too.
+test: tools-test
