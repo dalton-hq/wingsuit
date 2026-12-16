@@ -900,6 +900,8 @@ def shoot_log(set_name: str, takes: Takes, results: dict[str, TakeResult], edit:
         "- How many agents the first request split into, the exact countdown words and whether every card read "
         "\"Stopped\": watch the take and write it here.",
         "- Whether any shot was sped up: cut-video.sh prints it at the end of the cut.",
+        "- If the video or a post uses `docs/launch/media/pill-montage.mp4` (`make launch-montage`): it is the app's "
+        "own UI as `make -C shell snapshots` renders it, not a recording of this shoot. Say so wherever it's shown.",
         "",
     ]
     if warnings:

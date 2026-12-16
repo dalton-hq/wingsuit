@@ -461,6 +461,8 @@ class FullFakeRunTest(unittest.TestCase):
         self.assertIn("An ask happened: yes", log)
         self.assertIn("[confirm after shoot]", log)
         self.assertIn("## The cut", log)
+        self.assertIn("pill-montage.mp4", log)
+        self.assertIn("not a recording of this shoot", log)
 
     def test_after_each_enter_the_takes_app_is_back_in_front(self):
         fronts = [c[2] for c in self.f.commands if c[:2] == ["open", "-b"]]
