@@ -31,13 +31,15 @@ enum MotionCurve: Equatable {
     }
 }
 
-/// The panel growing out of the dock: from `hidden` to `shown`, anchored at the bottom centre.
+/// The panel (and every card attached to the pill) growing out of the pill: from `hidden` to `shown`,
+/// anchored at the edge that faces the pill.
 struct PanelMotion: Equatable {
     struct Pose: Equatable {
         var scale: CGFloat
         var offsetY: CGFloat
         var opacity: Double
         var blur: CGFloat
+        var offsetX: CGFloat = 0
     }
 
     var curve: MotionCurve
@@ -45,7 +47,29 @@ struct PanelMotion: Equatable {
     var hidden: Pose
 
     static let shown = Pose(scale: 1, offsetY: 0, opacity: 1, blur: 0)
-    static let anchor = UnitPoint.bottom
+
+    /// The edge facing the pill: a card above the pill grows from its bottom edge.
+    static func anchor(for side: AttachSide) -> UnitPoint {
+        switch side {
+        case .above: return .bottom
+        case .below: return .top
+        case .left: return .trailing
+        case .right: return .leading
+        }
+    }
+
+    /// `hidden` (drawn for a card above the pill) turned toward the pill on `side` (SwiftUI's y grows down).
+    func hidden(toward side: AttachSide) -> Pose {
+        var p = hidden
+        let d = hidden.offsetY
+        switch side {
+        case .above: (p.offsetX, p.offsetY) = (0, d)
+        case .below: (p.offsetX, p.offsetY) = (0, -d)
+        case .left: (p.offsetX, p.offsetY) = (d, 0)
+        case .right: (p.offsetX, p.offsetY) = (-d, 0)
+        }
+        return p
+    }
     private static let away = Pose(scale: 0.92, offsetY: 14, opacity: 0, blur: 4)
     private static let faded = Pose(scale: 1, offsetY: 0, opacity: 0, blur: 0)
 
@@ -61,7 +85,8 @@ struct PanelMotion: Equatable {
     var duration: Double { curve.duration }
 }
 
-/// Bar state changes: a cross-fade, and the width follows with a spring (none under Reduce Motion).
+/// The pill's state changes (the morph): a cross-fade, and the width follows with a spring (under
+/// Reduce Motion it fades and the width changes at once).
 struct BarMotion: Equatable {
     var fade: Double
     var widthSpring: Double?
@@ -71,10 +96,18 @@ struct BarMotion: Equatable {
     }
 
     var fadeAnimation: Animation { .easeInOut(duration: fade) }
-    var widthAnimation: Animation { widthSpring.map { .spring(response: $0) } ?? .easeInOut(duration: fade) }
+    /// nil under Reduce Motion: the width changes at once, only the content fades.
+    var widthAnimation: Animation? { widthSpring.map { .spring(response: $0, dampingFraction: 0.78) } }
 }
 
-/// Dock buttons: the hover fill fades in, a press scales down (not under Reduce Motion).
+/// The pill's own moves: the snap after a drop and the cards following it. None under Reduce Motion.
+enum PillMotion {
+    static func snap(reduceMotion: Bool) -> PillSpring? {
+        reduceMotion ? nil : .snap
+    }
+}
+
+/// The pill's buttons: the hover fill fades in, a press scales down (not under Reduce Motion).
 struct DockMotion: Equatable {
     var hoverFade: Double
     var pressScale: CGFloat
@@ -85,10 +118,10 @@ struct DockMotion: Equatable {
 }
 
 extension View {
-    /// Applies a panel pose, scaling from the bottom centre.
-    func pose(_ p: PanelMotion.Pose) -> some View {
-        scaleEffect(p.scale, anchor: PanelMotion.anchor)
-            .offset(y: p.offsetY)
+    /// Applies a panel pose, scaling from the edge that faces the pill.
+    func pose(_ p: PanelMotion.Pose, side: AttachSide = .above) -> some View {
+        scaleEffect(p.scale, anchor: PanelMotion.anchor(for: side))
+            .offset(x: p.offsetX, y: p.offsetY)
             .opacity(p.opacity)
             .blur(radius: p.blur)
     }

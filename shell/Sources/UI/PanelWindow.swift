@@ -4,55 +4,16 @@ import SwiftUI
 
 // The panel's window: a non-activating panel that can become key, so the input row takes typing
 // without activating Wingsuit or taking the menu bar from the user's app (apple-shell-apis.md §5.1).
-
-/// Where the panel opens: above a bar at the bottom, below a bar at the top, centred on it, on screen.
-enum PanelPlacement {
-    static let gap: CGFloat = 8
-    static let margin: CGFloat = 8
-
-    /// All rects in AppKit coordinates. `visible` is the bar's screen's `visibleFrame`.
-    static func frame(size: CGSize, barFrame: CGRect, visible: CGRect) -> CGRect {
-        let x = min(max(barFrame.midX - size.width / 2, visible.minX + margin), visible.maxX - margin - size.width)
-        let barIsLow = barFrame.midY < visible.midY
-        var y = barIsLow ? barFrame.maxY + gap : barFrame.minY - gap - size.height
-        y = min(max(y, visible.minY + margin), visible.maxY - margin - size.height)
-        return CGRect(x: x, y: y, width: size.width, height: size.height)
-    }
-
-    /// Above the dock, centred on it: the visible panel (the window less `margin` of shadow room on
-    /// each side) sits `gap` above the dock, and stays inside `visible`.
-    static func aboveDock(windowSize: CGSize, margin: CGFloat, dock: CGRect, visible: CGRect) -> CGRect {
-        // The visible panel keeps `self.margin` from the visible frame's edges; its window may overhang.
-        let lowX = visible.minX + self.margin - margin
-        let highX = visible.maxX - self.margin + margin - windowSize.width
-        let x = min(max(dock.midX - windowSize.width / 2, lowX), highX)
-        let y = min(dock.maxY + gap - margin, visible.maxY - self.margin + margin - windowSize.height)
-        return CGRect(x: x, y: y, width: windowSize.width, height: windowSize.height)
-    }
-
-    /// Above the dock when it is shown, else beside the bar as before.
-    static func anchored(windowSize: CGSize, margin: CGFloat, dock: CGRect?, bar: CGRect, visible: CGRect) -> CGRect {
-        if let dock { return aboveDock(windowSize: windowSize, margin: margin, dock: dock, visible: visible) }
-        return frame(size: windowSize, barFrame: bar, visible: visible)
-    }
-
-    /// The open panel resized to `size`: the edge nearest the bar stays put (the bottom edge when the
-    /// panel sits in the lower half), then the frame is kept inside `visible`.
-    static func grown(_ frame: CGRect, to size: CGSize, visible: CGRect) -> CGRect {
-        var f = frame
-        if f.minY > visible.midY { f.origin.y = f.maxY - size.height }  // below a top bar: keep the top
-        f.size = size
-        f.size.height = min(f.height, visible.height - 2 * margin)
-        f.origin.y = min(max(f.minY, visible.minY + margin), visible.maxY - margin - f.height)
-        return f
-    }
-}
+// It opens from the pill, on the side with room (PillAttach), grows out of the edge facing the pill
+// and follows the pill while it is dragged.
 
 final class PanelModel: ObservableObject {
     @Published var panel: PanelState?
     @Published var countdowns: [String: Countdown] = [:]
     /// Where the open/close motion is.
     @Published var pose = PanelMotion.shown
+    /// The side of the pill it opened on: it grows out of the edge facing the pill.
+    @Published var side: AttachSide = .above
 }
 
 private struct PanelRoot: View {
@@ -63,14 +24,19 @@ private struct PanelRoot: View {
 
     var body: some View {
         PanelView(panel: model.panel, countdowns: model.countdowns, send: send, jump: jump, openSettings: openSettings)
-            .pose(model.pose)
+            .pose(model.pose, side: model.side)
             .padding(PanelMetrics.windowMargin)  // room for the shadow inside the window
             .fixedSize()
     }
 }
 
-final class PanelWindow: NSPanel {
+final class PanelWindow: NSPanel, PillAttached {
     let model = PanelModel()
+    /// The app stacks the attached cards again: the panel opened, closed or changed size.
+    var onLayout: () -> Void = {}
+    private lazy var mover = WindowSpring(window: self)
+    /// Opening: it takes its place in the stack before it orders front.
+    private var opening = false
     var send: (ShellMsg) -> Void
     /// Jump to window found no such window (it was closed): the app says so on the bar.
     var onWindowGone: () -> Void = {}
@@ -113,24 +79,47 @@ final class PanelWindow: NSPanel {
 
     var isOpen: Bool { isVisible && !closing }
 
-    /// Opens above the dock (or beside the bar when the dock is hidden), or closes when open.
-    func toggle(dock: CGRect?, barFrame: CGRect, screen: NSScreen?) {
-        if isOpen { hide() } else { show(dock: dock, barFrame: barFrame, screen: screen) }
+    /// Opens from the pill, or closes when open.
+    func toggle() {
+        if isOpen { hide() } else { show() }
     }
 
-    func show(dock: CGRect?, barFrame: CGRect, screen: NSScreen?) {
-        let visible = (screen ?? NSScreen.main)?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+    func show() {
         generation += 1
         closing = false
+        opening = true
+        onLayout()  // the app places it beside the pill (`attach`)
+        opening = false
         let motion = PanelMotion.open(reduceMotion: SystemMotion.reduce)
-        model.pose = motion.hidden
-        setFrame(PanelPlacement.anchored(windowSize: host.fittingSize, margin: PanelMetrics.windowMargin,
-                                         dock: dock, bar: barFrame, visible: visible), display: true)
+        model.pose = motion.hidden(toward: model.side)
         makeKeyAndOrderFront(nil)  // a non-activating panel: the user's app stays frontmost
         DispatchQueue.main.async { [weak self] in
             withAnimation(motion.curve.animation) { self?.model.pose = PanelMotion.shown }
         }
         send(PanelActions.opened(tNs: nowNs()))
+    }
+
+    // MARK: PillAttached
+
+    var isAttached: Bool { opening || isVisible }
+
+    var cardSize: CGSize {
+        let s = host.fittingSize
+        let m = PanelMetrics.windowMargin
+        return CGSize(width: s.width - 2 * m, height: s.height - 2 * m)
+    }
+
+    func attach(card: CGRect, side: AttachSide, animated: Bool) {
+        if model.side != side { model.side = side }
+        let m = PanelMetrics.windowMargin
+        let f = card.insetBy(dx: -m, dy: -m)
+        if f == (mover.target ?? frame) { return }
+        if isVisible, animated || mover.isMoving, f.size == frame.size {
+            mover.move(to: f, spring: PillMotion.snap(reduceMotion: SystemMotion.reduce))
+        } else {
+            mover.stop()
+            setFrame(f, display: true)
+        }
     }
 
     /// Closes with the reverse motion, then orders out.
@@ -140,12 +129,13 @@ final class PanelWindow: NSPanel {
         generation += 1
         let mine = generation
         let motion = PanelMotion.close(reduceMotion: SystemMotion.reduce)
-        withAnimation(motion.curve.animation) { model.pose = motion.hidden }
+        withAnimation(motion.curve.animation) { model.pose = motion.hidden(toward: model.side) }
         DispatchQueue.main.asyncAfter(deadline: .now() + motion.duration) { [weak self] in
             guard let self, generation == mine else { return }
             closing = false
             orderOut(nil)
             model.pose = PanelMotion.shown
+            onLayout()  // the cards it held apart close up
         }
     }
 
@@ -154,9 +144,7 @@ final class PanelWindow: NSPanel {
         guard model.panel != panel else { return }
         model.panel = panel
         if isVisible {
-            // Grow or shrink with the content, keeping the edge nearest the bar in place, on screen.
-            let visible = (screen ?? NSScreen.main)?.visibleFrame ?? frame
-            setFrame(PanelPlacement.grown(frame, to: host.fittingSize, visible: visible), display: true)
+            onLayout()  // grow or shrink with the content, still beside the pill, on screen
         }
     }
 }

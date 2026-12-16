@@ -88,11 +88,14 @@ enum OverlayLayout {
         return CGRect(x: x, y: y, width: size.width, height: size.height)
     }
 
-    /// Where a card with no anchor goes: bottom centre, above where the bar sits. Kept on screen.
-    static func unanchoredFrame(size: CGSize, screen: CGRect) -> CGRect {
-        CGRect(x: screen.midX - size.width / 2,
-               y: max(screen.minY + screenMargin, screen.maxY - 96 - Theme.barHeight - size.height),
-               width: size.width, height: size.height)
+    /// Where a card with no anchor goes: it opens from the pill (`pill`, in the same top-left space as
+    /// `screen`) on the side with room, and follows it. Without a pill (it is hidden while Setup is
+    /// open), bottom centre. Kept on screen.
+    static func unanchoredFrame(size: CGSize, screen: CGRect, pill: CGRect? = nil) -> CGRect {
+        if let pill { return PillAttach.placeTopLeft(size: size, pill: pill, bounds: screen) }
+        return CGRect(x: screen.midX - size.width / 2,
+                      y: max(screen.minY + screenMargin, screen.maxY - 96 - Theme.barHeight - size.height),
+                      width: size.width, height: size.height)
     }
 
     /// A card's panel is the card itself, so only the card takes clicks: the soft shadow around it is
@@ -102,18 +105,19 @@ enum OverlayLayout {
     }
 
     /// Every clickable piece of the live marks, keyed `<mark id>.badge.<n>`, `<id>.confirm` or `<id>.stuck`,
-    /// with its card frame in global top-left coordinates.
-    static func interactivePieces(_ marks: [UInt64: LiveMark],
-                                  screens: [any ScreenLike]) -> [String: (frame: CGRect, piece: InteractivePiece)] {
+    /// with its card frame in global top-left coordinates. Cards with no target open from `pill` (the
+    /// pill and the cards already attached to it, global top-left) on its screen.
+    static func interactivePieces(_ marks: [UInt64: LiveMark], screens: [any ScreenLike],
+                                  pill: CGRect? = nil) -> [String: (frame: CGRect, piece: InteractivePiece)] {
         var out: [String: (frame: CGRect, piece: InteractivePiece)] = [:]
         for (id, live) in marks {
             switch live.mark {
             case let .badges(agent, badges, question, hint, anchor, options) where !options.isEmpty:
-                // Choices with no place on screen: one clickable line each, in a card by the bar.
-                let screen = screenFrameTL(containing: anchor.w > 0 && anchor.h > 0 ? anchor.cgRect : nil,
-                                           screens: screens)
+                // Choices with no place on screen: one clickable line each, in a card by the pill.
+                let anchored = anchor.w > 0 && anchor.h > 0
+                let screen = screenFrameTL(containing: anchored ? anchor.cgRect : pill, screens: screens)
                 let card = OptionsCard.frame(anchor: anchor.cgRect, question: question, hint: hint, options: options,
-                                             screen: screen)
+                                             screen: screen, pill: pill)
                 for (i, (badge, label)) in zip(badges, options).enumerated() {
                     out["\(id).option.\(badge.n)"] = (OptionsCard.rowFrame(i, card: card),
                                                        .option(n: badge.n, label: label, agent: agent, markId: id))
@@ -130,8 +134,9 @@ enum OverlayLayout {
                 out["\(id).confirm"] = (frame, .confirm(agent: agent, title: title, subtitle: subtitle,
                                                         countdown: Countdown(totalMs: countdownMs, startNs: live.shownAtNs)))
             case let .stuck(agent, anchor, title, subtitle):
-                let screen = screenFrameTL(containing: anchor?.cgRect, screens: screens)
-                let frame = StuckCard.frame(anchor: anchor?.cgRect, title: title, subtitle: subtitle, screen: screen)
+                let screen = screenFrameTL(containing: anchor?.cgRect ?? pill, screens: screens)
+                let frame = StuckCard.frame(anchor: anchor?.cgRect, title: title, subtitle: subtitle, screen: screen,
+                                            pill: pill)
                 out["\(id).stuck"] = (frame, .stuck(agent: agent, title: title, subtitle: subtitle))
             case .ghostCursor, .circle, .arrowNote, .highlight, .steps, .note:
                 break
@@ -140,8 +145,9 @@ enum OverlayLayout {
         return out
     }
 
-    static func interactiveFrames(_ marks: [UInt64: LiveMark], screens: [any ScreenLike]) -> [String: CGRect] {
-        interactivePieces(marks, screens: screens).mapValues(\.frame)
+    static func interactiveFrames(_ marks: [UInt64: LiveMark], screens: [any ScreenLike],
+                                  pill: CGRect? = nil) -> [String: CGRect] {
+        interactivePieces(marks, screens: screens, pill: pill).mapValues(\.frame)
     }
 }
 
@@ -273,16 +279,34 @@ final class OverlayModel: ObservableObject {
     @Published var glides: [UInt64: Glide] = [:]
     /// Bumped when glides settle: a changed input makes SwiftUI re-run the cursor bodies.
     @Published var settleTick = 0
+    /// Where cards with no target open from: the pill and its attached cards, global top-left.
+    @Published var pill: CGRect?
 }
 
 /// Everything one mark needs to place itself inside one screen.
 struct MarkSpace {
     var screenFrame: CGRect  // AppKit global
     var primaryHeight: CGFloat
+    /// The pill (and its attached cards) in this screen's top-left space; nil while it is hidden.
+    var pill: CGRect? = nil
     var size: CGSize { screenFrame.size }
     var bounds: CGRect { CGRect(origin: .zero, size: screenFrame.size) }
 
     func local(_ r: Rect) -> CGRect { localRect(r, screenFrame: screenFrame, primaryHeight: primaryHeight) }
+
+    /// `space` with the pill given in global top-left coordinates.
+    func with(pill global: CGRect?) -> MarkSpace {
+        var s = self
+        s.pill = global.map { local(Rect(x: $0.minX, y: $0.minY, w: $0.width, h: $0.height)) }
+        return s
+    }
+
+    /// Whether this screen draws cards with no target: the one holding the pill (every screen when
+    /// there is no pill, as before).
+    var drawsUnanchored: Bool {
+        guard let pill else { return true }
+        return bounds.contains(CGPoint(x: pill.midX, y: pill.midY))
+    }
     func local(x: Double, y: Double) -> CGPoint {
         local(Rect(x: x, y: y, w: 0, h: 0)).origin
     }
@@ -298,7 +322,8 @@ struct OverlayRootView: View {
             Color.clear
             ForEach(model.marks.keys.sorted(), id: \.self) { id in
                 if let live = model.marks[id] {
-                    MarkView(mark: live.mark, glide: model.glides[id], space: space, interactiveInPanels: true,
+                    MarkView(mark: live.mark, glide: model.glides[id], space: space.with(pill: model.pill),
+                             interactiveInPanels: true,
                              settleTick: model.settleTick, shownAtNs: live.shownAtNs)
                         .transition(OverlayMotion.transition(for: live.mark))
                 }
@@ -336,6 +361,9 @@ struct MarkView: View {
             HighlightMark(target: space.local(rect), caption: caption, screen: space.bounds)
         case let .steps(steps):
             StepsMark(steps: steps, space: space)
+        case let .badges(_, _, _, _, anchor, options) where !options.isEmpty && !(anchor.w > 0 && anchor.h > 0)
+            && !space.drawsUnanchored:
+            EmptyView()  // the options card opens from the pill, on its screen
         case let .badges(_, badges, question, hint, anchor, options) where !options.isEmpty:
             OptionsMark(badges: badges, options: options, question: question, hint: hint,
                         anchor: anchor.w > 0 && anchor.h > 0 ? space.local(anchor) : .zero, space: space,
@@ -354,9 +382,11 @@ struct MarkView: View {
                             onStop: actions.stop)
                     .placed(in: frame)
             }
+        case .stuck(_, nil, _, _) where !space.drawsUnanchored:
+            EmptyView()  // the stuck card opens from the pill, on its screen
         case let .stuck(agent, anchor, title, subtitle):
             let frame = StuckCard.frame(anchor: anchor.map(space.local), title: title, subtitle: subtitle,
-                                        screen: space.bounds)
+                                        screen: space.bounds, pill: space.pill)
             if interactiveInPanels {
                 CardShadow(cornerRadius: StuckCard.cornerRadius).placed(in: frame)  // the panel draws the card
             } else {
@@ -463,6 +493,16 @@ final class OverlayController {
         lastState.settings["bar.cursor_speed_ms"]?.doubleValue ?? 180
     }
 
+    /// The pill and the cards attached to it (AppKit coordinates), or nil while it is hidden: cards with
+    /// no target open from it and follow it.
+    func setPill(_ appKit: CGRect?) {
+        let screens = NSScreen.screens
+        let tl = appKit.map { CGRect(x: $0.minX, y: primaryHeight(screens) - $0.maxY, width: $0.width, height: $0.height) }
+        guard tl != model.pill else { return }
+        model.pill = tl
+        if !lastState.marks.isEmpty { syncPanels(lastState) }
+    }
+
     func update(_ state: UIState, nowNs: UInt64 = nowNs()) {
         lastState = state
         var glides = model.glides.filter { state.marks[$0.key] != nil }
@@ -500,7 +540,7 @@ final class OverlayController {
     /// One panel per clickable piece: each badge, each confirm toast, each stuck card.
     private func syncPanels(_ state: UIState) {
         let screens = NSScreen.screens
-        let pieces = OverlayLayout.interactivePieces(state.marks, screens: screens)
+        let pieces = OverlayLayout.interactivePieces(state.marks, screens: screens, pill: model.pill)
         for (key, panel) in panels where pieces[key] == nil {
             panel.orderOut(nil)
             panels[key] = nil

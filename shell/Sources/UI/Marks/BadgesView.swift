@@ -86,9 +86,12 @@ enum OptionsCard {
     }
 
     /// Beside a real anchor; with an empty one, bottom centre above the bar.
-    static func frame(anchor: CGRect, question: String, hint: String, options: [String], screen: CGRect) -> CGRect {
+    static func frame(anchor: CGRect, question: String, hint: String, options: [String], screen: CGRect,
+                      pill: CGRect? = nil) -> CGRect {
         let size = size(question: question, hint: hint, options: options)
-        guard anchor.width > 0, anchor.height > 0 else { return OverlayLayout.unanchoredFrame(size: size, screen: screen) }
+        guard anchor.width > 0, anchor.height > 0 else {
+            return OverlayLayout.unanchoredFrame(size: size, screen: screen, pill: pill)  // from the pill
+        }
         return OverlayLayout.sideCardFrame(target: anchor, size: size, screen: screen)
     }
 
@@ -126,7 +129,7 @@ struct OptionsMark: View {
     var options: [String]
     var question: String
     var hint: String
-    /// The region the choices are in, in this screen's top-left space; `.zero` puts the card by the bar.
+    /// The region the choices are in, in this screen's top-left space; `.zero` puts the card by the pill.
     var anchor: CGRect
     var space: MarkSpace
     /// False on the click-through layer: the lines are drawn by their clickable panels.
@@ -135,7 +138,7 @@ struct OptionsMark: View {
 
     var body: some View {
         let card = OptionsCard.frame(anchor: anchor, question: question, hint: hint, options: options,
-                                     screen: space.bounds)
+                                     screen: space.bounds, pill: space.pill)
         ZStack(alignment: .topLeading) {
             VStack(alignment: .leading, spacing: 0) {
                 Text(question).font(Theme.fontStrong).foregroundStyle(Theme.text).lineLimit(1)

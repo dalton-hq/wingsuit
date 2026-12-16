@@ -266,7 +266,7 @@ func overlayGeometryTests() {
             for kind in [BarKind.confirm, .paused] {
                 guard let state = SnapshotSamples.bars.first(where: { $0.state.kind == kind })?.state else { continue }
                 // Offered 600 pt, as a row in the snapshot sheet is, the bar still takes only what it needs.
-                let renderer = ImageRenderer(content: BarView(state: state).environment(\.motion, false))
+                let renderer = ImageRenderer(content: BarContent(state: state).environment(\.motion, false))
                 renderer.proposedSize = ProposedViewSize(width: 600, height: nil)
                 let width = renderer.cgImage.map { CGFloat($0.width) } ?? 0
                 let text = TextMetrics.width(state.text)

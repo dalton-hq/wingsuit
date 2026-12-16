@@ -15,21 +15,21 @@ struct SnapshotSample {
 /// The PDF's example copy for each state (page 2), using the same shapes the core's bar builders send.
 enum SnapshotSamples {
     static let bars: [SnapshotSample] = [
-        SnapshotSample(name: "bar-idle", state: BarState(kind: .idle, text: "")),
-        SnapshotSample(name: "bar-listening", state: BarState(kind: .listening, text: "open the Q4 sheet and")),
-        SnapshotSample(name: "bar-thinking", state: BarState(kind: .thinking, text: "Finding Q4 totals")),
-        SnapshotSample(name: "bar-acting", state: BarState(
+        SnapshotSample(name: "pill-idle", state: BarState(kind: .idle, text: "")),
+        SnapshotSample(name: "pill-listening", state: BarState(kind: .listening, text: "open the Q4 sheet and")),
+        SnapshotSample(name: "pill-thinking", state: BarState(kind: .thinking, text: "Finding Q4 totals")),
+        SnapshotSample(name: "pill-acting", state: BarState(
             kind: .acting, text: "Opening Q4 totals", detail: "1 / 3",
             agents: [AgentDot(agent: "A", state: .working)], button: .stop)),
-        SnapshotSample(name: "bar-agents", state: BarState(
+        SnapshotSample(name: "pill-agents", state: BarState(
             kind: .agents, text: "Replying, updating Q4",
             agents: [AgentDot(agent: "A", state: .working), AgentDot(agent: "B", state: .working)], button: .stop)),
-        SnapshotSample(name: "bar-waiting", state: BarState(
+        SnapshotSample(name: "pill-waiting", state: BarState(
             kind: .waiting, text: "Which column?", detail: "1 or 2", agents: [AgentDot(agent: "B", state: .waiting)])),
-        SnapshotSample(name: "bar-confirm", state: BarState(
+        SnapshotSample(name: "pill-confirm", state: BarState(
             kind: .confirm, text: "Sending to Dana in 3 s", agents: [AgentDot(agent: "A", state: .confirm)],
             button: .stop, countdownMs: 3000)),
-        SnapshotSample(name: "bar-paused", state: BarState(
+        SnapshotSample(name: "pill-paused", state: BarState(
             kind: .paused, text: "Agent A paused in Mail", agents: [AgentDot(agent: "A", state: .paused)],
             button: .resume)),
     ]
@@ -43,7 +43,7 @@ enum Snapshot {
     /// Pieces from later tasks register here (overlay marks, panel, settings).
     /// Each returns (file name, view) pairs.
     static var extraSections: [() -> [(String, AnyView)]] = [
-        OverlaySamples.views, PanelSamples.views, DockSamples.views, SettingsSamples.views, SetupSamples.views,
+        OverlaySamples.views, PanelSamples.views, PillSamples.views, SettingsSamples.views, SetupSamples.views,
     ]
 
     /// Every view, once per appearance: `<name>-dark.png` over a dark wallpaper stand-in and
@@ -53,9 +53,9 @@ enum Snapshot {
     @MainActor
     private static var sections: [(String, AnyView)] {
         var all: [(String, AnyView)] = SnapshotSamples.bars.map { sample in
-            (sample.name, AnyView(BarView(state: sample.state).padding(28).background(SnapshotCanvas())))
+            (sample.name, AnyView(PillView(state: sample.state).padding(28).background(SnapshotCanvas())))
         }
-        all.append(("bars", AnyView(barSheet)))
+        all.append(("pills", AnyView(barSheet)))
         for section in extraSections { all += section() }
         return all
     }
@@ -81,13 +81,13 @@ enum Snapshot {
         return written
     }
 
-    /// All eight states stacked, like PDF page 2.
+    /// The pill in all eight states, stacked like PDF page 2.
     @MainActor
     private static var barSheet: some View {
         VStack(alignment: .leading, spacing: 14) {
             ForEach(SnapshotSamples.bars, id: \.name) { sample in
                 HStack {
-                    BarView(state: sample.state)
+                    PillView(state: sample.state)
                     Spacer(minLength: 0)
                 }
                 .frame(width: 480, height: 44)

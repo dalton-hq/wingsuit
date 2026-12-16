@@ -1,8 +1,7 @@
 import SwiftUI
 
-// The bar: a 32 pt glass pill, one quiet color and one motion per state (PDF page 2's states, in the
-// glass doc's colors and sizes).
-//   idle       a glass dot with the mark, still
+// The bar's states, drawn inside the pill (Pill.swift): one quiet color and one motion per state (PDF
+// page 2's states, in the glass doc's colors and sizes). Idle is the pill's three buttons, not drawn here.
 //   listening  a quiet mark, a breathing waveform, the last few words, a caret
 //   thinking   a spinning ring, secondary text
 //   acting     the accent mark, the step, "1 / 3", Stop
@@ -59,41 +58,23 @@ extension EnvironmentValues {
     }
 }
 
-struct BarView: View {
+/// One non-idle state's content: its icon, its words and its trailing button, padded for the pill.
+/// It has no glass of its own; the pill draws the glass and morphs its width to this content's.
+struct BarContent: View {
     var state: BarState
     /// The confirm ring's countdown (`barCountdown`); nil draws it still.
     var countdown: Countdown? = nil
-    var onTap: () -> Void = {}
     var onButton: (BarButton) -> Void = { _ in }
-    @Environment(\.motion) private var motion
+
+    /// Around a trailing button: centred in the pill's height.
+    static let buttonInset: CGFloat = (DockLayout.height - 26) / 2
 
     var body: some View {
-        let change = BarMotion.change(reduceMotion: SystemMotion.reduce)
-        Group {
-            if state.kind == .idle {
-                GlideMark(style: .mono(Theme.secondary))
-                    .frame(width: 13, height: 13)
-                    .frame(width: 28, height: 28)
-                    .glass(Circle())
-                    .transition(.opacity)
-            } else {
-                content
-                    .id(state.kind)
-                    .transition(.opacity)
-                    .padding(.leading, Theme.barPadding)
-                    .padding(.trailing, hasTrailingButton ? 3 : Theme.barPadding)
-                    .frame(height: Theme.barHeight)
-                    .glass(RoundedRectangle(cornerRadius: Theme.cornerRadius), border: border)
-            }
-        }
-        .frame(height: Theme.barHeight)
-        .animation(motion ? change.fadeAnimation : nil, value: state.kind)
-        .animation(motion ? change.widthAnimation : nil, value: state)
-        .contentShape(Capsule())
-        .onTapGesture { onTap() }
-        // .contain, not .combine: Stop and Resume stay their own VoiceOver elements.
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Wingsuit")
+        content
+            .padding(.leading, Theme.barPadding)
+            .padding(.trailing, hasTrailingButton ? BarContent.buttonInset : Theme.barPadding)
+            .frame(height: DockLayout.height)
+            .fixedSize()
     }
 
     private var hasTrailingButton: Bool {
@@ -101,8 +82,8 @@ struct BarView: View {
     }
 
     /// A tinted border for acting and confirm; nil keeps the glass's own.
-    private var border: Color? {
-        switch state.kind {
+    static func border(for kind: BarKind) -> Color? {
+        switch kind {
         case .acting, .agents: return Theme.accentLine
         case .confirm: return Theme.amberLine
         default: return nil
