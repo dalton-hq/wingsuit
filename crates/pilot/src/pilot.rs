@@ -3153,6 +3153,30 @@ impl Turn {
         context_app: &mut Option<OpenedApp>,
         skill: Option<&SkillStep>,
     ) -> (StepOutcome, Option<Learned>) {
+        // A step in an app that is not running opens it first, the way "open X" does: in the
+        // background, never activating it. The step then waits for that app's window, as
+        // "open X, then …" does, and never runs in another app's window.
+        if pinned.is_none()
+            && let Some(app) = not_open(&self.shared, windows, spec, context_app.as_ref()).await
+        {
+            let open = TaskSpec {
+                text: format!("open {app}"),
+                dictation: None,
+                app_hint: Some(app),
+                secret: plan::Secret::None,
+            };
+            let (out, _) =
+                Box::pin(self.task(&open, i, n, windows, quick, None, context_app, None)).await;
+            if !matches!(
+                out,
+                StepOutcome::Done {
+                    action: ActionKind::Open,
+                    ..
+                }
+            ) {
+                return (out, None);
+            }
+        }
         let line = self
             .shared
             .push_line(self.name(), &spec.text, StepStatus::Active);
@@ -3167,10 +3191,7 @@ impl Turn {
                 .find(|w| w.win == p.win && w.on_screen)
                 .cloned()
                 .map_or(Where::Nowhere, Where::Win),
-            None => match not_open(&self.shared, windows, spec, context_app.as_ref()).await {
-                Some(app) => Where::NotOpen(app),
-                None => target_window(windows, spec, quick, context_app.as_ref(), &self.cfg),
-            },
+            None => target_window(windows, spec, quick, context_app.as_ref(), &self.cfg),
         };
         let found = match place {
             Where::Win(win) => Ok(win),

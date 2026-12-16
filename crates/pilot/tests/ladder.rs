@@ -575,3 +575,109 @@ async fn a_slow_vision_call_gives_way_at_its_deadline_and_the_bar_says_so() {
     let vision = marks_named(&s.sink, names::DECIDE_VISION);
     assert_eq!(vision[0].attrs["outcome"], "timeout");
 }
+
+// ---------------------------------------------------------------- fix 5: a step in a closed app opens it
+
+const NUMBERS: WindowRef = WindowRef {
+    pid: 9,
+    window_id: 90,
+};
+
+/// Numbers' first window, as it comes up after a cold launch.
+fn numbers() -> WindowSnapshot {
+    WindowSnapshot {
+        info: info(
+            NUMBERS,
+            "Numbers",
+            "com.apple.iWork.Numbers",
+            "Untitled",
+            false,
+        ),
+        elements: vec![
+            // Buttons here: menu-bar items are the menu rule's business, not this one's.
+            el(30, "AXButton", "File", r(40.0, 0.0)),
+            el(31, "AXButton", "Edit", r(90.0, 0.0)),
+            el(32, "AXButton", "Table", r(200.0, 60.0)),
+        ],
+        t_ns: 1,
+    }
+}
+
+fn opened(d: &FakeDriver) -> Vec<String> {
+    d.calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            wingsuit_hands::fake::DriverCall::OpenApp { app, .. } => Some(app),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_step_in_an_app_that_is_not_running_opens_it_first() {
+    // Mail is in front; Numbers is installed but not running. Its window comes 2 s after launch.
+    let fake = mail_driver();
+    fake.set_apps(vec!["Mail".into(), "Numbers".into()]);
+    fake.on_open(
+        "Numbers",
+        wingsuit_hands::fake::OnOpen::Later {
+            snapshot: numbers(),
+            after: Duration::from_secs(2),
+        },
+    );
+    let p = pilot_harness(
+        fake,
+        false,
+        picker(&[rule("file", "File", "click")]),
+        PilotConfig::default(),
+        None,
+    );
+    type_in(&p, "click File in Numbers").await;
+    idle(&p).await;
+    assert_eq!(
+        opened(&p.fake),
+        vec!["Numbers".to_string()],
+        "in the background"
+    );
+    assert_eq!(
+        clicks(&p.fake),
+        vec![token_in(&numbers(), "File")],
+        "in Numbers' window, never Mail's"
+    );
+    let st = status(&p);
+    let outs: Vec<&StepOutcome> = st.outcomes.iter().map(|(_, o)| o).collect();
+    assert!(
+        matches!(outs.last(), Some(StepOutcome::Done { label, .. }) if label == "File"),
+        "{outs:?}"
+    );
+    let not_open = copy::not_open("Numbers");
+    assert!(
+        !p.ui.rec.bars().iter().any(|b| b.text == not_open),
+        "no \"say open Numbers first\""
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_closed_app_that_never_opens_ends_the_step_plainly() {
+    let fake = mail_driver();
+    fake.set_apps(vec!["Mail".into(), "Numbers".into()]);
+    fake.fail_on(
+        "open_app",
+        wingsuit_hands::DriverError::NotFound("Numbers didn't start".into()),
+    );
+    let p = pilot_harness(
+        fake,
+        false,
+        picker(&[rule("file", "File", "click")]),
+        PilotConfig::default(),
+        None,
+    );
+    type_in(&p, "click File in Numbers").await;
+    idle(&p).await;
+    assert!(clicks(&p.fake).is_empty(), "never in another app's window");
+    let st = status(&p);
+    assert_eq!(
+        st.outcomes.last().unwrap().1,
+        StepOutcome::Failed(copy::didnt_open("Numbers"))
+    );
+}

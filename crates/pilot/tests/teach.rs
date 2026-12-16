@@ -704,27 +704,29 @@ fn numbers_not_running() -> P {
 }
 
 /// Out of scope 1 of the 37-38 re-review: a command about an app that is not running never
-/// acts on another app's window (not the focused one, not a quick window). It ends Failed and
-/// says how to open it.
+/// acts on another app's window (not the focused one, not a quick window). Final review I7: it
+/// opens the app first, in the background as "open X" does, and works in its window.
 #[tokio::test(start_paused = true)]
-async fn a_command_about_an_app_not_running_says_it_is_not_open() {
+async fn a_command_about_an_app_not_running_opens_it_first() {
     let p = numbers_not_running();
     type_in(&p, "click export in Numbers").await;
     idle(&p).await;
-    assert!(actions(&p.fake).is_empty(), "{:?}", actions(&p.fake));
+    assert_eq!(opens(&p.fake), vec!["Numbers".to_string()]);
+    let in_mail: Vec<DriverCall> = actions(&p.fake)
+        .into_iter()
+        .filter(|c| !matches!(c, DriverCall::OpenApp { .. }))
+        .collect();
+    assert!(in_mail.is_empty(), "{in_mail:?}");
     assert_eq!(snapshots_of(&p.fake, MAIL), 0, "Mail was never looked at");
-    let text = copy::not_open("Numbers");
-    assert_eq!(text, "Numbers isn't open. Say \"open Numbers\" first.");
     let out = status(&p).outcomes;
-    assert_eq!(
-        out,
-        vec![(
-            "click export in Numbers".to_string(),
-            StepOutcome::Failed(text.clone())
-        )]
+    assert_eq!(out[0].0, "open Numbers", "{out:?}");
+    assert!(
+        matches!(&out[0].1, StepOutcome::Done { label, .. } if label == "Numbers"),
+        "{out:?}"
     );
-    let last = p.ui.rec.bars().last().cloned().unwrap();
-    assert_eq!(last.text, text);
+    assert_eq!(out[1].0, "click export in Numbers", "{out:?}");
+    let not_open = copy::not_open("Numbers");
+    assert!(!p.ui.rec.bars().iter().any(|b| b.text == not_open));
 }
 
 /// The same for a lesson: nothing is planned or drawn over Mail, and "just do it" acts
@@ -746,23 +748,26 @@ async fn a_lesson_about_an_app_not_running_says_it_is_not_open() {
 
 /// T37-38 fix-2 re-review Important: a command that starts with "open" but opens something
 /// inside the app ("open the File menu in Numbers") is no "open Numbers": with Numbers not
-/// running it never acts in Mail.
+/// running it never acts in Mail. Final review I7: Numbers is opened in the background first,
+/// and the step works in its window.
 #[tokio::test(start_paused = true)]
-async fn opening_a_menu_in_an_app_not_running_says_it_is_not_open() {
+async fn opening_a_menu_in_an_app_not_running_opens_the_app_first() {
     let p = numbers_not_running();
     type_in(&p, "open the File menu in Numbers").await;
     idle(&p).await;
-    assert!(actions(&p.fake).is_empty(), "{:?}", actions(&p.fake));
-    assert_eq!(snapshots_of(&p.fake, MAIL), 0, "Mail was never looked at");
+    let opened = opens(&p.fake);
     assert!(
-        !p.fake
-            .calls()
-            .iter()
-            .any(|c| matches!(c, DriverCall::OpenApp { .. })),
-        "a menu is not the app"
+        !opened.is_empty() && opened.iter().all(|a| a == "Numbers"),
+        "{opened:?}"
     );
-    let last = p.ui.rec.bars().last().cloned().unwrap();
-    assert_eq!(last.text, copy::not_open("Numbers"));
+    let in_mail: Vec<DriverCall> = actions(&p.fake)
+        .into_iter()
+        .filter(|c| !matches!(c, DriverCall::OpenApp { .. }))
+        .collect();
+    assert!(in_mail.is_empty(), "{in_mail:?}");
+    assert_eq!(snapshots_of(&p.fake, MAIL), 0, "Mail was never looked at");
+    let not_open = copy::not_open("Numbers");
+    assert!(!p.ui.rec.bars().iter().any(|b| b.text == not_open));
 }
 
 /// The same with Numbers running but no window of it on screen: never the focused window.
@@ -1030,4 +1035,14 @@ async fn a_new_request_after_just_do_it_queues_behind_the_acting() {
     type_in(&p, "click flag").await;
     idle(&p).await;
     assert_eq!(clicks(&p.fake), vec![token_of("Reply"), token_of("Flag")]);
+}
+
+fn opens(d: &FakeDriver) -> Vec<String> {
+    d.calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::OpenApp { app, .. } => Some(app),
+            _ => None,
+        })
+        .collect()
 }
