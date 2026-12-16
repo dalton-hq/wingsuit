@@ -558,6 +558,26 @@ class SimpleSetTest(unittest.TestCase):
             self.assertTrue(s["src"].endswith("take-1-T1.mov"))
 
 
+class ScreencaptureRecorderTest(unittest.TestCase):
+    def test_records_until_ctrl_c_with_the_region(self):
+        import time as _time
+
+        tmp = Path(tempfile.mkdtemp())
+        rec = shoot.ScreencaptureRecorder(shoot.Clock(), region="0,0,1440,900", binary=str(FIX / "fake-screencapture"))
+        rec.start(tmp / "take-1-x.mov")
+        for _ in range(100):
+            if (tmp / "take-1-x.mov.ready").exists():
+                break
+            _time.sleep(0.1)
+        _time.sleep(1.0)
+        path, _ = rec.stop()
+        self.assertEqual(path, tmp / "take-1-x.mov")
+        got = json.loads(path.read_text())
+        self.assertEqual(got["stopped_by"], "sigint")  # not an instant EOF on stdin
+        self.assertGreater(got["ran_s"], 0.9)  # it kept recording until told to stop
+        self.assertEqual(got["args"][:4], ["-v", "-x", "-k", "-R0,0,1440,900"])
+
+
 class ScreenStudioTest(unittest.TestCase):
     def test_finds_the_display_recording_in_the_newest_project(self):
         import time as _time

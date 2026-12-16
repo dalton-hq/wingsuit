@@ -255,7 +255,7 @@ class FakeClock(Clock):
 def sh(cmd: list[str], env: dict | None = None, timeout: float = 180) -> tuple[int, str]:
     """Runs a command; (exit code, stdout and stderr). A missing command is exit 127."""
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=timeout, stdin=subprocess.DEVNULL)
+        p = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=timeout, stdin=subprocess.PIPE)
     except FileNotFoundError:
         return 127, f"{cmd[0]}: not found"
     except subprocess.TimeoutExpired:
@@ -558,13 +558,13 @@ class ScreencaptureRecorder(Recorder):
     """macOS's own `screencapture -v` of the main display (or a region). It stops on a keypress
     on its stdin. Any permission prompt it raises is the user's to answer."""
 
-    def __init__(self, clock: Clock, region: str | None = None, display: int | None = None):
-        self.clock, self.region, self.display = clock, region, display
+    def __init__(self, clock: Clock, region: str | None = None, display: int | None = None, binary: str = "/usr/sbin/screencapture"):
+        self.clock, self.region, self.display, self.binary = clock, region, display, binary
         self.proc: subprocess.Popen | None = None
         self.path: Path | None = None
 
     def start(self, path: Path) -> None:
-        cmd = ["/usr/sbin/screencapture", "-v", "-x", "-k"]
+        cmd = [self.binary, "-v", "-x", "-k"]
         if self.region:
             cmd.append(f"-R{self.region}")
         if self.display:
