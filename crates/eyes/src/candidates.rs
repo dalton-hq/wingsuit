@@ -141,6 +141,16 @@ fn eligible(el: &Element, hint: Option<ActionKind>) -> bool {
             && el.frame.area() > 0.0)
 }
 
+/// Whether the words touch the label or value of anything in the window the picker could
+/// choose (the window's own buttons aside).
+pub fn any_match(snap: &WindowSnapshot, transcript: &str) -> bool {
+    let said = words(transcript);
+    snap.elements
+        .iter()
+        .filter(|e| eligible(e, None) && !menu::window_button(e))
+        .any(|e| text_score(e, &said) > 0.0)
+}
+
 /// [`build_hiding`] with no secret typed earlier in the run.
 pub fn build(
     snap: &WindowSnapshot,
