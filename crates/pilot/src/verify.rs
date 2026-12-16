@@ -4,11 +4,23 @@
 //! it shows nothing do pixels count, and pixels are taken only of a window this agent leases
 //! (`capture_only_leased`), never of an app on the blackout list. Neither check calls a model.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
 use wingsuit_eyes::diff::diff;
 use wingsuit_eyes::pixels::change_fraction;
+use wingsuit_hands::DriverError;
+use wingsuit_proto::messages::{BarButton, BarState, CoreMsg};
 use wingsuit_proto::screen::{Element, WindowInfo, WindowSnapshot};
 
 use crate::agent::AgentCtx;
+use crate::copy;
+use crate::ui::bar_waiting;
+
+/// The longest a window capture may hold up a step.
+pub const CAPTURE_DEADLINE: Duration = Duration::from_secs(2);
+/// How the driver's codes for an unconfirmed direct capture start.
+const CONSENT_CODE: &str = "direct_capture_consent";
 
 /// More than this fraction of the downscaled window must change to count (pinned).
 pub const PIXEL_MIN: f32 = 0.01;
@@ -90,11 +102,53 @@ pub fn may_capture(ctx: &AgentCtx, win: &WindowInfo) -> bool {
             .is_some_and(|h| h == ctx.name)
 }
 
-/// A PNG of `win`, when [`may_capture`] allows it. No driver call otherwise; a failed capture
-/// is no capture.
+/// What one run knows about screen capture. Once macOS has not confirmed it, the run stops
+/// asking for pixels (every try would fail, or put the alert up again) until a capture works.
+#[derive(Debug, Default)]
+pub struct CaptureGate {
+    blocked: AtomicBool,
+    told: AtomicBool,
+}
+
+impl CaptureGate {
+    pub fn is_blocked(&self) -> bool {
+        self.blocked.load(Ordering::SeqCst)
+    }
+
+    /// A capture worked: ask again from now on.
+    pub fn succeeded(&self) {
+        self.blocked.store(false, Ordering::SeqCst);
+    }
+
+    /// macOS has not confirmed. True the first time in this run, when the user is to be told.
+    fn refused(&self) -> bool {
+        self.blocked.store(true, Ordering::SeqCst);
+        !self.told.swap(true, Ordering::SeqCst)
+    }
+}
+
+/// A PNG of `win`, when [`may_capture`] allows it. No driver call otherwise; a capture that
+/// fails, or has not answered by [`CAPTURE_DEADLINE`], is no capture and the step goes on
+/// without pixels. One macOS has not confirmed is said on the bar, once a run.
 pub async fn capture(ctx: &AgentCtx, win: &WindowInfo) -> Option<Vec<u8>> {
-    if !may_capture(ctx, win) {
+    if !may_capture(ctx, win) || ctx.capture.is_blocked() {
         return None;
     }
-    ctx.driver.capture_png(&ctx.session, win.win).await.ok()
+    let shot = ctx.driver.capture_png(&ctx.session, win.win);
+    match tokio::time::timeout(CAPTURE_DEADLINE, shot).await {
+        Ok(Ok(png)) => {
+            ctx.capture.succeeded();
+            Some(png)
+        }
+        Ok(Err(DriverError::Permission(code))) if code.starts_with(CONSENT_CODE) => {
+            if ctx.capture.refused() {
+                ctx.ui.send(CoreMsg::Bar(BarState {
+                    button: Some(BarButton::Stop),
+                    ..bar_waiting(&ctx.name, copy::SCREEN_CONSENT)
+                }));
+            }
+            None
+        }
+        _ => None,
+    }
 }

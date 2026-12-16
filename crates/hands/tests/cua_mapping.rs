@@ -2,12 +2,13 @@
 //! `docs/reference/cua-driver-fixtures/`, and the request arguments
 //! `CuaMcpDriver` sends, checked against a scripted fake server.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -465,8 +466,11 @@ fn embedded_daemon_and_proxy_args() {
             "serve",
             "--embedded",
             "--no-overlay",
+            "--no-automation-prompts",
             "--socket",
-            "/tmp/w/cua.sock"
+            "/tmp/w/cua.sock",
+            "--pid-file",
+            "/tmp/w/cua.pid"
         ])
     );
     assert_eq!(
@@ -505,8 +509,8 @@ async fn start_runs_daemon_and_proxy_with_the_documented_args() {
              echo \"$*\" >> '{log}'\n\
              echo \"env $CUA_DRIVER_EMBEDDED $CUA_DRIVER_HOST_BUNDLE_ID $CUA_DRIVER_RS_TELEMETRY_ENABLED\" >> '{log}'\n\
              if [ \"$1\" = serve ]; then\n\
-               for a; do last=$a; done\n\
-               : > \"$last\"\n\
+               while [ \"$1\" != --socket ]; do shift; done\n\
+               : > \"$2\"\n\
                exec sleep 30\n\
              fi\n",
             log = log.display()
@@ -574,6 +578,8 @@ struct FakeCua {
     init: Arc<Mutex<Value>>,
     log: Log,
     conns: Arc<AtomicUsize>,
+    /// Tools the server takes and never answers.
+    silent: Arc<Mutex<HashSet<String>>>,
 }
 
 impl FakeCua {
@@ -606,6 +612,7 @@ impl FakeCua {
             init: Arc::new(Mutex::new(result("initialize.json"))),
             log: Arc::default(),
             conns: Arc::default(),
+            silent: Arc::default(),
         }
     }
 
@@ -632,6 +639,15 @@ impl FakeCua {
             let Some(id) = msg.get("id") else { continue };
             let res = match msg["method"].as_str() {
                 Some("initialize") => self.init.lock().unwrap().clone(),
+                Some("tools/call")
+                    if self
+                        .silent
+                        .lock()
+                        .unwrap()
+                        .contains(msg["params"]["name"].as_str().unwrap()) =>
+                {
+                    continue;
+                }
                 Some("tools/call") => self
                     .replies
                     .lock()
@@ -1257,7 +1273,11 @@ async fn doctor_calls_are_read_only() {
     let d = fake.driver();
     let perms = d.permissions().await.unwrap();
     assert_eq!(perms["accessibility"], true);
-    assert_eq!(fake.last_args("check_permissions"), json!({}));
+    // Without `prompt: false` the tool raises the dialogs for missing grants.
+    assert_eq!(
+        fake.last_args("check_permissions"),
+        json!({"prompt": false})
+    );
     let health = d.health().await.unwrap();
     assert!(health.get("overall").is_some());
 }
@@ -1294,4 +1314,66 @@ fn find_binary_order() {
     );
     assert_eq!(cua::find_binary_with(None, &[nope], None), None);
     fs::remove_dir_all(&dir).unwrap();
+}
+
+// ---------------------------------------------------------------- capture consent and hangs
+
+/// cua-driver 0.76.3 names the macOS consent for direct capture with these two codes.
+#[test]
+fn an_unconfirmed_direct_capture_is_a_missing_permission() {
+    for code in [
+        "direct_capture_consent_required",
+        "direct_capture_consent_unreadable",
+    ] {
+        assert_eq!(
+            cua::map_error_code(code),
+            DriverError::Permission(code.into())
+        );
+    }
+}
+
+/// The driver skips the pixels and says why, with or without calling it an error.
+#[tokio::test]
+async fn a_skipped_capture_carries_its_consent_code() {
+    for reply in [
+        json!({"content": [], "isError": true,
+               "structuredContent": {"code": "direct_capture_consent_required"}}),
+        json!({"content": [], "structuredContent":
+               {"degraded": true, "degraded_reason": "direct_capture_consent_required"}}),
+    ] {
+        let fake = FakeCua::new(&[]);
+        fake.set("get_window_state", reply.clone());
+        let got = fake.driver().capture_png("s", TEXTEDIT).await;
+        assert_eq!(
+            got,
+            Err(DriverError::Permission(
+                "direct_capture_consent_required".into()
+            )),
+            "{reply}"
+        );
+    }
+}
+
+/// A capture that never returns fails fast, and its connection (which runs one call at a
+/// time) is dropped so the next action is not queued behind it.
+#[tokio::test(start_paused = true)]
+async fn a_capture_that_never_answers_times_out_and_frees_the_session() {
+    let fake = FakeCua::new(&[]);
+    fake.silent
+        .lock()
+        .unwrap()
+        .insert("get_window_state".into());
+    let driver = fake.driver();
+    let started = tokio::time::Instant::now();
+    assert_eq!(
+        driver.capture_png("s", TEXTEDIT).await,
+        Err(DriverError::Timeout)
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    driver.press_keys("s", TEXTEDIT, "return").await.unwrap();
+    assert_eq!(fake.count("start_session"), 2);
 }

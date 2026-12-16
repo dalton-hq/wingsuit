@@ -15,7 +15,7 @@ use wingsuit_core::doctor::{self, DoctorReport};
 use wingsuit_core::link::Inbound;
 use wingsuit_core::runtime::{EarsChoice, RunOpts, Runtime};
 use wingsuit_core::server::{ALREADY_RUNNING_EXIT, ServerError};
-use wingsuit_core::{bench, eval, paths, relay, sidecars, sources};
+use wingsuit_core::{bench, eval, parent, paths, relay, sidecars, sources};
 use wingsuit_proto::clock::now_ns;
 use wingsuit_proto::messages::{self as proto, TaskOverrides};
 use wingsuit_trace::{metrics, report, sqlite};
@@ -291,6 +291,8 @@ fn exit(ok: bool) -> ExitCode {
 // ---------------------------------------------------------------- run
 
 async fn run_core(a: RunArgs) -> Result<ExitCode> {
+    // Before anything slow: a shell that dies while the core starts is still noticed.
+    let parent_gone = parent::gone(parent::alive_probe());
     let cfg = load_config()?;
     let socket = (!a.headless).then(|| a.socket.clone().unwrap_or_else(paths::socket_path));
     // Headless with only a transcript has no audio to hear: the finals end the turns.
@@ -328,6 +330,7 @@ async fn run_core(a: RunArgs) -> Result<ExitCode> {
 
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let (mut audio_done, mut msgs_done) = (false, false);
+    tokio::pin!(parent_gone);
     loop {
         if has_files && a.headless && audio_done && msgs_done {
             rt.ears_settled().await;
@@ -345,6 +348,8 @@ async fn run_core(a: RunArgs) -> Result<ExitCode> {
             },
             _ = tokio::signal::ctrl_c() => break,
             _ = term.recv() => break,
+            // The shell (or terminal) that started this core is gone: leave as for SIGTERM.
+            () = &mut parent_gone, if !a.headless => break,
         }
     }
     rt.shutdown().await;

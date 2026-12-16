@@ -58,6 +58,7 @@ use crate::dictation::{keystrokes, parse_edit, try_apply};
 use crate::drive;
 use crate::events::{PilotEvent, TaskTag};
 use crate::gate::PauseGate;
+use crate::notice::NoticeUi;
 use crate::plan::{self, Secret, TaskSpec, command_key, shortcut_for};
 use crate::rollback::{Scope, UndoEntry, UndoKind, undo_scope};
 use crate::skills::{
@@ -75,6 +76,7 @@ use crate::ui::{
     bar_thinking, bar_waiting,
 };
 use crate::verify;
+use crate::verify::CaptureGate;
 use crate::vision::Ocr;
 
 /// The agent every request starts on. A request across apps adds B, C, … (`agents::assign`).
@@ -201,7 +203,7 @@ impl Pilot {
         let shared = Arc::new(Shared {
             driver,
             router,
-            ui,
+            ui: Arc::new(NoticeUi::new(ui)),
             tracer,
             agents: Arc::new(AgentManager::new(cfg.max_agents, CancellationToken::new())),
             ids: Arc::new(MarkIds::default()),
@@ -223,6 +225,7 @@ impl Pilot {
             ocr,
             lesson: Mutex::new(None),
             asks: Arc::default(),
+            capture: Mutex::default(),
             drive_ask: Mutex::new(None),
         });
         let agents = shared.agents.clone();
@@ -361,6 +364,8 @@ struct Shared {
     lesson: Mutex<Option<Lesson>>,
     /// The numbered asks open now: a number said or typed answers the most recent one.
     asks: Arc<Asks>,
+    /// The latest request's capture state, with its utterance.
+    capture: Mutex<(u64, Arc<CaptureGate>)>,
     /// The task loop's question, while it waits for the user's reply: the next request answers
     /// it and the loop goes on with the same goal.
     drive_ask: Mutex<Option<DriveAsk>>,
@@ -441,6 +446,16 @@ impl Shared {
 
     fn bar(&self, bar: BarState) {
         self.ui.send(CoreMsg::Bar(bar));
+    }
+
+    /// The capture state of utterance `utterance`: one per request, so its probe and its turn
+    /// say the consent sentence once, and the next request tries again.
+    fn capture_gate(&self, utterance: u64) -> Arc<CaptureGate> {
+        let mut gate = lock(&self.capture);
+        if gate.0 != utterance {
+            *gate = (utterance, Arc::default());
+        }
+        gate.1.clone()
     }
 
     fn board(&self, f: impl FnOnce(&mut Board)) {
@@ -1048,6 +1063,11 @@ impl UiOut for AgentUi {
         match &msg {
             CoreMsg::Bar(bar) => {
                 if self.cancel.is_cancelled() {
+                    return;
+                }
+                // A notice, not this agent's question: straight to the bar.
+                if bar.text == copy::SCREEN_CONSENT {
+                    self.shared.ui.send(msg);
                     return;
                 }
                 if group.is_none() {
@@ -2080,8 +2100,9 @@ impl Controller {
 
     fn spawn_probe(&mut self, utterance: u64, text: String, key: String) {
         let cancel = self.shared.agents.root().child_token();
-        let (ctx, _ui, seat_id) =
+        let (mut ctx, _ui, seat_id) =
             seat(&self.shared, AGENT, self.cfg.clone(), cancel.clone(), false);
+        ctx.capture = self.shared.capture_gate(utterance);
         let shared = self.shared.clone();
         let probe = Probe {
             shared: self.shared.clone(),
@@ -2109,7 +2130,8 @@ impl Controller {
         let cfg = task
             .as_ref()
             .map_or_else(|| self.cfg.clone(), |t| t.apply(&self.cfg));
-        let (ctx, ui, seat_id) = seat(&self.shared, AGENT, cfg.clone(), cancel.clone(), true);
+        let (mut ctx, ui, seat_id) = seat(&self.shared, AGENT, cfg.clone(), cancel.clone(), true);
+        ctx.capture = self.shared.capture_gate(utterance);
         let shared = self.shared.clone();
         // The user's how-to question is a lesson from now on, even while it waits its turn: a
         // "just do it" before it starts teaching is kept for it, and a new request ends it.
@@ -3540,6 +3562,7 @@ impl Turn {
             };
             let (mut ctx, ui, seat_id) = seat(&self.shared, &name, self.cfg.clone(), cancel, true);
             ctx.llm = self.ctx.llm.clone();
+            ctx.capture = self.ctx.capture.clone();
             ctx.hand_off = ctx.llm.is_some();
             ctx.undo.lock().await.begin_task();
             ui.join(group.clone());

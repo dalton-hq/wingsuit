@@ -119,6 +119,8 @@ It checks cua-driver and its permissions, the model endpoints, the ONNX files an
 
 If Wingsuit can't use cua-driver (it is missing, or another version), the bar says so. Run `wingsuit doctor`, fix what it lists, then quit Wingsuit and open it again.
 
+About once a month macOS asks whether Wingsuit may keep capturing windows (its alert says Wingsuit wants to bypass the private window picker). Choose **Allow**. Wingsuit only captures the window it is working in, and in local-only mode the pixels never leave your Mac. Until you answer, Wingsuit carries on without pixels.
+
 ## Permissions
 
 Wingsuit.app asks for four macOS permissions, once, in its Setup window:

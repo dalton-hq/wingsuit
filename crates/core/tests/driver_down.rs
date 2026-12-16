@@ -76,7 +76,7 @@ fn old_version(dir: &Path) -> PathBuf {
         dir,
         &format!(
             "case \"$1\" in\n\
-             serve) echo $$ > '{d}/pid'; for last; do :; done; : > \"$last\"; exec sleep 30 ;;\n\
+             serve) echo $$ > '{d}/pid'; while [ \"$1\" != --socket ]; do shift; done; : > \"$2\"; exec sleep 30 ;;\n\
              mcp) read -r line\n\
                id=$(printf '%s' \"$line\" | sed 's/.*\"id\":\\([0-9]*\\).*/\\1/')\n\
                printf '{init}\\n' \"$id\"; cat > /dev/null ;;\n\

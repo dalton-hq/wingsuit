@@ -19,6 +19,7 @@ use crate::lease::LeaseTable;
 use crate::loopdet::LoopDetector;
 use crate::rollback::UndoLog;
 use crate::ui::{MarkIds, UiOut};
+use crate::verify::CaptureGate;
 use crate::vision::Ocr;
 
 /// What the user tells a running agent.
@@ -166,6 +167,9 @@ pub struct AgentCtx {
     pub ocr: Option<Arc<dyn Ocr>>,
     /// The soft confirm counting down now, for the user's touch to cancel.
     pub countdown: Arc<Countdown>,
+    /// What this run knows about screen capture. A controller shares it between a request's
+    /// agents.
+    pub capture: Arc<CaptureGate>,
     /// Whether a shell is attached to show a question and take its answer (`None`: always,
     /// as far as this agent knows). A question open when it turns false ends at once.
     pub shell: Option<watch::Receiver<bool>>,
@@ -216,6 +220,7 @@ impl AgentCtx {
             llm: None,
             ocr: None,
             countdown: Arc::default(),
+            capture: Arc::default(),
             shell: None,
             asks: Arc::default(),
             hand_off: false,

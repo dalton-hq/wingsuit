@@ -12,6 +12,10 @@ pub const NO_SHORTCUT: &str = "I don't know the shortcut for that.";
 pub const WHICH_WINDOW: &str = "Which window?";
 /// The bar while vision looks at the window's pixels.
 pub const LOOKING_AT_SCREEN: &str = "Looking at the screen\u{2026}";
+
+/// macOS has not yet confirmed that Wingsuit may capture windows without its picker.
+pub const SCREEN_CONSENT: &str =
+    "macOS is asking whether Wingsuit may see your screen. Choose Allow in its alert.";
 /// The bar while the Plan role picks from the list.
 pub const THINKING_IT_OVER: &str = "Thinking it over\u{2026}";
 /// A risky step with no shell attached to show its countdown (`wingsuit mcp` without the app).

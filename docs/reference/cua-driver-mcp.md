@@ -108,6 +108,7 @@ Embedded-mode rules:
 Other consents that can appear, *documented*:
 - **Automation** (Apple Events) per target app, when a background ⌘S hits a Save item that is disabled in the background, for Finder rename, and for Safari select. `serve --no-automation-prompts` refuses these with `automation_consent_required` instead of prompting. The flag is serve-only.
 - macOS 26's one-time "direct capture" consent for ScreenCaptureKit, for recording/video.
+  Window captures can meet it too. Read from the strings bundled in 0.76.3 (*not reproduced here*): when macOS has not confirmed it, a capture is skipped with `direct_capture_consent_required`, or `direct_capture_consent_unreadable` when the approvals file cannot be read in time (`CUA_DRIVER_ALLOW_CAPTURE_CONSENT_ALERT` turns that check off; Wingsuit does not set it). In embedded mode `check_permissions` never raises a dialog, ignores `prompt`, and answers `screen_recording_capturable: null`, `direct_capture_status: "not_checked"`, so it cannot tell whether captures are confirmed.
 
 **Mode recommendation.**
 - Use one embedded daemon with `--no-overlay`, and one `mcp --embedded --socket` proxy per agent.

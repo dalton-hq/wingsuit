@@ -221,3 +221,46 @@ fn permissions_need_host_attribution_and_both_grants() {
         "the standalone daemon's grants are not Wingsuit.app's: {c:?}"
     );
 }
+
+/// Read, never probed: only a `check_permissions` that already says direct capture is not
+/// confirmed warns. Embedded drivers answer `not_checked`, which says nothing.
+#[test]
+fn an_unconfirmed_direct_capture_warns_on_the_permissions_line() {
+    let mut mine = permissions_fixture();
+    mine["source"]["responsible_bundle_id"] = "dev.wingsuit.app".into();
+    let check = |key: &str, value: serde_json::Value| {
+        let mut v = mine.clone();
+        v[key] = value;
+        doctor::permissions_check(&v)
+    };
+    for (key, value) in [
+        ("screen_recording_capturable", serde_json::json!(false)),
+        ("direct_capture_status", serde_json::json!("unavailable")),
+        ("direct_capture_status", serde_json::json!("timed_out")),
+        ("direct_capture_status", serde_json::json!("probe_failed")),
+    ] {
+        let c = check(key, value.clone());
+        assert!(c.ok && c.is_warning(), "{key}={value}: {c:?}");
+        assert!(c.detail.contains("window captures not confirmed"), "{c:?}");
+        assert_eq!(
+            c.fix.as_deref(),
+            Some(
+                "Allow Wingsuit in the macOS alert, or in System Settings › Privacy & Security \
+                 › Screen & System Audio Recording"
+            )
+        );
+    }
+    for (key, value) in [
+        ("screen_recording_capturable", serde_json::json!(null)),
+        ("direct_capture_status", serde_json::json!("not_checked")),
+        ("direct_capture_status", serde_json::json!("ready")),
+    ] {
+        let c = check(key, value.clone());
+        assert!(c.ok && !c.is_warning(), "{key}={value}: {c:?}");
+    }
+    // A missing grant stays the failure it is.
+    let mut v = mine.clone();
+    v["screen_recording"] = false.into();
+    v["direct_capture_status"] = "unavailable".into();
+    assert!(!doctor::permissions_check(&v).ok);
+}
