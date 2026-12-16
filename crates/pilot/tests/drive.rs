@@ -1657,3 +1657,67 @@ async fn a_question_sees_a_trimmed_observation() {
     .await;
     assert!(llm.seen(1).matches("View > Option").count() > 20);
 }
+
+/// The local model answers a question about this Mac from `<this_mac>` in one turn, with fake
+/// windows. Run with `cargo test -p wingsuit-pilot --test drive live_local_this_mac -- --ignored
+/// --nocapture` while Ollama runs.
+#[tokio::test]
+#[ignore = "needs Ollama with qwen3.5:9b on 127.0.0.1:11434"]
+async fn live_local_this_mac_answers_in_one_turn() {
+    let ollama: Arc<dyn wingsuit_llm::LlmClient> =
+        Arc::new(wingsuit_llm::ollama::OllamaClient::new(
+            url::Url::parse("http://127.0.0.1:11434").unwrap(),
+            None,
+        ));
+    let router = llm_router(
+        Arc::new(wingsuit_llm::fake::FakeLlm::new(vec![])),
+        ollama,
+        false,
+    );
+    let cfg = PilotConfig {
+        cursor_speed_ms: 0,
+        drive: DriveLimits {
+            local_ms: 120_000,
+            ..DriveLimits::default()
+        },
+        ..PilotConfig::default()
+    };
+    let fake = mail_driver();
+    fake.add_window(notes());
+    let m = Menus::new(
+        fake.clone(),
+        vec![
+            menu(&["File", "New Note"], Some("cmd+n")),
+            menu(&["Format", "Font", "Bigger"], Some("cmd+=")),
+        ],
+        new_note,
+    );
+    let mut s = llm_step_harness_with_driver(fake.clone(), m, cfg, router);
+    Arc::get_mut(&mut s.ctx).unwrap().facts = Some(test_mac());
+    for (said, want) in [
+        ("which macos am i even on", "26.5"),
+        ("does this mac have enough memory to run a 9b model?", "16"),
+    ] {
+        let started = std::time::Instant::now();
+        let out = drive(
+            &s.ctx,
+            &notes_win(),
+            &goal(said),
+            &wingsuit_pilot::drive::NoHost,
+        )
+        .await;
+        println!(
+            "{said:?}: {:?} in {} turns, {} actions, {:.1} s",
+            out.end,
+            out.turns,
+            out.actions,
+            started.elapsed().as_secs_f64()
+        );
+        assert_eq!(out.turns, 1, "{said}");
+        assert_eq!(out.actions, 0, "{said}");
+        match &out.end {
+            DriveEnd::Done { answer: Some(a) } => assert!(a.contains(want), "{said}: {a}"),
+            other => panic!("{said}: {other:?}"),
+        }
+    }
+}
