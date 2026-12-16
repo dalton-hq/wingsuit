@@ -55,6 +55,7 @@ use crate::commit::{Phase, is_text_role};
 use crate::config::{ListenMode, PilotConfig};
 use crate::copy;
 use crate::dictation::{keystrokes, parse_edit, try_apply};
+use crate::drive;
 use crate::events::{PilotEvent, TaskTag};
 use crate::gate::PauseGate;
 use crate::plan::{self, Secret, TaskSpec, command_key, shortcut_for};
@@ -222,6 +223,7 @@ impl Pilot {
             ocr,
             lesson: Mutex::new(None),
             asks: Arc::default(),
+            drive_ask: Mutex::new(None),
         });
         let agents = shared.agents.clone();
         let (internal_tx, internal_rx) = mpsc::unbounded_channel();
@@ -359,7 +361,25 @@ struct Shared {
     lesson: Mutex<Option<Lesson>>,
     /// The numbered asks open now: a number said or typed answers the most recent one.
     asks: Arc<Asks>,
+    /// The task loop's question, while it waits for the user's reply: the next request answers
+    /// it and the loop goes on with the same goal.
+    drive_ask: Mutex<Option<DriveAsk>>,
 }
+
+/// A question the task loop asked.
+#[derive(Debug, Clone)]
+struct DriveAsk {
+    /// The goal, with any earlier questions and replies.
+    goal: String,
+    question: String,
+    /// The window the loop was working in.
+    win: WindowInfo,
+    /// After this, a new request is a new request.
+    until: Instant,
+}
+
+/// How long a task loop's question waits for its reply.
+const DRIVE_ASK_TTL: Duration = Duration::from_secs(300);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -2292,6 +2312,9 @@ impl Turn {
     async fn go(mut self) {
         // The router as it is now: this request keeps it even if it is swapped meanwhile.
         self.ctx.llm = self.shared.llm();
+        // With an LLM, a step that would ask (or put up the Stuck card) hands its words to the
+        // task loop instead.
+        self.ctx.hand_off = self.ctx.llm.is_some();
         if let Some(task) = &self.task {
             self.shared.task_running(task);
             // No shell to show it: an agent's risky step is refused, never counted down unseen.
@@ -2326,6 +2349,36 @@ impl Turn {
             lock(&self.shared.fired).remove(&self.utterance);
             let out = StepOutcome::Failed(copy::SAY_SECRET_ALONE.to_string());
             self.shared.push_outcome(self.task.as_deref(), &held, &out);
+            self.finish(Some(&out));
+            return;
+        }
+        // The task loop asked a question: these words answer it, and the loop goes on.
+        let pending = lock(&self.shared.drive_ask).take();
+        if let Some(ask) = pending.filter(|a| Instant::now() < a.until)
+            && self.ctx.llm.is_some()
+            && !plan::names_secret(&self.text)
+            && self.task.is_none()
+        {
+            if self.gated && !self.for_me().await {
+                return;
+            }
+            lock(&self.shared.fired).remove(&self.utterance);
+            self.ctx.undo.lock().await.begin_task();
+            let goal = format!(
+                "{}\nYou asked: {}\nThey answered: {}",
+                ask.goal,
+                ask.question,
+                self.text.trim()
+            );
+            let windows = list_windows(&self.shared, self.cancel())
+                .await
+                .unwrap_or_default();
+            let start = windows
+                .iter()
+                .find(|w| w.win == ask.win.win && w.on_screen)
+                .cloned()
+                .or_else(|| start_window(&windows, &[], &self.cfg));
+            let out = self.drive_goal(goal, start).await;
             self.finish(Some(&out));
             return;
         }
@@ -2367,8 +2420,22 @@ impl Turn {
             }
         }
         let fired = lock(&self.shared.fired).remove(&self.utterance);
+        // A goal, not one action: the task loop takes it whole (`drive::wants_loop`).
+        let goal_tasks: Vec<TaskSpec> = work
+            .iter()
+            .filter_map(|w| match w {
+                Work::Task(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+        let to_loop = fired.is_none()
+            && !secret
+            && self.ctx.llm.is_some()
+            && goal_tasks.len() == work.len()
+            && drive::wants_loop(&self.text, &goal_tasks);
         // One task from the rules, yet two or more command verbs: the LLM splits it.
-        if fired.is_none()
+        if !to_loop
+            && fired.is_none()
             && let Some(llm) = self.ctx.llm.clone()
             && let [Work::Task(only)] = work.as_slice()
             && plan::needs_llm_split(std::slice::from_ref(only), &self.text)
@@ -2456,6 +2523,13 @@ impl Turn {
         } else {
             None
         };
+
+        if to_loop {
+            let start = start_window(&windows, &goal_tasks, &self.cfg);
+            let out = self.drive_goal(self.text.clone(), start).await;
+            self.finish(Some(&out));
+            return;
+        }
 
         // Tasks in more than one app: one agent per app, side by side (spec §7), for an
         // agent's task (`wingsuit do`, MCP) too.
@@ -3267,6 +3341,24 @@ impl Turn {
         {
             stepped = again;
         }
+        // The step would have asked: the task loop takes its words, in its window.
+        if stepped.hand_off {
+            let goal = drive::Goal {
+                utterance: self.utterance,
+                text: handoff_goal(spec),
+            };
+            let out = self.drive_in(&goal, &win).await;
+            let status = match &out {
+                StepOutcome::Done { .. } | StepOutcome::WouldDo { .. } => StepStatus::Done,
+                StepOutcome::Asked { .. } => StepStatus::Question,
+                _ => StepStatus::Failed,
+            };
+            self.shared.set_line(&line, status, None, None);
+            self.ui.set_line(None);
+            self.shared
+                .push_outcome(self.task.as_deref(), &spec.text, &out);
+            return (out, None);
+        }
         let learned = Learned::of(&stepped, &win, spec, &self.cfg);
         if let Some(text) = &stepped.cant_tell {
             *lock(&self.cant_tell) = Some(text.clone());
@@ -3304,6 +3396,72 @@ impl Turn {
         self.shared
             .push_outcome(self.task.as_deref(), &spec.text, &out);
         (out, learned)
+    }
+
+    /// A goal for the task loop, from `start` (`None`: no window to start in). One panel line
+    /// for the goal, then one per action. Returns the outcome to finish the request with.
+    async fn drive_goal(&self, text: String, start: Option<WindowInfo>) -> StepOutcome {
+        let shown = self.text.clone();
+        let line = self
+            .shared
+            .push_line(self.name(), &shown, StepStatus::Active);
+        self.ui.set_line(Some(line.clone()));
+        let out = match start {
+            None => {
+                self.ui
+                    .send(CoreMsg::Bar(bar_waiting(self.name(), copy::WHICH_WINDOW)));
+                StepOutcome::Waiting(copy::WHICH_WINDOW.to_string())
+            }
+            Some(win) => {
+                let goal = drive::Goal {
+                    utterance: self.utterance,
+                    text,
+                };
+                self.drive_in(&goal, &win).await
+            }
+        };
+        let (status, state) = match &out {
+            StepOutcome::Done { .. } | StepOutcome::WouldDo { .. } => (StepStatus::Done, None),
+            StepOutcome::Asked { .. } | StepOutcome::Waiting(_) => {
+                (StepStatus::Question, Some(AgentState::Waiting))
+            }
+            _ => (StepStatus::Failed, None),
+        };
+        self.shared.set_line(&line, status, None, state);
+        self.ui.set_line(None);
+        self.shared.push_outcome(self.task.as_deref(), &shown, &out);
+        out
+    }
+
+    /// Runs the task loop for `goal` from `win`. A question it asks waits for the user's next
+    /// words; an answer it gives stays on the bar.
+    async fn drive_in(&self, goal: &drive::Goal, win: &WindowInfo) -> StepOutcome {
+        let host = PanelHost {
+            shared: &self.shared,
+            name: self.name(),
+            cancel: self.cancel(),
+            lines: Mutex::new(Vec::new()),
+        };
+        let driven = drive::drive(&self.ctx, win, goal, &host).await;
+        match &driven.end {
+            drive::DriveEnd::Asked(q) if self.task.is_none() => {
+                *lock(&self.shared.drive_ask) = Some(DriveAsk {
+                    goal: goal.text.clone(),
+                    question: q.clone(),
+                    win: driven.win.clone(),
+                    until: Instant::now() + DRIVE_ASK_TTL,
+                });
+            }
+            // The answer stays on the bar when the request ends.
+            drive::DriveEnd::Done {
+                answer: Some(answer),
+            } => *lock(&self.cant_tell) = Some(answer.clone()),
+            _ => {}
+        }
+        if let Some(text) = &driven.cant_tell {
+            *lock(&self.cant_tell) = Some(text.clone());
+        }
+        driven.outcome(goal)
     }
 
     /// The request's tasks, one agent per app, side by side. Agent A works its tasks here;
@@ -3346,6 +3504,7 @@ impl Turn {
             };
             let (mut ctx, ui, seat_id) = seat(&self.shared, &name, self.cfg.clone(), cancel, true);
             ctx.llm = self.ctx.llm.clone();
+            ctx.hand_off = ctx.llm.is_some();
             ctx.undo.lock().await.begin_task();
             ui.join(group.clone());
             let agent = Turn {
@@ -3956,6 +4115,76 @@ impl Turn {
 }
 
 /// How one agent of several came out of its share of a request.
+/// The task loop's way to the panel and the window leases.
+struct PanelHost<'a> {
+    shared: &'a Shared,
+    name: &'a str,
+    cancel: &'a CancellationToken,
+    lines: Mutex<Vec<LineRef>>,
+}
+
+#[async_trait::async_trait]
+impl drive::DriveHost for PanelHost<'_> {
+    async fn enter(&self, win: &WindowInfo) -> bool {
+        self.shared.card(self.name, win);
+        matches!(
+            self.shared
+                .agents
+                .acquire(self.name, win.win, self.cancel, |_| {})
+                .await,
+            Leased::Yes
+        )
+    }
+
+    fn line(&self, text: &str) -> usize {
+        let line = self.shared.push_line(self.name, text, StepStatus::Active);
+        let mut lines = lock(&self.lines);
+        lines.push(line);
+        lines.len() - 1
+    }
+
+    fn line_end(&self, i: usize, ok: bool) {
+        let line = lock(&self.lines).get(i).cloned();
+        if let Some(line) = line {
+            let status = if ok {
+                StepStatus::Done
+            } else {
+                StepStatus::Failed
+            };
+            self.shared.set_line(&line, status, None, None);
+        }
+    }
+}
+
+/// The task loop's goal for a step it took over: its words, with the words it was to type
+/// said exactly.
+fn handoff_goal(spec: &TaskSpec) -> String {
+    match spec.dictation.as_deref() {
+        Some(words) if words.trim() != spec.text.trim() => {
+            format!("{} (type exactly: \"{words}\")", spec.text)
+        }
+        _ => spec.text.clone(),
+    }
+}
+
+/// Where the task loop starts: the window of an app the request names, else the focused
+/// window, else the first one on screen. Never an app on the blackout list.
+fn start_window(
+    windows: &[WindowInfo],
+    tasks: &[TaskSpec],
+    cfg: &PilotConfig,
+) -> Option<WindowInfo> {
+    let blackout = cfg.blackout_list();
+    let allowed = |w: &&WindowInfo| w.on_screen && blackout.allows(&w.bundle_id);
+    let named = tasks.iter().find_map(|t| {
+        let app = agents::named_app(windows, t.app_hint.as_deref()?)?;
+        front_window(windows, &app).filter(|w| allowed(w)).cloned()
+    });
+    named
+        .or_else(|| windows.iter().filter(allowed).find(|w| w.focused).cloned())
+        .or_else(|| windows.iter().find(allowed).cloned())
+}
+
 struct AgentEnd {
     name: String,
     /// Stopped (by Stop for it, or a stop-all).

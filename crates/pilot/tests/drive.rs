@@ -15,15 +15,15 @@ use serde_json::json;
 use tokio::sync::mpsc::Sender;
 use wingsuit_hands::fake::{DriverCall, FakeDriver};
 use wingsuit_hands::{ActionOutcome, Driver, DriverError, Effect, ElementRef};
-use wingsuit_llm::{LlmClient, LlmError, LlmEvent, LlmRequest, LlmResponse, Part, Role, StopReason};
+use wingsuit_llm::{
+    LlmClient, LlmError, LlmEvent, LlmRequest, LlmResponse, Part, Role, StopReason,
+};
 use wingsuit_pilot::config::{DriveLimits, PilotConfig};
 use wingsuit_pilot::copy;
 use wingsuit_pilot::drive::{DriveEnd, DriveHost, Goal, drive, parse_turn};
 use wingsuit_pilot::step::StepOutcome;
 use wingsuit_proto::messages::{BarKind, CoreMsg};
-use wingsuit_proto::screen::{
-    Element, MenuCommand, Rect, WindowInfo, WindowRef, WindowSnapshot,
-};
+use wingsuit_proto::screen::{MenuCommand, Rect, WindowInfo, WindowRef, WindowSnapshot};
 
 // ---------------------------------------------------------------- a scripted LLM
 
@@ -34,6 +34,8 @@ type Turn = Box<dyn Fn(&str) -> String + Send + Sync>;
 struct ScriptLlm {
     turns: Mutex<VecDeque<(Duration, Turn)>>,
     requests: Mutex<Vec<(String, LlmRequest)>>,
+    /// Calls of other roles, answered with `{}`.
+    others: Mutex<Vec<LlmRequest>>,
 }
 
 impl ScriptLlm {
@@ -45,6 +47,7 @@ impl ScriptLlm {
         Arc::new(Self {
             turns: Mutex::new(turns.into()),
             requests: Mutex::new(Vec::new()),
+            others: Mutex::new(Vec::new()),
         })
     }
 
@@ -72,6 +75,16 @@ fn text_of(req: &LlmRequest, msg: usize) -> String {
 #[async_trait]
 impl LlmClient for ScriptLlm {
     async fn complete(&self, model: &str, req: &LlmRequest) -> Result<LlmResponse, LlmError> {
+        // Other roles' calls (an unsure pick, vision) find nothing.
+        if !req.system.starts_with(wingsuit_pilot::drive::DRIVE_PROMPT) {
+            self.others.lock().unwrap().push(req.clone());
+            return Ok(LlmResponse {
+                text: "{}".into(),
+                stop: StopReason::EndTurn,
+                input_tokens: 1,
+                output_tokens: 1,
+            });
+        }
         self.requests
             .lock()
             .unwrap()
@@ -130,7 +143,12 @@ fn turn(note: &str, actions: Vec<serde_json::Value>, done: bool) -> serde_json::
 /// The number the observation gives the element labelled `label`.
 fn n_of(seen: &str, label: &str) -> u64 {
     seen.lines()
-        .find(|l| l.contains(&format!("\"{label}\"")) && l.split('.').next().is_some_and(|n| n.trim().parse::<u64>().is_ok()))
+        .find(|l| {
+            l.contains(&format!("\"{label}\""))
+                && l.split('.')
+                    .next()
+                    .is_some_and(|n| n.trim().parse::<u64>().is_ok())
+        })
         .and_then(|l| l.split('.').next())
         .and_then(|n| n.trim().parse().ok())
         .unwrap_or_else(|| panic!("no {label} in:\n{seen}"))
@@ -138,13 +156,16 @@ fn n_of(seen: &str, label: &str) -> u64 {
 
 // ---------------------------------------------------------------- a driver with menus
 
+/// What pressing a menu command does to the fake's windows.
+type OnPress = Box<dyn Fn(&FakeDriver, &[String]) + Send + Sync>;
+
 /// Delegates to a [`FakeDriver`] and adds menu commands: pressing one records its path and
 /// runs its effect on the window.
 struct Menus {
     fake: Arc<FakeDriver>,
     menus: Vec<MenuCommand>,
     pressed: Mutex<Vec<Vec<String>>>,
-    on_press: Box<dyn Fn(&FakeDriver, &[String]) + Send + Sync>,
+    on_press: OnPress,
     /// `press_menu` is the trait's default (no background route).
     unsupported: bool,
 }
@@ -184,7 +205,11 @@ impl Driver for Menus {
     async fn snapshot(&self, session: &str, win: WindowRef) -> Result<WindowSnapshot, DriverError> {
         self.fake.snapshot(session, win).await
     }
-    async fn click(&self, session: &str, target: &ElementRef) -> Result<ActionOutcome, DriverError> {
+    async fn click(
+        &self,
+        session: &str,
+        target: &ElementRef,
+    ) -> Result<ActionOutcome, DriverError> {
         self.fake.click(session, target).await
     }
     async fn click_point(
@@ -341,7 +366,11 @@ fn harness_with(
     fake.add_window(notes());
     let mut m = Menus::new(fake.clone(), menus, new_note);
     Arc::get_mut(&mut m).unwrap().unsupported = unsupported;
-    let router = llm_router(Arc::new(wingsuit_llm::fake::FakeLlm::new(vec![])), llm, false);
+    let router = llm_router(
+        Arc::new(wingsuit_llm::fake::FakeLlm::new(vec![])),
+        llm,
+        false,
+    );
     let s = llm_step_harness_with_driver(fake, m.clone(), cfg, router);
     Harness {
         s,
@@ -391,7 +420,9 @@ async fn a_three_turn_goal_uses_a_menu_types_and_reports_done() {
             let n = n_of(seen, "Note");
             turn(
                 "Writing the list",
-                vec![act(json!({"do": "type", "n": n, "text": "eggs, milk, oat milk"}))],
+                vec![act(
+                    json!({"do": "type", "n": n, "text": "eggs, milk, oat milk"}),
+                )],
                 false,
             )
             .to_string()
@@ -401,7 +432,10 @@ async fn a_three_turn_goal_uses_a_menu_types_and_reports_done() {
     let h = harness(
         PilotConfig::default(),
         llm.clone(),
-        vec![menu(&["File", "New Note"], Some("cmd+n")), menu(&["Edit", "Undo"], Some("cmd+z"))],
+        vec![
+            menu(&["File", "New Note"], Some("cmd+n")),
+            menu(&["Edit", "Undo"], Some("cmd+z")),
+        ],
     );
     let g = goal("yo can you jot down a grocery list: eggs, milk and that oat stuff");
     let out = drive(&h.s.ctx, &notes_win(), &g, h.host.as_ref()).await;
@@ -412,7 +446,9 @@ async fn a_three_turn_goal_uses_a_menu_types_and_reports_done() {
         *h.menus.pressed.lock().unwrap(),
         vec![vec!["File".to_string(), "New Note".to_string()]]
     );
-    let note = h.s.fake.snapshot_of(NOTES).unwrap().elements[1].value.clone();
+    let note = h.s.fake.snapshot_of(NOTES).unwrap().elements[1]
+        .value
+        .clone();
     assert_eq!(note.as_deref(), Some("eggs, milk, oat milk"));
     // The model saw the menus and the goal, and the history of what it did.
     let first = llm.seen(0);
@@ -420,7 +456,10 @@ async fn a_three_turn_goal_uses_a_menu_types_and_reports_done() {
     assert!(first.contains("<goal>yo can you jot down"), "{first}");
     let third = llm.seen(2);
     assert!(third.contains("menu File > New Note → done"), "{third}");
-    assert!(third.contains("type 2 \"eggs, milk, oat milk\" → done") || third.contains("→ done"), "{third}");
+    assert!(
+        third.contains("type 2 \"eggs, milk, oat milk\" → done") || third.contains("→ done"),
+        "{third}"
+    );
     // Each action is a panel line, done; each turn's note went on the bar.
     let lines = h.host.lines.lock().unwrap().clone();
     assert_eq!(
@@ -435,7 +474,10 @@ async fn a_three_turn_goal_uses_a_menu_types_and_reports_done() {
         .filter(|b| b.kind == BarKind::Acting)
         .map(|b| b.text)
         .collect();
-    assert!(notes_shown.contains(&"Writing the list".to_string()), "{notes_shown:?}");
+    assert!(
+        notes_shown.contains(&"Writing the list".to_string()),
+        "{notes_shown:?}"
+    );
     // Traced: three turns, two actions.
     assert_eq!(marks_named(&h.s.sink, "drive.turn").len(), 3);
     assert_eq!(marks_named(&h.s.sink, "drive.action").len(), 2);
@@ -456,7 +498,12 @@ async fn a_three_turn_goal_uses_a_menu_types_and_reports_done() {
 async fn a_risky_action_in_the_loop_counts_down_and_stop_cancels_it() {
     let llm = ScriptLlm::new(vec![Box::new(|seen: &str| {
         let n = n_of(seen, "Send");
-        turn("Sending it", vec![act(json!({"do": "click", "n": n}))], false).to_string()
+        turn(
+            "Sending it",
+            vec![act(json!({"do": "click", "n": n}))],
+            false,
+        )
+        .to_string()
     })]);
     let h = harness(PilotConfig::default(), llm, vec![]);
     let ctx = h.s.ctx.clone();
@@ -485,13 +532,25 @@ async fn the_turn_budget_stops_the_loop_in_plain_words() {
         ..PilotConfig::default()
     };
     let h = harness(cfg, llm.clone(), vec![]);
-    let out = drive(&h.s.ctx, &notes_win(), &goal("wait around"), h.host.as_ref()).await;
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("wait around"),
+        h.host.as_ref(),
+    )
+    .await;
     assert_eq!(out.end, DriveEnd::Stopped(copy::DRIVE_BUDGET.into()));
     assert_eq!(out.turns, 2);
     assert_eq!(llm.requests().len(), 2);
     let last = bars_of(&h).pop().unwrap();
-    assert_eq!((last.kind, last.text.as_str()), (BarKind::Waiting, copy::DRIVE_BUDGET));
-    assert_eq!(out.outcome(&goal("x")), StepOutcome::Failed(copy::DRIVE_BUDGET.into()));
+    assert_eq!(
+        (last.kind, last.text.as_str()),
+        (BarKind::Waiting, copy::DRIVE_BUDGET)
+    );
+    assert_eq!(
+        out.outcome(&goal("x")),
+        StepOutcome::Failed(copy::DRIVE_BUDGET.into())
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -562,11 +621,22 @@ async fn ask_shows_the_question_and_ends_the_loop() {
         json!({"note": "Checking", "actions": [], "done": false, "answer": null, "ask": q}),
     )]);
     let h = harness(PilotConfig::default(), llm, vec![]);
-    let out = drive(&h.s.ctx, &mail_win(), &goal("message dana"), h.host.as_ref()).await;
+    let out = drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("message dana"),
+        h.host.as_ref(),
+    )
+    .await;
     assert_eq!(out.end, DriveEnd::Asked(q.into()));
     let last = bars_of(&h).pop().unwrap();
     assert_eq!((last.kind, last.text.as_str()), (BarKind::Waiting, q));
-    assert!(h.s.fake.calls().iter().all(|c| !matches!(c, DriverCall::Click { .. })));
+    assert!(
+        h.s.fake
+            .calls()
+            .iter()
+            .all(|c| !matches!(c, DriverCall::Click { .. }))
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -587,12 +657,29 @@ async fn a_question_goal_reads_the_window_and_returns_its_answer() {
     total.value = Some("$420.00".into());
     inv.elements.push(total);
     h.s.fake.add_window(inv);
-    let out = drive(&h.s.ctx, &mail_win(), &goal("what's the total on the Acme thing"), h.host.as_ref()).await;
+    let out = drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("what's the total on the Acme thing"),
+        h.host.as_ref(),
+    )
+    .await;
     let answer = "The Acme invoice comes to $420.00.";
-    assert_eq!(out.end, DriveEnd::Done { answer: Some(answer.into()) });
+    assert_eq!(
+        out.end,
+        DriveEnd::Done {
+            answer: Some(answer.into())
+        }
+    );
     let last = bars_of(&h).pop().unwrap();
     assert_eq!(last.text, answer);
-    assert!(h.s.ui.rec.msgs().iter().any(|m| matches!(m, CoreMsg::Speak { text } if text == answer)));
+    assert!(
+        h.s.ui
+            .rec
+            .msgs()
+            .iter()
+            .any(|m| matches!(m, CoreMsg::Speak { text } if text == answer))
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -600,7 +687,13 @@ async fn a_blackout_window_is_never_observed_or_listed() {
     let llm = ScriptLlm::new(vec![says(turn("Done", vec![], true))]);
     let h = harness(PilotConfig::default(), llm.clone(), vec![]);
     // Started in the password manager: nothing is read, nothing is asked.
-    let out = drive(&h.s.ctx, &vault().info, &goal("copy my bank password"), h.host.as_ref()).await;
+    let out = drive(
+        &h.s.ctx,
+        &vault().info,
+        &goal("copy my bank password"),
+        h.host.as_ref(),
+    )
+    .await;
     assert!(matches!(out.end, DriveEnd::Ended(StepOutcome::Blocked(_))));
     assert!(llm.requests().is_empty());
     assert_eq!(snapshots_of(&h.s.fake, VAULT), 0);
@@ -622,8 +715,18 @@ async fn opening_a_blackout_app_stops_before_looking_at_it() {
         false,
     ))]);
     let h = harness(PilotConfig::default(), llm, vec![]);
-    let out = drive(&h.s.ctx, &mail_win(), &goal("open my vault"), h.host.as_ref()).await;
-    assert!(matches!(out.end, DriveEnd::Ended(StepOutcome::Blocked(_))), "{:?}", out.end);
+    let out = drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("open my vault"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(
+        matches!(out.end, DriveEnd::Ended(StepOutcome::Blocked(_))),
+        "{:?}",
+        out.end
+    );
     assert_eq!(snapshots_of(&h.s.fake, VAULT), 0);
     assert_eq!(out.win.win, MAIL);
 }
@@ -631,14 +734,24 @@ async fn opening_a_blackout_app_stops_before_looking_at_it() {
 #[tokio::test(start_paused = true)]
 async fn open_switches_the_loop_to_that_apps_window() {
     let llm = ScriptLlm::new(vec![
-        says(turn("Opening Notes", vec![act(json!({"do": "open", "app": "Notes"}))], false)),
+        says(turn(
+            "Opening Notes",
+            vec![act(json!({"do": "open", "app": "Notes"}))],
+            false,
+        )),
         Box::new(|seen: &str| {
             assert!(seen.contains("App: Notes"), "{seen}");
             turn("Done", vec![], true).to_string()
         }),
     ]);
     let h = harness(PilotConfig::default(), llm, vec![]);
-    let out = drive(&h.s.ctx, &mail_win(), &goal("jot it in notes"), h.host.as_ref()).await;
+    let out = drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("jot it in notes"),
+        h.host.as_ref(),
+    )
+    .await;
     assert_eq!(out.end, DriveEnd::Done { answer: None });
     assert_eq!(out.win.win, NOTES);
     assert_eq!(*h.host.entered.lock().unwrap(), vec![MAIL, NOTES]);
@@ -662,7 +775,13 @@ async fn local_only_never_reaches_the_cloud_client() {
     let fake = mail_driver();
     let router = llm_router(cloud.clone(), local.clone(), false);
     let s = llm_step_harness_with_driver(fake.clone(), fake, PilotConfig::default(), router);
-    let out = drive(&s.ctx, &mail_win(), &goal("anything"), &wingsuit_pilot::drive::NoHost).await;
+    let out = drive(
+        &s.ctx,
+        &mail_win(),
+        &goal("anything"),
+        &wingsuit_pilot::drive::NoHost,
+    )
+    .await;
     assert_eq!(out.end, DriveEnd::Done { answer: None });
     assert_eq!(local.requests().len(), 1);
     assert!(cloud.requests().is_empty());
@@ -694,7 +813,11 @@ async fn typed_secrets_and_password_fields_never_reach_the_model() {
     let out = drive(&h.s.ctx, &mail_win(), &goal("log in"), h.host.as_ref()).await;
     assert_eq!(out.end, DriveEnd::Done { answer: None });
     assert!(typed(&h.s.fake).is_empty());
-    assert!(llm.seen(1).contains(copy::DRIVE_NO_PASSWORDS), "{}", llm.seen(1));
+    assert!(
+        llm.seen(1).contains(copy::DRIVE_NO_PASSWORDS),
+        "{}",
+        llm.seen(1)
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -710,7 +833,12 @@ async fn a_menu_the_app_cannot_take_in_the_background_is_a_failed_action_not_a_b
         )),
         Box::new(|seen: &str| {
             assert!(seen.contains(copy::DRIVE_NO_MENUS), "{seen}");
-            turn("Shortcut", vec![act(json!({"do": "key", "keys": "cmd+n"}))], false).to_string()
+            turn(
+                "Shortcut",
+                vec![act(json!({"do": "key", "keys": "cmd+n"}))],
+                false,
+            )
+            .to_string()
         }),
         says(turn("Done", vec![], true)),
     ]);
@@ -724,7 +852,12 @@ async fn a_menu_the_app_cannot_take_in_the_background_is_a_failed_action_not_a_b
     assert_eq!(out.end, DriveEnd::Done { answer: None });
     // The failed menu ended its batch: the shortcut ran once, on the next turn.
     assert_eq!(pressed(&h.s.fake), vec!["cmd+n".to_string()]);
-    assert!(!h.s.fake.calls().iter().any(|c| matches!(c, DriverCall::SetForegroundAllowed { .. })));
+    assert!(
+        !h.s.fake
+            .calls()
+            .iter()
+            .any(|c| matches!(c, DriverCall::SetForegroundAllowed { .. }))
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -737,7 +870,9 @@ async fn an_invented_number_or_menu_fails_without_acting() {
         )),
         says(turn(
             "Trying",
-            vec![act(json!({"do": "menu", "path": ["Format", "Make Plain Text"]}))],
+            vec![act(
+                json!({"do": "menu", "path": ["Format", "Make Plain Text"]}),
+            )],
             false,
         )),
         says(turn("Done", vec![], true)),
@@ -757,8 +892,15 @@ fn parse_turn_tolerates_a_code_fence_and_caps_the_batch() {
     let text = format!("```json\n{}\n```", turn("x", six, false));
     let t = parse_turn(&text).unwrap();
     assert_eq!(t.actions.len(), 5);
-    assert!(parse_turn("{\"note\": \"x\", \"actions\": [], \"done\": false, \"answer\": null, \"ask\": \"\"}").is_err());
-    assert!(parse_turn("{\"note\": \"x\", \"actions\": [{\"do\": \"fly\"}], \"done\": false}").is_err());
+    assert!(
+        parse_turn(
+            "{\"note\": \"x\", \"actions\": [], \"done\": false, \"answer\": null, \"ask\": \"\"}"
+        )
+        .is_err()
+    );
+    assert!(
+        parse_turn("{\"note\": \"x\", \"actions\": [{\"do\": \"fly\"}], \"done\": false}").is_err()
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -768,9 +910,10 @@ async fn pause_holds_the_loop_before_its_next_turn() {
     h.s.ctx.gate.pause();
     let ctx = h.s.ctx.clone();
     let host = h.host.clone();
-    let run = tokio::spawn(async move {
-        drive(&ctx, &notes_win(), &goal("anything"), host.as_ref()).await
-    });
+    let run =
+        tokio::spawn(
+            async move { drive(&ctx, &notes_win(), &goal("anything"), host.as_ref()).await },
+        );
     tokio::time::sleep(Duration::from_secs(5)).await;
     assert!(llm.requests().is_empty());
     h.s.ctx.gate.resume();
@@ -778,5 +921,350 @@ async fn pause_holds_the_loop_before_its_next_turn() {
     assert_eq!(out.end, DriveEnd::Done { answer: None });
 }
 
-#[allow(dead_code)]
-fn unused(_: Element) {}
+// ---------------------------------------------------------------- routing: who goes to the loop
+
+/// Pinned: what stays on the fast path (rules, shortcuts, the picker) and what is a goal for
+/// the loop, said the way a teammate would say it.
+#[test]
+fn the_router_sends_goals_to_the_loop_and_keeps_simple_commands_fast() {
+    use wingsuit_pilot::drive::wants_loop;
+    use wingsuit_pilot::plan::split;
+    use wingsuit_pilot::spans::segment;
+    let fast = [
+        "open Safari",
+        "play",
+        "click Reply",
+        "save",
+        "save the file",
+        "scroll down",
+        "type hello world",
+        "open Notes and type buy milk",
+        "new tab",
+        "press return",
+        "select all",
+        "zoom in",
+        "reply to Dana saying I'll be late",
+        "click the blue button in the top right corner",
+        "write a note about lunch",
+        "set my PIN to 4321",
+        "type my password hunter2",
+        "how do I export a PDF",
+        // Words said with no command are dictation, typed where the user is.
+        "see you at five",
+        "are you free tomorrow?",
+        "sounds good, thanks a lot",
+        "hello Dana",
+        // Two commands the rules cannot split: the Plan role splits them into fast steps.
+        "save the draft before you send it",
+    ];
+    let goals = [
+        "make a note with my grocery list: eggs, milk and that oat stuff",
+        "yo can you jot down a grocery list with eggs, milk and that oat stuff",
+        "find the invoice from Acme and tell me the total",
+        "what's the total on the Acme thing",
+        "how many unread emails do I have",
+        "when is my next meeting?",
+        "rename the three screenshots on the desktop to march-1, march-2, march-3",
+        "set the font of this doc to 14 pt and save it as notes.txt",
+        "bump the font up a bit",
+        "get rid of that draft",
+        "start a new doc and write a two-line haiku about coffee",
+        "close every tab except this one",
+        "can you open Safari",
+        "could you archive all the newsletters from this week",
+        "please clean up my desktop",
+        "go through my inbox and flag anything from my boss that needs a reply today",
+    ];
+    for text in fast {
+        let tasks = split(&segment(text));
+        assert!(
+            !wants_loop(text, &tasks),
+            "should stay on the fast path: {text}"
+        );
+    }
+    for text in goals {
+        let tasks = split(&segment(text));
+        assert!(wants_loop(text, &tasks), "should go to the loop: {text}");
+    }
+}
+
+// ---------------------------------------------------------------- routing in the pilot
+
+fn pilot_with(
+    llm: Arc<ScriptLlm>,
+    menus: Vec<MenuCommand>,
+    decider: wingsuit_decide::FakeDecider,
+) -> (P, Arc<Menus>) {
+    let fake = mail_driver();
+    fake.add_window(notes());
+    // Notes is the focused window; Mail is behind it.
+    let mut m = mail();
+    m.info.focused = false;
+    fake.add_window(m);
+    let menus = Menus::new(fake.clone(), menus, |fake: &FakeDriver, path: &[String]| {
+        if path.last().is_some_and(|p| p == "Bigger") {
+            let mut snap = fake.snapshot_of(NOTES).unwrap();
+            snap.info.title = "Notes (bigger)".into();
+            fake.add_window(snap);
+        }
+    });
+    let router = llm_router(
+        Arc::new(wingsuit_llm::fake::FakeLlm::new(vec![])),
+        llm,
+        false,
+    );
+    let (_tx, rx) = tokio::sync::watch::channel(router);
+    std::mem::forget(_tx);
+    let p = llm_pilot_harness_with(
+        fake,
+        menus.clone(),
+        decider,
+        PilotConfig::default(),
+        rx,
+        None,
+    );
+    (p, menus)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_goal_said_like_a_teammate_runs_the_loop_not_dictation() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Making the font bigger",
+            vec![act(
+                json!({"do": "menu", "path": ["Format", "Font", "Bigger"]}),
+            )],
+            false,
+        )),
+        says(turn("Done", vec![], true)),
+    ]);
+    let (p, menus) = pilot_with(
+        llm.clone(),
+        vec![menu(&["Format", "Font", "Bigger"], Some("cmd+="))],
+        picker(&[]),
+    );
+    type_in(&p, "bump the font up a bit").await;
+    idle(&p).await;
+    assert_eq!(llm.requests().len(), 2);
+    assert!(llm.seen(0).contains("App: Notes"), "{}", llm.seen(0));
+    assert_eq!(menus.pressed.lock().unwrap().len(), 1);
+    // Nothing was typed: the words were never dictation.
+    assert!(typed(&p.fake).is_empty());
+    let st = status(&p);
+    assert!(
+        matches!(st.outcomes.last(), Some((_, StepOutcome::Done { .. }))),
+        "{:?}",
+        st.outcomes
+    );
+    // The panel: the goal's line, then one line per action.
+    let lines: Vec<String> = st.agents[0].steps.iter().map(|l| l.text.clone()).collect();
+    assert!(
+        lines.contains(&"Choose Format > Font > Bigger".to_string()),
+        "{lines:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_simple_command_keeps_the_fast_path_and_never_calls_the_loop() {
+    let llm = ScriptLlm::new(vec![]);
+    let (p, _) = pilot_with(
+        llm.clone(),
+        vec![],
+        picker(&[rule("flag", "Flag", "click")]),
+    );
+    // Mail in front for this one.
+    let mut m = mail();
+    m.info.focused = true;
+    p.fake.add_window(m);
+    let mut n = notes();
+    n.info.focused = false;
+    p.fake.add_window(n);
+    type_in(&p, "click flag").await;
+    idle(&p).await;
+    assert!(llm.requests().is_empty());
+    assert_eq!(clicks(&p.fake), vec![token_of("Flag")]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn plain_dictation_is_still_typed_where_the_user_is() {
+    let llm = ScriptLlm::new(vec![]);
+    let (p, _) = pilot_with(llm.clone(), vec![], picker(&[rule("see", "Note", "type")]));
+    type_in(&p, "see you at five").await;
+    idle(&p).await;
+    assert!(llm.requests().is_empty());
+    assert_eq!(typed(&p.fake).len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_step_that_would_ask_hands_its_words_to_the_loop() {
+    // The picker has no idea: no guess is worth making, and the step would ask "Which one?".
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            assert!(seen.contains("<goal>click the thingy</goal>"), "{seen}");
+            let n = n_of(seen, "Share");
+            turn(
+                "Clicking it",
+                vec![act(json!({"do": "click", "n": n}))],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Done", vec![], true)),
+    ]);
+    let (p, _) = pilot_with(
+        llm.clone(),
+        vec![],
+        unsure_picker(&[rule("thingy", "Share", "click")], 0.01),
+    );
+    type_in(&p, "click the thingy").await;
+    idle(&p).await;
+    assert_eq!(llm.requests().len(), 2);
+    // No badges went up: nobody was asked.
+    assert!(
+        p.ui.rec
+            .marks()
+            .iter()
+            .all(|m| !matches!(m, wingsuit_proto::messages::Mark::Badges { .. }))
+    );
+    let st = status(&p);
+    assert!(
+        matches!(st.outcomes.last(), Some((_, StepOutcome::Done { .. }))),
+        "{:?}",
+        st.outcomes
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_users_reply_to_a_loop_question_goes_on_with_the_same_goal() {
+    let llm = ScriptLlm::new(vec![
+        says(
+            json!({"note": "Checking", "actions": [], "done": false, "answer": null,
+                    "ask": "Which list, groceries or chores?"}),
+        ),
+        Box::new(|seen: &str| {
+            assert!(seen.contains("add eggs to my list"), "{seen}");
+            assert!(seen.contains("Which list, groceries or chores?"), "{seen}");
+            assert!(seen.contains("groceries"), "{seen}");
+            turn("Done", vec![], true).to_string()
+        }),
+    ]);
+    let (p, _) = pilot_with(llm.clone(), vec![], picker(&[]));
+    type_in(&p, "yo add eggs to my list").await;
+    idle(&p).await;
+    let bar = p.ui.rec.bars().pop().unwrap();
+    assert_eq!(bar.text, "Which list, groceries or chores?");
+    type_in(&p, "groceries").await;
+    idle(&p).await;
+    assert_eq!(llm.requests().len(), 2);
+    // "groceries" was never typed as dictation.
+    assert!(typed(&p.fake).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dry_run_plans_one_batch_and_acts_on_nothing() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Flag");
+            turn("Flagging", vec![act(json!({"do": "click", "n": n}))], false).to_string()
+        }),
+        says(turn("never", vec![], true)),
+    ]);
+    let cfg = PilotConfig {
+        dry_run: true,
+        ..PilotConfig::default()
+    };
+    let h = harness(cfg, llm.clone(), vec![]);
+    let out = drive(&h.s.ctx, &mail_win(), &goal("flag it"), h.host.as_ref()).await;
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    assert_eq!(llm.requests().len(), 1);
+    assert!(clicks(&h.s.fake).is_empty());
+}
+
+// ---------------------------------------------------------------- live: the real local model
+
+/// The loop against the real local Plan model (Ollama `qwen3.5:9b` on loopback), over fake
+/// windows: proves the prompt and schema work with the model local-only mode uses, and prints
+/// the timings. Touches no app. Run with `cargo test -p wingsuit-pilot --test drive -- --ignored
+/// --nocapture` while Ollama runs.
+#[tokio::test]
+#[ignore = "needs Ollama with qwen3.5:9b on 127.0.0.1:11434"]
+async fn live_local_model_runs_two_goals() {
+    let ollama: Arc<dyn wingsuit_llm::LlmClient> =
+        Arc::new(wingsuit_llm::ollama::OllamaClient::new(
+            url::Url::parse("http://127.0.0.1:11434").unwrap(),
+            None,
+        ));
+    let router = llm_router(
+        Arc::new(wingsuit_llm::fake::FakeLlm::new(vec![])),
+        ollama,
+        false,
+    );
+    let cfg = PilotConfig {
+        cursor_speed_ms: 0,
+        // A cold model load takes longer than a turn may.
+        drive: DriveLimits {
+            local_ms: 120_000,
+            ..DriveLimits::default()
+        },
+        ..PilotConfig::default()
+    };
+
+    // 1. A note, said like a teammate.
+    let fake = mail_driver();
+    fake.add_window(notes());
+    let m = Menus::new(
+        fake.clone(),
+        vec![
+            menu(&["File", "New Note"], Some("cmd+n")),
+            menu(&["File", "Close"], Some("cmd+w")),
+            menu(&["Edit", "Undo"], Some("cmd+z")),
+            menu(&["Format", "Font", "Bigger"], Some("cmd+=")),
+        ],
+        new_note,
+    );
+    let s = llm_step_harness_with_driver(fake.clone(), m.clone(), cfg.clone(), router.clone());
+    let host = RecHost::default();
+    let started = std::time::Instant::now();
+    let g = goal("yo can you jot down a grocery list for me: eggs, milk and that oat stuff");
+    let out = drive(&s.ctx, &notes_win(), &g, &host).await;
+    let note = fake.snapshot_of(NOTES).unwrap().elements[1].value.clone();
+    println!(
+        "note goal: {:?} in {} turns, {} actions, {:.1} s; note = {note:?}; lines = {:?}",
+        out.end,
+        out.turns,
+        out.actions,
+        started.elapsed().as_secs_f64(),
+        host.lines.lock().unwrap()
+    );
+    for t in marks_named(&s.sink, "drive.turn") {
+        println!(
+            "  turn {} ms={} actions={}",
+            t.attrs["turn"], t.attrs["ms"], t.attrs["actions"]
+        );
+    }
+    assert!(matches!(out.end, DriveEnd::Done { .. }), "{:?}", out.end);
+    assert!(note.unwrap_or_default().to_lowercase().contains("eggs"));
+
+    // 2. A question, answered from the window.
+    let fake = mail_driver();
+    let mut inv = mail();
+    let mut total = el(9, "AXStaticText", "Total", r(20.0, 500.0));
+    total.value = Some("$420.00".into());
+    inv.elements.push(total);
+    inv.info.title = "Invoice 1042 from Acme".into();
+    fake.add_window(inv);
+    let s = llm_step_harness_with_driver(fake.clone(), fake, cfg, router);
+    let started = std::time::Instant::now();
+    let g = goal("what's the total on the Acme thing");
+    let out = drive(&s.ctx, &mail_win(), &g, &wingsuit_pilot::drive::NoHost).await;
+    println!(
+        "question goal: {:?} in {} turns, {:.1} s",
+        out.end,
+        out.turns,
+        started.elapsed().as_secs_f64()
+    );
+    match out.end {
+        DriveEnd::Done { answer: Some(a) } => assert!(a.contains("420"), "{a}"),
+        other => panic!("{other:?}"),
+    }
+}

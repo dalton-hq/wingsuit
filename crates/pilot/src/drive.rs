@@ -113,7 +113,9 @@ impl DriveHost for NoHost {
 #[derive(Debug, Clone, PartialEq)]
 pub enum DriveEnd {
     /// The model saw the goal reached. `answer` is what to tell the user, for a question.
-    Done { answer: Option<String> },
+    Done {
+        answer: Option<String>,
+    },
     /// The model asked the user this.
     Asked(String),
     /// The loop stopped itself (a limit, a loop, the model); the text says why.
@@ -445,7 +447,10 @@ async fn observe(
     }
     // A thin tree: the pixels' words join it, read on this Mac.
     let thin = sparse::actionable_count(&snap) < 3 || sparse::is_sparse(&snap);
-    if thin && look.is_none() && let Some(words) = ocr_text(ctx, win).await {
+    if thin
+        && look.is_none()
+        && let Some(words) = ocr_text(ctx, win).await
+    {
         text.push_str(&format!("<screen_text>\n{words}\n</screen_text>\n"));
     }
     if let Some(look) = look {
@@ -665,7 +670,7 @@ impl Did {
 }
 
 /// The element candidate `n` stands for.
-fn element<'a>(obs: &'a Observed, n: u32) -> Option<&'a Element> {
+fn element(obs: &Observed, n: u32) -> Option<&Element> {
     let c = obs.list.by_n(n)?;
     obs.snap.elements.iter().find(|e| e.idx == c.element_idx)
 }
@@ -681,7 +686,11 @@ fn describe(act: &Act, obs: &Observed) -> (String, String) {
     let what = match act.verb {
         Verb::Click | Verb::Select => label(act.n).unwrap_or_default(),
         Verb::Type => typed.clone(),
-        Verb::Key => act.keys.as_deref().map(copy::keys_label).unwrap_or_default(),
+        Verb::Key => act
+            .keys
+            .as_deref()
+            .map(copy::keys_label)
+            .unwrap_or_default(),
         Verb::Menu => act
             .path
             .as_deref()
@@ -738,6 +747,7 @@ async fn app_window(ctx: &AgentCtx, app: &str, opened: Option<WindowInfo>) -> Op
 
 /// Runs one action through the step's pipeline. `win` moves when the action opened (or
 /// switched to) another app.
+#[allow(clippy::too_many_arguments)]
 async fn act_one(
     ctx: &AgentCtx,
     llm: &LlmRouter,
@@ -956,7 +966,12 @@ async fn act_one(
 // ---------------------------------------------------------------- the loop
 
 /// Runs the loop for `goal`, starting in `start`. See the module docs.
-pub async fn drive(ctx: &AgentCtx, start: &WindowInfo, goal: &Goal, host: &dyn DriveHost) -> Driven {
+pub async fn drive(
+    ctx: &AgentCtx,
+    start: &WindowInfo,
+    goal: &Goal,
+    host: &dyn DriveHost,
+) -> Driven {
     let limits = ctx.cfg.drive;
     let mut win = start.clone();
     let mut turns = 0;
@@ -1039,8 +1054,7 @@ async fn run(
         // Blackout: never observed, never acted on.
         if !ctx.cfg.blackout_list().allows(&win.bundle_id) {
             let text = copy::blackout(&win.app_name);
-            ctx.ui
-                .send(CoreMsg::Bar(bar_waiting(&ctx.name, &text)));
+            ctx.ui.send(CoreMsg::Bar(bar_waiting(&ctx.name, &text)));
             return DriveEnd::Ended(StepOutcome::Blocked(text));
         }
         *turns += 1;
@@ -1131,5 +1145,257 @@ async fn run(
                 Flow::End(end) => return end,
             }
         }
+        // A dry run lands nothing: the next look would show the same screen. One batch shows
+        // what the loop would do.
+        if ctx.cfg.dry_run {
+            return DriveEnd::Done {
+                answer: plan.answer.map(|a| clip(&a, 300)),
+            };
+        }
     }
+}
+
+// ---------------------------------------------------------------- routing
+
+/// Words a request to a teammate opens with: "can you …", "yo …", "help me …" (pinned).
+const LEADS: [&str; 21] = [
+    "can you",
+    "could you",
+    "would you",
+    "will you",
+    "can u",
+    "could u",
+    "pls",
+    "yo",
+    "hey",
+    "let's",
+    "lets",
+    "i need you to",
+    "i want you to",
+    "go ahead and",
+    "help me",
+    "i need to",
+    "i want to",
+    "i'd like to",
+    "id like to",
+    "i'd like you to",
+    "do me a favor",
+];
+/// Filler before a request that does not change it.
+const FILLERS: [&str; 3] = ["please", "ok", "okay"];
+/// Words that ask to be told something: the goal is an answer.
+const TELL_ME: [&str; 5] = [
+    "tell me",
+    "let me know",
+    "show me how many",
+    "find out",
+    "what is",
+];
+/// Question words a request for an answer opens with (pinned). A question with "you" in it is
+/// one the user is dictating to someone else.
+const QUESTIONS: [&str; 17] = [
+    "what",
+    "what's",
+    "whats",
+    "when",
+    "where",
+    "which",
+    "who",
+    "whose",
+    "why",
+    "how many",
+    "how much",
+    "how long",
+    "is there",
+    "are there",
+    "did i",
+    "do i",
+    "have i",
+];
+/// Words for many things at once.
+const QUANTIFIERS: [&str; 17] = [
+    "all",
+    "every",
+    "each",
+    "both",
+    "everything",
+    "anything",
+    "everyone",
+    "two",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "ten",
+    "few",
+];
+/// Verbs that open a request no rule knows, said with no command verb the rules know (the
+/// rules then hear the words as dictation). Pinned.
+const GOAL_VERBS: [&str; 34] = [
+    "jot",
+    "bump",
+    "nudge",
+    "crank",
+    "rename",
+    "sort",
+    "tidy",
+    "clean",
+    "organize",
+    "organise",
+    "increase",
+    "decrease",
+    "mark",
+    "label",
+    "schedule",
+    "book",
+    "draft",
+    "duplicate",
+    "convert",
+    "format",
+    "empty",
+    "fix",
+    "edit",
+    "summarize",
+    "summarise",
+    "translate",
+    "attach",
+    "share",
+    "download",
+    "install",
+    "enable",
+    "disable",
+    "bookmark",
+    "figure",
+];
+/// Verbs that open a request only when an object follows ("get rid of", "make a note"), not as
+/// dictation ("get well soon", "make sure you call").
+const OBJECT_VERBS: [&str; 10] = [
+    "get", "make", "take", "start", "check", "look", "read", "list", "put", "grab",
+];
+/// What may follow an [`OBJECT_VERBS`] verb for it to be a request.
+const OBJECT_STARTS: [&str; 18] = [
+    "the", "a", "an", "my", "that", "this", "these", "those", "it", "them", "rid", "me", "up",
+    "down", "out", "all", "every", "through",
+];
+/// Pronouns that make a later task depend on an earlier one: "… and save *it* as notes.txt".
+const PRONOUNS: [&str; 5] = ["it", "them", "that", "this", "those"];
+/// Words that carry no content, for the length rule.
+const STOP_WORDS: [&str; 40] = [
+    "the", "a", "an", "to", "of", "and", "or", "in", "on", "at", "for", "with", "from", "by", "my",
+    "me", "i", "it", "this", "that", "these", "those", "is", "are", "be", "so", "up", "down",
+    "out", "please", "just", "then", "now", "into", "onto", "your", "you", "its", "our", "we",
+];
+/// Content words that make a command a goal on their own.
+const LONG: usize = 9;
+
+/// Lower-case words, apostrophes made straight.
+fn said_words(text: &str) -> Vec<String> {
+    crate::text::words(&text.replace(['’', '‘'], "'"))
+        .split(' ')
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn starts_with(words: &[String], phrase: &str) -> bool {
+    let p: Vec<&str> = phrase.split(' ').collect();
+    words.len() >= p.len() && words.iter().zip(&p).all(|(w, p)| w == p)
+}
+
+fn holds(words: &[String], phrase: &str) -> bool {
+    (0..words.len()).any(|i| starts_with(&words[i..], phrase))
+}
+
+/// The words without leading fillers ("please", "ok").
+fn unfilled(mut words: &[String]) -> &[String] {
+    while words.first().is_some_and(|w| FILLERS.contains(&w.as_str())) {
+        words = &words[1..];
+    }
+    words
+}
+
+/// Words said with no command the rules know that still ask for something: a goal verb, or a
+/// verb that takes an object with one after it.
+fn asks_for_something(words: &[String]) -> bool {
+    let w = unfilled(words);
+    match w {
+        [first, ..] if GOAL_VERBS.contains(&first.as_str()) => true,
+        [first, next, ..] if OBJECT_VERBS.contains(&first.as_str()) => {
+            OBJECT_STARTS.contains(&next.as_str())
+        }
+        _ => false,
+    }
+}
+
+/// A question for an answer on screen, not one dictated to someone ("are you free?").
+fn is_question(words: &[String]) -> bool {
+    let w = unfilled(words);
+    QUESTIONS.iter().any(|q| starts_with(w, q))
+        && !w
+            .iter()
+            .any(|x| matches!(x.as_str(), "you" | "your" | "u" | "you're" | "ya"))
+}
+
+/// Whether a request goes to the task loop instead of the fast path (rules, shortcuts, skills,
+/// the picker). A goal is: a request to a teammate ("can you …", "yo …"), a question for an
+/// answer ("what's the total …", "tell me …"), commands that depend on each other ("… and save
+/// it as notes.txt"), many things at once ("all",
+/// "every", "three"), words that ask for something no command verb names ("bump the font up",
+/// "get rid of that draft"), or a long command no rule matches. Never a request that names a
+/// secret field, and never a how-to question (teach mode shows those). Words dictated with no
+/// command stay dictation ("see you at five"). Two commands the rules could not split ("save
+/// the draft before you send it") are not a goal: the Plan role splits them into fast steps,
+/// and any of those that would ask hands off to the loop.
+pub fn wants_loop(text: &str, tasks: &[crate::plan::TaskSpec]) -> bool {
+    use crate::plan::{self, Secret};
+    if tasks.is_empty()
+        || plan::names_secret(text)
+        || tasks.iter().any(|t| t.secret != Secret::None)
+        || crate::teach::is_how_to(text)
+    {
+        return false;
+    }
+    let all = said_words(text);
+    let all = unfilled(&all);
+    if LEADS.iter().any(|l| starts_with(all, l))
+        || TELL_ME.iter().any(|p| holds(all, p))
+        || is_question(all)
+    {
+        return true;
+    }
+    for t in tasks {
+        let words = said_words(&t.text);
+        let dictation_only = t
+            .dictation
+            .as_deref()
+            .is_some_and(|d| d.trim() == t.text.trim());
+        if dictation_only {
+            if asks_for_something(&words) {
+                return true;
+            }
+            continue;
+        }
+        if plan::shortcut_for(&t.text).is_some() && words.len() <= 3 {
+            continue;
+        }
+        if asks_for_something(&words) || words.iter().any(|w| QUANTIFIERS.contains(&w.as_str())) {
+            return true;
+        }
+        let content = words
+            .iter()
+            .filter(|w| !STOP_WORDS.contains(&w.as_str()))
+            .count();
+        if content >= LONG {
+            return true;
+        }
+    }
+    // A later task that works on what an earlier one made: one goal, not two steps.
+    tasks.len() > 1
+        && tasks[1..].iter().any(|t| {
+            let w = said_words(&t.text);
+            w.get(1).is_some_and(|x| PRONOUNS.contains(&x.as_str()))
+        })
 }
