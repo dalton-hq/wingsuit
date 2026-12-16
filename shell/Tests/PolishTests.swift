@@ -138,6 +138,17 @@ func polishTests() {
         }
     }
 
+    // MARK: Alive, not busy
+
+    test("the acting mark breathes slowly and softly; still under Reduce Motion or in snapshots") {
+        let samples = stride(from: 0.0, through: 4.0, by: 0.01).map { Breath.opacity(at: $0) }
+        expectEqual(samples.min()!, Breath.low, accuracy: 0.01)
+        expectEqual(samples.max()!, 1, accuracy: 0.01)
+        expect(Breath.low >= 0.55, "never fades out: \(Breath.low)")
+        expect(Breath.period >= 1.6 && Breath.period <= 3, "slow: \(Breath.period) s")
+        expectEqual(Breath.opacity(at: nil), 1, "still")
+    }
+
     // MARK: Spacing on the 4 pt grid
 
     test("the pill's padding and gaps sit on the 4 pt grid") {

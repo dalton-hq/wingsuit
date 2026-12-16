@@ -124,12 +124,12 @@ struct BarContent: View {
                 label(state.text, color: Theme.secondary)
                 trailingButton
             case .acting:
-                GlideMark().frame(width: 13, height: 13)
+                ActingMark().frame(width: 13, height: 13)
                 label(state.text)
                 if let detail = state.detail { label(detail, color: Theme.secondary).layoutPriority(1) }
                 trailingButton
             case .agents:
-                GlideMark().frame(width: 13, height: 13)
+                ActingMark().frame(width: 13, height: 13)
                 AgentDots(agents: state.agents)
                 label(state.text)
                 trailingButton
@@ -187,6 +187,35 @@ struct BarContent: View {
 }
 
 // MARK: - Pieces
+
+/// The acting mark's breath: a slow, soft rise and fall of its opacity, so a pill at work looks
+/// alive without moving. nil time (Reduce Motion, snapshots) holds it at full.
+enum Breath {
+    static let period: Double = 2.2
+    static let low: Double = 0.6
+
+    static func opacity(at t: Double?) -> Double {
+        guard let t else { return 1 }
+        let phase = (1 + cos(2 * .pi * t / period)) / 2  // 1 → 0 → 1
+        return low + (1 - low) * phase
+    }
+}
+
+/// The mark while Wingsuit acts: it breathes.
+struct ActingMark: View {
+    @Environment(\.motion) private var motion
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        if motion && !reduceMotion {
+            TimelineView(.animation) { ctx in
+                GlideMark().opacity(Breath.opacity(at: ctx.date.timeIntervalSinceReferenceDate))
+            }
+        } else {
+            GlideMark()
+        }
+    }
+}
 
 /// The waiting bar's dot: a hollow ring for a question, a filled amber dot with a soft glow for a
 /// problem only the user can fix (the toasts' warning dot).
