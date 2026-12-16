@@ -605,8 +605,13 @@ class ScreenStudioRecorder(Recorder):
     def stop(self) -> tuple[Path, float]:
         self.env.ask("Press Stop in Screen Studio, and press Enter here at the same moment: ")
         t = self.env.clock.now()
-        found = newest_recording(self.roots, self.started_wall)
-        if found:
+        found = None
+        for _ in range(20):  # Screen Studio may take a few seconds to write the project
+            found = newest_recording(self.roots, self.started_wall)
+            if found:
+                break
+            time.sleep(1.0)
+        if found and wait_until_written(found):
             self.env.say(f"found Screen Studio's raw recording: {found}")
             return found, t
         while True:
@@ -616,9 +621,10 @@ class ScreenStudioRecorder(Recorder):
 
 
 def newest_recording(roots: tuple[str, ...], since_wall: float) -> Path | None:
-    """The newest .mp4/.mov under the roots (inside a .screenstudio project when there is one),
-    written after `since_wall`. Read-only."""
-    best: tuple[float, Path] | None = None
+    """The screen track of the newest Screen Studio project under the roots (a file inside a
+    .screenstudio bundle, preferring one named for a display over a webcam's), written after
+    `since_wall`. Read-only."""
+    best: tuple[int, float, Path] | None = None
     for root in roots:
         r = Path(root).expanduser()
         if not r.is_dir():
@@ -626,9 +632,25 @@ def newest_recording(roots: tuple[str, ...], since_wall: float) -> Path | None:
         for pattern in ("*.screenstudio/**/*.mp4", "*.screenstudio/**/*.mov"):
             for f in r.glob(pattern):
                 m = f.stat().st_mtime
-                if m >= since_wall and (best is None or m > best[0]):
-                    best = (m, f)
-    return best[1] if best else None
+                if m < since_wall:
+                    continue
+                key = (1 if "display" in f.name.lower() else 0, m, f)
+                if best is None or key[:2] > best[:2]:
+                    best = key
+    return best[2] if best else None
+
+
+def wait_until_written(path: Path, timeout_s: float = 30.0, poll_s: float = 1.0) -> bool:
+    """True once the file's size stops changing (a recorder may still be finishing it)."""
+    last, waited = -1, 0.0
+    while waited <= timeout_s:
+        size = path.stat().st_size if path.exists() else -1
+        if size > 0 and size == last:
+            return True
+        last = size
+        time.sleep(poll_s)
+        waited += poll_s
+    return False
 
 
 # ---------------------------------------------------------------------------- one take

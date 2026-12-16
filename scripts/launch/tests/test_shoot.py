@@ -558,6 +558,27 @@ class SimpleSetTest(unittest.TestCase):
             self.assertTrue(s["src"].endswith("take-1-T1.mov"))
 
 
+class ScreenStudioTest(unittest.TestCase):
+    def test_finds_the_display_recording_in_the_newest_project(self):
+        import time as _time
+
+        root = Path(tempfile.mkdtemp())
+        old = root / "Old.screenstudio" / "recording"
+        old.mkdir(parents=True)
+        (old / "channel-1-display-0.mp4").write_bytes(b"old")
+        since = _time.time()
+        os.utime(old / "channel-1-display-0.mp4", (since - 60, since - 60))
+        new = root / "Built-in Retina Display 2026-12-16.screenstudio" / "recording"
+        new.mkdir(parents=True)
+        (new / "channel-2-webcam-0.mp4").write_bytes(b"cam")
+        (new / "channel-1-display-0.mp4").write_bytes(b"screen")
+        os.utime(new / "channel-1-display-0.mp4", (since + 1, since + 1))
+        os.utime(new / "channel-2-webcam-0.mp4", (since + 5, since + 5))  # written last, still not the screen
+        found = shoot.newest_recording((str(root),), since - 1)
+        self.assertEqual(found, new / "channel-1-display-0.mp4")
+        self.assertIsNone(shoot.newest_recording((str(root / "nope"),), since - 1))
+
+
 class KeysFallbackTest(unittest.TestCase):
     def test_when_key_poster_cant_post_you_press_and_the_moment_is_your_enter(self):
         f = Fakes()
