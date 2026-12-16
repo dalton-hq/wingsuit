@@ -22,6 +22,15 @@ use url::Url;
 pub const NUM_CTX: u32 = 8192;
 /// Models stay loaded this long after each request unless the caller says otherwise.
 pub const DEFAULT_KEEP_ALIVE: &str = "5m";
+/// What a 9B model gets on a Mac with less than [`SMALL_MAC_BYTES`] when the caller set no
+/// keep-alive of its own. One unsure step can load qwen3.5:9b and then Holo-3.1-9B (about 6 GB
+/// each), and a 16 GB Mac also holds the picker and the user's own apps: kept for the default 5
+/// minutes, a 9B model pushes the Mac into swap long after the task is over. Two minutes still
+/// covers the steps of one task and a quick follow-up, so a model is warm when the next unsure
+/// step comes, and frees its memory soon after the user is done.
+pub const SMALL_MAC_KEEP_ALIVE: &str = "2m";
+/// Below this much memory a Mac is "small" for [`SMALL_MAC_KEEP_ALIVE`].
+pub const SMALL_MAC_BYTES: u64 = 32 << 30;
 /// Freeing memory is best effort, so the unload that precedes a model switch gets its own short
 /// timeout instead of the (much longer) request timeout.
 pub const UNLOAD_TIMEOUT: Duration = Duration::from_secs(10);
@@ -30,6 +39,10 @@ pub struct OllamaClient {
     http: reqwest::Client,
     endpoint: Url,
     keep_alive: Value,
+    /// The caller chose `keep_alive`: it applies to every model.
+    keep_alive_chosen: bool,
+    /// A Mac under [`SMALL_MAC_BYTES`] (or one whose memory is unknown): see [`Self::with_memory`].
+    small_mac: bool,
     timeouts: Timeouts,
     unload_timeout: Duration,
     /// Who may talk to Ollama about which model. See [`Leases`].
@@ -138,13 +151,31 @@ impl OllamaClient {
         Self {
             http: build_http(true, &timeouts),
             endpoint: endpoint_url(&base, &["api", "chat"]),
+            keep_alive_chosen: keep_alive.is_some(),
             keep_alive: keep_alive_value(keep_alive.as_deref().unwrap_or(DEFAULT_KEEP_ALIVE)),
+            small_mac: false,
             timeouts,
             unload_timeout: UNLOAD_TIMEOUT,
             leases: Arc::new(Leases {
                 state: Mutex::default(),
                 changed: Notify::new(),
             }),
+        }
+    }
+
+    /// This Mac's memory in bytes (0 when it could not be read). Under [`SMALL_MAC_BYTES`], a 9B
+    /// model gets [`SMALL_MAC_KEEP_ALIVE`] unless the caller chose a keep-alive.
+    pub fn with_memory(mut self, bytes: u64) -> Self {
+        self.small_mac = bytes < SMALL_MAC_BYTES;
+        self
+    }
+
+    /// The keep-alive sent with a request for `model`.
+    fn keep_alive_for(&self, model: &str) -> Value {
+        if self.small_mac && !self.keep_alive_chosen && is_9b(model) {
+            json!(SMALL_MAC_KEEP_ALIVE)
+        } else {
+            self.keep_alive.clone()
         }
     }
 
@@ -281,7 +312,7 @@ impl OllamaClient {
         stream: bool,
     ) -> Result<reqwest::RequestBuilder, LlmError> {
         policy::check_url(&self.endpoint, true)?;
-        let body = build_body(model, req, stream, &self.keep_alive)?;
+        let body = build_body(model, req, stream, &self.keep_alive_for(model))?;
         Ok(self.http.post(self.endpoint.clone()).json(&body))
     }
 }
@@ -348,6 +379,19 @@ impl LlmClient for OllamaClient {
 }
 
 // ---- request body --------------------------------------------------------------------------
+
+/// Whether `model` names a 9B model: "9b" as its own size, as in `qwen3.5:9b` or
+/// `Holo-3.1-9B-GGUF`, never `19b` or `0.9b`.
+pub fn is_9b(model: &str) -> bool {
+    let m = model.to_lowercase();
+    let b = m.as_bytes();
+    m.match_indices("9b").any(|(i, _)| {
+        let before = i.checked_sub(1).map(|j| b[j]);
+        let after = b.get(i + 2).copied();
+        !before.is_some_and(|c| c.is_ascii_digit() || c == b'.')
+            && !after.is_some_and(|c| c.is_ascii_alphanumeric())
+    })
+}
 
 fn keep_alive_value(s: &str) -> Value {
     match s.trim().parse::<i64>() {

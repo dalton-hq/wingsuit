@@ -203,6 +203,56 @@ async fn keep_alive_sent() {
     assert_eq!(sent(&server).await["keep_alive"], json!(0));
 }
 
+/// On a Mac under 32 GB the 9B models leave memory soon after the last call; anything else, an
+/// explicit keep-alive, or a big Mac keeps the default.
+#[tokio::test]
+async fn nine_b_models_get_a_short_keep_alive_on_small_macs() {
+    const GIB: u64 = 1 << 30;
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        200,
+        fixture("chat-nonstream-qwen3.5-9b-nothink-cold.json"),
+        "application/json",
+    )
+    .await;
+    let url = || Url::parse(&server.uri()).unwrap();
+    let small = OllamaClient::new(url(), None).with_memory(16 * GIB);
+    for model in [QWEN, HOLO] {
+        small.complete(model, &req()).await.unwrap();
+        assert_eq!(sent(&server).await["keep_alive"], "2m", "{model}");
+    }
+    small.complete("qwen3.5:4b", &req()).await.unwrap();
+    assert_eq!(sent(&server).await["keep_alive"], "5m");
+    // Memory unknown (the read failed): a small Mac.
+    let unknown = OllamaClient::new(url(), None).with_memory(0);
+    unknown.complete(QWEN, &req()).await.unwrap();
+    assert_eq!(sent(&server).await["keep_alive"], "2m");
+    let big = OllamaClient::new(url(), None).with_memory(32 * GIB);
+    big.complete(QWEN, &req()).await.unwrap();
+    assert_eq!(sent(&server).await["keep_alive"], "5m");
+    let chosen = OllamaClient::new(url(), Some("30m".into())).with_memory(16 * GIB);
+    chosen.complete(QWEN, &req()).await.unwrap();
+    assert_eq!(sent(&server).await["keep_alive"], "30m");
+}
+
+#[test]
+fn nine_b_names() {
+    use wingsuit_llm::ollama::is_9b;
+    for m in [QWEN, HOLO, "qwen3.5:9B", "foo-9b"] {
+        assert!(is_9b(m), "{m}");
+    }
+    for m in [
+        "qwen3.5:4b",
+        "llama-19b",
+        "tiny-0.9b",
+        "x:9bx",
+        "qwen3.5:27b",
+    ] {
+        assert!(!is_9b(m), "{m}");
+    }
+}
+
 #[tokio::test]
 async fn think_false_and_num_ctx_always_sent() {
     let json_server = MockServer::start().await;
