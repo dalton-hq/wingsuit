@@ -14,7 +14,7 @@ scripts/launch/shoot.sh --rehearse       # every request as a dry run (wingsuit 
 scripts/launch/shoot.sh --repo-url github.com/<github-user>/wingsuit
 ```
 
-The last line is the whole shoot. It prints a privacy checklist and waits for Enter. Then, for each take in `scripts/launch/takes.toml`, it rebuilds the demo files, opens the take's windows with `open -g`, waits for Enter, starts the recorder, sends the requests (`wingsuit do --json`, through the app, so the pill shows them) and the keys (`key-poster`), and stops the recorder. A few moments depend on Wingsuit (the badges are up, the countdown is showing): for those it prints a cue and waits for your Enter. Afterwards it stamps every event relative to the recording's start, writes `docs/launch/shoot-log.md`, fills `edit-list.json`'s `src` and `in` from the stamps (every cut stays on the beat grid) and runs `cut-video.sh`.
+The last line is the whole shoot. It prints a privacy checklist and waits for Enter. Then, for each take in `scripts/launch/takes.toml`, it rebuilds the demo files, opens the take's windows with `open -g`, waits for Enter, starts the recorder, sends the requests (`wingsuit do --json`, through the app, so the pill shows them) and the keys (`key-poster`), and stops the recorder. A few moments depend on Wingsuit (the badges are up, the countdown is showing): for those it prints a cue and waits for your Enter, and some cues ask you to type a word in the pill right after (`1`, `stop`, `just do it`). Wingsuit takes an answer or a stop only from you: from `wingsuit do` a "1" would start a new task and a "stop" is refused ("Say that to Wingsuit yourself."). Type `s` at a cue to skip it if the moment never comes; its shot then continues the one before. After each Enter the take's app (Stickies, or TextEdit for teach mode) is put back in front. Afterwards it stamps every event relative to the recording's start, writes `docs/launch/shoot-log.md`, fills `edit-list.json`'s `src` and `in` from the stamps (every cut stays on the beat grid) and runs `cut-video.sh`.
 
 | Flag | What it does |
 |---|---|
@@ -52,7 +52,7 @@ The end card is made by the edit pipeline, not recorded. The old storyboard's "I
 
 ## 2. The agents and the exact wording
 
-Requests are typed, so the take never depends on the mic or room noise, and the music has no voice to fight. Type them into the pill, or have the director send them with `wingsuit do "…"` while Wingsuit is open (it then goes through the app, where you see it and can stop it). The wording is casual, the way you'd ask a teammate.
+Requests are typed, so the take never depends on the mic or room noise, and the music has no voice to fight. `shoot.sh` sends the first request of each take with `wingsuit do "…"` while Wingsuit is open (it goes through the app, where you see it and can stop it). Answers, `stop` and `just do it` are typed by you in the pill on the script's cue: Wingsuit only takes those from you. The wording is casual, the way you'd ask a teammate.
 
 | Take | Request, exactly | Agent | Its job | Apps |
 |---|---|---|---|---|
