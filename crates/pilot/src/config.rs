@@ -39,6 +39,11 @@ pub struct PilotConfig {
     pub max_pick: usize,
     pub max_quick: usize,
     pub decide_timeout_ms: u32,
+    /// How long the Plan role's pick may take before the step moves on to the next rung (vision,
+    /// the guesses). A cold 9B model on a 16 GB Mac can take minutes.
+    pub llm_pick_timeout_ms: u32,
+    /// How long one vision call (the Deep role's point) may take before the step moves on.
+    pub vision_timeout_ms: u32,
     /// Repeats of the same action on the same screen before an agent counts as stuck.
     pub loop_limit: usize,
     /// The most agents one request runs at once; the rest queue on the last one.
@@ -77,6 +82,8 @@ impl Default for PilotConfig {
             max_pick: 40,
             max_quick: 20,
             decide_timeout_ms: 1500,
+            llm_pick_timeout_ms: 10_000,
+            vision_timeout_ms: 20_000,
             loop_limit: 3,
             max_agents: 4,
             capture_only_leased: true,

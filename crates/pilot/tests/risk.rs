@@ -110,7 +110,14 @@ fn irreversible_words_always_confirm() {
         assert_eq!(category(label, None), Some(RiskCategory::Other), "{label}");
     }
     // Plain neighbours stay off the floor.
-    for label in ["Save", "Turn On", "Shut", "Enable", "Leaves", "Blocks per page"] {
+    for label in [
+        "Save",
+        "Turn On",
+        "Shut",
+        "Enable",
+        "Leaves",
+        "Blocks per page",
+    ] {
         assert!(!rule_floor(label, None), "{label}");
     }
 }

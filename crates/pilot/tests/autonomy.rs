@@ -525,8 +525,11 @@ async fn a_safe_unsure_pick_is_tried_and_verified_without_an_ask() {
 
 #[tokio::test(start_paused = true)]
 async fn a_failed_guess_tries_the_next_candidate() {
-    let text = "click the thing";
+    // The second guess is one the picker didn't choose: only a label the words name (final
+    // review I5). "save" names Save.
+    let text = "click the thing to save";
     let second = next_after(text, "Reply");
+    assert_eq!(second, "Save");
     let fake = mail_driver();
     // Only the second guess shows anything: it opens a sheet.
     fake.on_click(&token_of(&second), |snap| {
@@ -552,8 +555,9 @@ async fn a_failed_guess_tries_the_next_candidate() {
 
 #[tokio::test(start_paused = true)]
 async fn two_failed_guesses_then_it_asks() {
-    let text = "click the thing";
+    let text = "click the thing to save";
     let second = next_after(text, "Reply");
+    assert_eq!(second, "Save");
     // A real AXPress: nothing on screen changes, so no guess can be verified.
     let s = step_harness(
         mail_driver(),
