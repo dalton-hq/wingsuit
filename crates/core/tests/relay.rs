@@ -22,7 +22,9 @@ use wingsuit_decide::{
 use wingsuit_hands::fake::{DriverCall, FakeDriver};
 use wingsuit_pilot::copy;
 use wingsuit_proto::clock::now_ns;
-use wingsuit_proto::messages::{CoreMsg, Mark, ShellMsg, TaskOverrides, TaskState};
+use wingsuit_proto::messages::{
+    CoreMsg, Mark, NoFields, ShellMsg, TaskOverrides, TaskState,
+};
 use wingsuit_proto::screen::{Element, Rect, WindowInfo, WindowRef, WindowSnapshot};
 use wingsuit_trace::{MemorySink, names};
 
@@ -208,6 +210,11 @@ impl App {
 }
 
 async fn app() -> App {
+    app_with(Config::default()).await
+}
+
+/// [`app`] on `cfg`.
+async fn app_with(cfg: Config) -> App {
     let guard = ENV.lock().await;
     let home = tempfile::Builder::new()
         .prefix("wsrl-")
@@ -218,7 +225,7 @@ async fn app() -> App {
     let driver = fake_driver();
     let sink = Arc::new(MemorySink::new());
     let rt = Runtime::start(
-        Config::default(),
+        cfg,
         opts(Some(home.path().join("core.sock")), &driver, &sink, false),
     )
     .await
@@ -709,5 +716,176 @@ async fn do_with_the_app_relays_through_it() {
             .is_some(),
         "on the user's overlay"
     );
+    app.rt.shutdown().await;
+}
+
+// ---------------------------------------------------------------- doctor
+
+/// `wingsuit doctor` waits this long for the app's doctor (cua-driver alone may take 25 s).
+const DOCTOR_T: Duration = Duration::from_secs(30);
+
+/// `CUA_DRIVER_BINARY` for one test, cleared when dropped. The caller holds `ENV` (an [`App`]
+/// does).
+struct CuaBinary;
+
+impl CuaBinary {
+    fn set(path: &std::path::Path) -> Self {
+        // SAFETY: the caller holds `ENV`.
+        unsafe { std::env::set_var("CUA_DRIVER_BINARY", path) };
+        CuaBinary
+    }
+}
+
+impl Drop for CuaBinary {
+    fn drop(&mut self) {
+        // SAFETY: the caller still holds `ENV` (the app outlives this value).
+        unsafe { std::env::remove_var("CUA_DRIVER_BINARY") };
+    }
+}
+
+/// Every model server at 127.0.0.1:1, where nothing listens, so the doctor contacts nothing.
+fn unreachable_models() -> Config {
+    let mut cfg = Config::default();
+    cfg.models.picker_endpoint = "http://127.0.0.1:1/v1/systemone".into();
+    cfg.models.quick_endpoint = "http://127.0.0.1:1/v1/systemone".into();
+    cfg.models.ollama_url = "http://127.0.0.1:1".into();
+    cfg
+}
+
+/// A stand-in cua-driver that never serves: it notes each start in `<dir>/log` (and `overlap`
+/// when another copy is still running), waits `secs`, and exits.
+fn slow_fake_cua(dir: &std::path::Path, secs: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let script = dir.join("fake-cua-driver");
+    let lock = dir.join("running");
+    let log = dir.join("log");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nif mkdir '{lock}' 2>/dev/null; then :; else echo overlap >> '{log}'; fi\n\
+             echo run >> '{log}'\nsleep {secs}\nrmdir '{lock}' 2>/dev/null\nexit 1\n",
+            lock = lock.display(),
+            log = log.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+fn cua_runs(dir: &std::path::Path) -> String {
+    std::fs::read_to_string(dir.join("log")).unwrap_or_default()
+}
+
+fn is_doctor(m: &CoreMsg) -> bool {
+    matches!(m, CoreMsg::Doctor { .. })
+}
+
+/// `wingsuit doctor` asks the running app's core for its checks, so the grants it reports
+/// are Wingsuit.app's and not the terminal's. The answer carries the app's own cua-driver and
+/// permissions checks, and goes to the asking agent only: the shell gets no report it did not
+/// ask for.
+#[tokio::test]
+async fn an_agent_gets_the_running_cores_doctor_checks() {
+    let app = app_with(unreachable_models()).await;
+    let _cua = CuaBinary::set(std::path::Path::new("/nonexistent"));
+    let mut shell = shell(&app).await;
+    let relay = Relay::connect(&app.socket()).await.unwrap();
+
+    let checks = relay.doctor(DOCTOR_T).await.unwrap();
+    let by = |id: &str| {
+        checks
+            .iter()
+            .find(|c| c.id == id)
+            .unwrap_or_else(|| panic!("no `{id}` check in {checks:?}"))
+    };
+    let driver = by("cua_driver");
+    assert!(!driver.ok, "{driver:?}");
+    assert!(
+        driver.fix.as_deref().is_some_and(|f| f.contains("install.sh")),
+        "{driver:?}"
+    );
+    assert!(!by("cua_permissions").ok);
+    assert!(relay.is_idle(), "the answer was matched to its request");
+    assert!(
+        shell
+            .recv_until(is_doctor, Duration::from_millis(500))
+            .await
+            .is_none(),
+        "the agent's answer went to the shell too: {:?}",
+        shell.received()
+    );
+    drop(relay);
+    app.rt.shutdown().await;
+}
+
+/// Two agents asking at once share one doctor run: cua-driver never starts twice at once,
+/// and each gets its own answer.
+#[tokio::test]
+async fn agents_asking_at_once_share_one_doctor_run() {
+    let app = app_with(unreachable_models()).await;
+    let fake = tempfile::tempdir().unwrap();
+    let _cua = CuaBinary::set(&slow_fake_cua(fake.path(), "1"));
+    let a = Relay::connect(&app.socket()).await.unwrap();
+    let b = Relay::connect(&app.socket()).await.unwrap();
+
+    let (ra, rb) = tokio::join!(a.doctor(DOCTOR_T), b.doctor(DOCTOR_T));
+    let (ra, rb) = (ra.unwrap(), rb.unwrap());
+    assert_eq!(ra, rb);
+    assert!(ra.iter().any(|c| c.id == "cua_permissions"), "{ra:?}");
+    let log = cua_runs(fake.path());
+    assert_eq!(log.lines().filter(|l| *l == "run").count(), 1, "{log:?}");
+    drop((a, b));
+    app.rt.shutdown().await;
+}
+
+/// The shell's and an agent's requests share the same runs: an agent asking while the
+/// shell's run is going gets that run's answer, and the two never start two cua-drivers.
+#[tokio::test]
+async fn an_agent_joins_the_shells_doctor_run() {
+    let app = app_with(unreachable_models()).await;
+    let fake = tempfile::tempdir().unwrap();
+    let _cua = CuaBinary::set(&slow_fake_cua(fake.path(), "1"));
+    let mut shell = shell(&app).await;
+    let relay = Relay::connect(&app.socket()).await.unwrap();
+
+    shell
+        .send(ShellMsg::DoctorRequest(NoFields {}))
+        .await
+        .unwrap();
+    // Let the core start the shell's run before the agent asks.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let checks = relay.doctor(DOCTOR_T).await.unwrap();
+    assert!(checks.iter().any(|c| c.id == "cua_driver"), "{checks:?}");
+    assert!(shell.recv_until(is_doctor, DOCTOR_T).await.is_some());
+    assert!(
+        shell
+            .recv_until(is_doctor, Duration::from_millis(1500))
+            .await
+            .is_none(),
+        "one request, one report: {:?}",
+        shell.received()
+    );
+    let log = cua_runs(fake.path());
+    assert_eq!(log.lines().filter(|l| *l == "run").count(), 1, "{log:?}");
+    assert!(!log.contains("overlap"), "{log:?}");
+    drop(relay);
+    app.rt.shutdown().await;
+}
+
+/// A core that never answers the doctor request: the wait ends at its limit.
+#[tokio::test]
+async fn a_doctor_wait_ends_at_its_limit() {
+    let app = app_with(unreachable_models()).await;
+    let fake = tempfile::tempdir().unwrap();
+    let _cua = CuaBinary::set(&slow_fake_cua(fake.path(), "5"));
+    let relay = Relay::connect(&app.socket()).await.unwrap();
+    let err = relay
+        .doctor(Duration::from_millis(300))
+        .await
+        .expect_err("the run takes 5 s");
+    assert!(matches!(err, RelayError::Timeout), "{err:?}");
+    assert!(relay.is_idle());
+    drop(relay);
     app.rt.shutdown().await;
 }
