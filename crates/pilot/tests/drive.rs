@@ -1603,3 +1603,57 @@ async fn the_loop_reads_this_mac_and_answers_in_one_turn() {
     let traced = format!("{:?}", p.sink.spans());
     assert!(!traced.contains("Test Mac"), "{traced}");
 }
+
+/// A question's observation is short: the window's own text first, a few candidates, few
+/// menus. A busy unrelated window no longer fills the turn.
+#[tokio::test(start_paused = true)]
+async fn a_question_sees_a_trimmed_observation() {
+    let busy: Vec<MenuCommand> = (0..80)
+        .map(|i| menu(&["View", &format!("Option {i}")], None))
+        .collect();
+    let mut snap = notes();
+    for i in 0..160u32 {
+        snap.elements.push(el(
+            10 + i,
+            "AXButton",
+            &format!("Tool {i}"),
+            r(10.0 + f64::from(i), 600.0),
+        ));
+    }
+    let llm = ScriptLlm::new(vec![
+        says(turn("Done", vec![], true)),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = harness(PilotConfig::default(), llm.clone(), busy);
+    h.s.fake.add_window(snap);
+    drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("which macos am i even on"),
+        h.host.as_ref(),
+    )
+    .await;
+    let seen = llm.seen(0);
+    let elements = seen
+        .split("<elements>")
+        .nth(1)
+        .unwrap()
+        .split("</elements>")
+        .next()
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count();
+    assert!(elements <= 30, "{elements} elements");
+    let menus = seen.matches("View > Option").count();
+    assert!(menus <= 20, "{menus} menus");
+    // A goal that is no question keeps the full view.
+    drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("bump the font up a bit"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(llm.seen(1).matches("View > Option").count() > 20);
+}

@@ -57,6 +57,9 @@ const MAX_ELEMENTS: usize = 60;
 const MAX_TEXT_LINES: usize = 40;
 /// The most menu commands offered.
 const MAX_MENUS: usize = 80;
+/// For a question: the answer is read, rarely pressed, so fewer elements and menus.
+const QUESTION_ELEMENTS: usize = 30;
+const QUESTION_MENUS: usize = 20;
 /// The most other windows listed.
 const MAX_WINDOWS: usize = 12;
 /// The most OCR lines in one observation.
@@ -350,8 +353,8 @@ fn other_text(snap: &WindowSnapshot, list: &CandidateList, typed: &[String]) -> 
 }
 
 /// Menu commands worth offering: enabled ones, those sharing a word with the goal first, in
-/// the app's order otherwise.
-fn offered_menus(all: Vec<MenuCommand>, goal: &str) -> Vec<MenuCommand> {
+/// the app's order otherwise; at most `max`.
+fn offered_menus(all: Vec<MenuCommand>, goal: &str, max: usize) -> Vec<MenuCommand> {
     let said: Vec<String> = crate::text::words(goal)
         .split(' ')
         .filter(|w| w.len() > 2)
@@ -367,7 +370,7 @@ fn offered_menus(all: Vec<MenuCommand>, goal: &str) -> Vec<MenuCommand> {
     let enabled: Vec<MenuCommand> = all.into_iter().filter(|m| m.enabled).collect();
     let (mut first, rest): (Vec<_>, Vec<_>) = enabled.into_iter().partition(hits);
     first.extend(rest);
-    first.truncate(MAX_MENUS);
+    first.truncate(max);
     first
 }
 
@@ -401,10 +404,17 @@ async fn observe(
         }
     };
     let typed = ctx.typed_secrets();
-    let list = candidates::build_hiding(&snap, &goal.text, None, MAX_ELEMENTS, &typed);
+    let question = is_question(&said_words(&goal.text));
+    let (max_elements, max_menus) = if question {
+        (QUESTION_ELEMENTS, QUESTION_MENUS)
+    } else {
+        (MAX_ELEMENTS, MAX_MENUS)
+    };
+    let list = candidates::build_hiding(&snap, &goal.text, None, max_elements, &typed);
     let menus = offered_menus(
         ctx.driver.menu_commands(win.win).await.unwrap_or_default(),
         &goal.text,
+        max_menus,
     );
     let blackout = ctx.cfg.blackout_list();
     let others: Vec<String> = ctx
