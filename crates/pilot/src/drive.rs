@@ -1638,23 +1638,9 @@ const TELL_ME: [&str; 5] = [
 ];
 /// Question words a request for an answer opens with (pinned). A question with "you" in it is
 /// one the user is dictating to someone else.
-const QUESTIONS: [&str; 17] = [
-    "what",
-    "what's",
-    "whats",
-    "when",
-    "where",
-    "which",
-    "who",
-    "whose",
-    "why",
-    "how many",
-    "how much",
-    "how long",
-    "is there",
-    "are there",
-    "did i",
-    "do i",
+const QUESTIONS: [&str; 21] = [
+    "what", "what's", "whats", "when", "where", "which", "who", "whose", "why", "how many",
+    "how much", "how long", "how's", "hows", "how is", "how are", "is", "are", "did i", "do i",
     "have i",
 ];
 /// Words for many things at once.

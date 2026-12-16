@@ -1030,6 +1030,9 @@ fn the_router_sends_goals_to_the_loop_and_keeps_simple_commands_fast() {
         "can you send me the deck when you get a sec",
         // "remind me to …" with no question after it is dictation, as before.
         "remind me to call mom",
+        // Asked of someone else, not of the pilot.
+        "how are you doing today",
+        "is that you at the door?",
     ];
     let goals = [
         "make a note with my grocery list: eggs, milk and that oat stuff",
@@ -1054,6 +1057,11 @@ fn the_router_sends_goals_to_the_loop_and_keeps_simple_commands_fast() {
         // QA 2026-12-16 (s15): a question with "remind me" in front is still a question.
         "remind me what's on the shopping list i've got up",
         "remind me when the dentist thing is",
+        // A question that opens with "how's" or "is" asks for an answer, never a click.
+        "how's the battery on my AirPods",
+        "how is the upload going in that window",
+        "is spotify in dark mode",
+        "are the notes in this doc numbered",
     ];
     for text in fast {
         let tasks = split(&segment(text));
