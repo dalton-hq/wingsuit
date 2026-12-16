@@ -2407,23 +2407,6 @@ impl Turn {
             self.undo(scope).await;
             return;
         }
-        // A calculation, or a question about this Mac: answered at once, with no model and no
-        // window.
-        if let Some(text) = self.at_once().await {
-            if self.gated && !self.for_me().await {
-                return;
-            }
-            let line = self
-                .shared
-                .push_line(self.name(), &self.text, StepStatus::Active);
-            self.shared
-                .set_line(&line, StepStatus::Done, Some(text.clone()), None);
-            let out = StepOutcome::Answered { text };
-            self.shared
-                .push_outcome(self.task.as_deref(), &self.text, &out);
-            self.finish(Some(&out));
-            return;
-        }
         // 3. Segment and plan, before any model hears the words. Skip what already fired
         // mid-sentence.
         let spans = match reason_apps(&self.shared, self.cancel(), &self.text).await {
@@ -2496,6 +2479,23 @@ impl Turn {
         // Not an answer: the loop's question is over.
         if had_ask && self.task.is_none() {
             *lock(&self.shared.drive_ask) = None;
+        }
+        // A calculation, or a question about this Mac: answered at once, with no model and no
+        // window. After the loop's question: words that answer it are never answered here.
+        if let Some(text) = self.at_once().await {
+            if self.gated && !self.for_me().await {
+                return;
+            }
+            let line = self
+                .shared
+                .push_line(self.name(), &self.text, StepStatus::Active);
+            self.shared
+                .set_line(&line, StepStatus::Done, Some(text.clone()), None);
+            let out = StepOutcome::Answered { text };
+            self.shared
+                .push_outcome(self.task.as_deref(), &self.text, &out);
+            self.finish(Some(&out));
+            return;
         }
         // A value taken out of the words for a password field: the words as said hold it, so
         // they are never learned, and the quick gate hears the tasks instead.
@@ -2769,9 +2769,10 @@ impl Turn {
     }
 
     /// Whether these words answer the task loop's question `ask`: it is still on the bar and
-    /// within [`DRIVE_ASK_TTL`], and the words are not a request of their own (a command the
-    /// rules know, an app named, a shortcut, a menu command or a skill of the asking window's
-    /// app, or a goal for the loop by themselves).
+    /// within [`DRIVE_ASK_TTL`], and the words are a calculation or a question about this Mac,
+    /// or not a request of their own (a command the rules know, an app named, a shortcut, a
+    /// menu command or a skill of the asking window's app, or a goal for the loop by
+    /// themselves).
     async fn answers_drive_ask(&self, ask: &DriveAsk, work: &[Work]) -> bool {
         if Instant::now() >= ask.until {
             return false;
@@ -2781,6 +2782,10 @@ impl Turn {
             .is_some_and(|b| b.text == ask.question);
         if !shown {
             return false;
+        }
+        // A sum or a fact question is a reply here, however much it reads like a request.
+        if crate::calc::answer(&self.text).is_some() || crate::facts::ask(&self.text).is_some() {
+            return true;
         }
         let tasks: Vec<TaskSpec> = work
             .iter()
