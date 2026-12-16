@@ -187,8 +187,9 @@ enum AttachSide: CaseIterable, Equatable {
 enum PillAttach {
     /// Between the pill and a card, and between stacked cards.
     static let gap: CGFloat = 8
-    /// From the visible frame's edges.
-    static let margin: CGFloat = 8
+    /// From the visible frame's edges: the pill's own resting inset, so a card beside a corner pill
+    /// lines up with the pill's outer edge.
+    static let margin: CGFloat = PillSnap.side
 
     /// The tallest a card may be: the panel scrolls past it, so its input row stays on screen.
     static func maxCardHeight(in visible: CGRect) -> CGFloat {

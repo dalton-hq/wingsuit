@@ -267,8 +267,10 @@ final class AppController: NSObject {
     private var linkProblem: BarState?
     /// The link as the user sees it: the panel's status, and the pill when the core is away.
     private var link = LinkWatch(nowNs: nowNs())
-    /// Renders when the core has been away long enough to say so.
+    /// Renders when the core has been away long enough to say so, or when a note ends.
     private var linkTimer: Timer?
+    /// "Done" (or the core's "Stopped") on the pill for a moment after work ends.
+    private var note = PillNote()
 
     func start() {
         buildStatusItem()
@@ -501,7 +503,17 @@ final class AppController: NSObject {
 
     private func handle(_ msg: CoreMsg) {
         let now = nowNs()
+        let before = state.bar
         reduce(&state, msg, nowNs: now)
+        if case .bar = msg {
+            let waitingOnUser = state.marks.values.contains { live in
+                switch live.mark {
+                case .stuck, .badges, .confirm: return true
+                default: return false
+                }
+            }
+            note.barChanged(from: before, to: state.bar, nowNs: now, quietMarks: !waitingOnUser)
+        }
         switch msg {
         case let .speak(text):
             speaker.speak(text, settings: state.settings)
@@ -605,7 +617,7 @@ final class AppController: NSObject {
     private func render() {
         let now = nowNs()
         // A core that is away says so on an idle pill, after a short grace.
-        let bar = link.shown(state.bar, nowNs: now)
+        let bar = link.shown(note.shown(state.bar, nowNs: now), nowNs: now)
         let shown = hotkeyNotice.shown(bar)
         pill.show(shown, countdown: barCountdown(state), micOpen: mic.isRunning,
                   tone: PillTone.of(shown, failedAgents: PillTone.failedAgents(state.panel)))
@@ -642,11 +654,11 @@ final class AppController: NSObject {
         overlay?.setPill(pill.isVisible ? placed.reduce(anchor) { $0.union($1.frame) } : nil)
     }
 
-    /// Renders again when a core that is away has been away long enough to say so.
+    /// Renders again when a core that is away has been away long enough to say so, or a note ends.
     private func scheduleLinkNotice(nowNs now: UInt64) {
         linkTimer?.invalidate()
         linkTimer = nil
-        guard let due = link.noticeDueNs(nowNs: now) else { return }
+        guard let due = [link.noticeDueNs(nowNs: now), note.dueNs(nowNs: now)].compactMap({ $0 }).min() else { return }
         linkTimer = mainTimer(after: Double(due - now) / 1e9 + 0.01, repeats: false) { [weak self] in
             self?.render()
         }

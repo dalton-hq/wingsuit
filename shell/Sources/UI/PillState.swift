@@ -153,3 +153,48 @@ enum AttachMove: Equatable {
         return .spring
     }
 }
+
+// MARK: - A note for a moment
+
+/// Work that ends on an idle pill says so for a moment ("Done"), and so do the core's own words on
+/// an idle bar ("Stopped"); then the three buttons come back. A failure or a question is never
+/// idle (the core sends a waiting bar), and a card left up (stuck, which one, confirm) means the
+/// work isn't done, so neither says Done.
+struct PillNote: Equatable {
+    static let done = "Done"
+    /// How long a note stays.
+    static let showNs: UInt64 = 2_000_000_000
+
+    private var text: String?
+    private var untilNs: UInt64 = 0
+
+    /// The bar went from `previous` to `next`. `quietMarks`: no card that waits on the user is up.
+    mutating func barChanged(from previous: BarState, to next: BarState, nowNs: UInt64, quietMarks: Bool) {
+        guard next.kind == .idle else {
+            text = nil
+            return
+        }
+        if !next.text.isEmpty {
+            text = next.text
+        } else if [.acting, .agents, .confirm].contains(previous.kind), quietMarks {
+            text = Self.done
+        } else {
+            text = nil
+            return
+        }
+        untilNs = nowNs &+ Self.showNs
+    }
+
+    /// `bar` as the pill draws it: an idle bar shows the note while it lasts, else the buttons.
+    func shown(_ bar: BarState, nowNs: UInt64) -> BarState {
+        guard bar.kind == .idle else { return bar }
+        if let text, nowNs < untilNs { return BarState(kind: .idle, text: text) }
+        return BarState(kind: .idle, text: "")
+    }
+
+    /// When the note ends, to render then. nil when there is none.
+    func dueNs(nowNs: UInt64) -> UInt64? {
+        guard text != nil, nowNs < untilNs else { return nil }
+        return untilNs
+    }
+}

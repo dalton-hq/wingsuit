@@ -25,10 +25,17 @@ enum PillMetrics {
     /// exactly the three-button row; every other state is its content's natural width, in whole points.
     @MainActor
     static func width(for state: BarState) -> CGFloat {
-        guard state.kind != .idle else { return DockLayout.size.width }
+        guard !state.isDock else { return DockLayout.size.width }
         let host = NSHostingView(rootView: BarContent(state: state).environment(\.motion, false))
         return ceil(host.fittingSize.width)
     }
+}
+
+extension BarState {
+    /// Idle with nothing to say: the pill is the three buttons. Idle with words is a note.
+    var isDock: Bool { kind == .idle && text.isEmpty }
+    /// What the pill cross-fades between: the dock, a note, or a state.
+    var faceKey: String { isDock ? "dock" : kind.rawValue }
 }
 
 extension PillAnchor {
@@ -61,15 +68,16 @@ struct PillView: View {
         let fade = BarMotion.change(reduceMotion: SystemMotion.reduce).fadeAnimation
         ZStack(alignment: anchor.alignment) {
             Group {
-                if state.kind == .idle {
+                if state.isDock {
                     DockRow(micOpen: micOpen, onButton: onDock)
                 } else {
-                    BarContent(state: state, countdown: countdown, tone: tone, onButton: onBar)
+                    BarContent(state: state, countdown: countdown, tone: tone, onButton: onBar,
+                               onMic: { onDock(.mic) })
                         .contentShape(Capsule())
                         .onTapGesture { onTap() }
                 }
             }
-            .id(state.kind)
+            .id(state.faceKey)
             .transition(.opacity.animation(motion ? fade : nil))
         }
         .frame(width: width, height: PillMetrics.height, alignment: anchor.alignment)

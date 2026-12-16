@@ -316,7 +316,9 @@ func pillTests() {
             let long = PillMetrics.width(for: BarState(kind: .thinking, text: "Finding the Q4 totals in Numbers"))
             expect(long > short, "\(long) > \(short)")
             let huge = PillMetrics.width(for: BarState(kind: .thinking, text: String(repeating: "word ", count: 80)))
-            expect(huge <= 380 + 12 + 8 + 2 * Theme.barPadding + 1, "capped: \(huge)")
+            // The words' cap, the spinner, two gaps, the Stop and the padding around them.
+            let cap = 380 + 13 + 2 * BarContent.spacing + 26 + Theme.barPadding + BarContent.buttonInset
+            expect(huge <= cap + 1, "capped: \(huge)")
         }
     }
 

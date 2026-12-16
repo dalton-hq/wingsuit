@@ -31,7 +31,9 @@ func placementTests() {
 
     test("snapshot samples cover all eight bar kinds with PDF copy") {
         let samples = SnapshotSamples.bars
-        expectEqual(samples.map(\.state.kind), BarKind.allCases)
+        // Every kind once, in order, as `pill-<kind>`; the extra faces (slow, done, problem) follow.
+        expectEqual(BarKind.allCases.map { kind in samples.first { $0.name == "pill-\(kind.rawValue)" }?.state.kind },
+                    BarKind.allCases.map { $0 })
         expectEqual(Set(samples.map(\.name)).count, samples.count)
         let confirm = samples.first { $0.state.kind == .confirm }?.state
         expectEqual(confirm?.text, "Sending to Dana in 3 s")
@@ -78,7 +80,7 @@ func placementTests() {
         expectEqual(BarTrailing.of(kind: .paused, button: .resume), .resume)
         expectEqual(BarTrailing.of(kind: .acting, button: .stop), .roundStop)
         expectEqual(BarTrailing.of(kind: .agents, button: nil), .roundStop)
-        expectEqual(BarTrailing.of(kind: .thinking, button: nil), nil)
+        expectEqual(BarTrailing.of(kind: .thinking, button: nil), .roundStop, "a stop whenever Wingsuit works")
         expectEqual(BarTrailing.of(kind: .waiting, button: nil), nil)
     }
 
