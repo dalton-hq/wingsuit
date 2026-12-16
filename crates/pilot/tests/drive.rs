@@ -1676,3 +1676,47 @@ async fn a_reply_after_a_minute_is_a_new_request() {
     assert_eq!(llm.requests().len(), 1);
     assert_eq!(typed(&p.fake).len(), 1);
 }
+
+// ---------------------------------------------------------------- where the loop starts
+
+/// The pilot with 1Password (on the blackout list) focused, Notes and Mail behind it.
+fn vault_in_front(llm: Arc<ScriptLlm>, menus: Vec<MenuCommand>) -> P {
+    let (p, _) = pilot_with(llm, menus, picker(&[]));
+    let mut n = notes();
+    n.info.focused = false;
+    p.fake.add_window(n);
+    let mut v = vault();
+    v.info.focused = true;
+    p.fake.add_window(v);
+    p
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_goal_with_a_blackout_app_focused_is_blocked_not_run_elsewhere() {
+    let llm = ScriptLlm::new(vec![says(turn("Done", vec![], true))]);
+    let p = vault_in_front(llm.clone(), vec![]);
+    type_in(&p, "bump the font up a bit").await;
+    idle(&p).await;
+    assert!(llm.requests().is_empty());
+    assert_eq!(snapshots_of(&p.fake, NOTES), 0);
+    assert_eq!(snapshots_of(&p.fake, MAIL), 0);
+    assert_eq!(snapshots_of(&p.fake, VAULT), 0);
+    let st = status(&p);
+    assert_eq!(
+        st.outcomes.last().map(|(_, o)| o.clone()),
+        Some(StepOutcome::Blocked(copy::blackout("1Password"))),
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_goal_that_names_an_app_runs_there_with_a_blackout_app_focused() {
+    let llm = ScriptLlm::new(vec![Box::new(|seen: &str| {
+        assert!(seen.contains("App: Notes"), "{seen}");
+        turn("Done", vec![], true).to_string()
+    })]);
+    let p = vault_in_front(llm.clone(), vec![]);
+    type_in(&p, "open Notes and rename the three notes by date").await;
+    idle(&p).await;
+    assert_eq!(llm.requests().len(), 1);
+    assert_eq!(snapshots_of(&p.fake, VAULT), 0);
+}

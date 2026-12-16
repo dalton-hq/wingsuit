@@ -2399,8 +2399,15 @@ impl Turn {
             let start = windows
                 .iter()
                 .find(|w| w.win == ask.win.win && w.on_screen)
-                .cloned()
-                .or_else(|| start_window(&windows, &[], &self.cfg));
+                .cloned();
+            if start.is_none()
+                && let Some(text) = blackout_focus(&windows, &[], &self.cfg)
+            {
+                let out = self.drive_blocked(text);
+                self.finish(Some(&out));
+                return;
+            }
+            let start = start.or_else(|| start_window(&windows, &[], &self.cfg));
             let out = self.drive_goal(goal, start).await;
             self.finish(Some(&out));
             return;
@@ -2552,6 +2559,11 @@ impl Turn {
         };
 
         if to_loop {
+            if let Some(text) = blackout_focus(&windows, &goal_tasks, &self.cfg) {
+                let out = self.drive_blocked(text);
+                self.finish(Some(&out));
+                return;
+            }
             let start = start_window(&windows, &goal_tasks, &self.cfg);
             let out = self.drive_goal(self.text.clone(), start).await;
             self.finish(Some(&out));
@@ -3535,6 +3547,20 @@ impl Turn {
         out
     }
 
+    /// A goal that may not start: the focused window is on the blackout list and the request
+    /// names no other app. Said like the fast path says it; nothing is looked at.
+    fn drive_blocked(&self, text: String) -> StepOutcome {
+        let shown = self.text.clone();
+        let line = self
+            .shared
+            .push_line(self.name(), &shown, StepStatus::Active);
+        self.ui.send(CoreMsg::Bar(bar_waiting(self.name(), &text)));
+        let out = StepOutcome::Blocked(text);
+        self.shared.set_line(&line, StepStatus::Failed, None, None);
+        self.shared.push_outcome(self.task.as_deref(), &shown, &out);
+        out
+    }
+
     /// Runs the task loop for `goal` from `win`. A question it asks waits for the user's next
     /// words; an answer it gives stays on the bar.
     async fn drive_in(&self, goal: &drive::Goal, win: &WindowInfo) -> StepOutcome {
@@ -4271,13 +4297,35 @@ fn handoff_goal(spec: &TaskSpec) -> String {
     }
 }
 
+/// The blackout copy when the focused window is on the blackout list and the request names no
+/// app with a window the loop may use: the loop never starts somewhere the user did not point.
+fn blackout_focus(windows: &[WindowInfo], tasks: &[TaskSpec], cfg: &PilotConfig) -> Option<String> {
+    let blackout = cfg.blackout_list();
+    let focused = windows.iter().find(|w| w.on_screen && w.focused)?;
+    if blackout.allows(&focused.bundle_id) {
+        return None;
+    }
+    let named = tasks.iter().any(|t| {
+        t.app_hint
+            .as_deref()
+            .and_then(|hint| agents::named_app(windows, hint))
+            .and_then(|app| front_window(windows, &app))
+            .is_some_and(|w| w.on_screen && blackout.allows(&w.bundle_id))
+    });
+    (!named).then(|| copy::blackout(&focused.app_name))
+}
+
 /// Where the task loop starts: the window of an app the request names, else the focused
-/// window, else the first one on screen. Never an app on the blackout list.
+/// window, else the first one on screen. Never an app on the blackout list, and never another
+/// window when a blackout app has focus and no app is named ([`blackout_focus`]).
 fn start_window(
     windows: &[WindowInfo],
     tasks: &[TaskSpec],
     cfg: &PilotConfig,
 ) -> Option<WindowInfo> {
+    if blackout_focus(windows, tasks, cfg).is_some() {
+        return None;
+    }
     let blackout = cfg.blackout_list();
     let allowed = |w: &&WindowInfo| w.on_screen && blackout.allows(&w.bundle_id);
     let named = tasks.iter().find_map(|t| {
