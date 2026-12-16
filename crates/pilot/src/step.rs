@@ -1719,8 +1719,10 @@ fn refind(before: &WindowSnapshot, after: &WindowSnapshot, old: &Target) -> Opti
 
 /// The words after "open", "launch" or "switch to"; with only an `Open` hint, all of them.
 /// `None` when neither applies.
+/// Filler at either end, and the "up" of "pull up X", are not part of it
+/// ([`crate::text::unfilled`]).
 fn app_words(intent: &Intent) -> Option<String> {
-    let text = intent.text.trim().to_lowercase();
+    let text = crate::text::unfilled(&intent.text).to_lowercase();
     let mut it = text.split_whitespace();
     let first = it
         .next()

@@ -1634,6 +1634,7 @@ fn many_apps() -> Arc<FakeDriver> {
             "Apple Configurator",
             "Mozilla Thunderbird",
             "JetBrains Toolbox",
+            "Calculator",
         ]
         .map(String::from)
         .to_vec(),
@@ -1730,6 +1731,11 @@ async fn open_an_app_by_name_takes_the_app_path() {
         ("open thunderbird", "Mozilla Thunderbird"),
         ("open toolbox", "JetBrains Toolbox"),
         ("launch the Firefox app", "Firefox"),
+        // QA 2026-12-16 (s03): filler and "open up" never hide the app.
+        ("open up the calculator for me real quick", "Calculator"),
+        ("can you pull up safari pls", "Safari"),
+        ("bring up notes rn", "Notes"),
+        ("fire up chrome will ya", "Google Chrome"),
     ] {
         let h = harness_on(
             many_apps(),
