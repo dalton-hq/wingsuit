@@ -21,6 +21,7 @@ pub enum Browser {
     Arc,
     Brave,
     Edge,
+    Dia,
 }
 
 /// A request that only needs a page opened.
@@ -102,7 +103,8 @@ const TAIL: [&[&str]; 13] = [
     &["in", "a", "new", "tab"],
     &["in", "a", "new", "window"],
 ];
-const BROWSER_NAMES: [(&[&str], Browser); 9] = [
+const BROWSER_NAMES: [(&[&str], Browser); 10] = [
+    (&["dia"], Browser::Dia),
     (&["google", "chrome"], Browser::Chrome),
     (&["chrome"], Browser::Chrome),
     (&["safari"], Browser::Safari),
@@ -235,6 +237,7 @@ impl Browser {
             Browser::Arc => "Arc",
             Browser::Brave => "Brave",
             Browser::Edge => "Edge",
+            Browser::Dia => "Dia",
         }
     }
 
@@ -256,6 +259,7 @@ impl Browser {
             "company.thebrowser.browser" => Some(Browser::Arc),
             "com.brave.browser" => Some(Browser::Brave),
             "com.microsoft.edgemac" => Some(Browser::Edge),
+            "company.thebrowser.dia" => Some(Browser::Dia),
             _ => None,
         }
     }
@@ -669,7 +673,7 @@ fn url_of(word: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::Browser::{Arc, Brave, Chrome, Edge, Firefox, Safari};
+    use super::Browser::{Arc, Brave, Chrome, Dia, Edge, Firefox, Safari};
     use super::*;
 
     const WIKI: &str = "https://en.wikipedia.org/wiki/Special:Search?search=";
@@ -722,6 +726,7 @@ mod tests {
                 "https://nytimes.com",
                 Some(Brave),
             ),
+            ("open nytimes.com in dia", "https://nytimes.com", Some(Dia)),
             (
                 "open nytimes.com with microsoft edge",
                 "https://nytimes.com",
@@ -850,6 +855,8 @@ mod tests {
         let chrome = r#"[{"LSHandlerURLScheme":"mailto","LSHandlerRoleAll":"com.apple.mail"},
             {"LSHandlerURLScheme":"https","LSHandlerRoleAll":"com.google.chrome"}]"#;
         assert_eq!(default_from_handlers(chrome), Some(Chrome));
+        let dia = r#"[{"LSHandlerURLScheme":"https","LSHandlerRoleAll":"company.thebrowser.dia"}]"#;
+        assert_eq!(default_from_handlers(dia), Some(Dia));
         let none = r#"[{"LSHandlerContentType":"public.html","LSHandlerRoleAll":"x"}]"#;
         assert_eq!(default_from_handlers(none), Some(Safari));
         let other = r#"[{"LSHandlerURLScheme":"https","LSHandlerRoleAll":"com.example.other"}]"#;
