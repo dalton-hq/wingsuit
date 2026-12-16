@@ -1575,3 +1575,43 @@ async fn a_loop_return_in_a_document_is_a_new_line_with_no_countdown() {
     assert_eq!(pressed(&h.s.fake), vec!["return".to_string()]);
     assert_eq!(typed(&h.s.fake).len(), 1);
 }
+
+// ---------------------------------------------------------------- a new window ends the batch
+
+#[tokio::test(start_paused = true)]
+async fn a_batch_ends_after_open_so_the_new_window_is_observed_first() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Save");
+            turn(
+                "Opening Notes",
+                vec![
+                    act(json!({"do": "open", "app": "Notes"})),
+                    act(json!({"do": "click", "n": n})),
+                    act(json!({"do": "type", "text": "eggs"})),
+                ],
+                false,
+            )
+            .to_string()
+        }),
+        Box::new(|seen: &str| {
+            assert!(seen.contains("App: Notes"), "{seen}");
+            assert!(seen.contains("open Notes → done"), "{seen}");
+            turn("Done", vec![], true).to_string()
+        }),
+    ]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    let out = drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("jot eggs in notes"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    assert_eq!(llm.requests().len(), 2);
+    // Nothing was clicked or typed in Notes before Notes was observed.
+    assert!(clicks(&h.s.fake).is_empty());
+    assert!(typed(&h.s.fake).is_empty());
+    assert_eq!(out.actions, 1);
+}

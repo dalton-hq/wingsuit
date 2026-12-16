@@ -1269,7 +1269,18 @@ async fn run(
                 .utterance(goal.utterance)
                 .agent(&ctx.name)
                 .attr("do", json!(act.verb.as_str()));
+            let was = win.win;
             let did = act_one(ctx, &llm, win, goal, &obs, act, host, &mut scratch).await;
+            // Another window now: the rest of the batch was planned on the old one's
+            // observation. The next turn looks at the new one first.
+            let did = if win.win != was && matches!(did.flow, Flow::Next) {
+                Did {
+                    flow: Flow::Look,
+                    ..did
+                }
+            } else {
+                did
+            };
             if let Some(t) = scratch.cant_tell.take() {
                 *cant_tell = Some(t);
             }
