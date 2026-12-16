@@ -268,22 +268,167 @@ pub enum Ask {
     Battery,
 }
 
-/// Words that make a request a command, not a question about this Mac.
-const DOING: [&str; 26] = [
-    "open", "type", "write", "save", "put", "stick", "set", "change", "switch", "turn", "make",
-    "click", "press", "add", "send", "copy", "paste", "create", "delete", "remove", "enable",
-    "disable", "close", "rename", "move", "free",
+/// The words a question about this Mac may be made of, whatever it asks for: how it asks,
+/// its lead-ins and fillers, and the words for this Mac. Any other word names something else.
+const PLAIN: &[&str] = &[
+    // Asking.
+    "what",
+    "what's",
+    "whats",
+    "which",
+    "how",
+    "how's",
+    "hows",
+    "is",
+    "am",
+    "are",
+    "do",
+    "does",
+    "tell", // Lead-ins and fillers.
+    "hey",
+    "wingsuit",
+    "yo",
+    "ok",
+    "okay",
+    "so",
+    "um",
+    "umm",
+    "uh",
+    "uhh",
+    "please",
+    "pls",
+    "thanks",
+    "thx",
+    "can",
+    "could",
+    "would",
+    "will",
+    "you",
+    "u",
+    "me",
+    "for",
+    "quick",
+    "real",
+    "right",
+    "now",
+    "rn",
+    "asap",
+    "just",
+    "even",
+    "anyway",
+    "actually",
+    "currently",
+    "exactly",
+    "again", // This Mac, and the small words around it.
+    "mac",
+    "mac's",
+    "macbook",
+    "computer",
+    "computer's",
+    "machine",
+    "laptop",
+    "laptop's",
+    "thing",
+    "this",
+    "it",
+    "the",
+    "a",
+    "my",
+    "i",
+    "on",
+    "here",
+    "in",
+    "at",
+    "of",
+    "have",
+    "has",
+    "got",
+    "running",
+    "using",
 ];
 /// The longest question answered here, in words.
 const MAX_WORDS: usize = 14;
 
-/// The fact `text` asks for, when it is only a question about this Mac.
+impl Ask {
+    /// The words for this fact, allowed beside [`PLAIN`].
+    fn words(self) -> &'static [&'static str] {
+        match self {
+            Ask::Os => &[
+                "macos",
+                "osx",
+                "os",
+                "x",
+                "version",
+                "system",
+                "software",
+                "operating",
+            ],
+            Ask::Name => &["called", "name"],
+            Ask::Model => &["model"],
+            Ask::Memory => &["ram", "memory", "much", "total", "installed"],
+            Ask::Space => &[
+                "space",
+                "storage",
+                "disk",
+                "much",
+                "left",
+                "free",
+                "available",
+            ],
+            Ask::Appearance => &[
+                "dark",
+                "light",
+                "mode",
+                "or",
+                "appearance",
+                "theme",
+                "enabled",
+            ],
+            Ask::Time => &["time", "zone", "today"],
+            Ask::Date => &["date", "day", "today", "today's", "todays"],
+            Ask::Battery => &[
+                "battery",
+                "charging",
+                "charged",
+                "level",
+                "percent",
+                "percentage",
+                "life",
+                "much",
+                "left",
+            ],
+        }
+    }
+}
+
+/// The fact `text` asks for, when the whole of it is a question about this Mac: a word that
+/// names something else (an app, another device, a place, a person, a thing on screen) or
+/// makes it a command leaves it to the usual path.
 pub fn ask(text: &str) -> Option<Ask> {
     let said = crate::text::words(text).replace(['’', '‘'], "'");
     let w: Vec<&str> = said.split(' ').filter(|w| !w.is_empty()).collect();
-    if w.is_empty() || w.len() > MAX_WORDS || w.iter().any(|x| DOING.contains(x)) {
+    if w.is_empty() || w.len() > MAX_WORDS {
         return None;
     }
+    let asked = topic(&w, &said, text)?;
+    if !w
+        .iter()
+        .all(|x| PLAIN.contains(x) || asked.words().contains(x))
+    {
+        return None;
+    }
+    // "the date on this" points at a thing on screen.
+    let points = ["on this", "of this", "on it"]
+        .iter()
+        .any(|p| said.ends_with(p));
+    if points && matches!(asked, Ask::Time | Ask::Date) {
+        return None;
+    }
+    Some(asked)
+}
+
+/// The fact the words are about, by their key words.
+fn topic(w: &[&str], said: &str, text: &str) -> Option<Ask> {
     let has = |x: &str| w.contains(&x);
     let any = |xs: &[&str]| xs.iter().any(|x| w.contains(x));
     let phrase = |p: &str| format!(" {said} ").contains(&format!(" {p} "));
@@ -315,10 +460,20 @@ pub fn ask(text: &str) -> Option<Ask> {
     if any(&["space", "storage", "disk"]) && any(&["left", "free", "much", "have", "got"]) {
         return Some(Ask::Space);
     }
-    if (has("called") || has("name")) && any(&["mac", "computer", "machine", "laptop"]) {
+    let mac = any(&[
+        "mac",
+        "mac's",
+        "macbook",
+        "computer",
+        "computer's",
+        "machine",
+        "laptop",
+        "laptop's",
+    ]);
+    if (has("called") || has("name")) && mac {
         return Some(Ask::Name);
     }
-    if has("model") && this_mac || phrase("which mac") || phrase("what mac") {
+    if has("model") && (this_mac || mac) || phrase("which mac") || phrase("what mac") {
         return Some(Ask::Model);
     }
     if phrase("what time") || phrase("the time") || phrase("time is it") || phrase("time zone") {
@@ -430,6 +585,9 @@ mod tests {
             ),
             ("how's the battery", "The battery is at 85% and charging."),
             ("what mac is this", "This Mac is a Mac15,6 (Apple M3 Pro)."),
+            ("how much ram do i have", "This Mac has 16 GB of memory."),
+            ("what's my computer called", "This Mac is called Test Mac."),
+            ("how's my battery", "The battery is at 85% and charging."),
         ];
         for (said, want) in table {
             let asked = ask(said).unwrap_or_else(|| panic!("no fact for {said:?}"));
@@ -452,8 +610,48 @@ mod tests {
             "what did we say the venue costs again? it's in the offsite doc i left up",
             "save it as version.txt",
             "",
+            // A question about something else: an object, a place, a person or an app.
+            "what time is my meeting with Dana",
+            "what's the time in Tokyo",
+            "how much memory is Chrome using",
+            "what's the date on this invoice",
+            "how's the battery on my AirPods",
+            "what time does the store close",
+            "is spotify in dark mode",
+            "is my phone in light mode",
+            "what's the time difference",
+            "what's the date of the offsite",
+            "how much space is left in my dropbox",
+            "what's the battery on the iphone at",
+            "which version of the software is Figma on",
+            "what's the model number on this receipt",
+            "what's my name",
+            "do i have a date with Sam",
+            "what's the date on this",
         ] {
             assert_eq!(ask(said), None, "{said}");
+        }
+    }
+
+    /// Fillers and close wordings around a question about this Mac keep it one.
+    #[test]
+    fn fillers_around_a_fact_question_keep_it_one() {
+        let table = [
+            ("hey, what time is it right now?", Ask::Time),
+            ("can you tell me what time it is", Ask::Time),
+            ("so what's today's date", Ask::Date),
+            ("what time zone am i in", Ask::Time),
+            ("um how much free space do i have on my mac", Ask::Space),
+            ("how much battery do i have left", Ask::Battery),
+            ("is dark mode on?", Ask::Appearance),
+            ("what appearance am i using", Ask::Appearance),
+            ("what's the name of my computer", Ask::Name),
+            ("what model is this macbook", Ask::Model),
+            ("how much memory is in this thing", Ask::Memory),
+            ("which version of macos am i running", Ask::Os),
+        ];
+        for (said, want) in table {
+            assert_eq!(ask(said), Some(want), "{said}");
         }
     }
 
