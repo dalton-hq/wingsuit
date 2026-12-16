@@ -29,6 +29,8 @@ if text not in canned:
 ok = True
 for line in canned[text]:
     line = dict(line)
+    if dry and line.get("outcome") in ("cancelled", "stopped"):
+        continue  # a dry run acts on nothing, so nothing is stopped
     if dry and line.get("outcome") == "done":
         line["outcome"] = "would_do"
         line.pop("changed", None)

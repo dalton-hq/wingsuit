@@ -45,7 +45,7 @@ import edl  # noqa: E402
 DEFAULT_RAW = Path("~/Movies/WingsuitLaunch/raw").expanduser()
 ALERT_OWNERS = ("UserNotificationCenter", "SecurityAgent", "CoreServicesUIAgent", "universalAccessAuthWarn")
 MIN_FREE_GB = 5.0
-SETTLE_S = 60.0
+SETTLE_S = 150.0  # wingsuit do gives up after 120 s on its own
 # Wingsuit's words that become captions, by priority: questions, stops and failures over clicks.
 QUIET_OUTCOMES = ("done", "would_do")
 
@@ -78,6 +78,7 @@ class Step:
     wait: str | None = None
     caption: bool | str = True
     fit: str = "trim"
+    expect: list[str] = field(default_factory=list)
 
     @property
     def kind(self) -> str:
@@ -97,7 +98,7 @@ class Take:
     about: str = ""
     windows: list[Window] = field(default_factory=list)
     note: str = ""
-    prepare: list[str] = field(default_factory=list)
+    prepare: list[tuple[str, list[str]]] = field(default_factory=list)
     lead_in_s: float = 1.5
     tail_s: float = 3.0
     front: str | None = None
@@ -158,13 +159,25 @@ def load_takes(path: Path = HERE / "takes.toml", repo: Path = REPO) -> Takes:
                 raise TakesError(f"take {tid} step {i}: a step needs say, keys, cue or pause_s")
             steps.append(step)
         windows = [Window(**w) for w in t.get("windows") or []]
+        prepare = []
+        for op in t.get("prepare") or []:
+            if not isinstance(op, dict) or len(op) != 1 or next(iter(op)) not in ("mkdir", "move"):
+                raise TakesError(f"take {tid}: prepare items are {{ mkdir = \"name\" }} or {{ move = [\"from\", \"to\"] }}")
+            (kind, arg), = op.items()
+            names = [arg] if kind == "mkdir" else list(arg)
+            if kind == "move" and len(names) != 2:
+                raise TakesError(f"take {tid}: move takes [\"from\", \"to\"]")
+            for n in names:
+                if not isinstance(n, str) or not n or n.startswith("/") or ".." in Path(n).parts:
+                    raise TakesError(f"take {tid}: prepare stays inside the demo folder, not {n!r}")
+            prepare.append((kind, names))
         takes[tid] = Take(
             id=tid,
             src=str(t["src"]),
             about=t.get("about", ""),
             windows=windows,
             note=t.get("note", ""),
-            prepare=list(t.get("prepare") or []),
+            prepare=prepare,
             lead_in_s=float(t.get("lead_in_s", 1.5)),
             tail_s=float(t.get("tail_s", 3.0)),
             front=t.get("front"),
@@ -267,6 +280,11 @@ class Env:
     settle_s: float = SETTLE_S
     # Names each recording, so a second try of a take never overwrites the first.
     label: Callable[[], str] = lambda: time.strftime("%Y%m%d-%H%M%S")
+    probe: Callable[[Path], float] = field(default=None)  # type: ignore[assignment]
+
+    def __post_init__(self):
+        if self.probe is None:
+            self.probe = probe_duration
 
     @property
     def demo_dir(self) -> Path:
@@ -384,11 +402,17 @@ def preflight(env: Env, recorder: str = "screencapture") -> list[Check]:
             Check("recorder", "fix", f"recorder {recorder} isn't available here; available: {', '.join(have) or 'none'}")
         )
 
-    checks.append(
-        Check("keys", "ok", "key-poster is built")
-        if Path(env.key_poster).is_file()
-        else Check("keys", "note", "key-poster isn't built (make -C shell tools); the run will ask you to press keys yourself")
-    )
+    code, out = env.run(["osascript", "-l", "JavaScript", "-e", "ObjC.import('ApplicationServices'); $.AXIsProcessTrusted()"])
+    trusted = code == 0 and out.strip() == "true"
+    if not Path(env.key_poster).is_file():
+        checks.append(Check("keys", "note", "key-poster isn't built (make -C shell tools); the run will ask you to press keys yourself"))
+    elif not trusted:
+        checks.append(
+            Check("keys", "note", "this terminal has no Accessibility, so key-poster can't type or press Esc Esc; "
+                  "the run will ask you to press them yourself (or allow it in System Settings > Privacy & Security > Accessibility)")
+        )
+    else:
+        checks.append(Check("keys", "ok", "key-poster is built and this terminal may post keys"))
     for tool in ("ffmpeg", "ffprobe"):
         if not shutil.which(tool):
             checks.append(Check(tool, "fix", f"{tool} is needed for the cut: brew install ffmpeg"))
@@ -428,8 +452,12 @@ def set_stage(take: Take, env: Env) -> None:
     code, out = env.run([str(script), str(env.demo_dir)], {**os.environ, "HOME": str(env.home)})
     if code != 0:
         raise RuntimeError(f"demo-setup.sh failed: {out.strip()}")
-    for name in take.prepare:
-        (env.demo_dir / name).mkdir(parents=True, exist_ok=True)
+    for kind, names in take.prepare:
+        if kind == "mkdir":
+            (env.demo_dir / names[0]).mkdir(parents=True, exist_ok=True)
+        else:
+            src, dest = env.demo_dir / names[0], env.demo_dir / names[1]
+            shutil.move(str(src), str(dest / src.name if dest.is_dir() else dest))
     for w in take.windows:
         path = str(env.demo_dir / w.path) if w.path != "." else str(env.demo_dir)
         cmd = ["open"] + ([] if w.front else ["-g"]) + (["-a", w.app] if w.app != "Finder" else []) + [path]
@@ -480,11 +508,20 @@ def rehearse(takes: Takes, set_name: str, env: Env) -> list[str]:
                         env.say(f"   {raw.strip()}")
             for ln in lines:
                 env.say(f"   {ln.get('outcome', '?'):<10}{line_text(ln) or ''}")
+            seen = {ln.get("outcome") for ln in lines}
             asks = [ln for ln in lines if ln.get("outcome") in ("asked", "stuck")]
-            bad = [ln for ln in lines if ln.get("outcome") not in QUIET_OUTCOMES + ("asked", "stuck")]
-            if asks:
+            bad = [ln for ln in lines if ln.get("outcome") not in QUIET_OUTCOMES + ("asked", "stuck") + tuple(step.expect)]
+            for want in step.expect:
+                if want in seen:
+                    env.say(f"   {want}, as the take plans" if want != "asked" else "   asks, as the take plans")
+                else:
+                    flags.append(f'{tid}: "{step.say}" didn\'t {"ask" if want == "asked" else want}; '
+                                 "the take plans it (shoot-plan.md §2 says what to do instead)")
+            if asks and "asked" not in step.expect and "stuck" not in step.expect:
                 flags.append(f'{tid}: "{step.say}" would ask')
-            if bad or code != 0 or not lines:
+            # A dry run ends at a planned ask, so its exit code says nothing then.
+            failed_exit = code != 0 and not (asks and "asked" in step.expect)
+            if bad or failed_exit or not lines:
                 why = line_text(bad[0]) if bad else (f"exit {code}" if code else "no steps")
                 flags.append(f'{tid}: "{step.say}" would fail ({why})')
     env.say("")
@@ -700,17 +737,26 @@ def run_take(take: Take, env: Env, recorder: Recorder) -> TakeResult:
                 req.finish(env.settle_s)
         elif step.kind == "keys":
             caption = step.caption if isinstance(step.caption, str) else None
-            with lock:
-                events.append(Event("keys", t, i, text=caption))
+            what = caption or " ".join(step.keys)
             cmd = [env.key_poster, *step.keys, "--expect-frontmost", step.frontmost]
+            posted = False
             if not Path(env.key_poster).is_file():
-                env.ask(f"key-poster isn't built: press {caption or ' '.join(step.keys)} yourself now, then Enter ")
+                env.say("key-poster isn't built (make -C shell tools).")
             elif step.background and not clock.fake:
                 background.append(subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+                posted = True
             else:
                 code, out = env.run(cmd)
-                if code != 0:
-                    env.say(f"key-poster: {out.strip()} (press the keys yourself next time)")
+                posted = code == 0
+                if not posted:
+                    env.say(f"key-poster: {out.strip()}")
+            if not posted and not step.background:
+                # The moment is when you press them: your Enter right after is the stamp.
+                env.ask(f"Press {what} yourself now, then Enter: ")
+                bring_forward(take, env)
+                t = clock.now()
+            with lock:
+                events.append(Event("keys", t, i, text=caption))
         elif step.kind == "cue":
             with lock:
                 events.append(Event("cue", t, i))
@@ -729,7 +775,7 @@ def run_take(take: Take, env: Env, recorder: Recorder) -> TakeResult:
             p.terminate()
 
     file, t_stop = recorder.stop()
-    duration = probe_duration(file)
+    duration = env.probe(file)
     # The file ends when the recorder was told to stop, so its start is that moment minus its length.
     t0 = t_stop - duration
     if abs(t0 - t_start) > 2.0:

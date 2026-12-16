@@ -33,6 +33,12 @@
 # Captions come only from the run: a `say` step's exact text ("Typed"), a `keys` step's `caption`
 # ("Keys"), and the words in Wingsuit's own JSON lines ("Wingsuit"). Nothing else is ever captioned.
 # `caption = false` leaves a step out of the captions.
+#
+# `expect = ["asked"]` tells the rehearsal an ask is planned (you answer it on a cue), so it isn't
+# flagged; if the dry run doesn't ask, that is flagged instead.
+#
+# A take's `prepare` changes the fresh demo folder before its windows open:
+# { mkdir = "Archive" } or { move = ["old-draft-1.txt", "Archive"] }, never outside it.
 
 # Seconds the cut starts before a step's stamp, so the cut lands a breath before the moment.
 lead_s = 0.25
@@ -71,6 +77,7 @@ caption = false
 [[take.full-1.step]]
 say = "put the offsite dates in dates.txt, RSVP me, and archive my old drafts"
 shot = 1
+expect = ["asked"]
 wait_s = 1.0
 
 [[take.full-1.step]]
@@ -126,8 +133,8 @@ about = "Claude Code drives Wingsuit over MCP (shot 8). You type to Claude; the 
 windows = [
   { app = "Finder", path = "." },
 ]
-note = "Put the terminal with Claude Code (wingsuit mcp configured) on screen, clean prompt, big font. The Archive folder is made for you."
-prepare = ["mkdir", "Archive"]
+note = "Put the terminal with Claude Code (wingsuit mcp configured) on screen, clean prompt, big font. The Archive folder, with both old drafts in it, is made for you."
+prepare = [{ mkdir = "Archive" }, { move = ["old-draft-1.txt", "Archive"] }, { move = ["old-draft-2.txt", "Archive"] }]
 lead_in_s = 1.5
 tail_s = 2.0
 

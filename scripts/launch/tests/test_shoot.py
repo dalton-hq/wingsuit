@@ -77,6 +77,7 @@ class Fakes:
         self.alerts = ""
         self.alert_text = ""
         self.osascript = 0
+        self.trusted = "true"
         self.environ = {"STUB_LINES": str(self.lines), "STUB_LOG": str(self.stub_log), "KP_LOG": str(self.kp_log)}
 
     def run(self, cmd, env=None):
@@ -87,6 +88,8 @@ class Fakes:
         if name == "pgrep":
             return self.pgrep, ""
         if name == "osascript":
+            if cmd[-1].strip().endswith("$.AXIsProcessTrusted()"):
+                return 0, self.trusted
             if "AXIsProcessTrusted" in cmd[-1]:
                 return 0, self.alert_text
             return self.osascript, self.alerts
@@ -165,6 +168,27 @@ class TakesFileTest(unittest.TestCase):
         self.assertIn("no take called", self._bad(""))
 
 
+class StageTest(unittest.TestCase):
+    def test_take_3_starts_with_the_drafts_already_archived(self):
+        f = Fakes()
+        takes = shoot.load_takes()
+        shoot.set_stage(takes.takes["full-3"], f.env())
+        demo = f.home / "WingsuitTests" / "launch"
+        self.assertTrue((demo / "Archive" / "old-draft-1.txt").is_file())
+        self.assertTrue((demo / "Archive" / "old-draft-2.txt").is_file())
+        self.assertFalse((demo / "mkdir").exists())
+
+    def test_prepare_stays_inside_the_demo_folder(self):
+        tmp = Path(tempfile.mkdtemp())
+        (tmp / "edit.json").write_text(json.dumps({"shots": [{"bars": 15, "src": "x"}, {"bars": 1, "card": {}}]}))
+        (tmp / "t.toml").write_text(
+            '[set.s]\nedit_list = "edit.json"\ntakes = ["a"]\n[take.a]\nsrc = "t"\nprepare = [{ mkdir = "../out" }]\n'
+            '[[take.a.step]]\nsay = "hi"\nshot = 1\n'
+        )
+        with self.assertRaises(shoot.TakesError):
+            shoot.load_takes(tmp / "t.toml", repo=tmp)
+
+
 class LineTextTest(unittest.TestCase):
     def test_only_the_lines_own_words(self):
         self.assertEqual(shoot.line_text({"outcome": "done", "action": "click", "label": "Send"}), "click Send")
@@ -210,7 +234,7 @@ class PreflightTest(unittest.TestCase):
         self.assertEqual(c.status, "fix")
         self.assertIn("UserNotificationCenter", c.line)
         self.assertIn("bypass the system private window picker", c.line)
-        ax = [cmd for cmd in self.f.commands if cmd[0] == "osascript" and "AXIsProcessTrusted" in cmd[-1]]
+        ax = [cmd for cmd in self.f.commands if cmd[0] == "osascript" and "AXUIElementCreateApplication(" in cmd[-1]]
         self.assertEqual(len(ax), 1)
         self.assertIn("AXUIElementCreateApplication(412)", ax[0][-1])
 
@@ -229,6 +253,12 @@ class PreflightTest(unittest.TestCase):
         with mock.patch.dict(os.environ, self.f.environ):
             low = {k.name: k for k in shoot.preflight(env)}["disk"]
         self.assertEqual(low.status, "fix")
+
+    def test_no_accessibility_for_this_terminal_is_a_note(self):
+        self.f.trusted = "false"
+        c = self.checks()["keys"]
+        self.assertEqual(c.status, "note")
+        self.assertIn("Accessibility", c.line)
 
     def test_missing_key_poster_is_only_a_note(self):
         c = self.checks(key_poster=str(self.f.tmp / "nope"))
@@ -252,13 +282,30 @@ class RehearseTest(unittest.TestCase):
             flags = shoot.rehearse(shoot.load_takes(), "full", env)
         calls = [json.loads(x) for x in f.stub_log.read_text().splitlines()]
         self.assertEqual(calls, [["do", "--dry-run", "--json", FULL_REQUEST], ["do", "--dry-run", "--json", "how do I make this a PDF?"]])
-        self.assertIn(f'full-1: "{FULL_REQUEST}" would ask', flags)
+        self.assertFalse(any(FULL_REQUEST in fl for fl in flags), flags)  # the take plans that ask
+        self.assertIn("asks, as the take plans", "\n".join(f.said))
         self.assertTrue(any("how do I make this a PDF?" in fl and "would fail" in fl for fl in flags), flags)
         self.assertTrue((f.home / "WingsuitTests" / "launch" / "offsite.html").is_file())
         opens = [c for c in f.commands if c[0] == "open"]
         self.assertIn(["open", "-g", "-a", "Safari", str(f.home / "WingsuitTests" / "launch" / "offsite.html")], opens)
         self.assertIn(["open", "-a", "TextEdit", str(f.home / "WingsuitTests" / "launch" / "Launch notes.rtf")], opens)
         self.assertFalse((f.tmp / "raw").exists(), "a rehearsal records nothing")
+
+    def test_a_planned_ask_that_doesnt_happen_is_flagged(self):
+        canned = dict(CANNED)
+        canned[FULL_REQUEST] = [{"task": "x", "outcome": "done", "action": "click", "label": "Send", "n": 1}]
+        f = Fakes(canned)
+        with mock.patch.dict(os.environ, f.environ):
+            flags = shoot.rehearse(shoot.load_takes(), "full", f.env())
+        self.assertTrue(any("didn't ask" in fl for fl in flags), flags)
+
+    def test_an_unplanned_ask_is_flagged(self):
+        canned = dict(CANNED)
+        canned["open Calculator"] = [{"task": "x", "outcome": "asked", "reason": "skipped"}]
+        f = Fakes(canned)
+        with mock.patch.dict(os.environ, f.environ):
+            flags = shoot.rehearse(shoot.load_takes(), "simple", f.env())
+        self.assertIn('simple-1: "open Calculator" would ask', flags)
 
     def test_a_clean_set_has_no_flags(self):
         f = Fakes()
@@ -509,6 +556,48 @@ class SimpleSetTest(unittest.TestCase):
         self.assertIn("cut it to 30 seconds", caps)  # the answer, from Wingsuit's own line
         for s in edit["shots"][:-1]:
             self.assertTrue(s["src"].endswith("take-1-T1.mov"))
+
+
+class KeysFallbackTest(unittest.TestCase):
+    def test_when_key_poster_cant_post_you_press_and_the_moment_is_your_enter(self):
+        f = Fakes()
+        clock = shoot.FakeClock()
+        asked = []
+
+        def ask(prompt):
+            asked.append(prompt)
+            clock.sleep(2.0)
+            return ""
+
+        failing = f.tmp / "kp-fails"
+        failing.write_text("#!/bin/sh\necho 'this process may not post keys' >&2\nexit 5\n")
+        failing.chmod(0o755)
+        env = f.env(clock=clock, key_poster=str(failing))
+        env.ask = ask
+        take = shoot.Take(id="k", src="take-k", steps=[shoot.Step(keys=["esc-esc"], frontmost="com.apple.Stickies", caption="Esc Esc")], lead_in_s=1.0, tail_s=1.0)
+        rec = FakeRecorderNoMedia(clock)
+        env.probe = lambda path: rec.duration
+        res = shoot.run_take(take, env, rec)
+        self.assertTrue(any("Esc Esc yourself" in p for p in asked), asked)
+        keys = [e for e in res.events if e.kind == "keys"]
+        self.assertEqual(len(keys), 1)
+        self.assertAlmostEqual(keys[0].t, 3.0, places=3)  # 1 s lead-in, then your 2 s to press and Enter
+
+
+class FakeRecorderNoMedia(shoot.Recorder):
+    """Knows how long it ran without writing a file (the test's env.probe asks it)."""
+
+    def __init__(self, clock):
+        self.clock = clock
+        self.duration = 0.0
+
+    def start(self, path):
+        self.t0, self.path = self.clock.now(), path
+
+    def stop(self):
+        t = self.clock.now()
+        self.duration = t - self.t0
+        return self.path, t
 
 
 class FillTest(unittest.TestCase):
