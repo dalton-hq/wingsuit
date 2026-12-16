@@ -43,7 +43,11 @@ pub fn parse(text: &str) -> Option<WebRequest> {
     let tokens: Vec<&str> = text.split_whitespace().map(bare).collect();
     let mut said = Said::new(tokens.into_iter().filter(|t| !t.is_empty()).collect());
     let browser = said.take_browser();
-    let url = wikipedia(&said).or_else(|| address(&said))?;
+    // A browser or a tab: the words are about the web.
+    let webby = browser.is_some() || text.to_lowercase().contains("new tab");
+    let url = wikipedia(&said)
+        .filter(|_| !asks_more_after_a_pause(text))
+        .or_else(|| address(&said, webby))?;
     Some(WebRequest { url, browser })
 }
 
@@ -453,6 +457,64 @@ const POINTING: [&str; 9] = [
 /// The most words a topic has.
 const TOPIC_WORDS: usize = 12;
 
+/// Besides [`COMMAND_VERBS`], what may follow "and" when the request goes on: "… and tell me
+/// how many legs it has".
+const ASKS_MORE: [&str; 30] = [
+    "tell",
+    "summarize",
+    "summarise",
+    "read",
+    "explain",
+    "give",
+    "let",
+    "get",
+    "grab",
+    "see",
+    "check",
+    "figure",
+    "report",
+    "answer",
+    "translate",
+    "count",
+    "compare",
+    "say",
+    "email",
+    "message",
+    "put",
+    "jot",
+    "highlight",
+    "download",
+    "bookmark",
+    "what",
+    "what's",
+    "how",
+    "why",
+    "where",
+];
+/// Words between "and" and what it asks for.
+const AND_FILLERS: [&str; 8] = [
+    "also", "please", "just", "maybe", "can", "could", "would", "you",
+];
+/// Verbs that, straight after a pause, start a second request with no "and": "…, tell me".
+const ASKS_AFTER_A_PAUSE: [&str; 6] = ["tell", "summarize", "summarise", "explain", "read", "copy"];
+
+/// Whether a comma or the end of a sentence is followed by a request for more.
+fn asks_more_after_a_pause(text: &str) -> bool {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    words.windows(2).any(|pair| {
+        pair[0].ends_with([',', '.', ';', '!', '?'])
+            && ASKS_AFTER_A_PAUSE.contains(&bare(pair[1]).to_lowercase().as_str())
+    })
+}
+
+/// Whether the words after a topic's "and" ask for something more.
+fn asks_more(after: &[String]) -> bool {
+    after
+        .iter()
+        .find(|w| !AND_FILLERS.contains(&w.as_str()))
+        .is_some_and(|w| COMMAND_VERBS.contains(&w.as_str()) || ASKS_MORE.contains(&w.as_str()))
+}
+
 /// The Wikipedia search address, when the words ask to look something up there.
 fn wikipedia(said: &Said<'_>) -> Option<String> {
     let at = said.low.iter().position(|w| w == "wikipedia")?;
@@ -523,14 +585,11 @@ fn wikipedia(said: &Said<'_>) -> Option<String> {
     topic.eat(&[&["about"]]);
     topic.eat(&[&["the"], &["a"], &["an"]]);
     let last = topic.low.last()?;
-    let goes_on = topic.low.iter().enumerate().any(|(i, w)| {
-        w == "then"
-            || (w == "and"
-                && topic
-                    .low
-                    .get(i + 1)
-                    .is_some_and(|v| COMMAND_VERBS.contains(&v.as_str())))
-    });
+    let goes_on = topic
+        .low
+        .iter()
+        .enumerate()
+        .any(|(i, w)| w == "then" || (w == "and" && asks_more(&topic.low[i + 1..])));
     if topic.len() > TOPIC_WORDS
         || goes_on
         || ON_THE_PAGE.contains(&last.as_str())
@@ -590,13 +649,31 @@ const TLDS: [&str; 66] = [
 /// Endings that also name files ("wingsuit.app", "deploy.sh"): an address only with a scheme,
 /// `www.` or a path.
 const FILE_LIKE: [&str; 4] = ["app", "sh", "so", "pl"];
+/// Endings that name files as often as sites ("logo.ai", "read.me"): an address with a scheme,
+/// `www.` or a path, or when the words are about the web: a browser or a tab, "website", or
+/// a verb that goes somewhere ([`GO_THERE`]).
+const FILE_OR_SITE: [&str; 3] = ["ai", "info", "me"];
+/// The verbs of [`GO`] that nobody says about a file.
+const GO_THERE: [&[&str]; 9] = [
+    &["go", "over", "to"],
+    &["go", "to"],
+    &["goto"],
+    &["head", "over", "to"],
+    &["head", "to"],
+    &["navigate", "to"],
+    &["browse", "to"],
+    &["take", "me", "to"],
+    &["visit"],
+];
 
 /// The address to open, when the words are one, alone or after a verb that asks for it.
-fn address(said: &Said<'_>) -> Option<String> {
+/// `webby`: the words around it are already about the web.
+fn address(said: &Said<'_>, webby: bool) -> Option<String> {
     let mut rest = Said {
         words: said.words.clone(),
         low: said.low.clone(),
     };
+    let mut webby = webby || GO_THERE.iter().any(|p| rest.starts(p));
     rest.eat(&GO);
     rest.eat(&[&["the"]]);
     if rest
@@ -606,6 +683,7 @@ fn address(said: &Said<'_>) -> Option<String> {
     {
         rest.drop_front(1);
         rest.eat(&[&["at"]]);
+        webby = true;
     }
     if rest.len() > 1
         && rest
@@ -614,8 +692,9 @@ fn address(said: &Said<'_>) -> Option<String> {
             .is_some_and(|w| SITE_WORDS.contains(&w.as_str()))
     {
         rest.drop_back(1);
+        webby = true;
     }
-    url_of(&spoken(&rest)?)
+    url_of(&spoken(&rest)?, webby)
 }
 
 /// One address: a single word, or one spelled out ("example dot com").
@@ -634,7 +713,7 @@ fn spoken(said: &Said<'_>) -> Option<String> {
     })
 }
 
-fn url_of(word: &str) -> Option<String> {
+fn url_of(word: &str, webby: bool) -> Option<String> {
     let lower = word.to_ascii_lowercase();
     let scheme = ["https://", "http://"]
         .into_iter()
@@ -666,7 +745,8 @@ fn url_of(word: &str) -> Option<String> {
         if labels.len() < 2 || (scheme.is_none() && !TLDS.contains(&tld)) {
             return None;
         }
-        if scheme.is_none() && FILE_LIKE.contains(&tld) && labels[0] != "www" && tail.is_empty() {
+        let file = FILE_LIKE.contains(&tld) || (!webby && FILE_OR_SITE.contains(&tld));
+        if file && scheme.is_none() && labels[0] != "www" && tail.is_empty() {
             return None;
         }
     }
@@ -827,6 +907,104 @@ mod tests {
                     url: format!("{WIKI}{query}"),
                     browser: *browser,
                 }),
+                "{said:?}"
+            );
+        }
+    }
+
+    /// Review M4: ".ai", ".info" and ".me" name files too ("logo.ai"). Such a name is a page
+    /// only when the words make clear it is one.
+    #[test]
+    fn an_ending_that_also_names_files_needs_a_sign_of_the_web() {
+        for said in [
+            "open logo.ai",
+            "logo.ai",
+            "open claude.ai",
+            "claude.ai",
+            "pull up logo.ai",
+            "load logo.ai",
+            "show me logo.ai",
+            "open the logo.ai file",
+            "open setup.info",
+            "open read.me",
+            "open about.me",
+        ] {
+            assert_eq!(parse(said), None, "{said:?}");
+        }
+        for (said, url, browser) in [
+            ("go to claude.ai", "https://claude.ai", None),
+            ("go to claude dot ai", "https://claude.ai", None),
+            ("visit claude.ai", "https://claude.ai", None),
+            ("take me to claude.ai", "https://claude.ai", None),
+            ("open https://claude.ai", "https://claude.ai", None),
+            ("open www.claude.ai", "https://www.claude.ai", None),
+            ("open claude.ai/new", "https://claude.ai/new", None),
+            (
+                "open claude.ai in safari",
+                "https://claude.ai",
+                Some(Safari),
+            ),
+            (
+                "open safari and open claude.ai",
+                "https://claude.ai",
+                Some(Safari),
+            ),
+            ("open the claude.ai website", "https://claude.ai", None),
+            ("open claude.ai in a new tab", "https://claude.ai", None),
+            ("go to nasa.info", "https://nasa.info", None),
+            (
+                "open nasa.info in chrome",
+                "https://nasa.info",
+                Some(Chrome),
+            ),
+            ("go to about.me", "https://about.me", None),
+            ("open https://about.me", "https://about.me", None),
+        ] {
+            assert_eq!(
+                parse(said),
+                Some(WebRequest {
+                    url: url.to_string(),
+                    browser,
+                }),
+                "{said:?}"
+            );
+        }
+    }
+
+    /// Review M5: a lookup that goes on to ask for more is not only a page to open.
+    #[test]
+    fn a_lookup_with_a_follow_on_request_is_left_alone() {
+        for said in [
+            "look up wikipedia for octopus and tell me how many legs it has",
+            "look up octopus on wikipedia and summarize it",
+            "look up wikipedia for octopus and summarize it",
+            "search wikipedia for octopus and summarise the intro",
+            "wikipedia octopus and read me the first line",
+            "look up wikipedia for octopus and explain how it swims",
+            "look up wikipedia for octopus and copy the first paragraph",
+            "look up wikipedia for octopus then tell me its size",
+            "look up wikipedia for octopus and then read it out",
+            "look up wikipedia for octopus and also tell me its size",
+            "look up wikipedia for octopus and can you give me the gist",
+            "look up wikipedia for octopus and see how long they live",
+            "look up wikipedia for octopus and how many hearts does it have",
+            "look up wikipedia for octopus, tell me how many legs it has",
+            "look up wikipedia for octopus. Summarize it.",
+        ] {
+            assert_eq!(parse(said), None, "{said:?}");
+        }
+        for (said, query) in [
+            ("look up wikipedia for war and peace", "war+and+peace"),
+            (
+                "look up wikipedia for pride and prejudice",
+                "pride+and+prejudice",
+            ),
+            ("look up rock and roll on wikipedia", "rock+and+roll"),
+            ("look up wikipedia for Paris, Texas", "Paris+Texas"),
+        ] {
+            assert_eq!(
+                parse(said).map(|r| r.url),
+                Some(format!("{WIKI}{query}")),
                 "{said:?}"
             );
         }
