@@ -164,6 +164,15 @@ fn moves(cmd: &MenuCommand, way: Volume) -> bool {
     })
 }
 
+/// The one enabled command that moves the volume the way the words ask ("knock it down a
+/// notch" → Volume Down), if exactly one does. The `menu_name` rule takes it with no model.
+pub fn volume_item<'a>(cmds: &'a [MenuCommand], transcript: &str) -> Option<&'a MenuCommand> {
+    let way = volume_asked(transcript)?;
+    let mut hits = cmds.iter().filter(|c| c.enabled && moves(c, way));
+    let first = hits.next()?;
+    hits.next().is_none().then_some(first)
+}
+
 /// The first greyed-out command whose whole title the words say ("flip shuffle" says
 /// "Shuffle").
 pub fn greyed_out<'a>(cmds: &'a [MenuCommand], transcript: &str) -> Option<&'a MenuCommand> {

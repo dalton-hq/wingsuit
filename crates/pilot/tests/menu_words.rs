@@ -299,19 +299,31 @@ fn acts(c: &DriverCall) -> bool {
 /// menu commands, and never replaces them.
 #[tokio::test(start_paused = true)]
 async fn the_screen_text_of_a_sparse_window_keeps_the_menu_commands() {
-    for (said, want) in [
-        ("spotify's kinda loud, knock it down a notch", "Volume Down"),
-        ("flip shuffle on spotify will ya", "Shuffle"),
-    ] {
-        let s = with_screen_text(true, &["Home", "Search", "Your Library"]);
-        let out = run_step(&s.ctx, &spotify_window(true).info, &intent(said)).await;
-        assert_eq!(
-            presses(&s.fake),
-            vec![path(&["Playback", want])],
-            "{said}: {out:?}"
-        );
-        assert_eq!(ocr_calls(&s), 1, "{said}: the screen was read");
-    }
+    let said = "flip shuffle on spotify will ya";
+    let s = with_screen_text(true, &["Home", "Search", "Your Library"]);
+    let out = run_step(&s.ctx, &spotify_window(true).info, &intent(said)).await;
+    assert_eq!(
+        presses(&s.fake),
+        vec![path(&["Playback", "Shuffle"])],
+        "{said}: {out:?}"
+    );
+    assert_eq!(ocr_calls(&s), 1, "{said}: the screen was read");
+}
+
+/// QA 2026-12-16 (s12 live): with the screen's text added, the picker had 41 lines to choose
+/// from and timed out. Volume words name the volume item by rule: no screen read, no model.
+#[tokio::test(start_paused = true)]
+async fn volume_words_take_the_volume_item_before_any_screen_read() {
+    let said = "spotify's kinda loud, knock it down a notch";
+    let s = with_screen_text(true, &["Home", "Search", "Your Library"]);
+    let out = run_step(&s.ctx, &spotify_window(true).info, &intent(said)).await;
+    assert_eq!(
+        presses(&s.fake),
+        vec![path(&["Playback", "Volume Down"])],
+        "{said}: {out:?}"
+    );
+    assert_eq!(ocr_calls(&s), 0, "the rule needs no screen text");
+    assert_eq!(marks_named(&s.sink, "decide.rule").len(), 1);
 }
 
 fn ocr_calls(s: &S) -> usize {

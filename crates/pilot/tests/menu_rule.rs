@@ -83,6 +83,43 @@ fn words_that_name_one_enabled_command_pick_it() {
     }
 }
 
+/// QA 2026-12-16 (s12): volume said like a teammate names the volume item, so no model is
+/// asked. Live, the picker timed out choosing among the screen's 41 texts.
+#[test]
+fn volume_words_pick_the_volume_item_by_rule() {
+    let mut m = menus();
+    m.push(cmd(&["Playback", "Volume Up"], true));
+    m.push(cmd(&["Playback", "Volume Down"], true));
+    let got = |said: &str| menu_by_rule(&m, said).map(|c| c.path.clone());
+    let down = p(&["Playback", "Volume Down"]);
+    let up = p(&["Playback", "Volume Up"]);
+    assert_eq!(got("spotify's kinda loud, knock it down a notch"), down);
+    assert_eq!(got("make it quieter"), down);
+    assert_eq!(got("turn it down"), down);
+    assert_eq!(got("volume down"), down);
+    assert_eq!(got("turn it up"), up);
+    assert_eq!(got("bump it up a notch"), up);
+    assert_eq!(got("spotify's too quiet, bump it up"), up);
+    // Not about the volume, or both ways at once: no rule.
+    assert_eq!(got("scroll down a notch"), None);
+    assert_eq!(got("zoom in a notch"), None);
+    assert_eq!(got("too loud then too quiet"), None);
+}
+
+#[test]
+fn volume_words_need_one_enabled_volume_item() {
+    let mut greyed = menus();
+    greyed.push(cmd(&["Playback", "Volume Down"], false));
+    assert_eq!(menu_by_rule(&greyed, "knock it down a notch"), None);
+    // No volume item at all (a notes app): no rule.
+    assert_eq!(menu_by_rule(&menus(), "turn it down"), None);
+    // Two items that lower the volume: the models decide.
+    let mut two = menus();
+    two.push(cmd(&["Playback", "Volume Down"], true));
+    two.push(cmd(&["Controls", "Decrease Volume"], true));
+    assert_eq!(menu_by_rule(&two, "make it quieter"), None);
+}
+
 #[test]
 fn pause_it_takes_pause_when_the_item_says_pause() {
     let mut m = menus();

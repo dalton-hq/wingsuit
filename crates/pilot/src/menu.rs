@@ -2,6 +2,7 @@
 //!
 //! When a step's words, normalized ([`normalize`]), name exactly one enabled menu command, it
 //! is picked with no model call ("play" → Playback › Play, "skip this song" → Playback › Next).
+//! Volume said like a teammate counts too ("knock it down a notch" → Playback › Volume Down).
 //! Two items with the same title in different menus leave it to the models.
 
 use wingsuit_proto::screen::MenuCommand;
@@ -91,8 +92,14 @@ fn forms(said: &[String]) -> Vec<Vec<String>> {
     forms
 }
 
-/// The one enabled menu command the words name by its title, if exactly one does.
+/// The one enabled menu command the words name by its title, if exactly one does; else the one
+/// volume item the words ask for ("knock it down a notch" → Volume Down).
 pub fn menu_by_rule<'a>(cmds: &'a [MenuCommand], said: &str) -> Option<&'a MenuCommand> {
+    by_title(cmds, said).or_else(|| wingsuit_eyes::menu::volume_item(cmds, said))
+}
+
+/// The one enabled menu command the words name by its title, if exactly one does.
+fn by_title<'a>(cmds: &'a [MenuCommand], said: &str) -> Option<&'a MenuCommand> {
     let said = normalize(said);
     if said.is_empty() {
         return None;

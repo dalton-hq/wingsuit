@@ -472,7 +472,7 @@ async fn with_no_rule_the_models_see_menu_commands_and_may_pick_one() {
     let h = harness(
         spotify_driver(),
         Script {
-            label: Some("Playback › Volume Up".into()),
+            label: Some("Playback › Previous".into()),
             conf: 0.95,
             action: "click",
         },
@@ -481,7 +481,8 @@ async fn with_no_rule_the_models_see_menu_commands_and_may_pick_one() {
     let out = run_step(
         &h.ctx,
         &spotify_info(),
-        &intent("make it louder, turn the volume up a bit"),
+        // Volume words are a rule now (`menu_rule.rs`); "previous" inside a longer sentence is not.
+        &intent("play the previous one again"),
     )
     .await;
     assert!(matches!(out, StepOutcome::Done { .. }), "{out:?}");
@@ -500,7 +501,7 @@ async fn with_no_rule_the_models_see_menu_commands_and_may_pick_one() {
     assert!(
         options
             .iter()
-            .any(|o| o.ends_with("menu \"Playback › Volume Up\"")),
+            .any(|o| o.ends_with("menu \"Playback › Previous\"")),
         "{options:?}"
     );
     // Never a disabled item, never a traffic light it did not name.
@@ -513,7 +514,7 @@ async fn with_no_rule_the_models_see_menu_commands_and_may_pick_one() {
             .iter()
             .any(|o| o.contains("window\"") || o.contains("full screen"))
     );
-    assert_eq!(presses(&h.driver), vec![path(&["Playback", "Volume Up"])]);
+    assert_eq!(presses(&h.driver), vec![path(&["Playback", "Previous"])]);
 }
 
 // ---------------------------------------------------------------- window buttons
