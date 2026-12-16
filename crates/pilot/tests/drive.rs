@@ -169,6 +169,8 @@ struct Menus {
     on_press: OnPress,
     /// `press_menu` is the trait's default (no background route).
     unsupported: bool,
+    /// Clicks land but nothing can confirm them (an AXPress), so a step's check fails.
+    unverified: std::sync::atomic::AtomicBool,
 }
 
 impl Menus {
@@ -183,6 +185,7 @@ impl Menus {
             pressed: Mutex::new(Vec::new()),
             on_press: Box::new(on_press),
             unsupported: false,
+            unverified: std::sync::atomic::AtomicBool::new(false),
         })
     }
 }
@@ -211,7 +214,11 @@ impl Driver for Menus {
         session: &str,
         target: &ElementRef,
     ) -> Result<ActionOutcome, DriverError> {
-        self.fake.click(session, target).await
+        let mut out = self.fake.click(session, target).await?;
+        if self.unverified.load(std::sync::atomic::Ordering::SeqCst) {
+            out.effect = Effect::Unverifiable;
+        }
+        Ok(out)
     }
     async fn click_point(
         &self,
@@ -966,6 +973,13 @@ fn the_router_sends_goals_to_the_loop_and_keeps_simple_commands_fast() {
         "hello Dana",
         // Two commands the rules cannot split: the Plan role splits them into fast steps.
         "save the draft before you send it",
+        // Dictated to someone else: a lead with no request after it is still dictation.
+        "Can you pick up milk on the way home?",
+        "hey are you free tomorrow?",
+        "let me know when you land",
+        "I need to leave early today",
+        "let's meet at 5",
+        "can you send me the deck when you get a sec",
     ];
     let goals = [
         "make a note with my grocery list: eggs, milk and that oat stuff",
@@ -984,6 +998,9 @@ fn the_router_sends_goals_to_the_loop_and_keeps_simple_commands_fast() {
         "could you archive all the newsletters from this week",
         "please clean up my desktop",
         "go through my inbox and flag anything from my boss that needs a reply today",
+        "tell me the total on the Acme invoice",
+        "hey what's the total on the Acme thing",
+        "do me a favor and rename these files by date",
     ];
     for text in fast {
         let tasks = split(&segment(text));
@@ -1005,13 +1022,32 @@ fn pilot_with(
     menus: Vec<MenuCommand>,
     decider: wingsuit_decide::FakeDecider,
 ) -> (P, Arc<Menus>) {
-    pilot_with_facts(llm, menus, decider, None)
+    pilot_full(llm, menus, decider, PilotConfig::default(), None)
 }
 
 fn pilot_with_facts(
     llm: Arc<ScriptLlm>,
     menus: Vec<MenuCommand>,
     decider: wingsuit_decide::FakeDecider,
+    facts: Option<Arc<dyn MacFacts>>,
+) -> (P, Arc<Menus>) {
+    pilot_full(llm, menus, decider, PilotConfig::default(), facts)
+}
+
+fn pilot_cfg(
+    llm: Arc<ScriptLlm>,
+    menus: Vec<MenuCommand>,
+    decider: wingsuit_decide::FakeDecider,
+    cfg: PilotConfig,
+) -> (P, Arc<Menus>) {
+    pilot_full(llm, menus, decider, cfg, None)
+}
+
+fn pilot_full(
+    llm: Arc<ScriptLlm>,
+    menus: Vec<MenuCommand>,
+    decider: wingsuit_decide::FakeDecider,
+    cfg: PilotConfig,
     facts: Option<Arc<dyn MacFacts>>,
 ) -> (P, Arc<Menus>) {
     let fake = mail_driver();
@@ -1034,15 +1070,7 @@ fn pilot_with_facts(
     );
     let (_tx, rx) = tokio::sync::watch::channel(router);
     std::mem::forget(_tx);
-    let p = llm_pilot_harness_facts(
-        fake,
-        menus.clone(),
-        decider,
-        PilotConfig::default(),
-        rx,
-        None,
-        facts,
-    );
+    let p = llm_pilot_harness_facts(fake, menus.clone(), decider, cfg, rx, None, facts);
     (p, menus)
 }
 
@@ -1176,6 +1204,14 @@ async fn the_users_reply_to_a_loop_question_goes_on_with_the_same_goal() {
     type_in(&p, "groceries").await;
     idle(&p).await;
     assert_eq!(llm.requests().len(), 2);
+    // The closure's asserts run in the pilot's task: checked here too, where they fail the test.
+    let seen = llm.seen(1);
+    assert!(seen.contains("add eggs to my list"), "{seen}");
+    assert!(
+        seen.contains("You asked: Which list, groceries or chores?"),
+        "{seen}"
+    );
+    assert!(seen.contains("They answered: groceries"), "{seen}");
     // "groceries" was never typed as dictation.
     assert!(typed(&p.fake).is_empty());
 }
@@ -2026,4 +2062,497 @@ async fn opening_an_unnamed_app_needs_a_why() {
     assert!(
         acted(&h.s.fake).contains(&"open_app") || h.host.entered.lock().unwrap().contains(&NOTES)
     );
+}
+
+// ---------------------------------------------------------------- a loop Return is a send
+
+const CHAT: WindowRef = WindowRef {
+    pid: 11,
+    window_id: 110,
+};
+const DOC: WindowRef = WindowRef {
+    pid: 12,
+    window_id: 120,
+};
+
+/// A Messages-like chat: a single-line message field with focus, and a Send button.
+fn chat() -> WindowSnapshot {
+    let mut field = el(1, "AXTextField", "Message", r(20.0, 500.0));
+    field.focused = true;
+    WindowSnapshot {
+        info: info(CHAT, "Messages", "com.apple.MobileSMS", "Sam", true),
+        elements: vec![el(0, "AXButton", "Send", r(700.0, 500.0)), field],
+        t_ns: 1,
+    }
+}
+
+/// A TextEdit document: one multi-line body with focus.
+fn doc() -> WindowSnapshot {
+    let mut body = el(
+        1,
+        "AXTextArea",
+        "Body",
+        Rect {
+            x: 20.0,
+            y: 40.0,
+            w: 700.0,
+            h: 500.0,
+        },
+    );
+    body.focused = true;
+    body.value = Some("Dear Sam,".into());
+    WindowSnapshot {
+        info: info(DOC, "TextEdit", "com.apple.TextEdit", "Letter", true),
+        elements: vec![el(0, "AXButton", "Bold", r(20.0, 10.0)), body],
+        t_ns: 1,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_loop_return_in_a_chat_counts_down_as_a_send() {
+    let llm = ScriptLlm::new(vec![Box::new(|seen: &str| {
+        let n = n_of(seen, "Message");
+        turn(
+            "Telling Sam",
+            vec![
+                act(json!({"do": "type", "n": n, "text": "running late"})),
+                act(json!({"do": "key", "keys": "return"})),
+            ],
+            false,
+        )
+        .to_string()
+    })]);
+    let h = harness(PilotConfig::default(), llm, vec![]);
+    h.s.fake.add_window(chat());
+    let ctx = h.s.ctx.clone();
+    let host = h.host.clone();
+    let run = tokio::spawn(async move {
+        drive(
+            &ctx,
+            &chat().info,
+            &goal("tell Sam I'm running late"),
+            host.as_ref(),
+        )
+        .await
+    });
+    until(|| confirms(&h.s.ui) == 1).await;
+    // The words went in; the Return waits for the countdown.
+    assert_eq!(typed(&h.s.fake).len(), 1);
+    assert!(pressed(&h.s.fake).is_empty());
+    let title = h.s.ui.rec.bars().pop().unwrap().text;
+    assert!(title.starts_with("Sending"), "{title}");
+    h.s.ctx.cancel.cancel();
+    let out = run.await.unwrap();
+    assert_eq!(out.end, DriveEnd::Cancelled);
+    assert!(pressed(&h.s.fake).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn typed_text_with_a_new_line_in_a_chat_counts_down_as_a_send() {
+    let llm = ScriptLlm::new(vec![Box::new(|seen: &str| {
+        let n = n_of(seen, "Message");
+        turn(
+            "Telling Sam",
+            vec![act(json!({"do": "type", "n": n, "text": "running late\n"}))],
+            false,
+        )
+        .to_string()
+    })]);
+    let h = harness(PilotConfig::default(), llm, vec![]);
+    h.s.fake.add_window(chat());
+    let ctx = h.s.ctx.clone();
+    let host = h.host.clone();
+    let run = tokio::spawn(async move {
+        drive(
+            &ctx,
+            &chat().info,
+            &goal("tell Sam I'm running late"),
+            host.as_ref(),
+        )
+        .await
+    });
+    until(|| confirms(&h.s.ui) == 1).await;
+    assert!(typed(&h.s.fake).is_empty());
+    h.s.ctx.cancel.cancel();
+    let out = run.await.unwrap();
+    assert_eq!(out.end, DriveEnd::Cancelled);
+    assert!(typed(&h.s.fake).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_loop_return_in_a_document_is_a_new_line_with_no_countdown() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Body");
+            turn(
+                "Writing",
+                vec![
+                    act(json!({"do": "key", "keys": "return"})),
+                    act(json!({"do": "type", "n": n, "text": "Thanks for lunch.\nSee you soon."})),
+                ],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = harness(PilotConfig::default(), llm, vec![]);
+    h.s.fake.add_window(doc());
+    let out = drive(
+        &h.s.ctx,
+        &doc().info,
+        &goal("add a line thanking Sam for lunch"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    assert_eq!(confirms(&h.s.ui), 0);
+    assert_eq!(pressed(&h.s.fake), vec!["return".to_string()]);
+    assert_eq!(typed(&h.s.fake).len(), 1);
+}
+
+// ---------------------------------------------------------------- a new window ends the batch
+
+#[tokio::test(start_paused = true)]
+async fn a_batch_ends_after_open_so_the_new_window_is_observed_first() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Save");
+            turn(
+                "Opening Notes",
+                vec![
+                    act(json!({"do": "open", "app": "Notes"})),
+                    act(json!({"do": "click", "n": n})),
+                    act(json!({"do": "type", "text": "eggs"})),
+                ],
+                false,
+            )
+            .to_string()
+        }),
+        Box::new(|seen: &str| {
+            assert!(seen.contains("App: Notes"), "{seen}");
+            assert!(seen.contains("open Notes → done"), "{seen}");
+            turn("Done", vec![], true).to_string()
+        }),
+    ]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    let out = drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("jot eggs in notes"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    assert_eq!(llm.requests().len(), 2);
+    // Nothing was clicked or typed in Notes before Notes was observed.
+    assert!(clicks(&h.s.fake).is_empty());
+    assert!(typed(&h.s.fake).is_empty());
+    assert_eq!(out.actions, 1);
+}
+
+// ---------------------------------------------------------------- a loop question's reply
+
+fn asks_which_list() -> Turn {
+    says(
+        json!({"note": "Checking", "actions": [], "done": false, "answer": null,
+               "ask": "Which list, groceries or chores?"}),
+    )
+}
+
+fn opened(d: &FakeDriver) -> Vec<String> {
+    d.calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::OpenApp { app, .. } => Some(app),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_command_after_a_loop_question_runs_as_its_own_request() {
+    let llm = ScriptLlm::new(vec![asks_which_list()]);
+    let (p, _) = pilot_with(llm.clone(), vec![], picker(&[]));
+    p.fake
+        .set_apps(vec!["Safari".into(), "Notes".into(), "Mail".into()]);
+    type_in(&p, "yo add eggs to my list").await;
+    idle(&p).await;
+    type_in(&p, "open Safari").await;
+    idle(&p).await;
+    // Safari opened on the fast path; the loop was never asked again.
+    assert_eq!(llm.requests().len(), 1);
+    assert_eq!(opened(&p.fake), vec!["Safari".to_string()]);
+    // The question is over: plain words later are a new request too.
+    type_in(&p, "groceries").await;
+    idle(&p).await;
+    assert_eq!(llm.requests().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reply_after_a_minute_is_a_new_request() {
+    let llm = ScriptLlm::new(vec![asks_which_list()]);
+    let (p, _) = pilot_with(llm.clone(), vec![], picker(&[rule("see", "Note", "type")]));
+    type_in(&p, "yo add eggs to my list").await;
+    idle(&p).await;
+    tokio::time::advance(Duration::from_secs(60)).await;
+    type_in(&p, "see you at five").await;
+    idle(&p).await;
+    assert_eq!(llm.requests().len(), 1);
+    assert_eq!(typed(&p.fake).len(), 1);
+}
+
+// ---------------------------------------------------------------- where the loop starts
+
+/// The pilot with 1Password (on the blackout list) focused, Notes and Mail behind it.
+fn vault_in_front(llm: Arc<ScriptLlm>, menus: Vec<MenuCommand>) -> P {
+    let (p, _) = pilot_with(llm, menus, picker(&[]));
+    let mut n = notes();
+    n.info.focused = false;
+    p.fake.add_window(n);
+    let mut v = vault();
+    v.info.focused = true;
+    p.fake.add_window(v);
+    p
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_goal_with_a_blackout_app_focused_is_blocked_not_run_elsewhere() {
+    let llm = ScriptLlm::new(vec![says(turn("Done", vec![], true))]);
+    let p = vault_in_front(llm.clone(), vec![]);
+    type_in(&p, "bump the font up a bit").await;
+    idle(&p).await;
+    assert!(llm.requests().is_empty());
+    assert_eq!(snapshots_of(&p.fake, NOTES), 0);
+    assert_eq!(snapshots_of(&p.fake, MAIL), 0);
+    assert_eq!(snapshots_of(&p.fake, VAULT), 0);
+    let st = status(&p);
+    assert_eq!(
+        st.outcomes.last().map(|(_, o)| o.clone()),
+        Some(StepOutcome::Blocked(copy::blackout("1Password"))),
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_goal_that_names_an_app_runs_there_with_a_blackout_app_focused() {
+    let llm = ScriptLlm::new(vec![Box::new(|seen: &str| {
+        assert!(seen.contains("App: Notes"), "{seen}");
+        turn("Done", vec![], true).to_string()
+    })]);
+    let p = vault_in_front(llm.clone(), vec![]);
+    type_in(&p, "open Notes and rename the three notes by date").await;
+    idle(&p).await;
+    assert_eq!(llm.requests().len(), 1);
+    assert_eq!(snapshots_of(&p.fake, VAULT), 0);
+}
+
+// ---------------------------------------------------------------- minor fixes
+
+#[tokio::test(start_paused = true)]
+async fn a_blackout_app_is_never_launched_by_the_loop() {
+    for app in ["1Password", "Bitwarden"] {
+        let llm = ScriptLlm::new(vec![says(turn(
+            "Opening",
+            vec![act(json!({"do": "open", "app": app}))],
+            false,
+        ))]);
+        let h = harness(PilotConfig::default(), llm, vec![]);
+        let out = drive(
+            &h.s.ctx,
+            &mail_win(),
+            &goal("open my vault"),
+            h.host.as_ref(),
+        )
+        .await;
+        assert!(
+            matches!(out.end, DriveEnd::Ended(StepOutcome::Blocked(_))),
+            "{app}: {:?}",
+            out.end
+        );
+        assert!(opened(&h.s.fake).is_empty(), "{app} was launched");
+        assert_eq!(out.win.win, MAIL);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn back_or_exit_in_passing_never_unlocks_close_quit_or_undo() {
+    for (said, keys) in [
+        ("get back to Dana about lunch", "cmd+w"),
+        ("find the exit survey", "cmd+q"),
+        ("write back to Sam", "cmd+z"),
+    ] {
+        let llm = ScriptLlm::new(vec![
+            says(turn(
+                "Working",
+                vec![act(json!({"do": "key", "keys": keys}))],
+                false,
+            )),
+            says(turn("Done", vec![], true)),
+        ]);
+        let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+        let out = drive(&h.s.ctx, &notes_win(), &goal(said), h.host.as_ref()).await;
+        assert_eq!(out.end, DriveEnd::Done { answer: None });
+        assert!(pressed(&h.s.fake).is_empty(), "{said}: {keys} was pressed");
+        assert!(llm.seen(1).contains(copy::DRIVE_NO_CLOSE), "{said}");
+    }
+    // Said as a phrase, it may.
+    for (said, keys) in [
+        ("go back to the last page", "cmd+z"),
+        ("exit out of Preview", "cmd+q"),
+    ] {
+        let llm = ScriptLlm::new(vec![
+            says(turn(
+                "Working",
+                vec![act(json!({"do": "key", "keys": keys}))],
+                false,
+            )),
+            says(turn("Done", vec![], true)),
+        ]);
+        let h = harness(PilotConfig::default(), llm, vec![]);
+        let out = drive(&h.s.ctx, &notes_win(), &goal(said), h.host.as_ref()).await;
+        assert_eq!(out.end, DriveEnd::Done { answer: None });
+        assert_eq!(pressed(&h.s.fake), vec![keys.to_string()], "{said}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_loop_stops_at_its_wall_clock_cap_in_plain_words() {
+    // Each turn is slow but within its own deadline; together they run past the cap.
+    let slow_wait = || {
+        (
+            Duration::from_secs(8),
+            says(turn("Waiting", vec![act(json!({"do": "wait"}))], false)),
+        )
+    };
+    let llm = ScriptLlm::slow((0..10).map(|_| slow_wait()).collect());
+    let cfg = PilotConfig {
+        drive: DriveLimits {
+            local_total_ms: 30_000,
+            ..DriveLimits::default()
+        },
+        ..PilotConfig::default()
+    };
+    let h = harness(cfg, llm.clone(), vec![]);
+    let started = tokio::time::Instant::now();
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("wait around"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(out.end, DriveEnd::Stopped(copy::DRIVE_TOO_LONG.into()));
+    assert!(
+        started.elapsed() <= Duration::from_secs(31),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(out.turns < 10);
+    let last = bars_of(&h).pop().unwrap();
+    assert_eq!(last.text, copy::DRIVE_TOO_LONG);
+}
+
+#[test]
+fn the_wall_clock_cap_defaults_to_three_minutes_local_and_ninety_seconds_cloud() {
+    let d = DriveLimits::default();
+    assert_eq!((d.local_total_ms, d.cloud_total_ms), (180_000, 90_000));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stuck_step_hands_off_with_what_it_already_tried() {
+    let llm = ScriptLlm::new(vec![says(turn("Done", vec![], true))]);
+    let (p, menus) = pilot_with(
+        llm.clone(),
+        vec![],
+        picker(&[rule("flag", "Flag", "click")]),
+    );
+    menus
+        .unverified
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut m = mail();
+    m.info.focused = true;
+    p.fake.add_window(m);
+    let mut n = notes();
+    n.info.focused = false;
+    p.fake.add_window(n);
+    type_in(&p, "click flag").await;
+    idle(&p).await;
+    // The step clicked twice, its check failed, and the loop took over knowing that.
+    assert_eq!(clicks(&p.fake), vec![token_of("Flag"), token_of("Flag")]);
+    assert_eq!(llm.requests().len(), 1);
+    let seen = llm.seen(0);
+    let history = seen
+        .split("<history>")
+        .nth(1)
+        .and_then(|h| h.split("</history>").next())
+        .unwrap_or_default()
+        .to_string();
+    assert!(history.contains("Flag"), "{seen}");
+    assert!(history.contains("twice"), "{seen}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_prompt_describes_windows_the_way_the_observation_sends_them() {
+    use wingsuit_pilot::drive::DRIVE_PROMPT;
+    // The observation lists other windows by app name only: never a title.
+    let llm = ScriptLlm::new(vec![says(turn("Done", vec![], true))]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    drive(&h.s.ctx, &notes_win(), &goal("anything"), h.host.as_ref()).await;
+    let seen = llm.seen(0);
+    let windows = seen
+        .split("<windows>\n")
+        .nth(1)
+        .and_then(|w| w.split("\n</windows>").next())
+        .unwrap();
+    assert_eq!(windows, "Mail", "{seen}");
+    assert!(!DRIVE_PROMPT.contains("App — \"title\""));
+    assert!(
+        DRIVE_PROMPT.contains("- windows: the apps of the other windows on screen, by name."),
+        "{DRIVE_PROMPT}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn words_not_for_the_pilot_leave_a_loop_question_waiting() {
+    let llm = ScriptLlm::new(vec![asks_which_list(), says(turn("Done", vec![], true))]);
+    // Always mode: only the overheard line is not for the pilot.
+    let decider = wingsuit_decide::FakeDecider::new(|req| {
+        let for_me = if req.state.contains("overheard") {
+            0.05
+        } else {
+            0.9
+        };
+        respond_tuned(
+            &[],
+            Tune {
+                for_me,
+                ..Tune::default()
+            },
+            req,
+        )
+    });
+    let cfg = PilotConfig {
+        listen_mode: wingsuit_pilot::config::ListenMode::Always,
+        ..PilotConfig::default()
+    };
+    let (p, _) = pilot_cfg(llm.clone(), vec![], decider, cfg);
+    say(&p, 1, "yo add eggs to my list").await;
+    idle(&p).await;
+    assert_eq!(llm.requests().len(), 1);
+    say(&p, 2, "overheard some chatter nearby").await;
+    idle(&p).await;
+    // The question is still up, and the next words answer it.
+    assert_eq!(
+        p.ui.rec.bars().pop().unwrap().text,
+        "Which list, groceries or chores?"
+    );
+    say(&p, 3, "groceries").await;
+    idle(&p).await;
+    assert_eq!(llm.requests().len(), 2);
+    assert!(
+        llm.seen(1).contains("They answered: groceries"),
+        "{}",
+        llm.seen(1)
+    );
+    assert!(typed(&p.fake).is_empty());
 }

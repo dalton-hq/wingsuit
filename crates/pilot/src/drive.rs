@@ -18,8 +18,8 @@
 //!
 //! **Stop.** The model says `done` (or asks), the user stops or barges in (the cancel token and
 //! the pause gate), the same action meets the same screen once too often (`LoopDetector`), or a
-//! limit is reached ([`DriveLimits`](crate::config::DriveLimits): turns, actions, and a deadline
-//! per model call). Every stop says what happened in plain words.
+//! limit is reached ([`DriveLimits`](crate::config::DriveLimits): turns, actions, a deadline
+//! per model call, and one for the whole goal). Every stop says what happened in plain words.
 //!
 //! Local-only mode reaches only Ollama: the router's `pick` never returns the cloud client
 //! without consent.
@@ -42,6 +42,7 @@ use crate::agent::AgentCtx;
 use crate::commit::{self, Phase};
 use crate::copy;
 use crate::fallback::{parse_json, system_prompt};
+use crate::risk::RiskCategory;
 use crate::skills::Selector;
 use crate::step::{self, Aim, Intent, StepOutcome};
 use crate::sysprompt;
@@ -708,8 +709,15 @@ struct Scratch {
 }
 
 /// Words that ask to close, quit or undo something: only then may the loop do it.
-const CLOSE_WORDS: [&str; 9] = [
-    "close", "quit", "exit", "shut", "dismiss", "undo", "redo", "revert", "back",
+const CLOSE_WORDS: [&str; 7] = ["close", "quit", "shut", "dismiss", "undo", "redo", "revert"];
+/// Phrases that ask the same with words that alone mean something else ("get back to Dana",
+/// "the exit survey").
+const CLOSE_PHRASES: [&str; 5] = [
+    "go back",
+    "exit out",
+    "exit the app",
+    "exit this",
+    "take it back",
 ];
 
 /// Whether `keys` closes a window, quits an app or undoes (⌘W, ⌘Q, ⌘Z, and their variants).
@@ -738,9 +746,52 @@ fn closes_menu(path: &[String]) -> bool {
 
 /// Whether the user's words ask to close, quit or undo something.
 fn says_close(goal: &Goal) -> bool {
-    said_words(&goal.text)
-        .iter()
-        .any(|w| CLOSE_WORDS.contains(&w.as_str()))
+    let words = said_words(&goal.text);
+    words.iter().any(|w| CLOSE_WORDS.contains(&w.as_str()))
+        || CLOSE_PHRASES.iter().any(|p| holds(&words, p))
+}
+
+/// Apps where Return in a multi-line text area starts a new line and never sends: documents,
+/// notes and code.
+const DOCUMENT_APPS: [&str; 14] = [
+    "com.apple.TextEdit",
+    "com.apple.iWork.Pages",
+    "com.apple.Notes",
+    "com.apple.Stickies",
+    "com.microsoft.Word",
+    "com.barebones.bbedit",
+    "com.apple.dt.Xcode",
+    "com.microsoft.VSCode",
+    "com.sublimetext.4",
+    "md.obsidian",
+    "net.shinyfrog.bear",
+    "com.ulyssesapp.mac",
+    "pro.writer.mac",
+    "com.apple.ScriptEditor2",
+];
+
+/// Whether `keys` is a Return or Enter with no modifier.
+fn is_bare_return(keys: &str) -> bool {
+    matches!(
+        keys.trim().to_lowercase().as_str(),
+        "return" | "enter" | "↩" | "⏎" | "⌤" | "kp_enter" | "keypad_enter"
+    )
+}
+
+/// Whether a Return the loop chose (a key, or a new line in typed text) may send what is in
+/// `field`: anywhere but a multi-line text area of a document app. In a chat or compose field
+/// Return sends, so it counts down like a Send.
+fn return_may_send(win: &WindowInfo, field: Option<&Element>) -> bool {
+    let multi_line = field.is_some_and(|e| {
+        let role: String = e
+            .role
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>()
+            .to_lowercase();
+        role == "axtextarea" || role == "textarea"
+    });
+    !(multi_line && DOCUMENT_APPS.contains(&win.bundle_id.as_str()))
 }
 
 /// Apps the loop never acts in, or opens, unless the words name them (pinned).
@@ -940,6 +991,33 @@ async fn app_window(ctx: &AgentCtx, app: &str, opened: Option<WindowInfo>) -> Op
     }
 }
 
+/// The apps of the built-in blackout list by name, for an app that is not running yet.
+const PRIVATE_APPS: [(&str, &str); 6] = [
+    ("1password", "com.1password.1password"),
+    ("1password 7", "com.agilebits.onepassword7"),
+    ("bitwarden", "com.bitwarden.desktop"),
+    ("keychain access", "com.apple.keychainaccess"),
+    ("keychain", "com.apple.keychainaccess"),
+    ("passwords", "com.apple.Passwords"),
+];
+
+/// Whether `app` is on the blackout list: by a running window's bundle id, else by the
+/// built-in list's names.
+async fn private_app(ctx: &AgentCtx, app: &str) -> bool {
+    let blackout = ctx.cfg.blackout_list();
+    let name = app.trim();
+    let running = ctx.driver.list_windows().await.unwrap_or_default();
+    if let Some(w) = running
+        .iter()
+        .find(|w| w.app_name.eq_ignore_ascii_case(name))
+    {
+        return !blackout.allows(&w.bundle_id);
+    }
+    PRIVATE_APPS
+        .iter()
+        .any(|(n, id)| n.eq_ignore_ascii_case(name) && !blackout.allows(id))
+}
+
 /// Runs one action through the step's pipeline. `win` moves when the action opened (or
 /// switched to) another app.
 #[allow(clippy::too_many_arguments)]
@@ -971,6 +1049,8 @@ async fn act_one(
         };
         element(obs, n).ok_or_else(|| Did::failed(format!("{n} is not in the list")))
     };
+    // A Return the loop chose that may send: it counts down like a Send.
+    let mut risk = None;
     let (action, aim, intent) = match act.verb {
         Verb::Wait => {
             tokio::select! {
@@ -1056,7 +1136,15 @@ async fn act_one(
                 .iter()
                 .find(|c| c.element_idx == el.idx)
                 .map(|c| c.n);
-            let mut i = intent(el.label.clone());
+            // A new line is a Return: in a chat it sends.
+            if text.contains(['\n', '\r']) && return_may_send(win, Some(el)) {
+                risk = Some(RiskCategory::Send);
+            }
+            let mut i = intent(if risk.is_some() {
+                "it".to_string()
+            } else {
+                el.label.clone()
+            });
             i.dictation = Some(text);
             (ActionKind::Type, Aim::Element(Selector::of(el)), i)
         }
@@ -1070,7 +1158,15 @@ async fn act_one(
             if keys_kind(&keys).is_some_and(|k| !k.asked(goal)) {
                 return Did::failed(copy::DRIVE_NOT_ASKED);
             }
-            let mut i = intent(copy::keys_label(&keys));
+            let focused = obs.snap.elements.iter().find(|e| e.focused);
+            if is_bare_return(&keys) && return_may_send(win, focused) {
+                risk = Some(RiskCategory::Send);
+            }
+            let mut i = intent(if risk.is_some() {
+                "it".to_string()
+            } else {
+                copy::keys_label(&keys)
+            });
             i.keys = Some(keys);
             (ActionKind::Shortcut, Aim::Keys, i)
         }
@@ -1129,6 +1225,14 @@ async fn act_one(
             let Some(app) = act.app.clone().filter(|a| !a.trim().is_empty()) else {
                 return Did::failed("it needs the app's name");
             };
+            // A private app is never launched on the model's say-so, let alone looked at.
+            if private_app(ctx, &app).await {
+                return Did::end(
+                    false,
+                    "stopped: that app is private",
+                    DriveEnd::Ended(StepOutcome::Blocked(copy::drive_blackout(&app))),
+                );
+            }
             let i = Intent {
                 hint: Some(ActionKind::Open),
                 ..intent(format!("open {app}"))
@@ -1136,7 +1240,7 @@ async fn act_one(
             (ActionKind::Open, Aim::App(app), i)
         }
     };
-    let acted = step::drive_action(ctx, win, &intent, action, aim).await;
+    let acted = step::drive_action(ctx, win, &intent, action, aim, risk).await;
     if acted.looped {
         return Did::end(
             false,
@@ -1203,6 +1307,17 @@ pub async fn drive(
     goal: &Goal,
     host: &dyn DriveHost,
 ) -> Driven {
+    drive_seeded(ctx, start, goal, host, Vec::new()).await
+}
+
+/// [`drive`], with the history starting at `seed`: what a step that handed off already did.
+pub async fn drive_seeded(
+    ctx: &AgentCtx,
+    start: &WindowInfo,
+    goal: &Goal,
+    host: &dyn DriveHost,
+    seed: Vec<String>,
+) -> Driven {
     let limits = ctx.cfg.drive;
     let mut win = start.clone();
     let mut turns = 0;
@@ -1217,6 +1332,7 @@ pub async fn drive(
         &mut actions,
         &mut cant_tell,
         limits,
+        seed,
     )
     .await;
     show_end(ctx, &end);
@@ -1260,6 +1376,7 @@ async fn run(
     actions: &mut usize,
     cant_tell: &mut Option<String>,
     limits: crate::config::DriveLimits,
+    seed: Vec<String>,
 ) -> DriveEnd {
     let Some(llm) = ctx.llm.clone() else {
         return DriveEnd::Stopped(copy::DRIVE_NO_MODEL.into());
@@ -1269,11 +1386,23 @@ async fn run(
     if !host.enter(win).await {
         return DriveEnd::Cancelled;
     }
-    let mut history: Vec<String> = Vec::new();
+    let mut history: Vec<String> = seed;
     let mut scratch = Scratch::default();
+    // The whole goal's time, turns and actions together. Checked between actions, never in
+    // the middle of one: an action is never cut off on its way to the app.
+    let total = if llm.uses_cloud() {
+        limits.cloud_total_ms
+    } else {
+        limits.local_total_ms
+    };
+    let ends = Instant::now() + Duration::from_millis(u64::from(total));
+    let too_long = || DriveEnd::Stopped(copy::DRIVE_TOO_LONG.into());
     loop {
         if *turns >= limits.max_turns {
             return DriveEnd::Stopped(copy::DRIVE_BUDGET.into());
+        }
+        if Instant::now() >= ends {
+            return too_long();
         }
         // A pause (barge-in, or the user taking the window back) holds the loop here; Stop
         // ends it.
@@ -1317,7 +1446,14 @@ async fn run(
             .utterance(goal.utterance)
             .agent(&ctx.name)
             .attr("turn", json!(turn));
-        let (plan, model, ms) = decide(ctx, &llm, text).await;
+        let (plan, model, ms) = tokio::select! {
+            biased;
+            d = decide(ctx, &llm, text) => d,
+            () = tokio::time::sleep_until(ends) => {
+                span.attr("outcome", json!("too long")).end();
+                return too_long();
+            }
+        };
         let span = span.attr("model", json!(model)).attr("ms", json!(ms));
         let plan = match plan {
             Ok(p) => p,
@@ -1355,6 +1491,9 @@ async fn run(
             if *actions >= limits.max_actions {
                 return DriveEnd::Stopped(copy::DRIVE_BUDGET.into());
             }
+            if Instant::now() >= ends {
+                return too_long();
+            }
             *actions += 1;
             let (line_text, hist) = describe(act, &obs);
             let line = host.line(&line_text);
@@ -1364,6 +1503,7 @@ async fn run(
                 .utterance(goal.utterance)
                 .agent(&ctx.name)
                 .attr("do", json!(act.verb.as_str()));
+            let was = win.win;
             let did = act_one(
                 ctx,
                 &llm,
@@ -1376,6 +1516,16 @@ async fn run(
                 &mut scratch,
             )
             .await;
+            // Another window now: the rest of the batch was planned on the old one's
+            // observation. The next turn looks at the new one first.
+            let did = if win.win != was && matches!(did.flow, Flow::Next) {
+                Did {
+                    flow: Flow::Look,
+                    ..did
+                }
+            } else {
+                did
+            };
             if let Some(t) = scratch.cant_tell.take() {
                 *cant_tell = Some(t);
             }
@@ -1574,13 +1724,56 @@ fn asks_for_something(words: &[String]) -> bool {
     }
 }
 
+/// Whether the words speak to "you": dictated to someone, not asked of the pilot.
+fn says_you(words: &[String]) -> bool {
+    words
+        .iter()
+        .any(|x| matches!(x.as_str(), "you" | "your" | "u" | "you're" | "ya"))
+}
+
 /// A question for an answer on screen, not one dictated to someone ("are you free?").
 fn is_question(words: &[String]) -> bool {
     let w = unfilled(words);
-    QUESTIONS.iter().any(|q| starts_with(w, q))
-        && !w
+    QUESTIONS.iter().any(|q| starts_with(w, q)) && !says_you(w)
+}
+
+/// The words after any leads and fillers ("yo can you please …", "do me a favor and …").
+fn unled(mut words: &[String]) -> &[String] {
+    loop {
+        let w = unfilled(words);
+        let w = match w.first().map(String::as_str) {
+            Some("and") => &w[1..],
+            _ => w,
+        };
+        let lead = LEADS
             .iter()
-            .any(|x| matches!(x.as_str(), "you" | "your" | "u" | "you're" | "ya"))
+            .filter(|l| starts_with(w, l))
+            .map(|l| l.split(' ').count())
+            .max();
+        match lead {
+            Some(n) => words = &w[n..],
+            None => return w,
+        }
+    }
+}
+
+/// Verbs that, with "me" or "us" after them, ask someone else to send the speaker something
+/// ("can you send me the deck"): dictation, not a request to the pilot.
+const TO_ME_VERBS: [&str; 5] = ["send", "forward", "email", "text", "call"];
+
+/// Whether the words after a lead ask the pilot for something: a command verb the rules know,
+/// a goal verb, or a verb that takes an object with one after it.
+fn is_request(words: &[String]) -> bool {
+    let w = unfilled(words);
+    let Some(first) = w.first() else {
+        return false;
+    };
+    if TO_ME_VERBS.contains(&first.as_str())
+        && w.get(1).is_some_and(|x| matches!(x.as_str(), "me" | "us"))
+    {
+        return false;
+    }
+    crate::spans::COMMAND_VERBS.contains(&first.as_str()) || asks_for_something(w)
 }
 
 /// Whether a request goes to the task loop instead of the fast path (rules, shortcuts, skills,
@@ -1604,10 +1797,22 @@ pub fn wants_loop(text: &str, tasks: &[crate::plan::TaskSpec]) -> bool {
     }
     let all = said_words(text);
     let all = unfilled(&all);
-    if LEADS.iter().any(|l| starts_with(all, l))
-        || TELL_ME.iter().any(|p| holds(all, p))
-        || is_question(all)
-    {
+    let rest = unled(all);
+    let led = rest.len() < all.len();
+    // Words the rules heard as dictation only: a lead or a "tell me" sends them to the loop
+    // only when a request follows ("can you jot…"), not words dictated to someone ("can you
+    // pick up milk", "let me know when you land").
+    let dictated = tasks.iter().all(|t| {
+        t.dictation
+            .as_deref()
+            .is_some_and(|d| d.trim() == t.text.trim())
+    });
+    let tell_me = if dictated {
+        TELL_ME.iter().any(|p| starts_with(rest, p)) && !says_you(rest)
+    } else {
+        TELL_ME.iter().any(|p| holds(all, p))
+    };
+    if tell_me || is_question(rest) || (led && (!dictated || is_request(rest))) {
         return true;
     }
     for t in tasks {

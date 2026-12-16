@@ -394,7 +394,7 @@ struct DriveAsk {
 }
 
 /// How long a task loop's question waits for its reply.
-const DRIVE_ASK_TTL: Duration = Duration::from_secs(300);
+const DRIVE_ASK_TTL: Duration = Duration::from_secs(45);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -2415,16 +2415,29 @@ impl Turn {
             self.finish(Some(&out));
             return;
         }
-        // The task loop asked a question: these words answer it, and the loop goes on.
-        let pending = lock(&self.shared.drive_ask).take();
-        if let Some(ask) = pending.filter(|a| Instant::now() < a.until)
-            && self.ctx.llm.is_some()
-            && !plan::names_secret(&self.text)
-            && self.task.is_none()
-        {
+        // The task loop asked a question: these words answer it, and the loop goes on. Only
+        // while the question is still on the bar, for a short while, and only when the words
+        // are not a request of their own ("open Safari"): then the question is over and they
+        // run as said. Words not for the pilot (Always mode) leave it waiting.
+        let pending = lock(&self.shared.drive_ask).clone();
+        let answers = match &pending {
+            Some(ask) => {
+                self.task.is_none()
+                    && self.ctx.llm.is_some()
+                    && !plan::names_secret(&self.text)
+                    && self.answers_drive_ask(ask, &work).await
+            }
+            None => false,
+        };
+        let had_ask = pending.is_some();
+        if let Some(ask) = pending.filter(|_| answers) {
             if self.gated && !self.for_me().await {
+                // Not for the pilot: the question stays up, still waiting for its answer.
+                self.ui
+                    .send(CoreMsg::Bar(bar_waiting(self.name(), &ask.question)));
                 return;
             }
+            *lock(&self.shared.drive_ask) = None;
             lock(&self.shared.fired).remove(&self.utterance);
             self.ctx.undo.lock().await.begin_task();
             let goal = format!(
@@ -2439,11 +2452,22 @@ impl Turn {
             let start = windows
                 .iter()
                 .find(|w| w.win == ask.win.win && w.on_screen)
-                .cloned()
-                .or_else(|| start_window(&windows, &[], &self.cfg));
+                .cloned();
+            if start.is_none()
+                && let Some(text) = blackout_focus(&windows, &[], &self.cfg)
+            {
+                let out = self.drive_blocked(text);
+                self.finish(Some(&out));
+                return;
+            }
+            let start = start.or_else(|| start_window(&windows, &[], &self.cfg));
             let out = self.drive_goal(goal, start).await;
             self.finish(Some(&out));
             return;
+        }
+        // Not an answer: the loop's question is over.
+        if had_ask && self.task.is_none() {
+            *lock(&self.shared.drive_ask) = None;
         }
         // A value taken out of the words for a password field: the words as said hold it, so
         // they are never learned, and the quick gate hears the tasks instead.
@@ -2588,6 +2612,11 @@ impl Turn {
         };
 
         if to_loop {
+            if let Some(text) = blackout_focus(&windows, &goal_tasks, &self.cfg) {
+                let out = self.drive_blocked(text);
+                self.finish(Some(&out));
+                return;
+            }
             let start = start_window(&windows, &goal_tasks, &self.cfg);
             let out = self.drive_goal(self.text.clone(), start).await;
             self.finish(Some(&out));
@@ -2705,6 +2734,58 @@ impl Turn {
             self.learn(n, &learned, replay.as_ref(), undo_task);
         }
         self.finish(last.as_ref());
+    }
+
+    /// Whether these words answer the task loop's question `ask`: it is still on the bar and
+    /// within [`DRIVE_ASK_TTL`], and the words are not a request of their own (a command the
+    /// rules know, an app named, a shortcut, a menu command or a skill of the asking window's
+    /// app, or a goal for the loop by themselves).
+    async fn answers_drive_ask(&self, ask: &DriveAsk, work: &[Work]) -> bool {
+        if Instant::now() >= ask.until {
+            return false;
+        }
+        let shown = lock(&self.shared.last_bar)
+            .as_ref()
+            .is_some_and(|b| b.text == ask.question);
+        if !shown {
+            return false;
+        }
+        let tasks: Vec<TaskSpec> = work
+            .iter()
+            .filter_map(|w| match w {
+                Work::Task(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+        if tasks.len() != work.len() {
+            return false;
+        }
+        let command = tasks.iter().any(|t| {
+            t.app_hint.is_some()
+                || t.dictation
+                    .as_deref()
+                    .is_none_or(|d| d.trim() != t.text.trim())
+        });
+        if command
+            || plan::shortcut_for(&self.text).is_some()
+            || drive::wants_loop(&self.text, &tasks)
+        {
+            return false;
+        }
+        if !self.cfg.blackout_list().allows(&ask.win.bundle_id) {
+            return true;
+        }
+        if let Some(store) = self.shared.skills.as_ref()
+            && store.has(&app_key(&ask.win), &self.text).unwrap_or(false)
+        {
+            return false;
+        }
+        let menus = tokio::select! {
+            biased;
+            () = self.cancel().cancelled() => return false,
+            m = self.ctx.driver.menu_commands(ask.win.win) => m.unwrap_or_default(),
+        };
+        crate::menu::menu_by_rule(&menus, &self.text).is_none()
     }
 
     /// The skill for this request on the screen its first task starts in. Never looked up (or
@@ -3443,7 +3524,8 @@ impl Turn {
                 utterance: self.utterance,
                 text: handoff_goal(spec),
             };
-            let out = self.drive_in(&goal, &win).await;
+            let seed = stepped.tried.take().into_iter().collect();
+            let out = self.drive_in_seeded(&goal, &win, seed).await;
             let status = match &out {
                 StepOutcome::Done { .. }
                 | StepOutcome::WouldDo { .. }
@@ -3553,16 +3635,41 @@ impl Turn {
         out
     }
 
+    /// A goal that may not start: the focused window is on the blackout list and the request
+    /// names no other app. Said like the fast path says it; nothing is looked at.
+    fn drive_blocked(&self, text: String) -> StepOutcome {
+        let shown = self.text.clone();
+        let line = self
+            .shared
+            .push_line(self.name(), &shown, StepStatus::Active);
+        self.ui.send(CoreMsg::Bar(bar_waiting(self.name(), &text)));
+        let out = StepOutcome::Blocked(text);
+        self.shared.set_line(&line, StepStatus::Failed, None, None);
+        self.shared.push_outcome(self.task.as_deref(), &shown, &out);
+        out
+    }
+
     /// Runs the task loop for `goal` from `win`. A question it asks waits for the user's next
     /// words; an answer it gives stays on the bar.
     async fn drive_in(&self, goal: &drive::Goal, win: &WindowInfo) -> StepOutcome {
+        self.drive_in_seeded(goal, win, Vec::new()).await
+    }
+
+    /// [`Self::drive_in`], with the loop's history starting at `seed` (what a step that handed
+    /// off already did).
+    async fn drive_in_seeded(
+        &self,
+        goal: &drive::Goal,
+        win: &WindowInfo,
+        seed: Vec<String>,
+    ) -> StepOutcome {
         let host = PanelHost {
             shared: &self.shared,
             name: self.name(),
             cancel: self.cancel(),
             lines: Mutex::new(Vec::new()),
         };
-        let driven = drive::drive(&self.ctx, win, goal, &host).await;
+        let driven = drive::drive_seeded(&self.ctx, win, goal, &host, seed).await;
         match &driven.end {
             drive::DriveEnd::Asked(q) if self.task.is_none() => {
                 *lock(&self.shared.drive_ask) = Some(DriveAsk {
@@ -4290,13 +4397,35 @@ fn handoff_goal(spec: &TaskSpec) -> String {
     }
 }
 
+/// The blackout copy when the focused window is on the blackout list and the request names no
+/// app with a window the loop may use: the loop never starts somewhere the user did not point.
+fn blackout_focus(windows: &[WindowInfo], tasks: &[TaskSpec], cfg: &PilotConfig) -> Option<String> {
+    let blackout = cfg.blackout_list();
+    let focused = windows.iter().find(|w| w.on_screen && w.focused)?;
+    if blackout.allows(&focused.bundle_id) {
+        return None;
+    }
+    let named = tasks.iter().any(|t| {
+        t.app_hint
+            .as_deref()
+            .and_then(|hint| agents::named_app(windows, hint))
+            .and_then(|app| front_window(windows, &app))
+            .is_some_and(|w| w.on_screen && blackout.allows(&w.bundle_id))
+    });
+    (!named).then(|| copy::blackout(&focused.app_name))
+}
+
 /// Where the task loop starts: the window of an app the request names, else the focused
-/// window, else the first one on screen. Never an app on the blackout list.
+/// window, else the first one on screen. Never an app on the blackout list, and never another
+/// window when a blackout app has focus and no app is named ([`blackout_focus`]).
 fn start_window(
     windows: &[WindowInfo],
     tasks: &[TaskSpec],
     cfg: &PilotConfig,
 ) -> Option<WindowInfo> {
+    if blackout_focus(windows, tasks, cfg).is_some() {
+        return None;
+    }
     let blackout = cfg.blackout_list();
     let usable =
         |w: &&WindowInfo| w.on_screen && blackout.allows(&w.bundle_id) && sysprompt::usable(w);
