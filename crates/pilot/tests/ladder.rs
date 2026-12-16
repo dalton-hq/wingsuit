@@ -681,3 +681,46 @@ async fn a_closed_app_that_never_opens_ends_the_step_plainly() {
         StepOutcome::Failed(copy::didnt_open("Numbers"))
     );
 }
+
+// ---------------------------------------------------------------- the words while models think, with two agents
+
+#[tokio::test(start_paused = true)]
+async fn with_two_agents_a_thinking_agent_shows_in_the_joint_bar() {
+    let fake = mail_driver();
+    let mut nums = numbers();
+    nums.elements
+        .push(el(33, "AXButton", "Update totals", r(300.0, 60.0)));
+    fake.add_window(nums);
+    let slow = Arc::new(Slow::new(Duration::from_secs(120), r#"{"n": null}"#));
+    let (_tx, rx) = tokio::sync::watch::channel(local_router(slow.clone()));
+    let p = llm_pilot_harness(
+        fake,
+        unsure_picker(
+            &[
+                rule("dana", "Reply", "click"),
+                rule("totals", "Update totals", "click"),
+            ],
+            0.3,
+        ),
+        PilotConfig::default(),
+        rx,
+    );
+    type_in(&p, "reply to Dana in Mail, then update totals in Numbers").await;
+    until(|| {
+        p.ui.rec.bars().iter().any(|b| {
+            b.kind == BarKind::Agents
+                && b.text
+                    .contains(&format!("A {}", copy::THINKING_IT_OVER.to_lowercase()))
+        })
+    })
+    .await;
+    assert!(
+        !p.ui
+            .rec
+            .bars()
+            .iter()
+            .any(|b| b.kind == BarKind::Thinking && b.text == copy::THINKING_IT_OVER),
+        "never one agent's bar over the group's"
+    );
+    idle(&p).await;
+}

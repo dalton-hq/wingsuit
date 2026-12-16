@@ -936,6 +936,14 @@ impl AgentUi {
                     self.summary(group);
                     true
                 }
+                // A model thinking for this agent ("Thinking it over…"): its part of the joint
+                // bar, never one agent's bar over the group's.
+                BarKind::Thinking => {
+                    let doing = bar.text.to_lowercase();
+                    group.set(&self.name, Some(doing), Some(AgentState::Working));
+                    self.summary(group);
+                    true
+                }
                 // A step's rest bar: the others may still be working.
                 BarKind::Idle | BarKind::Listening => {
                     self.summary(group);
