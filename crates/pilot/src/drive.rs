@@ -72,6 +72,8 @@ const OPEN_POLL: Duration = Duration::from_millis(250);
 const TURN_MAX_TOKENS: u32 = 2048;
 /// Output budget of a `look` description.
 const LOOK_MAX_TOKENS: u32 = 1024;
+/// The last words of every turn: small models follow what they read last.
+const TURN_TAIL: &str = "If what you see shows the goal reached, or answers the question, finish now: done true, no actions. Otherwise the next actions, using only numbers and menus listed above.";
 /// The Deep role's instructions for `look`: describe, never point.
 const LOOK_PROMPT: &str = "You describe a screenshot of one Mac window for an assistant that cannot see it. List the text, values, buttons and state that matter for the goal, top to bottom, in short plain lines. Quote text exactly. Do not suggest actions. Never repeat passwords or codes.";
 
@@ -245,6 +247,12 @@ pub fn parse_turn(text: &str) -> Result<TurnAnswer, String> {
         return Err("actions is empty, and done is false with no ask".into());
     }
     turn.actions.truncate(MAX_BATCH);
+    // Numbers start at 1: a small model's 0 means "no number".
+    for a in &mut turn.actions {
+        if a.n == Some(0) {
+            a.n = None;
+        }
+    }
     Ok(turn)
 }
 
@@ -428,16 +436,18 @@ async fn observe(
             candidates::hide(&clip(&f.label, 60), &typed)
         ));
     }
-    text.push_str("</window>\n<elements>\n");
+    text.push_str("</window>\n");
+    // What the window says first: a small model answers from what it reads first.
+    let other = other_text(&snap, &list, &typed);
+    if !other.is_empty() {
+        text.push_str(&format!("<text>\n{}\n</text>\n", other.join("\n")));
+    }
+    text.push_str("<elements>\n");
     for c in &list.items {
         text.push_str(&c.line);
         text.push('\n');
     }
     text.push_str("</elements>\n");
-    let other = other_text(&snap, &list, &typed);
-    if !other.is_empty() {
-        text.push_str(&format!("<text>\n{}\n</text>\n", other.join("\n")));
-    }
     if !menus.is_empty() {
         let lines: Vec<String> = menus.iter().map(menu_line).collect();
         text.push_str(&format!("<menus>\n{}\n</menus>\n", lines.join("\n")));
@@ -542,7 +552,7 @@ fn turn_text(goal: &Goal, history: &[String], obs: &Observed, turn: usize, max: 
         history.join("\n")
     };
     format!(
-        "<goal>{}</goal>\n<history>\n{history}\n</history>\n{}Turn {turn} of {max}.",
+        "<goal>{}</goal>\n<history>\n{history}\n</history>\n{}Turn {turn} of {max}. {TURN_TAIL}",
         goal.text, obs.text
     )
 }
@@ -669,6 +679,53 @@ impl Did {
     }
 }
 
+/// What a batch carries from one action to the next.
+#[derive(Default)]
+struct Scratch {
+    /// What a `look` saw, for the next observation.
+    looked: Option<String>,
+    /// A risky or confirmed action whose check could not tell.
+    cant_tell: Option<String>,
+    /// The text field this batch last clicked or typed into: where a `type` with no number goes.
+    field: Option<u32>,
+}
+
+/// Words that ask to close, quit or undo something: only then may the loop do it.
+const CLOSE_WORDS: [&str; 9] = [
+    "close", "quit", "exit", "shut", "dismiss", "undo", "redo", "revert", "back",
+];
+
+/// Whether `keys` closes a window, quits an app or undoes (⌘W, ⌘Q, ⌘Z, and their variants).
+fn closes_keys(keys: &str) -> bool {
+    let parts: Vec<String> = keys
+        .to_lowercase()
+        .replace('⌘', "cmd+")
+        .split('+')
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .collect();
+    let cmd = parts
+        .iter()
+        .any(|p| matches!(p.as_str(), "cmd" | "command"));
+    cmd && parts.iter().any(|p| p == "w" || p == "q" || p == "z")
+}
+
+/// Whether a menu command closes, quits or undoes.
+fn closes_menu(path: &[String]) -> bool {
+    path.last().is_some_and(|item| {
+        said_words(item)
+            .iter()
+            .any(|w| matches!(w.as_str(), "close" | "quit" | "undo" | "redo"))
+    })
+}
+
+/// Whether the user's words ask to close, quit or undo something.
+fn says_close(goal: &Goal) -> bool {
+    said_words(&goal.text)
+        .iter()
+        .any(|w| CLOSE_WORDS.contains(&w.as_str()))
+}
+
 /// The element candidate `n` stands for.
 fn element(obs: &Observed, n: u32) -> Option<&Element> {
     let c = obs.list.by_n(n)?;
@@ -756,8 +813,7 @@ async fn act_one(
     obs: &Observed,
     act: &Act,
     host: &dyn DriveHost,
-    looked: &mut Option<String>,
-    cant_tell: &mut Option<String>,
+    scratch: &mut Scratch,
 ) -> Did {
     let intent = |text: String| Intent {
         utterance: goal.utterance,
@@ -792,7 +848,7 @@ async fn act_one(
                 }
                 s = look(ctx, llm, win, goal) => s,
             };
-            *looked = Some(seen);
+            scratch.looked = Some(seen);
             return Did {
                 ok: true,
                 said: "done: the next turn shows what the pixels say".into(),
@@ -809,6 +865,9 @@ async fn act_one(
             } else {
                 ActionKind::Select
             };
+            if commit::is_text_role(&el.role) {
+                scratch.field = act.n;
+            }
             (
                 kind,
                 Aim::Element(Selector::of(el)),
@@ -824,19 +883,37 @@ async fn act_one(
                     Ok(el) => el,
                     Err(did) => return did,
                 },
-                None => match obs
-                    .snap
-                    .elements
-                    .iter()
-                    .find(|e| e.focused && commit::is_text_role(&e.role))
-                {
-                    Some(el) => el,
-                    None => return Did::failed("no text field has focus: give its number"),
-                },
+                // The focused field; else the one this batch just clicked; else the only one.
+                None => {
+                    let fields: Vec<&Element> = obs
+                        .list
+                        .items
+                        .iter()
+                        .filter_map(|c| element(obs, c.n))
+                        .filter(|e| commit::is_text_role(&e.role))
+                        .collect();
+                    let found = obs
+                        .snap
+                        .elements
+                        .iter()
+                        .find(|e| e.focused && commit::is_text_role(&e.role))
+                        .or_else(|| scratch.field.and_then(|n| element(obs, n)))
+                        .or_else(|| (fields.len() == 1).then(|| fields[0]));
+                    match found {
+                        Some(el) => el,
+                        None => return Did::failed("no text field has focus: give its number"),
+                    }
+                }
             };
             if verify::is_secure(el) || crate::plan::names_secret(&el.label) {
                 return Did::failed(copy::DRIVE_NO_PASSWORDS);
             }
+            scratch.field = obs
+                .list
+                .items
+                .iter()
+                .find(|c| c.element_idx == el.idx)
+                .map(|c| c.n);
             let mut i = intent(el.label.clone());
             i.dictation = Some(text);
             (ActionKind::Type, Aim::Element(Selector::of(el)), i)
@@ -845,6 +922,9 @@ async fn act_one(
             let Some(keys) = act.keys.clone().filter(|k| !k.trim().is_empty()) else {
                 return Did::failed("it needs the keys to press");
             };
+            if closes_keys(&keys) && !says_close(goal) {
+                return Did::failed(copy::DRIVE_NO_CLOSE);
+            }
             let mut i = intent(copy::keys_label(&keys));
             i.keys = Some(keys);
             (ActionKind::Shortcut, Aim::Keys, i)
@@ -861,6 +941,9 @@ async fn act_one(
             let Some(m) = obs.menus.iter().find(|m| same(m)) else {
                 return Did::failed("that menu command is not in the list");
             };
+            if closes_menu(&m.path) && !says_close(goal) {
+                return Did::failed(copy::DRIVE_NO_CLOSE);
+            }
             (
                 ActionKind::Click,
                 Aim::Menu(m.path.clone()),
@@ -917,7 +1000,7 @@ async fn act_one(
         return Did::failed(copy::DRIVE_NOT_THERE);
     }
     if let Some(t) = acted.stepped.cant_tell.clone() {
-        *cant_tell = Some(t);
+        scratch.cant_tell = Some(t);
     }
     match acted.stepped.out {
         StepOutcome::Done { changed, .. } => {
@@ -1039,7 +1122,7 @@ async fn run(
         return DriveEnd::Cancelled;
     }
     let mut history: Vec<String> = Vec::new();
-    let mut looked: Option<String> = None;
+    let mut scratch = Scratch::default();
     loop {
         if *turns >= limits.max_turns {
             return DriveEnd::Stopped(copy::DRIVE_BUDGET.into());
@@ -1062,7 +1145,7 @@ async fn run(
         let obs = tokio::select! {
             biased;
             () = ctx.cancel.cancelled() => return DriveEnd::Cancelled,
-            o = observe(ctx, win, goal, looked.take()) => o,
+            o = observe(ctx, win, goal, scratch.looked.take()) => o,
         };
         let obs = match obs {
             Ok(o) => o,
@@ -1110,6 +1193,7 @@ async fn run(
                 answer: plan.answer.map(|a| clip(&a, 300)),
             };
         }
+        scratch.field = None;
         for act in &plan.actions {
             if *actions >= limits.max_actions {
                 return DriveEnd::Stopped(copy::DRIVE_BUDGET.into());
@@ -1123,18 +1207,10 @@ async fn run(
                 .utterance(goal.utterance)
                 .agent(&ctx.name)
                 .attr("do", json!(act.verb.as_str()));
-            let did = act_one(
-                ctx,
-                &llm,
-                win,
-                goal,
-                &obs,
-                act,
-                host,
-                &mut looked,
-                cant_tell,
-            )
-            .await;
+            let did = act_one(ctx, &llm, win, goal, &obs, act, host, &mut scratch).await;
+            if let Some(t) = scratch.cant_tell.take() {
+                *cant_tell = Some(t);
+            }
             span.attr("outcome", json!(did.said)).end();
             host.line_end(line, did.ok);
             history.push(format!("{hist} → {}", did.said));

@@ -367,6 +367,8 @@ pub const DRIVE_NO_MODEL: &str = "I couldn't reach the model, so I stopped.";
 pub const DRIVE_NO_PASSWORDS: &str = "I don't type passwords.";
 /// The app's menus cannot be pressed in the background.
 pub const DRIVE_NO_MENUS: &str = "Its menus can't be used in the background.";
+/// The loop's model tried to close a window, quit an app or undo when the user did not ask.
+pub const DRIVE_NO_CLOSE: &str = "I only close, quit or undo things when you ask.";
 /// The model named an element or menu that is not on screen.
 pub const DRIVE_NOT_THERE: &str = "That isn't on screen any more.";
 /// The goal is done and nothing more needs saying.

@@ -235,7 +235,16 @@ impl Driver for Menus {
         win: WindowRef,
         keys: &str,
     ) -> Result<ActionOutcome, DriverError> {
-        self.fake.press_keys(session, win, keys).await
+        let out = self.fake.press_keys(session, win, keys).await?;
+        // A menu's shortcut does what the menu does, as in a real app.
+        if let Some(m) = self
+            .menus
+            .iter()
+            .find(|m| m.shortcut.as_deref() == Some(keys))
+        {
+            (self.on_press)(&self.fake, &m.path);
+        }
+        Ok(out)
     }
     async fn scroll(
         &self,
@@ -1236,6 +1245,9 @@ async fn live_local_model_runs_two_goals() {
         started.elapsed().as_secs_f64(),
         host.lines.lock().unwrap()
     );
+    for a in marks_named(&s.sink, "drive.action") {
+        println!("  action {} → {}", a.attrs["do"], a.attrs["outcome"]);
+    }
     for t in marks_named(&s.sink, "drive.turn") {
         println!(
             "  turn {} ms={} actions={}",
@@ -1257,6 +1269,9 @@ async fn live_local_model_runs_two_goals() {
     let started = std::time::Instant::now();
     let g = goal("what's the total on the Acme thing");
     let out = drive(&s.ctx, &mail_win(), &g, &wingsuit_pilot::drive::NoHost).await;
+    for a in marks_named(&s.sink, "drive.action") {
+        println!("  action {} → {}", a.attrs["do"], a.attrs["outcome"]);
+    }
     println!(
         "question goal: {:?} in {} turns, {:.1} s",
         out.end,
@@ -1267,4 +1282,149 @@ async fn live_local_model_runs_two_goals() {
         DriveEnd::Done { answer: Some(a) } => assert!(a.contains("420"), "{a}"),
         other => panic!("{other:?}"),
     }
+}
+
+/// Small local models write 0 for "no number": it means none, never element 0.
+#[test]
+fn parse_turn_reads_n_zero_as_no_number() {
+    let text = turn(
+        "x",
+        vec![act(json!({"do": "scroll", "n": 0, "dir": "down"}))],
+        false,
+    );
+    let t = parse_turn(&text.to_string()).unwrap();
+    assert_eq!(t.actions[0].n, None);
+}
+
+/// "Click the field, then type" in one batch: the type goes where the click went, even though
+/// the observation was taken before the click focused it.
+#[tokio::test(start_paused = true)]
+async fn type_with_no_number_goes_into_the_field_just_clicked() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Note");
+            turn(
+                "Writing",
+                vec![
+                    act(json!({"do": "click", "n": n})),
+                    act(json!({"do": "type", "text": " eggs"})),
+                ],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = harness(PilotConfig::default(), llm, vec![]);
+    let out = drive(&h.s.ctx, &notes_win(), &goal("jot eggs"), h.host.as_ref()).await;
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    let note = h.s.fake.snapshot_of(NOTES).unwrap().elements[1]
+        .value
+        .clone();
+    assert_eq!(note.as_deref(), Some("Old note eggs"));
+}
+
+/// The loop never closes or quits on its own: ⌘W, ⌘Q and Close or Quit menu commands need
+/// the user's words to say so.
+#[tokio::test(start_paused = true)]
+async fn closing_or_quitting_needs_the_users_words() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Tidying up",
+            vec![act(json!({"do": "key", "keys": "cmd+w"}))],
+            false,
+        )),
+        says(turn(
+            "Tidying up",
+            vec![act(json!({"do": "menu", "path": ["File", "Close"]}))],
+            false,
+        )),
+        says(turn("Done", vec![], true)),
+        // Said by the user: it closes.
+        says(turn(
+            "Closing",
+            vec![act(json!({"do": "key", "keys": "cmd+w"}))],
+            false,
+        )),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = harness(
+        PilotConfig::default(),
+        llm.clone(),
+        vec![menu(&["File", "Close"], Some("cmd+w"))],
+    );
+    let out = drive(&h.s.ctx, &notes_win(), &goal("jot eggs"), h.host.as_ref()).await;
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    assert!(pressed(&h.s.fake).is_empty());
+    assert!(h.menus.pressed.lock().unwrap().is_empty());
+    assert!(llm.seen(1).contains("failed"), "{}", llm.seen(1));
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("close this window"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    assert_eq!(pressed(&h.s.fake), vec!["cmd+w".to_string()]);
+}
+
+/// Undo is the user's call too: an unasked ⌘Z (or Edit > Undo) never runs.
+#[tokio::test(start_paused = true)]
+async fn undo_needs_the_users_words() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Fixing",
+            vec![act(json!({"do": "key", "keys": "cmd+z"}))],
+            false,
+        )),
+        says(turn(
+            "Fixing",
+            vec![act(json!({"do": "menu", "path": ["Edit", "Undo"]}))],
+            false,
+        )),
+        says(turn("Done", vec![], true)),
+        says(turn(
+            "Undoing",
+            vec![act(json!({"do": "key", "keys": "cmd+z"}))],
+            false,
+        )),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = harness(
+        PilotConfig::default(),
+        llm,
+        vec![menu(&["Edit", "Undo"], Some("cmd+z"))],
+    );
+    let out = drive(&h.s.ctx, &notes_win(), &goal("jot eggs"), h.host.as_ref()).await;
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    assert!(pressed(&h.s.fake).is_empty());
+    assert!(h.menus.pressed.lock().unwrap().is_empty());
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("revert my last change"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    assert_eq!(pressed(&h.s.fake), vec!["cmd+z".to_string()]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_drops_a_loop_question() {
+    let llm = ScriptLlm::new(vec![says(
+        json!({"note": "Checking", "actions": [], "done": false, "answer": null,
+               "ask": "Which list, groceries or chores?"}),
+    )]);
+    let (p, _) = pilot_with(llm.clone(), vec![], picker(&[rule("see", "Note", "type")]));
+    type_in(&p, "yo add eggs to my list").await;
+    idle(&p).await;
+    type_in(&p, "stop").await;
+    idle(&p).await;
+    // Plain dictation again, not an answer to the old question.
+    type_in(&p, "see you at five").await;
+    idle(&p).await;
+    assert_eq!(llm.requests().len(), 1);
+    assert_eq!(typed(&p.fake).len(), 1);
 }

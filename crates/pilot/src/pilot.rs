@@ -1813,6 +1813,7 @@ impl Controller {
         self.barged = false;
         lock(&self.shared.borrowing).clear();
         *lock(&self.shared.undo_ask) = None;
+        *lock(&self.shared.drive_ask) = None;
         *lock(&self.shared.last_bar) = None;
         self.shared.ui.send(CoreMsg::OverlayClear { id: None });
         self.shared.bar(BarState {
