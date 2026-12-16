@@ -323,11 +323,28 @@ async fn claude_points_in_image_pixels_when_cloud_is_on() {
     assert!(local.requests().is_empty());
 }
 
+/// Mail with 30 more buttons: a rich window. (Ruling 2: a window with fewer than 25 actionable
+/// elements is sparse now, and its OCR text joins the candidates; the 6-element Mail is.)
+fn rich_mail() -> WindowSnapshot {
+    let mut m = mail();
+    for i in 0..30u32 {
+        m.elements.push(el(
+            10 + i,
+            "AXButton",
+            &format!("Tool {i}"),
+            r(10.0 + 20.0 * f64::from(i), 500.0),
+        ));
+    }
+    m
+}
+
 #[tokio::test(start_paused = true)]
 async fn rich_windows_skip_the_vision_fallback() {
     let ocr = Arc::new(FakeOcr::new(boxes()));
+    let fake = Arc::new(FakeDriver::default());
+    fake.add_window(rich_mail());
     let s = llm_step_harness(
-        mail_driver(),
+        fake,
         picker(&[rule("save", "Save", "click")]),
         unleased_ok(),
         None,

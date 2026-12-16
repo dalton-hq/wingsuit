@@ -19,6 +19,14 @@ pub const ACK_SHOWN: &str = "ack.shown";
 pub const DECIDE: &str = "decide";
 /// A step decided by a rule, with no model call: `rule` names it (`app_name`).
 pub const DECIDE_RULE: &str = "decide.rule";
+/// The Plan role's pick for an unsure step: `model`, `outcome` (`picked`, `none`) and `n`.
+pub const DECIDE_LLM: &str = "decide.llm";
+/// The Deep role's point before an ask: `model`, `outcome` (`element`, `point`, `none`,
+/// `no_capture`) and `n` when it landed on a candidate.
+pub const DECIDE_VISION: &str = "decide.vision";
+/// An unsure, safe pick tried and checked rather than asked: `try`, `conf`, `n` and `outcome`
+/// (`verified`, `no_change`, `unknown`).
+pub const DECIDE_GUESS: &str = "decide.guess";
 /// A warm-up bundle sent to the picker on intent ended; `ok`, `ms` and `cause` say how.
 pub const PICKER_WARM: &str = "picker.warm";
 pub const CANDIDATES: &str = "candidates.built";

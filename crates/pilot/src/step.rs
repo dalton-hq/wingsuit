@@ -26,13 +26,22 @@
 //! A step can also replay a recorded skill step: the element is found by (role, label, path)
 //! with no model call, and everything after that is the same pipeline, commit rules and all.
 //!
-//! **LLM paths** (when the agent has a router). An unsure pick (`0.2 ≤ conf < ask`) gets a
-//! second opinion from the Plan role, taken only within the top 3 (`fallback`). A compose
-//! request ("write a note about lunch") streams the Compose role's words into a text field
-//! (`compose`); any other role asks. A window with fewer than three actionable elements falls
-//! back to vision: OCR, then the Deep role's point (`vision`). Before the Stuck card, one Deep
-//! call may point at what to try instead. Every one of these goes through the same commit
-//! rules, ghost cursor, countdown and stop as any other action.
+//! **LLM paths** (when the agent has a router). A pick too unsure to fire on its own gets a
+//! second opinion from the Plan role, taken only within the top 3 (`fallback`), traced as
+//! `decide.llm`. A compose request ("write a note about lunch") streams the Compose role's
+//! words into a text field (`compose`); any other role asks. A window with fewer than three
+//! actionable elements falls back to vision: OCR, then the Deep role's point (`vision`). A
+//! sparse window (fewer than 25 actionable elements, or an app with a poor tree,
+//! `wingsuit_eyes::sparse`) gets the OCR's text merged into its candidates, and an unsure,
+//! safe pick there goes straight to vision. Before the Stuck card, one Deep call may point at
+//! what to try instead. Every one of these goes through the same commit rules, ghost cursor,
+//! countdown and stop as any other action.
+//!
+//! **Asking is the last resort.** An unsure step tries, in order: a rule (apps by name), the
+//! picker, the Plan role's pick, vision (the Deep role's point in the window's pixels, traced
+//! as `decide.vision`; never for a risky pick or a window it may not capture), then up to two
+//! verified guesses (`decide.guess`; from 0.2 up, or 0.05 up with no vision to turn to). Only a
+//! risky, ambiguous step, or one where all of these failed, asks.
 //!
 //! Nothing here activates an app or moves the user's cursor: the ghost cursor is an overlay mark.
 
@@ -47,10 +56,12 @@ use serde_json::json;
 use tokio::time::{Instant, sleep};
 use wingsuit_decide::{DecideError, DecideInput};
 use wingsuit_eyes::candidates::{self, Candidate, CandidateList};
-use wingsuit_eyes::ocr::elements_from_ocr;
+use wingsuit_eyes::ocr::{self, elements_from_ocr};
 use wingsuit_eyes::roles::short_role;
+use wingsuit_eyes::sparse;
 use wingsuit_eyes::text::words;
 use wingsuit_hands::{DriverError, Effect, ElementRef};
+use wingsuit_llm::router::LlmRole;
 use wingsuit_proto::clock::now_ns;
 use wingsuit_proto::messages::{AgentState, Badge, CoreMsg, Mark};
 use wingsuit_proto::screen::{ActionKind, Element, Rect, WindowInfo, WindowRef, WindowSnapshot};
@@ -231,12 +242,14 @@ const POINT_ROLE: &str = "point";
 const VISION_MARK: &str = "vision.fallback";
 /// Traced when deep think answers before the Stuck card.
 const DEEP_THINK: &str = "stuck.deep_think";
-/// Traced when an unsure, safe pick is tried rather than asked: `{"try": 1 | 2, "conf": …}`.
-const GUESS_MARK: &str = "step.guess";
 /// The most guesses an unsure, safe step makes before it asks (pinned).
 const MAX_GUESSES: u8 = 2;
-/// Below this picker confidence the step has no guess worth trying: it asks.
+/// Below this picker confidence the step has no guess worth trying when vision can look
+/// instead: after vision, it asks.
 const GUESS_MIN: f32 = LLM_PICK_MIN;
+/// The guess floor for a safe step with no vision to turn to (pinned): a wrong safe click is
+/// undoable, a question the user can't answer is not.
+const GUESS_MIN_BLIND: f32 = 0.05;
 
 /// Runs one step in `win` for `intent`. See the module docs for the order and the commit point.
 pub async fn run_step(ctx: &AgentCtx, win: &WindowInfo, intent: &Intent) -> StepOutcome {
@@ -535,20 +548,29 @@ async fn attempt(
         Err(e) => return StepOutcome::Failed(e.to_string()),
     };
     landed.fingerprint = seen.snapshot().map(fingerprint);
-    // Too little in the accessibility tree: look at the pixels.
-    if skill.is_none()
-        && forced.is_none()
-        && wants_vision(ctx, intent, compose)
-        && let Seen::Window { snap, .. } = &seen
-        && snap
-            .elements
-            .iter()
-            .filter(|e| candidates::actionable(e))
-            .count()
-            < VISION_BELOW
-    {
-        let snap = snap.clone();
-        match vision_fallback(ctx, win, intent, &snap).await {
+    let fresh = skill.is_none() && forced.is_none();
+    // A thin accessibility tree: look at the pixels. Nearly empty, the pixels stand in for it;
+    // sparse (few elements, or an app known to describe itself poorly), the OCR's text joins it
+    // (ruling 2).
+    let thin = match &seen {
+        Seen::Window { snap, .. } if fresh && wants_vision(ctx, intent, compose) => Some((
+            sparse::actionable_count(snap),
+            sparse::is_sparse(snap),
+            snap.clone(),
+        )),
+        _ => None,
+    };
+    let mut sparse_win = false;
+    if let Some((count, is_sparse, snap)) = thin {
+        let looked = if count < VISION_BELOW {
+            vision_fallback(ctx, win, intent, &snap).await
+        } else if is_sparse {
+            sparse_win = true;
+            ocr_merged(ctx, win, intent, &snap).await
+        } else {
+            Ok(None)
+        };
+        match looked {
             Ok(Some(v)) => seen = v,
             Ok(None) => {}
             Err(out) => return out,
@@ -556,7 +578,7 @@ async fn attempt(
     }
 
     // 4. Decide, or take the skill's element.
-    let (action, mut n, mut conf, risk_score, mut chosen) = match (skill, forced) {
+    let (action, mut n, mut conf, mut risk_score, mut chosen) = match (skill, forced) {
         // Deep think's answer: no model call, the same commit rules after it. No score was made
         // for it: its own label's rule floor decides what is risky.
         (None, Some(f)) => match forced_target(&seen, intent, f) {
@@ -611,23 +633,29 @@ async fn attempt(
                 _ => pick.element_conf,
             };
             let mut n = pick.element_n;
-            // Unsure: a second opinion from the Plan role, taken only within the top 3. At the
-            // end of a turn it is asked about any pick too unsure to fire on its own, before a
-            // guess or an ask (ruling 2); typed words fire from the ask threshold up.
-            let t = ctx.cfg.thresholds;
-            let fires_at =
-                if intent.phase == Phase::EndOfTurn && !compose && intent.dictation.is_none() {
-                    t.state.max(t.ask)
-                } else {
-                    t.ask
-                };
-            if let (Some(llm), Seen::Window { list, .. }) = (&ctx.llm, &seen)
-                && (LLM_PICK_MIN..fires_at).contains(&conf)
+            // Unsure: a second opinion from the Plan role, taken only within the top 3. It is
+            // asked about any pick too unsure to fire on its own, however unsure, before vision,
+            // a guess or an ask (ruling 3). In a sparse window an unsure, safe pick goes straight
+            // to vision instead, when the step can look (ruling 2).
+            let to_vision = sparse_win
+                && vision_ready(ctx, win, intent, compose, &seen, action)
+                && !risky_pick(
+                    &seen,
+                    n,
+                    risk_score,
+                    action,
+                    intent,
+                    compose,
+                    &ctx.cfg.thresholds,
+                );
+            if let (Some(llm), Some(list)) = (&ctx.llm, seen.list())
+                && conf < fire_threshold(ctx, intent, compose)
+                && !to_vision
             {
                 let picked = tokio::select! {
                     biased;
                     () = ctx.cancel.cancelled() => return StepOutcome::Cancelled,
-                    p = fallback::llm_pick_with(llm, intent.for_models(), list, &ctx.cfg.instructions) => p,
+                    p = llm_pick(ctx, llm, intent, list, conf) => p,
                 };
                 if let Some(m) = picked {
                     // Another element: the picker's risk score was for its own pick. The new
@@ -658,27 +686,66 @@ async fn attempt(
     let mut asked = false;
     let mut must_ask = false;
     let mut stale = 0u8;
+    // What the pickers said, for the guesses after a vision pick that did nothing.
+    let (kev_n, kev_conf, kev_risk) = (n, conf, risk_score);
+    // Vision before any guess or ask (ruling 1): a pick too unsure to fire on its own, and not
+    // a risky one (a risky, ambiguous step asks: ruling 3a), is looked for in the window's
+    // pixels, when this agent may take them. Its point picks the candidate under it, or is a
+    // point to click; either is checked like a guess.
+    let sees = fresh && vision_ready(ctx, win, intent, compose, &seen, action);
+    let mut vision_pending = false;
+    let mut vision_n = None;
+    if sees
+        && conf < fire_threshold(ctx, intent, compose)
+        && !risky_pick(&seen, n, risk_score, action, intent, compose, &t)
+    {
+        match look(ctx, win, intent, &seen).await {
+            Ok(Some((target, under))) => {
+                // Another element: scored by its own label's rule floor, as an LLM pick is.
+                if under != kev_n {
+                    risk_score = 0;
+                }
+                vision_n = under;
+                n = under;
+                conf = DEEP_CONF;
+                chosen = Some(target);
+                vision_pending = true;
+                if let Some(row) = row.as_mut() {
+                    row.n = n;
+                    row.conf = conf;
+                }
+            }
+            Ok(None) => {}
+            Err(out) => return out,
+        }
+    }
     // A safe pick the step is unsure of is tried, checked, and the next candidate tried when the
     // check fails, before any ask (ruling 3): only a click, select or open the check can see,
-    // at the end of the turn, on a pick the picker had some idea about.
+    // at the end of the turn, on a pick the picker had some idea about. With no vision to turn
+    // to, the floor is lower: a wrong safe click is undoable, a question may not be answerable.
+    let floor = if sees { GUESS_MIN } else { GUESS_MIN_BLIND };
     let guessable = intent.phase == Phase::EndOfTurn
-        && skill.is_none()
-        && forced.is_none()
+        && fresh
         && !compose
         && intent.dictation.is_none()
         && matches!(
             action,
             ActionKind::Click | ActionKind::Select | ActionKind::Open
         )
-        && matches!(seen, Seen::Window { .. } | Seen::Apps(_))
-        && conf >= GUESS_MIN;
+        && matches!(seen, Seen::Window { .. } | Seen::Ocr { .. } | Seen::Apps(_))
+        && kev_conf >= floor;
     let mut guesses = 0u8;
     let mut tried: Vec<u32> = Vec::new();
     loop {
+        let vision_try = std::mem::take(&mut vision_pending);
         // 5. Ask when there is no element, or the pick is unsure: unless it can be guessed.
         let mut target = chosen.take().or_else(|| n.and_then(|n| seen.target(n)));
-        let can_guess =
-            guessable && !asked && !must_ask && guesses < MAX_GUESSES && target.is_some();
+        let can_guess = guessable
+            && !vision_try
+            && !asked
+            && !must_ask
+            && guesses < MAX_GUESSES
+            && target.is_some();
         let mut guessing = false;
         if (target.is_none() || conf < t.ask || must_ask) && can_guess {
             guessing = true;
@@ -745,14 +812,22 @@ async fn attempt(
             }
             v => v,
         };
-        if guessing && verdict == Verdict::Fire {
-            ctx.tracer.mark(
-                GUESS_MARK,
-                Some(intent.utterance),
-                Some(&ctx.name),
-                json!({"try": guesses + 1, "conf": conf}),
-            );
+        // A vision pick is checked like a guess, unless it is risky: a confirmed action that
+        // shows nothing may still have landed, and nothing else is tried after it.
+        if vision_try && class != ActionClass::Risky {
+            guessing = true;
         }
+        // Its own span, ended with what the check said.
+        let mut guess_span = (guessing && !vision_try && verdict == Verdict::Fire).then(|| {
+            ctx.tracer
+                .start(names::DECIDE_GUESS)
+                .utterance(intent.utterance)
+                .agent(&ctx.name)
+                .attr("try", json!(guesses + 1))
+                .attr("conf", json!(conf))
+                .attr("n", json!(target.n))
+                .attr("outcome", json!("stopped"))
+        });
         match verdict {
             Verdict::Wait => return StepOutcome::Deferred,
             Verdict::Ask if asked => return StepOutcome::Asked { answered: true },
@@ -1025,6 +1100,14 @@ async fn attempt(
                 )
                 .await;
                 landed.passed = passed;
+                if let Some(span) = guess_span.take() {
+                    let outcome = match passed {
+                        Some(true) => "verified",
+                        Some(false) => "no_change",
+                        None => "unknown",
+                    };
+                    span.attr("outcome", json!(outcome)).end();
+                }
                 record_undo(
                     ctx,
                     win,
@@ -1039,10 +1122,21 @@ async fn attempt(
                 // A guess the check says did nothing: the next candidate, then the ask.
                 if guessing && passed == Some(false) {
                     clear(ctx, &[cursor]);
-                    guesses += 1;
-                    tried.push(current.n);
-                    n = seen.numbers().into_iter().find(|m| !tried.contains(m));
-                    must_ask = n.is_none() || guesses >= MAX_GUESSES;
+                    if vision_try {
+                        // Vision's pick did nothing: the pickers' own, guessed from the top.
+                        tried.extend(vision_n);
+                        conf = kev_conf;
+                        risk_score = kev_risk;
+                        n = kev_n
+                            .filter(|k| !tried.contains(k))
+                            .or_else(|| seen.numbers().into_iter().find(|m| !tried.contains(m)));
+                        must_ask = n.is_none() || !guessable;
+                    } else {
+                        guesses += 1;
+                        tried.push(current.n);
+                        n = seen.numbers().into_iter().find(|m| !tried.contains(m));
+                        must_ask = n.is_none() || guesses >= MAX_GUESSES;
+                    }
                     continue;
                 }
                 return StepOutcome::Done {
@@ -1064,6 +1158,11 @@ async fn attempt(
                 // The pilot asks to borrow the screen, once the agent is not paused.
                 return StepOutcome::NeedsForeground(copy::borrow(&win.app_name));
             }
+            // An app that never started: plain words.
+            Err(DriverError::NotFound(_)) if action == ActionKind::Open => {
+                clear(ctx, &[cursor]);
+                return StepOutcome::Failed(copy::didnt_open(&current.label));
+            }
             Err(e) => {
                 clear(ctx, &[cursor]);
                 return StepOutcome::Failed(e.to_string());
@@ -1081,8 +1180,9 @@ enum Seen {
         list: CandidateList,
     },
     Apps(Vec<(u32, String)>),
-    /// Text the OCR read in a window whose accessibility tree is nearly empty: `ocr` holds the
-    /// boxes as pseudo-elements, `snap` the window as the driver sees it.
+    /// Text the OCR read in a window whose accessibility tree is thin: `ocr` holds the boxes as
+    /// pseudo-elements (with the tree's own elements too, for a sparse window), `snap` the
+    /// window as the driver sees it.
     Ocr {
         snap: WindowSnapshot,
         ocr: WindowSnapshot,
@@ -1175,6 +1275,14 @@ impl Target {
 }
 
 impl Seen {
+    /// The numbered candidates of a window (with the OCR's text, when it was read).
+    fn list(&self) -> Option<&CandidateList> {
+        match self {
+            Seen::Window { list, .. } | Seen::Ocr { list, .. } => Some(list),
+            Seen::Apps(_) | Seen::Point { .. } => None,
+        }
+    }
+
     fn snapshot(&self) -> Option<&WindowSnapshot> {
         match self {
             Seen::Window { snap, .. } | Seen::Ocr { snap, .. } | Seen::Point { snap, .. } => {
@@ -1230,10 +1338,15 @@ impl Seen {
                 let el = snap.elements.iter().find(|e| e.idx == c.element_idx)?;
                 Some(Target::element(n, snap.info.win, el))
             }
-            Seen::Ocr { ocr, list, .. } => {
+            // Text the OCR read is clicked at its centre; a tree element by its token.
+            Seen::Ocr { snap, ocr, list } => {
                 let c = list.by_n(n)?;
                 let el = ocr.elements.iter().find(|e| e.idx == c.element_idx)?;
-                Some(Target::pixels(n, &el.label, &el.role, el.frame))
+                Some(if ocr::is_ocr(el) {
+                    Target::pixels(n, &el.label, &el.role, el.frame)
+                } else {
+                    Target::element(n, snap.info.win, el)
+                })
             }
             Seen::Point {
                 label, under, x, y, ..
@@ -2445,6 +2558,197 @@ fn wants_vision(ctx: &AgentCtx, intent: &Intent, compose: bool) -> bool {
             intent.hint,
             None | Some(ActionKind::Click) | Some(ActionKind::Select)
         )
+}
+
+/// The confidence a pick needs to fire on its own at this point of the turn: at the end of a
+/// turn, a click or select needs the state-change threshold; typed words and compose fire from
+/// the ask threshold up.
+fn fire_threshold(ctx: &AgentCtx, intent: &Intent, compose: bool) -> f32 {
+    let t = ctx.cfg.thresholds;
+    if intent.phase == Phase::EndOfTurn && !compose && intent.dictation.is_none() {
+        t.state.max(t.ask)
+    } else {
+        t.ask
+    }
+}
+
+/// Whether an unsure step can look before it guesses or asks (ruling 1): an agent with a
+/// Deep role (local Holo, or the cloud model with consent), a click or select at the end of the
+/// turn ([`wants_vision`]), on a window's candidates, in a window this agent may capture (never
+/// a blackout app).
+fn vision_ready(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    intent: &Intent,
+    compose: bool,
+    seen: &Seen,
+    action: ActionKind,
+) -> bool {
+    ctx.llm.is_some()
+        && wants_vision(ctx, intent, compose)
+        && matches!(action, ActionKind::Click | ActionKind::Select)
+        && matches!(seen, Seen::Window { .. } | Seen::Ocr { .. })
+        && verify::may_capture(ctx, win)
+}
+
+/// Whether the pick is risky (ruling 3a): its target is Risky by the commit rules (the rule
+/// floor, or the picker's risk score), or only pixels located it. With no target, the risk
+/// score alone decides.
+fn risky_pick(
+    seen: &Seen,
+    n: Option<u32>,
+    risk_score: u8,
+    action: ActionKind,
+    intent: &Intent,
+    compose: bool,
+    t: &commit::Thresholds,
+) -> bool {
+    let Some(target) = n.and_then(|n| seen.target(n)) else {
+        return risk_score >= t.risky_score;
+    };
+    let keys = (action == ActionKind::Shortcut)
+        .then_some(intent.keys.as_deref())
+        .flatten();
+    target.unread
+        || commit::classify(
+            action,
+            &target.role,
+            &target.label,
+            keys,
+            risk_score,
+            intent.dictation.is_some() || compose,
+            t,
+        ) == ActionClass::Risky
+}
+
+/// The Plan role's pick ([`fallback::llm_pick_with`]), traced as `decide.llm` with the model,
+/// its timing and what came of it.
+async fn llm_pick(
+    ctx: &AgentCtx,
+    llm: &wingsuit_llm::router::LlmRouter,
+    intent: &Intent,
+    list: &CandidateList,
+    conf: f32,
+) -> Option<u32> {
+    let (_, model) = llm.pick(LlmRole::Plan);
+    let span = ctx
+        .tracer
+        .start(names::DECIDE_LLM)
+        .utterance(intent.utterance)
+        .agent(&ctx.name)
+        .attr("model", json!(model))
+        .attr("conf", json!(conf))
+        .attr("outcome", json!("stopped"));
+    let picked =
+        fallback::llm_pick_with(llm, intent.for_models(), list, &ctx.cfg.instructions).await;
+    let outcome = if picked.is_some() { "picked" } else { "none" };
+    span.attr("outcome", json!(outcome))
+        .attr("n", json!(picked))
+        .end();
+    picked
+}
+
+/// Vision before an ask (ruling 1): the Deep role's point in the window's pixels, with the
+/// candidate under it (the smallest whose frame holds it), or the bare point when none does.
+/// `Ok(None)` when the window cannot be captured or the model finds nothing. Traced as
+/// `decide.vision` with the model, its timing and its outcome. A stop ends it.
+async fn look(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    intent: &Intent,
+    seen: &Seen,
+) -> Result<Option<(Target, Option<u32>)>, StepOutcome> {
+    let (Some(llm), Some(snap)) = (ctx.llm.clone(), seen.snapshot()) else {
+        return Ok(None);
+    };
+    let (_, model) = llm.pick(LlmRole::Deep);
+    let span = ctx
+        .tracer
+        .start(names::DECIDE_VISION)
+        .utterance(intent.utterance)
+        .agent(&ctx.name)
+        .attr("model", json!(model))
+        .attr("outcome", json!("stopped"));
+    let png = tokio::select! {
+        biased;
+        () = ctx.cancel.cancelled() => return Err(cancelled(ctx, &[])),
+        png = verify::capture(ctx, win) => png,
+    };
+    let Some(png) = png else {
+        span.attr("outcome", json!("no_capture")).end();
+        return Ok(None);
+    };
+    let point = tokio::select! {
+        biased;
+        () = ctx.cancel.cancelled() => return Err(cancelled(ctx, &[])),
+        p = vision::deep_point(ctx, &llm, snap.info.frame, intent.for_models(), &png) => p,
+    };
+    let Some((x, y)) = point else {
+        span.attr("outcome", json!("none")).end();
+        return Ok(None);
+    };
+    let area = |t: &Target| t.frame.map_or(f64::MAX, |f| f.area());
+    let under = seen
+        .numbers()
+        .into_iter()
+        .filter_map(|n| seen.target(n))
+        .filter(|t| t.frame.is_some_and(|f| f.contains(x, y)))
+        .min_by(|a, b| area(a).total_cmp(&area(b)));
+    Ok(Some(match under {
+        Some(target) => {
+            let n = target.n;
+            span.attr("outcome", json!("element"))
+                .attr("n", json!(n))
+                .end();
+            (target, Some(n))
+        }
+        None => {
+            span.attr("outcome", json!("point")).end();
+            (Target::point(x, y, None, intent.for_models().trim()), None)
+        }
+    }))
+}
+
+/// A sparse window's OCR text, merged into its candidates (ruling 2). `Ok(None)` without OCR,
+/// when this agent may not capture the window, or when the OCR reads nothing: the step stays on
+/// the tree. A stop ends it.
+async fn ocr_merged(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    intent: &Intent,
+    snap: &WindowSnapshot,
+) -> Result<Option<Seen>, StepOutcome> {
+    let Some(engine) = ctx.ocr.clone() else {
+        return Ok(None);
+    };
+    if !verify::may_capture(ctx, win) {
+        return Ok(None);
+    }
+    let png = tokio::select! {
+        biased;
+        () = ctx.cancel.cancelled() => return Err(cancelled(ctx, &[])),
+        png = verify::capture(ctx, win) => png,
+    };
+    let Some(png) = png else {
+        return Ok(None);
+    };
+    let boxes = tokio::select! {
+        biased;
+        () = ctx.cancel.cancelled() => return Err(cancelled(ctx, &[])),
+        b = engine.recognize(&png, snap.info.frame) => b,
+    };
+    let boxes = match boxes {
+        Ok(b) if !b.is_empty() => b,
+        _ => return Ok(None),
+    };
+    let merged = sparse::merge_ocr(snap, &boxes);
+    let list = build_list(ctx, &merged, intent);
+    trace_vision(ctx, intent, "ocr_merge");
+    Ok(Some(Seen::Ocr {
+        snap: snap.clone(),
+        ocr: merged,
+        list,
+    }))
 }
 
 /// The vision fallback: the window's pixels (only when this agent may take them), the OCR's

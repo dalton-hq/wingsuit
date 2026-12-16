@@ -247,6 +247,11 @@ pub fn keys_not_delivered(app: &str) -> String {
     format!("{app} didn't take a key, so I stopped the edit.")
 }
 
+/// "open X" for an app that never started: "Spotify didn't open."
+pub fn didnt_open(app: &str) -> String {
+    format!("{app} didn't open.")
+}
+
 /// An app a step opened that shows no window to work in.
 pub fn opened_no_window(app: &str) -> String {
     format!("{app} opened but has no window yet.")

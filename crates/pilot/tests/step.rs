@@ -814,7 +814,8 @@ async fn a_picker_that_is_not_running_says_so_when_quick_answers() {
 
 #[tokio::test(start_paused = true)]
 async fn low_confidence_asks_with_badges_then_uses_answer() {
-    let h = harness(pick("Reply", 0.1, "click"));
+    // Ruling 3b: below the 0.05 guess floor, with no LLM or vision configured, it asks.
+    let h = harness(pick("Reply", 0.04, "click"));
     let text = "click the reply button";
     let list = build(&mail(), text, None, 40);
     let task = spawn(&h, mail_win(), intent(text, Phase::EndOfTurn));
@@ -882,7 +883,8 @@ async fn low_confidence_asks_with_badges_then_uses_answer() {
 
 #[tokio::test(start_paused = true)]
 async fn skip_ends_the_question_unanswered() {
-    let h = harness(pick("Reply", 0.1, "click"));
+    // Ruling 3b: below the 0.05 guess floor, with no LLM or vision configured, it asks.
+    let h = harness(pick("Reply", 0.04, "click"));
     let task = spawn(&h, mail_win(), intent("click reply", Phase::EndOfTurn));
     until(|| !badges(&h).is_empty()).await;
     h.tx.send(AgentInput::Skip).await.unwrap();
@@ -1847,7 +1849,8 @@ async fn stop_during_glide_prevents_click() {
 
 #[tokio::test(start_paused = true)]
 async fn stop_while_asking_clears_badges() {
-    let h = harness(pick("Reply", 0.1, "click"));
+    // Ruling 3b: below the 0.05 guess floor, with no LLM or vision configured, it asks.
+    let h = harness(pick("Reply", 0.04, "click"));
     let task = spawn(&h, mail_win(), intent("click reply", Phase::EndOfTurn));
     until(|| !badges(&h).is_empty()).await;
     h.ctx.cancel.cancel();

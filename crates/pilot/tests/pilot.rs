@@ -201,7 +201,8 @@ fn brain() -> Brain {
             ("hello world", "Your reply", 0.9, "type"),
             ("change theme", "Flag", 0.9, "click"),
             // Too unsure to guess (below 0.2): it asks.
-            ("which one", "Reply", 0.1, "click"),
+            // Ruling 3b: below the 0.05 guess floor, with no LLM or vision configured, it asks.
+            ("which one", "Reply", 0.04, "click"),
             ("note body", "Note body", 0.9, "click"),
             ("scroll down", "Your reply", 0.9, "scroll"),
             ("write", "Note body|Your reply", 0.9, "type"),
