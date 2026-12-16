@@ -2087,7 +2087,12 @@ impl Controller {
         let Some(holder) = self.shared.agents.holder(win) else {
             return;
         };
-        if self.shared.agents.touch(&holder, win) || !self.shared.agents.hold(&holder) {
+        if self.shared.agents.touch(&holder, win) {
+            return;
+        }
+        // An agent's own click, keys or scroll, seen by the event tap, is not the user taking
+        // the window back.
+        if self.shared.agents.is_echo(win, kind) || !self.shared.agents.hold(&holder) {
             return;
         }
         self.shared.agent_state(&holder, AgentState::Paused);

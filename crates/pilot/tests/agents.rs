@@ -542,6 +542,37 @@ async fn leases_are_held_while_working_and_given_back() {
 
 // ---------------------------------------------------------------- takeover
 
+/// The event tap sees Wingsuit's own input too: cua-driver scrolls with wheel events. A
+/// scroll in a window while its agent's own scroll lands there is that scroll, not the user
+/// taking the window back; the user's click there still is.
+#[tokio::test(start_paused = true)]
+async fn an_agents_own_scroll_is_not_a_takeover() {
+    let fake = driver();
+    fake.set_latency_for("scroll", ms(1000));
+    let p = pilot_harness(
+        fake,
+        false,
+        picker(&[rule("scroll down", "Body", "scroll")]),
+        fast(),
+        None,
+    );
+    type_in(&p, "scroll down").await;
+    until(|| {
+        p.fake
+            .calls()
+            .iter()
+            .any(|c| matches!(c, DriverCall::Scroll { .. }))
+    })
+    .await;
+    activity(&p, MAIL, ActivityKind::Scroll).await;
+    tokio::time::sleep(ms(300)).await;
+    assert_ne!(agent_state(&p, "A"), Some(AgentState::Paused));
+    activity(&p, MAIL, ActivityKind::MouseDown).await;
+    until(|| agent_state(&p, "A") == Some(AgentState::Paused)).await;
+    send(&p, PilotEvent::Resume { agent: "A".into() }).await;
+    idle(&p).await;
+}
+
 /// Both agents still deciding when the user touches a window.
 fn slow_decide() -> P {
     let decider = brain(RULES).with_delay(ms(300));

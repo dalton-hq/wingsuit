@@ -74,7 +74,9 @@ use wingsuit_eyes::text::words;
 use wingsuit_hands::{DriverError, Effect, ElementRef};
 use wingsuit_llm::router::LlmRole;
 use wingsuit_proto::clock::now_ns;
-use wingsuit_proto::messages::{AgentDot, AgentState, Badge, BarButton, BarState, CoreMsg, Mark};
+use wingsuit_proto::messages::{
+    ActivityKind, AgentDot, AgentState, Badge, BarButton, BarState, CoreMsg, Mark,
+};
 use wingsuit_proto::screen::{
     ActionKind, Element, MenuCommand, Rect, WindowInfo, WindowRef, WindowSnapshot,
 };
@@ -2797,6 +2799,52 @@ async fn soft_confirm(
 
 // ---------------------------------------------------------------- act and check
 
+/// The input the event tap may see for an action: cua-driver sends a scroll as wheel events
+/// and keys as key events. A click is the user's whenever a mouse-down comes (cua-driver
+/// presses through accessibility), and a menu or an app opened sends no input at all.
+fn echo_kind(action: ActionKind, target: &Target, intent: &Intent) -> Option<ActivityKind> {
+    if target.menu.is_some() {
+        return None;
+    }
+    match action {
+        ActionKind::Scroll => Some(ActivityKind::Scroll),
+        ActionKind::Type if intent.dictation.is_some() => Some(ActivityKind::KeyDown),
+        ActionKind::Shortcut => Some(ActivityKind::KeyDown),
+        _ => None,
+    }
+}
+
+/// Marks an agent's own input in a window as landing, then ends it when dropped, whether the
+/// driver call finished, failed or was cancelled.
+struct Echo<'a> {
+    leases: &'a std::sync::Mutex<crate::lease::LeaseTable>,
+    win: WindowRef,
+    kind: ActivityKind,
+}
+
+impl<'a> Echo<'a> {
+    fn new(ctx: &'a AgentCtx, win: WindowRef, kind: ActivityKind) -> Self {
+        ctx.leases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .acting(win, kind);
+        Self {
+            leases: &ctx.leases,
+            win,
+            kind,
+        }
+    }
+}
+
+impl Drop for Echo<'_> {
+    fn drop(&mut self) {
+        self.leases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .acted(self.win, self.kind, now_ns());
+    }
+}
+
 /// Issues the driver call. `running` (Open only) skips the launch of an app that is already
 /// running: `open_app` never activates anything, so there is nothing left to do. Returns the
 /// window `open_app` gave back, for an app it opened, and what the driver could prove.
@@ -2826,6 +2874,9 @@ async fn act(
     if let Some(path) = &target.menu {
         span = span.attr("menu", json!(path));
     }
+    // The event tap sees this input too: while it lands, and a moment after, it is not the
+    // user taking the window back.
+    let _echo = echo_kind(action, target, intent).map(|kind| Echo::new(ctx, win.win, kind));
     let res = match (action, &target.element) {
         // A menu command is pressed, whatever the action said.
         (ActionKind::Click | ActionKind::Select | ActionKind::Type, _) if target.menu.is_some() => {

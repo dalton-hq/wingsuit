@@ -466,6 +466,11 @@ impl AgentManager {
         lock(&self.leases).holder(win)
     }
 
+    /// Whether `kind` of input in `win` now is an agent's own (see [`LeaseTable::is_echo`]).
+    pub fn is_echo(&self, win: WindowRef, kind: wingsuit_proto::messages::ActivityKind) -> bool {
+        lock(&self.leases).is_echo(win, kind, wingsuit_proto::clock::now_ns())
+    }
+
     /// Takes the lease on `win` for `agent`, waiting while another agent holds it. `waiting`
     /// hears the holder's name each time a new one makes `agent` wait. Never waits in a cycle:
     /// when the holder waits, directly or through others, on a window `agent` holds, it returns

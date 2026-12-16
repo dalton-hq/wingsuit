@@ -2,14 +2,40 @@
 
 use std::collections::HashMap;
 
+use wingsuit_proto::messages::ActivityKind;
 use wingsuit_proto::screen::WindowRef;
+
+/// How long after its own input lands the event tap's report of it may still arrive.
+pub const ECHO_NS: u64 = 1_500_000_000;
 
 #[derive(Debug, Default)]
 pub struct LeaseTable {
     holders: HashMap<WindowRef, String>,
+    /// Wingsuit's own input per window and kind: until when the event tap's report of it is
+    /// an echo, not the user. `u64::MAX` while the input is landing.
+    echoes: HashMap<(WindowRef, ActivityKind), u64>,
 }
 
 impl LeaseTable {
+    /// Wingsuit's own `kind` of input starts landing in `win`.
+    pub fn acting(&mut self, win: WindowRef, kind: ActivityKind) {
+        self.echoes.insert((win, kind), u64::MAX);
+    }
+
+    /// Wingsuit's own `kind` of input in `win` ended at `now_ns`.
+    pub fn acted(&mut self, win: WindowRef, kind: ActivityKind, now_ns: u64) {
+        self.echoes.retain(|_, until| *until >= now_ns);
+        self.echoes
+            .insert((win, kind), now_ns.saturating_add(ECHO_NS));
+    }
+
+    /// Whether `kind` of input in `win` at `now_ns` is Wingsuit's own, seen by the event tap.
+    pub fn is_echo(&self, win: WindowRef, kind: ActivityKind, now_ns: u64) -> bool {
+        self.echoes
+            .get(&(win, kind))
+            .is_some_and(|until| now_ns <= *until)
+    }
+
     /// Takes the lease on `win`. Re-acquiring your own lease is fine. If another agent holds
     /// it, returns that agent's name.
     pub fn acquire(&mut self, agent: &str, win: WindowRef) -> Result<(), String> {
