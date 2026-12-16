@@ -11,6 +11,7 @@ use crate::{
 use async_trait::async_trait;
 use reqwest::header::{HeaderName, HeaderValue};
 use serde_json::{Map, Value, json};
+use std::sync::{Arc, PoisonError, RwLock};
 use tokio::sync::mpsc::Sender;
 use url::Url;
 
@@ -18,10 +19,16 @@ pub const ANTHROPIC_VERSION: &str = "2026-10-21";
 /// Needed whenever the body has `fallbacks`. Any other `server-side-fallback-*` value is a 400.
 pub const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
 
+/// Where a fresh credential comes from after a 401. It may block, as `ant` does for up to 10 s.
+pub type CredentialSource = Arc<dyn Fn() -> Option<Credential> + Send + Sync>;
+
 pub struct AnthropicClient {
     http: reqwest::Client,
     endpoint: Url,
-    cred: Credential,
+    cred: RwLock<Credential>,
+    refresh: Option<CredentialSource>,
+    /// Held during a lookup, so requests that expire together run `ant` once.
+    refreshing: tokio::sync::Mutex<()>,
     local_only: bool,
     timeouts: Timeouts,
 }
@@ -34,7 +41,9 @@ impl AnthropicClient {
         Self {
             http: build_http(local_only, &timeouts),
             endpoint: endpoint_url(&base, &["v1", "messages"]),
-            cred,
+            cred: RwLock::new(cred),
+            refresh: None,
+            refreshing: tokio::sync::Mutex::new(()),
             local_only,
             timeouts,
         }
@@ -46,11 +55,48 @@ impl AnthropicClient {
         self
     }
 
+    /// An `ant` access token is short-lived: when a `Bearer` request gets a 401, `source` is
+    /// asked (off the async threads) for a fresh credential and the request is sent once more.
+    /// The fresh credential is kept. An API key is never retried: its 401 means it is wrong.
+    pub fn with_refresh(mut self, source: CredentialSource) -> Self {
+        self.refresh = Some(source);
+        self
+    }
+
+    fn credential(&self) -> Credential {
+        self.cred
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The credential to send the request with once more, after `sent` got `err`: only an
+    /// expired bearer token has one.
+    async fn retry_credential(&self, sent: &Credential, err: &LlmError) -> Option<Credential> {
+        let (LlmError::Status(401, _), Credential::Bearer(_)) = (err, sent) else {
+            return None;
+        };
+        let source = self.refresh.clone()?;
+        let _one_lookup = self.refreshing.lock().await;
+        let current = self.credential();
+        if current != *sent {
+            // Another request already replaced it.
+            return Some(current);
+        }
+        let fresh = tokio::task::spawn_blocking(move || source())
+            .await
+            .ok()
+            .flatten()?;
+        *self.cred.write().unwrap_or_else(PoisonError::into_inner) = fresh.clone();
+        Some(fresh)
+    }
+
     fn request(
         &self,
         model: &str,
         req: &LlmRequest,
         stream: bool,
+        cred: &Credential,
     ) -> Result<reqwest::RequestBuilder, LlmError> {
         policy::check_url(&self.endpoint, self.local_only)?;
         let body = build_body(model, req, stream)?;
@@ -60,7 +106,7 @@ impl AnthropicClient {
             .header("anthropic-version", ANTHROPIC_VERSION)
             .json(&body);
         // Exactly one credential header.
-        let (name, value) = match &self.cred {
+        let (name, value) = match cred {
             Credential::ApiKey(k) => ("x-api-key", k.clone()),
             Credential::Bearer(t) => ("authorization", format!("Bearer {t}")),
         };
@@ -73,13 +119,15 @@ impl AnthropicClient {
         }
         Ok(rb)
     }
-}
 
-#[async_trait]
-impl LlmClient for AnthropicClient {
-    async fn complete(&self, model: &str, req: &LlmRequest) -> Result<LlmResponse, LlmError> {
+    async fn complete_as(
+        &self,
+        model: &str,
+        req: &LlmRequest,
+        cred: &Credential,
+    ) -> Result<LlmResponse, LlmError> {
         let rb = self
-            .request(model, req, false)?
+            .request(model, req, false, cred)?
             .timeout(self.timeouts.total);
         let resp = rb.send().await.map_err(map_reqwest)?;
         let status = resp.status();
@@ -92,14 +140,46 @@ impl LlmClient for AnthropicClient {
         parse_message(&v)
     }
 
+    /// A streaming response once its status is known to be good: none of its body is read yet.
+    async fn open_as(
+        &self,
+        model: &str,
+        req: &LlmRequest,
+        cred: &Credential,
+    ) -> Result<reqwest::Response, LlmError> {
+        let rb = self.request(model, req, true, cred)?;
+        open_stream(rb, &self.timeouts, status_error).await
+    }
+}
+
+#[async_trait]
+impl LlmClient for AnthropicClient {
+    async fn complete(&self, model: &str, req: &LlmRequest) -> Result<LlmResponse, LlmError> {
+        let cred = self.credential();
+        match self.complete_as(model, req, &cred).await {
+            Err(e) => match self.retry_credential(&cred, &e).await {
+                Some(fresh) => self.complete_as(model, req, &fresh).await,
+                None => Err(e),
+            },
+            ok => ok,
+        }
+    }
+
     async fn stream(
         &self,
         model: &str,
         req: &LlmRequest,
         tx: Sender<LlmEvent>,
     ) -> Result<LlmResponse, LlmError> {
-        let rb = self.request(model, req, true)?;
-        let resp = open_stream(rb, &self.timeouts, status_error).await?;
+        // Only the opening is ever retried: once the body is being read, deltas may be out.
+        let cred = self.credential();
+        let resp = match self.open_as(model, req, &cred).await {
+            Err(e) => match self.retry_credential(&cred, &e).await {
+                Some(fresh) => self.open_as(model, req, &fresh).await?,
+                None => return Err(e),
+            },
+            Ok(resp) => resp,
+        };
         let mut chunks = Chunks::new(resp, &self.timeouts);
         let mut parser = SseParser::new();
         let mut asm = MessageAssembler::new();
