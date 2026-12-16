@@ -481,6 +481,10 @@ pub struct OutcomeLine {
     pub n: Option<u32>,
     pub changed: Option<bool>,
     pub reason: Option<String>,
+    /// The answer to a question (`outcome: answered`). Left out when there is none, so a peer
+    /// that predates it reads the line unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
 }
 
 /// An agent's card, without the window.

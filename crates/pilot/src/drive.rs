@@ -142,13 +142,17 @@ pub struct Driven {
 }
 
 impl Driven {
-    /// The request's outcome, as a step's: `Done` (labelled with the answer, or the goal),
-    /// `Asked`, `Failed` with the stop's words, `Cancelled`, or the ending action's own.
+    /// The request's outcome, as a step's: `Answered` with the answer to a question, `Done`
+    /// (labelled with the goal), `Asked`, `Failed` with the stop's words, `Cancelled`, or the
+    /// ending action's own.
     pub fn outcome(&self, goal: &Goal) -> StepOutcome {
         match &self.end {
-            DriveEnd::Done { answer } => StepOutcome::Done {
+            DriveEnd::Done {
+                answer: Some(text),
+            } => StepOutcome::Answered { text: text.clone() },
+            DriveEnd::Done { answer: None } => StepOutcome::Done {
                 action: ActionKind::Click,
-                label: answer.clone().unwrap_or_else(|| goal.text.clone()),
+                label: goal.text.clone(),
                 n: 0,
                 changed: self.actions > 0,
             },

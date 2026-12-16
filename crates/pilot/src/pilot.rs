@@ -2984,7 +2984,10 @@ impl Turn {
                 .await;
             let go_on = matches!(
                 out,
-                StepOutcome::Done { .. } | StepOutcome::WouldDo { .. } | StepOutcome::Stuck { .. }
+                StepOutcome::Done { .. }
+                    | StepOutcome::WouldDo { .. }
+                    | StepOutcome::Stuck { .. }
+                    | StepOutcome::Answered { .. }
             );
             last = Some(out);
             if !go_on {
@@ -3182,6 +3185,7 @@ impl Turn {
                         | StepOutcome::Asked { .. }
                         | StepOutcome::Cancelled
                         | StepOutcome::Stuck { .. }
+                        | StepOutcome::Answered { .. }
                 )
             );
             if done {
@@ -3200,6 +3204,12 @@ impl Turn {
                     None => rest_bar(&self.cfg),
                 };
                 self.ui.send(CoreMsg::Bar(bar));
+            }
+            // The answer stays on the bar when the request ends.
+            Some(StepOutcome::Answered { text }) => {
+                self.shared.agent_state(self.name(), AgentState::Done);
+                lock(&self.cant_tell).take();
+                self.ui.send(CoreMsg::Bar(bar_waiting(self.name(), text)));
             }
             Some(StepOutcome::Failed(text)) => {
                 self.shared.agent_state(self.name(), AgentState::Failed);
@@ -3385,7 +3395,9 @@ impl Turn {
             };
             let out = self.drive_in(&goal, &win).await;
             let status = match &out {
-                StepOutcome::Done { .. } | StepOutcome::WouldDo { .. } => StepStatus::Done,
+                StepOutcome::Done { .. }
+                | StepOutcome::WouldDo { .. }
+                | StepOutcome::Answered { .. } => StepStatus::Done,
                 StepOutcome::Asked { .. } => StepStatus::Question,
                 _ => StepStatus::Failed,
             };
@@ -3417,6 +3429,7 @@ impl Turn {
             StepOutcome::WouldDo { action, label, .. } => {
                 (StepStatus::Done, Some(copy::step_text(*action, label)))
             }
+            StepOutcome::Answered { text } => (StepStatus::Done, Some(text.clone())),
             StepOutcome::Deferred | StepOutcome::NeedsForeground(_) => (StepStatus::Question, None),
             // The user's own click did it.
             StepOutcome::Stuck { skipped: false } => (StepStatus::Done, None),
@@ -3457,7 +3470,9 @@ impl Turn {
             }
         };
         let (status, state) = match &out {
-            StepOutcome::Done { .. } | StepOutcome::WouldDo { .. } => (StepStatus::Done, None),
+            StepOutcome::Done { .. } | StepOutcome::WouldDo { .. } | StepOutcome::Answered { .. } => {
+                (StepStatus::Done, None)
+            }
             StepOutcome::Asked { .. } | StepOutcome::Waiting(_) => {
                 (StepStatus::Question, Some(AgentState::Waiting))
             }
@@ -4505,9 +4520,10 @@ impl Held {
         ran_in: Option<&str>,
     ) -> bool {
         match out {
-            StepOutcome::Done { .. } | StepOutcome::WouldDo { .. } | StepOutcome::Stuck { .. } => {
-                true
-            }
+            StepOutcome::Done { .. }
+            | StepOutcome::WouldDo { .. }
+            | StepOutcome::Stuck { .. }
+            | StepOutcome::Answered { .. } => true,
             StepOutcome::Asked { .. } => match ran_in
                 .map(|app| app.trim().to_lowercase())
                 .filter(|app| !app.is_empty())

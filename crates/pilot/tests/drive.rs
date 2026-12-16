@@ -1428,3 +1428,21 @@ async fn stop_drops_a_loop_question() {
     assert_eq!(llm.requests().len(), 1);
     assert_eq!(typed(&p.fake).len(), 1);
 }
+
+/// The loop's answer to a question is an answer, never a click.
+#[tokio::test(start_paused = true)]
+async fn an_answer_ends_as_answered_not_a_click() {
+    let llm = ScriptLlm::new(vec![says(json!({
+        "note": "Reading it", "actions": [], "done": true,
+        "answer": "You're on macOS Tahoe 26.1.", "ask": null
+    }))]);
+    let h = harness(PilotConfig::default(), llm, vec![]);
+    let g = goal("which macos am i even on");
+    let out = drive(&h.s.ctx, &notes_win(), &g, h.host.as_ref()).await;
+    assert_eq!(
+        out.outcome(&g),
+        StepOutcome::Answered {
+            text: "You're on macOS Tahoe 26.1.".into()
+        }
+    );
+}

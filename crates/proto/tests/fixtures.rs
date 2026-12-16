@@ -54,7 +54,7 @@ fn fixture_counts() {
     assert_eq!(files("shell").len(), 16);
     assert_eq!(files("core").len(), 22);
     assert_eq!(files("agent").len(), 6);
-    assert_eq!(files("to_agent").len(), 5);
+    assert_eq!(files("to_agent").len(), 6);
 }
 
 /// A shell's hello and an agent's hello never parse as each other, so the server can tell
