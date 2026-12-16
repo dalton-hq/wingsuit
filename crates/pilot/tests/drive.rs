@@ -1872,3 +1872,24 @@ async fn a_stuck_step_hands_off_with_what_it_already_tried() {
     assert!(history.contains("Flag"), "{seen}");
     assert!(history.contains("twice"), "{seen}");
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_prompt_describes_windows_the_way_the_observation_sends_them() {
+    use wingsuit_pilot::drive::DRIVE_PROMPT;
+    // The observation lists other windows by app name only: never a title.
+    let llm = ScriptLlm::new(vec![says(turn("Done", vec![], true))]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    drive(&h.s.ctx, &notes_win(), &goal("anything"), h.host.as_ref()).await;
+    let seen = llm.seen(0);
+    let windows = seen
+        .split("<windows>\n")
+        .nth(1)
+        .and_then(|w| w.split("\n</windows>").next())
+        .unwrap();
+    assert_eq!(windows, "Mail", "{seen}");
+    assert!(!DRIVE_PROMPT.contains("App — \"title\""));
+    assert!(
+        DRIVE_PROMPT.contains("- windows: the apps of the other windows on screen, by name."),
+        "{DRIVE_PROMPT}"
+    );
+}

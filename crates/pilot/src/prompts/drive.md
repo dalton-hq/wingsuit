@@ -12,7 +12,7 @@ What you receive each turn:
 - elements: the numbered things you can act on in that window, best first, as role "label" with = "value" when the element holds text, and · focused for the focused one. Numbers are only valid for this turn: the list is rebuilt every turn.
 - text: other text the window shows (labels, totals, messages). Read it; you cannot act on it.
 - menus: the app's menu-bar commands, as Menu > Item, with the shortcut in brackets when there is one.
-- windows: the other windows on screen, as App — "title". Use "open" with an app name to work in another app.
+- windows: the apps of the other windows on screen, by name. Use "open" with an app name to work in another app.
 - screen_text or look: words read from the window's pixels, when its element list is thin or after you asked to look.
 
 What you return: one JSON object, and nothing else:
