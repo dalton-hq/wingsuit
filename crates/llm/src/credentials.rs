@@ -1,7 +1,10 @@
 //! Anthropic credential discovery: `ANTHROPIC_API_KEY`, else `ANTHROPIC_AUTH_TOKEN`, else the
 //! `ant` CLI's profile token (the SDKs' order).
 
+use std::ffi::OsStr;
 use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -23,10 +26,46 @@ impl std::fmt::Debug for Credential {
     }
 }
 
-/// Real environment and real `ant`. Blocks for up to 10 s while `ant` refreshes a token, so call
-/// it from `spawn_blocking` inside async code.
+/// Real environment and real `ant` (found by [`locate_ant`]). Blocks for up to 10 s while `ant`
+/// refreshes a token, so call it from `spawn_blocking` inside async code.
 pub fn resolve() -> Option<Credential> {
-    resolve_with(|k| std::env::var(k).ok(), run_command)
+    resolve_with(
+        |k| std::env::var(k).ok(),
+        |_, args| run_ant(locate_ant(), args),
+    )
+}
+
+/// Where this Mac's `ant` is, if it has one. It only looks at files; nothing runs.
+pub fn locate_ant() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    find_ant(
+        std::env::var_os("PATH").as_deref(),
+        home.as_deref(),
+        is_executable_file,
+    )
+}
+
+/// The first executable `ant` on `path`, else in the places it is installed that an app started
+/// from Finder, the Dock or a login item does not have on its `PATH`: Homebrew's `bin` (Apple
+/// silicon, then Intel) and `~/.local/bin`. Relative entries are skipped, so the working
+/// directory never picks what runs.
+pub fn find_ant<X>(path: Option<&OsStr>, home: Option<&Path>, is_executable: X) -> Option<PathBuf>
+where
+    X: Fn(&Path) -> bool,
+{
+    let on_path = path.into_iter().flat_map(std::env::split_paths);
+    let installed = ["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from);
+    let users = home.map(|h| h.join(".local/bin"));
+    on_path
+        .chain(installed)
+        .chain(users)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("ant"))
+        .find(|ant| is_executable(ant))
+}
+
+fn is_executable_file(p: &Path) -> bool {
+    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
 /// `env` looks up an environment variable; `run` runs a program with arguments and returns its
@@ -92,8 +131,9 @@ where
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 
-fn run_command(program: &str, args: &[&str]) -> Option<String> {
-    let mut child = Command::new(program)
+/// Runs the `ant` at `ant`, if one was found, and returns its stdout when it succeeds.
+fn run_ant(ant: Option<PathBuf>, args: &[&str]) -> Option<String> {
+    let mut child = Command::new(ant?)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -121,6 +161,7 @@ fn run_command(program: &str, args: &[&str]) -> Option<String> {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+    use std::ffi::OsStr;
     use std::path::{Path, PathBuf};
 
     fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
@@ -165,5 +206,75 @@ mod tests {
         ));
         assert!(!present_with(env(&[("HOME", "/h")]), |_| false));
         assert!(!present_with(env(&[]), |_| true), "no HOME, no profile dir");
+    }
+
+    /// The paths that count as an executable file, and nothing else.
+    fn only(paths: &'static [&'static str]) -> impl Fn(&Path) -> bool {
+        move |p| paths.iter().any(|x| Path::new(x) == p)
+    }
+
+    /// What a Mac app started from Finder, the Dock or a login item gets.
+    const LAUNCHD_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+    fn find(path: &str, is_executable: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+        find_ant(Some(OsStr::new(path)), Some(Path::new("/h")), is_executable)
+    }
+
+    #[test]
+    fn ant_on_path_wins() {
+        let all = only(&[
+            "/custom/bin/ant",
+            "/opt/homebrew/bin/ant",
+            "/usr/local/bin/ant",
+            "/h/.local/bin/ant",
+        ]);
+        assert_eq!(
+            find("/usr/bin:/custom/bin", all),
+            Some(PathBuf::from("/custom/bin/ant"))
+        );
+    }
+
+    #[test]
+    fn ant_is_found_where_launchds_path_does_not_look() {
+        for (there, want) in [
+            (
+                &["/opt/homebrew/bin/ant", "/usr/local/bin/ant"][..],
+                "/opt/homebrew/bin/ant",
+            ),
+            (&["/usr/local/bin/ant"][..], "/usr/local/bin/ant"),
+            (&["/h/.local/bin/ant"][..], "/h/.local/bin/ant"),
+        ] {
+            let got = find(LAUNCHD_PATH, only(there));
+            assert_eq!(got, Some(PathBuf::from(want)), "{there:?}");
+            // Also with no PATH at all.
+            let got = find_ant(None, Some(Path::new("/h")), only(there));
+            assert_eq!(got, Some(PathBuf::from(want)), "{there:?}");
+        }
+    }
+
+    #[test]
+    fn relative_path_and_home_entries_are_never_searched() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let got = find_ant(
+            Some(OsStr::new(":.:bin:/usr/bin")),
+            Some(Path::new("")),
+            |p| {
+                asked.borrow_mut().push(p.to_path_buf());
+                false
+            },
+        );
+        assert_eq!(got, None);
+        assert_eq!(
+            *asked.borrow(),
+            ["/usr/bin/ant", "/opt/homebrew/bin/ant", "/usr/local/bin/ant"].map(PathBuf::from)
+        );
+    }
+
+    #[test]
+    fn no_ant_anywhere_gives_no_credential() {
+        let found = find(LAUNCHD_PATH, |_| false);
+        assert_eq!(found, None);
+        let got = resolve_with(env(&[]), |_, args| run_ant(found.clone(), args));
+        assert_eq!(got, None);
     }
 }
