@@ -72,9 +72,11 @@ pub enum ShellMsg {
     },
     #[serde(rename = "ocr.result")]
     OcrResult { request: u64, boxes: Vec<TextBox> },
-    /// Asks the core to run its doctor checks; the answer is a `doctor.report`.
+    /// Asks the core to run its doctor checks; the answer is a `doctor.report`. It takes no
+    /// fields and refuses any, so an agent's `doctor.request` (which carries a `request` id)
+    /// never parses as this one.
     #[serde(rename = "doctor.request")]
-    DoctorRequest {},
+    DoctorRequest(NoFields),
     /// The user is about to ask through the panel (it opened, or the first key landed in its
     /// field). The core may warm the picker up; nothing else follows from it.
     #[serde(rename = "ui.intent")]
@@ -86,6 +88,11 @@ pub enum ShellMsg {
     #[serde(rename = "mic.closed")]
     MicClosed { t_ns: u64 },
 }
+
+/// The body of a message that has no fields, and refuses any (`deny_unknown_fields`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NoFields {}
 
 /// What a `ui.intent` says the user just did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -403,6 +410,11 @@ pub enum AgentMsg {
     /// Answered with `status` carrying the same `request`.
     #[serde(rename = "status.get")]
     StatusGet { request: u64 },
+    /// Asks the running core for its doctor checks (`wingsuit doctor` reads Wingsuit.app's own
+    /// permissions this way). Answered with `doctor.report` carrying the same `request`. Unlike
+    /// the shell's `doctor.request` it carries a `request`, so neither parses as the other.
+    #[serde(rename = "doctor.request")]
+    DoctorRequest { request: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -437,6 +449,13 @@ pub enum AgentUpdate {
     },
     #[serde(rename = "status")]
     Status { request: u64, status: StatusReport },
+    /// The core's doctor checks, answering this client's `doctor.request` (the same checks
+    /// the shell's setup window shows).
+    #[serde(rename = "doctor.report")]
+    Doctor {
+        request: String,
+        checks: Vec<DoctorCheckMsg>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -38,4 +38,4 @@ All four are granted to **Wingsuit.app**. Wingsuit runs cua-driver embedded insi
 
 ## Checking and resetting
 
-`wingsuit doctor` reports whether cua-driver sees the grants as Wingsuit.app's. To start over with Wingsuit's grants only, run `tccutil reset All dev.wingsuit.app`: no password is needed, and Wingsuit asks again on its next launch. [onboarding.md](onboarding.md#if-something-asks-again) covers the cases where a prompt repeats.
+`wingsuit doctor` reports Wingsuit.app's own Accessibility and Screen Recording grants. Run from a terminal, it asks the running app for them, because a check of its own would see the terminal's grants instead. When the app isn't running it says so and does not guess; open the app and run it again. To start over with Wingsuit's grants only, run `tccutil reset All dev.wingsuit.app`: no password is needed, and Wingsuit asks again on its next launch. [onboarding.md](onboarding.md#if-something-asks-again) covers the cases where a prompt repeats.

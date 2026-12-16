@@ -46,7 +46,8 @@ pub enum Cmd {
     Do(DoArgs),
     /// Serve MCP on stdin and stdout, so other agents can drive Wingsuit with typed tasks.
     Mcp,
-    /// Check that everything Wingsuit needs is installed, running and allowed.
+    /// Check that everything Wingsuit needs is installed, running and allowed. The
+    /// permissions are Wingsuit.app's own, read from the running app.
     Doctor(DoctorArgs),
     /// Start, stop or check the model servers, or download the speech models.
     Models {
@@ -407,7 +408,9 @@ fn human_line(line: &proto::OutcomeLine) -> String {
 
 async fn doctor_cmd(a: DoctorArgs) -> Result<ExitCode> {
     let cfg = load_config()?;
-    let report = doctor::run(&cfg).await;
+    // Run from a terminal, a cua-driver of our own would check the terminal's grants: the
+    // running app's core reports Wingsuit.app's own.
+    let report = doctor::run_cli(&cfg, &paths::socket_path()).await;
     if a.json {
         println!("{}", serde_json::to_string_pretty(&report.to_json())?);
     } else {

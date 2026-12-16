@@ -48,8 +48,8 @@ use wingsuit_pilot::vision::Ocr;
 use wingsuit_proto::clock::now_ns;
 use wingsuit_proto::frame::AudioChunk;
 use wingsuit_proto::messages::{
-    AgentMsg, AgentUpdate, BarKind, BarState, CoreMsg, HotkeyAction, ShellMsg, TaskOverrides,
-    TaskState, TextBox, UiIntentKind,
+    AgentMsg, AgentUpdate, BarKind, BarState, CoreMsg, DoctorCheckMsg, HotkeyAction, ShellMsg,
+    TaskOverrides, TaskState, TextBox, UiIntentKind,
 };
 use wingsuit_proto::screen::Rect;
 use wingsuit_trace::{MemorySink, SqliteSink, Tracer, names};
@@ -900,8 +900,32 @@ struct Core {
 #[derive(Default)]
 struct DoctorRuns {
     running: bool,
-    /// Requested while a run was going: one more run, with the config as of that request.
+    /// Requested by the shell while a run was going: one more run, with the config as of that
+    /// request.
     again: Option<Config>,
+    /// Who gets the running run's report.
+    askers: Vec<DoctorAsker>,
+    /// Who gets the next run's report (the shell, when it asked during a run).
+    next: Vec<DoctorAsker>,
+}
+
+/// Who asked for a doctor report, and so gets it.
+#[derive(Debug, Clone, PartialEq)]
+enum DoctorAsker {
+    Shell,
+    /// An agent client (`wingsuit doctor` reading the app's own grants), by its `request`.
+    Agent {
+        client: u64,
+        request: String,
+    },
+}
+
+impl DoctorRuns {
+    fn add(list: &mut Vec<DoctorAsker>, asker: DoctorAsker) {
+        if !list.contains(&asker) {
+            list.push(asker);
+        }
+    }
 }
 
 /// Aborts a task when dropped (the loop's spawned work dies with the loop).
@@ -922,6 +946,8 @@ impl Drop for DoctorReset {
             let mut runs = self.0.lock().unwrap_or_else(|e| e.into_inner());
             runs.running = false;
             runs.again = None;
+            runs.askers.clear();
+            runs.next.clear();
         }
     }
 }
@@ -1106,6 +1132,10 @@ impl Core {
                 self.link
                     .send_agent(client, AgentUpdate::Status { request, status });
             }
+            // Its answer goes to this client only.
+            AgentMsg::DoctorRequest { request } => {
+                self.doctor(DoctorAsker::Agent { client, request })
+            }
         }
     }
 
@@ -1265,7 +1295,7 @@ impl Core {
                 return;
             }
             ShellMsg::Hello { .. } => return,
-            ShellMsg::DoctorRequest {} => return self.doctor(),
+            ShellMsg::DoctorRequest(_) => return self.doctor(DoctorAsker::Shell),
             ShellMsg::MicClosed { .. } => return self.mic_closed(),
             ShellMsg::UiIntent { kind, .. } => {
                 return self.warm(match kind {
@@ -1314,16 +1344,26 @@ impl Core {
     }
 
     /// Answers `doctor.request` with a `doctor.report`, off this loop: the checks can take
-    /// seconds (cua-driver up to 25 s). Requests coalesce: while a run is going, any number of
-    /// requests make exactly one more run after it, so cua-driver is never started twice at once.
-    fn doctor(&mut self) {
+    /// seconds (cua-driver up to 25 s). Runs never overlap, so cua-driver is never started twice
+    /// at once. While a run is going, the shell's requests make exactly one more run after it
+    /// (its settings may have changed), and an agent's request is answered by the run already
+    /// going (its cua-driver check comes first, so `wingsuit doctor` does not wait for two runs).
+    /// Each report goes only to whoever asked for it.
+    fn doctor(&mut self, asker: DoctorAsker) {
         {
             let mut runs = self.doctor.lock().unwrap_or_else(|e| e.into_inner());
             if runs.running {
-                runs.again = Some(self.cfg.clone());
+                match asker {
+                    DoctorAsker::Shell => {
+                        runs.again = Some(self.cfg.clone());
+                        DoctorRuns::add(&mut runs.next, asker);
+                    }
+                    DoctorAsker::Agent { .. } => DoctorRuns::add(&mut runs.askers, asker),
+                }
                 return;
             }
             runs.running = true;
+            runs.askers = vec![asker];
         }
         let runs = self.doctor.clone();
         let link = self.link.clone();
@@ -1333,16 +1373,43 @@ impl Core {
             let _reset = DoctorReset(runs.clone());
             loop {
                 let report = doctor::run_with(&cfg, &creds).await;
-                link.send(CoreMsg::Doctor {
-                    checks: report.checks.iter().map(Into::into).collect(),
-                });
-                let mut state = runs.lock().unwrap_or_else(|e| e.into_inner());
-                match state.again.take() {
-                    Some(next) => cfg = next,
-                    None => {
-                        state.running = false;
-                        return;
+                let checks: Vec<DoctorCheckMsg> = report.checks.iter().map(Into::into).collect();
+                // Who gets this report, and whether another run follows, in one step: an agent
+                // asking from now on starts a run of its own.
+                let (askers, more) = {
+                    let mut state = runs.lock().unwrap_or_else(|e| e.into_inner());
+                    let askers = std::mem::take(&mut state.askers);
+                    let more = match state.again.take() {
+                        Some(next) => {
+                            cfg = next;
+                            state.askers = std::mem::take(&mut state.next);
+                            true
+                        }
+                        None => {
+                            state.running = false;
+                            false
+                        }
+                    };
+                    (askers, more)
+                };
+                for asker in askers {
+                    match asker {
+                        DoctorAsker::Shell => link.send(CoreMsg::Doctor {
+                            checks: checks.clone(),
+                        }),
+                        DoctorAsker::Agent { client, request } => {
+                            link.send_agent(
+                                client,
+                                AgentUpdate::Doctor {
+                                    request,
+                                    checks: checks.clone(),
+                                },
+                            );
+                        }
                     }
+                }
+                if !more {
+                    return;
                 }
             }
         });

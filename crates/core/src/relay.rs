@@ -28,8 +28,8 @@ use tokio_util::sync::CancellationToken;
 use wingsuit_proto::clock::now_ns;
 use wingsuit_proto::frame::{Frame, FrameDecoder};
 use wingsuit_proto::messages::{
-    AgentMsg, AgentSummary, AgentUpdate, ClientRole, CoreMsg, OutcomeLine, PROTOCOL_VERSION,
-    StatusReport, TaskLine, TaskOverrides, TaskState, decode_json, encode_msg,
+    AgentMsg, AgentSummary, AgentUpdate, ClientRole, CoreMsg, DoctorCheckMsg, OutcomeLine,
+    PROTOCOL_VERSION, StatusReport, TaskLine, TaskOverrides, TaskState, decode_json, encode_msg,
 };
 
 use crate::config::Config;
@@ -84,6 +84,7 @@ struct Latest {
 struct Pending {
     tasks: HashMap<String, watch::Sender<Option<Latest>>>,
     statuses: HashMap<u64, oneshot::Sender<StatusReport>>,
+    doctors: HashMap<String, oneshot::Sender<Vec<DoctorCheckMsg>>>,
     /// The last [`FINISHED_KEPT`] tasks that finished on this connection, oldest first.
     finished: VecDeque<TaskLine>,
 }
@@ -273,10 +274,10 @@ impl Relay {
         lock(&self.pending).finished.iter().cloned().collect()
     }
 
-    /// Nothing is waiting on this connection: no task out, no status asked.
+    /// Nothing is waiting on this connection: no task out, no status or doctor asked.
     pub fn is_idle(&self) -> bool {
         let pending = lock(&self.pending);
-        pending.tasks.is_empty() && pending.statuses.is_empty()
+        pending.tasks.is_empty() && pending.statuses.is_empty() && pending.doctors.is_empty()
     }
 
     /// What the core's pilot is doing now, as far as this client may see: whether it is busy,
@@ -298,6 +299,33 @@ impl Relay {
             Err(e) => Err(e),
         };
         lock(&self.pending).statuses.remove(&request);
+        answer
+    }
+}
+
+impl Relay {
+    /// The running core's doctor checks, waiting up to `limit` for them (its cua-driver check
+    /// alone may take 25 s). Its cua-driver was started by the core, so the permissions it
+    /// reports are the app's own, not this process's.
+    pub async fn doctor(&self, limit: Duration) -> Result<Vec<DoctorCheckMsg>, RelayError> {
+        let request = format!("d{}", self.next.fetch_add(1, Ordering::SeqCst) + 1);
+        let (tx, rx) = oneshot::channel();
+        lock(&self.pending).doctors.insert(request.clone(), tx);
+        let asked = self.send(AgentMsg::DoctorRequest {
+            request: request.clone(),
+        });
+        let answer = match asked {
+            Ok(()) => tokio::select! {
+                r = timeout(limit, rx) => match r {
+                    Ok(Ok(checks)) => Ok(checks),
+                    Ok(Err(_)) => Err(RelayError::Closed),
+                    Err(_) => Err(RelayError::Timeout),
+                },
+                () = self.closed.cancelled() => Err(RelayError::Closed),
+            },
+            Err(e) => Err(e),
+        };
+        lock(&self.pending).doctors.remove(&request);
         answer
     }
 }
@@ -383,6 +411,11 @@ async fn read_loop(
             Ok(AgentUpdate::Status { request, status }) => {
                 if let Some(tx) = lock(&pending).statuses.remove(&request) {
                     let _ = tx.send(status);
+                }
+            }
+            Ok(AgentUpdate::Doctor { request, checks }) => {
+                if let Some(tx) = lock(&pending).doctors.remove(&request) {
+                    let _ = tx.send(checks);
                 }
             }
             Ok(AgentUpdate::Ready { .. } | AgentUpdate::Refused { .. }) => {}
