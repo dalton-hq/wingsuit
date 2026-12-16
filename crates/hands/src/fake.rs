@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use wingsuit_proto::clock::now_ns;
-use wingsuit_proto::screen::{Rect, WindowInfo, WindowRef, WindowSnapshot};
+use wingsuit_proto::screen::{MenuCommand, Rect, WindowInfo, WindowRef, WindowSnapshot};
 
 use crate::driver::{ActionOutcome, Driver, Effect, ElementRef};
 use crate::error::DriverError;
@@ -66,6 +66,14 @@ pub enum DriverCall {
         session: String,
         allowed: bool,
     },
+    MenuCommands {
+        win: WindowRef,
+    },
+    PressMenu {
+        session: String,
+        win: WindowRef,
+        path: Vec<String>,
+    },
 }
 
 impl DriverCall {
@@ -85,13 +93,15 @@ impl DriverCall {
             Self::CapturePng { .. } => "capture_png",
             Self::EndSession { .. } => "end_session",
             Self::SetForegroundAllowed { .. } => "set_foreground_allowed",
+            Self::MenuCommands { .. } => "menu_commands",
+            Self::PressMenu { .. } => "press_menu",
         }
     }
 
     /// The session the call ran in, if it has one.
     pub fn session(&self) -> Option<&str> {
         match self {
-            Self::ListWindows | Self::ListApps => None,
+            Self::ListWindows | Self::ListApps | Self::MenuCommands { .. } => None,
             Self::Snapshot { session, .. }
             | Self::Click { session, .. }
             | Self::ClickPoint { session, .. }
@@ -102,12 +112,15 @@ impl DriverCall {
             | Self::OpenApp { session, .. }
             | Self::CapturePng { session, .. }
             | Self::EndSession { session }
-            | Self::SetForegroundAllowed { session, .. } => Some(session),
+            | Self::SetForegroundAllowed { session, .. }
+            | Self::PressMenu { session, .. } => Some(session),
         }
     }
 }
 
 type ClickEffect = Arc<dyn Fn(&mut WindowSnapshot) + Send + Sync>;
+/// What pressing a menu item does: to the app's menus, and to the window it was pressed for.
+type MenuEffect = Arc<dyn Fn(&mut Vec<MenuCommand>, Option<&mut WindowSnapshot>) + Send + Sync>;
 
 /// How `open_app` brings up an app that has no window yet.
 #[derive(Debug, Clone, Default)]
@@ -150,6 +163,11 @@ struct State {
     /// Methods the app takes only in the foreground: in the background they fail with
     /// `BackgroundUnsupported`.
     needs_foreground: HashSet<&'static str>,
+    /// Each app's menu-bar commands, by pid.
+    menus: HashMap<i32, Vec<MenuCommand>>,
+    /// Menu-bar title frames, by pid and title.
+    menu_titles: HashMap<(i32, String), Rect>,
+    on_menu_press: HashMap<Vec<String>, MenuEffect>,
 }
 
 impl State {
@@ -252,6 +270,36 @@ impl FakeDriver {
                 snap.info.on_screen = on_screen;
             }
         }
+    }
+
+    /// The menu-bar commands of app `pid` (`menu_commands`, `press_menu`).
+    pub fn set_menus(&self, pid: i32, menus: Vec<MenuCommand>) {
+        self.lock().menus.insert(pid, menus);
+    }
+
+    /// Where app `pid`'s menu bar shows the menu `title` (`menu_title_frame`).
+    pub fn set_menu_title_frame(&self, pid: i32, title: &str, frame: Rect) {
+        self.lock()
+            .menu_titles
+            .insert((pid, title.to_string()), frame);
+    }
+
+    /// Run `effect` whenever the menu item at `path` is pressed: on the app's menus, and on the
+    /// window it was pressed for (when the fake has it). It runs on copies, outside the lock.
+    pub fn on_menu_press(
+        &self,
+        path: &[&str],
+        effect: impl Fn(&mut Vec<MenuCommand>, Option<&mut WindowSnapshot>) + Send + Sync + 'static,
+    ) {
+        self.lock().on_menu_press.insert(
+            path.iter().map(|s| s.to_string()).collect(),
+            Arc::new(effect),
+        );
+    }
+
+    /// App `pid`'s menu-bar commands now, without recording a call.
+    pub fn menus_of(&self, pid: i32) -> Vec<MenuCommand> {
+        self.lock().menus.get(&pid).cloned().unwrap_or_default()
     }
 
     pub fn set_apps(&self, apps: Vec<String>) {
@@ -631,6 +679,60 @@ impl Driver for FakeDriver {
         })
         .await
         .map(|_| ())
+    }
+
+    async fn menu_commands(&self, win: WindowRef) -> Result<Vec<MenuCommand>, DriverError> {
+        self.enter(DriverCall::MenuCommands { win }).await?;
+        Ok(self.menus_of(win.pid))
+    }
+
+    async fn press_menu(
+        &self,
+        session: &str,
+        win: WindowRef,
+        path: &[String],
+    ) -> Result<ActionOutcome, DriverError> {
+        if !self
+            .enter(DriverCall::PressMenu {
+                session: session.into(),
+                win,
+                path: path.to_vec(),
+            })
+            .await?
+        {
+            return Ok(refused());
+        }
+        let (mut menus, mut snap, effect) = {
+            let s = self.lock();
+            let menus = s.menus.get(&win.pid).cloned().unwrap_or_default();
+            if !menus.iter().any(|m| m.enabled && m.path == path) {
+                return Err(DriverError::NotFound(format!(
+                    "menu item {}",
+                    path.join(" › ")
+                )));
+            }
+            (
+                menus,
+                s.windows.get(&win).cloned(),
+                s.on_menu_press.get(path).cloned(),
+            )
+        };
+        if let Some(effect) = effect {
+            effect(&mut menus, snap.as_mut());
+            let mut s = self.lock();
+            s.menus.insert(win.pid, menus);
+            if let (Some(snap), Some(slot)) = (snap, s.windows.get_mut(&win)) {
+                *slot = snap;
+            }
+        }
+        Ok(outcome(Effect::Unverifiable, "pressed menu item"))
+    }
+
+    async fn menu_title_frame(&self, win: WindowRef, title: &str) -> Option<Rect> {
+        self.lock()
+            .menu_titles
+            .get(&(win.pid, title.to_string()))
+            .copied()
     }
 
     async fn set_foreground_allowed(

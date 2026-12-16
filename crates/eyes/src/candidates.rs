@@ -4,9 +4,10 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use strsim::jaro_winkler;
-use wingsuit_proto::screen::{ActionKind, Element, Rect, WindowRef, WindowSnapshot};
+use wingsuit_proto::screen::{ActionKind, Element, MenuCommand, Rect, WindowRef, WindowSnapshot};
 use wingsuit_proto::secret::names_secret;
 
+use crate::menu;
 use crate::roles::{ACTIONABLE_ROLES, short_role};
 use crate::text::words;
 
@@ -90,7 +91,7 @@ fn token_match(t: &str, said: &[String]) -> f32 {
         .fold(0.0, f32::max)
 }
 
-fn text_score_tokens(tokens: &[String], said: &[String]) -> f32 {
+pub(crate) fn text_score_tokens(tokens: &[String], said: &[String]) -> f32 {
     let m: Vec<f32> = tokens.iter().map(|t| token_match(t, said)).collect();
     let best = m.iter().copied().fold(0.0, f32::max);
     let hits = m.iter().filter(|x| **x > 0.0).count();
@@ -164,6 +165,8 @@ pub fn build_hiding(
         .elements
         .iter()
         .filter(|e| eligible(e, hint) && e.frame.intersects(&snap.info.frame))
+        // The window's own buttons only when the words name them: never a guess.
+        .filter(|e| !menu::window_button(e) || menu::names_window_button(transcript, &e.label))
         .map(|e| (e, score(e, &said, hint), text_score(e, &said)))
         .collect();
     let any_text = scored.iter().any(|(_, _, t)| *t > 0.0);
@@ -193,6 +196,74 @@ pub fn build_hiding(
         win: snap.info.win,
         items,
     }
+}
+
+/// [`build_hiding`], with the app's menu-bar commands the words touch (at most `max_menus`,
+/// enabled only) merged in by score and numbered with the elements. Returns the list and, for
+/// each menu command in it, its number.
+pub fn build_with_menus(
+    snap: &WindowSnapshot,
+    transcript: &str,
+    hint: Option<ActionKind>,
+    max: usize,
+    typed: &[String],
+    menus: &[MenuCommand],
+    max_menus: usize,
+) -> (CandidateList, Vec<(u32, MenuCommand)>) {
+    let list = build_hiding(snap, transcript, hint, max, typed);
+    let ranked = menu::rank_hinted(menus, transcript, hint, max_menus);
+    if ranked.is_empty() {
+        return (list, Vec::new());
+    }
+    enum Item<'a> {
+        El(&'a Element),
+        Menu(&'a MenuCommand),
+    }
+    let mut merged: Vec<(Item, f32)> = list
+        .items
+        .iter()
+        .filter_map(|c| {
+            let e = snap.elements.iter().find(|e| e.idx == c.element_idx)?;
+            Some((Item::El(e), c.score))
+        })
+        .collect();
+    // Stable: on a tie the element stays ahead; menus join in their own rank order.
+    for (m, s) in ranked {
+        let at = merged
+            .iter()
+            .position(|(_, t)| s > *t)
+            .unwrap_or(merged.len());
+        merged.insert(at, (Item::Menu(m), s));
+    }
+    let mut items = Vec::new();
+    let mut menus_out = Vec::new();
+    for (i, (item, s)) in merged.into_iter().enumerate() {
+        let n = i as u32 + 1;
+        match item {
+            Item::El(e) => items.push(Candidate {
+                n,
+                element_idx: e.idx,
+                score: s,
+                line: line_hiding(n, e, typed),
+            }),
+            Item::Menu(m) => {
+                items.push(Candidate {
+                    n,
+                    element_idx: menu::MENU_IDX_BASE + menus_out.len() as u32,
+                    score: s,
+                    line: menu::line(n, m),
+                });
+                menus_out.push((n, m.clone()));
+            }
+        }
+    }
+    (
+        CandidateList {
+            win: snap.info.win,
+            items,
+        },
+        menus_out,
+    )
 }
 
 /// Collapse whitespace runs, then cut to `max` chars, ending in `…` when cut.

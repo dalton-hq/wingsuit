@@ -1322,6 +1322,7 @@ fn actions(calls: &[DriverCall]) -> usize {
                     | DriverCall::ListApps
                     | DriverCall::Snapshot { .. }
                     | DriverCall::CapturePng { .. }
+                    | DriverCall::MenuCommands { .. }
                     | DriverCall::EndSession { .. }
             )
         })

@@ -23,12 +23,13 @@ use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 use tokio::process::{Child, Command};
 use wingsuit_proto::clock::now_ns;
-use wingsuit_proto::screen::{Element, Rect, WindowInfo, WindowRef, WindowSnapshot};
+use wingsuit_proto::screen::{Element, MenuCommand, Rect, WindowInfo, WindowRef, WindowSnapshot};
 use wingsuit_proto::secret::names_secret;
 
 use crate::driver::{ActionOutcome, Driver, Effect, ElementRef};
 use crate::error::DriverError;
 use crate::mcp::McpClient;
+use crate::menu::{MenuCache, MenuRead};
 
 /// The cua-driver version Wingsuit is built and tested against.
 pub const PINNED_VERSION: &str = "0.76.3";
@@ -64,6 +65,12 @@ const SOCKET_WAIT: Duration = Duration::from_secs(10);
 const OPEN_POLLS: u32 = 6;
 const OPEN_POLL_EVERY: Duration = Duration::from_millis(250);
 const APPS_REFRESH_MIN: Duration = Duration::from_secs(2);
+/// Each AX message of a menu read or press waits at most this long (pinned).
+pub const MENU_AX_TIMEOUT: Duration = Duration::from_millis(250);
+/// A whole menu read stops after this long and keeps what it has (pinned).
+pub const MENU_BUDGET: Duration = Duration::from_millis(600);
+/// How long an app's menu read is reused (pinned). Any action on the app drops it.
+pub const MENU_TTL: Duration = Duration::from_secs(3);
 
 pub type ConnectFuture = Pin<Box<dyn Future<Output = Result<McpClient, DriverError>> + Send>>;
 type Connector = Arc<dyn Fn() -> ConnectFuture + Send + Sync>;
@@ -344,12 +351,28 @@ fn element_value(v: Option<&Value>) -> Option<String> {
     }
 }
 
+/// The names given to a window's own buttons, which carry only a subrole (pinned).
+pub const WINDOW_BUTTONS: [(&str, &str); 4] = [
+    ("AXCloseButton", "close window"),
+    ("AXMinimizeButton", "minimize window"),
+    ("AXFullScreenButton", "full screen"),
+    ("AXZoomButton", "zoom window"),
+];
+
 fn element_label(e: &Value) -> String {
-    ["label", "title", "description"]
+    let own = ["label", "title", "description"]
         .iter()
         .filter_map(|k| e.get(*k).and_then(Value::as_str))
-        .find(|s| !s.is_empty())
-        .unwrap_or("")
+        .find(|s| !s.is_empty());
+    if let Some(own) = own {
+        return own.to_string();
+    }
+    // A traffic light: named for what it does, so no model sees a nameless button.
+    let subrole = e.get("subrole").and_then(Value::as_str).unwrap_or("");
+    WINDOW_BUTTONS
+        .iter()
+        .find(|(s, _)| *s == subrole)
+        .map_or("", |(_, name)| name)
         .to_string()
 }
 
@@ -615,6 +638,8 @@ pub struct CuaMcpDriver {
     captures: Mutex<HashMap<(String, WindowRef), Capture>>,
     /// Sessions the user lent the screen to (`set_foreground_allowed`).
     foreground: Mutex<HashSet<String>>,
+    /// Each app's last menu read (`menu_commands`).
+    menus: Mutex<MenuCache>,
 }
 
 impl CuaMcpDriver {
@@ -699,6 +724,7 @@ impl CuaMcpDriver {
             apps: Mutex::new(Apps::default()),
             captures: Mutex::new(HashMap::new()),
             foreground: Mutex::new(HashSet::new()),
+            menus: Mutex::new(MenuCache::new(MENU_TTL)),
         }
     }
 
@@ -853,8 +879,41 @@ impl CuaMcpDriver {
         }
         args.insert("post_action_wait".into(), json!("none"));
         args.insert("session".into(), json!(session));
+        // Whatever this does may change what the app's menus say.
+        self.forget_menus(win.pid);
         let structured = self.call(Some(session), tool, Value::Object(args)).await?;
         Ok(parse_action(&structured))
+    }
+
+    fn forget_menus(&self, pid: i32) {
+        self.menus
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .forget(pid);
+    }
+
+    /// App `pid`'s menu bar: the cached read, or a fresh one (on a blocking thread). Only a
+    /// complete read is cached.
+    async fn menu_read(&self, pid: i32) -> Result<MenuRead, DriverError> {
+        if let Some(read) = self
+            .menus
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(pid, Instant::now())
+        {
+            return Ok(read);
+        }
+        let read = read_menus_blocking(pid).await?;
+        // A read cut short by the budget (the app was busy) is used once, not kept: the next
+        // step reads again.
+        if read.complete {
+            self.menus.lock().unwrap_or_else(|e| e.into_inner()).put(
+                pid,
+                read.clone(),
+                Instant::now(),
+            );
+        }
+        Ok(read)
     }
 
     /// `list_apps` on the control connection; refreshes the pid cache.
@@ -1252,6 +1311,31 @@ impl Driver for CuaMcpDriver {
 
     /// Local: the session's later actions carry `delivery_mode:"foreground"` while allowed.
     /// Nothing is sent to cua-driver, and `foreground_fallback` is never used.
+    async fn menu_commands(&self, win: WindowRef) -> Result<Vec<MenuCommand>, DriverError> {
+        Ok(self.menu_read(win.pid).await?.commands)
+    }
+
+    async fn press_menu(
+        &self,
+        session: &str,
+        win: WindowRef,
+        path: &[String],
+    ) -> Result<ActionOutcome, DriverError> {
+        let _ = session;
+        self.forget_menus(win.pid);
+        let out = press_menu_blocking(win.pid, path.to_vec()).await;
+        self.forget_menus(win.pid);
+        out
+    }
+
+    async fn menu_title_frame(&self, win: WindowRef, title: &str) -> Option<Rect> {
+        let read = self.menu_read(win.pid).await.ok()?;
+        read.titles
+            .into_iter()
+            .find(|(t, _)| t == title)
+            .map(|(_, frame)| frame)
+    }
+
     async fn set_foreground_allowed(
         &self,
         session: &str,
@@ -1275,4 +1359,28 @@ impl Drop for CuaMcpDriver {
             let _ = std::fs::remove_file(&d.socket);
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+async fn read_menus_blocking(pid: i32) -> Result<MenuRead, DriverError> {
+    tokio::task::spawn_blocking(move || crate::ax::read_menus(pid, MENU_AX_TIMEOUT, MENU_BUDGET))
+        .await
+        .map_err(|e| DriverError::Io(e.to_string()))?
+}
+
+#[cfg(target_os = "macos")]
+async fn press_menu_blocking(pid: i32, path: Vec<String>) -> Result<ActionOutcome, DriverError> {
+    tokio::task::spawn_blocking(move || crate::ax::press_menu(pid, &path, MENU_AX_TIMEOUT))
+        .await
+        .map_err(|e| DriverError::Io(e.to_string()))?
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn read_menus_blocking(_pid: i32) -> Result<MenuRead, DriverError> {
+    Ok(MenuRead::default())
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn press_menu_blocking(_pid: i32, _path: Vec<String>) -> Result<ActionOutcome, DriverError> {
+    Err(DriverError::BackgroundUnsupported("menus".into()))
 }

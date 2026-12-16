@@ -66,6 +66,7 @@ use serde_json::json;
 use tokio::time::{Instant, sleep};
 use wingsuit_decide::{DecideError, DecideInput};
 use wingsuit_eyes::candidates::{self, Candidate, CandidateList};
+use wingsuit_eyes::menu::{self as menus, MAX_MENU_CANDIDATES, MENU_ROLE};
 use wingsuit_eyes::ocr::{self, elements_from_ocr};
 use wingsuit_eyes::roles::short_role;
 use wingsuit_eyes::sparse;
@@ -74,7 +75,9 @@ use wingsuit_hands::{DriverError, Effect, ElementRef};
 use wingsuit_llm::router::LlmRole;
 use wingsuit_proto::clock::now_ns;
 use wingsuit_proto::messages::{AgentDot, AgentState, Badge, BarButton, BarState, CoreMsg, Mark};
-use wingsuit_proto::screen::{ActionKind, Element, Rect, WindowInfo, WindowRef, WindowSnapshot};
+use wingsuit_proto::screen::{
+    ActionKind, Element, MenuCommand, Rect, WindowInfo, WindowRef, WindowSnapshot,
+};
 use wingsuit_proto::secret;
 use wingsuit_trace::names;
 
@@ -85,6 +88,7 @@ use crate::confirm::{ConfirmOutcome, countdown};
 use crate::copy;
 use crate::fallback::{self, DeepAnswer, LLM_PICK_CONF, LLM_PICK_MIN};
 use crate::loopdet::LoopVerdict;
+use crate::menu::{MENU_RULE, menu_by_rule, menu_risky};
 use crate::plan;
 use crate::risk::{self, RiskCategory};
 use crate::rollback::{UndoEntry, UndoKind};
@@ -230,6 +234,24 @@ pub(crate) const MODELS_UP: &str = "Run wingsuit models up.";
 /// How many decide timeouts a step waits for a slow picker before it gives up. The HTTP
 /// client's own timeout is longer (see `wingsuit_core::runtime::http_decider_for`).
 pub const DECIDE_PATIENCE: u32 = 5;
+/// The window's own close button, as the driver names it.
+const CLOSE_WINDOW: &str = "close window";
+/// Roles that never take typed text: a Type aimed at one is a click (pinned).
+const PRESS_ONLY_ROLES: [&str; 11] = [
+    "AXButton",
+    "AXMenuItem",
+    "AXMenuButton",
+    "AXPopUpButton",
+    "AXLink",
+    "AXCheckBox",
+    "AXRadioButton",
+    "AXTab",
+    "AXDisclosureTriangle",
+    "AXSlider",
+    MENU_ROLE,
+];
+/// Traced when a step reads the app's menu bar: `{"count": n}` or `{"error": …}`.
+const MENUS_READ: &str = "driver.menus";
 /// The role given to app candidates.
 const APP_ROLE: &str = "app";
 /// The `decide.rule` name of an app picked by its name.
@@ -559,6 +581,13 @@ async fn attempt(
     };
     landed.fingerprint = seen.snapshot().map(fingerprint);
     let fresh = skill.is_none() && forced.is_none();
+    // A menu command the words name by its title is pressed with no model call, and no look
+    // at the pixels first: CEF apps show accessibility nothing but their menu bar.
+    let menu_pick = if fresh && !compose && intent.dictation.is_none() {
+        menu_rule(ctx, intent, &mut seen)
+    } else {
+        None
+    };
     // A thin accessibility tree: look at the pixels. Nearly empty, the pixels stand in for it;
     // sparse (few elements, or an app known to describe itself poorly), the OCR's text joins it
     // (ruling 2).
@@ -570,6 +599,8 @@ async fn attempt(
         )),
         _ => None,
     };
+    // A menu command named by the rule needs no look at the pixels.
+    let thin = thin.filter(|_| menu_pick.is_none());
     let mut sparse_win = false;
     if let Some((count, is_sparse, snap)) = thin {
         let looked = if count < VISION_BELOW {
@@ -615,7 +646,7 @@ async fn attempt(
             // An app the words clearly name is opened with no model call (ruling 1).
             let ruled = match &seen {
                 Seen::Apps(apps) => app_rule(ctx, intent, apps),
-                _ => None,
+                _ => menu_pick,
             };
             let decided = match ruled {
                 Some(pick) => Ok((pick, 0)),
@@ -640,9 +671,12 @@ async fn attempt(
                 // Composed text goes into a field.
                 Seen::Window { .. } if compose => ActionKind::Type,
                 // "Open" aimed at something in the window ("open the attachment") clicks it;
-                // only the app path launches apps.
+                // only the app path launches apps. A menu command is only ever pressed, and
+                // typing needs words to type: without any, it is a click.
                 Seen::Window { .. } => match screen_action(pick.action) {
+                    _ if pick.element_n.is_some_and(|n| seen.is_menu(n)) => ActionKind::Click,
                     ActionKind::Open => ActionKind::Click,
+                    ActionKind::Type if intent.dictation.is_none() => ActionKind::Click,
                     a => a,
                 },
                 // Text the OCR read is only ever clicked.
@@ -826,6 +860,13 @@ async fn attempt(
         let Some(target) = target else {
             return StepOutcome::Failed("the answer matches no candidate".into());
         };
+        // Typing is kept only with words to type and a target that takes them; otherwise it
+        // is a click (a menu command is pressed).
+        let action = if action == ActionKind::Type && !compose && !takes_typing(&target) {
+            ActionKind::Click
+        } else {
+            action
+        };
         if target.secure && action == ActionKind::Type && intent.dictation.is_some() {
             landed.secret = true;
             ctx.typed_secret(intent.dictation.as_deref().unwrap_or_default());
@@ -845,10 +886,9 @@ async fn attempt(
         let keys = (action == ActionKind::Shortcut)
             .then_some(intent.keys.as_deref())
             .flatten();
-        let class = commit::classify(
+        let class = classify(
             action,
-            &target.role,
-            &target.label,
+            &target,
             keys,
             risk_score,
             intent.dictation.is_some() || compose,
@@ -948,10 +988,22 @@ async fn attempt(
             },
             _ => None,
         };
+        // A menu command's app windows before the press, for the check after it (File › New
+        // opens another window). A read, so before the commit point.
+        let mut windows_before = match &target.menu {
+            Some(_) => tokio::select! {
+                biased;
+                () = ctx.cancel.cancelled() => return cancelled(ctx, &[]),
+                ids = app_windows(ctx, win.win.pid) => ids,
+            },
+            None => None,
+        };
         // Pixels before a click, for the check after it, only of a window this agent may
         // capture. Also a read, so also before the commit point.
         let before_png = match (action, seen.snapshot()) {
-            (ActionKind::Click | ActionKind::Select, Some(_)) if verify::may_capture(ctx, win) => {
+            (ActionKind::Click | ActionKind::Select, Some(_))
+                if target.menu.is_none() && verify::may_capture(ctx, win) =>
+            {
                 tokio::select! {
                     biased;
                     () = ctx.cancel.cancelled() => return cancelled(ctx, &[]),
@@ -1109,7 +1161,11 @@ async fn attempt(
                         _ => None,
                     };
                     let list = build_list(ctx, &snap, intent);
-                    seen = Seen::Window { snap, list };
+                    seen = Seen::Window {
+                        snap,
+                        list,
+                        menus: Menus::default(),
+                    };
                     match refound {
                         Some(fresh) => current = fresh,
                         None => break Err(DriverError::StaleElement(current.label.clone())),
@@ -1155,6 +1211,10 @@ async fn attempt(
                         target: &current,
                         effect,
                         before_png,
+                        menu: current.menu.is_some().then(|| MenuBefore {
+                            menus: seen.menus(),
+                            windows: windows_before.take(),
+                        }),
                     },
                 )
                 .await;
@@ -1241,6 +1301,11 @@ async fn attempt(
                 // The pilot asks to borrow the screen, once the agent is not paused.
                 return StepOutcome::NeedsForeground(copy::borrow(&win.app_name));
             }
+            // A menu command gone or greyed out by the time it was pressed.
+            Err(DriverError::NotFound(_)) if current.menu.is_some() => {
+                clear(ctx, &[cursor]);
+                return StepOutcome::Failed(copy::menu_gone(&current.label));
+            }
             // An app that never started: plain words.
             Err(DriverError::NotFound(_)) if action == ActionKind::Open => {
                 clear(ctx, &[cursor]);
@@ -1261,6 +1326,8 @@ enum Seen {
     Window {
         snap: WindowSnapshot,
         list: CandidateList,
+        /// The app's menu-bar commands, and those in `list`.
+        menus: Menus,
     },
     Apps(Vec<(u32, String)>),
     /// Text the OCR read in a window whose accessibility tree is thin: `ocr` holds the boxes as
@@ -1282,6 +1349,16 @@ enum Seen {
     },
 }
 
+/// An app's menu-bar commands as a step sees them.
+#[derive(Default, Clone)]
+struct Menus {
+    /// Every command read (the `menu_name` rule looks at all of them).
+    all: Vec<MenuCommand>,
+    /// The ones in the candidate list: number, command, and the frame of its menu's title in
+    /// the menu bar (where the ghost cursor points), when known.
+    listed: Vec<(u32, MenuCommand, Option<Rect>)>,
+}
+
 /// The thing an action is aimed at.
 struct Target {
     n: u32,
@@ -1300,6 +1377,9 @@ struct Target {
     /// A point only pixels located, with no text under it: nothing says what it is, so it is
     /// Risky and always counts down.
     unread: bool,
+    /// A menu-bar command: its path, pressed with `press_menu`. Its label is the path as
+    /// shown ("Playback › Play").
+    menu: Option<Vec<String>>,
 }
 
 impl Target {
@@ -1314,6 +1394,7 @@ impl Target {
             point: None,
             secure: verify::is_secure(el),
             unread: false,
+            menu: None,
         }
     }
 
@@ -1329,6 +1410,7 @@ impl Target {
             point: Some(frame.center()),
             secure: false,
             unread: false,
+            menu: None,
         }
     }
 
@@ -1414,9 +1496,37 @@ impl Seen {
         }
     }
 
+    /// The app's menu-bar commands, as read for this step.
+    fn menus(&self) -> &[MenuCommand] {
+        match self {
+            Seen::Window { menus, .. } => &menus.all,
+            _ => &[],
+        }
+    }
+
+    /// Whether candidate `n` is a menu command.
+    fn is_menu(&self, n: u32) -> bool {
+        matches!(self, Seen::Window { menus, .. } if menus.listed.iter().any(|(m, ..)| *m == n))
+    }
+
     fn target(&self, n: u32) -> Option<Target> {
         match self {
-            Seen::Window { snap, list } => {
+            Seen::Window { menus, .. } if self.is_menu(n) => {
+                let (_, cmd, frame) = menus.listed.iter().find(|(m, ..)| *m == n)?;
+                Some(Target {
+                    n,
+                    label: menus::path_text(&cmd.path),
+                    role: MENU_ROLE.into(),
+                    frame: *frame,
+                    element: None,
+                    path: None,
+                    point: None,
+                    secure: false,
+                    unread: false,
+                    menu: Some(cmd.path.clone()),
+                })
+            }
+            Seen::Window { snap, list, .. } => {
                 let c = list.by_n(n)?;
                 let el = snap.elements.iter().find(|e| e.idx == c.element_idx)?;
                 Some(Target::element(n, snap.info.win, el))
@@ -1444,6 +1554,7 @@ impl Seen {
                 point: None,
                 secure: false,
                 unread: false,
+                menu: None,
             }),
         }
     }
@@ -1742,8 +1853,102 @@ async fn observe(
         return Ok(Seen::Apps(ranked));
     }
     let snap = snapshot(ctx, win.win, intent).await?;
-    let list = build_list(ctx, &snap, intent);
-    Ok(Seen::Window { snap, list })
+    // A fresh step also sees the app's menu bar; a replay or a forced pick only the window.
+    if !apps {
+        let list = build_list(ctx, &snap, intent);
+        return Ok(Seen::Window {
+            snap,
+            list,
+            menus: Menus::default(),
+        });
+    }
+    let all = read_menus(ctx, win.win, intent).await;
+    let span = ctx.tracer.start(names::CANDIDATES);
+    let (list, listed) = candidates::build_with_menus(
+        &snap,
+        intent.for_models(),
+        intent.hint,
+        ctx.cfg.max_pick,
+        &ctx.typed_secrets(),
+        &all,
+        MAX_MENU_CANDIDATES,
+    );
+    span.utterance(intent.utterance)
+        .agent(&ctx.name)
+        .attr("count", json!(list.items.len()))
+        .attr("menus", json!(listed.len()))
+        .end();
+    let mut menus = Menus {
+        all,
+        listed: Vec::new(),
+    };
+    for (n, cmd) in listed {
+        let frame = title_frame(ctx, win.win, &cmd).await;
+        menus.listed.push((n, cmd, frame));
+    }
+    Ok(Seen::Window { snap, list, menus })
+}
+
+/// The app's menu-bar commands, or none when they cannot be read (the step goes on with the
+/// window alone). Traced as `driver.menus` with the count or the error.
+async fn read_menus(ctx: &AgentCtx, win: WindowRef, intent: &Intent) -> Vec<MenuCommand> {
+    let span = ctx
+        .tracer
+        .start(MENUS_READ)
+        .utterance(intent.utterance)
+        .agent(&ctx.name);
+    match ctx.driver.menu_commands(win).await {
+        Ok(all) => {
+            span.attr("count", json!(all.len())).end();
+            all
+        }
+        Err(e) => {
+            span.attr("error", json!(e.to_string())).end();
+            Vec::new()
+        }
+    }
+}
+
+/// Where the menu bar shows `cmd`'s menu, for the ghost cursor.
+async fn title_frame(ctx: &AgentCtx, win: WindowRef, cmd: &MenuCommand) -> Option<Rect> {
+    let top = cmd.path.first()?;
+    ctx.driver.menu_title_frame(win, top).await
+}
+
+/// The pick for the one enabled menu command the step's words name by its title (the
+/// `menu_name` rule), traced as `decide.rule` with its path. The command joins the candidates
+/// if it is not among them yet.
+fn menu_rule(ctx: &AgentCtx, intent: &Intent, seen: &mut Seen) -> Option<wingsuit_decide::Pick> {
+    let Seen::Window { list, menus, .. } = seen else {
+        return None;
+    };
+    let cmd = menu_by_rule(&menus.all, &intent.text)?.clone();
+    let n = match menus.listed.iter().find(|(_, c, _)| *c == cmd) {
+        Some((n, ..)) => *n,
+        None => {
+            let n = list.items.iter().map(|c| c.n).max().unwrap_or(0) + 1;
+            list.items.push(Candidate {
+                n,
+                element_idx: menus::MENU_IDX_BASE + menus.listed.len() as u32,
+                score: 0.0,
+                line: menus::line(n, &cmd),
+            });
+            menus.listed.push((n, cmd.clone(), None));
+            n
+        }
+    };
+    ctx.tracer.mark(
+        names::DECIDE_RULE,
+        Some(intent.utterance),
+        Some(&ctx.name),
+        json!({"rule": MENU_RULE, "path": cmd.path}),
+    );
+    Some(wingsuit_decide::Pick {
+        element_n: Some(n),
+        element_conf: 1.0,
+        action: wingsuit_decide::ActionKind::Click,
+        action_conf: 1.0,
+    })
 }
 
 async fn snapshot(
@@ -1780,7 +1985,7 @@ fn replay_class(class: ActionClass, skill: &SkillStep) -> ActionClass {
 /// role, label and path, and the words the step needs (dictation for typing, keys for a
 /// shortcut). `None` is a mismatch.
 fn replay_target(seen: &Seen, intent: &Intent, skill: &SkillStep) -> Option<Target> {
-    let Seen::Window { snap, list } = seen else {
+    let Seen::Window { snap, list, .. } = seen else {
         return None;
     };
     let fits = match skill.action {
@@ -2268,7 +2473,15 @@ async fn act(
         span = span.attr("already_running", json!(true));
     }
     let mut opened = None;
+    if let Some(path) = &target.menu {
+        span = span.attr("menu", json!(path));
+    }
     let res = match (action, &target.element) {
+        // A menu command is pressed, whatever the action said.
+        (ActionKind::Click | ActionKind::Select | ActionKind::Type, _) if target.menu.is_some() => {
+            let path = target.menu.as_deref().unwrap_or_default();
+            d.press_menu(s, win.win, path).await.map(Some)
+        }
         (ActionKind::Open, _) if running => Ok(None),
         (ActionKind::Open, _) => d.open_app(s, &target.label).await.map(|w| {
             opened = Some(w);
@@ -2338,6 +2551,46 @@ struct Acted<'a> {
     effect: Effect,
     /// The window's pixels before the action, when this agent may take them.
     before_png: Option<Vec<u8>>,
+    /// For a menu command: the app's menus and windows before the press.
+    menu: Option<MenuBefore<'a>>,
+}
+
+/// The app as it was before a menu command was pressed.
+struct MenuBefore<'a> {
+    menus: &'a [MenuCommand],
+    /// The app's window ids, when they could be read.
+    windows: Option<Vec<u32>>,
+}
+
+/// The ids of app `pid`'s on-screen windows, sorted; `None` when they cannot be read.
+async fn app_windows(ctx: &AgentCtx, pid: i32) -> Option<Vec<u32>> {
+    let mut ids: Vec<u32> = ctx
+        .driver
+        .list_windows()
+        .await
+        .ok()?
+        .into_iter()
+        .filter(|w| w.win.pid == pid && w.on_screen)
+        .map(|w| w.win.window_id)
+        .collect();
+    ids.sort_unstable();
+    Some(ids)
+}
+
+/// Whether a menu press visibly did something beyond its window: the app's menus read
+/// differently (Play became Pause), or its windows came or went (File › New).
+async fn menu_moved(ctx: &AgentCtx, win: &WindowInfo, before: &MenuBefore<'_>) -> bool {
+    let menus = ctx.driver.menu_commands(win.win).await.ok();
+    let menus_moved = menus.is_some_and(|now| !before.menus.is_empty() && now != before.menus);
+    if menus_moved {
+        return true;
+    }
+    match &before.windows {
+        Some(was) => app_windows(ctx, win.win.pid)
+            .await
+            .is_some_and(|now| &now != was),
+        None => false,
+    }
 }
 
 /// Whether anything meaningful changed, whether the check passed (`None` when there is
@@ -2373,12 +2626,21 @@ async fn check_action(
                 }
                 let confirmed = acted.effect == Effect::Confirmed;
                 let passed = match (acted.action, intent.dictation.as_deref()) {
+                    _ if acted.menu.is_some() => None,
                     (ActionKind::Type, Some(text)) => typed_in(before, &after, acted.target, text)
                         .or_else(|| confirmed.then_some(true)),
                     _ => Some(v.ok || confirmed),
                 };
                 seen_after = Some(after);
-                (v.ok, passed)
+                match &acted.menu {
+                    // A menu command: its window or its app changed, or nothing shows it (done,
+                    // unverified: never pressed again).
+                    Some(m) => {
+                        let ok = v.ok || confirmed || menu_moved(ctx, win, m).await;
+                        (ok, ok.then_some(true))
+                    }
+                    None => (v.ok, passed),
+                }
             }
             Err(DriverError::NotFound(_)) => (true, Some(true)),
             Err(_) => (false, None),
@@ -2693,15 +2955,46 @@ fn risky_pick(
         .then_some(intent.keys.as_deref())
         .flatten();
     target.unread
-        || commit::classify(
+        || classify(
             action,
-            &target.role,
-            &target.label,
+            &target,
             keys,
             risk_score,
             intent.dictation.is_some() || compose,
             t,
         ) == ActionClass::Risky
+}
+
+/// The commit rules' class for an action on `target`. A menu command is judged by its title,
+/// and one that ends, closes or loses something (Quit, Close, Restart, Log Out, Don't Save…)
+/// is Risky, as is the window's own close button: closing is never guessed.
+fn classify(
+    action: ActionKind,
+    target: &Target,
+    keys: Option<&str>,
+    risk_score: u8,
+    dictation: bool,
+    t: &commit::Thresholds,
+) -> ActionClass {
+    let title = target
+        .menu
+        .as_ref()
+        .and_then(|p| p.last())
+        .map_or(target.label.as_str(), String::as_str);
+    let ends = (target.menu.is_some() || target.label == CLOSE_WINDOW) && menu_risky(title);
+    if ends {
+        return ActionClass::Risky;
+    }
+    commit::classify(action, &target.role, title, keys, risk_score, dictation, t)
+}
+
+/// Whether `target` takes typed text: anything but a control that is only ever pressed or
+/// picked (a button, a menu command, a link, a checkbox…). A web area or a group may be a
+/// rich-text box, so it counts.
+fn takes_typing(target: &Target) -> bool {
+    target.menu.is_none()
+        && target.element.is_some()
+        && !PRESS_ONLY_ROLES.contains(&target.role.as_str())
 }
 
 /// The Plan role's pick ([`fallback::llm_pick_with`]), traced as `decide.llm` with the model,
@@ -3148,7 +3441,7 @@ fn compose_context(win: &WindowInfo, snap: Option<&WindowSnapshot>, target: &Tar
 fn forced_target(seen: &Seen, intent: &Intent, f: &Forced) -> Option<Target> {
     match &f.aim {
         Aim::Element(sel) => {
-            let Seen::Window { snap, list } = seen else {
+            let Seen::Window { snap, list, .. } = seen else {
                 return None;
             };
             let el = sel.find_unique(snap)?;

@@ -251,6 +251,11 @@ pub fn keys_not_delivered(app: &str) -> String {
     format!("{app} didn't take a key, so I stopped the edit.")
 }
 
+/// A menu command that was gone or greyed out when it was pressed ("Playback › Play").
+pub fn menu_gone(path: &str) -> String {
+    format!("{path} isn't available right now.")
+}
+
 /// "open X" for an app that never started: "Spotify didn't open."
 pub fn didnt_open(app: &str) -> String {
     format!("{app} didn't open.")

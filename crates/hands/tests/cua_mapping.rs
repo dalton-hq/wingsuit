@@ -92,6 +92,23 @@ fn window_state_fixture_to_snapshot() {
     assert_eq!(snap.elements[7].path, "AXMenuBar/AXMenuBarItem");
 }
 
+/// The traffic lights carry no name of their own, only a subrole: they get one, so no model
+/// ever sees three nameless buttons (Spotify's "play" picked full screen at 0.27).
+#[test]
+fn window_buttons_are_named_from_their_subrole() {
+    let mut sc = structured("get_window_state_elements.json");
+    let snap = cua::parse_window_state(&sc).unwrap();
+    assert_eq!(snap.elements[2].label, "close window");
+    assert_eq!(snap.elements[3].label, "full screen");
+    assert_eq!(snap.elements[4].label, "minimize window");
+    sc["elements"][3]["subrole"] = json!("AXZoomButton");
+    // A label the app gave wins.
+    sc["elements"][4]["label"] = json!("Hide");
+    let snap = cua::parse_window_state(&sc).unwrap();
+    assert_eq!(snap.elements[3].label, "zoom window");
+    assert_eq!(snap.elements[4].label, "Hide");
+}
+
 /// A password field: macOS says `AXTextField` with subrole `AXSecureTextField`, and cua-driver
 /// declares `is_password`. The role stays as sent; the element is marked secure.
 #[test]
