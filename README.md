@@ -55,7 +55,7 @@ Check the install at any time:
 wingsuit doctor
 ```
 
-It checks cua-driver and its permissions, the model endpoints, the ONNX files and your Claude credentials, and prints a fix for each failure. (Until the binary is on your PATH it lives at `target/release/wingsuit`.)
+It checks cua-driver and its permissions, the model endpoints, the ONNX files and your Claude credentials, and prints a fix for each failure. The permissions are Wingsuit.app's own, read from the running app, so open the app first. (Until the binary is on your PATH it lives at `target/release/wingsuit`.)
 
 ## Permissions
 
