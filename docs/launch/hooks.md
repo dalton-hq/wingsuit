@@ -1,5 +1,7 @@
 # Hooks: the first 2 seconds of the launch video (L3)
 
+> **Note (2026-12-16):** the hook's content now follows `shoot-plan.md` (one typed request, two ghost cursors in Safari and Finder, your caret typing in Stickies). The reasoning below still holds.
+
 Date: 2026-12-16 · Owner: L3 · Status: researched, one hook picked. `storyboard.md` §3 shot 1 now uses it.
 
 The hook is bar 1 of the 128 BPM grid, **0.000–1.875 s**. X autoplays muted, so the hook has to work with no sound and at phone width.

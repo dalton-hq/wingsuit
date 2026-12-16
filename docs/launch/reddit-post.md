@@ -1,333 +1,230 @@
-# The Reddit posts (L5b)
+# The Reddit posts
 
-Date: 2026-12-16 · Owner: L5b · Status: drafts and rules research. Nothing is posted by an agent. The user posts from their own account after the gate (plan, "The gate before L6").
+Date: 2026-12-16 · Status: final drafts. The user posts from their own account. No agent posts, comments or sends modmail.
 
-**Placeholders**, filled in only by the user at the gate:
-- `<REPO_URL>`: the public GitHub URL;
-- `<github-user>`: the GitHub handle shown as the author;
-- `<VIDEO>`: the exported 30 s video file (`~/Movies/WingsuitLaunch/wingsuit-launch-30s.mp4`);
-- `<N>` values: numbers taken from the Task 42 milestone reports, never from this file.
+**Placeholders** the user fills in:
+- `<repo-url>`: the public GitHub URL;
+- `<github-user>`: the GitHub account that owns the repo;
+- `<video>`: `docs/launch/media/wingsuit-launch-16x9.mp4` (or the 1:1 version, which reads better in Reddit's mobile feed);
+- `<N…>`: numbers from the shoot log or a milestone report, with their label, never made up.
 
-## 0. Read this before using any draft
+## 0. Read this first
 
-1. **Write the final text yourself.**
-   - r/LocalLLaMA's rules say "Completely/primarily LLM generated copy, code is not allowed".
-   - r/rust says "Submissions appearing to contain AI-generated content may be removed at moderator discretion".
-   - These drafts were written by an agent. Use them as a fact sheet and an outline. The Wingsuit author rewrites every post and comment in their own words before posting. The same goes for replies in `traction.md`.
-2. **Disclose the AI-assisted build. It is true and it is in the history:**
-   - most commits end with a `Co-Authored-By: Claude …` line;
-   - the repo's `CLAUDE.md` is agent instructions.
+1. **Put every draft in your own words before you post it.** These were written by an agent, and these subreddits remove posts that read as AI-written:
+   - r/LocalLLaMA: "Completely/primarily LLM generated copy, code is not allowed".
+   - r/rust: "Submissions appearing to contain AI-generated content may be removed at moderator discretion".
 
-   Every post says so plainly. Hiding it would be found within the hour and would cost more than the disclosure.
-3. **Disclose that you built it.** Every subreddit below requires or expects that.
-4. **Numbers come from the milestone reports only** (Task 42: M0–M4). Label each one "measured on a real Mac", "bench, synthetic input" or "estimate". The comparison report shows the difference matters: its end-of-speech-to-click figure is an **estimate**, so it is never quoted as measured.
-5. **The "Wingsuit made its own video" line is conditional.** Keep it only if `docs/launch/shoot-log.md` and the claim audit (`x-post.md` §4) show L6 produced the video that way. Each draft marks it with **[IF L6]**. If a human step was logged, use the claim audit's weaker wording (for example "I ran the shoot") or drop the line.
-6. **Re-read each subreddit's live rules page on posting day** (§1 links). Reddit refused automated reads of its rules pages during this research ("You've been blocked by network security"). So §1 quotes the rules as archived by rule trackers that read `rules.json`, with their check dates. Moderators can change rules at any time.
+   Use the drafts as an outline and a fact sheet. Change the openings, cut what you wouldn't say, add a detail only you know (why you started, what broke first). The same goes for replies (`traction.md`).
+2. **Say you built it, and say Claude Code helped.** Both are true and visible in the repo: most commits carry a `Co-Authored-By: Claude …` trailer, and `CLAUDE.md` is agent instructions. Someone will find it within the hour; saying it first costs nothing.
+3. **Numbers only with a label:** "measured on a real Mac", "bench, synthetic input" or "estimate". The comparison report's 0.7–0.9 s end-of-speech-to-click is an **estimate**, so it is never quoted as measured.
+4. **[confirm after shoot]** marks a line that depends on the final video. Keep it only if the cut shows it (`x-post.md` §4), then delete the marker.
+5. **Re-read each subreddit's live rules page on the day** (links in §1). Reddit blocked automated reads of its rules pages during research, so §1 quotes rule trackers that read `rules.json`, with their check dates.
 
-## 1. Which subreddits, and their rules
+## 1. Where, and the rules
 
-### Chosen
+| Subreddit | Role | When |
+|---|---|---|
+| **r/SideProject** | the main Reddit post, a native video | launch day |
+| **r/rust** | one comment in the weekly "What's Everyone Working on this Week?" thread, not a post | launch week |
+| **r/LocalLLaMA** | a technical text post | **only if the moderators say yes** to a modmail first |
+| **r/macapps** | a showcase post | **later**, once eligible (≥ 100 GitHub stars, 200+ karma, a 60-day-old account, post approval) |
 
-| Subreddit | Fit | Role | When |
-|---|---|---|---|
-| **r/SideProject** | "Sharing and getting constructive feedback on side projects" | the main Reddit launch post, with the video | launch day |
-| **r/LocalLLaMA** | The default stack is all local: Kev, Silero, Smart Turn, Ollama | a technical post with the stack and the numbers | **only if the moderators say yes** (rule 3 below) |
-| **r/rust** | The core is 10 Rust crates | a comment in the weekly "What's Everyone Working on this Week?" thread, **not** a post | launch week |
-| **r/macapps** | A Mac app people install | a PCP + Trust showcase post | **later**, once it qualifies (GitHub ≥ 100 stars, and the account's karma and age) |
+Not posting to:
+- **r/opensource:** its rules of 24 October 2026 ban projects that "use AI, are made by AI, or are intended for AI", and require a year-old project and account ([The Register](https://tollbit.theregister.com/software/2026/10/26/reddits-r/opensource-bans-ai-slop-and-quite-a-few-humans-for-good-measure/5305392), [Rankhog](https://rankhog.com/subreddits/opensource), checked 2026-11-28).
+- **r/MacOS:** rule 7 allows promotion only on Saturdays (UTC) and only for "reputable, established GitHub repositories" ([Rankhog](https://rankhog.com/subreddits/macos), checked 2026-12-11). Maybe later, once the repo has a track record.
 
-### Excluded
+**r/SideProject** ([live rules](https://www.reddit.com/r/SideProject/about/rules)). Self-promotion is allowed ([LeadsRover](https://leadsrover.io/subreddits/r/SideProject), verified 2026-05-30); [Rankhog](https://rankhog.com/subreddits/sideproject) (checked 2026-11-28) found no sub-specific rules. Posts that read like ads sink, and so do posters who don't answer comments. Best as a native video post with a short body and one real question; links go in your first comment. If the form won't take body text with a video, put the body in the first comment. Top slots (UTC): Mon 13:00, Mon 16:00, Wed 18:00.
 
-| Subreddit | Why not |
-|---|---|
-| **r/opensource** | Its new rules (24 October 2026) ban projects that "use AI, are made by AI, or are intended for AI". They also require projects to be a year old and accounts a year old, and rule 3 reads "All AI-generated content is low-effort and ban worthy". Wingsuit fails all three: it is AI-assisted, a few days old, and an AI tool. Sources: [The Register](https://tollbit.theregister.com/software/2026/10/26/reddits-r/opensource-bans-ai-slop-and-quite-a-few-humans-for-good-measure/5305392), [Yahoo Tech](https://tech.yahoo.com/ai/articles/reddit-r-opensource-bans-ai-100000656.html), [Rankhog's copy of the rules](https://rankhog.com/subreddits/opensource) (checked 2026-11-28). Live page: https://www.reddit.com/r/opensource/about/rules |
-| **r/MacOS** | Rule 7: "Promotional posts are ONLY allowed on Saturdays (UTC) … limited to apps available on the official Mac App Store or reputable, established GitHub repositories", checked by "GitHub-Guard" ([Rankhog](https://rankhog.com/subreddits/macos), checked 2026-12-11). A repo that is days old is not "established". Revisit on a Saturday (UTC) once the repo has a track record. Optional; it is not in the launch plan. Live page: https://www.reddit.com/r/MacOS/about/rules |
+**r/rust** ([live rules](https://www.reddit.com/r/rust/about/rules); [Rankhog](https://rankhog.com/subreddits/rust), checked 2026-11-22). "Applications who just happen to be written in Rust are not on-topic … progress on Rust projects, should go in the What's Everyone Working on this Week? thread." Also "No slop … Use text for code or error messages, not screenshots." So: one text comment about the Rust side.
 
-### r/SideProject rules
+**r/LocalLLaMA** ([live rules](https://www.reddit.com/r/LocalLLaMA/about/rules); [Rankhog](https://rankhog.com/subreddits/localllama), checked 2026-11-19).
+- Self-promotion under the "1/10th rule", with affiliation disclosed.
+- "Completely/primarily LLM generated copy, code is not allowed." Read literally, that covers Wingsuit's code.
+- AutoModerator removes posts from accounts with under 5 karma earned in the sub ([Space Station Labs](https://spacestationlabs.ai/subreddits/localllama)).
+- Flair your own project **Resources** (or "I Built A Thing" if offered), never News.
+- **So:** send the moderators one modmail first, asking whether a human-directed, tested, AI-assisted project may go under Resources with the assistance disclosed. Post only on a yes. On a no, or no answer, skip it. Top slots (UTC): Fri 15:00, Mon 15:00.
 
-- **Live rules page:** https://www.reddit.com/r/SideProject/about/rules
-- **Self-promotion:**
-  - [Rankhog](https://rankhog.com/subreddits/sideproject) (checked 2026-11-28): "No subreddit-specific rules were displayed on the public rules page", and the sub's purpose is "sharing and getting constructive feedback on side projects".
-  - [LeadsRover](https://leadsrover.io/subreddits/r/SideProject) (rules verified 2026-05-30) classes self-promotion as **allowed**.
-  - Both say a post that reads like an ad sinks, and that a drive-by poster who doesn't answer comments looks like spam.
-- **Flair:** none required in the archived rules. Pick the closest flair if the submit form offers one.
-- **Video posts:** no rule against them.
-- **Best format:** a **native video post** with `<VIDEO>` and a short body: the story, then one specific question. Links go in the first comment (§4). If the submit form refuses body text with a video, post the video with the title only and put the body in the first comment.
-- **Best hours** (Rankhog, 170 top posts over 90 days, in UTC): Monday 13:00, Monday 16:00, Wednesday 18:00.
+**r/macapps** ([live rules](https://www.reddit.com/r/macapps/about/rules); [Rankhog](https://rankhog.com/subreddits/macapps), checked 2026-11-20).
+- Flair is required; Wingsuit's is **Free**.
+- Dev self-promotion once per app per 30 days; a second removal in 90 days means a 60-day break.
+- Main-feed posts need 200+ karma, a 60-day-old account and four labels: the **Problem** in one sentence, an honest **Comparison** with two non-Apple rivals, what it **costs**, and **Trust** (GitHub with 100+ stars, among others).
+- Get post approval in the pinned thread first; modmail exceptions aren't given. Links only to GitHub or your own site.
+- Top slots (UTC): Mon 14:00, Sat 15:00.
 
-### r/LocalLLaMA rules
+## 2. Fact sheet: what the posts may say
 
-- **Live rules page:** https://www.reddit.com/r/LocalLLaMA/about/rules
-- **What the rules say** ([Rankhog](https://rankhog.com/subreddits/localllama), checked 2026-11-19 from `rules.json`, 5 rules):
-  - **Limit Self-Promotion:** "The 1/10th rule is a good guideline: self-promotion should not be more than 10% of your content." Affiliation must be disclosed: no "I found this…" about your own project.
-  - **Low Effort Posts:** "Completely/primarily LLM generated copy, code is not allowed." The only exception is translation help, and it must be stated. LLM bots posing as humans are banned.
-  - **Off-topic:** posts must be about locally hostable AI or LLMs.
-  - **Search before asking:** questions a search would answer are removed.
-- **Karma:** AutoModerator removes posts from accounts with under 5 karma earned **in r/LocalLLaMA** ("gain the minimum of 5 karma and then re-post"). Source: [Space Station Labs](https://spacestationlabs.ai/subreddits/localllama), quoting the bot.
-- **Flair:** effectively required (over 99% of posts carry one). Your own project goes under **Resources**, never News ("Do not flair your own project as News. Use Resources."), or under **I Built A Thing** if the form offers it. Same source, from rules archived in January 2025.
-- **Video posts:** allowed, about 6% of posts. Text posts are about 63%.
-- **Best format:** a **text post** with the stack, the hardware and the numbers. The video goes in as a link or an embedded clip.
-- **Best hours** (Rankhog, 830 top posts over 90 days, in UTC): Friday 15:00, Monday 15:00.
-- **The blocker.** Wingsuit's code is, by its own commit trailers, primarily written by Claude under the author's direction. Read literally, "primarily LLM generated … code is not allowed" excludes it.
-  - **Recommendation:** the user sends the moderators one modmail before posting. Ask whether a human-directed, fully tested, AI-assisted project may be posted under Resources, with the AI assistance disclosed. Post only on a yes. On a no or no answer, skip r/LocalLLaMA; don't argue.
-  - This is the user's call. No agent sends the modmail.
+True per the README, `docs/architecture.md` and the code on 2026-12-16. Anything else needs a source first.
 
-### r/rust rules
-
-- **Live rules page:** https://www.reddit.com/r/rust/about/rules
-- **What the rules say** ([Rankhog](https://rankhog.com/subreddits/rust), checked 2026-11-22 from `rules.json`, 7 rules):
-  - **No Code Dump:** "Applications who just happen to be written in Rust are not on-topic. Libraries & Developer Tools for Rust developers are allowed _if_ they follow the No Code Dumps rules. Casual reports of the joys and pains of working with Rust, or progress on Rust projects, should go in the What's Everyone Working on this Week? thread."
-  - **No low-effort content:** "No slop, whether automatically generated or not … Use text for code or error messages, not screenshots. Submissions appearing to contain AI-generated content may be removed at moderator discretion."
-  - **On-topic:** a post must be about Rust.
-- **Self-promotion:** not mentioned in the rules. Rankhog rates the promotion risk as "Medium".
-- **Flair:** none named.
-- **Video posts:** not the place for one.
-- **What this means for Wingsuit:** it is an application, so a top-level post would be removed. Use **one comment in that week's "What's Everyone Working on this Week?" thread**, in text, about the architecture.
-- **Best hours:** no pattern ("not enough top posts", Rankhog). The weekly thread is open all week.
-
-### r/macapps rules
-
-- **Live rules page:** https://www.reddit.com/r/macapps/about/rules
-- **What the rules say** ([Rankhog](https://rankhog.com/subreddits/macapps), checked 2026-11-20 from `rules.json`, 7 rules):
-  - **Flair is required:** "Flair Hierarchy: Lifetime > Subscription > Free. Pick by what the core app requires." Wingsuit takes **Free**.
-  - **Limited Self-Promotion:** "Dev flair: once per app per 30 days." "2nd self-promo removal in 90 days = 60-day promo break." LeadsRover quotes the rule as "not permitted more than once per developer in 30 days" ([LeadsRover](https://leadsrover.io/subreddits/r/macapps), verified 2026-06-04).
-  - **Main feed: PCP + Trust.** The account needs "200+ Reddit karma, 60+ day old account, pricing flair, and these labels":
-    - **P**roblem: one sentence;
-    - **C**omparison: an honest comparison against two best-in-class rivals that are not Apple's;
-    - **P**ricing: with amounts and a link;
-    - **Trust**: one of "MAS | Dev Flair | GitHub (100+ stars or LinkedIn) | Website (notarized, LinkedIn, privacy policy)".
-
-    "Saturated categories: MAS or Dev Flair only, unless App Pile top 3. Others: The App Pile."
-  - **Post approval:** "⚠️ Get Post Approval Here" comes before any post. "No pre-approval or exceptions by modmail." A post removed only for missing approval or rule 6 can be fixed and reposted within 48 hours without losing the 30-day slot.
-  - **Links:** official sources only: GitHub, your site or the Mac App Store, with no redirects or affiliate links. Disclose ownership ([welaunch.sh](https://www.welaunch.sh/reddit/macapps)).
-- **Video posts:** showcases with screenshots or video are the norm.
-- **Best format:** a showcase post with the PCP labels in the body, and the video or two screenshots.
-- **Best hours** (Rankhog, 118 top posts over 90 days, in UTC): Monday 14:00, Saturday 15:00.
-- **Why later:** on launch day the repo has under 100 stars, and the author's account may not meet the 200-karma and 60-day bar. Post the first Monday after all three are true and post approval is granted. If AI assistants count as a "saturated category", it goes to The App Pile instead. Check the pinned post on the day.
-
-## 2. The fact sheet (what every draft may say)
-
-Each line is true per the README, `docs/architecture.md` and the spec. Anything not here needs a source before it goes in a post.
-
-- **What it is:** an open-source (MIT) macOS pilot you talk to or type to. It turns one window's accessibility tree into a short numbered list. A small local picker model chooses the action. Agents act in the background through cua-driver, each with its own ghost cursor.
+- **What it is:** an open-source (MIT) computer-use fleet for the Mac. You type or talk to it. Each agent reads one window's accessibility tree as a short numbered list, a small local model picks the step, and cua-driver acts in the background. Each agent has its own ghost cursor.
+- **Several at once:** up to four agents run in parallel, each in its own window. A panel lists them; Esc Esc stops all of them.
 - **Your cursor stays yours:** agents never raise a window, take focus or move your pointer. Touch a window an agent is using and only that agent pauses.
-- **Private by default:** a fresh install runs every model on the Mac (`privacy.local_only = true`). In that mode the core contacts only loopback addresses, and a test checks it. Claude is opt-in twice: you sign in, then you agree to a one-time question.
-- **The default local stack on a 16 GB Mac:**
-
-  | Role | Model |
-  |---|---|
-  | Speech-to-text | Apple's on-device transcriber |
-  | Voice activity | Silero VAD (ONNX) |
-  | End of turn | Smart Turn v3 (ONNX) |
-  | Picker | Kev 0.8B on MLX (`/v1/systemone`); 4B at 32 GB |
-  | Composed text and plans | `qwen3.5:9b` on Ollama |
-  | Vision fallback | Holo-3.1-9B on Ollama |
-  | Quick questions (optional) | Laya, via `docker compose` |
-
-- **Safety:**
-  - Risky actions (send, delete, pay, post) wait behind a countdown you can stop.
-  - A label matching a risky word is treated as risky whatever the model says.
-  - Esc Esc stops everything.
-  - Apps on the blackout list (1Password, Bitwarden, Keychain Access, Passwords by default) are never captured.
-- **Requirements:**
-  - macOS 26 or later on Apple silicon;
-  - `./install.sh` builds from source and signs locally (it prints all nine steps; `--dry-run` changes nothing);
-  - cua-driver 0.76.3 is installed by its own installer;
-  - the optional `--with-kev` downloads about 2 GB.
-- **Architecture:**
-  - a Swift menu-bar shell plus a Rust core of 10 crates (`proto`, `ears`, `eyes`, `decide`, `llm`, `hands`, `pilot`, `trace`, `core`, `cli`), over a Unix socket with framed JSON and PCM;
-  - three loops at three speeds (reflex under 100 ms, conversation under 500 ms, action about 1 s a step), plus a rare deep-think step;
-  - one clock (`CLOCK_UPTIME_RAW`) on both sides;
-  - spans go to SQLite, which gives p50/p95 numbers;
-  - `make test` is hermetic: `FakeDriver`, `FakeDecider`, `FakeLlm`;
-  - `make deny` fails on GPL or AGPL dependencies.
-- **Numbers:** fill these from the Task 42 reports only.
-  - `<N_decide_p50>`: the picker's decision latency, p50/p95;
-  - `<N_eot_p50>`: end of turn;
-  - `<N_click_p50>`: typed click, which includes the deliberate 180 ms cursor glide;
-  - `<N_stop_p50>`: stop-all;
-  - `<N_eval>`: the M2 right-target rate on the 200-command eval.
-
-  Before Task 42, the measured numbers on record are standalone Kev calls over HTTP (about 126 ms for a yes/no, about 196 ms for a choice of 20) and bench figures with fake parts. Quote them only with that label, or wait.
-- **The video [IF L6]:** Claude sent the requests over MCP, and Wingsuit drove Screen Studio to record, cut and export the video. Keep only the verbs the claim audit keeps.
-- **The AI-assisted build:** Wingsuit was written mostly by Claude (Claude Code), directed, reviewed and tested by the author. The commits say so.
+- **Private by default:** a fresh install runs every model on the Mac (`privacy.local_only = true`). In that mode the core only talks to loopback, and a test checks it. Claude is opt-in twice: you sign in, then answer a one-time question.
+- **The default local stack** on a 16 GB Mac: Apple's on-device transcriber; Silero VAD and Smart Turn v3 (ONNX) for end of turn; the Kev 0.8B picker on MLX (4B at 32 GB); `qwen3.5:9b` on Ollama for composed text and plans; Holo-3.1-9B on Ollama as the vision fallback.
+- **Safety:** risky actions (send, delete, pay, post) wait behind a countdown you can stop. A label matching a risky word is risky whatever the model says. Apps on the "Never look at" list (1Password, Bitwarden, Keychain Access, Passwords by default) are never captured. It can roll back what it did, and asks "Which one?" with numbered badges when a request is ambiguous.
+- **Other agents can drive it:** `wingsuit mcp` serves a `do_task` tool over MCP; `wingsuit do "…"` does one request from the terminal.
+- **Install:** macOS 26 or later on Apple silicon. `./install.sh` builds from source and signs locally (`--dry-run` shows the steps first); cua-driver 0.76.3 comes from its own installer.
+- **Rust side:** 10 crates (`proto`, `ears`, `eyes`, `decide`, `llm`, `hands`, `pilot`, `trace`, `core`, `cli`) behind a thin Swift menu-bar app, over a Unix socket with framed JSON and PCM. One clock (`CLOCK_UPTIME_RAW`) on both sides. Spans go to SQLite for p50/p95. `cargo test --workspace` is hermetic (`FakeDriver`, `FakeDecider`, `FakeLlm`). `cargo deny` fails on GPL or AGPL.
+- **Honest limits:** no live voice-to-click number is published yet, by Wingsuit or its open rivals. On synthetic speech, end of turn cut 36.7% of turns off early against a 5% target (being fixed). The video's requests are typed.
+- **The rivals** (from `reports/Opendive and Freefall vs Wingsuit.md`, read 2026-12-15/16; recheck their READMEs on the day):
+  - **Skydive** (OpenAI, in ChatGPT): closed and in the cloud; watches the screen and drives your on-screen cursor; pauses for review before sending or deleting.
+  - **opendive:** open source; one cloud model (gemini-4-live) in a screenshot loop; drives your real cursor in the foreground.
+  - **freefall:** open source and the most popular (6,145 stars on its first day); acts in the background by default too, but its default path uses cloud transcription and a cloud planner.
+  - Only Wingsuit has parallel agents, numbered asks, rollback, skill replay, enforced local-only mode and a default blackout list.
+- **The video:** the music is code in the repo (`scripts/launch/make-music.py`, 128 BPM), and Claude cut it with a script (`scripts/launch/cut-video.sh`). The user recorded the screen.
 
 ## 3. Drafts
 
-They are written in the author's voice, the first-person human, not Wingsuit's. Rewrite them before posting (§0.1).
+In the author's voice, first person. **Rewrite each one in your own words before posting.**
 
-### 3a. r/SideProject: native video post
+### 3a. r/SideProject: native video post with `<video>`
 
-**Title** (two versions; use the second if the [IF L6] claim doesn't survive the audit):
-
-```
-I built Wingsuit, an open-source Mac pilot whose agents work on their own cursors while you keep yours. It also filmed this video.
-```
-```
-I built Wingsuit, an open-source Mac pilot whose agents work in the background on their own cursors while you keep yours
+```title
+I built an open-source "computer-use fleet" for the Mac: several agents work in the background on their own cursors while you keep yours
 ```
 
-**Body:**
+Shorter, if you prefer:
 
-```
-I'm the author. Wingsuit is a macOS menu-bar app you talk or type to. It reads the window you point it at as a short numbered list (from the accessibility tree), a small model on your Mac picks the action, and an agent does it in the background with its own ghost cursor. Your mouse and keyboard stay yours, and nothing comes to the front.
-
-Why I built it: every "AI uses your computer" demo I tried took over my screen. I wanted to keep typing while it worked, run two tasks at once, and see each click before it lands. Anything risky (send, delete, pay, post) waits behind a countdown you can stop, and Esc Esc stops everything.
-
-[IF L6] The video is Wingsuit's own work: Claude sent it requests over MCP, and it drove Screen Studio to record, cut and export it.
-
-Honest notes: it needs macOS 26 on Apple silicon, it installs from source for now, and most of the code was written with Claude Code, with me directing, reviewing and testing it. It's MIT, and by default nothing leaves your Mac.
-
-The thing I'd most like feedback on: what's the first task you'd hand it, and what would make you trust it with that?
-
-Links are in the first comment.
+```title
+Wingsuit: several AI agents use my Mac at once, and none of them touch my cursor (open source)
 ```
 
-### 3b. r/LocalLLaMA: text post, flair Resources (only after a yes from the moderators)
+```reddit
+I'm the dev. Wingsuit is a menu-bar app for macOS. You type (or say) something like "put the offsite dates in dates.txt, RSVP me, and archive my old drafts", and it splits that across a few agents. Each one works in the background with its own ghost cursor, so you can keep typing in whatever you were doing.
 
-**Title:**
+Why: every computer-use demo I tried took over my screen. One cursor, one task, and I had to sit and watch. I wanted something closer to handing work to a couple of teammates.
 
+How it works, roughly: it reads one window at a time from the accessibility tree as a short numbered list, a small model running on the Mac picks the next step, and cua-driver clicks in the background. Nothing comes to the front. If a step is risky (send, delete, pay, post) it waits behind a countdown you can stop, and Esc Esc stops everything. By default every model runs locally; Claude is opt-in.
+
+Everything in the video is fake on purpose: throwaway files, a local web page, an RSVP form that goes nowhere. [confirm after shoot]
+
+Honest bits: macOS 26 + Apple silicon only, you build it from source for now, and I wrote most of it with Claude Code (I directed, reviewed and tested; the commits say so). MIT.
+
+What would you hand it first, and what would it need to do before you'd trust it with that?
+
+Links in the comments.
 ```
-Wingsuit: a local-first macOS pilot. A 0.8B picker chooses from a numbered list of accessibility elements, with Silero + Smart Turn for end of turn and Ollama for text (MIT)
+
+### 3b. r/rust: one comment in the weekly thread
+
+```reddit
+Wingsuit, a computer-use agent for macOS (MIT). Several agents act in the background on their own ghost cursors; the core is 10 crates, and a thin Swift menu-bar app only listens and draws.
+
+Some things that worked out:
+- Shell and core talk over a Unix socket with framed JSON plus raw PCM frames. The message types live in one crate (`proto`), and JSON fixtures round-trip on both the Rust and the Swift side so they can't drift.
+- One clock everywhere: CLOCK_UPTIME_RAW nanoseconds in Rust and Swift. Spans go to SQLite, so every stage has a p50/p95.
+- Three loops at three budgets (reflex < 100 ms, conversation < 500 ms, action ~1 s a step), each with its own cancellation token, so a slow model call never blocks Esc Esc.
+- Acting goes through a `Driver` trait. The real one speaks MCP to cua-driver; `FakeDriver` keeps `cargo test --workspace` hermetic (no real apps, no mic, no network).
+- ONNX Runtime is loaded at runtime (`ort` with `load-dynamic`), and `cargo deny` fails the build on GPL/AGPL deps.
+
+Disclosure: my project, and most of the code was written with Claude Code under my direction (the commits carry the trailer). <repo-url>
 ```
 
-**Body:**
+### 3c. r/LocalLLaMA: text post, flair Resources (only after a modmail yes)
 
+```title
+Wingsuit: a local-first computer-use fleet for macOS. A 0.8B picker chooses from a numbered list of accessibility elements; Silero + Smart Turn for end of turn; Ollama for text (MIT)
 ```
-Disclosure: I built this, and most of the code was written with Claude Code under my direction (the commits say so). The mods OK'd posting it here.
 
-What it does: you talk or type to your Mac; agents act in the background through cua-driver, each with its own ghost cursor, without taking focus or your pointer.
+```reddit
+Disclosure: I built this, and most of the code was written with Claude Code under my direction (the commits say so). The mods said OK to posting it here.
 
-The local stack on a 16 GB Mac (all of it swappable):
+What it does: you type or talk to your Mac, and several agents act in the background through cua-driver, each with its own ghost cursor. None of them take focus or your pointer.
+
+The default stack on a 16 GB Mac, all local and all swappable:
 - STT: Apple's on-device transcriber
-- VAD: Silero (ONNX), end of turn: Smart Turn v3 (ONNX)
-- Picker: Kev 0.8B on MLX behind a /v1/systemone endpoint (4B on 32 GB)
+- VAD: Silero (ONNX); end of turn: Smart Turn v3 (ONNX)
+- Picker: Kev 0.8B on MLX behind a /v1/systemone endpoint (4B at 32 GB)
 - Text and plans: qwen3.5:9b on Ollama; vision fallback: Holo-3.1-9B on Ollama
-- Optional: Laya for quick yes/no questions, only if it scores better on the eval
 
-The main idea: the model never sees pixels for normal steps. One window's accessibility tree becomes a list of at most 40 numbered elements, and the picker returns a choice with a probability. Commit rules decide: act, count down, ask "Which one?" with badges, or wait.
+The main idea: for normal steps the model never sees pixels. One window's accessibility tree becomes at most 40 numbered elements, and the picker returns a choice with a probability. Fixed rules decide what happens next: act, count down, ask "Which one?" with badges, or wait.
 
-Numbers (from the milestone reports, <hardware>):
-- picker decision: p50 <N_decide_p50> ms, p95 <N_decide_p95> ms (measured on a real Mac)
-- end of turn: p50 <N_eot_p50> ms (<label>)
-- right target on a 200-command eval across 10 apps: <N_eval>% (measured)
+Numbers (<hardware>):
+- picker decision: p50 <N_decide_p50> ms, p95 <N_decide_p95> ms (<label>)
+- right target on a 200-command eval across 10 apps: <N_eval>% (<label>)
 
-Things that didn't work: a 0.8B model's yes/no probabilities were nearly flat (about 0.43 to 0.70 whatever was said), so nothing important is gated on them; risky actions are caught by a rule on the button's label, not by the model.
+What didn't work: the 0.8B model's yes/no probabilities were nearly flat (about 0.43 to 0.70 whatever was said), so nothing important is gated on them. Risky actions are caught by a rule on the button's label, not by the model. And on synthetic speech, end of turn still cuts too many turns off early; I'm working on it.
 
 Local-only is the default: the core only talks to loopback, and a test checks it. Claude roles are opt-in, behind sign-in and a consent question.
 
-Question for you: which small local models have you found good at picking one item from a numbered list? I'd like to test more pickers on the same eval.
+Question: which small local models have you found good at picking one item from a numbered list? I'd like to run more pickers on the same eval.
 
-Repo and docs in the first comment.
+Repo in the comments.
 ```
 
-### 3c. r/rust: one comment in the weekly "What's Everyone Working on this Week?" thread
+### 3d. r/macapps: showcase, flair Free (later, once eligible)
 
-```
-Wingsuit, a macOS voice and text pilot (MIT). The core is 10 crates; a thin Swift menu-bar app does only hearing and showing.
-
-A few choices that worked out:
-- The shell and the core talk over a Unix socket with framed JSON and raw PCM frames. The message types live in one crate (`proto`), and JSON fixtures are round-tripped on both the Rust and the Swift side so they can't drift.
-- One clock everywhere: CLOCK_UPTIME_RAW nanoseconds, in Rust and Swift. Spans go to SQLite and come out as p50/p95 per stage.
-- Three loops at three budgets (reflex < 100 ms, conversation < 500 ms, action ~1 s), each its own task with a cancellation token, so a slow model call never blocks Esc Esc.
-- Acting goes through a `Driver` trait. The real one talks MCP to cua-driver; `FakeDriver` makes `cargo test --workspace` hermetic: no real apps, no mic, no network.
-- ONNX Runtime is loaded at runtime (`ort` with `load-dynamic`), and `cargo deny` fails the build on GPL or AGPL dependencies.
-
-Disclosure: I built it, and most of the code was written with Claude Code under my direction; the commits carry that trailer. <REPO_URL>
+```title
+[OS] Wingsuit: type or talk to your Mac, and several agents work in the background on their own cursors (Free, MIT)
 ```
 
-### 3d. r/macapps: PCP + Trust showcase (later, once eligible), flair Free
-
-**Title:**
-
-```
-[OS] Wingsuit: talk or type to your Mac, and agents act in the background on their own cursors (Free, MIT)
-```
-
-**Body:**
-
-```
+```reddit
 Disclosure: I'm the developer.
 
-Problem: AI that operates your Mac usually needs your screen: it brings apps forward and drives the one cursor you're using.
+Problem: AI that operates your Mac usually needs your whole screen. It brings apps forward and drives the one cursor you're using, one task at a time.
 
 Comparison:
-- OpenAI Skydive in ChatGPT: watches the desktop and acts with the on-screen cursor; closed source, cloud.
-- freefall (open source): acts in the background by default too, but its default app path sends speech to cloud transcription and a cloud planner.
-- Wingsuit: acts in the background with a ghost cursor per agent, and runs every model on your Mac by default. Claude is opt-in.
+- OpenAI Skydive (in ChatGPT): watches the screen and acts with your on-screen cursor; closed source, cloud.
+- freefall (open source): also acts in the background, but by default sends speech to cloud transcription and plans with a cloud model.
+- Wingsuit: several agents at once, each on its own ghost cursor, with every model on your Mac by default. Claude is opt-in.
 
-Pricing: free, MIT licensed, no paid tier. <REPO_URL>
+Cost: free and open source, MIT. <repo-url>
 
-Trust: GitHub, <N_stars> stars. <If released: notarized Developer ID DMG on GitHub Releases.>
+Trust: GitHub, <N_stars> stars.
 
 What it does:
-- Hold ⌥ Space to talk, tap it for hands-free, or type into the panel.
-- Several agents at once, each in its own window, each with its own ghost cursor.
+- Type or talk; it splits a request across up to four agents, each in its own window.
 - Risky actions (send, delete, pay, post) wait behind a countdown; Esc Esc stops everything.
-- Apps on the "Never look at" list (1Password, Bitwarden, Keychain Access, Passwords by default) are never captured.
+- Asks "Which one?" with numbered badges instead of guessing.
+- Apps on the "Never look at" list (password managers by default) are never captured.
 
-Install: macOS 26+, Apple silicon. git clone <REPO_URL> && cd wingsuit && ./install.sh (builds from source; prints each of its nine steps; --dry-run first if you like). Four permissions, once.
+Install: macOS 26+, Apple silicon. Clone it and run ./install.sh (builds from source; --dry-run first if you like).
 
 Built mostly with Claude Code, directed and tested by me.
 ```
 
-The comparison lines must match the rivals' current READMEs on posting day. They come from `reports/Opendive and Freefall vs Wingsuit.md`, which read them on 2026-12-15 or 2026-12-16. Recheck them, and drop any line that no longer holds.
+Recheck both comparison lines against the rivals' READMEs on the day.
 
-## 4. The author's first comment (r/SideProject; adapt it for the others)
+## 4. Your first comment (r/SideProject; adapt it for the others)
 
-Post it within a minute of the post. Rewrite it in your own words.
+Post it within a minute of the post, in your own words.
 
-```
+```reddit
 Author here. Links and details:
 
-- Code (MIT): <REPO_URL>
-- Install: macOS 26+ on Apple silicon. `./install.sh` builds from source and signs locally; `./install.sh --dry-run` shows the plan first. `wingsuit doctor` checks everything after.
-- How it works: <REPO_URL>/blob/main/docs/architecture.md. Hear (Apple STT + Silero + Smart Turn) → look (one window's accessibility tree as a numbered list) → decide (a 0.8B local picker) → show the ghost cursor → act in the background via cua-driver → check the result.
-- What's local: by default, everything. The core only talks to loopback, and a test enforces it. If you opt in to Claude (sign in, then a one-time yes), text goes out for composed replies and plans, and for "deep think" only, a screenshot of the one window an agent is working in. Privacy details: <REPO_URL>#privacy
+- Code (MIT): <repo-url>
+- Install: macOS 26+ on Apple silicon. ./install.sh builds from source and signs locally; --dry-run shows the plan first. `wingsuit doctor` checks everything after.
+- How it works: <repo-url>/blob/main/docs/architecture.md
+- What's local: by default, everything. The core only talks to loopback, and a test enforces it. If you opt in to Claude (sign in, then a one-time yes), text goes out for composed replies and plans, and for the rare "deep think", a screenshot of the one window an agent is in.
 - Never captured: apps on the "Never look at" list (password managers by default).
-- Numbers: <REPO_URL>/... (the milestone reports; each number says whether it was measured on a real Mac or on a bench)
-- AI-assisted: most of the code was written with Claude Code, directed, reviewed and tested by me. The commit trailers show it.
+- Other agents can drive it: `wingsuit mcp` serves a do_task tool. The last request in the video is Claude doing that. [confirm after shoot]
+- The video: the music is a Python script in the repo and Claude cut it with ffmpeg on the beat. I recorded the screen.
+- AI-assisted: most of the code was written with Claude Code, directed, reviewed and tested by me.
 
-Bug reports and "it clicked the wrong thing" reports are the most useful thing you can send: <REPO_URL>/issues
+"It clicked the wrong thing" reports are the most useful thing you can send: <repo-url>/issues
 ```
 
-For r/LocalLLaMA, add the hardware and model versions behind the numbers. For r/macapps, the PCP body already holds most of this, so the comment only needs the links and the disclosure.
+## 5. Order and timing
 
-## 5. Posting order and timing
+Launch day is a **Wednesday**. Winter, so ET = UTC−5 and PT = UTC−8. Time of day barely moves Reddit results ([SociaVault](https://sociavault.com/blog/best-time-to-post-on-reddit), 4,165 posts: 22–27% reached their sub's top quarter at any hour), so treat these as tiebreakers. Being there to reply matters more.
 
-**Time zones:**
-- **UTC** is the reference.
-- Launch week falls in winter, so **ET = UTC−5** (EST) and **PT = UTC−8** (PST).
-- The trackers below report in UTC. Buffer and Sprout Social report in the audience's local time; we take that as ET, the largest English-speaking audience block.
+| # | When (UTC) | ET / PT | What |
+|---|---|---|---|
+| 1 | Wed 14:00 | 09:00 / 06:00 | X (`x-post.md`) |
+| 2 | Wed 18:00 | 13:00 / 10:00 | r/SideProject video post, then your first comment |
+| 3 | Wed–Thu, any time | — | r/rust weekly-thread comment |
+| 4 | Fri 15:00 | 10:00 / 07:00 | r/LocalLLaMA, only after a modmail yes |
+| 5 | the first Monday 14:00 after eligibility | 09:00 / 06:00 | r/macapps |
 
-**What the timing data is worth:**
-- A December 2026 [SociaVault](https://sociavault.com/blog/best-time-to-post-on-reddit) analysis of 4,165 posts found that time of day barely moves Reddit results. The share of posts reaching the top quarter of their subreddit was 22–27% at any hour, against 25% on average.
-- The per-subreddit "best hours" are counts of a few top posts (4–16 each).
-- Treat all of it as a tiebreaker, not a lever. Being present to answer comments matters more (`traction.md`).
+- Never post the same text twice, and never use Reddit's cross-post button.
+- Keep 3 hours or more between Reddit posts, so you can stay in each thread for its first hour.
+- One post per subreddit per launch. A removed post isn't reposted (except r/macapps' 48-hour fix).
 
-**The order** (launch day is a **Wednesday**; see `traction.md` for X):
+## 6. Before each post
 
-| # | When (UTC) | ET / PT | What | Why then |
-|---|---|---|---|---|
-| 1 | Wed 14:00 | 09:00 / 06:00 | **X** post (`x-post.md`) | Buffer's 8.7M-post study ranks Wednesday 9–10 a.m. among its top slots ([Buffer](https://buffer.com/resources/best-time-to-post-on-twitter/)). X goes first because it carries the self-filmed claim and the native video. |
-| 2 | Wed 18:00 | 13:00 / 10:00 | **r/SideProject** video post + first comment | Rankhog's top slot for the sub (Wednesday 18:00 UTC); also inside Sprout Social's Tue–Thu noon–6 p.m. X window ([Sprout](https://sproutsocial.com/insights/best-times-to-post-on-twitter/)), so both threads are live at the same time. |
-| 3 | Wed–Thu, any time | — | **r/rust** weekly-thread comment | The thread is open all week, and there is no timing pattern. |
-| 4 | Fri 15:00 | 10:00 / 07:00 | **r/LocalLLaMA** text post, **only after a modmail yes** | Rankhog's top slot (Friday 15:00 UTC, 16 of 830 top posts). It also leaves two days to fold early feedback and any quick fixes into the post. |
-| 5 | The first Monday at 14:00 UTC after eligibility | 09:00 / 06:00 | **r/macapps** PCP + Trust post | Rankhog's top slot (Monday 14:00 UTC). Eligible means ≥ 100 GitHub stars, 200+ karma, an account 60+ days old, and post approval granted. |
-| — | A later Saturday (UTC) | — | r/MacOS, optional | Rule 7 allows promotion only on Saturdays UTC, and only for "established" repos |
-
-**Spacing rules:**
-- Never post the same text twice. Each subreddit gets its own draft (§3).
-- Keep at least 3 hours between Reddit posts, so each thread gets the author's full attention in its first hour.
-- Never cross-post with Reddit's cross-post button. It reads as spam on these subs.
-- One post per subreddit per launch. A removed post is not reposted, except as r/macapps' rule allows (fixed within 48 hours).
-
-## 6. Checklist before each post (the user)
-
-- [ ] The gate is passed (plan, "The gate before L6"). The repo is public, and `<REPO_URL>` opens for a logged-out browser.
-- [ ] The live rules page was re-read today, with no change from §1 that blocks the post.
-- [ ] The account meets that subreddit's karma and age bar.
-- [ ] The text is rewritten in your own words, and it discloses both "I built this" and the AI-assisted build.
-- [ ] Every number is from a Task 42 report and carries its label.
-- [ ] The [IF L6] line matches the claim audit, or is removed.
-- [ ] The video is the real export, with no generated footage (`storyboard.md` §8).
-- [ ] You can stay for the next 2 hours to reply (`traction.md` §2).
+- [ ] The repo is public, and `<repo-url>` opens logged out.
+- [ ] The live rules page was re-read today.
+- [ ] The account meets the subreddit's karma and age bar.
+- [ ] The text is in your own words, and says both "I built this" and "with Claude Code".
+- [ ] Every number has its label; every [confirm after shoot] line is confirmed or cut.
+- [ ] The video is the real cut, with no generated footage.
+- [ ] You can stay for the next 2 hours to reply (`traction.md`).

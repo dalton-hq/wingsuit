@@ -1,5 +1,7 @@
 # Storyboard: the 30-second launch video (L3)
 
+> **Superseded in part (2026-12-16):** the shot content (Mail, Numbers, a demo mail account) moved to safe, fake tasks in `shoot-plan.md`, and the self-filming claim and the recorded end card are dropped. The beat grid, the shot lengths and the cut rules here still hold. `edit-list.json` is the cut.
+
 Date: 2026-12-16 · Owner: L3 · Status: draft for the gate rehearsal
 
 ## 1. The idea in one line

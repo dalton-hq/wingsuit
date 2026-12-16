@@ -1,124 +1,113 @@
-# The X post (L5)
+# The X post
 
-Date: 2026-12-16 · Owner: L5 · Status: drafts. The final wording is chosen at the gate, after the claim audit (§4).
+Date: 2026-12-16 · Status: final, ready to paste once the video is cut. The user posts it; no agent does.
 
-**Placeholders**, filled in only by the user:
-- `<REPO_URL>`: the public GitHub URL. X counts any link as 23 characters.
-- `@<HANDLE>`: the user's X handle, counted at its maximum of 16 characters with the `@`.
+**Placeholders** the user fills in:
+- `<repo-url>`: the public GitHub URL (X counts any link as 23 characters);
+- `<github-user>`: the GitHub account that owns the repo;
+- `<N>`: a number from the shoot log, only where marked.
 
-Every character count below was measured with those rules, and every draft is 280 characters or fewer. The voice is Wingsuit's own, in the first person, and every claim must be true of the final video (§4).
+Lines marked **[confirm after shoot]** stay only if the final cut shows them (§4). Delete the marker before posting.
 
-## 1. Five single-post drafts
+Every post below is 280 or fewer by X's count (links are 23, an arrow or emoji is 2). `make test-launch` checks it (`scripts/launch/tests/test_posts.py`). The voice is the author's, first person, plain.
 
-**Draft 1 (the claim first, 267 characters)**
-```
-I'm Wingsuit, and I filmed this video myself.
+## 1. The main post (with the 30 s video)
 
-Claude typed to me over MCP. I drove Screen Studio, ran two agents with ghost cursors, stopped at the countdown before sending, cut it to 30 s and exported it.
+```post
+Wingsuit is an open-source computer-use fleet for the Mac.
 
-Open source, MIT, local by default:
-<REPO_URL>
-```
+Type or say what you need. Several agents do it at once, in the background, each on its own ghost cursor. Your cursor never moves.
 
-**Draft 2 (playful, 236 characters)**
-```
-I made this video. Not my human: me.
+Local models by default. MIT.
 
-I'm Wingsuit, an open-source Mac pilot. You talk or type, I act in the background on my own cursor, and yours never moves. I even pressed Record and Export in Screen Studio.
-
-<REPO_URL>
+<repo-url>
 ```
 
-**Draft 3 (features, 257 characters)**
-```
-Hi, I'm Wingsuit. I recorded, cut and exported this launch video on my own, with Claude at my side.
+If the main post goes alone (no thread), this one adds the one line people ask first:
 
-Two agents, two ghost cursors, zero stolen focus. Anything risky waits behind a countdown you can stop.
+```post
+Wingsuit is an open-source computer-use fleet for the Mac.
 
-MIT, runs local by default:
-<REPO_URL>
-```
+Type or say what you need. Several agents work at once in the background, each on its own ghost cursor, while you keep your mouse and keyboard. Risky steps wait for you.
 
-**Draft 4 (the meta hook, 242 characters)**
-```
-POV: the Mac app in the video also made the video.
-
-I'm Wingsuit. Claude asked, I drove Screen Studio: record, cut, music, export. Every click you see is mine, and none of them took the real cursor.
-
-Open source today:
-<REPO_URL>
+Local by default, MIT: <repo-url>
 ```
 
-**Draft 5 (the invitation, with the handle, 249 characters)**
-```
-I'm a voice and text pilot for macOS, and this is my launch video. I shot it myself.
+## 2. The thread (replies under the main post)
 
-Several agents at once. Your cursor stays yours. Private by default. Any model.
+**2/5, how it works:**
+```post
+How it works: each agent reads one window as a short numbered list, straight from the accessibility tree. A small model on your Mac picks the next step, and cua-driver does it in the background.
 
-Fork me, break me, teach me something:
-<REPO_URL>
-by @<HANDLE>
+No app jumps to the front. Nothing takes your focus.
 ```
 
-**Recommended:** Draft 1 as a single post, or the thread in §3. It states the claim exactly, and every phrase maps to a shot in the video.
+**3/5, safety:**
+```post
+Anything risky (send, delete, pay, post) waits behind a countdown you can stop, and that rule lives in code, not in the model.
 
-## 2. Alt text for the video
-
-X allows up to 1,000 characters of alt text. This version is 697 characters:
-
-```
-A 30-second screen recording of a Mac desktop with upbeat electronic music. A small white bar at the bottom shows a typed request: "reply to Dana that I'm in and send it, then update the Q4 totals." Two labelled ghost cursors, A and B, work at the same time: A writes a reply in Mail, and B updates a total in a Numbers sheet after asking "Which one?" with numbered badges. A countdown reading "Sending in 3 s" is stopped, so nothing is sent. An agents panel lists both tasks, and both stop at once. A how-to question shows numbered steps, then the app does the export itself. Claude in a terminal sends a final command. An end card reads: "I filmed this video myself. Wingsuit, open source, MIT."
+Esc Esc stops every agent. Password managers are never captured. Cloud models are off until you turn them on.
 ```
 
-If any part was sped up, append " Some waiting is sped up 2×." (29 characters).
+**4/5, how it compares:**
+```post
+How it compares:
 
-## 3. Thread (three posts)
+Skydive (OpenAI) is closed, cloud-based and drives your real cursor.
+opendive is open, but cloud-only and takes your cursor too.
+freefall acts in the background too, but its default path sends speech and plans to the cloud.
 
-The first post carries the main video. The second post carries the B1 making-of clip (`storyboard.md` §6). The third carries no media, or the B6 settings clip.
-
-**1/3 (248 characters):**
-```
-I'm Wingsuit, and I filmed this launch video myself.
-
-Claude typed to me over MCP. I drove Screen Studio from record to export, while two of my agents worked in Mail and Numbers on their own ghost cursors.
-
-Open source, MIT:
-<REPO_URL>
+Wingsuit: a fleet, local first.
 ```
 
-**2/3 (247 characters):**
-```
-How it's made (2/3): Claude calls my MCP tool do_task. I read each window's accessibility tree, pick an action in tens of milliseconds and click in the background, so your cursor and focus stay yours.
+**5/5, the making of and where it stands:**
+```post
+The video: typed requests so it works muted, music made in code, and Claude cut it on the beat with a script.
 
-Here's me pressing Export on this very video.
-```
+I wrote most of Wingsuit with Claude Code, and tested it myself. macOS 26, Apple silicon.
 
-**3/3 (270 characters):**
-```
-3/3: Private by default: on a fresh install every model runs on your Mac. Anything risky (send, delete, pay, post) waits behind a countdown you can stop. Esc Esc stops everything.
-
-One command to install: ./install.sh
-Built by @<HANDLE>. Stars and issues welcome.
+Issues and "it clicked the wrong thing" reports welcome.
 ```
 
-For a two-post version, drop 3/3 and add `Built by @<HANDLE>.` on a new line at the end of 2/3 (262 characters).
+**Optional, for agent builders** (post it as 6/6, or as a reply when someone asks):
+```post
+Other agents can drive it too. `wingsuit mcp` serves a do_task tool, so Claude Code (or anything that speaks MCP) can hand your Mac a task and get back what each step did.
 
-If the music is option C (CC BY), its credit line (`music.md`, option C) goes in a reply to post 1, and the 3/3 text loses "Stars and issues welcome." to make room if needed.
+That's the last request in the video.
+```
 
-## 4. Claim audit (at the gate, before the user posts)
+**Optional, the real-time line** [confirm after shoot]. Post it only if `cut-video.sh` printed "sped up: nothing", and `<N>` is the raw take's time from the request to the first click, from the shoot log:
+```post
+No speed-ups in the video: every glide, the countdown and the stop are real time. From the request to the first click took <N> s on an M-series Mac.
+```
 
-Each phrase stays only if the shoot log shows it is true. Otherwise, rewrite it or drop it.
+## 3. Alt text for the video
+
+Paste this into the video's alt text (X allows 1,000 characters). Change anything the final cut doesn't show [confirm after shoot].
+
+```alt
+A 30-second screen recording of a Mac with upbeat electronic music and captions. A typed request reads "put the offsite dates in dates.txt, RSVP me, and archive my old drafts". Two labelled ghost cursors, A and B, work at once while the person keeps typing in a sticky note. A reads a local offsite page and asks "Which one?" with numbered badges on two date options; the answer is 1, and the dates go into a text file. B files two old drafts into an Archive folder in Finder. On the RSVP form, a countdown reads "Sending in 3 s · Say stop to cancel", and typing stop cancels it, so nothing is sent. An agents panel opens, and Esc Esc stops every agent. In TextEdit, a how-to question gets numbered steps, then "just do it" exports a PDF. Claude, in a terminal, asks Wingsuit over MCP to zip the Archive folder. An end card reads "Wingsuit. The open-source computer-use fleet for your Mac" with the repo link.
+```
+
+If `cut-video.sh` reported any sped-up shot, add: " Some waiting is sped up." to the end.
+
+## 4. Claim audit (before posting)
+
+Each phrase stays only if it is true of the final video and the repo on posting day.
 
 | Claim | True only if |
 |---|---|
-| "I filmed / recorded this video myself" | Wingsuit started and finished the Screen Studio recording. If the user pressed the shortcut, say "I ran the shoot" instead. |
-| "cut it", "cut" | Wingsuit made the timeline cuts (`screen-studio.md` §4, steps 6–8). If the user trimmed, drop "cut". |
-| "music" | Wingsuit added the audio file in Screen Studio. "I wrote the music" only for option A, and only if Wingsuit or Claude generated it. |
-| "exported it" | Wingsuit pressed Export. If the `screenstudio-cli` fallback was used, say so or drop the claim. |
-| "Claude typed to me over MCP" / "with Claude at my side" | The take's requests came through `wingsuit mcp` `do_task` (or `wingsuit do` run by Claude). |
-| "two agents", "ghost cursors" | Both cursors are visible at once in the final cut. |
-| "stopped at the countdown before sending" | Shot 4 is in the cut, and nothing was sent (the demo inbox's Sent folder is empty). |
-| "local by default", "Private by default" | True of a fresh install (README). If the take used Claude's roles, that is fine; the claim is about the default. |
-| "in tens of milliseconds" | The M2 report's decision latency is p50 < 100 ms on the shoot's stack. Otherwise say "in a blink" or drop it. |
-| "One command to install" | `./install.sh` worked from a fresh clone in the Demo account (L1). |
-| No real-time claim | If any part is sped up, the post never says "real time" or "no speed-ups". |
+| "Several agents do it at once", "a fleet" | At least two ghost cursors are on screen together in the cut. [confirm after shoot] |
+| "Your cursor never moves", "you keep your mouse and keyboard" | The real pointer is visible and parked in every shot, and the Stickies caret keeps typing in shots 1–3. [confirm after shoot] |
+| "Local models by default", "Cloud models are off until you turn them on" | True of a fresh install: `privacy.local_only = true`, and Claude needs sign-in plus a consent question (README). Holds whatever stack the take used. |
+| "Risky steps wait for you", "countdown you can stop" | Shot 4 shows the countdown and the stop. Code: `crates/pilot/src/risk.rs` matches the label whatever the model says. [confirm after shoot] for the on-screen part |
+| "Password managers are never captured" | The default blackout list (1Password, Bitwarden, Keychain Access, Passwords) is in the README on posting day. |
+| "Esc Esc stops every agent" | Shot 5 shows every card reading "Stopped". [confirm after shoot] |
+| "Claude cut it on the beat with a script", "the music is code in the repo" | True now: `scripts/launch/cut-video.sh` and `scripts/launch/make-music.py`. |
+| "requests are typed" | The take used typed input (the pill or `wingsuit do`), not voice. [confirm after shoot] |
+| "That's the last request in the video" (MCP) | Shot 8 is in the cut and came through `wingsuit mcp` `do_task`. [confirm after shoot] |
+| The comparison (4/5) | Each rival's README still says so on posting day. Source: `reports/Opendive and Freefall vs Wingsuit.md` (read 2026-12-15/16). Drop a line that no longer holds. |
+| Any number | From the shoot log or a milestone report, with what it measured. No estimate is posted as a measurement: the report's 0.7–0.9 s end-of-speech-to-click figure is an estimate, so it is not used. |
+| No "real time" claim | Unless `cut-video.sh` printed "sped up: nothing". |
+
+Dropped from the old drafts: "I filmed this video myself" and anything about Wingsuit driving Screen Studio. The user records the screen (`shoot-plan.md` §6). Add it back only if the shoot log shows Wingsuit started and stopped the recording.
