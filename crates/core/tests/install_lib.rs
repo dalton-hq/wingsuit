@@ -33,7 +33,12 @@ fn bash(home: &Path, script: &str, stdin: &str) -> (i32, String) {
         .stderr(Stdio::piped())
         .spawn()
         .expect("bash");
-    child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
     let out = child.wait_with_output().unwrap();
     let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&out.stderr));
@@ -172,7 +177,10 @@ fn a_link_or_file_that_is_not_wingsuits_is_left_alone() {
         let (code, text) = home.link_cli();
         assert_eq!(code, 1, "{foreign}: {text}");
         assert_eq!(home.points_at(), foreign, "{text}");
-        assert!(text.contains("left alone") && text.contains(APP_CORE), "{text}");
+        assert!(
+            text.contains("left alone") && text.contains(APP_CORE),
+            "{text}"
+        );
     }
     let home = Home::new();
     std::fs::create_dir_all(home.link().parent().unwrap()).unwrap();

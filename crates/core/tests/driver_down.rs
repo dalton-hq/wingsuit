@@ -199,9 +199,7 @@ async fn a_headless_task_fails_with_the_reason() {
     let rt = Runtime::start(config(), opts(None))
         .await
         .expect("the core stays up");
-    let report = rt
-        .run_task("open Notes", TaskOverrides::default(), T)
-        .await;
+    let report = rt.run_task("open Notes", TaskOverrides::default(), T).await;
     assert!(report.finished, "{report:?}");
     assert_eq!(
         report.outcomes.last().map(|(_, out)| out),

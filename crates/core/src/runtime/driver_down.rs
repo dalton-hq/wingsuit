@@ -42,10 +42,7 @@ pub(super) async fn start(socket: PathBuf) -> Result<CuaMcpDriver, &'static str>
 /// The doctor's checks for a core that started without a driver: a driver that checks out now
 /// was fixed since, and only reopening Wingsuit picks it up.
 pub(super) fn since_fixed(checks: &mut [Check]) {
-    for check in checks
-        .iter_mut()
-        .filter(|c| c.id == "cua_driver" && c.ok)
-    {
+    for check in checks.iter_mut().filter(|c| c.id == "cua_driver" && c.ok) {
         *check = Check::fail(
             "cua_driver",
             "works now, but Wingsuit started without it",
@@ -109,12 +106,7 @@ impl Driver for NoDriver {
         self.fail()
     }
 
-    async fn scroll(
-        &self,
-        _: &str,
-        _: &ElementRef,
-        _: i32,
-    ) -> Result<ActionOutcome, DriverError> {
+    async fn scroll(&self, _: &str, _: &ElementRef, _: i32) -> Result<ActionOutcome, DriverError> {
         self.fail()
     }
 
@@ -153,7 +145,10 @@ mod tests {
         since_fixed(&mut checks);
         assert!(!checks[0].ok, "{checks:?}");
         assert!(
-            checks[0].fix.as_deref().is_some_and(|f| f.contains("open it again")),
+            checks[0]
+                .fix
+                .as_deref()
+                .is_some_and(|f| f.contains("open it again")),
             "{checks:?}"
         );
         assert!(checks[1].ok, "other checks are left alone: {checks:?}");
