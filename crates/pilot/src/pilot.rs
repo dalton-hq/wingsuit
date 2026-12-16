@@ -68,6 +68,7 @@ use crate::status::{AgentStatus, PilotStatus, TASK_HISTORY, TaskRecord};
 use crate::step::{
     self, Intent, MODELS_UP, StepOutcome, Stepped, glide_ms, replay_step, run_step_detailed,
 };
+use crate::sysprompt;
 use crate::teach::{self, TeachOutcome};
 use crate::text::words;
 use crate::ui::{
@@ -91,6 +92,9 @@ const FOR_ME_MIN: f32 = 0.3;
 const CHATTER_MIN: f32 = 0.7;
 /// A quick `window` answer at or above this picks the window.
 const WINDOW_MIN: f32 = 0.6;
+/// A document title named in the words picks its window only with at least this many letters
+/// (pinned): "a" or "q4" are not a document.
+const TITLE_MIN_CHARS: usize = 4;
 /// A how-to question whose quick `kind` is `question` at or above this is taught, not acted on.
 const QUESTION_MIN: f32 = 0.6;
 /// While a lesson is up, this whole utterance switches it to acting.
@@ -4213,14 +4217,21 @@ fn start_window(
     cfg: &PilotConfig,
 ) -> Option<WindowInfo> {
     let blackout = cfg.blackout_list();
-    let allowed = |w: &&WindowInfo| w.on_screen && blackout.allows(&w.bundle_id);
+    let usable =
+        |w: &&WindowInfo| w.on_screen && blackout.allows(&w.bundle_id) && sysprompt::usable(w);
     let named = tasks.iter().find_map(|t| {
-        let app = agents::named_app(windows, t.app_hint.as_deref()?)?;
-        front_window(windows, &app).filter(|w| allowed(w)).cloned()
+        let app = meant_app(windows, t)?;
+        front_window(windows, &app).filter(|w| usable(w)).cloned()
     });
     named
-        .or_else(|| windows.iter().filter(allowed).find(|w| w.focused).cloned())
-        .or_else(|| windows.iter().find(allowed).cloned())
+        .or_else(|| {
+            tasks
+                .iter()
+                .find_map(|t| titled_window(windows.iter().filter(usable), &t.text))
+                .cloned()
+        })
+        .or_else(|| windows.iter().filter(usable).find(|w| w.focused).cloned())
+        .or_else(|| windows.iter().find(usable).cloned())
 }
 
 struct AgentEnd {
@@ -4609,11 +4620,15 @@ fn target_window(
 ) -> Where {
     let blackout = cfg.blackout_list();
     let allowed = |w: &&WindowInfo| w.on_screen && blackout.allows(&w.bundle_id);
-    if let Some(app) = spec
-        .app_hint
-        .as_deref()
-        .and_then(|hint| agents::named_app(windows, hint))
-    {
+    let usable = |w: &&WindowInfo| allowed(w) && sysprompt::usable(w);
+    if let Some(app) = meant_app(windows, spec) {
+        if sysprompt::PROMPT_APPS
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(&app))
+        {
+            // A macOS prompt is the user's: never the window, even named outright.
+            return Where::Nowhere;
+        }
         match front_window(windows, &app) {
             Some(w) => return Where::Win(w.clone()),
             None if spec
@@ -4636,16 +4651,96 @@ fn target_window(
     }
     if let Some((title, p)) = quick.and_then(|q| q.window.as_ref())
         && *p >= WINDOW_MIN
-        && let Some(w) = windows.iter().filter(allowed).find(|w| w.title == *title)
+        && let Some(w) = windows.iter().filter(usable).find(|w| w.title == *title)
     {
         return Where::Win(w.clone());
     }
-    windows
+    if let Some(w) = titled_window(windows.iter().filter(usable), &spec.text) {
+        return Where::Win(w.clone());
+    }
+    front_usable(windows, cfg).map_or(Where::Nowhere, Where::Win)
+}
+
+/// Where work with no app named goes: the focused window when it is a usable one; when the
+/// focused window is a macOS prompt, Wingsuit's own, the system's chrome (or no window is
+/// focused), the frontmost usable window. A focused blackout window stands: it is never
+/// passed over for one behind it.
+fn front_usable(windows: &[WindowInfo], cfg: &PilotConfig) -> Option<WindowInfo> {
+    let blackout = cfg.blackout_list();
+    let allowed = |w: &&WindowInfo| w.on_screen && blackout.allows(&w.bundle_id);
+    match windows.iter().find(|w| w.on_screen && w.focused) {
+        Some(f) if !blackout.allows(&f.bundle_id) => None,
+        Some(f) if sysprompt::usable(f) => Some(f.clone()),
+        _ => windows
+            .iter()
+            .filter(allowed)
+            .find(|w| sysprompt::usable(w))
+            .cloned(),
+    }
+}
+
+/// The running app a task means: the app its hint names, else the one running app with a
+/// usable on-screen window that its words name anywhere ([`step::app_named_in`]: "spotify's
+/// kinda loud"). Not for "open …" words whose object names no app as a whole: "open the
+/// attachment preview" stays in the window.
+fn meant_app(windows: &[WindowInfo], spec: &TaskSpec) -> Option<String> {
+    if let Some(app) = spec
+        .app_hint
+        .as_deref()
+        .and_then(|hint| agents::named_app(windows, hint))
+    {
+        return Some(app);
+    }
+    let said = crate::text::unfilled(&spec.text);
+    let w = words(&said);
+    if ["open ", "launch ", "switch to "]
         .iter()
-        .filter(allowed)
-        .find(|w| w.focused)
-        .cloned()
-        .map_or(Where::Nowhere, Where::Win)
+        .any(|verb| w.starts_with(verb))
+        && spec.app_hint.is_none()
+    {
+        return None;
+    }
+    let mut apps: Vec<String> = Vec::new();
+    for w in windows.iter().filter(|w| sysprompt::usable(w)) {
+        if !apps.contains(&w.app_name) {
+            apps.push(w.app_name.clone());
+        }
+    }
+    step::app_named_in(&apps, &said)
+}
+
+/// The one window whose document title the words name: the title before " — " (an app's
+/// "Edited" or its name), without a file extension, every word of it said in order ("the
+/// shopping list i've got up" names `shopping-list.txt`). Two windows that match are no
+/// match.
+fn titled_window<'a>(
+    windows: impl Iterator<Item = &'a WindowInfo>,
+    said: &str,
+) -> Option<&'a WindowInfo> {
+    use wingsuit_eyes::text::words as tokens;
+    let said = tokens(said);
+    let names = |w: &WindowInfo| {
+        let core = [" — ", " – ", " - "]
+            .iter()
+            .fold(w.title.as_str(), |t, sep| t.split(sep).next().unwrap_or(t));
+        let stem = match core.rsplit_once('.') {
+            Some((stem, ext))
+                if !stem.is_empty()
+                    && (1..=5).contains(&ext.len())
+                    && ext.chars().all(|c| c.is_ascii_alphanumeric()) =>
+            {
+                stem
+            }
+            _ => core,
+        };
+        let t = tokens(stem);
+        !t.is_empty()
+            && t.iter().map(String::len).sum::<usize>() >= TITLE_MIN_CHARS
+            && said.windows(t.len()).any(|s| s == t.as_slice())
+    };
+    let mut found = windows.filter(|w| names(w));
+    let first = found.next()?;
+    found.next().is_none().then_some(first)
 }
 
 /// An app's front window: its focused one, else its first on-screen one, matching its name in
@@ -4810,6 +4905,136 @@ mod tests {
             app_hint: app.map(str::to_string),
             secret: plan::Secret::None,
         }
+    }
+
+    // ------------------------------------------------ QA 2026-12-16: the right window
+
+    fn titled(app: &str, id: u32, title: &str, focused: bool) -> WindowInfo {
+        WindowInfo {
+            title: title.into(),
+            ..window(app, id, focused)
+        }
+    }
+
+    /// The desk during QA, front to back: the macOS screen-capture alert in front (focused or,
+    /// as cua reports an app it does not list, not), then Spotify, a TextEdit document,
+    /// Preview and Calculator.
+    fn desk(alert_focused: bool) -> Vec<WindowInfo> {
+        vec![
+            titled("UserNotificationCenter", 1, "", alert_focused),
+            titled("Spotify", 2, "Spotify Premium", false),
+            titled("TextEdit", 3, "shopping-list.txt", false),
+            titled("Preview", 4, "receipt.pdf", false),
+            titled("Calculator", 5, "Calculator", false),
+        ]
+    }
+
+    fn task_of(text: &str) -> TaskSpec {
+        as_command(text)
+    }
+
+    fn landed(place: Where) -> Option<String> {
+        match place {
+            Where::Win(w) => Some(w.app_name),
+            _ => None,
+        }
+    }
+
+    /// Every row the teammate suite hit "Which window?" on, with the alert in front.
+    #[test]
+    fn teammate_wordings_reach_the_right_window_past_a_system_alert() {
+        let cfg = PilotConfig::default();
+        for focused in [true, false] {
+            let windows = desk(focused);
+            for (said, want) in [
+                ("open up the calculator for me real quick", "Calculator"),
+                ("spotify's kinda loud, knock it down a notch", "Spotify"),
+                ("flip shuffle on spotify will ya", "Spotify"),
+                (
+                    "uhh open that blue-swatch pic from the tests folder in preview",
+                    "Preview",
+                ),
+                (
+                    "remind me what's on the shopping list i've got up",
+                    "TextEdit",
+                ),
+                // No app, no document: the frontmost normal window, never the alert.
+                ("is this thing in light mode or dark mode rn", "Spotify"),
+            ] {
+                let spec = task_of(said);
+                assert_eq!(
+                    landed(target_window(&windows, &spec, None, None, &cfg)).as_deref(),
+                    Some(want),
+                    "{said} (alert focused: {focused})"
+                );
+                let start = start_window(&windows, std::slice::from_ref(&spec), &cfg);
+                assert_eq!(
+                    start.map(|w| w.app_name).as_deref(),
+                    Some(want),
+                    "loop start: {said} (alert focused: {focused})"
+                );
+            }
+        }
+    }
+
+    /// A system prompt, Wingsuit or the Dock alone: nothing to act in, so the step asks.
+    #[test]
+    fn only_system_windows_is_which_window() {
+        let cfg = PilotConfig::default();
+        let mut own = titled("Wingsuit", 6, "", false);
+        own.bundle_id = sysprompt::OWN_BUNDLE.into();
+        let windows = vec![
+            titled("UserNotificationCenter", 1, "", true),
+            titled("SecurityAgent", 2, "", false),
+            titled("Dock", 3, "", false),
+            own,
+        ];
+        let spec = task_of("is this thing in light mode or dark mode rn");
+        assert!(matches!(
+            target_window(&windows, &spec, None, None, &cfg),
+            Where::Nowhere
+        ));
+        assert_eq!(start_window(&windows, &[spec], &cfg), None);
+        // Named outright, a prompt is still never the window.
+        let spec = task_of("click allow in UserNotificationCenter");
+        assert!(!matches!(
+            target_window(&windows, &spec, None, None, &cfg),
+            Where::Win(_)
+        ));
+    }
+
+    /// A document title the words name picks that window only when exactly one matches; a
+    /// focused usable window otherwise stands.
+    #[test]
+    fn a_document_named_by_title_is_the_window_when_only_one_matches() {
+        let cfg = PilotConfig::default();
+        let mut windows = desk(false);
+        windows.push(titled("Notes", 7, "Groceries", true));
+        let spec = task_of("remind me what's on the shopping list i've got up");
+        assert_eq!(
+            landed(target_window(&windows, &spec, None, None, &cfg)).as_deref(),
+            Some("TextEdit")
+        );
+        windows.push(titled("Numbers", 8, "Shopping List — Edited", false));
+        assert_eq!(
+            landed(target_window(&windows, &spec, None, None, &cfg)).as_deref(),
+            Some("Notes"),
+            "two windows match: the focused one stands"
+        );
+    }
+
+    /// The user's focused, usable window still wins over the frontmost-window fallback, and a
+    /// focused blackout window still asks.
+    #[test]
+    fn a_usable_focused_window_still_wins() {
+        let cfg = PilotConfig::default();
+        let mut windows = desk(false);
+        windows.push(titled("Notes", 7, "Groceries", true));
+        let spec = task_of("is this thing in light mode or dark mode rn");
+        assert_eq!(
+            landed(target_window(&windows, &spec, None, None, &cfg)).as_deref(),
+            Some("Notes")
+        );
     }
 
     /// Finish-tasks review, Important 3: the user works in Notes while the plan works in Mail.

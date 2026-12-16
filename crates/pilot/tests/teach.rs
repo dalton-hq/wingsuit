@@ -810,12 +810,15 @@ async fn open_and_in_window_places_still_work_with_the_app_list() {
     assert_eq!(clicks(&p.fake), vec![token_of("Reply")]);
 }
 
-/// An unnamed lesson with no usable window in front asks which window.
+/// An unnamed lesson with no usable window asks which window. (QA 2026-12-16: with no window
+/// focused, the frontmost usable one is used, so the only window here is a macOS prompt, the
+/// user's to answer.)
 #[tokio::test(start_paused = true)]
 async fn an_unnamed_lesson_with_no_window_in_front_asks_which() {
     let fake = Arc::new(FakeDriver::default());
     let mut m = mail();
     m.info.focused = false;
+    m.info.app_name = "UserNotificationCenter".into();
     fake.add_window(m);
     let p = pilot_harness(fake, false, asker(0.9), PilotConfig::default(), None);
     type_in(&p, "how do I reply?").await;

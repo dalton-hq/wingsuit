@@ -1794,6 +1794,81 @@ pub(crate) fn names_an_app(apps: &[String], said: &str) -> bool {
     })
 }
 
+/// App names that are everyday words too ("add up the numbers", "take notes"): named anywhere
+/// in a request, they count as the app only when marked as one ([`APP_MARKERS`], or "notes's")
+/// (pinned, lowercase).
+const COMMON_WORD_APPS: [&str; 22] = [
+    "notes",
+    "numbers",
+    "pages",
+    "music",
+    "photos",
+    "messages",
+    "mail",
+    "reminders",
+    "calendar",
+    "maps",
+    "news",
+    "books",
+    "preview",
+    "contacts",
+    "clock",
+    "weather",
+    "stocks",
+    "home",
+    "shortcuts",
+    "terminal",
+    "podcasts",
+    "freeform",
+];
+/// Words that mark the next word as an app's name: "on spotify", "in notes" (pinned). One
+/// "the", "my" or "that" may stand between.
+const APP_MARKERS: [&str; 9] = [
+    "in", "on", "into", "to", "from", "with", "using", "via", "open",
+];
+
+/// The one app of `apps` the request names as whole words anywhere: its name, short name or
+/// alias ([`app_names`]), the possessive too ("spotify's kinda loud", "flip shuffle on spotify
+/// will ya"). Never inside another word, never fuzzy. A name that is an everyday word
+/// ([`COMMON_WORD_APPS`]) counts only when marked as an app's. Two apps named: `None`.
+pub(crate) fn app_named_in(apps: &[String], said: &str) -> Option<String> {
+    // Each word said, and whether it was possessive ("spotify's", "notes'").
+    let said: Vec<(String, bool)> = crate::text::words(&said.replace('’', "'"))
+        .split(' ')
+        .filter(|w| !w.is_empty())
+        .map(
+            |w| match w.strip_suffix("'s").or_else(|| w.strip_suffix('\'')) {
+                Some(bare) => (bare.to_string(), true),
+                None => (w.to_string(), false),
+            },
+        )
+        .collect();
+    let marker = |i: usize| APP_MARKERS.contains(&said[i].0.as_str());
+    let marked = |at: usize, end: usize| {
+        said[end - 1].1
+            || at.checked_sub(1).is_some_and(|i| {
+                marker(i)
+                    || (matches!(said[i].0.as_str(), "the" | "my" | "that")
+                        && i.checked_sub(1).is_some_and(marker))
+            })
+    };
+    let names_it = |app: &String| {
+        app_names(app).iter().any(|name| {
+            let n: Vec<&str> = name.split(' ').collect();
+            let common = COMMON_WORD_APPS.contains(&name.as_str());
+            (0..said.len()).any(|at| {
+                let end = at + n.len();
+                end <= said.len()
+                    && said[at..end].iter().zip(&n).all(|((w, _), n)| w == n)
+                    && (!common || marked(at, end))
+            })
+        })
+    };
+    let mut named = apps.iter().filter(|a| names_it(a));
+    let first = named.next()?;
+    named.all(|a| a == first).then(|| first.clone())
+}
+
 /// How well `bare` names `app`: `(exact, score)`. Exact is one of its names; a name that starts
 /// with the words, or holds them word for word, scores [`APP_PREFIX_SCORE`]; anything else is
 /// how alike they are ([`similarity`]).
@@ -3775,4 +3850,59 @@ async fn append_row(path: &Path, row: &RowOut<'_>) -> Result<(), String> {
     .await
     .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{app_named_in, names_an_app};
+
+    fn apps(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    /// QA 2026-12-16 (s12, s13): a running app named anywhere is the app, possessive too.
+    #[test]
+    fn an_app_named_anywhere_is_the_app() {
+        let running = apps(&[
+            "Spotify",
+            "TextEdit",
+            "Preview",
+            "Calculator",
+            "Google Chrome",
+        ]);
+        for (said, want) in [
+            (
+                "spotify's kinda loud, knock it down a notch",
+                Some("Spotify"),
+            ),
+            ("flip shuffle on spotify will ya", Some("Spotify")),
+            ("skip this song in Spotify", Some("Spotify")),
+            ("spotify will ya turn it up", Some("Spotify")),
+            ("what's on the calculator", Some("Calculator")),
+            ("reload chrome", Some("Google Chrome")),
+            ("go back in the browser", None),
+            // Never inside another word, never fuzzy.
+            ("spotifyish noise", None),
+            ("spotfiy is loud", None),
+            // An everyday word is the app only when marked as one.
+            ("preview the attachment", None),
+            ("zoom in on preview", Some("Preview")),
+            ("preview's window is tiny", Some("Preview")),
+            ("open that pic in preview", Some("Preview")),
+            // Two apps named: neither.
+            ("copy from textedit into spotify", None),
+        ] {
+            assert_eq!(app_named_in(&running, said).as_deref(), want, "{said}");
+        }
+    }
+
+    /// The "open X" rule stays: an app's name inside a longer phrase after "open" is not the
+    /// app ("open the attachment preview" stays in the window).
+    #[test]
+    fn names_an_app_still_wants_the_whole_object() {
+        let running = apps(&["Preview", "Notes"]);
+        assert!(!names_an_app(&running, "the attachment preview"));
+        assert!(names_an_app(&running, "preview"));
+        assert!(names_an_app(&running, "the notes app"));
+    }
 }
