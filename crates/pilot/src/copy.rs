@@ -339,3 +339,62 @@ pub fn keys_label(keys: &str) -> String {
     }
     out
 }
+
+// ---------------------------------------------------------------- the task loop
+
+/// A menu-bar command's path as one label: "Format > Font > Bigger".
+pub fn menu_label(path: &[String]) -> String {
+    path.iter()
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join(" > ")
+}
+
+/// The bar while the task loop first looks at the screen.
+pub const DRIVE_START: &str = "Looking at the screen";
+/// The task loop used every turn or action it had.
+pub const DRIVE_BUDGET: &str = "That took more steps than I allow, so I stopped.";
+/// The task loop kept doing the same thing on the same screen.
+pub const DRIVE_LOOPED: &str = "I kept doing the same thing, so I stopped.";
+/// The model did not answer within the loop's deadline.
+pub const DRIVE_SLOW: &str = "The model took too long, so I stopped.";
+/// The model's answer did not parse, twice.
+pub const DRIVE_CONFUSED: &str = "I couldn't make sense of the model's answer, so I stopped.";
+/// The model could not be reached or refused.
+pub const DRIVE_NO_MODEL: &str = "I couldn't reach the model, so I stopped.";
+/// The loop's model aimed at a password field: it never types one.
+pub const DRIVE_NO_PASSWORDS: &str = "I don't type passwords.";
+/// The app's menus cannot be pressed in the background.
+pub const DRIVE_NO_MENUS: &str = "Its menus can't be used in the background.";
+/// The model named an element or menu that is not on screen.
+pub const DRIVE_NOT_THERE: &str = "That isn't on screen any more.";
+/// The goal is done and nothing more needs saying.
+pub const DRIVE_DONE: &str = "Done";
+
+/// A panel line for one of the loop's actions: "Click Save", "Type \"eggs, milk\"".
+pub fn drive_line(verb: &str, what: &str) -> String {
+    let what = what.trim();
+    if what.is_empty() {
+        capitalize(verb)
+    } else {
+        format!("{} {what}", capitalize(verb))
+    }
+}
+
+/// What the loop typed, cut for a panel line.
+pub fn quoted(text: &str) -> String {
+    const MAX: usize = 40;
+    let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.chars().count() > MAX {
+        let cut: String = one_line.chars().take(MAX - 1).collect();
+        format!("\"{}…\"", cut.trim_end())
+    } else {
+        format!("\"{one_line}\"")
+    }
+}
+
+/// An app the loop opened that is on the blackout list.
+pub fn drive_blackout(app: &str) -> String {
+    format!("{app} is on your Never look at list, so I stopped there.")
+}

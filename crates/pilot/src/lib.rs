@@ -9,6 +9,7 @@ pub mod config;
 pub mod confirm;
 pub mod copy;
 pub mod dictation;
+pub mod drive;
 pub mod events;
 pub mod fallback;
 pub mod gate;

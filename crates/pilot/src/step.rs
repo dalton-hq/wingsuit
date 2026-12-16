@@ -222,6 +222,10 @@ pub(crate) const MODELS_UP: &str = "Run wingsuit models up.";
 pub const DECIDE_PATIENCE: u32 = 5;
 /// The role given to app candidates.
 const APP_ROLE: &str = "app";
+/// The role given to a shortcut the task loop presses in the window.
+const KEYS_ROLE: &str = "keys";
+/// The role given to a menu-bar command the task loop presses.
+const MENU_ROLE: &str = "menu item";
 /// The `decide.rule` name of an app picked by its name.
 const APP_RULE: &str = "app_name";
 /// Labels in the decide state are cut to this many characters.
@@ -280,6 +284,9 @@ pub(crate) struct Stepped {
     pub cant_tell: Option<String>,
     /// The step aimed the user's words at a password field: its request is never learned.
     pub secret: bool,
+    /// The step would have asked, or put up the Stuck card, and handed the words to the task
+    /// loop instead ([`AgentCtx::hand_off`]). Nothing landed; the outcome is `Deferred`.
+    pub hand_off: bool,
 }
 
 impl From<StepOutcome> for Stepped {
@@ -297,6 +304,7 @@ impl From<StepOutcome> for Stepped {
             confirmed: false,
             cant_tell: None,
             secret: false,
+            hand_off: false,
         }
     }
 }
@@ -334,17 +342,29 @@ enum Halt {
     Lost,
 }
 
-/// What deep think said to try instead, for one more attempt.
+/// What deep think said to try instead, for one more attempt; or one action the task loop
+/// chose (`drive.rs`).
 struct Forced {
     action: ActionKind,
     aim: Aim,
+    /// The confidence the commit rules see.
+    conf: f32,
+    /// One of the task loop's actions: never composed, never retried, no Stuck card.
+    drive: bool,
 }
 
-enum Aim {
+/// What a forced action is aimed at.
+pub(crate) enum Aim {
     /// An element of the window, found again by (role, label, path).
     Element(Selector),
     /// A point in global screen points, with the OCR text under it when there is any.
     Point(f64, f64, Option<String>),
+    /// The window itself: a shortcut, whose keys are the intent's.
+    Keys,
+    /// A menu-bar command of the window's app, by its path.
+    Menu(Vec<String>),
+    /// An app, by name: opened (or found running) without activating it.
+    App(String),
 }
 
 /// What an attempt did, filled in as it goes.
@@ -373,6 +393,8 @@ struct Landed {
     /// The attempt aimed the user's words at a password field: nothing of it may be logged or
     /// learned.
     secret: bool,
+    /// The attempt would have asked and handed off to the task loop instead.
+    hand_off: bool,
 }
 
 /// The step: attempts, the one retry after a failed check, loops and the Stuck card.
@@ -434,6 +456,16 @@ async fn run(
             }
             None => false,
         };
+        // Would ask, or put up the Stuck card: the task loop takes the words instead.
+        if (landed.hand_off || stuck_now) && hands_off(ctx, intent, skill) {
+            log_row(ctx, intent, row, &out).await;
+            return Stepped {
+                fingerprint: first_fp,
+                secret,
+                hand_off: true,
+                ..Stepped::from(StepOutcome::Deferred)
+            };
+        }
         // Before the card: one Deep-role call may point at what to try instead.
         if stuck_now && !deep_tried {
             deep_tried = true;
@@ -480,6 +512,7 @@ async fn run(
             confirmed: landed.confirmed,
             cant_tell,
             secret,
+            hand_off: false,
         };
     }
 }
@@ -518,8 +551,9 @@ async fn attempt(
     row: &mut Option<Row>,
     landed: &mut Landed,
 ) -> StepOutcome {
-    // Composed text needs the whole request: never mid-sentence.
-    let compose = wants_compose(ctx, intent);
+    // Composed text needs the whole request: never mid-sentence. The task loop's own actions
+    // type the loop's words as they are.
+    let compose = !forced.is_some_and(|f| f.drive) && wants_compose(ctx, intent);
     if compose && intent.phase == Phase::MidSentence {
         return StepOutcome::Deferred;
     }
@@ -543,7 +577,12 @@ async fn attempt(
 
     // 3. Snapshot and list (or the app list, for "open X"; a skill step is always in the
     // window).
-    let mut seen = match observe(ctx, win, intent, skill.is_none() && forced.is_none()).await {
+    let observed = match forced.map(|f| &f.aim) {
+        // The loop names the app: the app list is that one app.
+        Some(Aim::App(app)) => Ok(Seen::Apps(vec![(1, app.clone())])),
+        _ => observe(ctx, win, intent, skill.is_none() && forced.is_none()).await,
+    };
+    let mut seen = match observed {
         Ok(seen) => seen,
         Err(e) => return StepOutcome::Failed(e.to_string()),
     };
@@ -582,7 +621,7 @@ async fn attempt(
         // Deep think's answer: no model call, the same commit rules after it. No score was made
         // for it: its own label's rule floor decides what is risky.
         (None, Some(f)) => match forced_target(&seen, intent, f) {
-            Some(target) => (f.action, Some(target.n), DEEP_CONF, 0, Some(target)),
+            Some(target) => (f.action, Some(target.n), f.conf, 0, Some(target)),
             None => {
                 landed.halt = Some(Halt::Lost);
                 return StepOutcome::Deferred;
@@ -750,6 +789,10 @@ async fn attempt(
         if (target.is_none() || conf < t.ask || must_ask) && can_guess {
             guessing = true;
         } else if target.is_none() || conf < t.ask || must_ask {
+            if fresh && hands_off(ctx, intent, skill) {
+                landed.hand_off = true;
+                return StepOutcome::Deferred;
+            }
             match ask(ctx, win, intent, &seen).await {
                 Answer::Chose(a) => {
                     n = Some(a);
@@ -1171,6 +1214,83 @@ async fn attempt(
     }
 }
 
+/// Whether a step that would ask (or put up the Stuck card) hands its words to the task loop
+/// instead: the agent allows it, the turn is over, the step is the user's own words (no skill
+/// replay), and its words may go to a model (never a secret, never words that are only
+/// dictation).
+fn hands_off(ctx: &AgentCtx, intent: &Intent, skill: Option<&SkillStep>) -> bool {
+    ctx.hand_off
+        && ctx.llm.is_some()
+        && intent.phase == Phase::EndOfTurn
+        && skill.is_none()
+        && !intent.secret()
+        && !plan::names_secret(&intent.text)
+        && intent.for_models() == intent.text
+}
+
+/// What one of the task loop's actions did.
+pub(crate) struct DriveActed {
+    pub stepped: Stepped,
+    /// The same action met the same screen once too often (`LoopDetector`): nothing landed.
+    pub looped: bool,
+    /// What the action was aimed at is not in the window any more: nothing landed.
+    pub lost: bool,
+}
+
+/// One action the task loop chose, through the step's own pipeline from the blackout check
+/// on: the commit rules (the risk floor and the countdown), the ghost cursor, background
+/// delivery, the check after it and the undo log. The model chose it, so it is taken at full
+/// confidence; it is never retried, composed or followed by the Stuck card: the loop looks
+/// again and decides.
+pub(crate) async fn drive_action(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    intent: &Intent,
+    action: ActionKind,
+    aim: Aim,
+) -> DriveActed {
+    ctx.undo.lock().await.begin_step();
+    let forced = Forced {
+        action,
+        aim,
+        conf: 1.0,
+        drive: true,
+    };
+    let mut row = None;
+    let mut landed = Landed::default();
+    let out = attempt(ctx, win, intent, None, Some(&forced), &mut row, &mut landed).await;
+    let looped = matches!(landed.halt, Some(Halt::Looped));
+    let lost = matches!(landed.halt, Some(Halt::Lost));
+    let cant_tell = match &out {
+        StepOutcome::Done { label, .. }
+            if landed.passed == Some(false)
+                && (landed.class == Some(ActionClass::Risky) || landed.confirmed) =>
+        {
+            Some(copy::cant_tell(label))
+        }
+        _ => None,
+    };
+    let verified = matches!(out, StepOutcome::Done { .. }) && landed.passed == Some(true);
+    DriveActed {
+        stepped: Stepped {
+            out,
+            role: landed.role,
+            opened: landed.opened,
+            sel: landed.sel,
+            verified,
+            fingerprint: landed.fingerprint,
+            replayed: false,
+            class: landed.class,
+            confirmed: landed.confirmed,
+            cant_tell,
+            secret: landed.secret,
+            hand_off: false,
+        },
+        looped,
+        lost,
+    }
+}
+
 // ---------------------------------------------------------------- what the step can pick from
 
 /// The candidates: elements of one window snapshot, or app names for "open X".
@@ -1217,6 +1337,8 @@ struct Target {
     /// A point only pixels located, with no text under it: nothing says what it is, so it is
     /// Risky and always counts down.
     unread: bool,
+    /// A menu-bar command, by its path: pressed through the menu, never clicked.
+    menu: Option<Vec<String>>,
 }
 
 impl Target {
@@ -1231,6 +1353,7 @@ impl Target {
             point: None,
             secure: verify::is_secure(el),
             unread: false,
+            menu: None,
         }
     }
 
@@ -1246,6 +1369,7 @@ impl Target {
             point: Some(frame.center()),
             secure: false,
             unread: false,
+            menu: None,
         }
     }
 
@@ -1361,6 +1485,7 @@ impl Seen {
                 point: None,
                 secure: false,
                 unread: false,
+                menu: None,
             }),
         }
     }
@@ -2191,6 +2316,10 @@ async fn act(
             opened = Some(w);
             None
         }),
+        (ActionKind::Click, _) if target.menu.is_some() => {
+            let path = target.menu.as_deref().unwrap_or_default();
+            d.press_menu(s, win.win, path).await.map(Some)
+        }
         (ActionKind::Shortcut, _) => match intent.keys.as_deref() {
             Some(keys) => d.press_keys(s, win.win, keys).await.map(Some),
             None => Err(DriverError::NotFound(copy::NO_SHORTCUT.to_string())),
@@ -2935,6 +3064,31 @@ fn forced_target(seen: &Seen, intent: &Intent, f: &Forced) -> Option<Target> {
             under.as_deref(),
             intent.for_models().trim(),
         )),
+        Aim::Keys => Some(Target {
+            n: 0,
+            label: intent.keys.as_deref().map(copy::keys_label)?,
+            role: KEYS_ROLE.into(),
+            frame: None,
+            element: None,
+            path: None,
+            point: None,
+            secure: false,
+            unread: false,
+            menu: None,
+        }),
+        Aim::Menu(path) => Some(Target {
+            n: 0,
+            label: copy::menu_label(path),
+            role: MENU_ROLE.into(),
+            frame: None,
+            element: None,
+            path: None,
+            point: None,
+            secure: false,
+            unread: false,
+            menu: Some(path.clone()),
+        }),
+        Aim::App(_) => seen.target(1),
     }
 }
 
@@ -3011,7 +3165,12 @@ async fn deep_think(
             Aim::Point(x, y, under)
         }
     };
-    Some(Forced { action, aim })
+    Some(Forced {
+        action,
+        aim,
+        conf: DEEP_CONF,
+        drive: false,
+    })
 }
 
 // ---------------------------------------------------------------- ui helpers

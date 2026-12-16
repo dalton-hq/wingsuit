@@ -165,3 +165,12 @@ pub fn bar_paused(agent: &str, text: &str) -> BarState {
         ..bar(BarKind::Paused, text)
     }
 }
+
+/// The task loop's note for this turn, and Stop.
+pub fn bar_driving(agent: &str, note: &str) -> BarState {
+    BarState {
+        agents: dot(agent, AgentState::Working),
+        button: Some(BarButton::Stop),
+        ..bar(BarKind::Acting, note)
+    }
+}
