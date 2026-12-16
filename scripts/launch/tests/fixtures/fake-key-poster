@@ -1,0 +1,7 @@
+#!/bin/sh
+# A stand-in key-poster for the shoot tests: logs its arguments, posts nothing.
+[ -n "${KP_LOG:-}" ] && echo "$*" >> "$KP_LOG"
+case "$1" in
+  esc-esc) echo "1 esc"; echo "2 esc" ;;
+  type) echo "3 typed 4" ;;
+esac

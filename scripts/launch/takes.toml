@@ -1,0 +1,207 @@
+# The launch video's takes, as data: what `scripts/launch/shoot.sh` sets up, says, presses and
+# stamps. docs/launch/shoot-plan.md explains the shots; scripts/launch/shoot.py reads this file.
+#
+# A set is one way to shoot the video, with its own edit list (the cut on the beat grid). Pick it
+# with `shoot.sh --set NAME`.
+#
+# A take is one recording. Before it starts, the demo files are rebuilt (demo-setup.sh) and its
+# windows are opened with `open -g`, so nothing is activated. A window with `front = true` is
+# opened in front instead (only teach mode needs that: it explains the app you're in).
+#
+# `front` is the app (bundle id) put back in front after every Enter you press in the terminal:
+# Stickies, so your caret types there and key-poster may post; TextEdit, so teach mode explains it.
+#
+# Steps run in order once the recorder is going:
+#   say = "..."        typed to Wingsuit through `wingsuit do --json "..."` (through the app while
+#                      it's open, so the pill shows it). It runs in the background; the next step
+#                      starts after `wait_s` seconds, or once it has finished with `wait = "done"`.
+#   you_type = "..."  you type it in the pill yourself, right after the cue's Enter (the Enter is
+#                      the stamp). Answers ("1") and "stop" must be: Wingsuit takes them only from
+#                      you, never from `wingsuit do` (a "stop" there is refused, a "1" is a new task).
+#   keys = [...]       `key-poster` arguments, e.g. ["esc-esc"] or ["type", "text"]. `frontmost`
+#                      is the app that must be in front (key-poster refuses otherwise).
+#                      `background = true` doesn't wait for it to finish.
+#   pause_s = N        just wait.
+#   cue = "..."        print this and wait for Enter before the step runs, for moments whose timing
+#                      depends on Wingsuit (badges are up, the countdown is showing). With no say or
+#                      keys, the Enter press itself is the stamped moment. Type s and Enter to skip
+#                      the step (the moment never came); its shot then continues the one before.
+#
+# `fit = "end"` on a step that starts a shot: when the request takes longer than the shot, the shot
+# shows its last seconds, ending half a second after Wingsuit finished, so the result lands on screen.
+#
+# `shot = N` says the step starts shot N of the set's edit list (counted from 1), landing on beat
+# `beat` of that shot (default 0). The cut then starts that shot `beat` beats (plus the lead) before
+# the step's stamp. A footage shot that no step starts continues from the shot before it.
+#
+# Captions come only from the run: a `say` step's exact text ("Typed"), a `keys` step's `caption`
+# ("Keys"), and the words in Wingsuit's own JSON lines ("Wingsuit"). Nothing else is ever captioned.
+# `caption = false` leaves a step out of the captions.
+#
+# `expect = ["asked"]` tells the rehearsal an ask is planned (you answer it on a cue), so it isn't
+# flagged; if the dry run doesn't ask, that is flagged instead.
+#
+# A take's `prepare` changes the fresh demo folder before its windows open:
+# { mkdir = "Archive" } or { move = ["old-draft-1.txt", "Archive"] }, never outside it.
+
+# Seconds the cut starts before a step's stamp, so the cut lands a breath before the moment.
+lead_s = 0.25
+
+[set.full]
+about = "The shoot plan's three takes: a fleet with an ask and a countdown, teach mode, Claude over MCP."
+edit_list = "docs/launch/edit-list.json"
+takes = ["full-1", "full-2", "full-3"]
+
+[set.simple]
+about = "A safer set that uses only what Wingsuit does today without asking: open an app, a menu command, a note in TextEdit, moving and renaming demo files in Finder, a question about a demo file."
+edit_list = "docs/launch/edit-list-simple.json"
+takes = ["simple-1"]
+
+# ---------------------------------------------------------------------------- set "full"
+
+[take.full-1]
+src = "take-1"
+about = "One request, two agents, an ask, a countdown stopped, Esc Esc stops all (shots 1-5)."
+windows = [
+  { app = "Safari", path = "offsite.html" },
+  { app = "TextEdit", path = "dates.txt" },
+  { app = "Finder", path = "." },
+]
+note = "Put one empty Stickies note frontmost, bottom right: the caret types there while Wingsuit works."
+front = "com.apple.Stickies"
+lead_in_s = 1.5
+tail_s = 3.0
+
+[[take.full-1.step]]
+keys = ["type", "my own notes, still typing while it works...", "--interval-ms", "90"]
+frontmost = "com.apple.Stickies"
+background = true
+caption = false
+
+[[take.full-1.step]]
+say = "put the offsite dates in dates.txt, RSVP me, and archive my old drafts"
+shot = 1
+expect = ["asked"]
+wait_s = 1.0
+
+[[take.full-1.step]]
+cue = "When the badges 1 and 2 are up on the options, press Enter here, then type 1 in the pill."
+you_type = "1"
+shot = 3
+beat = 4
+wait_s = 0.5
+
+[[take.full-1.step]]
+cue = "When the countdown shows on Send, press Enter here, then type stop in the pill."
+you_type = "stop"
+shot = 4
+beat = 4
+wait_s = 1.0
+
+[[take.full-1.step]]
+cue = "Open the agents panel on the pill if it isn't open, then press Enter for Esc Esc."
+keys = ["esc-esc"]
+frontmost = "com.apple.Stickies"
+caption = "Esc Esc"
+shot = 5
+beat = 4
+
+# ----------------------------------------------------------------------------
+
+[take.full-2]
+src = "take-2"
+about = "Teach mode in TextEdit, then just do it (shots 6-7)."
+windows = [
+  # Teach mode explains the app you're in, so TextEdit opens in front for this take.
+  { app = "TextEdit", path = "Launch notes.rtf", front = true },
+]
+front = "com.apple.TextEdit"
+lead_in_s = 1.5
+tail_s = 3.0
+
+[[take.full-2.step]]
+say = "how do I make this a PDF?"
+shot = 6
+
+[[take.full-2.step]]
+cue = "When the numbered steps are showing, press Enter here, then type just do it in the pill."
+you_type = "just do it"
+shot = 7
+
+[[take.full-2.step]]
+cue = "Press Enter when Launch notes.pdf is saved."
+
+# ----------------------------------------------------------------------------
+
+[take.full-3]
+src = "take-3"
+about = "Claude Code drives Wingsuit over MCP (shot 8). You type to Claude; the script only stamps."
+windows = [
+  { app = "Finder", path = "." },
+]
+note = "Put the terminal with Claude Code (wingsuit mcp configured) on screen, clean prompt, big font. The Archive folder, with both old drafts in it, is made for you."
+prepare = [{ mkdir = "Archive" }, { move = ["old-draft-1.txt", "Archive"] }, { move = ["old-draft-2.txt", "Archive"] }]
+lead_in_s = 1.5
+tail_s = 2.0
+
+[[take.full-3.step]]
+cue = "Ask Claude Code: use Wingsuit's do_task to zip the Archive folder in WingsuitTests. Press Enter as you send it."
+shot = 8
+
+[[take.full-3.step]]
+cue = "Press Enter when Claude prints the outcome."
+
+# ---------------------------------------------------------------------------- set "simple"
+
+[take.simple-1]
+src = "take-1"
+about = "Six plain requests, one after another; each waits until Wingsuit is done."
+windows = [
+  { app = "TextEdit", path = "dates.txt" },
+  { app = "Finder", path = "." },
+]
+note = "Put one empty Stickies note frontmost, bottom right: the caret types there while Wingsuit works."
+front = "com.apple.Stickies"
+lead_in_s = 1.5
+tail_s = 2.0
+
+[[take.simple-1.step]]
+keys = ["type", "my own notes, still typing while it works...", "--interval-ms", "90"]
+frontmost = "com.apple.Stickies"
+background = true
+caption = false
+
+[[take.simple-1.step]]
+say = "open Calculator"
+shot = 1
+wait = "done"
+
+[[take.simple-1.step]]
+say = "write March 12 to 14, Lisbon in dates.txt"
+shot = 2
+wait = "done"
+fit = "end"
+
+[[take.simple-1.step]]
+say = "make an Archive folder in WingsuitTests launch and move both old drafts into it"
+shot = 3
+wait = "done"
+fit = "end"
+
+[[take.simple-1.step]]
+say = "rename plan.txt to launch-plan.txt"
+shot = 4
+wait = "done"
+fit = "end"
+
+[[take.simple-1.step]]
+say = "show the ruler in TextEdit"
+shot = 5
+wait = "done"
+fit = "end"
+
+[[take.simple-1.step]]
+say = "what's the second step in launch-plan.txt?"
+shot = 6
+wait = "done"
+fit = "end"

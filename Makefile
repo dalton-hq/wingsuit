@@ -3,7 +3,7 @@ SHELL := /bin/bash
 CARGO ?= $(HOME)/.cargo/bin/cargo
 export ORT_DYLIB_PATH ?= /opt/homebrew/opt/onnxruntime/lib/libonnxruntime.dylib
 
-.PHONY: all build test lint fmt deny setup setup-check setup-evals setup-evals-check evals-ready test-scripts test-signing test-launch launch-music shell shell-test app run-app snapshots
+.PHONY: all build test lint fmt deny setup setup-check setup-evals setup-evals-check evals-ready test-scripts test-signing test-launch launch-music launch-montage shell shell-test app run-app snapshots
 
 # Release core first, then the app, which bundles target/release/wingsuit.
 all: build
@@ -46,6 +46,11 @@ test-launch:
 # The launch soundtrack: docs/launch/media/music.wav and music.mp3 (same bytes every run).
 launch-music:
 	python3 scripts/launch/make-music.py --mp3
+
+# The pill's real states, one per beat (docs/launch/media/pill-montage.mp4). Renders from
+# shell/build/snapshots (make -C shell snapshots first), or SNAPSHOTS=DIR.
+launch-montage:
+	python3 scripts/launch/pill-montage.py $(if $(SNAPSHOTS),--snapshots $(SNAPSHOTS))
 
 # Signs throwaway binaries with the real dev identity. Touches the dedicated
 # keychain, so it is not part of `make test`.

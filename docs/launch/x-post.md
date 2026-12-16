@@ -7,7 +7,7 @@ Date: 2026-12-16 · Status: final, ready to paste once the video is cut. The use
 - `<github-user>`: the GitHub account that owns the repo;
 - `<N>`: a number from the shoot log, only where marked.
 
-Lines marked **[confirm after shoot]** stay only if the final cut shows them (§4). Delete the marker before posting.
+Lines marked **[confirm after shoot]** stay only if the final cut shows them (§4). Confirm each one against `docs/launch/shoot-log.md` (written by `scripts/launch/shoot.sh`: what Wingsuit really printed, and when), then delete the marker before posting.
 
 Every post below is 280 or fewer by X's count (links are 23, an arrow or emoji is 2). `make test-launch` checks it (`scripts/launch/tests/test_posts.py`). The voice is the author's, first person, plain.
 
