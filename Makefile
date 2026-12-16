@@ -130,3 +130,14 @@ eval: evals-ready
 	$(CARGO) run --release -p wingsuit -- eval quick
 	$(CARGO) run --release -p wingsuit -- eval spans
 	$(CARGO) run --release -p wingsuit -- eval commands --mode text
+
+# The live end-to-end tests (Task 40): zero stolen focus with two agents, the hero demo
+# cancelled at its countdown, Esc Esc under 100 ms, and every action shown before it lands.
+# They drive TextEdit, Notes, Stickies, Mail and Numbers on this Mac, so run them only with
+# you present, Wingsuit.app running (open -g shell/build/Wingsuit.app) and the permissions in
+# docs/onboarding.md granted. Each test makes its own items under ~/WingsuitTests/ and removes
+# them. Builds the core, the app and the e2e tools first. Never part of `make test`.
+.PHONY: e2e
+e2e: all
+	$(MAKE) -C shell tools
+	$(CARGO) test -p wingsuit-core -- --ignored e2e_
