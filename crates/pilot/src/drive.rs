@@ -1159,6 +1159,17 @@ pub async fn drive(
     goal: &Goal,
     host: &dyn DriveHost,
 ) -> Driven {
+    drive_seeded(ctx, start, goal, host, Vec::new()).await
+}
+
+/// [`drive`], with the history starting at `seed`: what a step that handed off already did.
+pub async fn drive_seeded(
+    ctx: &AgentCtx,
+    start: &WindowInfo,
+    goal: &Goal,
+    host: &dyn DriveHost,
+    seed: Vec<String>,
+) -> Driven {
     let limits = ctx.cfg.drive;
     let mut win = start.clone();
     let mut turns = 0;
@@ -1173,6 +1184,7 @@ pub async fn drive(
         &mut actions,
         &mut cant_tell,
         limits,
+        seed,
     )
     .await;
     show_end(ctx, &end);
@@ -1216,6 +1228,7 @@ async fn run(
     actions: &mut usize,
     cant_tell: &mut Option<String>,
     limits: crate::config::DriveLimits,
+    seed: Vec<String>,
 ) -> DriveEnd {
     let Some(llm) = ctx.llm.clone() else {
         return DriveEnd::Stopped(copy::DRIVE_NO_MODEL.into());
@@ -1225,7 +1238,7 @@ async fn run(
     if !host.enter(win).await {
         return DriveEnd::Cancelled;
     }
-    let mut history: Vec<String> = Vec::new();
+    let mut history: Vec<String> = seed;
     let mut scratch = Scratch::default();
     // The whole goal's time, turns and actions together. Checked between actions, never in
     // the middle of one: an action is never cut off on its way to the app.

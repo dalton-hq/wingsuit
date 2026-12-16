@@ -3461,7 +3461,8 @@ impl Turn {
                 utterance: self.utterance,
                 text: handoff_goal(spec),
             };
-            let out = self.drive_in(&goal, &win).await;
+            let seed = stepped.tried.take().into_iter().collect();
+            let out = self.drive_in_seeded(&goal, &win, seed).await;
             let status = match &out {
                 StepOutcome::Done { .. } | StepOutcome::WouldDo { .. } => StepStatus::Done,
                 StepOutcome::Asked { .. } => StepStatus::Question,
@@ -3564,13 +3565,24 @@ impl Turn {
     /// Runs the task loop for `goal` from `win`. A question it asks waits for the user's next
     /// words; an answer it gives stays on the bar.
     async fn drive_in(&self, goal: &drive::Goal, win: &WindowInfo) -> StepOutcome {
+        self.drive_in_seeded(goal, win, Vec::new()).await
+    }
+
+    /// [`Self::drive_in`], with the loop's history starting at `seed` (what a step that handed
+    /// off already did).
+    async fn drive_in_seeded(
+        &self,
+        goal: &drive::Goal,
+        win: &WindowInfo,
+        seed: Vec<String>,
+    ) -> StepOutcome {
         let host = PanelHost {
             shared: &self.shared,
             name: self.name(),
             cancel: self.cancel(),
             lines: Mutex::new(Vec::new()),
         };
-        let driven = drive::drive(&self.ctx, win, goal, &host).await;
+        let driven = drive::drive_seeded(&self.ctx, win, goal, &host, seed).await;
         match &driven.end {
             drive::DriveEnd::Asked(q) if self.task.is_none() => {
                 *lock(&self.shared.drive_ask) = Some(DriveAsk {

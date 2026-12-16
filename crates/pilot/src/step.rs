@@ -315,8 +315,12 @@ pub(crate) struct Stepped {
     /// The step aimed the user's words at a password field: its request is never learned.
     pub secret: bool,
     /// The step would have asked, or put up the Stuck card, and handed the words to the task
-    /// loop instead ([`AgentCtx::hand_off`]). Nothing landed; the outcome is `Deferred`.
+    /// loop instead ([`AgentCtx::hand_off`]). The outcome is `Deferred`. A step that would
+    /// have asked landed nothing; one that was stuck may have acted already (two tries whose
+    /// check failed): [`Self::tried`] says what, for the loop's history.
     pub hand_off: bool,
+    /// What a stuck step already did before it handed off, as a line of the loop's history.
+    pub tried: Option<String>,
 }
 
 impl From<StepOutcome> for Stepped {
@@ -335,6 +339,7 @@ impl From<StepOutcome> for Stepped {
             cant_tell: None,
             secret: false,
             hand_off: false,
+            tried: None,
         }
     }
 }
@@ -496,6 +501,9 @@ async fn run(
                 fingerprint: first_fp,
                 secret,
                 hand_off: true,
+                tried: stuck_now
+                    .then(|| tried_line(ctx, &landed, failed))
+                    .flatten(),
                 ..Stepped::from(StepOutcome::Deferred)
             };
         }
@@ -546,7 +554,34 @@ async fn run(
             cant_tell,
             secret,
             hand_off: false,
+            tried: None,
         };
+    }
+}
+
+/// What a stuck step did before it handed off, as the task loop's history writes an action:
+/// what it aimed at and why it stopped. `None` when nothing says what it aimed at.
+fn tried_line(ctx: &AgentCtx, landed: &Landed, failed: u8) -> Option<String> {
+    let action = landed.action?;
+    let (label, _) = landed.aimed.clone()?;
+    let what = format!("{} \"{}\"", action_verb(action), clip_label(&label));
+    let line = match landed.halt {
+        Some(Halt::Looped) => format!("{what} → stopped: the same action on the same screen again"),
+        Some(Halt::Lost) => format!("{what} → failed: it isn't on screen any more"),
+        _ if failed > 0 => {
+            format!("{what} twice → done both times, but nothing showed it worked: try another way")
+        }
+        _ => format!("{what} → done, but nothing showed it worked: try another way"),
+    };
+    Some(candidates::hide(&line, &ctx.typed_secrets()))
+}
+
+fn clip_label(label: &str) -> String {
+    let one = label.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one.chars().count() > 40 {
+        format!("{}…", one.chars().take(39).collect::<String>())
+    } else {
+        one
     }
 }
 
@@ -1442,6 +1477,7 @@ pub(crate) async fn drive_action(
             cant_tell,
             secret: landed.secret,
             hand_off: false,
+            tried: None,
         },
         looped,
         lost,

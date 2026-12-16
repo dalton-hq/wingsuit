@@ -168,6 +168,8 @@ struct Menus {
     on_press: OnPress,
     /// `press_menu` is the trait's default (no background route).
     unsupported: bool,
+    /// Clicks land but nothing can confirm them (an AXPress), so a step's check fails.
+    unverified: std::sync::atomic::AtomicBool,
 }
 
 impl Menus {
@@ -182,6 +184,7 @@ impl Menus {
             pressed: Mutex::new(Vec::new()),
             on_press: Box::new(on_press),
             unsupported: false,
+            unverified: std::sync::atomic::AtomicBool::new(false),
         })
     }
 }
@@ -210,7 +213,11 @@ impl Driver for Menus {
         session: &str,
         target: &ElementRef,
     ) -> Result<ActionOutcome, DriverError> {
-        self.fake.click(session, target).await
+        let mut out = self.fake.click(session, target).await?;
+        if self.unverified.load(std::sync::atomic::Ordering::SeqCst) {
+            out.effect = Effect::Unverifiable;
+        }
+        Ok(out)
     }
     async fn click_point(
         &self,
@@ -1831,4 +1838,37 @@ async fn the_loop_stops_at_its_wall_clock_cap_in_plain_words() {
 fn the_wall_clock_cap_defaults_to_three_minutes_local_and_ninety_seconds_cloud() {
     let d = DriveLimits::default();
     assert_eq!((d.local_total_ms, d.cloud_total_ms), (180_000, 90_000));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stuck_step_hands_off_with_what_it_already_tried() {
+    let llm = ScriptLlm::new(vec![says(turn("Done", vec![], true))]);
+    let (p, menus) = pilot_with(
+        llm.clone(),
+        vec![],
+        picker(&[rule("flag", "Flag", "click")]),
+    );
+    menus
+        .unverified
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut m = mail();
+    m.info.focused = true;
+    p.fake.add_window(m);
+    let mut n = notes();
+    n.info.focused = false;
+    p.fake.add_window(n);
+    type_in(&p, "click flag").await;
+    idle(&p).await;
+    // The step clicked twice, its check failed, and the loop took over knowing that.
+    assert_eq!(clicks(&p.fake), vec![token_of("Flag"), token_of("Flag")]);
+    assert_eq!(llm.requests().len(), 1);
+    let seen = llm.seen(0);
+    let history = seen
+        .split("<history>")
+        .nth(1)
+        .and_then(|h| h.split("</history>").next())
+        .unwrap_or_default()
+        .to_string();
+    assert!(history.contains("Flag"), "{seen}");
+    assert!(history.contains("twice"), "{seen}");
 }
