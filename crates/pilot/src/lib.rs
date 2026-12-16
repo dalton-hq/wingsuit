@@ -27,6 +27,7 @@ pub mod skills;
 pub mod spans;
 pub mod status;
 pub mod step;
+pub mod sysprompt;
 pub mod teach;
 mod text;
 pub mod ui;

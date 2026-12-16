@@ -44,6 +44,7 @@ use crate::copy;
 use crate::fallback::{parse_json, system_prompt};
 use crate::skills::Selector;
 use crate::step::{self, Aim, Intent, StepOutcome};
+use crate::sysprompt;
 use crate::ui::{bar_driving, bar_waiting};
 use crate::verify;
 
@@ -424,7 +425,7 @@ async fn observe(
         .unwrap_or_default()
         .into_iter()
         .filter(|w| w.on_screen && w.win != win.win && blackout.allows(&w.bundle_id))
-        .map(|w| w.app_name)
+        .map(|w| sysprompt::mention(&w))
         .fold(Vec::new(), |mut v, app| {
             if !v.contains(&app) {
                 v.push(app);
@@ -742,6 +743,127 @@ fn says_close(goal: &Goal) -> bool {
         .any(|w| CLOSE_WORDS.contains(&w.as_str()))
 }
 
+/// Apps the loop never acts in, or opens, unless the words name them (pinned).
+const SENSITIVE_APPS: [&str; 6] = [
+    "System Settings",
+    "System Preferences",
+    "Keychain Access",
+    "Passwords",
+    "Terminal",
+    "Activity Monitor",
+];
+/// Words that ask to connect to a server (⌘K, Go › Connect to Server) (pinned).
+const CONNECT_WORDS: [&str; 4] = ["connect", "server", "link", "smb"];
+/// Words that ask to delete (⌘⌫, File › Move to Trash) (pinned).
+const DELETE_WORDS: [&str; 6] = ["delete", "remove", "trash", "erase", "clear", "bin"];
+
+/// A key or menu command the loop needs asking for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unasked {
+    Connect,
+    Delete,
+}
+
+impl Unasked {
+    fn asked(self, goal: &Goal) -> bool {
+        let words = match self {
+            Unasked::Connect => &CONNECT_WORDS[..],
+            Unasked::Delete => &DELETE_WORDS[..],
+        };
+        said_words(&goal.text)
+            .iter()
+            .any(|w| words.contains(&w.as_str()))
+    }
+}
+
+/// ⌘K is Connect; ⌘⌫ (⌘Delete, ⌘Backspace) is Delete.
+fn keys_kind(keys: &str) -> Option<Unasked> {
+    let parts: Vec<String> = keys
+        .to_lowercase()
+        .replace('⌘', "cmd+")
+        .replace('⌫', "+backspace")
+        .replace('⌦', "+delete")
+        .split('+')
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .collect();
+    let cmd = parts
+        .iter()
+        .any(|p| matches!(p.as_str(), "cmd" | "command"));
+    if !cmd {
+        return None;
+    }
+    if parts.iter().any(|p| p == "k") {
+        Some(Unasked::Connect)
+    } else if parts
+        .iter()
+        .any(|p| matches!(p.as_str(), "backspace" | "delete" | "del" | "forwarddelete"))
+    {
+        Some(Unasked::Delete)
+    } else {
+        None
+    }
+}
+
+/// A menu command that connects to a server or moves to the trash, by its title or its
+/// shortcut.
+fn menu_kind(m: &MenuCommand) -> Option<Unasked> {
+    let item = m.path.last().map(|i| said_words(i)).unwrap_or_default();
+    if item.iter().any(|w| w == "connect") {
+        return Some(Unasked::Connect);
+    }
+    if item
+        .iter()
+        .any(|w| matches!(w.as_str(), "trash" | "delete"))
+    {
+        return Some(Unasked::Delete);
+    }
+    m.shortcut.as_deref().and_then(keys_kind)
+}
+
+/// Whether the goal's words name `app` (its name, short name or alias), anywhere.
+fn names(goal: &Goal, app: &str) -> bool {
+    step::mentions_app(app, &goal.text)
+}
+
+fn sensitive(app: &str) -> Option<&'static str> {
+    SENSITIVE_APPS
+        .iter()
+        .find(|a| a.eq_ignore_ascii_case(app.trim()))
+        .copied()
+}
+
+/// Why an action the words did not ask for is refused: any action in a sensitive app the
+/// words do not name, opening one, or opening any app the words do not name without a why in
+/// the note.
+fn unasked(goal: &Goal, win: &WindowInfo, act: &Act, note: &str) -> Option<String> {
+    match act.verb {
+        Verb::Wait | Verb::Look => None,
+        Verb::Open => {
+            let app = act.app.as_deref().unwrap_or("").trim();
+            if app.is_empty() || names(goal, app) {
+                return None;
+            }
+            if let Some(s) = sensitive(app) {
+                return Some(copy::drive_sensitive(s));
+            }
+            note.trim()
+                .is_empty()
+                .then(|| copy::DRIVE_SAY_WHY.to_string())
+        }
+        _ => sensitive(&win.app_name)
+            .filter(|s| !names(goal, s))
+            .map(copy::drive_sensitive),
+    }
+}
+
+/// The loop ends at a macOS prompt: it is the user's to answer.
+fn prompt_end(ctx: &AgentCtx) -> DriveEnd {
+    ctx.ui
+        .send(CoreMsg::Bar(bar_waiting(&ctx.name, copy::MACOS_PROMPT)));
+    DriveEnd::Ended(StepOutcome::Blocked(copy::MACOS_PROMPT.to_string()))
+}
+
 /// The element candidate `n` stands for.
 fn element(obs: &Observed, n: u32) -> Option<&Element> {
     let c = obs.list.by_n(n)?;
@@ -828,9 +950,13 @@ async fn act_one(
     goal: &Goal,
     obs: &Observed,
     act: &Act,
+    note: &str,
     host: &dyn DriveHost,
     scratch: &mut Scratch,
 ) -> Did {
+    if let Some(no) = unasked(goal, win, act, note) {
+        return Did::failed(no);
+    }
     let intent = |text: String| Intent {
         utterance: goal.utterance,
         text,
@@ -941,6 +1067,9 @@ async fn act_one(
             if closes_keys(&keys) && !says_close(goal) {
                 return Did::failed(copy::DRIVE_NO_CLOSE);
             }
+            if keys_kind(&keys).is_some_and(|k| !k.asked(goal)) {
+                return Did::failed(copy::DRIVE_NOT_ASKED);
+            }
             let mut i = intent(copy::keys_label(&keys));
             i.keys = Some(keys);
             (ActionKind::Shortcut, Aim::Keys, i)
@@ -959,6 +1088,9 @@ async fn act_one(
             };
             if closes_menu(&m.path) && !says_close(goal) {
                 return Did::failed(copy::DRIVE_NO_CLOSE);
+            }
+            if menu_kind(m).is_some_and(|k| !k.asked(goal)) {
+                return Did::failed(copy::DRIVE_NOT_ASKED);
             }
             (
                 ActionKind::Click,
@@ -1150,11 +1282,15 @@ async fn run(
             () = ctx.cancel.cancelled() => return DriveEnd::Cancelled,
             () = ctx.gate.wait() => {}
         }
-        // Blackout: never observed, never acted on.
+        // Blackout: never observed, never acted on. A macOS prompt is the user's to answer:
+        // never observed either.
         if !ctx.cfg.blackout_list().allows(&win.bundle_id) {
             let text = copy::blackout(&win.app_name);
             ctx.ui.send(CoreMsg::Bar(bar_waiting(&ctx.name, &text)));
             return DriveEnd::Ended(StepOutcome::Blocked(text));
+        }
+        if sysprompt::is_prompt(win) {
+            return prompt_end(ctx);
         }
         *turns += 1;
         let turn = *turns;
@@ -1167,6 +1303,11 @@ async fn run(
             Ok(o) => o,
             Err(e) => return DriveEnd::Ended(StepOutcome::Failed(e.to_string())),
         };
+        // A window that asks to Allow access is a macOS prompt, whatever app shows it: never
+        // listed to the model, never clicked.
+        if sysprompt::asks_to_allow(&obs.snap) {
+            return prompt_end(ctx);
+        }
         let keep = limits.history.max(1);
         let recent = &history[history.len().saturating_sub(keep)..];
         let text = turn_text(goal, recent, &obs, turn, limits.max_turns);
@@ -1223,7 +1364,18 @@ async fn run(
                 .utterance(goal.utterance)
                 .agent(&ctx.name)
                 .attr("do", json!(act.verb.as_str()));
-            let did = act_one(ctx, &llm, win, goal, &obs, act, host, &mut scratch).await;
+            let did = act_one(
+                ctx,
+                &llm,
+                win,
+                goal,
+                &obs,
+                act,
+                &plan.note,
+                host,
+                &mut scratch,
+            )
+            .await;
             if let Some(t) = scratch.cant_tell.take() {
                 *cant_tell = Some(t);
             }

@@ -100,6 +100,49 @@ fn dangling_connector_is_not_part_of_the_command() {
     );
 }
 
+/// QA 2026-12-16 (s03, s13, s16): filler at either end never hides the app the words name.
+#[test]
+fn app_hint_skips_filler() {
+    for (said, want) in [
+        ("flip shuffle on spotify will ya", "spotify"),
+        ("open up the calculator for me real quick", "the calculator"),
+        (
+            "uhh open that blue-swatch pic from the tests folder in preview",
+            "preview",
+        ),
+        ("can you pull up Notes", "Notes"),
+        ("click reply in Mail please", "Mail"),
+    ] {
+        assert_eq!(
+            split(&[span(SpanLabel::Command, said)])[0]
+                .app_hint
+                .as_deref(),
+            Some(want),
+            "{said}"
+        );
+    }
+}
+
+/// QA 2026-12-16: the verb is read past the filler, and "pull up X" is "open X".
+#[test]
+fn hint_skips_filler() {
+    use wingsuit_pilot::plan::hint_for;
+    use wingsuit_proto::screen::ActionKind;
+    for (said, want) in [
+        (
+            "uhh open that blue-swatch pic from the tests folder in preview",
+            Some(ActionKind::Open),
+        ),
+        ("can you pull up safari", Some(ActionKind::Open)),
+        ("bring up notes rn", Some(ActionKind::Open)),
+        ("please click send", Some(ActionKind::Click)),
+        ("yo scroll down a bit", Some(ActionKind::Scroll)),
+        ("pull the plug", None),
+    ] {
+        assert_eq!(hint_for(said, false), want, "{said}");
+    }
+}
+
 #[test]
 fn app_hint_names_the_app() {
     assert_eq!(

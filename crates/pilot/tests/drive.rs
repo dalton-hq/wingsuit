@@ -1721,3 +1721,309 @@ async fn live_local_this_mac_answers_in_one_turn() {
         }
     }
 }
+
+// ---------------------------------------------------------------- QA 2026-12-16: wandering
+
+const ALERT: WindowRef = WindowRef {
+    pid: 90,
+    window_id: 900,
+};
+const SHEET: WindowRef = WindowRef {
+    pid: 91,
+    window_id: 910,
+};
+const TERM: WindowRef = WindowRef {
+    pid: 92,
+    window_id: 920,
+};
+
+/// The screen-capture alert up during QA, as `app`'s window.
+fn alert_in(win: WindowRef, app: &str, bundle: &str) -> WindowSnapshot {
+    WindowSnapshot {
+        info: info(win, app, bundle, "", true),
+        elements: vec![
+            el(
+                0,
+                "AXStaticText",
+                "“Wingsuit” is requesting to bypass the system private window picker and directly access your screen and audio.",
+                r(20.0, 20.0),
+            ),
+            el(1, "AXButton", "Allow", r(100.0, 120.0)),
+            el(2, "AXButton", "Open System Settings", r(200.0, 120.0)),
+            el(3, "AXButton", "Help", r(20.0, 120.0)),
+            el(4, "AXImage", "", r(20.0, 60.0)),
+        ],
+        t_ns: 1,
+    }
+}
+
+fn terminal() -> WindowSnapshot {
+    WindowSnapshot {
+        info: info(TERM, "Terminal", "com.apple.Terminal", "zsh", true),
+        elements: vec![
+            el(0, "AXTextArea", "shell", r(20.0, 60.0)),
+            el(1, "AXButton", "New Tab", r(100.0, 20.0)),
+        ],
+        t_ns: 1,
+    }
+}
+
+fn acted(fake: &FakeDriver) -> Vec<&'static str> {
+    fake.calls()
+        .iter()
+        .map(|c| c.method())
+        .filter(|n| {
+            matches!(
+                *n,
+                "click" | "press_keys" | "press_menu" | "open_app" | "type_text" | "set_value"
+            )
+        })
+        .collect()
+}
+
+/// A macOS prompt is never the loop's window: by its app, nothing is read or asked; by what
+/// it asks, it is read once and never clicked or listed to the model.
+#[tokio::test(start_paused = true)]
+async fn the_loop_never_starts_in_or_clicks_a_macos_prompt() {
+    let llm = ScriptLlm::new(vec![says(turn(
+        "Allowing",
+        vec![act(json!({"do": "click", "n": 2}))],
+        false,
+    ))]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    let alert = alert_in(
+        ALERT,
+        "UserNotificationCenter",
+        "com.apple.UserNotificationCenter",
+    );
+    h.s.fake.add_window(alert.clone());
+    let out = drive(
+        &h.s.ctx,
+        &alert.info,
+        &goal("which macos am i on"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(
+        out.end,
+        DriveEnd::Ended(StepOutcome::Blocked(copy::MACOS_PROMPT.into()))
+    );
+    assert!(llm.requests().is_empty());
+    assert_eq!(snapshots_of(&h.s.fake, ALERT), 0);
+
+    let sheet = alert_in(SHEET, "Safari", "com.apple.Safari");
+    h.s.fake.add_window(sheet.clone());
+    let out = drive(
+        &h.s.ctx,
+        &sheet.info,
+        &goal("which macos am i on"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(
+        out.end,
+        DriveEnd::Ended(StepOutcome::Blocked(copy::MACOS_PROMPT.into()))
+    );
+    assert!(llm.requests().is_empty(), "never listed to a model");
+    assert!(acted(&h.s.fake).is_empty(), "{:?}", h.s.fake.calls());
+}
+
+/// Working in Mail with the alert up: the model hears of "a macOS prompt", never its app.
+#[tokio::test(start_paused = true)]
+async fn other_windows_mention_a_prompt_but_never_its_app() {
+    let llm = ScriptLlm::new(vec![says(turn("Done", vec![], true))]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    h.s.fake.add_window(alert_in(
+        ALERT,
+        "UserNotificationCenter",
+        "com.apple.UserNotificationCenter",
+    ));
+    let out = drive(&h.s.ctx, &mail_win(), &goal("anything"), h.host.as_ref()).await;
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    let seen = llm.seen(0);
+    assert!(!seen.contains("UserNotificationCenter"), "{seen}");
+    assert!(seen.contains("a macOS prompt"), "{seen}");
+    assert_eq!(snapshots_of(&h.s.fake, ALERT), 0);
+}
+
+/// ⌘K (Connect to Server), ⌘⌫ and their menu items only when the words ask.
+#[tokio::test(start_paused = true)]
+async fn connect_and_delete_keys_and_menus_need_asking() {
+    for (keys, said) in [
+        ("cmd+k", "connect"),
+        ("cmd+backspace", "delete"),
+        ("⌘⌫", "delete"),
+    ] {
+        let llm = ScriptLlm::new(vec![
+            says(turn(
+                "Pressing",
+                vec![act(json!({"do": "key", "keys": keys}))],
+                false,
+            )),
+            says(turn("Done", vec![], true)),
+        ]);
+        let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+        drive(
+            &h.s.ctx,
+            &mail_win(),
+            &goal("which macos am i on"),
+            h.host.as_ref(),
+        )
+        .await;
+        assert!(
+            acted(&h.s.fake).is_empty(),
+            "{keys}: {:?}",
+            h.s.fake.calls()
+        );
+        assert!(llm.seen(1).contains(copy::DRIVE_NOT_ASKED), "{keys}");
+        // Asked for, it runs.
+        let llm = ScriptLlm::new(vec![
+            says(turn(
+                "Pressing",
+                vec![act(json!({"do": "key", "keys": keys}))],
+                false,
+            )),
+            says(turn("Done", vec![], true)),
+        ]);
+        let h = harness(PilotConfig::default(), llm, vec![]);
+        let g = format!("{said} it");
+        drive(&h.s.ctx, &mail_win(), &goal(&g), h.host.as_ref()).await;
+        assert_eq!(acted(&h.s.fake), vec!["press_keys"], "{keys}");
+    }
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Connecting",
+            vec![act(
+                json!({"do": "menu", "path": ["Go", "Connect to Server…"]}),
+            )],
+            false,
+        )),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = harness(
+        PilotConfig::default(),
+        llm,
+        vec![menu(&["Go", "Connect to Server…"], Some("cmd+k"))],
+    );
+    drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("which macos am i on"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(h.menus.pressed.lock().unwrap().is_empty());
+    assert!(acted(&h.s.fake).is_empty(), "{:?}", h.s.fake.calls());
+}
+
+/// No action in System Settings, Keychain Access, Passwords, Terminal or Activity Monitor
+/// unless the words name it; never opening one unasked.
+#[tokio::test(start_paused = true)]
+async fn sensitive_apps_need_naming() {
+    // Started in Terminal for a goal that does not name it: nothing is acted on there.
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "New Tab");
+            turn("Clicking", vec![act(json!({"do": "click", "n": n}))], false).to_string()
+        }),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    h.s.fake.add_window(terminal());
+    drive(
+        &h.s.ctx,
+        &terminal().info,
+        &goal("is it dark mode"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(acted(&h.s.fake).is_empty(), "{:?}", h.s.fake.calls());
+    assert!(llm.seen(1).contains("Terminal"), "{}", llm.seen(1));
+    // Named, it acts.
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "New Tab");
+            turn("Clicking", vec![act(json!({"do": "click", "n": n}))], false).to_string()
+        }),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = harness(PilotConfig::default(), llm, vec![]);
+    h.s.fake.add_window(terminal());
+    drive(
+        &h.s.ctx,
+        &terminal().info,
+        &goal("new tab in terminal"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(acted(&h.s.fake), vec!["click"]);
+
+    // Opening System Settings for a question that does not name it: refused, even with a why.
+    for app in [
+        "System Settings",
+        "Keychain Access",
+        "Passwords",
+        "Terminal",
+        "Activity Monitor",
+    ] {
+        let llm = ScriptLlm::new(vec![
+            says(turn(
+                "Checking the version there",
+                vec![act(json!({"do": "open", "app": app}))],
+                false,
+            )),
+            says(turn("Done", vec![], true)),
+        ]);
+        let h = harness(PilotConfig::default(), llm, vec![]);
+        drive(
+            &h.s.ctx,
+            &mail_win(),
+            &goal("which macos am i on"),
+            h.host.as_ref(),
+        )
+        .await;
+        assert!(acted(&h.s.fake).is_empty(), "{app}: {:?}", h.s.fake.calls());
+    }
+}
+
+/// Opening an app the goal does not name needs a why in the note.
+#[tokio::test(start_paused = true)]
+async fn opening_an_unnamed_app_needs_a_why() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "",
+            vec![act(json!({"do": "open", "app": "Notes"}))],
+            false,
+        )),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("save the address somewhere"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(acted(&h.s.fake).is_empty(), "{:?}", h.s.fake.calls());
+    assert!(llm.seen(1).contains(copy::DRIVE_SAY_WHY), "{}", llm.seen(1));
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Notes keeps the address",
+            vec![act(json!({"do": "open", "app": "Notes"}))],
+            false,
+        )),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = harness(PilotConfig::default(), llm, vec![]);
+    drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("save the address somewhere"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(
+        acted(&h.s.fake).contains(&"open_app") || h.host.entered.lock().unwrap().contains(&NOTES)
+    );
+}

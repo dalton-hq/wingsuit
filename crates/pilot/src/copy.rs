@@ -10,6 +10,8 @@ pub const DICTATION_NOTE: &str = "Typed from your words, not rewritten";
 pub const STOPPED: &str = "Stopped";
 pub const NO_SHORTCUT: &str = "I don't know the shortcut for that.";
 pub const WHICH_WINDOW: &str = "Which window?";
+/// A macOS prompt (a permission alert, a password sheet) is the user's to answer: never acted in.
+pub const MACOS_PROMPT: &str = "That's a macOS prompt. It's yours to answer.";
 /// The bar while vision looks at the window's pixels.
 pub const LOOKING_AT_SCREEN: &str = "Looking at the screen\u{2026}";
 
@@ -382,6 +384,10 @@ pub const DRIVE_NO_PASSWORDS: &str = "I don't type passwords.";
 pub const DRIVE_NO_MENUS: &str = "Its menus can't be used in the background.";
 /// The loop's model tried to close a window, quit an app or undo when the user did not ask.
 pub const DRIVE_NO_CLOSE: &str = "I only close, quit or undo things when you ask.";
+/// The loop chose ⌘K (Connect to Server), ⌘⌫ or their menu items when the words did not ask.
+pub const DRIVE_NOT_ASKED: &str = "I only connect to servers or delete things when you ask.";
+/// The loop opened an app the words do not name without saying why.
+pub const DRIVE_SAY_WHY: &str = "Say in your note why the goal needs that app, or don't open it.";
 /// The model named an element or menu that is not on screen.
 pub const DRIVE_NOT_THERE: &str = "That isn't on screen any more.";
 /// The goal is done and nothing more needs saying.
@@ -410,6 +416,11 @@ pub fn quoted(text: &str) -> String {
 }
 
 /// An app the loop opened that is on the blackout list.
+/// The loop tried to act in, or open, a sensitive app the words do not name.
+pub fn drive_sensitive(app: &str) -> String {
+    format!("I don't touch {app} unless you ask.")
+}
+
 pub fn drive_blackout(app: &str) -> String {
     format!("{app} is on your Never look at list, so I stopped there.")
 }

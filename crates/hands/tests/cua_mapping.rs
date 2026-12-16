@@ -205,6 +205,34 @@ fn window_list_fixture() {
     assert_eq!(w.frame.w, 656.0);
 }
 
+/// QA 2026-12-16: "the frontmost normal window" needs the list front to back. cua's array
+/// order is not z-order (`cua-driver-mcp.md`: higher `z_index` is closer to the front); an
+/// unknown `z_index` goes last, and equal ones keep the array order.
+#[test]
+fn window_list_is_front_to_back() {
+    let mut sc = structured("list_windows_pid.json");
+    let base = sc["windows"][0].clone();
+    let mut list = Vec::new();
+    for (id, z) in [
+        (1, json!(3)),
+        (2, json!(null)),
+        (3, json!(10)),
+        (4, json!(3)),
+    ] {
+        let mut w = base.clone();
+        w["window_id"] = json!(id);
+        w["z_index"] = z;
+        list.push(w);
+    }
+    sc["windows"] = json!(list);
+    let ids: Vec<u32> = cua::parse_window_list(&sc)
+        .unwrap()
+        .iter()
+        .map(|w| w.win.window_id)
+        .collect();
+    assert_eq!(ids, vec![3, 1, 4, 2]);
+}
+
 #[test]
 fn launch_app_picks_main_window() {
     let sc = structured("launch_app_already_running.json");

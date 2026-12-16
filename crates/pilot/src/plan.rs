@@ -430,7 +430,9 @@ pub fn command_key(text: &str) -> String {
 
 /// The app a command names, if it names one: what follows the last "in" or "on", or else the
 /// object of "open", "launch" or "switch to". "open the File menu in Numbers" names Numbers.
+/// Filler at either end ("uhh …", "… will ya") is not part of it ([`crate::text::unfilled`]).
 fn app_hint(text: &str) -> Option<String> {
+    let text = crate::text::unfilled(text);
     let words: Vec<&str> = text
         .split_whitespace()
         .map(|w| w.trim_end_matches(['.', ',', '!', '?', ';', ':']))
@@ -458,7 +460,7 @@ pub fn hint_for(text: &str, has_dictation: bool) -> Option<ActionKind> {
     if shortcut_for(text).is_some() {
         return Some(ActionKind::Shortcut);
     }
-    let lower = text.trim().to_lowercase();
+    let lower = crate::text::unfilled(text).to_lowercase();
     let first = lower
         .split_whitespace()
         .next()

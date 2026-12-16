@@ -1634,6 +1634,7 @@ fn many_apps() -> Arc<FakeDriver> {
             "Apple Configurator",
             "Mozilla Thunderbird",
             "JetBrains Toolbox",
+            "Calculator",
         ]
         .map(String::from)
         .to_vec(),
@@ -1730,6 +1731,11 @@ async fn open_an_app_by_name_takes_the_app_path() {
         ("open thunderbird", "Mozilla Thunderbird"),
         ("open toolbox", "JetBrains Toolbox"),
         ("launch the Firefox app", "Firefox"),
+        // QA 2026-12-16 (s03): filler and "open up" never hide the app.
+        ("open up the calculator for me real quick", "Calculator"),
+        ("can you pull up safari pls", "Safari"),
+        ("bring up notes rn", "Notes"),
+        ("fire up chrome will ya", "Google Chrome"),
     ] {
         let h = harness_on(
             many_apps(),
@@ -2289,4 +2295,70 @@ async fn headless_dry_run_still_says_what_it_would_do() {
     let out = run(&h, &intent("send it", Phase::EndOfTurn)).await;
     assert!(matches!(out, StepOutcome::WouldDo { .. }), "{out:?}");
     assert!(clicks(&h.driver).is_empty());
+}
+
+// ---------------------------------------------------------------- QA 2026-12-16: macOS prompts
+
+/// The screen-capture alert up during QA: five elements, "Allow" and "Open System Settings".
+fn capture_alert(app: &str, bundle: &str) -> WindowSnapshot {
+    let mut s = mail();
+    s.info.app_name = app.into();
+    s.info.bundle_id = bundle.into();
+    s.info.title = String::new();
+    s.elements = vec![
+        el(
+            0,
+            "AXStaticText",
+            "“Wingsuit” is requesting to bypass the system private window picker and directly access your screen and audio.",
+            r(20.0, 20.0),
+        ),
+        el(1, "AXButton", "Allow", r(100.0, 120.0)),
+        el(2, "AXButton", "Open System Settings", r(200.0, 120.0)),
+        el(3, "AXButton", "Help", r(20.0, 120.0)),
+        el(4, "AXImage", "", r(20.0, 60.0)),
+    ];
+    s
+}
+
+/// A macOS prompt is the user's to answer: never a target and never clicked, whether it is
+/// known by its app or by what it asks.
+#[tokio::test(start_paused = true)]
+async fn a_macos_prompt_is_never_acted_in() {
+    // Known by its app: no driver call of any kind.
+    let alert = capture_alert("UserNotificationCenter", "com.apple.UserNotificationCenter");
+    let driver = Arc::new(FakeDriver::default());
+    driver.add_window(alert.clone());
+    let h = harness_on(
+        driver,
+        decider(pick("Allow", 0.95, "click")),
+        PilotConfig::default(),
+    );
+    let out = run_step(
+        &h.ctx,
+        &alert.info,
+        &intent("click allow", Phase::EndOfTurn),
+    )
+    .await;
+    assert_eq!(out, StepOutcome::Blocked(copy::MACOS_PROMPT.into()));
+    assert_eq!(snapshots(&h.driver), 0);
+    assert!(clicks(&h.driver).is_empty());
+
+    // Known by what it asks, in any app's window: read, never clicked.
+    let sheet = capture_alert("Safari", "com.apple.Safari");
+    let driver = Arc::new(FakeDriver::default());
+    driver.add_window(sheet.clone());
+    let h = harness_on(
+        driver,
+        decider(pick("Allow", 0.95, "click")),
+        PilotConfig::default(),
+    );
+    let out = run_step(
+        &h.ctx,
+        &sheet.info,
+        &intent("click allow", Phase::EndOfTurn),
+    )
+    .await;
+    assert_eq!(out, StepOutcome::Blocked(copy::MACOS_PROMPT.into()));
+    assert!(clicks(&h.driver).is_empty());
+    assert!(h.decider.requests().is_empty(), "never listed to a model");
 }
