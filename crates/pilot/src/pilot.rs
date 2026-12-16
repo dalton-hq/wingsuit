@@ -80,6 +80,7 @@ use crate::ui::{
 use crate::verify;
 use crate::verify::CaptureGate;
 use crate::vision::Ocr;
+use crate::web::{self, Opener};
 
 /// The agent every request starts on. A request across apps adds B, C, … (`agents::assign`).
 const AGENT: &str = "A";
@@ -195,6 +196,12 @@ pub struct Pilot;
 impl Pilot {
     /// Starts the controller loop. It runs until `Shutdown`, or until every sender is gone.
     pub fn spawn(deps: PilotDeps) -> PilotHandle {
+        Pilot::spawn_opening(deps, None)
+    }
+
+    /// [`Pilot::spawn`] with `opener`: a request that only opens a web page goes straight to
+    /// the browser (`web`). Without one, it is a step like any other.
+    pub fn spawn_opening(deps: PilotDeps, opener: Option<Arc<dyn Opener>>) -> PilotHandle {
         let PilotDeps {
             driver,
             router,
@@ -232,6 +239,7 @@ impl Pilot {
             llm,
             ocr,
             facts,
+            opener,
             lesson: Mutex::new(None),
             asks: Arc::default(),
             capture: Mutex::default(),
@@ -370,6 +378,8 @@ struct Shared {
     llm: Option<watch::Receiver<Arc<LlmRouter>>>,
     ocr: Option<Arc<dyn Ocr>>,
     facts: Option<Arc<dyn MacFacts>>,
+    /// Opens web pages by rule (`web`); without it there is no such rule.
+    opener: Option<Arc<dyn Opener>>,
     /// The lesson being planned or shown, if any.
     lesson: Mutex<Option<Lesson>>,
     /// The numbered asks open now: a number said or typed answers the most recent one.
@@ -2217,6 +2227,10 @@ impl Probe {
         if lock(&self.shared.fired).contains_key(&self.utterance) {
             return;
         }
+        // A web page to open is the turn end's, by rule: no picker hears of it here.
+        if self.shared.opener.is_some() && web::parse(&self.text).is_some() {
+            return;
+        }
         let Ok(windows) = list_windows(&self.shared, &self.ctx.cancel).await else {
             return;
         };
@@ -2483,6 +2497,10 @@ impl Turn {
                 .collect::<Vec<_>>()
                 .join(", then ")
         });
+        // Only a web page to open: by rule, before any model and the task loop (`web`).
+        if !secret && self.open_web().await {
+            return;
+        }
         // A how-to question about the current app is shown, not acted on (teach mode). Only
         // the user's own requests are taught: an agent's task has no one to click. Its words
         // are a question, never a lone dictation (see below), so the check hears them as said.
@@ -4341,6 +4359,99 @@ impl Turn {
                 return Err(StepOutcome::Failed(copy::opened_no_window(&app.app)));
             }
         }
+    }
+}
+
+impl Turn {
+    /// A request that only opens a web page (`web`): handed to the browser in the background,
+    /// with no model and no look at a window. False when the words are anything else, or name
+    /// an installed app ("open draw.io").
+    async fn open_web(&self) -> bool {
+        let Some(opener) = self.shared.opener.clone() else {
+            return false;
+        };
+        let Some(page) = web::parse(&self.text) else {
+            return false;
+        };
+        let host = page.host();
+        if page.browser.is_none()
+            && self
+                .shared
+                .driver
+                .list_apps()
+                .await
+                .is_ok_and(|apps| apps.iter().any(|a| a.eq_ignore_ascii_case(host)))
+        {
+            return false;
+        }
+        // Overheard words are not a request.
+        if self.gated && !self.for_me().await {
+            return true;
+        }
+        lock(&self.shared.fired).remove(&self.utterance);
+        self.ctx.undo.lock().await.begin_task();
+        lock(&self.shared.last_agents).clear();
+        self.ctx.tracer.mark(
+            names::DECIDE_RULE,
+            Some(self.utterance),
+            Some(self.name()),
+            json!({"rule": web::RULE}),
+        );
+        let line = self
+            .shared
+            .push_line(self.name(), &self.text, StepStatus::Active);
+        self.ui
+            .send(CoreMsg::Bar(bar_acting(self.name(), &self.text, 1, 1)));
+        let browser = match page.browser {
+            Some(browser) => Some(browser),
+            None => opener.default_browser().await,
+        };
+        let label = copy::web_label(host, browser);
+        let out = if !self.checkpoint().await {
+            StepOutcome::Cancelled
+        } else if self.cfg.dry_run {
+            StepOutcome::WouldDo {
+                action: ActionKind::Open,
+                label,
+                n: 0,
+            }
+        } else {
+            let span = self
+                .ctx
+                .tracer
+                .start(names::DRIVER_ACTION)
+                .utterance(self.utterance)
+                .agent(self.name());
+            let opened = opener.open(&page.url, page.browser).await;
+            span.attr("action", json!("open"))
+                .attr("ok", json!(opened.is_ok()))
+                .end();
+            match opened {
+                Ok(()) => {
+                    // The caret is somewhere else now: an edit no longer means the last words.
+                    *lock(&self.shared.dictated) = None;
+                    StepOutcome::Done {
+                        action: ActionKind::Open,
+                        label,
+                        n: 0,
+                        changed: true,
+                    }
+                }
+                Err(_) => StepOutcome::Failed(copy::web_failed(page.browser)),
+            }
+        };
+        let (status, text) = match &out {
+            StepOutcome::Done { action, label, .. }
+            | StepOutcome::WouldDo { action, label, .. } => {
+                (StepStatus::Done, Some(copy::step_text(*action, label)))
+            }
+            _ => (StepStatus::Failed, None),
+        };
+        self.shared.set_line(&line, status, text, None);
+        self.shared
+            .push_outcome(self.task.as_deref(), &self.text, &out);
+        self.finish(Some(&out));
+        true
     }
 }
 

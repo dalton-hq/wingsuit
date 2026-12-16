@@ -33,3 +33,4 @@ mod text;
 pub mod ui;
 pub mod verify;
 pub mod vision;
+pub mod web;

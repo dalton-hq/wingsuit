@@ -45,6 +45,7 @@ use wingsuit_pilot::status::PilotStatus;
 use wingsuit_pilot::step::StepOutcome;
 use wingsuit_pilot::ui::UiOut;
 use wingsuit_pilot::vision::Ocr;
+use wingsuit_pilot::web::{MacOpener, Opener};
 use wingsuit_proto::clock::now_ns;
 use wingsuit_proto::frame::AudioChunk;
 use wingsuit_proto::messages::{
@@ -87,6 +88,15 @@ pub enum DriverChoice {
     /// cua-driver 0.76.3, embedded (`serve --embedded`), started and stopped by the runtime.
     Cua,
     Fake(Arc<FakeDriver>),
+}
+
+/// The rule that opens web pages acts for real only beside the real desktop, never beside a
+/// fake driver.
+fn web_opener(driver: &DriverChoice) -> Option<Arc<dyn Opener>> {
+    match driver {
+        DriverChoice::Cua => Some(Arc::new(MacOpener)),
+        DriverChoice::Fake(_) => None,
+    }
 }
 
 /// Where spans go.
@@ -296,6 +306,7 @@ impl Runtime {
             None => (ShellLink::default(), None, None),
         };
 
+        let opener = web_opener(&opts.driver);
         // Without a working driver the core stays up and says why (see `driver_down`).
         let (driver, cua, driver_down): (Arc<dyn Driver>, _, _) = match opts.driver {
             DriverChoice::Fake(d) => (d, None, None),
@@ -348,7 +359,7 @@ impl Runtime {
             .socket
             .is_some()
             .then(|| Arc::new(ShellOcr::new(link.clone())));
-        let pilot = Pilot::spawn(PilotDeps {
+        let deps = PilotDeps {
             driver,
             router,
             ui: Arc::new(link.clone()) as Arc<dyn UiOut>,
@@ -361,7 +372,8 @@ impl Runtime {
             ocr: ocr.clone().map(|o| o as Arc<dyn Ocr>),
             skills,
             facts: Some(Arc::new(wingsuit_pilot::facts::SystemFacts::new())),
-        });
+        };
+        let pilot = Pilot::spawn_opening(deps, opener);
         // A core that serves a shell starts with none attached: until one connects, an agent's
         // risky steps are refused rather than counted down unseen. A core with no socket says
         // what it is with `headless`.
@@ -1802,6 +1814,13 @@ impl LlmClient for CloudGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_real_desktop_opens_web_pages() {
+        assert!(web_opener(&DriverChoice::Cua).is_some());
+        let fake = DriverChoice::Fake(Arc::new(FakeDriver::default()));
+        assert!(web_opener(&fake).is_none());
+    }
 
     #[tokio::test]
     async fn cloud_gate_refuses_once_consent_is_withdrawn() {
