@@ -7,6 +7,11 @@
 //! endpoint is never contacted while local-only mode is on.
 //!
 //! A check with `ok` true and a `fix` is a **warning**: worth knowing, not a failure.
+//!
+//! Run from a terminal ([`run_cli`]), macOS would check the terminal's grants, not
+//! Wingsuit.app's. So the CLI asks the running app's core for its own cua-driver and
+//! permissions checks (an agent's `doctor.request`), and prints those in place of its own.
+//! With the app not running, the permissions line says they can't be read.
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -25,8 +30,9 @@ use wingsuit_llm::credentials::Credential;
 use wingsuit_proto::messages::DoctorCheckMsg;
 
 use crate::config::{Config, KEV_ENDPOINT, SttEngine, is_loopback_url};
-use crate::paths;
+use crate::relay::Relay;
 use crate::runtime::CredentialChoice;
+use crate::{paths, server};
 
 /// The doctor's own cua-driver socket, so it never touches a running core's daemon.
 pub const DOCTOR_SOCKET: &str = "cua-doctor.sock";
@@ -63,6 +69,16 @@ pub const FIX_FETCH: &str = "Run wingsuit models fetch.";
 pub const FIX_VOXTRAL: &str =
     "Run scripts/fetch-voxtral.sh to build voxtral.c and download the model (about 9 GB).";
 pub const FIX_GRANTS: &str = "Open Wingsuit.app and grant Accessibility and Screen Recording when it asks (docs/onboarding.md).";
+/// Where else the user can grant them, for `wingsuit doctor` reading the app's own grants.
+pub const FIX_GRANTS_SETUP: &str = "Or grant them in its Setup window (menu bar icon, then Setup…), or in System Settings › Privacy & Security.";
+/// The permissions line when Wingsuit.app isn't running.
+pub const APP_NOT_RUNNING: &str = "Wingsuit.app isn't running, so its permissions can't be read.";
+pub const FIX_APP_NOT_RUNNING: &str = "Open it, then run wingsuit doctor again.";
+/// How long `wingsuit doctor` waits for the running app's checks (cua-driver alone may take
+/// 25 s).
+pub const APP_DOCTOR_TIMEOUT: Duration = Duration::from_secs(30);
+/// Marks the checks the running app ran.
+const BY_THE_APP: &str = "checked by the running app";
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Check {
@@ -143,6 +159,19 @@ impl From<&Check> for DoctorCheckMsg {
     }
 }
 
+impl From<DoctorCheckMsg> for Check {
+    fn from(c: DoctorCheckMsg) -> Self {
+        Check {
+            id: c.id,
+            name: c.name,
+            ok: c.ok,
+            required: c.required,
+            detail: c.detail,
+            fix: c.fix,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DoctorReport {
     pub checks: Vec<Check>,
@@ -197,17 +226,124 @@ pub async fn run(cfg: &Config) -> DoctorReport {
 /// [`run`] with the credentials from `creds`. The checks run in [`CHECKS`] order, each with
 /// its own time limit, so one that hangs is reported and the rest still run.
 pub async fn run_with(cfg: &Config, creds: &CredentialChoice) -> DoctorReport {
+    let (driver, perms) = own_cua_checks().await;
+    let mut checks = vec![driver, perms];
+    checks.extend(other_checks(cfg, creds).await);
+    DoctorReport { checks }
+}
+
+/// `wingsuit doctor`, run from a terminal. The permissions that count are Wingsuit.app's, and
+/// a cua-driver this process started would check the terminal's instead. So while a core
+/// answers on `core_socket`, its cua-driver and permissions checks (the app's own) stand in
+/// for this process's; otherwise the permissions line says the app isn't running. Every other
+/// check is this process's own. Nothing here prompts, or opens the app.
+pub async fn run_cli(cfg: &Config, core_socket: &Path) -> DoctorReport {
+    let creds = CredentialChoice::Resolve;
+    let (app, rest) = tokio::join!(
+        ask_app(core_socket, APP_DOCTOR_TIMEOUT),
+        other_checks(cfg, &creds)
+    );
     let mut checks = Vec::new();
-    let (driver, perms) = tokio::time::timeout(CUA_TIMEOUT + Duration::from_secs(5), cua_checks())
-        .await
-        .unwrap_or_else(|_| {
-            (
-                Check::timed_out("cua_driver"),
-                Check::timed_out("cua_permissions"),
-            )
-        });
-    checks.push(driver);
-    checks.push(perms);
+    if !matches!(app, AppDoctor::Answered(_)) {
+        let (driver, perms) = own_cua_checks().await;
+        checks.extend([driver, perms]);
+    }
+    checks.extend(rest);
+    merge_app(DoctorReport { checks }, &app)
+}
+
+/// What the running app said when `wingsuit doctor` asked for its checks.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AppDoctor {
+    /// Its checks. The app's core started their cua-driver, so the grants are the app's.
+    Answered(Vec<DoctorCheckMsg>),
+    /// No core answers on the socket.
+    NotRunning,
+    /// A core answers but did not report its checks (why).
+    NoAnswer(String),
+}
+
+/// Asks the core on `socket`, if one answers, for its doctor checks, waiting up to `limit`.
+/// Never starts the app.
+pub async fn ask_app(socket: &Path, limit: Duration) -> AppDoctor {
+    if !server::core_running(socket).await {
+        return AppDoctor::NotRunning;
+    }
+    let relay = match Relay::connect(socket).await {
+        Ok(relay) => relay,
+        Err(e) => return AppDoctor::NoAnswer(e.to_string()),
+    };
+    match relay.doctor(limit).await {
+        Ok(checks) => AppDoctor::Answered(checks),
+        Err(e) => AppDoctor::NoAnswer(e.to_string()),
+    }
+}
+
+/// `own` (this process's checks) with the running app's cua-driver and permissions checks in
+/// place of its own, labelled as the app's. A grant the app lacks fails, with where to grant
+/// it. When the app is not running, or did not answer, `own`'s cua-driver check stays and the
+/// permissions line says the app's grants can't be read: the grants this process would see
+/// are some other app's, so they are never shown. The checks come back in [`CHECKS`] order.
+pub fn merge_app(own: DoctorReport, app: &AppDoctor) -> DoctorReport {
+    let mut checks = own.checks;
+    let replace = |checks: &mut Vec<Check>, check: Check| {
+        checks.retain(|c| c.id != check.id);
+        checks.push(check);
+    };
+    match app {
+        AppDoctor::Answered(theirs) => {
+            for id in ["cua_driver", "cua_permissions"] {
+                let check = match theirs.iter().find(|c| c.id == id) {
+                    Some(c) => from_the_app(c.clone().into()),
+                    None => Check::warn(
+                        id,
+                        "Wingsuit.app did not report this check",
+                        "Its own show in its Setup window (menu bar icon, then Setup…).",
+                    ),
+                };
+                replace(&mut checks, check);
+            }
+        }
+        AppDoctor::NotRunning => replace(
+            &mut checks,
+            Check::warn("cua_permissions", APP_NOT_RUNNING, FIX_APP_NOT_RUNNING),
+        ),
+        AppDoctor::NoAnswer(why) => replace(
+            &mut checks,
+            Check::warn(
+                "cua_permissions",
+                format!("Wingsuit.app is running but did not report its permissions: {why}"),
+                "Its own show in its Setup window (menu bar icon, then Setup…).",
+            ),
+        ),
+    }
+    let order = |c: &Check| {
+        CHECKS
+            .iter()
+            .position(|(id, _, _)| *id == c.id)
+            .unwrap_or(CHECKS.len())
+    };
+    checks.sort_by_key(order);
+    DoctorReport { checks }
+}
+
+/// One of the app's checks, labelled as the app's. Its own grants read as Wingsuit.app's,
+/// and a missing one says where to grant it.
+fn from_the_app(mut c: Check) -> Check {
+    let app_grants = format!(" {}", grants_of(APP_BUNDLE_ID));
+    c.detail = match c.detail.strip_suffix(&app_grants) {
+        Some(grants) => format!("{grants} (Wingsuit.app, {BY_THE_APP})"),
+        None => format!("{} ({BY_THE_APP})", c.detail),
+    };
+    if c.fix.as_deref() == Some(FIX_GRANTS) {
+        c.fix = Some(format!("{FIX_GRANTS} {FIX_GRANTS_SETUP}"));
+    }
+    c
+}
+
+/// Every check but cua-driver's two, in [`CHECKS`] order.
+async fn other_checks(cfg: &Config, creds: &CredentialChoice) -> Vec<Check> {
+    let mut checks = Vec::new();
     let picker = bounded("picker", picker_check(cfg)).await;
     let picker_ok = picker.ok;
     checks.push(picker);
@@ -221,7 +357,19 @@ pub async fn run_with(cfg: &Config, creds: &CredentialChoice) -> DoctorReport {
     }
     checks.push(bounded("anthropic", anthropic(cfg, creds)).await);
     checks.push(app_check());
-    DoctorReport { checks }
+    checks
+}
+
+/// This process's cua-driver and permissions checks, within their time.
+async fn own_cua_checks() -> (Check, Check) {
+    tokio::time::timeout(CUA_TIMEOUT + Duration::from_secs(5), cua_checks())
+        .await
+        .unwrap_or_else(|_| {
+            (
+                Check::timed_out("cua_driver"),
+                Check::timed_out("cua_permissions"),
+            )
+        })
 }
 
 /// `check`, or [`Check::timed_out`] after [`CHECK_TIMEOUT`].
@@ -332,9 +480,10 @@ pub fn permissions_check(v: &Value) -> Check {
         responsible.to_string()
     };
     let detail = format!(
-        "Accessibility {}, Screen Recording {} (grants of {whose}, attribution {attribution})",
+        "Accessibility {}, Screen Recording {} {}",
         word(ax),
-        word(sr)
+        word(sr),
+        grants_whose(&whose, attribution)
     );
     if attribution != "host" {
         return Check::fail(
@@ -356,6 +505,17 @@ pub fn permissions_check(v: &Value) -> Check {
         return Check::fail("cua_permissions", detail, FIX_GRANTS);
     }
     Check::pass("cua_permissions", detail)
+}
+
+/// How the permissions line names whose grants they are: `(grants of <whose>, attribution
+/// <attribution>)`.
+fn grants_whose(whose: &str, attribution: &str) -> String {
+    format!("(grants of {whose}, attribution {attribution})")
+}
+
+/// [`grants_whose`] for grants that are `bundle`'s own (cua-driver embedded in it).
+fn grants_of(bundle: &str) -> String {
+    grants_whose(bundle, "host")
 }
 
 // ---------------------------------------------------------------- model servers
@@ -779,6 +939,172 @@ mod tests {
         assert!(!c.ok && c.fix.is_some(), "{c:?}");
         let q = Check::timed_out("quick");
         assert!(q.ok && q.is_warning(), "{q:?}");
+    }
+
+    // ------------------------------------------------------------ the app's own grants
+
+    /// `check_permissions {}` as a cua-driver started by `bundle` reports it.
+    fn grants(bundle: &str, ax: bool, sr: bool) -> Value {
+        json!({
+            "accessibility": ax,
+            "screen_recording": sr,
+            "source": {"attribution": "host", "responsible_bundle_id": bundle},
+        })
+    }
+
+    /// What the running app's core reports: its cua-driver and its grants.
+    fn app_answer(ax: bool, sr: bool) -> AppDoctor {
+        let driver = Check::pass(
+            "cua_driver",
+            "0.76.3 at /Users/you/.local/bin/cua-driver; embedded daemon answers health_report (ok)",
+        );
+        let perms = permissions_check(&grants(APP_BUNDLE_ID, ax, sr));
+        AppDoctor::Answered(vec![(&driver).into(), (&perms).into()])
+    }
+
+    /// The CLI's own checks: with the terminal's cua checks when it ran them.
+    fn own(with_cua: bool) -> DoctorReport {
+        let mut checks = Vec::new();
+        if with_cua {
+            checks.push(Check::pass(
+                "cua_driver",
+                "0.76.3 at /usr/local/bin/cua-driver",
+            ));
+            checks.push(permissions_check(&grants("com.apple.Terminal", true, true)));
+        }
+        checks.push(Check::pass("picker", "kev answers at 127.0.0.1:8080"));
+        checks.push(Check::pass("app_location", "/Applications/Wingsuit.app"));
+        DoctorReport { checks }
+    }
+
+    fn by<'a>(report: &'a DoctorReport, id: &str) -> &'a Check {
+        report
+            .checks
+            .iter()
+            .find(|c| c.id == id)
+            .unwrap_or_else(|| panic!("no `{id}` in {report:?}"))
+    }
+
+    fn ids(report: &DoctorReport) -> Vec<&str> {
+        report.checks.iter().map(|c| c.id.as_str()).collect()
+    }
+
+    /// The running app granted both: its permissions line passes, labelled as the app's.
+    #[test]
+    fn the_running_apps_grants_replace_the_clis_own() {
+        let report = merge_app(own(false), &app_answer(true, true));
+        assert_eq!(
+            ids(&report),
+            ["cua_driver", "cua_permissions", "picker", "app_location"]
+        );
+        let perms = by(&report, "cua_permissions");
+        assert!(perms.ok && perms.fix.is_none(), "{perms:?}");
+        assert_eq!(
+            perms.detail,
+            "Accessibility granted, Screen Recording granted (Wingsuit.app, checked by the running app)"
+        );
+        assert!(
+            by(&report, "cua_driver")
+                .detail
+                .ends_with("(checked by the running app)"),
+            "{report:?}"
+        );
+        assert!(report.ok());
+        let text = report.render();
+        assert!(
+            text.contains(
+                "ok    permissions    Accessibility granted, Screen Recording granted (Wingsuit.app, checked by the running app)"
+            ),
+            "{text}"
+        );
+    }
+
+    /// A grant the app lacks fails the doctor, and the fix says where to grant it.
+    #[test]
+    fn a_grant_the_running_app_lacks_fails() {
+        let report = merge_app(own(false), &app_answer(true, false));
+        let perms = by(&report, "cua_permissions");
+        assert!(!perms.ok, "{perms:?}");
+        assert_eq!(
+            perms.detail,
+            "Accessibility granted, Screen Recording missing (Wingsuit.app, checked by the running app)"
+        );
+        let fix = perms.fix.as_deref().unwrap();
+        assert!(fix.contains(FIX_GRANTS), "{fix}");
+        assert!(fix.contains("Setup…"), "{fix}");
+        assert!(fix.contains("Privacy & Security"), "{fix}");
+        assert!(!report.ok());
+        assert!(report.render().contains("FAIL  permissions"));
+    }
+
+    /// The app's checks stand in for any the CLI ran itself: the terminal's grants never show.
+    #[test]
+    fn the_terminals_grants_never_show_beside_the_apps() {
+        let report = merge_app(own(true), &app_answer(true, true));
+        assert_eq!(
+            ids(&report),
+            ["cua_driver", "cua_permissions", "picker", "app_location"]
+        );
+        let text = report.render();
+        assert!(!text.contains("com.apple.Terminal"), "{text}");
+        assert!(!text.contains("/usr/local/bin"), "{text}");
+    }
+
+    /// With the app not running, the permissions line says so (a warning) and the terminal's
+    /// grants are never printed. The CLI's own cua-driver check stays.
+    #[test]
+    fn with_the_app_not_running_its_permissions_are_unknown() {
+        let report = merge_app(own(true), &AppDoctor::NotRunning);
+        let perms = by(&report, "cua_permissions");
+        assert!(perms.is_warning(), "{perms:?}");
+        assert_eq!(
+            perms.detail,
+            "Wingsuit.app isn't running, so its permissions can't be read."
+        );
+        assert_eq!(
+            perms.fix.as_deref(),
+            Some("Open it, then run wingsuit doctor again.")
+        );
+        assert_eq!(
+            by(&report, "cua_driver").detail,
+            "0.76.3 at /usr/local/bin/cua-driver"
+        );
+        assert!(report.ok());
+        let text = report.render();
+        assert!(!text.contains("com.apple.Terminal"), "{text}");
+        assert!(!text.contains("grants of"), "{text}");
+    }
+
+    /// A running app that did not answer (an older one, or a run past the limit) warns with
+    /// the reason, and never shows the terminal's grants.
+    #[test]
+    fn a_running_app_that_does_not_answer_warns() {
+        let report = merge_app(
+            own(true),
+            &AppDoctor::NoAnswer("Wingsuit did not answer in time".into()),
+        );
+        let perms = by(&report, "cua_permissions");
+        assert!(perms.is_warning(), "{perms:?}");
+        assert!(
+            perms.detail.contains("Wingsuit did not answer in time"),
+            "{perms:?}"
+        );
+        assert!(!report.render().contains("com.apple.Terminal"));
+    }
+
+    /// An answer without one of the two checks warns for it rather than leave it out.
+    #[test]
+    fn an_answer_missing_a_check_warns_for_it() {
+        let AppDoctor::Answered(mut checks) = app_answer(true, true) else {
+            unreachable!()
+        };
+        checks.retain(|c| c.id != "cua_permissions");
+        let report = merge_app(own(false), &AppDoctor::Answered(checks));
+        assert_eq!(
+            ids(&report),
+            ["cua_driver", "cua_permissions", "picker", "app_location"]
+        );
+        assert!(by(&report, "cua_permissions").is_warning(), "{report:?}");
     }
 
     #[tokio::test]

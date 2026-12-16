@@ -22,9 +22,7 @@ use wingsuit_decide::{
 use wingsuit_hands::fake::{DriverCall, FakeDriver};
 use wingsuit_pilot::copy;
 use wingsuit_proto::clock::now_ns;
-use wingsuit_proto::messages::{
-    CoreMsg, Mark, NoFields, ShellMsg, TaskOverrides, TaskState,
-};
+use wingsuit_proto::messages::{CoreMsg, Mark, NoFields, ShellMsg, TaskOverrides, TaskState};
 use wingsuit_proto::screen::{Element, Rect, WindowInfo, WindowRef, WindowSnapshot};
 use wingsuit_trace::{MemorySink, names};
 
@@ -802,7 +800,10 @@ async fn an_agent_gets_the_running_cores_doctor_checks() {
     let driver = by("cua_driver");
     assert!(!driver.ok, "{driver:?}");
     assert!(
-        driver.fix.as_deref().is_some_and(|f| f.contains("install.sh")),
+        driver
+            .fix
+            .as_deref()
+            .is_some_and(|f| f.contains("install.sh")),
         "{driver:?}"
     );
     assert!(!by("cua_permissions").ok);
