@@ -5,18 +5,22 @@
 # macOS prompts. The one-time permission grants happen later, in Wingsuit.app's Setup window
 # (docs/onboarding.md, docs/permissions.md).
 #
-#   ./install.sh                 do it
+#   ./install.sh                 do it (asks once about Kev, the picker; Enter means yes)
 #   ./install.sh --dry-run       print every step and what it would do; change nothing
-#   ./install.sh --with-kev      also set up Kev (the local picker) with uv and start it
+#   ./install.sh --no-kev        skip Kev: Wingsuit can then do little more than open apps
+#   ./install.sh --with-kev      set up Kev without asking
 #   ./install.sh --with-laya     also start Laya (quick questions) with docker compose
 #   ./install.sh --pull-models   also `ollama pull` the configured local models (about 13 GB)
 #
 # Steps: 1 check macOS 26+ on Apple silicon; 2 Rust toolchain; 3 ONNX Runtime; 4 build and sign
-# (make); 5 install Wingsuit.app; 6 cua-driver 0.76.3; 7 optional model servers; 8 speech models;
+# (make); 5 install Wingsuit.app and link the CLI into ~/.local/bin; 6 cua-driver 0.76.3;
+# 7 model servers (Kev, the picker; Laya and Ollama models are optional); 8 speech models;
 # 9 wingsuit doctor.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=scripts/install-lib.sh
+source "$ROOT/scripts/install-lib.sh"
 
 CUA_VERSION="0.76.3"
 CUA_INSTALL_URL="https://cua.ai/driver/install.sh"
@@ -25,20 +29,23 @@ RUSTUP_URL="https://sh.rustup.rs"
 DEFAULT_LOCAL_MODELS=("qwen3.5:9b" "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M")
 
 dry=0
-with_kev=0
+kev=ask
 with_laya=0
 pull_models=0
 for arg in "$@"; do
   case "$arg" in
     --dry-run) dry=1 ;;
-    --with-kev) with_kev=1 ;;
+    --with-kev) kev=yes ;;
+    --no-kev) kev=no ;;
     --with-laya) with_laya=1 ;;
     --pull-models) pull_models=1 ;;
-    -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
     *) echo "install.sh: unknown argument: $arg (try --help)" >&2; exit 2 ;;
   esac
 done
 
+# The PATH your own shell has, before this script adds to it: what `wingsuit` is found on.
+USER_PATH="$PATH"
 # Tools that earlier steps install land here. Prepend, so a rerun finds them.
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 export ORT_DYLIB_PATH="${ORT_DYLIB_PATH:-/opt/homebrew/opt/onnxruntime/lib/libonnxruntime.dylib}"
@@ -51,7 +58,6 @@ need_work() { if [[ -z "$WORK" ]]; then WORK="$(mktemp -d "${TMPDIR:-/tmp}/wings
 
 warned=()
 step() { printf '\n==> [%s/9] %s\n' "$1" "$2"; }
-say() { printf '    %-8s %s\n' "$1" "$2"; }
 die() { say error "$1" >&2; exit 1; }
 
 # --- 1. platform -------------------------------------------------------------
@@ -63,6 +69,23 @@ if [[ "$os_major" =~ ^[0-9]+$ && "$os_major" -ge 26 && "$arch" == arm64 ]]; then
   say ok "macOS $os_version, $arch"
 else
   die "Wingsuit needs macOS 26 or later on Apple silicon; this is macOS $os_version on $arch."
+fi
+
+# Kev is asked about here, before the long work, so the rest runs on its own.
+mem_gib=$(( $(sysctl -n hw.memsize 2>/dev/null || echo 0) / 1073741824 ))
+if [[ $mem_gib -ge 32 ]]; then
+  kev_model="${KEV_MODEL:-jaredpalmer/kev-4b}"; kev_size="about 11 GB"
+else
+  kev_model="${KEV_MODEL:-jaredpalmer/kev-0.8b}"; kev_size="about 3 GB"
+fi
+if [[ $kev == ask ]]; then
+  if [[ -d "${KEV_HOME:-$HOME/Library/Application Support/Wingsuit/kev}/.git" ]]; then
+    kev=yes   # already set up on this Mac: nothing to ask
+  else
+    say note "Kev is the picker: the small local model that chooses what to click for each request."
+    say note "Wingsuit needs it for more than opening apps. It runs on this Mac and takes $kev_size of disk."
+    if ask_yes "Set up Kev?" "--no-kev skips it"; then kev=yes; else kev=no; fi
+  fi
 fi
 
 # --- 2. Rust -----------------------------------------------------------------
@@ -164,6 +187,15 @@ else
   fi
   say done "installed $app_dest"
 fi
+# The CLI, as ~/.local/bin/wingsuit: the app's own core, or else the built binary.
+cli="$app_dest/Contents/MacOS/wingsuit-core"
+if [[ $dry == 1 ]]; then
+  say would "link ~/.local/bin/wingsuit to $cli, unless something else has that name"
+else
+  [[ -x "$cli" ]] || cli="$ROOT/target/release/wingsuit"
+  if link_cli "$cli" "$ROOT"; then cli="$HOME/.local/bin/wingsuit"; fi
+fi
+if ! local_bin_on_path "$USER_PATH"; then path_note; fi
 
 # --- 6. cua-driver -----------------------------------------------------------
 step 6 "cua-driver $CUA_VERSION (how agents click and type in other apps without taking your cursor)"
@@ -200,34 +232,30 @@ else
 fi
 say note "Nothing to grant to cua-driver: Wingsuit runs it embedded, so Wingsuit.app's grants cover it."
 
-# --- 7. optional model servers -----------------------------------------------
-step 7 "Optional model servers (Kev, Laya, Ollama models)"
-if [[ $with_kev == 0 && $with_laya == 0 && $pull_models == 0 ]]; then
-  say skipped "pass --with-kev, --with-laya or --pull-models to set these up (later: wingsuit models up)"
-fi
-
-if [[ $with_kev == 1 ]]; then
-  mem_gib=$(( $(sysctl -n hw.memsize 2>/dev/null || echo 0) / 1073741824 ))
-  if [[ $mem_gib -ge 32 ]]; then kev_default="jaredpalmer/kev-4b"; else kev_default="jaredpalmer/kev-0.8b"; fi
-  kev_model="${KEV_MODEL:-$kev_default}"
-  if [[ $dry == 1 ]]; then
-    command -v uv >/dev/null 2>&1 || say would "run: brew install uv"
-    say would "run: KEV_MODEL=$kev_model models/kev.sh   (clones Kev, uv sync, starts it on 127.0.0.1:8080; the first run downloads about 2 GB)"
-  else
-    if ! command -v uv >/dev/null 2>&1 && [[ ! -x "$HOME/.local/bin/uv" ]]; then
-      if command -v brew >/dev/null 2>&1; then
-        say run "brew install uv"
-        brew install uv || warned+=("uv for Kev")
-      else
-        say error "uv is missing and Homebrew is not available. See https://docs.astral.sh/uv/"
-        warned+=("uv for Kev")
-      fi
-    fi
-    if command -v uv >/dev/null 2>&1 || [[ -x "$HOME/.local/bin/uv" ]]; then
-      say run "KEV_MODEL=$kev_model models/kev.sh   (the first run downloads about 2 GB; this can take minutes)"
-      KEV_MODEL="$kev_model" bash "$ROOT/models/kev.sh" 2>&1 | sed 's/^/    /' || warned+=("Kev")
+# --- 7. model servers --------------------------------------------------------
+step 7 "Model servers (Kev, the picker; Laya and Ollama models are optional)"
+if [[ $kev == no ]]; then
+  say skipped "Kev. Without the picker Wingsuit can do little more than open apps. Add it with: ./install.sh --with-kev"
+elif [[ $dry == 1 ]]; then
+  command -v uv >/dev/null 2>&1 || say would "run: brew install uv"
+  say would "run: KEV_MODEL=$kev_model models/kev.sh   (clones Kev, uv sync, starts it on 127.0.0.1:8080; $kev_size the first time)"
+else
+  if ! command -v uv >/dev/null 2>&1 && [[ ! -x "$HOME/.local/bin/uv" ]]; then
+    if command -v brew >/dev/null 2>&1; then
+      say run "brew install uv"
+      brew install uv || warned+=("uv for Kev")
+    else
+      say error "uv is missing and Homebrew is not available. See https://docs.astral.sh/uv/"
+      warned+=("uv for Kev")
     fi
   fi
+  if command -v uv >/dev/null 2>&1 || [[ -x "$HOME/.local/bin/uv" ]]; then
+    say run "KEV_MODEL=$kev_model models/kev.sh   (the first run downloads the model; this can take minutes)"
+    KEV_MODEL="$kev_model" bash "$ROOT/models/kev.sh" 2>&1 | sed 's/^/    /' || warned+=("Kev")
+  fi
+fi
+if [[ $with_laya == 0 && $pull_models == 0 ]]; then
+  say skipped "Laya and the Ollama models are optional: --with-laya, --pull-models"
 fi
 
 if [[ $with_laya == 1 ]]; then
@@ -292,34 +320,38 @@ fi
 
 # --- 9. doctor ---------------------------------------------------------------
 step 9 "wingsuit doctor (checks cua-driver, permissions, model servers, ONNX files and credentials)"
-ws="$ROOT/target/release/wingsuit"
 if [[ $dry == 1 ]]; then
-  say would "run: $ws doctor"
-elif [[ -x "$ws" ]]; then
-  say run "$ws doctor"
+  say would "run: wingsuit doctor"
+elif [[ -x "$cli" ]]; then
+  say run "$cli doctor"
   # Doctor reports what is still missing, such as permissions, which you grant after the
-  # first launch. That is not an install failure.
-  if "$ws" doctor; then
+  # first launch. That is not an install failure. It runs with your own PATH, so the
+  # commands in its fix lines are ones you can paste.
+  if PATH="$USER_PATH" "$cli" doctor; then
     say ok "doctor passed"
   else
     say note "doctor listed things to fix. Permissions come after the first launch: see docs/onboarding.md."
   fi
 else
-  say note "$ws is not built yet. Run it later with: cargo run -p wingsuit -- doctor"
+  say note "$cli is not built yet. Run it later with: cargo run -p wingsuit -- doctor"
 fi
 
 echo
-if [[ ${#warned[@]} -gt 0 ]]; then
-  echo "install finished, but these optional parts did not: ${warned[*]}" >&2
-  exit 1
-fi
 if [[ $dry == 1 ]]; then
   echo "dry run: nothing was changed."
 else
+  run="wingsuit"
+  local_bin_on_path "$USER_PATH" || run="$cli"
   cat <<EOF
 install done. Next:
   1. Open Wingsuit from $app_dir. Its Setup window asks for four permissions, once.
      Why each one, and how: docs/permissions.md and docs/onboarding.md.
-  2. Run: wingsuit doctor   (also under target/release/wingsuit)
+  2. Check it any time: $run doctor
+  3. Kev does not start on its own after a restart. Start it with: $run models up
 EOF
+  if ! local_bin_on_path "$USER_PATH"; then path_note; fi
+fi
+if [[ ${#warned[@]} -gt 0 ]]; then
+  echo "these parts did not install: ${warned[*]}. Fix what they say above, then run ./install.sh again." >&2
+  exit 1
 fi

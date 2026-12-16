@@ -63,7 +63,7 @@ fn install_dry_run_prints_every_step_and_changes_nothing() {
         "[4/9] Build and sign Wingsuit",
         "[5/9] Install Wingsuit.app",
         "[6/9] cua-driver 0.76.3",
-        "[7/9] Optional model servers",
+        "[7/9] Model servers",
         "[8/9] Speech models",
         "[9/9] wingsuit doctor",
     ];
@@ -104,13 +104,34 @@ fn install_dry_run_prints_every_step_and_changes_nothing() {
 }
 
 #[test]
-fn install_dry_run_without_options_still_lists_the_optional_step() {
+fn a_plain_install_sets_up_the_picker_and_links_the_cli() {
     let home = tempfile::tempdir().expect("tempdir");
     let out = dry_run(home.path(), &[]);
     let all = text(&out);
     assert!(out.status.success(), "dry run failed:\n{all}");
-    assert!(all.contains("[7/9] Optional model servers"), "{all}");
-    assert!(all.contains("skipped"), "{all}");
+    // The one question, with its size, asked before the long work; no terminal here, so yes.
+    let question = &all[..all.find("[2/9]").unwrap()];
+    assert!(
+        question.contains("about 3 GB") || question.contains("about 11 GB"),
+        "the size is shown:\n{all}"
+    );
+    assert!(
+        question.contains("[Y/n]") && question.contains("--no-kev"),
+        "{all}"
+    );
+    let step7 = &all[all.find("[7/9]").unwrap()..all.find("[8/9]").unwrap()];
+    assert!(step7.contains("models/kev.sh"), "{all}");
+    assert!(
+        step7.contains("--with-laya") && step7.contains("skipped"),
+        "Laya and the Ollama models stay optional:\n{all}"
+    );
+    // The CLI goes to ~/.local/bin, which is not on this PATH, so the line to add is printed.
+    let step5 = &all[all.find("[5/9]").unwrap()..all.find("[6/9]").unwrap()];
+    assert!(step5.contains(".local/bin/wingsuit"), "{all}");
+    assert!(
+        all.contains("export PATH=\"$HOME/.local/bin:$PATH\""),
+        "{all}"
+    );
     assert!(
         std::fs::read_dir(home.path()).unwrap().next().is_none(),
         "dry run left files in HOME"
@@ -178,4 +199,53 @@ fn dry_run_never_runs_the_cargo_shim_when_the_toolchain_is_missing() {
         "step 2 should say it would install the pinned toolchain:\n{step2}"
     );
     assert!(!marker.exists(), "the dry run ran cargo:\n{all}");
+}
+
+#[test]
+fn no_kev_skips_the_picker_and_says_what_is_lost() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let out = dry_run(home.path(), &["--no-kev"]);
+    let all = text(&out);
+    assert!(out.status.success(), "dry run failed:\n{all}");
+    assert!(!all.contains("[Y/n]"), "no question:\n{all}");
+    assert!(!all.contains("models/kev.sh"), "{all}");
+    let step7 = &all[all.find("[7/9]").unwrap()..all.find("[8/9]").unwrap()];
+    assert!(
+        step7.contains("open apps") && step7.contains("--with-kev"),
+        "what is lost, and how to add it:\n{all}"
+    );
+}
+
+#[test]
+fn with_kev_does_not_ask() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let all = text(&dry_run(home.path(), &["--with-kev"]));
+    assert!(!all.contains("[Y/n]"), "{all}");
+    assert!(all.contains("models/kev.sh"), "{all}");
+}
+
+#[test]
+fn local_bin_already_on_path_gets_no_note() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let (rustup_home, cargo_home) = toolchain_homes();
+    let path = format!(
+        "{}/.local/bin:{}",
+        home.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = Command::new("bash")
+        .arg(install_sh())
+        .arg("--dry-run")
+        .env("HOME", home.path())
+        .env("PATH", path)
+        .env("RUSTUP_HOME", rustup_home)
+        .env("CARGO_HOME", cargo_home)
+        .env_remove("WINGSUIT_HOME")
+        .env_remove("WINGSUIT_MODELS_DIR")
+        .env_remove("ORT_DYLIB_PATH")
+        .output()
+        .expect("run bash install.sh --dry-run");
+    let all = text(&out);
+    assert!(out.status.success(), "{all}");
+    assert!(!all.contains("export PATH="), "{all}");
 }

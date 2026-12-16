@@ -27,9 +27,16 @@ fn home() -> tempfile::TempDir {
         .unwrap()
 }
 
+/// A PATH with the built binary's folder on it, as for a user whose shell finds `wingsuit`.
+fn path_with_wingsuit() -> String {
+    let bin = Path::new(env!("CARGO_BIN_EXE_wingsuit"));
+    format!("{}:/usr/bin:/bin", bin.parent().unwrap().display())
+}
+
 fn wingsuit(home: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_wingsuit"))
         .args(args)
+        .env("PATH", path_with_wingsuit())
         .env("WINGSUIT_HOME", home)
         .env("CUA_DRIVER_BINARY", "/nonexistent")
         .env_remove("ANTHROPIC_API_KEY")
@@ -201,4 +208,42 @@ fn with_the_app_not_running_the_doctor_says_so() {
     );
     assert!(!text.contains("grants of"), "{text}");
     assert!(!text.contains("not checked: cua-driver"), "{text}");
+}
+
+/// A user without `wingsuit` on PATH can still paste every command a fix names.
+#[test]
+fn off_path_the_fix_lines_name_the_binary_in_full() {
+    let home = home();
+    unreachable_models(home.path());
+    let run = |args: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_wingsuit"))
+            .args(args)
+            .env("WINGSUIT_HOME", home.path())
+            // Keeps this Mac's own ~/.local/bin/wingsuit out of it.
+            .env("HOME", home.path())
+            .env("PATH", "/usr/bin:/bin")
+            .env("CUA_DRIVER_BINARY", "/nonexistent")
+            .env_remove("ANTHROPIC_API_KEY")
+            .output()
+            .expect("run wingsuit");
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    let bin = env!("CARGO_BIN_EXE_wingsuit");
+
+    let text = run(&["doctor"]);
+    let (_, fix) = line(&text, "picker");
+    assert_eq!(
+        fix.map(str::trim),
+        Some(format!("fix: Run {bin} models up to start Kev.").as_str()),
+        "{text}"
+    );
+    let (_, fix) = line(&text, "permissions");
+    assert_eq!(
+        fix.map(str::trim),
+        Some(format!("fix: Open it, then run {bin} doctor again.").as_str()),
+        "{text}"
+    );
+
+    let status = run(&["models", "status"]);
+    assert!(status.contains(&format!("Run {bin} models up")), "{status}");
 }

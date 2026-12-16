@@ -444,9 +444,12 @@ enum ConnectionNotice {
     }
 }
 
-/// Retry delays for launching the core: 1, 2, 4 … 30 s. Reset once a core is connected.
+/// Retry delays for launching the core: 1, 2, 4 … 30 s. They start over after a connection that
+/// held: a core that says hello and dies at once keeps waiting longer.
 struct Backoff {
     static let maxSeconds: TimeInterval = 30
+    /// How long a connection must hold before the delays start over.
+    static let stableSeconds: TimeInterval = 5
     private var attempt = 0
 
     mutating func next() -> TimeInterval {
@@ -507,6 +510,8 @@ struct LaunchPlan {
     private var yielded = false
     private var noCore = false
     private var backoff = Backoff()
+    /// When the connection that is up now came up (seconds on the one clock).
+    private var connectedAt: TimeInterval?
 
     private var blocked: Bool { !started || stopping || halted || yielded || noCore }
 
@@ -543,16 +548,19 @@ struct LaunchPlan {
         }
     }
 
-    /// The connection changed. Connected cancels the retry, starts the backoff over and lifts a
-    /// status-3 or version stop; a drop then retries.
-    mutating func linkChanged(_ state: CoreConnection.State) -> [Effect] {
+    /// The connection changed, at `now`. Connected cancels the retry and lifts a status-3 or version
+    /// stop; a drop then retries. The backoff starts over only when the connection that dropped
+    /// lasted `Backoff.stableSeconds`.
+    mutating func linkChanged(_ state: CoreConnection.State, at now: TimeInterval) -> [Effect] {
         switch state {
         case .connected:
             halted = false
             yielded = false
-            backoff.reset()
+            connectedAt = now
             return cancel()
         case .disconnected:
+            if let since = connectedAt, now - since >= Backoff.stableSeconds { backoff.reset() }
+            connectedAt = nil
             return schedule()
         case .mismatch, .failed:
             halted = true
@@ -626,6 +634,8 @@ final class CoreLauncher {
     private let log = Log("core")
     private let spawn: Spawn
     private let schedule: Schedule
+    /// Seconds on the one clock.
+    private let now: () -> TimeInterval
     private weak var link: CoreLink?
     private var process: CoreProcess?
     /// Which launch `process` is, so a stale exit is ignored.
@@ -633,9 +643,11 @@ final class CoreLauncher {
     private var plan = LaunchPlan()
     private var cancelPending: (() -> Void)?
 
-    init(spawn: @escaping Spawn = CoreLauncher.spawnBundledCore, schedule: @escaping Schedule = CoreLauncher.onMain) {
+    init(spawn: @escaping Spawn = CoreLauncher.spawnBundledCore, schedule: @escaping Schedule = CoreLauncher.onMain,
+         now: @escaping () -> TimeInterval = { TimeInterval(nowNs()) / 1e9 }) {
         self.spawn = spawn
         self.schedule = schedule
+        self.now = now
     }
 
     static func arguments(socketPath: String) -> [String] {
@@ -660,9 +672,9 @@ final class CoreLauncher {
         run(plan.start(after: delay))
     }
 
-    /// The connection changed: connected stops the retries and starts the backoff over; a drop retries.
+    /// The connection changed: connected stops the retries; a drop retries.
     func linkChanged(_ state: CoreConnection.State) {
-        run(plan.linkChanged(state))
+        run(plan.linkChanged(state, at: now()))
     }
 
     /// Stops a core this app launched (not one started from a terminal), and every retry.

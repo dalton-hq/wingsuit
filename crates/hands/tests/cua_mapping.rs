@@ -462,6 +462,7 @@ fn embedded_daemon_and_proxy_args() {
             ("CUA_DRIVER_EMBEDDED", "1"),
             ("CUA_DRIVER_HOST_BUNDLE_ID", "dev.wingsuit.app"),
             ("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0"),
+            ("CUA_DRIVER_RS_UPDATE_CHECK", "0"),
         ]
     );
 }

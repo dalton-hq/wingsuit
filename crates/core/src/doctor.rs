@@ -13,7 +13,9 @@
 //! permissions checks (an agent's `doctor.request`), and prints those in place of its own.
 //! With the app not running, the permissions line says they can't be read.
 
+use std::ffi::OsStr;
 use std::future::Future;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -214,6 +216,52 @@ impl DoctorReport {
     pub fn to_json(&self) -> Value {
         json!({"ok": self.ok(), "checks": self.checks})
     }
+
+    /// Makes the fix lines' `wingsuit …` commands ones the user can paste: unchanged while
+    /// `wingsuit` is on this process's PATH, else in full (see [`cli_command`]).
+    pub fn name_the_cli(&mut self) {
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let path = std::env::var_os("PATH");
+        let Some(command) = cli_command(&exe, path.as_deref(), home.as_deref()) else {
+            return;
+        };
+        for fix in self.checks.iter_mut().filter_map(|c| c.fix.as_mut()) {
+            for sub in ["doctor", "models"] {
+                *fix = fix.replace(&format!("wingsuit {sub}"), &format!("{command} {sub}"));
+            }
+        }
+    }
+}
+
+/// How to type this CLI when `path` has no `wingsuit` on it (`None` when it has one):
+/// `~/.local/bin/wingsuit` when that is `exe` (install.sh links it there), else `exe` itself,
+/// quoted if a shell would split it.
+pub fn cli_command(exe: &Path, path: Option<&OsStr>, home: Option<&Path>) -> Option<String> {
+    let runs = |p: PathBuf| {
+        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    if path.is_some_and(|path| std::env::split_paths(path).any(|d| runs(d.join("wingsuit")))) {
+        return None;
+    }
+    let same = |a: &Path, b: &Path| {
+        std::fs::canonicalize(a)
+            .ok()
+            .is_some_and(|a| std::fs::canonicalize(b).is_ok_and(|b| a == b))
+    };
+    let link = home
+        .map(|h| h.join(".local/bin/wingsuit"))
+        .filter(|link| same(link, exe));
+    let command = link.as_deref().unwrap_or(exe).display().to_string();
+    Some(
+        if command.contains(|c: char| c.is_whitespace() || "'\"$`\\".contains(c)) {
+            format!("'{}'", command.replace('\'', "'\\''"))
+        } else {
+            command
+        },
+    )
 }
 
 /// Every check, with this Mac's credentials. Before cloud consent the doctor only looks for
@@ -249,7 +297,9 @@ pub async fn run_cli(cfg: &Config, core_socket: &Path) -> DoctorReport {
         checks.extend([driver, perms]);
     }
     checks.extend(rest);
-    merge_app(DoctorReport { checks }, &app)
+    let mut report = merge_app(DoctorReport { checks }, &app);
+    report.name_the_cli();
+    report
 }
 
 /// What the running app said when `wingsuit doctor` asked for its checks.
@@ -889,6 +939,50 @@ mod tests {
     #[should_panic(expected = "not in CHECKS")]
     fn an_unknown_check_id_panics_in_debug() {
         let _ = Check::pass("no_such_check", "x");
+    }
+
+    #[test]
+    fn the_cli_is_named_only_when_path_has_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("wingsuit-core");
+        std::fs::write(&exe, "").unwrap();
+        let bin = dir.path().join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let bare = OsStr::new("/usr/bin:/bin");
+        let full = exe.display().to_string();
+        // Not linked yet: the binary itself.
+        assert_eq!(
+            cli_command(&exe, Some(bare), Some(dir.path())),
+            Some(full.clone())
+        );
+        assert_eq!(cli_command(&exe, None, None), Some(full));
+        // Linked, as install.sh does it: the shorter link.
+        std::os::unix::fs::symlink(&exe, bin.join("wingsuit")).unwrap();
+        assert_eq!(
+            cli_command(&exe, Some(bare), Some(dir.path())),
+            Some(bin.join("wingsuit").display().to_string())
+        );
+        // A link to something else is not this CLI.
+        let other = dir.path().join("other");
+        std::fs::write(&other, "").unwrap();
+        std::fs::remove_file(bin.join("wingsuit")).unwrap();
+        std::os::unix::fs::symlink(&other, bin.join("wingsuit")).unwrap();
+        assert_eq!(
+            cli_command(&exe, Some(bare), Some(dir.path())),
+            Some(exe.display().to_string())
+        );
+        // On PATH (an executable named wingsuit): the fix lines stay as they are.
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(cli_command(&exe, Some(bin.as_os_str()), None), None);
+    }
+
+    #[test]
+    fn a_cli_path_with_a_space_is_quoted() {
+        let exe = Path::new("/Users/a b/it's/wingsuit");
+        assert_eq!(
+            cli_command(exe, None, None).as_deref(),
+            Some(r"'/Users/a b/it'\''s/wingsuit'")
+        );
     }
 
     #[test]

@@ -433,9 +433,10 @@ async fn models(cmd: ModelsCmd) -> Result<ExitCode> {
             }
         }
         ModelsCmd::Status => {
-            let report = DoctorReport {
+            let mut report = DoctorReport {
                 checks: sidecars::status(&cfg).await,
             };
+            report.name_the_cli();
             print!("{}", report.render());
             return Ok(exit(report.ok()));
         }

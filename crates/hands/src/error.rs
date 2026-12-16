@@ -35,4 +35,8 @@ pub enum DriverError {
     /// The driver did not answer in time.
     #[error("driver timed out")]
     Timeout,
+    /// There is no working driver at all. The payload is Wingsuit's own sentence for the user
+    /// (why, and what to run), so it is shown as it is.
+    #[error("{0}")]
+    Unavailable(String),
 }

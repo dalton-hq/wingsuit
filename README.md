@@ -13,13 +13,17 @@ It needs macOS 26 or later on Apple silicon. The core is Rust (`crates/`). The m
 
 ## Quick start
 
+You need macOS 26 or later on Apple silicon, the Command Line Tools (`xcode-select --install`) and [Homebrew](https://brew.sh).
+
 ```sh
 git clone <this repository>
 cd wingsuit
 ./install.sh
 ```
 
-`./install.sh` builds from source, so the app is signed on your Mac and keeps its permission grants. It prints each of its nine steps before it runs it, and it skips what is already done, so you can rerun it. To see the plan without changing anything:
+**The picker.** Wingsuit needs a small local model, called the picker, to decide what to click for each request. It is [Kev](https://github.com/jaredpalmer/kev) (Apache-2.0), and it runs on your Mac. `./install.sh` asks once whether to set it up; press Enter for yes. It takes about 3 GB of disk, or about 11 GB on a Mac with 32 GB of memory or more, which gets the larger picker. Without it Wingsuit can do little more than open apps.
+
+`./install.sh` builds from source, so the app is signed on your Mac and keeps its permission grants. Keep the folder you cloned: `wingsuit models up` runs its scripts. The script prints each of its nine steps before it runs it, and it skips what is already done, so you can rerun it. To see the plan without changing anything:
 
 ```sh
 ./install.sh --dry-run
@@ -30,9 +34,9 @@ The steps:
 2. Install the Rust toolchain with rustup, if `cargo` is missing.
 3. `brew install onnxruntime`, if it is missing.
 4. `make`: build the core and `Wingsuit.app`, signed as "Wingsuit Dev" (the identity is created first, in its own keychain, with no prompts).
-5. Copy `Wingsuit.app` to `/Applications`, or to `~/Applications` if `/Applications` is not writable.
+5. Copy `Wingsuit.app` to `/Applications`, or to `~/Applications` if `/Applications` is not writable, and link the `wingsuit` command into `~/.local/bin`. It replaces only a link Wingsuit made, never another file.
 6. Install cua-driver 0.76.3 with its official installer.
-7. Optional model servers (below).
+7. Set up Kev, the picker, with `uv` and start it on `127.0.0.1:8080`. Laya and the Ollama models are optional (below).
 8. Download the speech models (about 10 MB).
 9. Run `wingsuit doctor`.
 
@@ -40,14 +44,27 @@ The script never uses `sudo`. If a step needs more rights than you have, it says
 
 Options:
 
-| Option | Adds |
+| Option | What it does |
 |---|---|
-| `--with-kev` | Kev, the local picker, set up with `uv` and started on `127.0.0.1:8080` (first run downloads about 2 GB) |
-| `--with-laya` | Laya, the quick-question model, through `docker compose` on `127.0.0.1:8081` |
-| `--pull-models` | `ollama pull` for the configured local models (about 13 GB) |
+| `--no-kev` | Skip the picker. Add it later with `./install.sh --with-kev` |
+| `--with-kev` | Set up the picker without asking |
+| `--with-laya` | Also start Laya, the quick-question model, through `docker compose` on `127.0.0.1:8081` |
+| `--pull-models` | Also `ollama pull` the configured local models (about 13 GB) |
 | `--dry-run` | Print every step; change nothing |
 
 After it finishes, open Wingsuit from the Applications folder. Its Setup window asks for four permissions, once. Then hold **⌥ Space** to talk, tap it for a hands-free session, or type into the panel. **Esc Esc** stops everything.
+
+If `~/.local/bin` is not on your `PATH`, the script says so. This adds it, for new terminals:
+
+```sh
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
+```
+
+Kev does not start on its own after a restart. Start it again with:
+
+```sh
+wingsuit models up
+```
 
 Check the install at any time:
 
@@ -55,7 +72,9 @@ Check the install at any time:
 wingsuit doctor
 ```
 
-It checks cua-driver and its permissions, the model endpoints, the ONNX files and your Claude credentials, and prints a fix for each failure. The permissions are Wingsuit.app's own, read from the running app, so open the app first. (Until the binary is on your PATH it lives at `target/release/wingsuit`.)
+It checks cua-driver and its permissions, the model endpoints, the ONNX files and your Claude credentials, and prints a fix for each failure. The permissions are Wingsuit.app's own, read from the running app, so open the app first. If `wingsuit` is not found, use `~/.local/bin/wingsuit`.
+
+If Wingsuit can't use cua-driver (it is missing, or another version), the bar says so. Run `wingsuit doctor`, fix what it lists, then quit Wingsuit and open it again.
 
 ## Permissions
 
@@ -72,7 +91,7 @@ Wingsuit does not need Speech Recognition, Full Disk Access, an admin password, 
 
 ## Privacy
 
-- **Local-only by default** (`privacy.local_only = true`). In this mode the core only contacts loopback addresses, in the HTTP layer and in every model client, and a test checks it. The cloud LLM roles are off.
+- **Local-only by default** (`privacy.local_only = true`). In this mode the core only contacts loopback addresses, in the HTTP layer and in every model client, and a test checks it. The cloud LLM roles are off. The cua-driver that Wingsuit runs has its telemetry and its update check turned off.
 - **Cloud is opt-in, twice.** You sign in (`ant auth login` or `ANTHROPIC_API_KEY`), and then you agree to Wingsuit's one-time question: *Use Claude for hard steps? Text and, for deep think, screenshots of the window an agent is working in will be sent.* Only after both does Wingsuit send anything to Claude. You can switch back in Settings.
 - **What is sent when you agree:** text for composed replies and plans, and, for deep think only, a screenshot of the window an agent is working in. The picker and the quick questions stay local unless you choose a hosted picker yourself.
 - **Blackout list.** Apps on the "Never look at" list are never captured, read or sent anywhere. The defaults are 1Password (both versions), Bitwarden, Keychain Access and Passwords. You can add more in Settings.
