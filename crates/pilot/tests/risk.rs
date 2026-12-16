@@ -1,4 +1,4 @@
-use wingsuit_pilot::risk::{RISKY_KEYS, RISKY_WORDS, rule_floor};
+use wingsuit_pilot::risk::{RISKY_KEYS, RISKY_WORDS, RiskCategory, category, rule_floor};
 
 #[test]
 fn send_is_risky() {
@@ -48,7 +48,7 @@ fn punctuation_separates_words() {
 
 #[test]
 fn pinned_lists_are_complete() {
-    assert_eq!(RISKY_WORDS.len(), 30);
+    assert_eq!(RISKY_WORDS.len(), 41);
     assert_eq!(RISKY_KEYS.len(), 6);
     for w in ["reply all", "log out", "replace all", "place order"] {
         assert!(RISKY_WORDS.contains(&w), "{w}");
@@ -85,5 +85,32 @@ fn harmless_chords_are_not_risky() {
         "",
     ] {
         assert!(!rule_floor("Mail", Some(k)), "{k}");
+    }
+}
+
+/// Irreversible words (final review I5): each one is on the floor, as the label a real button
+/// shows, and each is `Other`, which always confirms whatever categories the user turned off.
+#[test]
+fn irreversible_words_always_confirm() {
+    for (word, label) in [
+        ("don't save", "Don\u{2019}t Save"),
+        ("decline", "Decline"),
+        ("quit", "Quit Numbers"),
+        ("leave", "Leave Meeting"),
+        ("block", "Block Contact"),
+        ("restart", "Restart Now"),
+        ("shut down", "Shut Down\u{2026}"),
+        ("turn off", "Turn Off"),
+        ("disable", "Disable Account"),
+        ("revert", "Revert to Saved"),
+        ("reset", "Reset All Settings"),
+    ] {
+        assert!(RISKY_WORDS.contains(&word), "{word}");
+        assert!(rule_floor(label, None), "{label}");
+        assert_eq!(category(label, None), Some(RiskCategory::Other), "{label}");
+    }
+    // Plain neighbours stay off the floor.
+    for label in ["Save", "Turn On", "Shut", "Enable", "Leaves", "Blocks per page"] {
+        assert!(!rule_floor(label, None), "{label}");
     }
 }

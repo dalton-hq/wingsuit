@@ -33,6 +33,18 @@ pub const RISKY_WORDS: &[&str] = &[
     "discard",
     "overwrite",
     "replace all",
+    // Irreversible, in no category of their own: `Other`, which always confirms.
+    "don't save",
+    "decline",
+    "quit",
+    "leave",
+    "block",
+    "restart",
+    "shut down",
+    "turn off",
+    "disable",
+    "revert",
+    "reset",
 ];
 
 /// Shortcuts that are risky on their own. Matched as chords: modifier order, case and
