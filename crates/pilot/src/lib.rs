@@ -14,6 +14,7 @@ pub mod fallback;
 pub mod gate;
 pub mod lease;
 pub mod loopdet;
+pub mod menu;
 pub mod pilot;
 pub mod plan;
 pub mod risk;
