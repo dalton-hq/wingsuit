@@ -1387,6 +1387,8 @@ impl Core {
                 if driver_down {
                     driver_down::since_fixed(&mut report.checks);
                 }
+                // The Setup window shows these fixes, and the user types them in a shell.
+                report.name_the_cli();
                 let checks: Vec<DoctorCheckMsg> = report.checks.iter().map(Into::into).collect();
                 // Who gets this report, and whether another run follows, in one step: an agent
                 // asking from now on starts a run of its own.

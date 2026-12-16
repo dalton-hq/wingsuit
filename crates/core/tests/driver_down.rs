@@ -46,6 +46,8 @@ async fn env(binary: impl FnOnce(&Path) -> PathBuf) -> Env {
     unsafe {
         std::env::set_var("WINGSUIT_HOME", home.path());
         std::env::set_var("CUA_DRIVER_BINARY", binary);
+        // As the app's core gets it from launchd: no `wingsuit` on it.
+        std::env::set_var("PATH", "/usr/bin:/bin");
     }
     Env {
         _guard: guard,
@@ -173,6 +175,13 @@ async fn a_cua_driver_that_does_not_start_is_said_and_the_doctor_still_answers()
     };
     let cua = checks.iter().find(|c| c.id == "cua_driver").unwrap();
     assert!(!cua.ok && cua.detail.contains("did not start"), "{cua:?}");
+    let picker = checks.iter().find(|c| c.id == "picker").unwrap();
+    let me = std::env::current_exe().unwrap();
+    assert_eq!(
+        picker.fix.as_deref(),
+        Some(format!("Run {} models up to start Kev.", me.display()).as_str()),
+        "the app's core has no wingsuit on PATH: {picker:?}"
+    );
     rt.shutdown().await;
 }
 
