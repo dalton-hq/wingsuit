@@ -385,7 +385,11 @@ async fn read_loop(
                     let _ = tx.send(status);
                 }
             }
-            Ok(AgentUpdate::Ready { .. } | AgentUpdate::Refused { .. }) => {}
+            Ok(
+                AgentUpdate::Ready { .. }
+                | AgentUpdate::Refused { .. }
+                | AgentUpdate::Doctor { .. },
+            ) => {}
             Err(e) => tracing::warn!("skipping a core message: {e}"),
         }
     }

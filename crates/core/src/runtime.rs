@@ -1106,6 +1106,7 @@ impl Core {
                 self.link
                     .send_agent(client, AgentUpdate::Status { request, status });
             }
+            AgentMsg::DoctorRequest { .. } => {}
         }
     }
 
@@ -1265,7 +1266,7 @@ impl Core {
                 return;
             }
             ShellMsg::Hello { .. } => return,
-            ShellMsg::DoctorRequest {} => return self.doctor(),
+            ShellMsg::DoctorRequest(_) => return self.doctor(),
             ShellMsg::MicClosed { .. } => return self.mic_closed(),
             ShellMsg::UiIntent { kind, .. } => {
                 return self.warm(match kind {

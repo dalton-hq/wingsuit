@@ -1,0 +1,22 @@
+{
+  "type": "doctor.report",
+  "request": "d1",
+  "checks": [
+    {
+      "id": "cua_driver",
+      "name": "cua-driver",
+      "ok": true,
+      "required": true,
+      "detail": "0.76.3 at /Users/you/.local/bin/cua-driver; embedded daemon answers health_report (ok)",
+      "fix": null
+    },
+    {
+      "id": "cua_permissions",
+      "name": "permissions",
+      "ok": false,
+      "required": true,
+      "detail": "Accessibility granted, Screen Recording missing (grants of dev.wingsuit.app, attribution host)",
+      "fix": "Open Wingsuit.app and grant Accessibility and Screen Recording when it asks (docs/onboarding.md)."
+    }
+  ]
+}

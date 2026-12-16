@@ -5,7 +5,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use wingsuit_proto::frame::{Frame, FrameDecoder, encode};
 use wingsuit_proto::messages::{
-    AgentMsg, AgentUpdate, ClientRole, CoreMsg, PROTOCOL_VERSION, ShellMsg, SttEngine, TaskState,
+    AgentMsg, AgentUpdate, ClientRole, CoreMsg, NoFields, PROTOCOL_VERSION, ShellMsg, SttEngine,
+    TaskState,
     decode_json, encode_msg,
 };
 
@@ -53,8 +54,8 @@ fn every_fixture_roundtrips() {
 fn fixture_counts() {
     assert_eq!(files("shell").len(), 16);
     assert_eq!(files("core").len(), 22);
-    assert_eq!(files("agent").len(), 5);
-    assert_eq!(files("to_agent").len(), 4);
+    assert_eq!(files("agent").len(), 6);
+    assert_eq!(files("to_agent").len(), 5);
 }
 
 /// A shell's hello and an agent's hello never parse as each other, so the server can tell
@@ -73,6 +74,44 @@ fn shell_and_agent_hellos_are_distinct() {
             client: "wingsuit-mcp 0.1.0".into(),
         }
     );
+}
+
+/// The shell's `doctor.request` and an agent's never parse as each other, the way the
+/// hellos never do: the agent's carries a `request` id, and the shell's takes no fields at all.
+#[test]
+fn shell_and_agent_doctor_requests_are_distinct() {
+    let shell = std::fs::read(dir("shell").join("doctor.request.json")).unwrap();
+    let agent = std::fs::read(dir("agent").join("doctor.request.json")).unwrap();
+    assert!(decode_json::<AgentMsg>(&shell).is_err());
+    assert!(decode_json::<ShellMsg>(&agent).is_err());
+    assert_eq!(
+        decode_json::<AgentMsg>(&agent).unwrap(),
+        AgentMsg::DoctorRequest {
+            request: "d1".into()
+        }
+    );
+    assert_eq!(
+        decode_json::<ShellMsg>(&shell).unwrap(),
+        ShellMsg::DoctorRequest(NoFields {})
+    );
+}
+
+/// The agent's answer carries the asker's `request` and the shell's check shape.
+#[test]
+fn agent_doctor_report_carries_the_request() {
+    let text = std::fs::read(dir("to_agent").join("doctor.report.json")).unwrap();
+    let AgentUpdate::Doctor { request, checks } = decode_json::<AgentUpdate>(&text).unwrap() else {
+        panic!("not a doctor report");
+    };
+    assert_eq!(request, "d1");
+    assert_eq!(checks.len(), 2);
+    assert!(!checks[1].ok);
+    // The same shape as the shell's `doctor.report`.
+    let core = std::fs::read(dir("core").join("doctor.report.json")).unwrap();
+    let CoreMsg::Doctor { checks: shell } = decode_json::<CoreMsg>(&core).unwrap() else {
+        panic!("not a doctor report");
+    };
+    assert_eq!(shell[0], checks[0]);
 }
 
 /// Task 44: the core tells the shell which engine transcribes, so the shell runs Apple's
