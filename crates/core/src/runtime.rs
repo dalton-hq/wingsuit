@@ -39,6 +39,7 @@ use wingsuit_llm::{LlmClient, LlmError, LlmEvent, LlmRequest, LlmResponse, polic
 use wingsuit_pilot::config::PilotConfig;
 use wingsuit_pilot::copy;
 use wingsuit_pilot::events::{PilotEvent, TaskTag};
+use wingsuit_pilot::files::{Files, MacFiles};
 use wingsuit_pilot::pilot::{Pilot, PilotDeps, PilotHandle};
 use wingsuit_pilot::skills::SkillStore;
 use wingsuit_pilot::status::PilotStatus;
@@ -95,6 +96,14 @@ pub enum DriverChoice {
 fn web_opener(driver: &DriverChoice) -> Option<Arc<dyn Opener>> {
     match driver {
         DriverChoice::Cua => Some(Arc::new(MacOpener)),
+        DriverChoice::Fake(_) => None,
+    }
+}
+
+/// The rule that opens a named file reads the user's folders only beside the real desktop.
+fn file_finder(driver: &DriverChoice) -> Option<Arc<dyn Files>> {
+    match driver {
+        DriverChoice::Cua => MacFiles::new().map(|f| Arc::new(f) as Arc<dyn Files>),
         DriverChoice::Fake(_) => None,
     }
 }
@@ -334,6 +343,7 @@ impl Runtime {
         };
 
         let opener = web_opener(&opts.driver);
+        let files = file_finder(&opts.driver);
         // Without a working driver the core stays up and says why (see `driver_down`).
         let (driver, cua, driver_down): (Arc<dyn Driver>, _, _) = match opts.driver {
             DriverChoice::Fake(d) => (d, None, None),
@@ -400,7 +410,7 @@ impl Runtime {
             skills,
             facts: Some(Arc::new(wingsuit_pilot::facts::SystemFacts::new())),
         };
-        let pilot = Pilot::spawn_opening(deps, opener);
+        let pilot = Pilot::spawn_finding(deps, opener, files);
         // A core that serves a shell starts with none attached: until one connects, an agent's
         // risky steps are refused rather than counted down unseen. A core with no socket says
         // what it is with `headless`.
@@ -1882,6 +1892,13 @@ mod tests {
         assert!(web_opener(&DriverChoice::Cua).is_some());
         let fake = DriverChoice::Fake(Arc::new(FakeDriver::default()));
         assert!(web_opener(&fake).is_none());
+    }
+
+    #[test]
+    fn only_the_real_desktop_has_its_folders_searched() {
+        assert!(file_finder(&DriverChoice::Cua).is_some());
+        let fake = DriverChoice::Fake(Arc::new(FakeDriver::default()));
+        assert!(file_finder(&fake).is_none());
     }
 
     #[tokio::test]
