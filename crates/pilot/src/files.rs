@@ -368,7 +368,8 @@ pub trait Files: Send + Sync {
     async fn list(&self, dir: &Path) -> Vec<Entry>;
 }
 
-/// The folders searched when none is named, under home.
+/// The folders searched when none is named, under home. On the Mac the guarded ones list
+/// as empty (see [`MacFiles`]).
 const USUAL: [&str; 4] = ["Desktop", "Documents", "Downloads", "WingsuitTests"];
 /// Where a named folder may be, under home ("" is home itself).
 const PARENTS: [&str; 4] = ["", "Desktop", "Documents", "Downloads"];
@@ -503,8 +504,11 @@ pub async fn find(files: &dyn Files, req: &FileRequest) -> Option<PathBuf> {
     newest(found)
 }
 
-/// How long one folder gets to be listed (macOS may be asking the user's leave).
+/// How long one folder gets to be listed.
 const LIST_TIMEOUT: Duration = Duration::from_secs(2);
+/// The folders under home that macOS guards: the first read of one makes it ask the user's
+/// leave. They are never listed, nor anything in them, so the rule never makes it ask.
+const GUARDED: [&str; 3] = ["Desktop", "Documents", "Downloads"];
 
 /// The real thing: the user's own folders.
 #[derive(Debug)]
@@ -522,6 +526,18 @@ impl MacFiles {
         let home = PathBuf::from(std::env::var_os("HOME")?);
         home.is_absolute().then(|| Self::at(home))
     }
+
+    /// `dir` is a guarded folder or in one (names match in any case, as on disk).
+    fn guarded(&self, dir: &Path) -> bool {
+        dir.strip_prefix(&self.home)
+            .ok()
+            .and_then(|rest| rest.components().next())
+            .is_some_and(|first| {
+                GUARDED
+                    .iter()
+                    .any(|g| first.as_os_str().eq_ignore_ascii_case(g))
+            })
+    }
 }
 
 #[async_trait]
@@ -531,6 +547,9 @@ impl Files for MacFiles {
     }
 
     async fn list(&self, dir: &Path) -> Vec<Entry> {
+        if self.guarded(dir) {
+            return Vec::new();
+        }
         let dir = dir.to_path_buf();
         let listing = tokio::task::spawn_blocking(move || read(&dir));
         match timeout(LIST_TIMEOUT, listing).await {
@@ -1023,12 +1042,12 @@ mod tests {
     async fn the_real_folders_are_listed_without_following_links() {
         let root = std::env::temp_dir().join(format!("wingsuit-files-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("Desktop/inner")).unwrap();
-        std::fs::write(root.join("Desktop/a.txt"), b"a").unwrap();
-        std::os::unix::fs::symlink("/etc/hosts", root.join("Desktop/link.txt")).unwrap();
+        std::fs::create_dir_all(root.join("WingsuitTests/inner")).unwrap();
+        std::fs::write(root.join("WingsuitTests/a.txt"), b"a").unwrap();
+        std::os::unix::fs::symlink("/etc/hosts", root.join("WingsuitTests/link.txt")).unwrap();
         let files = MacFiles::at(root.clone());
         let mut got: Vec<(String, bool, bool)> = files
-            .list(&root.join("Desktop"))
+            .list(&root.join("WingsuitTests"))
             .await
             .into_iter()
             .map(|e| {
@@ -1048,6 +1067,53 @@ mod tests {
             ]
         );
         assert!(missing.is_empty());
+    }
+
+    /// macOS asks the user's leave the first time an app reads Desktop, Documents or
+    /// Downloads. The rule never lists them, or anything in them, so it never makes it ask.
+    #[tokio::test]
+    async fn the_folders_macos_guards_are_never_listed() {
+        let root = std::env::temp_dir().join(format!("wingsuit-guarded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for dir in [
+            "Desktop",
+            "Documents/Taxes",
+            "Downloads",
+            "WingsuitTests",
+            "Projects",
+        ] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join("a.txt"), b"a").unwrap();
+        }
+        let files = MacFiles::at(root.clone());
+        let mut listed = Vec::new();
+        for dir in [
+            "Desktop",
+            "Documents",
+            "Documents/Taxes",
+            "Downloads",
+            "desktop",
+            "WingsuitTests",
+            "Projects",
+        ] {
+            listed.push((dir, files.list(&root.join(dir)).await.len()));
+        }
+        let home = files.list(&root).await.len();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(
+            listed,
+            [
+                ("Desktop", 0),
+                ("Documents", 0),
+                ("Documents/Taxes", 0),
+                ("Downloads", 0),
+                ("desktop", 0),
+                ("WingsuitTests", 1),
+                ("Projects", 1),
+            ]
+        );
+        // Home itself is listed: its names, not what is in its guarded folders.
+        assert_eq!(home, 5);
     }
 
     // ------------------------------------------------------------ opening
