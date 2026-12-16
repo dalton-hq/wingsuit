@@ -185,7 +185,8 @@ pub fn parse_battery(text: &str) -> Option<Battery> {
         .parse()
         .ok()?;
     let state = pct.split(';').nth(1).map(str::trim).unwrap_or("");
-    let charging = state == "charging" || state == "charged" || state == "finishing charge";
+    // "charged" is plugged in and full: not charging.
+    let charging = state == "charging" || state == "finishing charge";
     Some(Battery { percent, charging })
 }
 
@@ -476,6 +477,37 @@ mod tests {
         assert_eq!(none.block(), "");
     }
 
+    /// Reads this Mac for real (commands that never prompt). The computer name is only checked
+    /// for, never printed.
+    #[tokio::test]
+    #[ignore = "reads this Mac: run by hand"]
+    async fn system_facts_read_this_mac() {
+        let facts = SystemFacts::new();
+        let started = std::time::Instant::now();
+        let f = facts.read().await;
+        let cold = started.elapsed();
+        let started = std::time::Instant::now();
+        let again = facts.read().await;
+        let warm = started.elapsed();
+        println!(
+            "os {:?} {:?}, model {:?}, memory {:?}, free {:?}, dark {:?}, now {:?} {:?} {:?}, battery {:?}, name read: {}; cold {cold:?}, warm {warm:?}",
+            f.os_name,
+            f.os_version,
+            f.model,
+            f.memory_bytes,
+            f.free_bytes,
+            f.dark,
+            f.date,
+            f.time,
+            f.zone,
+            f.battery,
+            f.computer_name.is_some()
+        );
+        assert!(f.os_version.is_some() && f.memory_bytes.is_some() && f.dark.is_some());
+        assert!(f.computer_name.is_some() && f.free_bytes.is_some() && f.time.is_some());
+        assert_eq!(again.os_version, f.os_version);
+    }
+
     #[test]
     fn pmset_and_df_are_read() {
         let batt = "Now drawing from 'AC Power'\n -InternalBattery-0 (id=4653155)\t85%; charging; 0:42 remaining present: true";
@@ -491,6 +523,14 @@ mod tests {
             parse_battery(on_battery),
             Some(Battery {
                 percent: 7,
+                charging: false
+            })
+        );
+        let full = "Now drawing from 'AC Power'\n -InternalBattery-0 (id=1)\t100%; charged; 0:00 remaining present: true";
+        assert_eq!(
+            parse_battery(full),
+            Some(Battery {
+                percent: 100,
                 charging: false
             })
         );
