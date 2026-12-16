@@ -1,15 +1,58 @@
 # Wingsuit
 
-Wingsuit is an open-source (MIT) macOS pilot you talk to or type to. It hears you while you are still talking, turns the screen into a short numbered list, and picks each action with a small decision model in tens of milliseconds. Several agents can work in the background at once, each on its own ghost cursor, while you keep your own mouse and keyboard.
+Wingsuit is the open-source (MIT) computer-use fleet for the Mac. Ask the way you'd ask a teammate, by voice or text. Wingsuit does it in your apps with ghost cursors, while your own cursor and keyboard stay yours.
 
-What it is built around:
+<!-- demo: docs/launch/media/wingsuit-launch-16x9.mp4, added after the shoot -->
+
+- **Several agents at once.** A request that spans apps can be split across up to four agents, each on its own ghost cursor.
+- **Your cursor stays yours.** Agents never raise a window, take focus or move your pointer. Menu commands are pressed in the background. Touch a window an agent is using and only that agent pauses.
+- **Private by default.** A fresh install runs every model on your Mac. Nothing leaves it until you sign in to Claude and agree. Apps on the "Never look at" list are never captured or sent.
+- **Visible before it lands.** Each action shows on screen first. Risky actions (send, delete, pay, post) count down, and you can stop them.
+- **One small pill.** Drag it anywhere. It shows what Wingsuit is doing, with a Stop while it works.
 - **Fast.** Every stage runs on one clock and has a p50/p95 number. A safe first step can start before you finish the sentence.
-- **Your cursor stays yours.** Agents never raise a window, take focus or move your pointer. Touch a window an agent is using and only that agent pauses.
-- **Private by default.** A fresh install runs every model on your Mac. Nothing leaves it until you sign in to Claude and agree.
-- **Visible before it lands.** Each action shows on screen first. Risky actions (send, delete, pay, post) get a countdown you can stop.
 - **Any model.** Speech-to-text, end of turn, the picker and the LLM roles are all settings.
 
 It needs macOS 26 or later on Apple silicon. The core is Rust (`crates/`). The menu-bar app is a thin Swift shell (`shell/`).
+
+## Things you can say
+
+Say it or type it. Each example has a test behind it, mostly against a fake desktop.
+
+**One step**
+
+| You say | Wingsuit |
+|---|---|
+| "open Safari" | opens it without bringing it to the front |
+| "play" | presses Playback › Play in Spotify's menu bar |
+| "skip this song" | presses Playback › Next |
+| "zoom in" | presses View › Zoom In |
+| "send it" | counts down first, so you can say "stop" |
+| "how do I export a PDF?" | shows you the steps on screen |
+
+**Goals and questions** (these need a local model from Ollama, or Claude)
+
+| You say | Wingsuit |
+|---|---|
+| "yo can you jot down a grocery list: eggs, milk and that oat stuff" | starts a new note and types the list |
+| "bump the font up a bit" | finds Format › Font › Bigger |
+| "what's the total on the Acme thing" | reads the invoice you have up and answers |
+
+**Two apps at once**
+
+| You say | Wingsuit |
+|---|---|
+| "reply to Dana in Mail, then update totals in Numbers" | sends one agent to each app, side by side |
+
+`./install.sh --pull-models` downloads the local models (about 13 GB, with [Ollama](https://ollama.com/download) installed and running).
+
+### How it decides
+
+1. **Rules first, no model.** Words that name an app to open, or one menu command, are done straight away.
+2. **Then the picker,** a small local model (Kev), for other one-step commands.
+3. **Goals get a loop:** look at the window, act a few steps, look again, until done. A local LLM runs it, or Claude if you allow it.
+4. **Vision only when the list isn't enough:** the window can't be read, or the models aren't sure.
+
+Local-only is the default. Goals are much faster with Claude in the cloud than with a 9B local model on a 16 GB Mac.
 
 ## Quick start
 
