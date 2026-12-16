@@ -1,0 +1,74 @@
+{
+  "_note": "The simple set's cut (scripts/launch/takes.toml, set simple): six plain requests on the beat grid. shoot.sh fills src, in and captions from the run; captions are only what the run produced.",
+  "bpm": 128,
+  "bars": 16,
+  "fps": 60,
+  "music": "media/music.wav",
+  "out": "media/wingsuit-launch",
+  "max_speed": 2.0,
+  "vars": {
+    "repo_url": "<repo-url>"
+  },
+  "shots": [
+    {
+      "name": "1 hook: open an app, your caret keeps typing",
+      "bars": 1,
+      "src": "~/Movies/WingsuitLaunch/raw/take-1.mov",
+      "in": 0.0
+    },
+    {
+      "name": "2 a note in TextEdit, in the background",
+      "bars": 3,
+      "src": "~/Movies/WingsuitLaunch/raw/take-1.mov",
+      "in": 0.0
+    },
+    {
+      "name": "3 file the old drafts in Finder",
+      "bars": 3,
+      "src": "~/Movies/WingsuitLaunch/raw/take-1.mov",
+      "in": 0.0
+    },
+    {
+      "name": "4 rename a file",
+      "bars": 2,
+      "src": "~/Movies/WingsuitLaunch/raw/take-1.mov",
+      "in": 0.0
+    },
+    {
+      "name": "5 a menu command, without your focus",
+      "bars": 2,
+      "src": "~/Movies/WingsuitLaunch/raw/take-1.mov",
+      "in": 0.0
+    },
+    {
+      "name": "6 a question about a file",
+      "bars": 4,
+      "src": "~/Movies/WingsuitLaunch/raw/take-1.mov",
+      "in": 0.0
+    },
+    {
+      "name": "9 end card",
+      "bars": 1,
+      "card": {
+        "mark": true,
+        "lines": [
+          {
+            "text": "Wingsuit",
+            "style": "title",
+            "at": 0
+          },
+          {
+            "text": "The open-source computer-use fleet for your Mac",
+            "style": "body",
+            "at": 1
+          },
+          {
+            "text": "{repo_url}",
+            "style": "url",
+            "at": 2
+          }
+        ]
+      }
+    }
+  ]
+}
