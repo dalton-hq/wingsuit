@@ -23,6 +23,7 @@ The last line is the whole shoot. It prints a privacy checklist and waits for En
 | `--recorder screencapture` (default) | macOS's own `screencapture -v` of the main display (`--region x,y,w,h` or `--display N` to narrow it). The first time, macOS may ask to allow Screen Recording for your terminal: that's yours to answer. |
 | `--recorder screen-studio` | You press Record and Stop in Screen Studio when the script says so; it finds the newest raw recording in Screen Studio's project (read-only) or asks for the exported file. |
 | `--recorder none` | The takes are already recorded: refill the edit list from the last run's stamps (`~/Movies/WingsuitLaunch/raw/stamps-<set>.json`) and cut again. Use it after you edit a caption or a shot. |
+| `--only full-1` | Record that take again (live runs vary); the other takes keep their last recording. Recordings are named with the time they were made, so nothing is overwritten. |
 | `--preset veryfast`, `--no-cut` | A quick draft cut; or stop after the shoot log and the edit list. |
 
 **Captions are only what happened.** The edit list's planned captions are replaced on every run: a caption is the exact request typed, the keys pressed ("Esc Esc"), or words from Wingsuit's own JSON lines (a label, a reason, an answer, "Stopped"). If Wingsuit never printed "Which one?", no caption says so. `wingsuit do --json` prints a request's lines when the request ends, so Wingsuit's captions land at that moment; the shoot log has every line with its time.
