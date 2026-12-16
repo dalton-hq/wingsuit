@@ -1748,3 +1748,44 @@ async fn a_blackout_app_is_never_launched_by_the_loop() {
         assert_eq!(out.win.win, MAIL);
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn back_or_exit_in_passing_never_unlocks_close_quit_or_undo() {
+    for (said, keys) in [
+        ("get back to Dana about lunch", "cmd+w"),
+        ("find the exit survey", "cmd+q"),
+        ("write back to Sam", "cmd+z"),
+    ] {
+        let llm = ScriptLlm::new(vec![
+            says(turn(
+                "Working",
+                vec![act(json!({"do": "key", "keys": keys}))],
+                false,
+            )),
+            says(turn("Done", vec![], true)),
+        ]);
+        let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+        let out = drive(&h.s.ctx, &notes_win(), &goal(said), h.host.as_ref()).await;
+        assert_eq!(out.end, DriveEnd::Done { answer: None });
+        assert!(pressed(&h.s.fake).is_empty(), "{said}: {keys} was pressed");
+        assert!(llm.seen(1).contains(copy::DRIVE_NO_CLOSE), "{said}");
+    }
+    // Said as a phrase, it may.
+    for (said, keys) in [
+        ("go back to the last page", "cmd+z"),
+        ("exit out of Preview", "cmd+q"),
+    ] {
+        let llm = ScriptLlm::new(vec![
+            says(turn(
+                "Working",
+                vec![act(json!({"do": "key", "keys": keys}))],
+                false,
+            )),
+            says(turn("Done", vec![], true)),
+        ]);
+        let h = harness(PilotConfig::default(), llm, vec![]);
+        let out = drive(&h.s.ctx, &notes_win(), &goal(said), h.host.as_ref()).await;
+        assert_eq!(out.end, DriveEnd::Done { answer: None });
+        assert_eq!(pressed(&h.s.fake), vec![keys.to_string()], "{said}");
+    }
+}

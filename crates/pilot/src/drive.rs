@@ -692,8 +692,15 @@ struct Scratch {
 }
 
 /// Words that ask to close, quit or undo something: only then may the loop do it.
-const CLOSE_WORDS: [&str; 9] = [
-    "close", "quit", "exit", "shut", "dismiss", "undo", "redo", "revert", "back",
+const CLOSE_WORDS: [&str; 7] = ["close", "quit", "shut", "dismiss", "undo", "redo", "revert"];
+/// Phrases that ask the same with words that alone mean something else ("get back to Dana",
+/// "the exit survey").
+const CLOSE_PHRASES: [&str; 5] = [
+    "go back",
+    "exit out",
+    "exit the app",
+    "exit this",
+    "take it back",
 ];
 
 /// Whether `keys` closes a window, quits an app or undoes (⌘W, ⌘Q, ⌘Z, and their variants).
@@ -722,9 +729,9 @@ fn closes_menu(path: &[String]) -> bool {
 
 /// Whether the user's words ask to close, quit or undo something.
 fn says_close(goal: &Goal) -> bool {
-    said_words(&goal.text)
-        .iter()
-        .any(|w| CLOSE_WORDS.contains(&w.as_str()))
+    let words = said_words(&goal.text);
+    words.iter().any(|w| CLOSE_WORDS.contains(&w.as_str()))
+        || CLOSE_PHRASES.iter().any(|p| holds(&words, p))
 }
 
 /// Apps where Return in a multi-line text area starts a new line and never sends: documents,
