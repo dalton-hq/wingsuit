@@ -309,7 +309,7 @@ private final class FakeCore: CoreProcess {
 /// Scheduled work the test runs by hand, earliest first.
 private final class FakeClock {
     private var queue: [(at: TimeInterval, id: Int, work: () -> Void)] = []
-    private var now: TimeInterval = 0
+    private(set) var now: TimeInterval = 0
     private var nextId = 0
     private(set) var delays: [TimeInterval] = []
     var pending: Int { queue.count }
@@ -320,6 +320,11 @@ private final class FakeClock {
         delays.append(delay)
         queue.append((now + delay, id, work))
         return { [weak self] in self?.queue.removeAll { $0.id == id } }
+    }
+
+    /// Lets `seconds` pass with nothing run.
+    func pass(_ seconds: TimeInterval) {
+        now += seconds
     }
 
     func runNext() {
@@ -760,7 +765,7 @@ private func coreConnectionTests() {
             let core = FakeCore(onExit: onExit)
             cores.append(core)
             return .started(core)
-        }, schedule: clock.schedule)
+        }, schedule: clock.schedule, now: { clock.now })
 
         // The old copy's core still answers when the new copy looks: nothing is launched.
         link.isConnected = true
@@ -786,7 +791,8 @@ private func coreConnectionTests() {
         // 1 s after launch, then the backoff: the exit found a retry waiting and took no step of it.
         expectEqual(clock.delays, [1, 1, 2, 4, 8])
 
-        // A later drop starts the backoff over.
+        // A drop after a connection that held starts the backoff over.
+        clock.pass(60)
         link.isConnected = false
         launcher.linkChanged(.disconnected)
         expectEqual(clock.delays.last, 1)
@@ -807,7 +813,7 @@ private func coreConnectionTests() {
             let core = FakeCore(onExit: onExit)
             cores.append(core)
             return .started(core)
-        }, schedule: clock.schedule)
+        }, schedule: clock.schedule, now: { clock.now })
         launcher.launchIfNoCore(link)
         clock.runNext()
         expectEqual(cores.count, 1)
@@ -831,7 +837,7 @@ private func coreConnectionTests() {
         let launcher = CoreLauncher(spawn: { _, _ in
             looks += 1
             return .noCore
-        }, schedule: clock.schedule)
+        }, schedule: clock.schedule, now: { clock.now })
         launcher.launchIfNoCore(link)
         clock.runNext()
         expectEqual(looks, 1)
@@ -849,11 +855,50 @@ private func coreConnectionTests() {
         let launcher = CoreLauncher(spawn: { _, onExit in
             spawned += 1
             return .started(FakeCore(onExit: onExit))
-        }, schedule: clock.schedule)
+        }, schedule: clock.schedule, now: { clock.now })
         launcher.launchIfNoCore(link)
         launcher.linkChanged(.mismatch(coreProtocol: 2))
         expectEqual(clock.pending, 0)
         expectEqual(spawned, 0)
+    }
+
+    test("a core that says hello and dies at once is not relaunched every second or two") {
+        let link = FakeLink()
+        let clock = FakeClock()
+        var cores: [FakeCore] = []
+        let launcher = CoreLauncher(spawn: { _, onExit in
+            let core = FakeCore(onExit: onExit)
+            cores.append(core)
+            return .started(core)
+        }, schedule: clock.schedule, now: { clock.now })
+        launcher.launchIfNoCore(link)
+        for _ in 0..<5 {
+            clock.runNext()
+            link.isConnected = true
+            launcher.linkChanged(.connected)
+            clock.pass(0.5)
+            link.isConnected = false
+            launcher.linkChanged(.disconnected)
+            cores.last?.exit(status: 1)
+        }
+        expectEqual(cores.count, 5)
+        // The wait keeps growing to the 30 s cap.
+        expectEqual(clock.delays.last, Backoff.maxSeconds)
+        expect(clock.delays.suffix(3).allSatisfy { $0 >= 8 }, "\(clock.delays)")
+    }
+
+    test("only a connection that held for a few seconds starts the backoff over") {
+        var plan = LaunchPlan()
+        _ = plan.start(after: 1)
+        _ = plan.decide(.retryFired, connected: false, coreRunning: false)
+        _ = plan.spawned(.started)  // the look-again takes the first step, 1 s
+        _ = plan.linkChanged(.connected, at: 100)
+        expectEqual(plan.linkChanged(.disconnected, at: 100 + Backoff.stableSeconds - 0.1), [.schedule(2)])
+        _ = plan.linkChanged(.connected, at: 200)
+        expectEqual(plan.linkChanged(.disconnected, at: 200 + Backoff.stableSeconds), [.schedule(1)])
+        // A drop with no connect since the last one has nothing to judge by: no reset.
+        _ = plan.decide(.retryFired, connected: false, coreRunning: false)
+        expectEqual(plan.linkChanged(.disconnected, at: 900), [.schedule(2)])
     }
 
     // MARK: The launch decision (pure)
@@ -870,8 +915,8 @@ private func coreConnectionTests() {
         // Nothing starts it again: a stale retry, another exit, a drop.
         expectEqual(plan.decide(.retryFired, connected: false, coreRunning: false), [])
         expectEqual(plan.decide(.exited(status: 1), connected: false, coreRunning: false), [])
-        expectEqual(plan.linkChanged(.disconnected), [])
-        expectEqual(plan.linkChanged(.mismatch(coreProtocol: 2)), [])
+        expectEqual(plan.linkChanged(.disconnected, at: 60), [])
+        expectEqual(plan.linkChanged(.mismatch(coreProtocol: 2), at: 60), [])
         expect(!plan.retryPending, "still nothing waits")
     }
 
@@ -889,15 +934,15 @@ private func coreConnectionTests() {
         expectEqual(plan.decide(.exited(status: LaunchPlan.alreadyRunningStatus), connected: true, coreRunning: false), [])
         expect(!plan.retryPending, "still nothing scheduled")
         // It didn't stop the launcher either: when the terminal core goes, the normal path runs.
-        expectEqual(plan.linkChanged(.connected), [])
-        expectEqual(plan.linkChanged(.disconnected), [.schedule(1)])
+        expectEqual(plan.linkChanged(.connected, at: 0), [])
+        expectEqual(plan.linkChanged(.disconnected, at: 60), [.schedule(1)])
     }
 
     test("a connect cancels the pending retry") {
         var plan = LaunchPlan()
         _ = plan.start(after: 1)
         expect(plan.retryPending, "the first look waits")
-        expectEqual(plan.linkChanged(.connected), [.cancelRetry])
+        expectEqual(plan.linkChanged(.connected, at: 0), [.cancelRetry])
         expect(!plan.retryPending, "cancelled")
     }
 
@@ -908,8 +953,8 @@ private func coreConnectionTests() {
         _ = plan.spawned(.started)
         _ = plan.decide(.exited(status: LaunchPlan.alreadyRunningStatus), connected: false, coreRunning: false)
         // The other core shows up and later goes away: launching is allowed again, from the start.
-        expectEqual(plan.linkChanged(.connected), [])
-        expectEqual(plan.linkChanged(.disconnected), [.schedule(1)])
+        expectEqual(plan.linkChanged(.connected, at: 0), [])
+        expectEqual(plan.linkChanged(.disconnected, at: 60), [.schedule(1)])
         expectEqual(plan.decide(.retryFired, connected: false, coreRunning: false), [.spawn])
     }
 
@@ -921,8 +966,8 @@ private func coreConnectionTests() {
         expect(!plan.retryPending, "nothing to launch: no retry")
         // A core started from a terminal comes and goes, twice.
         for _ in 0..<2 {
-            effects += plan.linkChanged(.connected)
-            effects += plan.linkChanged(.disconnected)
+            effects += plan.linkChanged(.connected, at: 0)
+            effects += plan.linkChanged(.disconnected, at: 60)
             effects += plan.decide(.retryFired, connected: false, coreRunning: false)
         }
         expectEqual(effects.filter { $0 == .reportNoCore }.count, 1, "logged once")
