@@ -191,7 +191,10 @@ impl<'a> Said<'a> {
             if !self.low[at..at + name.len()].iter().eq(name.iter()) {
                 continue;
             }
-            let article = usize::from(at > 0 && matches!(self.low[at - 1].as_str(), "the" | "my"));
+            // "in the edge browser", never "living on the edge".
+            let article = usize::from(
+                noun == 1 && at > 0 && matches!(self.low[at - 1].as_str(), "the" | "my"),
+            );
             let Some(prep) = at.checked_sub(article + 1) else {
                 continue;
             };
@@ -464,46 +467,46 @@ fn wikipedia(said: &Said<'_>) -> Option<String> {
     let verb = topic.eat(&LOOK);
     // Where "wikipedia" now sits, after the verb.
     let at = at.checked_sub(n - topic.len())?;
-    let bare_form;
-    if at + 1 == topic.len() && at > 0 && matches!(topic.low[at - 1].as_str(), "on" | "in") {
-        // "X on wikipedia"
-        topic.drop_back(2);
-        bare_form = !verb;
-    } else {
-        topic.eat(&[&["the"], &["a"], &["an"]]);
-        if !topic.starts(&["wikipedia"]) {
-            return None;
-        }
-        topic.drop_front(1);
-        if topic
-            .low
-            .first()
-            .is_some_and(|w| PAGE_OF.contains(&w.as_str()))
-            && topic.low.get(1).is_some_and(|w| OF.contains(&w.as_str()))
-        {
-            topic.drop_front(2);
-        } else if !topic.eat(&[&["for"]]) {
-            // "wikipedia X"
-            let first = topic.low.first()?;
-            if matches!(
-                first.as_str(),
-                "is" | "are"
-                    | "was"
-                    | "says"
-                    | "said"
-                    | "has"
-                    | "and"
-                    | "page"
-                    | "article"
-                    | "tab"
-                    | "window"
-                    | "link"
-            ) {
+    let bare_form =
+        if at + 1 == topic.len() && at > 0 && matches!(topic.low[at - 1].as_str(), "on" | "in") {
+            // "X on wikipedia"
+            topic.drop_back(2);
+            !verb
+        } else {
+            topic.eat(&[&["the"], &["a"], &["an"]]);
+            if !topic.starts(&["wikipedia"]) {
                 return None;
             }
-        }
-        bare_form = false;
-    }
+            topic.drop_front(1);
+            if topic
+                .low
+                .first()
+                .is_some_and(|w| PAGE_OF.contains(&w.as_str()))
+                && topic.low.get(1).is_some_and(|w| OF.contains(&w.as_str()))
+            {
+                topic.drop_front(2);
+            } else if !topic.eat(&[&["for"]]) {
+                // "wikipedia X"
+                let first = topic.low.first()?;
+                if matches!(
+                    first.as_str(),
+                    "is" | "are"
+                        | "was"
+                        | "says"
+                        | "said"
+                        | "has"
+                        | "and"
+                        | "page"
+                        | "article"
+                        | "tab"
+                        | "window"
+                        | "link"
+                ) {
+                    return None;
+                }
+            }
+            false
+        };
     if bare_form && NOT_A_TOPIC_LEAD.contains(&topic.low.first()?.as_str()) {
         return None;
     }
@@ -748,6 +751,12 @@ mod tests {
                 None,
             ),
             ("open localhost:3000", "http://localhost:3000", None),
+            ("open wikipedia.org", "https://wikipedia.org", None),
+            (
+                "go to apple.com in the edge browser",
+                "https://apple.com",
+                Some(Edge),
+            ),
             (
                 "go to 127.0.0.1:8080/health",
                 "http://127.0.0.1:8080/health",
@@ -792,6 +801,7 @@ mod tests {
                 None,
             ),
             ("wikipedia octopus", "octopus", None),
+            ("wikipedia living on the edge", "living+on+the+edge", None),
             ("octopus on wikipedia", "octopus", None),
             ("search wikipedia for tardigrades", "tardigrades", None),
             (
@@ -869,6 +879,8 @@ mod tests {
         let rows = [
             "open Safari",
             "open Notes",
+            "open a new tab in safari",
+            "go to wikipedia",
             "open wingsuit.app",
             "open notes.txt",
             "open report.pdf",
