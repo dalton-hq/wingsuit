@@ -28,15 +28,19 @@ enum BarText {
     }
 }
 
-/// The button at the bar's right end. A confirm always has its amber Stop, whatever `button` says.
+/// The button at the pill's right end. A confirm always has its amber Stop, whatever `button` says.
+/// Whenever Wingsuit works (thinking, acting, agents) the pill carries a Stop, so the click that
+/// stops everything is always where the user looks; while listening it carries the mic, so a click
+/// ends listening as one started it.
 enum BarTrailing: Equatable {
-    case sandStop, resume, roundStop
+    case sandStop, resume, roundStop, mic
 
     static func of(kind: BarKind, button: BarButton?) -> BarTrailing? {
         switch (kind, button) {
         case (.confirm, _): return .sandStop
         case (_, .resume?): return .resume
-        case (_, .stop?), (.agents, nil): return .roundStop
+        case (_, .stop?), (.agents, _), (.acting, _), (.thinking, _): return .roundStop
+        case (.listening, _): return .mic
         default: return nil
         }
     }
@@ -64,10 +68,16 @@ struct BarContent: View {
     var state: BarState
     /// The confirm ring's countdown (`barCountdown`); nil draws it still.
     var countdown: Countdown? = nil
+    /// A waiting bar that is a problem (not a question) draws a warm dot in place of the ring.
+    var tone: PillTone = .normal
     var onButton: (BarButton) -> Void = { _ in }
+    /// The listening pill's mic: the same as the idle pill's (a tap of ⌥Space).
+    var onMic: () -> Void = {}
 
     /// Around a trailing button: centred in the pill's height.
     static let buttonInset: CGFloat = (DockLayout.height - 26) / 2
+    /// Between the glyph, the words and the button.
+    static let spacing: CGFloat = 8
 
     var body: some View {
         content
@@ -91,32 +101,40 @@ struct BarContent: View {
     }
 
     @ViewBuilder private var content: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: BarContent.spacing) {
             switch state.kind {
             case .idle:
-                EmptyView()
+                // A note for a moment (`PillNote`): Done, or the core's own words (Stopped).
+                if state.text == PillNote.done {
+                    DoneCheck().frame(width: 13, height: 13)
+                } else {
+                    GlideMark(style: .mono(Theme.secondary)).frame(width: 13, height: 13)
+                }
+                label(state.text)
             case .listening:
                 GlideMark(style: .mono(Theme.secondary)).frame(width: 13, height: 13)
                 Waveform().frame(width: 17, height: 12)
                 HStack(spacing: 6) {  // the PDF leaves a space before the caret
                     label(state.text, truncation: .head)
-                    Rectangle().fill(Theme.accent).frame(width: 1.5, height: 13)
+                    Rectangle().fill(Theme.accentInk).frame(width: 1.5, height: 13)
                 }
+                trailingButton
             case .thinking:
-                Spinner().frame(width: 12, height: 12)
+                Spinner().frame(width: 13, height: 13)
                 label(state.text, color: Theme.secondary)
+                trailingButton
             case .acting:
-                GlideMark().frame(width: 13, height: 13)
+                ActingMark().frame(width: 13, height: 13)
                 label(state.text)
                 if let detail = state.detail { label(detail, color: Theme.secondary).layoutPriority(1) }
                 trailingButton
             case .agents:
-                GlideMark().frame(width: 13, height: 13)
+                ActingMark().frame(width: 13, height: 13)
                 AgentDots(agents: state.agents)
                 label(state.text)
                 trailingButton
             case .waiting:
-                Circle().strokeBorder(Theme.secondary, lineWidth: 1.4).frame(width: 8, height: 8)
+                WaitingDot(tone: tone).frame(width: 8, height: 8)
                 let line = BarText.waitingLine(state)
                 HStack(spacing: 6) {
                     label(line.question, weight: .semibold)
@@ -151,7 +169,7 @@ struct BarContent: View {
     @ViewBuilder private var trailingButton: some View {
         switch BarTrailing.of(kind: state.kind, button: state.button) {
         case .sandStop?:
-            PillButton(title: "Stop", fill: Theme.amberWash, ink: Theme.amber, height: 26, font: Theme.barFontStrong) {
+            PillButton(title: "Stop", fill: Theme.amberWash, ink: Theme.amberInk, height: 26, font: Theme.barFontStrong) {
                 onButton(.stop)
             }
         case .resume?:
@@ -160,6 +178,8 @@ struct BarContent: View {
             }
         case .roundStop?:
             StopButton { onButton(.stop) }
+        case .mic?:
+            MicStopButton(action: onMic)
         case nil:
             EmptyView()
         }
@@ -167,6 +187,50 @@ struct BarContent: View {
 }
 
 // MARK: - Pieces
+
+/// The acting mark's breath: a slow, soft rise and fall of its opacity, so a pill at work looks
+/// alive without moving. nil time (Reduce Motion, snapshots) holds it at full.
+enum Breath {
+    static let period: Double = 2.2
+    static let low: Double = 0.6
+
+    static func opacity(at t: Double?) -> Double {
+        guard let t else { return 1 }
+        let phase = (1 + cos(2 * .pi * t / period)) / 2  // 1 → 0 → 1
+        return low + (1 - low) * phase
+    }
+}
+
+/// The mark while Wingsuit acts: it breathes.
+struct ActingMark: View {
+    @Environment(\.motion) private var motion
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        if motion && !reduceMotion {
+            TimelineView(.animation) { ctx in
+                GlideMark().opacity(Breath.opacity(at: ctx.date.timeIntervalSinceReferenceDate))
+            }
+        } else {
+            GlideMark()
+        }
+    }
+}
+
+/// The waiting bar's dot: a hollow ring for a question, a filled amber dot with a soft glow for a
+/// problem only the user can fix (the toasts' warning dot).
+struct WaitingDot: View {
+    var tone: PillTone
+
+    var body: some View {
+        switch tone {
+        case .normal:
+            Circle().strokeBorder(Theme.secondary, lineWidth: 1.4)
+        case .problem:
+            Circle().fill(Theme.amber).padding(0.5).shadow(color: Theme.amber.opacity(0.8), radius: 3)
+        }
+    }
+}
 
 /// Five soft bars. While listening they breathe; still otherwise.
 struct Waveform: View {
@@ -215,7 +279,7 @@ struct Spinner: View {
     private var ring: some View {
         ZStack {
             Circle().stroke(Theme.secondary.opacity(0.35), lineWidth: 1.8)
-            Circle().trim(from: 0, to: 0.28).stroke(Theme.accent, style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
+            Circle().trim(from: 0, to: 0.28).stroke(Theme.accentInk, style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
         }
     }
 }
@@ -306,6 +370,40 @@ struct StopButton: View {
         }
         .buttonStyle(HoverButtonStyle(radius: 13))
         .accessibilityLabel("Stop")
+    }
+}
+
+/// The listening pill's mic: open (accent), round like Stop. A click ends listening.
+struct MicStopButton: View {
+    var action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Circle()
+                .fill(Accent.gradient)
+                .overlay(Image(systemName: "mic.fill").font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Theme.onAccent))
+                .frame(width: 26, height: 26)
+        }
+        .buttonStyle(HoverButtonStyle(radius: 13))
+        .accessibilityLabel("Stop listening")
+        .help("Stop listening")
+    }
+}
+
+/// Done: a check in the accent, drawn as one stroke so it is crisp at 13 pt.
+struct DoneCheck: View {
+    var body: some View {
+        GeometryReader { g in
+            let w = g.size.width, h = g.size.height
+            Path { p in
+                p.move(to: CGPoint(x: w * 0.16, y: h * 0.54))
+                p.addLine(to: CGPoint(x: w * 0.40, y: h * 0.78))
+                p.addLine(to: CGPoint(x: w * 0.86, y: h * 0.24))
+            }
+            .stroke(Theme.accentInkGradient, style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
+        }
+        .accessibilityHidden(true)
     }
 }
 

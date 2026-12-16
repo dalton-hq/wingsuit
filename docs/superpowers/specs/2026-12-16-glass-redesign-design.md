@@ -113,6 +113,8 @@ The goal is a compact, modern surface that sits quietly over any app and feels n
 
 ### Dock (new)
 
+> **Superseded (2026-12-16) by the one pill.** The idle circle and the dock are now one movable pill: idle, it shows the dock's three buttons; in every other state it morphs into that state, with a Stop while Wingsuit works and the mic while it listens. The user drags it anywhere and it snaps to edges and corners; "Starting corner" in Settings replaces "Show the dock". The panel, toasts and cards open from the pill and follow it. The tints and secondary text are raised (dark 0.84, light 0.88; secondary 0.68 white and #575b63) by this doc's own contrast rule, and in light the mark and thin accent strokes use deeper colors (#0279bd, #6366f1). See `shell/Sources/UI/Pill.swift`, `PillGeometry.swift` and `PillState.swift`. The text below is kept for history.
+
 - **Shape:** a glass pill 34 pt tall with a 17 pt radius, on a non-activating, borderless `NSPanel` at the `.statusBar` level. It is centered horizontally on the screen that holds the mouse at launch, or the main screen, and sits 10 pt above the visible frame's bottom (`NSScreen.visibleFrame`), so it stays clear of the macOS Dock.
 - **Contents, left to right:**
   - the mark button, which toggles the panel;

@@ -78,6 +78,11 @@ enum PanelMetrics {
     static let headerHeight: CGFloat = 26
     static let iconButton: CGFloat = 26
     static let iconRadius: CGFloat = 8
+    /// Everything but the activity: padding, header, input row, hints and a footer line. The
+    /// activity scrolls in what is left under a cap.
+    static let chrome: CGFloat = 150
+    /// The activity never shrinks below this, however small the screen.
+    static let minActivity: CGFloat = 80
     /// Room in the panel's window for its shadow (blur 50, y 18).
     static let windowMargin: CGFloat = 40
 }
@@ -97,6 +102,10 @@ struct PanelView: View {
     var jump: (WindowRef) -> Void = { _ in }
     /// The header's gear.
     var openSettings: () -> Void = {}
+    /// The tallest the panel may be (the screen's room); the activity scrolls past it. nil: no cap.
+    var maxHeight: CGFloat? = nil
+    /// The header's status (`LinkWatch.panelStatus`); nil reads only the agents.
+    var status: String? = nil
     /// Activity (the list button) shows or hides what was said and the agents.
     @State var showActivity = true
 
@@ -106,7 +115,15 @@ struct PanelView: View {
         VStack(alignment: .leading, spacing: 0) {
             header.padding(.horizontal, 4).padding(.top, 2).padding(.bottom, 10)
             if showActivity {
-                activity
+                if let maxHeight {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 0) { activity }
+                    }
+                    .scrollIndicators(.automatic)
+                    .frame(maxHeight: max(PanelMetrics.minActivity, maxHeight - PanelMetrics.chrome))
+                } else {
+                    activity
+                }
             }
             InputRow(send: send)
             hints.padding(.horizontal, 4).padding(.top, 8)
@@ -148,7 +165,7 @@ struct PanelView: View {
         return HStack(spacing: 8) {
             GlideMark().frame(width: 16, height: 16)
             Text("Wingsuit").font(.system(size: 13, weight: .semibold)).tracking(0.1).foregroundStyle(Theme.text)
-            Text(PanelText.status(agents: n)).font(.system(size: 11.5)).foregroundStyle(Theme.secondary)
+            Text(status ?? PanelText.status(agents: n)).font(.system(size: 11.5)).foregroundStyle(Theme.secondary)
                 .padding(.leading, -2)
             Spacer(minLength: 6)
             if n > 0 {
@@ -255,7 +272,7 @@ struct AgentCardView: View {
                             if let msg = PanelActions.answer(card, option: i) { send(msg) }
                         } label: {
                             HStack(spacing: 6) {
-                                Text("\(i + 1)").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.accent)
+                                Text("\(i + 1)").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.accentInk)
                                 Text(option).font(.system(size: 12)).foregroundStyle(Theme.text)
                             }
                             .fixedSize()
@@ -299,7 +316,7 @@ struct StepRow: View {
     @ViewBuilder private var glyph: some View {
         switch StepGlyph(step.status) {
         case .check:
-            Image(systemName: "checkmark").font(.system(size: 9.5, weight: .bold)).foregroundStyle(Theme.accent)
+            Image(systemName: "checkmark").font(.system(size: 9.5, weight: .bold)).foregroundStyle(Theme.accentInk)
         case .spinner:
             Spinner().frame(width: 10, height: 10)
         case .countdown:

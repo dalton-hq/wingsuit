@@ -136,13 +136,26 @@ final class PillPositions {
         (defaults.object(forKey: Self.cornerKey) as? String).flatMap(BarCorner.init(rawValue:)) ?? .bottomCenter
     }
 
-    /// The core's `bar.corner` arrived. True when the user picked a new one: the pill goes there, and
-    /// this arrangement's saved spot is forgotten. The first value seen is only recorded.
+    /// The starting corner before the core has said which: the default `bar.corner`.
+    static let fallbackCorner = BarCorner.bottomCenter
+
+    /// The core's `bar.corner` arrived. True when the pill must go there:
+    /// - a new corner (the user picked one): this arrangement's saved spot is forgotten;
+    /// - the first value seen, when it isn't where the pill already starts and the user hasn't
+    ///   dragged it here (a hand-edited config, or one set by an older build), so the pill never
+    ///   jumps at the next launch instead.
     func cornerChanged(to new: BarCorner, frames: [CGRect]) -> Bool {
         let old = (defaults.object(forKey: Self.cornerKey) as? String).flatMap(BarCorner.init(rawValue:))
         guard old != new else { return false }
         defaults.set(new.rawValue, forKey: Self.cornerKey)
-        guard old != nil else { return false }
+        guard old != nil else { return saved(for: frames) == nil && new != Self.fallbackCorner }
+        forget(for: frames)
+        return true
+    }
+
+    /// The user picked `corner` in Settings (even the one already set): the pill goes back to it.
+    func cornerPicked(_ corner: BarCorner, frames: [CGRect]) -> Bool {
+        defaults.set(corner.rawValue, forKey: Self.cornerKey)
         forget(for: frames)
         return true
     }
@@ -174,11 +187,18 @@ enum AttachSide: CaseIterable, Equatable {
 enum PillAttach {
     /// Between the pill and a card, and between stacked cards.
     static let gap: CGFloat = 8
-    /// From the visible frame's edges.
-    static let margin: CGFloat = 8
+    /// From the visible frame's edges: the pill's own resting inset, so a card beside a corner pill
+    /// lines up with the pill's outer edge.
+    static let margin: CGFloat = PillSnap.side
 
-    static func place(size: CGSize, pill: CGRect, visible: CGRect) -> (frame: CGRect, side: AttachSide) {
+    /// The tallest a card may be: the panel scrolls past it, so its input row stays on screen.
+    static func maxCardHeight(in visible: CGRect) -> CGFloat {
+        visible.insetBy(dx: margin, dy: margin).height
+    }
+
+    static func place(size wanted: CGSize, pill: CGRect, visible: CGRect) -> (frame: CGRect, side: AttachSide) {
         let inner = visible.insetBy(dx: margin, dy: margin)
+        let size = CGSize(width: min(wanted.width, inner.width), height: min(wanted.height, inner.height))
         func room(_ side: AttachSide) -> CGFloat {
             switch side {
             case .above: return inner.maxY - (pill.maxY + gap) - size.height
@@ -270,6 +290,9 @@ enum PillVisibility {
     /// The pill is always shown, except while the Setup window is open. During a confirm it shows
     /// the confirm itself.
     static func shown(setupOpen: Bool) -> Bool { !setupOpen }
+
+    /// The cards that open from the pill (toasts, the consent card) hide with it.
+    static func cardsShown(setupOpen: Bool) -> Bool { shown(setupOpen: setupOpen) }
 }
 
 // MARK: - Springs

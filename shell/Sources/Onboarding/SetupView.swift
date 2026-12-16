@@ -174,7 +174,7 @@ private struct SetupRowView: View {
         switch row.dot {
         case .red: return SetupView.red
         case .amber: return Theme.amber
-        case .green: return Theme.accent
+        case .green: return Theme.accentInk
         case .gray: return Theme.secondary
         }
     }

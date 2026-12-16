@@ -12,7 +12,9 @@ func glassTests() {
     test("glass tokens are the doc's, per appearance") {
         let d = Palette.of(.dark), l = Palette.of(.light)
         expectEqual(d.tint.rgb, RGBA(28, 30, 38).rgb)
-        expectEqual(l.tint, RGBA(246, 246, 248, 0.62))
+        // The doc's tints, raised by its own rule until every word holds 4.5:1 (PolishTests).
+        expectEqual(l.tint.rgb, RGBA(246, 246, 248).rgb)
+        expect(l.tint.a >= 0.62 && d.tint.a >= 0.52, "raised, never lowered")
         expectEqual(d.border, RGBA(255, 255, 255, 0.14))
         expectEqual(l.border, RGBA(0, 0, 0, 0.08))
         expectEqual(d.highlight, RGBA(255, 255, 255, 0.12))
@@ -25,8 +27,9 @@ func glassTests() {
         let d = Palette.of(.dark), l = Palette.of(.light)
         expectEqual(d.text, RGBA(255, 255, 255, 0.92))
         expectEqual(l.text, RGBA(hex: 0x1F2328))
-        expectEqual(d.secondary, RGBA(255, 255, 255, 0.55))
-        expectEqual(l.secondary, RGBA(hex: 0x6B7079))
+        // Secondary is darker than the doc's (0.55, #6b7079) so it holds 4.5:1 on any wallpaper.
+        expectEqual(d.secondary, RGBA(255, 255, 255, 0.68))
+        expectEqual(l.secondary, RGBA(hex: 0x575B63))
         expectEqual(d.fieldFill, RGBA(255, 255, 255, 0.07))
         expectEqual(l.fieldFill, RGBA(255, 255, 255, 0.6))
         expectEqual(d.fieldBorder, RGBA(255, 255, 255, 0.08))

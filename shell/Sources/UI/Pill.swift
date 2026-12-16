@@ -25,10 +25,17 @@ enum PillMetrics {
     /// exactly the three-button row; every other state is its content's natural width, in whole points.
     @MainActor
     static func width(for state: BarState) -> CGFloat {
-        guard state.kind != .idle else { return DockLayout.size.width }
+        guard !state.isDock else { return DockLayout.size.width }
         let host = NSHostingView(rootView: BarContent(state: state).environment(\.motion, false))
         return ceil(host.fittingSize.width)
     }
+}
+
+extension BarState {
+    /// Idle with nothing to say: the pill is the three buttons. Idle with words is a note.
+    var isDock: Bool { kind == .idle && text.isEmpty }
+    /// What the pill cross-fades between: the dock, a note, or a state.
+    var faceKey: String { isDock ? "dock" : kind.rawValue }
 }
 
 extension PillAnchor {
@@ -48,6 +55,7 @@ struct PillView: View {
     /// The confirm ring's countdown (`barCountdown`).
     var countdown: Countdown? = nil
     var micOpen = false
+    var tone: PillTone = .normal
     var width: CGFloat? = nil
     var anchor: PillAnchor = .center
     var onDock: (DockButton) -> Void = { _ in }
@@ -60,15 +68,16 @@ struct PillView: View {
         let fade = BarMotion.change(reduceMotion: SystemMotion.reduce).fadeAnimation
         ZStack(alignment: anchor.alignment) {
             Group {
-                if state.kind == .idle {
+                if state.isDock {
                     DockRow(micOpen: micOpen, onButton: onDock)
                 } else {
-                    BarContent(state: state, countdown: countdown, onButton: onBar)
+                    BarContent(state: state, countdown: countdown, tone: tone, onButton: onBar,
+                               onMic: { onDock(.mic) })
                         .contentShape(Capsule())
                         .onTapGesture { onTap() }
                 }
             }
-            .id(state.kind)
+            .id(state.faceKey)
             .transition(.opacity.animation(motion ? fade : nil))
         }
         .frame(width: width, height: PillMetrics.height, alignment: anchor.alignment)
@@ -85,6 +94,7 @@ final class PillModel: ObservableObject {
     @Published var state = BarState(kind: .idle, text: "")
     @Published var countdown: Countdown?
     @Published var micOpen = false
+    @Published var tone: PillTone = .normal
     @Published var width: CGFloat = DockLayout.size.width
     @Published var anchor: PillAnchor = .center
 }
@@ -96,7 +106,8 @@ private struct PillRoot: View {
     var onTap: () -> Void
 
     var body: some View {
-        PillView(state: model.state, countdown: model.countdown, micOpen: model.micOpen, width: model.width,
+        PillView(state: model.state, countdown: model.countdown, micOpen: model.micOpen, tone: model.tone,
+                 width: model.width,
                  anchor: model.anchor, onDock: onDock, onBar: onBar, onTap: onTap)
             .environment(\.glassShadow, false)  // the window's own shadow: it never takes clicks
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: model.anchor.alignment)
@@ -178,7 +189,9 @@ protocol PillAttached: AnyObject {
 }
 
 /// A small non-activating card panel that never becomes key, attached to the pill: toasts and the
-/// consent card. Its content is replaced with `setContent`.
+/// consent card. Its content is replaced with `present`. It opens from the pill (a fade while it
+/// travels a few points away from the pill on the snap spring) and fades out; `CardLife` keeps a
+/// card shown again mid-fade from staying invisible.
 class CardPanel: NSPanel, PillAttached {
     /// Room around the card for its border. The shadow is the window's.
     let margin: CGFloat = 1
@@ -187,8 +200,9 @@ class CardPanel: NSPanel, PillAttached {
     private var host: FirstClickHostingView<AnyView>?
     /// The app stacks the attached cards again (this one was shown, hidden or resized).
     var onLayout: () -> Void = {}
-    /// Shown, or about to be: it counts in the stack before it orders front.
-    private var wanted = false
+    private var life = CardLife()
+    /// The card's window frame from the last layout: where an opening card travels to.
+    private var placed: CGRect?
 
     init() {
         super.init(contentRect: NSRect(x: 0, y: 0, width: 100, height: 30),
@@ -206,7 +220,7 @@ class CardPanel: NSPanel, PillAttached {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
-    var isAttached: Bool { wanted }
+    var isAttached: Bool { life.wanted }
 
     var cardSize: CGSize {
         let s = host?.fittingSize ?? .zero
@@ -216,18 +230,19 @@ class CardPanel: NSPanel, PillAttached {
     func attach(card: CGRect, side: AttachSide, animated: Bool) {
         self.side = side
         let f = card.insetBy(dx: -margin, dy: -margin)
-        if f == (mover.target ?? frame) { return }
-        if animated, isVisible, f.size == frame.size {
-            mover.move(to: f, spring: PillMotion.snap(reduceMotion: SystemMotion.reduce))
-        } else if mover.isMoving, isVisible {
-            mover.move(to: f, spring: PillMotion.snap(reduceMotion: SystemMotion.reduce))  // keep chasing
-        } else {
+        placed = f
+        switch AttachMove.decide(current: frame, moving: mover.target, to: f, visible: isVisible, animated: animated) {
+        case .stay: return
+        case .jump:
+            mover.stop()
             setFrame(f, display: true)
+        case .spring:
+            mover.move(to: f, spring: PillMotion.snap(reduceMotion: SystemMotion.reduce))
         }
         invalidateShadow()
     }
 
-    /// Shows `view` from the pill: it takes its place in the stack, then fades in.
+    /// Shows `view` from the pill: it takes its place in the stack, then opens.
     func present<V: View>(_ view: V) {
         let content = AnyView(view.environment(\.glassShadow, false).padding(margin).fixedSize())
         if let host { host.rootView = content } else {
@@ -235,30 +250,49 @@ class CardPanel: NSPanel, PillAttached {
             host = h
             contentView = h
         }
-        wanted = true
-        onLayout()
-        guard !isVisible else { return }
-        alphaValue = 0
-        orderFrontRegardless()  // never activates the app
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = SystemMotion.reduce ? 0.15 : 0.18
-            animator().alphaValue = 1
-        }
+        let effects = life.show()
+        onLayout()  // placed (or resized) before it orders front
+        run(effects)
     }
 
-    /// Fades out, then leaves the stack.
+    /// Fades out, leaving the stack at once.
     func dismiss() {
-        guard wanted else { return }
-        wanted = false
-        NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.15
-            animator().alphaValue = 0
-        }, completionHandler: { [weak self] in
-            guard let self, !wanted else { return }
-            orderOut(nil)
-            alphaValue = 1
-            onLayout()
-        })
+        let effects = life.hide()
+        guard !effects.isEmpty else { return }
+        onLayout()  // the cards beyond it close up
+        run(effects)
+    }
+
+    private func run(_ effects: [CardLife.Effect]) {
+        let reduce = SystemMotion.reduce
+        for effect in effects {
+            switch effect {
+            case .orderFront:
+                alphaValue = 0
+                if let placed { setFrame(CardMotion.start(of: placed, side: side, reduceMotion: reduce), display: false) }
+                orderFrontRegardless()  // never activates the app
+            case .open:
+                if let placed, frame != placed {
+                    mover.move(to: placed, spring: PillMotion.snap(reduceMotion: reduce))
+                }
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = CardMotion.fade(reduceMotion: reduce)
+                    animator().alphaValue = 1
+                }
+            case let .close(generation):
+                NSAnimationContext.runAnimationGroup({ ctx in
+                    ctx.duration = CardMotion.fadeOut
+                    animator().alphaValue = 0
+                }, completionHandler: { [weak self] in
+                    guard let self else { return }
+                    run(life.closed(generation: generation))
+                })
+            case .orderOut:
+                mover.stop()
+                orderOut(nil)
+                alphaValue = 1
+            }
+        }
     }
 }
 
@@ -307,9 +341,8 @@ final class PillWindow: NSPanel {
     private var screenObserver: NSObjectProtocol?
 
     // Drag tracking.
-    private var pressMouse: NSPoint?
-    private var pressOrigin: NSPoint = .zero
-    private var dragging = false
+    private var press = PillPress()
+    private var dragging: Bool { press.dragging }
     private var samples: [(t: CFTimeInterval, p: NSPoint)] = []
 
     init(positions: PillPositions = PillPositions()) {
@@ -369,8 +402,9 @@ final class PillWindow: NSPanel {
     // MARK: Showing a state
 
     /// Shows `state`: the pill morphs to its measured width, growing from its anchor.
-    func show(_ state: BarState, countdown: Countdown?, micOpen: Bool) {
+    func show(_ state: BarState, countdown: Countdown?, micOpen: Bool, tone: PillTone = .normal) {
         if model.micOpen != micOpen { model.micOpen = micOpen }
+        if model.tone != tone { model.tone = tone }
         if model.countdown != countdown { model.countdown = countdown }
         guard model.state != state else { return }
         if dragging {  // the pill lives where the user holds it
@@ -388,10 +422,7 @@ final class PillWindow: NSPanel {
             // Snapping: the spring carries the new size along.
             mover.move(to: windowFrame(for: target), spring: PillMotion.snap(reduceMotion: SystemMotion.reduce))
         } else if dragging {
-            let before = frame.origin
             setPillWindow(target)
-            pressOrigin.x += frame.minX - before.x
-            pressOrigin.y += frame.minY - before.y
         } else {
             // The window holds the old and the new pill while the width animates, so nothing jumps.
             setPillWindow(current.union(target))
@@ -427,6 +458,13 @@ final class PillWindow: NSPanel {
         }
     }
 
+    /// The user picked `corner` in Settings: the pill goes back to it, even if it already was the one.
+    func cornerPicked(_ corner: BarCorner) {
+        if positions.cornerPicked(corner, frames: NSScreen.screens.map(\.frame)) {
+            restoreHome(animated: true)
+        }
+    }
+
     /// The saved spot for this screen arrangement, else the starting corner.
     private func restoreHome(animated: Bool) {
         let screens = NSScreen.screens
@@ -449,8 +487,12 @@ final class PillWindow: NSPanel {
         pill.insetBy(dx: -PillMetrics.margin, dy: -PillMetrics.margin)
     }
 
+    /// Fits the window to `pill`. While the mouse is down the press keeps its origin in step, so a
+    /// refit never moves the pill out from under the mouse.
     private func setPillWindow(_ pill: CGRect) {
+        let before = frame.origin
         setFrame(windowFrame(for: pill), display: true)
+        press.windowShifted(by: CGVector(dx: frame.minX - before.x, dy: frame.minY - before.y))
         invalidateShadow()
     }
 
@@ -467,29 +509,32 @@ final class PillWindow: NSPanel {
     override func sendEvent(_ event: NSEvent) {
         switch event.type {
         case .leftMouseDown:
-            pressMouse = NSEvent.mouseLocation
-            mover.stop()  // caught mid-snap: it stays under the mouse
+            // Caught mid-snap: it stays under the mouse; a click (not a drag) finishes the snap.
+            let snapping = mover.target
+            mover.stop()
             // The window keeps any spare room a morph left: resizing it now would move the click.
-            pressOrigin = frame.origin
-            dragging = false
+            press.down(at: NSEvent.mouseLocation, windowOrigin: frame.origin, snapTarget: snapping)
             samples = [(CACurrentMediaTime(), NSEvent.mouseLocation)]
             super.sendEvent(event)
         case .leftMouseDragged:
-            guard let start = pressMouse else { return super.sendEvent(event) }
+            guard press.isPressed else { return super.sendEvent(event) }
             let now = NSEvent.mouseLocation
-            if !dragging && PillDrag.isDrag(from: start, to: now) {
-                dragging = true
-                cancelPressedButton(like: event)
-            }
-            guard dragging else { return super.sendEvent(event) }
-            setFrameOrigin(NSPoint(x: pressOrigin.x + now.x - start.x, y: pressOrigin.y + now.y - start.y))
+            let step = press.moved(to: now)
+            if step.began { cancelPressedButton(like: event) }
+            guard let origin = step.origin else { return super.sendEvent(event) }
+            setFrameOrigin(origin)
             samples.append((CACurrentMediaTime(), now))
             if samples.count > 8 { samples.removeFirst(samples.count - 8) }
             onMove(pillFrame, true)
         case .leftMouseUp:
-            if dragging { finishDrag() } else { super.sendEvent(event) }
-            pressMouse = nil
-            dragging = false
+            let wasDragging = dragging
+            switch press.up() {
+            case .drop:
+                finishDrag()
+            case let .click(resume):
+                if let resume { mover.move(to: resume, spring: PillMotion.snap(reduceMotion: SystemMotion.reduce)) }
+            }
+            if !wasDragging { super.sendEvent(event) }
         default:
             super.sendEvent(event)
         }

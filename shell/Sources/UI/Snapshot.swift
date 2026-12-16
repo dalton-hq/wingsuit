@@ -10,6 +10,7 @@ import SwiftUI
 struct SnapshotSample {
     let name: String
     let state: BarState
+    var tone: PillTone = .normal
 }
 
 /// The PDF's example copy for each state (page 2), using the same shapes the core's bar builders send.
@@ -18,6 +19,9 @@ enum SnapshotSamples {
         SnapshotSample(name: "pill-idle", state: BarState(kind: .idle, text: "")),
         SnapshotSample(name: "pill-listening", state: BarState(kind: .listening, text: "open the Q4 sheet and")),
         SnapshotSample(name: "pill-thinking", state: BarState(kind: .thinking, text: "Finding Q4 totals")),
+        // `copy::picker_still_working`: a slow model never leaves the pill silent.
+        SnapshotSample(name: "pill-thinking-slow", state: BarState(
+            kind: .thinking, text: "Kev is slow right now. Still working on it.")),
         SnapshotSample(name: "pill-acting", state: BarState(
             kind: .acting, text: "Opening Q4 totals", detail: "1 / 3",
             agents: [AgentDot(agent: "A", state: .working)], button: .stop)),
@@ -32,6 +36,10 @@ enum SnapshotSamples {
         SnapshotSample(name: "pill-paused", state: BarState(
             kind: .paused, text: "Agent A paused in Mail", agents: [AgentDot(agent: "A", state: .paused)],
             button: .resume)),
+        // Work that ended: Done for a moment, then the three buttons.
+        SnapshotSample(name: "pill-done", state: BarState(kind: .idle, text: PillNote.done)),
+        // A problem only the user can fix: the warm dot and the one fix.
+        SnapshotSample(name: "pill-problem", state: LinkWatch.downBar, tone: .problem),
     ]
 }
 
@@ -53,7 +61,7 @@ enum Snapshot {
     @MainActor
     private static var sections: [(String, AnyView)] {
         var all: [(String, AnyView)] = SnapshotSamples.bars.map { sample in
-            (sample.name, AnyView(PillView(state: sample.state).padding(28).background(SnapshotCanvas())))
+            (sample.name, AnyView(PillView(state: sample.state, tone: sample.tone).padding(28).background(SnapshotCanvas())))
         }
         all.append(("pills", AnyView(barSheet)))
         for section in extraSections { all += section() }
@@ -87,10 +95,10 @@ enum Snapshot {
         VStack(alignment: .leading, spacing: 14) {
             ForEach(SnapshotSamples.bars, id: \.name) { sample in
                 HStack {
-                    PillView(state: sample.state)
+                    PillView(state: sample.state, tone: sample.tone)
                     Spacer(minLength: 0)
                 }
-                .frame(width: 480, height: 44)
+                .frame(width: 520, height: 44)
             }
         }
         .padding(28)

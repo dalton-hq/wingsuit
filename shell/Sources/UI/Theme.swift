@@ -81,17 +81,27 @@ struct GlassShadow: Equatable {
 
 /// Every appearance-dependent token.
 struct Palette: Equatable {
-    /// The tint over the blur. The doc's dark tint (0.52) fails 4.5:1 over pure white, so it is raised
-    /// (the doc's rule; see the contrast tests): 0.72 keeps typed text on an input field above
-    /// 4.5:1 over pure white (0.66 held for plain text but gave 4.19:1 on a field).
+    /// The tint over the blur. The doc's tints (0.52 dark, 0.62 light) fail 4.5:1 for secondary text
+    /// over a pure white or pure black wallpaper, so they are raised (the doc's rule; see the
+    /// contrast tests): 0.84 in dark and 0.88 in light keep every word on the pill, its cards and
+    /// the panel's fields at 4.5:1 or better over both.
     var tint: RGBA
     var border: RGBA
     /// The 1 px inner top highlight.
     var highlight: RGBA
     var shadow: GlassShadow
     var text: RGBA
-    /// Secondary text, placeholders, hints, quiet glyphs.
+    /// Secondary text, placeholders, hints, quiet glyphs. Darker than the doc's (0.55 white, #6b7079)
+    /// so it holds 4.5:1 on the glass over any wallpaper.
     var secondary: RGBA
+    /// Amber words (the confirm's Stop): the arc's bright amber fails 4.5:1 on light glass.
+    var amberInk: RGBA
+    /// The mark on glass: the doc's pastel stroke and dot in dark; deeper in light, where the
+    /// pastels sink into the glass (they hold 3:1 there, as a glyph must).
+    var markStroke: RGBA
+    var markDot: RGBA
+    /// Thin accent strokes on glass: the spinner's arc, the caret, the Done check.
+    var accentInk: RGBA
     var fieldFill: RGBA
     var fieldBorder: RGBA
     var hoverFill: RGBA
@@ -106,12 +116,16 @@ struct Palette: Equatable {
     var appSurface: RGBA
 
     static let dark = Palette(
-        tint: RGBA(28, 30, 38, 0.72),
+        tint: RGBA(28, 30, 38, 0.84),
         border: RGBA(255, 255, 255, 0.14),
         highlight: RGBA(255, 255, 255, 0.12),
         shadow: GlassShadow(color: RGBA(0, 0, 0, 0.35), y: 18, blur: 50),
         text: RGBA(255, 255, 255, 0.92),
-        secondary: RGBA(255, 255, 255, 0.55),
+        secondary: RGBA(255, 255, 255, 0.68),
+        amberInk: RGBA(hex: 0xFCD34D),
+        markStroke: RGBA(hex: 0x7DD3FC),
+        markDot: RGBA(hex: 0xA5B4FC),
+        accentInk: RGBA(hex: 0x93C5FD),
         fieldFill: RGBA(255, 255, 255, 0.07),
         fieldBorder: RGBA(255, 255, 255, 0.08),
         hoverFill: RGBA(255, 255, 255, 0.10),
@@ -123,12 +137,16 @@ struct Palette: Equatable {
         appSurface: RGBA(hex: 0x1E2027))
 
     static let light = Palette(
-        tint: RGBA(246, 246, 248, 0.62),
+        tint: RGBA(246, 246, 248, 0.88),
         border: RGBA(0, 0, 0, 0.08),
         highlight: RGBA(255, 255, 255, 0.7),
         shadow: GlassShadow(color: RGBA(30, 35, 45, 0.18), y: 16, blur: 40),
         text: RGBA(hex: 0x1F2328),
-        secondary: RGBA(hex: 0x6B7079),
+        secondary: RGBA(hex: 0x575B63),
+        amberInk: RGBA(hex: 0x92400E),
+        markStroke: RGBA(hex: 0x0279BD),
+        markDot: RGBA(hex: 0x6366F1),
+        accentInk: RGBA(hex: 0x0279BD),
         fieldFill: RGBA(255, 255, 255, 0.6),
         fieldBorder: RGBA(0, 0, 0, 0.06),
         hoverFill: RGBA(0, 0, 0, 0.05),
@@ -196,6 +214,15 @@ enum Theme {
 
     static let text = dynamic(\.text)
     static let secondary = dynamic(\.secondary)
+    static let amberInk = dynamic(\.amberInk)
+    static let markStroke = dynamic(\.markStroke)
+    static let markDot = dynamic(\.markDot)
+    /// Thin accent strokes on glass (`Palette.accentInk`); `accent` stays for fills and dark-only places.
+    static let accentInk = dynamic(\.accentInk)
+    /// The accent gradient for thin strokes on glass: the mark's two colors, per appearance.
+    static var accentInkGradient: LinearGradient {
+        LinearGradient(colors: [markStroke, markDot], startPoint: .topLeading, endPoint: .bottomTrailing)
+    }
     static let fieldFill = dynamic(\.fieldFill)
     static let fieldBorder = dynamic(\.fieldBorder)
     static let hoverFill = dynamic(\.hoverFill)

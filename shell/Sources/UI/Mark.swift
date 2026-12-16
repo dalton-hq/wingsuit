@@ -60,10 +60,13 @@ struct GlideDotShape: Shape {
     func path(in rect: CGRect) -> Path { GlideMarkGeometry.dot(in: GlideMarkGeometry.square(in: rect)) }
 }
 
-/// The mark in the accent (stroke #7dd3fc, dot #a5b4fc), or in one flat color.
+/// The mark in the accent, or in one flat color. On glass (`.accent`) it takes the appearance's mark
+/// colors (the doc's pastels in dark, deeper in light); on the always-dark app icon (`.bright`) it
+/// is the doc's stroke #7dd3fc and dot #a5b4fc.
 struct GlideMark: View {
     enum Style {
         case accent
+        case bright
         case mono(Color)
     }
 
@@ -72,6 +75,11 @@ struct GlideMark: View {
     var body: some View {
         switch style {
         case .accent:
+            ZStack {
+                GlideStrokeShape().fill(Theme.markStroke)
+                GlideDotShape().fill(Theme.markDot)
+            }
+        case .bright:
             ZStack {
                 GlideStrokeShape().fill(Accent.markStroke.color)
                 GlideDotShape().fill(Accent.markDot.color)
@@ -133,7 +141,7 @@ enum AppIcon {
                                            .init(color: .clear, location: 0.08)],
                                    startPoint: .top, endPoint: .bottom),
                     lineWidth: max(0.5, tile / 72))
-                GlideMark().frame(width: tile * AppIcon.markFraction, height: tile * AppIcon.markFraction)
+                GlideMark(style: .bright).frame(width: tile * AppIcon.markFraction, height: tile * AppIcon.markFraction)
             }
             .frame(width: tile, height: tile)
             .frame(width: side, height: side)
