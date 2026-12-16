@@ -46,6 +46,8 @@ pub fn pilot_config(cfg: &Config) -> PilotConfig {
         cursor_speed_ms: cfg.bar.cursor_speed_ms,
         mark_ttl_ms: cfg.bar.mark_ttl_ms,
         decide_timeout_ms: cfg.models.decide_timeout_ms,
+        llm_pick_timeout_ms: cfg.models.llm_pick_timeout_ms,
+        vision_timeout_ms: cfg.models.vision_timeout_ms,
         loop_limit: cfg.agents.loop_limit as usize,
         max_agents: cfg.agents.max_agents as usize,
         capture_only_leased: s.capture_only_leased,
@@ -392,6 +394,18 @@ mod tests {
         cfg.general.training_log = true;
         let p = pilot_config(&cfg);
         assert!(p.training_log.unwrap().ends_with("logs/training.jsonl"));
+    }
+
+    #[test]
+    fn model_deadlines_follow_the_settings() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.models.llm_pick_timeout_ms, 10_000);
+        assert_eq!(cfg.models.vision_timeout_ms, 20_000);
+        cfg.models.llm_pick_timeout_ms = 4_000;
+        cfg.models.vision_timeout_ms = 9_000;
+        let p = pilot_config(&cfg);
+        assert_eq!(p.llm_pick_timeout_ms, 4_000);
+        assert_eq!(p.vision_timeout_ms, 9_000);
     }
 
     #[test]

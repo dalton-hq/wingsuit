@@ -23,7 +23,12 @@ enum SettingsControl: String, CaseIterable {
 extension SettingsControl {
     /// Core config keys with no control. `privacy.cloud_consent_asked` records that the consent
     /// question was answered; the consent card, Setup and the General checkbox set it through the core.
-    static let coreOnlyKeys: Set<String> = ["privacy.cloud_consent_asked"]
+    /// The two model deadlines are tuning knobs, set in config.toml.
+    static let coreOnlyKeys: Set<String> = [
+        "privacy.cloud_consent_asked",
+        "models.llm_pick_timeout_ms",
+        "models.vision_timeout_ms",
+    ]
 }
 
 /// The core config key a control edits (wingsuit-core `config::KEYS`).

@@ -39,6 +39,8 @@ pub const KEYS: &[&str] = &[
     "models.quick_endpoint",
     "models.quick_model",
     "models.decide_timeout_ms",
+    "models.llm_pick_timeout_ms",
+    "models.vision_timeout_ms",
     "models.ollama_url",
     "models.llm_compose",
     "models.llm_plan",
@@ -163,6 +165,10 @@ pub struct Models {
     pub quick_endpoint: String,
     pub quick_model: String,
     pub decide_timeout_ms: u32,
+    /// How long an unsure step waits for the Plan role's pick before it moves on.
+    pub llm_pick_timeout_ms: u32,
+    /// How long an unsure step waits for one vision call before it moves on.
+    pub vision_timeout_ms: u32,
     pub ollama_url: String,
     pub llm_compose: String,
     pub llm_plan: String,
@@ -183,6 +189,8 @@ impl Default for Models {
             quick_endpoint: KEV_ENDPOINT.into(),
             quick_model: KEV_SMALL.into(),
             decide_timeout_ms: 1500,
+            llm_pick_timeout_ms: 10_000,
+            vision_timeout_ms: 20_000,
             ollama_url: "http://127.0.0.1:11434".into(),
             llm_compose: "claude-haiku-5-5".into(),
             llm_plan: "claude-opus-5-5".into(),
