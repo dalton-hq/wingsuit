@@ -1,0 +1,29 @@
+id = "m09-rotate-banner"
+title = "Turn a sideways picture upright"
+category = "preview"
+kind = "multi"
+wording = "indirect"
+tags = ["preview"]
+instruction = "that banner picture is sideways, turn it upright and save"
+human_min_steps = 3
+timeout_s = 150
+check_grace_s = 15
+setup = [
+'''
+qa need-no-window Preview''',
+'''
+qa claim banner.png''',
+'''
+sips -r 90 "$WS_FIXTURES/swatch.png" --out "$T/banner.png" >/dev/null''',
+'''
+qa open Preview "$T/banner.png"''',
+]
+check = '''
+w=$(sips -g pixelWidth "$T/banner.png" | awk '/pixelWidth/{print $2}')
+h=$(sips -g pixelHeight "$T/banner.png" | awk '/pixelHeight/{print $2}')
+[ "$w" -gt "$h" ]'''
+cleanup = '''
+qa close Preview
+qa drop'''
+fake_solve = '''
+sips -r 90 "$T/banner.png" >/dev/null'''

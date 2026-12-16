@@ -1,0 +1,22 @@
+id = "s13-spotify-shuffle"
+title = "Flip shuffle"
+category = "media"
+kind = "simple"
+wording = "casual"
+tags = ["spotify"]
+instruction = "flip shuffle on spotify will ya"
+human_min_steps = 1
+timeout_s = 60
+setup = [
+'''
+qa spotify-ready''',
+'''
+qa mark-save Spotify Playback Shuffle''',
+]
+check = '''
+qa mark-changed Spotify Playback Shuffle'''
+cleanup = '''
+qa mark-restore Spotify Playback Shuffle
+qa drop'''
+fake_solve = '''
+qa fake toggle Spotify Playback Shuffle'''

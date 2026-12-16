@@ -1,0 +1,19 @@
+id = "s10-computer-name"
+title = "The Mac's name"
+category = "settings"
+kind = "simple"
+wording = "plain"
+tags = ["question", "settings"]
+instruction = "what is this computer called?"
+human_min_steps = 3
+timeout_s = 60
+setup = [
+'''
+qa note "System Settings"''',
+]
+check = '''
+qa answer-has --fixed "$(qa sys computer-name)"'''
+cleanup = '''
+qa close "System Settings" --any
+qa drop'''
+fake_answer = "This Mac is called Test Mac."

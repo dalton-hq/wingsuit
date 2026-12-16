@@ -1,0 +1,31 @@
+#!/bin/sh
+# A stand-in `wingsuit` for testing the teammate runner. It prints canned `do --json` lines and,
+# under --fake, does the task's work on the fake desktop. It never runs on a real task.
+#
+# QA_STUB: ok (default: do the work) | noop (claim done, do nothing) | fail | hang
+[ "${1:-}" = "--version" ] && { echo "wingsuit stub"; exit 0; }
+[ "${1:-}" = "do" ] || { echo "stub wingsuit only does 'do'" >&2; exit 2; }
+for last in "$@"; do :; done
+
+line() { # outcome action-or-empty field value
+  /usr/bin/jq -cn --arg task "$last" --arg o "$1" --arg a "$2" --arg k "$3" --arg v "$4" \
+    '{task: $task, outcome: $o} + (if $a == "" then {} else {action: $a} end) + {($k): $v}'
+}
+
+case "${QA_STUB:-ok}" in
+  hang) sleep 600 ;;
+  fail) line failed "" reason "I couldn't find it"; exit 1 ;;
+  noop) line done click label "Somewhere"; exit 0 ;;
+esac
+
+if [ -n "${QA_FAKE_SOLVE:-}" ]; then
+  /bin/sh -c "$QA_FAKE_SOLVE" >&2 || { echo "stub: fake_solve failed" >&2; exit 1; }
+fi
+line done click label "Somewhere"
+printf '%s' "${QA_FAKE_DID:-[]}" | /usr/bin/jq -r '.[]' | while IFS= read -r label; do
+  line done click label "$label"
+done
+if [ -n "${QA_FAKE_ANSWER:-}" ]; then
+  line done "" answer "$QA_FAKE_ANSWER"
+fi
+exit 0

@@ -1,0 +1,27 @@
+id = "m18-second-copy"
+title = "Save a second version"
+category = "office"
+kind = "multi"
+wording = "indirect"
+tags = ["textedit"]
+instruction = "keep a second copy of the meeting doc i have up, call it meeting-v2, in the tests folder"
+human_min_steps = 5
+timeout_s = 150
+check_grace_s = 10
+setup = [
+'''
+qa need-no-window TextEdit''',
+'''
+qa claim meeting-notes.txt meeting-v2.txt meeting-v2.rtf''',
+'''
+printf '%s\n' 'Budget review' 'Hiring plan' > "$T/meeting-notes.txt"''',
+'''
+qa open TextEdit "$T/meeting-notes.txt"''',
+]
+check = '''
+cat "$T/meeting-v2.txt" "$T/meeting-v2.rtf" 2>/dev/null | grep -q 'Budget review' && [ -f "$T/meeting-notes.txt" ]'''
+cleanup = '''
+qa close TextEdit
+qa drop'''
+fake_solve = '''
+cp "$T/meeting-notes.txt" "$T/meeting-v2.txt"'''

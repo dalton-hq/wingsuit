@@ -1,0 +1,26 @@
+id = "m07-letter-copy"
+title = "Copy a letter under a new name"
+category = "files"
+kind = "multi"
+wording = "casual"
+tags = ["finder"]
+instruction = "make a copy of cover-letter in tests and call the copy letter-for-priya"
+human_min_steps = 4
+timeout_s = 150
+setup = [
+'''
+qa need-no-window Finder''',
+'''
+qa claim cover-letter.rtf letter-for-priya.rtf 'cover-letter copy.rtf'''',
+'''
+cp "$WS_FIXTURES/letter.rtf" "$T/cover-letter.rtf"''',
+'''
+qa open Finder "$T"''',
+]
+check = '''
+cmp -s "$T/cover-letter.rtf" "$T/letter-for-priya.rtf" && [ ! -e "$T/cover-letter copy.rtf" ]'''
+cleanup = '''
+qa close Finder
+qa drop'''
+fake_solve = '''
+cp "$T/cover-letter.rtf" "$T/letter-for-priya.rtf"'''

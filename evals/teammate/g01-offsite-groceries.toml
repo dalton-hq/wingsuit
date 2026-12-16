@@ -1,0 +1,24 @@
+id = "g01-offsite-groceries"
+title = "A grocery list, saved"
+category = "office"
+kind = "goal"
+wording = "messy"
+tags = ["textedit"]
+instruction = "ok so groceries for the offsite: eggs, milk, that oat stuff, and like a dozen lemons. new doc, save it as offsite-groceries in my tests folder"
+human_min_steps = 7
+timeout_s = 300
+check_grace_s = 10
+setup = [
+'''
+qa need-no-window TextEdit''',
+'''
+qa claim offsite-groceries.txt offsite-groceries.rtf offsite-groceries''',
+]
+check = '''
+body=$(cat "$T/offsite-groceries.txt" "$T/offsite-groceries.rtf" 2>/dev/null)
+for w in eggs milk oat lemon; do printf '%s' "$body" | grep -qi "$w" || exit 1; done'''
+cleanup = '''
+qa close TextEdit
+qa drop'''
+fake_solve = '''
+printf 'eggs\nmilk\noat milk\n12 lemons\n' > "$T/offsite-groceries.txt"'''

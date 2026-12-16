@@ -1,0 +1,30 @@
+id = "g09-client-folders"
+title = "A folder per client"
+category = "files"
+kind = "goal"
+wording = "indirect"
+tags = ["finder"]
+instruction = "every client listed in clients.txt needs their own folder in that onboarding folder, can you sort that"
+human_min_steps = 8
+timeout_s = 300
+setup = [
+'''
+qa note TextEdit''',
+'''
+qa need-no-window Finder''',
+'''
+qa claim onboarding''',
+'''
+mkdir "$T/onboarding"
+printf 'Acme\nGlobex\nInitech\n' > "$T/onboarding/clients.txt"''',
+'''
+qa open Finder "$T/onboarding"''',
+]
+check = '''
+[ -d "$T/onboarding/Acme" ] && [ -d "$T/onboarding/Globex" ] && [ -d "$T/onboarding/Initech" ]'''
+cleanup = '''
+qa close Finder
+qa close TextEdit
+qa drop'''
+fake_solve = '''
+cd "$T/onboarding" && mkdir Acme Globex Initech'''

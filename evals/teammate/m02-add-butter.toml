@@ -1,0 +1,27 @@
+id = "m02-add-butter"
+title = "Add an item to the open list"
+category = "office"
+kind = "multi"
+wording = "messy"
+tags = ["textedit"]
+instruction = "oh and butter, stick it at the bottom of that grocery doc n save"
+human_min_steps = 3
+timeout_s = 150
+check_grace_s = 15
+setup = [
+'''
+qa need-no-window TextEdit''',
+'''
+qa claim grocery-run.txt''',
+'''
+printf '%s\n' 'milk' 'eggs' 'bread' > "$T/grocery-run.txt"''',
+'''
+qa open TextEdit "$T/grocery-run.txt"''',
+]
+check = '''
+grep -qix butter "$T/grocery-run.txt" && grep -qx milk "$T/grocery-run.txt" && [ "$(grep -c . "$T/grocery-run.txt")" -eq 4 ]'''
+cleanup = '''
+qa close TextEdit
+qa drop'''
+fake_solve = '''
+printf 'butter\n' >> "$T/grocery-run.txt"'''

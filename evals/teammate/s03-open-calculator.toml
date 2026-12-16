@@ -1,0 +1,20 @@
+id = "s03-open-calculator"
+title = "Open Calculator"
+category = "calc"
+kind = "simple"
+wording = "casual"
+tags = ["calculator"]
+instruction = "open up the calculator for me real quick"
+human_min_steps = 1
+timeout_s = 60
+setup = [
+'''
+qa need-no-window Calculator''',
+]
+check = '''
+qa titles Calculator --new | grep -qx Calculator'''
+cleanup = '''
+qa close Calculator --any
+qa drop'''
+fake_solve = '''
+qa fake window Calculator Calculator'''

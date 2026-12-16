@@ -1,0 +1,20 @@
+id = "m01-jot-list"
+title = "Jot a list in a new doc"
+category = "office"
+kind = "multi"
+wording = "casual"
+tags = ["textedit"]
+instruction = "yo can you jot down eggs milk and that oat stuff in a new doc"
+human_min_steps = 3
+timeout_s = 150
+setup = [
+'''
+qa need-no-window TextEdit''',
+]
+check = '''
+qa text-has TextEdit --new eggs && qa text-has TextEdit --new milk && qa text-has TextEdit --new oat'''
+cleanup = '''
+qa close TextEdit
+qa drop'''
+fake_solve = '''
+qa fake window TextEdit Untitled 'eggs, milk, oat milk''''

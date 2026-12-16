@@ -1,0 +1,22 @@
+id = "s09-light-or-dark"
+title = "Light or dark mode"
+category = "settings"
+kind = "simple"
+wording = "casual"
+tags = ["question", "settings"]
+instruction = "is this thing in light mode or dark mode rn"
+human_min_steps = 3
+timeout_s = 60
+setup = [
+'''
+qa note "System Settings"''',
+]
+check = '''
+mode=$(qa sys appearance)
+other=light
+[ "$mode" = light ] && other=dark
+qa answer-has "\b$mode\b" && ! qa answer-has "\b$other\b"'''
+cleanup = '''
+qa close "System Settings" --any
+qa drop'''
+fake_answer = "It's in dark mode."

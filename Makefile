@@ -50,6 +50,8 @@ build:
 test:
 	$(CARGO) test --workspace
 	$(MAKE) -C shell test
+	# The teammate suite's runner: fake desktop and stub wingsuit only.
+	scripts/qa-teammate.sh --self-test
 
 lint:
 	$(CARGO) fmt --all -- --check

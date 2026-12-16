@@ -8,3 +8,5 @@
 config.local.toml
 .env
 /evals/results/
+/evals/teammate/results/
+__pycache__/

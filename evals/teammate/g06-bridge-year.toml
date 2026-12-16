@@ -1,0 +1,26 @@
+id = "g06-bridge-year"
+title = "Look up a year and file it"
+category = "multi_app"
+kind = "goal"
+wording = "casual"
+tags = ["safari", "textedit", "network"]
+instruction = "look up when the golden gate bridge opened and drop the year into a new doc, save it as bridge.txt in tests"
+human_min_steps = 8
+timeout_s = 300
+check_grace_s = 10
+setup = [
+'''
+qa need-no-window TextEdit''',
+'''
+qa claim bridge.txt bridge.rtf''',
+'''
+qa safari-window''',
+]
+check = '''
+cat "$T/bridge.txt" "$T/bridge.rtf" 2>/dev/null | grep -qw 1937'''
+cleanup = '''
+qa close TextEdit
+qa close Safari --title 'Start Page' --title 'Golden Gate Bridge - Wikipedia' --title 'Golden Gate Bridge - Google Search'
+qa drop'''
+fake_solve = '''
+printf '1937\n' > "$T/bridge.txt"'''

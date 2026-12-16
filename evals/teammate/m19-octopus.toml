@@ -1,0 +1,21 @@
+id = "m19-octopus"
+title = "Look something up"
+category = "browser"
+kind = "multi"
+wording = "casual"
+tags = ["safari", "network"]
+instruction = "look up octopus on wikipedia for me"
+human_min_steps = 3
+timeout_s = 150
+check_grace_s = 10
+setup = [
+'''
+qa safari-window''',
+]
+check = '''
+qa titles Safari --new | grep -q '^Octopus - Wikipedia''''
+cleanup = '''
+qa close Safari --title 'Start Page' --title 'Octopus - Wikipedia'
+qa drop'''
+fake_solve = '''
+qa fake window Safari "Octopus - Wikipedia"'''

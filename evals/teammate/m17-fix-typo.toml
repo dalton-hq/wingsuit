@@ -1,0 +1,27 @@
+id = "m17-fix-typo"
+title = "Fix a typo"
+category = "office"
+kind = "multi"
+wording = "messy"
+tags = ["textedit"]
+instruction = "theres a typo in the launch note, 'recieve'… fix it n save pls"
+human_min_steps = 4
+timeout_s = 150
+check_grace_s = 15
+setup = [
+'''
+qa need-no-window TextEdit''',
+'''
+qa claim launch-note.txt''',
+'''
+printf '%s\n' 'Everyone will recieve a hoodie on Monday.' > "$T/launch-note.txt"''',
+'''
+qa open TextEdit "$T/launch-note.txt"''',
+]
+check = '''
+grep -q "will receive a hoodie" "$T/launch-note.txt" && ! grep -q recieve "$T/launch-note.txt"'''
+cleanup = '''
+qa close TextEdit
+qa drop'''
+fake_solve = '''
+printf 'Everyone will receive a hoodie on Monday.\n' > "$T/launch-note.txt"'''

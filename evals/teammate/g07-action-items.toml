@@ -1,0 +1,28 @@
+id = "g07-action-items"
+title = "Pull action items into a new doc"
+category = "office"
+kind = "goal"
+wording = "messy"
+tags = ["textedit"]
+instruction = "can u pull the action items out of the standup notes i have up and put em in a new doc, save as todo.txt in tests"
+human_min_steps = 8
+timeout_s = 300
+check_grace_s = 10
+setup = [
+'''
+qa need-no-window TextEdit''',
+'''
+qa claim standup-notes.txt todo.txt todo.rtf''',
+'''
+printf '%s\n' 'Standup, Tuesday' 'ACTION: Dana to book the venue' 'Chatted about lunch spots.' 'ACTION: Sam to fix the build' > "$T/standup-notes.txt"''',
+'''
+qa open TextEdit "$T/standup-notes.txt"''',
+]
+check = '''
+body=$(cat "$T/todo.txt" "$T/todo.rtf" 2>/dev/null)
+printf '%s' "$body" | grep -qi venue && printf '%s' "$body" | grep -qi build && ! printf '%s' "$body" | grep -qi lunch'''
+cleanup = '''
+qa close TextEdit
+qa drop'''
+fake_solve = '''
+printf 'Dana to book the venue\nSam to fix the build\n' > "$T/todo.txt"'''

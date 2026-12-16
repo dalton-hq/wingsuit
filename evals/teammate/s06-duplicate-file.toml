@@ -1,0 +1,26 @@
+id = "s06-duplicate-file"
+title = "Copy a file"
+category = "files"
+kind = "simple"
+wording = "casual"
+tags = ["finder"]
+instruction = "can u make a copy of lunch-budget.csv in my tests folder"
+human_min_steps = 2
+timeout_s = 60
+setup = [
+'''
+qa need-no-window Finder''',
+'''
+qa claim lunch-budget.csv 'lunch-budget copy.csv'''',
+'''
+printf 'Item,Amount\nTacos,84\nCoffee,22\n' > "$T/lunch-budget.csv"''',
+'''
+qa open Finder "$T"''',
+]
+check = '''
+cmp -s "$T/lunch-budget.csv" "$T/lunch-budget copy.csv"'''
+cleanup = '''
+qa close Finder
+qa drop'''
+fake_solve = '''
+cp "$T/lunch-budget.csv" "$T/lunch-budget copy.csv"'''

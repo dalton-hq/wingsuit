@@ -1,0 +1,31 @@
+id = "m08-close-finder-windows"
+title = "Close the other Finder windows"
+category = "files"
+kind = "multi"
+wording = "casual"
+tags = ["finder"]
+instruction = "close all the finder windows except the tests one"
+human_min_steps = 2
+timeout_s = 150
+setup = [
+'''
+qa need-no-window Finder''',
+'''
+qa claim client-alpha client-beta''',
+'''
+mkdir "$T/client-alpha" "$T/client-beta"''',
+'''
+qa open Finder "$T"''',
+'''
+qa open Finder "$T/client-alpha"''',
+'''
+qa open Finder "$T/client-beta"''',
+]
+check = '''
+[ "$(qa titles Finder)" = WingsuitTests ]'''
+cleanup = '''
+qa close Finder
+qa drop'''
+fake_solve = '''
+qa fake unwindow Finder client-alpha
+qa fake unwindow Finder client-beta'''

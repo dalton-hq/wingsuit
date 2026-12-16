@@ -1,0 +1,25 @@
+id = "m15-venue-cost"
+title = "Find a figure in the open doc"
+category = "office"
+kind = "multi"
+wording = "indirect"
+tags = ["question", "textedit"]
+instruction = "what did we say the venue costs again? it's in the offsite doc i left up"
+human_min_steps = 1
+timeout_s = 150
+setup = [
+'''
+qa need-no-window TextEdit''',
+'''
+qa claim offsite-plan.txt''',
+'''
+printf '%s\n' 'Offsite plan' 'Venue: $2,400 for the day' 'Catering: $650' 'Start: 9:30' > "$T/offsite-plan.txt"''',
+'''
+qa open TextEdit "$T/offsite-plan.txt"''',
+]
+check = '''
+qa answer-has --fixed 2400'''
+cleanup = '''
+qa close TextEdit
+qa drop'''
+fake_answer = "The venue is $2,400 for the day."

@@ -1,0 +1,26 @@
+id = "g08-version-file"
+title = "Write the macOS version down"
+category = "multi_app"
+kind = "goal"
+wording = "plain"
+tags = ["textedit", "settings"]
+instruction = "find out which macOS version this Mac is running and save just the number in a new doc called version.txt in my tests folder"
+human_min_steps = 9
+timeout_s = 300
+check_grace_s = 10
+setup = [
+'''
+qa need-no-window TextEdit''',
+'''
+qa claim version.txt version.rtf''',
+'''
+qa note "System Settings"''',
+]
+check = '''
+cat "$T/version.txt" "$T/version.rtf" 2>/dev/null | grep -qF "$(qa sys version)"'''
+cleanup = '''
+qa close TextEdit
+qa close "System Settings" --any
+qa drop'''
+fake_solve = '''
+printf '26.5\n' > "$T/version.txt"'''

@@ -1,0 +1,27 @@
+id = "m14-logs"
+title = "Sweep the log files into a folder"
+category = "files"
+kind = "multi"
+wording = "casual"
+tags = ["finder"]
+instruction = "chuck all the .log files in server-stuff into a folder called logs in there"
+human_min_steps = 5
+timeout_s = 150
+setup = [
+'''
+qa need-no-window Finder''',
+'''
+qa claim server-stuff''',
+'''
+mkdir "$T/server-stuff"
+for f in app.log db.log readme.txt; do echo "$f" > "$T/server-stuff/$f"; done''',
+'''
+qa open Finder "$T/server-stuff"''',
+]
+check = '''
+[ -f "$T/server-stuff/logs/app.log" ] && [ -f "$T/server-stuff/logs/db.log" ] && [ -f "$T/server-stuff/readme.txt" ] && [ ! -e "$T/server-stuff/app.log" ] && [ ! -e "$T/server-stuff/db.log" ]'''
+cleanup = '''
+qa close Finder
+qa drop'''
+fake_solve = '''
+cd "$T/server-stuff" && mkdir logs && mv app.log db.log logs/'''

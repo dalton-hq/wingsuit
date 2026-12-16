@@ -1,0 +1,26 @@
+id = "s07-rename-file"
+title = "Rename a file"
+category = "files"
+kind = "simple"
+wording = "casual"
+tags = ["finder"]
+instruction = "rename old-ideas.txt in the tests folder to archive-ideas.txt pls"
+human_min_steps = 2
+timeout_s = 60
+setup = [
+'''
+qa need-no-window Finder''',
+'''
+qa claim old-ideas.txt archive-ideas.txt''',
+'''
+printf 'ideas\n' > "$T/old-ideas.txt"''',
+'''
+qa open Finder "$T"''',
+]
+check = '''
+[ -f "$T/archive-ideas.txt" ] && [ ! -e "$T/old-ideas.txt" ]'''
+cleanup = '''
+qa close Finder
+qa drop'''
+fake_solve = '''
+mv "$T/old-ideas.txt" "$T/archive-ideas.txt"'''

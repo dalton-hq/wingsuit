@@ -1,0 +1,24 @@
+id = "s16-open-picture"
+title = "Open a picture"
+category = "preview"
+kind = "simple"
+wording = "messy"
+tags = ["preview"]
+instruction = "uhh open that blue-swatch pic from the tests folder in preview"
+human_min_steps = 2
+timeout_s = 60
+setup = [
+'''
+qa need-no-window Preview''',
+'''
+qa claim blue-swatch.png''',
+'''
+cp "$WS_FIXTURES/swatch.png" "$T/blue-swatch.png"''',
+]
+check = '''
+qa titles Preview --new | grep -q '^blue-swatch''''
+cleanup = '''
+qa close Preview
+qa drop'''
+fake_solve = '''
+qa open Preview "$T/blue-swatch.png"'''

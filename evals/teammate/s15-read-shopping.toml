@@ -1,0 +1,25 @@
+id = "s15-read-shopping"
+title = "What's on the open list"
+category = "office"
+kind = "simple"
+wording = "indirect"
+tags = ["question", "textedit"]
+instruction = "remind me what's on the shopping list i've got up"
+human_min_steps = 1
+timeout_s = 60
+setup = [
+'''
+qa need-no-window TextEdit''',
+'''
+qa claim shopping-list.txt''',
+'''
+printf '%s\n' 'oat milk' 'rye bread' 'cherry tomatoes' > "$T/shopping-list.txt"''',
+'''
+qa open TextEdit "$T/shopping-list.txt"''',
+]
+check = '''
+qa answer-has tomatoes && qa answer-has rye'''
+cleanup = '''
+qa close TextEdit
+qa drop'''
+fake_answer = "Oat milk, rye bread and cherry tomatoes."
