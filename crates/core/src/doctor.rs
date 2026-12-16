@@ -65,6 +65,8 @@ pub const CHECKS: [(&str, &str, bool); 11] = [
     ("app_location", "Wingsuit.app", true),
 ];
 
+/// For a direct capture macOS has not confirmed.
+const FIX_CAPTURE_CONSENT: &str = "Allow Wingsuit in the macOS alert, or in System Settings \u{203a} Privacy & Security \u{203a} Screen & System Audio Recording";
 pub const FIX_INSTALL_CUA: &str = "Run ./install.sh to install cua-driver 0.76.3.";
 pub const FIX_MODELS_UP: &str = "Run wingsuit models up to start Kev.";
 pub const FIX_FETCH: &str = "Run wingsuit models fetch.";
@@ -554,7 +556,27 @@ pub fn permissions_check(v: &Value) -> Check {
     if !(ax && sr) {
         return Check::fail("cua_permissions", detail, FIX_GRANTS);
     }
+    if captures_unconfirmed(v) {
+        return Check::warn(
+            "cua_permissions",
+            format!("{detail}; window captures not confirmed by macOS"),
+            FIX_CAPTURE_CONSENT,
+        );
+    }
     Check::pass("cua_permissions", detail)
+}
+
+/// Whether `check_permissions`' answer already says macOS has not confirmed direct capture.
+/// Only what was read without a probe: an embedded driver answers `null` / `not_checked`,
+/// which says nothing either way, and finding out would raise the alert.
+fn captures_unconfirmed(v: &Value) -> bool {
+    v.get("screen_recording_capturable")
+        .and_then(Value::as_bool)
+        == Some(false)
+        || matches!(
+            v.get("direct_capture_status").and_then(Value::as_str),
+            Some("unavailable" | "timed_out" | "probe_failed")
+        )
 }
 
 /// How the permissions line names whose grants they are: `(grants of <whose>, attribution
