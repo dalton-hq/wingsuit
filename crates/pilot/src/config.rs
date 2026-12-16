@@ -36,6 +36,10 @@ pub struct DriveLimits {
     pub cloud_ms: u32,
     /// How many past actions (with their outcomes) each turn shows the model.
     pub history: usize,
+    /// How long one goal may take in all on the local model, turns and actions together.
+    pub local_total_ms: u32,
+    /// How long one goal may take in all in the cloud.
+    pub cloud_total_ms: u32,
 }
 
 impl Default for DriveLimits {
@@ -46,6 +50,8 @@ impl Default for DriveLimits {
             local_ms: 20_000,
             cloud_ms: 10_000,
             history: 8,
+            local_total_ms: 180_000,
+            cloud_total_ms: 90_000,
         }
     }
 }

@@ -368,6 +368,8 @@ pub const DRIVE_BUDGET: &str = "That took more steps than I allow, so I stopped.
 pub const DRIVE_LOOPED: &str = "I kept doing the same thing, so I stopped.";
 /// The model did not answer within the loop's deadline.
 pub const DRIVE_SLOW: &str = "The model took too long, so I stopped.";
+/// The task loop ran past its time for one goal.
+pub const DRIVE_TOO_LONG: &str = "That was taking too long, so I stopped.";
 /// The model's answer did not parse, twice.
 pub const DRIVE_CONFUSED: &str = "I couldn't make sense of the model's answer, so I stopped.";
 /// The model could not be reached or refused.

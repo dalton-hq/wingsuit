@@ -18,8 +18,8 @@
 //!
 //! **Stop.** The model says `done` (or asks), the user stops or barges in (the cancel token and
 //! the pause gate), the same action meets the same screen once too often (`LoopDetector`), or a
-//! limit is reached ([`DriveLimits`](crate::config::DriveLimits): turns, actions, and a deadline
-//! per model call). Every stop says what happened in plain words.
+//! limit is reached ([`DriveLimits`](crate::config::DriveLimits): turns, actions, a deadline
+//! per model call, and one for the whole goal). Every stop says what happened in plain words.
 //!
 //! Local-only mode reaches only Ollama: the router's `pick` never returns the cloud client
 //! without consent.
@@ -1227,9 +1227,21 @@ async fn run(
     }
     let mut history: Vec<String> = Vec::new();
     let mut scratch = Scratch::default();
+    // The whole goal's time, turns and actions together. Checked between actions, never in
+    // the middle of one: an action is never cut off on its way to the app.
+    let total = if llm.uses_cloud() {
+        limits.cloud_total_ms
+    } else {
+        limits.local_total_ms
+    };
+    let ends = Instant::now() + Duration::from_millis(u64::from(total));
+    let too_long = || DriveEnd::Stopped(copy::DRIVE_TOO_LONG.into());
     loop {
         if *turns >= limits.max_turns {
             return DriveEnd::Stopped(copy::DRIVE_BUDGET.into());
+        }
+        if Instant::now() >= ends {
+            return too_long();
         }
         // A pause (barge-in, or the user taking the window back) holds the loop here; Stop
         // ends it.
@@ -1264,7 +1276,14 @@ async fn run(
             .utterance(goal.utterance)
             .agent(&ctx.name)
             .attr("turn", json!(turn));
-        let (plan, model, ms) = decide(ctx, &llm, text).await;
+        let (plan, model, ms) = tokio::select! {
+            biased;
+            d = decide(ctx, &llm, text) => d,
+            () = tokio::time::sleep_until(ends) => {
+                span.attr("outcome", json!("too long")).end();
+                return too_long();
+            }
+        };
         let span = span.attr("model", json!(model)).attr("ms", json!(ms));
         let plan = match plan {
             Ok(p) => p,
@@ -1301,6 +1320,9 @@ async fn run(
         for act in &plan.actions {
             if *actions >= limits.max_actions {
                 return DriveEnd::Stopped(copy::DRIVE_BUDGET.into());
+            }
+            if Instant::now() >= ends {
+                return too_long();
             }
             *actions += 1;
             let (line_text, hist) = describe(act, &obs);

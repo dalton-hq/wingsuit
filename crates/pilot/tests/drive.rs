@@ -1789,3 +1789,46 @@ async fn back_or_exit_in_passing_never_unlocks_close_quit_or_undo() {
         assert_eq!(pressed(&h.s.fake), vec![keys.to_string()], "{said}");
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_loop_stops_at_its_wall_clock_cap_in_plain_words() {
+    // Each turn is slow but within its own deadline; together they run past the cap.
+    let slow_wait = || {
+        (
+            Duration::from_secs(8),
+            says(turn("Waiting", vec![act(json!({"do": "wait"}))], false)),
+        )
+    };
+    let llm = ScriptLlm::slow((0..10).map(|_| slow_wait()).collect());
+    let cfg = PilotConfig {
+        drive: DriveLimits {
+            local_total_ms: 30_000,
+            ..DriveLimits::default()
+        },
+        ..PilotConfig::default()
+    };
+    let h = harness(cfg, llm.clone(), vec![]);
+    let started = tokio::time::Instant::now();
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("wait around"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(out.end, DriveEnd::Stopped(copy::DRIVE_TOO_LONG.into()));
+    assert!(
+        started.elapsed() <= Duration::from_secs(31),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(out.turns < 10);
+    let last = bars_of(&h).pop().unwrap();
+    assert_eq!(last.text, copy::DRIVE_TOO_LONG);
+}
+
+#[test]
+fn the_wall_clock_cap_defaults_to_three_minutes_local_and_ninety_seconds_cloud() {
+    let d = DriveLimits::default();
+    assert_eq!((d.local_total_ms, d.cloud_total_ms), (180_000, 90_000));
+}
