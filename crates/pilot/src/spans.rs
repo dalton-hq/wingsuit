@@ -65,8 +65,75 @@ fn is_command_verb(word: &str) -> bool {
     COMMAND_VERBS.contains(&word)
 }
 
+/// Objects of a volume order's verb: "knock *it* down", "lower *the volume*".
+const ORDER_OBJECTS: [&str; 3] = ["it", "that", "this"];
+/// What the volume belongs to, after "the": "bump *the volume* up".
+const SOUND_NOUNS: [&str; 3] = ["volume", "music", "sound"];
+/// What "make X …" may end with.
+const VOLUME_COMPARATIVES: [&str; 3] = ["quieter", "louder", "softer"];
+/// Words after "flip" or "toggle" that make it no order: "flip side", "flip a coin".
+const NOT_SWITCHES: [&str; 5] = ["side", "a", "of", "flop", "flops"];
+
+/// Orders that start with no [`COMMAND_VERBS`] verb, taken only in these shapes so the same
+/// words stay dictation elsewhere ("knock on wood", "bump into Dana", "make me a sandwich"):
+/// "knock|bump|crank|nudge it|the volume up|down", "crank it", "lower it|the volume",
+/// "make X [a bit] quieter|louder|softer" and "flip|toggle X".
+fn is_control_order(s: &str) -> bool {
+    let said = crate::text::unfilled(s);
+    let w: Vec<String> = crate::text::words(&said)
+        .split(' ')
+        .map(str::to_string)
+        .collect();
+    let at = |i: usize| w.get(i).map_or("", String::as_str);
+    // The object after the verb, and the index just past it.
+    let object = if ORDER_OBJECTS.contains(&at(1)) {
+        Some(2)
+    } else if at(1) == "the" && SOUND_NOUNS.contains(&at(2)) {
+        Some(3)
+    } else {
+        None
+    };
+    match at(0) {
+        verb @ ("knock" | "bump" | "crank" | "nudge") => object.is_some_and(|past| {
+            matches!(at(past), "up" | "down") || (verb == "crank" && past == w.len())
+        }),
+        "lower" => object.is_some(),
+        // "make spotify quieter", "make it a bit louder": the comparative is the last word,
+        // within a few of "make" ("make sure you speak louder" is not one).
+        "make" => {
+            (3..=6).contains(&w.len())
+                && at(1) != "sure"
+                && at(1) != "me"
+                && VOLUME_COMPARATIVES.contains(&at(w.len() - 1))
+        }
+        "flip" | "toggle" => !at(1).is_empty() && !NOT_SWITCHES.contains(&at(1)),
+        _ => false,
+    }
+}
+
 fn starts_with_verb(s: &str) -> bool {
-    is_command_verb(&first_word(s))
+    is_command_verb(&first_word(s)) || is_control_order(s)
+}
+
+/// The most words a reason before a command may have to join it (pinned).
+const CONTEXT_WORDS: usize = 8;
+
+/// Where the command starts in "REASON, COMMAND": the reason names a running app
+/// (`names_app`), holds no command verb, is short, and the words after its comma are a
+/// command. "spotify's kinda loud, knock it down a notch" is one command: the reason goes
+/// with it, so the app it names and the words said about it both reach the step.
+fn context_end(clause: &str, names_app: &dyn Fn(&str) -> bool) -> Option<usize> {
+    clause.match_indices(", ").find_map(|(i, sep)| {
+        let (reason, at) = (&clause[..i], i + sep.len());
+        let command = crate::text::unfilled(&clause[at..]);
+        let said = crate::text::words(reason);
+        let plain = said.split(' ').count() <= CONTEXT_WORDS
+            && !said.split(' ').any(is_command_verb)
+            && !starts_with_verb(reason)
+            && !wingsuit_proto::secret::names_secret(reason);
+        (plain && starts_with_verb(&command) && parse_edit(&command).is_none() && names_app(reason))
+            .then_some(at)
+    })
 }
 
 /// Splits `s` at every separator in `seps` (case-insensitive) whose following text satisfies
@@ -288,25 +355,38 @@ fn push(spans: &mut Vec<Span>, label: SpanLabel, text: &str) {
     }
 }
 
+/// [`segment_in`] with no app running: no reason joins a command.
 pub fn segment(utterance: &str) -> Vec<Span> {
+    segment_in(utterance, |_| false)
+}
+
+/// The spans of `utterance`, in the order said. `names_app` says whether words name a
+/// running app: a short reason that does, before a command, is part of that command
+/// ([`context_end`]).
+pub fn segment_in(utterance: &str, names_app: impl Fn(&str) -> bool) -> Vec<Span> {
     let mut spans = Vec::new();
-    let clauses = split_at_separators(utterance, &CONNECTORS, |_| true)
-        .into_iter()
-        .flat_map(|c| split_at_separators(&c, &SOFT_SEPARATORS, starts_with_verb));
-    for clause in clauses {
-        let clause = clause.trim();
-        if parse_edit(clause).is_some() {
-            push(&mut spans, SpanLabel::Edit, clause);
-        } else if starts_with_verb(clause) {
-            match find_marker(clause) {
-                Some((start, end)) => {
-                    push(&mut spans, SpanLabel::Command, &clause[..start]);
-                    push_dictation(&mut spans, &clause[end..]);
+    for part in split_at_separators(utterance, &CONNECTORS, |_| true) {
+        let reason = context_end(&part, &names_app);
+        let commands = &part[reason.unwrap_or(0)..];
+        let clauses = split_at_separators(commands, &SOFT_SEPARATORS, starts_with_verb);
+        for (i, clause) in clauses.iter().enumerate() {
+            let clause = clause.trim();
+            // The reason goes back in front of the command it was said for.
+            let reason = reason.filter(|_| i == 0).map_or("", |at| &part[..at]);
+            if reason.is_empty() && parse_edit(clause).is_some() {
+                push(&mut spans, SpanLabel::Edit, clause);
+            } else if !reason.is_empty() || starts_with_verb(clause) {
+                match find_marker(clause) {
+                    Some((start, end)) => {
+                        let command = format!("{reason}{}", &clause[..start]);
+                        push(&mut spans, SpanLabel::Command, &command);
+                        push_dictation(&mut spans, &clause[end..]);
+                    }
+                    None => push(&mut spans, SpanLabel::Command, &format!("{reason}{clause}")),
                 }
-                None => push(&mut spans, SpanLabel::Command, clause),
+            } else {
+                push_dictation(&mut spans, clause);
             }
-        } else {
-            push_dictation(&mut spans, clause);
         }
     }
     spans

@@ -1,4 +1,4 @@
-use wingsuit_pilot::spans::{COMMAND_VERBS, QUOTE_MARKERS, Span, SpanLabel, segment};
+use wingsuit_pilot::spans::{COMMAND_VERBS, QUOTE_MARKERS, Span, SpanLabel, segment, segment_in};
 
 fn cmd(t: &str) -> Span {
     Span {
@@ -361,4 +361,79 @@ fn the_spans_eval_rows_match() {
         }
     }
     assert!(ok * 100 >= n * 95, "{ok}/{n} match; misses: {misses:#?}");
+}
+
+/// The apps running in these tests.
+fn running(clause: &str) -> bool {
+    let clause = clause.to_lowercase();
+    ["spotify", "slack"].iter().any(|app| clause.contains(app))
+}
+
+/// QA 2026-12-16 (s12): a reason said before a command, naming a running app, is that
+/// command's context: one command, so the app and the words both reach the step.
+#[test]
+fn a_reason_naming_an_app_joins_the_command_after_it() {
+    for said in [
+        "spotify's kinda loud, knock it down a notch",
+        "spotify's too quiet, bump it up",
+        "ugh, spotify is so loud, turn it down",
+        "spotify's kinda loud, can you knock it down a notch",
+        "slack is being noisy, quit it",
+    ] {
+        assert_eq!(segment_in(said, running), vec![cmd(said)], "{said}");
+    }
+    assert_eq!(
+        segment_in("spotify's loud, turn it down and then open Notes", running),
+        vec![cmd("spotify's loud, turn it down"), cmd("open Notes")]
+    );
+}
+
+/// The rule is narrow: no app named, a verb in the clause, no command after it, or a long
+/// sentence, and the words are split as before.
+#[test]
+fn only_a_short_reason_naming_an_app_joins() {
+    for said in [
+        "the meeting's kinda long, see you at five",
+        "see you at five",
+        "spotify's kinda loud",
+        "spotify's kinda loud, see you at five",
+        "the playlist is loud, open Notes",
+        "open spotify, turn it down",
+        "I was on spotify all night with the new record on repeat, send it",
+    ] {
+        assert_eq!(segment_in(said, running), segment(said), "{said}");
+    }
+}
+
+#[test]
+fn volume_and_switch_orders_are_commands() {
+    for said in [
+        "knock it down a notch",
+        "bump it up",
+        "bump the volume up",
+        "crank it",
+        "lower it",
+        "make spotify quieter",
+        "make it a bit louder",
+        "make the music softer",
+        "flip shuffle on spotify will ya",
+        "toggle shuffle",
+    ] {
+        assert_eq!(segment(said), vec![cmd(said)], "{said}");
+    }
+}
+
+/// Words that only look like those orders stay dictation.
+#[test]
+fn look_alikes_stay_dictation() {
+    for said in [
+        "knock on wood",
+        "bump into Dana at five",
+        "lower your expectations",
+        "make sure you speak louder",
+        "make me a sandwich",
+        "flip side of the coin",
+    ] {
+        assert_eq!(segment(said), vec![dict(said)], "{said}");
+    }
 }

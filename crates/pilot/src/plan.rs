@@ -471,7 +471,12 @@ pub fn hint_for(text: &str, has_dictation: bool) -> Option<ActionKind> {
         "switch" if lower.starts_with("switch to ") => Some(ActionKind::Open),
         "type" | "write" | "reply" | "fill" => Some(ActionKind::Type),
         "scroll" => Some(ActionKind::Scroll),
-        "click" | "press" | "tap" | "choose" | "select" => Some(ActionKind::Click),
+        "click" | "press" | "tap" | "choose" | "select" | "flip" | "toggle" => {
+            Some(ActionKind::Click)
+        }
+        "turn" if lower.starts_with("turn on ") || lower.starts_with("turn off ") => {
+            Some(ActionKind::Click)
+        }
         _ => None,
     }
 }
