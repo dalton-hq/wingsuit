@@ -57,12 +57,21 @@ private func samplePanel() -> PanelState {
 func settingsTests() {
     // MARK: Settings
 
-    test("the light-drawn windows stay light when the Mac is in dark mode") {
-        // Text fields take their text color from the window's appearance. In dark mode that is
-        // white, on the windows' white fields: the user's typing was invisible.
+    test("typed text is readable on its field in both appearances, over any wallpaper") {
+        // The user's typing was once white on a white field: the Mac was in dark mode and the
+        // fields drew a fixed light fill. Inputs now draw `Theme.text` on `Theme.fieldFill`, both
+        // per appearance, and the windows follow the system.
+        let white = RGBA(255, 255, 255), black = RGBA(0, 0, 0)
+        for appearance in [Appearance.dark, .light] {
+            let p = Palette.of(appearance)
+            for (name, wall) in [("white", white), ("black", black)] {
+                let field = Contrast.over(p.fieldFill, Contrast.over(p.tint, wall))
+                let ratio = Contrast.ratio(Contrast.over(p.text, field), field)
+                expect(ratio >= 4.5, "\(appearance) over \(name): \(ratio)")
+            }
+        }
         let settings = SettingsWindow(model: SettingsModel(values: [:]) { _ in })
-        expect(settings.appearance?.name == .aqua, "settings: \(String(describing: settings.appearance?.name))")
-        expect(Theme.appearance.name == .aqua, "the shared appearance is light")
+        expect(settings.appearance == nil, "Settings follows the system appearance")
     }
 
     test("every control maps to a config key") {

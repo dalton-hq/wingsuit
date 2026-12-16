@@ -231,6 +231,10 @@ final class AppController: NSObject {
     private var bar: BarWindow!
     private var overlay: OverlayController!
     private var panel: PanelWindow!
+    /// The glass dock above the macOS Dock: the panel, the mic and Settings, one click away.
+    private var dock: DockWindow!
+    /// Settings only the shell keeps (Show the dock), in UserDefaults.
+    private let shellSettings = ShellSettings()
     private var consent: ConsentWindow!
     private var settingsModel: SettingsModel!
     private var settingsWindow: SettingsWindow?
@@ -279,11 +283,15 @@ final class AppController: NSObject {
             self?.state.bar = WindowJump.goneBar
             self?.render()
         }
+        panel.onOpenSettings = { [weak self] in self?.perform(.openSettings(nil)) }
+        dock = DockWindow()
+        dock.onAction = { [weak self] in self?.perform($0) }
+        shellSettings.onChange = { [weak self] _ in self?.render() }
         consent = ConsentWindow(send: { [weak self] msg in
             guard let self else { return }
             if case let .uiConsent(cloud) = msg { answerConsent(cloud) } else { send(msg) }
         })
-        settingsModel = SettingsModel(send: { [weak self] in self?.send($0) })
+        settingsModel = SettingsModel(shell: shellSettings, send: { [weak self] in self?.send($0) })
 
         connection.onState = { [weak self] in self?.connectionChanged($0) }
         connection.onMessage = { [weak self] in self?.handle($0) }
@@ -360,6 +368,8 @@ final class AppController: NSObject {
             window.onClose = { [weak self] in
                 guard let self else { return }
                 route(consentRoute.setupClosed())
+                // The dock comes back. windowWillClose runs while the window is still visible: wait a turn.
+                DispatchQueue.main.async { [weak self] in self?.render() }
             }
             setupWindow = window
             if hotkeyTaken { window.feed(.hotkeyTaken) }
@@ -371,8 +381,8 @@ final class AppController: NSObject {
         window.present()
         if hotkeyNotice.pending {
             hotkeyNotice.setupOpened()  // the window says it too
-            render()
         }
+        render()  // the dock steps aside while setup is open
     }
 
     /// Use Claude / Stay local, from the card or the setup window.
@@ -407,9 +417,24 @@ final class AppController: NSObject {
         }
     }
 
-    @objc private func showSettings() {
+    @objc private func showSettingsFromMenu() {
+        showSettings(section: nil)
+    }
+
+    /// The user clicked Settings… (the menu, the dock's or the panel's gear, a toast's Fix it):
+    /// bringing it forward, and activating Wingsuit for it, is theirs to ask.
+    private func showSettings(section: SettingsSection?) {
         if settingsWindow == nil { settingsWindow = SettingsWindow(model: settingsModel) }
-        settingsWindow?.show()  // the user clicked Settings…: bringing it forward is theirs to ask
+        settingsWindow?.show(section: section)
+    }
+
+    /// A click on the dock, a toast or the panel's header.
+    private func perform(_ action: ShellAction) {
+        switch action {
+        case .togglePanel: togglePanel()
+        case let .send(msg): sendFromUI(msg)
+        case let .openSettings(section): showSettings(section: section)
+        }
     }
 
     // MARK: Core
@@ -562,13 +587,19 @@ final class AppController: NSObject {
         hotkeyNotice.drew(state.bar, connected: state.connected, nowNs: nowNs())
         overlay.update(state)
         panel.update(state.panel, countdowns: confirmCountdowns(state))
+        dock.update(toast: ToastRules.from(bar: state.bar), micOpen: mic.isRunning)
+        dock.setShown(DockVisibility.visible(setting: shellSettings.showDock, setupOpen: setupWindow?.isOpen ?? false,
+                                             confirming: DockVisibility.confirming(state)))
         settingsModel.update(from: state)
         updateStatusTitle()
         scheduleExpiry()
     }
 
+    /// Above the dock when it is shown; beside the bar when it is not.
     private func togglePanel() {
-        panel.toggle(barFrame: bar.frame, screen: bar.screen)
+        let docked = dock.isVisible
+        panel.toggle(dock: docked ? dock.anchorFrame : nil, barFrame: bar.frame,
+                     screen: docked ? (dock.screen ?? bar.screen) : bar.screen)
     }
 
     /// Fades marks when their time is up.
@@ -587,10 +618,10 @@ final class AppController: NSObject {
 
     private func buildStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        item.button?.image = NSImage(systemSymbolName: "chevron.up", accessibilityDescription: "Wingsuit")
+        item.button?.image = MenuBarIcon.image()  // a template: macOS tints it
         item.button?.imagePosition = .imageLeading
         let menu = NSMenu()
-        let settings = NSMenuItem(title: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
+        let settings = NSMenuItem(title: "Settings…", action: #selector(showSettingsFromMenu), keyEquivalent: ",")
         settings.target = self
         menu.addItem(settings)
         let setup = NSMenuItem(title: "Setup…", action: #selector(showSetup), keyEquivalent: "")
@@ -605,6 +636,7 @@ final class AppController: NSObject {
     private func updateStatusTitle() {
         let title = StatusTitle.text(activeAgents: StatusTitle.activeAgents(state.panel), micOpen: mic.isRunning)
         if statusItem?.button?.title != title { statusItem?.button?.title = title }
+        dock?.update(toast: ToastRules.from(bar: state.bar), micOpen: mic.isRunning)
     }
 }
 

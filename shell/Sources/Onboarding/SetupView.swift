@@ -3,7 +3,7 @@ import SwiftUI
 // The setup window's content (Task 43): one card per row with a status dot, why it is needed and its
 // button, and a footer with Relaunch and Done. It draws a SetupState and reports button presses as
 // SetupEvents; it checks and asks nothing itself. The look follows the panel and settings (PDF pages
-// 4–5): paper background, near-white cards with hairlines, sage for done, sand for waiting.
+// 4–5), in the glass tokens: glass behind, field-filled cards, the accent for done, amber for waiting.
 
 enum SetupActions {
     /// The event behind a row's button (`alt`: its second button). nil when the row has no such button.
@@ -46,10 +46,10 @@ enum SetupActions {
 extension SetupDot {
     var color: Color {
         switch self {
-        case .green: return Theme.sage
-        case .amber: return Theme.sandRing
+        case .green: return Accent.solid.color
+        case .amber: return Theme.amber
         case .red: return SetupView.red
-        case .gray: return Theme.faint.opacity(0.55)
+        case .gray: return Theme.secondary.opacity(0.55)
         }
     }
 }
@@ -59,8 +59,8 @@ struct SetupView: View {
     var onEvent: (SetupEvent) -> Void = { _ in }
 
     static let size = CGSize(width: 520, height: 600)
-    /// A muted red for a row that needs fixing, in the same quiet key as sage and sand.
-    static let red = Color(hex: 0xB5574B)
+    /// A row that needs fixing: the glass error red.
+    static let red = Theme.error
 
     @Environment(\.snapshot) private var snapshot
 
@@ -72,22 +72,21 @@ struct SetupView: View {
             } else {
                 ScrollView { list }
             }
-            Rectangle().fill(Theme.line).frame(height: 1)
+            Rectangle().fill(Theme.fieldBorder).frame(height: 1)
             footer
         }
         .frame(width: SetupView.size.width, height: snapshot ? nil : SetupView.size.height)
-        .background(Theme.paper)
     }
 
     private var list: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text(SetupCopy.heading).font(.system(size: 17, weight: .semibold)).foregroundStyle(Theme.ink)
-            Text(SetupCopy.intro).font(.system(size: 13)).foregroundStyle(Theme.muted)
+            Text(SetupCopy.heading).font(.system(size: 17, weight: .semibold)).foregroundStyle(Theme.text)
+            Text(SetupCopy.intro).font(.system(size: 13)).foregroundStyle(Theme.secondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.top, 3)
                 .padding(.bottom, SetupCopy.notice(state) == nil ? 14 : 6)
             if let notice = SetupCopy.notice(state) {
-                Text(notice).font(.system(size: 13, weight: .medium)).foregroundStyle(Theme.ink)
+                Text(notice).font(.system(size: 13, weight: .medium)).foregroundStyle(Theme.text)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.bottom, 14)
             }
@@ -104,16 +103,16 @@ struct SetupView: View {
 
     private var footer: some View {
         HStack(spacing: 8) {
-            Text(footerNote).font(.system(size: 12.5)).foregroundStyle(Theme.muted)
+            Text(footerNote).font(.system(size: 12.5)).foregroundStyle(Theme.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 8)
             if relaunchOffered(state) {
-                PillButton(title: SetupCopy.relaunch, fill: Theme.stopWell, ink: Theme.ink, height: 32) {
+                PillButton(title: SetupCopy.relaunch, fill: Theme.fieldFill, ink: Theme.text, height: 30) {
                     onEvent(.relaunchTapped)
                 }
             }
             if allRequiredGreen(state) {
-                PillButton(title: SetupCopy.done, fill: Theme.sageWash, ink: Theme.sageInk, height: 32) {
+                PillButton(title: SetupCopy.done, fill: Theme.accentWash, ink: Theme.text, height: 30) {
                     onEvent(.doneTapped)
                 }
             }
@@ -137,8 +136,8 @@ private struct SetupRowView: View {
         HStack(alignment: .top, spacing: 11) {
             Circle().fill(row.dot.color).frame(width: 9, height: 9).padding(.top, 4)
             VStack(alignment: .leading, spacing: 2) {
-                Text(row.title).font(.system(size: 13.5, weight: .semibold)).foregroundStyle(Theme.ink)
-                Text(sentence(row.why)).font(.system(size: 12)).foregroundStyle(Theme.muted)
+                Text(row.title).font(.system(size: 13.5, weight: .semibold)).foregroundStyle(Theme.text)
+                Text(sentence(row.why)).font(.system(size: 12)).foregroundStyle(Theme.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 if let detail = row.detail {
                     Text(detail).font(.system(size: 12, weight: .medium)).foregroundStyle(detailInk)
@@ -156,16 +155,16 @@ private struct SetupRowView: View {
         }
         .padding(.horizontal, 13)
         .padding(.vertical, 10)
-        .background(RoundedRectangle(cornerRadius: 12).fill(Theme.pill))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Theme.line, lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(Theme.fieldFill))
+        .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(Theme.fieldBorder, lineWidth: 1))
     }
 
     @ViewBuilder
     private func button(alt: Bool) -> some View {
         if let title = alt ? row.altButton : row.button, let event = SetupActions.event(row, alt: alt) {
             let primary = title == SetupCopy.grant || title == ConsentCopy.useClaude
-            PillButton(title: title, fill: primary ? Theme.sageWash : Theme.stopWell,
-                       ink: primary ? Theme.sageInk : Theme.ink, height: 26) {
+            PillButton(title: title, fill: primary ? Theme.accentWash : Theme.fieldFill,
+                       ink: Theme.text, height: 26) {
                 onEvent(event)
             }
         }
@@ -174,9 +173,9 @@ private struct SetupRowView: View {
     private var detailInk: Color {
         switch row.dot {
         case .red: return SetupView.red
-        case .amber: return Theme.sandInk
-        case .green: return Theme.sageInk
-        case .gray: return Theme.muted
+        case .amber: return Theme.amber
+        case .green: return Theme.accent
+        case .gray: return Theme.secondary
         }
     }
 

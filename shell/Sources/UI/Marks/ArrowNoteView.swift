@@ -17,13 +17,12 @@ struct NoteCard: View {
     var body: some View {
         Text(text)
             .font(Theme.font)
-            .foregroundStyle(Theme.ink)
+            .foregroundStyle(Theme.text)
             .lineSpacing(2)
             .frame(maxWidth: NoteCard.maxTextWidth, alignment: .leading)
             .fixedSize(horizontal: false, vertical: true)
             .padding(NoteCard.padding)
-            .background(RoundedRectangle(cornerRadius: 10).fill(Theme.pill).shadow(color: Theme.shadow, radius: 8, y: 3))
-            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Theme.line, lineWidth: 1))
+            .glass(cornerRadius: 10)
     }
 }
 
@@ -56,7 +55,7 @@ struct ArrowNoteMark: View {
         let l = ArrowNoteMark.layout(target: target, text: text, screen: screen)
         ZStack(alignment: .topLeading) {
             Arrow(from: l.from, to: l.to)
-                .stroke(Theme.sage, style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
+                .stroke(Theme.accent, style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
             NoteCard(text: text).placed(in: l.card)
         }
         .allowsHitTesting(false)

@@ -30,21 +30,20 @@ struct StuckCard: View {
     var body: some View {
         HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 1) {
-                Text(title).font(Theme.fontStrong).foregroundStyle(Theme.ink).lineLimit(1).fixedSize()
-                Text(subtitle).font(Theme.font).foregroundStyle(Theme.muted).lineLimit(1).fixedSize()
+                Text(title).font(Theme.fontStrong).foregroundStyle(Theme.text).lineLimit(1).fixedSize()
+                Text(subtitle).font(Theme.font).foregroundStyle(Theme.secondary).lineLimit(1).fixedSize()
             }
             Spacer(minLength: 32)
             HStack(spacing: 8) {
-                PillButton(title: OverlayCopy.showMe, fill: Theme.sageWash, ink: Theme.sageInk, height: 34,
+                PillButton(title: OverlayCopy.showMe, fill: Theme.accentWash, ink: Theme.text, height: 34,
                            action: onShowMe)
-                PillButton(title: OverlayCopy.skip, fill: Theme.stopWell, ink: Theme.ink, height: 34, action: onSkip)
+                PillButton(title: OverlayCopy.skip, fill: Theme.fieldFill, ink: Theme.text, height: 34, action: onSkip)
             }
         }
         .padding(.leading, 16)
         .padding(.trailing, 11)
         .frame(height: StuckCard.height)
-        .background(RoundedRectangle(cornerRadius: StuckCard.cornerRadius).fill(Theme.pill)
-            .shadow(color: shadow ? Theme.shadow : .clear, radius: 10, y: 4))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Theme.line, lineWidth: 1))
+        .glass(cornerRadius: StuckCard.cornerRadius)
+        .environment(\.glassShadow, shadow)
     }
 }

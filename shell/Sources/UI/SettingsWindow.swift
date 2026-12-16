@@ -10,18 +10,25 @@ final class SettingsWindow: NSWindow {
     init(model: SettingsModel) {
         self.model = model
         super.init(contentRect: NSRect(origin: .zero, size: SettingsView.size),
-                   styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                   styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                    backing: .buffered, defer: true)
         title = "Wingsuit settings"
-        appearance = Theme.appearance
         isReleasedWhenClosed = false
         minSize = NSSize(width: 760, height: 520)
-        contentView = NSHostingView(rootView: SettingsView(model: model, pickApp: AppPicker.pick))
+        // Glass: the view draws the material and tint, so the window itself is clear.
+        titlebarAppearsTransparent = true
+        isOpaque = false
+        backgroundColor = .clear
+        // The glass reaches under the transparent title bar; the pages stay below it.
+        contentView = NSHostingView(rootView: SettingsView(model: model, pickApp: AppPicker.pick).glass(Rectangle()))
         center()
     }
 
-    /// Shows the window in front. Called only from the user's own click on "Settings…".
-    func show() {
+    /// Shows the window in front, at `section` when given. Called only from the user's own click
+    /// (Settings… in the menu, the dock's or the panel's gear, a toast's "Fix it"): a normal window,
+    /// so it may activate Wingsuit.
+    func show(section: SettingsSection? = nil) {
+        if let section { model.section = section }
         makeKeyAndOrderFront(nil)
         NSApp.activate()
     }
@@ -98,8 +105,9 @@ enum SettingsSamples {
     static func views() -> [(String, AnyView)] {
         SettingsSection.allCases.map { section in
             let model = SettingsModel(values: values, latency: latency)
+            model.section = section
             return ("settings-\(section.rawValue)", AnyView(SettingsSnapshotFrame {
-                SettingsView(model: model, section: section)
+                SettingsView(model: model)
             }))
         }
     }
@@ -112,20 +120,17 @@ private struct SettingsSnapshotFrame<Content: View>: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                ForEach(0..<3, id: \.self) { _ in Circle().fill(Color(hex: 0xDCDFE1)).frame(width: 12, height: 12) }
-                Text("Wingsuit settings").font(.system(size: 13)).foregroundStyle(Theme.muted).padding(.leading, 18)
+                ForEach(0..<3, id: \.self) { _ in Circle().fill(Theme.secondary.opacity(0.45)).frame(width: 12, height: 12) }
+                Text("Wingsuit settings").font(.system(size: 13)).foregroundStyle(Theme.secondary).padding(.leading, 18)
                 Spacer()
             }
             .padding(.horizontal, 16)
             .frame(height: 38)
-            .background(Theme.paper)
-            Rectangle().fill(Theme.line).frame(height: 1)
-            content.frame(width: SettingsView.size.width).frame(minHeight: SettingsView.size.height - 39)
+            content.frame(width: SettingsView.size.width).frame(minHeight: SettingsView.size.height - 38)
         }
-        .clipShape(RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Theme.line, lineWidth: 1))
-        .background(RoundedRectangle(cornerRadius: 12).fill(Color.white).shadow(color: Theme.shadow, radius: 18, y: 8))
-        .padding(40)
-        .background(Theme.canvas)
+        .glass(cornerRadius: 12)
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .padding(48)
+        .background(SnapshotCanvas())
     }
 }

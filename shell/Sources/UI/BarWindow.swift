@@ -18,7 +18,8 @@ private struct BarRoot: View {
 
     var body: some View {
         BarView(state: model.state, countdown: model.countdown, onTap: onTap, onButton: onButton)
-            .padding(Theme.shadowMargin)  // room for the shadow inside the window
+            .environment(\.glassShadow, false)  // the window's own shadow: it never takes clicks
+            .padding(BarWindow.margin)
             .fixedSize()
     }
 }
@@ -30,6 +31,8 @@ final class FirstClickHostingView<Content: View>: NSHostingView<Content> {
 
 final class BarWindow: NSPanel {
     static let cornerDefaultsKey = "bar.corner"
+    /// A hair of room around the pill so its border is never clipped. The shadow is the window's.
+    static let margin: CGFloat = 1
 
     let model = BarModel()
     var onTap: () -> Void = {}
@@ -51,14 +54,13 @@ final class BarWindow: NSPanel {
         super.init(contentRect: NSRect(x: 0, y: 0, width: 60, height: 60),
                    styleMask: [.borderless, .nonactivatingPanel],
                    backing: .buffered, defer: false)
-        appearance = Theme.appearance
         isFloatingPanel = true
         level = .statusBar
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
         hidesOnDeactivate = false
         isOpaque = false
         backgroundColor = .clear
-        hasShadow = false  // SwiftUI draws the soft shadow
+        hasShadow = true  // the system shadow follows the glass's shape
         isMovable = false  // we move it ourselves, so clicks still reach the buttons
         let root = BarRoot(model: model,
                            onTap: { [weak self] in self?.onTap() },
@@ -83,10 +85,11 @@ final class BarWindow: NSPanel {
     func place() {
         guard let screen = screen ?? NSScreen.main ?? NSScreen.screens.first else { return }
         let size = host.fittingSize
-        let m = Theme.shadowMargin
+        let m = BarWindow.margin
         let pill = CGSize(width: size.width - 2 * m, height: size.height - 2 * m)
         let origin = barOrigin(corner: corner, size: pill, visible: screen.visibleFrame)
         setFrame(NSRect(x: origin.x - m, y: origin.y - m, width: size.width, height: size.height), display: true)
+        invalidateShadow()
     }
 
     func setCorner(_ new: BarCorner) {

@@ -3,7 +3,7 @@ import SwiftUI
 // Numbered steps (PDF page 3): the path before it is taken, "① File › ② Export › ③ PDF".
 // Steps with a rect also get their number on the target itself.
 
-/// A sage-wash number disc: steps and badges share it.
+/// An accent number disc: steps and badges share it.
 struct NumberDisc: View {
     var n: UInt32
     var size: CGFloat = 22
@@ -11,10 +11,10 @@ struct NumberDisc: View {
     var body: some View {
         Text("\(n)")
             .font(.system(size: size * 0.55, weight: .bold))
-            .foregroundStyle(Theme.sageInk)
+            .foregroundStyle(Theme.onAccent)
             .frame(width: size, height: size)
-            .background(Circle().fill(Theme.sageWash))
-            .overlay(Circle().strokeBorder(Theme.sageLine, lineWidth: 1))
+            .background(Circle().fill(Accent.gradient))
+            .overlay(Circle().strokeBorder(Color.white.opacity(0.35), lineWidth: 1))
     }
 }
 
@@ -34,14 +34,14 @@ struct StepsStrip: View {
                 if i > 0 {
                     Image(systemName: "chevron.right")
                         .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(Color(hex: 0xA3A7AA))
+                        .foregroundStyle(Theme.secondary)
                         .frame(width: 7)
                 }
                 HStack(spacing: 8) {
                     NumberDisc(n: step.n)
                     Text(step.label)
                         .font(.system(size: 14))
-                        .foregroundStyle(Theme.ink)
+                        .foregroundStyle(Theme.text)
                         .lineLimit(1)
                         .fixedSize()
                 }
@@ -49,8 +49,7 @@ struct StepsStrip: View {
         }
         .padding(.horizontal, 14)
         .frame(height: 40)
-        .background(Capsule().fill(Theme.pill).shadow(color: Theme.shadow, radius: 8, y: 3))
-        .overlay(Capsule().strokeBorder(Theme.line, lineWidth: 1))
+        .glass(Capsule())
     }
 }
 

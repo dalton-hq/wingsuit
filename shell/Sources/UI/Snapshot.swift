@@ -43,56 +43,75 @@ enum Snapshot {
     /// Pieces from later tasks register here (overlay marks, panel, settings).
     /// Each returns (file name, view) pairs.
     static var extraSections: [() -> [(String, AnyView)]] = [
-        OverlaySamples.views, PanelSamples.views, SettingsSamples.views, SetupSamples.views,
+        OverlaySamples.views, PanelSamples.views, DockSamples.views, SettingsSamples.views, SetupSamples.views,
     ]
+
+    /// Every view, once per appearance: `<name>-dark.png` over a dark wallpaper stand-in and
+    /// `<name>-light.png` over a light one.
+    static let appearances: [(suffix: String, scheme: ColorScheme)] = [("dark", .dark), ("light", .light)]
+
+    @MainActor
+    private static var sections: [(String, AnyView)] {
+        var all: [(String, AnyView)] = SnapshotSamples.bars.map { sample in
+            (sample.name, AnyView(BarView(state: sample.state).padding(28).background(SnapshotCanvas())))
+        }
+        all.append(("bars", AnyView(barSheet)))
+        for section in extraSections { all += section() }
+        return all
+    }
+
+    /// The file names `run` writes, without `.png`.
+    @MainActor
+    static func plannedNames() -> [String] {
+        sections.flatMap { name, _ in appearances.map { "\(name)-\($0.suffix)" } } + ["app-icon"]
+    }
 
     /// Renders every sample into `outDir` and returns the files written.
     @MainActor
     static func run(outDir: URL) throws -> [URL] {
         try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
         var written: [URL] = []
-        for sample in SnapshotSamples.bars {
-            let view = BarView(state: sample.state)
-                .padding(Theme.shadowMargin + 8)
-                .background(Theme.canvas)
-            written.append(try render(view, name: sample.name, in: outDir))
-        }
-        written.append(try render(barSheet, name: "bars", in: outDir))
-        for section in extraSections {
-            for (name, view) in section() {
-                written.append(try render(view, name: name, in: outDir))
+        for (name, view) in sections {
+            for appearance in appearances {
+                written.append(try render(view, name: "\(name)-\(appearance.suffix)", in: outDir,
+                                          scheme: appearance.scheme))
             }
         }
+        written.append(try render(AppIcon.Tile(side: 256), name: "app-icon", in: outDir, scale: 2, scheme: .dark))
         return written
     }
 
     /// All eight states stacked, like PDF page 2.
     @MainActor
     private static var barSheet: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 14) {
             ForEach(SnapshotSamples.bars, id: \.name) { sample in
                 HStack {
                     BarView(state: sample.state)
                     Spacer(minLength: 0)
                 }
-                .padding(.horizontal, 18)
-                .frame(width: 560, height: 60)
-                .background(RoundedRectangle(cornerRadius: 14).fill(Theme.canvas))
+                .frame(width: 480, height: 44)
             }
         }
-        .padding(24)
-        .background(Theme.paper)
+        .padding(28)
+        .background(SnapshotCanvas())
     }
 
-    /// Renders `view` at 2× with motion off and snapshot stand-ins on, as `<name>.png`.
+    /// Renders `view` at 2× with motion off and snapshot stand-ins on, as `<name>.png`. Dynamic
+    /// colors resolve in the drawing appearance, so it is set to match `scheme`.
     @MainActor
-    static func render<V: View>(_ view: V, name: String, in dir: URL, scale: CGFloat = 2) throws -> URL {
+    static func render<V: View>(_ view: V, name: String, in dir: URL, scale: CGFloat = 2,
+                                scheme: ColorScheme = .light) throws -> URL {
         let renderer = ImageRenderer(content: view
             .environment(\.motion, false)
             .environment(\.snapshot, true)
-            .environment(\.colorScheme, .light))
+            .environment(\.colorScheme, scheme))
         renderer.scale = scale
-        guard let image = renderer.cgImage else { throw SnapshotError.renderFailed(name) }
+        var image: CGImage?
+        NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)!.performAsCurrentDrawingAppearance {
+            image = renderer.cgImage
+        }
+        guard let image else { throw SnapshotError.renderFailed(name) }
         let rep = NSBitmapImageRep(cgImage: image)
         guard let png = rep.representation(using: .png, properties: [:]) else { throw SnapshotError.renderFailed(name) }
         let url = dir.appendingPathComponent(name + ".png")
@@ -165,7 +184,7 @@ enum OverlaySamples {
     /// One PNG per scene plus `overlay.png`, a sheet like page 3.
     static func views() -> [(String, AnyView)] {
         var out = scenes.map { scene in
-            (scene.name, AnyView(OverlaySceneView(scene: scene.name).padding(16).background(Theme.paper)))
+            (scene.name, AnyView(OverlaySceneView(scene: scene.name).padding(16).background(SnapshotCanvas())))
         }
         out.append(("overlay", AnyView(sheet)))
         return out
@@ -178,7 +197,7 @@ enum OverlaySamples {
                 HStack(alignment: .top, spacing: 24) {
                     ForEach(row, id: \.name) { scene in
                         VStack(alignment: .leading, spacing: 10) {
-                            Text(scene.title).font(.system(size: 15, weight: .semibold)).foregroundStyle(Theme.ink)
+                            Text(scene.title).font(.system(size: 15, weight: .semibold)).foregroundStyle(Theme.text)
                             OverlaySceneView(scene: scene.name)
                         }
                     }
@@ -186,7 +205,7 @@ enum OverlaySamples {
             }
         }
         .padding(32)
-        .background(Theme.paper)
+        .background(SnapshotCanvas())
     }
 }
 
@@ -211,7 +230,7 @@ struct OverlaySceneView: View {
         let space = MarkSpace(screenFrame: CGRect(x: 0, y: 0, width: size.width, height: layoutHeight),
                               primaryHeight: layoutHeight)
         return ZStack(alignment: .topLeading) {
-            Color.white
+            Theme.appSurface
             SceneBackdrop(scene: scene)
             ForEach(Array(marks.enumerated()), id: \.offset) { _, mark in
                 MarkView(mark: mark, space: space)
@@ -220,7 +239,7 @@ struct OverlaySceneView: View {
         .frame(width: size.width, height: layoutHeight, alignment: .topLeading)
         .frame(width: size.width, height: size.height, alignment: .top)
         .clipShape(RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Theme.line, lineWidth: 1))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Theme.glassBorder, lineWidth: 1))
     }
 }
 
@@ -236,15 +255,15 @@ private struct SceneBackdrop: View {
                 FakeButton(title: "Layer mask").placed(in: OverlaySamples.layerMask.cgRect)
                 FakeButton(title: "Fill").placed(in: OverlaySamples.fill.cgRect)
             case "mark-arrow-note":
-                Text("Invoice number").font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.muted)
+                Text("Invoice number").font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.secondary)
                     .offset(x: 26, y: 32)
-                RoundedRectangle(cornerRadius: 7).fill(Color.white)
-                    .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Theme.lineStrong, lineWidth: 1))
+                RoundedRectangle(cornerRadius: 7).fill(Theme.fieldFill)
+                    .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Theme.secondary.opacity(0.5), lineWidth: 1))
                     .placed(in: OverlaySamples.invoiceField.cgRect)
             case "mark-highlight":
-                Text("Invoice 4411 · due Jan 10").font(.system(size: 15)).foregroundStyle(Theme.muted).offset(x: 26, y: 33)
-                Text("Total due").font(.system(size: 15)).foregroundStyle(Theme.ink).offset(x: 26, y: 60)
-                Text("[AMOUNT]").font(.system(size: 15, weight: .semibold)).foregroundStyle(Theme.sageInk)
+                Text("Invoice 4411 · due Jan 10").font(.system(size: 15)).foregroundStyle(Theme.secondary).offset(x: 26, y: 33)
+                Text("Total due").font(.system(size: 15)).foregroundStyle(Theme.text).offset(x: 26, y: 60)
+                Text("[AMOUNT]").font(.system(size: 15, weight: .semibold)).foregroundStyle(Theme.accent)
                     .offset(x: OverlaySamples.amount.x + 3, y: 60)
             case "mark-badges":
                 FakeButton(title: "Save").placed(in: OverlaySamples.save.cgRect)
@@ -264,9 +283,9 @@ private struct FakeButton: View {
     var body: some View {
         Text(title)
             .font(.system(size: 15))
-            .foregroundStyle(Theme.ink)
+            .foregroundStyle(Theme.text)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(RoundedRectangle(cornerRadius: 8).fill(Color(hex: 0xF4F5F5)))
-            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.line, lineWidth: 1))
+            .background(RoundedRectangle(cornerRadius: 8).fill(Theme.hoverFill))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.fieldBorder, lineWidth: 1))
     }
 }

@@ -67,6 +67,27 @@ enum StepGlyph: Equatable {
 
 // MARK: - Views
 
+/// The glass panel's sizes (glass doc § Sizes).
+enum PanelMetrics {
+    static let cornerRadius: CGFloat = 16
+    static let padding: CGFloat = 12
+    static let fieldHeight: CGFloat = 38
+    static let fieldRadius: CGFloat = 11
+    static let micSize: CGFloat = 28
+    static let micRadius: CGFloat = 8
+    static let headerHeight: CGFloat = 26
+    static let iconButton: CGFloat = 26
+    static let iconRadius: CGFloat = 8
+    /// Room in the panel's window for its shadow (blur 50, y 18).
+    static let windowMargin: CGFloat = 40
+}
+
+extension PanelText {
+    /// "· ready", or the running agents.
+    static func status(agents n: Int) -> String { n > 0 ? "· \(agentsChip(n))" : "· ready" }
+    static let hints: [(key: String, word: String)] = [("⌥ Space", "talk"), ("Esc Esc", "stop all")]
+}
+
 struct PanelView: View {
     var panel: PanelState?
     /// Each confirming agent's countdown (`confirmCountdowns`): the ring uses the mark's countdown_ms.
@@ -74,61 +95,120 @@ struct PanelView: View {
     var send: (ShellMsg) -> Void = { _ in }
     /// Brings an agent's window forward (the user clicked "Jump to window").
     var jump: (WindowRef) -> Void = { _ in }
+    /// The header's gear.
+    var openSettings: () -> Void = {}
+    /// Activity (the list button) shows or hides what was said and the agents.
+    @State var showActivity = true
 
-    static let width: CGFloat = 560
+    static let width: CGFloat = 360
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            header.padding(.bottom, 20)
-            if let panel, !panel.youSaid.isEmpty {
-                Text(PanelText.youSaid)
-                    .font(.system(size: 11, weight: .semibold)).tracking(0.6).foregroundStyle(Theme.muted)
-                    .padding(.bottom, 5)
-                Text(panel.youSaid).font(.system(size: 15)).foregroundStyle(Theme.ink)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.bottom, 18)
+            header.padding(.horizontal, 4).padding(.top, 2).padding(.bottom, 10)
+            if showActivity {
+                activity
             }
-            if let agents = panel?.agents, !agents.isEmpty {
-                VStack(spacing: 14) {
-                    ForEach(agents, id: \.agent) { card in
-                        AgentCardView(card: card, countdown: countdowns[card.agent], send: send, jump: jump)
-                    }
-                }
-            } else {
-                Text(PanelText.empty).font(.system(size: 14)).foregroundStyle(Theme.muted).padding(.vertical, 8)
-            }
-            InputRow(send: send).padding(.top, 18)
+            InputRow(send: send)
+            hints.padding(.horizontal, 4).padding(.top, 8)
             if let footer = panel?.footer, !footer.isEmpty {
-                Text(footer).font(.system(size: 12)).foregroundStyle(Theme.muted).lineLimit(1)
-                    .padding(.top, 16)
+                Text(footer).font(.system(size: 11)).foregroundStyle(Theme.secondary).lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 4).padding(.top, 6)
             }
         }
-        .padding(.horizontal, 22)
-        .padding(.top, 20)
-        .padding(.bottom, 22)
+        .padding(PanelMetrics.padding)
         .frame(width: PanelView.width, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 20).fill(Theme.pill).shadow(color: Theme.shadow, radius: 16, y: 6))
-        .overlay(RoundedRectangle(cornerRadius: 20).strokeBorder(Theme.line, lineWidth: 1))
+        .glass(cornerRadius: PanelMetrics.cornerRadius)
+    }
+
+    @ViewBuilder private var activity: some View {
+        if let panel, !panel.youSaid.isEmpty {
+            Text(PanelText.youSaid)
+                .font(.system(size: 10, weight: .semibold)).tracking(0.6).foregroundStyle(Theme.secondary)
+                .padding(.horizontal, 4).padding(.bottom, 3)
+            Text(panel.youSaid).font(.system(size: 13)).foregroundStyle(Theme.text)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 4).padding(.bottom, 10)
+        }
+        if let agents = panel?.agents, !agents.isEmpty {
+            VStack(spacing: 8) {
+                ForEach(agents, id: \.agent) { card in
+                    AgentCardView(card: card, countdown: countdowns[card.agent], send: send, jump: jump)
+                }
+            }
+            .padding(.bottom, 10)
+        } else {
+            Text(PanelText.empty).font(.system(size: 12)).foregroundStyle(Theme.secondary)
+                .padding(.horizontal, 4).padding(.bottom, 10)
+        }
     }
 
     private var header: some View {
-        HStack(spacing: 10) {
-            Chevron().fill(Theme.sage).frame(width: 15, height: 13)
-            Text("Wingsuit").font(.system(size: 16, weight: .semibold)).foregroundStyle(Theme.ink)
-            if let n = panel?.agents.count, n > 0 {
-                HStack(spacing: 6) {
-                    Circle().fill(Theme.sage).frame(width: 6, height: 6)
-                    Text(PanelText.agentsChip(n)).font(.system(size: 12.5)).foregroundStyle(Theme.sageInk)
-                }
-                .padding(.horizontal, 10)
-                .frame(height: 24)
-                .background(Capsule().fill(Theme.sageWash))
+        let n = panel?.agents.count ?? 0
+        return HStack(spacing: 8) {
+            GlideMark().frame(width: 16, height: 16)
+            Text("Wingsuit").font(.system(size: 13, weight: .semibold)).tracking(0.1).foregroundStyle(Theme.text)
+            Text(PanelText.status(agents: n)).font(.system(size: 11.5)).foregroundStyle(Theme.secondary)
+                .padding(.leading, -2)
+            Spacer(minLength: 6)
+            if n > 0 {
+                SmallButton(title: PanelText.stopAll) { send(PanelActions.stopAll(tNs: nowNs())) }
             }
-            Spacer(minLength: 8)
-            PillButton(title: PanelText.stopAll, fill: Theme.stopWell, ink: Theme.ink, height: 34) {
-                send(PanelActions.stopAll(tNs: nowNs()))
+            iconButton("list.bullet", label: "Activity", on: showActivity) { showActivity.toggle() }
+            iconButton("gearshape", label: "Settings", on: false, action: openSettings)
+        }
+        .frame(height: PanelMetrics.headerHeight)
+    }
+
+    private func iconButton(_ symbol: String, label: String, on: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol).font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.secondary)
+                .frame(width: PanelMetrics.iconButton, height: PanelMetrics.iconButton)
+        }
+        .buttonStyle(HoverButtonStyle(radius: PanelMetrics.iconRadius, forceHover: on))
+        .accessibilityLabel(label)
+        .help(label)
+    }
+
+    private var hints: some View {
+        HStack(spacing: 12) {
+            ForEach(PanelText.hints, id: \.key) { hint in
+                HStack(spacing: 4) {
+                    Kbd(text: hint.key)
+                    Text(hint.word)
+                }
             }
         }
+        .font(.system(size: 11))
+        .foregroundStyle(Theme.secondary)
+    }
+}
+
+/// A key chip: `⌥ Space`.
+struct Kbd: View {
+    var text: String
+
+    var body: some View {
+        Text(text).font(.system(size: 10.5)).foregroundStyle(Theme.kbdText)
+            .padding(.horizontal, 5).padding(.vertical, 1)
+            .background(RoundedRectangle(cornerRadius: 4).fill(Theme.kbdFill))
+    }
+}
+
+/// A small word button on the glass: field fill, hover fill on top.
+struct SmallButton: View {
+    var title: String
+    var height: CGFloat = 22
+    var action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text(title).font(.system(size: 11.5, weight: .medium)).foregroundStyle(Theme.text).fixedSize()
+                .padding(.horizontal, 9).frame(height: height)
+                .background(Capsule().fill(Theme.fieldFill))
+                .overlay(Capsule().strokeBorder(Theme.fieldBorder, lineWidth: 1))
+        }
+        .buttonStyle(HoverButtonStyle(radius: height / 2))
     }
 }
 
@@ -140,35 +220,27 @@ struct AgentCardView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 9) {
-                AgentDotView(state: card.state).frame(width: 7, height: 7)
-                Text(PanelText.agentName(card.agent)).font(.system(size: 15, weight: .semibold)).foregroundStyle(Theme.ink)
+            HStack(spacing: 7) {
+                AgentDotView(state: card.state).frame(width: 6, height: 6)
+                Text(PanelText.agentName(card.agent)).font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(Theme.text)
                 if !card.app.isEmpty {
-                    Text(card.app).font(.system(size: 12.5)).foregroundStyle(Theme.muted)
-                        .padding(.horizontal, 8).frame(height: 22)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(Theme.stopWell))
+                    Text(card.app).font(.system(size: 11)).foregroundStyle(Theme.kbdText)
+                        .padding(.horizontal, 6).frame(height: 18)
+                        .background(RoundedRectangle(cornerRadius: 5).fill(Theme.kbdFill))
                 }
-                Spacer(minLength: 8)
+                Spacer(minLength: 6)
                 if let win = card.win {
-                    Button { jump(win) } label: {
-                        Text(PanelText.jump).font(.system(size: 13.5)).foregroundStyle(Theme.ink).fixedSize()
-                            .padding(.horizontal, 14).frame(height: 32)
-                            .background(Capsule().fill(Color.white))
-                            .overlay(Capsule().strokeBorder(Theme.line, lineWidth: 1))
-                            .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
+                    SmallButton(title: PanelText.jump) { jump(win) }
                 }
-                PillButton(title: PanelText.stop, fill: Theme.stopWell, ink: Theme.ink, height: 32) {
-                    send(PanelActions.stop(agent: card.agent, tNs: nowNs()))
-                }
+                SmallButton(title: PanelText.stop) { send(PanelActions.stop(agent: card.agent, tNs: nowNs())) }
             }
-            .padding(.bottom, 14)
+            .padding(.bottom, 8)
             if !card.title.isEmpty {
-                Text(card.title).font(.system(size: 15, weight: .semibold)).foregroundStyle(Theme.ink)
-                    .padding(.bottom, 9)
+                Text(card.title).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Theme.text)
+                    .padding(.bottom, 6)
             }
-            VStack(alignment: .leading, spacing: 9) {
+            VStack(alignment: .leading, spacing: 6) {
                 ForEach(Array(card.steps.enumerated()), id: \.offset) { _, step in
                     StepRow(step: step, countdown: countdown)
                 }
@@ -177,33 +249,32 @@ struct AgentCardView: View {
                 }
             }
             if let q = card.question, !q.options.isEmpty {
-                HStack(spacing: 10) {
+                HStack(spacing: 6) {
                     ForEach(Array(q.options.enumerated()), id: \.offset) { i, option in
                         Button {
                             if let msg = PanelActions.answer(card, option: i) { send(msg) }
                         } label: {
-                            HStack(spacing: 8) {
-                                Text("\(i + 1)").font(.system(size: 14, weight: .semibold)).foregroundStyle(Theme.sageInk)
-                                Text(option).font(.system(size: 14)).foregroundStyle(Theme.ink)
+                            HStack(spacing: 6) {
+                                Text("\(i + 1)").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.accent)
+                                Text(option).font(.system(size: 12)).foregroundStyle(Theme.text)
                             }
                             .fixedSize()
-                            .padding(.horizontal, 15).frame(height: 36)
-                            .background(Capsule().fill(Color.white))
-                            .overlay(Capsule().strokeBorder(Theme.line, lineWidth: 1))
-                            .contentShape(Capsule())
+                            .padding(.horizontal, 10).frame(height: 26)
+                            .background(Capsule().fill(Theme.fieldFill))
+                            .overlay(Capsule().strokeBorder(Theme.fieldBorder, lineWidth: 1))
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(HoverButtonStyle(radius: 13))
                         .accessibilityLabel("\(i + 1), \(option)")
                     }
                 }
-                .padding(.top, 14)
+                .padding(.top, 8)
             }
         }
-        .padding(18)
+        .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 14).fill(Theme.paper))
-        .overlay(RoundedRectangle(cornerRadius: 14)
-            .strokeBorder(card.question != nil ? Theme.lineStrong : Theme.line, lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: PanelMetrics.fieldRadius, style: .continuous).fill(Theme.fieldFill))
+        .overlay(RoundedRectangle(cornerRadius: PanelMetrics.fieldRadius, style: .continuous)
+            .strokeBorder(card.question != nil ? Theme.accentLine : Theme.fieldBorder, lineWidth: 1))
     }
 }
 
@@ -212,14 +283,14 @@ struct StepRow: View {
     var countdown: Countdown? = nil
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
-            glyph.frame(width: 14, height: 14).alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 4 }
-            HStack(spacing: 8) {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            glyph.frame(width: 12, height: 12).alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 4 }
+            HStack(spacing: 6) {
                 Text(step.text)
-                    .font(.system(size: 14.5, weight: step.status == .question ? .semibold : .regular))
-                    .foregroundStyle(step.status == .done ? Theme.muted : Theme.ink)
+                    .font(.system(size: 12, weight: step.status == .question ? .semibold : .regular))
+                    .foregroundStyle(step.status == .done ? Theme.secondary : Theme.text)
                 if let tail = PanelText.stepTail(step.status) {
-                    Text(tail).font(.system(size: 14.5)).foregroundStyle(Theme.muted)
+                    Text(tail).font(.system(size: 12)).foregroundStyle(Theme.secondary)
                 }
             }
         }
@@ -228,15 +299,15 @@ struct StepRow: View {
     @ViewBuilder private var glyph: some View {
         switch StepGlyph(step.status) {
         case .check:
-            Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.sage)
+            Image(systemName: "checkmark").font(.system(size: 9.5, weight: .bold)).foregroundStyle(Theme.accent)
         case .spinner:
-            Spinner().frame(width: 12, height: 12)
+            Spinner().frame(width: 10, height: 10)
         case .countdown:
-            CountdownRing(totalMs: countdown?.totalMs ?? 3000, startNs: countdown?.startNs).frame(width: 13, height: 13)
+            CountdownRing(totalMs: countdown?.totalMs ?? 3000, startNs: countdown?.startNs).frame(width: 11, height: 11)
         case .hollow:
-            Circle().strokeBorder(Theme.faint, lineWidth: 1.5).frame(width: 12, height: 12)
+            Circle().strokeBorder(Theme.secondary, lineWidth: 1.4).frame(width: 10, height: 10)
         case .cross:
-            Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.sandInk)
+            Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).foregroundStyle(Theme.error)
         }
     }
 }
@@ -249,15 +320,15 @@ struct InputRow: View {
     @Environment(\.snapshot) private var snapshot
 
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 8) {
             Group {
                 if snapshot {
-                    Text(PanelText.placeholder).font(.system(size: 14.5)).foregroundStyle(Theme.faint)
+                    Text(PanelText.placeholder).font(.system(size: 13)).foregroundStyle(Theme.secondary)
                 } else {
                     TextField(PanelText.placeholder, text: $text)
                         .textFieldStyle(.plain)
-                        .font(.system(size: 14.5))
-                        .foregroundStyle(Theme.ink)
+                        .font(.system(size: 13))
+                        .foregroundStyle(Theme.text)
                         .focused($focused)
                         .onChange(of: text) { old, new in
                             if let msg = PanelActions.typing(from: old, to: new, tNs: nowNs()) { send(msg) }
@@ -270,20 +341,23 @@ struct InputRow: View {
                         }
                 }
             }
-            .padding(.horizontal, 20)
-            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-            .background(Capsule().fill(Color.white))
-            .overlay(Capsule().strokeBorder(Theme.line, lineWidth: 1))
+            .frame(maxWidth: .infinity, alignment: .leading)
             Button { send(PanelActions.mic(tNs: nowNs())) } label: {
-                Image(systemName: "mic").font(.system(size: 15, weight: .medium)).foregroundStyle(Theme.sageInk)
-                    .frame(width: 44, height: 44)
-                    .background(Circle().fill(Theme.sageWash))
-                    .overlay(Circle().strokeBorder(Theme.sageLine, lineWidth: 1))
-                    .contentShape(Circle())
+                Image(systemName: "mic.fill").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.onAccent)
+                    .frame(width: PanelMetrics.micSize, height: PanelMetrics.micSize)
+                    .background(RoundedRectangle(cornerRadius: PanelMetrics.micRadius, style: .continuous)
+                        .fill(Accent.gradient))
+                    .contentShape(RoundedRectangle(cornerRadius: PanelMetrics.micRadius))
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Talk")
         }
+        .padding(.leading, 12)
+        .padding(.trailing, 5)
+        .frame(height: PanelMetrics.fieldHeight)
+        .background(RoundedRectangle(cornerRadius: PanelMetrics.fieldRadius, style: .continuous).fill(Theme.fieldFill))
+        .overlay(RoundedRectangle(cornerRadius: PanelMetrics.fieldRadius, style: .continuous)
+            .strokeBorder(Theme.fieldBorder, lineWidth: 1))
         .onAppear { focused = true }
     }
 }
@@ -311,9 +385,37 @@ enum PanelSamples {
 
     static func views() -> [(String, AnyView)] {
         [
-            ("panel", AnyView(PanelView(panel: panel).padding(40).background(Theme.canvas))),
-            ("panel-empty", AnyView(PanelView(panel: nil).padding(40).background(Theme.canvas))),
-            ("consent", AnyView(ConsentView(text: ConsentCopy.text).padding(40).background(Theme.canvas))),
+            ("panel", AnyView(PanelView(panel: panel).padding(48).background(SnapshotCanvas()))),
+            ("panel-empty", AnyView(PanelView(panel: nil).padding(48).background(SnapshotCanvas()))),
+            ("consent", AnyView(ConsentView(text: ConsentCopy.text).padding(40).background(SnapshotCanvas()))),
         ]
+    }
+}
+
+// MARK: - Snapshots: the dock, the toast and the stack they make with the panel
+
+enum DockSamples {
+    static let toast = ToastRules.from(bar: BarState(kind: .waiting, text: "Kev isn't running. Run wingsuit models up."))!
+
+    static func views() -> [(String, AnyView)] {
+        [
+            ("dock", AnyView(DockView().padding(40).background(SnapshotCanvas()))),
+            ("dock-mic-open", AnyView(DockView(micOpen: true).padding(40).background(SnapshotCanvas()))),
+            ("toast", AnyView(ToastView(toast: toast).padding(40).background(SnapshotCanvas()))),
+            ("dock-stack", AnyView(stack)),
+        ]
+    }
+
+    /// Like the mockup's scene: the panel grown out of the dock, a toast between them.
+    private static var stack: some View {
+        VStack(spacing: DockLayout.toastGap) {
+            PanelView(panel: nil)
+            ToastView(toast: toast)
+            DockView()
+        }
+        .padding(.horizontal, 60)
+        .padding(.top, 60)
+        .padding(.bottom, 24)
+        .background(SnapshotCanvas())
     }
 }

@@ -51,12 +51,14 @@ final class SetupWindow: NSWindow, NSWindowDelegate {
         self.onConsent = onConsent
         self.model = SetupModel(state: SetupState(completed: store.completed))
         super.init(contentRect: NSRect(origin: .zero, size: SetupView.size),
-                   styleMask: [.titled, .closable], backing: .buffered, defer: true)
-        appearance = Theme.appearance
+                   styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: true)
         title = SetupCopy.windowTitle
+        titlebarAppearsTransparent = true
+        isOpaque = false
+        backgroundColor = .clear
         isReleasedWhenClosed = false
         delegate = self
-        contentView = NSHostingView(rootView: SetupRoot(model: model))
+        contentView = NSHostingView(rootView: SetupRoot(model: model).glass(Rectangle()))
         model.perform = { [weak self] in self?.run($0) }
         center()
     }
@@ -160,22 +162,19 @@ private struct SetupSnapshotFrame<Content: View>: View {
         VStack(spacing: 0) {
             ZStack {
                 HStack(spacing: 8) {
-                    ForEach(0..<3, id: \.self) { _ in Circle().fill(Color(hex: 0xDCDFE1)).frame(width: 12, height: 12) }
+                    ForEach(0..<3, id: \.self) { _ in Circle().fill(Theme.secondary.opacity(0.45)).frame(width: 12, height: 12) }
                     Spacer()
                 }
-                Text(SetupCopy.windowTitle).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.muted)
+                Text(SetupCopy.windowTitle).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.secondary)
             }
             .padding(.horizontal, 16)
             .frame(height: 38)
-            .background(Theme.paper)
-            Rectangle().fill(Theme.line).frame(height: 1)
             content
         }
         .frame(width: SetupView.size.width)
-        .clipShape(RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Theme.line, lineWidth: 1))
-        .background(RoundedRectangle(cornerRadius: 12).fill(Color.white).shadow(color: Theme.shadow, radius: 18, y: 8))
-        .padding(40)
-        .background(Theme.canvas)
+        .glass(cornerRadius: 12)
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .padding(48)
+        .background(SnapshotCanvas())
     }
 }
