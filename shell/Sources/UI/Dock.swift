@@ -60,7 +60,7 @@ struct DockRow: View {
             button(.mic) {
                 Image(systemName: micOpen ? "mic.fill" : "mic")
                     .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(micOpen ? Theme.accent : Theme.text)
+                    .foregroundStyle(micOpen ? Theme.accentInk : Theme.text)
             }
             button(.settings) {
                 Image(systemName: "gearshape").font(.system(size: 13, weight: .medium)).foregroundStyle(Theme.text)

@@ -272,7 +272,7 @@ struct AgentCardView: View {
                             if let msg = PanelActions.answer(card, option: i) { send(msg) }
                         } label: {
                             HStack(spacing: 6) {
-                                Text("\(i + 1)").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.accent)
+                                Text("\(i + 1)").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.accentInk)
                                 Text(option).font(.system(size: 12)).foregroundStyle(Theme.text)
                             }
                             .fixedSize()
@@ -316,7 +316,7 @@ struct StepRow: View {
     @ViewBuilder private var glyph: some View {
         switch StepGlyph(step.status) {
         case .check:
-            Image(systemName: "checkmark").font(.system(size: 9.5, weight: .bold)).foregroundStyle(Theme.accent)
+            Image(systemName: "checkmark").font(.system(size: 9.5, weight: .bold)).foregroundStyle(Theme.accentInk)
         case .spinner:
             Spinner().frame(width: 10, height: 10)
         case .countdown:
