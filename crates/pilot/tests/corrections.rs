@@ -17,6 +17,7 @@ use tokio::sync::mpsc::Sender;
 use wingsuit_hands::fake::{DriverCall, FakeDriver};
 use wingsuit_llm::{LlmClient, LlmError, LlmEvent, LlmRequest, LlmResponse, Part, StopReason};
 use wingsuit_pilot::config::{ListenMode, PilotConfig};
+use wingsuit_pilot::copy;
 use wingsuit_pilot::events::PilotEvent;
 use wingsuit_proto::clock::now_ns;
 use wingsuit_proto::messages::{ActivityKind, AgentState};
@@ -142,6 +143,36 @@ fn resize() -> Turn {
 fn finished() -> Turn {
     let text = turn("Done", vec![], true).to_string();
     Box::new(move |_| text.clone())
+}
+
+/// Done, with an answer: whatever the window.
+fn answered() -> Turn {
+    let mut done = turn("Checked", vec![], true);
+    done["answer"] = json!("Done.");
+    let done = done.to_string();
+    Box::new(move |_| done.clone())
+}
+
+/// Two loops, one per app, each still thinking for 5 s, then done.
+fn two_loops() -> Arc<ScriptLlm> {
+    ScriptLlm::slow(vec![
+        (Duration::from_secs(5), answered()),
+        (Duration::from_secs(5), answered()),
+        (Duration::ZERO, answered()),
+        (Duration::ZERO, answered()),
+    ])
+}
+
+/// A picker unsure of "click the thingy in Notes, then click the gizmo in Mail": each part runs
+/// as a loop.
+fn unsure() -> wingsuit_decide::FakeDecider {
+    unsure_picker(
+        &[
+            rule("thingy", "Bigger", "click"),
+            rule("gizmo", "Reply", "click"),
+        ],
+        0.01,
+    )
 }
 
 // ---------------------------------------------------------------- an editor
@@ -478,26 +509,8 @@ async fn a_reply_to_the_loops_question_keeps_the_correction() {
 /// they correct is unclear, so they run as a request of their own.
 #[tokio::test(start_paused = true)]
 async fn words_said_over_two_loops_at_once_join_neither() {
-    let answered = || -> Turn {
-        let mut done = turn("Checked", vec![], true);
-        done["answer"] = json!("Done.");
-        let done = done.to_string();
-        Box::new(move |_| done.clone())
-    };
-    let llm = ScriptLlm::slow(vec![
-        (Duration::from_secs(5), answered()),
-        (Duration::from_secs(5), answered()),
-        (Duration::ZERO, answered()),
-        (Duration::ZERO, answered()),
-    ]);
-    let unsure = unsure_picker(
-        &[
-            rule("thingy", "Bigger", "click"),
-            rule("gizmo", "Reply", "click"),
-        ],
-        0.01,
-    );
-    let p = pilot(llm.clone(), PilotConfig::default(), unsure);
+    let llm = two_loops();
+    let p = pilot(llm.clone(), PilotConfig::default(), unsure());
     type_in(
         &p,
         "click the thingy in Notes, then click the gizmo in Mail",
@@ -590,26 +603,8 @@ async fn text_typed_over_a_running_loop_joins_its_goal() {
 /// corrects is unclear, so it waits its turn as a task of its own.
 #[tokio::test(start_paused = true)]
 async fn text_typed_over_two_loops_at_once_joins_neither() {
-    let answered = || -> Turn {
-        let mut done = turn("Checked", vec![], true);
-        done["answer"] = json!("Done.");
-        let done = done.to_string();
-        Box::new(move |_| done.clone())
-    };
-    let llm = ScriptLlm::slow(vec![
-        (Duration::from_secs(5), answered()),
-        (Duration::from_secs(5), answered()),
-        (Duration::ZERO, answered()),
-        (Duration::ZERO, answered()),
-    ]);
-    let unsure = unsure_picker(
-        &[
-            rule("thingy", "Bigger", "click"),
-            rule("gizmo", "Reply", "click"),
-        ],
-        0.01,
-    );
-    let p = pilot(llm.clone(), PilotConfig::default(), unsure);
+    let llm = two_loops();
+    let p = pilot(llm.clone(), PilotConfig::default(), unsure());
     type_in(
         &p,
         "click the thingy in Notes, then click the gizmo in Mail",
@@ -742,6 +737,60 @@ async fn text_typed_over_a_loop_that_never_reads_it_runs_as_typed() {
             .any(|(said, _)| said == "actually make it smaller"),
         "the text never ran: {outcomes:#?}"
     );
+}
+
+// ---------------------------------------------------------------- the panel's hint
+
+/// The panel says text typed now changes the running task.
+fn changes_task(p: &P) -> bool {
+    status(p).progress_panel().changes_task
+}
+
+/// Breaks if the panel's field misses the one loop of the user's own that typed text would
+/// change, while it runs or waits for the user's hand, or still says so once it is done.
+#[tokio::test(start_paused = true)]
+async fn the_panel_says_typed_text_changes_the_users_running_task() {
+    let llm = script();
+    let p = pilot(llm.clone(), PilotConfig::default(), picker(&[]));
+    assert!(!changes_task(&p), "nothing runs yet");
+    type_in(&p, "bump the font up a bit").await;
+    until(|| llm.seen().len() == 1).await;
+    assert!(changes_task(&p), "the loop runs");
+    hold_the_editor(&p).await;
+    assert!(changes_task(&p), "the held loop reads it once resumed");
+    say(&p, 3, "keep going").await;
+    idle(&p).await;
+    assert!(!changes_task(&p), "the loop is done");
+}
+
+/// Breaks if the panel's field says typed text changes a task when it would run as a task of
+/// its own: over two loops at once, over a stopped loop still winding down, or over an agent's
+/// task.
+#[tokio::test(start_paused = true)]
+async fn the_panel_never_says_typed_text_changes_a_task_it_would_not() {
+    let llm = two_loops();
+    let p = pilot(llm.clone(), PilotConfig::default(), unsure());
+    type_in(
+        &p,
+        "click the thingy in Notes, then click the gizmo in Mail",
+    )
+    .await;
+    until(|| llm.seen().len() == 2).await;
+    assert!(!changes_task(&p), "two loops run");
+
+    let p = pilot(script(), PilotConfig::default(), picker(&[]));
+    clicking(&p).await;
+    assert!(changes_task(&p), "the loop runs");
+    say(&p, 2, "stop").await;
+    until(|| p.ui.rec.bars().iter().any(|b| b.text == copy::STOPPED)).await;
+    assert!(status(&p).busy, "the stopped loop is still winding down");
+    assert!(!changes_task(&p), "the loop was stopped");
+
+    let llm = script();
+    let p = pilot(llm.clone(), PilotConfig::default(), picker(&[]));
+    type_task(&p, "t1", "bump the font up a bit", None).await;
+    until(|| llm.seen().len() == 1).await;
+    assert!(!changes_task(&p), "an agent's task runs");
 }
 
 /// Breaks if a loop prompt stops saying how a correction reads in the goal, so a model could

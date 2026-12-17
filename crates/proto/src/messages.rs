@@ -409,6 +409,10 @@ pub struct PanelState {
     pub you_said: String,
     pub agents: Vec<AgentCard>,
     pub footer: String,
+    /// Text typed now changes the user's running task instead of queuing as another. Off the
+    /// wire when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub changes_task: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

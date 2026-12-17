@@ -469,6 +469,14 @@ func settingsTests() {
         expectEqual(PanelText.prompt(active: true, readout: reply), "Type your reply…")
     }
 
+    test("the Ask field says typed text changes the running task when it will") {
+        expectEqual(PanelText.prompt(active: true, readout: nil, changesTask: true), "Change this task…")
+        expectEqual(PanelText.prompt(active: true, readout: nil, changesTask: false), "Add another task…")
+        // A reply to a question still answers it first.
+        let reply = PanelReadout(BarState(kind: .waiting, text: "Which file?"))
+        expectEqual(PanelText.prompt(active: true, readout: reply, changesTask: true), "Type your reply…")
+    }
+
     test("duplicate panel summaries fold while warnings and requested details remain readable") {
         let panel = samplePanel()
         let summary = BarState(kind: .agents, text: "Two tasks", button: .stop)

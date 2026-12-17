@@ -12,9 +12,11 @@ enum PanelText {
     static let jump = "Jump to window"
     static let stop = "Stop"
     static let resume = "Resume"
-    static func prompt(active: Bool, readout: PanelReadout?) -> String {
+    /// `changesTask`: text typed now joins the user's running task instead of queuing as another.
+    static func prompt(active: Bool, readout: PanelReadout?, changesTask: Bool = false) -> String {
         if readout?.asksForReply == true { return "Type your reply…" }
         if readout?.problem == true { return "Try another approach…" }
+        if changesTask { return "Change this task…" }
         return active ? "Add another task…" : "Ask Wingsuit…"
     }
 
@@ -330,7 +332,8 @@ struct PanelView: View {
                     activity
                 }
             }
-            InputRow(send: send, sendTyped: sendTyped, prompt: PanelText.prompt(active: running, readout: readout))
+            InputRow(send: send, sendTyped: sendTyped,
+                     prompt: PanelText.prompt(active: running, readout: readout, changesTask: panel?.changesTask == true))
             hints.padding(.horizontal, 4).padding(.top, 8)
             if let footer = panel?.footer, !footer.isEmpty {
                 Text(footer).font(.system(size: 11)).foregroundStyle(Theme.secondary).lineLimit(2)

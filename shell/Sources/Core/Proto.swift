@@ -259,10 +259,32 @@ struct PanelState: Codable, Equatable {
     var youSaid: String
     var agents: [AgentCard]
     var footer: String
+    /// Text typed now changes the user's running task instead of queuing as another. Off the wire when false.
+    var changesTask = false
 
     enum CodingKeys: String, CodingKey {
         case youSaid = "you_said"
         case agents, footer
+        case changesTask = "changes_task"
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(youSaid, forKey: .youSaid)
+        try c.encode(agents, forKey: .agents)
+        try c.encode(footer, forKey: .footer)
+        if changesTask { try c.encode(changesTask, forKey: .changesTask) }
+    }
+}
+
+// In an extension, so the memberwise initializer stays.
+extension PanelState {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        youSaid = try c.decode(String.self, forKey: .youSaid)
+        agents = try c.decode([AgentCard].self, forKey: .agents)
+        footer = try c.decode(String.self, forKey: .footer)
+        changesTask = try c.decodeIfPresent(Bool.self, forKey: .changesTask) ?? false
     }
 }
 

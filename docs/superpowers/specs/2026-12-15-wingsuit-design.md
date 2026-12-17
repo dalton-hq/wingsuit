@@ -102,7 +102,7 @@ The Swift app is needed because the bar, overlay and panel must be native non-ac
 
 **Message families**
 - Shell → core: audio frames; `transcript.partial` and `transcript.final` (text, word timings if available); `user.typed` (quiet mode); `hotkey` (ptt down/up, toggle, esc-esc); `user.activity` (pid, window id, kind) from the event tap; `ui.answer` (agent, choice); `ui.stop` (one agent or all); `ui.resume`; `settings.changed`; `ocr.result`.
-- Core → shell: `bar.state`; `overlay.draw` and `overlay.clear` (ghost cursor, circle, arrow and note, highlight, numbered steps, badges, confirm, stuck; each with screen rects, label and time to live); `panel.update` (the "You said" text, per-agent steps and questions); `speak` (short confirm); `ocr.request`.
+- Core → shell: `bar.state`; `overlay.draw` and `overlay.clear` (ghost cursor, circle, arrow and note, highlight, numbered steps, badges, confirm, stuck; each with screen rects, label and time to live); `panel.update` (the "You said" text, per-agent steps and questions, and whether typed text now changes the running task); `speak` (short confirm); `ocr.request`.
 
 UI state on the Swift side is a pure reducer, `(state, message) → state`, so all bar states are testable without drawing.
 
@@ -260,6 +260,7 @@ Build to the PDF. Sample colors and sizes from it. Wingsuit has its own look and
   - Click the bar to open it.
   - It shows "You said", and a card per agent: name, app chip, Jump to window, Stop, title, a check list of steps, and inline answer buttons for questions.
   - Stop all sits at the top. The bottom has a box ("Type, or hold ⌥ Space to talk") and a mic button.
+  - The box's hint says what typed text will do: "Change this task…" while it would join the user's running task, "Add another task…" while it would queue.
   - The footer names the live model stack.
   - It's a non-activating panel that can still take typing.
 - **Settings window:**

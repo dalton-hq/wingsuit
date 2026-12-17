@@ -52,7 +52,7 @@ fn every_fixture_roundtrips() {
 #[test]
 fn fixture_counts() {
     assert_eq!(files("shell").len(), 20);
-    assert_eq!(files("core").len(), 23);
+    assert_eq!(files("core").len(), 24);
     assert_eq!(files("agent").len(), 6);
     assert_eq!(files("to_agent").len(), 6);
 }

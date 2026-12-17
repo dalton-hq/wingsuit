@@ -570,7 +570,15 @@ impl Shared {
     fn board(&self, f: impl FnOnce(&mut Board)) {
         let mut board = lock(&self.board);
         f(&mut board);
+        // Under the board's lock, so the last status sent says how things are. Nothing that
+        // holds `steering` publishes the board.
+        board.status.changes_task = steerable(&mut lock(&self.steering)).is_some();
         self.status.send_replace(board.status.clone());
+    }
+
+    /// A loop that typed text could change opened, closed or was stopped: the panel says so.
+    fn steering_changed(&self) {
+        self.board(|_| {});
     }
 
     fn group(&self) -> Option<Arc<Group>> {
@@ -2163,6 +2171,8 @@ impl Controller {
             utt.state = TurnState::Stopped;
         }
         self.shared.agents.stop_all();
+        // A loop still winding down takes no more changes.
+        self.shared.steering_changed();
         self.barged = false;
         lock(&self.shared.borrowing).clear();
         *lock(&self.shared.undo_ask) = None;
@@ -2277,22 +2287,17 @@ impl Controller {
         }
         let Some(u) = utterance else { return false };
         let mut steering = lock(&self.shared.steering);
-        let mut open = steering
-            .iter_mut()
-            .filter(|(_, s)| !s.cancel.is_cancelled());
-        match (open.next(), open.next()) {
-            (Some((&seat, slot)), None) => {
-                slot.said.push(Said {
-                    utterance: u,
-                    text: text.to_string(),
-                    source,
-                });
-                // A loop working on, unpaused, drops the plan it is making without them.
-                self.shared.agents.nudge(seat);
-                true
-            }
-            _ => false,
-        }
+        let Some((seat, slot)) = steerable(&mut steering) else {
+            return false;
+        };
+        slot.said.push(Said {
+            utterance: u,
+            text: text.to_string(),
+            source,
+        });
+        // A loop working on, unpaused, drops the plan it is making without them.
+        self.shared.agents.nudge(seat);
+        true
     }
 
     /// Ends a barge-in pause and, with `all`, the user's holds too.
@@ -6259,6 +6264,19 @@ struct Said {
     source: Source,
 }
 
+/// The one task loop of the user's own request that runs, unstopped, by seat: what they say or
+/// type over it joins its goal. `None` with no such loop, or with two at once: which one the
+/// words are for is unclear.
+fn steerable(steering: &mut HashMap<u64, Steer>) -> Option<(u64, &mut Steer)> {
+    let mut open = steering
+        .iter_mut()
+        .filter(|(_, s)| !s.cancel.is_cancelled());
+    match (open.next(), open.next()) {
+        (Some((&seat, slot)), None) => Some((seat, slot)),
+        _ => None,
+    }
+}
+
 /// The words of `said`, oldest first.
 fn texts(said: &[Said]) -> Vec<String> {
     said.iter().map(|s| s.text.clone()).collect()
@@ -6276,6 +6294,7 @@ impl<'a> Steering<'a> {
     fn open(shared: &'a Shared, seat: u64, cancel: CancellationToken) -> Self {
         let said = Vec::new();
         lock(&shared.steering).insert(seat, Steer { cancel, said });
+        shared.steering_changed();
         Self { shared, seat }
     }
 }
@@ -6285,6 +6304,7 @@ impl Drop for Steering<'_> {
         let Some(slot) = lock(&self.shared.steering).remove(&self.seat) else {
             return;
         };
+        self.shared.steering_changed();
         if slot.cancel.is_cancelled() {
             return;
         }

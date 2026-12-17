@@ -1296,6 +1296,7 @@ async fn panel_shows_you_said_and_steps() {
                 question: None,
             }],
             footer: "footer".into(),
+            changes_task: false,
         }
     );
 }

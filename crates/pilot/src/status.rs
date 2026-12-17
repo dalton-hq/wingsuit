@@ -27,6 +27,9 @@ pub struct PilotStatus {
     pub task: Option<String>,
     /// The latest tagged tasks, oldest first: at most [`TASK_HISTORY`] once they are done.
     pub tasks: Vec<TaskRecord>,
+    /// One task loop of the user's own runs, unstopped: text they type now changes it instead
+    /// of queuing as another task.
+    pub changes_task: bool,
 }
 
 /// Finished tasks kept in [`PilotStatus::tasks`] for their waiters.
@@ -173,6 +176,7 @@ impl PilotStatus {
                 1 => "1 request queued".to_owned(),
                 n => format!("{n} requests queued"),
             },
+            changes_task: self.changes_task,
         }
     }
 
@@ -195,6 +199,7 @@ impl PilotStatus {
                 })
                 .collect(),
             footer: footer.to_string(),
+            changes_task: self.changes_task,
         }
     }
 }

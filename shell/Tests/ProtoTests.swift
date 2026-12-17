@@ -125,6 +125,19 @@ func protoTests() {
         expect(mark?["options"] == nil, "no options key: \(String(describing: mark))")
     }
 
+    test("a panel says when typed text changes the running task, and leaves it off the wire when not") {
+        let changing = try ProtoCoding.decode(
+            CoreMsg.self, from: Data(contentsOf: fixturesDir.appendingPathComponent("core/panel.update-changes_task.json")))
+        guard case let .panel(on) = changing else { return expect(false, "not a panel: \(changing)") }
+        expectEqual(on.changesTask, true)
+        let plain = try ProtoCoding.decode(
+            CoreMsg.self, from: Data(contentsOf: fixturesDir.appendingPathComponent("core/panel.update.json")))
+        guard case let .panel(off) = plain else { return expect(false, "not a panel: \(plain)") }
+        expectEqual(off.changesTask, false)
+        let encoded = jsonDict(try ProtoCoding.encode(plain))
+        expect(encoded?["changes_task"] == nil, "changes_task on the wire: \(String(describing: encoded))")
+    }
+
     test("fixture fields land in the right swift fields") {
         let hotkey = try ProtoCoding.decode(
             ShellMsg.self, from: Data(contentsOf: fixturesDir.appendingPathComponent("shell/hotkey.json")))

@@ -1,0 +1,25 @@
+{
+  "type": "panel.update",
+  "you_said": "bump the font up a bit",
+  "agents": [
+    {
+      "agent": "A",
+      "app": "Notes",
+      "win": {
+        "pid": 3,
+        "window_id": 30
+      },
+      "title": "Font size",
+      "state": "working",
+      "steps": [
+        {
+          "text": "Planning the next step",
+          "status": "active"
+        }
+      ],
+      "question": null
+    }
+  ],
+  "footer": "",
+  "changes_task": true
+}
