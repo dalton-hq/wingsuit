@@ -108,6 +108,15 @@ correctly without human intervention.**
   the screen's words (this Mac) go with the first three setback turns. The usual view there
   is already 100 elements, so L5's local recovery view is 150 elements and 120 lines.
 
+- **L7. A done is checked against a command that did nothing.** When the batch before a "done"
+  held a menu command that changed nothing visible, the loop sends the claim back once. The next
+  turn is a setback (so it escalates, L6) and must compare the window with every part of the
+  goal. A second "done" stands. A click that changed nothing was a setback already, with its own
+  "check the result". *(call: menu commands only. Clicking into a field before typing, or an
+  explicit double-click, changes nothing visible as a matter of course.)* Found by the live eval:
+  the local model ran Card › Move to › Done before selecting the card, then said the card had
+  moved while the board still showed it in Doing.
+
 ### Tools: deterministic paths inside the loop
 
 - **T1.** `go` opens a web address in the user's browser in the background, through the web

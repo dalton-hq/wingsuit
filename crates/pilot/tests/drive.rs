@@ -1459,6 +1459,48 @@ async fn a_menu_the_app_cannot_take_in_the_background_is_a_failed_action_not_a_b
     );
 }
 
+/// A menu command that changed nothing is evidence against "done": the agent is asked once
+/// to check the window against every part of the goal. A second "done" stands, and a command
+/// that did change something needs no check.
+#[tokio::test(start_paused = true)]
+async fn a_done_right_after_a_menu_command_that_changed_nothing_is_checked_once() {
+    for (path, quiet) in [
+        (vec!["Format", "Make Plain Text"], true),
+        (vec!["File", "New Note"], false),
+    ] {
+        let llm = ScriptLlm::new(vec![
+            says(turn(
+                "Changing the note",
+                vec![act(json!({"do": "menu", "path": path}))],
+                false,
+            )),
+            says(turn("Changed", vec![], true)),
+            says(turn("Checked: the note shows it", vec![], true)),
+        ]);
+        let h = harness(PilotConfig::default(), llm.clone(), vec![menu(&path, None)]);
+        let out = drive(
+            &h.s.ctx,
+            &notes_win(),
+            &goal("tidy up this note"),
+            h.host.as_ref(),
+        )
+        .await;
+        assert!(
+            matches!(out.end, DriveEnd::Done { .. }),
+            "{path:?}: {:?}",
+            out.end
+        );
+        assert_eq!(llm.requests().len(), if quiet { 3 } else { 2 }, "{path:?}");
+        if quiet {
+            let checked = llm.seen(2);
+            assert!(
+                checked.contains("changed nothing visible") && checked.contains("Make Plain Text"),
+                "{checked}"
+            );
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_invented_number_or_menu_fails_without_acting() {
     let llm = ScriptLlm::new(vec![

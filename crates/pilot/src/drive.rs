@@ -2911,6 +2911,11 @@ async fn run(
     // Whether this goal already held a question back from the person once.
     let mut held_question = false;
     let mut escalations = 0;
+    // The latest batch's first menu command that changed nothing visible, and whether a
+    // "done" after one was already sent back for a check. (A click that changed nothing is a
+    // setback already, with its own "check the result".)
+    let mut quiet_press: Option<String> = None;
+    let mut doubted = false;
     // The whole goal's time, turns and actions together. Checked between actions, never in
     // the middle of one: an action is never cut off on its way to the app.
     let total = if ctx
@@ -3259,6 +3264,18 @@ async fn run(
                 history.push(message.into());
                 continue;
             }
+            // A menu command that changed nothing is evidence against "done". The agent checks
+            // the window once more, on an escalated turn; a second "done" stands.
+            if !doubted && let Some(press) = quiet_press.take() {
+                doubted = true;
+                retry_plan = true;
+                harder = true;
+                scratch.widen = true;
+                history.push(format!(
+                    "{press} changed nothing visible, so the goal may not be reached. Check the window against every part of the goal; finish only if it shows the goal reached"
+                ));
+                continue;
+            }
             if actions.last.is_none() && plan.answer.is_none() {
                 return DriveEnd::Stopped(copy::DRIVE_INCOMPLETE.into());
             }
@@ -3377,6 +3394,7 @@ async fn run(
         }
         scratch.field = None;
         scratch.batch += 1;
+        quiet_press = None;
         for act in &plan.actions {
             // The page cannot do the goal: the run ends with why, before the rest of the batch.
             if act.verb == Verb::Leave {
@@ -3474,6 +3492,16 @@ async fn run(
                 };
             if let Some(t) = scratch.cant_tell.take() {
                 *cant_tell = Some(t);
+            }
+            if quiet_press.is_none()
+                && did.ok
+                && act.verb == Verb::Menu
+                && matches!(
+                    scratch.delivered,
+                    Some(StepOutcome::Done { changed: false, .. })
+                )
+            {
+                quiet_press = Some(hist.clone());
             }
             actions.observe(act, did.ok, scratch.delivered.take());
             scratch.widen |= !did.ok;
