@@ -498,6 +498,94 @@ class ColdOpen(Sandbox):
         self.assertGreaterEqual(helper["FILE_OPEN_WAIT_S"], 30)
 
 
+class CalculatorDesk(Sandbox):
+    """The Calculator commands of the unfamiliar group, on the fake desktop: a mode is one
+    marked item of View's radio group, and the keypad and display are the task's own window's."""
+
+    MODES = ("Calculator", "View", "Basic", "Scientific", "Programmer")
+
+    def qa(self, *args, code=0):
+        r = subprocess.run(
+            [sys.executable, "-B", str(DESK), *args], capture_output=True, text=True,
+            env=base_env(self.home, QA_TASK="a00", QA_FAKE="1"), timeout=20,
+        )
+        self.assertEqual(r.returncode, code, (args, r.stdout, r.stderr))
+        return r.stdout.strip()
+
+    def desk(self):
+        path = self.home / ".qa-fake" / "desk.json"
+        return json.loads(path.read_text()) if path.exists() else {}
+
+    def own_calculator(self):
+        self.qa("need-no-window", "Calculator")
+        self.qa("open", "Calculator", "--title", "Calculator")
+
+    def test_one_mode_is_marked_and_restore_brings_back_the_saved_one(self):
+        self.own_calculator()
+        self.qa("marked", "Calculator", "View", "Basic")
+        self.qa("marked", "Calculator", "View", "Scientific", code=1)
+        self.qa("press", "Calculator", "View", "Programmer")
+        self.qa("marked", "Calculator", "View", "Basic", code=1)
+        self.qa("radio-save", *self.MODES)
+        self.qa("press", "Calculator", "View", "Scientific")
+        self.qa("marked", "Calculator", "View", "Scientific")
+        self.qa("radio-restore", *self.MODES)
+        self.qa("marked", "Calculator", "View", "Programmer")
+        presses = len(self.desk()["pressed"])
+        self.qa("radio-restore", *self.MODES)
+        self.assertEqual(len(self.desk()["pressed"]), presses, "an unchanged mode is left alone")
+
+    def test_restore_brings_back_a_calculator_that_was_quit_and_closes_only_that(self):
+        self.own_calculator()
+        self.qa("radio-save", *self.MODES)
+        self.qa("press", "Calculator", "View", "Scientific")
+        self.qa("fake", "quit", "Calculator")
+        self.qa("radio-restore", *self.MODES)
+        self.qa("marked", "Calculator", "View", "Basic")
+        self.qa("close", "Calculator", "--any")
+        self.assertEqual(self.desk()["windows"], [])
+
+    def test_radio_commands_take_only_pressable_items(self):
+        self.qa("radio-save", "Calculator", "View", "Basic", "RPN Mode", code=2)
+        self.qa("radio-save", "Finder", "View", "as Icons", "as List", code=2)
+        self.qa("radio-restore", "Calculator", "View", "Basic", "Math Notes…", code=2)
+        self.qa("marked", "Calculator", "View", code=2)
+        self.assertEqual(self.desk().get("pressed", []), [])
+
+    def test_restore_without_a_save_presses_nothing(self):
+        self.own_calculator()
+        self.qa("radio-restore", *self.MODES, code=1)
+        self.assertEqual(self.desk().get("pressed", []), [])
+
+    def test_the_keypad_and_display_are_the_tasks_own_calculator(self):
+        self.qa("keypad", "Calculator", "7", code=1)  # no record of Calculator's windows
+        self.qa("fake", "window", "Calculator", "Calculator")  # yours
+        self.qa("note", "Calculator")
+        self.qa("open", "Calculator", "--title", "Calculator")
+        self.qa("keypad", "Calculator", "7", code=1)
+        # A fail, not a skip: quitting Calculator must not excuse a check.
+        self.qa("display", "Calculator", code=1)
+        self.assertNotIn("entry", self.desk()["windows"][0])
+
+    def test_digits_type_a_number_and_clear_zeroes_it(self):
+        self.own_calculator()
+        self.assertEqual(self.qa("display", "Calculator"), "0")
+        self.qa("keypad", "Calculator", "Clear", code=1)  # it reads All Clear at zero
+        self.qa("keypad", "Calculator", "7", "4", "2", "9")
+        self.assertEqual(self.qa("display", "Calculator"), "7429")
+        self.qa("keypad", "Calculator", "All Clear", code=1)  # it reads Clear over a number
+        self.qa("keypad", "Calculator", "Clear")
+        self.assertEqual(self.qa("display", "Calculator"), "0")
+
+    def test_the_keypad_takes_digits_and_clear_only(self):
+        self.own_calculator()
+        for label in ("Equals", "Add", "Delete", "Change Sign", "Show Sidebar", "Mode"):
+            self.qa("keypad", "Calculator", "7", label, code=2)
+        self.qa("keypad", "TextEdit", "7", code=2)
+        self.qa("display", "TextEdit", code=2)
+        self.assertEqual(self.qa("display", "Calculator"), "0")
+
+
 class Filters(Sandbox):
     def ids(self, *args):
         r = self.run_suite("--list", *args, fake=False)
@@ -866,10 +954,10 @@ class RealDeskOverFixtures(Sandbox):
         fake = self.tmp / "cua-driver"
         fake.write_text(FAKE_CUA.replace("/usr/bin/env python3", sys.executable))
         fake.chmod(0o755)
-        env = base_env(
-            self.home, QA_TASK="t", CUA_DRIVER=str(fake), FX=str(FIXTURES),
-            CUA_LOG=str(self.tmp / "cua.log"), QA_SKIP_TRUST="1", **extra,
-        )
+        env = base_env(self.home, **{
+            "QA_TASK": "t", "CUA_DRIVER": str(fake), "FX": str(FIXTURES),
+            "CUA_LOG": str(self.tmp / "cua.log"), "QA_SKIP_TRUST": "1", **extra,
+        })
         return subprocess.run(
             [sys.executable, "-c", REPLAY_DESK, str(DESK), *args], env=env, capture_output=True, text=True,
             timeout=60,
@@ -952,6 +1040,44 @@ class RealDeskOverFixtures(Sandbox):
     def test_open_refuses_files_outside_the_tests_folder(self):
         r = self.qa("open", "TextEdit", "/etc/hosts")
         self.assertEqual(r.returncode, 2, r.stderr)
+
+    def calculator(self, *labels):
+        """A replay of one new Calculator window whose buttons carry `labels`."""
+        fx = Path(tempfile.mkdtemp(prefix="fx.", dir=self.tmp))
+        window = {
+            "app_name": "Calculator", "bounds": {"x": 40, "y": 60, "width": 230, "height": 400},
+            "is_on_screen": True, "layer": 0, "on_current_space": True, "pid": 4242,
+            "title": "Calculator", "window_id": 777, "z_index": 0,
+        }
+        buttons = [
+            {"element_token": f"s1:{n}", "role": "AXButton", "subrole": None, "label": label,
+             "title": None, "value": None}
+            for n, label in enumerate(labels)
+        ]
+        for name, content in (("list_windows_pid.json", {"windows": [window]}),
+                              ("get_window_state_elements.json", {"elements": buttons})):
+            (fx / name).write_text(json.dumps(
+                {"response": {"result": {"content": [], "structuredContent": content}}}))
+        state = self.home / "WingsuitTests" / ".state" / "qa"
+        state.mkdir(parents=True, exist_ok=True)
+        (state / "t.before.Calculator").write_text("[]")
+        return str(fx)
+
+    def test_the_keypad_clicks_each_labelled_button_in_the_background(self):
+        fx = self.calculator("Delete", "All Clear", "7", "8", "Equals")
+        r = self.qa("keypad", "Calculator", "7", "8", "7", FX=fx)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        clicks = [c["arguments"] for c in self.calls() if c["name"] == "click"]
+        self.assertEqual([c["element_token"] for c in clicks], ["s1:2", "s1:3", "s1:2"])
+        self.assertEqual({c["delivery_mode"] for c in clicks}, {"background"})
+
+    def test_the_keypad_presses_nothing_unless_each_label_is_one_button(self):
+        for labels in (("7", "7"), ("8", "Clear")):
+            with self.subTest(labels=labels):
+                fx = self.calculator(*labels)
+                r = self.qa("keypad", "Calculator", "7", FX=fx)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertNotIn("click", [c["name"] for c in self.calls()])
 
 
 class Stub(unittest.TestCase):

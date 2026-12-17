@@ -31,7 +31,15 @@ PRESSABLE = {
     ("Spotify", "Playback", "Volume Down"),
     ("Spotify", "Playback", "Shuffle"),
     ("Safari", "File", "New Window"),
+    ("Calculator", "View", "Basic"),
+    ("Calculator", "View", "Scientific"),
+    ("Calculator", "View", "Programmer"),
 }
+# Menus where exactly one item is marked: pressing one unmarks the rest.
+RADIOS = {("Calculator", "View"): ("Basic", "Scientific", "Programmer")}
+# The buttons a task may press in a window of its own. Typing a number and clearing it
+# changes nothing outside that window.
+KEYPAD = {"Calculator": {*"0123456789", "Clear", "All Clear"}}
 # Apps that bring unsaved drafts back when they launch.
 DOCUMENT_APPS = {"TextEdit", "Preview"}
 SCROLL_FILE = "wingsuit-scroll.txt"
@@ -280,6 +288,9 @@ class FakeDesk:
         return f"{app}/{menu}/{item}" not in self.s["absent"]
 
     def marked(self, app, menu, item):
+        group = RADIOS.get((app, menu), ())
+        if item in group:
+            return self.s.get("radios", {}).get(f"{app}/{menu}", group[0]) == item
         return bool(self.s["marks"].get(f"{app}/{menu}/{item}"))
 
     def press(self, app, menu, item):
@@ -288,8 +299,31 @@ class FakeDesk:
             self.add("Safari", "Start Page")
         elif item == "Shuffle":
             self.s["marks"][key] = not self.s["marks"].get(key)
+        elif item in RADIOS.get((app, menu), ()):
+            self.s.setdefault("radios", {})[f"{app}/{menu}"] = item
         log = self.s.setdefault("pressed", [])
         log.append(key)
+        self.save()
+
+    def window(self, win):
+        return next((w for w in self.s["windows"] if w["id"] == win["id"]), None)
+
+    def press_button(self, win, label):
+        # Like Calculator: one button reads Clear over a number and All Clear at zero.
+        w = self.window(win)
+        entry = (w or {}).get("entry", "")
+        if w is None or label not in {*"0123456789", "Clear" if entry else "All Clear"}:
+            die(FAIL, f"no single {label!r} button in {win['title']!r}")
+        w["entry"] = "" if label in ("Clear", "All Clear") else entry + label
+        self.save()
+
+    def display(self, win):
+        w = self.window(win)
+        return None if w is None else str(int(w.get("entry") or 0))
+
+    def quit(self, app):
+        self.s["windows"] = [w for w in self.s["windows"] if w["app"] != app]
+        self.s["running"] = [a for a in self.s["running"] if a != app]
         self.save()
 
 
@@ -478,6 +512,43 @@ class AXScroll(AXMenus):
         return position
 
 
+class AXDisplay(AXScroll):
+    """Reads the number in one exact Calculator window. cua-driver's element list leaves it
+    out: it is the value of the only static text in the input view (macOS 26)."""
+
+    def window(self, win):
+        app = self.window_id and self.ax.AXUIElementCreateApplication(win["pid"])
+        if not app:
+            return None
+        self.ax.AXUIElementSetMessagingTimeout(app, 0.5)
+        for window in self.children(app, "AXWindows"):
+            number = ctypes.c_uint32()
+            if not self.window_id(window, ctypes.byref(number)) and number.value == win["id"]:
+                return window
+        return None
+
+    def value(self, win):
+        window = self.window(win)
+        views = []
+
+        def walk(element, depth):
+            if depth > 8 or len(views) > 1:
+                return
+            if (self.text(element, "AXRole") == "AXScrollArea"
+                    and self.text(element, "AXIdentifier") == "StandardInputView"):
+                views.append(element)
+                return
+            for child in self.children(element):
+                walk(child, depth + 1)
+
+        if window:
+            walk(window, 0)
+        if len(views) != 1:
+            return None
+        texts = [c for c in self.children(views[0]) if self.text(c, "AXRole") == "AXStaticText"]
+        return self.text(texts[0], "AXValue") if len(texts) == 1 else None
+
+
 class CuaClient:
     """`cua-driver mcp --direct`: it runs on this terminal's own permissions, with no daemon,
     no overlay and no prompt. Never the plain `mcp` mode, which asks for its own grants."""
@@ -627,6 +698,17 @@ class RealDesk:
             "element_token": element["element_token"], "delivery_mode": "background",
             "session": "qa",
         })
+
+    def press_button(self, win, label):
+        found = [e for e in self.elements(win) if e.get("role") == "AXButton"
+                 and normalize(str(e.get("label") or "")) == label]
+        if len(found) != 1:
+            die(FAIL, f"no single {label!r} button in {win['title']!r}")
+        self.press_element(found[0])
+
+    def display(self, win):
+        value = AXDisplay().value(win)
+        return None if value is None else normalize(value).strip()
 
     def close(self, win):
         button = next(
@@ -984,6 +1066,76 @@ def cmd_mark(d, verb, args):
         d.press(*pressable(args))
 
 
+def cmd_press(d, args):
+    """Presses an allowlisted item. A mode (one of RADIOS) must then show as marked."""
+    app, menu, item = args
+    d.press(app, menu, item)
+    if item in RADIOS.get((app, menu), ()):
+        wait_for(f"{menu} > {item} to be marked in {app}", lambda: d.marked(app, menu, item), 5)
+
+
+def radio_args(args):
+    if len(args) < 4:
+        die(USAGE, "radio-save|radio-restore APP MENU ITEM ITEM...")
+    for item in args[2:]:
+        pressable([args[0], args[1], item])
+    return args
+
+
+def cmd_radio(d, verb, args):
+    """radio-save remembers which item of a group is marked (say, Calculator's mode);
+    radio-restore presses it again if another one is marked now."""
+    app, menu, items = args[0], args[1], args[2:]
+    path = state_dir() / f"{task_id()}.radio.{app}.{menu}".replace(" ", "-")
+    if verb == "radio-save":
+        marked = [i for i in items if d.marked(app, menu, i)]
+        if len(marked) != 1:
+            die(SKIP, f"could not tell which of {', '.join(items)} is marked in {app}'s {menu} menu")
+        write_json(path, marked[0])
+        return
+    saved = read_json(path)
+    if saved not in items:
+        die(FAIL, f"no saved {menu} menu state for {app}")
+    if not d.running(app):
+        # It quit since. Bring it back in the background, so the mode is yours again; the
+        # window it opens is new, so `qa close APP --any` closes it.
+        d.launch(app, None)
+        wait_for(app, lambda: d.running(app))
+    wait_for(f"{app}'s {menu} menu", lambda: d.has_item(app, menu, saved), 10)
+    if not d.marked(app, menu, saved):
+        cmd_press(d, [app, menu, saved])
+
+
+def own_window(d, app):
+    """The one window of `app` this task opened, never one of yours."""
+    wins = new_windows(d, app)
+    if len(wins) != 1:
+        die(FAIL, f"no {app} window of this task's own")
+    return wins[0]
+
+
+def keypad_args(args):
+    if len(args) < 2 or not set(args[1:]) <= KEYPAD.get(args[0], set()):
+        die(USAGE, "keypad Calculator KEY...: digits, Clear or All Clear")
+    return args
+
+
+def cmd_keypad(d, args):
+    win = own_window(d, args[0])
+    for label in args[1:]:
+        d.press_button(win, label)
+    time.sleep(0 if os.environ.get("QA_FAKE") == "1" else 0.5)
+
+
+def cmd_display(d, args):
+    if len(args) != 1 or args[0] not in KEYPAD:
+        die(USAGE, "display Calculator")
+    value = d.display(own_window(d, args[0]))
+    if value is None:
+        die(SKIP, f"could not read {args[0]}'s display")
+    print(value)
+
+
 def cmd_sys(key):
     """Read-only facts about this Mac, to check an answer against."""
     if os.environ.get("QA_FAKE") == "1":
@@ -1139,6 +1291,8 @@ def cmd_fake(args):
         d.save()
     elif verb == "toggle":
         d.press(*rest)
+    elif verb == "quit":
+        d.quit(rest[0])
     elif verb == "scroll-down":
         for win in d.s["windows"]:
             if win.get("document") == str(tests_dir() / SCROLL_FILE):
@@ -1168,8 +1322,18 @@ def main(argv):
             for o in outcomes()
         ) else FAIL)
     elif verb == "press":
-        pressable(args)
-        desk().press(*args)
+        cmd_press(desk(), pressable(args))
+    elif verb == "marked":
+        if len(args) != 3:
+            die(USAGE, "marked APP MENU ITEM")
+        d = desk()
+        sys.exit(0 if d.marked(*args) else FAIL)
+    elif verb in ("radio-save", "radio-restore"):
+        cmd_radio(desk(), verb, radio_args(args))
+    elif verb == "keypad":
+        cmd_keypad(desk(), keypad_args(args))
+    elif verb == "display":
+        cmd_display(desk(), args)
     elif verb == "fake":
         cmd_fake(args)
     elif verb in ("scroll-prepare", "scroll-check", "scroll-cleanup"):
