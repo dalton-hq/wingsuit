@@ -513,6 +513,109 @@ async fn a_page_that_lands_under_the_title_it_already_had_is_the_one_opened() {
     }
 }
 
+/// The board of `a_spot_in_the_picture_is_clicked_where_it_shows`: the page's own area at
+/// 0,80 800×520 in an 800×600 window, a drawn cell with no label at 300,300, and a risky
+/// button at 40,200. The window's pixels are white.
+fn drawn_board() -> (WindowSnapshot, Vec<u8>) {
+    use wingsuit_proto::screen::Rect;
+    let mut page = game();
+    page.elements.truncate(2);
+    page.elements[0].frame = Rect {
+        x: 0.,
+        y: 80.,
+        w: 800.,
+        h: 520.,
+    };
+    let mut cell = el(
+        70,
+        "AXGroup",
+        "",
+        Rect {
+            x: 300.,
+            y: 300.,
+            w: 50.,
+            h: 50.,
+        },
+    );
+    cell.path = "AXWindow/AXWebArea/AXGroup/AXGroup".into();
+    let mut delete = el(71, "AXButton", "Delete account", r(40., 200.));
+    delete.path = "AXWindow/AXWebArea/AXGroup/AXButton".into();
+    page.elements.extend([cell, delete]);
+    let pixels = vec![255u8; 800 * 600 * 3];
+    let mut png = Vec::new();
+    let mut encoder = png::Encoder::new(&mut png, 800, 600);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder
+        .write_header()
+        .unwrap()
+        .write_image_data(&pixels)
+        .unwrap();
+    (page, png)
+}
+
+/// A board drawn without controls has nothing to number. The turn that sees the page's picture
+/// clicks a spot in it, in the picture's own pixels, and Wingsuit clicks that point on screen
+/// in the background. The turn is told the picture's size. A spot outside the picture, one over
+/// a risky control, or one given on a turn without a picture is never clicked.
+#[tokio::test(start_paused = true)]
+async fn a_spot_in_the_picture_is_clicked_where_it_shows() {
+    let look = r#"{"note":"Reading the board","actions":[{"do":"look"}],"answer":null,"ask":null,"done":false}"#;
+    let click = |at: &str| {
+        format!(
+            r#"{{"note":"Placing a circle","actions":[{{"do":"click","at":{at}}}],"answer":null,"ask":null,"done":false}}"#
+        )
+    };
+    // The picture is the page's area: picture (325, 245) is (325, 325) on screen.
+    for (looked, at, lands) in [
+        (true, "[325,245]", Some((325., 325.))),
+        (true, "[900,245]", None),
+        (true, "[45,125]", None),
+        (false, "[325,245]", None),
+    ] {
+        let (page, png) = drawn_board();
+        let win = page.info.win;
+        let spot = click(at);
+        let replies: Vec<&str> = if looked {
+            vec![look, &spot, SOLVED]
+        } else {
+            vec![&spot, SOLVED]
+        };
+        let (p, _, llm) = page_pilot_on(page, &replies);
+        p.fake.set_capture(win, png);
+        panel(&p, "nyt wordle is open in safari, finish the game").await;
+        let points: Vec<(f64, f64)> = p
+            .fake
+            .calls()
+            .into_iter()
+            .filter_map(|c| match c {
+                DriverCall::ClickPoint { x, y, .. } => Some((x, y)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            points,
+            lands.into_iter().collect::<Vec<_>>(),
+            "{at} {looked}"
+        );
+        if looked {
+            let seen = llm
+                .requests()
+                .iter()
+                .map(|(_, request)| shown(request))
+                .find(|text| text.contains("<look>"))
+                .expect("a turn after the look");
+            assert!(seen.contains("800×520"), "{seen}");
+        }
+        let after = shown(&llm.requests()[replies.len() - 1].1);
+        assert_eq!(
+            after.contains("failed"),
+            lands.is_none(),
+            "{at} {looked}: {after}"
+        );
+    }
+}
+
 /// A look at a page also reads the page's own rows: each cell where it is, with the color
 /// behind it, measured on this Mac. A game's key colors reach even a planner that cannot see
 /// the pixels.

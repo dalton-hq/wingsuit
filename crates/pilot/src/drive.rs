@@ -367,6 +367,10 @@ pub struct Act {
     /// For `go`: the web address to open.
     #[serde(default)]
     pub url: Option<String>,
+    /// For `click`: a spot in this turn's picture, in the picture's pixels, for what has no
+    /// number (a cell of a drawn board, a point on a canvas).
+    #[serde(default)]
+    pub at: Option<[f64; 2]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -498,9 +502,10 @@ pub fn drive_schema() -> Value {
                         "path": path,
                         "app": str_or_null,
                         "dir": {"anyOf": [{"type": "string", "enum": ["up", "down"]}, {"type": "null"}]},
-                        "url": str_or_null
+                        "url": str_or_null,
+                        "at": {"anyOf": [{"type": "array", "items": {"type": "number"}}, {"type": "null"}]}
                     },
-                    "required": ["do", "n", "text", "keys", "path", "app", "dir", "url"],
+                    "required": ["do", "n", "text", "keys", "path", "app", "dir", "url", "at"],
                     "additionalProperties": false
                 }
             },
@@ -1025,6 +1030,28 @@ async fn ocr_text(ctx: &AgentCtx, win: &WindowInfo, cut: Option<Cut>) -> Option<
     ocr_lines(ctx, &png, origin).await
 }
 
+/// A turn's picture: the screen area it shows and its size in pixels, so a spot in it is a
+/// point on screen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Picture {
+    area: Rect,
+    size: (u32, u32),
+}
+
+impl Picture {
+    /// The point on screen at `at` in the picture's pixels, when it is inside the picture.
+    fn point(&self, [x, y]: [f64; 2]) -> Option<(f64, f64)> {
+        let (w, h) = (f64::from(self.size.0), f64::from(self.size.1));
+        if !(x.is_finite() && y.is_finite() && (0.0..w).contains(&x) && (0.0..h).contains(&y)) {
+            return None;
+        }
+        Some((
+            self.area.x + x * self.area.w / w,
+            self.area.y + y * self.area.h / h,
+        ))
+    }
+}
+
 /// The window's pixels for an escalated turn, sized for Claude: on a page, only the document,
 /// and nothing when its area cannot be told apart from the browser's.
 async fn turn_image(
@@ -1032,7 +1059,7 @@ async fn turn_image(
     win: &WindowInfo,
     obs: &Observed,
     page: bool,
-) -> Option<Vec<u8>> {
+) -> Option<(Vec<u8>, Picture)> {
     let cut = if page {
         Some(Cut {
             window: obs.snap.info.frame,
@@ -1041,8 +1068,8 @@ async fn turn_image(
     } else {
         None
     };
-    let (png, _) = pixels(ctx, win, cut).await?;
-    crate::vision::fit_for_claude(&png).map(|(png, _)| png)
+    let (png, area) = pixels(ctx, win, cut).await?;
+    crate::vision::fit_for_claude(&png).map(|(png, size)| (png, Picture { area, size }))
 }
 
 /// The window's pixels (with a cut, only that part of them) and the screen area they show.
@@ -1372,7 +1399,7 @@ async fn decide(
     mind: Mind,
     cost: &mut TurnCost,
     ticket: &observation::Ticket,
-    image: Option<Vec<u8>>,
+    image: Option<(Vec<u8>, Picture)>,
 ) -> (Result<TurnAnswer, NoPlan>, String, u64) {
     // A picture of the window goes to the thinking model when it can see; one that reads only
     // text hands that turn to the model that sees the screen.
@@ -1394,9 +1421,12 @@ async fn decide(
     };
     // After a setback in the cloud, the window as it is now (cut to the page on a page).
     let parts = match image {
-        Some(png) => vec![
+        Some((png, picture)) => vec![
             Part::ImagePng(png),
-            Part::Text(format!("{text}The image shows the window as it is now.\n")),
+            Part::Text(format!(
+                "{text}The image shows the window as it is now, {}×{} pixels. To click a spot that has no number, use \"at\": [x, y] in these pixels.\n",
+                picture.size.0, picture.size.1
+            )),
         ],
         None => vec![Part::Text(text)],
     };
@@ -1726,6 +1756,8 @@ struct Scratch {
     /// The model looked at this window's pixels: from then on every turn shows it a fresh
     /// picture, so it never spends a turn only to look again.
     pictures: bool,
+    /// This turn's picture, for a click at a spot in it.
+    picture: Option<Picture>,
     /// The last step was a setback: the next observation shows more of the window.
     widen: bool,
     /// A risky or confirmed action whose check could not tell.
@@ -2414,6 +2446,10 @@ async fn act_one(
             };
         }
         Verb::Go => return go(ctx, llm, win, goal, act, host, scratch).await,
+        Verb::Click if act.n.is_none() && act.at.is_some() => {
+            let at = act.at.unwrap_or_default();
+            return click_at(ctx, win, obs, at, host, scratch, ticket, goal).await;
+        }
         Verb::Click | Verb::Select => {
             let el = match by_n(act.n) {
                 Ok(el) => el,
@@ -2911,6 +2947,93 @@ const POINTER_NO_CHANGE: &str = "clicked it with the mouse and the page did not 
 const POINTER_SETTLE: Duration = Duration::from_millis(400);
 /// How often the page is read again while it may still be showing a click.
 const POINTER_POLL: Duration = Duration::from_millis(100);
+
+/// A click at a spot in this turn's picture, for what has no number: the point on screen the
+/// spot shows, clicked in the background, or with the user's mouse once they lent it for this
+/// window. A spot over a risky control is refused: that control goes by its number, through the
+/// commit rules. The next turn's picture shows what the click did.
+#[allow(clippy::too_many_arguments)]
+async fn click_at(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    obs: &Observed,
+    at: [f64; 2],
+    host: &dyn DriveHost,
+    scratch: &mut Scratch,
+    ticket: &observation::Ticket,
+    goal: &Goal,
+) -> Did {
+    let Some(picture) = scratch.picture else {
+        return Did::failed("there is no picture this turn to click in. Look first");
+    };
+    let Some((x, y)) = picture.point(at) else {
+        return Did::failed(format!(
+            "that spot is outside the picture, which is {}×{} pixels",
+            picture.size.0, picture.size.1
+        ));
+    };
+    // What the spot is on, innermost first.
+    let label = obs
+        .snap
+        .elements
+        .iter()
+        .rev()
+        .find(|e| e.frame.contains(x, y))
+        .map(|e| e.label.trim())
+        .filter(|label| !label.is_empty());
+    if let Some(label) = label
+        && crate::risk::rule_floor(label, None)
+    {
+        return Did::failed(format!(
+            "that spot is the “{}” control: click it by its number",
+            clip(label, 40)
+        ));
+    }
+    match ticket.current(ctx) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Did {
+                ok: false,
+                said: "failed: the window moved or scrolled since the picture. Read it again"
+                    .into(),
+                flow: Flow::Look,
+            };
+        }
+        Err(end) => return Did::end(false, "stopped", end),
+    }
+    let front = scratch.pointer == Some(win.win);
+    let clicked = if front {
+        host.click_in_front(&ctx.session, win.win, x, y).await
+    } else {
+        Some(
+            ctx.driver
+                .click_point(&ctx.session, win.win, x, y)
+                .await
+                .map_err(|e| e.to_string()),
+        )
+    };
+    ctx.tracer.mark(
+        names::DRIVE_POINTER,
+        Some(goal.utterance),
+        Some(&ctx.name),
+        json!({"front": front, "spot": true, "ok": matches!(clicked, Some(Ok(_)))}),
+    );
+    match clicked {
+        None => Did::end(false, "stopped", DriveEnd::Cancelled),
+        Some(Err(why)) => Did::failed(why),
+        Some(Ok(_)) => {
+            // The next turn sees what the click did.
+            scratch.pictures = true;
+            scratch.delivered = Some(StepOutcome::Done {
+                action: ActionKind::Click,
+                label: label.unwrap_or("a spot").to_owned(),
+                n: 0,
+                changed: true,
+            });
+            Did::ok("done: the next picture shows what it did")
+        }
+    }
+}
 
 /// A page press that changed nothing. Pages that listen for mouse events ignore an
 /// Accessibility press, so the same control is clicked at its centre in the background; if the
@@ -3637,6 +3760,7 @@ async fn run(
         } else {
             None
         };
+        scratch.picture = image.as_ref().map(|(_, picture)| *picture);
         let mut span = span.attr("image", json!(image.is_some()));
         if page.is_some() {
             span = span.attr(
