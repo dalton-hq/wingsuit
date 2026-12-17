@@ -124,6 +124,21 @@ pub struct Goal {
     pub text: String,
 }
 
+impl Goal {
+    /// This goal with `words` the user added while the loop worked, oldest first.
+    pub fn adding(&self, words: &[String]) -> Self {
+        let mut text = self.text.clone();
+        for said in words {
+            text.push_str("\nThey added: ");
+            text.push_str(said.trim());
+        }
+        Self {
+            utterance: self.utterance,
+            text,
+        }
+    }
+}
+
 /// Where the loop's work shows beyond the bar: the panel's lines, and the window leases.
 #[async_trait]
 pub trait DriveHost: Send + Sync {
@@ -137,6 +152,12 @@ pub trait DriveHost: Send + Sync {
     /// the shared panel must never receive a free-form planner note.
     fn progress(&self, _phase: Progress) -> bool {
         false
+    }
+
+    /// Words the user said to this loop while it worked, oldest first, each given once. The
+    /// loop adds them to its goal before it next looks and plans.
+    fn steer(&self) -> Vec<String> {
+        Vec::new()
     }
 
     /// The loop is about to work in `win`: whether it may (it holds the window's lease).
@@ -2152,6 +2173,8 @@ async fn run(
     };
     let ends = Deadline::new(&ctx.gate, Duration::from_millis(u64::from(total)));
     let too_long = || DriveEnd::Stopped(copy::DRIVE_TOO_LONG.into());
+    // The goal with what the user added while the loop worked.
+    let mut steered = goal.clone();
     loop {
         if *turns >= limits.max_turns {
             return DriveEnd::Stopped(copy::DRIVE_BUDGET.into());
@@ -2216,6 +2239,14 @@ async fn run(
         if page.is_some() && web::Browser::from_bundle_id(&win.bundle_id).is_none() {
             return DriveEnd::Stopped(copy::DRIVE_PAGE_CHANGED.into());
         }
+        // Words the user said over the loop join its goal, for this look and plan and every
+        // later one.
+        let added = host.steer();
+        if !added.is_empty() {
+            steered = steered.adding(&added);
+            history.push("The user added to the goal while you worked. Plan from the goal as it reads now and never repeat an input that may have landed.".into());
+        }
+        let goal = &steered;
         *turns += 1;
         let turn = *turns;
         if turn > 1 {

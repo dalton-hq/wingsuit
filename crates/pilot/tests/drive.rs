@@ -4855,3 +4855,63 @@ async fn an_answer_is_not_audited() {
     );
     assert!(llm.audits().is_empty());
 }
+
+// ---------------------------------------------------------------- words said while it works
+
+/// Hands the loop, at each look, the next batch of words the user said over it.
+struct SteerHost {
+    rec: RecHost,
+    said: Mutex<VecDeque<Vec<String>>>,
+}
+
+#[async_trait]
+impl DriveHost for SteerHost {
+    async fn enter(&self, win: &WindowInfo) -> bool {
+        self.rec.enter(win).await
+    }
+    fn line(&self, text: &str) -> usize {
+        self.rec.line(text)
+    }
+    fn line_end(&self, i: usize, ok: bool) {
+        self.rec.line_end(i, ok)
+    }
+    fn steer(&self) -> Vec<String> {
+        self.said.lock().unwrap().pop_front().unwrap_or_default()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn words_said_while_the_loop_works_join_its_goal_from_the_next_look_on() {
+    let wait = || says(turn("Waiting", vec![act(json!({"do": "wait"}))], false));
+    let llm = ScriptLlm::new(vec![wait(), wait(), wait()]);
+    let cfg = PilotConfig {
+        drive: DriveLimits {
+            max_turns: 3,
+            ..DriveLimits::default()
+        },
+        ..PilotConfig::default()
+    };
+    let h = harness(cfg, llm.clone(), vec![]);
+    // Nothing before the first look, a correction before the second, nothing after.
+    let host = SteerHost {
+        rec: RecHost::default(),
+        said: Mutex::new(vec![vec![], vec![" make it shorter ".into()]].into()),
+    };
+    let out = drive(&h.s.ctx, &notes_win(), &goal("wait around"), &host).await;
+
+    assert_eq!(out.turns, 3);
+    let first = llm.seen(0);
+    assert!(!first.contains("They added:"), "{first}");
+    let noted = "The user added to the goal while you worked";
+    for later in [llm.seen(1), llm.seen(2)] {
+        // In the goal from then on, trimmed, and only once; noted once in the history.
+        assert_eq!(
+            later
+                .matches("\nThey added: make it shorter</goal>")
+                .count(),
+            1,
+            "{later}"
+        );
+        assert_eq!(later.matches(noted).count(), 1, "{later}");
+    }
+}
