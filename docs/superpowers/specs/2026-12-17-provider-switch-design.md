@@ -1,6 +1,6 @@
 # One provider switch for models (Settings › Models and safety)
 
-Date: 2026-12-17. Status: draft for approval.
+Date: 2026-12-17. Status: built. The decisions made while building it and the problems still open are in [2026-12-17-provider-switch-decisions.md](2026-12-17-provider-switch-decisions.md).
 
 ## Why
 
