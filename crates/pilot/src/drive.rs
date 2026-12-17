@@ -1126,6 +1126,7 @@ async fn look(
     win: &WindowInfo,
     goal: &Goal,
     sight: Sight,
+    describe: bool,
 ) -> String {
     const NOTHING: &str = "(Nothing could be read from the pixels.)";
     if !verify::may_capture(ctx, win) {
@@ -1172,7 +1173,8 @@ async fn look(
             "The page's rows, top to bottom (y and x in window points; a color is the fill behind the text):\n{rows}"
         ));
     }
-    if let Some((png, _)) = &read
+    if describe
+        && let Some((png, _)) = &read
         && let Some(seen) = described(ctx, llm, png, goal).await
     {
         out.push(seen);
@@ -1721,6 +1723,9 @@ struct Scratch {
     delivered: Option<StepOutcome>,
     /// What a `look` saw, for the next observation.
     looked: Option<String>,
+    /// The model looked at this window's pixels: from then on every turn shows it a fresh
+    /// picture, so it never spends a turn only to look again.
+    pictures: bool,
     /// The last step was a setback: the next observation shows more of the window.
     widen: bool,
     /// A risky or confirmed action whose check could not tell.
@@ -2382,6 +2387,9 @@ async fn act_one(
             return Did::ok("done");
         }
         Verb::Look => {
+            // In the cloud the next turn sees the picture itself; a second model's account of
+            // it would only lose what matters (a sign between two cells, a colour).
+            let pictured = llm.uses_cloud_for(LlmRole::Deep) && verify::may_capture(ctx, win);
             // On a page, only the document's own area: never the tabs or the address bar.
             let sight = match page.map(|_| web::document_area(&obs.snap)) {
                 None => Sight::Window,
@@ -2395,9 +2403,10 @@ async fn act_one(
                 () = ctx.cancel.cancelled() => {
                     return Did::end(false, "stopped", DriveEnd::Cancelled);
                 }
-                s = look(ctx, llm, win, goal, sight) => s,
+                s = look(ctx, llm, win, goal, sight, !pictured) => s,
             };
             scratch.looked = Some(seen);
+            scratch.pictures |= pictured;
             return Did {
                 ok: true,
                 said: "done: the next turn shows what the pixels say".into(),
@@ -2459,7 +2468,20 @@ async fn act_one(
                 };
                 return match by_pointer(ctx, win, &request, None, host, ticket, front, goal).await {
                     Ok(Pointed::Still) => Did::failed(POINTER_NO_CHANGE),
-                    Ok(_) => Did::ok("done"),
+                    Ok(_) => {
+                        // A click that landed is a real result, like a press's receipt.
+                        scratch.delivered = Some(StepOutcome::Done {
+                            action: if act.verb == Verb::Click {
+                                ActionKind::Click
+                            } else {
+                                ActionKind::Select
+                            },
+                            label,
+                            n: 0,
+                            changed: true,
+                        });
+                        Did::ok("done")
+                    }
                     Err(did) => did,
                 };
             }
@@ -2885,8 +2907,10 @@ async fn found_again(
 
 /// A page clicked with the user's mouse that still did not change.
 const POINTER_NO_CHANGE: &str = "clicked it with the mouse and the page did not change, do not repeat it. Try a different control or ask for help";
-/// How long a page gets to show a click before it is read again.
+/// How long a page gets to show a click.
 const POINTER_SETTLE: Duration = Duration::from_millis(400);
+/// How often the page is read again while it may still be showing a click.
+const POINTER_POLL: Duration = Duration::from_millis(100);
 
 /// A page press that changed nothing. Pages that listen for mouse events ignore an
 /// Accessibility press, so the same control is clicked at its centre in the background; if the
@@ -3023,9 +3047,23 @@ async fn by_pointer(
         }
         Some(Ok(_)) => {}
     }
-    settle().await?;
-    let after = read().await?;
-    let moved = steady(&document_only(&after)) != before_state;
+    // Read again every POINTER_POLL until the page shows the click, for at most POINTER_SETTLE:
+    // most pages answer in the first poll.
+    let started = Instant::now();
+    let moved = loop {
+        tokio::select! {
+            biased;
+            () = ctx.cancel.cancelled() => return Err(Did::end(false, "stopped", DriveEnd::Cancelled)),
+            () = sleep(POINTER_POLL) => {}
+        }
+        let after = read().await?;
+        if steady(&document_only(&after)) != before_state {
+            break true;
+        }
+        if started.elapsed() >= POINTER_SETTLE {
+            break false;
+        }
+    };
     ctx.tracer.mark(
         names::DRIVE_POINTER,
         Some(goal.utterance),
@@ -3594,11 +3632,21 @@ async fn run(
                 Progress::Plan
             });
         }
-        let image = if deep {
+        let image = if deep || scratch.pictures {
             turn_image(ctx, win, &obs, page.is_some()).await
         } else {
             None
         };
+        let mut span = span.attr("image", json!(image.is_some()));
+        if page.is_some() {
+            span = span.attr(
+                "page_area",
+                json!(web::document_cut(&obs.snap).map_or_else(|why| why, |_| "ok".into())),
+            );
+            if turn == 1 {
+                span = span.attr("page_geometry", json!(web::page_geometry(&obs.snap)));
+            }
+        }
         if escalate {
             escalations += 1;
         }

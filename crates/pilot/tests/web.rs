@@ -185,10 +185,20 @@ fn observation(llm: &FakeLlm, i: usize) -> String {
 }
 
 fn shown(request: &wingsuit_llm::LlmRequest) -> String {
-    match request.messages.first().and_then(|m| m.parts.first()) {
-        Some(wingsuit_llm::Part::Text(text)) => text.clone(),
-        _ => String::new(),
-    }
+    // A turn with a picture has it before its words.
+    request
+        .messages
+        .first()
+        .map(|m| {
+            m.parts
+                .iter()
+                .filter_map(|p| match p {
+                    wingsuit_llm::Part::Text(text) => Some(text.as_str()),
+                    wingsuit_llm::Part::ImagePng(_) => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// The number the task loop's observation gives the element labelled `label`.

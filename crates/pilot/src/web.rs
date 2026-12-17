@@ -88,10 +88,16 @@ fn overlap(a: Rect, b: Rect) -> Option<Rect> {
 /// document, or when anything outside the page still shows inside the area: a scrolled document
 /// with no viewport to bound it reaches up under the browser's bars.
 pub(crate) fn document_area(snap: &WindowSnapshot) -> Option<Rect> {
+    document_cut(snap).ok()
+}
+
+/// [`document_area`], or why there is none, in a word the trace may keep: `no_document`,
+/// `two_documents`, `under_bars`, `off_window`, `outside_shows` (with the role of what shows).
+pub(crate) fn document_cut(snap: &WindowSnapshot) -> Result<Rect, String> {
     let mut roots = snap.elements.iter().filter(|e| top_level_document(e));
-    let root = roots.next()?;
+    let root = roots.next().ok_or("no_document")?;
     if roots.next().is_some() {
-        return None;
+        return Err("two_documents".into());
     }
     let under = |e: &Element, parent: &str| {
         e.path
@@ -108,21 +114,129 @@ pub(crate) fn document_area(snap: &WindowSnapshot) -> Option<Rect> {
         .collect();
     let window = snap.info.frame;
     if views.is_empty() && (root.frame.y < window.y || root.frame.x < window.x) {
-        return None;
+        return Err("under_bars".into());
     }
-    let mut area = overlap(root.frame, window)?;
+    let mut area = overlap(root.frame, window).ok_or("off_window")?;
     for view in &views {
-        area = overlap(area, view.frame)?;
+        area = overlap(area, view.frame).ok_or("off_window")?;
     }
-    let shows_outside = snap.elements.iter().any(|e| {
-        !std::ptr::eq(e, root)
-            && !under(e, &root.path)
-            && !above(e)
-            && !views.iter().any(|v| under(e, &v.path))
-            && e.frame.intersects(&area)
-    });
-    (!shows_outside).then_some(area)
+    let outside: Vec<&Element> = snap
+        .elements
+        .iter()
+        .filter(|&e| {
+            !std::ptr::eq(e, root)
+                && !under(e, &root.path)
+                && !above(e)
+                && !views.iter().any(|v| under(e, &v.path))
+        })
+        .collect();
+    // The browser's own controls over the page (a sidebar, a find bar): each one moves the
+    // area's edge past it, on the side that keeps the most of the page.
+    let whole = area.w * area.h;
+    while let Some(e) = outside.iter().find(|e| overlaps(e.frame, area)) {
+        // Without a viewport the page may run under the browser's bars, which may show parts
+        // the tree doesn't list: nothing is cut, and there is no area.
+        if views.is_empty() {
+            return Err(format!("outside_shows:{}", e.role));
+        }
+        area = past(area, e.frame).ok_or_else(|| format!("outside_shows:{}", e.role))?;
+        if area.w * area.h < whole * MIN_PAGE_SHARE {
+            return Err(format!("outside_shows:{}", e.role));
+        }
+    }
+    Ok(area)
 }
+
+/// The page's geometry for the trace, as numbers and roles only (no labels or addresses): the
+/// top-level documents' frames, the viewports around the first, and the browser's own
+/// elements that overlap it.
+pub(crate) fn page_geometry(snap: &WindowSnapshot) -> String {
+    let f = |r: Rect| format!("{:.0},{:.0},{:.0},{:.0}", r.x, r.y, r.w, r.h);
+    let roots: Vec<&Element> = snap
+        .elements
+        .iter()
+        .filter(|e| top_level_document(e))
+        .collect();
+    let Some(root) = roots.first() else {
+        return "no_document".into();
+    };
+    let under = |e: &Element, parent: &str| {
+        e.path
+            .strip_prefix(parent)
+            .is_some_and(|rest| rest.starts_with('/'))
+    };
+    let views = snap
+        .elements
+        .iter()
+        .filter(|e| e.role == "AXScrollArea" && under(root, &e.path))
+        .map(|e| f(e.frame))
+        .collect::<Vec<_>>();
+    let outside = snap
+        .elements
+        .iter()
+        .filter(|e| {
+            !std::ptr::eq(*e, *root)
+                && !under(e, &root.path)
+                && !under(root, &e.path)
+                && e.frame.intersects(&root.frame)
+        })
+        .take(12)
+        .map(|e| format!("{}@{}", e.role, f(e.frame)))
+        .collect::<Vec<_>>();
+    format!(
+        "win={} docs={} root={} views=[{}] outside=[{}]",
+        f(snap.info.frame),
+        roots.len(),
+        f(root.frame),
+        views.join(" "),
+        outside.join(" ")
+    )
+}
+
+/// Overlap by more than [`EDGE`] each way. Frames that meet are often a point into each other
+/// (Dia's sidebar rows end at x 252 and its page starts at 251): that is touching.
+fn overlaps(a: Rect, b: Rect) -> bool {
+    overlap(a, b).is_some_and(|o| o.w > EDGE && o.h > EDGE)
+}
+
+/// Points of rounding where two frames meet.
+const EDGE: f64 = 2.0;
+
+/// What is left of a page area once it is cut past a control: the most of it with no part
+/// of `control`, or `None` when nothing is.
+fn past(area: Rect, control: Rect) -> Option<Rect> {
+    let (right, bottom) = (area.x + area.w, area.y + area.h);
+    let (c_right, c_bottom) = (control.x + control.w, control.y + control.h);
+    [
+        // Its left edge past the control's right, its right edge before the control's left,
+        // and the same for the top and the bottom.
+        Rect {
+            x: c_right,
+            w: right - c_right,
+            ..area
+        },
+        Rect {
+            w: control.x - area.x,
+            ..area
+        },
+        Rect {
+            y: c_bottom,
+            h: bottom - c_bottom,
+            ..area
+        },
+        Rect {
+            h: control.y - area.y,
+            ..area
+        },
+    ]
+    .into_iter()
+    .filter(|r| r.w > 0. && r.h > 0.)
+    .max_by(|a, b| (a.w * a.h).total_cmp(&(b.w * b.h)))
+}
+
+/// The least of a page's area a cut past the browser's controls may keep: below it, the
+/// picture would be the browser more than the page.
+const MIN_PAGE_SHARE: f64 = 0.4;
 
 /// Keep rejection reasons safe to record. Never log addresses, titles or field values.
 pub(crate) fn checked_address<'a>(
@@ -1436,16 +1550,106 @@ mod tests {
         assert_eq!(document_area(&nudged), None);
     }
 
-    /// A panel of the browser's own over the page (a sidebar, a find bar)
-    /// would show in the cut: none is taken.
+    /// A panel of the browser's own over the page (a sidebar, a find bar) is cut away: the
+    /// area's nearest edge moves past it, so the cut never shows it.
     #[test]
-    fn browser_controls_over_the_page_leave_no_area() {
+    fn browser_controls_over_the_page_are_cut_away() {
         let panel = node(
             "AXButton",
             "AXWindow/AXSplitGroup/AXGroup/AXButton",
             rect(10., 300., 120., 24.),
         );
-        assert_eq!(document_area(&scrolled_safari(vec![panel])), None);
+        assert_eq!(
+            document_area(&scrolled_safari(vec![panel])),
+            Some(rect(130., 100., 670., 500.))
+        );
+        // A find bar along the bottom moves the bottom edge up.
+        let find = node(
+            "AXTextField",
+            "AXWindow/AXGroup/AXTextField",
+            rect(300., 560., 300., 30.),
+        );
+        assert_eq!(
+            document_area(&scrolled_safari(vec![find])),
+            Some(rect(0., 100., 800., 460.))
+        );
+        // Controls all over the page leave too little of it: no area.
+        let left = node(
+            "AXButton",
+            "AXWindow/AXGroup/AXButton",
+            rect(0., 100., 380., 500.),
+        );
+        let right = node(
+            "AXButton",
+            "AXWindow/AXGroup/AXButton",
+            rect(420., 100., 380., 500.),
+        );
+        assert_eq!(document_area(&scrolled_safari(vec![left, right])), None);
+    }
+
+    /// Dia, as read on 2026-12-18: no viewport, and the sidebar's rows end one point into the
+    /// page (x 252 against 251). Frames that meet are touching: the page has its area.
+    #[test]
+    fn dias_sidebar_touching_the_page_leaves_its_area() {
+        let mut snap = scrolled_safari(vec![]);
+        snap.info.frame = rect(0., 39., 1800., 1072.);
+        snap.info.bundle_id = "company.thebrowser.dia".into();
+        let row = "AXWindow/AXGroup/AXOutline/AXRow";
+        snap.elements = vec![
+            node("AXWindow", "AXWindow", rect(0., 39., 1800., 1072.)),
+            node(
+                "AXDisclosureTriangle",
+                &format!("{row}/AXDisclosureTriangle"),
+                rect(-1., 227., 253., 36.),
+            ),
+            node(
+                "AXRadioButton",
+                &format!("{row}/AXRadioButton"),
+                rect(-1., 525., 253., 43.),
+            ),
+            node(
+                "AXButton",
+                &format!("{row}/AXButton"),
+                rect(-1., 900., 253., 43.),
+            ),
+            node(
+                "AXWebArea",
+                "AXWindow/AXGroup/AXGroup/AXWebArea",
+                rect(251., 86., 1544., 1020.),
+            ),
+        ];
+        assert_eq!(document_area(&snap), Some(rect(251., 86., 1544., 1020.)));
+        // A row reaching well into the page is the browser's own over it: no area.
+        snap.elements[2].frame = rect(-1., 525., 300., 43.);
+        assert_eq!(
+            document_cut(&snap),
+            Err("outside_shows:AXRadioButton".into())
+        );
+    }
+
+    #[test]
+    fn why_there_is_no_area_is_said_in_a_word() {
+        let mut none = scrolled_safari(vec![]);
+        none.elements.retain(|e| e.role != "AXWebArea");
+        assert_eq!(document_cut(&none), Err("no_document".into()));
+        let left = node(
+            "AXButton",
+            "AXWindow/AXGroup/AXButton",
+            rect(0., 100., 380., 500.),
+        );
+        let right = node(
+            "AXButton",
+            "AXWindow/AXGroup/AXButton",
+            rect(420., 100., 380., 500.),
+        );
+        assert_eq!(
+            document_cut(&scrolled_safari(vec![left, right])),
+            Err("outside_shows:AXButton".into())
+        );
+        assert_eq!(
+            document_cut(&scrolled_safari(vec![])),
+            Ok(rect(0., 100., 800., 500.))
+        );
     }
 
     #[test]

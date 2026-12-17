@@ -455,7 +455,8 @@ async fn a_look_at_a_page_reads_its_rows_and_their_colors() {
         .unwrap();
     let win = page.info.win;
     let look = r#"{"note":"Reading the board","actions":[{"do":"look"}],"answer":null,"ask":null,"done":false}"#;
-    let (p, _, llm) = page_pilot_on(page, &[look, "A word game's keyboard.", SOLVED]);
+    // In the cloud the turn after the look sees the picture itself: no model describes it.
+    let (p, _, llm) = page_pilot_on(page, &[look, SOLVED]);
     p.fake.set_capture(win, png);
     panel(&p, "nyt wordle is open in safari, finish the game").await;
     let seen = llm
@@ -1010,4 +1011,43 @@ async fn once_a_point_click_lands_the_batch_plays_by_point_and_a_cell_can_be_cli
     // Pressed once, to learn the page ignores presses; by point after that.
     assert_eq!(clicks(&p.fake), ["m:41"]);
     assert_eq!(point_clicks(&p).len(), 3, "{:?}", point_clicks(&p));
+}
+
+/// A click that failed, then a point click that landed: the point click is a real result, so
+/// it settles the failure, and "done" stands. Breaks if point clicks leave no receipt: the
+/// solved board then ends "I couldn't verify the last step" (Tango in Dia, 2026-12-18).
+#[tokio::test(start_paused = true)]
+async fn a_point_click_that_lands_settles_an_earlier_failed_click() {
+    let (probe, _, probe_llm) = page_pilot_on(board(), &[SOLVED]);
+    panel(&probe, "play the tango game that's open").await;
+    let cells = numbers(&observation(&probe_llm, 0), "Empty");
+    // A sun by point, then a number that names nothing: that click fails.
+    let first = format!(
+        r#"{{"note":"A sun","actions":[{{"do":"click","n":{a}}},{{"do":"click","n":9999}}],"answer":null,"ask":null,"done":false}}"#,
+        a = cells[1],
+    );
+    // Another cell, by point.
+    let second = format!(
+        r#"{{"note":"Another sun","actions":[{{"do":"click","n":{b}}}],"answer":null,"ask":null,"done":false}}"#,
+        b = cells[2],
+    );
+    let page = board();
+    let win = page.info.win;
+    let (p, _, _) = page_pilot_on(page, &[&first, &second, SOLVED]);
+    p.fake.pointer_only(win);
+    p.fake.points_land(win);
+    for idx in [41, 42] {
+        p.fake.on_click(&format!("m:{idx}"), move |s| {
+            if let Some(cell) = s.elements.iter_mut().find(|e| e.idx == idx) {
+                cell.label = "Sun".into();
+            }
+        });
+    }
+    panel(&p, "play the tango game that's open").await;
+    assert_eq!(label_now(&p, win, 42), "Sun", "{:?}", outcomes(&p));
+    assert!(
+        matches!(outcomes(&p).as_slice(), [StepOutcome::Answered { text }] if text == "Solved in one guess"),
+        "{:?}",
+        outcomes(&p)
+    );
 }

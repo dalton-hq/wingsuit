@@ -2008,18 +2008,85 @@ async fn look_on_a_page_sees_only_the_document_area() {
     // A 2× screenshot: the document is 1600 × 1000 of its 1600 × 1200 pixels.
     // The thin page's words are read on the first turn, and again for the look.
     assert_eq!(*ocr.seen.lock().unwrap(), [((1600, 1000), DOCUMENT); 2]);
-    let images: Vec<(u32, u32)> = llm
-        .others
-        .lock()
-        .unwrap()
+    // The turn after the look sees the document's picture itself.
+    let reqs = llm.requests();
+    assert_eq!(images_in(&reqs[0].1), []);
+    assert_eq!(images_in(&reqs[1].1), [(1600, 1000)]);
+}
+
+/// The sizes of the pictures in a request.
+fn images_in(req: &LlmRequest) -> Vec<(u32, u32)> {
+    req.messages
         .iter()
-        .flat_map(|req| req.messages.iter().flat_map(|m| m.parts.iter()))
+        .flat_map(|m| m.parts.iter())
         .filter_map(|part| match part {
             Part::ImagePng(png) => wingsuit_pilot::vision::png_size(png),
             Part::Text(_) => None,
         })
-        .collect();
-    assert_eq!(images, [(1600, 1000)]);
+        .collect()
+}
+
+/// A look hands the next turn the picture itself, not a second model's account of it: no
+/// separate call describes it. From then on every turn sees the window as it is now, so the
+/// model never spends a turn only to look again.
+#[tokio::test(start_paused = true)]
+async fn after_a_look_every_turn_sees_a_fresh_picture() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Looking at the board",
+            vec![act(json!({"do": "look"}))],
+            false,
+        )),
+        says(turn(
+            "Giving it a moment",
+            vec![act(json!({"do": "wait"}))],
+            false,
+        )),
+        Box::new(|_: &str| answer_turn("The first row reads CAT.").to_string()),
+    ]);
+    let mut h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    {
+        let ctx = Arc::get_mut(&mut h.s.ctx).unwrap();
+        ctx.ocr = Some(Arc::new(RecordingOcr::default()));
+        ctx.llm = Some(llm_router(llm.clone(), llm.clone(), true));
+    }
+    *h.menus.screen.lock().unwrap() = Some(grey_png(1600, 1200));
+    let mut page = word_game();
+    page.elements[1].frame = DOCUMENT;
+    h.s.fake.add_window(page.clone());
+    h.s.ctx
+        .leases
+        .lock()
+        .unwrap()
+        .acquire(&h.s.ctx.name, MAIL)
+        .unwrap();
+    let out = drive(
+        &h.s.ctx,
+        &page.info,
+        &goal("what does the first row of this word game say"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(matches!(out.end, DriveEnd::Done { .. }), "{out:?}");
+    let reqs = llm.requests();
+    assert_eq!(reqs.len(), 3);
+    assert_eq!(images_in(&reqs[1].1), [(1600, 1000)]);
+    assert_eq!(
+        images_in(&reqs[2].1),
+        [(1600, 1000)],
+        "a fresh one after the wait"
+    );
+    // The picture goes to a model that sees.
+    assert_eq!(reqs[1].0, SEE_MODEL);
+    // Nobody else was asked to describe it.
+    assert!(
+        llm.others
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|r| images_in(r).is_empty()),
+        "no separate description call"
+    );
 }
 
 /// A page scrolled up under the browser's bars, with no viewport to bound it,
