@@ -145,10 +145,10 @@ func settingsTests() {
         }
     }
 
-    test("local only is the provider switch, at the top of Models and safety") {
+    test("local only is the provider switch, at the top of Models") {
         expectEqual(SettingsControl.localOnly.kind, .provider)
         let first = SettingsSection.models.rows.first
-        expectEqual(first?.title, "Provider")
+        expectEqual(first?.title, "Runs on")
         expectEqual(first?.controls, [.localOnly])
         expect(!SettingsSection.general.rows.contains { $0.controls.contains(.localOnly) }, "General has no Local only")
         // General › Privacy keeps the consent row: the place to withdraw consent.
@@ -156,11 +156,10 @@ func settingsTests() {
                     [[.cloudConsent]])
     }
 
-    test("Advanced keeps the tuning knobs and the Ollama address, not the model ids") {
+    test("Advanced keeps the picker's knobs and the Ollama address, not the model ids") {
         let advanced = SettingsSection.models.groups.first { $0.heading == "Advanced" }
         let titles = advanced?.rows.map(\.title) ?? []
-        expectEqual(titles, ["Picker model", "Quick questions model", "Picker timeout", "Act without asking",
-                             "Act on changes", "Risky from score", "Ollama address"])
+        expectEqual(titles, ["Picker model", "Quick questions model", "Picker timeout", "Ollama address"])
         for gone in ["Writing", "Deep think", "Local writing", "Local deep think", "Hard steps", "Ollama"] {
             expect(!titles.contains(gone), "\(gone) left Advanced")
         }
@@ -321,20 +320,18 @@ func settingsTests() {
         expectEqual(options.map(\.label), ["2 s", "3 s", "5 s"])
     }
 
-    test("settings pages are the PDF's sidebar") {
+    test("settings pages: Models splits from Safety") {
         expectEqual(SettingsSection.allCases.map(\.title),
-                    ["General", "Voice", "Models and safety", "Bar and overlay", "Custom instructions", "Latency"])
+                    ["General", "Voice", "Models", "Safety", "Bar and overlay", "Custom instructions", "Latency"])
         // One provider switch, then a row per LLM job, then speech and the picker as before.
-        let rows = SettingsSection.modelsAndSafety.rows.map(\.title)
-        expectEqual(Array(rows.prefix(14)), [
-            "Provider", "Writing", "Plans", "Deep think", "Hard steps",
+        let rows = SettingsSection.models.rows.map(\.title)
+        expectEqual(Array(rows.prefix(9)), [
+            "Runs on", "Writing", "Plans", "Deep think", "Hard steps",
             "Speech to text", "End of turn", "Quick questions", "Picker endpoint",
-            "Confirm before", "Countdown", "Ask when unsure", "Capture only leased windows", "Never look at",
         ])
-        expectEqual(SettingsSection.modelsAndSafety.groups.map(\.heading),
-                    ["Provider and models", "API keys", "Speech and picker", "Safety and privacy", "Advanced"])
-        expectEqual(SettingsSection.modelsAndSafety.rows.first?.subtitle,
-                    "Runs writing, plans, deep think and hard steps")
+        expectEqual(SettingsSection.models.rows.first?.subtitle,
+                    "This Mac keeps it all private. Cloud is faster and smarter")
+        expectEqual(SettingsSection.modelsAndSafety, .models)
     }
 
     test("a change sends settings.set with the dotted key and a typed value") {

@@ -80,7 +80,7 @@ struct SettingsOption: Equatable {
     var value: JSONValue
     /// The submenus it sits in, outermost first ("OpenRouter", "google"). Empty: the top menu.
     var group: [String] = []
-    /// False for a line that only says something ("Add a key under API keys").
+    /// False for a line that only says something.
     var enabled = true
 }
 
@@ -228,9 +228,18 @@ struct SettingsRow: Equatable {
 struct SettingsGroup: Equatable {
     var heading: String
     var rows: [SettingsRow]
-    /// The API keys group: one row per cloud provider, drawn from the core's report. Keys are not
-    /// settings: they never reach the config or the snapshot.
-    var keys = false
+    var kind: Kind = .rows
+
+    enum Kind: Equatable {
+        /// Its rows, one under the other.
+        case rows
+        /// The provider switch, then on the cloud side one model for every job, the jobs folded
+        /// under it; on this Mac the jobs' own rows.
+        case model
+        /// Claude and the connected providers, and Add a provider. Keys are not settings: they never
+        /// reach the config or the snapshot.
+        case providers
+    }
 }
 
 private func row(_ title: String, _ subtitle: String, _ controls: SettingsControl...) -> SettingsRow {
@@ -244,7 +253,7 @@ private func jobRow(_ job: ModelJob) -> SettingsRow {
 
 /// The sidebar pages, in the PDF's order.
 enum SettingsSection: String, CaseIterable {
-    case general, voice, models, bar, instructions, latency
+    case general, voice, models, safety, bar, instructions, latency
 
     static let modelsAndSafety = SettingsSection.models
 
@@ -252,7 +261,8 @@ enum SettingsSection: String, CaseIterable {
         switch self {
         case .general: return "General"
         case .voice: return "Voice"
-        case .models: return "Models and safety"
+        case .models: return "Models"
+        case .safety: return "Safety"
         case .bar: return "Bar and overlay"
         case .instructions: return "Custom instructions"
         case .latency: return "Latency"
@@ -269,7 +279,7 @@ enum SettingsSection: String, CaseIterable {
                     row("Training log", "Keeps your sessions on this Mac to improve Wingsuit", .trainingLog),
                 ]),
                 SettingsGroup(heading: "Privacy", rows: [
-                    // Local only is the provider switch on Models and safety; consent is withdrawn here.
+                    // Local only is the provider switch on Models; consent is withdrawn here.
                     row(ConsentCopy.question, ConsentCopy.details, .cloudConsent),
                 ]),
                 SettingsGroup(heading: "Evals", rows: [
@@ -285,31 +295,36 @@ enum SettingsSection: String, CaseIterable {
             ]
         case .models:
             return [
-                SettingsGroup(heading: "Provider and models", rows: [
-                    row("Provider", "Runs writing, plans, deep think and hard steps", .localOnly),
-                ] + ModelJob.allCases.map(jobRow)),
-                SettingsGroup(heading: "API keys", rows: [], keys: true),
+                SettingsGroup(heading: "Model", rows: [
+                    row("Runs on", "This Mac keeps it all private. Cloud is faster and smarter", .localOnly),
+                ] + ModelJob.allCases.map(jobRow), kind: .model),
+                SettingsGroup(heading: "Providers", rows: [], kind: .providers),
                 SettingsGroup(heading: "Speech and picker", rows: [
                     row("Speech to text", "Streams words as you talk", .stt),
                     row("End of turn", "Knows a pause from a finish", .endOfTurn),
                     row("Quick questions", "For me? Still talking? Risky?", .quickEndpoint),
                     row("Picker endpoint", "Any /v1/systemone server: Kev, Laya, Jev", .pickerEndpoint),
                 ]),
-                SettingsGroup(heading: "Safety and privacy", rows: [
+                SettingsGroup(heading: "Advanced", rows: [
+                    row("Picker model", "What the picker endpoint serves", .pickerModel),
+                    row("Quick questions model", "What the quick questions endpoint serves", .quickModel),
+                    row("Picker timeout", "The LLM takes over after this", .decideTimeout),
+                    row("Ollama address", "Where local models run, on this Mac", .ollamaURL),
+                ]),
+            ]
+        case .safety:
+            return [
+                SettingsGroup(heading: "Confirm and privacy", rows: [
                     row("Confirm before", "Shows a countdown first", .confirmSend, .confirmDelete, .confirmPay, .confirmPost),
                     row("Countdown", "Time to say stop", .countdown),
                     row("Ask when unsure", "Numbered badges below this confidence", .askThreshold),
                     row("Capture only leased windows", "Never the whole desktop", .captureOnlyLeased),
                     row("Never look at", "Blacked out on this Mac, before anything leaves it", .blackout),
                 ]),
-                SettingsGroup(heading: "Advanced", rows: [
-                    row("Picker model", "What the picker endpoint serves", .pickerModel),
-                    row("Quick questions model", "What the quick questions endpoint serves", .quickModel),
-                    row("Picker timeout", "The LLM takes over after this", .decideTimeout),
+                SettingsGroup(heading: "Confidence", rows: [
                     row("Act without asking", "Confidence for safe actions", .safeThreshold),
                     row("Act on changes", "Confidence for actions that change things", .stateThreshold),
                     row("Risky from score", "Risk scores at or above this always confirm", .riskyScore),
-                    row("Ollama address", "Where local models run, on this Mac", .ollamaURL),
                 ]),
             ]
         case .bar:
@@ -466,6 +481,10 @@ final class SettingsModel: ObservableObject {
     @Published var prompt: ConsentPrompt?
     /// The model row whose menu was swapped for a text field ("Other…").
     @Published var editing: SettingsControl?
+    /// The cloud jobs unfolded under the Model row.
+    @Published var showJobs = false
+    /// Adding a provider: picking which, then pasting its key.
+    @Published var adding: AddProvider?
     /// The window is on screen (the window says so). Only then does the page ask the core anything.
     var visible = false
     var send: (ShellMsg) -> Void
@@ -520,7 +539,34 @@ final class SettingsModel: ObservableObject {
         set(c, v)
     }
 
-    /// A key typed under API keys: sent to the core once, without the spaces around it, and never
+    /// The jobs show one by one when asked, or when they use different models.
+    var jobsShown: Bool {
+        if showJobs { return true }
+        if case .mixed = ModelCatalog.summary(values, report: report) { return true }
+        return false
+    }
+
+    /// One model for every job, except deep think when the list says it can't see the screen.
+    func useEverywhere(_ id: String) {
+        let blind = ModelCatalog.vision(id, report: report) == false
+        for job in ModelJob.allCases where !(job == .deepThink && blind) {
+            set(job.cloud, .string(id))
+        }
+    }
+
+    func startAdding() { adding = .choosing }
+    func chooseToAdd(_ provider: String) { adding = .key(provider) }
+    func cancelAdding() { adding = nil }
+
+    /// The key pasted for a provider being added (or replaced): sent once, then the card closes.
+    /// An empty field sends nothing and keeps it open.
+    func connect(_ provider: String, _ typed: String) {
+        guard !typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        saveKey(provider, typed)
+        adding = nil
+    }
+
+    /// A key typed under Providers: sent to the core once, without the spaces around it, and never
     /// kept here. The page asks again, so the row says whether it works.
     func saveKey(_ provider: String, _ typed: String) {
         let key = typed.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -605,7 +651,10 @@ final class SettingsModel: ObservableObject {
 
     /// Shows a page. The Models page asks the core what it can offer each time it comes up.
     func show(_ s: SettingsSection) {
-        if s != section { editing = nil }  // an "Other…" field closes with its page
+        if s != section {
+            editing = nil  // an "Other…" field closes with its page, as does adding a provider
+            adding = nil
+        }
         section = s
         if visible, s == .models { requestModels() }
     }
@@ -775,9 +824,12 @@ struct SettingsView: View {
                     if i > 0 { Rectangle().fill(Theme.fieldBorder).frame(height: 1).padding(.vertical, 24) }
                     Text(group.heading).font(.system(size: 17, weight: .bold)).foregroundStyle(Theme.text)
                         .padding(.bottom, 16)
-                    if group.keys {
-                        ApiKeysView(model: model)
-                    } else {
+                    switch group.kind {
+                    case .model:
+                        ModelGroupView(group: group, model: model, pickApp: pickApp)
+                    case .providers:
+                        ProvidersView(model: model)
+                    case .rows:
                         VStack(alignment: .leading, spacing: 18) {
                             ForEach(group.rows, id: \.title) { row in
                                 SettingsRowView(row: row, model: model, pickApp: pickApp)
@@ -985,52 +1037,389 @@ struct ConsentPromptView: View {
     }
 }
 
-/// API keys: one row per cloud provider besides Claude, in the core's order. Each says where its key
-/// stands, takes a key in a field that never shows one, and offers Remove once it has one, or
-/// where to get one. The key goes to the core, which keeps it in keys.toml.
-struct ApiKeysView: View {
-    @ObservedObject var model: SettingsModel
+/// A title and subtitle (or a status line) on the left, anything on the right, as rows have.
+struct LabeledRow<Content: View>: View {
+    var title: String
+    var subtitle: String? = nil
+    var status: StatusLine? = nil
+    var checkAgain: () -> Void = {}
+    @ViewBuilder var content: Content
 
     var body: some View {
-        let providers = model.report?.providers ?? []
-        VStack(alignment: .leading, spacing: 18) {
-            if providers.isEmpty {
-                Text("Checking which providers have a key…").font(.system(size: 13)).foregroundStyle(Theme.secondary)
+        HStack(alignment: .top, spacing: 16) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.text)
+                if let subtitle {
+                    Text(subtitle).font(.system(size: 12)).foregroundStyle(Theme.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let status { StatusLineView(line: status, checkAgain: checkAgain) }
             }
-            ForEach(providers, id: \.name) { p in
-                let has = ProviderKeys.hasKey(p)
-                HStack(alignment: .top, spacing: 16) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(p.label).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.text)
-                        StatusLineView(line: ProviderKeys.status(p)) { model.press(.checkAgain) }
-                    }
-                    .frame(width: SettingsView.titleColumn, alignment: .leading)
-                    HStack(spacing: 10) {
-                        CommitField(text: "", placeholder: has ? "Paste a new key to replace it" : "Paste a key",
-                                    secure: true) { model.saveKey(p.name, $0) }
-                        if has {
-                            PillButton(title: "Remove", fill: Theme.fieldFill, ink: Theme.text, height: 28) {
-                                model.removeKey(p.name)
-                            }
-                        } else if let url = URL(string: p.keysURL) {
-                            // Opens the provider's page in the browser, on this click only.
-                            Button { NSWorkspace.shared.open(url) } label: {
-                                Text("Get a key").font(.system(size: 13)).foregroundStyle(Theme.accentInk).fixedSize()
-                            }
-                            .buttonStyle(.plain)
-                            .help(p.keysURL)
+            .frame(width: SettingsView.titleColumn, alignment: .leading)
+            content.frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+/// The Model group. The switch first. On the cloud side, one model for every job, with the jobs
+/// folded under it until asked for, or shown when they differ. On this Mac, the jobs' own rows.
+struct ModelGroupView: View {
+    var group: SettingsGroup
+    @ObservedObject var model: SettingsModel
+    var pickApp: () -> String?
+
+    var body: some View {
+        let jobs = Array(group.rows.dropFirst())
+        VStack(alignment: .leading, spacing: 18) {
+            if let first = group.rows.first { SettingsRowView(row: first, model: model, pickApp: pickApp) }
+            if Provider.current(model.values) == .claude {
+                oneModel
+                if model.jobsShown {
+                    ForEach(jobs, id: \.title) { SettingsRowView(row: $0, model: model, pickApp: pickApp) }
+                }
+            } else {
+                ForEach(jobs, id: \.title) { SettingsRowView(row: $0, model: model, pickApp: pickApp) }
+            }
+        }
+    }
+
+    @ViewBuilder private var oneModel: some View {
+        let summary = ModelCatalog.summary(model.values, report: model.report)
+        let (label, current, subtitle): (String, String, String) = {
+            switch summary {
+            case let .same(id, _):
+                return (ModelCatalog.title(id, report: model.report), id,
+                        ModelCatalog.deepNote(summary, report: model.report) ?? "Used for every job")
+            case .mixed:
+                return ("A different model per job", "", "Pick one to use it for every job")
+            }
+        }()
+        LabeledRow(title: "Model", subtitle: subtitle) {
+            VStack(alignment: .leading, spacing: 8) {
+                ModelButton(label: label, current: current, model: model) { model.useEverywhere($0) }
+                if case .same = summary {
+                    Button { model.showJobs.toggle() } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: model.showJobs ? "chevron.down" : "chevron.right")
+                                .font(.system(size: 9, weight: .bold))
+                            Text(model.showJobs ? "Use one model for everything" : "Choose a model for each job")
+                                .font(.system(size: 12))
                         }
+                        .foregroundStyle(Theme.accentInk)
+                        .contentShape(Rectangle())
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .buttonStyle(.plain)
                 }
             }
         }
     }
 }
 
-/// A job's model: a menu of the provider's models and "Other…", which swaps the menu for a text field
-/// holding the current id. The core checks what is typed, as for any setting. The full id shows on
-/// hover.
+/// A model's button: the model's name with its provider, opening the list to pick from.
+struct ModelButton: View {
+    var label: String
+    var current: String
+    @ObservedObject var model: SettingsModel
+    var onPick: (String) -> Void
+    @State private var open = false
+
+    var body: some View {
+        Button { open.toggle() } label: {
+            HStack {
+                Text(label).font(.system(size: 13)).foregroundStyle(Theme.text).lineLimit(1)
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.up.chevron.down").font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Theme.text)
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 32)
+            .frame(maxWidth: 420)
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.fieldFill))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.fieldBorder, lineWidth: 1))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(current)
+        .popover(isPresented: $open, arrowEdge: .bottom) {
+            ModelBrowserView(model: model, current: current) { id in
+                open = false
+                onPick(id)
+            }
+        }
+    }
+}
+
+/// Every model you can use, to search: suggestions first, then each provider's, each line saying
+/// whose it is and what it's good for. An id typed in full can be used as it is.
+struct ModelBrowserView: View {
+    @ObservedObject var model: SettingsModel
+    var current: String
+    var query = ""
+    var onPick: (String) -> Void
+    @State private var typed: String?
+    @FocusState private var focused: Bool
+    @Environment(\.snapshot) private var snapshot
+
+    static let size = CGSize(width: 440, height: 480)
+
+    init(model: SettingsModel, current: String, query: String = "", onPick: @escaping (String) -> Void) {
+        self.model = model
+        self.current = current
+        self.query = query
+        self.onPick = onPick
+    }
+
+    private var text: String { typed ?? query }
+
+    var body: some View {
+        let entries = ModelCatalog.entries(report: model.report)
+        let sections = ModelCatalog.sections(entries, query: text)
+        let raw = ModelCatalog.typed(text, entries: entries, report: model.report)
+        let more = ProviderDirectory.addable(model.report).count
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass").font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Theme.secondary)
+                if snapshot {
+                    Text(text.isEmpty ? "Search \(entries.count) models" : text).font(.system(size: 13))
+                        .foregroundStyle(text.isEmpty ? Theme.secondary : Theme.text)
+                    Spacer(minLength: 0)
+                } else {
+                    TextField("Search \(entries.count) models", text: Binding(get: { text }, set: { typed = $0 }))
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 13))
+                        .focused($focused)
+                        .onSubmit {
+                            if let raw { onPick(raw) } else if let first = sections.first?.entries.first { onPick(first.id) }
+                        }
+                        .onAppear { DispatchQueue.main.async { focused = true } }
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 34)
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.fieldFill))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.fieldBorder, lineWidth: 1))
+            .padding(12)
+            Rectangle().fill(Theme.fieldBorder).frame(height: 1)
+            if snapshot {
+                // The list can be taller than the card: pinned to the top, cut at the bottom.
+                Color.clear.overlay(alignment: .top) { list(sections, raw: raw) }.clipped()
+            } else {
+                ScrollView { list(sections, raw: raw) }
+            }
+            if more > 0 {
+                Rectangle().fill(Theme.fieldBorder).frame(height: 1)
+                Text("More models: connect \(more == 1 ? "another provider" : "one of \(more) more providers") under Providers")
+                    .font(.system(size: 11.5)).foregroundStyle(Theme.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 14).padding(.vertical, 9)
+            }
+        }
+        .frame(width: Self.size.width, height: Self.size.height)
+    }
+
+    private func list(_ sections: [(title: String, entries: [ModelEntry])], raw: String?) -> some View {
+        LazyVStack(alignment: .leading, spacing: 1) {
+            if let raw {
+                line(title: "Use \(raw)", detail: "As typed", selected: false) { onPick(raw) }
+            }
+            ForEach(sections, id: \.title) { section in
+                Text(section.title).font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.secondary)
+                    .padding(.horizontal, 10).padding(.top, 10).padding(.bottom, 3)
+                // A suggestion is also under its provider: each line's identity is its section's too.
+                ForEach(section.entries.map { (key: section.title + "\u{0}" + $0.id, entry: $0) }, id: \.key) { item in
+                    line(title: item.entry.name, detail: item.entry.detail, selected: item.entry.id == current) {
+                        onPick(item.entry.id)
+                    }
+                }
+            }
+            if sections.isEmpty, raw == nil {
+                Text("No model matches “\(text.trimmingCharacters(in: .whitespaces))”. Type a full id, like openrouter:vendor/model, to use one that isn't listed.")
+                    .font(.system(size: 12)).foregroundStyle(Theme.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(14)
+            }
+        }
+        .padding(8)
+    }
+
+    private func line(title: String, detail: String, selected: Bool, pick: @escaping () -> Void) -> some View {
+        Button(action: pick) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title).font(.system(size: 13, weight: selected ? .semibold : .regular))
+                        .foregroundStyle(Theme.text).lineLimit(1)
+                    Text(detail).font(.system(size: 11.5)).foregroundStyle(Theme.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 0)
+                if selected {
+                    Image(systemName: "checkmark").font(.system(size: 11, weight: .bold)).foregroundStyle(Theme.accentInk)
+                }
+            }
+            .padding(.horizontal, 10).padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(selected ? Theme.accentWash : .clear))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(HoverButtonStyle(radius: 7))
+    }
+}
+
+/// Providers: Claude first, then each connected provider with where it stands, then Add a provider.
+/// A key goes to the core, which keeps it in keys.toml; it is never shown again.
+struct ProvidersView: View {
+    @ObservedObject var model: SettingsModel
+
+    var body: some View {
+        let cloudOn = Provider.current(model.values) == .claude
+        let addable = ProviderDirectory.addable(model.report)
+        VStack(alignment: .leading, spacing: 18) {
+            LabeledRow(title: "Claude", status: ProviderKeys.claude(model.report?.claude, cloudOn: cloudOn),
+                       checkAgain: { model.press(.checkAgain) }) { EmptyView() }
+            ForEach(ProviderDirectory.connected(model.report), id: \.name) { p in
+                LabeledRow(title: p.label, status: ProviderKeys.status(p), checkAgain: { model.press(.checkAgain) }) {
+                    HStack(spacing: 8) {
+                        if p.state == .unchecked, !cloudOn {
+                            PillButton(title: "Turn on Cloud", fill: Theme.accentWash, ink: Theme.text, height: 28) {
+                                model.choose(.claude)
+                            }
+                        }
+                        PillButton(title: "Replace key", fill: Theme.fieldFill, ink: Theme.text, height: 28) {
+                            model.chooseToAdd(p.name)
+                        }
+                        PillButton(title: "Remove", fill: Theme.fieldFill, ink: Theme.text, height: 28) {
+                            model.removeKey(p.name)
+                        }
+                    }
+                }
+                if model.adding == .key(p.name) { KeyCard(provider: p, model: model) }
+            }
+            switch model.adding {
+            case .choosing:
+                ProviderChooser(providers: addable, model: model)
+            case let .key(name):
+                if let p = addable.first(where: { $0.name == name }) {
+                    KeyCard(provider: p, model: model)
+                }
+            case nil:
+                if !addable.isEmpty {
+                    PillButton(title: "+ Add a provider", fill: Theme.accentWash, ink: Theme.text, height: 30) {
+                        model.startAdding()
+                    }
+                } else if model.report == nil {
+                    Text("Checking which providers are connected…").font(.system(size: 13)).foregroundStyle(Theme.secondary)
+                }
+            }
+        }
+    }
+}
+
+/// The providers you can add, each with a line on what it offers.
+struct ProviderChooser: View {
+    var providers: [CloudProvider]
+    @ObservedObject var model: SettingsModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Add a provider").font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.text)
+                Spacer()
+                Button("Cancel") { model.cancelAdding() }.buttonStyle(.plain)
+                    .font(.system(size: 12.5)).foregroundStyle(Theme.accentInk)
+            }
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8, alignment: .top), count: 3),
+                      alignment: .leading, spacing: 8) {
+                ForEach(providers, id: \.name) { p in
+                    Button { model.chooseToAdd(p.name) } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(p.label).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.text)
+                            Text(ProviderDirectory.blurb(p.name)).font(.system(size: 11.5)).foregroundStyle(Theme.secondary)
+                                .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(.horizontal, 11).padding(.vertical, 9)
+                        .frame(maxWidth: .infinity, minHeight: 58, alignment: .topLeading)
+                        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Theme.fieldFill))
+                        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .strokeBorder(Theme.fieldBorder, lineWidth: 1))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(HoverButtonStyle(radius: 9))
+                }
+            }
+        }
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.fieldFill.opacity(0.5)))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.fieldBorder, lineWidth: 1))
+    }
+}
+
+/// Paste a provider's key: where to get one, a field that never shows it, Connect.
+struct KeyCard: View {
+    var provider: CloudProvider
+    @ObservedObject var model: SettingsModel
+    @State private var key = ""
+    @FocusState private var focused: Bool
+    @Environment(\.snapshot) private var snapshot
+
+    var body: some View {
+        let replacing = ProviderKeys.hasKey(provider)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(replacing ? "New key for \(provider.label)" : "Connect \(provider.label)")
+                        .font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.text)
+                    Text(ProviderDirectory.blurb(provider.name)).font(.system(size: 12)).foregroundStyle(Theme.secondary)
+                }
+                Spacer()
+                Button("Cancel") { model.cancelAdding() }.buttonStyle(.plain)
+                    .font(.system(size: 12.5)).foregroundStyle(Theme.accentInk)
+            }
+            HStack(spacing: 8) {
+                Group {
+                    if snapshot {
+                        Text("Paste your \(provider.label) key").foregroundStyle(Theme.secondary)
+                    } else {
+                        SecureField("Paste your \(provider.label) key", text: $key)
+                            .textFieldStyle(.plain)
+                            .foregroundStyle(Theme.text)
+                            .focused($focused)
+                            .onSubmit { model.connect(provider.name, key) }
+                            .onAppear { DispatchQueue.main.async { focused = true } }
+                    }
+                }
+                .font(.system(size: 13))
+                .padding(.horizontal, 12)
+                .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.fieldFill))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.fieldBorder, lineWidth: 1))
+                PillButton(title: "Connect", fill: Theme.accentWash, ink: Theme.text, height: 32) {
+                    model.connect(provider.name, key)
+                }
+            }
+            HStack(spacing: 4) {
+                if let url = URL(string: provider.keysURL) {
+                    // Opens the provider's page in the browser, on this click only.
+                    Button { NSWorkspace.shared.open(url) } label: {
+                        Text("Get a key ↗").font(.system(size: 12)).foregroundStyle(Theme.accentInk)
+                    }
+                    .buttonStyle(.plain)
+                    .help(provider.keysURL)
+                    Text("·").font(.system(size: 12)).foregroundStyle(Theme.secondary)
+                }
+                Text("Kept in a private file on this Mac, never shown again")
+                    .font(.system(size: 12)).foregroundStyle(Theme.secondary)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: 560, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.fieldFill.opacity(0.5)))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.fieldBorder, lineWidth: 1))
+    }
+}
+
+/// A job's model. In the cloud, the model list to search. On this Mac, a menu of Ollama's models and
+/// "Other…", which swaps the menu for a text field holding the current id. The core checks what is
+/// typed, as for any setting. The full id shows on hover.
 struct ModelPicker: View {
     var control: SettingsControl
     var job: ModelJob
@@ -1045,23 +1434,25 @@ struct ModelPicker: View {
 
     var body: some View {
         let current = model.value(control)?.stringValue ?? ""
-        let options = provider == .claude
-            ? ModelOptions.cloud(job, report: model.report)
-            : ModelOptions.ollama(job, current: current, report: model.ollamaReport)
-        let label = provider == .claude
-            ? ModelOptions.shown(current, job: job, report: model.report)
-            : SettingsOptions.label(for: model.value(control), in: options)
-        if model.editing == control {
-            CommitField(text: current, placeholder: provider == .claude ? "claude-… or openrouter:…" : "an Ollama model",
-                        autofocus: true,
-                        options: Self.menu(options, editing: true),
-                        onPick: { model.pick(control, $0) },
-                        onEnd: { if model.editing == control { model.editing = nil } }) {
-                model.setTyped(control, $0)
+        if provider == .claude {
+            ModelButton(label: ModelCatalog.title(current, report: model.report), current: current, model: model) {
+                model.set(control, .string($0))
             }
         } else {
-            Dropdown(label: label, options: Self.menu(options, editing: false)) { model.pick(control, $0) }
-                .help(current)
+            let options = ModelOptions.ollama(job, current: current, report: model.ollamaReport)
+            if model.editing == control {
+                CommitField(text: current, placeholder: "an Ollama model",
+                            autofocus: true,
+                            options: Self.menu(options, editing: true),
+                            onPick: { model.pick(control, $0) },
+                            onEnd: { if model.editing == control { model.editing = nil } }) {
+                    model.setTyped(control, $0)
+                }
+            } else {
+                Dropdown(label: SettingsOptions.label(for: model.value(control), in: options),
+                         options: Self.menu(options, editing: false)) { model.pick(control, $0) }
+                    .help(current)
+            }
         }
     }
 }

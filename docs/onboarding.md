@@ -122,7 +122,7 @@ When Wingsuit first finds your Claude sign-in, it asks once:
 It asks in the Setup window's Claude row while that window is open, and otherwise in a card above the bar. If you close Setup without answering, the card comes back.
 
 - **Use Claude** turns on the cloud roles.
-- **Stay local** keeps everything on this Mac. You can change this later in Settings › Models and safety.
+- **Stay local** keeps everything on this Mac. You can change this later in Settings › Models.
 
 ## 7. Check
 

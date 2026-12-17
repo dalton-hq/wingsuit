@@ -97,7 +97,7 @@ These are short extra clips, recorded in separate takes with the same Demo setup
 | B3 | Three agents at once: TextEdit, Notes and Numbers, each with a named ghost cursor (A · typing, B · waiting for you, C · done) | 5 s | The "many agents" shot, if the main take only shows two |
 | B4 | The Stuck card ("I tried twice and can't find …") with Show me and Skip | 3 s | Honesty about failure. Thread material. |
 | B5 | `wingsuit doctor` all green in the terminal | 3 s | "It installs in one command." Thread material. |
-| B6 | The Settings › Models and safety page with the Confirm-before checkboxes and the "Never look at" list | 3 s | Privacy post in the thread |
+| B6 | The Settings › Safety page with the Confirm-before checkboxes and the "Never look at" list | 3 s | Privacy post in the thread |
 | B7 | The latency dashboard (`docs/latency/index.html`) scrolling | 3 s | "Every stage has a number." |
 
 ## 7. Risks this storyboard depends on

@@ -70,26 +70,11 @@ func providerTests() {
         expectEqual(ModelJob.allCases.filter { $0.localNote != nil }, [.hardSteps])
     }
 
-    test("provider: the Claude lists offer only Claude ids, labelled with each job's effort") {
-        for job in ModelJob.allCases {
-            expectEqual(ids(ModelOptions.claude(job)),
-                        ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5", "claude-opus-5-5:fast",
-                         "claude-fable-5-2"])
-        }
-        // Writing and plans run every model at low effort (wingsuit-pilot compose.rs, plan.rs).
-        let low = ["Claude Haiku 5.5 · Low effort", "Claude Sonnet 5.5 · Low effort", "Claude Opus 5.5 · Low effort",
-                   "Claude Opus 5.5 Fast · Low effort · Premium API pricing", "Claude Fable 5.2 · Low effort"]
-        expectEqual(labels(ModelOptions.claude(.writing)), low)
-        expectEqual(labels(ModelOptions.claude(.plans)), low)
-        // Deep think runs Haiku at low effort and the rest at high (wingsuit-llm deep_effort).
-        expectEqual(labels(ModelOptions.claude(.deepThink)),
-                    ["Claude Haiku 5.5 · Low effort", "Claude Sonnet 5.5 · High effort", "Claude Opus 5.5 · High effort",
-                     "Claude Opus 5.5 Fast · High effort · Premium API pricing", "Claude Fable 5.2 · High effort"])
-        // The task loop runs hard steps at medium effort, whatever the model.
-        expectEqual(labels(ModelOptions.claude(.hardSteps)),
-                    ["Claude Haiku 5.5 · Medium effort", "Claude Sonnet 5.5 · Medium effort",
-                     "Claude Opus 5.5 · Medium effort", "Claude Opus 5.5 Fast · Medium effort · Premium API pricing",
-                     "Claude Fable 5.2 · Medium effort"])
+    test("provider: the Claude models are Claude ids, Opus Fast marked for its pricing") {
+        expectEqual(ModelCatalog.claude.map(\.id),
+                    ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5", "claude-opus-5-5:fast",
+                     "claude-fable-5-2"])
+        expectEqual(ModelCatalog.claude[3].detail, "Claude · smartest, quicker · premium pricing")
     }
 
     test("provider: Ollama lists show what is installed, by short name, vision marked for deep think") {
@@ -510,7 +495,7 @@ func providerTests() {
     test("provider: the prompt's words and buttons") {
         expectEqual(ConsentPrompt.ask.text, ConsentCopy.text)
         expectEqual(ConsentPrompt.ask.buttons, [.stayLocal, .useClaude])
-        expectEqual(ConsentPrompt.signIn.text, "Sign in to Claude first (run ant auth login in Terminal), or add a key under API keys.")
+        expectEqual(ConsentPrompt.signIn.text, "Sign in to Claude first (run ant auth login in Terminal), or connect a provider below.")
         expectEqual(ConsentPrompt.signIn.buttons, [.stayLocal, .checkAgain])
         expectEqual(ConsentPrompt.checking.text, "Checking your Claude sign-in…")
         expectEqual(ConsentPrompt.checking.buttons, [])

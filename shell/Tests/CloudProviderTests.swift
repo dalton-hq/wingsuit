@@ -1,8 +1,7 @@
 import Foundation
 
-// Cloud providers besides Claude on Settings › Models and safety: each job's menu offers Claude's
-// models and every keyed provider's own list (OpenRouter's by vendor), the status line names the
-// providers the jobs use, and an API keys group takes a key without ever showing it again.
+// Cloud providers besides Claude on Settings › Models: the status line names the providers the jobs
+// use, a key goes to the core once, and consent works with any provider's key.
 
 private let gemini = CloudModel(id: "google/gemini-3.5-flash", name: "Google: Gemini 3.5 Flash", vision: true)
 private let oss = CloudModel(id: "openai/gpt-oss-120b", name: "OpenAI: gpt-oss-120b", vision: false)
@@ -38,49 +37,6 @@ private final class Sent {
 }
 
 func cloudProviderTests() {
-    test("cloud: each job's menu lists Claude, then each ready provider's models under its name") {
-        let options = ModelOptions.cloud(.plans, report: cloudReport(providers: keyed))
-        let claude = options.filter { $0.group.isEmpty }
-        expectEqual(claude.compactMap(\.value.stringValue).filter { !$0.hasPrefix("claude-") }, [])
-        expectEqual(claude.count, 5)
-        let routed = options.filter { $0.group.first == "OpenRouter" }
-        // OpenRouter's hundreds of models sit under their vendor.
-        expectEqual(routed.map(\.group), [["OpenRouter", "google"], ["OpenRouter", "openai"]])
-        expectEqual(routed.compactMap(\.value.stringValue),
-                    ["openrouter:google/gemini-3.5-flash", "openrouter:openai/gpt-oss-120b"])
-        expectEqual(routed.map(\.label), ["Gemini 3.5 Flash", "gpt-oss-120b"])
-        let cerebras = options.filter { $0.group == ["Cerebras"] }
-        expectEqual(cerebras.compactMap(\.value.stringValue), ["cerebras:gpt-oss-120b"])
-    }
-
-    test("cloud: a provider without a working key says what it needs, and can't be picked") {
-        let options = ModelOptions.cloud(.plans, report: cloudReport(providers: keyed))
-        let xai = options.filter { $0.group == ["xAI Grok"] }
-        expectEqual(xai.map(\.label), ["Add a key under API keys"])
-        expectEqual(xai.map(\.enabled), [false])
-        expectEqual(options.filter { $0.group == ["Groq"] }.map(\.label), ["Its key didn't work"])
-        let unchecked = ModelOptions.cloud(.plans, report: cloudReport(providers: [provider("xai", "xAI Grok", .unchecked)]))
-        expectEqual(unchecked.filter { $0.group == ["xAI Grok"] }.map(\.label), ["Lists its models once the cloud is on"])
-        // No report yet: Claude only.
-        expectEqual(ModelOptions.cloud(.plans, report: nil).count, 5)
-    }
-
-    test("cloud: deep think marks the models that take images") {
-        let options = ModelOptions.cloud(.deepThink, report: cloudReport(providers: keyed))
-        expectEqual(options.filter { $0.group.first == "OpenRouter" }.map(\.label),
-                    ["Gemini 3.5 Flash · vision", "gpt-oss-120b"])
-    }
-
-    test("cloud: the menu shows the picked model with its provider") {
-        let r = cloudReport(providers: keyed)
-        expectEqual(ModelOptions.shown("openrouter:google/gemini-3.5-flash", job: .plans, report: r),
-                    "Gemini 3.5 Flash · OpenRouter")
-        expectEqual(ModelOptions.shown("xai:grok-fast", job: .plans, report: r), "grok-fast · xAI Grok")
-        expectEqual(ModelOptions.shown("claude-opus-5-5", job: .hardSteps, report: r),
-                    "Claude Opus 5.5 · Medium effort")
-        expectEqual(ModelOptions.shown("mystery", job: .plans, report: r), "mystery")
-    }
-
     test("cloud: a menu with groups becomes submenus, in order") {
         let options = [
             SettingsOption(label: "A", value: .string("a")),
@@ -107,11 +63,11 @@ func cloudProviderTests() {
                     "Using Claude · Cerebras")
         expectEqual(line(cloudValues(reason: "xai:grok-fast"), r),
                     StatusLine(tone: .warn,
-                               text: "xAI Grok has no key, so Hard steps runs on this Mac. Add one under API keys.",
+                               text: "xAI Grok has no key, so Hard steps runs on this Mac. Add one under Providers.",
                                checkAgain: false))
         expectEqual(line(cloudValues(reason: "groq:m", plan: "groq:m"), r),
                     StatusLine(tone: .warn,
-                               text: "Groq didn't take its key, so Plans and Hard steps run on this Mac. Check the key under API keys, then Check again.",
+                               text: "Groq didn't take its key, so Plans and Hard steps run on this Mac. Check the key under Providers, then Check again.",
                                checkAgain: true))
         // Only Claude: the words it always had.
         expectEqual(line(cloudValues(), cloudReport(claude: .signedOut, providers: keyed)).text,
@@ -136,20 +92,6 @@ func cloudProviderTests() {
         expectEqual(s.msgs.first, .keysSet(provider: "openrouter", key: nil))
     }
 
-    test("cloud: each provider's key row says where it stands") {
-        expectEqual(ProviderKeys.status(provider("xai", "xAI Grok", .noKey)),
-                    StatusLine(tone: .plain, text: "No key", checkAgain: false))
-        expectEqual(ProviderKeys.status(provider("xai", "xAI Grok", .unchecked)),
-                    StatusLine(tone: .plain, text: "Key saved · checked once the cloud is on", checkAgain: false))
-        expectEqual(ProviderKeys.status(provider("o", "O", .ready, [gemini, oss])),
-                    StatusLine(tone: .ok, text: "Key works · 2 models", checkAgain: false))
-        expectEqual(ProviderKeys.status(provider("o", "O", .ready, [gemini])).text, "Key works · 1 model")
-        expectEqual(ProviderKeys.status(provider("g", "Groq", .failed)),
-                    StatusLine(tone: .warn, text: "That key didn't work", checkAgain: true))
-        expect(ProviderKeys.hasKey(provider("g", "Groq", .failed)), "a failed key is still a key")
-        expect(!ProviderKeys.hasKey(provider("g", "Groq", .noKey)), "no key")
-    }
-
     test("cloud: a provider key is enough to skip the Claude sign-in prompt") {
         let s = Sent()
         s.model.values = cloudValues().merging(["privacy.local_only": .bool(true), "privacy.cloud_consent": .bool(false)]) { $1 }
@@ -168,13 +110,6 @@ func cloudProviderTests() {
                     "Use cloud models for hard steps? Text and, for deep think, screenshots of the window an agent is working in will be sent to Claude or the provider you pick.")
         expectEqual(ConsentCopy.useClaude, "Use cloud")
         expectEqual(ConsentPrompt.signIn.text,
-                    "Sign in to Claude first (run ant auth login in Terminal), or add a key under API keys.")
-    }
-
-    test("cloud: the API keys group sits right after the models, with no config key of its own") {
-        let groups = SettingsSection.models.groups
-        expectEqual(groups.map(\.heading).prefix(2), ["Provider and models", "API keys"])
-        expect(groups[1].keys, "the keys group")
-        expectEqual(groups[1].rows, [])
+                    "Sign in to Claude first (run ant auth login in Terminal), or connect a provider below.")
     }
 }

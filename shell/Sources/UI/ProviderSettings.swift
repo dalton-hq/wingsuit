@@ -1,9 +1,9 @@
 import Foundation
 
-// Settings › Models and safety: one switch picks where the LLM jobs run (Claude, or Ollama on this
-// Mac), each job row offers the chosen provider's models, a status line says whether that provider
-// works, and an inline prompt asks for cloud consent before Claude. These are the pure helpers; the
-// views live in SettingsView.swift. Spec: docs/superpowers/specs/2026-12-17-provider-switch-design.md.
+// Settings › Models: one switch picks where the LLM jobs run (the cloud, or Ollama on this Mac), a
+// status line says whether that works, and an inline prompt asks for cloud consent first. These are
+// the pure helpers; the cloud's model list is in ModelChoice.swift and the views in SettingsView.swift.
+// Specs: docs/superpowers/specs/2026-12-17-provider-switch-design.md, 2026-12-17-cloud-providers-design.md.
 
 /// Where the LLM jobs run. It is `privacy.local_only`: on is this Mac, off is the cloud (`claude`:
 /// Claude, and any other provider a job's model names, `openrouter:…`).
@@ -71,28 +71,6 @@ enum ModelOptions {
     /// The core's Ollama defaults (`config.rs`): the writing and plans model, then deep think's.
     static let localDefaults = ["qwen3.5:9b", "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M"]
 
-    /// The Claude models for a job, every value a `claude-…` id. Every label names the effort the job
-    /// runs that model at: writing and plans at low for every model (wingsuit-pilot `compose.rs`,
-    /// `plan.rs`), deep think Haiku at low and the rest at high (wingsuit-llm `deep_effort`), hard
-    /// steps at medium (the task loop).
-    static func claude(_ job: ModelJob) -> [SettingsOption] {
-        func effort(_ model: String) -> String {
-            switch job {
-            case .writing, .plans: return " · Low effort"
-            case .deepThink: return model == "haiku" ? " · Low effort" : " · High effort"
-            case .hardSteps: return " · Medium effort"
-            }
-        }
-        return [
-            SettingsOption(label: "Claude Haiku 5.5" + effort("haiku"), value: .string("claude-haiku-5-5")),
-            SettingsOption(label: "Claude Sonnet 5.5" + effort("sonnet"), value: .string("claude-sonnet-5-5")),
-            SettingsOption(label: "Claude Opus 5.5" + effort("opus"), value: .string("claude-opus-5-5")),
-            SettingsOption(label: "Claude Opus 5.5 Fast" + effort("opus") + " · Premium API pricing",
-                           value: .string("claude-opus-5-5:fast")),
-            SettingsOption(label: "Claude Fable 5.2" + effort("fable"), value: .string("claude-fable-5-2")),
-        ]
-    }
-
     /// The Ollama models for a job: what Ollama has, in its order, with deep think's vision models
     /// marked. A saved model it doesn't have stays first, marked. With nothing known (no report yet,
     /// or Ollama down), the saved model and the defaults. Labels are short names; values are full tags.
@@ -127,41 +105,8 @@ enum ModelOptions {
         return "Run ollama pull \(current)"
     }
 
-    /// The cloud models for a job: Claude's, then each provider the core listed, under its name.
-    /// A ready provider offers what it lists for its key, by vendor when its ids have one
-    /// ("google/…"); any other says what it needs, and can't be picked. Values carry the provider's
-    /// prefix (`openrouter:google/gemini-3.5-flash`).
-    static func cloud(_ job: ModelJob, report: ModelsReport?) -> [SettingsOption] {
-        var out = claude(job)
-        for p in report?.providers ?? [] {
-            switch p.state {
-            case .ready:
-                for m in p.models {
-                    let vendor = m.id.split(separator: "/", maxSplits: 1).count == 2
-                        ? [String(m.id.split(separator: "/")[0])] : []
-                    let vision = job == .deepThink && m.vision ? " · vision" : ""
-                    out.append(SettingsOption(label: modelName(m) + vision, value: .string("\(p.name):\(m.id)"),
-                                              group: [p.label] + vendor))
-                }
-            case .noKey, .unchecked, .failed:
-                out.append(SettingsOption(label: needs(p.state), value: .string(""), group: [p.label], enabled: false))
-            }
-        }
-        return out
-    }
-
-    /// What a provider that can't list its models needs.
-    private static func needs(_ state: ProviderState) -> String {
-        switch state {
-        case .noKey: return "Add a key under API keys"
-        case .unchecked: return "Lists its models once the cloud is on"
-        case .failed: return "Its key didn't work"
-        case .ready: return ""
-        }
-    }
-
     /// "Google: Gemini 3.5 Flash" → "Gemini 3.5 Flash": OpenRouter's names lead with the vendor,
-    /// which the menu already shows.
+    /// which the provider line already says.
     static func modelName(_ m: CloudModel) -> String {
         guard let r = m.name.range(of: ": ") else { return m.name }
         let rest = m.name[r.upperBound...]
@@ -175,15 +120,6 @@ enum ModelOptions {
         let name = String(id[..<colon])
         guard let p = report?.provider(name) else { return nil }
         return (p, String(id[id.index(after: colon)...]))
-    }
-
-    /// The menu's label for the saved cloud model: Claude's own label, a listed model's name with
-    /// its provider, else the id with its provider, else the id.
-    static func shown(_ id: String, job: ModelJob, report: ModelsReport?) -> String {
-        if let o = claude(job).first(where: { $0.value == .string(id) }) { return o.label }
-        guard let (p, model) = cloudProvider(id, report: report) else { return id }
-        let name = p.models.first { $0.id == model }.map(modelName) ?? model
-        return "\(name) · \(p.label)"
     }
 
     /// A tag's short name, the text after the last "/":
@@ -264,11 +200,11 @@ enum ProviderStatus {
             switch p.state {
             case .ready: continue
             case .noKey:
-                return StatusLine(tone: .warn, text: "\(p.label) has no key, so \(run(these)). Add one under API keys.",
+                return StatusLine(tone: .warn, text: "\(p.label) has no key, so \(run(these)). Add one under Providers.",
                                   checkAgain: false)
             case .failed:
                 return StatusLine(tone: .warn,
-                                  text: "\(p.label) didn't take its key, so \(run(these)). Check the key under API keys, then Check again.",
+                                  text: "\(p.label) didn't take its key, so \(run(these)). Check the key under Providers, then Check again.",
                                   checkAgain: true)
             case .unchecked:
                 return StatusLine(tone: .plain, text: "Checking \(p.label)…", checkAgain: false)
@@ -342,7 +278,7 @@ enum ConsentPrompt: Equatable {
     var text: String {
         switch self {
         case .ask: return ConsentCopy.text
-        case .signIn: return "Sign in to Claude first (run ant auth login in Terminal), or add a key under API keys."
+        case .signIn: return "Sign in to Claude first (run ant auth login in Terminal), or connect a provider below."
         case .checking: return "Checking your Claude sign-in…"
         case .failed: return "Your Claude sign-in didn't work. Run ant auth login in Terminal, then try again."
         case .away: return "\(ConnectionNotice.notConnected). Try again once it's back."
@@ -372,20 +308,33 @@ enum PromptButton: Equatable {
     }
 }
 
-/// A provider's row under API keys.
+/// A provider's row under Providers.
 enum ProviderKeys {
     /// Whether the core holds a key for `p`.
     static func hasKey(_ p: CloudProvider) -> Bool { p.state != .noKey }
 
     static func status(_ p: CloudProvider) -> StatusLine {
         switch p.state {
-        case .noKey: return StatusLine(tone: .plain, text: "No key", checkAgain: false)
-        case .unchecked:
-            return StatusLine(tone: .plain, text: "Key saved · checked once the cloud is on", checkAgain: false)
+        case .noKey: return StatusLine(tone: .plain, text: "Not connected", checkAgain: false)
+        case .unchecked: return StatusLine(tone: .plain, text: "Key saved · used once Cloud is on", checkAgain: false)
         case .ready:
             let n = p.models.count
-            return StatusLine(tone: .ok, text: "Key works · \(n) \(n == 1 ? "model" : "models")", checkAgain: false)
+            return StatusLine(tone: .ok, text: "Connected · \(n) \(n == 1 ? "model" : "models")", checkAgain: false)
         case .failed: return StatusLine(tone: .warn, text: "That key didn't work", checkAgain: true)
+        }
+    }
+
+    /// Claude's row, which leads the list: its sign-in, not a key.
+    static func claude(_ state: ClaudeState?, cloudOn: Bool) -> StatusLine {
+        switch state {
+        case nil: return StatusLine(tone: .plain, text: "Checking…", checkAgain: false)
+        case .ready: return StatusLine(tone: .ok, text: "Signed in", checkAgain: false)
+        case .found where !cloudOn:
+            return StatusLine(tone: .plain, text: "Signed in · checked once Cloud is on", checkAgain: false)
+        case .found:
+            return StatusLine(tone: .warn, text: "The sign-in didn't work. Run ant auth login in Terminal", checkAgain: true)
+        case .signedOut:
+            return StatusLine(tone: .plain, text: "Not signed in. Run ant auth login in Terminal to use it", checkAgain: true)
         }
     }
 }

@@ -1,0 +1,179 @@
+import Foundation
+
+// Settings › Models, made easy. The cloud side is one model for every job, picked from a list you
+// can search with suggestions first; the jobs show one by one only when asked or when they differ.
+// Providers are connected one at a time, and only connected ones are listed.
+
+/// One model in the list: what it's called, whose it is, and whether it sees the screen.
+struct ModelEntry: Equatable {
+    var id: String
+    var name: String
+    /// The provider's label ("Claude", "OpenRouter").
+    var provider: String
+    var vision: Bool
+    /// Hosted on chips made for speed.
+    var fast = false
+    /// Said instead of what the model sees (Claude's: "fastest Claude").
+    var note: String? = nil
+
+    /// "OpenRouter · sees the screen · very fast host".
+    var detail: String {
+        var parts = [provider, note ?? (vision ? "sees the screen" : "text only")]
+        if fast { parts.append("very fast host") }
+        return parts.joined(separator: " · ")
+    }
+}
+
+/// What the four cloud jobs use, as the Model row shows it.
+enum JobSummary: Equatable {
+    /// Every job uses `id`, except deep think when `id` can't see the screen: then `deep` is its own.
+    case same(String, deep: String?)
+    /// The jobs use this many different models.
+    case mixed(Int)
+}
+
+enum ModelCatalog {
+    static let claude: [ModelEntry] = [
+        ModelEntry(id: "claude-haiku-5-5", name: "Claude Haiku 5.5", provider: "Claude", vision: true,
+                   note: "fastest Claude"),
+        ModelEntry(id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", provider: "Claude", vision: true,
+                   note: "fast and smart"),
+        ModelEntry(id: "claude-opus-5-5", name: "Claude Opus 5.5", provider: "Claude", vision: true,
+                   note: "smartest, slower"),
+        ModelEntry(id: "claude-opus-5-5:fast", name: "Claude Opus 5.5 Fast", provider: "Claude", vision: true,
+                   note: "smartest, quicker · premium pricing"),
+        ModelEntry(id: "claude-fable-5-2", name: "Claude Fable 5.2", provider: "Claude", vision: true),
+    ]
+
+    /// Hosts that run models on chips made for speed.
+    static let fastHosts: Set<String> = ["groq", "cerebras", "sambanova"]
+
+    /// Shown first, when you can use them, in this order.
+    static let suggestions = [
+        "claude-sonnet-5-5", "claude-haiku-5-5",
+        "openrouter:google/gemini-3.5-flash", "gemini:gemini-3.5-flash",
+    ]
+
+    /// Claude's models, then every connected provider's, in the core's order.
+    static func entries(report: ModelsReport?) -> [ModelEntry] {
+        var out = claude
+        for p in report?.providers ?? [] where p.state == .ready {
+            for m in p.models {
+                out.append(ModelEntry(id: "\(p.name):\(m.id)", name: ModelOptions.modelName(m), provider: p.label,
+                                      vision: m.vision, fast: fastHosts.contains(p.name)))
+            }
+        }
+        return out
+    }
+
+    /// The entries holding every word of `query` in their name, id or provider, any case.
+    static func search(_ entries: [ModelEntry], _ query: String) -> [ModelEntry] {
+        let words = query.lowercased().split(whereSeparator: \.isWhitespace)
+        guard !words.isEmpty else { return entries }
+        return entries.filter { e in
+            let hay = "\(e.name) \(e.id) \(e.provider)".lowercased()
+            return words.allSatisfy { hay.contains($0) }
+        }
+    }
+
+    static func suggested(_ entries: [ModelEntry]) -> [ModelEntry] {
+        suggestions.compactMap { id in entries.first { $0.id == id } }
+    }
+
+    /// The list as drawn: suggestions, then each provider's models; while searching, only matches.
+    static func sections(_ entries: [ModelEntry], query: String) -> [(title: String, entries: [ModelEntry])] {
+        let searching = !query.trimmingCharacters(in: .whitespaces).isEmpty
+        var out: [(title: String, entries: [ModelEntry])] = []
+        if !searching {
+            let s = suggested(entries)
+            if !s.isEmpty { out.append(("Suggested", s)) }
+        }
+        for e in search(entries, query) {
+            if let i = out.firstIndex(where: { $0.title == e.provider && $0.title != "Suggested" }) {
+                out[i].entries.append(e)
+            } else {
+                out.append((e.provider, [e]))
+            }
+        }
+        return out
+    }
+
+    /// A model id typed in the search, usable as it is: one word, not listed, naming Claude or a
+    /// provider the core knows.
+    static func typed(_ query: String, entries: [ModelEntry], report: ModelsReport?) -> String? {
+        let id = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty, !id.contains(where: \.isWhitespace), !entries.contains(where: { $0.id == id }) else { return nil }
+        if id.hasPrefix("claude-") { return id }
+        guard let colon = id.firstIndex(of: ":"), id.index(after: colon) < id.endIndex,
+              report?.provider(String(id[..<colon])) != nil else { return nil }
+        return id
+    }
+
+    /// "Claude Haiku 5.5", "Gemini 3.5 Flash · OpenRouter", "grok-5 · xAI Grok".
+    static func title(_ id: String, report: ModelsReport?) -> String {
+        if id.isEmpty { return "Pick a model" }
+        if let e = entries(report: report).first(where: { $0.id == id }) {
+            return e.provider == "Claude" ? e.name : "\(e.name) · \(e.provider)"
+        }
+        if let (p, model) = ModelOptions.cloudProvider(id, report: report) { return "\(model) · \(p.label)" }
+        return id
+    }
+
+    /// Whether `id` sees the screen, when the list says.
+    static func vision(_ id: String, report: ModelsReport?) -> Bool? {
+        entries(report: report).first { $0.id == id }?.vision
+    }
+
+    static func summary(_ values: [String: JSONValue], report: ModelsReport?) -> JobSummary {
+        let ids = ModelJob.allCases.compactMap { values[settingsKey(for: $0.cloud)]?.stringValue }
+        let distinct = Set(ids).count
+        guard ids.count == ModelJob.allCases.count else { return .mixed(distinct) }
+        let (compose, plan, deep, reason) = (ids[0], ids[1], ids[2], ids[3])
+        guard compose == plan, plan == reason else { return .mixed(distinct) }
+        if deep == compose { return .same(compose, deep: nil) }
+        return vision(compose, report: report) == false ? .same(compose, deep: deep) : .mixed(distinct)
+    }
+
+    /// Under the Model row when deep think keeps its own model.
+    static func deepNote(_ s: JobSummary, report: ModelsReport?) -> String? {
+        guard case let .same(_, deep?) = s else { return nil }
+        return "Deep think stays on \(title(deep, report: report)): this model can't see the screen"
+    }
+}
+
+/// Where adding a provider is: picking which, then pasting its key.
+enum AddProvider: Equatable {
+    case choosing
+    case key(String)
+}
+
+enum ProviderDirectory {
+    private static let blurbs = [
+        "openrouter": "One key for hundreds of models from every lab",
+        "xai": "Grok models",
+        "gemini": "Google's Gemini models, including Flash",
+        "openai": "OpenAI's GPT models",
+        "groq": "Open models on chips made for speed",
+        "cerebras": "Open models on chips made for speed",
+        "mistral": "Mistral's models",
+        "deepseek": "DeepSeek's models",
+        "together": "Many open models",
+        "fireworks": "Many open models, served fast",
+        "deepinfra": "Many open models, low prices",
+        "sambanova": "Open models on chips made for speed",
+        "moonshot": "Kimi models",
+        "zai": "GLM models",
+        "hyperbolic": "Open models, low prices",
+    ]
+
+    static func blurb(_ name: String) -> String { blurbs[name] ?? "" }
+
+    /// Providers with a key, working or not, in the core's order.
+    static func connected(_ report: ModelsReport?) -> [CloudProvider] {
+        (report?.providers ?? []).filter { $0.state != .noKey }
+    }
+
+    static func addable(_ report: ModelsReport?) -> [CloudProvider] {
+        (report?.providers ?? []).filter { $0.state == .noKey }
+    }
+}

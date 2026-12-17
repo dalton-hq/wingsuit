@@ -112,16 +112,40 @@ enum SettingsSamples {
     static let report = ModelsReport(id: 1, claude: .ready, ollamaRunning: true, ollamaModels: [
         OllamaModel(name: "qwen3.5:9b", vision: true),
         OllamaModel(name: "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M", vision: true),
-    ], providers: [
-        CloudProvider(name: "openrouter", label: "OpenRouter", keysURL: "https://openrouter.ai/settings/keys",
-                      state: .ready, models: [
-                          CloudModel(id: "google/gemini-3.5-flash", name: "Google: Gemini 3.5 Flash", vision: true),
-                          CloudModel(id: "openai/gpt-oss-120b", name: "OpenAI: gpt-oss-120b", vision: false),
-                      ]),
-        CloudProvider(name: "xai", label: "xAI Grok", keysURL: "https://console.x.ai", state: .noKey, models: []),
-        CloudProvider(name: "groq", label: "Groq", keysURL: "https://console.groq.com/keys", state: .failed, models: []),
-        CloudProvider(name: "cerebras", label: "Cerebras", keysURL: "https://cloud.cerebras.ai", state: .noKey, models: []),
-    ])
+    ], providers: providers)
+
+    /// OpenRouter and Groq connected, Gemini's key saved, the rest waiting to be added.
+    static let providers: [CloudProvider] = {
+        func p(_ name: String, _ label: String, _ state: ProviderState = .noKey, _ models: [CloudModel] = []) -> CloudProvider {
+            CloudProvider(name: name, label: label, keysURL: "https://example.com/keys", state: state, models: models)
+        }
+        return [
+            p("openrouter", "OpenRouter", .ready, [
+                CloudModel(id: "anthropic/claude-sonnet-5.5", name: "Anthropic: Claude Sonnet 5.5", vision: true),
+                CloudModel(id: "google/gemini-3.5-flash", name: "Google: Gemini 3.5 Flash", vision: true),
+                CloudModel(id: "google/gemini-3.5-flash-lite", name: "Google: Gemini 3.5 Flash Lite", vision: true),
+                CloudModel(id: "openai/gpt-oss-120b", name: "OpenAI: gpt-oss-120b", vision: false),
+                CloudModel(id: "x-ai/grok-5-fast", name: "xAI: Grok 5 Fast", vision: true),
+            ]),
+            p("xai", "xAI Grok"),
+            p("gemini", "Google Gemini", .unchecked),
+            p("openai", "OpenAI"),
+            p("groq", "Groq", .ready, [
+                CloudModel(id: "llama-4-scout", name: "Llama 4 Scout", vision: true),
+                CloudModel(id: "gpt-oss-120b", name: "gpt-oss-120b", vision: false),
+            ]),
+            p("cerebras", "Cerebras"),
+            p("mistral", "Mistral"),
+            p("deepseek", "DeepSeek"),
+            p("together", "Together AI"),
+            p("fireworks", "Fireworks"),
+            p("deepinfra", "DeepInfra"),
+            p("sambanova", "SambaNova"),
+            p("moonshot", "Moonshot Kimi"),
+            p("zai", "Z.ai GLM"),
+            p("hyperbolic", "Hyperbolic"),
+        ]
+    }()
 
     /// One PNG per settings page, in a window frame like page 5, then Models from the Claude side, with
     /// the consent prompt open, and in trouble: no Claude sign-in, and an Ollama with nothing installed.
@@ -135,21 +159,42 @@ enum SettingsSamples {
         signedOut.claude = .signedOut
         var empty = report
         empty.ollamaModels = []
+        var one = claude
+        for key in ["models.llm_compose", "models.llm_plan", "models.llm_deep", "models.llm_reason"] {
+            one[key] = .string("openrouter:google/gemini-3.5-flash")
+        }
         return SettingsSection.allCases.map { ("settings-\($0.rawValue)", page($0)) } + [
             ("settings-models-claude", page(.models, values: claude)),
             ("settings-models-consent", page(.models, prompt: .ask)),
             ("settings-models-signed-out", page(.models, values: claude, report: signedOut)),
             ("settings-models-no-models", page(.models, report: empty)),
             ("settings-models-providers", page(.models, values: mixed)),
+            ("settings-models-one", page(.models, values: one)),
+            ("settings-models-add-provider", page(.models, values: one, adding: .choosing)),
+            ("settings-models-connect", page(.models, values: one, adding: .key("cerebras"))),
+            ("settings-model-browser", browser(current: "openrouter:google/gemini-3.5-flash")),
+            ("settings-model-search", browser(current: "", query: "flash")),
         ]
     }
 
+    private static func browser(current: String, query: String = "") -> AnyView {
+        let model = SettingsModel(values: values)
+        model.report = report
+        return AnyView(ModelBrowserView(model: model, current: current, query: query) { _ in }
+            .glass(cornerRadius: 12)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .padding(48)
+            .background(SnapshotCanvas()))
+    }
+
     private static func page(_ section: SettingsSection, values: [String: JSONValue] = values,
-                             report: ModelsReport = report, prompt: ConsentPrompt? = nil) -> AnyView {
+                             report: ModelsReport = report, prompt: ConsentPrompt? = nil,
+                             adding: AddProvider? = nil) -> AnyView {
         let model = SettingsModel(values: values, latency: latency)
         model.section = section
         model.report = report
         model.prompt = prompt
+        model.adding = adding
         return AnyView(SettingsSnapshotFrame { SettingsView(model: model) })
     }
 }

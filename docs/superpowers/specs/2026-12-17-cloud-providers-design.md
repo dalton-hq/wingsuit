@@ -12,7 +12,15 @@ Opus at medium effort wrote about 6,000 tokens per hard Tango turn at about 110 
 - **Keys** come from the provider's environment variable, else `<home>/keys.toml` (`openrouter = "…"`). The core writes that file and keeps it at 0600. A key typed in Settings goes to the core once (`keys.set`) and never comes back: the report says only `no_key`, `unchecked`, `ready` or `failed`. `Secret`'s `Debug` is redacted.
 - **Privacy.** Every provider client sits behind the same consent gate as Claude's. Local-only mode blocks them before any I/O. A role whose provider has no key runs on this Mac. Model lists are fetched only after cloud consent, only from providers with a key.
 - **Consent.** A provider key alone is enough: no Claude sign-in is needed. The copy names "Claude or the provider you pick". The prompt's button is "Use cloud".
-- **Settings.** The switch reads "On this Mac | Cloud". Each job's menu lists Claude's five models, then a submenu per provider. A ready provider lists what it serves for the key, under its vendor when the id has one (`google/…`). Any other provider shows one line it can't pick: "Add a key under API keys", "Lists its models once the cloud is on" or "Its key didn't work". The status line names the providers in use ("Using Claude · OpenRouter"), or the first one that can't take its jobs and which jobs stay on this Mac. A new "API keys" group has one row per provider: where its key stands, a secure field, and Remove or "Get a key".
+- **Settings › Models** (rebuilt the same day, after "it's dumb and unfriendly"):
+  - Safety moved to its own page, so Models holds only what thinks.
+  - The switch reads "Runs on: On this Mac | Cloud".
+  - On the cloud side, one **Model** row sets every job. It opens a list you can search, with Suggested first (Sonnet, Haiku, Gemini 3.5 Flash where connected), then each provider's models. Each line says whose it is and what it's for: "fastest Claude", "sees the screen", "text only", "very fast host" (Groq, Cerebras, SambaNova). A full id typed in the search (`openrouter:vendor/model`) can be used as it is.
+  - A text-only model never takes deep think, which reads the screen. Deep think keeps its own model, and the row says so.
+  - The four jobs stay folded under "Choose a model for each job", and show when asked or when they differ.
+  - **Providers** lists Claude's sign-in and only the providers with a key, each with where it stands ("Connected · 312 models", "That key didn't work", "Key saved · used once Cloud is on" with a Turn on Cloud button), Replace key and Remove.
+  - **Add a provider** opens a grid of the rest, each with a line on what it offers. Picking one opens a card with a secure field, Connect, and "Get a key ↗".
+  - The status line under the switch names the providers in use, or the first one that can't take its jobs and which jobs stay on this Mac.
 
 ## Tests
 
@@ -20,7 +28,7 @@ Opus at medium effort wrote about 6,000 tokens per hard Tango turn at about 110 
 - `crates/llm/tests/router.rs`: routing by prefix, and the local fallback without a key or consent.
 - `crates/core`: the keys file and its permissions, `keys.set` over the socket, and consent with only a key.
 - `crates/proto`: fixtures `shell/keys.set.json` and the extended `core/models.report.json`.
-- Shell: `Tests/CloudProviderTests.swift`, plus the snapshot `settings-models-providers`.
+- Shell: `Tests/CloudProviderTests.swift` and `Tests/ModelChoiceTests.swift`, plus the snapshots `settings-models-one`, `-providers`, `-add-provider`, `-connect`, `settings-model-browser` and `settings-model-search`.
 
 ## Open
 
