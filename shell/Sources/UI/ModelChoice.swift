@@ -10,6 +10,8 @@ struct ModelEntry: Equatable {
     var name: String
     /// The provider's label ("Claude", "OpenRouter").
     var provider: String
+    /// The provider's name, for its mark: "claude", "openrouter".
+    var providerName = "claude"
     var vision: Bool
     /// Hosted on chips made for speed.
     var fast = false
@@ -60,7 +62,7 @@ enum ModelCatalog {
         for p in report?.providers ?? [] where p.state == .ready {
             for m in p.models {
                 out.append(ModelEntry(id: "\(p.name):\(m.id)", name: ModelOptions.modelName(m), provider: p.label,
-                                      vision: m.vision, fast: fastHosts.contains(p.name)))
+                                      providerName: p.name, vision: m.vision, fast: fastHosts.contains(p.name)))
             }
         }
         return out

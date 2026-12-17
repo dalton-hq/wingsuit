@@ -49,6 +49,8 @@ func modelChoiceTests() {
                     ["openrouter:google/gemini-3.5-flash", "openrouter:openai/gpt-oss-120b", "groq:llama-4-scout"])
         expectEqual(all.dropFirst(5).map(\.name), ["Gemini 3.5 Flash", "gpt-oss-120b", "Llama 4 Scout"])
         expectEqual(all.dropFirst(5).map(\.provider), ["OpenRouter", "OpenRouter", "Groq"])
+        // Each line carries its provider's name too, for its mark.
+        expectEqual(all.map(\.providerName), Array(repeating: "claude", count: 5) + ["openrouter", "openrouter", "groq"])
         // Before the core answers, Claude's models are still there to pick.
         expectEqual(ModelCatalog.entries(report: nil).count, 5)
     }
@@ -214,5 +216,17 @@ func modelChoiceTests() {
         expectEqual(safety[0].rows.map(\.title),
                     ["Confirm before", "Countdown", "Ask when unsure", "Capture only leased windows", "Never look at"])
         expectEqual(safety[1].rows.map(\.title), ["Act without asking", "Act on changes", "Risky from score"])
+    }
+
+    test("providers: every provider and Claude has a mark that draws") {
+        MainActor.assumeIsolated {
+            for name in ["claude", "openrouter", "xai", "gemini", "openai", "groq", "cerebras", "mistral", "deepseek",
+                         "together", "fireworks", "deepinfra", "sambanova", "moonshot", "zai", "hyperbolic"] {
+                let image = ProviderIcon.image(name)
+                expect(image != nil, "\(name) has a mark")
+                expect((image?.size.width ?? 0) > 0, "\(name)'s mark has a size")
+            }
+            expect(ProviderIcon.image("nobody") == nil, "no mark for an unknown provider")
+        }
     }
 }

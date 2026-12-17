@@ -1040,6 +1040,8 @@ struct ConsentPromptView: View {
 /// A title and subtitle (or a status line) on the left, anything on the right, as rows have.
 struct LabeledRow<Content: View>: View {
     var title: String
+    /// A provider's mark before the title: its name and label.
+    var mark: (name: String, label: String)? = nil
     var subtitle: String? = nil
     var status: StatusLine? = nil
     var checkAgain: () -> Void = {}
@@ -1048,7 +1050,10 @@ struct LabeledRow<Content: View>: View {
     var body: some View {
         HStack(alignment: .top, spacing: 16) {
             VStack(alignment: .leading, spacing: 3) {
-                Text(title).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.text)
+                HStack(spacing: 8) {
+                    if let mark { ProviderMark(name: mark.name, label: mark.label, size: 20) }
+                    Text(title).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.text)
+                }
                 if let subtitle {
                     Text(subtitle).font(.system(size: 12)).foregroundStyle(Theme.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1228,7 +1233,8 @@ struct ModelBrowserView: View {
                     .padding(.horizontal, 10).padding(.top, 10).padding(.bottom, 3)
                 // A suggestion is also under its provider: each line's identity is its section's too.
                 ForEach(section.entries.map { (key: section.title + "\u{0}" + $0.id, entry: $0) }, id: \.key) { item in
-                    line(title: item.entry.name, detail: item.entry.detail, selected: item.entry.id == current) {
+                    line(title: item.entry.name, detail: item.entry.detail, selected: item.entry.id == current,
+                         mark: (item.entry.providerName, item.entry.provider)) {
                         onPick(item.entry.id)
                     }
                 }
@@ -1243,9 +1249,11 @@ struct ModelBrowserView: View {
         .padding(8)
     }
 
-    private func line(title: String, detail: String, selected: Bool, pick: @escaping () -> Void) -> some View {
+    private func line(title: String, detail: String, selected: Bool, mark: (String, String)? = nil,
+                      pick: @escaping () -> Void) -> some View {
         Button(action: pick) {
             HStack(spacing: 10) {
+                if let mark { ProviderMark(name: mark.0, label: mark.1, size: 24) }
                 VStack(alignment: .leading, spacing: 1) {
                     Text(title).font(.system(size: 13, weight: selected ? .semibold : .regular))
                         .foregroundStyle(Theme.text).lineLimit(1)
@@ -1265,6 +1273,30 @@ struct ModelBrowserView: View {
     }
 }
 
+/// A provider's mark on a small white tile, or its initial for one without a mark.
+struct ProviderMark: View {
+    var name: String
+    var label: String
+    var size: CGFloat = 22
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: size * 0.27, style: .continuous)
+            .fill(Color.white)
+            .overlay(RoundedRectangle(cornerRadius: size * 0.27, style: .continuous)
+                .strokeBorder(Color.black.opacity(0.1), lineWidth: 0.5))
+            .overlay {
+                if let image = ProviderIcon.image(name) {
+                    Image(nsImage: image).resizable().interpolation(.high).scaledToFit()
+                        .padding(size * 0.18)
+                } else {
+                    Text(String(label.prefix(1))).font(.system(size: size * 0.5, weight: .bold))
+                        .foregroundStyle(Color.black.opacity(0.7))
+                }
+            }
+            .frame(width: size, height: size)
+    }
+}
+
 /// Providers: Claude first, then each connected provider with where it stands, then Add a provider.
 /// A key goes to the core, which keeps it in keys.toml; it is never shown again.
 struct ProvidersView: View {
@@ -1274,10 +1306,10 @@ struct ProvidersView: View {
         let cloudOn = Provider.current(model.values) == .claude
         let addable = ProviderDirectory.addable(model.report)
         VStack(alignment: .leading, spacing: 18) {
-            LabeledRow(title: "Claude", status: ProviderKeys.claude(model.report?.claude, cloudOn: cloudOn),
+            LabeledRow(title: "Claude", mark: ("claude", "Claude"), status: ProviderKeys.claude(model.report?.claude, cloudOn: cloudOn),
                        checkAgain: { model.press(.checkAgain) }) { EmptyView() }
             ForEach(ProviderDirectory.connected(model.report), id: \.name) { p in
-                LabeledRow(title: p.label, status: ProviderKeys.status(p), checkAgain: { model.press(.checkAgain) }) {
+                LabeledRow(title: p.label, mark: (p.name, p.label), status: ProviderKeys.status(p), checkAgain: { model.press(.checkAgain) }) {
                     HStack(spacing: 8) {
                         if p.state == .unchecked, !cloudOn {
                             PillButton(title: "Turn on Cloud", fill: Theme.accentWash, ink: Theme.text, height: 28) {
@@ -1332,7 +1364,10 @@ struct ProviderChooser: View {
                 ForEach(providers, id: \.name) { p in
                     Button { model.chooseToAdd(p.name) } label: {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(p.label).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.text)
+                            HStack(spacing: 7) {
+                                ProviderMark(name: p.name, label: p.label, size: 18)
+                                Text(p.label).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.text)
+                            }
                             Text(ProviderDirectory.blurb(p.name)).font(.system(size: 11.5)).foregroundStyle(Theme.secondary)
                                 .lineLimit(2).fixedSize(horizontal: false, vertical: true)
                         }
@@ -1364,7 +1399,8 @@ struct KeyCard: View {
     var body: some View {
         let replacing = ProviderKeys.hasKey(provider)
         VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .firstTextBaseline) {
+            HStack(alignment: .top, spacing: 10) {
+                ProviderMark(name: provider.name, label: provider.label, size: 30)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(replacing ? "New key for \(provider.label)" : "Connect \(provider.label)")
                         .font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.text)
