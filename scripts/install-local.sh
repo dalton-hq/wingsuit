@@ -10,10 +10,14 @@
 #   scripts/install-local.sh --no-speech     skip the speech models (Silero, Smart Turn, Voxtral)
 #   scripts/install-local.sh --no-voxtral    skip only Voxtral (about 9 GB)
 #   scripts/install-local.sh --with-laya     also start Laya (quick questions) with docker compose
+#   scripts/install-local.sh --with-kev      also Kev on a Mac under 16 GB (skipped there by default)
+#   scripts/install-local.sh --any-size      also pull models too big for this Mac's memory
 #
 # What you get depends on this Mac's memory. 32 GB or more: qwen3.5:9b for writing and plans,
 # Kev 4B, Voxtral Realtime for speech (about 28 GB of downloads). Less: qwen3.5:4b, Kev 0.8B
-# and Apple's own speech-to-text (about 14 GB). Both add the 9B vision model for deep think.
+# and Apple's own speech-to-text (about 8 GB). The 9B vision model for deep think comes from 24 GB.
+# A model this Mac cannot load is not pulled (Wingsuit would refuse it anyway, so the Mac doesn't
+# swap itself to a halt): the same memory rule as wingsuit_llm::ollama::model_fits.
 # The models named in your config (wingsuit config get models.local_compose, ...) are the ones
 # installed, and a model you picked yourself is never replaced.
 set -euo pipefail
@@ -24,6 +28,8 @@ kev=1
 speech=1
 voxtral=1
 laya=0
+with_kev=0
+any_size=0
 for arg in "$@"; do
   case "$arg" in
     --dry-run) dry=1 ;;
@@ -31,7 +37,9 @@ for arg in "$@"; do
     --no-speech) speech=0 ;;
     --no-voxtral) voxtral=0 ;;
     --with-laya) laya=1 ;;
-    -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
+    --with-kev) with_kev=1 ;;
+    --any-size) any_size=1 ;;
+    -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
     *) echo "install-local.sh: unknown argument: $arg (try --help)" >&2; exit 2 ;;
   esac
 done
@@ -53,6 +61,24 @@ if [[ $big == 1 ]]; then
 else
   writer="qwen3.5:4b"; kev_default="jaredpalmer/kev-0.8b"
 fi
+# Under 16 GB Kev (a Python server) does not fit beside the writer and the user's apps.
+tiny=0
+if [[ $mem_gib -lt 16 ]]; then tiny=1; fi
+
+# The parameter count a model name gives, in billions ("qwen3.5:9b" -> 9); empty when none.
+params_of() {
+  tr 'A-Z' 'a-z' <<<"$1" | grep -oE '(^|[^a-z0-9.])[0-9]+(\.[0-9]+)?b($|[^a-z0-9])' \
+    | sed -E 's/^[^0-9]*//; s/b.*$//' | sort -g | tail -1
+}
+# About how many GB a model needs: 0.6 GB per billion parameters (4-bit) plus 1 GB.
+need_gb() { awk -v p="$1" 'BEGIN { printf "%.0f", p * 0.6 + 1 }'; }
+# Whether a model fits this Mac: it may take 35% of memory, and at least 3.5 GB.
+fits() {
+  local p; p="$(params_of "$1")"
+  [[ -z "$p" || $mem_gib -le 0 ]] && return 0
+  awk -v p="$p" -v m="$mem_gib" 'BEGIN { b = m * 0.35; if (b < 3.5) b = 3.5; exit !(p * 0.6 + 1 <= b) }'
+}
+
 STOCK_WRITER="qwen3.5:9b"   # the stock models.local_compose and models.local_plan
 STOCK_DEEP="hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M"
 
@@ -140,9 +166,17 @@ fi
 # --- 2. language models ------------------------------------------------------
 step 2 "Language models (about 4 GB for a 4B writer, 6.5 GB for the vision model)"
 # Writing and plans often share one model: pull each name once.
-models=("$compose")
-if [[ "$plan" != "$compose" ]]; then models+=("$plan"); fi
-if [[ "$deep" != "$compose" && "$deep" != "$plan" ]]; then models+=("$deep"); fi
+wanted=("$compose")
+if [[ "$plan" != "$compose" ]]; then wanted+=("$plan"); fi
+if [[ "$deep" != "$compose" && "$deep" != "$plan" ]]; then wanted+=("$deep"); fi
+models=()
+for m in "${wanted[@]}"; do
+  if [[ $any_size == 1 ]] || fits "$m"; then
+    models+=("$m")
+  else
+    say skipped "$m needs about $(need_gb "$(params_of "$m")") GB of memory, more than this $mem_gib GB Mac can spare; Wingsuit would refuse to load it. Pick a smaller model, or pull it anyway with --any-size"
+  fi
+done
 # `llama3.1` and `llama3.1:latest` are the same pull.
 is_pulled() {
   grep -Fxq "$1" <<<"$have" && return 0
@@ -150,10 +184,10 @@ is_pulled() {
 }
 have=""
 if [[ $dry == 1 ]]; then
-  for m in "${models[@]}"; do say would "run: ollama pull $m   (skipped when already pulled)"; done
+  for m in ${models[@]+"${models[@]}"}; do say would "run: ollama pull $m   (skipped when already pulled)"; done
 elif [[ $ollama_ready == 1 ]]; then
   have="$(ollama list 2>/dev/null | awk 'NR > 1 { print $1 }')"
-  for m in "${models[@]}"; do
+  for m in ${models[@]+"${models[@]}"}; do
     if is_pulled "$m"; then
       say ok "$m is already pulled"
     else
@@ -184,6 +218,8 @@ fi
 step 3 "Kev (the picker: chooses what to click for each request)"
 if [[ $kev == 0 ]]; then
   say skipped "Kev (--no-kev)"
+elif [[ $tiny == 1 && $with_kev == 0 ]]; then
+  say skipped "Kev: this $mem_gib GB Mac has little room beside the writer and your apps. Add it with --with-kev"
 elif [[ $dry == 1 ]]; then
   command -v uv >/dev/null 2>&1 || say would "run: brew install uv"
   say would "run: KEV_MODEL=$kev_model models/kev.sh   (clones Kev, starts it on 127.0.0.1:8080)"

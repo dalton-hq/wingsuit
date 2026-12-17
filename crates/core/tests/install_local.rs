@@ -216,7 +216,10 @@ fn a_bare_mac_gets_ollama_the_models_kev_and_the_speech_models() {
     assert!(at("brew install ollama") < at("brew services start ollama"));
     assert!(at("brew services start ollama") < at("ollama pull"));
     assert!(calls.contains("ollama pull qwen3.5:4b"), "{calls}");
-    assert!(calls.contains(&format!("ollama pull {DEEP}")), "{calls}");
+    assert!(
+        !calls.contains(&format!("ollama pull {DEEP}")),
+        "a 16 GB Mac cannot load the 9B vision model, so it is not pulled:\n{calls}"
+    );
     assert!(
         !calls.contains("ollama pull qwen3.5:9b"),
         "a 16 GB Mac gets the 4B writer:\n{calls}"
@@ -394,9 +397,9 @@ fn the_models_in_config_are_the_ones_pulled_and_never_replaced() {
         ("models.local_compose", "gpt-oss:20b"),
         ("models.local_plan", "gpt-oss:20b"),
         ("models.local_deep", "llava:7b"),
-        ("models.picker_model", "jaredpalmer/kev-4b"),
+        ("models.picker_model", "jaredpalmer/kev-0.8b"),
     ]);
-    let out = rig.run(16, &[]);
+    let out = rig.run(48, &[]);
     let all = text(&out);
     assert!(out.status.success(), "{all}");
     let calls = rig.calls();
@@ -409,7 +412,7 @@ fn the_models_in_config_are_the_ones_pulled_and_never_replaced() {
     assert!(!calls.contains("qwen3.5"), "{calls}");
     assert!(!calls.contains(DEEP), "{calls}");
     assert!(
-        calls.contains("models/kev.sh jaredpalmer/kev-4b"),
+        calls.contains("models/kev.sh jaredpalmer/kev-0.8b"),
         "the picker in config, not the RAM default:\n{calls}"
     );
     assert!(!calls.contains("config set"), "{calls}");
@@ -526,4 +529,66 @@ fn unknown_options_are_refused() {
     let rig = Rig::new();
     let out = rig.run(16, &["--nope"]);
     assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+}
+
+#[test]
+fn a_model_this_mac_cannot_load_is_not_pulled_unless_asked() {
+    let rig = Rig::new();
+    rig.server_running();
+    rig.config(&[
+        ("models.local_compose", "gpt-oss:20b"),
+        ("models.local_plan", "gpt-oss:20b"),
+        ("models.local_deep", DEEP),
+    ]);
+    let out = rig.run(16, &["--no-kev"]);
+    let all = text(&out);
+    assert!(out.status.success(), "{all}");
+    let calls = rig.calls();
+    assert!(!calls.contains("ollama pull"), "{calls}");
+    assert!(all.contains("gpt-oss:20b needs about"), "{all}");
+    assert!(
+        all.contains("--any-size"),
+        "says how to pull it anyway:\n{all}"
+    );
+
+    // Asked for: pulled anyway.
+    let out = rig.run(16, &["--no-kev", "--any-size"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let calls = rig.calls();
+    assert!(calls.contains("ollama pull gpt-oss:20b"), "{calls}");
+    assert!(calls.contains(&format!("ollama pull {DEEP}")), "{calls}");
+}
+
+#[test]
+fn a_24_gb_mac_gets_the_vision_model() {
+    let rig = Rig::new();
+    rig.server_running();
+    let out = rig.run(24, &["--no-kev"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(
+        rig.calls().contains(&format!("ollama pull {DEEP}")),
+        "{}",
+        rig.calls()
+    );
+}
+
+#[test]
+fn an_8_gb_mac_skips_kev_unless_asked() {
+    let rig = Rig::new();
+    rig.server_running();
+    let out = rig.run(8, &[]);
+    let all = text(&out);
+    assert!(out.status.success(), "{all}");
+    let calls = rig.calls();
+    assert!(!calls.contains("models/kev.sh"), "{calls}");
+    assert!(calls.contains("ollama pull qwen3.5:4b"), "{calls}");
+    assert!(all.contains("--with-kev"), "says how to add Kev:\n{all}");
+
+    let out = rig.run(8, &["--with-kev"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(
+        rig.calls().contains("models/kev.sh jaredpalmer/kev-0.8b"),
+        "{}",
+        rig.calls()
+    );
 }
