@@ -19,6 +19,7 @@ use wingsuit_llm::{LlmClient, LlmError, LlmEvent, LlmRequest, LlmResponse, Part,
 use wingsuit_pilot::config::{ListenMode, PilotConfig};
 use wingsuit_pilot::events::PilotEvent;
 use wingsuit_proto::clock::now_ns;
+use wingsuit_proto::messages::{ActivityKind, AgentState};
 use wingsuit_proto::screen::{Rect, WindowRef, WindowSnapshot};
 
 // ---------------------------------------------------------------- a scripted loop model
@@ -514,6 +515,232 @@ async fn words_said_over_two_loops_at_once_join_neither() {
     assert!(
         seen.iter().all(|s| !s.contains("They added:")),
         "the words joined one of two loops: {seen:#?}"
+    );
+}
+
+// ---------------------------------------------------------------- typed corrections
+
+/// Text the user sends from the panel's field.
+async fn panel_text(p: &P, text: &str) {
+    send(
+        p,
+        PilotEvent::UserTask {
+            text: text.into(),
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+}
+
+/// Breaks if text typed into the panel over the user's running loop waits in the queue as a
+/// task of its own instead of joining the loop's goal, or if the plan the loop was making
+/// without it still acts.
+#[tokio::test(start_paused = true)]
+async fn text_typed_in_the_panel_over_a_running_loop_joins_its_goal() {
+    let llm = script();
+    let p = pilot(llm.clone(), PilotConfig::default(), picker(&[]));
+    type_in(&p, "bump the font up a bit").await;
+    // The first plan is still thinking when the user sends the correction.
+    until(|| llm.seen().len() == 1).await;
+    panel_text(&p, "actually make it smaller").await;
+    idle(&p).await;
+
+    let seen = llm.seen();
+    assert!(
+        seen.get(1)
+            .is_some_and(|s| s.contains("They added: actually make it smaller")),
+        "the loop's next plan never saw the correction: {seen:#?}"
+    );
+    assert_eq!(
+        clicked(&p.fake),
+        vec![SMALLER],
+        "only the corrected step ran"
+    );
+    let outcomes = status(&p).outcomes;
+    assert!(
+        outcomes
+            .iter()
+            .all(|(said, _)| said != "actually make it smaller"),
+        "the correction also ran as a request of its own: {outcomes:#?}"
+    );
+}
+
+/// Breaks if text typed on the older typed channel over the user's running loop waits in the
+/// queue instead of joining the loop's goal, as panel text does.
+#[tokio::test(start_paused = true)]
+async fn text_typed_over_a_running_loop_joins_its_goal() {
+    let llm = script();
+    let p = pilot(llm.clone(), PilotConfig::default(), picker(&[]));
+    type_in(&p, "bump the font up a bit").await;
+    until(|| llm.seen().len() == 1).await;
+    type_in(&p, "actually make it smaller").await;
+    idle(&p).await;
+
+    assert_eq!(clicked(&p.fake), vec![SMALLER], "{:#?}", llm.seen());
+    let outcomes = status(&p).outcomes;
+    assert!(
+        outcomes
+            .iter()
+            .all(|(said, _)| said != "actually make it smaller"),
+        "the correction also ran as a request of its own: {outcomes:#?}"
+    );
+}
+
+/// Breaks if text typed over two loops at once (one per app) joins either loop: which task it
+/// corrects is unclear, so it waits its turn as a task of its own.
+#[tokio::test(start_paused = true)]
+async fn text_typed_over_two_loops_at_once_joins_neither() {
+    let answered = || -> Turn {
+        let mut done = turn("Checked", vec![], true);
+        done["answer"] = json!("Done.");
+        let done = done.to_string();
+        Box::new(move |_| done.clone())
+    };
+    let llm = ScriptLlm::slow(vec![
+        (Duration::from_secs(5), answered()),
+        (Duration::from_secs(5), answered()),
+        (Duration::ZERO, answered()),
+        (Duration::ZERO, answered()),
+    ]);
+    let unsure = unsure_picker(
+        &[
+            rule("thingy", "Bigger", "click"),
+            rule("gizmo", "Reply", "click"),
+        ],
+        0.01,
+    );
+    let p = pilot(llm.clone(), PilotConfig::default(), unsure);
+    type_in(
+        &p,
+        "click the thingy in Notes, then click the gizmo in Mail",
+    )
+    .await;
+    until(|| llm.seen().len() == 2).await;
+    panel_text(&p, "actually make it smaller").await;
+    // Both loops reach their goals, and then the text runs as a request of its own.
+    idle(&p).await;
+
+    let seen = llm.seen();
+    assert!(
+        seen.iter().all(|s| !s.contains("They added:")),
+        "the text joined one of two loops: {seen:#?}"
+    );
+    let outcomes = status(&p).outcomes;
+    assert!(
+        outcomes
+            .iter()
+            .any(|(said, _)| said == "actually make it smaller"),
+        "the text never ran as a request of its own: {outcomes:#?}"
+    );
+}
+
+/// The user clicks in the editor while the loop works: it pauses for them.
+async fn hold_the_editor(p: &P) {
+    send(
+        p,
+        PilotEvent::Activity {
+            win: EDITOR,
+            kind: ActivityKind::MouseDown,
+            x: 1.0,
+            y: 1.0,
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    until(|| {
+        status(p)
+            .agents
+            .iter()
+            .any(|a| a.state == AgentState::Paused)
+    })
+    .await;
+}
+
+/// The loop has not moved while held, and the bar still says it is paused.
+fn still_held(p: &P, llm: &ScriptLlm) {
+    assert!(clicked(&p.fake).is_empty(), "the loop went on while held");
+    assert_eq!(llm.seen().len(), 1, "the loop planned while held");
+    let bars = p.ui.rec.bars();
+    assert_eq!(
+        bars.last().map(|b| b.text.as_str()),
+        Some("Agent A paused in Notes"),
+        "the bar left the pause: {bars:#?}"
+    );
+}
+
+/// Breaks if a correction typed while the user holds the loop's window lets the loop go on
+/// before they resume it, or takes the paused bar down: the typed words wait for the loop, and
+/// it stays paused.
+#[tokio::test(start_paused = true)]
+async fn text_typed_while_the_user_holds_the_loops_window_waits_for_resume() {
+    let llm = script();
+    let p = pilot(llm.clone(), PilotConfig::default(), picker(&[]));
+    type_in(&p, "bump the font up a bit").await;
+    until(|| llm.seen().len() == 1).await;
+    hold_the_editor(&p).await;
+    panel_text(&p, "actually make it smaller").await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+
+    still_held(&p, &llm);
+    say(&p, 3, "keep going").await;
+    idle(&p).await;
+
+    assert_eq!(clicked(&p.fake), vec![SMALLER], "{:#?}", llm.seen());
+}
+
+/// Breaks if a correction said while the user holds the loop's window lets the loop go on
+/// before they resume it, or takes the paused bar down, as a typed one must not.
+#[tokio::test(start_paused = true)]
+async fn words_said_while_the_user_holds_the_loops_window_wait_for_resume() {
+    let llm = script();
+    let p = pilot(llm.clone(), PilotConfig::default(), picker(&[]));
+    type_in(&p, "bump the font up a bit").await;
+    until(|| llm.seen().len() == 1).await;
+    hold_the_editor(&p).await;
+    send(&p, PilotEvent::BargeIn { t_ns: now_ns() }).await;
+    say(&p, 2, "actually make it smaller").await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+
+    still_held(&p, &llm);
+    say(&p, 3, "keep going").await;
+    idle(&p).await;
+
+    assert_eq!(clicked(&p.fake), vec![SMALLER], "{:#?}", llm.seen());
+}
+
+/// Breaks if text the loop took in but never read comes back as overheard speech instead of
+/// as the typed request it was: while the pilot always listens, speech must first pass the
+/// check that it was for the pilot, and here that check says no to anything spoken.
+#[tokio::test(start_paused = true)]
+async fn text_typed_over_a_loop_that_never_reads_it_runs_as_typed() {
+    let llm = ScriptLlm::slow(vec![
+        (Duration::ZERO, resize()),
+        (Duration::ZERO, resize()),
+        (Duration::ZERO, finished()),
+    ]);
+    let mut cfg = PilotConfig {
+        listen_mode: ListenMode::Always,
+        ..PilotConfig::default()
+    };
+    cfg.drive.max_turns = 1;
+    let not_for_me = Tune {
+        for_me: 0.01,
+        ..Tune::default()
+    };
+    let p = pilot(llm.clone(), cfg, picker_tuned(&[], not_for_me));
+    // The loop's only click is still landing when the user types over it.
+    p.fake.set_latency_for("click", Duration::from_secs(3));
+    type_in(&p, "bump the font up a bit").await;
+    until(|| clicked(&p.fake).len() == 1).await;
+    panel_text(&p, "actually make it smaller").await;
+    idle(&p).await;
+
+    let outcomes = status(&p).outcomes;
+    assert!(
+        outcomes
+            .iter()
+            .any(|(said, _)| said == "actually make it smaller"),
+        "the text never ran: {outcomes:#?}"
     );
 }
 

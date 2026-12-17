@@ -1314,8 +1314,9 @@ enum Internal {
     Finished(u64),
     /// Every task a stop-all cancelled has returned.
     Stopped,
-    /// Words the user said over a task loop that it took but never read: it ended first.
-    Unread { utterance: u64, text: String },
+    /// Words the user said or typed over a task loop that it took but never read: it ended
+    /// first.
+    Unread(Said),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1500,8 +1501,8 @@ impl Controller {
             }
             Internal::Stopped => self.stopping = self.stopping.saturating_sub(1),
             // They run as a request of their own, as they did before loops took words.
-            Internal::Unread { utterance, text } => {
-                self.spawn_turn(utterance, text, Source::Voice, None);
+            Internal::Unread(said) => {
+                self.spawn_turn(said.utterance, said.text, said.source, None);
             }
         }
     }
@@ -2081,9 +2082,14 @@ impl Controller {
             }
             return false;
         }
-        // Words said over the one task loop running go to its goal, and it goes on.
+        // Words over the one task loop running go to its goal, and it goes on: spoken ones end
+        // the barge-in pause, and the loop's bar comes back over the ack.
         if self.steer(source, utterance, &text) {
-            self.resume(false);
+            if self.barged {
+                self.resume(false);
+            } else {
+                self.restore_bar();
+            }
             return false;
         }
         // Anything else resumes the agents and runs as a new request. An agent the user took a
@@ -2255,23 +2261,34 @@ impl Controller {
         self.shared.bar(bar_listening(""));
     }
 
-    /// Words the user said over working agents, for the one task loop running: they join its
-    /// goal (`DriveHost::steer`). False, and nothing taken, when no single loop runs.
+    /// Words the user said or typed over working agents, for the one task loop running: they
+    /// join its goal (`DriveHost::steer`), and a plan it is making without them is dropped.
+    /// False, and nothing taken, when no single loop runs.
     fn steer(&self, source: Source, utterance: Option<u64>, text: &str) -> bool {
+        // Spoken words reach a loop over a barge-in; typed ones always do.
+        let over = self.barged || source != Source::Voice;
         // Always listening, spoken words must first pass the check that they were for the
         // pilot: only a request of their own makes it.
         let gated = source == Source::Voice && self.cfg.listen_mode == ListenMode::Always;
         // The pilot's own words keep their meaning.
         let own = is_just_do_it(text) || undo_scope(text).is_some() || teach::is_how_to(text);
-        if !self.barged || gated || own {
+        if !over || gated || own {
             return false;
         }
         let Some(u) = utterance else { return false };
         let mut steering = lock(&self.shared.steering);
-        let mut open = steering.values_mut().filter(|s| !s.cancel.is_cancelled());
+        let mut open = steering
+            .iter_mut()
+            .filter(|(_, s)| !s.cancel.is_cancelled());
         match (open.next(), open.next()) {
-            (Some(slot), None) => {
-                slot.said.push((u, text.to_string()));
+            (Some((&seat, slot)), None) => {
+                slot.said.push(Said {
+                    utterance: u,
+                    text: text.to_string(),
+                    source,
+                });
+                // A loop working on, unpaused, drops the plan it is making without them.
+                self.shared.agents.nudge(seat);
                 true
             }
             _ => false,
@@ -2315,8 +2332,14 @@ impl Controller {
     }
 
     fn restore_bar(&self) {
+        let agents = &self.shared.agents;
         if let Some(g) = self.shared.group() {
             self.shared.bar(g.bar());
+        } else if let Some(held) = agents.live().into_iter().find(|n| agents.is_held(n)) {
+            // The user's hand still holds it: the bar says so, never its last step.
+            let app = self.shared.agent_app(&held);
+            self.shared
+                .bar(bar_paused(&held, &copy::paused(&held, &app)));
         } else if let Some(bar) = lock(&self.shared.last_bar).clone() {
             self.shared.bar(bar);
         }
@@ -5157,7 +5180,7 @@ impl Turn {
             lines: Mutex::new(Vec::new()),
             added: Mutex::new(Vec::new()),
         };
-        // The user's own request takes what they say over it while it runs.
+        // The user's own request takes what they say or type over it while it runs.
         let steering = self
             .task
             .is_none()
@@ -6222,16 +6245,26 @@ impl Turn {
 struct Steer {
     /// The loop's turn: words never go to a loop that was stopped.
     cancel: CancellationToken,
-    /// What the user said over the loop that it has not read yet: `(utterance, words)`.
-    said: Vec<(u64, String)>,
+    /// What the user said or typed over the loop that it has not read yet.
+    said: Vec<Said>,
+}
+
+/// Words the user said or typed over a task loop, for its goal.
+#[derive(Clone)]
+struct Said {
+    utterance: u64,
+    text: String,
+    /// Words the loop never reads run as a request from where they came: typed text is never
+    /// checked as overheard speech.
+    source: Source,
 }
 
 /// The words of `said`, oldest first.
-fn texts(said: &[(u64, String)]) -> Vec<String> {
-    said.iter().map(|(_, t)| t.clone()).collect()
+fn texts(said: &[Said]) -> Vec<String> {
+    said.iter().map(|s| s.text.clone()).collect()
 }
 
-/// While the user's own task loop runs, what they say over it goes to its goal
+/// While the user's own task loop runs, what they say or type over it goes to its goal
 /// (`Controller::steer`). Closing it hands back what the loop never read: those words run as a
 /// request of their own, unless the loop was stopped.
 struct Steering<'a> {
@@ -6255,11 +6288,8 @@ impl Drop for Steering<'_> {
         if slot.cancel.is_cancelled() {
             return;
         }
-        for (utterance, text) in slot.said {
-            let _ = self
-                .shared
-                .internal
-                .send(Internal::Unread { utterance, text });
+        for said in slot.said {
+            let _ = self.shared.internal.send(Internal::Unread(said));
         }
     }
 }
@@ -6268,8 +6298,8 @@ impl Drop for Steering<'_> {
 struct PanelHost<'a> {
     turn: &'a Turn,
     lines: Mutex<Vec<LineRef>>,
-    /// What the user added to the goal while the loop worked, oldest first: `(utterance, words)`.
-    added: Mutex<Vec<(u64, String)>>,
+    /// What the user added to the goal while the loop worked, oldest first.
+    added: Mutex<Vec<Said>>,
 }
 
 #[async_trait::async_trait]

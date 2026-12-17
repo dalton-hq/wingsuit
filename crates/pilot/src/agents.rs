@@ -471,6 +471,23 @@ impl AgentManager {
         was
     }
 
+    /// The user changed the goal of context `id` while it works: a plan it is making without the
+    /// change is dropped, and it looks again, as after a pause. A context that waits at its
+    /// gate (held by the user's hand, or paused by a barge-in) reads the change once resumed:
+    /// this never resumes it.
+    pub fn nudge(&self, id: u64) {
+        // Under the lock, so no hold can land between the pause and the resume.
+        let inner = lock(&self.inner);
+        for l in inner
+            .live
+            .iter()
+            .filter(|l| l.id == id && !l.gate.is_paused())
+        {
+            l.gate.pause();
+            l.gate.resume();
+        }
+    }
+
     /// Agent `name` waits at its gate: held by the user's hand, or paused by a barge-in.
     pub fn is_paused(&self, name: &str) -> bool {
         lock(&self.inner)
