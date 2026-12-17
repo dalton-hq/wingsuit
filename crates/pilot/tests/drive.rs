@@ -814,23 +814,52 @@ async fn a_no_effect_click_allows_replanning_but_not_an_accidental_second_press(
     assert!(llm.seen(1).contains("do not repeat"), "{}", llm.seen(1));
 }
 
+/// Breaks if the request's words decide whether a control may be pressed twice. "Twice" is the
+/// planner's to read: it plans both presses in one turn, and both land however it was said.
 #[tokio::test(start_paused = true)]
-async fn an_explicit_double_click_can_land_twice_without_a_visible_change() {
-    let llm = ScriptLlm::new(vec![
-        click_reply(),
-        click_reply(),
-        says(turn("Done", vec![], true)),
-    ]);
-    let h = harness(PilotConfig::default(), llm, vec![]);
-    let out = drive(
-        &h.s.ctx,
-        &mail_win(),
-        &goal("click Reply twice"),
-        h.host.as_ref(),
-    )
-    .await;
-    assert_eq!(clicks(&h.s.fake), [token_of("Reply"), token_of("Reply")]);
-    assert!(matches!(out.end, DriveEnd::Done { .. }), "{out:?}");
+async fn a_second_press_planned_in_the_same_turn_lands_whatever_the_request_says() {
+    let both = || -> Turn {
+        Box::new(|seen| {
+            let n = n_of(seen, "Reply");
+            let press = || act(json!({"do":"click","n":n}));
+            turn("Pressing Reply twice", vec![press(), press()], false).to_string()
+        })
+    };
+    for request in [
+        "press Reply twice",
+        "click Reply twice",
+        "hit reply two times",
+    ] {
+        let llm = ScriptLlm::new(vec![both(), says(turn("Done", vec![], true))]);
+        let h = harness(PilotConfig::default(), llm, vec![]);
+        let out = drive(&h.s.ctx, &mail_win(), &goal(request), h.host.as_ref()).await;
+        assert_eq!(
+            clicks(&h.s.fake),
+            [token_of("Reply"), token_of("Reply")],
+            "{request}"
+        );
+        assert!(
+            matches!(out.end, DriveEnd::Done { .. }),
+            "{request}: {out:?}"
+        );
+    }
+}
+
+/// Breaks if the request's words let a later turn press again a control that changed nothing:
+/// on the same screen, that second press would undo or redo the first blindly.
+#[tokio::test(start_paused = true)]
+async fn a_later_turn_cannot_repeat_a_press_that_changed_nothing_whatever_the_request_says() {
+    for request in ["click Reply twice", "double click Reply"] {
+        let llm = ScriptLlm::new(vec![
+            click_reply(),
+            click_reply(),
+            says(turn("Done", vec![], true)),
+        ]);
+        let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+        drive(&h.s.ctx, &mail_win(), &goal(request), h.host.as_ref()).await;
+        assert_eq!(clicks(&h.s.fake), [token_of("Reply")], "{request}");
+        assert!(llm.seen(2).contains("showed no change"), "{}", llm.seen(2));
+    }
 }
 
 fn scroll_batch(dirs: &'static [&'static str]) -> Turn {

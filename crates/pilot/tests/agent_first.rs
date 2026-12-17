@@ -529,3 +529,14 @@ fn both_planners_are_offered_the_close_and_leave_tools() {
         "{LOCAL_DRIVE_PROMPT}"
     );
 }
+
+/// Pressing a control more than once is the planner's to plan, not a phrase Wingsuit listens
+/// for: both prompts say every press goes in one turn, because a later turn cannot press
+/// again a control that changed nothing.
+#[test]
+fn both_planners_are_told_a_repeated_press_goes_in_one_turn() {
+    use wingsuit_pilot::drive::{DRIVE_PROMPT, LOCAL_DRIVE_PROMPT};
+    for prompt in [DRIVE_PROMPT, LOCAL_DRIVE_PROMPT] {
+        assert!(prompt.contains("more than once"), "{prompt}");
+    }
+}

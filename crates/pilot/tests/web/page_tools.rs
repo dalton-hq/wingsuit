@@ -179,6 +179,31 @@ async fn a_click_that_leaves_the_page_ends_the_batch() {
     assert_eq!(clicks(&p.fake), ["m:50"], "{:?}", outcomes(&p));
 }
 
+/// Breaks if the request's words decide what a press that changed nothing means. On a page it
+/// ends the batch however the request was said: the rest was planned on a press that did nothing.
+#[tokio::test(start_paused = true)]
+async fn a_press_that_changes_nothing_on_a_page_ends_the_batch_whatever_the_request_says() {
+    for request in [
+        "nyt wordle is open in safari, finish the game",
+        "in the wordle in safari, press c and then r on its keyboard",
+    ] {
+        let (probe, _, probe_llm) = page_pilot(&[SOLVED]);
+        panel(&probe, request).await;
+        let first = observation(&probe_llm, 0);
+        let c = number(&first, "add c");
+        let r = number(&first, "add r");
+        let batch = format!(
+            r#"{{"note":"Guessing","actions":[{{"do":"click","n":{c}}},{{"do":"click","n":{r}}}],"answer":null,"ask":null,"done":false}}"#
+        );
+        let (p, _, llm) = page_pilot(&[&batch, SOLVED]);
+        p.fake.on_click("m:50", |_| {});
+        panel(&p, request).await;
+        assert_eq!(clicks(&p.fake), ["m:50"], "{request}: {:?}", outcomes(&p));
+        let after = observation(&llm, 1);
+        assert!(after.contains("page has not changed"), "{request}: {after}");
+    }
+}
+
 /// Breaks if a link that changes its own page in place (a tab, the next step of an exercise,
 /// a key drawn as a link) is an unverified click: the batch would stop there, and the next
 /// turn would hear the click may not have happened.

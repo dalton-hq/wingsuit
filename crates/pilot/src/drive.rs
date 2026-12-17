@@ -1285,9 +1285,13 @@ impl Required {
 /// What a batch carries from one action to the next.
 #[derive(Default)]
 struct Scratch {
-    /// A driver receipt is not evidence that pressing the same control a
-    /// second time is useful. Bind this to observed state, not model numbers.
-    unchanged_click: Option<(wingsuit_proto::screen::WindowRef, u64, Selector)>,
+    /// A press that changed nothing, and the batch that planned it. A driver receipt is not
+    /// evidence that pressing the same control again is useful: a later turn that picks it on
+    /// the same screen would undo or redo it blindly. A repeat planned in the same batch is
+    /// meant. Bind this to observed state, not model numbers.
+    unchanged_click: Option<(wingsuit_proto::screen::WindowRef, u64, Selector, usize)>,
+    /// Counts the batches, so a press's guard binds only the turns after it.
+    batch: usize,
     /// Receipt for just this attempt, consumed before the next step begins.
     delivered: Option<StepOutcome>,
     /// What a `look` saw, for the next observation.
@@ -1838,7 +1842,8 @@ async fn act_one(
                 Ok(el) => el,
                 Err(did) => return did,
             };
-            if let Some((window, state, selector)) = &scratch.unchanged_click
+            if let Some((window, state, selector, batch)) = &scratch.unchanged_click
+                && *batch != scratch.batch
                 && *window == win.win
                 && selector.matches(el)
                 && *state == obs.state
@@ -2126,27 +2131,17 @@ async fn act_one(
                 && matches!(act.verb, Verb::Click | Verb::Select)
                 && let Some(el) = act.n.and_then(|n| element(obs, n))
             {
-                let words = said_words(&goal.text);
-                let words = unled(&words);
-                if !(starts_with(words, "double click")
-                    || starts_with(words, "double-click")
-                    || (starts_with(words, "click")
-                        && (holds(words, "twice") || holds(words, "two times"))))
-                {
-                    scratch.unchanged_click = Some((win.win, obs.state, Selector::of(el)));
-                    if page.is_some()
-                        && !words.iter().any(|w| {
-                            matches!(w.as_str(), "click" | "tap" | "press" | "hit" | "select")
-                        })
-                    {
-                        return Did::failed(
-                            "pressed once but the page has not changed, do not repeat it. Try a different control or ask for help",
-                        );
-                    }
-                    return Did::ok(
-                        "pressed once without a visible change, do not repeat it. Check the result or try a different control",
+                scratch.unchanged_click =
+                    Some((win.win, obs.state, Selector::of(el), scratch.batch));
+                // The rest of the batch was planned on a page this press was meant to change.
+                if page.is_some() {
+                    return Did::failed(
+                        "pressed once but the page has not changed, do not repeat it. Try a different control or ask for help",
                     );
                 }
+                return Did::ok(
+                    "pressed once without a visible change, do not repeat it. Check the result or try a different control",
+                );
             }
             if left_page {
                 Did {
@@ -2864,6 +2859,7 @@ async fn run(
             };
         }
         scratch.field = None;
+        scratch.batch += 1;
         for act in &plan.actions {
             // The page cannot do the goal: the run ends with why, before the rest of the batch.
             if act.verb == Verb::Leave {
