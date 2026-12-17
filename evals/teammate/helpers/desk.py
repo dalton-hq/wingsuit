@@ -768,6 +768,10 @@ def new_windows(d, app):
     return [w for w in d.windows(app) if w["id"] not in before]
 
 
+# A cold launch of TextEdit or Preview can take well over 12 s to show its document window.
+FILE_OPEN_WAIT_S = 30
+
+
 def wait_for(what, ready, seconds=12):
     deadline = time.monotonic() + seconds
     while True:
@@ -813,6 +817,7 @@ def cmd_open(d, args):
         wait_for(
             f"a {app} window showing {names[0]}",
             lambda: any(title_shows(w["title"], names) for w in d.windows(app)),
+            FILE_OPEN_WAIT_S,
         )
         if app == "TextEdit" and path.parent == tests_dir():
             claims = claims_of(task_id())

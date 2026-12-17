@@ -470,6 +470,34 @@ class ScrollDocument(Sandbox):
             self.assertEqual(d.windows("TextEdit"), [])
 
 
+class SetupFailure(Sandbox):
+    def test_a_setup_that_fails_partway_still_cleans_up_what_it_made(self):
+        tasks = self.synthetic(
+            "half-set-up",
+            setup=['qa claim made.txt && printf x > "$T/made.txt"', "exit 1"],
+        )
+        self.run_suite("--tasks", str(tasks))
+        [rec] = self.records()
+        self.assertEqual(rec["status"], "error")
+        self.assertFalse((self.home / "WingsuitTests" / "made.txt").exists())
+        self.assertNotIn("cleanup_error", rec)
+
+    def test_a_setup_that_fails_first_runs_no_cleanup(self):
+        tasks = self.synthetic(
+            "not-set-up", setup=["exit 1"], cleanup="printf ran > \"$HOME/cleanup-ran\"",
+        )
+        self.run_suite("--tasks", str(tasks))
+        [rec] = self.records()
+        self.assertEqual(rec["status"], "error")
+        self.assertFalse((self.home / "cleanup-ran").exists())
+
+
+class ColdOpen(Sandbox):
+    def test_a_file_window_gets_time_for_a_cold_launch(self):
+        helper = runpy.run_path(str(DESK))
+        self.assertGreaterEqual(helper["FILE_OPEN_WAIT_S"], 30)
+
+
 class Filters(Sandbox):
     def ids(self, *args):
         r = self.run_suite("--list", *args, fake=False)

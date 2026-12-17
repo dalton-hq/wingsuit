@@ -278,7 +278,8 @@ def run_task(task, binary, env, a):
             if code != 0:
                 record.update(status="skip" if code == SKIP else "error", reason=why)
                 return record
-        set_up = True
+            # Once a step has made something, the cleanup runs even if a later step fails.
+            set_up = True
         pending = Path(env["HOME"]) / "WingsuitTests" / ".state" / "qa" / f"{task['id']}.textedit-windows"
         if pending.exists():
             code, why = sh("qa text-ready", env)
