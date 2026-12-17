@@ -199,7 +199,7 @@ These are the defaults on a 16 GB Mac. Everything is a setting, and the first co
 
 | Role | Default | Where it runs | Notes |
 |---|---|---|---|
-| Speech-to-text | Apple `DictationTranscriber` | on device, in the app | Voxtral Realtime is the default on Macs with 32 GB or more |
+| Speech-to-text | Apple `DictationTranscriber` | on device, in the app | Voxtral Realtime is opt-in on any Mac (a 9 GB download), never a default |
 | Voice activity | Silero VAD (ONNX) | the core | about 2 MB |
 | End of turn | Smart Turn v3 (ONNX) | the core | decides when you are done, on every pause |
 | Picker (which element, which action) | Kev 0.8B (4B at 32 GB or more) | MLX on your Mac, started with `uv` | `http://127.0.0.1:8080/v1/systemone` |

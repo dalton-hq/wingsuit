@@ -124,8 +124,8 @@ A slower loop never blocks a faster one. Each runs as its own tokio task and com
 - **End of turn:** Smart Turn v3 (ONNX, BSD-2) on the last up to 8 s of audio at each pause, with Whisper-style log-mel features computed in Rust. A golden test compares our features and model output with the Python reference on fixture audio.
 - **Turn state machine:** idle → speech → pause → (continue | end of turn). Barge-in: speech during an agent action or a spoken confirm cancels at the next safe point.
 - **Speech-to-text** sits behind an `Stt` trait. Defaults are chosen by RAM, and the user can override them in settings:
-  - **Apple `SpeechTranscriber`** (default on this 16 GB Mac). It runs in the Swift app and streams volatile and final results to the core. No download, no RAM competition with Kev.
-  - **Voxtral Realtime** through `voxtral.c` (Metal) as a streaming subprocess, the default on Macs with 32 GB or more, matching the mockups. Lower priority inside M1. It must not block the M1 exit. Verify the `voxtral.c` license before shipping it.
+  - **Apple `SpeechTranscriber`** (the default on every Mac). It runs in the Swift app and streams volatile and final results to the core. No download, no RAM competition with Kev.
+  - **Voxtral Realtime** through `voxtral.c` (Metal) as a streaming subprocess. Opt-in on every Mac and never a default, whatever the RAM: it is a 9 GB download and holds 1.5–2.5 GB of memory while it is selected. Lower priority inside M1. It must not block the M1 exit. Verify the `voxtral.c` license before shipping it.
   - **File transcript** for tests and replay.
 - If Apple's transcriber misses the 300 ms first-word target, the M1 report says so. The next candidate is a Rust streaming model (for example sherpa-onnx with a streaming Zipformer or Parakeet), added behind the same trait.
 
@@ -275,7 +275,7 @@ Build to the PDF. Sample colors and sizes from it. Wingsuit has its own look and
     - "Capture only leased windows" (on)
     - the "Never look at" app list
   - The Latency section shows live p50/p95 per stage.
-- **Change from the mockups:** they show Voxtral Realtime and Kev 4B as the defaults. On this 16 GB Mac the defaults are Apple's transcriber and Kev-0.8B (section 3). The other two stay selectable and become the defaults on 32 GB Macs.
+- **Change from the mockups:** they show Voxtral Realtime and Kev 4B as the defaults. On this 16 GB Mac the defaults are Apple's transcriber and Kev-0.8B (section 3). Kev 4B becomes the default on 32 GB Macs. Voxtral stays selectable on any Mac but is never a default (section 7.1).
 - Settings are stored in `~/Library/Application Support/Wingsuit/config.toml`, owned by the core. The app edits them through messages.
 
 ## 9. Latency harness (M0) and evals

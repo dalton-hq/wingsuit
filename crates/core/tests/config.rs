@@ -100,9 +100,7 @@ fn leaves(v: &Value, prefix: &str, out: &mut Vec<String>) {
 
 #[test]
 fn defaults_16gb_pick_kev_08b_and_apple() {
-    let c = Config::defaults_for_ram(16 * GIB, false);
-    // Voxtral installed or not: a small Mac keeps Apple's transcriber.
-    assert_eq!(Config::defaults_for_ram(16 * GIB, true), c);
+    let c = Config::defaults_for_ram(16 * GIB);
     assert_eq!(c.models.picker_model, "jaredpalmer/kev-0.8b");
     assert_eq!(c.models.quick_model, "jaredpalmer/kev-0.8b");
     assert_eq!(c.models.stt, SttEngine::Apple);
@@ -112,7 +110,7 @@ fn defaults_16gb_pick_kev_08b_and_apple() {
     );
 
     // One byte short of 32 GiB is still a small Mac.
-    let under = Config::defaults_for_ram(32 * GIB - 1, true);
+    let under = Config::defaults_for_ram(32 * GIB - 1);
     assert_eq!(under.models.picker_model, "jaredpalmer/kev-0.8b");
     assert_eq!(under.models.stt, SttEngine::Apple);
     // A small Mac writes and plans with the 4B model: a 9B one does not fit beside the rest.
@@ -124,26 +122,14 @@ fn defaults_16gb_pick_kev_08b_and_apple() {
 }
 
 #[test]
-fn defaults_32gb_pick_kev_4b_and_voxtral_when_it_is_installed() {
+fn defaults_32gb_pick_kev_4b_and_keep_apple_speech() {
     // A 32 GB Mac reports exactly 32 GiB of `hw.memsize`.
-    for ram in [32 * GIB, 64 * GIB] {
-        let c = Config::defaults_for_ram(ram, true);
+    for ram in [32 * GIB, 64 * GIB, 128 * GIB] {
+        let c = Config::defaults_for_ram(ram);
         assert_eq!(c.models.picker_model, "jaredpalmer/kev-4b");
         assert_eq!(c.models.quick_model, "jaredpalmer/kev-4b");
-        assert_eq!(c.models.stt, SttEngine::Voxtral);
-        assert_eq!(
-            c.to_json(),
-            expected_json("jaredpalmer/kev-4b", "qwen3.5:9b", "voxtral")
-        );
-    }
-}
-
-#[test]
-fn defaults_32gb_keep_apple_until_voxtral_is_installed() {
-    // Nothing installs Voxtral on its own: defaulting to it would fall back on every start.
-    for ram in [32 * GIB, 64 * GIB] {
-        let c = Config::defaults_for_ram(ram, false);
-        assert_eq!(c.models.picker_model, "jaredpalmer/kev-4b");
+        // Voxtral is opt-in on every Mac: a 9 GB model that holds 1.5–2.5 GB of memory while
+        // it is selected is never chosen for the user.
         assert_eq!(c.models.stt, SttEngine::Apple);
         assert_eq!(
             c.to_json(),
@@ -157,11 +143,11 @@ fn an_explicit_voxtral_in_the_file_is_kept_as_written() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     std::fs::write(&path, "[models]\nstt = \"voxtral\"\n").unwrap();
-    // Not installed, on a small or a big Mac: the user's choice stands (and falls back at
-    // run time while Voxtral is missing).
+    // On a small or a big Mac: the user's choice stands (and falls back to Apple's at run time
+    // while Voxtral is missing).
     for defaults in [
-        Config::defaults_for_ram(16 * GIB, false),
-        Config::defaults_for_ram(64 * GIB, false),
+        Config::defaults_for_ram(16 * GIB),
+        Config::defaults_for_ram(64 * GIB),
     ] {
         let c = Config::load_or(&path, defaults).unwrap();
         assert_eq!(c.models.stt, SttEngine::Voxtral);
@@ -180,13 +166,7 @@ fn missing_file_gives_defaults() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     let c = Config::load_or_default(&path).unwrap();
-    assert_eq!(
-        c,
-        Config::defaults_for_ram(
-            sysinfo::total_ram_bytes(),
-            wingsuit_ears::models::voxtral_installed()
-        )
-    );
+    assert_eq!(c, Config::defaults_for_ram(sysinfo::total_ram_bytes()));
     assert!(!path.exists(), "loading must not create the file");
 }
 
@@ -196,7 +176,7 @@ fn save_load_roundtrip() {
     // The parent does not exist yet: save creates it.
     let path = dir.path().join("sub").join("config.toml");
 
-    let mut c = Config::defaults_for_ram(16 * GIB, false);
+    let mut c = Config::defaults_for_ram(16 * GIB);
     c.set_key("general.listen_mode", json!("tap")).unwrap();
     c.set_key("safety.countdown_ms", json!(5000)).unwrap();
     c.set_key("safety.ask_threshold", json!(0.5)).unwrap();
@@ -243,12 +223,12 @@ fn partial_file_keeps_ram_defaults_for_missing_keys() {
     )
     .unwrap();
 
-    let c = Config::load_or(&path, Config::defaults_for_ram(64 * GIB, true)).unwrap();
+    let c = Config::load_or(&path, Config::defaults_for_ram(64 * GIB)).unwrap();
     assert_eq!(c.evals.mail_test_address, "someone@example.com");
     assert_eq!(c.safety.countdown_ms, 2000);
-    // Keys the file leaves out come from the RAM-aware defaults.
+    // Keys the file leaves out come from the RAM-aware defaults, and speech stays Apple's.
     assert_eq!(c.models.picker_model, "jaredpalmer/kev-4b");
-    assert_eq!(c.models.stt, SttEngine::Voxtral);
+    assert_eq!(c.models.stt, SttEngine::Apple);
     assert_eq!(c.safety.ask_threshold, 0.45);
 }
 
@@ -278,7 +258,7 @@ fn bad_files_are_errors() {
 
 #[test]
 fn set_key_updates_and_validates() {
-    let mut c = Config::defaults_for_ram(16 * GIB, false);
+    let mut c = Config::defaults_for_ram(16 * GIB);
 
     c.set_key("safety.countdown_ms", json!(2000)).unwrap();
     assert_eq!(c.safety.countdown_ms, 2000);
@@ -408,7 +388,7 @@ fn keys_cover_every_leaf() {
     ];
     assert_eq!(KEYS, expected_order.as_slice(), "KEYS in table order");
 
-    let c = Config::defaults_for_ram(16 * GIB, false);
+    let c = Config::defaults_for_ram(16 * GIB);
     let mut got = Vec::new();
     leaves(&c.to_json(), "", &mut got);
     got.sort();
@@ -434,7 +414,7 @@ fn keys_cover_every_leaf() {
 
 #[test]
 fn local_only_cannot_turn_off_without_consent() {
-    let mut c = Config::defaults_for_ram(16 * GIB, false);
+    let mut c = Config::defaults_for_ram(16 * GIB);
     assert!(c.privacy.local_only);
     assert!(!c.privacy.cloud_consent);
 
@@ -456,7 +436,7 @@ fn local_only_cannot_turn_off_without_consent() {
 
 #[test]
 fn debug_hides_mail_test_address() {
-    let mut c = Config::defaults_for_ram(16 * GIB, false);
+    let mut c = Config::defaults_for_ram(16 * GIB);
     c.set_key("evals.mail_test_address", json!("someone@example.com"))
         .unwrap();
     let dbg = format!("{c:?}");

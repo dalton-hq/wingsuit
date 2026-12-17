@@ -92,7 +92,7 @@ Before using that last sentence, confirm exactly what `./install.sh` downloads (
 Fill in the model licenses from `THIRD_PARTY.md` (L1) before launch. This file does not state them, because they were not verified here.
 
 **"Which macOS versions? Intel?"**
-> macOS 26 or later on Apple silicon only. The speech-to-text APIs it uses are macOS 26 APIs, and the default picker runs on MLX, which needs Apple silicon. The defaults target a 16 GB Mac; with 32 GB or more it uses bigger models (Kev 4B, Voxtral for speech). No Intel and no older macOS for now.
+> macOS 26 or later on Apple silicon only. The speech-to-text APIs it uses are macOS 26 APIs, and the default picker runs on MLX, which needs Apple silicon. The defaults target a 16 GB Mac; with 32 GB or more it uses bigger local models (Kev 4B for the picker). No Intel and no older macOS for now.
 
 **"Why does it need Accessibility, Input Monitoring and Screen Recording?"**
 > Four permissions, asked once in the Setup window. Microphone, to hear you. Accessibility, so agents can read windows and press buttons in the background. Input Monitoring, for Esc Esc and to notice when you touch a window an agent is using, so it steps back. Screen & System Audio Recording, to capture only the one window an agent is working in. It doesn't need Full Disk Access or an admin password. docs/permissions.md explains each.

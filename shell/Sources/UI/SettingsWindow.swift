@@ -58,7 +58,7 @@ enum AppPicker {
 // MARK: - Snapshots (PDF page 5)
 
 enum SettingsSamples {
-    /// The core's defaults on a big Mac, with page 5's choices.
+    /// Page 5's settings: a big Mac whose user chose Voxtral.
     static let values: [String: JSONValue] = [
         "general.listen_mode": .string("hold"),
         "general.speak_confirms": .bool(false),
