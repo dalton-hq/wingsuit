@@ -314,6 +314,32 @@ async fn words_the_loop_never_read_run_as_their_own_request() {
     );
 }
 
+/// Breaks if words the loop took are lost when it stops before any plan read them (here its
+/// next plan fails): they run as a request of their own, as words it never took do.
+#[tokio::test(start_paused = true)]
+async fn words_the_loop_took_but_never_planned_with_run_as_their_own_request() {
+    // The first plan is still thinking when the user speaks, and there is no second.
+    let llm = ScriptLlm::slow(vec![(Duration::from_secs(5), resize())]);
+    let p = pilot(llm.clone(), PilotConfig::default(), picker(&[]));
+    interrupt(&p, &llm).await;
+    say(&p, 2, "actually make it smaller").await;
+    idle(&p).await;
+
+    let seen = llm.seen();
+    assert!(
+        seen.get(1)
+            .is_some_and(|s| s.contains("They added: actually make it smaller")),
+        "the loop never took the words: {seen:#?}"
+    );
+    let outcomes = status(&p).outcomes;
+    assert!(
+        outcomes
+            .iter()
+            .any(|(said, _)| said == "actually make it smaller"),
+        "the words never ran: {outcomes:#?}"
+    );
+}
+
 /// Breaks if the pilot's own words lose their meaning while a loop runs: "just do it" (for a
 /// lesson), an undo, or a how-to question said over the loop must never join its goal.
 #[tokio::test(start_paused = true)]
@@ -360,6 +386,39 @@ async fn stop_drops_words_the_loop_never_read() {
         "the words ran after stop: {outcomes:#?}"
     );
     assert_eq!(clicked(&p.fake), vec![BIGGER], "nothing ran after stop");
+}
+
+/// Breaks if words the loop took still run after the user said stop: handed back unheard by a
+/// stopped loop, they are dropped like words it never took.
+#[tokio::test(start_paused = true)]
+async fn stop_drops_words_the_loop_took_but_never_planned_with() {
+    let llm = ScriptLlm::slow(vec![
+        (Duration::from_secs(5), resize()),
+        (Duration::from_secs(5), resize()),
+    ]);
+    let p = pilot(llm.clone(), PilotConfig::default(), picker(&[]));
+    interrupt(&p, &llm).await;
+    say(&p, 2, "actually make it smaller").await;
+    // The plan that reads the words is still thinking when the user says stop.
+    until(|| llm.seen().len() == 2).await;
+    send(&p, PilotEvent::BargeIn { t_ns: now_ns() }).await;
+    say(&p, 3, "stop").await;
+    idle(&p).await;
+
+    let seen = llm.seen();
+    assert!(
+        seen.get(1)
+            .is_some_and(|s| s.contains("They added: actually make it smaller")),
+        "the loop never took the words: {seen:#?}"
+    );
+    let outcomes = status(&p).outcomes;
+    assert!(
+        outcomes
+            .iter()
+            .all(|(said, _)| said != "actually make it smaller"),
+        "the words ran after stop: {outcomes:#?}"
+    );
+    assert!(clicked(&p.fake).is_empty(), "nothing ran after stop");
 }
 
 /// Breaks if words said over a stopped loop that is still winding down go to that loop, which

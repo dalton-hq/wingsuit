@@ -5172,7 +5172,7 @@ impl Turn {
                     shell: self.shared.shell.subscribe(),
                     cancel: self.cancel().clone(),
                     // The reply goes on with the goal as the user corrected it.
-                    goal: goal.adding(&lock(&host.added)).text,
+                    goal: goal.adding(&texts(&lock(&host.added))).text,
                     question: q.clone(),
                     win: driven.win.clone(),
                     until: Instant::now() + DRIVE_ASK_TTL,
@@ -6226,6 +6226,11 @@ struct Steer {
     said: Vec<(u64, String)>,
 }
 
+/// The words of `said`, oldest first.
+fn texts(said: &[(u64, String)]) -> Vec<String> {
+    said.iter().map(|(_, t)| t.clone()).collect()
+}
+
 /// While the user's own task loop runs, what they say over it goes to its goal
 /// (`Controller::steer`). Closing it hands back what the loop never read: those words run as a
 /// request of their own, unless the loop was stopped.
@@ -6263,8 +6268,8 @@ impl Drop for Steering<'_> {
 struct PanelHost<'a> {
     turn: &'a Turn,
     lines: Mutex<Vec<LineRef>>,
-    /// What the user added to the goal while the loop worked, oldest first.
-    added: Mutex<Vec<String>>,
+    /// What the user added to the goal while the loop worked, oldest first: `(utterance, words)`.
+    added: Mutex<Vec<(u64, String)>>,
 }
 
 #[async_trait::async_trait]
@@ -6279,17 +6284,25 @@ impl drive::DriveHost for PanelHost<'_> {
     }
 
     fn steer(&self) -> Vec<String> {
-        let said: Vec<String> = lock(&self.turn.shared.steering)
+        let said = lock(&self.turn.shared.steering)
             .get_mut(&self.turn.seat)
-            .map(|slot| {
-                std::mem::take(&mut slot.said)
-                    .into_iter()
-                    .map(|(_, t)| t)
-                    .collect()
-            })
+            .map(|slot| std::mem::take(&mut slot.said))
             .unwrap_or_default();
-        lock(&self.added).extend(said.iter().cloned());
-        said
+        let words = texts(&said);
+        lock(&self.added).extend(said);
+        words
+    }
+
+    fn unheard(&self, words: &[String]) {
+        // The last words it took go back where it took them from, ahead of any said since:
+        // closing the steering runs them as a request of their own, unless the loop was stopped.
+        let back: Vec<_> = {
+            let added = lock(&self.added);
+            added[added.len().saturating_sub(words.len())..].to_vec()
+        };
+        if let Some(slot) = lock(&self.turn.shared.steering).get_mut(&self.turn.seat) {
+            slot.said.splice(0..0, back);
+        }
     }
 
     async fn enter(&self, win: &WindowInfo) -> bool {

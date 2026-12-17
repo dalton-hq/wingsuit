@@ -134,6 +134,21 @@ impl Goal {
     }
 }
 
+/// Words the loop took from the user ([`DriveHost::steer`]) that no plan has read yet. Ending
+/// first, however it ends, the loop hands them back ([`DriveHost::unheard`]).
+struct Unheard<'a> {
+    host: &'a dyn DriveHost,
+    words: Vec<String>,
+}
+
+impl Drop for Unheard<'_> {
+    fn drop(&mut self) {
+        if !self.words.is_empty() {
+            self.host.unheard(&self.words);
+        }
+    }
+}
+
 /// `text` with `words` the user added while the loop worked, oldest first, each on a line of
 /// its own.
 fn with_added(text: &str, words: &[String]) -> String {
@@ -165,6 +180,9 @@ pub trait DriveHost: Send + Sync {
     fn steer(&self) -> Vec<String> {
         Vec::new()
     }
+
+    /// The loop ended before any plan read `words`, the last it took with [`Self::steer`].
+    fn unheard(&self, _words: &[String]) {}
 
     /// The loop is about to work in `win`: whether it may (it holds the window's lease).
     async fn enter(&self, win: &WindowInfo) -> bool;
@@ -2226,6 +2244,11 @@ async fn run(
     let too_long = || DriveEnd::Stopped(copy::DRIVE_TOO_LONG.into());
     // The goal with what the user added while the loop worked.
     let mut steered = goal.clone();
+    // What they added that no plan has read yet.
+    let mut unheard = Unheard {
+        host,
+        words: Vec::new(),
+    };
     loop {
         if *turns >= limits.max_turns {
             return DriveEnd::Stopped(copy::DRIVE_BUDGET.into());
@@ -2294,6 +2317,7 @@ async fn run(
         // later one.
         let added = host.steer();
         if !added.is_empty() {
+            unheard.words.extend(added.iter().cloned());
             steered = steered.adding(&added);
             // The done check reads the goal as it reads now too.
             if let Some(launch) = follow_up.as_mut() {
@@ -2444,6 +2468,8 @@ async fn run(
                 span.attr("outcome", json!("stopped")).end();
                 // The reasoning model could not resolve a drafted question: the person gets it.
                 if let Some(q) = drafted.take() {
+                    // Its reply goes on with the goal as the user corrected it.
+                    unheard.words.clear();
                     return DriveEnd::Asked(q);
                 }
                 match (mind, &no) {
@@ -2465,6 +2491,7 @@ async fn run(
             }
         };
         drafted = None;
+        unheard.words.clear();
         span.attr("actions", json!(plan.actions.len()))
             .attr("done", json!(plan.done))
             .end();

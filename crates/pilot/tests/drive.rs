@@ -4938,6 +4938,8 @@ async fn an_answer_is_not_audited() {
 struct SteerHost {
     rec: RecHost,
     said: Mutex<VecDeque<Vec<String>>>,
+    /// The words the loop handed back unheard.
+    unheard: Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -4953,6 +4955,9 @@ impl DriveHost for SteerHost {
     }
     fn steer(&self) -> Vec<String> {
         self.said.lock().unwrap().pop_front().unwrap_or_default()
+    }
+    fn unheard(&self, words: &[String]) {
+        self.unheard.lock().unwrap().extend(words.iter().cloned());
     }
 }
 
@@ -4972,6 +4977,7 @@ async fn words_said_while_the_loop_works_join_its_goal_from_the_next_look_on() {
     let host = SteerHost {
         rec: RecHost::default(),
         said: Mutex::new(vec![vec![], vec![" make it shorter ".into()]].into()),
+        unheard: Mutex::default(),
     };
     let out = drive(&h.s.ctx, &notes_win(), &goal("wait around"), &host).await;
 
@@ -4997,6 +5003,7 @@ fn adding_before_second_look(words: &str) -> SteerHost {
     SteerHost {
         rec: RecHost::default(),
         said: Mutex::new(vec![vec![], vec![words.to_string()]].into()),
+        unheard: Mutex::default(),
     }
 }
 
@@ -5228,4 +5235,82 @@ async fn added_words_never_let_the_loop_open_the_next_app_before_the_save() {
         "{out:?}"
     );
     assert_ne!(out.win.win, NOTES);
+}
+
+/// Breaks if words the loop took are lost when the look after them fails: no plan read them,
+/// so the loop hands them back.
+#[tokio::test(start_paused = true)]
+async fn words_taken_before_a_failed_look_go_back_unheard() {
+    let driver: Arc<std::sync::OnceLock<Arc<FakeDriver>>> = Arc::default();
+    let armed = driver.clone();
+    let llm = ScriptLlm::new(vec![Box::new(move |_: &str| {
+        // The loop's next look fails.
+        let fake = armed.get().expect("the driver");
+        fake.fail_on("snapshot", DriverError::Io("the window went away".into()));
+        turn("Waiting", vec![act(json!({"do": "wait"}))], false).to_string()
+    })]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    let _ = driver.set(h.s.fake.clone());
+    let host = adding_before_second_look("and make it shorter");
+    let out = drive(&h.s.ctx, &notes_win(), &goal("tidy up the note"), &host).await;
+
+    assert!(
+        matches!(out.end, DriveEnd::Ended(StepOutcome::Failed(_))),
+        "{out:?}"
+    );
+    assert_eq!(llm.requests().len(), 1, "a plan read the words");
+    assert_eq!(*host.unheard.lock().unwrap(), ["and make it shorter"]);
+}
+
+/// Breaks if words the loop took are lost when the plan that would read them fails.
+#[tokio::test(start_paused = true)]
+async fn words_taken_before_a_failed_plan_go_back_unheard() {
+    // One plan only: the next one fails.
+    let llm = ScriptLlm::new(vec![says(turn(
+        "Waiting",
+        vec![act(json!({"do": "wait"}))],
+        false,
+    ))]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    let host = adding_before_second_look("and make it shorter");
+    let out = drive(&h.s.ctx, &notes_win(), &goal("tidy up the note"), &host).await;
+
+    assert!(matches!(out.end, DriveEnd::Stopped(_)), "{out:?}");
+    assert!(llm.seen(1).contains("They added: and make it shorter"));
+    assert_eq!(*host.unheard.lock().unwrap(), ["and make it shorter"]);
+}
+
+/// Breaks if words a plan already read go back as unheard when the loop ends after it.
+#[tokio::test(start_paused = true)]
+async fn words_a_plan_read_never_go_back() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Note");
+            turn("Looking", vec![act(json!({"do": "click", "n": n}))], false).to_string()
+        }),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    let host = adding_before_second_look("thanks, be quick");
+    let out = drive(&h.s.ctx, &notes_win(), &goal("tidy up the note"), &host).await;
+
+    assert_eq!(out.end, DriveEnd::Done { answer: None }, "{out:?}");
+    assert!(host.unheard.lock().unwrap().is_empty());
+}
+
+/// Breaks if words the loop took before it asks the user go back unheard: the question's reply
+/// goes on with the goal as the user corrected it, so they would run twice.
+#[tokio::test(start_paused = true)]
+async fn words_taken_before_the_loop_asks_stay_with_its_question() {
+    let mut ask = turn("Checking", vec![], false);
+    ask["ask"] = json!("Which note?");
+    // The quick plan drafts a question; the reasoning model's look at it fails.
+    let llm = ScriptLlm::new(vec![says(ask)]);
+    let h = cloud_harness(llm.clone());
+    let host = adding_before_second_look("the one about lunch");
+    let out = drive(&h.s.ctx, &notes_win(), &goal("tidy up the note"), &host).await;
+
+    assert_eq!(out.end, DriveEnd::Asked("Which note?".into()), "{out:?}");
+    assert!(llm.seen(1).contains("They added: the one about lunch"));
+    assert!(host.unheard.lock().unwrap().is_empty());
 }
