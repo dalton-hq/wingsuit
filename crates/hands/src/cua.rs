@@ -685,6 +685,20 @@ struct Capture {
 
 /// A `get_window_state` result's capture: its id, bounds and pixel ratio.
 /// `None` when the result carries no screenshot.
+/// What a window capture is for.
+#[derive(Debug, Clone, Copy)]
+enum Shot {
+    /// The window's pixels, native size: what a model or the OCR reads.
+    Pixels,
+    /// Only an id and a scale for one click: a small JPEG is many times faster to take.
+    ForClick,
+}
+
+/// The longest side of a click's own capture, in pixels. A click's point is mapped through the
+/// capture's scale and sent with fractions, so it stays exact; were the driver to round to whole
+/// pixels, the error is still under a point on a window up to 1800 points wide.
+const CLICK_CAPTURE_MAX: u32 = 1000;
+
 fn parse_capture(structured: &Value) -> Option<Capture> {
     let id = structured
         .get("capture_id")
@@ -1646,10 +1660,15 @@ impl CuaMcpDriver {
         slot: &mut Option<Transport>,
         win: WindowRef,
         deadline: tokio::time::Instant,
+        shot: Shot,
     ) -> Result<Value, DriverError> {
         if let Some(t) = slot {
             t.captures.remove(&win);
         }
+        let (format, max) = match shot {
+            Shot::Pixels => ("png", 0),
+            Shot::ForClick => ("jpeg", CLICK_CAPTURE_MAX),
+        };
         let call = self.request(
             slot,
             "get_window_state",
@@ -1658,8 +1677,8 @@ impl CuaMcpDriver {
                 "window_id": win.window_id,
                 "include_accessibility_tree": false,
                 "include_screenshot": true,
-                "screenshot_format": "png",
-                "max_image_dimension": 0,
+                "screenshot_format": format,
+                "max_image_dimension": max,
             }),
             None,
         );
@@ -2068,6 +2087,7 @@ impl Driver for CuaMcpDriver {
                     &mut slot,
                     win,
                     tokio::time::Instant::now() + CAPTURE_TIMEOUT,
+                    Shot::ForClick,
                 )
                 .await?;
                 slot.as_mut()
@@ -2107,6 +2127,7 @@ impl Driver for CuaMcpDriver {
                 &mut slot,
                 win,
                 tokio::time::Instant::now() + CAPTURE_TIMEOUT,
+                Shot::ForClick,
             )
             .await?;
             let fresh = slot
@@ -2314,7 +2335,9 @@ impl Driver for CuaMcpDriver {
         let mut slot = tokio::time::timeout_at(deadline, channel.lock())
             .await
             .map_err(|_| DriverError::Timeout)?;
-        let result = self.take_capture(&mut slot, win, deadline).await?;
+        let result = self
+            .take_capture(&mut slot, win, deadline, Shot::Pixels)
+            .await?;
         drop(slot);
         image_from_result(&result).map_err(|e| {
             match result.get("structuredContent").and_then(consent_code) {
