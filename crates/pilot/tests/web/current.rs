@@ -166,6 +166,38 @@ async fn a_game_already_in_front_is_played_where_it_is() {
     }
 }
 
+/// QA 2026-12-17 (LinkedIn Tango, open in Dia behind T3 Code): "solve the tango puzzle that's
+/// open in dia" asked "Which app or website should I use?", because the words pointed at a game
+/// already open and only the window in front was tried. The words name the app, and its window
+/// is played wherever it sits; the app in front is never read.
+#[tokio::test(start_paused = true)]
+async fn a_game_open_behind_another_app_is_played_in_the_app_the_words_name() {
+    const GAME: &str = "https://color.example.org/game";
+    let (p, opener, _) = pilot_with(
+        vec![end_turn(HERE), end_turn(PICK_BLUE), end_turn(FINISHED)],
+        PilotConfig::default(),
+    );
+    let mut game = current(GAME, "Color Lab", 1);
+    game.info.focused = false;
+    p.fake.add_window(game);
+    let mut front = mail();
+    front.info.focused = true;
+    p.fake.add_window(front);
+    p.fake
+        .on_click("m:35", |s| *s = current(GAME, "Color Lab", 2));
+    let text = "solve the puzzle that's open in safari";
+    panel(&p, text).await;
+    assert!(opener.opened().is_empty());
+    assert_eq!(clicks(&p.fake), ["m:35"], "{text} {:?}", outcomes(&p));
+    assert!(
+        !outcomes(&p)
+            .iter()
+            .any(|o| matches!(o, StepOutcome::Question(_))),
+        "{:?}",
+        outcomes(&p)
+    );
+}
+
 /// Dia shows accessibility no address bar: its window holds only the page, whose own address the
 /// browser reports. QA 2026-12-17 (LinkedIn Tango, open in Dia): with the game's window read, the
 /// task loop still stopped with "I couldn't verify the requested page", because a page counted as

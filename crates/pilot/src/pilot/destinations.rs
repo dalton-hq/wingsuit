@@ -475,7 +475,10 @@ impl Turn {
     /// The window the user's words pointed at ("the game on the screen"): the one in front, if a
     /// task may work there. Only on the user's own request, and never a window on the blackout
     /// list, a prompt, Wingsuit's own, a confidential one or a private one.
-    async fn front_for_here(&self) -> Option<WindowInfo> {
+    /// The window the words mean when they point at something already open: the app or
+    /// document they name, wherever it sits, else the focused window. A blackout app in front
+    /// with no app named still means nothing here.
+    async fn window_for_here(&self, words: &str) -> Option<WindowInfo> {
         if self.task.is_some() {
             return None;
         }
@@ -484,7 +487,9 @@ impl Turn {
             () = self.cancel().cancelled() => return None,
             windows = self.ctx.driver.visible_windows() => windows.ok()?,
         };
-        front_usable(&windows, &self.cfg).filter(|win| task_input::eligible(win, &self.cfg))
+        start_window(&windows, &[as_command(words)], &self.cfg)
+            .or_else(|| front_usable(&windows, &self.cfg))
+            .filter(|win| task_input::eligible(win, &self.cfg))
     }
 
     /// The user's words point at what the window in front already shows: the task loop works it
@@ -595,7 +600,7 @@ impl Turn {
                 return StepOutcome::Question(destination::COUNT_ASK.into());
             }
             Resolution::Here => {
-                let Some(win) = self.front_for_here().await else {
+                let Some(win) = self.window_for_here(&recent.request).await else {
                     return StepOutcome::Question(copy::NO_MATCH.into());
                 };
                 return self.drive_here(&goal, &win, opening).await;
