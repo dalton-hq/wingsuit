@@ -421,6 +421,12 @@ pub fn window_exposed(win: &WindowInfo) -> Result<bool, DriverError> {
     reveal::visible(win.win, Duration::ZERO)
 }
 
+/// The windows WindowServer orders on screen that nobody can see (fully transparent, or with no
+/// area). Reads no window's contents. `None` when WindowServer's list is unreadable.
+pub fn unseen_windows() -> Option<std::collections::HashSet<WindowRef>> {
+    reveal::invisible()
+}
+
 /// Present only an explicitly requested visible window. A title alone never
 /// identifies a window. Background actions do not call this function.
 pub fn raise_window(win: &WindowInfo, timeout: Duration) -> Result<(), DriverError> {

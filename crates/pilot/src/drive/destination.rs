@@ -542,7 +542,7 @@ fn schema() -> Value {
         "type":"object","additionalProperties":false,
         "properties":{
             "service":{"type":"string"},"success":{"type":"string"},
-            "kind":{"type":"string","enum":["web","ask"]},"target":{"type":"string"},
+            "kind":{"type":"string","enum":["web","ask","here"]},"target":{"type":"string"},
             "alternatives":{"type":"array","items":{"type":"string"}},
             "choose_method":{"type":"boolean"},
             "intent":{"type":"string","enum":["open","read","act"]},"count":{"type":"integer"}
@@ -685,6 +685,9 @@ pub(crate) const SITE_ASK: &str = "Which website should I use? Please include it
 pub(crate) enum Resolution {
     Ready(Plan),
     Count(Plan),
+    /// The user's words point at something already open in front of them ("the game on the
+    /// screen"), not at a site to find: work in the window in front.
+    Here,
 }
 
 impl Plan {
@@ -721,6 +724,8 @@ pub(crate) fn at_address(request: &str, browser: Browser, address: &str) -> Opti
     Some(plan.authorize(request))
 }
 
+/// The planner gets the user's words alone, never a window: from them it can tell a request
+/// about what is already in front of the user ([`Resolution::Here`]) from one about a site.
 pub(crate) async fn resolve(
     ctx: &AgentCtx,
     utterance: u64,
@@ -747,6 +752,9 @@ pub(crate) async fn resolve(
         None,
     )
     .await?;
+    if plan.kind == "here" {
+        return Ok(Resolution::Here);
+    }
     if plan.kind == "ask" && !plan.target.trim().is_empty() && plan.target.len() < 250 {
         return Err(StepOutcome::Question(plan.target));
     }

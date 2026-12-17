@@ -1,5 +1,6 @@
 //! Ordering checks for an explicitly requested visible window.
 use super::*;
+use std::collections::HashSet;
 use wingsuit_proto::screen::WindowRef;
 
 #[repr(C)]
@@ -43,6 +44,21 @@ fn exposed(rows: &[Layer], target: WindowRef) -> Option<bool> {
             .iter()
             .any(|w| normal(w) && w.frame.intersects(&requested.frame)),
     )
+}
+
+/// The windows nobody can see though WindowServer orders them on screen: fully transparent,
+/// or without area. Apps keep such helpers in front of their real window: Dia's 0x0 one, the
+/// title-bar strip of an app in full screen.
+fn unseen(rows: &[Layer]) -> HashSet<WindowRef> {
+    rows.iter()
+        .filter(|w| w.alpha <= 0. || w.frame.w <= 0. || w.frame.h <= 0.)
+        .map(|w| w.win)
+        .collect()
+}
+
+/// [`unseen`] among the windows on screen now. `None` when WindowServer's list is unreadable.
+pub(super) fn invisible() -> Option<HashSet<WindowRef>> {
+    stack().map(|rows| unseen(&rows))
 }
 
 fn selected(id: u32, main: Option<bool>, app_main: Option<u32>, focus: Option<u32>) -> bool {
@@ -306,6 +322,42 @@ mod tests {
         },
         ..TARGET
     };
+
+    #[test]
+    fn a_transparent_or_empty_window_is_unseen() {
+        let strip = Layer {
+            win: WindowRef {
+                pid: 80,
+                window_id: 11,
+            },
+            alpha: 0.,
+            ..TARGET
+        };
+        let helper = Layer {
+            win: WindowRef {
+                pid: 80,
+                window_id: 12,
+            },
+            frame: Rect {
+                w: 0.,
+                h: 0.,
+                ..TARGET.frame
+            },
+            ..TARGET
+        };
+        let faded = Layer {
+            win: WindowRef {
+                pid: 81,
+                window_id: 13,
+            },
+            alpha: 0.4,
+            ..COVER
+        };
+        assert_eq!(
+            unseen(&[strip, TARGET, helper, COVER, faded]),
+            HashSet::from([strip.win, helper.win])
+        );
+    }
 
     #[test]
     fn late_exposure_uses_the_presentation_budget_only_after_dispatch() {

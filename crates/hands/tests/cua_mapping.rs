@@ -233,6 +233,102 @@ fn window_list_is_front_to_back() {
     assert_eq!(ids, vec![3, 1, 4, 2]);
 }
 
+/// QA 2026-12-17 (Dia, LinkedIn Tango): WindowServer orders Dia's empty-titled, transparent
+/// 0x0 helper window in front of the real one and reports it on screen. As the app's front
+/// window it was read (0 elements), and the loop said "Couldn't read the window". A window with
+/// no area is nothing to see or act in: never on screen.
+#[test]
+fn a_zero_size_helper_window_is_never_on_screen() {
+    let mut sc = structured("list_windows_pid.json");
+    let base = sc["windows"][0].clone();
+    let mut helper = base.clone();
+    helper["window_id"] = json!(81932);
+    helper["title"] = json!("");
+    helper["bounds"] = json!({"x": 1800.0, "y": -124.0, "width": 0.0, "height": 0.0});
+    helper["is_on_screen"] = json!(true);
+    helper["z_index"] = json!(13);
+    let mut real = base;
+    real["window_id"] = json!(80650);
+    real["title"] = json!("Tango | LinkedIn");
+    real["bounds"] = json!({"x": 1800.0, "y": -124.0, "width": 2560.0, "height": 1440.0});
+    real["is_on_screen"] = json!(true);
+    real["z_index"] = json!(12);
+    sc["windows"] = json!([helper, real]);
+
+    let windows = cua::parse_window_list(&sc).unwrap();
+    let on_screen: Vec<u32> = windows
+        .iter()
+        .filter(|w| w.on_screen)
+        .map(|w| w.win.window_id)
+        .collect();
+    assert_eq!(on_screen, vec![80650]);
+    assert_eq!(
+        cua::pick_main_window(&sc["windows"]).map(|w| w.win.window_id),
+        Some(80650)
+    );
+}
+
+/// QA 2026-12-17: an app in full screen keeps its title-bar strip as a separate, fully
+/// transparent window (T3 Code: 2560x32, alpha 0) ordered in front of its real window, and
+/// both cua and WindowServer call it on screen. It has an area, so only WindowServer can tell
+/// that nobody sees it. Taken for the app's front window it reads as 0 elements, like Dia's
+/// 0x0 helper. A window nobody can see is neither on screen nor the app's focused window, and
+/// it never sends a scoped listing back to the slow full one.
+#[tokio::test]
+async fn a_window_nobody_can_see_is_neither_on_screen_nor_focused() {
+    let fake = FakeCua::new(&[]);
+    let strip = WindowRef {
+        pid: TEXTEDIT.pid,
+        window_id: 94015,
+    };
+    let driver = fake
+        .driver()
+        .with_unseen(move || Some(HashSet::from([strip])));
+    let mut apps = result("list_apps.json");
+    apps["structuredContent"]["apps"][1]["pid"] = json!(TEXTEDIT.pid);
+    apps["structuredContent"]["apps"][1]["active"] = json!(true);
+    fake.set("list_apps", apps);
+    let mut view = result("list_windows_pid.json");
+    let mut real = view["structuredContent"]["windows"][0].clone();
+    real["z_index"] = json!(12);
+    let mut helper = real.clone();
+    helper["window_id"] = json!(strip.window_id);
+    helper["title"] = json!("");
+    helper["bounds"] = json!({"x": 1800.0, "y": -156.0, "width": 2560.0, "height": 32.0});
+    helper["z_index"] = json!(13);
+    view["structuredContent"]["windows"] = json!([helper, real]);
+    fake.set("list_windows", view);
+
+    let shown = |windows: &[wingsuit_proto::screen::WindowInfo]| {
+        windows
+            .iter()
+            .map(|w| (w.win.window_id, w.on_screen, w.focused))
+            .collect::<Vec<_>>()
+    };
+    let visible = driver.visible_windows().await.unwrap();
+    assert_eq!(shown(&visible), [(TEXTEDIT.window_id, true, true)]);
+    let all = driver.list_windows().await.unwrap();
+    assert_eq!(
+        shown(&all),
+        [
+            (strip.window_id, false, false),
+            (TEXTEDIT.window_id, true, true)
+        ]
+    );
+    let peers = driver
+        .windows_including_hidden("com.apple.TextEdit")
+        .await
+        .unwrap();
+    assert_eq!(fake.last_args("list_windows"), json!({"pid": TEXTEDIT.pid}));
+    assert_eq!(
+        shown(&peers),
+        [
+            (TEXTEDIT.window_id, true, true),
+            (strip.window_id, false, false)
+        ]
+    );
+}
+
 #[test]
 fn launch_app_picks_main_window() {
     let sc = structured("launch_app_already_running.json");

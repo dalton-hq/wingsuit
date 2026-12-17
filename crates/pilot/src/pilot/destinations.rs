@@ -1,6 +1,7 @@
-//! Resolve a new goal from the user's words alone. Explicit, local destinations
-//! keep their fast paths. Model guesses never pick a foreground window. Once a
-//! found page is open and verified, the task loop works it, pinned to that page.
+//! Resolve a new goal from the user's words alone. Explicit, local destinations keep their fast
+//! paths. Model guesses never pick a foreground window: when the user's words point at what is
+//! already in front of them, the task loop starts in the window it would start in anyway. Once
+//! a found page is open and verified, the task loop works it, pinned to that page.
 use super::*;
 use crate::drive::destination::{self, Intent, Resolution};
 
@@ -471,6 +472,46 @@ impl Turn {
         true
     }
 
+    /// The window the user's words pointed at ("the game on the screen"): the one in front, if a
+    /// task may work there. Only on the user's own request, and never a window on the blackout
+    /// list, a prompt, Wingsuit's own, a confidential one or a private one.
+    async fn front_for_here(&self) -> Option<WindowInfo> {
+        if self.task.is_some() {
+            return None;
+        }
+        let windows = tokio::select! {
+            biased;
+            () = self.cancel().cancelled() => return None,
+            windows = self.ctx.driver.visible_windows() => windows.ok()?,
+        };
+        front_usable(&windows, &self.cfg).filter(|win| task_input::eligible(win, &self.cfg))
+    }
+
+    /// The user's words point at what the window in front already shows: the task loop works it
+    /// there, as it would a request with no destination.
+    async fn drive_here(
+        &self,
+        goal: &drive::Goal,
+        win: &WindowInfo,
+        opening: &mut Option<LineRef>,
+    ) -> StepOutcome {
+        self.ctx.tracer.mark(
+            names::DECIDE_RULE,
+            Some(self.utterance),
+            Some(self.name()),
+            json!({"rule": "web.here"}),
+        );
+        if let Some(line) = opening.take() {
+            self.shared.set_line(
+                &line,
+                StepStatus::Done,
+                Some(format!("Use {}", win.app_name)),
+                None,
+            );
+        }
+        self.drive_in(goal, win).await
+    }
+
     async fn resolve_and_drive(
         &self,
         recent: &mut Recent,
@@ -552,6 +593,12 @@ impl Turn {
             Resolution::Count(plan) => {
                 recent.pending_count = Some(plan);
                 return StepOutcome::Question(destination::COUNT_ASK.into());
+            }
+            Resolution::Here => {
+                let Some(win) = self.front_for_here().await else {
+                    return StepOutcome::Question(copy::NO_MATCH.into());
+                };
+                return self.drive_here(&goal, &win, opening).await;
             }
         };
         let mut reason = None;

@@ -97,15 +97,20 @@ pub(crate) fn checked_address<'a>(
                 "smart search field" | "address and search bar" | "address bar"
             )
     });
-    let bar = bars.next().ok_or("toolbar_missing")?;
+    let bar = bars.next();
     if bars.next().is_some() {
         return Err("toolbar_ambiguous");
     }
-    if bar.focused {
-        return Err("toolbar_editing");
-    }
-    if bar.secure || !bar.enabled {
-        return Err("toolbar_unavailable");
+    match bar {
+        Some(bar) if bar.focused => return Err("toolbar_editing"),
+        Some(bar) if bar.secure || !bar.enabled => return Err("toolbar_unavailable"),
+        Some(_) => {}
+        // A browser that shows no address bar (Dia) still reports the page's own address on its
+        // top-level document, and that address alone verifies the page. Elsewhere a window
+        // without one is a tab still loading, and an app's own web view is no browser page.
+        None if Browser::from_bundle_id(&win.bundle_id).is_some_and(|b| !b.shows_address_bar()) => {
+        }
+        None => return Err("toolbar_missing"),
     }
     let mut roots = snap.elements.iter().filter(|e| top_level_document(e));
     let root = roots.next().ok_or("document_missing")?;
@@ -113,7 +118,7 @@ pub(crate) fn checked_address<'a>(
         return Err("document_ambiguous");
     }
     let loaded = root.value.as_deref();
-    let shown = bar.value.as_deref();
+    let shown = bar.and_then(|bar| bar.value.as_deref());
     // During navigation the old document can still be actionable while a new
     // address is already in the toolbar. Wait for them to agree. Safari may
     // instead show only a domain or no value at all when the bar is collapsed.
@@ -388,6 +393,13 @@ impl Browser {
             Self::Edge => "com.microsoft.edgemac",
             Self::Dia => "company.thebrowser.dia",
         }
+    }
+
+    /// Whether its windows show accessibility an address bar. Dia's do not: a window holds only
+    /// the page, whose own address the browser reports on the document (read 2026-12-17). In the
+    /// others a window without one is a tab still loading.
+    pub(crate) fn shows_address_bar(self) -> bool {
+        !matches!(self, Self::Dia)
     }
 }
 
@@ -1586,5 +1598,95 @@ mod tests {
         for said in rows {
             assert_eq!(parse(said), None, "{said:?}");
         }
+    }
+
+    fn node(role: &str, label: &str, path: &str, value: Option<&str>) -> Element {
+        Element {
+            idx: 0,
+            token: String::new(),
+            role: role.into(),
+            label: label.into(),
+            value: value.map(Into::into),
+            frame: wingsuit_proto::screen::Rect::default(),
+            enabled: true,
+            focused: false,
+            path: path.into(),
+            secure: false,
+        }
+    }
+
+    fn dia_window(elements: Vec<Element>) -> WindowSnapshot {
+        WindowSnapshot {
+            info: WindowInfo {
+                win: wingsuit_proto::screen::WindowRef {
+                    pid: 9,
+                    window_id: 80650,
+                },
+                app_name: "Dia".into(),
+                bundle_id: "company.thebrowser.dia".into(),
+                title: "Tango | LinkedIn".into(),
+                frame: wingsuit_proto::screen::Rect::default(),
+                on_screen: true,
+                focused: true,
+            },
+            elements,
+            t_ns: 1,
+        }
+    }
+
+    /// Dia shows accessibility no address bar, only the page; the browser itself reports the
+    /// page's address on its top-level document, so that address verifies the page. Anything
+    /// less settled than one https document still does not.
+    #[test]
+    fn a_window_without_an_address_bar_is_verified_by_its_document() {
+        const GAME: &str = "https://www.linkedin.com/games/tango";
+        let page = |url: Option<&str>| node("AXWebArea", "Tango", "AXWindow/AXWebArea", url);
+        let button = node("AXButton", "Start", "AXWindow/AXWebArea/AXButton", None);
+        let snap = dia_window(vec![page(Some(GAME)), button.clone()]);
+        assert_eq!(checked_address(&snap, &snap.info), Ok(GAME));
+        for (elements, reason) in [
+            (vec![page(None), button.clone()], "https_unverified"),
+            (
+                vec![page(Some("http://example.org/")), button.clone()],
+                "https_unverified",
+            ),
+            (
+                vec![page(Some(GAME)), page(Some(GAME))],
+                "document_ambiguous",
+            ),
+            (vec![button.clone()], "document_missing"),
+        ] {
+            let snap = dia_window(elements);
+            assert_eq!(checked_address(&snap, &snap.info), Err(reason));
+        }
+        let mut editing = node(
+            "AXTextField",
+            "address bar",
+            "AXWindow/AXToolbar/AXTextField",
+            Some(GAME),
+        );
+        editing.focused = true;
+        let snap = dia_window(vec![page(Some(GAME)), editing]);
+        assert_eq!(
+            checked_address(&snap, &snap.info),
+            Err("toolbar_editing"),
+            "an address bar the user is typing in still stops it"
+        );
+        let mut loading = dia_window(vec![page(Some(GAME)), button.clone()]);
+        loading.info.app_name = "Safari".into();
+        loading.info.bundle_id = "com.apple.Safari".into();
+        assert_eq!(
+            checked_address(&loading, &loading.info),
+            Err("toolbar_missing"),
+            "a Safari tab without its address bar is still loading"
+        );
+        let mut app = dia_window(vec![page(Some(GAME)), button]);
+        app.info.app_name = "Slack".into();
+        app.info.bundle_id = "com.tinyspeck.slackmacgap".into();
+        assert_eq!(
+            checked_address(&app, &app.info),
+            Err("toolbar_missing"),
+            "an app's own web view is not a browser page"
+        );
     }
 }

@@ -357,17 +357,21 @@ fn raw_windows_unordered(windows: &Value) -> Result<Vec<RawWindow>, DriverError>
     list.iter()
         .filter(|w| w.get("kind").and_then(Value::as_str) != Some("window_sharing_indicator"))
         .map(|w| {
+            let frame = bounds(w.get("bounds"));
             Ok(RawWindow {
                 info: WindowInfo {
                     win: ids(w, "pid", "window_id")?,
                     app_name: s(w, "app_name"),
                     bundle_id: String::new(),
                     title: s(w, "title"),
-                    frame: bounds(w.get("bounds")),
-                    on_screen: w
-                        .get("is_on_screen")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
+                    // A window with no area (Dia keeps a 0x0 helper beside the real one) is
+                    // nothing to see or act in, whatever `is_on_screen` says. Bounds the driver
+                    // did not send say nothing about size.
+                    on_screen: (w.get("bounds").is_none() || (frame.w > 0.0 && frame.h > 0.0))
+                        && w.get("is_on_screen")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                    frame,
                     focused: false,
                 },
                 z: w.get("z_index").and_then(Value::as_i64),
@@ -776,6 +780,25 @@ pub struct CuaMcpDriver {
     apps: Mutex<Apps>,
     /// Each app's last menu read (`menu_commands`).
     menus: Mutex<MenuCache>,
+    /// The windows on screen that nobody can see ([`Unseen`]).
+    unseen: Unseen,
+}
+
+/// Which on-screen windows nobody can see: fully transparent, or with no area. Apps keep such
+/// helpers in front of their real window, and cua calls them on screen. `None` when it cannot
+/// tell. WindowServer in the app; nothing unless a test says so.
+type Unseen = Arc<dyn Fn() -> Option<HashSet<WindowRef>> + Send + Sync>;
+
+/// [`Unseen`] as WindowServer reports it.
+fn window_server_unseen() -> Option<HashSet<WindowRef>> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::ax::unseen_windows()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1316,7 +1339,8 @@ impl CuaMcpDriver {
             let binary = proxy_binary.clone();
             let args = proxy_args(&proxy_socket);
             Box::pin(async move { McpClient::spawn(&binary, args, &EMBEDDED_ENV).await })
-        });
+        })
+        .with_unseen(window_server_unseen);
         driver.daemon = Some(Daemon {
             child,
             binary,
@@ -1334,6 +1358,7 @@ impl CuaMcpDriver {
                 async move { McpClient::spawn(&binary, &["mcp", "--direct"], &DIRECT_ENV).await },
             )
         })
+        .with_unseen(window_server_unseen)
     }
 
     /// Use `connector` to open every MCP connection (tests pass in-memory ones).
@@ -1345,7 +1370,17 @@ impl CuaMcpDriver {
             sessions: Mutex::new(HashMap::new()),
             apps: Mutex::new(Apps::default()),
             menus: Mutex::new(MenuCache::new(MENU_TTL)),
+            unseen: Arc::new(|| None),
         }
+    }
+
+    /// Use `unseen` to tell which on-screen windows nobody can see ([`Unseen`]).
+    pub fn with_unseen(
+        mut self,
+        unseen: impl Fn() -> Option<HashSet<WindowRef>> + Send + Sync + 'static,
+    ) -> Self {
+        self.unseen = Arc::new(unseen);
+        self
     }
 
     /// `check_permissions {prompt: false}`: read-only. Without it the tool raises the dialogs
@@ -1673,8 +1708,21 @@ impl CuaMcpDriver {
     }
 
     async fn discover(&self, args: Value) -> Result<(Vec<WindowInfo>, Vec<Value>), DriverError> {
+        let on_screen_only = args.get("on_screen_only").and_then(Value::as_bool) == Some(true);
         let structured = self.call(None, "list_windows", args).await?;
         let mut windows = raw_windows(structured.get("windows").unwrap_or(&Value::Null))?;
+        // A window nobody can see is not on screen, so it is never an app's front window.
+        if windows.iter().any(|w| w.info.on_screen) {
+            let unseen = self.unseen.clone();
+            if let Ok(Some(unseen)) = tokio::task::spawn_blocking(move || unseen()).await {
+                for w in &mut windows {
+                    w.info.on_screen &= !unseen.contains(&w.info.win);
+                }
+            }
+        }
+        if on_screen_only {
+            windows.retain(|w| w.info.on_screen);
+        }
         let apps = self.refresh_apps().await?;
         // The frontmost on-screen window of each pid, by z_index.
         let mut front: HashMap<i32, (i64, u32)> = HashMap::new();

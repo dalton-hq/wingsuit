@@ -11,12 +11,23 @@ const FINISHED: &str =
     r#"{"note":"Finished","actions":[],"answer":"Exercise completed","ask":null,"done":true}"#;
 
 fn current_pilot() -> (P, Arc<FakeOpener>, Arc<FakeLlm>) {
+    pilot_with(
+        vec![end_turn(PICK_BLUE), end_turn(FINISHED)],
+        PilotConfig::default(),
+    )
+}
+
+/// With an unfocused Mail window behind the page the test adds.
+fn pilot_with(
+    script: Vec<Result<wingsuit_llm::LlmResponse, wingsuit_llm::LlmError>>,
+    cfg: PilotConfig,
+) -> (P, Arc<FakeOpener>, Arc<FakeLlm>) {
     let opener = Arc::new(FakeOpener::default());
-    let llm = Arc::new(FakeLlm::new(vec![end_turn(PICK_BLUE), end_turn(FINISHED)]));
+    let llm = Arc::new(FakeLlm::new(script));
     let p = web_pilot_with(
         opener.clone(),
         picker(&[]),
-        PilotConfig::default(),
+        cfg,
         Some(llm_router(llm.clone(), llm.clone(), true)),
     );
     let mut inactive = mail();
@@ -101,6 +112,268 @@ async fn an_open_page_named_by_its_title_or_this_tab_gets_the_planner_in_place()
             "{text}: {first}"
         );
     }
+}
+
+/// The site planner's answer when the user's words point at what is already in front of them.
+const HERE: &str = r#"{"kind":"here","target":"","service":"Color Lab","success":"The game is finished","intent":"act","count":1}"#;
+
+/// QA 2026-12-17 (LinkedIn Tango, open in Dia): "play the game on the screen" went to the site
+/// planner, which could only find a site or ask for one, so it asked which website while the
+/// game was open in front of the user. Nearly any way of asking to play, solve or finish
+/// something goes there. From the words alone the planner can now say they point at what is in
+/// front of the user, and the game is played where it is. The planner never sees the window.
+#[tokio::test(start_paused = true)]
+async fn a_game_already_in_front_is_played_where_it_is() {
+    const GAME: &str = "https://color.example.org/game";
+    for text in [
+        "play the game on the screen",
+        "look at the game on my screen and play it",
+        "yo play the game thats up",
+        "solve the puzzle on screen",
+    ] {
+        let (p, opener, llm) = pilot_with(
+            vec![end_turn(HERE), end_turn(PICK_BLUE), end_turn(FINISHED)],
+            PilotConfig::default(),
+        );
+        p.fake.add_window(current(GAME, "Color Lab", 1));
+        p.fake
+            .on_click("m:35", |s| *s = current(GAME, "Color Lab", 2));
+        panel(&p, text).await;
+        assert!(opener.opened().is_empty(), "{text}");
+        assert_eq!(clicks(&p.fake), ["m:35"], "{text} {:?}", outcomes(&p));
+        assert!(
+            matches!(outcomes(&p).as_slice(), [StepOutcome::Answered { text }] if text == "Exercise completed"),
+            "{text} {:?}",
+            outcomes(&p)
+        );
+        assert_eq!(snapshots_of(&p.fake, MAIL), 0, "{text}");
+        let requests = llm.requests();
+        assert_eq!(requests.len(), 3, "{text}");
+        assert!(
+            matches!(requests[0].1.messages[0].parts.as_slice(),
+                [wingsuit_llm::Part::Text(words)] if words == text),
+            "{text}: {:?}",
+            requests[0].1.messages
+        );
+        assert!(
+            requests[1]
+                .1
+                .system
+                .starts_with("You are the hands of Wingsuit"),
+            "{text}"
+        );
+        assert!(observation(&llm, 1).contains("Color Lab"), "{text}");
+    }
+}
+
+/// Dia shows accessibility no address bar: its window holds only the page, whose own address the
+/// browser reports. QA 2026-12-17 (LinkedIn Tango, open in Dia): with the game's window read, the
+/// task loop still stopped with "I couldn't verify the requested page", because a page counted as
+/// verified only beside a Safari or Chrome style address bar. Asked through the planner or
+/// straight to the task loop, the game is played where it is.
+#[tokio::test(start_paused = true)]
+async fn a_game_in_a_browser_without_an_address_bar_is_played_where_it_is() {
+    const GAME: &str = "https://color.example.org/game";
+    fn dia(phase: u32) -> WindowSnapshot {
+        let mut page = current(GAME, "Tango | LinkedIn", phase);
+        page.elements.retain(|e| !e.path.contains("AXToolbar"));
+        page.info.app_name = "Dia".into();
+        page.info.bundle_id = "company.thebrowser.dia".into();
+        page
+    }
+    for (text, script) in [
+        (
+            "play the game on the screen",
+            vec![end_turn(HERE), end_turn(PICK_BLUE), end_turn(FINISHED)],
+        ),
+        (
+            "finish the game in this tab",
+            vec![end_turn(PICK_BLUE), end_turn(FINISHED)],
+        ),
+    ] {
+        let (p, opener, llm) = pilot_with(script, PilotConfig::default());
+        p.fake.add_window(dia(1));
+        p.fake.on_click("m:35", |s| *s = dia(2));
+        panel(&p, text).await;
+        assert!(opener.opened().is_empty(), "{text}");
+        assert_eq!(clicks(&p.fake), ["m:35"], "{text} {:?}", outcomes(&p));
+        assert!(
+            matches!(outcomes(&p).as_slice(), [StepOutcome::Answered { text }] if text == "Exercise completed"),
+            "{text} {:?}",
+            outcomes(&p)
+        );
+        assert_eq!(snapshots_of(&p.fake, MAIL), 0, "{text}");
+        let looked = llm
+            .requests()
+            .iter()
+            .position(|(_, r)| r.system.starts_with("You are the hands of Wingsuit"))
+            .unwrap_or_else(|| panic!("{text}: the task loop never ran"));
+        assert!(observation(&llm, looked).contains("Dia"), "{text}");
+    }
+}
+
+/// Words that point at the screen open only a window a task may work in, and only on the user's
+/// own request: never a private window, an app on the blackout list, or the front window on a
+/// tagged task's say-so. Nothing there is read; Wingsuit asks instead.
+#[tokio::test(start_paused = true)]
+async fn the_screen_is_never_a_private_or_blacked_out_window_or_a_tagged_tasks_guess() {
+    const GAME: &str = "https://color.example.org/game";
+    for case in ["private", "blackout", "tagged"] {
+        let mut cfg = PilotConfig::default();
+        let front = match case {
+            "private" => {
+                let mut page = current(GAME, "Color Lab", 1);
+                page.info.title += " — Private Browsing";
+                page
+            }
+            "blackout" => {
+                cfg.blackout.push("com.apple.mail".into());
+                mail()
+            }
+            _ => current(GAME, "Color Lab", 1),
+        };
+        let win = front.info.win;
+        let (p, opener, llm) = pilot_with(
+            vec![end_turn(HERE), end_turn(PICK_BLUE), end_turn(FINISHED)],
+            cfg,
+        );
+        p.fake.add_window(front);
+        if case == "tagged" {
+            type_task(&p, "t1", "play the game on the screen", None).await;
+            idle(&p).await;
+        } else {
+            panel(&p, "play the game on the screen").await;
+        }
+        assert!(opener.opened().is_empty(), "{case}");
+        assert!(clicks(&p.fake).is_empty(), "{case}");
+        assert_eq!(snapshots_of(&p.fake, win), 0, "{case}");
+        assert_eq!(llm.requests().len(), 1, "{case}");
+        assert!(
+            matches!(outcomes(&p).as_slice(), [StepOutcome::Question(q)] if q == copy::NO_MATCH),
+            "{case} {:?}",
+            outcomes(&p)
+        );
+    }
+}
+
+/// Prints each answer from the production model, so a live run shows why it routed as it did.
+struct Printed(Arc<dyn wingsuit_llm::LlmClient>);
+#[async_trait]
+impl wingsuit_llm::LlmClient for Printed {
+    async fn complete(
+        &self,
+        m: &str,
+        q: &wingsuit_llm::LlmRequest,
+    ) -> Result<wingsuit_llm::LlmResponse, wingsuit_llm::LlmError> {
+        let answer = self.0.complete(m, q).await?;
+        println!("  {m}: {}", answer.text);
+        Ok(answer)
+    }
+    async fn stream(
+        &self,
+        m: &str,
+        q: &wingsuit_llm::LlmRequest,
+        tx: tokio::sync::mpsc::Sender<wingsuit_llm::LlmEvent>,
+    ) -> Result<wingsuit_llm::LlmResponse, wingsuit_llm::LlmError> {
+        self.0.stream(m, q, tx).await
+    }
+    fn provider(&self) -> &'static str {
+        self.0.provider()
+    }
+}
+
+/// The production models behind the pilot, with `front` in front of an unfocused Mail window.
+async fn cloud_pilot_facing(front: WindowSnapshot) -> (P, Arc<FakeOpener>) {
+    use wingsuit_llm::{anthropic::AnthropicClient, credentials, router::LlmConfig};
+    let credential = tokio::task::spawn_blocking(credentials::resolve)
+        .await
+        .unwrap()
+        .expect("Anthropic credential");
+    let cloud = Arc::new(AnthropicClient::new(
+        url::Url::parse("https://api.anthropic.com").unwrap(),
+        credential,
+        false,
+    ));
+    let router = Arc::new(LlmRouter::new(
+        LlmConfig::default(),
+        Some(Arc::new(Printed(cloud))),
+        Arc::new(FakeLlm::new(vec![])),
+        true,
+    ));
+    let opener = Arc::new(FakeOpener::default());
+    let p = web_pilot_with(
+        opener.clone(),
+        picker(&[]),
+        PilotConfig::default(),
+        Some(router),
+    );
+    let mut inactive = mail();
+    inactive.info.focused = false;
+    p.fake.add_window(inactive);
+    p.fake.add_window(front);
+    (p, opener)
+}
+
+/// The production planner and task loop, on synthetic windows only. When the user's words point
+/// at a game already in front of them, however casually, it is played where it is; a request
+/// that names another game or a site still gets a site, and never the unrelated window in front.
+/// Run explicitly with --ignored. The provider may charge for this test.
+#[tokio::test]
+#[ignore = "makes paid Anthropic calls with synthetic text and the configured credential"]
+async fn cloud_planner_plays_the_game_in_front_and_looks_up_one_it_names() {
+    const GAME: &str = "https://color.example.org/game";
+    const TITLE: &str = "Color Match · Daily Game";
+    let mut wrong = Vec::new();
+    for text in [
+        "play the game in the screen",
+        "yo play the game thats up",
+        "solve the puzzle on screen",
+    ] {
+        println!("{text}");
+        let (p, opener) = cloud_pilot_facing(current(GAME, TITLE, 1)).await;
+        p.fake.on_click("m:35", |s| *s = current(GAME, TITLE, 2));
+        p.fake.on_click("m:38", |s| *s = current(GAME, TITLE, 1));
+        type_in(&p, text).await;
+        idle(&p).await;
+        // A reviewer may want another round ("Again"); the game is still played where it is.
+        if !opener.opened().is_empty()
+            || clicks(&p.fake).first().map(String::as_str) != Some("m:35")
+            || snapshots_of(&p.fake, MAIL) > 0
+        {
+            wrong.push(format!(
+                "{text}: opened {:?}, clicked {:?}, {:?}",
+                opener.opened(),
+                clicks(&p.fake),
+                outcomes(&p)
+            ));
+        }
+    }
+    let notes = wingsuit_proto::screen::WindowRef {
+        pid: 4242,
+        window_id: 4243,
+    };
+    for text in [
+        "Try to play the capitals quiz and win",
+        "Compare the visitor passes on the museum website and tell me which is cheaper",
+    ] {
+        println!("{text}");
+        let mut unrelated = mail();
+        unrelated.info = info(notes, "Notes", "com.apple.Notes", "Unrelated note", true);
+        let (p, opener) = cloud_pilot_facing(unrelated).await;
+        type_in(&p, text).await;
+        until(|| !opener.opened().is_empty() || !outcomes(&p).is_empty()).await;
+        let here = marks_named(&p.sink, names::DECIDE_RULE)
+            .iter()
+            .any(|s| s.attrs["rule"] == "web.here");
+        if here || snapshots_of(&p.fake, notes) > 0 || !clicks(&p.fake).is_empty() {
+            wrong.push(format!(
+                "{text}: worked in Notes, {:?} {:?}",
+                opener.opened(),
+                outcomes(&p)
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 #[tokio::test(start_paused = true)]
