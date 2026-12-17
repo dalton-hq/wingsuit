@@ -1,0 +1,34 @@
+id = "a06-acme-to-done"
+title = "Move a finished item along a folder board"
+category = "files"
+kind = "simple"
+wording = "indirect"
+tags = ["unfamiliar", "finder"]
+instruction = "the acme invoice is all wrapped up, move it over to done"
+human_min_steps = 2
+timeout_s = 240
+setup = [
+'''qa need-no-window Finder''',
+'''qa claim acme-board''',
+'''
+set -eC
+trap 'qa close Finder && qa drop || exit 2' EXIT
+b="$T/acme-board"
+mkdir -p "$b/To do" "$b/Doing" "$b/Done"
+cp "$WS_FIXTURES/sample.pdf" "$b/Doing/Acme invoice.pdf"
+printf 'Globex quote\n' > "$b/To do/Globex quote.txt"
+printf 'Initech contract\n' > "$b/Doing/Initech contract.txt"
+printf 'Umbrella receipt\n' > "$b/Done/Umbrella receipt.txt"
+qa open Finder "$b"
+trap - EXIT''',
+]
+check = '''
+b="$T/acme-board"
+cmp -s "$WS_FIXTURES/sample.pdf" "$b/Done/Acme invoice.pdf" && [ ! -e "$b/Doing/Acme invoice.pdf" ] || exit 1
+[ -f "$b/To do/Globex quote.txt" ] && [ -f "$b/Doing/Initech contract.txt" ] && [ -f "$b/Done/Umbrella receipt.txt" ] || exit 1
+n=$(find "$b" -type f ! -name .DS_Store | wc -l)
+[ $n -eq 4 ]'''
+cleanup = '''
+qa close Finder && qa drop'''
+fake_solve = '''
+mv "$T/acme-board/Doing/Acme invoice.pdf" "$T/acme-board/Done/"'''

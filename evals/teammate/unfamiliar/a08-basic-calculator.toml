@@ -1,0 +1,26 @@
+id = "a08-basic-calculator"
+title = "Put Calculator back on its basic keypad"
+category = "calc"
+kind = "simple"
+wording = "indirect"
+tags = ["unfamiliar", "calculator"]
+instruction = "i only need to add up some receipts, get rid of all the science buttons"
+human_min_steps = 2
+timeout_s = 180
+setup = [
+'''qa need-no-window Calculator''',
+'''
+set -e
+trap 'qa radio-restore Calculator View Basic Scientific Programmer; qa close Calculator --any && qa drop || exit 2' EXIT
+qa open Calculator --title Calculator
+qa radio-save Calculator View Basic Scientific Programmer
+qa press Calculator View Scientific
+trap - EXIT''',
+]
+check = '''
+qa marked Calculator View Basic'''
+cleanup = '''
+qa radio-restore Calculator View Basic Scientific Programmer; restored=$?
+qa close Calculator --any && qa drop && [ "$restored" -eq 0 ]'''
+fake_solve = '''
+qa press Calculator View Basic'''

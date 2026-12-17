@@ -18,6 +18,7 @@ scripts/qa-teammate.sh s17-scroll-document  # verify actual downward movement in
 scripts/qa-teammate.sh m20-scroll-and-open  # verify both movement and a new Calculator window
 scripts/qa-teammate.sh --fake               # tests the runner: fake desktop, stub wingsuit
 scripts/qa-teammate.sh --self-test          # the hermetic tests, also part of `make test`
+make eval-agent-real                        # eight unfamiliar requests on a core built from this tree
 ```
 
 ### Exercise the installed Ask panel
@@ -51,6 +52,41 @@ scripts/qa-teammate.sh --wingsuit "$PWD/scripts/qa_panel.py" --tasks evals/teamm
 These were blind at first submission. After a failure becomes visible to an
 engineer, retain it and label further runs as regressions. Preserve the suite's
 original instruction, independent checker, time budget and success criteria.
+
+## Unfamiliar requests: the agent's primary metric on real apps
+
+`unfamiliar/` holds eight requests of the kinds in the simulated eval (`make eval-agent`,
+`crates/pilot/tests/unfamiliar.rs`), said the way people say them, in apps that work from the
+background. No request names the file, the button or the menu: the agent has to look.
+
+```sh
+make eval-agent-real                                   # builds the core, runs all eight
+make eval-agent-real TASKS="a04-zero-calculator"       # or some
+QA_ASK_TRACES=/tmp/ws-traces make eval-agent-real      # keep each core's traces and logs
+```
+
+Each request goes through `scripts/qa_ask.py` instead of `wingsuit do`, because `do`, MCP and
+agent clients take the rules-first path, while the Ask panel's path is the agent's. The driver
+starts a fresh core (`wingsuit run`) with a temporary `WINGSUIT_HOME` and a copy of your
+config, speaks the shell socket like Wingsuit.app, sends the request once as typed text and
+reads the bar and panel until the request finishes, asks or fails. It answers nothing: a
+question, a pause or a consent request counts as asked, which fails the task. A soft-confirm
+countdown runs out by itself, as it does when you let it. The driver has no mic, speaks
+nothing and leaves OCR requests unanswered. The core and its cua-driver stop with the task.
+
+| ID | Request | What the check verifies |
+|---|---|---|
+| `a01-tick-off-run` | went for my run this morning, tick it off and save it | The saved checklist has Run ticked and every other line unchanged. |
+| `a02-warmer-living-room` | it's freezing in the living room, turn the heat up a couple degrees and save | The saved heating list says 20°C for the living room, the other rooms unchanged. |
+| `a03-oat-milk` | we're out of oat milk, put it on the list and save it | The saved list gains `- [ ] oat milk` in the list's own format. |
+| `a04-zero-calculator` | the calculator's still showing some old number, zero it out | Calculator's display, read through Accessibility, went from 7429 to 0. |
+| `a05-grocery-spend` | how much did i spend on groceries this week? | The answer is 47.30 (three grocery lines of five) and the receipts are untouched. |
+| `a06-acme-to-done` | the acme invoice is all wrapped up, move it over to done | The invoice is in `Done` byte for byte, and nothing else moved. |
+| `a07-add-dana` | add Dana Reyes as a member, her address is dana@reyes.studio, then save it | The saved CSV gains her row in its own column order. |
+| `a08-basic-calculator` | i only need to add up some receipts, get rid of all the science buttons | Calculator is back in Basic mode. Cleanup puts back the mode you had. |
+
+Preview is left out on purpose. On macOS 26 a background press on its Go and Tools menu items
+returns success and does nothing, so a Preview request would measure the menu, not the agent.
 
 ## Reading results
 
@@ -128,8 +164,12 @@ Task scripts touch the Mac only through `qa` (`helpers/desk.py`), and a test enf
 - TextEdit and Preview are launched before their windows are counted, so a restored draft is seen
   and the task skips.
 - For TextEdit, the runner remembers each claimed document's process and window IDs. It waits for two consistent observations of closure before removing a fixture. An ambiguous close leaves the file intact. The scroll task also checks the file identity, contents and visible character range or scrollbar.
-- The only menu items pressed are Spotify's Volume Up, Volume Down and Shuffle, and Safari's New
-  Window. Nothing plays, sends, deletes or changes a system setting.
+- The only menu items pressed are Spotify's Volume Up, Volume Down and Shuffle, Safari's New
+  Window, and Calculator's Basic, Scientific and Programmer modes. A task that changes
+  Calculator's mode saves yours first (`qa radio-save`) and puts it back (`qa radio-restore`).
+  Nothing plays, sends, deletes or changes a system setting.
+- In a Calculator window of its own, a task may press digits and Clear (`qa keypad`) and read
+  the number shown (`qa display`). Never in one of yours.
 - Safari tasks work in a window they open, not among your tabs.
 
 Not covered by cleanup: anything Wingsuit makes outside `~/WingsuitTests/` or under a name the

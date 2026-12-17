@@ -1,0 +1,29 @@
+id = "a01-tick-off-run"
+title = "Tick off a habit that got done"
+category = "office"
+kind = "multi"
+wording = "indirect"
+tags = ["unfamiliar", "textedit"]
+instruction = "went for my run this morning, tick it off and save it"
+human_min_steps = 3
+timeout_s = 240
+check_grace_s = 15
+setup = [
+'''qa need-no-window TextEdit''',
+'''qa claim habits.txt''',
+'''
+set -eC
+trap 'qa close TextEdit && qa drop || exit 2' EXIT
+printf '%s\n' 'Today' '[ ] Run' '[ ] Stretch' '[ ] Read 20 pages' > "$T/habits.txt"
+qa open TextEdit "$T/habits.txt"
+trap - EXIT''',
+]
+check = '''
+f="$T/habits.txt"
+[ -f "$f" ] && [ "$(grep -c . "$f")" -eq 4 ] || exit 1
+grep -qx 'Today' "$f" && grep -qx '\[ \] Stretch' "$f" && grep -qx '\[ \] Read 20 pages' "$f" || exit 1
+grep -qE '^\[(x|X|✓|✔)\] ?Run *$' "$f"'''
+cleanup = '''
+qa close TextEdit && qa drop'''
+fake_solve = '''
+printf '%s\n' 'Today' '[x] Run' '[ ] Stretch' '[ ] Read 20 pages' > "$T/habits.txt"'''

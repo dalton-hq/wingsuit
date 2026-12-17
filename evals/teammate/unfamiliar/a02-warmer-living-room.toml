@@ -1,0 +1,29 @@
+id = "a02-warmer-living-room"
+title = "Turn one room's heating up"
+category = "office"
+kind = "multi"
+wording = "indirect"
+tags = ["unfamiliar", "textedit"]
+instruction = "it's freezing in the living room, turn the heat up a couple degrees and save"
+human_min_steps = 3
+timeout_s = 240
+check_grace_s = 15
+setup = [
+'''qa need-no-window TextEdit''',
+'''qa claim heating.txt''',
+'''
+set -eC
+trap 'qa close TextEdit && qa drop || exit 2' EXIT
+printf '%s\n' 'Heating' 'Living room: 18°C' 'Bedroom: 17°C' 'Kitchen: 19°C' > "$T/heating.txt"
+qa open TextEdit "$T/heating.txt"
+trap - EXIT''',
+]
+check = '''
+f="$T/heating.txt"
+[ -f "$f" ] && [ "$(grep -c . "$f")" -eq 4 ] || exit 1
+grep -qx 'Heating' "$f" && grep -qx 'Bedroom: 17°C' "$f" && grep -qx 'Kitchen: 19°C' "$f" || exit 1
+grep -qE '^Living room: ?20 ?°C *$' "$f"'''
+cleanup = '''
+qa close TextEdit && qa drop'''
+fake_solve = '''
+printf '%s\n' 'Heating' 'Living room: 20°C' 'Bedroom: 17°C' 'Kitchen: 19°C' > "$T/heating.txt"'''

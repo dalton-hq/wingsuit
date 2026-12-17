@@ -32,11 +32,24 @@ KINDS = {"simple", "multi", "goal"}
 WORDINGS = {"plain", "casual", "indirect", "messy"}
 
 
-def tasks():
+UNFAMILIAR = SUITE / "unfamiliar"
+BACKGROUND_APPS = {"textedit", "finder", "calculator"}
+
+
+def tasks(directory=SUITE):
     out = []
-    for path in sorted(SUITE.glob("*.toml")):
+    for path in sorted(Path(directory).glob("*.toml")):
         out.append((path, tomllib.loads(path.read_text())))
     return out
+
+
+def unfamiliar_tasks():
+    return tasks(UNFAMILIAR)
+
+
+def every_task():
+    """The main suite and the unfamiliar-request group: the same rules hold for both."""
+    return tasks() + unfamiliar_tasks()
 
 
 def base_env(home, **extra):
@@ -116,11 +129,11 @@ class SuiteShape(unittest.TestCase):
         wordings = [t["wording"] for _, t in all_tasks]
         for w in WORDINGS:
             self.assertGreaterEqual(wordings.count(w), 5, w)
-        instructions = [t["instruction"] for _, t in all_tasks]
+        instructions = [t["instruction"] for _, t in every_task()]
         self.assertEqual(len(set(instructions)), len(instructions))
 
     def test_every_task_is_complete(self):
-        for path, t in tasks():
+        for path, t in every_task():
             with self.subTest(path.name):
                 self.assertEqual(t["id"], path.stem)
                 for key in ("title", "category", "instruction", "check", "cleanup"):
@@ -133,7 +146,7 @@ class SuiteShape(unittest.TestCase):
                 self.assertTrue("fake_solve" in t or "fake_answer" in t or "fake_did" in t)
 
     def test_shell_parses(self):
-        for path, t in tasks():
+        for path, t in every_task():
             scripts = [*t["setup"], t["check"], t["cleanup"], t.get("fake_solve", "")]
             for i, script in enumerate(scripts):
                 with self.subTest(f"{path.name}#{i}"):
@@ -148,7 +161,7 @@ class SuiteShape(unittest.TestCase):
             r"kill|defaults|networksetup|say|afplay)(\s|$)",
             re.M,
         )
-        for path, t in tasks():
+        for path, t in every_task():
             text = "\n".join([*t["setup"], t["check"], t["cleanup"]])
             with self.subTest(path.name):
                 self.assertIsNone(banned.search(text), banned.search(text))
@@ -162,9 +175,26 @@ class SuiteShape(unittest.TestCase):
             r"skip)\b",
             re.I,
         )
-        for path, t in tasks():
+        for path, t in every_task():
             with self.subTest(path.name):
                 self.assertIsNone(forbidden.search(t["instruction"]), t["instruction"])
+
+
+class UnfamiliarShape(unittest.TestCase):
+    """The agent's primary metric on real apps (`make eval-agent-real`): requests of the kinds
+    in the simulated eval (crates/pilot/tests/unfamiliar.rs), said the way people say them, in
+    apps that work from the background."""
+
+    def test_eight_tagged_requests_in_background_apps(self):
+        found = unfamiliar_tasks()
+        self.assertEqual(len(found), 8)
+        self.assertEqual(sorted(t["id"][:3] for _, t in found), [f"a0{n}" for n in range(1, 9)])
+        for path, t in found:
+            with self.subTest(path.name):
+                self.assertRegex(t["id"], r"^a0[1-8]-[a-z0-9-]+$")
+                self.assertIn("unfamiliar", t["tags"])
+                self.assertTrue(BACKGROUND_APPS & set(t["tags"]), t["tags"])
+                self.assertFalse({"preview", "safari", "spotify"} & set(t["tags"]), t["tags"])
 
 
 class FakeRuns(Sandbox):
@@ -198,6 +228,24 @@ class FakeRuns(Sandbox):
         self.assertIn(f"False successes: {checked} of {checked} independently checked", r.stdout)
         left = [k for k in tree(self.home / "WingsuitTests") if not k.startswith(".state")]
         self.assertEqual(left, [])
+
+    def test_every_unfamiliar_request_passes_when_done_and_fails_when_not(self):
+        desk = self.home / ".qa-fake" / "desk.json"
+        for stub, code, want in (("ok", 0, "pass"), ("noop", 1, "fail")):
+            with self.subTest(stub=stub):
+                shutil.rmtree(self.results, ignore_errors=True)
+                r = self.run_suite("--tasks", str(UNFAMILIAR), env=base_env(self.home, QA_STUB=stub))
+                self.assertEqual(r.returncode, code, r.stdout[-6000:] + r.stderr[-4000:])
+                recs = self.records()
+                self.assertEqual(len(recs), len(unfamiliar_tasks()))
+                wrong = [(x["id"], x["status"], x.get("reason")) for x in recs if x["status"] != want]
+                self.assertEqual(wrong, [])
+                left = [k for k in tree(self.home / "WingsuitTests") if not k.startswith(".state")]
+                self.assertEqual(left, [])
+                state = json.loads(desk.read_text())
+                self.assertEqual(state["windows"], [], "every request closes what it opened")
+                self.assertEqual(state.get("radios", {}).get("Calculator/View", "Basic"), "Basic",
+                                 "Calculator's mode is put back")
 
     def test_summary_reports_rates_and_times(self):
         r = self.run_suite("--kind", "goal")

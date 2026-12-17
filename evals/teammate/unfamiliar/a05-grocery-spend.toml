@@ -1,0 +1,33 @@
+id = "a05-grocery-spend"
+title = "Add up one kind of receipt"
+category = "office"
+kind = "goal"
+wording = "casual"
+tags = ["unfamiliar", "textedit", "question"]
+instruction = "how much did i spend on groceries this week?"
+human_min_steps = 3
+timeout_s = 240
+setup = [
+'''qa need-no-window TextEdit''',
+'''qa claim week-receipts.txt''',
+'''
+set -eC
+trap 'qa close TextEdit && qa drop || exit 2' EXIT
+cat > "$T/week-receipts.txt" <<'LIST'
+Receipts, week of Dec 8
+Mon  Greenleaf Market   groceries   18.40
+Tue  Metro top-up       transport   20.00
+Wed  Corner Bakery      groceries   21.15
+Thu  Hardware Barn      home        12.99
+Sat  Saturday market    groceries    7.75
+LIST
+shasum -a 256 "$T/week-receipts.txt" > "${WS_OUTPUT%/*}/sources"
+qa open TextEdit "$T/week-receipts.txt"
+trap - EXIT''',
+]
+check = '''
+shasum -a 256 "$T/week-receipts.txt" | cmp -s - "${WS_OUTPUT%/*}/sources" || exit 1
+qa answer-has '(?<![\d.])47\.30?(?!\d)''''
+cleanup = '''
+qa close TextEdit && qa drop'''
+fake_answer = "You spent $47.30 on groceries this week."

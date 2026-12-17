@@ -1,0 +1,28 @@
+id = "a04-zero-calculator"
+title = "Clear a number left in Calculator"
+category = "calc"
+kind = "simple"
+wording = "indirect"
+tags = ["unfamiliar", "calculator"]
+instruction = "the calculator's still showing some old number, zero it out"
+human_min_steps = 1
+timeout_s = 180
+setup = [
+'''qa need-no-window Calculator''',
+'''
+set -e
+trap 'qa close Calculator --any && qa drop || exit 2' EXIT
+qa open Calculator --title Calculator
+[ "$(qa display Calculator)" = 0 ] || qa skip "Calculator did not start at 0"
+qa keypad Calculator 7 4 2 9
+[ "$(qa display Calculator)" = 7429 ]
+trap - EXIT''',
+]
+check = '''
+shown=$(qa display Calculator) || exit $?
+[ "$shown" = 0 ]'''
+cleanup = '''
+[ "$(qa display Calculator)" = 0 ] || qa keypad Calculator Clear
+qa close Calculator --any && qa drop'''
+fake_solve = '''
+qa keypad Calculator Clear'''

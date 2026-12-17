@@ -1,0 +1,30 @@
+id = "a03-oat-milk"
+title = "Add an item to a checklist in its own format"
+category = "office"
+kind = "multi"
+wording = "casual"
+tags = ["unfamiliar", "textedit"]
+instruction = "we're out of oat milk, put it on the list and save it"
+human_min_steps = 3
+timeout_s = 240
+check_grace_s = 15
+setup = [
+'''qa need-no-window TextEdit''',
+'''qa claim shopping.txt''',
+'''
+set -eC
+trap 'qa close TextEdit && qa drop || exit 2' EXIT
+printf '%s\n' 'Shopping' '- [ ] eggs' '- [x] bread' '- [ ] coffee' > "$T/shopping.txt"
+qa open TextEdit "$T/shopping.txt"
+trap - EXIT''',
+]
+check = '''
+f="$T/shopping.txt"
+[ -f "$f" ] && [ "$(grep -c . "$f")" -eq 5 ] || exit 1
+grep -qx 'Shopping' "$f" || exit 1
+grep -qx -e '- \[ \] eggs' "$f" && grep -qx -e '- \[x\] bread' "$f" && grep -qx -e '- \[ \] coffee' "$f" || exit 1
+grep -qiE -e '^- \[ \] oat milk *$' "$f"'''
+cleanup = '''
+qa close TextEdit && qa drop'''
+fake_solve = '''
+printf '%s\n' '- [ ] oat milk' >> "$T/shopping.txt"'''

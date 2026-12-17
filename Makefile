@@ -165,6 +165,20 @@ eval: evals-ready
 eval-agent:
 	$(CARGO) test -p wingsuit-pilot --test unfamiliar -- --ignored --nocapture
 
+# The same metric on real apps: eight naturally worded requests in TextEdit, Finder and
+# Calculator (evals/teammate/unfamiliar/), each sent once down the Ask panel's path to a fresh
+# core built from this tree (scripts/qa_ask.py) and scored by what really changed. Drives those
+# apps from the background, so run it with you present and your own TextEdit, Finder and
+# Calculator windows closed (a task skips rather than act next to one of yours). Calls a model
+# with your credential. TASKS="a01-tick-off-run ..." runs some; QA_ASK_TRACES=DIR keeps each
+# core's traces. Results go to evals/teammate/results/ (gitignored). Never part of `make test`.
+.PHONY: eval-agent-real
+TASKS ?=
+eval-agent-real:
+	$(CARGO) build --release -p wingsuit
+	QA_ASK_CORE="$(CURDIR)/target/release/wingsuit" scripts/qa-teammate.sh \
+	  --wingsuit "$(CURDIR)/scripts/qa_ask.py" --tasks evals/teammate/unfamiliar $(TASKS)
+
 # The live end-to-end tests (Task 40): zero stolen focus with two agents, the hero demo
 # cancelled at its countdown, Esc Esc under 100 ms, and every action shown before it lands.
 # They drive TextEdit, Notes, Stickies, Mail and Numbers on this Mac, so run them only with

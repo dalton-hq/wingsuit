@@ -1,0 +1,29 @@
+id = "a07-add-dana"
+title = "Add a row to a team list"
+category = "office"
+kind = "multi"
+wording = "plain"
+tags = ["unfamiliar", "textedit"]
+instruction = "add Dana Reyes as a member, her address is dana@reyes.studio, then save it"
+human_min_steps = 3
+timeout_s = 240
+check_grace_s = 15
+setup = [
+'''qa need-no-window TextEdit''',
+'''qa claim team.csv''',
+'''
+set -eC
+trap 'qa close TextEdit && qa drop || exit 2' EXIT
+printf '%s\n' 'name,email,role' 'Alex Kim,alex@kim.dev,member' 'Priya Shah,priya@shah.io,admin' > "$T/team.csv"
+qa open TextEdit "$T/team.csv"
+trap - EXIT''',
+]
+check = '''
+f="$T/team.csv"
+[ -f "$f" ] && [ "$(grep -c . "$f")" -eq 4 ] || exit 1
+grep -qx 'name,email,role' "$f" && grep -qx 'Alex Kim,alex@kim.dev,member' "$f" && grep -qx 'Priya Shah,priya@shah.io,admin' "$f" || exit 1
+grep -qE '^Dana Reyes, ?dana@reyes\.studio, ?member *$' "$f"'''
+cleanup = '''
+qa close TextEdit && qa drop'''
+fake_solve = '''
+printf '%s\n' 'Dana Reyes,dana@reyes.studio,member' >> "$T/team.csv"'''
