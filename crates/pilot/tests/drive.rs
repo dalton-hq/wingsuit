@@ -2396,6 +2396,31 @@ async fn an_escalated_turn_on_a_page_sees_only_the_page() {
     assert_eq!(images(&reqs[1].1), [(1600, 1000)]);
 }
 
+/// A thinking model that can't see the screen never gets a picture: the turn that carries one
+/// goes to the model that sees, and the next turn is back with the thinking model.
+#[tokio::test(start_paused = true)]
+async fn a_picture_goes_to_the_seeing_model_when_the_thinking_model_is_text_only() {
+    let llm = ScriptLlm::new(fail_then_settle("Item 150"));
+    let (mut h, _, win) = ledger_harness(llm.clone(), true);
+    let mut config = wingsuit_llm::router::LlmConfig::default();
+    config.plan.0.model = PLAN_MODEL.into();
+    config.deep.0.model = SEE_MODEL.into();
+    config.reason.0.model = REASON_MODEL.into();
+    config.reason_sees = false;
+    Arc::get_mut(&mut h.s.ctx).unwrap().llm = Some(Arc::new(wingsuit_llm::router::LlmRouter::new(
+        config,
+        Some(llm.clone()),
+        llm.clone(),
+        true,
+    )));
+    drive(&h.s.ctx, &win, &goal("settle the account"), h.host.as_ref()).await;
+    let reqs = llm.requests();
+    let models: Vec<&str> = reqs.iter().map(|(m, _)| m.as_str()).collect();
+    assert_eq!(models, [PLAN_MODEL, SEE_MODEL, REASON_MODEL]);
+    assert_eq!(images(&reqs[1].1), [(1600, 1200)]);
+    assert!(images(&reqs[2].1).is_empty());
+}
+
 /// Escalation's picture is bounded: at most three turns of a goal get one.
 #[tokio::test(start_paused = true)]
 async fn at_most_three_turns_of_a_goal_get_a_picture() {

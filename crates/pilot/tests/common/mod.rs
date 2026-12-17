@@ -1228,6 +1228,8 @@ pub fn llm_pilot_harness_facts(
 pub const PLAN_MODEL: &str = "claude-opus-5-5";
 /// The test router's cloud reasoning model, where a hard loop turn escalates.
 pub const REASON_MODEL: &str = "claude-reason-test";
+/// The model that sees the screen: any turn with a picture goes to it.
+pub const SEE_MODEL: &str = "claude-fable-5-2";
 /// Every role's model on this Mac in the test router.
 pub const LOCAL_MODEL: &str = "qwen3.5:9b";
 
@@ -1249,7 +1251,7 @@ pub fn llm_router(
     // cross-routing even when a fresh install uses Haiku for all three.
     let mut config = LlmConfig::default();
     config.plan.0.model = PLAN_MODEL.into();
-    config.deep.0.model = "claude-fable-5-2".into();
+    config.deep.0.model = SEE_MODEL.into();
     config.reason.0.model = REASON_MODEL.into();
     Arc::new(LlmRouter::new(config, Some(cloud), local, use_cloud))
 }

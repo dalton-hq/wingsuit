@@ -21,6 +21,7 @@ private let coreConfigKeys = [
     "models.llm_plan",
     "models.llm_deep",
     "models.llm_reason",
+    "models.llm_reason_sees",
     "models.local_compose",
     "models.local_plan",
     "models.local_deep",
@@ -81,9 +82,11 @@ func settingsTests() {
         let keys = SettingsControl.allCases.map { settingsKey(for: $0) }
         // The core's record that consent was answered has no control: the consent card, Setup and
         // the General checkbox set it through the core. The model deadlines are config.toml knobs.
+        // Whether Think's model sees is saved with Think's pick.
         expectEqual(
             SettingsControl.coreOnlyKeys,
-            ["privacy.cloud_consent_asked", "models.llm_pick_timeout_ms", "models.vision_timeout_ms"])
+            ["privacy.cloud_consent_asked", "models.llm_pick_timeout_ms", "models.vision_timeout_ms",
+             "models.llm_reason_sees"])
         expectEqual(Set(keys).union(SettingsControl.coreOnlyKeys), Set(coreConfigKeys))
         expectEqual(keys.count + SettingsControl.coreOnlyKeys.count, coreConfigKeys.count)  // none twice
         // Every control is on some page, once.

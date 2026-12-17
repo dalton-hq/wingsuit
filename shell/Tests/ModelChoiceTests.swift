@@ -1,8 +1,8 @@
 import Foundation
 
-// Settings › Models, made easy: one model for every job picked from a list you can search, with
-// suggestions first; the jobs one by one only when asked; and providers connected one at a time,
-// with only the connected ones listed.
+// Settings › Models, made easy: three models, Fast, Think and Sees the screen, each picked from a
+// list you can search with suggestions for that slot first, or all three at once with Pick for me;
+// and providers connected one at a time, with only the connected ones listed.
 
 private let gemini = CloudModel(id: "google/gemini-3.5-flash", name: "Google: Gemini 3.5 Flash", vision: true)
 private let oss = CloudModel(id: "openai/gpt-oss-120b", name: "OpenAI: gpt-oss-120b", vision: false)
@@ -76,16 +76,6 @@ func modelChoiceTests() {
         expectEqual(ModelCatalog.search(all, "nothing-like-this"), [])
     }
 
-    test("models: suggestions come first, only those you can use, in their order") {
-        let all = ModelCatalog.entries(report: report())
-        expectEqual(ModelCatalog.suggested(all).map(\.id),
-                    ["claude-sonnet-5-5", "claude-haiku-5-5", "openrouter:google/gemini-3.5-flash"])
-        let sections = ModelCatalog.sections(all, query: "")
-        expectEqual(sections.map(\.title), ["Suggested", "Claude", "OpenRouter", "Groq"])
-        // While searching: matches by provider, no suggestions.
-        expectEqual(ModelCatalog.sections(all, query: "flash").map(\.title), ["OpenRouter"])
-    }
-
     test("models: an id typed in the search can be used as it is, when it names a known provider") {
         let r = report()
         let all = ModelCatalog.entries(report: r)
@@ -106,46 +96,98 @@ func modelChoiceTests() {
         expectEqual(ModelCatalog.title("", report: r), "Pick a model")
     }
 
-    test("models: one model for every job, unless the jobs were set one by one") {
-        let r = report()
-        let gem = "openrouter:google/gemini-3.5-flash", txt = "openrouter:openai/gpt-oss-120b"
-        expectEqual(ModelCatalog.summary(jobs(gem, gem, gem, gem), report: r), .same(gem, deep: nil))
-        expectEqual(ModelCatalog.summary(jobs("claude-haiku-5-5", gem, gem, gem), report: r), .mixed(2))
-        // A text-only model can't do deep think, which reads the screen: deep think keeps its own.
-        expectEqual(ModelCatalog.summary(jobs(txt, txt, "claude-haiku-5-5", txt), report: r),
-                    .same(txt, deep: "claude-haiku-5-5"))
-        expectEqual(ModelCatalog.summary([:], report: r), .mixed(0))
+    test("slots: Fast, Think and Sees the screen, each with the jobs it runs") {
+        expectEqual(ModelSlot.allCases.map(\.title), ["Fast", "Think", "Sees the screen"])
+        expectEqual(ModelSlot.fast.cloud, [.llmCompose, .llmPlan])
+        expectEqual(ModelSlot.think.cloud, [.llmReason])
+        expectEqual(ModelSlot.see.cloud, [.llmDeep])
+        expectEqual(ModelSlot.fast.local, [.localCompose, .localPlan])
+        expectEqual(ModelSlot.think.local, [])
+        expectEqual(ModelSlot.see.local, [.localDeep])
     }
 
-    test("models: picking one model sets every job, but never a text-only model for deep think") {
+    test("slots: suggestions rank your models for each slot; Sees the screen only offers models that see") {
+        let ps = [
+            provider("openrouter", "OpenRouter", .ready, [
+                gemini, oss,
+                CloudModel(id: "anthropic/claude-opus-5.5", name: "Anthropic: Claude Opus 5.5", vision: true),
+                CloudModel(id: "deepseek/deepseek-r2", name: "DeepSeek: R2", vision: false),
+            ]),
+            provider("groq", "Groq", .ready, [llama]),
+        ]
+        let all = ModelCatalog.entries(report: report(ps))
+        let fast = ModelCatalog.ranked(.fast, all).map(\.id)
+        expectEqual(fast.first, "groq:llama-4-scout")  // a fast host
+        expect(fast.firstIndex(of: "claude-opus-5-5")! > fast.firstIndex(of: "claude-haiku-5-5")!, "Haiku before Opus")
+        let think = ModelCatalog.ranked(.think, all).map(\.id)
+        expect(["claude-opus-5-5", "openrouter:anthropic/claude-opus-5.5"].contains(think.first!), "\(think)")
+        expect(think.firstIndex(of: "groq:llama-4-scout")! > think.firstIndex(of: "claude-sonnet-5-5")!, "\(think)")
+        let see = ModelCatalog.ranked(.see, all)
+        expect(see.allSatisfy(\.vision), "only models that see")
+        expectEqual(see.first?.id, "openrouter:google/gemini-3.5-flash")
+    }
+
+    test("slots: a name's words count only where a word begins") {
+        expect(ModelCatalog.startsWord("mini", in: "openai: gpt-5 mini"), "a word")
+        expect(ModelCatalog.startsWord("mini", in: "gpt-5-mini"), "after a dash")
+        expect(!ModelCatalog.startsWord("mini", in: "google: gemini 3.5 flash"), "inside gemini")
+        expect(ModelCatalog.startsWord("-r1", in: "deepseek-r1"), "a dashed part")
+    }
+
+    test("slots: Claude is suggested only when signed in") {
+        let all = ModelCatalog.entries(report: report(claude: .signedOut))
+        for slot in ModelSlot.allCases {
+            expect(ModelCatalog.ranked(slot, all, report: report(claude: .signedOut)).allSatisfy { $0.provider != "Claude" },
+                   "\(slot)")
+        }
+        expect(ModelCatalog.ranked(.think, all, report: report()).contains { $0.provider == "Claude" }, "signed in")
+    }
+
+    test("slots: picking sets the slot's jobs; Think also saves whether it sees") {
         let o = Outbox()
         o.model.values = jobs("claude-haiku-5-5", "claude-haiku-5-5", "claude-haiku-5-5", "claude-opus-5-5")
         o.model.report = report()
-        o.model.useEverywhere("openrouter:google/gemini-3.5-flash")
-        expectEqual(o.sets, ["models.llm_compose=openrouter:google/gemini-3.5-flash",
-                             "models.llm_plan=openrouter:google/gemini-3.5-flash",
-                             "models.llm_deep=openrouter:google/gemini-3.5-flash",
-                             "models.llm_reason=openrouter:google/gemini-3.5-flash"])
+        o.model.choose(.fast, "groq:llama-4-scout")
+        expectEqual(o.sets, ["models.llm_compose=groq:llama-4-scout", "models.llm_plan=groq:llama-4-scout"])
         o.msgs = []
-        o.model.values = jobs("claude-haiku-5-5", "claude-haiku-5-5", "claude-haiku-5-5", "claude-opus-5-5")
-        o.model.useEverywhere("openrouter:openai/gpt-oss-120b")
-        expectEqual(o.sets, ["models.llm_compose=openrouter:openai/gpt-oss-120b",
-                             "models.llm_plan=openrouter:openai/gpt-oss-120b",
-                             "models.llm_reason=openrouter:openai/gpt-oss-120b"])
-        expectEqual(ModelCatalog.deepNote(ModelCatalog.summary(o.model.values, report: o.model.report),
-                                          report: o.model.report),
-                    "Deep think stays on Claude Haiku 5.5: this model can't see the screen")
+        o.model.choose(.think, "openrouter:openai/gpt-oss-120b")
+        expectEqual(o.sets, ["models.llm_reason=openrouter:openai/gpt-oss-120b", "models.llm_reason_sees="])
+        expect(o.msgs.contains(.settingsSet(key: "models.llm_reason_sees", value: .bool(false))), "text-only")
+        o.msgs = []
+        o.model.choose(.see, "openrouter:openai/gpt-oss-120b")
+        expectEqual(o.msgs, [])  // a text-only model can't see the screen
+        o.model.choose(.see, "openrouter:google/gemini-3.5-flash")
+        expectEqual(o.sets, ["models.llm_deep=openrouter:google/gemini-3.5-flash"])
+        expectEqual(o.model.current(.fast), "groq:llama-4-scout")
+        expectEqual(o.model.current(.see), "openrouter:google/gemini-3.5-flash")
     }
 
-    test("models: the jobs show one by one when asked, or when they differ") {
-        let m = SettingsModel(values: jobs("claude-haiku-5-5", "claude-haiku-5-5", "claude-haiku-5-5", "claude-haiku-5-5"))
-        m.report = report()
-        expect(!m.jobsShown, "one model: the jobs stay folded")
-        m.showJobs.toggle()
-        expect(m.jobsShown, "asked for")
-        m.showJobs = false
-        m.values["models.llm_reason"] = .string("claude-opus-5-5")
-        expect(m.jobsShown, "they differ, so each shows")
+    test("slots: Pick for me sets all three to the top suggestion") {
+        let o = Outbox()
+        o.model.values = jobs("claude-haiku-5-5", "claude-haiku-5-5", "claude-haiku-5-5", "claude-haiku-5-5")
+        o.model.report = report()
+        o.model.pickForMe()
+        let all = ModelCatalog.entries(report: o.model.report)
+        expectEqual(o.model.values["models.llm_plan"]?.stringValue, ModelCatalog.ranked(.fast, all, report: o.model.report).first?.id)
+        expectEqual(o.model.values["models.llm_reason"]?.stringValue, ModelCatalog.ranked(.think, all, report: o.model.report).first?.id)
+        expectEqual(o.model.values["models.llm_deep"]?.stringValue, ModelCatalog.ranked(.see, all, report: o.model.report).first?.id)
+    }
+
+    test("slots: each slot's list suggests its own top three, and Sees the screen lists only models that see") {
+        let lite = CloudModel(id: "google/gemini-3.5-flash-lite", name: "Google: Gemini 3.5 Flash Lite", vision: true)
+        var ps = providers
+        ps[0].models.insert(lite, at: 0)
+        let all = ModelCatalog.entries(report: report(ps))
+        let see = ModelCatalog.sections(all, query: "", slot: .see, report: report(ps))
+        expectEqual(see.first?.title, "Suggested")
+        expect(see.flatMap(\.entries).allSatisfy(\.vision), "only models that see")
+        // Reading the screen wants the sharper eye: Flash before Flash Lite.
+        let seeing = see.first?.entries.map(\.id) ?? []
+        expect(seeing.firstIndex(of: "openrouter:google/gemini-3.5-flash") ?? 9
+               < seeing.firstIndex(of: "openrouter:google/gemini-3.5-flash-lite") ?? 9, "\(seeing)")
+        let fast = ModelCatalog.sections(all, query: "", slot: .fast, report: report(ps))
+        expectEqual(fast.first?.entries.first?.id, "groq:llama-4-scout")
+        expect((fast.first?.entries.count ?? 0) <= 3, "three suggestions")
     }
 
     test("providers: only connected ones are listed; the rest wait under Add a provider, each with a line") {

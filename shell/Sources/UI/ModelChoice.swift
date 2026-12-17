@@ -26,12 +26,45 @@ struct ModelEntry: Equatable {
     }
 }
 
-/// What the four cloud jobs use, as the Model row shows it.
-enum JobSummary: Equatable {
-    /// Every job uses `id`, except deep think when `id` can't see the screen: then `deep` is its own.
-    case same(String, deep: String?)
-    /// The jobs use this many different models.
-    case mixed(Int)
+/// The three models Settings asks for. Wingsuit picks which runs each step: writing, plans and
+/// simple steps go to Fast; hard steps (after a failure, before asking you) to Think; any step
+/// with a picture of the screen to Sees the screen, unless Think can see.
+enum ModelSlot: CaseIterable {
+    case fast, think, see
+
+    var title: String {
+        switch self {
+        case .fast: return "Fast"
+        case .think: return "Think"
+        case .see: return "Sees the screen"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .fast: return "Writes, plans and takes the simple steps"
+        case .think: return "Hard steps: after a failure, or before asking you"
+        case .see: return "Reads a picture of the screen when words aren't enough"
+        }
+    }
+
+    /// The cloud jobs this slot sets.
+    var cloud: [SettingsControl] {
+        switch self {
+        case .fast: return [.llmCompose, .llmPlan]
+        case .think: return [.llmReason]
+        case .see: return [.llmDeep]
+        }
+    }
+
+    /// The jobs it sets on this Mac. Think has none: hard steps use the Fast model there.
+    var local: [SettingsControl] {
+        switch self {
+        case .fast: return [.localCompose, .localPlan]
+        case .think: return []
+        case .see: return [.localDeep]
+        }
+    }
 }
 
 enum ModelCatalog {
@@ -49,12 +82,6 @@ enum ModelCatalog {
 
     /// Hosts that run models on chips made for speed.
     static let fastHosts: Set<String> = ["groq", "cerebras", "sambanova"]
-
-    /// Shown first, when you can use them, in this order.
-    static let suggestions = [
-        "claude-sonnet-5-5", "claude-haiku-5-5",
-        "openrouter:google/gemini-3.5-flash", "gemini:gemini-3.5-flash",
-    ]
 
     /// Claude's models, then every connected provider's, in the core's order.
     static func entries(report: ModelsReport?) -> [ModelEntry] {
@@ -78,19 +105,70 @@ enum ModelCatalog {
         }
     }
 
-    static func suggested(_ entries: [ModelEntry]) -> [ModelEntry] {
-        suggestions.compactMap { id in entries.first { $0.id == id } }
+    /// Words in a model's name or id, and what each says about it for a slot.
+    private static let weights: [ModelSlot: [(String, Int)]] = [
+        .fast: [("flash", 3), ("haiku", 3), ("instant", 2), ("mini", 2), ("fast", 2), ("lite", 1), ("turbo", 1),
+                ("scout", 1), ("nano", 1), ("opus", -4), ("pro", -2), ("max", -2), ("405b", -3),
+                ("reason", -3), ("thinking", -3), ("-r1", -3), ("-r2", -3)],
+        .think: [("opus", 5), ("sonnet", 3), ("pro", 3), ("gpt-5", 3), ("grok-4", 3), ("grok-5", 3),
+                 ("reason", 2), ("thinking", 2), ("-r1", 2), ("-r2", 2), ("k2", 2), ("glm", 1), ("qwen3", 1),
+                 ("mini", -3), ("lite", -3), ("nano", -4), ("flash", -1), ("haiku", -2), ("scout", -2),
+                 ("8b", -4), ("fast", -1), ("instant", -3)],
+        .see: [("flash", 4), ("sonnet", 3), ("haiku", 2), ("gpt-5", 2), ("pro", 1), ("opus", 1), ("lite", -1),
+               ("nano", -2)],
+    ]
+
+    /// How well `e` suits `slot`: its name's words, plus a host made for speed for Fast, and
+    /// seeing for Think (so pictures stay with it).
+    static func score(_ e: ModelEntry, for slot: ModelSlot) -> Int {
+        let words = "\(e.name) \(e.id)".lowercased()
+        var score = (weights[slot] ?? []).reduce(0) { $0 + (startsWord($1.0, in: words) ? $1.1 : 0) }
+        switch slot {
+        case .fast: if e.fast { score += 4 }
+        case .think: if e.vision { score += 1 }
+        case .see: if e.fast { score += 1 }
+        }
+        return score
     }
 
-    /// The list as drawn: suggestions, then each provider's models; while searching, only matches.
-    static func sections(_ entries: [ModelEntry], query: String) -> [(title: String, entries: [ModelEntry])] {
+    /// `part` begins a word of `text` ("mini" in "gpt-5-mini", not in "gemini"). A part that
+    /// starts with a dash or digit may sit anywhere ("-r1" in "deepseek-r1").
+    static func startsWord(_ part: String, in text: String) -> Bool {
+        var from = text.startIndex
+        while let r = text.range(of: part, range: from..<text.endIndex) {
+            if part.first?.isLetter != true || r.lowerBound == text.startIndex
+                || !text[text.index(before: r.lowerBound)].isLetter { return true }
+            from = text.index(after: r.lowerBound)
+        }
+        return false
+    }
+
+    /// The entries that can fill `slot`, best first. Sees the screen takes only models that see;
+    /// given a report, Claude counts only while signed in. Ties keep the list's order.
+    static func ranked(_ slot: ModelSlot, _ entries: [ModelEntry], report: ModelsReport? = nil) -> [ModelEntry] {
+        let claudeOut = report?.claude == .signedOut
+        return entries.enumerated()
+            .filter { slot != .see || $0.element.vision }
+            .filter { !(claudeOut && $0.element.provider == "Claude") }
+            .sorted { a, b in
+                let (sa, sb) = (score(a.element, for: slot), score(b.element, for: slot))
+                return sa != sb ? sa > sb : a.offset < b.offset
+            }
+            .map(\.element)
+    }
+
+    /// The list as drawn for `slot`: its top three suggestions, then each provider's models; while
+    /// searching, only matches. Sees the screen lists only models that see.
+    static func sections(_ entries: [ModelEntry], query: String, slot: ModelSlot,
+                         report: ModelsReport?) -> [(title: String, entries: [ModelEntry])] {
+        let usable = slot == .see ? entries.filter(\.vision) : entries
         let searching = !query.trimmingCharacters(in: .whitespaces).isEmpty
         var out: [(title: String, entries: [ModelEntry])] = []
         if !searching {
-            let s = suggested(entries)
-            if !s.isEmpty { out.append(("Suggested", s)) }
+            let top = Array(ranked(slot, usable, report: report).prefix(3))
+            if !top.isEmpty { out.append(("Suggested", top)) }
         }
-        for e in search(entries, query) {
+        for e in search(usable, query) {
             if let i = out.firstIndex(where: { $0.title == e.provider && $0.title != "Suggested" }) {
                 out[i].entries.append(e)
             } else {
@@ -124,22 +202,6 @@ enum ModelCatalog {
     /// Whether `id` sees the screen, when the list says.
     static func vision(_ id: String, report: ModelsReport?) -> Bool? {
         entries(report: report).first { $0.id == id }?.vision
-    }
-
-    static func summary(_ values: [String: JSONValue], report: ModelsReport?) -> JobSummary {
-        let ids = ModelJob.allCases.compactMap { values[settingsKey(for: $0.cloud)]?.stringValue }
-        let distinct = Set(ids).count
-        guard ids.count == ModelJob.allCases.count else { return .mixed(distinct) }
-        let (compose, plan, deep, reason) = (ids[0], ids[1], ids[2], ids[3])
-        guard compose == plan, plan == reason else { return .mixed(distinct) }
-        if deep == compose { return .same(compose, deep: nil) }
-        return vision(compose, report: report) == false ? .same(compose, deep: deep) : .mixed(distinct)
-    }
-
-    /// Under the Model row when deep think keeps its own model.
-    static func deepNote(_ s: JobSummary, report: ModelsReport?) -> String? {
-        guard case let .same(_, deep?) = s else { return nil }
-        return "Deep think stays on \(title(deep, report: report)): this model can't see the screen"
     }
 }
 

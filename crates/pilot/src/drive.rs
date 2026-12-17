@@ -1372,7 +1372,13 @@ async fn decide(
     ticket: &observation::Ticket,
     image: Option<Vec<u8>>,
 ) -> (Result<TurnAnswer, NoPlan>, String, u64) {
-    let role = mind.role();
+    // A picture of the window goes to the thinking model when it can see; one that reads only
+    // text hands that turn to the model that sees the screen.
+    let role = if image.is_some() && !(mind.role() == LlmRole::Reason && llm.reason_sees()) {
+        LlmRole::Deep
+    } else {
+        mind.role()
+    };
     let (client, model) = llm.pick(role);
     let started = Instant::now();
     let (prompt, schema) = if llm.uses_cloud_for(role) {
@@ -3464,7 +3470,8 @@ async fn run(
         // After a setback the turn sees more, a bounded number of times per goal: in the cloud
         // a picture of the window, on this Mac the screen's words.
         let mut escalate = scratch.widen && escalations < MAX_ESCALATIONS;
-        let mut deep = escalate && llm.uses_cloud_for(mind.role());
+        let mut deep =
+            escalate && llm.uses_cloud_for(mind.role()) && llm.uses_cloud_for(LlmRole::Deep);
         let scope = if page.is_some() || existing_page.is_some() {
             Scope::Page
         } else {

@@ -76,6 +76,14 @@ pub struct LlmConfig {
     /// Older saved configs have no reason role: they get the default.
     #[serde(default = "default_reason")]
     pub reason: (ModelRef, ModelRef),
+    /// Whether the reason role's cloud model sees images. One that reads only text never gets a
+    /// picture: that turn goes to the deep (seeing) role. Claude's all see.
+    #[serde(default = "sees")]
+    pub reason_sees: bool,
+}
+
+fn sees() -> bool {
+    true
 }
 
 fn default_reason() -> (ModelRef, ModelRef) {
@@ -101,6 +109,7 @@ impl Default for LlmConfig {
                 ModelRef::ollama("hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M"),
             ),
             reason: default_reason(),
+            reason_sees: true,
         }
     }
 }
@@ -175,6 +184,11 @@ impl LlmRouter {
     /// planner local even with cloud consent for other roles.
     pub fn uses_cloud_for(&self, role: LlmRole) -> bool {
         self.use_cloud && self.cloud_for(role).is_some()
+    }
+
+    /// Whether a picture may go to the reason role's model (see [`LlmConfig::reason_sees`]).
+    pub fn reason_sees(&self) -> bool {
+        self.cfg.reason_sees
     }
 
     /// Haiku is the low-effort option even when selected for recovery or vision.

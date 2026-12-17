@@ -15,9 +15,14 @@ Opus at medium effort wrote about 6,000 tokens per hard Tango turn at about 110 
 - **Settings › Models** (rebuilt the same day, after "it's dumb and unfriendly"):
   - Safety moved to its own page, so Models holds only what thinks.
   - The switch reads "Runs on: On this Mac | Cloud".
-  - On the cloud side, one **Model** row sets every job. It opens a list you can search, with Suggested first (Sonnet, Haiku, Gemini 3.5 Flash where connected), then each provider's models. Each line says whose it is and what it's for: "fastest Claude", "sees the screen", "text only", "very fast host" (Groq, Cerebras, SambaNova). A full id typed in the search (`openrouter:vendor/model`) can be used as it is.
-  - A text-only model never takes deep think, which reads the screen. Deep think keeps its own model, and the row says so.
-  - The four jobs stay folded under "Choose a model for each job", and show when asked or when they differ.
+  - On the cloud side (rebuilt again on 2026-12-17, after "fast model, think model, image model … we need both"), three rows, so no one model has to be good at everything:
+    - **Fast** (writing and plans: most steps), **Think** (hard steps: after a failure, or before asking you) and **Sees the screen** (deep think: reads a picture of the window).
+    - Each row opens a list you can search. The list starts with that row's own top three suggestions from the models your providers list, then each provider's models. Sees the screen lists only models that see.
+    - Under each row, "Suggested: …" picks the best one in a click. **Pick for me** sets all three.
+    - Suggestions are ranked from the model's name (words count only where a word begins, so "gemini" isn't "mini") plus the host: a fast host (Groq, Cerebras, SambaNova) leads Fast, a model that sees gets a small lift for Think, and Flash beats Flash Lite for seeing. Claude is suggested only while signed in.
+    - Each line says whose model it is and what it's for: "fastest Claude", "sees the screen", "text only", "very fast host". A full id typed in the search (`openrouter:vendor/model`) can be used as it is.
+    - Picking Think also saves `models.llm_reason_sees`: whether that model can see. When it can't, the pilot sends the window picture to the Sees the screen model instead, so a text-only thinker never gets an image it can't read.
+    - On this Mac, the Ollama rows per job stay as they were.
   - **Providers** lists Claude's sign-in and only the providers with a key, each with where it stands ("Connected · 312 models", "That key didn't work", "Key saved · used once Cloud is on" with a Turn on Cloud button), Replace key and Remove.
   - **Add a provider** opens a grid of the rest, each with a line on what it offers. Picking one opens a card with a secure field, Connect, and "Get a key ↗".
   - The status line under the switch names the providers in use, or the first one that can't take its jobs and which jobs stay on this Mac.

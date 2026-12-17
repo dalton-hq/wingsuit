@@ -28,6 +28,8 @@ extension SettingsControl {
         "privacy.cloud_consent_asked",
         "models.llm_pick_timeout_ms",
         "models.vision_timeout_ms",
+        // Set with Think's model, from whether it sees.
+        "models.llm_reason_sees",
     ]
 }
 
@@ -481,8 +483,6 @@ final class SettingsModel: ObservableObject {
     @Published var prompt: ConsentPrompt?
     /// The model row whose menu was swapped for a text field ("Other…").
     @Published var editing: SettingsControl?
-    /// The cloud jobs unfolded under the Model row.
-    @Published var showJobs = false
     /// Adding a provider: picking which, then pasting its key.
     @Published var adding: AddProvider?
     /// The window is on screen (the window says so). Only then does the page ask the core anything.
@@ -539,19 +539,37 @@ final class SettingsModel: ObservableObject {
         set(c, v)
     }
 
-    /// The jobs show one by one when asked, or when they use different models.
-    var jobsShown: Bool {
-        if showJobs { return true }
-        if case .mixed = ModelCatalog.summary(values, report: report) { return true }
-        return false
+    /// The cloud model a slot uses now (Fast: the plans model).
+    func current(_ slot: ModelSlot) -> String {
+        slot.cloud.last.flatMap { value($0)?.stringValue } ?? ""
     }
 
-    /// One model for every job, except deep think when the list says it can't see the screen.
-    func useEverywhere(_ id: String) {
-        let blind = ModelCatalog.vision(id, report: report) == false
-        for job in ModelJob.allCases where !(job == .deepThink && blind) {
-            set(job.cloud, .string(id))
+    /// The slot's best model among those the providers list, if any.
+    func suggestion(_ slot: ModelSlot) -> ModelEntry? {
+        ModelCatalog.ranked(slot, ModelCatalog.entries(report: report), report: report).first
+    }
+
+    /// `id` for every job of `slot`. Sees the screen never takes a model the list says can't see;
+    /// Think saves whether its model sees, so a text-only one hands pictures to Sees the screen.
+    func choose(_ slot: ModelSlot, _ id: String) {
+        let sees = ModelCatalog.vision(id, report: report) ?? true
+        if slot == .see, !sees { return }
+        for c in slot.cloud { set(c, .string(id)) }
+        if slot == .think { setKey("models.llm_reason_sees", .bool(sees)) }
+    }
+
+    /// All three slots at their best suggestion.
+    func pickForMe() {
+        for slot in ModelSlot.allCases {
+            if let best = suggestion(slot) { choose(slot, best.id) }
         }
+    }
+
+    /// A core key with no control of its own.
+    private func setKey(_ key: String, _ v: JSONValue) {
+        guard values[key] != v else { return }
+        values[key] = v
+        send(.settingsSet(key: key, value: v))
     }
 
     func startAdding() { adding = .choosing }
@@ -1066,54 +1084,51 @@ struct LabeledRow<Content: View>: View {
     }
 }
 
-/// The Model group. The switch first. On the cloud side, one model for every job, with the jobs
-/// folded under it until asked for, or shown when they differ. On this Mac, the jobs' own rows.
+/// The Model group. The switch first. In the cloud, the three models Wingsuit picks between, each
+/// with its best suggestion, and Pick for me to take all three. On this Mac, the jobs' own rows.
 struct ModelGroupView: View {
     var group: SettingsGroup
     @ObservedObject var model: SettingsModel
     var pickApp: () -> String?
 
     var body: some View {
-        let jobs = Array(group.rows.dropFirst())
         VStack(alignment: .leading, spacing: 18) {
             if let first = group.rows.first { SettingsRowView(row: first, model: model, pickApp: pickApp) }
             if Provider.current(model.values) == .claude {
-                oneModel
-                if model.jobsShown {
-                    ForEach(jobs, id: \.title) { SettingsRowView(row: $0, model: model, pickApp: pickApp) }
+                ForEach(ModelSlot.allCases, id: \.self) { slot in slotRow(slot) }
+                LabeledRow(title: "") {
+                    HStack(spacing: 10) {
+                        PillButton(title: "Pick for me", fill: Theme.accentWash, ink: Theme.text, height: 30) {
+                            model.pickForMe()
+                        }
+                        Text("The best of each from the models your providers list")
+                            .font(.system(size: 12)).foregroundStyle(Theme.secondary)
+                    }
                 }
             } else {
-                ForEach(jobs, id: \.title) { SettingsRowView(row: $0, model: model, pickApp: pickApp) }
+                ForEach(Array(group.rows.dropFirst()), id: \.title) {
+                    SettingsRowView(row: $0, model: model, pickApp: pickApp)
+                }
             }
         }
     }
 
-    @ViewBuilder private var oneModel: some View {
-        let summary = ModelCatalog.summary(model.values, report: model.report)
-        let (label, current, subtitle): (String, String, String) = {
-            switch summary {
-            case let .same(id, _):
-                return (ModelCatalog.title(id, report: model.report), id,
-                        ModelCatalog.deepNote(summary, report: model.report) ?? "Used for every job")
-            case .mixed:
-                return ("A different model per job", "", "Pick one to use it for every job")
-            }
-        }()
-        LabeledRow(title: "Model", subtitle: subtitle) {
-            VStack(alignment: .leading, spacing: 8) {
-                ModelButton(label: label, current: current, model: model) { model.useEverywhere($0) }
-                if case .same = summary {
-                    Button { model.showJobs.toggle() } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: model.showJobs ? "chevron.down" : "chevron.right")
-                                .font(.system(size: 9, weight: .bold))
-                            Text(model.showJobs ? "Use one model for everything" : "Choose a model for each job")
-                                .font(.system(size: 12))
-                        }
-                        .foregroundStyle(Theme.accentInk)
-                        .contentShape(Rectangle())
+    private func slotRow(_ slot: ModelSlot) -> some View {
+        let current = model.current(slot)
+        let best = model.suggestion(slot)
+        return LabeledRow(title: slot.title, subtitle: slot.subtitle) {
+            VStack(alignment: .leading, spacing: 6) {
+                ModelButton(label: ModelCatalog.title(current, report: model.report), current: current, slot: slot,
+                            model: model) { model.choose(slot, $0) }
+                if let best, best.id != current {
+                    Button { model.choose(slot, best.id) } label: {
+                        (Text("Suggested: ").foregroundStyle(Theme.secondary)
+                            + Text(ModelCatalog.title(best.id, report: model.report)).foregroundStyle(Theme.accentInk))
+                            .font(.system(size: 12))
+                            .lineLimit(1)
                     }
                     .buttonStyle(.plain)
+                    .help("Use it for \(slot.title)")
                 }
             }
         }
@@ -1124,6 +1139,7 @@ struct ModelGroupView: View {
 struct ModelButton: View {
     var label: String
     var current: String
+    var slot: ModelSlot
     @ObservedObject var model: SettingsModel
     var onPick: (String) -> Void
     @State private var open = false
@@ -1146,7 +1162,7 @@ struct ModelButton: View {
         .buttonStyle(.plain)
         .help(current)
         .popover(isPresented: $open, arrowEdge: .bottom) {
-            ModelBrowserView(model: model, current: current) { id in
+            ModelBrowserView(model: model, current: current, slot: slot) { id in
                 open = false
                 onPick(id)
             }
@@ -1159,6 +1175,7 @@ struct ModelButton: View {
 struct ModelBrowserView: View {
     @ObservedObject var model: SettingsModel
     var current: String
+    var slot: ModelSlot
     var query = ""
     var onPick: (String) -> Void
     @State private var typed: String?
@@ -1167,9 +1184,11 @@ struct ModelBrowserView: View {
 
     static let size = CGSize(width: 440, height: 480)
 
-    init(model: SettingsModel, current: String, query: String = "", onPick: @escaping (String) -> Void) {
+    init(model: SettingsModel, current: String, slot: ModelSlot, query: String = "",
+         onPick: @escaping (String) -> Void) {
         self.model = model
         self.current = current
+        self.slot = slot
         self.query = query
         self.onPick = onPick
     }
@@ -1178,7 +1197,7 @@ struct ModelBrowserView: View {
 
     var body: some View {
         let entries = ModelCatalog.entries(report: model.report)
-        let sections = ModelCatalog.sections(entries, query: text)
+        let sections = ModelCatalog.sections(entries, query: text, slot: slot, report: model.report)
         let raw = ModelCatalog.typed(text, entries: entries, report: model.report)
         let more = ProviderDirectory.addable(model.report).count
         VStack(spacing: 0) {
@@ -1471,7 +1490,9 @@ struct ModelPicker: View {
     var body: some View {
         let current = model.value(control)?.stringValue ?? ""
         if provider == .claude {
-            ModelButton(label: ModelCatalog.title(current, report: model.report), current: current, model: model) {
+            ModelButton(label: ModelCatalog.title(current, report: model.report), current: current,
+                        slot: job == .writing || job == .plans ? .fast : job == .hardSteps ? .think : .see,
+                        model: model) {
                 model.set(control, .string($0))
             }
         } else {

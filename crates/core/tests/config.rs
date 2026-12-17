@@ -35,6 +35,7 @@ fn expected_json(picker_model: &str, writer: &str, stt: &str) -> Value {
             "llm_plan": "claude-haiku-5-5",
             "llm_deep": "claude-haiku-5-5",
             "llm_reason": "claude-opus-5-5",
+            "llm_reason_sees": true,
             "local_compose": writer,
             "local_plan": writer,
             "local_deep": "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M",
@@ -361,6 +362,7 @@ fn keys_cover_every_leaf() {
         "models.llm_plan",
         "models.llm_deep",
         "models.llm_reason",
+        "models.llm_reason_sees",
         "models.local_compose",
         "models.local_plan",
         "models.local_deep",
@@ -818,4 +820,17 @@ fn a_cloud_role_takes_another_providers_model() {
     std::fs::write(&path, "[models]\nllm_reason = \"xai:grok-fast\"\n").unwrap();
     let loaded = Config::load_or(&path, Config::default()).unwrap();
     assert_eq!(loaded.models.llm_reason, "xai:grok-fast");
+}
+
+/// Settings saves whether the thinking model sees the screen; a text-only one hands pictures to
+/// the seeing model. Older configs, and Claude, see.
+#[test]
+fn whether_the_thinking_model_sees_is_a_setting() {
+    let mut cfg = Config::default();
+    assert!(cfg.models.llm_reason_sees);
+    assert!(KEYS.contains(&"models.llm_reason_sees"));
+    cfg.set_key("models.llm_reason_sees", json!(false)).unwrap();
+    assert!(!wingsuit_core::convert::llm_config(&cfg).reason_sees);
+    let old: Config = toml::from_str("[models]\nllm_reason = \"claude-opus-5-5\"\n").unwrap();
+    assert!(old.models.llm_reason_sees);
 }

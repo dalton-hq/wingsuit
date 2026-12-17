@@ -169,18 +169,18 @@ enum SettingsSamples {
             ("settings-models-signed-out", page(.models, values: claude, report: signedOut)),
             ("settings-models-no-models", page(.models, report: empty)),
             ("settings-models-providers", page(.models, values: mixed)),
-            ("settings-models-one", page(.models, values: one)),
+            ("settings-models-slots", page(.models, values: one)),
             ("settings-models-add-provider", page(.models, values: one, adding: .choosing)),
             ("settings-models-connect", page(.models, values: one, adding: .key("cerebras"))),
-            ("settings-model-browser", browser(current: "openrouter:google/gemini-3.5-flash")),
-            ("settings-model-search", browser(current: "", query: "flash")),
+            ("settings-model-browser", browser(current: "openrouter:google/gemini-3.5-flash", slot: .fast)),
+            ("settings-model-search", browser(current: "", slot: .see, query: "gemini")),
         ]
     }
 
-    private static func browser(current: String, query: String = "") -> AnyView {
+    private static func browser(current: String, slot: ModelSlot, query: String = "") -> AnyView {
         let model = SettingsModel(values: values)
         model.report = report
-        return AnyView(ModelBrowserView(model: model, current: current, query: query) { _ in }
+        return AnyView(ModelBrowserView(model: model, current: current, slot: slot, query: query) { _ in }
             .glass(cornerRadius: 12)
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             .padding(48)

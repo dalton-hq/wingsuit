@@ -52,6 +52,7 @@ pub const KEYS: &[&str] = &[
     "models.llm_plan",
     "models.llm_deep",
     "models.llm_reason",
+    "models.llm_reason_sees",
     "models.local_compose",
     "models.local_plan",
     "models.local_deep",
@@ -183,6 +184,9 @@ pub struct Models {
     /// The model a task loop turn escalates to when it needs harder thinking: after a
     /// failure, when it is stuck, or before it would ask the user.
     pub llm_reason: String,
+    /// Whether `llm_reason` sees images. Settings sets it from the model's listing; a text-only
+    /// thinking model hands pictures of the window to `llm_deep`.
+    pub llm_reason_sees: bool,
     pub local_compose: String,
     pub local_plan: String,
     pub local_deep: String,
@@ -206,6 +210,7 @@ impl Default for Models {
             llm_plan: wingsuit_llm::router::DEFAULT_CLOUD_MODEL.into(),
             llm_deep: wingsuit_llm::router::DEFAULT_CLOUD_MODEL.into(),
             llm_reason: wingsuit_llm::router::DEFAULT_REASON_MODEL.into(),
+            llm_reason_sees: true,
             local_compose: LOCAL_WRITER_SMALL.into(),
             local_plan: LOCAL_WRITER_SMALL.into(),
             local_deep: "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M".into(),

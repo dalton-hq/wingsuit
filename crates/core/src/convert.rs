@@ -90,6 +90,7 @@ pub fn llm_config(cfg: &Config) -> LlmConfig {
         plan: pair(&m.llm_plan, &m.local_plan),
         deep: pair(&m.llm_deep, &m.local_deep),
         reason: pair(&m.llm_reason, &m.local_plan),
+        reason_sees: m.llm_reason_sees,
     }
 }
 
