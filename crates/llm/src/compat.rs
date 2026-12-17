@@ -1,0 +1,355 @@
+//! OpenAI-compatible Chat Completions over raw HTTPS: one client for every provider that speaks
+//! it (OpenRouter, xAI, Gemini, OpenAI, Groq, Cerebras). A cloud model id names its provider as
+//! a prefix, `openrouter:google/gemini-3.5-flash`, and may end in `@low`, `@medium` or `@high`
+//! to set the model's reasoning effort (sent only then: not every model takes it).
+
+use crate::http::{
+    Chunks, Timeouts, build_http, clamp_u32, endpoint_url, map_reqwest, open_stream,
+};
+use crate::sse::SseParser;
+use crate::types::{base64_encode, refusal_to_error};
+use crate::{
+    LlmClient, LlmError, LlmEvent, LlmRequest, LlmResponse, Part, Role, StopReason, policy,
+};
+use async_trait::async_trait;
+use reqwest::header::HeaderValue;
+use serde_json::{Map, Value, json};
+use tokio::sync::mpsc::Sender;
+use url::Url;
+
+/// A provider that speaks the OpenAI Chat Completions API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompatProvider {
+    /// The model id prefix, and the provider's name in `keys.toml`.
+    pub name: &'static str,
+    /// The API origin with its version path; `chat/completions` is added to it.
+    pub base: &'static str,
+    /// The environment variable that may hold the key.
+    pub key_env: &'static str,
+}
+
+pub const PROVIDERS: [CompatProvider; 6] = [
+    CompatProvider {
+        name: "openrouter",
+        base: "https://openrouter.ai/api/v1",
+        key_env: "OPENROUTER_API_KEY",
+    },
+    CompatProvider {
+        name: "xai",
+        base: "https://api.x.ai/v1",
+        key_env: "XAI_API_KEY",
+    },
+    CompatProvider {
+        name: "gemini",
+        base: "https://generativelanguage.googleapis.com/v1beta/openai",
+        key_env: "GEMINI_API_KEY",
+    },
+    CompatProvider {
+        name: "openai",
+        base: "https://api.openai.com/v1",
+        key_env: "OPENAI_API_KEY",
+    },
+    CompatProvider {
+        name: "groq",
+        base: "https://api.groq.com/openai/v1",
+        key_env: "GROQ_API_KEY",
+    },
+    CompatProvider {
+        name: "cerebras",
+        base: "https://api.cerebras.ai/v1",
+        key_env: "CEREBRAS_API_KEY",
+    },
+];
+
+pub fn provider(name: &str) -> Option<&'static CompatProvider> {
+    PROVIDERS.iter().find(|p| p.name == name)
+}
+
+/// `openrouter:google/gemini-3.5-flash` → (OpenRouter, `google/gemini-3.5-flash`). `None` for a
+/// Claude id, an unknown prefix or an empty model.
+pub fn compat_model(id: &str) -> Option<(&'static CompatProvider, &str)> {
+    let (name, model) = id.split_once(':')?;
+    let p = provider(name)?;
+    (!model.trim().is_empty()).then_some((p, model))
+}
+
+/// `model@low` → (`model`, Some("low")).
+fn effort_suffix(model: &str) -> (&str, Option<&str>) {
+    match model.rsplit_once('@') {
+        Some((m, e @ ("low" | "medium" | "high"))) if !m.is_empty() => (m, Some(e)),
+        _ => (model, None),
+    }
+}
+
+pub struct CompatClient {
+    provider: &'static CompatProvider,
+    http: reqwest::Client,
+    endpoint: Url,
+    key: String,
+    local_only: bool,
+    timeouts: Timeouts,
+}
+
+impl CompatClient {
+    /// `base` is the API origin with its version path (the provider's own, or a loopback mock in
+    /// tests). With `local_only`, every request is refused before any I/O unless it is loopback.
+    pub fn new(provider: &CompatProvider, base: Url, key: String, local_only: bool) -> Self {
+        let timeouts = Timeouts::default();
+        Self {
+            provider: crate::compat::provider(provider.name).expect("a known provider"),
+            http: build_http(local_only, &timeouts),
+            endpoint: endpoint_url(&base, &["chat", "completions"]),
+            key,
+            local_only,
+            timeouts,
+        }
+    }
+
+    fn request(
+        &self,
+        model: &str,
+        req: &LlmRequest,
+        stream: bool,
+    ) -> Result<reqwest::RequestBuilder, LlmError> {
+        policy::check_url(&self.endpoint, self.local_only)?;
+        let body = build_body(self.provider, model, req, stream)?;
+        let mut auth = HeaderValue::from_str(&format!("Bearer {}", self.key))
+            .map_err(|_| LlmError::Parse("the API key is not a valid header value".into()))?;
+        auth.set_sensitive(true);
+        Ok(self
+            .http
+            .post(self.endpoint.clone())
+            .header("authorization", auth)
+            .json(&body))
+    }
+}
+
+#[async_trait]
+impl LlmClient for CompatClient {
+    async fn complete(&self, model: &str, req: &LlmRequest) -> Result<LlmResponse, LlmError> {
+        let rb = self
+            .request(model, req, false)?
+            .timeout(self.timeouts.total);
+        let resp = rb.send().await.map_err(map_reqwest)?;
+        let status = resp.status();
+        let text = resp.text().await.map_err(map_reqwest)?;
+        if !status.is_success() {
+            return Err(status_error(status.as_u16(), &text));
+        }
+        let v: Value = serde_json::from_str(&text)
+            .map_err(|e| LlmError::Parse(format!("response is not JSON: {e}")))?;
+        if let Some(err) = v.get("error") {
+            return Err(body_error(err, status.as_u16()));
+        }
+        refusal_to_error(parse_completion(&v)?)
+    }
+
+    async fn stream(
+        &self,
+        model: &str,
+        req: &LlmRequest,
+        tx: Sender<LlmEvent>,
+    ) -> Result<LlmResponse, LlmError> {
+        let rb = self.request(model, req, true)?;
+        let resp = open_stream(rb, &self.timeouts, status_error).await?;
+        let mut chunks = Chunks::new(resp, &self.timeouts);
+        let mut parser = SseParser::new();
+        let mut asm = Assembler::default();
+        while let Some(chunk) = chunks.next().await? {
+            for ev in parser.feed(&chunk) {
+                asm.push(&ev.data, &tx).await?;
+            }
+        }
+        for ev in parser.finish() {
+            asm.push(&ev.data, &tx).await?;
+        }
+        refusal_to_error(asm.finish()?)
+    }
+
+    fn provider(&self) -> &'static str {
+        self.provider.name
+    }
+}
+
+fn build_body(
+    p: &CompatProvider,
+    model: &str,
+    req: &LlmRequest,
+    stream: bool,
+) -> Result<Value, LlmError> {
+    if req.messages.last().is_none_or(|m| m.role != Role::User) {
+        return Err(LlmError::Parse("last message must be a user turn".into()));
+    }
+    let (model, effort) = effort_suffix(model);
+    let mut messages = vec![json!({"role": "system", "content": req.system})];
+    for m in &req.messages {
+        let content: Vec<Value> = m
+            .parts
+            .iter()
+            .map(|part| match part {
+                Part::Text(t) => json!({"type": "text", "text": t}),
+                Part::ImagePng(png) => json!({
+                    "type": "image_url",
+                    "image_url": {"url": format!("data:image/png;base64,{}", base64_encode(png))}
+                }),
+            })
+            .collect();
+        messages.push(match m.role {
+            Role::User => json!({"role": "user", "content": content}),
+            // Assistant turns are plain text everywhere.
+            Role::Assistant => {
+                json!({"role": "assistant", "content": m.parts.iter().filter_map(|p| match p {
+                Part::Text(t) => Some(t.as_str()),
+                Part::ImagePng(_) => None,
+            }).collect::<String>()})
+            }
+        });
+    }
+    let mut body = Map::new();
+    body.insert("model".into(), json!(model));
+    body.insert("messages".into(), Value::Array(messages));
+    // OpenAI's reasoning models take only the newer name; everyone else takes the older one.
+    let cap = if p.name == "openai" {
+        "max_completion_tokens"
+    } else {
+        "max_tokens"
+    };
+    body.insert(cap.into(), json!(req.max_tokens));
+    if stream {
+        body.insert("stream".into(), json!(true));
+        body.insert("stream_options".into(), json!({"include_usage": true}));
+    }
+    if let Some(schema) = &req.json_schema {
+        body.insert(
+            "response_format".into(),
+            json!({"type": "json_schema", "json_schema": {"name": "answer", "strict": true, "schema": schema}}),
+        );
+    }
+    if p.name == "openrouter" {
+        if let Some(e) = effort {
+            body.insert("reasoning".into(), json!({"effort": e}));
+        }
+        // Never routed to an endpoint that would drop the schema or the effort.
+        body.insert("provider".into(), json!({"require_parameters": true}));
+    } else if let Some(e) = effort {
+        body.insert("reasoning_effort".into(), json!(e));
+    }
+    Ok(Value::Object(body))
+}
+
+fn stop_of(finish: &str, refusal: Option<String>) -> StopReason {
+    if refusal.is_some() {
+        return StopReason::Refusal(refusal);
+    }
+    match finish {
+        "stop" => StopReason::EndTurn,
+        "length" => StopReason::MaxTokens,
+        "content_filter" => StopReason::Refusal(None),
+        other => StopReason::Other(other.to_string()),
+    }
+}
+
+fn usage(v: &Value, key: &str) -> u32 {
+    v["usage"][key].as_u64().map_or(0, clamp_u32)
+}
+
+fn parse_completion(v: &Value) -> Result<LlmResponse, LlmError> {
+    let choice = v["choices"]
+        .get(0)
+        .ok_or_else(|| LlmError::Parse("response has no choices".into()))?;
+    let msg = &choice["message"];
+    let refusal = msg["refusal"]
+        .as_str()
+        .filter(|r| !r.is_empty())
+        .map(str::to_string);
+    Ok(LlmResponse {
+        text: msg["content"].as_str().unwrap_or("").to_string(),
+        stop: stop_of(choice["finish_reason"].as_str().unwrap_or("stop"), refusal),
+        input_tokens: usage(v, "prompt_tokens"),
+        output_tokens: usage(v, "completion_tokens"),
+    })
+}
+
+/// Folds `chat.completion.chunk`s into text and a final response. Reasoning deltas are skipped.
+#[derive(Default)]
+struct Assembler {
+    text: String,
+    refusal: String,
+    finish: Option<String>,
+    input_tokens: u32,
+    output_tokens: u32,
+}
+
+impl Assembler {
+    async fn push(&mut self, data: &Value, tx: &Sender<LlmEvent>) -> Result<(), LlmError> {
+        if data.as_str() == Some("[DONE]") {
+            return Ok(());
+        }
+        if let Some(err) = data.get("error") {
+            return Err(body_error(err, 500));
+        }
+        if data.get("usage").is_some_and(Value::is_object) {
+            self.input_tokens = usage(data, "prompt_tokens");
+            self.output_tokens = usage(data, "completion_tokens");
+        }
+        let Some(choice) = data["choices"].get(0) else {
+            return Ok(());
+        };
+        if let Some(f) = choice["finish_reason"].as_str() {
+            self.finish = Some(f.to_string());
+        }
+        let delta = &choice["delta"];
+        if let Some(r) = delta["refusal"].as_str() {
+            self.refusal.push_str(r);
+        }
+        if let Some(t) = delta["content"].as_str().filter(|t| !t.is_empty()) {
+            self.text.push_str(t);
+            // A dropped receiver means nobody wants the answer: stop (and stop paying for it).
+            tx.send(LlmEvent::TextDelta(t.to_string()))
+                .await
+                .map_err(|_| LlmError::Http("stream consumer dropped".into()))?;
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<LlmResponse, LlmError> {
+        let finish = self
+            .finish
+            .ok_or_else(|| LlmError::Http("stream ended before the message finished".into()))?;
+        let refusal = (!self.refusal.is_empty()).then_some(self.refusal);
+        Ok(LlmResponse {
+            text: self.text,
+            stop: stop_of(&finish, refusal),
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+        })
+    }
+}
+
+/// `{"message": …, "code": …}`, with the code when it is an HTTP status.
+fn body_error(err: &Value, fallback: u16) -> LlmError {
+    let code = err["code"]
+        .as_u64()
+        .and_then(|c| u16::try_from(c).ok())
+        .filter(|c| (400..600).contains(c))
+        .unwrap_or(fallback);
+    let msg = err["message"]
+        .as_str()
+        .map_or_else(|| err.to_string(), str::to_string);
+    LlmError::Status(code, msg.chars().take(500).collect())
+}
+
+fn status_error(code: u16, body: &str) -> LlmError {
+    let msg = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| {
+            let err = v.get("error")?;
+            Some(
+                err.get("message")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| err.to_string(), str::to_string),
+            )
+        })
+        .unwrap_or_else(|| body.chars().take(500).collect());
+    LlmError::Status(code, msg)
+}

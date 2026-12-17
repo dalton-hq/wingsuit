@@ -281,3 +281,69 @@ fn a_saved_config_without_a_reason_role_still_loads() {
     let loaded: LlmConfig = serde_json::from_value(old).unwrap();
     assert_eq!(loaded.reason, LlmConfig::default().reason);
 }
+
+/// A cloud slot may name another provider: `openrouter:…` goes to that provider's client,
+/// without the prefix, and never to Anthropic's.
+#[test]
+fn a_prefixed_cloud_model_goes_to_its_providers_client() {
+    let (claude, openrouter, local) = (fake(), fake(), fake());
+    let mut cfg = LlmConfig::default();
+    cfg.reason.0 = ModelRef::cloud("openrouter:google/gemini-3.5-flash");
+    assert_eq!(cfg.reason.0.provider, Provider::Compat);
+    assert_eq!(
+        ModelRef::cloud("claude-opus-5-5").provider,
+        Provider::Anthropic
+    );
+    let r = LlmRouter::new(cfg, Some(claude.clone()), local.clone(), true)
+        .with_compat("openrouter", openrouter.clone());
+    let (client, model) = r.pick(LlmRole::Reason);
+    assert!(same(&client, &openrouter));
+    assert_eq!(model, "google/gemini-3.5-flash");
+    assert!(r.uses_cloud_for(LlmRole::Reason));
+    // The other roles stay on Claude.
+    let (client, _) = r.pick(LlmRole::Plan);
+    assert!(same(&client, &claude));
+}
+
+/// Without that provider's key, or without consent, the role runs on this Mac.
+#[test]
+fn a_prefixed_cloud_model_without_its_client_or_consent_runs_locally() {
+    let (claude, openrouter, local) = (fake(), fake(), fake());
+    let mut cfg = LlmConfig::default();
+    cfg.plan.0 = ModelRef::cloud("groq:openai/gpt-oss-120b");
+    let r = LlmRouter::new(cfg.clone(), Some(claude.clone()), local.clone(), true)
+        .with_compat("openrouter", openrouter.clone());
+    let (client, model) = r.pick(LlmRole::Plan);
+    assert!(same(&client, &local));
+    assert_eq!(model, "qwen3.5:9b");
+    assert!(!r.uses_cloud_for(LlmRole::Plan));
+    let r = LlmRouter::new(cfg, Some(claude), local.clone(), false)
+        .with_compat("groq", openrouter.clone());
+    assert!(same(&r.pick(LlmRole::Plan).0, &local));
+    assert!(!r.uses_cloud());
+}
+
+/// A provider other than Claude is enough for the cloud: no Claude sign-in needed.
+#[test]
+fn another_provider_alone_is_the_cloud() {
+    let (grok, local) = (fake(), fake());
+    let mut cfg = LlmConfig::default();
+    for slot in [
+        &mut cfg.compose,
+        &mut cfg.plan,
+        &mut cfg.deep,
+        &mut cfg.reason,
+    ] {
+        slot.0 = ModelRef::cloud("xai:grok-fast");
+    }
+    let r = LlmRouter::new(cfg, None, local, true).with_compat("xai", grok.clone());
+    assert!(r.uses_cloud());
+    for role in [
+        LlmRole::Compose,
+        LlmRole::Plan,
+        LlmRole::Deep,
+        LlmRole::Reason,
+    ] {
+        assert!(same(&r.pick(role).0, &grok), "{role:?}");
+    }
+}

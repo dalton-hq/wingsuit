@@ -419,7 +419,7 @@ impl Config {
             ("models.llm_deep", &mut m.llm_deep, &d.llm_deep),
             ("models.llm_reason", &mut m.llm_reason, &d.llm_reason),
         ] {
-            if !is_claude_model(slot) {
+            if !is_cloud_model(slot) {
                 tracing::warn!("{key} held a non-Claude model; using {default}");
                 *slot = default.clone();
             }
@@ -554,8 +554,8 @@ impl Config {
             ));
         }
         for (key, model) in self.cloud_models() {
-            if !is_claude_model(model) {
-                return Err(invalid(key, "must be a Claude model id (claude-…)".into()));
+            if !is_cloud_model(model) {
+                return Err(invalid(key, "must be a Claude model id (claude-…) or another provider's (openrouter:…, xai:…, gemini:…, openai:…, groq:…, cerebras:…)".into()));
             }
         }
         if self.privacy.local_only {
@@ -574,9 +574,10 @@ impl Config {
     }
 }
 
-/// True for an Anthropic model id: every one starts with `claude-`.
-fn is_claude_model(model: &str) -> bool {
-    model.starts_with("claude-")
+/// True for a cloud model id: Anthropic's (every one starts with `claude-`), or an
+/// OpenAI-compatible provider's with its prefix (`openrouter:google/gemini-3.5-flash`).
+fn is_cloud_model(model: &str) -> bool {
+    model.starts_with("claude-") || wingsuit_llm::compat::compat_model(model).is_some()
 }
 
 /// True when `url` is an `http` or `https` URL whose host is loopback (`localhost`, an

@@ -1,6 +1,6 @@
 [package]
 name = "wingsuit-llm"
-description = "Anthropic Messages API and Ollama clients with a local-only network policy"
+description = "Anthropic Messages API, OpenAI-compatible and Ollama clients with a local-only network policy"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -792,3 +792,30 @@ fn the_reasoning_role_is_opus_by_default_and_takes_only_a_claude_model() {
         "a local model in the reasoning slot falls back to the default"
     );
 }
+
+/// A cloud role may name another provider's model by its prefix (`openrouter:…`, `xai:…`).
+/// An unknown prefix is still refused, and a saved one loads as it is.
+#[test]
+fn a_cloud_role_takes_another_providers_model() {
+    let mut cfg = Config::default();
+    cfg.set_key(
+        "models.llm_reason",
+        serde_json::json!("openrouter:google/gemini-3.5-flash"),
+    )
+    .unwrap();
+    assert_eq!(cfg.models.llm_reason, "openrouter:google/gemini-3.5-flash");
+    cfg.set_key(
+        "models.llm_plan",
+        serde_json::json!("cerebras:gpt-oss-120b@low"),
+    )
+    .unwrap();
+    match cfg.set_key("models.llm_plan", serde_json::json!("nowhere:model")) {
+        Err(ConfigError::Invalid { key, .. }) => assert_eq!(key, "models.llm_plan"),
+        other => panic!("{other:?}"),
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "[models]\nllm_reason = \"xai:grok-fast\"\n").unwrap();
+    let loaded = Config::load_or(&path, Config::default()).unwrap();
+    assert_eq!(loaded.models.llm_reason, "xai:grok-fast");
+}

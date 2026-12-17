@@ -1,0 +1,291 @@
+//! The OpenAI-compatible client (OpenRouter, xAI, Gemini, OpenAI, Groq, Cerebras), against a
+//! loopback mock. Hermetic: no real provider is reached.
+
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use url::Url;
+use wingsuit_llm::compat::{CompatClient, compat_model, provider};
+use wingsuit_llm::{
+    Effort, LlmClient, LlmError, LlmEvent, LlmMessage, LlmRequest, Part, Role, StopReason,
+};
+use wiremock::matchers::{header, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+fn req(schema: Option<Value>) -> LlmRequest {
+    LlmRequest {
+        system: "You drive a Mac.".into(),
+        messages: vec![LlmMessage {
+            role: Role::User,
+            parts: vec![Part::ImagePng(vec![1, 2, 3]), Part::Text("solve it".into())],
+        }],
+        max_tokens: 4096,
+        effort: Some(Effort::Low),
+        json_schema: schema,
+    }
+}
+
+fn client(server: &MockServer, name: &str) -> CompatClient {
+    CompatClient::new(
+        provider(name).unwrap(),
+        Url::parse(&format!("{}/v1", server.uri())).unwrap(),
+        "sk-test".into(),
+        false,
+    )
+}
+
+async fn sent(server: &MockServer) -> Value {
+    let r = server.received_requests().await.unwrap().pop().unwrap();
+    serde_json::from_slice(&r.body).unwrap()
+}
+
+fn sse(chunks: &[Value]) -> String {
+    let mut out = String::new();
+    for c in chunks {
+        out.push_str(&format!("data: {c}\n\n"));
+    }
+    out.push_str("data: [DONE]\n\n");
+    out
+}
+
+#[test]
+fn a_prefixed_model_id_names_its_provider() {
+    let (p, model) = compat_model("openrouter:google/gemini-3.5-flash").unwrap();
+    assert_eq!((p.name, model), ("openrouter", "google/gemini-3.5-flash"));
+    let (p, model) = compat_model("cerebras:gpt-oss-120b@low").unwrap();
+    assert_eq!((p.name, model), ("cerebras", "gpt-oss-120b@low"));
+    for name in ["xai", "gemini", "openai", "groq"] {
+        assert_eq!(compat_model(&format!("{name}:m")).unwrap().0.name, name);
+    }
+    // Claude ids and unknown prefixes are not compatible-provider models.
+    assert!(compat_model("claude-haiku-5-5:no-thinking").is_none());
+    assert!(compat_model("nowhere:model").is_none());
+    assert!(compat_model("openrouter:").is_none());
+}
+
+#[tokio::test]
+async fn complete_sends_a_chat_completion_with_the_key_image_and_schema() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(header("authorization", "Bearer sk-test"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"role": "assistant", "content": "{\"done\":true}"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 120, "completion_tokens": 7}
+        })))
+        .mount(&server)
+        .await;
+    let schema = json!({"type": "object", "properties": {"done": {"type": "boolean"}}});
+    let res = client(&server, "xai")
+        .complete("grok-fast", &req(Some(schema.clone())))
+        .await
+        .unwrap();
+    assert_eq!(res.text, "{\"done\":true}");
+    assert_eq!(res.stop, StopReason::EndTurn);
+    assert_eq!((res.input_tokens, res.output_tokens), (120, 7));
+    let body = sent(&server).await;
+    assert_eq!(body["model"], "grok-fast");
+    assert_eq!(body["max_tokens"], 4096);
+    assert_eq!(
+        body["messages"][0],
+        json!({"role": "system", "content": "You drive a Mac."})
+    );
+    assert_eq!(body["messages"][1]["role"], "user");
+    assert_eq!(
+        body["messages"][1]["content"][0]["image_url"]["url"],
+        "data:image/png;base64,AQID"
+    );
+    assert_eq!(
+        body["messages"][1]["content"][1],
+        json!({"type": "text", "text": "solve it"})
+    );
+    assert_eq!(body["response_format"]["type"], "json_schema");
+    assert_eq!(body["response_format"]["json_schema"]["schema"], schema);
+    // Effort goes only where the model id asks for it: not every model takes it.
+    assert!(body.get("reasoning_effort").is_none());
+}
+
+#[tokio::test]
+async fn an_effort_suffix_is_sent_as_reasoning_effort() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]
+        })))
+        .mount(&server)
+        .await;
+    client(&server, "cerebras")
+        .complete("gpt-oss-120b@low", &req(None))
+        .await
+        .unwrap();
+    let body = sent(&server).await;
+    assert_eq!(body["model"], "gpt-oss-120b");
+    assert_eq!(body["reasoning_effort"], "low");
+    // OpenRouter takes it as `reasoning.effort`, and routes only to endpoints that honour
+    // every parameter sent.
+    client(&server, "openrouter")
+        .complete(
+            "openai/gpt-oss-120b@high",
+            &req(Some(json!({"type": "object"}))),
+        )
+        .await
+        .unwrap();
+    let body = sent(&server).await;
+    assert_eq!(body["model"], "openai/gpt-oss-120b");
+    assert_eq!(body["reasoning"], json!({"effort": "high"}));
+    assert_eq!(body["provider"]["require_parameters"], true);
+}
+
+#[tokio::test]
+async fn openai_gets_max_completion_tokens() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]
+        })))
+        .mount(&server)
+        .await;
+    client(&server, "openai")
+        .complete("gpt-5-mini", &req(None))
+        .await
+        .unwrap();
+    let body = sent(&server).await;
+    assert_eq!(body["max_completion_tokens"], 4096);
+    assert!(body.get("max_tokens").is_none());
+}
+
+#[tokio::test]
+async fn stream_forwards_deltas_and_reads_the_usage_chunk() {
+    let server = MockServer::start().await;
+    let body = sse(&[
+        json!({"choices": [{"delta": {"role": "assistant"}}]}),
+        json!({"choices": [{"delta": {"reasoning": "thinking about it"}}]}),
+        json!({"choices": [{"delta": {"content": "{\"done\":"}}]}),
+        json!({"choices": [{"delta": {"content": "true}"}, "finish_reason": "stop"}]}),
+        json!({"choices": [], "usage": {"prompt_tokens": 50, "completion_tokens": 9}}),
+    ]);
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+        .mount(&server)
+        .await;
+    let (tx, mut rx) = mpsc::channel(16);
+    let res = client(&server, "groq")
+        .stream("m", &req(None), tx)
+        .await
+        .unwrap();
+    let mut deltas = Vec::new();
+    while let Some(LlmEvent::TextDelta(d)) = rx.recv().await {
+        deltas.push(d);
+    }
+    assert_eq!(deltas, vec!["{\"done\":", "true}"]);
+    assert_eq!(res.text, "{\"done\":true}");
+    assert_eq!(res.stop, StopReason::EndTurn);
+    assert_eq!((res.input_tokens, res.output_tokens), (50, 9));
+    let sent = sent(&server).await;
+    assert_eq!(sent["stream"], true);
+    assert_eq!(sent["stream_options"]["include_usage"], true);
+}
+
+#[tokio::test]
+async fn a_length_stop_is_max_tokens_and_a_cut_stream_is_an_error() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            sse(&[
+                json!({"choices": [{"delta": {"content": "{\"no"}, "finish_reason": "length"}]}),
+            ]),
+            "text/event-stream",
+        ))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\n",
+            "text/event-stream",
+        ))
+        .mount(&server)
+        .await;
+    let c = client(&server, "gemini");
+    let (tx, _rx) = mpsc::channel(16);
+    let res = c.stream("m", &req(None), tx).await.unwrap();
+    assert_eq!(res.stop, StopReason::MaxTokens);
+    let (tx, _rx) = mpsc::channel(16);
+    assert!(matches!(
+        c.stream("m", &req(None), tx).await,
+        Err(LlmError::Http(_))
+    ));
+}
+
+#[tokio::test]
+async fn errors_carry_the_status_and_message_but_never_the_key() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": {"message": "Invalid API key", "code": 401}
+        })))
+        .mount(&server)
+        .await;
+    let err = client(&server, "openrouter")
+        .complete("m", &req(None))
+        .await
+        .unwrap_err();
+    assert_eq!(err, LlmError::Status(401, "Invalid API key".into()));
+    assert!(!err.to_string().contains("sk-test"));
+}
+
+#[tokio::test]
+async fn an_error_inside_a_200_stream_is_an_error() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            sse(&[json!({"error": {"message": "Provider returned error", "code": 502}})]),
+            "text/event-stream",
+        ))
+        .mount(&server)
+        .await;
+    let (tx, _rx) = mpsc::channel(16);
+    let err = client(&server, "openrouter")
+        .stream("m", &req(None), tx)
+        .await
+        .unwrap_err();
+    assert_eq!(err, LlmError::Status(502, "Provider returned error".into()));
+}
+
+#[tokio::test]
+async fn a_refusal_is_refused() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"content": null, "refusal": "I can't help with that."}, "finish_reason": "stop"}]
+        })))
+        .mount(&server)
+        .await;
+    let err = client(&server, "openai")
+        .complete("m", &req(None))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        LlmError::Refused(Some("I can't help with that.".into()))
+    );
+}
+
+#[tokio::test]
+async fn local_only_blocks_every_provider_before_any_io() {
+    for p in wingsuit_llm::compat::PROVIDERS {
+        let c = CompatClient::new(&p, Url::parse(p.base).unwrap(), "sk-test".into(), true);
+        assert!(matches!(
+            c.complete("m", &req(None)).await,
+            Err(LlmError::Blocked(_))
+        ));
+    }
+}
+
+#[test]
+fn every_provider_has_an_https_base_and_a_key_variable() {
+    for p in wingsuit_llm::compat::PROVIDERS {
+        assert!(p.base.starts_with("https://"), "{}", p.name);
+        assert!(p.key_env.ends_with("_API_KEY"), "{}", p.name);
+    }
+}

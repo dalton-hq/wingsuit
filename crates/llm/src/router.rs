@@ -2,6 +2,7 @@
 
 use crate::{Effort, LlmClient};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Cloud is opt-in. Keep all freshly configured roles on the same standard
@@ -30,6 +31,8 @@ pub enum LlmRole {
 pub enum Provider {
     Anthropic,
     Ollama,
+    /// An OpenAI-compatible provider, named by the model id's prefix (`openrouter:…`).
+    Compat,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +42,17 @@ pub struct ModelRef {
 }
 
 impl ModelRef {
+    /// A cloud slot's model: another provider's when the id has its prefix, else Claude's.
+    pub fn cloud(id: &str) -> Self {
+        Self {
+            provider: if crate::compat::compat_model(id).is_some() {
+                Provider::Compat
+            } else {
+                Provider::Anthropic
+            },
+            model: id.into(),
+        }
+    }
     fn anthropic(model: &str) -> Self {
         Self {
             provider: Provider::Anthropic,
@@ -94,13 +108,15 @@ impl Default for LlmConfig {
 pub struct LlmRouter {
     cfg: LlmConfig,
     anthropic: Option<Arc<dyn LlmClient>>,
+    /// OpenAI-compatible clients by provider name, one for each provider with a key.
+    compat: HashMap<&'static str, Arc<dyn LlmClient>>,
     ollama: Arc<dyn LlmClient>,
     use_cloud: bool,
 }
 
 impl LlmRouter {
     /// `use_cloud` is the user's cloud consent (and not local-only mode). Without it, or without
-    /// an Anthropic client, every role runs locally.
+    /// a client for its provider, a role runs locally.
     pub fn new(
         cfg: LlmConfig,
         anthropic: Option<Arc<dyn LlmClient>>,
@@ -110,15 +126,40 @@ impl LlmRouter {
         Self {
             cfg,
             anthropic,
+            compat: HashMap::new(),
             ollama,
             use_cloud,
         }
     }
 
-    /// Whether roles with a cloud model run in the cloud: consent given, local-only off, and an
-    /// Anthropic client present.
+    /// Adds the client for the OpenAI-compatible provider `name` (`openrouter`, `xai`, …).
+    pub fn with_compat(mut self, name: &'static str, client: Arc<dyn LlmClient>) -> Self {
+        self.compat.insert(name, client);
+        self
+    }
+
+    /// Whether roles with a cloud model run in the cloud: consent given, local-only off, and a
+    /// cloud client present.
     pub fn uses_cloud(&self) -> bool {
-        self.use_cloud && self.anthropic.is_some()
+        self.use_cloud && (self.anthropic.is_some() || !self.compat.is_empty())
+    }
+
+    /// The cloud client and model id for `role`, when its provider has a client.
+    fn cloud_for(&self, role: LlmRole) -> Option<(Arc<dyn LlmClient>, String)> {
+        let cloud = &self.choices(role).0;
+        match cloud.provider {
+            Provider::Anthropic => self
+                .anthropic
+                .as_ref()
+                .map(|c| (Arc::clone(c), cloud.model.clone())),
+            Provider::Compat => {
+                let (p, model) = crate::compat::compat_model(&cloud.model)?;
+                self.compat
+                    .get(p.name)
+                    .map(|c| (Arc::clone(c), model.to_string()))
+            }
+            Provider::Ollama => None,
+        }
     }
 
     fn choices(&self, role: LlmRole) -> &(ModelRef, ModelRef) {
@@ -130,10 +171,10 @@ impl LlmRouter {
         }
     }
 
-    /// Whether this particular role goes to Anthropic. A user can keep the
+    /// Whether this particular role goes to the cloud. A user can keep the
     /// planner local even with cloud consent for other roles.
     pub fn uses_cloud_for(&self, role: LlmRole) -> bool {
-        self.uses_cloud() && self.choices(role).0.provider == Provider::Anthropic
+        self.use_cloud && self.cloud_for(role).is_some()
     }
 
     /// Haiku is the low-effort option even when selected for recovery or vision.
@@ -146,16 +187,15 @@ impl LlmRouter {
             })
     }
 
-    /// The local model unless `use_cloud` is true **and** an Anthropic client exists. The local
+    /// The local model unless `use_cloud` is true **and** the role's cloud provider has a client. The local
     /// pair always goes to the Ollama client, whatever its `provider` says, so declining cloud
     /// consent can never reach the cloud client.
     pub fn pick(&self, role: LlmRole) -> (Arc<dyn LlmClient>, String) {
-        let (cloud, local) = self.choices(role);
-        if self.uses_cloud_for(role)
-            && let Some(client) = &self.anthropic
+        if self.use_cloud
+            && let Some(cloud) = self.cloud_for(role)
         {
-            return (Arc::clone(client), cloud.model.clone());
+            return cloud;
         }
-        (Arc::clone(&self.ollama), local.model.clone())
+        (Arc::clone(&self.ollama), self.choices(role).1.model.clone())
     }
 }

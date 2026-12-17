@@ -6,6 +6,7 @@ pub mod convert;
 pub mod doctor;
 pub mod e2e;
 pub mod eval;
+pub mod keys;
 pub mod link;
 pub mod mcp_server;
 pub mod ollama_tags;

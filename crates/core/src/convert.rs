@@ -78,10 +78,7 @@ pub fn llm_config(cfg: &Config) -> LlmConfig {
     let m = &cfg.models;
     let pair = |cloud: &str, local: &str| {
         (
-            ModelRef {
-                provider: Provider::Anthropic,
-                model: cloud.to_string(),
-            },
+            ModelRef::cloud(cloud),
             ModelRef {
                 provider: Provider::Ollama,
                 model: local.to_string(),

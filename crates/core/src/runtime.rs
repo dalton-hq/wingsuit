@@ -33,6 +33,7 @@ use wingsuit_hands::Driver;
 use wingsuit_hands::cua::CuaMcpDriver;
 use wingsuit_hands::fake::FakeDriver;
 use wingsuit_llm::anthropic::{AnthropicClient, CredentialSource};
+use wingsuit_llm::compat::CompatClient;
 use wingsuit_llm::credentials::{self, Credential};
 use wingsuit_llm::ollama::OllamaClient;
 use wingsuit_llm::router::LlmRouter;
@@ -841,12 +842,46 @@ fn build_llm(
         }
         _ => None,
     };
-    Ok(Arc::new(LlmRouter::new(
-        llm_config(cfg),
-        anthropic,
-        ollama,
-        use_cloud,
-    )))
+    let router = LlmRouter::new(llm_config(cfg), anthropic, ollama, use_cloud);
+    // Injected clients are a test's whole cloud: no real provider is added to them.
+    let keys = match clients {
+        None if use_cloud => crate::keys::load(&crate::paths::home()),
+        _ => Default::default(),
+    };
+    Ok(Arc::new(with_providers(router, cfg, &keys, gate)))
+}
+
+/// Adds a client, behind `gate`, for each OpenAI-compatible provider a cloud role names and
+/// `keys` has a key for. Without cloud consent none is added.
+fn with_providers(
+    mut router: LlmRouter,
+    cfg: &Config,
+    keys: &std::collections::HashMap<&'static str, String>,
+    gate: &Arc<AtomicBool>,
+) -> LlmRouter {
+    if !cloud_allowed(cfg) {
+        return router;
+    }
+    let m = &cfg.models;
+    let mut added = std::collections::HashSet::new();
+    for id in [&m.llm_compose, &m.llm_plan, &m.llm_deep, &m.llm_reason] {
+        let Some((p, _)) = wingsuit_llm::compat::compat_model(id) else {
+            continue;
+        };
+        let (Some(key), true) = (keys.get(p.name), added.insert(p.name)) else {
+            continue;
+        };
+        let base = Url::parse(p.base).expect("constant URL");
+        let inner = Arc::new(CompatClient::new(p, base, key.clone(), false));
+        router = router.with_compat(
+            p.name,
+            Arc::new(CloudGate {
+                inner,
+                open: gate.clone(),
+            }),
+        );
+    }
+    router
 }
 
 /// The Anthropic client the router uses. Its bearer token is short-lived, so after a 401 it
@@ -2111,7 +2146,7 @@ impl Ocr for ShellOcr {
     }
 }
 
-/// The Anthropic client, usable only while `open` is set (the user's cloud consent).
+/// A cloud client, usable only while `open` is set (the user's cloud consent).
 struct CloudGate {
     inner: Arc<dyn LlmClient>,
     open: Arc<AtomicBool>,
@@ -2152,6 +2187,33 @@ impl LlmClient for CloudGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wingsuit_llm::router::LlmRole;
+
+    fn router_for(cfg: &Config, keys: &[(&'static str, &str)]) -> LlmRouter {
+        let keys = keys.iter().map(|(p, k)| (*p, k.to_string())).collect();
+        let local: Arc<dyn LlmClient> = Arc::new(wingsuit_llm::fake::FakeLlm::new(vec![]));
+        let router = LlmRouter::new(llm_config(cfg), None, local, cloud_allowed(cfg));
+        with_providers(router, cfg, &keys, &Arc::new(AtomicBool::new(true)))
+    }
+
+    /// A role set to another provider's model runs there when that provider has a key, with
+    /// cloud consent; without the key or the consent it runs on this Mac.
+    #[test]
+    fn a_role_on_another_provider_runs_there_only_with_its_key_and_consent() {
+        let mut cfg = Config::default();
+        cfg.privacy.cloud_consent = true;
+        cfg.privacy.local_only = false;
+        cfg.models.llm_reason = "openrouter:google/gemini-3.5-flash".into();
+        let r = router_for(&cfg, &[("openrouter", "sk-or-1"), ("xai", "xai-1")]);
+        let (client, model) = r.pick(LlmRole::Reason);
+        assert_eq!(
+            (client.provider(), model.as_str()),
+            ("openrouter", "google/gemini-3.5-flash")
+        );
+        assert!(!router_for(&cfg, &[("xai", "xai-1")]).uses_cloud_for(LlmRole::Reason));
+        cfg.privacy.local_only = true;
+        assert!(!router_for(&cfg, &[("openrouter", "sk-or-1")]).uses_cloud_for(LlmRole::Reason));
+    }
 
     #[test]
     fn only_the_real_desktop_opens_web_pages() {
