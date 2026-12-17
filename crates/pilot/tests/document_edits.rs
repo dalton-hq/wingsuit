@@ -4,12 +4,13 @@ mod common;
 mod lists;
 
 use common::*;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use wingsuit_hands::fake::FakeDriver;
 use wingsuit_hands::{DriverError, Effect};
 use wingsuit_llm::fake::FakeLlm;
+use wingsuit_llm::{LlmError, LlmResponse, Part};
 use wingsuit_pilot::config::PilotConfig;
-use wingsuit_pilot::drive::{DriveEnd, Goal, NoHost, drive};
+use wingsuit_pilot::drive::{DriveEnd, DriveHost, Goal, NoHost, drive};
 use wingsuit_pilot::rollback::Scope;
 use wingsuit_proto::messages::Mark;
 use wingsuit_proto::screen::{WindowInfo, WindowSnapshot};
@@ -25,8 +26,17 @@ fn doc(title: &str, body: &str) -> WindowSnapshot {
 }
 
 fn harness(snap: WindowSnapshot, cfg: PilotConfig) -> (S, WindowInfo, Arc<FakeLlm>) {
+    replying(snap, cfg, vec![])
+}
+
+/// The harness, with a model that gives `replies` in turn.
+fn replying(
+    snap: WindowSnapshot,
+    cfg: PilotConfig,
+    replies: Vec<Result<LlmResponse, LlmError>>,
+) -> (S, WindowInfo, Arc<FakeLlm>) {
     let fake = Arc::new(FakeDriver::default());
-    let llm = Arc::new(FakeLlm::new(vec![]));
+    let llm = Arc::new(FakeLlm::new(replies));
     let win = snap.info.clone();
     fake.add_window(snap);
     fake.set_key_effect(win.win, "cmd+s", Effect::Confirmed);
@@ -848,4 +858,108 @@ async fn the_wrong_file_and_a_prefix_of_a_filename_do_not_authorize_a_handoff() 
         assert!(set_values(&s.fake).is_empty());
         assert!(pressed(&s.fake).is_empty());
     }
+}
+
+/// Hands the loop what the user typed the first time it looks for their words, and keeps
+/// what it hands back unread.
+#[derive(Default)]
+struct Correcting {
+    said: Mutex<Vec<String>>,
+    unheard: Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl DriveHost for Correcting {
+    async fn enter(&self, _win: &WindowInfo) -> bool {
+        true
+    }
+    fn line(&self, _text: &str) -> usize {
+        0
+    }
+    fn line_end(&self, _i: usize, _ok: bool) {}
+    fn steer(&self) -> Vec<String> {
+        std::mem::take(&mut *self.said.lock().unwrap())
+    }
+    fn unheard(&self, words: &[String]) {
+        self.unheard.lock().unwrap().extend(words.iter().cloned());
+    }
+}
+
+/// Breaks if a task the edit shortcut finished ends with the user's words unread: they would
+/// run as a request of their own, out of context. The loop goes on with them instead.
+#[tokio::test(start_paused = true)]
+async fn words_typed_while_the_shortcut_edits_make_the_loop_go_on() {
+    let done = r#"{"note":"Done","actions":[],"done":true,"answer":null,"ask":null}"#;
+    let (s, win, llm) = replying(
+        doc("grocery-run.txt", "milk\neggs\nbread\n"),
+        PilotConfig::default(),
+        vec![end_turn(done)],
+    );
+    // The words come in while the shortcut adds the line and saves.
+    let host = Correcting {
+        said: Mutex::new(vec!["and honey too".into()]),
+        ..Correcting::default()
+    };
+    let task = goal("oh and butter, stick it at the bottom of that grocery doc n save");
+    let out = drive(&s.ctx, &win, &task, &host).await;
+
+    assert_eq!(
+        value_of(&s.fake, "First Text View").as_deref(),
+        Some("milk\neggs\nbread\nbutter\n")
+    );
+    assert_eq!(pressed(&s.fake), ["cmd+s"]);
+    let asked = llm.requests();
+    assert_eq!(asked.len(), 1, "a plan read the words: {out:?}");
+    let text: String = asked[0].1.messages[0]
+        .parts
+        .iter()
+        .filter_map(|p| match p {
+            Part::Text(t) => Some(t.as_str()),
+            Part::ImagePng(_) => None,
+        })
+        .collect();
+    assert!(text.contains("They added: and honey too"), "{text}");
+    // The plan knows the shortcut did the goal as first said, so it adds only the honey.
+    assert!(
+        text.contains("The goal as it read before the user added to it is done."),
+        "{text}"
+    );
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    assert!(host.unheard.lock().unwrap().is_empty());
+}
+
+/// Breaks if, with no model to plan with, a task the shortcut did reads as stopped because
+/// words came in: it is done, and the loop leaves the words to run as a request of their own.
+#[tokio::test(start_paused = true)]
+async fn with_no_model_words_typed_while_the_shortcut_edits_are_left_and_the_task_is_done() {
+    let fake = Arc::new(FakeDriver::default());
+    let snap = doc("grocery-run.txt", "milk\neggs\nbread\n");
+    let win = snap.info.clone();
+    fake.add_window(snap);
+    fake.set_key_effect(win.win, "cmd+s", Effect::Confirmed);
+    let s = llm_step_harness(fake, picker(&[]), PilotConfig::default(), None, None);
+    s.ctx
+        .leases
+        .lock()
+        .unwrap()
+        .acquire(&s.ctx.name, win.win)
+        .unwrap();
+    let host = Correcting {
+        said: Mutex::new(vec!["and honey too".into()]),
+        ..Correcting::default()
+    };
+    let task = goal("oh and butter, stick it at the bottom of that grocery doc n save");
+    let out = drive(&s.ctx, &win, &task, &host).await;
+
+    assert_eq!(
+        value_of(&s.fake, "First Text View").as_deref(),
+        Some("milk\neggs\nbread\nbutter\n")
+    );
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    assert_eq!(
+        *host.said.lock().unwrap(),
+        ["and honey too"],
+        "left for the pilot"
+    );
+    assert!(host.unheard.lock().unwrap().is_empty());
 }

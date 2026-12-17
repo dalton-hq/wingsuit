@@ -5344,6 +5344,37 @@ async fn words_taken_before_the_loop_asks_stay_with_its_question() {
     assert!(host.unheard.lock().unwrap().is_empty());
 }
 
+/// Breaks if the loop ends as done with the user's words unread: words that came in after it
+/// took the turn's (while it made its last plan, or checked it was done) make it plan again.
+#[tokio::test(start_paused = true)]
+async fn words_added_while_the_loop_finishes_make_it_plan_again() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Note");
+            turn("Looking", vec![act(json!({"do": "click", "n": n}))], false).to_string()
+        }),
+        says(turn("Done", vec![], true)),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    // Nothing at the first two looks: the words come in as the loop finishes.
+    let host = SteerHost {
+        rec: RecHost::default(),
+        said: Mutex::new(vec![vec![], vec![], vec!["and make it shorter".into()]].into()),
+        unheard: Mutex::default(),
+    };
+    let out = drive(&h.s.ctx, &notes_win(), &goal("tidy up the note"), &host).await;
+
+    assert_eq!(llm.requests().len(), 3, "a plan read the words: {out:?}");
+    assert!(
+        llm.seen(2).contains("They added: and make it shorter"),
+        "{}",
+        llm.seen(2)
+    );
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    assert!(host.unheard.lock().unwrap().is_empty());
+}
+
 // ---------------------------------------------------------------- show: the turn's marks
 
 fn turn_with_show(show: serde_json::Value) -> String {

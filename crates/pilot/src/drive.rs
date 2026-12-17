@@ -168,6 +168,39 @@ fn with_added(text: &str, words: &[String]) -> String {
     text
 }
 
+/// The user added `added` while the loop worked: it joins the goal for the next look and plan
+/// and every later one, and stays unheard until a plan reads it.
+fn take_added(
+    added: &[String],
+    unheard: &mut Unheard<'_>,
+    steered: &mut Goal,
+    follow_up: &mut Option<Launch>,
+    required: &mut Required,
+    history: &mut Vec<String>,
+) {
+    unheard.words.extend(added.iter().cloned());
+    *steered = steered.adding(added);
+    // The done check reads the goal as it reads now too.
+    if let Some(launch) = follow_up.as_mut() {
+        launch.follow_up = with_added(&launch.follow_up, added);
+    }
+    *required = required.now(steered, follow_up.as_ref());
+    history.push("The user added to the goal while you worked. Plan from the goal as it reads now and never repeat an input that may have landed.".into());
+}
+
+/// What the user said or typed while the loop reached `end`, when `end` is done. Unread, those
+/// words would come back as a request of their own, without the task they change.
+fn added_before_done(end: &DriveEnd, host: &dyn DriveHost) -> Option<Vec<String>> {
+    if !matches!(
+        end,
+        DriveEnd::Done { .. } | DriveEnd::Ended(StepOutcome::Done { .. })
+    ) {
+        return None;
+    }
+    let added = host.steer();
+    (!added.is_empty()).then_some(added)
+}
+
 /// Where the loop's work shows beyond the bar: the panel's lines, and the window leases.
 #[async_trait]
 pub trait DriveHost: Send + Sync {
@@ -2629,6 +2662,8 @@ async fn run(
             return blocked_end(ctx, copy::MACOS_PROMPT);
         }
         let first = *turns == 0 && history.is_empty();
+        // A shortcut can do the whole goal on the first turn, without a model.
+        let mut shortcut = None;
         if first && let Some(request) = link::Request::parse(&goal.text) {
             let line = host.line("Click");
             let end = request.run(ctx, win, goal, &mut actions.attempts).await;
@@ -2639,18 +2674,38 @@ async fn run(
                     DriveEnd::Ended(StepOutcome::Done { .. } | StepOutcome::WouldDo { .. })
                 ),
             );
-            return end;
+            shortcut = Some(end);
+        } else if first && page.is_none() {
+            shortcut = fields::run(ctx, win, goal).await;
+            if shortcut.is_none() {
+                shortcut = edit::run(ctx, win, goal, host, actions, &ends).await;
+            }
+            if shortcut.is_none() {
+                shortcut = format::run(ctx, win, goal, host, actions, &ends).await;
+            }
         }
-        if first && page.is_none() {
-            if let Some(end) = fields::run(ctx, win, goal).await {
+        if let Some(end) = shortcut {
+            // What the user said or typed while it worked changes the goal: with a model to
+            // plan with, the loop goes on with it rather than end on a goal they changed.
+            let added = if ctx.llm.is_some() {
+                added_before_done(&end, host)
+            } else {
+                None
+            };
+            let Some(added) = added else {
                 return end;
-            }
-            if let Some(end) = edit::run(ctx, win, goal, host, actions, &ends).await {
-                return end;
-            }
-            if let Some(end) = format::run(ctx, win, goal, host, actions, &ends).await {
-                return end;
-            }
+            };
+            // The shortcut's steps are not in the history: the plan is told they did the goal.
+            history.push("The goal as it read before the user added to it is done.".into());
+            take_added(
+                &added,
+                &mut unheard,
+                &mut steered,
+                &mut follow_up,
+                &mut required,
+                &mut history,
+            );
+            continue;
         }
         let Some(llm) = ctx.llm.as_ref() else {
             return DriveEnd::Stopped(copy::DRIVE_NO_MODEL.into());
@@ -2661,18 +2716,16 @@ async fn run(
         if page.is_some() && web::Browser::from_bundle_id(&win.bundle_id).is_none() {
             return DriveEnd::Stopped(copy::DRIVE_PAGE_CHANGED.into());
         }
-        // Words the user said over the loop join its goal, for this look and plan and every
-        // later one.
         let added = host.steer();
         if !added.is_empty() {
-            unheard.words.extend(added.iter().cloned());
-            steered = steered.adding(&added);
-            // The done check reads the goal as it reads now too.
-            if let Some(launch) = follow_up.as_mut() {
-                launch.follow_up = with_added(&launch.follow_up, &added);
-            }
-            required = required.now(&steered, follow_up.as_ref());
-            history.push("The user added to the goal while you worked. Plan from the goal as it reads now and never repeat an input that may have landed.".into());
+            take_added(
+                &added,
+                &mut unheard,
+                &mut steered,
+                &mut follow_up,
+                &mut required,
+                &mut history,
+            );
         }
         let goal = &steered;
         *turns += 1;
@@ -2966,11 +3019,24 @@ async fn run(
                     continue;
                 }
             }
-            // Accepted: the marks point at the result the user is told about.
-            show_turn(ctx, &obs, win, plan.show.as_ref(), goal.utterance).await;
-            return DriveEnd::Done {
+            let done = DriveEnd::Done {
                 answer: plan.answer.map(|a| clip(&a, 300)),
             };
+            // Words that came in while it planned or checked change the goal it judged done.
+            if let Some(added) = added_before_done(&done, host) {
+                take_added(
+                    &added,
+                    &mut unheard,
+                    &mut steered,
+                    &mut follow_up,
+                    &mut required,
+                    &mut history,
+                );
+                continue;
+            }
+            // Accepted: the marks point at the result the user is told about.
+            show_turn(ctx, &obs, win, plan.show.as_ref(), goal.utterance).await;
+            return done;
         }
         // A done with actions left is checked next turn; only a working turn marks now, on the
         // screen the model saw, before its batch runs.
