@@ -4915,3 +4915,35 @@ async fn words_said_while_the_loop_works_join_its_goal_from_the_next_look_on() {
         assert_eq!(later.matches(noted).count(), 1, "{later}");
     }
 }
+
+/// A host whose user adds `words` before the loop's second look.
+fn adding_before_second_look(words: &str) -> SteerHost {
+    SteerHost {
+        rec: RecHost::default(),
+        said: Mutex::new(vec![vec![], vec![words.to_string()]].into()),
+    }
+}
+
+/// Breaks if the audit of a "done" judges the goal as first said: it must read the words the
+/// user added while the loop worked, and be told that the newest words win.
+#[tokio::test(start_paused = true)]
+async fn the_audit_of_a_done_reads_the_goal_as_corrected() {
+    let llm = type_then_done(1);
+    let h = cloud_harness(llm.clone());
+    let host = adding_before_second_look("actually make it say hello");
+    let out = drive(&h.s.ctx, &notes_win(), &goal("put hi in the note"), &host).await;
+
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    let audits = llm.audits();
+    assert_eq!(audits.len(), 1);
+    let audit = text_of(&audits[0], 0);
+    assert!(
+        audit.contains("<goal>put hi in the note\nThey added: actually make it say hello</goal>"),
+        "{audit}"
+    );
+    let told = &audits[0].system;
+    assert!(
+        told.contains("They added:") && told.contains("newest words win"),
+        "{told}"
+    );
+}
