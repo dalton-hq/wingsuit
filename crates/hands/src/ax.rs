@@ -153,6 +153,34 @@ unsafe extern "C" {
     static kCGWindowOwnerPID: CFTypeRef;
     static kCGWindowNumber: CFTypeRef;
     fn CGWindowListCopyWindowInfo(options: u32, relative_to: u32) -> CFTypeRef;
+    fn CGEventCreate(source: CFTypeRef) -> CFTypeRef;
+    fn CGEventGetLocation(event: CFTypeRef) -> CGPoint;
+    fn CGWarpMouseCursorPosition(point: CGPoint) -> i32;
+    fn CGAssociateMouseAndMouseCursorPosition(connected: u8) -> i32;
+}
+
+/// Where the pointer is now, in global points (top-left origin).
+pub fn pointer() -> Option<(f64, f64)> {
+    // SAFETY: a null source is allowed; the event is a +1 reference released by `Cf`.
+    let event = Cf::owned(unsafe { CGEventCreate(std::ptr::null()) })?;
+    // SAFETY: `event` is a live CGEvent.
+    let at = unsafe { CGEventGetLocation(event.0) };
+    Some((at.x, at.y))
+}
+
+/// Puts the pointer back at `to` after a click lent the user's mouse, only while it is still
+/// where the click left it (`clicked`): a user who moved it meanwhile keeps it where they put it.
+pub fn give_pointer_back(to: (f64, f64), clicked: (f64, f64)) {
+    let Some(now) = pointer() else { return };
+    if (now.0 - clicked.0).abs() > 2. || (now.1 - clicked.1).abs() > 2. {
+        return;
+    }
+    // SAFETY: plain CoreGraphics calls on values. Re-associating ends the short freeze a warp
+    // leaves on the pointer.
+    unsafe {
+        CGWarpMouseCursorPosition(CGPoint { x: to.0, y: to.1 });
+        CGAssociateMouseAndMouseCursorPosition(1);
+    }
 }
 
 /// An owned CoreFoundation reference, released on drop.

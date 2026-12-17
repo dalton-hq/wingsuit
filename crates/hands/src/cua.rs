@@ -2069,19 +2069,32 @@ impl Driver for CuaMcpDriver {
         if capture.bounds != window.frame {
             return Err(DriverError::StaleElement("capture_bounds".into()));
         }
-        self.act_on(
-            &mut slot,
-            win,
-            "click",
-            json!({
-                "pid": win.pid,
-                "window_id": win.window_id,
-                "x": (x - capture.bounds.x) * capture.scale,
-                "y": (y - capture.bounds.y) * capture.scale,
-                "capture_id": capture.id,
-            }),
-        )
-        .await
+        // A click in front moves the user's real pointer (lent on their yes): it goes back.
+        #[cfg(target_os = "macos")]
+        let lent = slot
+            .as_ref()
+            .is_some_and(|t| t.foreground)
+            .then(crate::ax::pointer)
+            .flatten();
+        let done = self
+            .act_on(
+                &mut slot,
+                win,
+                "click",
+                json!({
+                    "pid": win.pid,
+                    "window_id": win.window_id,
+                    "x": (x - capture.bounds.x) * capture.scale,
+                    "y": (y - capture.bounds.y) * capture.scale,
+                    "capture_id": capture.id,
+                }),
+            )
+            .await;
+        #[cfg(target_os = "macos")]
+        if let Some(home) = lent {
+            crate::ax::give_pointer_back(home, (x, y));
+        }
+        done
     }
 
     async fn type_text(

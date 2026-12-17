@@ -205,6 +205,8 @@ struct State {
     /// Methods the app takes only in the foreground: in the background they fail with
     /// `BackgroundUnsupported`.
     needs_foreground: HashSet<&'static str>,
+    /// Windows that answer only the real pointer: presses and background clicks change nothing.
+    pointer_only: HashSet<WindowRef>,
     /// Each app's menu-bar commands, by pid.
     menus: HashMap<i32, Vec<MenuCommand>>,
     /// Menu-bar title frames, by pid and title.
@@ -470,6 +472,13 @@ impl FakeDriver {
     /// foreground (`set_foreground_allowed`), like an app that refuses background input.
     pub fn needs_foreground(&self, method: &'static str) {
         self.lock().needs_foreground.insert(method);
+    }
+
+    /// `win` answers only the real pointer, like a web game that listens for mouse events
+    /// (LinkedIn Tango): a press by token and a background point click are delivered and change
+    /// nothing. A point click in a session allowed the foreground lands on the element under it.
+    pub fn pointer_only(&self, win: WindowRef) {
+        self.lock().pointer_only.insert(win);
     }
 
     /// Whether `session` may act in the foreground now.
@@ -803,6 +812,9 @@ impl Driver for FakeDriver {
             if !snap.elements.iter().any(|e| e.token == target.token) {
                 return Err(DriverError::StaleElement(target.token.clone()));
             }
+            if s.pointer_only.contains(&target.win) {
+                return Ok(outcome(Effect::Unverifiable, "pressed"));
+            }
             (snap.clone(), s.on_click.get(&target.token).cloned())
         };
         if let Some(effect) = effect {
@@ -833,6 +845,27 @@ impl Driver for FakeDriver {
             return Ok(refused());
         }
         self.require_window(win)?;
+        // The real pointer, with the user's yes: it lands on the innermost element under it.
+        let (mut snap, effect) = {
+            let s = self.lock();
+            if !s.foreground.contains(session) {
+                return Ok(outcome(Effect::Unverifiable, "clicked point"));
+            }
+            let snap = s.windows.get(&win).ok_or_else(|| not_found(win))?;
+            let effect = snap
+                .elements
+                .iter()
+                .rev()
+                .find(|e| e.frame.contains(x, y))
+                .and_then(|e| s.on_click.get(&e.token).cloned());
+            (snap.clone(), effect)
+        };
+        if let Some(effect) = effect {
+            effect(&mut snap);
+            if let Some(slot) = self.lock().windows.get_mut(&win) {
+                *slot = snap;
+            }
+        }
         Ok(outcome(Effect::Unverifiable, "clicked point"))
     }
 

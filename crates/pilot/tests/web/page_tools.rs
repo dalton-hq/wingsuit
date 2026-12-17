@@ -197,8 +197,31 @@ async fn a_press_that_changes_nothing_on_a_page_ends_the_batch_whatever_the_requ
         );
         let (p, _, llm) = page_pilot(&[&batch, SOLVED]);
         p.fake.on_click("m:50", |_| {});
-        panel(&p, request).await;
+        // Pressed, then clicked where it is: still nothing. The mouse is asked for; the user
+        // keeps it.
+        send(
+            &p,
+            PilotEvent::UserTask {
+                text: request.into(),
+                t_ns: now_ns(),
+            },
+        )
+        .await;
+        until(|| !pointer_asks(&p).is_empty()).await;
+        send(
+            &p,
+            PilotEvent::Stuck {
+                agent: "A".into(),
+                reply: wingsuit_proto::messages::StuckReply::Skip,
+            },
+        )
+        .await;
+        idle(&p).await;
         assert_eq!(clicks(&p.fake), ["m:50"], "{request}: {:?}", outcomes(&p));
+        assert!(
+            foreground_calls(&p).is_empty(),
+            "the mouse was taken on a no"
+        );
         let after = observation(&llm, 1);
         assert!(after.contains("page has not changed"), "{request}: {after}");
     }
@@ -723,4 +746,119 @@ async fn a_cell_among_identical_cells_is_refused_when_the_board_moved() {
     });
     panel(&p, "play the tango game that's open").await;
     assert_eq!(clicks(&p.fake), ["m:40"], "{:?}", outcomes(&p));
+}
+
+/// The point clicks a session made, and whether each was in front.
+fn point_clicks(p: &P) -> Vec<(f64, f64, bool)> {
+    let mut front = false;
+    p.fake
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::SetForegroundAllowed { allowed, .. } => {
+                front = allowed;
+                None
+            }
+            DriverCall::ClickPoint { x, y, .. } => Some((x, y, front)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn foreground_calls(p: &P) -> Vec<bool> {
+    p.fake
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::SetForegroundAllowed { allowed, .. } => Some(allowed),
+            _ => None,
+        })
+        .collect()
+}
+
+fn pointer_asks(p: &P) -> Vec<wingsuit_proto::messages::BarState> {
+    p.ui.rec
+        .bars()
+        .into_iter()
+        .filter(|b| b.text == copy::borrow_pointer("Safari"))
+        .collect()
+}
+
+fn label_now(p: &P, win: wingsuit_proto::screen::WindowRef, idx: u32) -> String {
+    p.fake
+        .snapshot_of(win)
+        .expect("the board")
+        .elements
+        .into_iter()
+        .find(|e| e.idx == idx)
+        .map(|e| e.label)
+        .unwrap_or_default()
+}
+
+/// LinkedIn Tango: the board listens for the real mouse. A press and a background click land and
+/// change nothing. The loop asks once to use the mouse, never takes it unasked, and after the
+/// user's yes plays the rest of that goal with it, the screen given back after every click.
+#[tokio::test(start_paused = true)]
+async fn a_board_that_ignores_background_clicks_is_played_with_the_mouse_after_a_yes() {
+    let (probe, _, probe_llm) = page_pilot_on(board(), &[SOLVED]);
+    panel(&probe, "play the tango game that's open").await;
+    let first = observation(&probe_llm, 0);
+    let cells = numbers(&first, "Empty");
+    let play = format!(
+        r#"{{"note":"Placing suns","actions":[{{"do":"click","n":{}}},{{"do":"click","n":{}}}],"answer":null,"ask":null,"done":false}}"#,
+        cells[2], cells[0]
+    );
+
+    let page = board();
+    let win = page.info.win;
+    let (p, _, _) = page_pilot_on(page, &[&play, SOLVED]);
+    p.fake.pointer_only(win);
+    for idx in [40, 42] {
+        p.fake.on_click(&format!("m:{idx}"), move |s| {
+            if let Some(cell) = s.elements.iter_mut().find(|e| e.idx == idx) {
+                cell.label = "Sun".into();
+            }
+        });
+    }
+    send(
+        &p,
+        PilotEvent::UserTask {
+            text: "play the tango game that's open".into(),
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    until(|| !pointer_asks(&p).is_empty()).await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(
+        foreground_calls(&p).is_empty(),
+        "the mouse was taken before a yes"
+    );
+    assert!(
+        point_clicks(&p).iter().all(|(_, _, front)| !front),
+        "{:?}",
+        point_clicks(&p)
+    );
+    let ask = pointer_asks(&p).pop().unwrap();
+    send(
+        &p,
+        PilotEvent::AllowForeground {
+            agent: "A".into(),
+            borrow_id: ask.borrow_id.expect("an Allow the user can tap"),
+        },
+    )
+    .await;
+    idle(&p).await;
+
+    assert_eq!(label_now(&p, win, 42), "Sun", "{:?}", outcomes(&p));
+    assert_eq!(label_now(&p, win, 40), "Sun", "{:?}", outcomes(&p));
+    assert_eq!(pointer_asks(&p).len(), 1, "asked once for the whole goal");
+    // Each click in front alone: lent, clicked, given back.
+    assert_eq!(foreground_calls(&p), [true, false, true, false]);
+    let front: Vec<_> = point_clicks(&p).into_iter().filter(|c| c.2).collect();
+    // At the cells' centres: (20 + 70·2 + w/2, 150 + h/2) and (20 + w/2, ...).
+    assert_eq!(front.len(), 2, "{front:?}");
+    assert!(front[0].0 > front[1].0, "{front:?}");
+    // The second cell went straight to the mouse: no press that might land late.
+    assert_eq!(clicks(&p.fake), ["m:42"]);
 }

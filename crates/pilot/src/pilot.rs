@@ -5667,31 +5667,53 @@ impl Turn {
     /// when declined. With nobody to say yes (headless, or the shell gone before or during the
     /// ask) it never waits: the step is blocked on the user and the screen is never lent.
     async fn borrow(&self, win: &WindowInfo, intent: &Intent) -> Option<Stepped> {
+        match self.ask_to_lend(&copy::borrow(&win.app_name)).await {
+            Lending::Yes => {}
+            Lending::No => return None,
+            Lending::Nobody => return Some(self.nobody_to_lend(&win.app_name)),
+        }
+        let lent = self
+            .in_front(&intent.text, run_step_detailed(&self.ctx, win, intent))
+            .await?;
+        let mut stepped = match lent {
+            Ok(stepped) => stepped,
+            Err(why) => return Some(Stepped::from(StepOutcome::Failed(why))),
+        };
+        // Refused in front too: said plainly, and never asked again unasked.
+        if matches!(stepped.out, StepOutcome::NeedsForeground(_)) {
+            let text = copy::still_refused(&win.app_name);
+            self.ui.send(CoreMsg::Bar(bar_problem(self.name(), &text)));
+            stepped.out = StepOutcome::Failed(text);
+        }
+        Some(stepped)
+    }
+
+    /// Asks with `text` to borrow the screen (a bar with Allow) once the agent is not paused,
+    /// and waits for the user's yes (said, typed, or Allow tapped on that ask). A new request,
+    /// Skip or Stop is a no, nothing times out into a yes, and nothing sent before the ask
+    /// answers it. With nobody to say yes (headless, or the shell gone before or during the
+    /// ask) it never waits.
+    async fn ask_to_lend(&self, text: &str) -> Lending {
         let name = self.name().to_string();
         if self.cfg.headless || !self.shared.shell_attached() {
-            return Some(self.nobody_to_lend(&win.app_name));
+            return Lending::Nobody;
         }
         // A pause first: the ask goes up only once the user has let the agent go on.
         if !self.checkpoint().await {
-            return None;
+            return Lending::No;
         }
         // A shell that left during the pause: nobody can answer the ask. One that leaves while
         // it is up ends it (`detached`).
         let mut shell = self.ctx.shell.clone();
         if !self.shared.shell_attached() {
-            return Some(self.nobody_to_lend(&win.app_name));
-        }
-        enum Reply {
-            Yes,
-            No,
-            Detached,
+            return Lending::Nobody;
         }
         let reply = {
             let mut inbox = self.ctx.inbox.lock().await;
             // A second yes to an earlier ask never approves this one.
             while inbox.try_recv().is_ok() {}
             let borrow_id = wingsuit_proto::clock::now_ns();
-            let mut ask = bar_paused(&name, &copy::borrow(&win.app_name));
+            let mut ask = bar_paused(&name, text);
             ask.borrow_id = Some(borrow_id);
             lock(&self.shared.borrowing).push((name.clone(), borrow_id));
             self.ui.send(CoreMsg::Bar(ask));
@@ -5700,11 +5722,11 @@ impl Turn {
                 // the user was needed.
                 tokio::select! {
                     biased;
-                    () = step::detached(&mut shell) => break Reply::Detached,
-                    () = self.cancel().cancelled() => break Reply::No,
+                    () = step::detached(&mut shell) => break Lending::Nobody,
+                    () = self.cancel().cancelled() => break Lending::No,
                     input = inbox.recv() => match input {
-                        Some(AgentInput::AllowForeground(id)) if id == borrow_id => break Reply::Yes,
-                        Some(AgentInput::Skip) | None => break Reply::No,
+                        Some(AgentInput::AllowForeground(id)) if id == borrow_id => break Lending::Yes,
+                        Some(AgentInput::Skip) | None => break Lending::No,
                         Some(_) => {}
                     },
                 }
@@ -5714,12 +5736,22 @@ impl Turn {
             reply
         };
         match reply {
-            Reply::Yes if !self.cancel().is_cancelled() => {}
-            Reply::Detached => return Some(self.nobody_to_lend(&win.app_name)),
-            _ => return None,
+            Lending::Yes if self.cancel().is_cancelled() => Lending::No,
+            reply => reply,
         }
-        // One lend at a time: another agent's foreground step ends first. Its line says whom
-        // it waits for meanwhile.
+    }
+
+    /// Runs `work` with the screen lent to this agent's session alone, and gives it back
+    /// whatever happens, a Stop or a panic included. One lend at a time: another agent's
+    /// foreground step ends first, and the agent's line says whom it waits for meanwhile
+    /// (`doing` again after). `None` when stopped while waiting; `Err` when the screen could not
+    /// be lent.
+    async fn in_front<T>(
+        &self,
+        doing: &str,
+        work: impl std::future::Future<Output = T>,
+    ) -> Option<Result<T, String>> {
+        let name = self.name().to_string();
         let line = lock(&self.ui.line).clone();
         let mut waited = false;
         let turn = self
@@ -5736,28 +5768,22 @@ impl Turn {
             .await;
         if waited && let Some(line) = &line {
             self.shared
-                .set_line(line, StepStatus::Active, Some(intent.text.clone()), None);
+                .set_line(line, StepStatus::Active, Some(doing.to_string()), None);
         }
         let _turn = turn?;
         let driver = self.shared.driver.clone();
         let session = self.ctx.session.clone();
         if let Err(e) = driver.set_foreground_allowed(&session, true).await {
-            return Some(Stepped::from(StepOutcome::Failed(e.to_string())));
+            return Some(Err(e.to_string()));
         }
         let lent = Lent {
             driver,
             session,
             armed: true,
         };
-        let mut stepped = run_step_detailed(&self.ctx, win, intent).await;
+        let done = work.await;
         lent.give_back().await;
-        // Refused in front too: said plainly, and never asked again unasked.
-        if matches!(stepped.out, StepOutcome::NeedsForeground(_)) {
-            let text = copy::still_refused(&win.app_name);
-            self.ui.send(CoreMsg::Bar(bar_problem(&name, &text)));
-            stepped.out = StepOutcome::Failed(text);
-        }
-        Some(stepped)
+        Some(Ok(done))
     }
 
     /// A borrow nobody can say yes to: the bar says what the user would have to do, and the
@@ -6683,6 +6709,31 @@ impl drive::DriveHost for PanelHost<'_> {
             .ok_or_else(|| StepOutcome::Failed(copy::web_failed(page.browser)))
     }
 
+    async fn ask_pointer(&self, win: &WindowInfo) -> bool {
+        matches!(
+            self.turn
+                .ask_to_lend(&copy::borrow_pointer(&win.app_name))
+                .await,
+            Lending::Yes
+        )
+    }
+
+    async fn click_in_front(
+        &self,
+        session: &str,
+        win: wingsuit_proto::screen::WindowRef,
+        x: f64,
+        y: f64,
+    ) -> Option<Result<wingsuit_hands::driver::ActionOutcome, String>> {
+        let driver = self.turn.shared.driver.clone();
+        let click = driver.click_point(session, win, x, y);
+        match self.turn.in_front(copy::DRIVE_POINTER, click).await? {
+            Ok(Ok(done)) => Some(Ok(done)),
+            Ok(Err(e)) => Some(Err(e.to_string())),
+            Err(why) => Some(Err(why)),
+        }
+    }
+
     fn line(&self, text: &str) -> usize {
         let line = self
             .turn
@@ -6958,6 +7009,14 @@ impl AgentEnd {
                 _ => 2,
             })
     }
+}
+
+/// The user's answer to an ask to borrow the screen.
+enum Lending {
+    Yes,
+    No,
+    /// Nobody can answer: headless, or the shell is gone.
+    Nobody,
 }
 
 /// The screen lent to an agent's session. Given back with `give_back`; dropped without it (a

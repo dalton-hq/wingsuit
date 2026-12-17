@@ -5337,6 +5337,9 @@ async fn planner_speed_a_site_never_offers_app_switches_or_browser_menus() {
         picker(&[]),
     );
     p.fake.add_window(browser_page("https://example.com/"));
+    // Reply opens a reply: a press that changed nothing would ask for the mouse.
+    p.fake
+        .on_click("m:2", |s| s.elements[2].label = "Replying".into());
     type_in(&p, "open example.com in Safari and click Reply").await;
     idle(&p).await;
     let seen = llm.seen(0);

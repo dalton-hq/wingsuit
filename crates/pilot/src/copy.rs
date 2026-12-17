@@ -308,6 +308,15 @@ pub fn borrow(app: &str) -> String {
     format!("{app}{BORROW_TAIL}")
 }
 
+/// The page answers only the real mouse: "Safari only answers your real mouse here. May I use
+/// it? Say yes or tap Allow."
+pub fn borrow_pointer(app: &str) -> String {
+    format!("{app} only answers your real mouse here. May I use it? Say yes or tap Allow.")
+}
+
+/// The task loop's line while it waits for its turn with the user's mouse.
+pub const DRIVE_POINTER: &str = "Clicking with your mouse";
+
 /// A borrow with nobody to say yes (headless, or the shell left): "Open Wingsuit to let Mail use
 /// the screen."
 pub fn borrow_headless(app: &str) -> String {

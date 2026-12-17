@@ -47,6 +47,9 @@ pub const TASK_DONE: &str = "task.done";
 /// One turn of the task loop: observe, one model call, its actions. Attrs: `model`, `ms` (the
 /// model call), `actions`, `done`, `turn`.
 pub const DRIVE_TURN: &str = "drive.turn";
+/// A page press that changed nothing, tried again at the element's centre. Attrs: `front` (the
+/// user's own mouse, lent on their yes), `changed`.
+pub const DRIVE_POINTER: &str = "drive.pointer";
 /// The second look at a loop's "done".
 pub const DRIVE_VERIFY: &str = "drive.verify";
 /// One action of the task loop. Attrs: `do`, `outcome`.

@@ -724,3 +724,32 @@ async fn finder_documents_bind_to_a_single_on_screen_identity_and_no_other_eleme
     assert_eq!(fake.finder_document(&snap.info).await, Ok(None));
     assert!(fake.calls().is_empty());
 }
+
+/// A page that answers only the real mouse (LinkedIn Tango): an accessibility press and a
+/// background point click are delivered and change nothing. A point click in a session allowed
+/// the foreground lands on the element under the pointer and runs its effect.
+#[tokio::test]
+async fn a_pointer_only_window_answers_only_a_foreground_point_click() {
+    let (fake, snap) = fake_with_notes();
+    fake.pointer_only(WIN);
+    fake.on_click("s1:1", |s: &mut WindowSnapshot| {
+        s.info.title = "Groceries (done)".into();
+    });
+    let out = fake.click("A", &eref(&snap, 1)).await.unwrap();
+    assert!(out.ok);
+    assert_eq!(out.effect, Effect::Unverifiable);
+    let f = snap.elements[1].frame;
+    let (x, y) = (f.x + f.w / 2.0, f.y + f.h / 2.0);
+    fake.click_point("A", WIN, x, y).await.unwrap();
+    assert_eq!(fake.snapshot_of(WIN).unwrap(), snap);
+
+    fake.set_foreground_allowed("A", true).await.unwrap();
+    // Nothing under the point: nothing changes.
+    fake.click_point("A", WIN, 9_000.0, 9_000.0).await.unwrap();
+    assert_eq!(fake.snapshot_of(WIN).unwrap(), snap);
+    fake.click_point("A", WIN, x, y).await.unwrap();
+    assert_eq!(
+        fake.snapshot_of(WIN).unwrap().info.title,
+        "Groceries (done)"
+    );
+}
