@@ -3,7 +3,7 @@ SHELL := /bin/bash
 CARGO ?= $(HOME)/.cargo/bin/cargo
 export ORT_DYLIB_PATH ?= /opt/homebrew/opt/onnxruntime/lib/libonnxruntime.dylib
 
-.PHONY: all build test lint fmt deny setup setup-check setup-evals setup-evals-check evals-ready test-scripts test-signing test-launch launch-music launch-montage shell shell-test app run-app snapshots
+.PHONY: all build test lint fmt deny prune setup setup-check setup-evals setup-evals-check evals-ready test-scripts test-signing test-launch launch-music launch-montage shell shell-test app run-app snapshots
 
 # Release core first, then the app, which bundles target/release/wingsuit.
 all: build
@@ -77,6 +77,11 @@ fmt:
 
 deny:
 	$(CARGO) deny check licenses
+
+# Delete the build folders (target/) of worktrees that are done with them: merged,
+# clean, idle for an hour and not in use. `scripts/prune-builds.sh --dry-run` lists them.
+prune:
+	scripts/prune-builds.sh
 
 # Swift shell. All Swift builds go through shell/Makefile (CLT-only toolchain quirks live there).
 shell:

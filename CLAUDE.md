@@ -17,6 +17,7 @@ Before changing anything, read:
 - **One clock.** Timestamps are `CLOCK_UPTIME_RAW` nanoseconds (`wingsuit_proto::clock::now_ns()` in Rust, `clock_gettime_nsec_np(CLOCK_UPTIME_RAW)` in Swift).
 - **Zero stolen focus.** Never activate or raise an app, move the user's cursor, or retry in the foreground automatically.
 - **Privacy.** Apps on the blackout list are never captured or sent anywhere. In local-only mode, nothing may leave loopback.
+- **Disk.** A Rust build folder is 6–19 GB. Delete any build folder you made yourself (a `CARGO_TARGET_DIR` in a scratchpad, a verify worktree) as soon as you have your result. `make prune` deletes the build folders of worktrees that are merged, clean, idle and not in use.
 
 ## Toolchain quirks on this Mac
 - Rust: `~/.cargo/bin/cargo` (1.100.1, pinned in `rust-toolchain.toml`). Run `source ~/.cargo/env` if `cargo` is not on PATH.
@@ -27,6 +28,7 @@ Before changing anything, read:
 - `make test`: all hermetic tests.
 - `make lint`: rustfmt and clippy with `-D warnings`.
 - `make deny`: the license gate.
+- `make prune`: delete the build folders (`target/`) of worktrees that are done. `scripts/prune-builds.sh --dry-run` lists them first.
 - `cargo test -p wingsuit-<crate>`: one crate.
 
 ## Commits
