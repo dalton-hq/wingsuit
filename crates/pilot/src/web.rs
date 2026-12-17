@@ -649,6 +649,21 @@ pub(crate) fn added_fragment(expected: &str, loaded: &str) -> bool {
             .is_some_and(|(base, fragment)| !fragment.is_empty() && same_address(expected, base))
 }
 
+/// Whether `loaded` is on the site `expected` names: both https, the same host (case aside,
+/// with or without a leading `www.`) and the same port. The path, query and fragment may
+/// differ. This is evidence only for a page Wingsuit itself just opened, never for a page the
+/// person already had.
+pub(crate) fn same_site(expected: &str, loaded: &str) -> bool {
+    let (Some((host, _)), Some((actual, _))) = (https_parts(expected), https_parts(loaded)) else {
+        return false;
+    };
+    let bare = |h: &str| {
+        let h = h.to_ascii_lowercase();
+        h.strip_prefix("www.").map(str::to_owned).unwrap_or(h)
+    };
+    !host.contains('@') && !actual.contains('@') && !host.is_empty() && bare(host) == bare(actual)
+}
+
 /// A redirect is not blanket permission to act on another origin or path.
 /// Allow only known home-page redirects and a direct match for the exact
 /// Wikipedia article the user requested. An unknown alias or disambiguation
@@ -1438,6 +1453,26 @@ mod tests {
     use super::*;
 
     const WIKI: &str = "https://en.wikipedia.org/wiki/Special:Search?search=";
+
+    #[test]
+    fn the_same_site_is_its_host_with_or_without_www() {
+        let asked = "https://www.puzzle-binairo.com/";
+        for (landed, same) in [
+            ("https://www.puzzle-binairo.com/binairo-6x6-easy/", true),
+            ("https://puzzle-binairo.com/", true),
+            ("https://WWW.Puzzle-Binairo.com/en/", true),
+            ("https://www.puzzle-binairo.com", true),
+            ("http://www.puzzle-binairo.com/", false),
+            ("https://www.puzzle-binairo.com.evil.org/", false),
+            ("https://evil.org/www.puzzle-binairo.com/", false),
+            ("https://www.puzzle-binairo.com@evil.org/", false),
+            ("https://www.puzzle-binairo.com:8443/", false),
+            ("https://games.puzzle-binairo.com/", false),
+        ] {
+            assert_eq!(same_site(asked, landed), same, "{landed}");
+        }
+        assert!(!same_site("http://example.com/", "https://example.com/"));
+    }
 
     fn rect(x: f64, y: f64, w: f64, h: f64) -> Rect {
         Rect { x, y, w, h }

@@ -408,6 +408,48 @@ async fn a_page_wingsuit_opens_is_worked_by_the_task_loop() {
     assert_eq!(snapshots_of(&p.fake, MAIL), 0);
 }
 
+/// Sites send `/` on to a page of their own (`/binairo-6x6-easy/`, `/en/`, a trailing slash).
+/// A page Wingsuit just opened that lands elsewhere on the same site is still the page asked
+/// for, and the task loop works it there. Another host is never taken for it.
+#[tokio::test(start_paused = true)]
+async fn a_page_wingsuit_opens_may_land_elsewhere_on_the_same_site() {
+    for (landed, worked) in [
+        ("https://www.nytimes.com/games/wordle/today/", true),
+        ("https://nytimes.com/games/wordle/index.html", true),
+        (
+            "https://www.nytimes.com.evil.org/games/wordle/index.html",
+            false,
+        ),
+        (
+            "https://www.nytimes.com:8443/games/wordle/index.html",
+            false,
+        ),
+    ] {
+        let (p, opener, llm) = found_pilot(&[SOLVED]);
+        type_in(&p, PLAY).await;
+        until(|| !opener.opened().is_empty() || !outcomes(&p).is_empty()).await;
+        let mut page = game();
+        page.info.focused = false;
+        page.elements[0].value = Some(landed.into());
+        page.elements[1].value = Some(landed.into());
+        p.fake.add_window(page);
+        wire(&p);
+        idle(&p).await;
+        let handed = llm.requests().len() > 1
+            && llm.requests()[1]
+                .1
+                .system
+                .starts_with("You are the hands of Wingsuit");
+        assert_eq!(handed, worked, "{landed} {:?}", outcomes(&p));
+        assert_eq!(
+            matches!(outcomes(&p).as_slice(), [StepOutcome::Answered { .. }]),
+            worked,
+            "{landed} {:?}",
+            outcomes(&p)
+        );
+    }
+}
+
 /// A look at a page also reads the page's own rows: each cell where it is, with the color
 /// behind it, measured on this Mac. A game's key colors reach even a planner that cannot see
 /// the pixels.

@@ -2048,8 +2048,10 @@ async fn a_fresh_public_launch_cannot_fall_back_to_a_stale_or_unverified_copy() 
         assert_eq!(opener.opened().len(), 1, "{change}");
         let mut new = practice_window(98, true);
         match change {
+            // Another site. A page elsewhere on the same site is where the open landed
+            // (`a_page_wingsuit_opens_may_land_elsewhere_on_the_same_site`).
             "wrong url" => {
-                new.elements[0].value = Some("https://example.com/other".into());
+                new.elements[0].value = Some("https://example.org/".into());
                 new.elements[1].value = new.elements[0].value.clone();
             }
             "private" => new.info.title.push_str(" — Private Browsing"),

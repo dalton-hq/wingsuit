@@ -4928,17 +4928,34 @@ impl Turn {
                 if let Ok(snap) = snap
                     && let Some(address) = match lookup {
                         Some(q) => q.address(&snap, win),
-                        None => page.loaded_address(&snap, win).or_else(|| {
-                            // Some covers add a fragment before the browser
-                            // reports a loaded page. Inspect the same exact
-                            // document only when its controls are obstructed.
-                            // The interaction loop must re-prove the cover.
-                            if !inspect_cover || !fresh || !drive::dismiss::has_layer(&snap) {
-                                return None;
-                            }
-                            web::https_address(&snap, win)
-                                .filter(|address| web::added_fragment(&page.url, address))
-                        }),
+                        None => page
+                            .loaded_address(&snap, win)
+                            .or_else(|| {
+                                // A page Wingsuit just opened can land elsewhere on its
+                                // own site (`/` → `/binairo-6x6-easy/`, `/en/`). Only a
+                                // window that appeared or changed since the open may
+                                // show it; a page the person already had keeps the
+                                // exact rule.
+                                let changed = !before
+                                    .iter()
+                                    .any(|w| w.win == win.win && w.title == win.title);
+                                if !opened || !changed {
+                                    return None;
+                                }
+                                web::https_address(&snap, win)
+                                    .filter(|address| web::same_site(&page.url, address))
+                            })
+                            .or_else(|| {
+                                // Some covers add a fragment before the browser
+                                // reports a loaded page. Inspect the same exact
+                                // document only when its controls are obstructed.
+                                // The interaction loop must re-prove the cover.
+                                if !inspect_cover || !fresh || !drive::dismiss::has_layer(&snap) {
+                                    return None;
+                                }
+                                web::https_address(&snap, win)
+                                    .filter(|address| web::added_fragment(&page.url, address))
+                            }),
                     }
                 {
                     let pending = match &link {
