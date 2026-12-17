@@ -1061,9 +1061,8 @@ async fn invalid_json_twice_stops_with_a_clear_message() {
 #[tokio::test(start_paused = true)]
 async fn ask_shows_the_question_and_ends_the_loop() {
     let q = "Which Dana, Lee or Ortiz?";
-    let llm = ScriptLlm::new(vec![says(
-        json!({"note": "Checking", "actions": [], "done": false, "answer": null, "ask": q}),
-    )]);
+    // The first question is held once; asked again, it goes out.
+    let llm = ScriptLlm::new(vec![asks(q), asks(q)]);
     let h = harness(PilotConfig::default(), llm, vec![]);
     let out = drive(
         &h.s.ctx,
@@ -1934,6 +1933,98 @@ async fn a_thin_page_with_no_clear_area_is_never_captured() {
     assert!(ocr.seen.lock().unwrap().is_empty());
 }
 
+fn asks(question: &str) -> Turn {
+    says(
+        json!({"note": "Checking", "actions": [], "done": false, "answer": null,
+                "ask": question}),
+    )
+}
+
+/// The agent's first question is held once, so it works out what it can
+/// before it hands the person the problem: here the board was on screen all
+/// along, and nobody is asked anything.
+#[tokio::test(start_paused = true)]
+async fn the_agents_first_question_is_held_so_it_works_it_out_first() {
+    let llm = ScriptLlm::new(vec![
+        asks("Which row do you mean?"),
+        Box::new(|seen: &str| {
+            assert!(seen.contains("Which row do you mean?"), "{seen}");
+            assert!(seen.contains("It was not sent"), "{seen}");
+            answer_turn("The first row reads CAT.").to_string()
+        }),
+    ]);
+    let (h, _, page) = thin_page(llm.clone(), DOCUMENT);
+    let out = drive(
+        &h.s.ctx,
+        &page.info,
+        &goal("what does the first row of this word game say"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(
+        out.end,
+        DriveEnd::Done {
+            answer: Some("The first row reads CAT.".into())
+        },
+        "{out:?}"
+    );
+    assert!(
+        bars(&h.s.ui).iter().all(|b| !b.text.contains("Which row")),
+        "{:?}",
+        bars(&h.s.ui)
+    );
+}
+
+/// Asked again after the hold, the question goes to the person as asked.
+#[tokio::test(start_paused = true)]
+async fn a_question_asked_again_goes_to_the_person() {
+    let llm = ScriptLlm::new(vec![
+        asks("Which Dana, Dana Lee or Dana Ruiz?"),
+        Box::new(|seen: &str| {
+            assert!(seen.contains("It was not sent"), "{seen}");
+            json!({"note": "Checking", "actions": [], "done": false, "answer": null,
+                   "ask": "Which Dana, Dana Lee or Dana Ruiz?"})
+            .to_string()
+        }),
+    ]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    let out = drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("message Dana that I'm running late"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(
+        out.end,
+        DriveEnd::Asked("Which Dana, Dana Lee or Dana Ruiz?".into()),
+        "{out:?}"
+    );
+    assert_eq!(llm.requests().len(), 2);
+}
+
+/// With no turn left to try, the question goes out at once.
+#[tokio::test(start_paused = true)]
+async fn with_no_turn_left_a_question_goes_out_at_once() {
+    let llm = ScriptLlm::new(vec![asks("Which Dana, Dana Lee or Dana Ruiz?")]);
+    let mut cfg = PilotConfig::default();
+    cfg.drive.max_turns = 1;
+    let h = harness(cfg, llm.clone(), vec![]);
+    let out = drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("message Dana that I'm running late"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(
+        out.end,
+        DriveEnd::Asked("Which Dana, Dana Lee or Dana Ruiz?".into()),
+        "{out:?}"
+    );
+    assert_eq!(llm.requests().len(), 1);
+}
+
 fn browser_with_tabs() -> WindowSnapshot {
     let mut page = browser_page("https://example.com/topic");
     let mut tab = el(3, "AXRadioButton", "Music practice", r(100., 20.));
@@ -2757,7 +2848,7 @@ async fn compound_goal_goes_whole_to_the_loop_even_with_a_tempting_picker_result
     let request = "open Mail and organize my inbox";
     let mut ask = turn("Checking your preference", vec![], false);
     ask["ask"] = json!("Which folder should I use?");
-    let llm = ScriptLlm::new(vec![says(ask)]);
+    let llm = ScriptLlm::new(vec![says(ask.clone()), says(ask)]);
     let (p, _) = pilot_with(
         llm.clone(),
         vec![],
@@ -2765,7 +2856,7 @@ async fn compound_goal_goes_whole_to_the_loop_even_with_a_tempting_picker_result
     );
     type_in(&p, request).await;
     idle(&p).await;
-    assert_eq!(llm.requests().len(), 1);
+    assert_eq!(llm.requests().len(), 2);
     let seen = llm.seen(0);
     assert!(seen.contains(&format!("<goal>{request}</goal>")), "{seen}");
     assert!(seen.contains("App: Mail"), "{seen}");
@@ -2886,7 +2977,7 @@ async fn a_step_that_would_ask_hands_its_words_to_the_loop() {
     );
 }
 
-async fn grouped_requests(llm: &Arc<ScriptLlm>) -> P {
+async fn grouped_requests(llm: &Arc<ScriptLlm>, calls: usize) -> P {
     let (p, _) = pilot_with(
         llm.clone(),
         vec![],
@@ -2906,7 +2997,7 @@ async fn grouped_requests(llm: &Arc<ScriptLlm>) -> P {
     idle(&p).await;
     let st = status(&p);
     assert_eq!(st.agents.len(), 2, "{:?}", st.outcomes);
-    assert_eq!(llm.requests().len(), 2, "{:?}", st.outcomes);
+    assert_eq!(llm.requests().len(), calls, "{:?}", st.outcomes);
     p
 }
 
@@ -2918,8 +3009,9 @@ async fn grouped_handoff_answers_only_the_shown_question_in_its_original_window(
             "ask": "Please name a color."
         }))
     };
-    let llm = ScriptLlm::new(vec![ask(), ask(), says(answer_turn("Blue."))]);
-    let p = grouped_requests(&llm).await;
+    // Each agent's first question is held once; asked again, it goes out.
+    let llm = ScriptLlm::new(vec![ask(), ask(), ask(), ask(), says(answer_turn("Blue."))]);
+    let p = grouped_requests(&llm, 4).await;
     let bar = p.ui.rec.bars().pop().unwrap();
     assert_eq!(bar.feedback, Some(BarFeedback::Question), "{bar:?}");
     assert_eq!(bar.text, "Please name a color.");
@@ -2927,8 +3019,8 @@ async fn grouped_handoff_answers_only_the_shown_question_in_its_original_window(
     assert_eq!(status(&p).agents[0].win, Some(NOTES));
     type_in(&p, "blue").await;
     idle(&p).await;
-    assert_eq!(llm.requests().len(), 3);
-    let seen = llm.seen(2);
+    assert_eq!(llm.requests().len(), 5);
+    let seen = llm.seen(4);
     assert!(
         seen.contains("App: Notes") && seen.contains("thingy"),
         "{seen}"
@@ -2956,8 +3048,12 @@ async fn grouped_handoff_dismisses_only_the_question_and_preserves_a_failed_peer
             .to_string()
         }
     }
-    let llm = ScriptLlm::new(vec![Box::new(resolve), Box::new(resolve)]);
-    let p = grouped_requests(&llm).await;
+    let llm = ScriptLlm::new(vec![
+        Box::new(resolve),
+        Box::new(resolve),
+        Box::new(resolve),
+    ]);
+    let p = grouped_requests(&llm, 3).await;
     let bars = p.ui.rec.bars();
     let bar = bars.last().unwrap();
     assert_eq!(bar.feedback, Some(BarFeedback::Question), "{bar:?}");
@@ -2975,17 +3071,15 @@ async fn grouped_handoff_dismisses_only_the_question_and_preserves_a_failed_peer
     assert_eq!(remaining[0].agent, st.agents[0].name);
     type_in(&p, "calculate 12 squared").await;
     idle(&p).await;
-    assert_eq!(llm.requests().len(), 2);
+    assert_eq!(llm.requests().len(), 3);
     assert_eq!(p.ui.rec.bars().last().unwrap().text, "12² is 144");
 }
 
 #[tokio::test(start_paused = true)]
 async fn the_users_reply_to_a_loop_question_goes_on_with_the_same_goal() {
     let llm = ScriptLlm::new(vec![
-        says(
-            json!({"note": "Checking", "actions": [], "done": false, "answer": null,
-                    "ask": "Which list, groceries or chores?"}),
-        ),
+        asks_which_list(),
+        asks_which_list(),
         Box::new(|seen: &str| {
             assert!(seen.contains("add eggs to my list"), "{seen}");
             assert!(seen.contains("Which list, groceries or chores?"), "{seen}");
@@ -3000,9 +3094,9 @@ async fn the_users_reply_to_a_loop_question_goes_on_with_the_same_goal() {
     assert_eq!(bar.text, "Which list, groceries or chores?");
     type_in(&p, "groceries").await;
     idle(&p).await;
-    assert_eq!(llm.requests().len(), 2);
+    assert_eq!(llm.requests().len(), 3);
     // The closure's asserts run in the pilot's task: checked here too, where they fail the test.
-    let seen = llm.seen(1);
+    let seen = llm.seen(2);
     assert!(seen.contains("add eggs to my list"), "{seen}");
     assert!(
         seen.contains("You asked: Which list, groceries or chores?"),
@@ -3283,10 +3377,7 @@ async fn undo_needs_the_users_words() {
 
 #[tokio::test(start_paused = true)]
 async fn stop_drops_a_loop_question() {
-    let llm = ScriptLlm::new(vec![says(
-        json!({"note": "Checking", "actions": [], "done": false, "answer": null,
-               "ask": "Which list, groceries or chores?"}),
-    )]);
+    let llm = ScriptLlm::new(vec![asks_which_list(), asks_which_list()]);
     let (p, _) = pilot_with(llm.clone(), vec![], picker(&[rule("see", "Note", "type")]));
     type_in(&p, "yo add eggs to my list").await;
     idle(&p).await;
@@ -3295,7 +3386,7 @@ async fn stop_drops_a_loop_question() {
     // Plain dictation again, not an answer to the old question.
     type_in(&p, "see you at five").await;
     idle(&p).await;
-    assert_eq!(llm.requests().len(), 1);
+    assert_eq!(llm.requests().len(), 2);
     assert_eq!(typed(&p.fake).len(), 1);
 }
 
@@ -3388,10 +3479,8 @@ async fn a_reply_that_reads_as_an_answer_goes_to_the_loop_question() {
         ("what time is it", "It's 4:52 AM IST."),
     ] {
         let llm = ScriptLlm::new(vec![
-            says(
-                json!({"note": "Checking", "actions": [], "done": false, "answer": null,
-                       "ask": "What tip should I add?"}),
-            ),
+            asks("What tip should I add?"),
+            asks("What tip should I add?"),
             says(turn("Done", vec![], true)),
         ]);
         let (p, _) = pilot_with_facts(llm.clone(), vec![], picker(&[]), Some(test_mac()));
@@ -3399,8 +3488,8 @@ async fn a_reply_that_reads_as_an_answer_goes_to_the_loop_question() {
         idle(&p).await;
         type_in(&p, reply).await;
         idle(&p).await;
-        assert_eq!(llm.requests().len(), 2, "{reply}");
-        let seen = llm.seen(1);
+        assert_eq!(llm.requests().len(), 3, "{reply}");
+        let seen = llm.seen(2);
         assert!(seen.contains(&format!("They answered: {reply}")), "{seen}");
         let st = status(&p);
         assert!(
@@ -3417,14 +3506,14 @@ async fn a_reply_that_reads_as_an_answer_goes_to_the_loop_question() {
 /// Once the loop's question is stale, a calculation is answered at once again.
 #[tokio::test(start_paused = true)]
 async fn a_calculation_after_a_stale_loop_question_is_answered_at_once() {
-    let llm = ScriptLlm::new(vec![asks_which_list()]);
+    let llm = ScriptLlm::new(vec![asks_which_list(), asks_which_list()]);
     let (p, _) = pilot_with_facts(llm.clone(), vec![], picker(&[]), Some(test_mac()));
     type_in(&p, "yo add eggs to my list").await;
     idle(&p).await;
     tokio::time::advance(Duration::from_secs(60)).await;
     type_in(&p, "what's 15% of 80").await;
     idle(&p).await;
-    assert_eq!(llm.requests().len(), 1);
+    assert_eq!(llm.requests().len(), 2);
     assert_eq!(
         status(&p).outcomes.last().map(|(_, o)| o.clone()),
         Some(StepOutcome::Answered {
@@ -4284,7 +4373,7 @@ fn opened(d: &FakeDriver) -> Vec<String> {
 
 #[tokio::test(start_paused = true)]
 async fn a_command_after_a_loop_question_runs_as_its_own_request() {
-    let llm = ScriptLlm::new(vec![asks_which_list()]);
+    let llm = ScriptLlm::new(vec![asks_which_list(), asks_which_list()]);
     let (p, _) = pilot_with(llm.clone(), vec![], picker(&[]));
     p.fake
         .set_apps(vec!["Safari".into(), "Notes".into(), "Mail".into()]);
@@ -4293,24 +4382,24 @@ async fn a_command_after_a_loop_question_runs_as_its_own_request() {
     type_in(&p, "open Safari").await;
     idle(&p).await;
     // Safari opened on the fast path; the loop was never asked again.
-    assert_eq!(llm.requests().len(), 1);
+    assert_eq!(llm.requests().len(), 2);
     assert_eq!(opened(&p.fake), vec!["Safari".to_string()]);
     // The question is over: plain words later are a new request too.
     type_in(&p, "groceries").await;
     idle(&p).await;
-    assert_eq!(llm.requests().len(), 1);
+    assert_eq!(llm.requests().len(), 2);
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_reply_after_a_minute_is_a_new_request() {
-    let llm = ScriptLlm::new(vec![asks_which_list()]);
+    let llm = ScriptLlm::new(vec![asks_which_list(), asks_which_list()]);
     let (p, _) = pilot_with(llm.clone(), vec![], picker(&[rule("see", "Note", "type")]));
     type_in(&p, "yo add eggs to my list").await;
     idle(&p).await;
     tokio::time::advance(Duration::from_secs(60)).await;
     type_in(&p, "see you at five").await;
     idle(&p).await;
-    assert_eq!(llm.requests().len(), 1);
+    assert_eq!(llm.requests().len(), 2);
     assert_eq!(typed(&p.fake).len(), 1);
 }
 
@@ -4347,16 +4436,19 @@ async fn a_goal_with_a_blackout_app_focused_is_blocked_not_run_elsewhere() {
 
 #[tokio::test(start_paused = true)]
 async fn a_goal_that_names_an_app_runs_there_with_a_blackout_app_focused() {
-    let llm = ScriptLlm::new(vec![Box::new(|seen: &str| {
-        assert!(seen.contains("App: Notes"), "{seen}");
-        let mut ask = turn("Checking the selection", vec![], false);
-        ask["ask"] = json!("Which three notes should I rename?");
-        ask.to_string()
-    })]);
+    let ask = || -> Turn {
+        Box::new(|seen: &str| {
+            assert!(seen.contains("App: Notes"), "{seen}");
+            let mut ask = turn("Checking the selection", vec![], false);
+            ask["ask"] = json!("Which three notes should I rename?");
+            ask.to_string()
+        })
+    };
+    let llm = ScriptLlm::new(vec![ask(), ask()]);
     let p = vault_in_front(llm.clone(), vec![]);
     type_in(&p, "open Notes and rename the three notes by date").await;
     idle(&p).await;
-    assert_eq!(llm.requests().len(), 1);
+    assert_eq!(llm.requests().len(), 2);
     assert_eq!(snapshots_of(&p.fake, VAULT), 0);
 }
 
@@ -4535,9 +4627,25 @@ async fn the_prompt_describes_windows_the_way_the_observation_sends_them() {
     );
 }
 
+/// Both prompts put working out the app on the agent, and keep questions for
+/// what only the person has.
+#[test]
+fn the_prompts_keep_questions_for_what_only_the_person_has() {
+    use wingsuit_pilot::drive::{DRIVE_PROMPT, LOCAL_DRIVE_PROMPT};
+    for prompt in [DRIVE_PROMPT, LOCAL_DRIVE_PROMPT] {
+        assert!(prompt.contains("yours to find out"), "{prompt}");
+        assert!(prompt.contains("only the person"), "{prompt}");
+        assert!(prompt.contains("never how the app works"), "{prompt}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn words_not_for_the_pilot_leave_a_loop_question_waiting() {
-    let llm = ScriptLlm::new(vec![asks_which_list(), says(turn("Done", vec![], true))]);
+    let llm = ScriptLlm::new(vec![
+        asks_which_list(),
+        asks_which_list(),
+        says(turn("Done", vec![], true)),
+    ]);
     // Always mode: only the overheard line is not for the pilot.
     let decider = wingsuit_decide::FakeDecider::new(|req| {
         let for_me = if req.state.contains("overheard") {
@@ -4561,7 +4669,7 @@ async fn words_not_for_the_pilot_leave_a_loop_question_waiting() {
     let (p, _) = pilot_cfg(llm.clone(), vec![], decider, cfg);
     say(&p, 1, "yo add eggs to my list").await;
     idle(&p).await;
-    assert_eq!(llm.requests().len(), 1);
+    assert_eq!(llm.requests().len(), 2);
     say(&p, 2, "overheard some chatter nearby").await;
     idle(&p).await;
     // The question is still up, and the next words answer it.
@@ -4571,11 +4679,11 @@ async fn words_not_for_the_pilot_leave_a_loop_question_waiting() {
     );
     say(&p, 3, "groceries").await;
     idle(&p).await;
-    assert_eq!(llm.requests().len(), 2);
+    assert_eq!(llm.requests().len(), 3);
     assert!(
-        llm.seen(1).contains("They answered: groceries"),
+        llm.seen(2).contains("They answered: groceries"),
         "{}",
-        llm.seen(1)
+        llm.seen(2)
     );
     assert!(typed(&p.fake).is_empty());
 }
@@ -4987,11 +5095,15 @@ async fn a_missing_explicit_document_never_sends_the_front_window_to_the_model()
 #[tokio::test(start_paused = true)]
 async fn an_answer_never_continues_in_a_replaced_or_closed_window() {
     for closed in [false, true] {
-        let llm = ScriptLlm::new(vec![asks_which_list(), says(turn("Done", vec![], true))]);
+        let llm = ScriptLlm::new(vec![
+            asks_which_list(),
+            asks_which_list(),
+            says(turn("Done", vec![], true)),
+        ]);
         let (p, _) = pilot_with(llm.clone(), vec![], picker(&[]));
         type_in(&p, "yo add eggs to my list").await;
         idle(&p).await;
-        assert_eq!(llm.requests().len(), 1);
+        assert_eq!(llm.requests().len(), 2);
         let mut replacement = notes();
         replacement.info.title = "Unrelated meeting".into();
         replacement.info.on_screen = !closed;
@@ -5001,7 +5113,7 @@ async fn an_answer_never_continues_in_a_replaced_or_closed_window() {
         let previous = snapshots_of(&p.fake, NOTES);
         type_in(&p, "groceries").await;
         idle(&p).await;
-        assert_eq!(llm.requests().len(), 1, "closed {closed}");
+        assert_eq!(llm.requests().len(), 2, "closed {closed}");
         assert_eq!(snapshots_of(&p.fake, NOTES), previous);
         assert_eq!(snapshots_of(&p.fake, MAIL), 0);
         assert!(matches!(
@@ -6193,12 +6305,14 @@ async fn a_rejected_done_draws_nothing_and_an_accepted_one_draws_once() {
 #[tokio::test(start_paused = true)]
 async fn an_ask_turn_draws_nothing() {
     let q = "Which Dana, Lee or Ortiz?";
-    let llm = ScriptLlm::new(vec![Box::new(move |seen: &str| {
+    let asks = move |seen: &str| {
         let mut t =
             json!({"note": "Checking", "actions": [], "done": false, "answer": null, "ask": q});
         t["show"] = json!({"n": [n_of(seen, "Send")], "text": "Send"});
         t.to_string()
-    })]);
+    };
+    // The loop holds its first question once: the model asks it twice.
+    let llm = ScriptLlm::new(vec![Box::new(asks), Box::new(asks)]);
     let h = harness(PilotConfig::default(), llm, vec![]);
     let out = drive(
         &h.s.ctx,

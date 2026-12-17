@@ -57,9 +57,10 @@ fn harness(cfg: PilotConfig, windows: Vec<WindowSnapshot>) -> (P, Arc<Shows>, Ar
         fake.add_window(w);
     }
     let opener = Arc::new(Shows::default());
-    let llm = Arc::new(FakeLlm::new(vec![end_turn(
-        r#"{"actions":[],"note":"Checking","done":false,"ask":"Which folder?","answer":null}"#,
-    )]));
+    // The agent's first question is held once; asked again, it goes out.
+    let ask =
+        r#"{"actions":[],"note":"Checking","done":false,"ask":"Which folder?","answer":null}"#;
+    let llm = Arc::new(FakeLlm::new(vec![end_turn(ask), end_turn(ask)]));
     let decider = Arc::new(picker(&[]));
     let sink = Arc::new(MemorySink::new());
     let tracer = Tracer::new("test", sink.clone());

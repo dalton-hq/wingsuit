@@ -286,11 +286,12 @@ async fn an_answer_the_planner_garbles_twice_goes_to_the_reasoning_model() {
 }
 
 /// Local-only mode never leaves this Mac: the reasoning role there is the local planner, the
-/// same model, so a failure or a drafted question does not cost a second local call.
+/// same model. A drafted question is still held once (the agent-default design, L2): the same
+/// local model hears what a question is for, and asked again, the question goes out.
 #[tokio::test(start_paused = true)]
-async fn local_only_mode_stays_on_this_mac_and_asks_without_a_second_call() {
+async fn local_only_mode_stays_on_this_mac_and_holds_a_question_once() {
     let brain = Arc::new(FakeLlm::new(
-        [ASK_CAPTION, TYPE_OCEAN, DONE]
+        [ASK_CAPTION, ASK_CAPTION, TYPE_OCEAN, DONE]
             .iter()
             .map(|s| end_turn(s))
             .collect(),
@@ -311,6 +312,7 @@ async fn local_only_mode_stays_on_this_mac_and_asks_without_a_second_call() {
         "{:?}",
         brain.requests().iter().map(|(m, _)| m).collect::<Vec<_>>()
     );
+    assert_eq!(brain.requests().len(), 2);
     assert!(
         matches!(status(&p).outcomes.as_slice(), [(_, StepOutcome::Question(q))] if q == "Which caption should I write?"),
         "{:?}",

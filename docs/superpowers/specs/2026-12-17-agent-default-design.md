@@ -67,7 +67,9 @@ correctly without human intervention.**
   loop did not.)
 - **L2. A question is held once.** The first question in a goal is not shown. The model hears
   that the question was not sent and that it may ask only for a fact, preference or permission
-  only the person has; anything findable on screen or by trying is its job. Asking again sends it.
+  only the person has; anything findable on screen or by trying is its job. Asking again sends it,
+  and so does a question on the goal's last turn. Both drive prompts say the same up front, so
+  the hold is a backstop rather than the usual path.
 - **L3. An unverified page click is a fact, not a stop.** The loop records that the press showed
   no verified change and continues; the loop detector and the unchanged-click guard stop blind
   repeats.

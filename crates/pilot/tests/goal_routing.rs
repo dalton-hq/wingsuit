@@ -140,9 +140,9 @@ async fn a_list_request_can_ask_which_one_before_any_picker_action() {
         "yo add eggs to my list",
         "append eggs to my list",
     ] {
-        let model = Arc::new(FakeLlm::new(vec![end_turn(
-            r#"{"note":"Checking","actions":[],"done":false,"answer":null,"ask":"Groceries or chores?"}"#,
-        )]));
+        // The agent's first question is held once; asked again, it goes out.
+        let ask = r#"{"note":"Checking","actions":[],"done":false,"answer":null,"ask":"Groceries or chores?"}"#;
+        let model = Arc::new(FakeLlm::new(vec![end_turn(ask), end_turn(ask)]));
         let (_tx, rx) = tokio::sync::watch::channel(llm_router(model.clone(), model.clone(), true));
         let p = llm_pilot_harness(mail_driver(), picker(&[]), PilotConfig::default(), rx);
         type_in(&p, said).await;

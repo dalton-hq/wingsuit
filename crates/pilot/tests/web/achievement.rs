@@ -182,7 +182,11 @@ async fn cloud_model_finishes_the_actual_exercise_and_verifies_it() {
 async fn direct_address_uses_no_model_and_a_short_followup_stays_in_the_right_document() {
     for (same, focus) in [(true, true), (true, false), (false, true)] {
         let opener = Arc::new(FakeOpener::default());
-        let llm = Arc::new(FakeLlm::new(vec![end_turn(&asks("Which subject?"))]));
+        // The loop holds its first question once: the model asks it twice.
+        let llm = Arc::new(FakeLlm::new(vec![
+            end_turn(&asks("Which subject?")),
+            end_turn(&asks("Which subject?")),
+        ]));
         let p = web_pilot_with(
             opener.clone(),
             picker(&[]),
@@ -210,7 +214,7 @@ async fn direct_address_uses_no_model_and_a_short_followup_stays_in_the_right_do
         assert_eq!(snapshots_of(&p.fake, MAIL), 0);
         assert_eq!(
             llm.requests().len(),
-            usize::from(same && focus),
+            2 * usize::from(same && focus),
             "{:?}",
             outcomes(&p)
         );

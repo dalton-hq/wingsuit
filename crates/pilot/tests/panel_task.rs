@@ -19,6 +19,8 @@ const BOARD: WindowRef = WindowRef {
 };
 const ASK: &str =
     r#"{"note":"Checking","actions":[],"answer":null,"ask":"Which chart?","done":false}"#;
+/// The agent's first question is held once; asked again, it goes out.
+const ASKS: [&str; 2] = [ASK, ASK];
 
 fn board() -> WindowSnapshot {
     WindowSnapshot {
@@ -104,7 +106,7 @@ async fn unknown_clauses_stay_together_even_when_a_neighbor_is_a_command() {
         "Click Glow then annotate these swatches",
         "Can you juxtapose this palette with the selected sample?",
     ] {
-        let (p, brain) = harness(mail_driver(), &[ASK]);
+        let (p, brain) = harness(mail_driver(), &ASKS);
         panel(&p, request).await;
         assert_eq!(models_of(&brain), ASKED, "{request}: {:?}", status(&p));
         assert!(input(&brain, 0).contains(request), "{request}");
@@ -226,7 +228,7 @@ async fn an_unclear_or_ambiguous_target_goes_to_the_agent_not_into_a_field() {
         ("Illuminate this chart", "no focus"),
         ("Illuminate this chart", "prompt"),
     ] {
-        let (p, brain) = harness(target_driver(change), &[ASK]);
+        let (p, brain) = harness(target_driver(change), &ASKS);
         panel(&p, request).await;
         assert_eq!(
             models_of(&brain),
@@ -466,7 +468,7 @@ async fn the_panel_forgets_old_questions_and_question_replies_cannot_be_commands
         "command",
     ] {
         let driver = studio();
-        let (p, brain) = harness(driver.clone(), &[ASK]);
+        let (p, brain) = harness(driver.clone(), &ASKS);
         let before = now_ns();
         panel(&p, "Illuminate the illustration using Glow in Fresco").await;
         assert_eq!(models_of(&brain), ASKED, "{change}");

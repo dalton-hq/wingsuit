@@ -1610,6 +1610,8 @@ fn suggested_site(intent: &str) -> (P, Arc<FakeOpener>, Arc<FakeLlm>) {
     });
     let llm = Arc::new(FakeLlm::new(vec![
         end_turn(&plan.to_string()),
+        // The loop holds its first question once: the model asks it twice.
+        end_turn(&asks("Which difficulty?")),
         end_turn(&asks("Which difficulty?")),
     ]));
     let p = web_pilot_with(
@@ -1637,7 +1639,7 @@ async fn an_open_only_prediction_cannot_complete_a_requested_activity() {
         page.elements[0].frame = page.info.frame;
         p.fake.add_window(page);
         idle(&p).await;
-        assert_eq!(llm.requests().len(), 2, "{request} {:?}", outcomes(&p));
+        assert_eq!(llm.requests().len(), 3, "{request} {:?}", outcomes(&p));
         assert!(
             matches!(outcomes(&p).as_slice(), [StepOutcome::Question(q)] if q == "Which difficulty?"),
             "{request} {:?}",
@@ -1865,9 +1867,14 @@ fn conversation() -> (P, Arc<FakeOpener>, Arc<FakeLlm>) {
         end_turn(
             r#"{"kind":"web","target":"https://example.com/","service":"Atlas Practice","success":"Complete the challenge","intent":"act","count":1}"#,
         ),
+        // The loop holds its first question once: the model asks each one twice.
+        end_turn(&asks("Which difficulty?")),
         end_turn(&asks("Which difficulty?")),
         end_turn(&asks("Which region?")),
+        end_turn(&asks("Which region?")),
         end_turn(&asks("Which level?")),
+        end_turn(&asks("Which level?")),
+        end_turn(&asks("Which map?")),
         end_turn(&asks("Which map?")),
     ]));
     let p = web_pilot_with(
@@ -1922,7 +1929,7 @@ async fn pill_keeps_the_goal_through_correction_short_commands_and_resume() {
             outcomes(&p)
         );
         let calls = llm.requests();
-        assert_eq!(calls.len(), 4 + index);
+        assert_eq!(calls.len(), 6 + 2 * index);
         let input = format!("{:?}", calls.last().unwrap().1.messages);
         for expected in ["complete the challenge", "Atlas Practice!", reply] {
             assert!(input.contains(expected), "{input}");
@@ -1942,7 +1949,7 @@ async fn pill_rechecks_the_document_on_a_followup_even_when_its_title_matches() 
     p.fake.add_window(other);
     type_in(&p, "play!").await;
     idle(&p).await;
-    assert_eq!(llm.requests().len(), 3);
+    assert_eq!(llm.requests().len(), 4);
     assert_eq!(opener.opened().len(), 1);
     assert!(clicks(&p.fake).is_empty());
     assert!(matches!(outcomes(&p).as_slice(), [StepOutcome::Failed(_)]));
@@ -1997,7 +2004,7 @@ async fn ambiguous_public_copies_launch_once_and_only_bind_the_new_document() {
             "{:?}",
             outcomes(&p)
         );
-        assert_eq!(llm.requests().len(), 2);
+        assert_eq!(llm.requests().len(), 3);
         assert!(snapshots_of(&p.fake, fresh.info.win) > 0);
         assert!(opener.shown_windows.lock().unwrap().is_empty());
         assert_eq!(opener.opened().len(), 1);
@@ -2156,7 +2163,7 @@ async fn a_recent_page_is_scoped_to_the_same_session_and_the_next_related_turn()
         type_in(&p, "keep going").await;
         idle(&p).await;
         assert_eq!(llm.requests().len(), before, "{event}");
-        assert_eq!(before, 3, "{event}");
+        assert_eq!(before, 4, "{event}");
         assert_eq!(opener.opened().len(), opened, "{event}");
         assert!(typed(&p.fake).is_empty());
         let marks = marks_named(&p.sink, names::DECIDE_RULE);
@@ -2174,6 +2181,8 @@ fn missing_detail(first: &str) -> (P, Arc<FakeOpener>, Arc<FakeLlm>) {
     let opener = Arc::new(FakeOpener::default());
     let llm = Arc::new(FakeLlm::new(vec![
         end_turn(first),
+        // The loop holds its first question once: the model asks it twice.
+        end_turn(&asks("Which style?")),
         end_turn(&asks("Which style?")),
     ]));
     let p = web_pilot_with(
@@ -2230,7 +2239,7 @@ async fn an_answer_to_a_destination_question_is_bound_locally_without_an_extra_m
         );
         assert_eq!(snapshots_of(&p.fake, MAIL), 0);
         let calls = llm.requests();
-        assert_eq!(calls.len(), 2);
+        assert_eq!(calls.len(), 3);
         // The task loop gets the person's words and their answer, never a planner's reading.
         let input = observation(&llm, 1);
         assert!(

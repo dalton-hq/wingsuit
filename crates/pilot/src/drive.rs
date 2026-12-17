@@ -1333,6 +1333,14 @@ impl Did {
     }
 }
 
+/// What the model hears when its first question is held.
+fn held(question: &str) -> String {
+    format!(
+        "You were about to ask the person: \"{}\". It was not sent. Ask only for what only they can give: a fact or preference shown nowhere on screen, a choice where a wrong guess could be risky or hard to undo (who to message, which file to overwrite, a payment), or permission. How the app works, where things are and which control does what are yours to find out: read the elements and text, look, scroll, open the menus or try a safe step. If only they can answer, ask again.",
+        clip(question, 200)
+    )
+}
+
 /// Attempts spend budget even when rejected. Only real driver results can be
 /// reported to the user or satisfy a requested side effect.
 #[derive(Default)]
@@ -2741,6 +2749,8 @@ async fn run(
     let mut reason_down = false;
     // A question a quick turn drafted, held while the reasoning model tries to resolve it.
     let mut drafted: Option<String> = None;
+    // Whether this goal already held a question back from the person once.
+    let mut held_question = false;
     // The whole goal's time, turns and actions together. Checked between actions, never in
     // the middle of one: an action is never cut off on its way to the app.
     let total = if ctx
@@ -3092,8 +3102,18 @@ async fn run(
             if mind == Mind::Quick && !reason_down && can_escalate(llm) {
                 mind = Mind::Deep;
                 retry_plan = true;
+                held_question = true;
                 history.push(format!("{BEFORE_ASKING} {q}"));
                 drafted = Some(q);
+                continue;
+            }
+            // With no stronger model to hand it to, the first question is held once all the
+            // same: the agent works out what it can before it hands the person the problem.
+            // Asked again, or with no turn left, it goes out.
+            if !held_question && *turns < limits.max_turns && !ends.passed() {
+                held_question = true;
+                retry_plan = true;
+                history.push(held(&q));
                 continue;
             }
             return DriveEnd::Asked(q);

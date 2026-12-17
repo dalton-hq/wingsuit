@@ -484,6 +484,11 @@ async fn a_reply_to_the_loops_question_keeps_the_correction() {
     let ask = ask.to_string();
     let llm = ScriptLlm::slow(vec![
         (Duration::from_secs(5), resize()),
+        // The loop holds its first question once: the model asks it twice.
+        (Duration::ZERO, {
+            let ask = ask.clone();
+            Box::new(move |_| ask.clone())
+        }),
         (Duration::ZERO, Box::new(move |_| ask.clone())),
         (Duration::ZERO, resize()),
         (Duration::ZERO, finished()),
@@ -491,14 +496,14 @@ async fn a_reply_to_the_loops_question_keeps_the_correction() {
     let p = pilot(llm.clone(), PilotConfig::default(), picker(&[]));
     interrupt(&p, &llm).await;
     say(&p, 2, "actually make it smaller").await;
-    until(|| llm.seen().len() == 2).await;
+    until(|| llm.seen().len() == 3).await;
     idle(&p).await;
     type_in(&p, "two sizes").await;
     idle(&p).await;
 
     let seen = llm.seen();
     assert!(
-        seen.get(2)
+        seen.get(3)
             .is_some_and(|s| s.contains("actually make it smaller")
                 && s.contains("They answered: two sizes")),
         "the reply lost the correction: {seen:#?}"

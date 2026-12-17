@@ -597,9 +597,9 @@ fn picture() -> WindowSnapshot {
 
 fn with_planner(cfg: PilotConfig) -> (P, Arc<FakeOpener>, Arc<FakeLlm>) {
     let opener = Arc::new(FakeOpener::default());
-    let model = Arc::new(FakeLlm::new(vec![end_turn(
-        r#"{"actions":[],"note":"Saving the image","ask":"Which folder?","done":false,"answer":null}"#,
-    )]));
+    // The agent's first question is held once; asked again, it goes out.
+    let ask = r#"{"actions":[],"note":"Saving the image","ask":"Which folder?","done":false,"answer":null}"#;
+    let model = Arc::new(FakeLlm::new(vec![end_turn(ask), end_turn(ask)]));
     let p = file_pilot_with(
         opener.clone(),
         cfg,
