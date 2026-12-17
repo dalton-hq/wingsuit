@@ -1226,6 +1226,61 @@ async fn check_again_after_consent_finds_a_new_sign_in() {
     rt.shutdown().await;
 }
 
+/// A sign-in lookup that takes its time (`ant` refreshing a token, up to 10 s) runs off the core
+/// loop: the core keeps answering while it waits. Here the user flips Provider to On this Mac
+/// meanwhile, so the credential the lookup brings back is not put to use.
+#[tokio::test]
+async fn a_slow_sign_in_lookup_does_not_hold_up_the_core() {
+    let env = env().await;
+    let mut r = rig(Some(env.socket()), EarsChoice::Off);
+    let vars = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let gate = Arc::new(tokio::sync::Mutex::new(()));
+    r.opts.credentials = CredentialChoice::Gated(vars.clone(), gate.clone());
+    let mut cfg = ollama_at(NO_OLLAMA);
+    cfg.privacy.cloud_consent = true;
+    cfg.privacy.cloud_consent_asked = true;
+    cfg.privacy.local_only = false;
+    let rt = Runtime::start(cfg, r.opts).await.unwrap();
+    let mut shell = connect(&env).await;
+    shell.recv_until(is_settings, T).await.unwrap();
+
+    // The user has signed in and presses Check again, and the lookup is slow. Meanwhile they
+    // flip Provider to On this Mac.
+    vars.lock().unwrap().insert(
+        "ANTHROPIC_API_KEY".to_string(),
+        "sk-test-not-real".to_string(),
+    );
+    let slow = gate.lock().await;
+    shell.send(ShellMsg::ModelsRequest { id: 1 }).await.unwrap();
+    shell
+        .send(ShellMsg::SettingsSet {
+            key: "privacy.local_only".into(),
+            value: serde_json::json!(true),
+        })
+        .await
+        .unwrap();
+    match shell.recv_until(is_settings, T).await {
+        Some(CoreMsg::Settings { settings }) => {
+            assert_eq!(settings["privacy"]["local_only"], serde_json::json!(true));
+        }
+        other => panic!("the core answers while the lookup waits: {other:?}"),
+    }
+
+    drop(slow);
+    match shell
+        .recv_until(|m| matches!(m, CoreMsg::ModelsReport(r) if r.id == 1), T)
+        .await
+    {
+        Some(CoreMsg::ModelsReport(report)) => assert_eq!(report.claude, ClaudeState::Found),
+        other => panic!("no models.report 1: {other:?}"),
+    }
+    assert!(
+        !rt.llm().uses_cloud(),
+        "a lookup that ends after the switch to this Mac puts nothing in the cloud"
+    );
+    rt.shutdown().await;
+}
+
 #[tokio::test]
 async fn missing_ears_models_falls_back_to_final() {
     let env = env().await;

@@ -52,7 +52,7 @@ use wingsuit_proto::clock::now_ns;
 use wingsuit_proto::frame::AudioChunk;
 use wingsuit_proto::messages::{
     AgentMsg, AgentUpdate, BarKind, BarState, ClaudeState, CoreMsg, DoctorCheckMsg, HotkeyAction,
-    ModelsReport, ShellMsg, TaskOverrides, TaskState, TextBox, UiIntentKind,
+    ModelsReport, OllamaModel, ShellMsg, TaskOverrides, TaskState, TextBox, UiIntentKind,
 };
 use wingsuit_proto::screen::Rect;
 use wingsuit_trace::{MemorySink, SqliteSink, Tracer, names};
@@ -78,6 +78,8 @@ pub const ANTHROPIC_API: &str = "https://api.anthropic.com";
 pub const CUA_SOCKET: &str = "cua.sock";
 /// Headless events buffered before [`Runtime::push_shell`] waits.
 const PUSH_CAPACITY: usize = 1024;
+/// `models.request` answers waiting for the loop. The page keeps only the newest anyway.
+const LOOKED_CAPACITY: usize = 8;
 /// First-partial bookkeeping keeps this many utterance numbers.
 const SEEN_UTTERANCES: usize = 256;
 /// How long shutdown waits for the pilot to finish.
@@ -164,6 +166,12 @@ pub enum CredentialChoice {
     /// Like `Env`, but the test can change the variables while the core runs (a sign-in that
     /// happens after launch).
     Shared(Arc<std::sync::Mutex<HashMap<String, String>>>),
+    /// Like `Shared`, and each full lookup first waits for the gate (tests: an `ant` that takes
+    /// its time refreshing a token).
+    Gated(
+        Arc<std::sync::Mutex<HashMap<String, String>>>,
+        Arc<tokio::sync::Mutex<()>>,
+    ),
 }
 
 impl CredentialChoice {
@@ -180,6 +188,10 @@ impl CredentialChoice {
                     .ok()
                     .flatten()
             }
+            CredentialChoice::Gated(_, gate) => {
+                let _wait = gate.lock().await;
+                self.lookup()
+            }
             _ => self.lookup(),
         }
     }
@@ -187,7 +199,13 @@ impl CredentialChoice {
     /// The lookup itself. `Resolve` blocks while `ant` runs.
     fn lookup(&self) -> Option<Credential> {
         match self {
-            CredentialChoice::Resolve => credentials::resolve(),
+            CredentialChoice::Resolve => {
+                // One `ant` at a time: a settings change and a page's question can each look the
+                // credentials up, and two token refreshes at once could trip over each other.
+                static ANT: Mutex<()> = Mutex::new(());
+                let _one = ANT.lock().unwrap_or_else(|e| e.into_inner());
+                credentials::resolve()
+            }
             CredentialChoice::Env(vars) => {
                 credentials::resolve_with(|k| vars.get(k).cloned(), |_, _| None)
             }
@@ -195,7 +213,7 @@ impl CredentialChoice {
                 n.fetch_add(1, Ordering::SeqCst);
                 credentials::resolve_with(|k| vars.get(k).cloned(), |_, _| None)
             }
-            CredentialChoice::Shared(vars) => {
+            CredentialChoice::Shared(vars) | CredentialChoice::Gated(vars, _) => {
                 let vars = vars.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 credentials::resolve_with(|k| vars.get(k).cloned(), |_, _| None)
             }
@@ -210,7 +228,7 @@ impl CredentialChoice {
             CredentialChoice::Env(vars) | CredentialChoice::Counting(vars, _) => {
                 credentials::present_with(|k| vars.get(k).cloned(), |_| false)
             }
-            CredentialChoice::Shared(vars) => {
+            CredentialChoice::Shared(vars) | CredentialChoice::Gated(vars, _) => {
                 let vars = vars.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 credentials::present_with(|k| vars.get(k).cloned(), |_| false)
             }
@@ -224,7 +242,7 @@ impl CredentialChoice {
             CredentialChoice::Env(vars) | CredentialChoice::Counting(vars, _) => {
                 credentials::needs_ant_with(|k| vars.get(k).cloned(), |_| false)
             }
-            CredentialChoice::Shared(vars) => {
+            CredentialChoice::Shared(vars) | CredentialChoice::Gated(vars, _) => {
                 let vars = vars.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 credentials::needs_ant_with(|k| vars.get(k).cloned(), |_| false)
             }
@@ -508,6 +526,7 @@ impl Runtime {
 
         let llm = Arc::new(llm);
         let (push, push_rx) = mpsc::channel(PUSH_CAPACITY);
+        let (looked_tx, looked_rx) = mpsc::channel(LOOKED_CAPACITY);
         let (ears, heard, ears_done) = match ears {
             Some(ears) => {
                 let (thread, heard, done) =
@@ -543,12 +562,13 @@ impl Runtime {
             doctor: Arc::new(Mutex::new(DoctorRuns::default())),
             doctor_task: None,
             models_task: None,
+            looked: looked_tx,
             headless: opts.headless,
             stt: stt::SttState::default(),
             warmer,
         };
         core.choose_stt();
-        let core = tokio::spawn(core.run(inbound, push_rx, heard));
+        let core = tokio::spawn(core.run(inbound, push_rx, heard, looked_rx));
 
         Ok(Runtime {
             pilot,
@@ -1089,6 +1109,8 @@ struct Core {
     /// The running `models.request` lookup. A newer request stops it: the page keeps only the
     /// newest answer anyway.
     models_task: Option<AbortOnDrop>,
+    /// Where that lookup hands its answer back to this loop.
+    looked: mpsc::Sender<Looked>,
     /// See [`RunOpts::headless`]; kept across settings changes.
     headless: bool,
     /// Which engine transcribes (see `stt`).
@@ -1158,10 +1180,20 @@ async fn recv<T>(rx: &mut Option<mpsc::Receiver<T>>) -> Option<T> {
     }
 }
 
+/// A `models.request`'s lookups, done off the loop: the credential if one was looked up, and
+/// what Ollama has.
+struct Looked {
+    id: u64,
+    cred: Option<Credential>,
+    ollama_running: bool,
+    ollama_models: Vec<OllamaModel>,
+}
+
 /// The loop's next piece of work.
 enum Next {
     In(Inbound),
     Heard(Heard),
+    Looked(Looked),
     SettleEars(oneshot::Sender<()>),
 }
 
@@ -1171,7 +1203,9 @@ impl Core {
         mut inbound: Option<mpsc::Receiver<Inbound>>,
         push: mpsc::Receiver<Pushed>,
         mut heard: Option<mpsc::Receiver<Heard>>,
+        looked: mpsc::Receiver<Looked>,
     ) {
+        let mut looked = Some(looked);
         let mut push = Some(push);
         // Runs until both sources are gone (or the task is aborted by `shutdown`). The ears
         // only answer what those sources sent, so they keep nothing alive on their own.
@@ -1192,6 +1226,13 @@ impl Core {
                         continue;
                     }
                 },
+                l = recv(&mut looked) => match l {
+                    Some(l) => Next::Looked(l),
+                    None => {
+                        looked = None;
+                        continue;
+                    }
+                },
                 h = recv(&mut heard) => match h {
                     Some(h) => Next::Heard(h),
                     None => {
@@ -1205,6 +1246,7 @@ impl Core {
             match next {
                 Next::In(ev) => self.handle(ev).await,
                 Next::Heard(h) => self.heard(h).await,
+                Next::Looked(l) => self.looked(l),
                 Next::SettleEars(done) => self.settle_ears(done),
             }
         }
@@ -1508,7 +1550,7 @@ impl Core {
             }
             ShellMsg::Hello { .. } => return,
             ShellMsg::DoctorRequest(_) => return self.doctor(DoctorAsker::Shell),
-            ShellMsg::ModelsRequest { id } => return self.models(id).await,
+            ShellMsg::ModelsRequest { id } => return self.models(id),
             ShellMsg::MicClosed { .. } => return self.mic_closed(),
             ShellMsg::UiIntent { kind, .. } => {
                 return self.warm(match kind {
@@ -1762,33 +1804,56 @@ impl Core {
         }
     }
 
-    /// Answers `models.request` with a `models.report`. With the cloud allowed and no
-    /// credential held, it looks the credentials up again first (as a settings change does), so
-    /// "Check again" after `ant auth login` puts Claude to work with no other change. Before
-    /// consent nothing runs `ant`. The Ollama lookup runs off this loop.
-    async fn models(&mut self, id: u64) {
-        if cloud_allowed(&self.cfg) && self.cred.is_none() {
-            self.cred = self.credentials.resolve().await;
-            if self.cred.is_some() {
-                self.rebuild_llm();
-            }
-        }
-        let claude = self.claude_state();
+    /// Answers `models.request`: the lookups run off this loop, and [`Core::looked`] sends the
+    /// `models.report`. With the cloud allowed and no credential held, it looks the credentials
+    /// up again (as a settings change does), so "Check again" after `ant auth login` puts Claude
+    /// to work with no other change; `ant` may take 10 s, so the loop doesn't wait on it. Before
+    /// consent nothing runs `ant`. A newer request stops this one's lookups.
+    fn models(&mut self, id: u64) {
+        let lookup =
+            (cloud_allowed(&self.cfg) && self.cred.is_none()).then(|| self.credentials.clone());
         let url = self.cfg.models.ollama_url.clone();
-        let link = self.link.clone();
+        let back = self.looked.clone();
         let task = tokio::spawn(async move {
-            let (ollama_running, ollama_models) = match ollama_tags::fetch(&url).await {
+            let sign_in = async {
+                match &lookup {
+                    Some(credentials) => credentials.resolve().await,
+                    None => None,
+                }
+            };
+            let (cred, tags) = tokio::join!(sign_in, ollama_tags::fetch(&url));
+            let (ollama_running, ollama_models) = match tags {
                 Ok(tags) => (true, ollama_tags::installed(&tags)),
                 Err(_) => (false, Vec::new()),
             };
-            link.send(CoreMsg::ModelsReport(ModelsReport {
-                id,
-                claude,
-                ollama_running,
-                ollama_models,
-            }));
+            let _ = back
+                .send(Looked {
+                    id,
+                    cred,
+                    ollama_running,
+                    ollama_models,
+                })
+                .await;
         });
         self.models_task = Some(AbortOnDrop(task.abort_handle()));
+    }
+
+    /// Back on the loop: a credential found off it goes to work, while the cloud is still
+    /// allowed and none is held; then the report says what the router can use now.
+    fn looked(&mut self, l: Looked) {
+        if let Some(cred) = l.cred
+            && cloud_allowed(&self.cfg)
+            && self.cred.is_none()
+        {
+            self.cred = Some(cred);
+            self.rebuild_llm();
+        }
+        self.link.send(CoreMsg::ModelsReport(ModelsReport {
+            id: l.id,
+            claude: self.claude_state(),
+            ollama_running: l.ollama_running,
+            ollama_models: l.ollama_models,
+        }));
     }
 
     /// What the router can use: a credential the core holds, one that only looks present
