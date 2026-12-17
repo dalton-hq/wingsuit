@@ -14,7 +14,9 @@ use wingsuit_proto::screen::{Element, Rect, WindowInfo, WindowSnapshot};
 mod edge;
 mod floating;
 mod layer;
+mod seen;
 mod timed;
+pub(crate) use seen::{Cover, Evidence, cover, evidence};
 pub(crate) use timed::Timer;
 
 /// A panel occludes the page, and its close control cannot be safely bound.
@@ -729,6 +731,7 @@ mod tests {
     use wingsuit_proto::screen::{Element, WindowInfo, WindowRef};
     mod edge;
     mod layer;
+    mod seen;
 
     fn rect(x: f64, y: f64, w: f64, h: f64) -> Rect {
         Rect { x, y, w, h }

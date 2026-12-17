@@ -141,6 +141,7 @@ mod tests {
                 browser: None,
             },
             selector: Selector::of(button),
+            unseen: None,
         };
         assert!(target.target(&clear, &clear.info).is_some());
         for signal in ["countdown", "loading", "frame", "direct"] {

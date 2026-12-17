@@ -4,7 +4,7 @@ use super::{
     Element, Image, Native, Rect, WebButtonLayer, WebRequest, WindowSnapshot, encloses, outer,
 };
 
-fn visible(window: Rect, root: Rect) -> Rect {
+pub(super) fn visible(window: Rect, root: Rect) -> Rect {
     let x = root.x.max(window.x);
     let y = root.y.max(window.y);
     Rect {

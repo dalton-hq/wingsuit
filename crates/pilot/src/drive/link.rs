@@ -195,6 +195,9 @@ pub(crate) enum Request {
     OnPage {
         page: WebRequest,
         selector: Selector,
+        /// The cover the tree reported when the page was read, which its
+        /// pixels showed was not on screen. A click may pass that cover only.
+        unseen: Option<super::dismiss::Evidence>,
     },
 }
 
@@ -299,12 +302,19 @@ impl Request {
     ) -> Option<&'a Element> {
         // A cover can arrive during inference or the preview. Underlying
         // controls may still be enabled and clickable through Accessibility.
-        // Only a separately verified dismissal can act on a covered page.
-        if super::dismiss::obstructed(snap) {
-            return None;
+        // Only a separately verified dismissal can act on a covered page, or
+        // a click on a page whose pixels showed the reported cover was not
+        // there, while the tree still reports that same cover.
+        if let Some(now) = super::dismiss::evidence(snap) {
+            match self {
+                Self::OnPage {
+                    unseen: Some(seen), ..
+                } if *seen == now => {}
+                _ => return None,
+            }
         }
         let el = match self {
-            Self::OnPage { page, selector } => {
+            Self::OnPage { page, selector, .. } => {
                 if !page.matches_exactly(snap, win) {
                     return None;
                 }

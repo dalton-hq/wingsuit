@@ -119,6 +119,8 @@ const COVER_WAIT: Duration = Duration::from_secs(34);
 const COVER_NOTE: &str = "<cover>Something covers this page (an ad, a dialog or a pop-up), so the controls under it can't be pressed. Close it first: {\"do\":\"close\"}.</cover>\n";
 /// Why the close tool pressed nothing on a cover it could not bind.
 const COVER_UNVERIFIED: &str = "something covers the page, but its close control can't be verified. Wait for it, or leave the page";
+/// A press refused because something covers the page.
+const COVERED: &str = "something covers the page, so nothing under it can be pressed. Close it first ({\"do\":\"close\"}), wait for it, or leave the page";
 /// The last words of every turn: small models follow what they read last.
 const TURN_TAIL: &str = "If what you see shows the goal reached, or answers the question, finish now: done true, no actions. Otherwise the next actions, using only numbers and menus listed above.";
 /// The Deep role's instructions for `look`: describe, never point.
@@ -495,6 +497,8 @@ struct Observed {
     text_frames: Vec<(u32, Rect)>,
     /// Read as a page: `show` reads it again the same way.
     page: bool,
+    /// Whether a cover the page's tree reports is on screen.
+    cover: dismiss::Cover,
     /// The observation as the model reads it.
     text: String,
 }
@@ -822,7 +826,17 @@ async fn observe(
         text.push_str(&format!("<screen_text>\n{words}\n</screen_text>\n"));
     }
     // A cover refuses every click under it: the model has to close it first.
-    if page && dismiss::obstructed(&snap) {
+    // The tree can report one nobody sees, so the pixels decide.
+    let cover = if page && dismiss::obstructed(&snap) {
+        let boxes = match (&ctx.ocr, verify::capture(ctx, win).await) {
+            (Some(ocr), Some(png)) => ocr.recognize(&png, snap.info.frame).await.ok(),
+            _ => None,
+        };
+        dismiss::cover(&snap, boxes.as_deref())
+    } else {
+        dismiss::Cover::None
+    };
+    if cover == dismiss::Cover::Shown {
         text.push_str(COVER_NOTE);
     }
     if let Some(look) = look {
@@ -839,6 +853,7 @@ async fn observe(
         menus,
         text_frames,
         page,
+        cover,
         text,
     })
 }
@@ -2193,6 +2208,7 @@ async fn act_one(
         (Some(page), Aim::Element(selector)) => Aim::Link(link::Request::OnPage {
             page: page.clone(),
             selector,
+            unseen: obs.cover.unseen(),
         }),
         (_, aim) => aim,
     };
@@ -2205,7 +2221,11 @@ async fn act_one(
         );
     }
     if acted.lost {
-        return Did::failed(copy::DRIVE_NOT_THERE);
+        return Did::failed(if obs.cover == dismiss::Cover::Shown {
+            COVERED
+        } else {
+            copy::DRIVE_NOT_THERE
+        });
     }
     if let Some(t) = acted.stepped.cant_tell.clone() {
         scratch.cant_tell = Some(t.clone());

@@ -517,3 +517,124 @@ async fn a_solved_game_circles_the_winning_row() {
         outcomes(&p)
     );
 }
+
+/// The game under a frame the size of the page that nobody sees: a site can
+/// park a copy of itself there, or leave an ad slot empty.
+fn behind_a_hidden_frame() -> WindowSnapshot {
+    let mut page = game();
+    let view = wingsuit_proto::screen::Rect {
+        x: 0.,
+        y: 80.,
+        w: 800.,
+        h: 520.,
+    };
+    page.elements[0].frame = view;
+    let mut title = el(
+        70,
+        "AXStaticText",
+        "Wordle",
+        wingsuit_proto::screen::Rect {
+            x: 360.,
+            y: 100.,
+            w: 80.,
+            h: 24.,
+        },
+    );
+    title.path = "AXWindow/AXWebArea/AXStaticText".into();
+    let mut rules = el(
+        71,
+        "AXStaticText",
+        "Guess the word in six tries",
+        wingsuit_proto::screen::Rect {
+            x: 300.,
+            y: 330.,
+            w: 200.,
+            h: 20.,
+        },
+    );
+    rules.path = "AXWindow/AXWebArea/AXStaticText".into();
+    let mut frame = el(72, "AXWebArea", "Preload", view);
+    frame.path = "AXWindow/AXWebArea/AXWebArea".into();
+    frame.value = Some("https://www.nytimes.com/preload/".into());
+    page.elements.extend([title, rules, frame]);
+    page
+}
+
+fn read(text: &str, x: f64, y: f64, w: f64) -> wingsuit_proto::messages::TextBox {
+    wingsuit_proto::messages::TextBox {
+        text: text.into(),
+        frame: wingsuit_proto::screen::Rect { x, y, w, h: 16. },
+        confidence: 0.9,
+    }
+}
+
+fn seeing_pilot(
+    boxes: Vec<wingsuit_proto::messages::TextBox>,
+    replies: &[&str],
+) -> (P, Arc<FakeLlm>) {
+    let llm = Arc::new(FakeLlm::new(replies.iter().map(|r| end_turn(r)).collect()));
+    let p = web_pilot_seeing(
+        Arc::new(FakeOpener::default()),
+        picker(&[]),
+        PilotConfig::default(),
+        Some(llm_router(llm.clone(), llm.clone(), true)),
+        Some(Arc::new(wingsuit_pilot::vision::FakeOcr::new(boxes))),
+    );
+    let mut inactive = mail();
+    inactive.info.focused = false;
+    p.fake.add_window(inactive);
+    p.fake.add_window(behind_a_hidden_frame());
+    wire(&p);
+    (p, llm)
+}
+
+fn press_enter(observation: &str) -> String {
+    format!(
+        r#"{{"note":"Submitting","actions":[{{"do":"click","n":{}}}],"answer":null,"ask":null,"done":false}}"#,
+        number(observation, "enter")
+    )
+}
+
+/// The page's own words read where the tree puts them: nothing covers it.
+#[tokio::test(start_paused = true)]
+async fn a_frame_nobody_sees_leaves_the_page_pressable() {
+    let shows = || {
+        vec![
+            read("Wordle", 365., 104., 70.),
+            read("Guess the word in six tries", 305., 332., 190.),
+            read("ENTER", 30., 344., 60.),
+        ]
+    };
+    let (probe, probe_llm) = seeing_pilot(shows(), &[SOLVED]);
+    panel(&probe, "nyt wordle is open in safari, finish the game").await;
+    let first = observation(&probe_llm, 0);
+    assert!(!first.contains("<cover>"), "{first}");
+
+    let (p, llm) = seeing_pilot(shows(), &[&press_enter(&first), SOLVED]);
+    panel(&p, "nyt wordle is open in safari, finish the game").await;
+    assert_eq!(clicks(&p.fake), ["m:60"], "{:?}", outcomes(&p));
+    assert_eq!(llm.requests().len(), 2, "{:?}", outcomes(&p));
+}
+
+/// A frame whose own content shows keeps the page covered, and a refused
+/// click says why instead of claiming the control is gone.
+#[tokio::test(start_paused = true)]
+async fn a_frame_that_shows_keeps_the_page_covered_and_says_so() {
+    let ad = || {
+        vec![
+            read("Advertisement", 350., 90., 100.),
+            read("Continue to the game", 320., 400., 160.),
+        ]
+    };
+    let (probe, probe_llm) = seeing_pilot(ad(), &[SOLVED]);
+    panel(&probe, "nyt wordle is open in safari, finish the game").await;
+    let first = observation(&probe_llm, 0);
+    assert!(first.contains("<cover>"), "{first}");
+
+    let (p, llm) = seeing_pilot(ad(), &[&press_enter(&first), SOLVED]);
+    panel(&p, "nyt wordle is open in safari, finish the game").await;
+    assert!(clicks(&p.fake).is_empty(), "{:?}", outcomes(&p));
+    let after = observation(&llm, 1);
+    assert!(after.contains("something covers the page"), "{after}");
+    assert!(!after.contains(copy::DRIVE_NOT_THERE), "{after}");
+}

@@ -97,6 +97,17 @@ fn web_pilot_with(
     cfg: PilotConfig,
     llm: Option<Arc<LlmRouter>>,
 ) -> P {
+    web_pilot_seeing(opener, decider, cfg, llm, None)
+}
+
+/// A web pilot that reads the text in its windows' pixels with `ocr`.
+fn web_pilot_seeing(
+    opener: Arc<FakeOpener>,
+    decider: FakeDecider,
+    cfg: PilotConfig,
+    llm: Option<Arc<LlmRouter>>,
+    ocr: Option<Arc<dyn wingsuit_pilot::vision::Ocr>>,
+) -> P {
     let fake = mail_driver();
     let decider = Arc::new(decider);
     let sink = Arc::new(MemorySink::new());
@@ -115,7 +126,7 @@ fn web_pilot_with(
             tracer,
             cfg: Arc::new(cfg),
             llm: llm.map(|l| tokio::sync::watch::channel(l).1),
-            ocr: None,
+            ocr,
             skills: None,
             facts: None,
         },
