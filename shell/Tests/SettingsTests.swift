@@ -22,6 +22,7 @@ private let coreConfigKeys = [
     "models.llm_deep",
     "models.llm_reason",
     "models.llm_reason_sees",
+    "models.llm_backup",
     "models.local_compose",
     "models.local_plan",
     "models.local_deep",
@@ -86,7 +87,7 @@ func settingsTests() {
         expectEqual(
             SettingsControl.coreOnlyKeys,
             ["privacy.cloud_consent_asked", "models.llm_pick_timeout_ms", "models.vision_timeout_ms",
-             "models.llm_reason_sees"])
+             "models.llm_reason_sees", "models.llm_backup"])
         expectEqual(Set(keys).union(SettingsControl.coreOnlyKeys), Set(coreConfigKeys))
         expectEqual(keys.count + SettingsControl.coreOnlyKeys.count, coreConfigKeys.count)  // none twice
         // Every control is on some page, once.

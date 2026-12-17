@@ -80,6 +80,10 @@ pub struct LlmConfig {
     /// picture: that turn goes to the deep (seeing) role. Claude's all see.
     #[serde(default = "sees")]
     pub reason_sees: bool,
+    /// The cloud model a turn goes to when the role's own cloud model fails before it writes, or
+    /// doesn't answer (see [`crate::backup`]). It should see, since it stands in for every role.
+    #[serde(default)]
+    pub backup: Option<ModelRef>,
 }
 
 fn sees() -> bool {
@@ -110,6 +114,7 @@ impl Default for LlmConfig {
             ),
             reason: default_reason(),
             reason_sees: true,
+            backup: None,
         }
     }
 }
@@ -155,7 +160,11 @@ impl LlmRouter {
 
     /// The cloud client and model id for `role`, when its provider has a client.
     fn cloud_for(&self, role: LlmRole) -> Option<(Arc<dyn LlmClient>, String)> {
-        let cloud = &self.choices(role).0;
+        self.client_for(&self.choices(role).0)
+    }
+
+    /// The client and the model id it takes for a cloud model, when its provider has a client.
+    fn client_for(&self, cloud: &ModelRef) -> Option<(Arc<dyn LlmClient>, String)> {
         match cloud.provider {
             Provider::Anthropic => self
                 .anthropic
@@ -191,6 +200,16 @@ impl LlmRouter {
         self.cfg.reason_sees
     }
 
+    /// The backup's client and model for `role`'s cloud turns: set, its provider has a client,
+    /// and it isn't the role's own model.
+    fn backup_for(&self, role: LlmRole) -> Option<(Arc<dyn LlmClient>, String)> {
+        let backup = self.cfg.backup.as_ref()?;
+        if backup.model == self.choices(role).0.model {
+            return None;
+        }
+        self.client_for(backup)
+    }
+
     /// Haiku is the low-effort option even when selected for recovery or vision.
     /// Local image models have their own format and take no Claude controls.
     pub fn deep_effort(&self) -> Option<Effort> {
@@ -206,9 +225,20 @@ impl LlmRouter {
     /// consent can never reach the cloud client.
     pub fn pick(&self, role: LlmRole) -> (Arc<dyn LlmClient>, String) {
         if self.use_cloud
-            && let Some(cloud) = self.cloud_for(role)
+            && let Some((client, model)) = self.cloud_for(role)
         {
-            return cloud;
+            return match self.backup_for(role) {
+                Some((backup, backup_model)) => (
+                    Arc::new(crate::backup::WithBackup::new(
+                        client,
+                        backup,
+                        backup_model,
+                        crate::backup::OPEN_WITHIN,
+                    )),
+                    model,
+                ),
+                None => (client, model),
+            };
         }
         (Arc::clone(&self.ollama), self.choices(role).1.model.clone())
     }

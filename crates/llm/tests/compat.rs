@@ -408,6 +408,47 @@ async fn gemini_model_ids_lose_their_models_prefix() {
     assert_eq!(models[0].id, "gemini-3.5-flash");
 }
 
+/// Only models that can chat are offered. Gemini lists speech, image, embedding and music
+/// models, and its 2.x models answer 404 ("no longer available to new users"); its Gemini chat
+/// models all take images.
+#[tokio::test]
+async fn only_models_that_can_chat_are_listed() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [
+            {"id": "models/gemini-3.5-flash"},
+            {"id": "models/gemini-3.5-flash-lite"},
+            {"id": "models/gemini-2.5-flash-lite"},
+            {"id": "models/gemini-2.5-pro"},
+            {"id": "models/gemini-3.8-flash-tts"},
+            {"id": "models/gemini-3.1-flash-image"},
+            {"id": "models/gemini-embedding-2"},
+            {"id": "models/lyria-4"},
+            {"id": "models/gemini-3.5-transcribe"},
+            {"id": "models/gemini-2.5-flash-native-audio-latest"},
+            {"id": "models/gemini-robotics-er-2-preview"},
+            {"id": "models/nano-banana-pro-preview"},
+            {"id": "models/aqa"},
+            {"id": "models/gemma-4-31b-it"}
+        ]})))
+        .mount(&server)
+        .await;
+    let models = list_models(provider("gemini").unwrap(), &base(&server), "k", false)
+        .await
+        .unwrap();
+    let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "gemini-3.5-flash",
+            "gemini-3.5-flash-lite",
+            "gemma-4-31b-it"
+        ]
+    );
+    assert!(models[0].vision && models[1].vision, "Gemini sees");
+    assert!(!models[2].vision, "Gemma is not said to");
+}
+
 #[tokio::test]
 async fn a_refused_list_is_an_error_and_local_only_lists_nothing() {
     let server = MockServer::start().await;

@@ -53,6 +53,7 @@ pub const KEYS: &[&str] = &[
     "models.llm_deep",
     "models.llm_reason",
     "models.llm_reason_sees",
+    "models.llm_backup",
     "models.local_compose",
     "models.local_plan",
     "models.local_deep",
@@ -187,6 +188,9 @@ pub struct Models {
     /// Whether `llm_reason` sees images. Settings sets it from the model's listing; a text-only
     /// thinking model hands pictures of the window to `llm_deep`.
     pub llm_reason_sees: bool,
+    /// The cloud model a turn goes to when its own model fails before it writes, or doesn't
+    /// answer. Empty for none. Claude's Haiku by default: unused without a Claude sign-in.
+    pub llm_backup: String,
     pub local_compose: String,
     pub local_plan: String,
     pub local_deep: String,
@@ -211,6 +215,7 @@ impl Default for Models {
             llm_deep: wingsuit_llm::router::DEFAULT_CLOUD_MODEL.into(),
             llm_reason: wingsuit_llm::router::DEFAULT_REASON_MODEL.into(),
             llm_reason_sees: true,
+            llm_backup: wingsuit_llm::router::DEFAULT_CLOUD_MODEL.into(),
             local_compose: LOCAL_WRITER_SMALL.into(),
             local_plan: LOCAL_WRITER_SMALL.into(),
             local_deep: "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M".into(),
@@ -429,6 +434,9 @@ impl Config {
                 *slot = default.clone();
             }
         }
+        if !m.llm_backup.is_empty() && !is_cloud_model(&m.llm_backup) {
+            m.llm_backup.clear();
+        }
         self
     }
 
@@ -556,6 +564,13 @@ impl Config {
             return Err(invalid(
                 "privacy.local_only",
                 "stays on until the user consents to the cloud".into(),
+            ));
+        }
+        let backup = &self.models.llm_backup;
+        if !backup.is_empty() && !is_cloud_model(backup) {
+            return Err(invalid(
+                "models.llm_backup",
+                "must be empty or a cloud model id (claude-…, openrouter:…)".into(),
             ));
         }
         for (key, model) in self.cloud_models() {

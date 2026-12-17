@@ -30,6 +30,8 @@ extension SettingsControl {
         "models.vision_timeout_ms",
         // Set with Think's model, from whether it sees.
         "models.llm_reason_sees",
+        // Set by the Backup row.
+        "models.llm_backup",
     ]
 }
 
@@ -541,19 +543,31 @@ final class SettingsModel: ObservableObject {
 
     /// The cloud model a slot uses now (Fast: the plans model).
     func current(_ slot: ModelSlot) -> String {
-        slot.cloud.last.flatMap { value($0)?.stringValue } ?? ""
+        if let key = slot.key { return values[key]?.stringValue ?? "" }
+        return slot.cloud.last.flatMap { value($0)?.stringValue } ?? ""
     }
 
-    /// The slot's best model among those the providers list, if any.
+    /// The slot's best model among those the providers list, if any. The backup's comes from
+    /// another provider than Fast's when one can, so one provider's outage can't stop both.
     func suggestion(_ slot: ModelSlot) -> ModelEntry? {
-        ModelCatalog.ranked(slot, ModelCatalog.entries(report: report), report: report).first
+        let ranked = ModelCatalog.ranked(slot, ModelCatalog.entries(report: report), report: report)
+        guard slot == .backup else { return ranked.first }
+        let fast = providerName(of: current(.fast))
+        return ranked.first { $0.providerName != fast } ?? ranked.first
+    }
+
+    /// "openrouter" for "openrouter:google/gemini-3.5-flash"; "claude" for Claude's.
+    private func providerName(of id: String) -> String {
+        guard let colon = id.firstIndex(of: ":"), !id.hasPrefix("claude-") else { return "claude" }
+        return String(id[..<colon])
     }
 
     /// `id` for every job of `slot`. Sees the screen never takes a model the list says can't see;
     /// Think saves whether its model sees, so a text-only one hands pictures to Sees the screen.
     func choose(_ slot: ModelSlot, _ id: String) {
         let sees = ModelCatalog.vision(id, report: report) ?? true
-        if slot == .see, !sees { return }
+        if slot.needsVision, !sees { return }
+        if let key = slot.key { setKey(key, .string(id)) }
         for c in slot.cloud { set(c, .string(id)) }
         if slot == .think { setKey("models.llm_reason_sees", .bool(sees)) }
     }

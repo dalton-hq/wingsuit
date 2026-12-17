@@ -97,7 +97,9 @@ func modelChoiceTests() {
     }
 
     test("slots: Fast, Think and Sees the screen, each with the jobs it runs") {
-        expectEqual(ModelSlot.allCases.map(\.title), ["Fast", "Think", "Sees the screen"])
+        expectEqual(ModelSlot.allCases.map(\.title), ["Fast", "Think", "Sees the screen", "Backup"])
+        expectEqual(ModelSlot.backup.cloud, [])
+        expectEqual(ModelSlot.backup.key, "models.llm_backup")
         expectEqual(ModelSlot.fast.cloud, [.llmCompose, .llmPlan])
         expectEqual(ModelSlot.think.cloud, [.llmReason])
         expectEqual(ModelSlot.see.cloud, [.llmDeep])
@@ -132,6 +134,24 @@ func modelChoiceTests() {
         expect(ModelCatalog.startsWord("mini", in: "gpt-5-mini"), "after a dash")
         expect(!ModelCatalog.startsWord("mini", in: "google: gemini 3.5 flash"), "inside gemini")
         expect(ModelCatalog.startsWord("-r1", in: "deepseek-r1"), "a dashed part")
+    }
+
+    test("slots: the backup sees, is set by its key, and comes from another provider than Fast") {
+        let o = Outbox()
+        o.model.values = jobs("claude-haiku-5-5", "claude-haiku-5-5", "claude-haiku-5-5", "claude-opus-5-5")
+        o.model.report = report()
+        o.model.choose(.backup, "openrouter:openai/gpt-oss-120b")
+        expectEqual(o.msgs, [])  // text only: it couldn't stand in for Sees the screen
+        o.model.choose(.backup, "openrouter:google/gemini-3.5-flash")
+        expect(o.msgs == [.settingsSet(key: "models.llm_backup", value: .string("openrouter:google/gemini-3.5-flash"))],
+               "\(o.msgs)")
+        expectEqual(o.model.current(.backup), "openrouter:google/gemini-3.5-flash")
+        expect(ModelCatalog.ranked(.backup, ModelCatalog.entries(report: report())).allSatisfy(\.vision), "sees")
+        // Fast on Claude: the backup suggested is another provider's, so one outage can't stop both.
+        expect(o.model.suggestion(.backup).map { $0.providerName != "claude" } ?? false,
+               "\(String(describing: o.model.suggestion(.backup)))")
+        o.model.choose(.fast, "openrouter:google/gemini-3.5-flash")
+        expectEqual(o.model.suggestion(.backup)?.providerName, "claude")
     }
 
     test("slots: Claude is suggested only when signed in") {

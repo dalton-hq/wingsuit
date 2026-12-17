@@ -16,6 +16,7 @@ async-trait.workspace = true
 thiserror.workspace = true
 url.workspace = true
 bytes.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 wiremock.workspace = true

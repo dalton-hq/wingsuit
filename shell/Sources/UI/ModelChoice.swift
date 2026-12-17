@@ -30,13 +30,14 @@ struct ModelEntry: Equatable {
 /// simple steps go to Fast; hard steps (after a failure, before asking you) to Think; any step
 /// with a picture of the screen to Sees the screen, unless Think can see.
 enum ModelSlot: CaseIterable {
-    case fast, think, see
+    case fast, think, see, backup
 
     var title: String {
         switch self {
         case .fast: return "Fast"
         case .think: return "Think"
         case .see: return "Sees the screen"
+        case .backup: return "Backup"
         }
     }
 
@@ -45,6 +46,7 @@ enum ModelSlot: CaseIterable {
         case .fast: return "Writes, plans and takes the simple steps"
         case .think: return "Hard steps: after a failure, or before asking you"
         case .see: return "Reads a picture of the screen when words aren't enough"
+        case .backup: return "Takes over when a model fails or doesn't answer"
         }
     }
 
@@ -54,8 +56,15 @@ enum ModelSlot: CaseIterable {
         case .fast: return [.llmCompose, .llmPlan]
         case .think: return [.llmReason]
         case .see: return [.llmDeep]
+        case .backup: return []
         }
     }
+
+    /// The config key a slot without a control of its own sets.
+    var key: String? { self == .backup ? "models.llm_backup" : nil }
+
+    /// Only models that see fill it: Sees the screen, and the backup, which stands in for it.
+    var needsVision: Bool { self == .see || self == .backup }
 
     /// The jobs it sets on this Mac. Think has none: hard steps use the Fast model there.
     var local: [SettingsControl] {
@@ -63,6 +72,7 @@ enum ModelSlot: CaseIterable {
         case .fast: return [.localCompose, .localPlan]
         case .think: return []
         case .see: return [.localDeep]
+        case .backup: return []
         }
     }
 }
@@ -114,6 +124,8 @@ enum ModelCatalog {
                  ("reason", 2), ("thinking", 2), ("-r1", 2), ("-r2", 2), ("k2", 2), ("glm", 1), ("qwen3", 1),
                  ("mini", -3), ("lite", -3), ("nano", -4), ("flash", -1), ("haiku", -2), ("scout", -2),
                  ("8b", -4), ("fast", -1), ("instant", -3)],
+        .backup: [("haiku", 5), ("flash", 4), ("sonnet", 2), ("lite", -1), ("nano", -2), ("opus", -3),
+                  ("pro", -1), ("preview", -2)],
         .see: [("flash", 4), ("sonnet", 3), ("haiku", 2), ("gpt-5", 2), ("pro", 1), ("opus", 1), ("lite", -1),
                ("nano", -2)],
     ]
@@ -127,6 +139,7 @@ enum ModelCatalog {
         case .fast: if e.fast { score += 4 }
         case .think: if e.vision { score += 1 }
         case .see: if e.fast { score += 1 }
+        case .backup: break
         }
         return score
     }
@@ -148,7 +161,7 @@ enum ModelCatalog {
     static func ranked(_ slot: ModelSlot, _ entries: [ModelEntry], report: ModelsReport? = nil) -> [ModelEntry] {
         let claudeOut = report?.claude == .signedOut
         return entries.enumerated()
-            .filter { slot != .see || $0.element.vision }
+            .filter { !slot.needsVision || $0.element.vision }
             .filter { !(claudeOut && $0.element.provider == "Claude") }
             .sorted { a, b in
                 let (sa, sb) = (score(a.element, for: slot), score(b.element, for: slot))

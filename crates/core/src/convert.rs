@@ -91,6 +91,7 @@ pub fn llm_config(cfg: &Config) -> LlmConfig {
         deep: pair(&m.llm_deep, &m.local_deep),
         reason: pair(&m.llm_reason, &m.local_plan),
         reason_sees: m.llm_reason_sees,
+        backup: (!m.llm_backup.is_empty()).then(|| ModelRef::cloud(&m.llm_backup)),
     }
 }
 
@@ -425,7 +426,14 @@ mod tests {
         assert_eq!(l.plan.1.model, "qwen3.5:4b");
         cfg.models.local_compose = "qwen3.5:9b".into();
         cfg.models.local_plan = "qwen3.5:9b".into();
-        assert_eq!(llm_config(&cfg), LlmConfig::default());
+        // The config's backup is Haiku; the router's bare default has none.
+        assert_eq!(
+            llm_config(&cfg),
+            LlmConfig {
+                backup: Some(ModelRef::cloud("claude-haiku-5-5")),
+                ..LlmConfig::default()
+            }
+        );
         cfg.models.local_plan = "llama4:8b".into();
         let l = llm_config(&cfg);
         assert_eq!(l.plan.1.model, "llama4:8b");

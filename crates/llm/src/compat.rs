@@ -446,8 +446,41 @@ pub struct ListedModel {
     pub vision: bool,
 }
 
-/// The models `p` lists for `key`, sorted by id, without repeats. OpenRouter's list is cut to
-/// the models that take a JSON schema: the others cannot answer the task loop.
+/// Words in the ids of models that don't chat: speech, pictures, embeddings, music and the like.
+const NOT_CHAT: [&str; 18] = [
+    "tts",
+    "image",
+    "embedding",
+    "lyria",
+    "transcribe",
+    "native-audio",
+    "robotics",
+    "nano-banana",
+    "aqa",
+    "imagen",
+    "veo",
+    "whisper",
+    "dall-e",
+    "moderation",
+    "computer-use",
+    "deep-research",
+    "audio",
+    "realtime",
+];
+
+/// Whether `id` is a chat model `p` serves: none of [`NOT_CHAT`], and for Gemini not a 1.x or
+/// 2.x model, which it lists but answers 404 ("no longer available to new users").
+fn can_chat(p: &CompatProvider, id: &str) -> bool {
+    let id = id.to_ascii_lowercase();
+    if NOT_CHAT.iter().any(|w| id.contains(w)) {
+        return false;
+    }
+    !(p.name == "gemini" && (id.starts_with("gemini-1") || id.starts_with("gemini-2")))
+}
+
+/// The chat models `p` lists for `key` ([`can_chat`]), sorted by id, without repeats.
+/// OpenRouter's list is cut to the models that take a JSON schema: the others cannot answer the
+/// task loop.
 pub async fn list_models(
     p: &CompatProvider,
     base: &Url,
@@ -493,9 +526,13 @@ pub async fn list_models(
                 .as_str()
                 .filter(|n| !n.is_empty())
                 .map_or_else(|| id.clone(), str::to_string);
+            if !can_chat(p, &id) {
+                return None;
+            }
             let vision = m["architecture"]["input_modalities"]
                 .as_array()
-                .is_some_and(|ms| ms.iter().any(|x| x == "image"));
+                .is_some_and(|ms| ms.iter().any(|x| x == "image"))
+                || (p.name == "gemini" && id.starts_with("gemini-"));
             Some(ListedModel { id, name, vision })
         })
         .collect();

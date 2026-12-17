@@ -36,6 +36,7 @@ fn expected_json(picker_model: &str, writer: &str, stt: &str) -> Value {
             "llm_deep": "claude-haiku-5-5",
             "llm_reason": "claude-opus-5-5",
             "llm_reason_sees": true,
+            "llm_backup": "claude-haiku-5-5",
             "local_compose": writer,
             "local_plan": writer,
             "local_deep": "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M",
@@ -363,6 +364,7 @@ fn keys_cover_every_leaf() {
         "models.llm_deep",
         "models.llm_reason",
         "models.llm_reason_sees",
+        "models.llm_backup",
         "models.local_compose",
         "models.local_plan",
         "models.local_deep",
@@ -833,4 +835,29 @@ fn whether_the_thinking_model_sees_is_a_setting() {
     assert!(!wingsuit_core::convert::llm_config(&cfg).reason_sees);
     let old: Config = toml::from_str("[models]\nllm_reason = \"claude-opus-5-5\"\n").unwrap();
     assert!(old.models.llm_reason_sees);
+}
+
+/// A backup model catches the turns the main ones can't start. None by default; when set it is a
+/// cloud model like the others, and the router gets it.
+#[test]
+fn the_backup_model_is_a_cloud_setting() {
+    let mut cfg = Config::default();
+    assert_eq!(cfg.models.llm_backup, "claude-haiku-5-5");
+    cfg.set_key(
+        "models.llm_backup",
+        json!("openrouter:google/gemini-3.5-flash"),
+    )
+    .unwrap();
+    assert_eq!(
+        wingsuit_core::convert::llm_config(&cfg).backup,
+        Some(wingsuit_llm::router::ModelRef::cloud(
+            "openrouter:google/gemini-3.5-flash"
+        ))
+    );
+    match cfg.set_key("models.llm_backup", json!("qwen3.5:9b")) {
+        Err(ConfigError::Invalid { key, .. }) => assert_eq!(key, "models.llm_backup"),
+        other => panic!("{other:?}"),
+    }
+    cfg.set_key("models.llm_backup", json!("")).unwrap();
+    assert_eq!(wingsuit_core::convert::llm_config(&cfg).backup, None);
 }
