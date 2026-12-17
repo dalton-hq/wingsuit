@@ -58,6 +58,11 @@ tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 url = "2.5.9"
 wiremock = "0.6.5"
 
+# Debug builds keep only line tables: backtraces still name files and lines, and a
+# build folder is far smaller than with full debug info.
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.release]
 lto = "thin"
 codegen-units = 4
