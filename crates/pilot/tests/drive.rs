@@ -206,6 +206,9 @@ fn n_of(seen: &str, label: &str) -> u64 {
 /// What pressing a menu command does to the fake's windows.
 type OnPress = Box<dyn Fn(&FakeDriver, &[String]) + Send + Sync>;
 
+/// A change a click makes that the page shows only a moment later.
+type Late = Arc<dyn Fn(&mut WindowSnapshot) + Send + Sync>;
+
 /// Delegates to a [`FakeDriver`] and adds menu commands: pressing one records its path and
 /// runs its effect on the window.
 struct Menus {
@@ -217,6 +220,10 @@ struct Menus {
     unsupported: bool,
     /// Clicks land but nothing can confirm them (an AXPress), so a step's check fails.
     unverified: std::sync::atomic::AtomicBool,
+    /// Per token: what a click on it changes, shown from the second read after it.
+    late: Mutex<std::collections::HashMap<String, Late>>,
+    /// The pending late change and the reads still to skip before it shows.
+    pending: Mutex<Option<(WindowRef, usize, Late)>>,
 }
 
 impl Menus {
@@ -232,7 +239,22 @@ impl Menus {
             on_press: Box::new(on_press),
             unsupported: false,
             unverified: std::sync::atomic::AtomicBool::new(false),
+            late: Mutex::new(Default::default()),
+            pending: Mutex::new(None),
         })
+    }
+
+    /// A click on `token` changes the window, but the first read after it
+    /// still shows the old page (a web view that updates a frame later).
+    fn on_click_late(
+        &self,
+        token: &str,
+        effect: impl Fn(&mut WindowSnapshot) + Send + Sync + 'static,
+    ) {
+        self.late
+            .lock()
+            .unwrap()
+            .insert(token.to_string(), Arc::new(effect));
     }
 }
 
@@ -253,6 +275,23 @@ impl Driver for Menus {
         self.fake.list_apps().await
     }
     async fn snapshot(&self, session: &str, win: WindowRef) -> Result<WindowSnapshot, DriverError> {
+        let due = {
+            let mut pending = self.pending.lock().unwrap();
+            match pending.as_mut() {
+                Some((w, 0, _)) if *w == win => pending.take().map(|(_, _, effect)| effect),
+                Some((w, skip, _)) if *w == win => {
+                    *skip -= 1;
+                    None
+                }
+                _ => None,
+            }
+        };
+        if let Some(effect) = due
+            && let Some(mut snap) = self.fake.snapshot_of(win)
+        {
+            effect(&mut snap);
+            self.fake.add_window(snap);
+        }
         self.fake.snapshot(session, win).await
     }
     async fn click(
@@ -260,6 +299,10 @@ impl Driver for Menus {
         session: &str,
         target: &ElementRef,
     ) -> Result<ActionOutcome, DriverError> {
+        let late = self.late.lock().unwrap().get(&target.token).cloned();
+        if let Some(effect) = late {
+            *self.pending.lock().unwrap() = Some((target.win, 1, effect));
+        }
         let mut out = self.fake.click(session, target).await?;
         if self.unverified.load(std::sync::atomic::Ordering::SeqCst) {
             out.effect = Effect::Unverifiable;
@@ -1523,6 +1566,133 @@ fn browser_page(url: &str) -> WindowSnapshot {
         elements: vec![bar, root, item],
         t_ns: 1,
     }
+}
+
+/// A word game in the browser: three empty letter cells and an on-screen
+/// keyboard. Pressing "add x" fills the next empty cell. Web presses report
+/// no verifiable effect, as Safari's do.
+fn word_game() -> WindowSnapshot {
+    let mut page = browser_page("https://example.com/games/words");
+    page.info.title = "Words".into();
+    page.elements.truncate(2);
+    for (i, nth) in ["1st", "2nd", "3rd"].iter().enumerate() {
+        let mut cell = el(
+            2 + i as u32,
+            "AXImage",
+            &format!("{nth} letter, empty"),
+            r(40. + 30. * i as f64, 120.),
+        );
+        cell.path = "AXWindow/AXWebArea/AXImage".into();
+        page.elements.push(cell);
+    }
+    for (i, key) in ["c", "a", "t"].iter().enumerate() {
+        let mut button = el(
+            5 + i as u32,
+            "AXButton",
+            &format!("add {key}"),
+            r(40. + 30. * i as f64, 300.),
+        );
+        button.path = "AXWindow/AXWebArea/AXButton".into();
+        page.elements.push(button);
+    }
+    page
+}
+
+fn press_key(key: &'static str) -> Turn {
+    Box::new(move |seen| {
+        let n = n_of(seen, &format!("add {key}"));
+        turn(
+            "Typing the guess",
+            vec![act(json!({"do":"click","n":n}))],
+            false,
+        )
+        .to_string()
+    })
+}
+
+/// A press the browser cannot confirm is a fact for the next turn, not the
+/// end of the goal: the agent reads the page again and goes on.
+#[tokio::test(start_paused = true)]
+async fn an_unconfirmed_page_press_is_a_fact_for_the_next_turn_not_a_stop() {
+    let llm = ScriptLlm::new(vec![
+        press_key("c"),
+        press_key("a"),
+        press_key("t"),
+        says(answer_turn("Entered CAT.")),
+    ]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    h.menus
+        .unverified
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let page = word_game();
+    h.s.fake.add_window(page.clone());
+    h.s.ctx
+        .leases
+        .lock()
+        .unwrap()
+        .acquire(&h.s.ctx.name, MAIL)
+        .unwrap();
+    for (key, letter) in [("c", "C"), ("a", "A"), ("t", "T")] {
+        h.menus
+            .on_click_late(&format!("m:{}", 5 + "cat".find(key).unwrap()), move |s| {
+                if let Some(cell) = s
+                    .elements
+                    .iter_mut()
+                    .find(|e| e.label.ends_with("letter, empty"))
+                {
+                    cell.label = cell.label.replace("empty", letter);
+                }
+            });
+    }
+    let out = drive(
+        &h.s.ctx,
+        &page.info,
+        &goal("this word game is open, enter the word cat"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(clicks(&h.s.fake), ["m:5", "m:6", "m:7"], "{out:?}");
+    assert_eq!(
+        out.end,
+        DriveEnd::Done {
+            answer: Some("Entered CAT.".into())
+        }
+    );
+    let second = llm.seen(1);
+    assert!(second.contains("1st letter, C"), "{second}");
+}
+
+/// The other half: when the page really did not change, the same press on the
+/// same page is refused, so an unconfirmed press is never repeated blindly.
+#[tokio::test(start_paused = true)]
+async fn an_unconfirmed_press_on_an_unchanged_page_is_never_repeated() {
+    let llm = ScriptLlm::new(vec![
+        press_key("c"),
+        press_key("c"),
+        says(turn("Stuck", vec![], true)),
+    ]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    h.menus
+        .unverified
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let page = word_game();
+    h.s.fake.add_window(page.clone());
+    h.s.ctx
+        .leases
+        .lock()
+        .unwrap()
+        .acquire(&h.s.ctx.name, MAIL)
+        .unwrap();
+    drive(
+        &h.s.ctx,
+        &page.info,
+        &goal("this word game is open, enter the word cat"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(clicks(&h.s.fake), ["m:5"]);
+    let second = llm.seen(1);
+    assert!(second.contains("never press this again"), "{second}");
 }
 
 fn browser_with_tabs() -> WindowSnapshot {

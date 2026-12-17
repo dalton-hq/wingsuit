@@ -2247,16 +2247,21 @@ async fn act_one(
         );
     }
     if page.is_some()
-        && matches!(act.verb, Verb::Click | Verb::Select | Verb::Close)
+        && act.verb == Verb::Close
         && matches!(acted.stepped.out, StepOutcome::Done { .. })
         && !acted.stepped.verified
     {
-        return Did::failed(if act.verb == Verb::Close {
-            "pressed the close control once but couldn't verify the pop-up closed. Read the page again before repeating it"
-        } else {
-            "clicked once but the change couldn't be verified. Read the page again before repeating it"
-        });
+        return Did::failed(
+            "pressed the close control once but couldn't verify the pop-up closed. Read the page again before repeating it",
+        );
     }
+    // A web page can show a press a moment after the check. That is a fact
+    // for the next turn, which reads the page again, not the end of the goal.
+    // The same press on an identical page is still refused (`unchanged_click`).
+    let unconfirmed = page.is_some()
+        && matches!(act.verb, Verb::Click | Verb::Select)
+        && matches!(acted.stepped.out, StepOutcome::Done { .. })
+        && !acted.stepped.verified;
     // A click that may have left the page ends the batch: the rest of it
     // was planned on the old page.
     let left_page = page.is_some_and(|page| {
@@ -2311,6 +2316,13 @@ async fn act_one(
                 scratch.unchanged_click =
                     Some((win.win, obs.state, Selector::of(el), scratch.batch));
                 // The rest of the batch was planned on a page this press was meant to change.
+                if unconfirmed {
+                    return Did {
+                        ok: true,
+                        said: "pressed, but no change showed right away. The page may still be updating: check it now, and never press this again unless the page shows it did not land".into(),
+                        flow: Flow::Look,
+                    };
+                }
                 if page.is_some() {
                     return Did::failed(
                         "pressed once but the page has not changed, do not repeat it. Try a different control or ask for help",
