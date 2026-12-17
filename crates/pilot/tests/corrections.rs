@@ -457,3 +457,18 @@ async fn words_said_over_two_loops_at_once_join_neither() {
         "the words joined one of two loops: {seen:#?}"
     );
 }
+
+/// Breaks if a loop prompt stops saying how a correction reads in the goal, so a model could
+/// take "They added:" words as more of the first request instead of a change to it.
+#[test]
+fn both_loop_prompts_say_the_newest_words_win() {
+    for prompt in [
+        wingsuit_pilot::drive::DRIVE_PROMPT,
+        wingsuit_pilot::drive::LOCAL_DRIVE_PROMPT,
+    ] {
+        assert!(
+            prompt.contains("They added:") && prompt.contains("newest words win"),
+            "{prompt}"
+        );
+    }
+}

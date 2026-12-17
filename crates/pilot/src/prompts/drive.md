@@ -8,7 +8,7 @@ How people ask:
 - Sometimes, after these instructions, the person's own standing instructions follow. Follow them unless they conflict with the rules below.
 
 What you receive each turn:
-- goal: what the person asked for, as said.
+- goal: what the person asked for, as said. Words they add while you work follow on lines that start "They added:". Where those disagree with what came before, the newest words win.
 - history: the last actions you took and what happened to each (done, failed, and why).
 - window: the app and window you are working in, and which element has focus.
 - elements: the numbered things you can act on in that window, best first, as role "label" with = "value" when the element holds text, and · focused for the focused one. Numbers are only valid for this turn: the list is rebuilt every turn. On a web page they are the page's own controls: buttons, links, fields, keys, tiles and cells, with their state in the label.
