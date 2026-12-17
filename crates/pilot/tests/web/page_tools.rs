@@ -975,3 +975,39 @@ async fn a_ticking_clock_is_not_a_click_that_landed() {
     idle(&p).await;
     assert_eq!(label_now(&p, win, 41), "Sun", "{:?}", outcomes(&p));
 }
+
+/// Tango cycles a cell: one click is a sun, a second a moon. Tango in Dia ignores the press
+/// and takes a point click at the cell. Breaks if the loop presses first on every click (slow,
+/// and a late press could double a move), or if a second click on a cell this batch just changed
+/// is lost because its label moved on ("Empty" is now "Sun").
+#[tokio::test(start_paused = true)]
+async fn once_a_point_click_lands_the_batch_plays_by_point_and_a_cell_can_be_clicked_twice() {
+    let (probe, _, probe_llm) = page_pilot_on(board(), &[SOLVED]);
+    panel(&probe, "play the tango game that's open").await;
+    let cells = numbers(&observation(&probe_llm, 0), "Empty");
+    let play = format!(
+        r#"{{"note":"A moon, then a sun","actions":[{{"do":"click","n":{a}}},{{"do":"click","n":{a}}},{{"do":"click","n":{b}}}],"answer":null,"ask":null,"done":false}}"#,
+        a = cells[1],
+        b = cells[2]
+    );
+    let page = board();
+    let win = page.info.win;
+    let (p, _, _) = page_pilot_on(page, &[&play, SOLVED]);
+    p.fake.pointer_only(win);
+    p.fake.points_land(win);
+    for idx in [41, 42] {
+        p.fake.on_click(&format!("m:{idx}"), move |s| {
+            if let Some(cell) = s.elements.iter_mut().find(|e| e.idx == idx) {
+                cell.label = if cell.label == "Empty" { "Sun" } else { "Moon" }.into();
+            }
+        });
+    }
+    panel(&p, "play the tango game that's open").await;
+    assert_eq!(label_now(&p, win, 41), "Moon", "{:?}", outcomes(&p));
+    assert_eq!(label_now(&p, win, 42), "Sun", "{:?}", outcomes(&p));
+    assert!(pointer_asks(&p).is_empty(), "the mouse was never needed");
+    assert!(foreground_calls(&p).is_empty());
+    // Pressed once, to learn the page ignores presses; by point after that.
+    assert_eq!(clicks(&p.fake), ["m:41"]);
+    assert_eq!(point_clicks(&p).len(), 3, "{:?}", point_clicks(&p));
+}

@@ -1686,6 +1686,12 @@ struct Scratch {
     pointer: Option<wingsuit_proto::screen::WindowRef>,
     /// The window the loop already asked about the mouse: it asks once per goal.
     pointer_asked: Option<wingsuit_proto::screen::WindowRef>,
+    /// The window whose page ignored a press and took a background click at the point: the rest
+    /// of the goal clicks it there.
+    point_lands: Option<wingsuit_proto::screen::WindowRef>,
+    /// The page controls this batch clicked (window, whole-point frame, batch): the batch has
+    /// changed the page it planned on, so a control is found again where it was.
+    touched: Vec<(wingsuit_proto::screen::WindowRef, [i64; 4], usize)>,
 }
 
 /// A request to make a separate note or list gives no permission to append to the
@@ -2363,20 +2369,46 @@ async fn act_one(
                     "that control showed no change, do not repeat it. Choose a different approach or ask for help",
                 );
             }
-            // The user let this goal use their mouse on this page: no press first, which could
-            // land late and toggle twice. A risky control still goes through the commit rules.
+            // A batch that already changed this page finds the control again where it was: a
+            // cell this batch made a sun is no longer "Empty", and is still the one meant.
+            let mut selector = Selector::within(&obs.snap, el);
+            let mut label = el.label.clone();
+            if page.is_some()
+                && scratch
+                    .touched
+                    .iter()
+                    .any(|(w, _, batch)| *w == win.win && *batch == scratch.batch)
+            {
+                match found_again(ctx, win, ticket, el, &selector).await {
+                    Ok(Some((again, now))) => {
+                        selector = again;
+                        label = now;
+                    }
+                    Ok(None) => {}
+                    Err(did) => return did,
+                }
+            }
+            if page.is_some() {
+                scratch
+                    .touched
+                    .push((win.win, whole(&el.frame), scratch.batch));
+            }
+            // The page takes clicks only at the point: the user's mouse after their yes, or a
+            // background click where that already landed. No press first, which could land late
+            // and toggle twice. A risky control still goes through the commit rules.
+            let front = scratch.pointer == Some(win.win);
             if let Some(page) = page
-                && scratch.pointer == Some(win.win)
-                && !crate::risk::rule_floor(&el.label, None)
+                && (front || scratch.point_lands == Some(win.win))
+                && !crate::risk::rule_floor(&label, None)
             {
                 let request = link::Request::OnPage {
                     page: page.clone(),
-                    selector: Selector::within(&obs.snap, el),
+                    selector,
                     unseen: obs.cover.unseen(),
                 };
-                return match by_pointer(ctx, win, &request, None, host, ticket, true, goal).await {
-                    Ok(true) => Did::ok("done"),
-                    Ok(false) => Did::failed(POINTER_NO_CHANGE),
+                return match by_pointer(ctx, win, &request, None, host, ticket, front, goal).await {
+                    Ok(Pointed::Still) => Did::failed(POINTER_NO_CHANGE),
+                    Ok(_) => Did::ok("done"),
                     Err(did) => did,
                 };
             }
@@ -2388,11 +2420,7 @@ async fn act_one(
             if commit::is_text_role(&el.role) {
                 scratch.field = act.n;
             }
-            (
-                kind,
-                Aim::Element(Selector::within(&obs.snap, el)),
-                intent(el.label.clone()),
-            )
+            (kind, Aim::Element(selector), intent(label))
         }
         Verb::Type => {
             let Some(text) = act.text.clone().filter(|t| !t.is_empty()) else {
@@ -2766,6 +2794,44 @@ async fn act_one(
     }
 }
 
+/// A frame in whole points, as a look-alike control is bound (`skills::Twin`).
+#[allow(clippy::cast_possible_truncation)]
+fn whole(f: &Rect) -> [i64; 4] {
+    [f.x, f.y, f.w, f.h].map(|v| v.round() as i64)
+}
+
+/// `el` on the page as it is now, after this batch changed it: by `selector` when that still
+/// finds it, else the one control of its role and place at exactly its frame. `None` when
+/// neither finds it (the click then reports it gone).
+async fn found_again(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    ticket: &observation::Ticket,
+    el: &Element,
+    selector: &Selector,
+) -> Result<Option<(Selector, String)>, Did> {
+    let now = match ticket
+        .read_only(ctx, ctx.driver.page_snapshot(&ctx.session, win.win))
+        .await
+    {
+        Ok(Some(Ok(snap))) => snap,
+        Ok(Some(Err(_)) | None) => return Ok(None),
+        Err(end) => return Err(Did::end(false, "stopped", end)),
+    };
+    if selector.find_unique(&now).is_some() {
+        return Ok(None);
+    }
+    let at = whole(&el.frame);
+    let mut same = now
+        .elements
+        .iter()
+        .filter(|e| e.role == el.role && e.path == el.path && whole(&e.frame) == at);
+    let (Some(found), None) = (same.next(), same.next()) else {
+        return Ok(None);
+    };
+    Ok(Some((Selector::within(&now, found), found.label.clone())))
+}
+
 /// A page clicked with the user's mouse that still did not change.
 const POINTER_NO_CHANGE: &str = "clicked it with the mouse and the page did not change, do not repeat it. Try a different control or ask for help";
 /// How long a page gets to show a click before it is read again.
@@ -2787,8 +2853,13 @@ async fn pointer_ladder(
     scratch: &mut Scratch,
     goal: &Goal,
 ) -> Result<bool, Did> {
-    if by_pointer(ctx, win, request, baseline, host, ticket, false, goal).await? {
-        return Ok(true);
+    match by_pointer(ctx, win, request, baseline, host, ticket, false, goal).await? {
+        Pointed::Late => return Ok(true),
+        Pointed::Moved => {
+            scratch.point_lands = Some(win.win);
+            return Ok(true);
+        }
+        Pointed::Still => {}
     }
     if scratch.pointer_asked == Some(win.win) {
         return Ok(false);
@@ -2802,17 +2873,27 @@ async fn pointer_ladder(
         return Ok(false);
     }
     scratch.pointer = Some(win.win);
-    if by_pointer(ctx, win, request, None, host, ticket, true, goal).await? {
-        Ok(true)
-    } else {
+    if by_pointer(ctx, win, request, None, host, ticket, true, goal).await? == Pointed::Still {
         Err(Did::failed(POINTER_NO_CHANGE))
+    } else {
+        Ok(true)
     }
 }
 
+/// What a click at a control's centre did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pointed {
+    /// The press before it had landed after all: nothing was clicked.
+    Late,
+    /// Clicked, and the document changed.
+    Moved,
+    /// Clicked (or the click failed), and the document did not change.
+    Still,
+}
+
 /// One click at the centre of `request`'s control, read on the page as it is now: in the
-/// background, or `front` with the user's mouse through the host. True when the document
-/// changed. A page that already differs from `baseline` (an earlier press that landed late) is
-/// not clicked again.
+/// background, or `front` with the user's mouse through the host. A page that already differs
+/// from `baseline` (an earlier press that landed late) is not clicked again.
 #[allow(clippy::too_many_arguments)]
 async fn by_pointer(
     ctx: &AgentCtx,
@@ -2823,7 +2904,7 @@ async fn by_pointer(
     ticket: &observation::Ticket,
     front: bool,
     goal: &Goal,
-) -> Result<bool, Did> {
+) -> Result<Pointed, Did> {
     let changed = || Did {
         ok: false,
         said: "failed: the page changed. Read it again".into(),
@@ -2853,7 +2934,7 @@ async fn by_pointer(
     let before = read().await?;
     let before_state = steady(&document_only(&before));
     if baseline.is_some_and(|b| b != before_state) {
-        return Ok(true);
+        return Ok(Pointed::Late);
     }
     let Some(el) = request.target(&before, win) else {
         return Err(Did::failed(copy::DRIVE_NOT_THERE));
@@ -2887,7 +2968,7 @@ async fn by_pointer(
             if front {
                 return Err(Did::failed(why));
             }
-            return Ok(false);
+            return Ok(Pointed::Still);
         }
         Some(Ok(_)) => {}
     }
@@ -2900,7 +2981,11 @@ async fn by_pointer(
         Some(&ctx.name),
         json!({"front": front, "changed": moved}),
     );
-    Ok(moved)
+    Ok(if moved {
+        Pointed::Moved
+    } else {
+        Pointed::Still
+    })
 }
 
 /// The verified close control of what covers `page` now, after waiting out its countdown, or

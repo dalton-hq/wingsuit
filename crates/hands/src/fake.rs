@@ -207,6 +207,8 @@ struct State {
     needs_foreground: HashSet<&'static str>,
     /// Windows that answer only the real pointer: presses and background clicks change nothing.
     pointer_only: HashSet<WindowRef>,
+    /// Pointer-only windows that also take a background point click (LinkedIn Tango in Dia).
+    points_land: HashSet<WindowRef>,
     /// What changes in a window on its own each time it is read (a game's clock).
     on_read: HashMap<WindowRef, ClickEffect>,
     /// Each app's menu-bar commands, by pid.
@@ -481,6 +483,12 @@ impl FakeDriver {
     /// nothing. A point click in a session allowed the foreground lands on the element under it.
     pub fn pointer_only(&self, win: WindowRef) {
         self.lock().pointer_only.insert(win);
+    }
+
+    /// `win` takes a point click in the background too, the way a page that ignores an
+    /// Accessibility press still takes a synthetic mouse event at the point.
+    pub fn points_land(&self, win: WindowRef) {
+        self.lock().points_land.insert(win);
     }
 
     /// `win` changes on its own: `tick` runs on it before every read, like a page's ticking clock.
@@ -864,10 +872,11 @@ impl Driver for FakeDriver {
             return Ok(refused());
         }
         self.require_window(win)?;
-        // The real pointer, with the user's yes: it lands on the innermost element under it.
+        // The real pointer, with the user's yes (or a window that takes background points): it
+        // lands on the innermost element under it.
         let (mut snap, effect) = {
             let s = self.lock();
-            if !s.foreground.contains(session) {
+            if !s.foreground.contains(session) && !s.points_land.contains(&win) {
                 return Ok(outcome(Effect::Unverifiable, "clicked point"));
             }
             let snap = s.windows.get(&win).ok_or_else(|| not_found(win))?;
