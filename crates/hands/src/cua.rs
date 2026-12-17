@@ -2089,20 +2089,35 @@ impl Driver for CuaMcpDriver {
             .is_some_and(|t| t.foreground)
             .then(crate::ax::pointer)
             .flatten();
-        let done = self
-            .act_on(
+        let args = |c: &Capture| {
+            json!({
+                "pid": win.pid,
+                "window_id": win.window_id,
+                "x": (x - c.bounds.x) * c.scale,
+                "y": (y - c.bounds.y) * c.scale,
+                "capture_id": c.id,
+            })
+        };
+        let mut done = self.act_on(&mut slot, win, "click", args(&capture)).await;
+        // The driver let the capture go while the model thought (it keeps them a short while):
+        // take a fresh one of the same window and click the same point once more.
+        if matches!(&done, Err(DriverError::Protocol(code)) if code == "capture_expired" || code == "capture_stale")
+        {
+            self.take_capture(
                 &mut slot,
                 win,
-                "click",
-                json!({
-                    "pid": win.pid,
-                    "window_id": win.window_id,
-                    "x": (x - capture.bounds.x) * capture.scale,
-                    "y": (y - capture.bounds.y) * capture.scale,
-                    "capture_id": capture.id,
-                }),
+                tokio::time::Instant::now() + CAPTURE_TIMEOUT,
             )
-            .await;
+            .await?;
+            let fresh = slot
+                .as_mut()
+                .and_then(|t| t.captures.remove(&win))
+                .ok_or_else(|| DriverError::Protocol("capture without capture_id".into()))?;
+            if fresh.bounds != window.frame {
+                return Err(DriverError::StaleElement("capture_bounds".into()));
+            }
+            done = self.act_on(&mut slot, win, "click", args(&fresh)).await;
+        }
         #[cfg(target_os = "macos")]
         if let Some(home) = lent {
             crate::ax::give_pointer_back(home, (x, y));

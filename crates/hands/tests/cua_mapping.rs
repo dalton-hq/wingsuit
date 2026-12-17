@@ -824,6 +824,11 @@ impl FakeCua {
         self.replies.lock().unwrap().insert(tool.into(), result);
     }
 
+    /// The next `tools/call` for `tool` gets `result`; later ones get the usual reply.
+    fn reply_once(&self, tool: &str, result: Value) {
+        self.once.lock().unwrap().insert(tool.into(), result);
+    }
+
     fn refuse_once(&self, tool: &str) {
         self.once.lock().unwrap().insert(tool.into(), collision());
     }
@@ -1085,6 +1090,44 @@ async fn click_point_consumes_the_capture() {
     // Another session has its own captures.
     d.click_point("B", TEXTEDIT, 205.0, 134.0).await.unwrap();
     assert_eq!(fake.count("get_window_state"), 3);
+}
+
+/// A capture the driver has let go of while the model was thinking (`capture_expired`, or
+/// `capture_stale`) is taken again and the click sent once more, as cua-driver's guide says.
+#[tokio::test]
+async fn click_point_recaptures_an_expired_capture() {
+    for code in ["capture_expired", "capture_stale"] {
+        let fake = FakeCua::new(&[]);
+        fake.set(
+            "get_window_state",
+            capture_reply(1312.0, TEXTEDIT_BOUNDS, "cap-old"),
+        );
+        let d = fake.driver();
+        d.capture_png("A", TEXTEDIT).await.unwrap();
+        fake.set(
+            "get_window_state",
+            capture_reply(1312.0, TEXTEDIT_BOUNDS, "cap-new"),
+        );
+        fake.reply_once(
+            "click",
+            json!({"isError": true, "content": [{"type": "text", "text": "capture gone"}],
+                   "structuredContent": {"code": code}}),
+        );
+        d.click_point("A", TEXTEDIT, 205.0, 134.0)
+            .await
+            .unwrap_or_else(|e| panic!("{code}: {e:?}"));
+        let clicks: Vec<Value> = fake
+            .tool_calls()
+            .into_iter()
+            .filter(|(_, t, _)| t == "click")
+            .map(|(_, _, a)| a)
+            .collect();
+        assert_eq!(clicks.len(), 2, "{code}");
+        assert_eq!(clicks[0]["capture_id"], "cap-old");
+        assert_eq!(clicks[1]["capture_id"], "cap-new");
+        assert_eq!(clicks[1]["x"], clicks[0]["x"]);
+        assert_eq!(clicks[1]["y"], clicks[0]["y"]);
+    }
 }
 
 #[tokio::test]
