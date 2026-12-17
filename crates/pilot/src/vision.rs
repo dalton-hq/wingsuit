@@ -244,6 +244,40 @@ pub(crate) fn encode_rgba(rgba: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// The part of a screenshot of `window` that shows `area` (both in screen points), cut to the
+/// window. `None` when the area is not inside the window, when the image's shape no longer
+/// matches the window's (it moved or resized between the read and the shot, so no pixel can be
+/// placed exactly), or when the bytes are not a PNG.
+pub fn crop(png: &[u8], window: Rect, area: Rect) -> Option<Vec<u8>> {
+    let finite = |r: Rect| [r.x, r.y, r.w, r.h].into_iter().all(f64::is_finite);
+    if !finite(window) || !finite(area) || window.w <= 0.0 || window.h <= 0.0 {
+        return None;
+    }
+    let (w, h) = png_size(png)?;
+    let (sx, sy) = (f64::from(w) / window.w, f64::from(h) / window.h);
+    if (sx - sy).abs() > 0.02 * sx.max(sy) {
+        return None;
+    }
+    let x0 = ((area.x - window.x) * sx).floor().max(0.0);
+    let y0 = ((area.y - window.y) * sy).floor().max(0.0);
+    let x1 = ((area.x + area.w - window.x) * sx).ceil().min(f64::from(w));
+    let y1 = ((area.y + area.h - window.y) * sy).ceil().min(f64::from(h));
+    if x1 - x0 < 1.0 || y1 - y0 < 1.0 {
+        return None;
+    }
+    let (x0, y0, x1, y1) = (x0 as usize, y0 as usize, x1 as usize, y1 as usize);
+    let rgba = decode_rgba(png)?;
+    let stride = w as usize * 4;
+    if rgba.len() != stride * h as usize {
+        return None;
+    }
+    let mut out = Vec::with_capacity((x1 - x0) * (y1 - y0) * 4);
+    for row in rgba.chunks_exact(stride).take(y1).skip(y0) {
+        out.extend_from_slice(&row[x0 * 4..x1 * 4]);
+    }
+    encode_rgba(&out, (x1 - x0) as u32, (y1 - y0) as u32)
+}
+
 // ---------------------------------------------------------------- the Deep role
 
 /// One user message: the single turn every Claude call is.

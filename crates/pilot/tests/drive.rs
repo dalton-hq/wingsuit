@@ -224,6 +224,8 @@ struct Menus {
     late: Mutex<std::collections::HashMap<String, Late>>,
     /// The pending late change and the reads still to skip before it shows.
     pending: Mutex<Option<(WindowRef, usize, Late)>>,
+    /// What a capture returns instead of the fake's 1 × 1 image.
+    screen: Mutex<Option<Vec<u8>>>,
 }
 
 impl Menus {
@@ -241,6 +243,7 @@ impl Menus {
             unverified: std::sync::atomic::AtomicBool::new(false),
             late: Mutex::new(Default::default()),
             pending: Mutex::new(None),
+            screen: Mutex::new(None),
         })
     }
 
@@ -363,7 +366,8 @@ impl Driver for Menus {
         self.fake.open_app(session, app).await
     }
     async fn capture_png(&self, session: &str, win: WindowRef) -> Result<Vec<u8>, DriverError> {
-        self.fake.capture_png(session, win).await
+        let png = self.fake.capture_png(session, win).await?;
+        Ok(self.screen.lock().unwrap().clone().unwrap_or(png))
     }
     async fn end_session(&self, session: &str) -> Result<(), DriverError> {
         self.fake.end_session(session).await
@@ -1693,6 +1697,167 @@ async fn an_unconfirmed_press_on_an_unchanged_page_is_never_repeated() {
     assert_eq!(clicks(&h.s.fake), ["m:5"]);
     let second = llm.seen(1);
     assert!(second.contains("never press this again"), "{second}");
+}
+
+/// A `w` × `h` grey image.
+fn grey_png(w: u32, h: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut out, w, h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().unwrap();
+        writer
+            .write_image_data(&vec![200u8; (w * h * 4) as usize])
+            .unwrap();
+    }
+    out
+}
+
+/// OCR that records the size of each image it reads and the frame it was told it shows.
+#[derive(Default)]
+struct RecordingOcr {
+    seen: Mutex<Vec<((u32, u32), Rect)>>,
+}
+
+#[async_trait]
+impl wingsuit_pilot::vision::Ocr for RecordingOcr {
+    async fn recognize(
+        &self,
+        png: &[u8],
+        origin: Rect,
+    ) -> Result<Vec<wingsuit_proto::messages::TextBox>, String> {
+        let size = wingsuit_pilot::vision::png_size(png).ok_or("not a png")?;
+        self.seen.lock().unwrap().push((size, origin));
+        Ok(vec![wingsuit_proto::messages::TextBox {
+            text: "Row 1: C A T".into(),
+            frame: origin,
+            confidence: 0.9,
+        }])
+    }
+}
+
+/// The page's own area, inside an 800 × 600 window: no tabs, no address bar.
+const DOCUMENT: Rect = Rect {
+    x: 0.0,
+    y: 100.0,
+    w: 800.0,
+    h: 500.0,
+};
+
+/// On a web page the agent may look too, but only at the page: the
+/// screenshot is cut to the document's frame before OCR or a model sees it,
+/// so other tabs and the address bar never leave the browser.
+#[tokio::test(start_paused = true)]
+async fn look_on_a_page_sees_only_the_document_area() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Looking at the board",
+            vec![act(json!({"do": "look"}))],
+            false,
+        )),
+        Box::new(|seen: &str| {
+            assert!(seen.contains("Row 1: C A T"), "{seen}");
+            answer_turn("The first row reads CAT.").to_string()
+        }),
+    ]);
+    let mut h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    let ocr = Arc::new(RecordingOcr::default());
+    {
+        let ctx = Arc::get_mut(&mut h.s.ctx).unwrap();
+        ctx.ocr = Some(ocr.clone());
+        ctx.llm = Some(llm_router(llm.clone(), llm.clone(), true));
+    }
+    *h.menus.screen.lock().unwrap() = Some(grey_png(1600, 1200));
+    let mut page = word_game();
+    page.elements[1].frame = DOCUMENT;
+    h.s.fake.add_window(page.clone());
+    h.s.ctx
+        .leases
+        .lock()
+        .unwrap()
+        .acquire(&h.s.ctx.name, MAIL)
+        .unwrap();
+    let out = drive(
+        &h.s.ctx,
+        &page.info,
+        &goal("what does the first row of this word game say"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(
+        out.end,
+        DriveEnd::Done {
+            answer: Some("The first row reads CAT.".into())
+        },
+        "{out:?}"
+    );
+    // A 2× screenshot: the document is 1600 × 1000 of its 1600 × 1200 pixels.
+    assert_eq!(*ocr.seen.lock().unwrap(), [((1600, 1000), DOCUMENT)]);
+    let images: Vec<(u32, u32)> = llm
+        .others
+        .lock()
+        .unwrap()
+        .iter()
+        .flat_map(|req| req.messages.iter().flat_map(|m| m.parts.iter()))
+        .filter_map(|part| match part {
+            Part::ImagePng(png) => wingsuit_pilot::vision::png_size(png),
+            Part::Text(_) => None,
+        })
+        .collect();
+    assert_eq!(images, [(1600, 1000)]);
+}
+
+/// A page scrolled up under the browser's bars, with no viewport to bound it,
+/// has no area of its own: the look takes no screenshot at all, and the agent
+/// hears why and goes on from the elements.
+#[tokio::test(start_paused = true)]
+async fn a_page_look_with_no_clear_document_area_takes_no_screenshot() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Looking at the board",
+            vec![act(json!({"do": "look"}))],
+            false,
+        )),
+        Box::new(|seen: &str| {
+            assert!(seen.contains("nothing was captured"), "{seen}");
+            assert!(!seen.contains("Row 1: C A T"), "{seen}");
+            answer_turn("The first row is still empty.").to_string()
+        }),
+    ]);
+    let mut h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    let ocr = Arc::new(RecordingOcr::default());
+    {
+        let ctx = Arc::get_mut(&mut h.s.ctx).unwrap();
+        ctx.ocr = Some(ocr.clone());
+        ctx.llm = Some(llm_router(llm.clone(), llm.clone(), true));
+    }
+    *h.menus.screen.lock().unwrap() = Some(grey_png(1600, 1200));
+    let mut page = word_game();
+    page.elements[1].frame = Rect {
+        x: 0.0,
+        y: -400.0,
+        w: 800.0,
+        h: 2000.0,
+    };
+    h.s.fake.add_window(page.clone());
+    h.s.ctx
+        .leases
+        .lock()
+        .unwrap()
+        .acquire(&h.s.ctx.name, MAIL)
+        .unwrap();
+    let out = drive(
+        &h.s.ctx,
+        &page.info,
+        &goal("what does the first row of this word game say"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(matches!(out.end, DriveEnd::Done { .. }), "{out:?}");
+    assert_eq!(captures(&h.s.fake), 0);
+    assert!(ocr.seen.lock().unwrap().is_empty());
+    assert!(llm.others.lock().unwrap().is_empty());
 }
 
 fn browser_with_tabs() -> WindowSnapshot {

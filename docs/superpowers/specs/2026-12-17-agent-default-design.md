@@ -72,7 +72,10 @@ correctly without human intervention.**
   no verified change and continues; the loop detector and the unchanged-click guard stop blind
   repeats.
 - **L4. Look works on pages.** The screenshot is cropped to the page's document area, so other
-  tabs and the browser's own chrome are never sent.
+  tabs and the browser's own chrome are never sent. The area is the one top-level document, cut
+  to the window and to the scroll area that clips it. When anything of the browser's own still
+  shows inside it (a scrolled page with no viewport to bound it), no screenshot is taken and the
+  look says so; the shot is also refused when its shape no longer matches the window.
 - **L5. Recovery view.** After a failed action, a press with no change, a held question or a
   rejected "done", the next observation lists up to 200 elements instead of the top 60.
 - **L6. Escalation.** The same signals make the next turn use the Deep role at high effort with

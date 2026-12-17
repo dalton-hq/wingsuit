@@ -452,3 +452,97 @@ async fn deep_thinks_point_over_delete_text_counts_down() {
     );
     assert_eq!(points(&fake), vec![(400.0, 150.0)]);
 }
+
+/// A `w` × `h` screenshot: the top `top` rows red (the browser's own bars), the rest blue.
+fn banded(w: u32, h: u32, top: u32) -> Vec<u8> {
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        let px = if y < top {
+            [255, 0, 0, 255]
+        } else {
+            [0, 0, 255, 255]
+        };
+        for _ in 0..w {
+            rgba.extend_from_slice(&px);
+        }
+    }
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut out, w, h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().unwrap();
+        writer.write_image_data(&rgba).unwrap();
+    }
+    out
+}
+
+/// Every pixel of a PNG, as RGBA.
+fn pixels(png: &[u8]) -> Vec<[u8; 4]> {
+    let mut reader = png::Decoder::new(std::io::Cursor::new(png))
+        .read_info()
+        .unwrap();
+    let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut buf).unwrap();
+    assert_eq!(info.color_type, png::ColorType::Rgba);
+    buf[..info.buffer_size()].as_chunks::<4>().0.to_vec()
+}
+
+const WINDOW: Rect = Rect {
+    x: 100.0,
+    y: 50.0,
+    w: 800.0,
+    h: 600.0,
+};
+
+/// A crop keeps exactly the area's pixels, at the screenshot's own scale.
+#[test]
+fn a_crop_keeps_only_the_areas_pixels() {
+    // A 2× screenshot whose top 100 points (200 pixels) are the browser's bars.
+    let shot = banded(1600, 1200, 200);
+    let page = Rect {
+        x: 100.0,
+        y: 150.0,
+        w: 800.0,
+        h: 500.0,
+    };
+    let cut = wingsuit_pilot::vision::crop(&shot, WINDOW, page).unwrap();
+    assert_eq!(wingsuit_pilot::vision::png_size(&cut), Some((1600, 1000)));
+    assert!(pixels(&cut).iter().all(|p| *p == [0, 0, 255, 255]));
+}
+
+/// An area that reaches past the window is cut to the window.
+#[test]
+fn a_crop_never_reaches_past_the_window() {
+    let shot = banded(800, 600, 0);
+    let wide = Rect {
+        x: 0.0,
+        y: 300.0,
+        w: 2000.0,
+        h: 2000.0,
+    };
+    let cut = wingsuit_pilot::vision::crop(&shot, WINDOW, wide).unwrap();
+    assert_eq!(wingsuit_pilot::vision::png_size(&cut), Some((800, 350)));
+}
+
+/// No crop for an area outside the window, a screenshot whose shape no longer
+/// matches the window (it was resized in between), or bytes that are not a PNG.
+#[test]
+fn a_crop_refuses_what_it_cannot_place_exactly() {
+    let shot = banded(1600, 1200, 200);
+    let outside = Rect {
+        x: 1000.0,
+        y: 50.0,
+        w: 100.0,
+        h: 100.0,
+    };
+    assert_eq!(wingsuit_pilot::vision::crop(&shot, WINDOW, outside), None);
+    let resized = banded(1600, 900, 200);
+    assert_eq!(wingsuit_pilot::vision::crop(&resized, WINDOW, WINDOW), None);
+    assert_eq!(
+        wingsuit_pilot::vision::crop(b"not a png", WINDOW, WINDOW),
+        None
+    );
+    let empty = Rect { w: 0.0, ..WINDOW };
+    assert_eq!(wingsuit_pilot::vision::crop(&shot, empty, WINDOW), None);
+}

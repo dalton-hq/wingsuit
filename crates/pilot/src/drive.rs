@@ -875,13 +875,14 @@ async fn read_window(
 /// The OCR's words for `win`, when this agent may take its pixels and has OCR.
 async fn ocr_text(ctx: &AgentCtx, win: &WindowInfo) -> Option<String> {
     ctx.ocr.as_ref()?;
-    ocr_words(ctx, win, &verify::capture(ctx, win).await?).await
+    let png = verify::capture(ctx, win).await?;
+    ocr_lines(ctx, &png, win.frame).await
 }
 
-/// The OCR's words in `png`, a capture of `win`.
-async fn ocr_words(ctx: &AgentCtx, win: &WindowInfo, png: &[u8]) -> Option<String> {
+/// The OCR's words in `png`, an image of `origin` on screen, with typed secrets hidden.
+async fn ocr_lines(ctx: &AgentCtx, png: &[u8], origin: Rect) -> Option<String> {
     let engine = ctx.ocr.clone()?;
-    let boxes = engine.recognize(png, win.frame).await.ok()?;
+    let boxes = engine.recognize(png, origin).await.ok()?;
     let lines: Vec<String> = boxes
         .iter()
         .map(|b| clip(&b.text, MAX_LINE_CHARS))
@@ -891,60 +892,117 @@ async fn ocr_words(ctx: &AgentCtx, win: &WindowInfo, png: &[u8]) -> Option<Strin
     (!lines.is_empty()).then(|| candidates::hide(&lines.join("\n"), &ctx.typed_secrets()))
 }
 
+/// The Deep role's description of `png` for the goal, in the cloud only.
+async fn described(ctx: &AgentCtx, llm: &LlmRouter, png: &[u8], goal: &Goal) -> Option<String> {
+    if !llm.uses_cloud_for(LlmRole::Deep) {
+        return None;
+    }
+    let (png, _) = crate::vision::fit_for_claude(png)?;
+    let (client, model) = llm.pick(LlmRole::Deep);
+    let req = LlmRequest {
+        system: system_prompt(LOOK_PROMPT, &ctx.cfg.instructions),
+        messages: crate::vision::user(vec![
+            Part::ImagePng(png),
+            Part::Text(format!("<goal>{}</goal>", goal.text)),
+        ]),
+        max_tokens: LOOK_MAX_TOKENS,
+        effort: Some(Effort::Low),
+        json_schema: None,
+    };
+    let deadline = Duration::from_millis(u64::from(ctx.cfg.drive.cloud_ms));
+    match timeout(deadline, client.complete(&model, &req)).await {
+        Ok(Ok(res)) if res.stop == StopReason::EndTurn => {
+            Some(candidates::hide(res.text.trim(), &ctx.typed_secrets()))
+        }
+        _ => None,
+    }
+}
+
+/// A look on a page whose own area cannot be told apart from the browser's takes no shot.
+const NO_PAGE_AREA: &str = "(The page's own area could not be told apart from the browser's, so nothing was captured. Read the elements and text instead.)";
+
+/// The part of a window's pixels a look may read: the window's frame as last read and the
+/// area inside it.
+#[derive(Debug, Clone, Copy)]
+struct Cut {
+    window: Rect,
+    area: Rect,
+}
+
+/// A look on a page whose shot could not be cut to the document reads none of it.
+const NO_PAGE_CUT: &str =
+    "(The page could not be cut out of the window's pixels, so nothing was read.)";
+
+/// What a look may read of a window's pixels.
+enum Sight {
+    /// The whole window.
+    Window,
+    /// A web page: its document area only, and nothing when that area is unknown.
+    Page(Option<Cut>),
+}
+
 /// What the window's pixels show, as text: the OCR's words, and in the cloud the Deep role's
-/// description. Never for a window this agent may not capture.
+/// description. Never for a window this agent may not capture. With a cut, only that part of
+/// the shot is read or sent: on a page, the document, never the tabs or the address bar.
 async fn look(
     ctx: &AgentCtx,
     llm: &LlmRouter,
     win: &WindowInfo,
     goal: &Goal,
-    page: bool,
+    sight: Sight,
 ) -> String {
+    const NOTHING: &str = "(Nothing could be read from the pixels.)";
     if !verify::may_capture(ctx, win) {
         return "(I may not look at this window.)".into();
     }
-    let mut out = Vec::new();
-    // One capture serves the OCR, the page's rows and the description; none when none reads it.
-    let png = if ctx.ocr.is_some() || page || llm.uses_cloud_for(LlmRole::Deep) {
-        verify::capture(ctx, win).await
-    } else {
-        None
+    let page = matches!(sight, Sight::Page(_));
+    if ctx.ocr.is_none() && !page && !llm.uses_cloud_for(LlmRole::Deep) {
+        return NOTHING.into();
+    }
+    // One capture serves the OCR, the page's rows and the description. None on a page whose
+    // own area is unknown: its rows are read without their colors.
+    let shot = match sight {
+        Sight::Page(None) => None,
+        _ => verify::capture(ctx, win).await,
     };
-    if let Some(png) = &png
-        && let Some(words) = ocr_words(ctx, win, png).await
+    let mut out = Vec::new();
+    // The pixels that may be read: the window, or on a page only the document's own area,
+    // never the tabs, the address bar or the browser's panels.
+    let read = match (&sight, &shot) {
+        (Sight::Page(None), _) => {
+            out.push(NO_PAGE_AREA.to_owned());
+            None
+        }
+        (_, None) => None,
+        (Sight::Window, Some(shot)) => Some((shot.clone(), win.frame)),
+        (Sight::Page(Some(cut)), Some(shot)) => {
+            match crate::vision::crop(shot, cut.window, cut.area) {
+                Some(png) => Some((png, cut.area)),
+                None => {
+                    out.push(NO_PAGE_CUT.to_owned());
+                    None
+                }
+            }
+        }
+    };
+    if let Some((png, origin)) = &read
+        && let Some(words) = ocr_lines(ctx, png, *origin).await
     {
         out.push(words);
     }
     // A page's own rows, measured on this Mac: where each cell is and the color behind it.
-    if page && let Some(rows) = page_rows(ctx, win, png.clone()).await {
+    if page && let Some(rows) = page_rows(ctx, win, shot.clone()).await {
         out.push(format!(
             "The page's rows, top to bottom (y and x in window points; a color is the fill behind the text):\n{rows}"
         ));
     }
-    if llm.uses_cloud_for(LlmRole::Deep)
-        && let Some(png) = png
-        && let Some((png, _)) = crate::vision::fit_for_claude(&png)
+    if let Some((png, _)) = &read
+        && let Some(seen) = described(ctx, llm, png, goal).await
     {
-        let (client, model) = llm.pick(LlmRole::Deep);
-        let req = LlmRequest {
-            system: system_prompt(LOOK_PROMPT, &ctx.cfg.instructions),
-            messages: crate::vision::user(vec![
-                Part::ImagePng(png),
-                Part::Text(format!("<goal>{}</goal>", goal.text)),
-            ]),
-            max_tokens: LOOK_MAX_TOKENS,
-            effort: Some(Effort::Low),
-            json_schema: None,
-        };
-        let deadline = Duration::from_millis(u64::from(ctx.cfg.drive.cloud_ms));
-        if let Ok(Ok(res)) = timeout(deadline, client.complete(&model, &req)).await
-            && res.stop == StopReason::EndTurn
-        {
-            out.push(candidates::hide(res.text.trim(), &ctx.typed_secrets()));
-        }
+        out.push(seen);
     }
     if out.is_empty() {
-        "(Nothing could be read from the pixels.)".into()
+        NOTHING.into()
     } else {
         out.join("\n")
     }
@@ -1984,12 +2042,20 @@ async fn act_one(
             return Did::ok("done");
         }
         Verb::Look => {
+            // On a page, only the document's own area: never the tabs or the address bar.
+            let sight = match page.map(|_| web::document_area(&obs.snap)) {
+                None => Sight::Window,
+                Some(area) => Sight::Page(area.map(|area| Cut {
+                    window: obs.snap.info.frame,
+                    area,
+                })),
+            };
             let seen = tokio::select! {
                 biased;
                 () = ctx.cancel.cancelled() => {
                     return Did::end(false, "stopped", DriveEnd::Cancelled);
                 }
-                s = look(ctx, llm, win, goal, page.is_some()) => s,
+                s = look(ctx, llm, win, goal, sight) => s,
             };
             scratch.looked = Some(seen);
             return Did {

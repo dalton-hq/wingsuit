@@ -13,7 +13,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio::process::Command;
 use tokio::time::timeout;
-use wingsuit_proto::screen::{Element, WindowInfo, WindowSnapshot};
+use wingsuit_proto::screen::{Element, Rect, WindowInfo, WindowSnapshot};
 use wingsuit_proto::secret;
 
 use crate::spans::COMMAND_VERBS;
@@ -68,6 +68,60 @@ pub(crate) fn https_address<'a>(snap: &'a WindowSnapshot, win: &WindowInfo) -> O
 
 fn top_level_document(e: &Element) -> bool {
     e.role == "AXWebArea" && e.path.split('/').filter(|p| *p == "AXWebArea").count() == 1
+}
+
+/// The overlap of two rectangles with positive area.
+fn overlap(a: Rect, b: Rect) -> Option<Rect> {
+    let (x0, y0) = (a.x.max(b.x), a.y.max(b.y));
+    let (x1, y1) = ((a.x + a.w).min(b.x + b.w), (a.y + a.h).min(b.y + b.h));
+    (x1 > x0 && y1 > y0).then_some(Rect {
+        x: x0,
+        y: y0,
+        w: x1 - x0,
+        h: y1 - y0,
+    })
+}
+
+/// The part of a browser window that shows the page itself: the one top-level document, cut
+/// to the window and to the scroll area that clips it, so a screenshot cut to it never shows
+/// the tabs, the address bar or a panel of the browser's own. `None` when there is no single
+/// document, or when anything outside the page still shows inside the area: a scrolled document
+/// with no viewport to bound it reaches up under the browser's bars.
+pub(crate) fn document_area(snap: &WindowSnapshot) -> Option<Rect> {
+    let mut roots = snap.elements.iter().filter(|e| top_level_document(e));
+    let root = roots.next()?;
+    if roots.next().is_some() {
+        return None;
+    }
+    let under = |e: &Element, parent: &str| {
+        e.path
+            .strip_prefix(parent)
+            .is_some_and(|rest| rest.starts_with('/'))
+    };
+    // Paths name roles, not nodes: every element on the document's path is taken as an
+    // ancestor, and every scroll area among them clips it.
+    let above = |e: &Element| under(root, &e.path);
+    let views: Vec<&Element> = snap
+        .elements
+        .iter()
+        .filter(|e| e.role == "AXScrollArea" && above(e) && e.frame.intersects(&root.frame))
+        .collect();
+    let window = snap.info.frame;
+    if views.is_empty() && (root.frame.y < window.y || root.frame.x < window.x) {
+        return None;
+    }
+    let mut area = overlap(root.frame, window)?;
+    for view in &views {
+        area = overlap(area, view.frame)?;
+    }
+    let shows_outside = snap.elements.iter().any(|e| {
+        !std::ptr::eq(e, root)
+            && !under(e, &root.path)
+            && !above(e)
+            && !views.iter().any(|v| under(e, &v.path))
+            && e.frame.intersects(&area)
+    });
+    (!shows_outside).then_some(area)
 }
 
 /// Keep rejection reasons safe to record. Never log addresses, titles or field values.
@@ -1238,6 +1292,152 @@ mod tests {
 
     const WIKI: &str = "https://en.wikipedia.org/wiki/Special:Search?search=";
 
+    fn rect(x: f64, y: f64, w: f64, h: f64) -> Rect {
+        Rect { x, y, w, h }
+    }
+
+    fn node(role: &str, path: &str, frame: Rect) -> Element {
+        Element {
+            idx: 0,
+            token: String::new(),
+            role: role.into(),
+            label: String::new(),
+            value: None,
+            frame,
+            enabled: true,
+            focused: false,
+            path: path.into(),
+            secure: false,
+        }
+    }
+
+    const VIEW: &str = "AXWindow/AXSplitGroup/AXTabGroup/AXGroup/AXScrollArea";
+
+    /// Safari, scrolled down: the document's frame starts far above the window
+    /// and runs far below it. Only its scroll area shows.
+    fn scrolled_safari(elements: Vec<Element>) -> WindowSnapshot {
+        let mut all = vec![
+            node("AXWindow", "AXWindow", rect(0., 0., 800., 600.)),
+            node(
+                "AXTextField",
+                "AXWindow/AXToolbar/AXTextField",
+                rect(200., 30., 400., 24.),
+            ),
+            node(
+                "AXRadioButton",
+                "AXWindow/AXGroup/AXRadioButton",
+                rect(0., 70., 200., 28.),
+            ),
+            node("AXScrollArea", VIEW, rect(0., 100., 800., 500.)),
+            node(
+                "AXScrollBar",
+                &format!("{VIEW}/AXScrollBar"),
+                rect(785., 100., 15., 500.),
+            ),
+            node(
+                "AXWebArea",
+                &format!("{VIEW}/AXWebArea"),
+                rect(0., -900., 800., 3000.),
+            ),
+            node(
+                "AXLink",
+                &format!("{VIEW}/AXWebArea/AXLink"),
+                rect(40., 200., 80., 20.),
+            ),
+        ];
+        all.extend(elements);
+        WindowSnapshot {
+            info: WindowInfo {
+                win: wingsuit_proto::screen::WindowRef {
+                    pid: 9,
+                    window_id: 90,
+                },
+                app_name: "Safari".into(),
+                bundle_id: "com.apple.Safari".into(),
+                title: "Words".into(),
+                frame: rect(0., 0., 800., 600.),
+                on_screen: true,
+                focused: true,
+            },
+            elements: all,
+            t_ns: 1,
+        }
+    }
+
+    #[test]
+    fn the_page_area_is_the_document_cut_to_its_viewport() {
+        let snap = scrolled_safari(vec![]);
+        assert_eq!(document_area(&snap), Some(rect(0., 100., 800., 500.)));
+    }
+
+    #[test]
+    fn an_unscrolled_page_with_no_viewport_is_its_own_frame_in_the_window() {
+        let mut snap = scrolled_safari(vec![]);
+        snap.elements
+            .retain(|e| !matches!(e.role.as_str(), "AXScrollArea" | "AXScrollBar"));
+        snap.elements
+            .iter_mut()
+            .filter(|e| e.role == "AXWebArea")
+            .for_each(|e| e.frame = rect(0., 100., 800., 700.));
+        assert_eq!(document_area(&snap), Some(rect(0., 100., 800., 500.)));
+    }
+
+    /// Without the viewport that clips it, a scrolled document reaches up
+    /// over the tabs and the address bar: nothing may be cut from it.
+    #[test]
+    fn a_page_that_reaches_under_the_browsers_bars_has_no_area() {
+        let mut scrolled = scrolled_safari(vec![]);
+        scrolled
+            .elements
+            .retain(|e| !matches!(e.role.as_str(), "AXScrollArea" | "AXScrollBar"));
+        assert_eq!(document_area(&scrolled), None);
+        let mut nudged = scrolled_safari(vec![]);
+        nudged
+            .elements
+            .retain(|e| !matches!(e.role.as_str(), "AXScrollArea" | "AXScrollBar"));
+        nudged
+            .elements
+            .iter_mut()
+            .filter(|e| e.role == "AXWebArea")
+            .for_each(|e| e.frame = rect(0., 60., 800., 3000.));
+        assert_eq!(document_area(&nudged), None);
+    }
+
+    /// A panel of the browser's own over the page (a sidebar, a find bar)
+    /// would show in the cut: none is taken.
+    #[test]
+    fn browser_controls_over_the_page_leave_no_area() {
+        let panel = node(
+            "AXButton",
+            "AXWindow/AXSplitGroup/AXGroup/AXButton",
+            rect(10., 300., 120., 24.),
+        );
+        assert_eq!(document_area(&scrolled_safari(vec![panel])), None);
+    }
+
+    #[test]
+    fn no_single_top_level_document_means_no_area() {
+        let mut none = scrolled_safari(vec![]);
+        none.elements.retain(|e| e.role != "AXWebArea");
+        assert_eq!(document_area(&none), None);
+        let second = node(
+            "AXWebArea",
+            "AXWindow/AXSplitGroup/AXTabGroup/AXGroup/AXWebArea",
+            rect(0., 100., 400., 500.),
+        );
+        assert_eq!(document_area(&scrolled_safari(vec![second])), None);
+        // A frame inside the page is part of the page, not a second document.
+        let frame = node(
+            "AXWebArea",
+            &format!("{VIEW}/AXWebArea/AXGroup/AXWebArea"),
+            rect(40., 300., 300., 200.),
+        );
+        assert_eq!(
+            document_area(&scrolled_safari(vec![frame])),
+            Some(rect(0., 100., 800., 500.))
+        );
+    }
+
     #[test]
     fn indirect_destinations_do_not_invent_a_url_or_drop_a_follow_up() {
         for words in [
@@ -1611,7 +1811,7 @@ mod tests {
         }
     }
 
-    fn node(role: &str, label: &str, path: &str, value: Option<&str>) -> Element {
+    fn dia_node(role: &str, label: &str, path: &str, value: Option<&str>) -> Element {
         Element {
             idx: 0,
             token: String::new(),
@@ -1651,8 +1851,8 @@ mod tests {
     #[test]
     fn a_window_without_an_address_bar_is_verified_by_its_document() {
         const GAME: &str = "https://www.linkedin.com/games/tango";
-        let page = |url: Option<&str>| node("AXWebArea", "Tango", "AXWindow/AXWebArea", url);
-        let button = node("AXButton", "Start", "AXWindow/AXWebArea/AXButton", None);
+        let page = |url: Option<&str>| dia_node("AXWebArea", "Tango", "AXWindow/AXWebArea", url);
+        let button = dia_node("AXButton", "Start", "AXWindow/AXWebArea/AXButton", None);
         let snap = dia_window(vec![page(Some(GAME)), button.clone()]);
         assert_eq!(checked_address(&snap, &snap.info), Ok(GAME));
         for (elements, reason) in [
@@ -1670,7 +1870,7 @@ mod tests {
             let snap = dia_window(elements);
             assert_eq!(checked_address(&snap, &snap.info), Err(reason));
         }
-        let mut editing = node(
+        let mut editing = dia_node(
             "AXTextField",
             "address bar",
             "AXWindow/AXToolbar/AXTextField",
