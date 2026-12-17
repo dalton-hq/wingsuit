@@ -202,13 +202,26 @@ fn check_refusal(result: &Value) -> Result<(), DriverError> {
             || s.get("status").and_then(Value::as_str) == Some("refused")
     });
     if is_error || refused {
-        return Err(structured
-            .and_then(error_code)
+        let code = structured.and_then(error_code);
+        // A generic failure keeps the driver's own first sentence: the code alone says nothing.
+        if code == Some(GENERIC_FAILURE)
+            && let Some(text) = result
+                .pointer("/content/0/text")
+                .and_then(Value::as_str)
+                .and_then(|t| t.lines().map(str::trim).find(|l| !l.is_empty()))
+        {
+            let text: String = text.chars().take(300).collect();
+            return Err(DriverError::Protocol(format!("{GENERIC_FAILURE}: {text}")));
+        }
+        return Err(code
             .map(map_error_code)
             .unwrap_or_else(|| DriverError::Protocol("tool error without a code".into())));
     }
     Ok(())
 }
+
+/// cua-driver's code for a call that threw: its text is the only account of why.
+const GENERIC_FAILURE: &str = "tool_invocation_failed";
 
 /// The action's own sentence. Only the first paragraph of the summary is kept
 /// (the text before the first blank line): everything the driver appends about

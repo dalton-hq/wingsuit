@@ -2852,7 +2852,19 @@ async fn by_pointer(
     };
     match clicked {
         None => return Err(Did::end(false, "stopped", DriveEnd::Cancelled)),
-        Some(Err(why)) => return Err(Did::failed(why)),
+        Some(Err(why)) => {
+            ctx.tracer.mark(
+                names::DRIVE_POINTER,
+                Some(goal.utterance),
+                Some(&ctx.name),
+                json!({"front": front, "error": why}),
+            );
+            // In the background it is one rung of the ladder: the ask for the mouse comes next.
+            if front {
+                return Err(Did::failed(why));
+            }
+            return Ok(false);
+        }
         Some(Ok(_)) => {}
     }
     settle().await?;

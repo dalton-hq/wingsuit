@@ -479,7 +479,8 @@ fn error_code_extraction_order() {
         ),
         (
             "missing_required_field.json",
-            Protocol("tool_invocation_failed".into()),
+            // A generic failure keeps the driver's own sentence: the code alone says nothing.
+            Protocol("tool_invocation_failed: Missing required string field: text".into()),
         ),
         (
             "permissions_pending.json",

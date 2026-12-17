@@ -862,3 +862,63 @@ async fn a_board_that_ignores_background_clicks_is_played_with_the_mouse_after_a
     // The second cell went straight to the mouse: no press that might land late.
     assert_eq!(clicks(&p.fake), ["m:42"]);
 }
+
+/// Breaks if a background click that errors ends the goal: in Dia the driver once refused it
+/// outright, and the loop stopped before it could ask for the mouse. The error is traced, and
+/// the ask still comes.
+#[tokio::test(start_paused = true)]
+async fn a_background_click_that_errors_still_leads_to_the_mouse_ask() {
+    let (probe, _, probe_llm) = page_pilot_on(board(), &[SOLVED]);
+    panel(&probe, "play the tango game that's open").await;
+    let cells = numbers(&observation(&probe_llm, 0), "Empty");
+    let play = format!(
+        r#"{{"note":"Placing a sun","actions":[{{"do":"click","n":{}}}],"answer":null,"ask":null,"done":false}}"#,
+        cells[1]
+    );
+    let page = board();
+    let win = page.info.win;
+    let (p, _, _) = page_pilot_on(page, &[&play, SOLVED]);
+    p.fake.pointer_only(win);
+    p.fake.on_click("m:41", |s| {
+        if let Some(cell) = s.elements.iter_mut().find(|e| e.idx == 41) {
+            cell.label = "Sun".into();
+        }
+    });
+    p.fake.fail_on(
+        "click_point",
+        wingsuit_hands::DriverError::Protocol("tool_invocation_failed: boom".into()),
+    );
+    send(
+        &p,
+        PilotEvent::UserTask {
+            text: "play the tango game that's open".into(),
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    until(|| !pointer_asks(&p).is_empty()).await;
+    let ask = pointer_asks(&p).pop().unwrap();
+    send(
+        &p,
+        PilotEvent::AllowForeground {
+            agent: "A".into(),
+            borrow_id: ask.borrow_id.unwrap(),
+        },
+    )
+    .await;
+    idle(&p).await;
+    assert_eq!(label_now(&p, win, 41), "Sun", "{:?}", outcomes(&p));
+    let traced: Vec<_> = p
+        .sink
+        .spans()
+        .into_iter()
+        .filter(|s| s.name == names::DRIVE_POINTER)
+        .map(|s| s.attrs)
+        .collect();
+    assert!(
+        traced[0]["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("boom")),
+        "{traced:?}"
+    );
+}
