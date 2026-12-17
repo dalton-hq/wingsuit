@@ -1793,7 +1793,8 @@ async fn look_on_a_page_sees_only_the_document_area() {
         "{out:?}"
     );
     // A 2× screenshot: the document is 1600 × 1000 of its 1600 × 1200 pixels.
-    assert_eq!(*ocr.seen.lock().unwrap(), [((1600, 1000), DOCUMENT)]);
+    // The thin page's words are read on the first turn, and again for the look.
+    assert_eq!(*ocr.seen.lock().unwrap(), [((1600, 1000), DOCUMENT); 2]);
     let images: Vec<(u32, u32)> = llm
         .others
         .lock()
@@ -1858,6 +1859,79 @@ async fn a_page_look_with_no_clear_document_area_takes_no_screenshot() {
     assert_eq!(captures(&h.s.fake), 0);
     assert!(ocr.seen.lock().unwrap().is_empty());
     assert!(llm.others.lock().unwrap().is_empty());
+}
+
+/// The word game with its document in `frame`, OCR that reads "Row 1: C A
+/// T", and a 2× screenshot.
+fn thin_page(llm: Arc<ScriptLlm>, frame: Rect) -> (Harness, Arc<RecordingOcr>, WindowSnapshot) {
+    let mut h = harness(PilotConfig::default(), llm, vec![]);
+    let ocr = Arc::new(RecordingOcr::default());
+    Arc::get_mut(&mut h.s.ctx).unwrap().ocr = Some(ocr.clone());
+    *h.menus.screen.lock().unwrap() = Some(grey_png(1600, 1200));
+    let mut page = word_game();
+    page.elements[1].frame = frame;
+    h.s.fake.add_window(page.clone());
+    h.s.ctx
+        .leases
+        .lock()
+        .unwrap()
+        .acquire(&h.s.ctx.name, MAIL)
+        .unwrap();
+    (h, ocr, page)
+}
+
+/// A page whose tree says little (a board drawn as images) gets the words in
+/// its own area read on this Mac, as a thin window does: the agent sees the
+/// board without asking to look, and nothing outside the page is read.
+#[tokio::test(start_paused = true)]
+async fn a_thin_page_gets_the_words_in_its_own_area_without_a_look() {
+    let llm = ScriptLlm::new(vec![Box::new(|seen: &str| {
+        assert!(seen.contains("<screen_text>\nRow 1: C A T"), "{seen}");
+        answer_turn("The first row reads CAT.").to_string()
+    })]);
+    let (h, ocr, page) = thin_page(llm.clone(), DOCUMENT);
+    let out = drive(
+        &h.s.ctx,
+        &page.info,
+        &goal("what does the first row of this word game say"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(
+        out.end,
+        DriveEnd::Done {
+            answer: Some("The first row reads CAT.".into())
+        },
+        "{out:?}"
+    );
+    assert_eq!(*ocr.seen.lock().unwrap(), [((1600, 1000), DOCUMENT)]);
+}
+
+/// A thin page whose own area cannot be told apart from the browser's is
+/// never captured for its words.
+#[tokio::test(start_paused = true)]
+async fn a_thin_page_with_no_clear_area_is_never_captured() {
+    let llm = ScriptLlm::new(vec![Box::new(|seen: &str| {
+        assert!(!seen.contains("<screen_text>"), "{seen}");
+        answer_turn("The first row is still empty.").to_string()
+    })]);
+    let scrolled = Rect {
+        x: 0.0,
+        y: -400.0,
+        w: 800.0,
+        h: 2000.0,
+    };
+    let (h, ocr, page) = thin_page(llm.clone(), scrolled);
+    let out = drive(
+        &h.s.ctx,
+        &page.info,
+        &goal("what does the first row of this word game say"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(matches!(out.end, DriveEnd::Done { .. }), "{out:?}");
+    assert_eq!(captures(&h.s.fake), 0);
+    assert!(ocr.seen.lock().unwrap().is_empty());
 }
 
 fn browser_with_tabs() -> WindowSnapshot {

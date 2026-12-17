@@ -817,14 +817,24 @@ async fn observe(
     if !reading_file && let Some(facts) = &ctx.facts {
         text.push_str(&facts.read().await.block(&goal.text));
     }
-    // A thin tree: the pixels' words join it, read on this Mac.
-    let thin = sparse::actionable_count(&snap) < 3 || sparse::is_sparse(&snap);
-    if !page
-        && thin
-        && look.is_none()
-        && let Some(words) = ocr_text(ctx, win).await
-    {
-        text.push_str(&format!("<screen_text>\n{words}\n</screen_text>\n"));
+    // A thin tree: the pixels' words join it, read on this Mac. On a page, only the document's
+    // own area is read, and nothing when it cannot be told apart from the browser's.
+    let thin = sparse::actionable_count(visible) < 3 || sparse::is_sparse(visible);
+    if thin && look.is_none() {
+        let words = match page.then(|| web::document_area(&snap)) {
+            None => ocr_text(ctx, win, None).await,
+            Some(Some(area)) => {
+                let cut = Cut {
+                    window: snap.info.frame,
+                    area,
+                };
+                ocr_text(ctx, win, Some(cut)).await
+            }
+            Some(None) => None,
+        };
+        if let Some(words) = words {
+            text.push_str(&format!("<screen_text>\n{words}\n</screen_text>\n"));
+        }
     }
     // A cover refuses every click under it: the model has to close it first.
     // The tree can report one nobody sees, so the pixels decide.
@@ -872,11 +882,22 @@ async fn read_window(
     }
 }
 
-/// The OCR's words for `win`, when this agent may take its pixels and has OCR.
-async fn ocr_text(ctx: &AgentCtx, win: &WindowInfo) -> Option<String> {
+/// The OCR's words for `win` (with a cut, for that part of it only), when this agent may take
+/// its pixels and has OCR.
+async fn ocr_text(ctx: &AgentCtx, win: &WindowInfo, cut: Option<Cut>) -> Option<String> {
     ctx.ocr.as_ref()?;
-    let png = verify::capture(ctx, win).await?;
-    ocr_lines(ctx, &png, win.frame).await
+    let (png, origin) = pixels(ctx, win, cut).await?;
+    ocr_lines(ctx, &png, origin).await
+}
+
+/// The window's pixels (with a cut, only that part of them) and the screen area they show.
+/// `None` when the window may not be captured, or the shot no longer fits the cut.
+async fn pixels(ctx: &AgentCtx, win: &WindowInfo, cut: Option<Cut>) -> Option<(Vec<u8>, Rect)> {
+    let shot = verify::capture(ctx, win).await?;
+    match cut {
+        None => Some((shot, win.frame)),
+        Some(cut) => Some((crate::vision::crop(&shot, cut.window, cut.area)?, cut.area)),
+    }
 }
 
 /// The OCR's words in `png`, an image of `origin` on screen, with typed secrets hidden.
