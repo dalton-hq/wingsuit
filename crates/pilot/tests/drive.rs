@@ -4947,3 +4947,209 @@ async fn the_audit_of_a_done_reads_the_goal_as_corrected() {
         "{told}"
     );
 }
+
+/// Types hello and says done; sent back, presses ⌘S and says done again.
+fn type_done_save_done() -> Arc<ScriptLlm> {
+    ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            turn(
+                "Typing",
+                vec![act(
+                    json!({"do": "type", "n": n_of(seen, "Note"), "text": "hello"}),
+                )],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Done", vec![], true)),
+        says(turn(
+            "Saving",
+            vec![act(json!({"do": "key", "keys": "cmd+s"}))],
+            false,
+        )),
+        says(turn("Done", vec![], true)),
+    ])
+}
+
+/// Breaks if a save the user asks for while the loop works is not part of the done check: a
+/// "done" before the save must go back to work.
+#[tokio::test(start_paused = true)]
+async fn a_save_the_user_adds_while_the_loop_works_comes_before_done() {
+    let llm = type_done_save_done();
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    h.s.fake.set_key_effect(NOTES, "cmd+s", Effect::Confirmed);
+    let host = adding_before_second_look("and save it");
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("type hello in the note"),
+        &host,
+    )
+    .await;
+
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    assert_eq!(pressed(&h.s.fake), vec!["cmd+s"]);
+    let third = llm.seen(2);
+    assert!(
+        third.contains("The requested save has not been verified"),
+        "{third}"
+    );
+}
+
+/// Breaks if the done check of a goal that opens an app first leaves out the words the user
+/// adds: it reads what follows the open, and an added "and save it" follows it too.
+#[tokio::test(start_paused = true)]
+async fn a_save_the_user_adds_to_a_goal_that_opens_an_app_first_comes_before_done() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Note");
+            turn("Sorting", vec![act(json!({"do": "click", "n": n}))], false).to_string()
+        }),
+        says(turn("Done", vec![], true)),
+        says(turn(
+            "Saving",
+            vec![act(json!({"do": "key", "keys": "cmd+s"}))],
+            false,
+        )),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    h.s.fake.set_key_effect(NOTES, "cmd+s", Effect::Confirmed);
+    let host = adding_before_second_look("and save it");
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("open Notes and organize the drafts"),
+        &host,
+    )
+    .await;
+
+    assert_eq!(out.end, DriveEnd::Done { answer: None }, "{out:?}");
+    assert_eq!(pressed(&h.s.fake), vec!["cmd+s"]);
+    let third = llm.seen(2);
+    assert!(
+        third.contains("The requested save has not been verified"),
+        "{third}"
+    );
+}
+
+/// Breaks if a save the user takes back while the loop works still blocks its "done".
+#[tokio::test(start_paused = true)]
+async fn a_save_the_user_takes_back_while_the_loop_works_no_longer_blocks_done() {
+    let llm = type_then_done(2);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    let host = adding_before_second_look("actually don't save it");
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("type hello in the note and save it"),
+        &host,
+    )
+    .await;
+
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    assert_eq!(llm.requests().len(), 2, "the first done stood");
+    assert!(pressed(&h.s.fake).is_empty());
+}
+
+/// Breaks if re-reading the goal after the user adds words forgets work already done: the app
+/// asked for after Save opened before they spoke, so it is not asked for again.
+#[tokio::test(start_paused = true)]
+async fn an_app_that_opened_after_the_save_stays_done_when_the_user_adds_words() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Saving",
+            vec![
+                act(json!({"do": "key", "keys": "cmd+s"})),
+                act(json!({"do": "open", "app": "Notes"})),
+            ],
+            false,
+        )),
+        says(turn("Done", vec![], true)),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    h.s.fake.set_key_effect(MAIL, "cmd+s", Effect::Confirmed);
+    let host = adding_before_second_look("thanks, be quick");
+    let out = drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("Save this document and then open Notes"),
+        &host,
+    )
+    .await;
+
+    assert_eq!(out.end, DriveEnd::Done { answer: None }, "{out:?}");
+    assert_eq!(out.win.win, NOTES);
+    assert_eq!(llm.requests().len(), 2, "the first done stood");
+}
+
+/// Breaks if text the user asks for while the loop works is not part of the done check: a
+/// "done" before it is written must go back to work.
+#[tokio::test(start_paused = true)]
+async fn text_the_user_adds_while_the_loop_works_comes_before_done() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Note");
+            turn("Looking", vec![act(json!({"do": "click", "n": n}))], false).to_string()
+        }),
+        says(turn("Done", vec![], true)),
+        Box::new(|seen: &str| {
+            turn(
+                "Typing",
+                vec![act(
+                    json!({"do": "type", "n": n_of(seen, "Note"), "text": "hello"}),
+                )],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    let host = adding_before_second_look("and type hello at the end");
+    let out = drive(&h.s.ctx, &notes_win(), &goal("tidy up the note"), &host).await;
+
+    assert_eq!(out.end, DriveEnd::Done { answer: None }, "{out:?}");
+    assert!(
+        typed(&h.s.fake).iter().any(|(_, text)| text == "hello"),
+        "done came before the text was written"
+    );
+    let third = llm.seen(2);
+    assert!(
+        third.contains("The requested text has not been written"),
+        "{third}"
+    );
+}
+
+/// Breaks if words the user adds before a save let the loop open the app asked for after it
+/// first: the save still comes first.
+#[tokio::test(start_paused = true)]
+async fn added_words_never_let_the_loop_open_the_next_app_before_the_save() {
+    let llm = ScriptLlm::new(vec![
+        says(turn("Looking", vec![act(json!({"do": "wait"}))], false)),
+        says(turn(
+            "Opening Notes",
+            vec![act(json!({"do": "open", "app": "Notes"}))],
+            false,
+        )),
+    ]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    let host = adding_before_second_look("be quick");
+    let out = drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("Save this document and then open Notes"),
+        &host,
+    )
+    .await;
+
+    assert_eq!(
+        out.end,
+        DriveEnd::Stopped(
+            "I couldn't verify the document was saved, so I stopped before switching apps.".into()
+        ),
+        "{out:?}"
+    );
+    assert_ne!(out.win.win, NOTES);
+}

@@ -127,16 +127,22 @@ pub struct Goal {
 impl Goal {
     /// This goal with `words` the user added while the loop worked, oldest first.
     pub fn adding(&self, words: &[String]) -> Self {
-        let mut text = self.text.clone();
-        for said in words {
-            text.push_str("\nThey added: ");
-            text.push_str(said.trim());
-        }
         Self {
             utterance: self.utterance,
-            text,
+            text: with_added(&self.text, words),
         }
     }
+}
+
+/// `text` with `words` the user added while the loop worked, oldest first, each on a line of
+/// its own.
+fn with_added(text: &str, words: &[String]) -> String {
+    let mut text = text.to_string();
+    for said in words {
+        text.push_str("\nThey added: ");
+        text.push_str(said.trim());
+    }
+    text
 }
 
 /// Where the loop's work shows beyond the bar: the panel's lines, and the window leases.
@@ -1168,6 +1174,21 @@ impl Required {
         }
     }
 
+    /// What the goal asks for once the user added words while the loop worked. Text and a save
+    /// are read from the goal as it reads now, so the newest words decide what a closing "and
+    /// save it" asks for, and an added "and type …" asks for text. Whether it asks a question,
+    /// and which app opens after the save (and whether it already did), stay as the first words
+    /// set them.
+    fn now(&self, goal: &Goal, launch: Option<&Launch>) -> Self {
+        let now = Self::for_goal(goal, launch);
+        Self {
+            write: now.write,
+            save: now.save || self.after_save.is_some(),
+            answer: self.answer,
+            after_save: self.after_save.clone(),
+        }
+    }
+
     fn final_app(&self, app: &String) -> bool {
         self.after_save
             .as_ref()
@@ -2167,6 +2188,12 @@ async fn run(
     let mut history: Vec<String> = seed;
     let mut scratch = Scratch::default();
     let launch = launch_follow_up(&goal.text);
+    // What the launch leaves to do, as the done check reads it. Words the user adds join it.
+    let mut follow_up = launch.as_ref().map(|l| Launch {
+        pending: l.pending,
+        page: None,
+        follow_up: l.follow_up.clone(),
+    });
     let mut required = Required::for_goal(goal, launch.as_ref());
     let mut pending = launch.as_ref().map(|l| l.pending);
     let mut page = launch.and_then(|l| l.page);
@@ -2268,6 +2295,11 @@ async fn run(
         let added = host.steer();
         if !added.is_empty() {
             steered = steered.adding(&added);
+            // The done check reads the goal as it reads now too.
+            if let Some(launch) = follow_up.as_mut() {
+                launch.follow_up = with_added(&launch.follow_up, &added);
+            }
+            required = required.now(&steered, follow_up.as_ref());
             history.push("The user added to the goal while you worked. Plan from the goal as it reads now and never repeat an input that may have landed.".into());
         }
         let goal = &steered;
