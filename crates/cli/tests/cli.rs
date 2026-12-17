@@ -72,6 +72,7 @@ fn cli_parses_every_subcommand() {
         ("down", ModelsCmd::Down),
         ("status", ModelsCmd::Status),
         ("fetch", ModelsCmd::Fetch),
+        ("install", ModelsCmd::Install),
     ] {
         match parse(&["models", arg]).cmd {
             Cmd::Models { cmd } => assert_eq!(cmd, want),

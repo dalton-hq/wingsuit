@@ -129,6 +129,8 @@ pub enum ModelsCmd {
     Status,
     /// Download the speech models (Silero VAD, Smart Turn).
     Fetch,
+    /// Set up everything a local Wingsuit needs: Ollama and its models, Kev, the speech models.
+    Install,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
@@ -454,6 +456,7 @@ async fn models(cmd: ModelsCmd) -> Result<ExitCode> {
             return Ok(exit(report.ok()));
         }
         ModelsCmd::Fetch => sidecars::fetch().await?,
+        ModelsCmd::Install => sidecars::install_local(&[]).await?,
     }
     Ok(ExitCode::SUCCESS)
 }

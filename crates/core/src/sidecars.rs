@@ -1,4 +1,4 @@
-//! `wingsuit models up|down|status|fetch`: the model servers beside the core.
+//! `wingsuit models up|down|status|fetch|install`: the model servers beside the core.
 //!
 //! - **Kev** (the picker, `/v1/systemone` on 127.0.0.1:8080) starts through `models/kev.sh`,
 //!   detached, logging to `<home>/logs/kev.log`.
@@ -36,6 +36,7 @@ const WARM_UP_TIMEOUT: Duration = Duration::from_secs(15);
 pub const KEV_SCRIPT: &str = "models/kev.sh";
 pub const COMPOSE_FILE: &str = "models/compose.yaml";
 pub const FETCH_SCRIPT: &str = "scripts/fetch-models.sh";
+pub const INSTALL_LOCAL_SCRIPT: &str = "scripts/install-local.sh";
 /// Kev's log in [`paths::logs_dir`].
 pub const KEV_LOG: &str = "kev.log";
 
@@ -122,6 +123,20 @@ pub fn compose_command(root: &Path, args: &[&str]) -> Result<Command> {
 pub fn fetch_command(root: &Path) -> Result<Command> {
     let mut cmd = Command::new("bash");
     cmd.arg(script(root, FETCH_SCRIPT)?).current_dir(root);
+    Ok(cmd)
+}
+
+/// `bash scripts/install-local.sh [args]`: Ollama, its models, Kev and the speech models.
+/// The script reads the settings from this very binary (`WINGSUIT_CLI`), not from whichever
+/// `wingsuit` happens to come first on `PATH`.
+pub fn install_local_command(root: &Path, args: &[&str]) -> Result<Command> {
+    let mut cmd = Command::new("bash");
+    cmd.arg(script(root, INSTALL_LOCAL_SCRIPT)?)
+        .args(args)
+        .current_dir(root);
+    if let Ok(me) = std::env::current_exe() {
+        cmd.env("WINGSUIT_CLI", me);
+    }
     Ok(cmd)
 }
 
@@ -263,6 +278,15 @@ pub async fn fetch() -> Result<()> {
     run_status(fetch_command(&repo_root())?, "scripts/fetch-models.sh").await
 }
 
+/// Sets up everything a local-only Wingsuit needs (`scripts/install-local.sh`).
+pub async fn install_local(args: &[&str]) -> Result<()> {
+    run_status(
+        install_local_command(&repo_root(), args)?,
+        "scripts/install-local.sh",
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -330,6 +354,30 @@ mod tests {
         let err = fetch_command(dir.path()).unwrap_err().to_string();
         assert!(err.contains("WINGSUIT_REPO"), "{err}");
         assert!(fetch_command(&root()).is_ok());
+        let err = install_local_command(dir.path(), &[])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("WINGSUIT_REPO"), "{err}");
+    }
+
+    #[test]
+    fn install_runs_the_local_install_script_from_the_checkout() {
+        let cmd = install_local_command(&root(), &["--dry-run"]).unwrap();
+        assert_eq!(cmd.get_program(), OsStr::new("bash"));
+        let a = args(&cmd);
+        assert!(a[0].ends_with("scripts/install-local.sh"), "{a:?}");
+        assert_eq!(&a[1..], ["--dry-run"]);
+    }
+
+    #[test]
+    fn install_tells_the_script_which_wingsuit_called_it() {
+        let cmd = install_local_command(&root(), &[]).unwrap();
+        let cli = cmd
+            .get_envs()
+            .find(|(k, _)| *k == OsStr::new("WINGSUIT_CLI"))
+            .and_then(|(_, v)| v)
+            .expect("WINGSUIT_CLI is set");
+        assert_eq!(Path::new(cli), std::env::current_exe().unwrap());
     }
 
     #[test]

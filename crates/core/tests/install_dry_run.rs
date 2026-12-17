@@ -139,6 +139,39 @@ fn a_plain_install_sets_up_the_picker_and_links_the_cli() {
 }
 
 #[test]
+fn local_sets_up_ollama_its_models_kev_and_the_speech_models_in_one_go() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let out = dry_run(home.path(), &["--local"]);
+    let all = text(&out);
+    assert!(out.status.success(), "dry run failed:\n{all}");
+    let step7 = &all[all.find("[7/9]").unwrap()..all.find("[8/9]").unwrap()];
+    for needle in [
+        "scripts/install-local.sh",
+        "ollama pull",
+        "models/kev.sh",
+        "scripts/fetch-models.sh",
+    ] {
+        assert!(
+            step7.contains(needle),
+            "`{needle}` missing from step 7:\n{all}"
+        );
+    }
+    assert!(
+        !question_asked(&all),
+        "--local is the answer, so it asks nothing:\n{all}"
+    );
+    assert!(!all.contains("docker-compose"), "{all}");
+    assert!(
+        std::fs::read_dir(home.path()).unwrap().next().is_none(),
+        "dry run left files in HOME"
+    );
+}
+
+fn question_asked(all: &str) -> bool {
+    all[..all.find("[2/9]").unwrap()].contains("[Y/n]")
+}
+
+#[test]
 fn install_rejects_an_unknown_option() {
     let home = tempfile::tempdir().expect("tempdir");
     let out = Command::new("bash")

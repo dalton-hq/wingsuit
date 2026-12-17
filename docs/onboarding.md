@@ -34,6 +34,10 @@ Each step says what it is doing and skips work that is already done, so you can 
 4. **Test folder.** Creates `~/WingsuitTests/`. The live tests write their files there and nowhere else.
 5. **Checklist.** Prints the permission checklist from step 5 below, with the current status of cua-driver, Claude and the mail address.
 
+### Optional: all the local models in one command
+
+`./install.sh --local` (or, once Wingsuit is built, `wingsuit models install`) runs `scripts/install-local.sh`. It installs and starts Ollama, pulls the language models named in your config, sets up Kev and fetches the speech models, and skips what is already there. It never uses `sudo`, never opens a window and needs no Docker (`--with-laya` is the one opt-in that does). `--dry-run` shows the plan, `--no-kev` and `--no-speech` skip a part, and `--no-voxtral` skips the 9 GB speech model on a Mac with 32 GB of memory or more.
+
 ## 2. cua-driver (nothing to grant)
 
 cua-driver is how Wingsuit's agents click and type in other apps without taking your cursor or focus. `make setup` reports whether it is installed. If it is missing, install the pinned version (this needs no admin password):

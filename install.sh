@@ -10,6 +10,9 @@
 #   ./install.sh --no-kev        skip Kev: Wingsuit can then do little more than open apps
 #   ./install.sh --with-kev      set up Kev without asking
 #   ./install.sh --with-laya     also start Laya (quick questions) with docker compose
+#   ./install.sh --local         set up everything a local-only Wingsuit needs, models included:
+#                                Ollama (installed and started), its models, Kev, the speech
+#                                models. Same as `wingsuit models install` (scripts/install-local.sh)
 #   ./install.sh --pull-models   also `ollama pull` the configured local models (about 13 GB)
 #
 # Steps: 1 check macOS 26+ on Apple silicon; 2 Rust toolchain; 3 ONNX Runtime; 4 build and sign
@@ -32,6 +35,7 @@ dry=0
 kev=ask
 with_laya=0
 pull_models=0
+local=0
 for arg in "$@"; do
   case "$arg" in
     --dry-run) dry=1 ;;
@@ -39,7 +43,8 @@ for arg in "$@"; do
     --no-kev) kev=no ;;
     --with-laya) with_laya=1 ;;
     --pull-models) pull_models=1 ;;
-    -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+    --local) local=1; kev=yes ;;
+    -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
     *) echo "install.sh: unknown argument: $arg (try --help)" >&2; exit 2 ;;
   esac
 done
@@ -234,7 +239,19 @@ say note "Nothing to grant to cua-driver: Wingsuit runs it embedded, so Wingsuit
 
 # --- 7. model servers --------------------------------------------------------
 step 7 "Model servers (Kev, the picker; Laya and Ollama models are optional)"
-if [[ $kev == no ]]; then
+if [[ $local == 1 ]]; then
+  # One script owns the whole local setup; it also fetches the speech models (step 8 then skips).
+  local_args=()
+  if [[ $with_laya == 1 ]]; then local_args+=(--with-laya); fi
+  if [[ $dry == 1 ]]; then
+    say would "run: scripts/install-local.sh ${local_args[*]:-}   (Ollama, its models, Kev, the speech models)"
+    bash "$ROOT/scripts/install-local.sh" --dry-run ${local_args[@]+"${local_args[@]}"} 2>&1 | sed 's/^/    /'
+  else
+    say run "scripts/install-local.sh ${local_args[*]:-}"
+    bash "$ROOT/scripts/install-local.sh" ${local_args[@]+"${local_args[@]}"} || warned+=("local models")
+  fi
+  with_laya=0; pull_models=0
+elif [[ $kev == no ]]; then
   say skipped "Kev. Without the picker Wingsuit can do little more than open apps. Add it with: ./install.sh --with-kev"
 elif [[ $dry == 1 ]]; then
   command -v uv >/dev/null 2>&1 || say would "run: brew install uv"
@@ -254,7 +271,7 @@ else
     KEV_MODEL="$kev_model" bash "$ROOT/models/kev.sh" 2>&1 | sed 's/^/    /' || warned+=("Kev")
   fi
 fi
-if [[ $with_laya == 0 && $pull_models == 0 ]]; then
+if [[ $with_laya == 0 && $pull_models == 0 && $local == 0 ]]; then
   say skipped "Laya and the Ollama models are optional: --with-laya, --pull-models"
 fi
 
