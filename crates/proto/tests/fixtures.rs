@@ -5,8 +5,9 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use wingsuit_proto::frame::{Frame, FrameDecoder, encode};
 use wingsuit_proto::messages::{
-    AgentMsg, AgentUpdate, ClaudeState, ClientRole, CoreMsg, ModelsReport, NoFields, OllamaModel,
-    PROTOCOL_VERSION, ShellMsg, SttEngine, TaskState, decode_json, encode_msg,
+    AgentMsg, AgentUpdate, ClaudeState, ClientRole, CloudModel, CloudProvider, CoreMsg,
+    ModelsReport, NoFields, OllamaModel, PROTOCOL_VERSION, ProviderState, Secret, ShellMsg,
+    SttEngine, TaskState, decode_json, encode_msg,
 };
 
 fn dir(name: &str) -> PathBuf {
@@ -51,7 +52,7 @@ fn every_fixture_roundtrips() {
 
 #[test]
 fn fixture_counts() {
-    assert_eq!(files("shell").len(), 20);
+    assert_eq!(files("shell").len(), 21);
     assert_eq!(files("core").len(), 24);
     assert_eq!(files("agent").len(), 6);
     assert_eq!(files("to_agent").len(), 6);
@@ -198,8 +199,65 @@ fn models_messages_carry_the_request_id() {
                     vision: true,
                 },
             ],
+            providers: vec![
+                CloudProvider {
+                    name: "openrouter".into(),
+                    label: "OpenRouter".into(),
+                    keys_url: "https://openrouter.ai/settings/keys".into(),
+                    state: ProviderState::Ready,
+                    models: vec![CloudModel {
+                        id: "google/gemini-3.5-flash".into(),
+                        name: "Google: Gemini 3.5 Flash".into(),
+                        vision: true,
+                    }],
+                },
+                CloudProvider {
+                    name: "xai".into(),
+                    label: "xAI Grok".into(),
+                    keys_url: "https://console.x.ai".into(),
+                    state: ProviderState::NoKey,
+                    models: vec![],
+                },
+            ],
         })
     );
+}
+
+/// A key typed in Settings goes to the core once and is never shown, logged or sent back.
+#[test]
+fn a_provider_key_is_set_and_never_printed() {
+    let text = std::fs::read(dir("shell").join("keys.set.json")).unwrap();
+    let msg = decode_json::<ShellMsg>(&text).unwrap();
+    assert_eq!(
+        msg,
+        ShellMsg::KeysSet {
+            provider: "openrouter".into(),
+            key: Some(Secret("sk-or-example".into())),
+        }
+    );
+    assert!(!format!("{msg:?}").contains("sk-or-example"));
+    // A null key removes it.
+    let msg: ShellMsg = decode_json(br#"{"type":"keys.set","provider":"xai","key":null}"#).unwrap();
+    assert_eq!(
+        msg,
+        ShellMsg::KeysSet {
+            provider: "xai".into(),
+            key: None
+        }
+    );
+}
+
+/// An older core's report, with no providers, still reads.
+#[test]
+fn a_report_without_providers_reads() {
+    let msg: CoreMsg = decode_json(
+        br#"{"type":"models.report","id":1,"claude":"ready","ollama_running":false,"ollama_models":[]}"#,
+    )
+    .unwrap();
+    let CoreMsg::ModelsReport(r) = msg else {
+        panic!()
+    };
+    assert!(r.providers.is_empty());
 }
 
 #[test]

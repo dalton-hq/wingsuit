@@ -1,0 +1,5 @@
+{
+  "type": "keys.set",
+  "provider": "openrouter",
+  "key": "sk-or-example"
+}

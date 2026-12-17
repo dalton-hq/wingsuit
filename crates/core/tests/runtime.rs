@@ -27,7 +27,7 @@ use wingsuit_proto::clock::now_ns;
 use wingsuit_proto::frame::AudioChunk;
 use wingsuit_proto::messages::{
     BarKind, ClaudeState, CoreMsg, HotkeyAction, Mark, ModelsReport, NoFields, OllamaModel,
-    ShellMsg, TaskOverrides, UiIntentKind,
+    ProviderState, Secret, ShellMsg, TaskOverrides, UiIntentKind,
 };
 use wingsuit_proto::screen::{Element, Rect, WindowInfo, WindowRef, WindowSnapshot};
 use wingsuit_trace::MemorySink;
@@ -1112,9 +1112,17 @@ async fn models_report_lists_installed_ollama_models() {
         .unwrap();
     let mut shell = connect(&env).await;
     shell.recv_until(is_settings, T).await.unwrap();
+    let report = models_report(&mut shell, 7).await;
+    assert!(
+        report
+            .providers
+            .iter()
+            .all(|p| p.state == ProviderState::NoKey)
+    );
     assert_eq!(
-        models_report(&mut shell, 7).await,
+        report,
         ModelsReport {
+            providers: report.providers.clone(),
             id: 7,
             claude: ClaudeState::SignedOut,
             ollama_running: true,
@@ -1130,6 +1138,81 @@ async fn models_report_lists_installed_ollama_models() {
             ],
         }
     );
+    rt.shutdown().await;
+}
+
+/// A key typed in Settings is kept in `keys.toml`, readable only by its owner, and the report
+/// says the provider has one without ever sending it back. Before cloud consent nothing asks
+/// the provider. A null key removes it.
+#[tokio::test]
+async fn a_provider_key_typed_in_settings_is_kept_privately() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = env().await;
+    let r = rig(Some(env.socket()), EarsChoice::Off);
+    let rt = Runtime::start(ollama_at(NO_OLLAMA), r.opts).await.unwrap();
+    let mut shell = connect(&env).await;
+    shell.recv_until(is_settings, T).await.unwrap();
+    shell
+        .send(ShellMsg::KeysSet {
+            provider: "openrouter".into(),
+            key: Some(Secret(" sk-or-test \n".into())),
+        })
+        .await
+        .unwrap();
+    let report = models_report(&mut shell, 1).await;
+    let state =
+        |r: &ModelsReport, name: &str| r.providers.iter().find(|p| p.name == name).map(|p| p.state);
+    assert_eq!(state(&report, "openrouter"), Some(ProviderState::Unchecked));
+    assert_eq!(state(&report, "xai"), Some(ProviderState::NoKey));
+    assert!(!format!("{report:?}").contains("sk-or-test"));
+    let keys = env.config_path().parent().unwrap().join("keys.toml");
+    assert_eq!(
+        std::fs::read_to_string(&keys).unwrap(),
+        "openrouter = \"sk-or-test\"\n"
+    );
+    assert_eq!(
+        std::fs::metadata(&keys).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    shell
+        .send(ShellMsg::KeysSet {
+            provider: "openrouter".into(),
+            key: None,
+        })
+        .await
+        .unwrap();
+    let report = models_report(&mut shell, 2).await;
+    assert_eq!(state(&report, "openrouter"), Some(ProviderState::NoKey));
+    assert!(!std::fs::read_to_string(&keys).unwrap().contains("sk-or"));
+    rt.shutdown().await;
+}
+
+/// A provider key is enough for cloud consent: no Claude sign-in needed.
+#[tokio::test]
+async fn consent_with_only_a_provider_key_is_taken() {
+    let env = env().await;
+    let r = rig(Some(env.socket()), EarsChoice::Off);
+    let rt = Runtime::start(ollama_at(NO_OLLAMA), r.opts).await.unwrap();
+    let mut shell = connect(&env).await;
+    shell.recv_until(is_settings, T).await.unwrap();
+    shell
+        .send(ShellMsg::KeysSet {
+            provider: "groq".into(),
+            key: Some(Secret("gsk-test".into())),
+        })
+        .await
+        .unwrap();
+    shell
+        .send(ShellMsg::UiConsent { cloud: true })
+        .await
+        .unwrap();
+    let on = shell
+        .recv_until(
+            |m| matches!(m, CoreMsg::Settings { settings } if settings["privacy"]["local_only"] == serde_json::json!(false)),
+            T,
+        )
+        .await;
+    assert!(on.is_some(), "consent was refused");
     rt.shutdown().await;
 }
 

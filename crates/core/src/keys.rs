@@ -8,7 +8,7 @@
 //! The file is kept to its owner (mode 0600). A key is never logged or shown.
 
 use std::collections::HashMap;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use wingsuit_llm::compat::PROVIDERS;
@@ -50,6 +50,37 @@ pub fn load(home: &Path) -> HashMap<&'static str, String> {
     provider_keys(|k| std::env::var(k).ok(), file.as_deref())
 }
 
+/// Keeps `key` as `provider`'s line in `<home>/keys.toml`, or removes the line when `key` is
+/// `None` or blank. The other lines stay. The file is written whole, readable only by its owner.
+pub fn save(home: &Path, provider: &str, key: Option<&str>) -> std::io::Result<()> {
+    use std::io::Write;
+    let path = keys_path(home);
+    let mut table: toml::Table = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| t.parse().ok())
+        .unwrap_or_default();
+    match key.map(str::trim).filter(|k| !k.is_empty()) {
+        Some(k) => {
+            table.insert(provider.to_string(), toml::Value::String(k.to_string()));
+        }
+        None => {
+            table.remove(provider);
+        }
+    }
+    let text = toml::to_string(&table).map_err(std::io::Error::other)?;
+    let tmp = path.with_extension("toml.tmp");
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, &path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -84,6 +115,27 @@ mod tests {
         let keys = load(dir.path());
         assert_eq!(keys.get("cerebras").map(String::as_str), Some("csk-1"));
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn saving_a_key_keeps_the_others_and_a_blank_one_removes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        save(dir.path(), "openrouter", Some(" sk-or-1 ")).unwrap();
+        save(dir.path(), "xai", Some("xai-1")).unwrap();
+        save(dir.path(), "openrouter", Some("")).unwrap();
+        let keys = provider_keys(
+            |_| None,
+            std::fs::read_to_string(keys_path(dir.path()))
+                .ok()
+                .as_deref(),
+        );
+        assert_eq!(keys.get("xai").map(String::as_str), Some("xai-1"));
+        assert!(!keys.contains_key("openrouter"));
+        let mode = std::fs::metadata(keys_path(dir.path()))
+            .unwrap()
+            .permissions()
+            .mode();
         assert_eq!(mode & 0o777, 0o600);
     }
 }

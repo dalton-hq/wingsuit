@@ -1,5 +1,5 @@
 //! OpenAI-compatible Chat Completions over raw HTTPS: one client for every provider that speaks
-//! it (OpenRouter, xAI, Gemini, OpenAI, Groq, Cerebras). A cloud model id names its provider as
+//! it (OpenRouter, xAI, Gemini, OpenAI, Groq, Cerebras, Mistral, DeepSeek and more: [`PROVIDERS`]). A cloud model id names its provider as
 //! a prefix, `openrouter:google/gemini-3.5-flash`, and may end in `@low`, `@medium` or `@high`
 //! to set the model's reasoning effort (sent only then: not every model takes it).
 
@@ -22,42 +22,121 @@ use url::Url;
 pub struct CompatProvider {
     /// The model id prefix, and the provider's name in `keys.toml`.
     pub name: &'static str,
-    /// The API origin with its version path; `chat/completions` is added to it.
+    /// The provider's name as Settings shows it.
+    pub label: &'static str,
+    /// The API origin with its version path; `chat/completions` and `models` are added to it.
     pub base: &'static str,
     /// The environment variable that may hold the key.
     pub key_env: &'static str,
+    /// Where a person gets a key.
+    pub keys_url: &'static str,
 }
 
-pub const PROVIDERS: [CompatProvider; 6] = [
+pub const PROVIDERS: [CompatProvider; 15] = [
     CompatProvider {
         name: "openrouter",
+        label: "OpenRouter",
         base: "https://openrouter.ai/api/v1",
         key_env: "OPENROUTER_API_KEY",
+        keys_url: "https://openrouter.ai/settings/keys",
     },
     CompatProvider {
         name: "xai",
+        label: "xAI Grok",
         base: "https://api.x.ai/v1",
         key_env: "XAI_API_KEY",
+        keys_url: "https://console.x.ai",
     },
     CompatProvider {
         name: "gemini",
+        label: "Google Gemini",
         base: "https://generativelanguage.googleapis.com/v1beta/openai",
         key_env: "GEMINI_API_KEY",
+        keys_url: "https://aistudio.google.com/apikey",
     },
     CompatProvider {
         name: "openai",
+        label: "OpenAI",
         base: "https://api.openai.com/v1",
         key_env: "OPENAI_API_KEY",
+        keys_url: "https://platform.openai.com/api-keys",
     },
     CompatProvider {
         name: "groq",
+        label: "Groq",
         base: "https://api.groq.com/openai/v1",
         key_env: "GROQ_API_KEY",
+        keys_url: "https://console.groq.com/keys",
     },
     CompatProvider {
         name: "cerebras",
+        label: "Cerebras",
         base: "https://api.cerebras.ai/v1",
         key_env: "CEREBRAS_API_KEY",
+        keys_url: "https://cloud.cerebras.ai",
+    },
+    CompatProvider {
+        name: "mistral",
+        label: "Mistral",
+        base: "https://api.mistral.ai/v1",
+        key_env: "MISTRAL_API_KEY",
+        keys_url: "https://console.mistral.ai/api-keys",
+    },
+    CompatProvider {
+        name: "deepseek",
+        label: "DeepSeek",
+        base: "https://api.deepseek.com/v1",
+        key_env: "DEEPSEEK_API_KEY",
+        keys_url: "https://platform.deepseek.com/api_keys",
+    },
+    CompatProvider {
+        name: "together",
+        label: "Together AI",
+        base: "https://api.together.xyz/v1",
+        key_env: "TOGETHER_API_KEY",
+        keys_url: "https://api.together.ai/settings/api-keys",
+    },
+    CompatProvider {
+        name: "fireworks",
+        label: "Fireworks AI",
+        base: "https://api.fireworks.ai/inference/v1",
+        key_env: "FIREWORKS_API_KEY",
+        keys_url: "https://fireworks.ai/account/api-keys",
+    },
+    CompatProvider {
+        name: "deepinfra",
+        label: "DeepInfra",
+        base: "https://api.deepinfra.com/v1/openai",
+        key_env: "DEEPINFRA_API_KEY",
+        keys_url: "https://deepinfra.com/dash/api_keys",
+    },
+    CompatProvider {
+        name: "sambanova",
+        label: "SambaNova",
+        base: "https://api.sambanova.ai/v1",
+        key_env: "SAMBANOVA_API_KEY",
+        keys_url: "https://cloud.sambanova.ai/apis",
+    },
+    CompatProvider {
+        name: "moonshot",
+        label: "Moonshot Kimi",
+        base: "https://api.moonshot.ai/v1",
+        key_env: "MOONSHOT_API_KEY",
+        keys_url: "https://platform.moonshot.ai/console/api-keys",
+    },
+    CompatProvider {
+        name: "zai",
+        label: "Z.ai GLM",
+        base: "https://api.z.ai/api/paas/v4",
+        key_env: "ZAI_API_KEY",
+        keys_url: "https://z.ai/manage-apikey/apikey-list",
+    },
+    CompatProvider {
+        name: "hyperbolic",
+        label: "Hyperbolic",
+        base: "https://api.hyperbolic.xyz/v1",
+        key_env: "HYPERBOLIC_API_KEY",
+        keys_url: "https://app.hyperbolic.xyz/settings",
     },
 ];
 
@@ -352,4 +431,73 @@ fn status_error(code: u16, body: &str) -> LlmError {
         })
         .unwrap_or_else(|| body.chars().take(500).collect());
     LlmError::Status(code, msg)
+}
+
+/// One model a provider lists (`GET {base}/models`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedModel {
+    /// The id chat takes, without the provider's prefix.
+    pub id: String,
+    /// A readable name when the provider gives one, else the id.
+    pub name: String,
+    /// The provider says the model takes images. False when it doesn't say.
+    pub vision: bool,
+}
+
+/// The models `p` lists for `key`, sorted by id, without repeats. OpenRouter's list is cut to
+/// the models that take a JSON schema: the others cannot answer the task loop.
+pub async fn list_models(
+    p: &CompatProvider,
+    base: &Url,
+    key: &str,
+    local_only: bool,
+) -> Result<Vec<ListedModel>, LlmError> {
+    let url = endpoint_url(base, &["models"]);
+    policy::check_url(&url, local_only)?;
+    let timeouts = Timeouts::default();
+    let mut auth = HeaderValue::from_str(&format!("Bearer {key}"))
+        .map_err(|_| LlmError::Parse("the API key is not a valid header value".into()))?;
+    auth.set_sensitive(true);
+    let resp = build_http(local_only, &timeouts)
+        .get(url)
+        .header("authorization", auth)
+        .timeout(std::time::Duration::from_secs(8))
+        .send()
+        .await
+        .map_err(map_reqwest)?;
+    let status = resp.status();
+    let text = resp.text().await.map_err(map_reqwest)?;
+    if !status.is_success() {
+        return Err(status_error(status.as_u16(), &text));
+    }
+    let v: Value = serde_json::from_str(&text)
+        .map_err(|e| LlmError::Parse(format!("model list is not JSON: {e}")))?;
+    let mut out: Vec<ListedModel> = v["data"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter(|m| {
+            p.name != "openrouter"
+                || m["supported_parameters"].as_array().is_some_and(|ps| {
+                    ps.iter()
+                        .any(|x| x == "response_format" || x == "structured_outputs")
+                })
+        })
+        .filter_map(|m| {
+            let raw = m["id"].as_str()?;
+            let id = raw.strip_prefix("models/").unwrap_or(raw).to_string();
+            let name = m["name"]
+                .as_str()
+                .filter(|n| !n.is_empty())
+                .map_or_else(|| id.clone(), str::to_string);
+            let vision = m["architecture"]["input_modalities"]
+                .as_array()
+                .is_some_and(|ms| ms.iter().any(|x| x == "image"));
+            Some(ListedModel { id, name, vision })
+        })
+        .collect();
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out.dedup_by(|a, b| a.id == b.id);
+    Ok(out)
 }

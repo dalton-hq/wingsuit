@@ -106,6 +106,24 @@ pub enum ShellMsg {
     /// with the highest one and drops a late answer to an older question.
     #[serde(rename = "models.request")]
     ModelsRequest { id: u64 },
+    /// A cloud provider's API key, typed in Settings: the core keeps it in `keys.toml` and
+    /// never sends it back. A null key removes it. The page asks for a `models.report` after.
+    #[serde(rename = "keys.set")]
+    KeysSet {
+        provider: String,
+        key: Option<Secret>,
+    },
+}
+
+/// A secret on the wire. Its `Debug` never prints it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Secret(pub String);
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret(<redacted>)")
+    }
 }
 
 /// The body of a message that has no fields, and refuses any (`deny_unknown_fields`).
@@ -219,6 +237,48 @@ pub struct ModelsReport {
     pub ollama_running: bool,
     /// The installed models, in Ollama's order. Empty when Ollama is not running.
     pub ollama_models: Vec<OllamaModel>,
+    /// Every cloud provider besides Claude, in the core's order. Older cores send none.
+    #[serde(default)]
+    pub providers: Vec<CloudProvider>,
+}
+
+/// A cloud provider besides Claude (`models.report`): whether it has a key, and its models.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudProvider {
+    /// The model id prefix (`openrouter` in `openrouter:google/gemini-3.5-flash`).
+    pub name: String,
+    /// The name Settings shows.
+    pub label: String,
+    /// Where to get a key.
+    pub keys_url: String,
+    pub state: ProviderState,
+    /// What the provider lists for its key, sorted by id. Empty unless `ready`.
+    pub models: Vec<CloudModel>,
+}
+
+/// Whether a cloud provider can take jobs (`models.report`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderState {
+    /// No key, so its jobs run on this Mac.
+    NoKey,
+    /// A key, not checked: before cloud consent nothing asks the provider.
+    Unchecked,
+    /// The provider listed its models for the key.
+    Ready,
+    /// The provider refused the key or didn't answer.
+    Failed,
+}
+
+/// One model a cloud provider lists.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudModel {
+    /// The id without the provider's prefix.
+    pub id: String,
+    /// A readable name, or the id.
+    pub name: String,
+    /// The provider says it takes images.
+    pub vision: bool,
 }
 
 /// Whether Claude jobs can go to Claude (`models.report`).

@@ -4,7 +4,7 @@
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use url::Url;
-use wingsuit_llm::compat::{CompatClient, compat_model, provider};
+use wingsuit_llm::compat::{CompatClient, compat_model, list_models, provider};
 use wingsuit_llm::{
     Effort, LlmClient, LlmError, LlmEvent, LlmMessage, LlmRequest, Part, Role, StopReason,
 };
@@ -288,4 +288,135 @@ fn every_provider_has_an_https_base_and_a_key_variable() {
         assert!(p.base.starts_with("https://"), "{}", p.name);
         assert!(p.key_env.ends_with("_API_KEY"), "{}", p.name);
     }
+}
+
+#[test]
+fn every_provider_has_a_label_and_a_place_to_get_a_key() {
+    let names: Vec<_> = wingsuit_llm::compat::PROVIDERS
+        .iter()
+        .map(|p| p.name)
+        .collect();
+    for name in [
+        "openrouter",
+        "xai",
+        "gemini",
+        "openai",
+        "groq",
+        "cerebras",
+        "mistral",
+        "deepseek",
+        "together",
+        "fireworks",
+        "deepinfra",
+        "sambanova",
+        "moonshot",
+        "zai",
+        "hyperbolic",
+    ] {
+        assert!(names.contains(&name), "{name}");
+    }
+    let mut seen = std::collections::HashSet::new();
+    for p in wingsuit_llm::compat::PROVIDERS {
+        assert!(seen.insert(p.name), "{} twice", p.name);
+        assert!(
+            !p.label.is_empty() && p.keys_url.starts_with("https://"),
+            "{}",
+            p.name
+        );
+        assert!(
+            !p.name.contains(':') && !p.name.starts_with("claude"),
+            "{}",
+            p.name
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_providers_models_are_listed_with_its_key() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .and(header("authorization", "Bearer sk-test"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "object": "list",
+            "data": [{"id": "grok-b"}, {"id": "grok-a"}, {"id": "grok-a"}]
+        })))
+        .mount(&server)
+        .await;
+    let models = list_models(provider("xai").unwrap(), &base(&server), "sk-test", false)
+        .await
+        .unwrap();
+    let ids: Vec<_> = models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, vec!["grok-a", "grok-b"]);
+}
+
+/// OpenRouter lists every model it has; only those that take a JSON schema can drive a Mac.
+/// It says which take images.
+#[tokio::test]
+async fn openrouter_lists_only_models_that_take_a_schema() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [
+            {"id": "google/gemini-3.5-flash", "name": "Google: Gemini 3.5 Flash",
+             "architecture": {"input_modalities": ["text", "image"]},
+             "supported_parameters": ["max_tokens", "response_format", "structured_outputs"]},
+            {"id": "old/no-schema", "name": "Old", "supported_parameters": ["max_tokens"]},
+            {"id": "openai/gpt-oss-120b", "name": "OpenAI: gpt-oss-120b",
+             "architecture": {"input_modalities": ["text"]},
+             "supported_parameters": ["structured_outputs", "reasoning"]}
+        ]})))
+        .mount(&server)
+        .await;
+    let models = list_models(provider("openrouter").unwrap(), &base(&server), "k", false)
+        .await
+        .unwrap();
+    assert_eq!(models.len(), 2);
+    assert_eq!(models[0].id, "google/gemini-3.5-flash");
+    assert_eq!(models[0].name, "Google: Gemini 3.5 Flash");
+    assert!(models[0].vision);
+    assert_eq!(models[1].id, "openai/gpt-oss-120b");
+    assert!(!models[1].vision);
+}
+
+/// Gemini lists its models as `models/…`; chat takes them without that.
+#[tokio::test]
+async fn gemini_model_ids_lose_their_models_prefix() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [
+            {"id": "models/gemini-3.5-flash"}
+        ]})))
+        .mount(&server)
+        .await;
+    let models = list_models(provider("gemini").unwrap(), &base(&server), "k", false)
+        .await
+        .unwrap();
+    assert_eq!(models[0].id, "gemini-3.5-flash");
+}
+
+#[tokio::test]
+async fn a_refused_list_is_an_error_and_local_only_lists_nothing() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(401).set_body_json(json!({"error": {"message": "bad key"}})),
+        )
+        .mount(&server)
+        .await;
+    let p = provider("groq").unwrap();
+    assert_eq!(
+        list_models(p, &base(&server), "k", false)
+            .await
+            .unwrap_err(),
+        LlmError::Status(401, "bad key".into())
+    );
+    assert!(matches!(
+        list_models(p, &Url::parse(p.base).unwrap(), "k", true).await,
+        Err(LlmError::Blocked(_))
+    ));
+}
+
+fn base(server: &MockServer) -> Url {
+    Url::parse(&format!("{}/v1", server.uri())).unwrap()
 }

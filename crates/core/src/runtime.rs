@@ -12,7 +12,7 @@
 //! withdrawn, so a router built earlier can never reach the cloud afterwards.
 
 use std::collections::{BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -52,8 +52,9 @@ use wingsuit_pilot::web::{MacOpener, Opener};
 use wingsuit_proto::clock::now_ns;
 use wingsuit_proto::frame::AudioChunk;
 use wingsuit_proto::messages::{
-    AgentMsg, AgentUpdate, BarKind, BarState, ClaudeState, CoreMsg, DoctorCheckMsg, HotkeyAction,
-    ModelsReport, OllamaModel, ShellMsg, TaskOverrides, TaskState, TextBox, UiIntentKind,
+    AgentMsg, AgentUpdate, BarKind, BarState, ClaudeState, CloudModel, CloudProvider, CoreMsg,
+    DoctorCheckMsg, HotkeyAction, ModelsReport, OllamaModel, ProviderState, ShellMsg,
+    TaskOverrides, TaskState, TextBox, UiIntentKind,
 };
 use wingsuit_proto::screen::Rect;
 use wingsuit_trace::{MemorySink, SqliteSink, Tracer, names};
@@ -73,6 +74,9 @@ pub use driver_down::{CUA_DID_NOT_START, CUA_MISSING, CUA_WRONG_VERSION};
 pub const SPEECH_MODELS_MISSING: &str = "Speech models are missing. Run wingsuit models fetch.";
 /// The bar when the user consents to the cloud with no credentials.
 pub const SIGN_IN_FIRST: &str = "Sign in first: run ant auth login.";
+/// The bar when a key typed in Settings could not be written.
+pub const KEY_NOT_SAVED: &str =
+    "I couldn't save that key. Check that Wingsuit's folder is writable.";
 /// The Anthropic API origin.
 pub const ANTHROPIC_API: &str = "https://api.anthropic.com";
 /// The embedded cua-driver daemon's socket, in the core's home.
@@ -418,6 +422,7 @@ impl Runtime {
                 &opts.credentials,
                 &gate,
                 clients.as_ref(),
+                &home,
             )?,
         };
 
@@ -815,6 +820,7 @@ fn build_llm(
     credentials: &CredentialChoice,
     gate: &Arc<AtomicBool>,
     clients: Option<&LlmClients>,
+    home: &Path,
 ) -> Result<Arc<LlmRouter>> {
     let ollama_url =
         Url::parse(&cfg.models.ollama_url).context("models.ollama_url is not a URL")?;
@@ -845,7 +851,7 @@ fn build_llm(
     let router = LlmRouter::new(llm_config(cfg), anthropic, ollama, use_cloud);
     // Injected clients are a test's whole cloud: no real provider is added to them.
     let keys = match clients {
-        None if use_cloud => crate::keys::load(&crate::paths::home()),
+        None if use_cloud => crate::keys::load(home),
         _ => Default::default(),
     };
     Ok(Arc::new(with_providers(router, cfg, &keys, gate)))
@@ -1222,6 +1228,53 @@ struct Looked {
     cred: Option<Credential>,
     ollama_running: bool,
     ollama_models: Vec<OllamaModel>,
+    providers: Vec<CloudProvider>,
+}
+
+/// Every provider besides Claude: none without a key, unchecked before cloud consent, else
+/// what it lists for its key. Only keyed providers are asked, all at once.
+async fn cloud_providers(
+    keys: std::collections::HashMap<&'static str, String>,
+    allowed: bool,
+) -> Vec<CloudProvider> {
+    use wingsuit_llm::compat::{PROVIDERS, list_models};
+    let asks = PROVIDERS.iter().map(|p| {
+        let key = keys.get(p.name).cloned();
+        async move {
+            let (state, models) = match key {
+                None => (ProviderState::NoKey, Vec::new()),
+                Some(_) if !allowed => (ProviderState::Unchecked, Vec::new()),
+                Some(key) => {
+                    let base = Url::parse(p.base).expect("constant URL");
+                    match list_models(p, &base, &key, false).await {
+                        Ok(listed) => (
+                            ProviderState::Ready,
+                            listed
+                                .into_iter()
+                                .map(|m| CloudModel {
+                                    id: m.id,
+                                    name: m.name,
+                                    vision: m.vision,
+                                })
+                                .collect(),
+                        ),
+                        Err(e) => {
+                            tracing::info!("{} model list: {e}", p.name);
+                            (ProviderState::Failed, Vec::new())
+                        }
+                    }
+                }
+            };
+            CloudProvider {
+                name: p.name.into(),
+                label: p.label.into(),
+                keys_url: p.keys_url.into(),
+                state,
+                models,
+            }
+        }
+    });
+    futures::future::join_all(asks).await
 }
 
 /// The loop's next piece of work.
@@ -1586,6 +1639,9 @@ impl Core {
             ShellMsg::Hello { .. } => return,
             ShellMsg::DoctorRequest(_) => return self.doctor(DoctorAsker::Shell),
             ShellMsg::ModelsRequest { id } => return self.models(id),
+            ShellMsg::KeysSet { provider, key } => {
+                return self.set_key(&provider, key.as_ref().map(|k| k.0.as_str()));
+            }
             ShellMsg::MicClosed { .. } => return self.mic_closed(),
             ShellMsg::UiIntent { kind, .. } => {
                 return self.warm(match kind {
@@ -1750,11 +1806,33 @@ impl Core {
         }
     }
 
+    /// Wingsuit's folder: the config's, where `keys.toml` lives too.
+    fn home(&self) -> &Path {
+        self.config_path.parent().unwrap_or(Path::new("."))
+    }
+
+    /// Keeps or removes a provider's key, then puts it to work. The key is never echoed.
+    fn set_key(&mut self, provider: &str, key: Option<&str>) {
+        let Some(p) = wingsuit_llm::compat::provider(provider) else {
+            self.link.send(system_bar(&format!(
+                "{provider} is not a provider Wingsuit knows."
+            )));
+            return;
+        };
+        if let Err(e) = crate::keys::save(self.home(), p.name, key) {
+            tracing::warn!("keys.toml: {e}");
+            self.link.send(system_bar(KEY_NOT_SAVED));
+            return;
+        }
+        self.rebuild_llm();
+    }
+
     async fn consent(&mut self, cloud: bool) {
         let mut next = self.cfg.clone();
         if cloud {
             self.cred = self.credentials.resolve().await;
-            if self.cred.is_none() {
+            // A provider key is enough: its jobs need no Claude sign-in.
+            if self.cred.is_none() && crate::keys::load(self.home()).is_empty() {
                 self.link.send(system_bar(SIGN_IN_FIRST));
                 return;
             }
@@ -1831,6 +1909,7 @@ impl Core {
             &self.credentials,
             &self.gate,
             self.clients.as_ref(),
+            self.home(),
         ) {
             Ok(llm) => {
                 self.llm.send_replace(llm);
@@ -1849,6 +1928,8 @@ impl Core {
             (cloud_allowed(&self.cfg) && self.cred.is_none()).then(|| self.credentials.clone());
         let url = self.cfg.models.ollama_url.clone();
         let back = self.looked.clone();
+        let keys = crate::keys::load(self.home());
+        let allowed = cloud_allowed(&self.cfg);
         let task = tokio::spawn(async move {
             let sign_in = async {
                 match &lookup {
@@ -1856,7 +1937,11 @@ impl Core {
                     None => None,
                 }
             };
-            let (cred, tags) = tokio::join!(sign_in, ollama_tags::fetch(&url));
+            let (cred, tags, providers) = tokio::join!(
+                sign_in,
+                ollama_tags::fetch(&url),
+                cloud_providers(keys, allowed)
+            );
             let (ollama_running, ollama_models) = match tags {
                 Ok(tags) => (true, ollama_tags::installed(&tags)),
                 Err(_) => (false, Vec::new()),
@@ -1867,6 +1952,7 @@ impl Core {
                     cred,
                     ollama_running,
                     ollama_models,
+                    providers,
                 })
                 .await;
         });
@@ -1888,6 +1974,7 @@ impl Core {
             claude: self.claude_state(),
             ollama_running: l.ollama_running,
             ollama_models: l.ollama_models,
+            providers: l.providers,
         }));
     }
 
