@@ -2966,7 +2966,12 @@ impl Turn {
                 .as_ref()
                 .is_some_and(|windows| names_running_app(windows, words))
         });
-        let unresolved = self.panel_task.is_some() && unresolved;
+        // Words that seem to name a document the rules cannot place ("the march
+        // invoice" can be a file or a row in the app in front) are not fully
+        // understood either. In the Ask panel the agent looks for it before anyone
+        // is asked; speech keeps the question, since its unknown words are dictation.
+        let unresolved = self.panel_task.is_some()
+            && (unresolved || crate::sources::unresolved_reference(&self.text).is_some());
         let mut work = plan_work(&spans);
         let private_file_request = || {
             work.iter()
@@ -2978,9 +2983,10 @@ impl Turn {
                     .iter()
                     .any(|s| !s.is_empty() && self.text.contains(s))
         };
+        let private = private_file_request();
         // An unknown clause could contain a private value without its own
         // command verb. Never reinterpret it as an answer, launch or input.
-        if unresolved && private_file_request() {
+        if unresolved && private {
             self.shared.you_said("Private request");
             self.text = "Private request".into();
             let out = self.drive_blocked("Please ask without including private values.".into());
@@ -3267,7 +3273,9 @@ impl Turn {
             return;
         }
         if !secret {
-            let missing = crate::sources::unresolved_reference(&self.text);
+            let missing = (!unresolved)
+                .then(|| crate::sources::unresolved_reference(&self.text))
+                .flatten();
             let implicit = self.task.is_none()
                 && self.shared.needs_source()
                 && follows_missing_source(&self.text);
@@ -3338,10 +3346,21 @@ impl Turn {
                     && ((self.ctx.llm.is_some() && drive::wants_loop(&self.text, &goal_tasks))
                         || document.is_some()
                         || compound_launch)));
+        // In the Ask panel the agent is the default. With a model, the rules keep
+        // only what they finish on their own (launches, addresses, files, sums,
+        // undo and scroll left above; typed text and key shortcuts here). Any
+        // other command must still be matched to the screen, and one step may not
+        // finish it ("add Dana, her email is …"), so the agent takes it whole and
+        // checks the outcome. Without a model the rules run what they can read.
+        let agent_command = self.panel_task.is_some()
+            && self.ctx.llm.is_some()
+            && !secret
+            && !private
+            && !work.iter().all(rules_finish);
         // Keep known launches and explicit commands on their existing paths.
         // Words the rules cannot account for are one goal for the agent, even
         // when another clause looks like a command or the picker sees a field.
-        let agent_task = unresolved
+        let agent_task = (unresolved || agent_command)
             && !to_loop
             && direct_scroll.is_none()
             && !how_to
@@ -7521,6 +7540,20 @@ fn plan_work(spans: &[Span]) -> Vec<Work> {
         }
     }
     work
+}
+
+/// Work the rules finish without matching words to the screen: text the person
+/// spelled out to type, a short key shortcut, or an edit of the last dictation.
+fn rules_finish(work: &Work) -> bool {
+    match work {
+        Work::Task(t) | Work::TaskIn(t, _) => {
+            t.dictation
+                .as_deref()
+                .is_some_and(|d| d.trim() != t.text.trim())
+                || (plan::shortcut_for(&t.text).is_some() && t.text.split_whitespace().count() <= 3)
+        }
+        Work::Edit(_) | Work::Dictate { .. } => true,
+    }
 }
 
 /// An edit that does not apply, as a command.

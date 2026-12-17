@@ -33,8 +33,13 @@ impl Files for OneOff {
 const OPEN: &str = "Open deck.pdf in Preview";
 
 fn setup() -> (P, Arc<FakeOpener>, Arc<FakeLlm>) {
+    setup_with(&[])
+}
+
+/// [`setup`] with a model that replies `turns` in order.
+fn setup_with(turns: &[&str]) -> (P, Arc<FakeOpener>, Arc<FakeLlm>) {
     let opener = Arc::new(FakeOpener::default());
-    let model = Arc::new(FakeLlm::new(vec![]));
+    let model = Arc::new(FakeLlm::new(turns.iter().map(|t| end_turn(t)).collect()));
     let p = with_files(
         opener.clone(),
         PilotConfig::default(),
@@ -202,12 +207,18 @@ async fn legacy_cli_background_and_follow_ups_do_not_arm_panel_replies() {
     }
 }
 
+/// A new command replaces the file question. In the Ask panel the agent does
+/// it, and nothing of the earlier request goes with it.
 #[tokio::test(start_paused = true)]
 async fn an_explicit_command_replaces_the_file_question() {
-    let (p, opener, model) = setup();
+    let (p, opener, model) = setup_with(&[
+        r#"{"note":"Replying","actions":[{"do":"click","n":1}],"done":false}"#,
+        r#"{"note":"Done","actions":[],"done":true}"#,
+    ]);
     ask(&p, OPEN).await;
     ask(&p, "click reply").await;
-    assert_eq!(clicks(&p.fake), ["m:2"]);
+    assert_eq!(clicks(&p.fake), ["m:2"], "{:?}", outcomes(&p));
+    assert!(format!("{:?}", model.requests()[0].1.messages).contains("click reply"));
     ask(&p, "Work").await;
     assert!(retired(&opener, &model));
 }

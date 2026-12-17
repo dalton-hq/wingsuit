@@ -308,6 +308,9 @@ async fn the_ask_field_preserves_task_intent_over_the_shell_socket() {
     );
     // The person brings Mail to the front and gives a command.
     r.driver.add_window(inbox);
+    // A command the rules can read is the agent's too in the Ask field: with no
+    // model it is refused the same way, not run by a picker guess. Speech and
+    // the legacy typed path still run it by rule (`typed_click_reply_end_to_end`).
     shell
         .send(ShellMsg::UserTask {
             text: "click reply".into(),
@@ -315,7 +318,22 @@ async fn the_ask_field_preserves_task_intent_over_the_shell_socket() {
         })
         .await
         .unwrap();
-    assert!(until(|| clicks(&r.driver) == ["Reply"]).await);
+    let refused = shell
+        .recv_until(
+            |msg| matches!(msg, CoreMsg::Bar(b) if b.kind == BarKind::Waiting && b.text == copy::DRIVE_NO_MODEL),
+            T,
+        )
+        .await;
+    assert!(refused.is_some());
+    assert!(rt.pilot().idle(T).await);
+    assert!(
+        !r.driver.calls().iter().any(|call| matches!(
+            call,
+            DriverCall::TypeText { .. } | DriverCall::Click { .. } | DriverCall::PressKeys { .. }
+        )),
+        "{:?}",
+        r.driver.calls()
+    );
     rt.shutdown().await;
 }
 

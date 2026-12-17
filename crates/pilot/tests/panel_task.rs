@@ -418,6 +418,141 @@ async fn a_task_that_names_no_app_starts_in_the_window_in_front_without_asking()
     assert_eq!(snapshots_of(&p.fake, VAULT), 0);
 }
 
+/// "The march invoice" can name a row in the app in front as easily as a file.
+/// A rule reading the words cannot tell, so it does not ask the person to open
+/// a document: the agent looks in front first and works there.
+#[tokio::test(start_paused = true)]
+async fn words_that_only_seem_to_name_a_document_go_to_the_agent_in_front() {
+    // A clause beside a command also draws build/wingsuit's one crew question
+    // (are these separate jobs?). An empty answer leaves the request with the agent.
+    for (request, crew) in [
+        ("approve the march invoice", false),
+        (
+            "the acme invoice is all wrapped up, move it over to done",
+            true,
+        ),
+    ] {
+        let driver = mail_driver();
+        let mut front = WindowSnapshot {
+            info: info(BOARD, "Ledger", "test.ledger", "Invoices", true),
+            elements: vec![
+                el(0, "AXButton", "Approve", r(10., 10.)),
+                el(1, "AXStaticText", "Acme, March", r(10., 40.)),
+            ],
+            t_ns: 1,
+        };
+        front.info.focused = true;
+        driver.add_window(front);
+        let mut behind = mail();
+        behind.info.focused = false;
+        driver.add_window(behind);
+        driver.on_click("m:0", |s| {
+            s.elements
+                .push(el(2, "AXStaticText", "Approved", r(20., 60.)));
+        });
+        let script: &[&str] = if crew {
+            &[r#"{"agents": []}"#, GLOW, DONE]
+        } else {
+            &[GLOW, DONE]
+        };
+        let (p, brain) = harness(driver, script);
+        panel(&p, request).await;
+        let first = usize::from(crew);
+        assert!(
+            brain.requests().len() > first,
+            "{request}: {:?}",
+            status(&p)
+        );
+        assert!(input(&brain, first).contains(request), "{request}");
+        assert!(input(&brain, first).contains("Acme, March"), "{request}");
+        assert_eq!(clicks(&p.fake), ["m:0"], "{request}: {:?}", status(&p));
+        assert!(
+            matches!(
+                status(&p).outcomes.as_slice(),
+                [(_, StepOutcome::Done { .. })]
+            ),
+            "{request}: {:?}",
+            status(&p)
+        );
+        assert_eq!(snapshots_of(&p.fake, VAULT), 0);
+    }
+}
+
+/// Fresco's board in front of Mail; Glow shows a confirmation when clicked.
+fn board_in_front() -> Arc<FakeDriver> {
+    let driver = mail_driver();
+    let mut front = board();
+    front.info.focused = true;
+    driver.add_window(front);
+    let mut behind = mail();
+    behind.info.focused = false;
+    driver.add_window(behind);
+    driver.on_click("m:0", |s| {
+        s.elements
+            .push(el(1, "AXStaticText", "Glow enabled", r(20., 60.)));
+    });
+    driver
+}
+
+/// The controls clicked in the board.
+fn board_clicks(d: &FakeDriver) -> Vec<String> {
+    d.calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::Click { target, .. } if target.win == BOARD => Some(target.token),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A command the rules can read still has to be matched to the screen, and one
+/// step may not finish it ("…, her email is …"). With a model, the Ask panel
+/// gives it whole to the agent, which checks the outcome; the quick picker is
+/// not asked. Typed text and key shortcuts stay with the rules.
+#[tokio::test(start_paused = true)]
+async fn a_readable_command_in_the_panel_goes_to_the_agent_when_a_model_is_set() {
+    for request in [
+        "click Glow",
+        "add a glow to the board, the client wants it brighter",
+    ] {
+        let (p, brain) = harness(board_in_front(), &[GLOW, DONE]);
+        panel(&p, request).await;
+        assert!(!brain.requests().is_empty(), "{request}: {:?}", status(&p));
+        assert!(input(&brain, 0).contains(request), "{request}");
+        assert_eq!(picks(&p.decider), 0, "{request}");
+        assert_eq!(clicks(&p.fake), board_clicks(&p.fake), "{request}");
+        assert_eq!(
+            board_clicks(&p.fake),
+            ["m:0"],
+            "{request}: {:?}",
+            status(&p)
+        );
+        assert!(
+            matches!(
+                status(&p).outcomes.as_slice(),
+                [(_, StepOutcome::Done { .. })]
+            ),
+            "{request}: {:?}",
+            status(&p)
+        );
+    }
+}
+
+/// Without a model the rules still run what they can read.
+#[tokio::test(start_paused = true)]
+async fn without_a_model_a_readable_panel_command_still_runs_by_rule() {
+    let p = pilot_harness(
+        board_in_front(),
+        false,
+        picker(&[rule("glow", "Glow", "click")]),
+        PilotConfig::default(),
+        None,
+    );
+    panel(&p, "click Glow").await;
+    assert_eq!(board_clicks(&p.fake), ["m:0"], "{:?}", status(&p));
+    assert_eq!(picks(&p.decider), 1);
+}
+
 fn studio() -> Arc<FakeDriver> {
     let driver = mail_driver();
     driver.add_window(board());
