@@ -292,6 +292,36 @@ async fn the_size_tool_steps_up_to_it_reads_it_back_and_the_loop_saves() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_size_press_that_did_nothing_is_tried_once_more() {
+    // The menu route sometimes does not resolve, and the raw shortcut behind it changes nothing
+    // in the background. The tool reads the size back, so it can see that and press again.
+    let (s, win) = sizing(Some(vec![13., 13.]), LADDER.to_vec(), 14, SAVE);
+    s.fake.drop_font_presses(win.win, 1);
+    let out = drive(&s.ctx, &win, &goal(SIZE_GOAL), &NoHost).await;
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    assert_eq!(pressed(&s.fake), ["cmd+a", "cmd++", "cmd++", "cmd+s"]);
+    assert_eq!(
+        wingsuit_hands::Driver::font_sizes(s.fake.as_ref(), &win).await,
+        Some(vec![14., 14.])
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_size_press_that_keeps_doing_nothing_stops_and_the_batch_never_saves() {
+    let (s, win) = sizing(Some(vec![12.]), LADDER.to_vec(), 14, SAVE);
+    s.fake.drop_font_presses(win.win, 5);
+    let out = drive(&s.ctx, &win, &goal(SIZE_GOAL), &NoHost).await;
+    let keys = pressed(&s.fake);
+    assert!(!keys.iter().any(|k| k == "cmd+s"), "{keys:?}");
+    assert_eq!(keys.iter().filter(|k| *k == "cmd++").count(), 2, "{keys:?}");
+    assert!(
+        !matches!(out.end, DriveEnd::Done { answer: Some(_) }),
+        "{:?}",
+        out.end
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_size_tool_can_step_down() {
     let (s, win) = sizing(Some(vec![18.]), LADDER.to_vec(), 14, SAVE);
     let out = drive(&s.ctx, &win, &goal(SIZE_GOAL), &NoHost).await;

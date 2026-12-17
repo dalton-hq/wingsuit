@@ -225,6 +225,8 @@ pub(super) async fn set_size(
         return end;
     }
     let mut last: Option<f64> = None;
+    // One press that changed nothing is tried again; a second is a real failure.
+    let mut retry = true;
     for _ in 0..=MAX_SIZE_STEPS {
         let sizes = match ctx.driver.font_sizes(win).await {
             Some(sizes) if !sizes.is_empty() => sizes,
@@ -261,7 +263,7 @@ pub(super) async fn set_size(
                 ));
             }
         }
-        last = Some(now);
+        let before = last.replace(now);
         let command = if now < target {
             Command::Bigger
         } else {
@@ -269,6 +271,14 @@ pub(super) async fn set_size(
         };
         let end = edit::execute(ctx, win, goal, host, actions, ends, vec![step(command)]).await;
         if !matches!(end, DriveEnd::Done { .. }) {
+            // A press the step could not verify is never repeated blind. This tool reads the
+            // size back, so it can tell: unchanged means nothing landed, once more is safe;
+            // anything else is read again at the top of the loop.
+            if retry && matches!(end, DriveEnd::Stopped(_)) && edit::leased(ctx, win.win) {
+                retry = false;
+                last = before;
+                continue;
+            }
             return end;
         }
     }

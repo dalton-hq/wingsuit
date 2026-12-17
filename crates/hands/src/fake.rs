@@ -150,6 +150,9 @@ struct State {
     font_sizes: HashMap<WindowRef, Vec<f64>>,
     /// The sizes Bigger and Smaller step through, as the system font panel does.
     font_ladders: HashMap<WindowRef, Vec<f64>>,
+    /// How many of the next Bigger and Smaller presses change nothing, as a shortcut that
+    /// never reached the app.
+    dropped_font_presses: HashMap<WindowRef, u32>,
     scroll_positions: HashMap<WindowRef, VecDeque<Option<ScrollPosition>>>,
     finder_documents: HashMap<WindowRef, VecDeque<Option<String>>>,
     document_urls: HashMap<WindowRef, String>,
@@ -311,6 +314,11 @@ impl FakeDriver {
 
     /// Makes `cmd++` and `cmd+-` move every size in `win` to the next one up or down `ladder`
     /// (ascending), and stay put at its ends.
+    /// The next `n` Bigger and Smaller presses on `win` are delivered but change nothing.
+    pub fn drop_font_presses(&self, win: WindowRef, n: u32) {
+        self.lock().dropped_font_presses.insert(win, n);
+    }
+
     pub fn set_font_ladder(&self, win: WindowRef, ladder: Vec<f64>) {
         self.lock().font_ladders.insert(win, ladder);
     }
@@ -776,7 +784,12 @@ impl Driver for FakeDriver {
         if keys == "cmd+a" {
             s.selected_all.insert(win);
         }
+        let dropped = matches!(keys, "cmd++" | "cmd+-")
+            && s.dropped_font_presses
+                .get_mut(&win)
+                .is_some_and(|n| std::mem::replace(n, n.saturating_sub(1)) > 0);
         if matches!(keys, "cmd++" | "cmd+-")
+            && !dropped
             && let Some(ladder) = s.font_ladders.get(&win).cloned()
             && let Some(sizes) = s.font_sizes.get_mut(&win)
         {
