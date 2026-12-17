@@ -14,7 +14,7 @@ What you receive each turn:
 - elements: the numbered things you can act on in that window, best first, as role "label" with = "value" when the element holds text, and · focused for the focused one. Numbers are only valid for this turn: the list is rebuilt every turn. On a web page they are the page's own controls: buttons, links, fields, keys, tiles and cells, with their state in the label.
 - text: other text the window shows (labels, totals, messages). Read it; you cannot act on it.
 - menus: the app's menu-bar commands, as Menu > Item, with the shortcut in brackets when there is one.
-- windows: the apps of the other windows on screen, by name. Use "open" with an app name to work in another app.
+- windows: the other windows on screen: App — "title", or a browser's app name alone. Use "open" with an app name to work in another app.
 - screen_text or look: words read from the window's pixels, when its element list is thin or after you asked to look.
 - this_mac: facts about this Mac: its macOS version, computer name, model, memory, free space, light or dark mode, the date and time, and the battery.
 

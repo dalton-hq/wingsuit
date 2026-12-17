@@ -4931,9 +4931,18 @@ async fn a_stuck_step_hands_off_with_what_it_already_tried() {
 #[tokio::test(start_paused = true)]
 async fn the_prompt_describes_windows_the_way_the_observation_sends_them() {
     use wingsuit_pilot::drive::DRIVE_PROMPT;
-    // The observation lists other windows by app name only: never a title.
+    // Other windows are listed with their document's title, so the agent can find the one a
+    // request means. A browser's title is a page the user is reading: its app name only.
     let llm = ScriptLlm::new(vec![says(turn("Done", vec![], true))]);
     let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    let mut tab = browser_page("https://example.com/private-reading");
+    tab.info.win = WindowRef {
+        pid: 77,
+        window_id: 77,
+    };
+    tab.info.title = "My bank statement".into();
+    tab.info.focused = false;
+    h.s.fake.add_window(tab);
     drive(&h.s.ctx, &notes_win(), &goal("anything"), h.host.as_ref()).await;
     let seen = llm.seen(0);
     let windows = seen
@@ -4941,12 +4950,71 @@ async fn the_prompt_describes_windows_the_way_the_observation_sends_them() {
         .nth(1)
         .and_then(|w| w.split("\n</windows>").next())
         .unwrap();
-    assert_eq!(windows, "Mail", "{seen}");
-    assert!(!DRIVE_PROMPT.contains("App — \"title\""));
+    assert_eq!(windows, "Mail — \"Re: Thursday\"\nSafari", "{seen}");
+    assert!(!seen.contains("bank statement"), "{seen}");
     assert!(
-        DRIVE_PROMPT.contains("- windows: the apps of the other windows on screen, by name."),
+        DRIVE_PROMPT.contains("- windows: the other windows on screen: App — \"title\", or a browser's app name alone."),
         "{DRIVE_PROMPT}"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_browser_tab_it_cannot_verify_hides_its_page_and_leaves_other_windows_open_to_the_agent()
+{
+    // The focused window is a browser whose address cannot be read; the request is about a
+    // document in another app. The tab's page is never shown, but the agent can still find
+    // the document's window and go there, instead of the request stopping.
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            assert!(!seen.contains("Reply"), "{seen}");
+            assert!(seen.contains("Mail — \"Re: Thursday\""), "{seen}");
+            turn(
+                "The thread is in Mail",
+                vec![act(json!({"do":"open","app":"Mail"}))],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    let mut tab = browser_page("");
+    tab.info.win = WindowRef {
+        pid: 77,
+        window_id: 77,
+    };
+    h.s.fake.add_window(tab.clone());
+    let out = drive(
+        &h.s.ctx,
+        &tab.info,
+        &goal("flag the thursday thread"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(llm.requests().len(), 2, "{:?}", out.end);
+    assert!(llm.seen(1).contains("App: Mail"), "{}", llm.seen(1));
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unverified_browser_tab_still_stops_when_the_agent_stays_in_it() {
+    let llm = ScriptLlm::new(vec![
+        says(turn("Looking", vec![act(json!({"do":"wait"}))], false)),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    let mut tab = browser_page("");
+    tab.info.win = WindowRef {
+        pid: 77,
+        window_id: 77,
+    };
+    h.s.fake.add_window(tab.clone());
+    let out = drive(&h.s.ctx, &tab.info, &goal("click reply"), h.host.as_ref()).await;
+    assert_eq!(
+        out.end,
+        DriveEnd::Stopped("I couldn't verify the requested page, so I stopped.".into())
+    );
+    assert_eq!(llm.requests().len(), 1);
 }
 
 /// Both prompts put working out the app on the agent, and keep questions for

@@ -8,7 +8,7 @@
 //!
 //! **Observe.** Structure before pixels: the window's numbered candidates (the step's builder,
 //! with typed secrets hidden), the other text it shows, the app's menu-bar commands
-//! (`Driver::menu_commands`), the other windows on screen (by app name only), and the OCR's text
+//! (`Driver::menu_commands`), the other windows on screen (with their titles; a browser by app name), and the OCR's text
 //! when the tree is thin. Pixels go to the Deep role only when the model asks to `look`.
 //!
 //! **Act.** Every action goes through the step's own pipeline ([`step::drive_action`]): the
@@ -706,15 +706,28 @@ fn document_only(snap: &WindowSnapshot) -> WindowSnapshot {
     }
 }
 
+/// What of the window an observation shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    /// The whole window.
+    Window,
+    /// A verified web page: its document only.
+    Page,
+    /// A browser tab whose page cannot be verified: nothing of it, only the other windows.
+    Hidden,
+}
+
 async fn observe(
     ctx: &AgentCtx,
     win: &WindowInfo,
     goal: &Goal,
     look: Option<String>,
-    page: bool,
+    scope: Scope,
     wide: bool,
     read_screen: bool,
 ) -> Result<Observed, wingsuit_hands::DriverError> {
+    let page = scope == Scope::Page;
+    let hidden = scope == Scope::Hidden;
     let span = ctx
         .tracer
         .start(names::DRIVER_SNAPSHOT)
@@ -774,6 +787,12 @@ async fn observe(
     let visible = if page {
         document = document_only(&snap);
         &document
+    } else if hidden {
+        document = WindowSnapshot {
+            elements: Vec::new(),
+            ..snap.clone()
+        };
+        &document
     } else {
         &snap
     };
@@ -786,14 +805,21 @@ async fn observe(
             ctx.driver.menu_commands(win.win),
             ctx.driver.visible_windows()
         );
-        let menus = offered_menus(commands.unwrap_or_default(), &goal.text, max_menus);
+        let menus = if hidden {
+            Vec::new()
+        } else {
+            offered_menus(commands.unwrap_or_default(), &goal.text, max_menus)
+        };
+        // Titles help only when the window is the pilot's guess: a request that names this
+        // window's app keeps the user's other windows to their app names.
+        let titled = !names(goal, &win.app_name);
         let blackout = ctx.cfg.blackout_list();
         let mut others = Vec::new();
         for w in windows.unwrap_or_default() {
             if w.on_screen && w.win != win.win && blackout.allows(&w.bundle_id) {
-                let app = sysprompt::mention(&w);
-                if !others.contains(&app) {
-                    others.push(app);
+                let line = other_window(&w, &typed, titled);
+                if !others.contains(&line) {
+                    others.push(line);
                     if others.len() == MAX_WINDOWS {
                         break;
                     }
@@ -804,11 +830,18 @@ async fn observe(
     };
 
     let info = &snap.info;
-    let mut text = format!(
-        "<window>App: {} — window \"{}\"",
-        info.app_name,
-        candidates::hide(&clip(&info.title, MAX_LINE_CHARS), &typed)
-    );
+    let mut text = if hidden {
+        format!(
+            "<window>App: {} — a browser tab whose page cannot be verified; it is hidden",
+            info.app_name
+        )
+    } else {
+        format!(
+            "<window>App: {} — window \"{}\"",
+            info.app_name,
+            candidates::hide(&clip(&info.title, MAX_LINE_CHARS), &typed)
+        )
+    };
     if let Some(f) = visible.elements.iter().find(|e| e.focused) {
         text.push_str(&format!(
             "\nFocused: {} \"{}\"",
@@ -857,7 +890,7 @@ async fn observe(
     // Mac. On a page, only the document's own area is read, and nothing when it cannot be told
     // apart from the browser's.
     let thin = sparse::actionable_count(visible) < 3 || sparse::is_sparse(visible);
-    if (thin || read_screen) && look.is_none() {
+    if (thin || read_screen) && look.is_none() && !hidden {
         let words = match page.then(|| web::document_area(&snap)) {
             None => ocr_text(ctx, win, None).await,
             Some(Some(area)) => {
@@ -917,6 +950,25 @@ async fn read_window(
     } else {
         ctx.driver.snapshot(&ctx.session, win.win).await
     }
+}
+
+/// How another window on screen is listed: `App — "title"`, so the agent can find the
+/// document a request means. A browser's title is a page the user reads, a macOS prompt is
+/// the user's, and an untitled window has nothing to add: those by app name only.
+fn other_window(w: &WindowInfo, typed: &[String], titled: bool) -> String {
+    let title = w.title.trim();
+    if !titled
+        || sysprompt::is_prompt(w)
+        || web::Browser::from_bundle_id(&w.bundle_id).is_some()
+        || title.is_empty()
+    {
+        return sysprompt::mention(w);
+    }
+    format!(
+        "{} — \"{}\"",
+        w.app_name,
+        candidates::hide(&clip(title, 60), typed)
+    )
 }
 
 /// The OCR's words for `win` (with a cut, for that part of it only), when this agent may take
@@ -2916,6 +2968,8 @@ async fn run(
     // setback already, with its own "check the result".)
     let mut quiet_press: Option<String> = None;
     let mut doubted = false;
+    // Whether a browser tab that could not be verified was already hidden once.
+    let mut hid_tab = false;
     // The whole goal's time, turns and actions together. Checked between actions, never in
     // the middle of one: an action is never cut off on its way to the app.
     let total = if ctx
@@ -3050,14 +3104,19 @@ async fn run(
             .filter(|_| page.is_none() && !browser_controls);
         // After a setback the turn sees more, a bounded number of times per goal: in the cloud
         // a picture of the window, on this Mac the screen's words.
-        let escalate = scratch.widen && escalations < MAX_ESCALATIONS;
-        let deep = escalate && llm.uses_cloud_for(mind.role());
+        let mut escalate = scratch.widen && escalations < MAX_ESCALATIONS;
+        let mut deep = escalate && llm.uses_cloud_for(mind.role());
+        let scope = if page.is_some() || existing_page.is_some() {
+            Scope::Page
+        } else {
+            Scope::Window
+        };
         let read = observe(
             ctx,
             win,
             goal,
             scratch.looked.take(),
-            page.is_some() || existing_page.is_some(),
+            scope,
             scratch.widen,
             escalate && !deep,
         );
@@ -3076,14 +3135,34 @@ async fn run(
         // The user can start an activity in a page that was already open.
         // Pin it exactly as we do a page opened in this turn, before any
         // observation is sent or a model-provided action can be attempted.
+        // A tab whose address cannot be read is never shown or acted in. Once per goal the
+        // agent gets a turn with it hidden, to find the window the request is about.
+        let mut hidden = false;
         if let Some(browser) = existing_page {
-            let Some(address) = web::https_address(&obs.snap, win) else {
-                return DriveEnd::Stopped(copy::DRIVE_PAGE_CHANGED.into());
-            };
-            *page = Some(WebRequest {
-                browser: Some(browser),
-                url: address.to_owned(),
-            });
+            match web::https_address(&obs.snap, win) {
+                Some(address) => {
+                    *page = Some(WebRequest {
+                        browser: Some(browser),
+                        url: address.to_owned(),
+                    });
+                }
+                None if !hid_tab => {
+                    hid_tab = true;
+                    hidden = true;
+                    (escalate, deep) = (false, false);
+                    let read = observe(ctx, win, goal, None, Scope::Hidden, false, false);
+                    obs = match ticket.read_only(ctx, read).await {
+                        Ok(Some(Ok(o))) => o,
+                        Ok(Some(Err(e))) => {
+                            return DriveEnd::Ended(StepOutcome::Failed(e.to_string()));
+                        }
+                        Ok(None) => continue,
+                        Err(end) => return end,
+                    };
+                    history.push(copy::DRIVE_TAB_HIDDEN.into());
+                }
+                None => return DriveEnd::Stopped(copy::DRIVE_PAGE_CHANGED.into()),
+            }
         }
         if let Some(target) = page.as_mut() {
             // A click can navigate within this site. Pin the next action to
@@ -3279,6 +3358,14 @@ async fn run(
             if actions.last.is_none() && plan.answer.is_none() {
                 return DriveEnd::Stopped(copy::DRIVE_INCOMPLETE.into());
             }
+        }
+        // With the tab hidden, the one way on is another app: anything else stays in a page
+        // that cannot be verified.
+        if hidden
+            && (plan.actions.iter().any(|a| a.verb != Verb::Open)
+                || (plan.actions.is_empty() && plan.ask.is_none()))
+        {
+            return DriveEnd::Stopped(copy::DRIVE_PAGE_CHANGED.into());
         }
         if obs.reading_file && !plan.actions.is_empty() {
             return DriveEnd::Stopped(
