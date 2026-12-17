@@ -4808,6 +4808,34 @@ async fn the_audit_trace_records_why_a_done_was_rejected() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_long_audit_reason_is_traced_whole_but_the_agent_and_user_see_it_short() {
+    let long = format!("the text is not shown at 14 pt {}", "and so on ".repeat(30));
+    let verdict = format!(r#"{{"verdict":"not_achieved","reason":"{long}"}}"#);
+    let llm = type_then_done(2);
+    llm.script_verdicts(&[&verdict, r#"{"verdict":"achieved","reason":""}"#]);
+    let h = cloud_harness(llm.clone());
+    drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("put hello in the note"),
+        h.host.as_ref(),
+    )
+    .await;
+
+    let traced = marks_named(&h.s.sink, "drive.verify")[0].attrs["reason"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(traced.chars().count() > 200, "{traced}");
+    let third = llm.seen(2);
+    let line = third
+        .lines()
+        .find(|l| l.contains("Not done yet:"))
+        .expect(&third);
+    assert!(line.chars().count() < 200, "{line}");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_done_that_keeps_failing_the_audit_stops_and_says_why() {
     let llm = type_then_done(3);
     llm.script_verdicts(&[

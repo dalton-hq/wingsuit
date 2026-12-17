@@ -861,7 +861,7 @@ fn parse_verdict(text: &str) -> Option<Verdict> {
             Some(Verdict::NotAchieved(if reason.is_empty() {
                 "the screen does not show the change yet".into()
             } else {
-                clip(reason, 160)
+                clip(reason, 400)
             }))
         }
         _ => None,
@@ -2580,13 +2580,14 @@ async fn run(
                 if let Some(Verdict::NotAchieved(reason)) = verdict {
                     if rejections >= MAX_REJECTIONS {
                         return DriveEnd::Stopped(format!(
-                            "I couldn't confirm it worked: {reason}."
+                            "I couldn't confirm it worked: {}.",
+                            clip(&reason, 160)
                         ));
                     }
                     rejections += 1;
                     retry_plan = true;
                     harder = true;
-                    history.push(format!("Not done yet: {reason}"));
+                    history.push(format!("Not done yet: {}", clip(&reason, 160)));
                     continue;
                 }
             }
