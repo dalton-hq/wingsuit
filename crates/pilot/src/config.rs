@@ -61,7 +61,8 @@ impl Default for DriveLimits {
             local_first_ms: 45_000,
             cloud_ms: 10_000,
             cloud_calculation_ms: 18_000,
-            history: 24,
+            // Two full batches.
+            history: 120,
             local_total_ms: 900_000,
             cloud_total_ms: 600_000,
             reason_ms: 60_000,

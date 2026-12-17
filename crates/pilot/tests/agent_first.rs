@@ -429,15 +429,20 @@ fn the_cloud_schema_offers_think_and_the_local_one_does_not() {
     assert!(!local.contains("\"think\""));
 }
 
-/// The prompts promise what the loop does: up to a dozen actions a turn on any window, web
-/// pages included; a think on the cloud planner; and a planner that works out labels, moves and
+/// The prompts promise what the loop does: up to sixty actions a turn from the cloud planner (a
+/// dozen from the local one) on any window, web pages included; a think on the cloud planner; and a planner that works out labels, moves and
 /// answers itself instead of asking for them.
 #[test]
 fn the_prompts_promise_what_the_loop_does() {
     use wingsuit_pilot::drive::{DRIVE_PROMPT, LOCAL_DRIVE_PROMPT, MAX_BATCH};
-    assert_eq!(MAX_BATCH, 12);
+    // A worked-out puzzle goes out whole: one reasoning turn, every move, then a check.
+    assert_eq!(MAX_BATCH, 60);
     assert!(
-        DRIVE_PROMPT.contains("one to twelve actions"),
+        DRIVE_PROMPT.contains("one to sixty actions"),
+        "{DRIVE_PROMPT}"
+    );
+    assert!(
+        DRIVE_PROMPT.contains("give every move in one batch"),
         "{DRIVE_PROMPT}"
     );
     assert!(

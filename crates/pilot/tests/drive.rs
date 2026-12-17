@@ -5283,7 +5283,7 @@ async fn planner_speed_local_actions_have_only_applicable_fields() {
         assert_eq!(keys, fields, "{verb}");
         assert_eq!(variant["required"].as_array().unwrap().len(), fields.len());
     }
-    assert_eq!(actions["maxItems"], wingsuit_pilot::drive::MAX_BATCH);
+    assert_eq!(actions["maxItems"], wingsuit_pilot::drive::LOCAL_MAX_BATCH);
     assert!(request.system.contains("password"));
     assert!(request.system.contains("never") || request.system.contains("Never"));
 }

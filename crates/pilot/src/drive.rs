@@ -80,8 +80,10 @@ const MAX_REJECTIONS: u32 = 2;
 static LOCAL_SCHEMA: LazyLock<Value> = LazyLock::new(|| {
     serde_json::from_str(include_str!("prompts/drive-local.json")).expect("built-in planner schema")
 });
-/// The most actions one model turn may ask for.
-pub const MAX_BATCH: usize = 12;
+/// The most actions one model turn may ask for: a whole worked-out puzzle at once.
+pub const MAX_BATCH: usize = 60;
+/// The most actions the local planner's schema offers: a small model plans a few at a time.
+pub const LOCAL_MAX_BATCH: usize = 12;
 /// The most window elements offered in one observation: a page's whole keyboard, form or
 /// toolbar fits.
 const MAX_ELEMENTS: usize = 100;
@@ -117,7 +119,9 @@ pub const WAIT: Duration = Duration::from_millis(800);
 const OPEN_WAIT: Duration = Duration::from_secs(5);
 const OPEN_POLL: Duration = Duration::from_millis(250);
 /// Output budget of one turn.
-const TURN_MAX_TOKENS: u32 = 2048;
+const TURN_MAX_TOKENS: u32 = 4096;
+// A full batch, every field written out (about 60 tokens an action), fits a quick turn.
+const _: () = assert!(TURN_MAX_TOKENS as usize >= MAX_BATCH * 60);
 /// Output budget of an escalated turn: the reasoning model's thinking counts against it.
 const REASON_MAX_TOKENS: u32 = 16_000;
 /// What an escalated turn reads after a quick turn drafted a question for the person.
