@@ -231,6 +231,8 @@ impl LlmClient for CompatClient {
     ) -> Result<LlmResponse, LlmError> {
         let rb = self.request(model, req, true)?;
         let resp = open_stream(rb, &self.timeouts, status_error).await?;
+        // The request was taken: the model is working, though it may reason before it writes.
+        crate::anthropic::send(&tx, LlmEvent::Working).await?;
         let mut chunks = Chunks::new(resp, &self.timeouts);
         let mut parser = SseParser::new();
         let mut asm = Assembler::default();
@@ -381,14 +383,14 @@ impl Assembler {
         if let Some(r) = delta["refusal"].as_str() {
             self.refusal.push_str(r);
         }
-        if let Some(t) = delta["content"].as_str().filter(|t| !t.is_empty()) {
-            self.text.push_str(t);
-            // A dropped receiver means nobody wants the answer: stop (and stop paying for it).
-            tx.send(LlmEvent::TextDelta(t.to_string()))
-                .await
-                .map_err(|_| LlmError::Http("stream consumer dropped".into()))?;
+        match delta["content"].as_str().filter(|t| !t.is_empty()) {
+            Some(t) => {
+                self.text.push_str(t);
+                crate::anthropic::send(tx, LlmEvent::TextDelta(t.to_string())).await
+            }
+            // Reasoning, a role, a refusal so far: still working.
+            None => crate::anthropic::send(tx, LlmEvent::Working).await,
         }
-        Ok(())
     }
 
     fn finish(self) -> Result<LlmResponse, LlmError> {

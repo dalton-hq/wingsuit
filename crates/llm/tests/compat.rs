@@ -173,10 +173,23 @@ async fn stream_forwards_deltas_and_reads_the_usage_chunk() {
         .stream("m", &req(None), tx)
         .await
         .unwrap();
-    let mut deltas = Vec::new();
-    while let Some(LlmEvent::TextDelta(d)) = rx.recv().await {
-        deltas.push(d);
+    let mut events = Vec::new();
+    while let Some(e) = rx.recv().await {
+        events.push(e);
     }
+    // Working once the server answers, and again while it reasons: a thinking model isn't dead.
+    assert_eq!(events.first(), Some(&LlmEvent::Working));
+    let text_at = events
+        .iter()
+        .position(|e| matches!(e, LlmEvent::TextDelta(_)));
+    assert!(text_at.is_some_and(|i| i >= 2), "{events:?}");
+    let deltas: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            LlmEvent::TextDelta(d) => Some(d.as_str()),
+            LlmEvent::Working => None,
+        })
+        .collect();
     assert_eq!(deltas, vec!["{\"done\":", "true}"]);
     assert_eq!(res.text, "{\"done\":true}");
     assert_eq!(res.stop, StopReason::EndTurn);

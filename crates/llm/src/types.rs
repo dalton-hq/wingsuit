@@ -76,6 +76,9 @@ pub struct LlmResponse {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LlmEvent {
     TextDelta(String),
+    /// The server is working on the answer but has no text yet: it answered the request, sent a
+    /// ping, or the model is thinking. Lets a caller tell a model that thinks from a dead stream.
+    Working,
 }
 
 #[async_trait]

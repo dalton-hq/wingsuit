@@ -180,6 +180,8 @@ impl LlmClient for AnthropicClient {
             },
             Ok(resp) => resp,
         };
+        // The request was taken: the model is working, though it may think before it writes.
+        send(&tx, LlmEvent::Working).await?;
         let mut chunks = Chunks::new(resp, &self.timeouts);
         let mut parser = SseParser::new();
         let mut asm = MessageAssembler::new();
@@ -204,13 +206,19 @@ async fn forward(
     ev: &crate::sse::SseEvent,
     tx: &Sender<LlmEvent>,
 ) -> Result<(), LlmError> {
-    if let Some(delta) = asm.push(ev)? {
-        // A dropped receiver means nobody wants the answer: stop (and stop paying for it).
-        tx.send(LlmEvent::TextDelta(delta))
-            .await
-            .map_err(|_| LlmError::Http("stream consumer dropped".into()))?;
+    // Text goes out as it comes; anything else (a ping, thinking, a signature) says the server is
+    // still working.
+    match asm.push(ev)? {
+        Some(delta) => send(tx, LlmEvent::TextDelta(delta)).await,
+        None => send(tx, LlmEvent::Working).await,
     }
-    Ok(())
+}
+
+/// A dropped receiver means nobody wants the answer: stop (and stop paying for it).
+pub(crate) async fn send(tx: &Sender<LlmEvent>, ev: LlmEvent) -> Result<(), LlmError> {
+    tx.send(ev)
+        .await
+        .map_err(|_| LlmError::Http("stream consumer dropped".into()))
 }
 
 fn status_error(code: u16, body: &str) -> LlmError {

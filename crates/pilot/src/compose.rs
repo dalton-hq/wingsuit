@@ -359,6 +359,8 @@ async fn stream_into(
                     _ => continue,
                 }
             }
+            // A thinking model has nothing to type yet.
+            Some(LlmEvent::Working) => continue,
             // The channel closes once the stream has answered: the last word goes in.
             None if finished => std::mem::take(&mut buf),
             None => continue,

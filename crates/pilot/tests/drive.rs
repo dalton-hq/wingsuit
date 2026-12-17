@@ -1444,6 +1444,80 @@ async fn a_cloud_turn_that_stops_writing_hits_the_deadline() {
     assert!(started.elapsed() < Duration::from_secs(25));
 }
 
+/// Tells the turn the server is working (as a thinking model does before its first words), stays
+/// silent for `silent`, then answers through `then`.
+struct Thinks {
+    silent: Duration,
+    then: Arc<dyn LlmClient>,
+}
+
+#[async_trait]
+impl LlmClient for Thinks {
+    async fn complete(&self, model: &str, req: &LlmRequest) -> Result<LlmResponse, LlmError> {
+        tokio::time::sleep(self.silent).await;
+        self.then.complete(model, req).await
+    }
+
+    async fn stream(
+        &self,
+        model: &str,
+        req: &LlmRequest,
+        tx: Sender<LlmEvent>,
+    ) -> Result<LlmResponse, LlmError> {
+        let _ = tx.send(LlmEvent::Working).await;
+        tokio::time::sleep(self.silent).await;
+        self.then.stream(model, req, tx).await
+    }
+
+    fn provider(&self) -> &'static str {
+        "thinks"
+    }
+}
+
+/// A model that thinks before it writes (Haiku after a look, Gemini Flash) is not cut off at the
+/// quick deadline while its server says it's working.
+#[tokio::test(start_paused = true)]
+async fn a_cloud_turn_that_thinks_before_writing_is_not_cut_off() {
+    let fake = mail_driver();
+    fake.add_window(notes());
+    let m = Menus::new(fake.clone(), vec![], new_note);
+    let cloud = Thinks {
+        silent: Duration::from_secs(20),
+        then: ScriptLlm::new(vec![says(answer_turn("Checked the window."))]),
+    };
+    let router = llm_router(Arc::new(cloud), ScriptLlm::new(vec![]), true);
+    let s = llm_step_harness_with_driver(fake, m, PilotConfig::default(), router);
+    let out = drive(&s.ctx, &notes_win(), &goal("anything"), &RecHost::default()).await;
+    assert_eq!(
+        out.end,
+        DriveEnd::Done {
+            answer: Some("Checked the window.".into())
+        }
+    );
+}
+
+/// A server that said it was working and then went silent for good still ends the turn.
+#[tokio::test(start_paused = true)]
+async fn a_cloud_turn_whose_server_goes_silent_while_thinking_still_ends() {
+    let fake = mail_driver();
+    fake.add_window(notes());
+    let m = Menus::new(fake.clone(), vec![], new_note);
+    let cloud = Thinks {
+        silent: Duration::from_secs(600),
+        then: ScriptLlm::new(vec![]),
+    };
+    let router = llm_router(Arc::new(cloud), ScriptLlm::new(vec![]), true);
+    let s = llm_step_harness_with_driver(fake, m, PilotConfig::default(), router);
+    let started = tokio::time::Instant::now();
+    let out = drive(&s.ctx, &notes_win(), &goal("anything"), &RecHost::default()).await;
+    assert_eq!(out.end, DriveEnd::Stopped(copy::DRIVE_SLOW.into()));
+    assert!(
+        started.elapsed() < Duration::from_secs(45),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn local_only_never_reaches_the_cloud_client() {
     let local = ScriptLlm::new(vec![says(answer_turn("Checked the window."))]);

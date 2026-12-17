@@ -337,10 +337,19 @@ async fn stream_emits_deltas_and_final_text() {
     assert_eq!(b["stream"], true);
     assert_eq!(b["fallbacks"], Value::Null, "Haiku: no fallbacks");
 
-    let mut deltas = Vec::new();
-    while let Some(LlmEvent::TextDelta(d)) = rx.recv().await {
-        deltas.push(d);
+    let mut events = Vec::new();
+    while let Some(e) = rx.recv().await {
+        events.push(e);
     }
+    // The server is working before the first words: the response came, a thinking block, a ping.
+    assert_eq!(events.first(), Some(&LlmEvent::Working));
+    let deltas: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            LlmEvent::TextDelta(d) => Some(d.as_str()),
+            LlmEvent::Working => None,
+        })
+        .collect();
     assert_eq!(deltas, vec!["Count me in", " for Friday", "!"]);
     assert_eq!(res.text, "Count me in for Friday!");
     assert_eq!(res.stop, StopReason::EndTurn);
@@ -383,10 +392,10 @@ async fn refusal_maps_to_refused() {
     let err = client(&server).stream(HAIKU, &req(), tx).await.unwrap_err();
     assert_eq!(err, LlmError::Refused(None));
     assert_eq!(
-        rx.recv().await,
+        next_text(&mut rx).await,
         Some(LlmEvent::TextDelta("Sure, here is the".into()))
     );
-    assert_eq!(rx.recv().await, None);
+    assert_eq!(next_text(&mut rx).await, None);
 
     // Streaming, before output.
     let server = MockServer::start().await;
@@ -394,7 +403,7 @@ async fn refusal_maps_to_refused() {
     let (tx, mut rx) = mpsc::channel(16);
     let err = client(&server).stream(FABLE, &req(), tx).await.unwrap_err();
     assert!(matches!(err, LlmError::Refused(Some(_))));
-    assert_eq!(rx.recv().await, None);
+    assert_eq!(next_text(&mut rx).await, None);
 }
 
 #[tokio::test]
@@ -405,7 +414,7 @@ async fn error_event_after_http_200_is_an_error() {
     let err = client(&server).stream(HAIKU, &req(), tx).await.unwrap_err();
     assert!(matches!(err, LlmError::Status(529, _)), "{err:?}");
     assert_eq!(
-        rx.recv().await,
+        next_text(&mut rx).await,
         Some(LlmEvent::TextDelta("Running about ten".into()))
     );
 }
@@ -745,7 +754,7 @@ async fn a_streaming_401_is_retried_the_same_way() {
     let (tx, mut rx) = mpsc::channel(64);
     let resp = c.stream(HAIKU, &req(), tx).await.unwrap();
     let mut deltas = String::new();
-    while let Some(LlmEvent::TextDelta(d)) = rx.recv().await {
+    while let Some(LlmEvent::TextDelta(d)) = next_text(&mut rx).await {
         deltas.push_str(&d);
     }
     assert!(!resp.text.is_empty());
@@ -936,4 +945,14 @@ async fn premium_speed_is_explicit_and_is_never_part_of_the_api_model_id() {
     assert_eq!(body["output_config"]["effort"], "low");
     assert!(api.complete("claude-haiku-5-5:fast", &req()).await.is_err());
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+/// The next text delta, past the signs that the server is working.
+async fn next_text(rx: &mut mpsc::Receiver<LlmEvent>) -> Option<LlmEvent> {
+    loop {
+        match rx.recv().await {
+            Some(LlmEvent::Working) => continue,
+            other => return other,
+        }
+    }
 }

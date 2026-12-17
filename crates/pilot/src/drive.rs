@@ -35,7 +35,7 @@ use tokio::time::{Instant, sleep, timeout};
 use wingsuit_eyes::candidates::{self, CandidateList};
 use wingsuit_eyes::sparse;
 use wingsuit_llm::router::{LlmRole, LlmRouter};
-use wingsuit_llm::{Effort, LlmMessage, LlmRequest, Part, Role, StopReason};
+use wingsuit_llm::{Effort, LlmEvent, LlmMessage, LlmRequest, Part, Role, StopReason};
 use wingsuit_proto::messages::CoreMsg;
 use wingsuit_proto::screen::{ActionKind, Element, MenuCommand, Rect, WindowInfo, WindowSnapshot};
 use wingsuit_trace::names;
@@ -1455,8 +1455,14 @@ async fn decide(
 /// The longest one turn may take while its model keeps writing, a whole solved puzzle included.
 const TURN_CAP: Duration = Duration::from_secs(120);
 
-/// The model's answer, or `Err(())` when it was too slow: its first words did not come by
-/// `first`, it went quiet for longer than `gap` after them, or it was still writing at `cap`.
+/// How long a model may think in silence once its server says it's working (it answered the
+/// request, sent a ping, or reported thinking). Thinking models (Haiku after a look, Gemini Flash)
+/// write nothing for several seconds; the quick deadline alone cut them off.
+const THINKING_GAP: Duration = Duration::from_secs(30);
+
+/// The model's answer, or `Err(())` when it was too slow: nothing came by `first`, the server went
+/// silent for longer than `THINKING_GAP` (at least `gap`) while thinking or `gap` once writing, or
+/// it was still at it at `cap`.
 async fn while_writing(
     client: &dyn wingsuit_llm::LlmClient,
     model: &str,
@@ -1475,7 +1481,8 @@ async fn while_writing(
             biased;
             res = &mut call => return Ok(res),
             got = rx.recv(), if open => match got {
-                Some(_) => by = (Instant::now() + gap).min(cap),
+                Some(LlmEvent::TextDelta(_)) => by = (Instant::now() + gap).min(cap),
+                Some(LlmEvent::Working) => by = (Instant::now() + gap.max(THINKING_GAP)).min(cap),
                 None => open = false,
             },
             () = sleep(by.saturating_duration_since(Instant::now())) => return Err(()),
