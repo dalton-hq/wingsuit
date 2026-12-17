@@ -204,6 +204,8 @@ enum ConsentPrompt: Equatable {
     case checking
     /// The core answered and Claude is still off.
     case failed
+    /// The core went away before it answered (or was away when the button was pressed).
+    case away
 
     var text: String {
         switch self {
@@ -211,6 +213,7 @@ enum ConsentPrompt: Equatable {
         case .signIn: return "Sign in to Claude first: run ant auth login in Terminal."
         case .checking: return "Checking your Claude sign-in…"
         case .failed: return "Your Claude sign-in didn't work. Run ant auth login in Terminal, then try again."
+        case .away: return "\(ConnectionNotice.notConnected). Try again once it's back."
         }
     }
 
@@ -219,7 +222,7 @@ enum ConsentPrompt: Equatable {
         case .ask: return [.stayLocal, .useClaude]
         case .signIn: return [.stayLocal, .checkAgain]
         case .checking: return []
-        case .failed: return [.stayLocal, .tryAgain]
+        case .failed, .away: return [.stayLocal, .tryAgain]
         }
     }
 }

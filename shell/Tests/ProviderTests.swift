@@ -239,7 +239,46 @@ func providerTests() {
         r.model.press(.useClaude)
         expectEqual(r.model.prompt, .checking)
         r.model.update(from: state(saved(localOnly: true, consent: false), report(claude: .found), connected: false))
-        expectEqual(r.model.prompt, .failed)
+        expectEqual(r.model.prompt, .away)
+        // The consent had landed before the core went: back, its snapshot says Claude, and the prompt closes.
+        r.model.update(from: state(saved(localOnly: false, consent: true), report(claude: .found)))
+        expectEqual(r.model.prompt, nil)
+    }
+
+    test("provider: Use Claude pressed while the core is away says so at once") {
+        let found = report(claude: .found)
+        // The page already knows the core is away: nothing will answer, so no Checking.
+        let away = Recorder(saved(localOnly: true, consent: false), report: found)
+        away.model.update(from: state(saved(localOnly: true, consent: false), found, connected: false))
+        away.model.choose(.claude)
+        away.model.press(.useClaude)
+        expectEqual(away.model.prompt, .away)
+        // The core comes back: the prompt waits for the user, not for an answer to a lost question.
+        away.model.update(from: state(saved(localOnly: true, consent: false), found))
+        expectEqual(away.model.prompt, .away)
+        // The send itself finds the core gone, and the app renders at once.
+        var model: SettingsModel!
+        model = SettingsModel(values: saved(localOnly: true, consent: false)) { msg in
+            if case .uiConsent = msg {
+                model.update(from: state(saved(localOnly: true, consent: false), found, connected: false))
+            }
+        }
+        model.report = found
+        model.choose(.claude)
+        model.press(.useClaude)
+        expectEqual(model.prompt, .away)
+    }
+
+    test("provider: picking this Mac while Use Claude is checking keeps this Mac") {
+        let r = Recorder(saved(localOnly: true, consent: false), report: report(claude: .found))
+        r.model.choose(.claude)
+        r.model.press(.useClaude)
+        expectEqual(r.model.prompt, .checking)
+        _ = r.take()
+        // The consent already sent may still turn Claude on: ask for this Mac after it.
+        r.model.choose(.local)
+        expectEqual(r.take(), [localOnly(true)])
+        expectEqual(r.model.prompt, nil)
     }
 
     test("provider: the page asks the core only while Models is on screen") {
@@ -278,6 +317,23 @@ func providerTests() {
         expectEqual(r.take(), [])
     }
 
+    test("provider: an Ollama address typed on the page is checked once the core has it") {
+        let r = Recorder(saved(localOnly: true, consent: false), visible: true)
+        r.model.show(.models)
+        expectEqual(r.take(), [.modelsRequest(id: 1)])
+        let url = JSONValue.string("http://127.0.0.1:11435")
+        r.model.set(.ollamaURL, url)
+        expectEqual(r.take(), [.settingsSet(key: "models.ollama_url", value: url)])
+        // The core saves it and echoes the snapshot: now ask what that address has.
+        var next = saved(localOnly: true, consent: false)
+        next["models.ollama_url"] = url
+        r.model.update(from: state(next))
+        expectEqual(r.take(), [.modelsRequest(id: 2)])
+        // The same snapshot again asks nothing.
+        r.model.update(from: state(next))
+        expectEqual(r.take(), [])
+    }
+
     test("provider: a late report never replaces a newer one") {
         var s = UIState()
         reduce(&s, .modelsReport(report(id: 5, claude: .ready)), nowNs: 0)
@@ -301,6 +357,9 @@ func providerTests() {
         expectEqual(ConsentPrompt.failed.text,
                     "Your Claude sign-in didn't work. Run ant auth login in Terminal, then try again.")
         expectEqual(ConsentPrompt.failed.buttons, [.stayLocal, .tryAgain])
+        // The core went away: say so, not that the sign-in failed.
+        expectEqual(ConsentPrompt.away.text, "Not connected to the core. Try again once it's back.")
+        expectEqual(ConsentPrompt.away.buttons, [.stayLocal, .tryAgain])
         expectEqual([PromptButton.stayLocal, .useClaude, .checkAgain, .tryAgain].map(\.title),
                     ["Stay local", "Use Claude", "Check again", "Try again"])
     }

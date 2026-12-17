@@ -465,6 +465,12 @@ final class SettingsModel: ObservableObject {
     private var lastRequest: UInt64 = 0
     /// The request "Use Claude" waits on: its answer, with Claude still off, means it didn't work.
     private var consentRequest: UInt64?
+    /// Whether the core was there at the last snapshot. Without it, nothing will answer.
+    private var connected = true
+    /// What the page can offer depends on these settings.
+    private static let asks = ["privacy.local_only", "privacy.cloud_consent", "models.ollama_url"]
+    /// Those settings as the last `models.request` went out: a snapshot that differs asks again.
+    private var askedWith: [String: JSONValue] = [:]
 
     init(values: [String: JSONValue] = [:], latency: [LatencyRow] = [],
          send: @escaping (ShellMsg) -> Void = { _ in }) {
@@ -485,14 +491,14 @@ final class SettingsModel: ObservableObject {
     /// Takes the core's latest snapshot, timings and models report, and moves the consent prompt
     /// with them.
     func update(from state: UIState) {
-        let before = values
+        connected = state.connected
         if values != state.settings { values = state.settings }
         if latency != state.latency { latency = state.latency }
         if report != state.models { report = state.models }
-        settlePrompt(connected: state.connected)
-        // What the page can offer depends on these: ask again while it's on screen.
-        let asks = ["privacy.local_only", "privacy.cloud_consent", "models.ollama_url"]
-        if visible, section == .models, asks.contains(where: { before[$0] != values[$0] }) {
+        settlePrompt()
+        // Ask again while the page is on screen, once the core has the change. Compared with the
+        // last request, not the last snapshot: an address typed here is already in `values`.
+        if visible, section == .models, Self.asks.contains(where: { askedWith[$0] != values[$0] }) {
             requestModels()
         }
     }
@@ -500,6 +506,7 @@ final class SettingsModel: ObservableObject {
     /// Asks the core for a fresh `models.report`.
     func requestModels() {
         lastRequest += 1
+        askedWith = values.filter { Self.asks.contains($0.key) }
         send(.modelsRequest(id: lastRequest))
     }
 
@@ -524,7 +531,13 @@ final class SettingsModel: ObservableObject {
     /// until its snapshot: this only asks for the change, or opens the consent prompt.
     func choose(_ p: Provider) {
         guard p != Provider.current(values) else {
-            if p == .local { prompt = nil }  // back to this Mac: the prompt closes, unanswered
+            guard p == .local else { return }
+            if prompt == .checking {
+                // "Use Claude" is on its way and may still turn Claude on: ask for this Mac after it.
+                consentRequest = nil
+                send(.settingsSet(key: settingsKey(for: .localOnly), value: .bool(true)))
+            }
+            prompt = nil  // back to this Mac: the prompt closes, unanswered
             return
         }
         switch p {
@@ -551,17 +564,23 @@ final class SettingsModel: ObservableObject {
         case .useClaude, .tryAgain:
             send(.uiConsent(cloud: true))
             requestModels()
-            consentRequest = lastRequest
-            prompt = .checking
+            // Checked after sending: a send that finds the core gone renders at once.
+            if connected {
+                consentRequest = lastRequest
+                prompt = .checking
+            } else {
+                consentRequest = nil
+                prompt = .away  // nothing will answer
+            }
         case .checkAgain:
             requestModels()
         }
     }
 
     /// Claude on closes the prompt. While checking, the answer to "Use Claude"'s request with Claude
-    /// still off, or a lost connection, means it didn't work. Otherwise the latest report picks
-    /// between asking and asking to sign in first.
-    private func settlePrompt(connected: Bool) {
+    /// still off means it didn't work, and a lost connection means no answer is coming. Otherwise
+    /// the latest report picks between asking and asking to sign in first.
+    private func settlePrompt() {
         guard let open = prompt else { return }
         var next: ConsentPrompt? = open
         if Provider.current(values) == .claude {
@@ -570,10 +589,14 @@ final class SettingsModel: ObservableObject {
             switch open {
             case .checking:
                 let answered = consentRequest.map { want in (report?.id ?? 0) >= want } ?? true
-                if !connected || answered { next = .failed }
+                if !connected {
+                    next = .away
+                } else if answered {
+                    next = .failed
+                }
             case .ask, .signIn:
                 if let report { next = report.claude == .signedOut ? .signIn : .ask }
-            case .failed:
+            case .failed, .away:
                 break
             }
         }
@@ -836,7 +859,7 @@ struct ConsentPromptView: View {
                     .padding(.top, 4)
             } else {
                 Text(prompt.text).font(.system(size: 12.5))
-                    .foregroundStyle(prompt == .failed ? Theme.amberInk : Theme.text)
+                    .foregroundStyle(prompt == .failed || prompt == .away ? Theme.amberInk : Theme.text)
                     .fixedSize(horizontal: false, vertical: true)
             }
             if !prompt.buttons.isEmpty {
