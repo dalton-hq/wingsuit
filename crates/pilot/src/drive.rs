@@ -37,7 +37,7 @@ use wingsuit_eyes::sparse;
 use wingsuit_llm::router::{LlmRole, LlmRouter};
 use wingsuit_llm::{Effort, LlmMessage, LlmRequest, Part, Role, StopReason};
 use wingsuit_proto::messages::CoreMsg;
-use wingsuit_proto::screen::{ActionKind, Element, MenuCommand, WindowInfo, WindowSnapshot};
+use wingsuit_proto::screen::{ActionKind, Element, MenuCommand, Rect, WindowInfo, WindowSnapshot};
 use wingsuit_trace::names;
 
 use crate::agent::AgentCtx;
@@ -64,6 +64,7 @@ mod layout;
 pub(crate) mod link;
 pub(crate) mod observation;
 pub(crate) mod page_controls;
+pub mod show;
 mod workspace;
 
 /// The loop's stable instructions (byte-stable, so the prompt cache applies).
@@ -347,6 +348,9 @@ pub struct TurnAnswer {
     pub answer: Option<String>,
     #[serde(default)]
     pub ask: Option<String>,
+    /// Elements to mark on screen, by this turn's numbers, with a short caption.
+    #[serde(default, deserialize_with = "show::lenient")]
+    pub show: Option<show::Show>,
 }
 
 /// Parses one model turn: the JSON object, with whitespace or a code fence around it
@@ -366,6 +370,17 @@ pub fn parse_turn(text: &str) -> Result<TurnAnswer, String> {
     if blank(&turn.ask) {
         turn.ask = None;
     }
+    turn.show = turn.show.take().and_then(|mut s| {
+        for numbers in [&mut s.n, &mut s.t] {
+            numbers.retain(|&n| n != 0);
+            numbers.truncate(show::MAX_SHOW_N);
+        }
+        s.text = s
+            .text
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        (!s.n.is_empty() || !s.t.is_empty()).then_some(s)
+    });
     if turn.actions.is_empty() && !turn.done && turn.ask.is_none() {
         return Err("actions is empty, and done is false with no ask".into());
     }
@@ -410,9 +425,22 @@ pub fn drive_schema() -> Value {
             },
             "done": {"type": "boolean"},
             "answer": str_or_null,
-            "ask": str_or_null
+            "ask": str_or_null,
+            "show": {"anyOf": [
+                {"type": "null"},
+                {
+                    "type": "object",
+                    "properties": {
+                        "n": {"type": "array", "items": {"type": "integer"}},
+                        "t": {"type": "array", "items": {"type": "integer"}},
+                        "text": str_or_null
+                    },
+                    "required": ["n", "t", "text"],
+                    "additionalProperties": false
+                }
+            ]}
         },
-        "required": ["note", "actions", "done", "answer", "ask"],
+        "required": ["note", "actions", "done", "answer", "ask", "show"],
         "additionalProperties": false
     })
 }
@@ -429,6 +457,11 @@ struct Observed {
     reading_file: bool,
     list: CandidateList,
     menus: Vec<MenuCommand>,
+    /// The `<text>` lines `show` can mark, by t-number, with their frames. t-numbers go on
+    /// from the last element number, so a t-number used as an element names none.
+    text_frames: Vec<(u32, Rect)>,
+    /// Read as a page: `show` reads it again the same way.
+    page: bool,
     /// The observation as the model reads it.
     text: String,
 }
@@ -444,31 +477,50 @@ fn clip(s: &str, max: usize) -> String {
 }
 
 /// Text the window shows that no candidate offers: static text, values of what is not
-/// actionable. Never a secure element's value.
-fn other_text(snap: &WindowSnapshot, list: &CandidateList, typed: &[String]) -> Vec<String> {
+/// actionable. Never a secure element's value. Each line comes with its element's frame when
+/// `show` may mark it: its words come from that one element alone, and it has a size.
+fn other_text(
+    snap: &WindowSnapshot,
+    list: &CandidateList,
+    typed: &[String],
+) -> Vec<(String, Option<Rect>)> {
     let offered: Vec<u32> = list.items.iter().map(|c| c.element_idx).collect();
+    let said: Vec<(String, &Element)> = snap
+        .elements
+        .iter()
+        .filter(|el| !offered.contains(&el.idx) && !el.secure)
+        .filter_map(|el| {
+            let mut s = el.label.trim().to_string();
+            if let Some(v) = el.value.as_deref().map(str::trim).filter(|v| !v.is_empty())
+                && !crate::plan::names_secret(&el.label)
+                && v != s
+            {
+                if s.is_empty() {
+                    s = v.to_string();
+                } else {
+                    s = format!("{s}: {v}");
+                }
+            }
+            (!s.is_empty()).then_some((s, el))
+        })
+        .collect();
+    let mut copies: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (s, _) in &said {
+        *copies.entry(s.as_str()).or_default() += 1;
+    }
     let mut seen = Vec::new();
     let mut out = Vec::new();
-    for el in &snap.elements {
-        if offered.contains(&el.idx) || el.secure {
-            continue;
-        }
-        let mut s = el.label.trim().to_string();
-        if let Some(v) = el.value.as_deref().map(str::trim).filter(|v| !v.is_empty())
-            && !crate::plan::names_secret(&el.label)
-            && v != s
-        {
-            if s.is_empty() {
-                s = v.to_string();
-            } else {
-                s = format!("{s}: {v}");
-            }
-        }
-        if s.is_empty() || seen.contains(&s) {
+    for (s, el) in &said {
+        if seen.contains(s) {
             continue;
         }
         seen.push(s.clone());
-        out.push(candidates::hide(&clip(&s, MAX_LINE_CHARS), typed));
+        // Words on several elements could mean any of them: never a mark on the wrong copy.
+        let markable = copies[s.as_str()] == 1 && el.frame.w > 0.0 && el.frame.h > 0.0;
+        out.push((
+            candidates::hide(&clip(s, MAX_LINE_CHARS), typed),
+            markable.then_some(el.frame),
+        ));
         if out.len() >= MAX_TEXT_LINES {
             break;
         }
@@ -604,12 +656,7 @@ async fn observe(
         .start(names::DRIVER_SNAPSHOT)
         .utterance(goal.utterance)
         .agent(&ctx.name);
-    let observation = if page {
-        ctx.driver.page_snapshot(&ctx.session, win.win).await
-    } else {
-        ctx.driver.snapshot(&ctx.session, win.win).await
-    };
-    let snap = match observation {
+    let snap = match read_window(ctx, win, page).await {
         Ok(s) => {
             span.attr("elements", json!(s.elements.len())).end();
             s
@@ -698,8 +745,22 @@ async fn observe(
     text.push_str("</window>\n");
     // What the window says first: a small model answers from what it reads first.
     let other = other_text(visible, &list, &typed);
+    let mut text_frames = Vec::new();
     if !other.is_empty() {
-        text.push_str(&format!("<text>\n{}\n</text>\n", other.join("\n")));
+        // A line `show` can mark leads with its t-number, after every element number.
+        let mut next = list.items.iter().map(|c| c.n).max().unwrap_or(0) + 1;
+        let lines: Vec<String> = other
+            .into_iter()
+            .map(|(line, frame)| match frame {
+                Some(f) => {
+                    text_frames.push((next, f));
+                    next += 1;
+                    format!("t{}. {line}", next - 1)
+                }
+                None => line,
+            })
+            .collect();
+        text.push_str(&format!("<text>\n{}\n</text>\n", lines.join("\n")));
     }
     text.push_str("<elements>\n");
     for c in &list.items {
@@ -743,8 +804,23 @@ async fn observe(
         reading_file,
         list,
         menus,
+        text_frames,
+        page,
         text,
     })
+}
+
+/// The window's tree: as a page (its document) when `page`, else as an app window.
+async fn read_window(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    page: bool,
+) -> Result<WindowSnapshot, wingsuit_hands::DriverError> {
+    if page {
+        ctx.driver.page_snapshot(&ctx.session, win.win).await
+    } else {
+        ctx.driver.snapshot(&ctx.session, win.win).await
+    }
 }
 
 /// The OCR's words for `win`, when this agent may take its pixels and has OCR.
@@ -1575,6 +1651,42 @@ fn blocked_end(ctx: &AgentCtx, text: impl Into<String>) -> DriveEnd {
 fn element(obs: &Observed, n: u32) -> Option<&Element> {
     let c = obs.list.by_n(n)?;
     obs.snap.elements.iter().find(|e| e.idx == c.element_idx)
+}
+
+/// Marks the elements and `<text>` lines a turn's `show` names, where the user can see them.
+/// Numbers that are not in this turn's lists are dropped; with none left, nothing is drawn.
+/// The window is read again first: what the model read can change while it answers (a dialog
+/// opens, the page scrolls), and then the mark could land on the wrong thing.
+async fn show_turn(
+    ctx: &AgentCtx,
+    obs: &Observed,
+    win: &WindowInfo,
+    show: Option<&show::Show>,
+    utterance: u64,
+) {
+    let Some(show) = show else { return };
+    let elements = show
+        .n
+        .iter()
+        .filter_map(|&n| element(obs, n))
+        .map(|e| e.frame);
+    let lines = show.t.iter().filter_map(|&t| {
+        obs.text_frames
+            .iter()
+            .find(|(n, _)| *n == t)
+            .map(|(_, f)| *f)
+    });
+    let frames: Vec<_> = elements.chain(lines).collect();
+    let Some(rect) = show::union(&frames) else {
+        return;
+    };
+    let Ok(now) = read_window(ctx, win, obs.page).await else {
+        return;
+    };
+    if !show::unchanged(&obs.snap, &now, &rect) {
+        return;
+    }
+    show::draw(ctx, win, &frames, show.text.as_deref(), utterance).await;
 }
 
 /// Recognize the intended operation at its source. Only fixed labels cross
@@ -2854,9 +2966,16 @@ async fn run(
                     continue;
                 }
             }
+            // Accepted: the marks point at the result the user is told about.
+            show_turn(ctx, &obs, win, plan.show.as_ref(), goal.utterance).await;
             return DriveEnd::Done {
                 answer: plan.answer.map(|a| clip(&a, 300)),
             };
+        }
+        // A done with actions left is checked next turn; only a working turn marks now, on the
+        // screen the model saw, before its batch runs.
+        if !plan.done {
+            show_turn(ctx, &obs, win, plan.show.as_ref(), goal.utterance).await;
         }
         scratch.field = None;
         scratch.batch += 1;

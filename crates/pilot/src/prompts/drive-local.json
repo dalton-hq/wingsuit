@@ -214,6 +214,46 @@
     },
     "note": {
       "type": "string"
+    },
+    "show": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "n": {
+              "items": {
+                "type": "integer"
+              },
+              "type": "array"
+            },
+            "t": {
+              "items": {
+                "type": "integer"
+              },
+              "type": "array"
+            },
+            "text": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "n",
+            "t",
+            "text"
+          ],
+          "type": "object"
+        }
+      ]
     }
   },
   "required": [
@@ -221,7 +261,8 @@
     "answer",
     "ask",
     "done",
-    "note"
+    "note",
+    "show"
   ],
   "type": "object"
 }

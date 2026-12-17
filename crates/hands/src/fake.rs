@@ -161,6 +161,8 @@ pub enum OnOpen {
 #[derive(Default)]
 struct State {
     windows: BTreeMap<WindowRef, WindowSnapshot>,
+    /// The window `list_windows` reports first (in front of the rest), as if raised.
+    front: Option<WindowRef>,
     /// What a capture of the window returns, instead of [`TINY_PNG`].
     captures: HashMap<WindowRef, Vec<u8>>,
     server_rows: Vec<WindowInfo>,
@@ -293,6 +295,12 @@ impl FakeDriver {
     /// The pixels a capture of `win` returns from now on.
     pub fn set_capture(&self, win: WindowRef, png: Vec<u8>) {
         self.lock().captures.insert(win, png);
+    }
+
+    /// Raises `win` in front of every other window: `list_windows` reports it first, the rest
+    /// in their usual order.
+    pub fn set_front(&self, win: WindowRef) {
+        self.lock().front = Some(win);
     }
 
     /// Simulate a stale WindowServer entry with no live AX window.
@@ -577,12 +585,20 @@ impl Driver for FakeDriver {
     async fn list_windows(&self) -> Result<Vec<WindowInfo>, DriverError> {
         self.enter(DriverCall::ListWindows).await?;
         let state = self.lock();
-        Ok(state
+        let mut rows: Vec<WindowInfo> = state
             .windows
             .values()
             .map(|s| state.stale_rows.get(&s.info.win).unwrap_or(&s.info).clone())
             .chain(state.server_rows.iter().cloned())
-            .collect())
+            .collect();
+        if let Some(at) = state
+            .front
+            .and_then(|front| rows.iter().position(|w| w.win == front))
+        {
+            let raised = rows.remove(at);
+            rows.insert(0, raised);
+        }
+        Ok(rows)
     }
 
     async fn list_apps(&self) -> Result<Vec<String>, DriverError> {

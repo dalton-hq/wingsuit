@@ -444,3 +444,76 @@ async fn a_look_at_a_page_reads_its_rows_and_their_colors() {
     assert!(seen.contains("\"add c\" green#6aaa64"), "{seen}");
     assert!(seen.contains("\"add r\" yellow#c9b458"), "{seen}");
 }
+
+/// A solved word game: the loop circles the winning row and says so. The row is a group with no
+/// action, so it reaches the planner as a `<text>` line with its own t-number.
+#[tokio::test(start_paused = true)]
+async fn a_solved_game_circles_the_winning_row() {
+    use wingsuit_proto::messages::Mark;
+    use wingsuit_proto::screen::{Rect, WindowRef};
+    const PAGE: WindowRef = WindowRef {
+        pid: 64,
+        window_id: 42,
+    };
+    let row_frame = Rect {
+        x: 20.,
+        y: 150.,
+        w: 240.,
+        h: 24.,
+    };
+    let solved_board = || {
+        let mut page = game();
+        for (tile, key) in page
+            .elements
+            .iter_mut()
+            .filter(|e| e.role == "AXImage")
+            .zip(KEYS)
+        {
+            let letter = key.to_ascii_uppercase();
+            tile.label = tile.label.replace("empty", &format!("{letter}, correct"));
+        }
+        let mut row = el(45, "AXGroup", "Row 1", row_frame);
+        row.path = "AXWindow/AXWebArea/AXGroup".into();
+        page.elements.push(row);
+        page
+    };
+    // The t-number the first observation gives the row.
+    let (probe, _, probe_llm) = page_pilot_on(solved_board(), &[SOLVED]);
+    probe.fake.set_front(PAGE);
+    panel(&probe, "nyt wordle is open in safari, finish the game").await;
+    let first = observation(&probe_llm, 0);
+    let row = first
+        .lines()
+        .find_map(|l| {
+            l.strip_suffix(". Row 1")?
+                .strip_prefix('t')?
+                .parse::<u32>()
+                .ok()
+        })
+        .unwrap_or_else(|| panic!("no t-number for Row 1 in {first}"));
+
+    let solved = format!(
+        r#"{{"note":"Solved","actions":[],"answer":"Solved it: CRANE","ask":null,"done":true,"show":{{"n":[],"t":[{row}],"text":"Got it"}}}}"#
+    );
+    let (p, _, _) = page_pilot_on(solved_board(), &[&solved]);
+    p.fake.set_front(PAGE);
+    panel(&p, "nyt wordle is open in safari, finish the game").await;
+    let marks: Vec<Mark> =
+        p.ui.rec
+            .marks()
+            .into_iter()
+            .filter(|m| matches!(m, Mark::Circle { .. } | Mark::ArrowNote { .. }))
+            .collect();
+    assert_eq!(
+        marks,
+        [
+            Mark::Circle { rect: row_frame },
+            Mark::ArrowNote {
+                target: row_frame,
+                text: "Got it".into()
+            }
+        ],
+        "{:?}",
+        outcomes(&p)
+    );
+}

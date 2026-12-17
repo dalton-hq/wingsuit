@@ -5343,3 +5343,752 @@ async fn words_taken_before_the_loop_asks_stay_with_its_question() {
     assert!(llm.seen(1).contains("They added: the one about lunch"));
     assert!(host.unheard.lock().unwrap().is_empty());
 }
+
+// ---------------------------------------------------------------- show: the turn's marks
+
+fn turn_with_show(show: serde_json::Value) -> String {
+    json!({"note": "Done", "actions": [], "done": true, "answer": null, "ask": null, "show": show})
+        .to_string()
+}
+
+/// A turn can mark elements on screen: numbers of this turn's list plus a short caption.
+#[test]
+fn a_turn_with_show_parses_and_cleans_it() {
+    use wingsuit_pilot::drive::show::Show;
+    let t = parse_turn(&turn_with_show(
+        json!({"n": [0, 12, 13], "text": "  Got it  "}),
+    ))
+    .unwrap();
+    assert_eq!(
+        t.show,
+        Some(Show {
+            n: vec![12, 13],
+            t: vec![],
+            text: Some("Got it".into())
+        })
+    );
+}
+
+#[test]
+fn a_turn_without_show_still_parses() {
+    let t = parse_turn(&turn("Done", vec![], true).to_string()).unwrap();
+    assert_eq!(t.show, None);
+    let t = parse_turn(&turn_with_show(serde_json::Value::Null)).unwrap();
+    assert_eq!(t.show, None);
+}
+
+#[test]
+fn a_show_with_no_numbers_is_dropped() {
+    for n in [json!([0]), json!([])] {
+        let t = parse_turn(&turn_with_show(json!({"n": n, "text": "x"}))).unwrap();
+        assert_eq!(t.show, None, "{n}");
+    }
+}
+
+#[test]
+fn a_blank_caption_is_none() {
+    use wingsuit_pilot::drive::show::Show;
+    for text in [json!("   "), serde_json::Value::Null] {
+        let t = parse_turn(&turn_with_show(json!({"n": [4], "text": text}))).unwrap();
+        assert_eq!(
+            t.show,
+            Some(Show {
+                n: vec![4],
+                t: vec![],
+                text: None
+            }),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn show_caps_the_numbers() {
+    let n: Vec<u32> = (1..=30).collect();
+    let t = parse_turn(&turn_with_show(json!({"n": n, "text": null}))).unwrap();
+    assert_eq!(
+        t.show.unwrap().n.len(),
+        wingsuit_pilot::drive::show::MAX_SHOW_N
+    );
+}
+
+/// Both schemas make the model say `show` every turn, as null or as the marks.
+#[test]
+fn both_schemas_carry_show() {
+    let local: serde_json::Value =
+        serde_json::from_str(include_str!("../src/prompts/drive-local.json")).unwrap();
+    for (name, schema) in [
+        ("cloud", wingsuit_pilot::drive::drive_schema()),
+        ("local", local),
+    ] {
+        let show = &schema["properties"]["show"];
+        assert!(show.is_object(), "{name}: {schema}");
+        assert!(
+            schema["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("show")),
+            "{name}"
+        );
+        let object = show["anyOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["type"] == "object")
+            .unwrap_or_else(|| panic!("{name}: {show}"));
+        assert_eq!(
+            object["properties"]["n"]["items"]["type"], "integer",
+            "{name}"
+        );
+        assert!(object["properties"]["text"].is_object(), "{name}");
+        assert_eq!(object["additionalProperties"], false, "{name}");
+        assert!(
+            show["anyOf"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["type"] == "null"),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn both_prompts_teach_show() {
+    use wingsuit_pilot::drive::{DRIVE_PROMPT, LOCAL_DRIVE_PROMPT};
+    assert!(DRIVE_PROMPT.contains("- show:"), "{DRIVE_PROMPT}");
+    assert!(
+        LOCAL_DRIVE_PROMPT.contains(r#""show":{"n":["#),
+        "{LOCAL_DRIVE_PROMPT}"
+    );
+    assert!(
+        LOCAL_DRIVE_PROMPT.contains(r#""show":null"#),
+        "{LOCAL_DRIVE_PROMPT}"
+    );
+}
+
+/// Only numbered elements can be marked: both prompts say so, so the model writes null rather
+/// than a nearby number that stands in for unnumbered text (keyboard keys for a word, say).
+#[test]
+fn both_prompts_say_only_numbered_elements_can_be_marked() {
+    use wingsuit_pilot::drive::{DRIVE_PROMPT, LOCAL_DRIVE_PROMPT};
+    for prompt in [DRIVE_PROMPT, LOCAL_DRIVE_PROMPT] {
+        assert!(prompt.contains("has no number"), "{prompt}");
+    }
+    // The answer example does not teach a small model to mark a number it never saw.
+    assert!(
+        !LOCAL_DRIVE_PROMPT.contains(r#""text":"Total""#),
+        "{LOCAL_DRIVE_PROMPT}"
+    );
+}
+
+// ---------------------------------------------------------------- show: drawn by the loop
+
+/// The loop's marks (circles and notes), without the ghost cursors of its actions.
+fn shown(h: &Harness) -> Vec<wingsuit_proto::messages::Mark> {
+    use wingsuit_proto::messages::Mark;
+    h.s.ui
+        .rec
+        .marks()
+        .into_iter()
+        .filter(|m| matches!(m, Mark::Circle { .. } | Mark::ArrowNote { .. }))
+        .collect()
+}
+
+fn circle_and_note(rect: Rect, text: &str) -> Vec<wingsuit_proto::messages::Mark> {
+    use wingsuit_proto::messages::Mark;
+    vec![
+        Mark::Circle { rect },
+        Mark::ArrowNote {
+            target: rect,
+            text: text.into(),
+        },
+    ]
+}
+
+/// The Notes body, where the typing tests write.
+fn note_frame() -> Rect {
+    notes()
+        .elements
+        .into_iter()
+        .find(|e| e.label == "Note")
+        .unwrap()
+        .frame
+}
+
+/// One typing turn, then `dones` done turns that each mark the note.
+fn type_then_done_showing(dones: usize) -> Arc<ScriptLlm> {
+    let mut turns: Vec<Turn> = vec![Box::new(|seen: &str| {
+        turn(
+            "Typing",
+            vec![act(
+                json!({"do": "type", "n": n_of(seen, "Note"), "text": "hello"}),
+            )],
+            false,
+        )
+        .to_string()
+    })];
+    turns.extend((0..dones).map(|_| -> Turn {
+        Box::new(|seen: &str| {
+            let mut t = turn("Done", vec![], true);
+            t["show"] = json!({"n": [n_of(seen, "Note")], "text": "Got it"});
+            t.to_string()
+        })
+    }));
+    ScriptLlm::new(turns)
+}
+
+const SUBJECT_ANSWER: &str = "The subject is Lunch.";
+
+/// The answer to "what's the subject", marking the Subject field it read.
+fn subject_answer() -> Turn {
+    Box::new(|seen: &str| {
+        let mut t = answer_turn(SUBJECT_ANSWER);
+        t["show"] = json!({"n": [n_of(seen, "Subject")], "text": "Subject"});
+        t.to_string()
+    })
+}
+
+/// The Subject field's frame in the Mail fixture.
+fn subject_frame() -> Rect {
+    frame_of("Subject")
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_finished_turn_marks_the_result() {
+    let llm = type_then_done_showing(1);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":"the note says hello"}"#]);
+    let h = cloud_harness(llm.clone());
+    h.s.fake.set_front(NOTES);
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("put hello in the note"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    assert_eq!(llm.audits().len(), 1);
+    assert_eq!(shown(&h), circle_and_note(note_frame(), "Got it"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_turn_marks_what_it_read() {
+    let h = harness(
+        PilotConfig::default(),
+        ScriptLlm::new(vec![subject_answer()]),
+        vec![],
+    );
+    let out = drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("what's the subject of this email"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(
+        out.end,
+        DriveEnd::Done {
+            answer: Some(SUBJECT_ANSWER.into())
+        }
+    );
+    assert_eq!(shown(&h), circle_and_note(subject_frame(), "Subject"));
+    assert_eq!(bars_of(&h).pop().unwrap().text, SUBJECT_ANSWER);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mid_run_show_is_drawn_before_the_actions_run() {
+    use wingsuit_proto::messages::Mark;
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            let note = n_of(seen, "Note");
+            let mut t = turn(
+                "Typing",
+                vec![act(json!({"do": "type", "n": note, "text": "hello"}))],
+                false,
+            );
+            t["show"] = json!({"n": [note], "text": "Writing here"});
+            t.to_string()
+        }),
+        says(turn("Done", vec![], true)),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let h = cloud_harness(llm);
+    h.s.fake.set_front(NOTES);
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("put hello in the note"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    assert_eq!(shown(&h), circle_and_note(note_frame(), "Writing here"));
+    let marks = h.s.ui.rec.marks();
+    let circle = marks
+        .iter()
+        .position(|m| matches!(m, Mark::Circle { .. }))
+        .unwrap();
+    let cursor = marks
+        .iter()
+        .position(|m| matches!(m, Mark::GhostCursor { .. }))
+        .expect("the type draws its ghost cursor");
+    assert!(circle < cursor, "{marks:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn unknown_numbers_draw_nothing_and_the_loop_goes_on() {
+    let llm = ScriptLlm::new(vec![Box::new(|_: &str| {
+        let mut t = answer_turn(SUBJECT_ANSWER);
+        t["show"] = json!({"n": [99], "text": "x"});
+        t.to_string()
+    })]);
+    let h = harness(PilotConfig::default(), llm, vec![]);
+    let out = drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("what's the subject of this email"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(
+        matches!(out.end, DriveEnd::Done { answer: Some(_) }),
+        "{:?}",
+        out.end
+    );
+    assert!(shown(&h).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rejected_done_draws_nothing_and_an_accepted_one_draws_once() {
+    let llm = type_then_done_showing(2);
+    llm.script_verdicts(&[
+        r#"{"verdict":"not_achieved","reason":"the note is empty"}"#,
+        r#"{"verdict":"achieved","reason":"the note says hello"}"#,
+    ]);
+    let h = cloud_harness(llm.clone());
+    h.s.fake.set_front(NOTES);
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("put hello in the note"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    assert_eq!(llm.audits().len(), 2);
+    assert_eq!(shown(&h), circle_and_note(note_frame(), "Got it"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_ask_turn_draws_nothing() {
+    let q = "Which Dana, Lee or Ortiz?";
+    let llm = ScriptLlm::new(vec![Box::new(move |seen: &str| {
+        let mut t =
+            json!({"note": "Checking", "actions": [], "done": false, "answer": null, "ask": q});
+        t["show"] = json!({"n": [n_of(seen, "Send")], "text": "Send"});
+        t.to_string()
+    })]);
+    let h = harness(PilotConfig::default(), llm, vec![]);
+    let out = drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("message dana"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(out.end, DriveEnd::Asked(q.into()));
+    assert!(shown(&h).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_covered_window_draws_nothing_but_the_answer_still_shows() {
+    let h = harness(
+        PilotConfig::default(),
+        ScriptLlm::new(vec![subject_answer()]),
+        vec![],
+    );
+    h.s.fake.set_front(NOTES);
+    let out = drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("what's the subject of this email"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(
+        out.end,
+        DriveEnd::Done {
+            answer: Some(SUBJECT_ANSWER.into())
+        }
+    );
+    assert!(shown(&h).is_empty());
+    assert_eq!(bars_of(&h).pop().unwrap().text, SUBJECT_ANSWER);
+}
+
+/// A bad `show` is dropped or cleaned, never a reason to throw away the turn's actions.
+#[test]
+fn a_malformed_show_never_breaks_the_turn() {
+    use wingsuit_pilot::drive::show::Show;
+    let cases = [
+        (json!({"n": [-1, 4], "text": "x"}), Some(vec![4])),
+        (
+            json!({"n": [4.5, 4_294_967_296_u64, 3], "text": "x"}),
+            Some(vec![3]),
+        ),
+        (json!({"n": "4", "text": "x"}), None),
+        (json!({"text": "x"}), None),
+        (json!("circle it"), None),
+        (json!([4]), None),
+    ];
+    for (show, want) in cases {
+        let mut t = turn(
+            "Typing",
+            vec![act(json!({"do": "type", "n": 2, "text": "hi"}))],
+            false,
+        );
+        t["show"] = show.clone();
+        let parsed = parse_turn(&t.to_string()).unwrap_or_else(|e| panic!("{show}: {e}"));
+        assert_eq!(parsed.actions.len(), 1, "{show}");
+        assert_eq!(
+            parsed.show,
+            want.map(|n| Show {
+                n,
+                t: vec![],
+                text: Some("x".into())
+            }),
+            "{show}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------- show: text lines (t-ids)
+
+/// The turn's observation, as the model was sent it.
+fn seen_by(llm: &ScriptLlm) -> String {
+    llm.seen(0)
+}
+
+/// Mail with static text under its controls: a Total, two lines that say the same thing, and
+/// a line with no size.
+fn mail_with_text() -> WindowSnapshot {
+    let mut inv = mail();
+    let mut total = el(9, "AXStaticText", "Total", r(20.0, 500.0));
+    total.value = Some("$420.00".into());
+    inv.elements.push(total);
+    inv.elements
+        .push(el(10, "AXStaticText", "Pending", r(20.0, 530.0)));
+    inv.elements
+        .push(el(11, "AXStaticText", "Pending", r(120.0, 530.0)));
+    let mut flat = el(12, "AXStaticText", "Footnote", r(20.0, 560.0));
+    flat.frame.h = 0.0;
+    inv.elements.push(flat);
+    inv
+}
+
+/// A text line that comes from one element with a size gets a t-number the model can mark.
+#[tokio::test(start_paused = true)]
+async fn a_text_line_from_one_element_gets_a_t_number() {
+    let llm = ScriptLlm::new(vec![says(answer_turn("It is $420.00."))]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    h.s.fake.add_window(mail_with_text());
+    drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("what's the total on the Acme thing"),
+        h.host.as_ref(),
+    )
+    .await;
+    let seen = seen_by(&llm);
+    let text: Vec<&str> = seen
+        .split("<text>\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\n</text>").next())
+        .expect(&seen)
+        .lines()
+        .collect();
+    // t-numbers go on from the last element number: an n that names one is never an element.
+    let last_n = seen
+        .split("<elements>\n")
+        .nth(1)
+        .expect(&seen)
+        .lines()
+        .take_while(|l| *l != "</elements>")
+        .filter_map(|l| l.split('.').next()?.trim().parse::<u64>().ok())
+        .max()
+        .expect(&seen);
+    let total = format!("t{}. Total: $420.00", last_n + 1);
+    assert_eq!(text, [total.as_str(), "Pending", "Footnote"], "{seen}");
+}
+
+/// A model that clicks a t-number as if it were an element clicks nothing.
+#[tokio::test(start_paused = true)]
+async fn a_t_number_used_as_an_action_clicks_nothing() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            turn(
+                "Opening the total",
+                vec![act(
+                    json!({"do": "click", "n": t_of(seen, "Total: $420.00")}),
+                )],
+                false,
+            )
+            .to_string()
+        }),
+        says(answer_turn("It is $420.00.")),
+    ]);
+    let h = harness(PilotConfig::default(), llm, vec![]);
+    h.s.fake.add_window(mail_with_text());
+    drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("open the Acme total"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(clicks(&h.s.fake).is_empty(), "{:?}", clicks(&h.s.fake));
+}
+
+#[test]
+fn a_show_can_name_text_lines() {
+    use wingsuit_pilot::drive::show::{MAX_SHOW_N, Show};
+    let t = parse_turn(&turn_with_show(
+        json!({"n": [], "t": [0, 3], "text": "Got it"}),
+    ))
+    .unwrap();
+    assert_eq!(
+        t.show,
+        Some(Show {
+            n: vec![],
+            t: vec![3],
+            text: Some("Got it".into())
+        })
+    );
+    let many: Vec<u32> = (1..=30).collect();
+    let t = parse_turn(&turn_with_show(json!({"n": [], "t": many, "text": null}))).unwrap();
+    assert_eq!(t.show.unwrap().t.len(), MAX_SHOW_N);
+    let t = parse_turn(&turn_with_show(
+        json!({"n": [], "t": [-2, "4"], "text": "x"}),
+    ))
+    .unwrap();
+    assert_eq!(t.show, None);
+}
+
+#[test]
+fn both_schemas_carry_show_t() {
+    let local: serde_json::Value =
+        serde_json::from_str(include_str!("../src/prompts/drive-local.json")).unwrap();
+    for (name, schema) in [
+        ("cloud", wingsuit_pilot::drive::drive_schema()),
+        ("local", local),
+    ] {
+        let object = schema["properties"]["show"]["anyOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["type"] == "object")
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            object["properties"]["t"]["items"]["type"], "integer",
+            "{name}"
+        );
+        assert!(
+            object["required"].as_array().unwrap().contains(&json!("t")),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn both_prompts_teach_t_numbers_for_show_only() {
+    use wingsuit_pilot::drive::{DRIVE_PROMPT, LOCAL_DRIVE_PROMPT};
+    assert!(DRIVE_PROMPT.contains(r#""t": ["#), "{DRIVE_PROMPT}");
+    assert!(
+        LOCAL_DRIVE_PROMPT.contains(r#""t":["#),
+        "{LOCAL_DRIVE_PROMPT}"
+    );
+    for prompt in [DRIVE_PROMPT, LOCAL_DRIVE_PROMPT] {
+        assert!(prompt.contains("only for show"), "{prompt}");
+    }
+}
+
+/// The t-number the observation gives the `<text>` line `line`.
+fn t_of(seen: &str, line: &str) -> u64 {
+    seen.lines()
+        .find_map(|l| {
+            let (id, rest) = l.split_once(". ")?;
+            (rest == line).then(|| id.strip_prefix('t')?.parse().ok())?
+        })
+        .unwrap_or_else(|| panic!("no t-number for {line} in:\n{seen}"))
+}
+
+/// An answer that marks the `<text>` line it read, and optionally a numbered element too.
+fn total_answer(with_subject: bool) -> Turn {
+    Box::new(move |seen: &str| {
+        let mut t = answer_turn("It is $420.00.");
+        let n: Vec<u64> = if with_subject {
+            vec![n_of(seen, "Subject")]
+        } else {
+            vec![]
+        };
+        t["show"] = json!({"n": n, "t": [t_of(seen, "Total: $420.00")], "text": "Total"});
+        t.to_string()
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_turn_marks_the_text_line_it_read() {
+    let h = harness(
+        PilotConfig::default(),
+        ScriptLlm::new(vec![total_answer(false)]),
+        vec![],
+    );
+    h.s.fake.add_window(mail_with_text());
+    let out = drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("what's the total on the Acme thing"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(
+        matches!(out.end, DriveEnd::Done { answer: Some(_) }),
+        "{:?}",
+        out.end
+    );
+    assert_eq!(shown(&h), circle_and_note(r(20.0, 500.0), "Total"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_show_unites_elements_and_text_lines() {
+    let h = harness(
+        PilotConfig::default(),
+        ScriptLlm::new(vec![total_answer(true)]),
+        vec![],
+    );
+    h.s.fake.add_window(mail_with_text());
+    drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("what's the total on the Acme thing"),
+        h.host.as_ref(),
+    )
+    .await;
+    // Subject at (20, 80) and Total at (20, 500), both 80x24.
+    let both = Rect {
+        x: 20.0,
+        y: 80.0,
+        w: 80.0,
+        h: 444.0,
+    };
+    assert_eq!(shown(&h), circle_and_note(both, "Total"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_t_number_not_in_this_turn_draws_nothing() {
+    let llm = ScriptLlm::new(vec![Box::new(|_: &str| {
+        let mut t = answer_turn("It is $420.00.");
+        t["show"] = json!({"n": [], "t": [99], "text": "Total"});
+        t.to_string()
+    })]);
+    let h = harness(PilotConfig::default(), llm, vec![]);
+    h.s.fake.add_window(mail_with_text());
+    let out = drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("what's the total on the Acme thing"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(
+        matches!(out.end, DriveEnd::Done { answer: Some(_) }),
+        "{:?}",
+        out.end
+    );
+    assert!(shown(&h).is_empty());
+}
+
+// ---------------------------------------------------------------- show: the screen at the mark
+
+/// The Subject answer, written while something new appears in Mail at `frame`: the fake is set
+/// once the harness exists.
+fn subject_answer_while(
+    frame: Rect,
+) -> (Arc<ScriptLlm>, Arc<std::sync::OnceLock<Arc<FakeDriver>>>) {
+    let fake: Arc<std::sync::OnceLock<Arc<FakeDriver>>> = Arc::default();
+    let later = fake.clone();
+    let answer = subject_answer();
+    let llm = ScriptLlm::new(vec![Box::new(move |seen: &str| {
+        let mut changed = mail();
+        changed
+            .elements
+            .push(el(30, "AXGroup", "Congratulations", frame));
+        later
+            .get()
+            .expect("the harness set the fake")
+            .add_window(changed);
+        answer(seen)
+    })]);
+    (llm, fake)
+}
+
+/// A dialog that opens over what the model read, while it writes the answer, would put the
+/// circle on the dialog: nothing is drawn, and the answer still shows.
+#[tokio::test(start_paused = true)]
+async fn a_screen_that_changes_at_the_mark_while_the_model_answers_draws_nothing() {
+    let (llm, fake) = subject_answer_while(Rect {
+        x: 0.0,
+        y: 40.0,
+        w: 400.0,
+        h: 200.0,
+    });
+    let h = harness(PilotConfig::default(), llm, vec![]);
+    fake.set(h.s.fake.clone()).ok().unwrap();
+    let out = drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("what's the subject of this email"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(
+        out.end,
+        DriveEnd::Done {
+            answer: Some(SUBJECT_ANSWER.into())
+        }
+    );
+    assert!(shown(&h).is_empty(), "{:?}", shown(&h));
+    assert_eq!(bars_of(&h).pop().unwrap().text, SUBJECT_ANSWER);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_change_away_from_the_mark_still_draws() {
+    let (llm, fake) = subject_answer_while(Rect {
+        x: 650.0,
+        y: 20.0,
+        w: 100.0,
+        h: 40.0,
+    });
+    let h = harness(PilotConfig::default(), llm, vec![]);
+    fake.set(h.s.fake.clone()).ok().unwrap();
+    drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("what's the subject of this email"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(shown(&h), circle_and_note(subject_frame(), "Subject"));
+}
+
+/// A pop-up over the result (a game's end screen) would put the circle on the pop-up: the
+/// model closes it first and marks the result on a later turn.
+#[test]
+fn the_prompt_says_close_a_cover_before_marking() {
+    use wingsuit_pilot::drive::DRIVE_PROMPT;
+    assert!(
+        DRIVE_PROMPT.contains("covers what you would mark, close it first"),
+        "{DRIVE_PROMPT}"
+    );
+}
