@@ -548,3 +548,47 @@ fn both_planners_are_told_a_repeated_press_goes_in_one_turn() {
         assert!(prompt.contains("more than once"), "{prompt}");
     }
 }
+
+/// Breaks if a think still waits for a reasoning model that is down. In a Tango run the
+/// reasoning model timed out once; the planner then asked to think every other turn, each think
+/// did nothing, and the goal ran out of turns. Once it is down, a think is answered: decide now.
+#[tokio::test(start_paused = true)]
+async fn a_think_with_the_reasoning_model_down_is_told_to_decide_now() {
+    let brain = Arc::new(FakeLlm::new(
+        [THINK, THINK, TYPE_OCEAN, DONE]
+            .iter()
+            .map(|s| end_turn(s))
+            .collect(),
+    ));
+    let secs = std::time::Duration::from_secs;
+    let slow = Arc::new(Slow {
+        inner: brain.clone(),
+        // The quick turn, then a reasoning turn that never answers in time.
+        delays: std::sync::Mutex::new([secs(1), secs(600)].into()),
+    });
+    let router = llm_router(slow.clone(), slow, true);
+    let p = llm_pilot_harness(
+        desk(),
+        picker(&[]),
+        PilotConfig::default(),
+        tokio::sync::watch::channel(router).1,
+    );
+    send(
+        &p,
+        PilotEvent::UserTask {
+            text: "Annotate these swatches".into(),
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    // The reasoning turn waits out its whole budget first.
+    assert!(p.pilot.idle(std::time::Duration::from_secs(600)).await);
+    assert!(done(&p), "{:?}", status(&p));
+    let turns = turns(&brain);
+    assert!(turns.iter().all(|(model, _)| model == PLAN_MODEL));
+    let after_second_think = format!("{:?}", turns[2].1.messages);
+    assert!(
+        after_second_think.contains("no deeper turn"),
+        "{after_second_think}"
+    );
+}

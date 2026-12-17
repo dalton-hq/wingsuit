@@ -3722,6 +3722,15 @@ async fn run(
             }
             // Thinking touches nothing: the rest of the batch waits for the deeper turn.
             if act.verb == Verb::Think {
+                // With the reasoning model down there is no deeper turn to wait for: the planner
+                // decides itself, or it would think every other turn until the goal runs out.
+                if reason_down {
+                    history.push(
+                        "think → no deeper turn is available now: work it out yourself and act this turn"
+                            .into(),
+                    );
+                    continue;
+                }
                 harder = true;
                 retry_plan = true;
                 history.push("think → the next turn takes the time to work it out".into());
