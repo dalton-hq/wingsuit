@@ -383,6 +383,37 @@ async fn words_said_over_a_stopped_loop_run_as_their_own_request() {
     );
 }
 
+/// Breaks if the loop's question forgets a correction: the reply must go on with the goal as
+/// corrected, not as first said.
+#[tokio::test(start_paused = true)]
+async fn a_reply_to_the_loops_question_keeps_the_correction() {
+    let mut ask = turn("Checking", vec![], false);
+    ask["ask"] = json!("How much smaller?");
+    let ask = ask.to_string();
+    let llm = ScriptLlm::slow(vec![
+        (Duration::from_secs(5), resize()),
+        (Duration::ZERO, Box::new(move |_| ask.clone())),
+        (Duration::ZERO, resize()),
+        (Duration::ZERO, finished()),
+    ]);
+    let p = pilot(llm.clone(), PilotConfig::default(), picker(&[]));
+    interrupt(&p, &llm).await;
+    say(&p, 2, "actually make it smaller").await;
+    until(|| llm.seen().len() == 2).await;
+    idle(&p).await;
+    type_in(&p, "two sizes").await;
+    idle(&p).await;
+
+    let seen = llm.seen();
+    assert!(
+        seen.get(2)
+            .is_some_and(|s| s.contains("actually make it smaller")
+                && s.contains("They answered: two sizes")),
+        "the reply lost the correction: {seen:#?}"
+    );
+    assert_eq!(clicked(&p.fake), vec![SMALLER]);
+}
+
 /// Breaks if words said over two loops at once (one per app) join either loop: which task
 /// they correct is unclear, so they run as a request of their own.
 #[tokio::test(start_paused = true)]

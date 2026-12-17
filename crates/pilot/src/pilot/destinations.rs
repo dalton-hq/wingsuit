@@ -498,6 +498,7 @@ impl Turn {
         let host = PanelHost {
             turn: self,
             lines: Mutex::new(Vec::new()),
+            added: Mutex::new(Vec::new()),
         };
         if let Some(active) = &mut recent.active {
             note("Checking the same page…");

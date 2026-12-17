@@ -5155,6 +5155,7 @@ impl Turn {
         let host = PanelHost {
             turn: self,
             lines: Mutex::new(Vec::new()),
+            added: Mutex::new(Vec::new()),
         };
         // The user's own request takes what they say over it while it runs.
         let steering = self
@@ -5170,7 +5171,8 @@ impl Turn {
                     utterance: self.utterance,
                     shell: self.shared.shell.subscribe(),
                     cancel: self.cancel().clone(),
-                    goal: goal.text.clone(),
+                    // The reply goes on with the goal as the user corrected it.
+                    goal: goal.adding(&lock(&host.added)).text,
                     question: q.clone(),
                     win: driven.win.clone(),
                     until: Instant::now() + DRIVE_ASK_TTL,
@@ -6261,6 +6263,8 @@ impl Drop for Steering<'_> {
 struct PanelHost<'a> {
     turn: &'a Turn,
     lines: Mutex<Vec<LineRef>>,
+    /// What the user added to the goal while the loop worked, oldest first.
+    added: Mutex<Vec<String>>,
 }
 
 #[async_trait::async_trait]
@@ -6275,7 +6279,7 @@ impl drive::DriveHost for PanelHost<'_> {
     }
 
     fn steer(&self) -> Vec<String> {
-        lock(&self.turn.shared.steering)
+        let said: Vec<String> = lock(&self.turn.shared.steering)
             .get_mut(&self.turn.seat)
             .map(|slot| {
                 std::mem::take(&mut slot.said)
@@ -6283,7 +6287,9 @@ impl drive::DriveHost for PanelHost<'_> {
                     .map(|(_, t)| t)
                     .collect()
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        lock(&self.added).extend(said.iter().cloned());
+        said
     }
 
     async fn enter(&self, win: &WindowInfo) -> bool {

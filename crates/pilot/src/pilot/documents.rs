@@ -979,6 +979,7 @@ impl Output<'_> {
         let host = PanelHost {
             turn: writer,
             lines: Mutex::new(Vec::new()),
+            added: Mutex::new(Vec::new()),
         };
         let goal = drive::Goal {
             utterance: writer.utterance,
