@@ -36,6 +36,7 @@ Each action has every field: do, n, text, keys, path, app, dir. Use null for the
 - {"do": "wait"}: wait a moment for the app to catch up (a page loading, a sheet opening).
 - {"do": "look"}: see the window's pixels next turn, as text. Only when the elements and text do not show what you need, like a drawing, a chart or a game board drawn without labels.
 - {"do": "think"}: hand the next turn to a stronger model with time to think it through. Use it when the next step needs careful reasoning: a puzzle or game move, a plan with many constraints, or after two tries did not work. It touches nothing and ends the batch.
+- {"do": "size", "n": 14}: in a rich text document (TextEdit), set all of its text to exactly 14 points. It selects everything, steps the size up or down, reads the size back and tells you if it could not land or the text is in more than one size. It never saves: press cmd+s yourself afterwards if the goal says to save.
 
 How to work:
 - Finishing, playing or solving something (a game, a puzzle, a quiz, a form) means you do it. Learn the rules from the screen or from what you know, choose every move yourself from the feedback on screen, and keep going until it is finished. Never stop to ask which move to make.

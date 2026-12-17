@@ -453,3 +453,58 @@ fn color_is_state_the_planner_looks_for() {
     assert!(LOOK_PROMPT.contains("color"), "{LOOK_PROMPT}");
     assert!(LOOK_PROMPT.contains("row by row"), "{LOOK_PROMPT}");
 }
+
+const MEMO: WindowRef = WindowRef {
+    pid: 23,
+    window_id: 9,
+};
+
+/// A font size for one named document is the loop's to do with its `size` tool: the guard that
+/// asks "which document?" about a file name never sees a title word and "doc" in a formatting
+/// request, and no rule parses the size out of the sentence.
+#[tokio::test(start_paused = true)]
+async fn a_font_size_request_reaches_the_loop_which_sizes_and_saves_with_its_own_tools() {
+    let d = desk();
+    let win = info(MEMO, "TextEdit", "com.apple.TextEdit", "memo.rtf", true);
+    d.add_window(WindowSnapshot {
+        info: win.clone(),
+        elements: vec![],
+        t_ns: 1,
+    });
+    d.set_key_effect(MEMO, "cmd+s", wingsuit_hands::Effect::Confirmed);
+    d.set_font_sizes(MEMO, vec![12.]);
+    d.set_font_ladder(MEMO, vec![10., 11., 12., 13., 14., 18.]);
+    let (p, brain) = harness(
+        d,
+        &[
+            r#"{"note":"Sizing","actions":[{"do":"size","n":14},{"do":"key","keys":"cmd+s"}],"done":false}"#,
+            DONE,
+        ],
+    );
+    panel(&p, "set the font in that memo doc to 14 pt and save it").await;
+    assert_eq!(
+        pressed(&p.fake),
+        ["cmd+a", "cmd++", "cmd++", "cmd+s"],
+        "{:?}",
+        status(&p)
+    );
+    assert!(
+        matches!(
+            status(&p).outcomes.as_slice(),
+            [(_, StepOutcome::Done { .. })]
+        ),
+        "{:?}",
+        status(&p)
+    );
+    assert!(input(&brain, 0).contains("memo doc"));
+}
+
+/// An exact size is offered to the cloud planner as a tool; the small local planner keeps its
+/// short list.
+#[test]
+fn the_cloud_planner_is_offered_the_size_tool() {
+    let cloud = wingsuit_pilot::drive::drive_schema().to_string();
+    assert!(cloud.contains("\"size\""), "{cloud}");
+    assert!(wingsuit_pilot::drive::DRIVE_PROMPT.contains(r#"{"do": "size""#));
+    assert!(!include_str!("../src/prompts/drive-local.json").contains("\"size\""));
+}

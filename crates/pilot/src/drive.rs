@@ -267,6 +267,8 @@ pub enum Verb {
     Look,
     /// Hand the next turn to the reasoning model, with time to think. Touches nothing.
     Think,
+    /// The whole rich-text document at `n` points, stepped and read back (never saved).
+    Size,
 }
 
 impl Verb {
@@ -282,6 +284,7 @@ impl Verb {
             Verb::Wait => "wait",
             Verb::Look => "look",
             Verb::Think => "think",
+            Verb::Size => "size",
         }
     }
 }
@@ -347,7 +350,7 @@ pub fn drive_schema() -> Value {
                     "properties": {
                         "do": {"type": "string", "enum": [
                             "click", "type", "key", "menu", "scroll", "open", "select", "wait", "look",
-                            "think"
+                            "think", "size"
                         ]},
                         "n": int_or_null,
                         "text": str_or_null,
@@ -1431,7 +1434,7 @@ fn sensitive(app: &str) -> Option<&'static str> {
 /// the note.
 fn unasked(goal: &Goal, win: &WindowInfo, act: &Act, note: &str) -> Option<String> {
     match act.verb {
-        Verb::Wait | Verb::Look | Verb::Think => None,
+        Verb::Wait | Verb::Look | Verb::Think | Verb::Size => None,
         Verb::Open => {
             let app = act.app.as_deref().unwrap_or("").trim();
             if app.is_empty() || names(goal, app) {
@@ -1527,6 +1530,7 @@ fn describe(act: &Act, obs: &Observed) -> (String, String) {
             .unwrap_or_default(),
         Verb::Scroll => act.dir.clone().unwrap_or_else(|| "down".into()),
         Verb::Open => act.app.clone().unwrap_or_default(),
+        Verb::Size => act.n.map(|n| format!("{n} pt")).unwrap_or_default(),
         Verb::Wait | Verb::Look | Verb::Think => String::new(),
     };
     let verb = match act.verb {
@@ -1601,6 +1605,24 @@ async fn private_app(ctx: &AgentCtx, app: &str) -> bool {
         .any(|(n, id)| n.eq_ignore_ascii_case(name) && !blackout.allows(id))
 }
 
+/// The `size` tool as an action: a refusal fails the action with its reason, so the next turn
+/// reads why and chooses again; only a stop or an ask from the user ends the run.
+async fn size_one(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    goal: &Goal,
+    host: &dyn DriveHost,
+    actions: &mut ActionLog,
+    ends: &Deadline<'_>,
+    act: &Act,
+) -> Did {
+    match format::set_size(ctx, win, goal, host, actions, ends, act.n).await {
+        DriveEnd::Done { answer } => Did::ok(answer.unwrap_or_else(|| "done".into())),
+        DriveEnd::Stopped(why) => Did::failed(why),
+        end => Did::end(false, "stopped", end),
+    }
+}
+
 /// Runs one action through the step's pipeline. `win` moves when the action opened (or
 /// switched to) another app.
 #[allow(clippy::too_many_arguments)]
@@ -1645,6 +1667,8 @@ async fn act_one(
                 flow: Flow::Look,
             };
         }
+        // Run by the batch loop, which holds the action log and the deadline it needs.
+        Verb::Size => return Did::failed("the size tool runs from the batch"),
         Verb::Wait => {
             tokio::select! {
                 biased;
@@ -2592,20 +2616,24 @@ async fn run(
                 .agent(&ctx.name)
                 .attr("do", json!(act.verb.as_str()));
             let was = win.win;
-            let did = act_one(
-                ctx,
-                llm,
-                win,
-                goal,
-                &obs,
-                act,
-                &plan.note,
-                host,
-                &mut scratch,
-                page.as_ref(),
-                &ticket,
-            )
-            .await;
+            let did = if act.verb == Verb::Size {
+                size_one(ctx, win, goal, host, actions, &ends, act).await
+            } else {
+                act_one(
+                    ctx,
+                    llm,
+                    win,
+                    goal,
+                    &obs,
+                    act,
+                    &plan.note,
+                    host,
+                    &mut scratch,
+                    page.as_ref(),
+                    &ticket,
+                )
+                .await
+            };
             // Another window now: the rest of the batch was planned on the old one's
             // observation. The next turn looks at the new one first.
             let did =

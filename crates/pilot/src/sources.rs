@@ -596,6 +596,8 @@ pub(crate) fn unresolved_reference(request: &str) -> Option<&'static str> {
             | "save"
             | "create"
             | "make"
+            | "set"
+            | "change"
     ) || (words[0] == "send"
         && !matches!(
             words.as_slice(),
@@ -844,7 +846,7 @@ mod named_sources {
     use super::*;
 
     #[test]
-    fn an_exact_font_size_for_that_doc_is_a_local_edit_not_an_unresolved_name() {
+    fn a_font_size_for_a_named_doc_goes_to_the_loop_not_to_a_which_document_question() {
         for text in [
             "set the font in that proposal doc to 14 pt and save it",
             "make the font size in the memo document 14 and save",
