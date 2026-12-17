@@ -24,7 +24,7 @@ pub const NUM_CTX: u32 = 8192;
 pub const DEFAULT_KEEP_ALIVE: &str = "5m";
 /// What a 9B model gets on a Mac with less than [`SMALL_MAC_BYTES`] when the caller set no
 /// keep-alive of its own. One unsure step can load qwen3.5:9b and then Holo-3.1-9B (about 6 GB
-/// each), and a 16 GB Mac also holds the picker and the user's own apps: kept for the default 5
+/// each), and a 24 GB Mac also holds the picker and the user's own apps: kept for the default 5
 /// minutes, a 9B model pushes the Mac into swap long after the task is over. Two minutes still
 /// covers the steps of one task and a quick follow-up, so a model is warm when the next unsure
 /// step comes, and frees its memory soon after the user is done.
@@ -43,6 +43,8 @@ pub struct OllamaClient {
     keep_alive_chosen: bool,
     /// A Mac under [`SMALL_MAC_BYTES`] (or one whose memory is unknown): see [`Self::with_memory`].
     small_mac: bool,
+    /// This Mac's memory in bytes, 0 when unknown: see [`model_fits`].
+    memory: u64,
     timeouts: Timeouts,
     unload_timeout: Duration,
     /// Who may talk to Ollama about which model. See [`Leases`].
@@ -154,6 +156,7 @@ impl OllamaClient {
             keep_alive_chosen: keep_alive.is_some(),
             keep_alive: keep_alive_value(keep_alive.as_deref().unwrap_or(DEFAULT_KEEP_ALIVE)),
             small_mac: false,
+            memory: 0,
             timeouts,
             unload_timeout: UNLOAD_TIMEOUT,
             leases: Arc::new(Leases {
@@ -164,9 +167,11 @@ impl OllamaClient {
     }
 
     /// This Mac's memory in bytes (0 when it could not be read). Under [`SMALL_MAC_BYTES`], a 9B
-    /// model gets [`SMALL_MAC_KEEP_ALIVE`] unless the caller chose a keep-alive.
+    /// model gets [`SMALL_MAC_KEEP_ALIVE`] unless the caller chose a keep-alive. A model that does
+    /// not fit (see [`model_fits`]) is refused before anything is sent.
     pub fn with_memory(mut self, bytes: u64) -> Self {
         self.small_mac = bytes < SMALL_MAC_BYTES;
+        self.memory = bytes;
         self
     }
 
@@ -312,6 +317,12 @@ impl OllamaClient {
         stream: bool,
     ) -> Result<reqwest::RequestBuilder, LlmError> {
         policy::check_url(&self.endpoint, true)?;
+        if !model_fits(model, self.memory) {
+            return Err(LlmError::NotEnoughMemory(too_big_message(
+                model,
+                self.memory,
+            )));
+        }
         let body = build_body(model, req, stream, &self.keep_alive_for(model))?;
         Ok(self.http.post(self.endpoint.clone()).json(&body))
     }
@@ -376,6 +387,71 @@ impl LlmClient for OllamaClient {
     fn provider(&self) -> &'static str {
         "ollama"
     }
+}
+
+// ---- memory guard ------------------------------------------------------------------------
+
+const GIB: f64 = (1u64 << 30) as f64;
+/// Memory a 4-bit model takes per billion parameters, in GiB, plus the 8K context and runtime.
+const GIB_PER_BILLION: f64 = 0.6;
+const OVERHEAD_GIB: f64 = 1.0;
+/// One model may take this share of the Mac's memory: the rest is for macOS, the picker,
+/// cua-driver and the user's own apps. Loading more pushes the Mac into heavy swap.
+const MODEL_SHARE: f64 = 0.35;
+/// Every Mac may load a model of up to this much, so an 8 GB Mac can still run a 4B writer.
+const FLOOR_GIB: f64 = 3.5;
+
+/// The parameter count a model tag names, in billions: `qwen3.5:9b` is 9, `kev-0.8b` is 0.8.
+/// `None` when the name gives no size (`llama3.1`, `gemma3n:e4b`).
+pub fn param_billions(model: &str) -> Option<f64> {
+    let m = model.to_lowercase();
+    let b = m.as_bytes();
+    let mut best: Option<f64> = None;
+    for (i, _) in m.match_indices('b') {
+        let after = b.get(i + 1).copied();
+        if after.is_some_and(|c| c.is_ascii_alphanumeric()) {
+            continue;
+        }
+        let start = m[..i]
+            .rfind(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .map_or(0, |j| j + 1);
+        if start == i
+            || start
+                .checked_sub(1)
+                .is_some_and(|j| b[j].is_ascii_alphabetic())
+        {
+            continue;
+        }
+        if let Ok(n) = m[start..i].parse::<f64>() {
+            best = Some(best.map_or(n, |x: f64| x.max(n)));
+        }
+    }
+    best
+}
+
+fn need_gib(params: f64) -> f64 {
+    params * GIB_PER_BILLION + OVERHEAD_GIB
+}
+
+fn budget_gib(memory: u64) -> f64 {
+    (memory as f64 / GIB * MODEL_SHARE).max(FLOOR_GIB)
+}
+
+/// Whether `model` fits a Mac with `memory` bytes. An unknown size or unknown memory (0) fits:
+/// only a model we know is too big is refused. A 4B model fits every Mac, a 9B one from 24 GB.
+pub fn model_fits(model: &str, memory: u64) -> bool {
+    match param_billions(model) {
+        Some(p) if memory > 0 => need_gib(p) <= budget_gib(memory),
+        _ => true,
+    }
+}
+
+fn too_big_message(model: &str, memory: u64) -> String {
+    let need = param_billions(model).map_or(0.0, need_gib);
+    format!(
+        "{model} needs about {need:.0} GB of memory, more than this {} GB Mac can spare for one model. Pick a smaller local model (such as qwen3.5:4b) in Settings.",
+        (memory as f64 / GIB).round()
+    )
 }
 
 // ---- request body --------------------------------------------------------------------------

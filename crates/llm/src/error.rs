@@ -24,6 +24,10 @@ pub enum LlmError {
     NoCredentials,
     #[error("request timed out")]
     Timeout,
+    /// The local model needs more memory than this Mac can spare for it. Raised before any
+    /// network I/O, so Ollama never loads it. Carries the message the user sees.
+    #[error("{0}")]
+    NotEnoughMemory(String),
 }
 
 /// HTTP status that corresponds to an Anthropic `error.type`, for errors that arrive inside a

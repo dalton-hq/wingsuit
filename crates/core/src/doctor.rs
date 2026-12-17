@@ -1088,7 +1088,7 @@ mod tests {
         let cfg = Config::default();
         assert_eq!(
             local_models(&cfg),
-            ["qwen3.5:9b", "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M"]
+            ["qwen3.5:4b", "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M"]
         );
     }
 

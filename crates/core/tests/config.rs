@@ -13,7 +13,7 @@ use wingsuit_core::{paths, sysinfo};
 const GIB: u64 = 1 << 30;
 
 /// Every default except the RAM-dependent ones, verbatim from the brief.
-fn expected_json(picker_model: &str, stt: &str) -> Value {
+fn expected_json(picker_model: &str, writer: &str, stt: &str) -> Value {
     json!({
         "general": {
             "listen_mode": "hold",
@@ -35,8 +35,8 @@ fn expected_json(picker_model: &str, stt: &str) -> Value {
             "llm_plan": "claude-haiku-5-5",
             "llm_deep": "claude-haiku-5-5",
             "llm_reason": "claude-opus-5-5",
-            "local_compose": "qwen3.5:9b",
-            "local_plan": "qwen3.5:9b",
+            "local_compose": writer,
+            "local_plan": writer,
             "local_deep": "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M",
         },
         "safety": {
@@ -106,12 +106,18 @@ fn defaults_16gb_pick_kev_08b_and_apple() {
     assert_eq!(c.models.picker_model, "jaredpalmer/kev-0.8b");
     assert_eq!(c.models.quick_model, "jaredpalmer/kev-0.8b");
     assert_eq!(c.models.stt, SttEngine::Apple);
-    assert_eq!(c.to_json(), expected_json("jaredpalmer/kev-0.8b", "apple"));
+    assert_eq!(
+        c.to_json(),
+        expected_json("jaredpalmer/kev-0.8b", "qwen3.5:4b", "apple")
+    );
 
     // One byte short of 32 GiB is still a small Mac.
     let under = Config::defaults_for_ram(32 * GIB - 1, true);
     assert_eq!(under.models.picker_model, "jaredpalmer/kev-0.8b");
     assert_eq!(under.models.stt, SttEngine::Apple);
+    // A small Mac writes and plans with the 4B model: a 9B one does not fit beside the rest.
+    assert_eq!(under.models.local_compose, "qwen3.5:4b");
+    assert_eq!(under.models.local_plan, "qwen3.5:4b");
 
     // `Default` is the small-Mac set: safe on any machine.
     assert_eq!(Config::default(), c);
@@ -125,7 +131,10 @@ fn defaults_32gb_pick_kev_4b_and_voxtral_when_it_is_installed() {
         assert_eq!(c.models.picker_model, "jaredpalmer/kev-4b");
         assert_eq!(c.models.quick_model, "jaredpalmer/kev-4b");
         assert_eq!(c.models.stt, SttEngine::Voxtral);
-        assert_eq!(c.to_json(), expected_json("jaredpalmer/kev-4b", "voxtral"));
+        assert_eq!(
+            c.to_json(),
+            expected_json("jaredpalmer/kev-4b", "qwen3.5:9b", "voxtral")
+        );
     }
 }
 
@@ -136,7 +145,10 @@ fn defaults_32gb_keep_apple_until_voxtral_is_installed() {
         let c = Config::defaults_for_ram(ram, false);
         assert_eq!(c.models.picker_model, "jaredpalmer/kev-4b");
         assert_eq!(c.models.stt, SttEngine::Apple);
-        assert_eq!(c.to_json(), expected_json("jaredpalmer/kev-4b", "apple"));
+        assert_eq!(
+            c.to_json(),
+            expected_json("jaredpalmer/kev-4b", "qwen3.5:9b", "apple")
+        );
     }
 }
 

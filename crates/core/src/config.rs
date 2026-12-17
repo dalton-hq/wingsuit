@@ -21,6 +21,11 @@ use crate::sysinfo::total_ram_bytes;
 pub const BIG_MAC_RAM: u64 = 32 << 30;
 pub const KEV_SMALL: &str = "jaredpalmer/kev-0.8b";
 pub const KEV_LARGE: &str = "jaredpalmer/kev-4b";
+/// The local writer and planner below [`BIG_MAC_RAM`]: a 9B model (about 6.5 GB) does not fit
+/// beside macOS, the picker and the user's apps on a small Mac.
+pub const LOCAL_WRITER_SMALL: &str = "qwen3.5:4b";
+/// The local writer and planner from [`BIG_MAC_RAM`] up.
+pub const LOCAL_WRITER_LARGE: &str = "qwen3.5:9b";
 /// Kev's `/v1/systemone` server. Quick questions go here too unless the user opts into
 /// Laya on 8081 (`docs/reference/systemone.md` §8).
 pub const KEV_ENDPOINT: &str = "http://127.0.0.1:8080/v1/systemone";
@@ -200,8 +205,8 @@ impl Default for Models {
             llm_plan: wingsuit_llm::router::DEFAULT_CLOUD_MODEL.into(),
             llm_deep: wingsuit_llm::router::DEFAULT_CLOUD_MODEL.into(),
             llm_reason: wingsuit_llm::router::DEFAULT_REASON_MODEL.into(),
-            local_compose: "qwen3.5:9b".into(),
-            local_plan: "qwen3.5:9b".into(),
+            local_compose: LOCAL_WRITER_SMALL.into(),
+            local_plan: LOCAL_WRITER_SMALL.into(),
             local_deep: "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M".into(),
         }
     }
@@ -343,7 +348,8 @@ impl Default for Config {
 }
 
 impl Config {
-    /// The defaults for a Mac with `bytes` of RAM: Kev-4B from 32 GiB up, Kev-0.8B below.
+    /// The defaults for a Mac with `bytes` of RAM: Kev-4B and the 9B writer from 32 GiB up,
+    /// Kev-0.8B and the 4B writer below.
     /// Voxtral is the speech-to-text default from 32 GiB up only when `voxtral_installed`
     /// (nothing installs it on its own, and a default that is missing would fall back to Apple's
     /// transcriber on every start); otherwise Apple's.
@@ -352,6 +358,8 @@ impl Config {
         if bytes >= BIG_MAC_RAM {
             c.models.picker_model = KEV_LARGE.into();
             c.models.quick_model = KEV_LARGE.into();
+            c.models.local_compose = LOCAL_WRITER_LARGE.into();
+            c.models.local_plan = LOCAL_WRITER_LARGE.into();
             if voxtral_installed {
                 c.models.stt = SttEngine::Voxtral;
             }

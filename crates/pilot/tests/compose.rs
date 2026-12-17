@@ -671,3 +671,27 @@ async fn compose_into_refuses_a_button() {
     assert!(cloud.requests().is_empty());
     assert!(typed(&s.fake).is_empty());
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_model_too_big_for_this_mac_is_named_in_the_bar_and_not_retried() {
+    let msg = "qwen3.5:9b needs about 6 GB of memory, more than this 16 GB Mac can spare for one model. Pick a smaller local model (such as qwen3.5:4b) in Settings.";
+    let too_big = || Script {
+        deltas: vec![],
+        gap: Duration::from_millis(10),
+        end: Err(LlmError::NotEnoughMemory(msg.into())),
+    };
+    let local = Arc::new(DeltaLlm::new(vec![too_big(), too_big()]));
+    let s = harness(llm_router(
+        Arc::new(DeltaLlm::default()),
+        local.clone(),
+        false,
+    ));
+    let err = compose_into(&s.ctx, &body(), "write a note", "")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, LlmError::NotEnoughMemory(_)), "{err:?}");
+    // The same model would be refused again: one try, and the bar says what to do.
+    assert_eq!(local.models().len(), 1);
+    assert!(typed(&s.fake).is_empty());
+    assert_eq!(bars(&s.ui).last().unwrap().text, msg);
+}

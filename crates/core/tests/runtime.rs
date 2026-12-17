@@ -1645,9 +1645,9 @@ async fn llm_router_swaps_while_running() {
     };
     let say = |msg: ShellMsg| async { rt.push_shell(Inbound::Msg(msg)).await };
 
-    // Local-only by default.
+    // Local-only by default, with the stock (small-Mac) 4B writer.
     write().await;
-    assert_eq!(models(&local), ["qwen3.5:9b"]);
+    assert_eq!(models(&local), ["qwen3.5:4b"]);
     assert!(cloud.requests().is_empty());
 
     // Consent while running: the next compose is Claude's, with no restart.
@@ -1658,7 +1658,7 @@ async fn llm_router_swaps_while_running() {
     // Withdrawn: local again.
     say(ShellMsg::UiConsent { cloud: false }).await;
     write().await;
-    assert_eq!(models(&local), ["qwen3.5:9b", "qwen3.5:9b"]);
+    assert_eq!(models(&local), ["qwen3.5:4b", "qwen3.5:4b"]);
     assert_eq!(cloud.requests().len(), 1);
 
     // Consent again, then local-only mode: local again.

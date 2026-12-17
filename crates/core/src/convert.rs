@@ -421,6 +421,12 @@ mod tests {
     #[test]
     fn llm_config_pairs_cloud_and_local() {
         let mut cfg = Config::default();
+        // The stock Config is the small-Mac set: the 4B writer and planner.
+        let l = llm_config(&cfg);
+        assert_eq!(l.compose.1.model, "qwen3.5:4b");
+        assert_eq!(l.plan.1.model, "qwen3.5:4b");
+        cfg.models.local_compose = "qwen3.5:9b".into();
+        cfg.models.local_plan = "qwen3.5:9b".into();
         assert_eq!(llm_config(&cfg), LlmConfig::default());
         cfg.models.local_plan = "llama4:8b".into();
         let l = llm_config(&cfg);
@@ -441,7 +447,7 @@ mod tests {
         let mut cfg = Config::default();
         assert_eq!(
             footer(&cfg),
-            "Speech: Apple Speech, on device · Picker: Kev 0.8B on /v1/systemone · LLM: qwen3.5:9b, local"
+            "Speech: Apple Speech, on device · Picker: Kev 0.8B on /v1/systemone · LLM: qwen3.5:4b, local"
         );
         cfg.privacy.cloud_consent = true;
         cfg.privacy.local_only = false;

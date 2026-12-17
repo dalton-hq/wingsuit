@@ -253,6 +253,8 @@ pub(crate) async fn compose_with(
                 Streamed::Failed { err, typed } => (err, typed, true),
                 Streamed::Refused { err, typed } => (err, typed, false),
             };
+        // A model too big for this Mac would be refused again: never retried.
+        let retry = retry && !matches!(err, LlmError::NotEnoughMemory(_));
         ctx.tracer.mark(
             "compose.failed",
             None,
@@ -282,8 +284,12 @@ pub(crate) async fn compose_with(
         }
     }
     ctx.ui.send(CoreMsg::OverlayClear { id: Some(cursor) });
-    ctx.ui
-        .send(CoreMsg::Bar(bar_problem(&ctx.name, COMPOSE_FAILED)));
+    // A model too big for this Mac: the bar says which, and what to pick instead.
+    let shown = match &last {
+        LlmError::NotEnoughMemory(msg) => msg.as_str(),
+        _ => COMPOSE_FAILED,
+    };
+    ctx.ui.send(CoreMsg::Bar(bar_problem(&ctx.name, shown)));
     Err(failed(last))
 }
 

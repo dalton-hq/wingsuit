@@ -203,8 +203,8 @@ async fn keep_alive_sent() {
     assert_eq!(sent(&server).await["keep_alive"], json!(0));
 }
 
-/// On a Mac under 32 GB the 9B models leave memory soon after the last call; anything else, an
-/// explicit keep-alive, or a big Mac keeps the default.
+/// On a Mac under 32 GB (24 GB here: 16 GB cannot load a 9B at all) the 9B models leave memory
+/// soon after the last call; anything else, an explicit keep-alive, or a big Mac keeps the default.
 #[tokio::test]
 async fn nine_b_models_get_a_short_keep_alive_on_small_macs() {
     const GIB: u64 = 1 << 30;
@@ -217,7 +217,7 @@ async fn nine_b_models_get_a_short_keep_alive_on_small_macs() {
     )
     .await;
     let url = || Url::parse(&server.uri()).unwrap();
-    let small = OllamaClient::new(url(), None).with_memory(16 * GIB);
+    let small = OllamaClient::new(url(), None).with_memory(24 * GIB);
     for model in [QWEN, HOLO] {
         small.complete(model, &req()).await.unwrap();
         assert_eq!(sent(&server).await["keep_alive"], "2m", "{model}");
@@ -231,7 +231,7 @@ async fn nine_b_models_get_a_short_keep_alive_on_small_macs() {
     let big = OllamaClient::new(url(), None).with_memory(32 * GIB);
     big.complete(QWEN, &req()).await.unwrap();
     assert_eq!(sent(&server).await["keep_alive"], "5m");
-    let chosen = OllamaClient::new(url(), Some("30m".into())).with_memory(16 * GIB);
+    let chosen = OllamaClient::new(url(), Some("30m".into())).with_memory(24 * GIB);
     chosen.complete(QWEN, &req()).await.unwrap();
     assert_eq!(sent(&server).await["keep_alive"], "30m");
 }
@@ -865,4 +865,64 @@ async fn waiting_requests_are_served_in_arrival_order() {
         held >= SLOW,
         "qwen was unloaded {held:?} into a {SLOW:?} stream"
     );
+}
+
+/// A model too big for this Mac is refused before anything is sent, so Ollama never loads it.
+#[tokio::test]
+async fn a_model_too_big_for_this_mac_is_refused_before_any_request() {
+    const GIB: u64 = 1 << 30;
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        200,
+        fixture("chat-nonstream-qwen3.5-9b-nothink-cold.json"),
+        "application/json",
+    )
+    .await;
+    let url = || Url::parse(&server.uri()).unwrap();
+    let small = OllamaClient::new(url(), None).with_memory(16 * GIB);
+    for model in [QWEN, HOLO] {
+        let err = small.complete(model, &req()).await.unwrap_err();
+        assert!(
+            matches!(err, LlmError::NotEnoughMemory(_)),
+            "{model}: {err:?}"
+        );
+        let text = err.to_string();
+        assert!(text.contains(model) && text.contains("16 GB"), "{text}");
+        let (tx, _rx) = mpsc::channel(8);
+        let err = small.stream(model, &req(), tx).await.unwrap_err();
+        assert!(
+            matches!(err, LlmError::NotEnoughMemory(_)),
+            "{model}: {err:?}"
+        );
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+    // A 4B model fits a 16 GB Mac; a 9B model fits from 24 GB; unknown memory never blocks.
+    small.complete("qwen3.5:4b", &req()).await.unwrap();
+    for ok in [
+        OllamaClient::new(url(), None).with_memory(24 * GIB),
+        OllamaClient::new(url(), None).with_memory(0),
+        OllamaClient::new(url(), None),
+    ] {
+        ok.complete(QWEN, &req()).await.unwrap();
+    }
+}
+
+#[test]
+fn model_memory_fits() {
+    use wingsuit_llm::ollama::{model_fits, param_billions};
+    const GIB: u64 = 1 << 30;
+    assert_eq!(param_billions(QWEN), Some(9.0));
+    assert_eq!(param_billions(HOLO), Some(9.0));
+    assert_eq!(param_billions("jaredpalmer/kev-0.8b"), Some(0.8));
+    assert_eq!(param_billions("llama3.1:70b"), Some(70.0));
+    assert_eq!(param_billions("llama3.1"), None);
+    assert_eq!(param_billions("gemma3n:e4b"), None);
+    assert!(model_fits("qwen3.5:4b", 8 * GIB));
+    assert!(!model_fits(QWEN, 8 * GIB));
+    assert!(!model_fits(QWEN, 16 * GIB));
+    assert!(model_fits(QWEN, 24 * GIB));
+    assert!(!model_fits("llama3.1:70b", 64 * GIB));
+    assert!(model_fits("llama3.1", 8 * GIB), "unknown size is allowed");
+    assert!(model_fits(QWEN, 0), "unknown memory is allowed");
 }
