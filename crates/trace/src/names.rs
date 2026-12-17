@@ -51,3 +51,11 @@ pub const DRIVE_TURN: &str = "drive.turn";
 pub const DRIVE_VERIFY: &str = "drive.verify";
 /// One action of the task loop. Attrs: `do`, `outcome`.
 pub const DRIVE_ACTION: &str = "drive.action";
+/// Words the user said or typed over their one running task loop joined its goal. Attr
+/// `source` (`voice`, `typed`, `panel`); the words are never traced.
+pub const CORRECTION_SENT: &str = "correction.sent";
+/// The task loop took a correction into the goal it plans with next. Never the words.
+pub const CORRECTION_READ: &str = "correction.read";
+/// A correction the loop never planned with came back when it ended. Attr `outcome`: `request`
+/// (it runs as a request of its own) or `dropped` (the user stopped the loop). Never the words.
+pub const CORRECTION_RETURNED: &str = "correction.returned";

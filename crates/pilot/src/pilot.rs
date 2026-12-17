@@ -1408,6 +1408,17 @@ enum Source {
     UserTask(u64),
 }
 
+impl Source {
+    /// Where words came from, for the trace.
+    fn traced(self) -> &'static str {
+        match self {
+            Self::Voice => "voice",
+            Self::Typed => "typed",
+            Self::UserTask(_) => "panel",
+        }
+    }
+}
+
 struct Controller {
     shared: Arc<Shared>,
     cfg: Arc<PilotConfig>,
@@ -2295,8 +2306,17 @@ impl Controller {
             text: text.to_string(),
             source,
         });
-        // A loop working on, unpaused, drops the plan it is making without them.
+        // A loop working on, unpaused, drops the plan it is making without them: before it can
+        // take them, so the plan it makes with them stands.
         self.shared.agents.nudge(seat);
+        let agent = slot.agent.clone();
+        drop(steering);
+        self.shared.tracer.mark(
+            names::CORRECTION_SENT,
+            Some(u),
+            Some(&agent),
+            json!({"source": source.traced()}),
+        );
         true
     }
 
@@ -5189,7 +5209,7 @@ impl Turn {
         let steering = self
             .task
             .is_none()
-            .then(|| Steering::open(&self.shared, self.seat, self.cancel().clone()));
+            .then(|| Steering::open(&self.shared, self.seat, self.name(), self.cancel().clone()));
         let driven = drive::drive_seeded(&self.ctx, win, goal, &host, seed).await;
         drop(steering);
         match &driven.end {
@@ -6248,6 +6268,8 @@ impl Turn {
 
 /// A task loop of the user's own request, while it runs (see `Steering`).
 struct Steer {
+    /// The agent whose loop it is.
+    agent: String,
     /// The loop's turn: words never go to a loop that was stopped.
     cancel: CancellationToken,
     /// What the user said or typed over the loop that it has not read yet.
@@ -6291,9 +6313,13 @@ struct Steering<'a> {
 }
 
 impl<'a> Steering<'a> {
-    fn open(shared: &'a Shared, seat: u64, cancel: CancellationToken) -> Self {
-        let said = Vec::new();
-        lock(&shared.steering).insert(seat, Steer { cancel, said });
+    fn open(shared: &'a Shared, seat: u64, agent: &str, cancel: CancellationToken) -> Self {
+        let slot = Steer {
+            agent: agent.to_string(),
+            cancel,
+            said: Vec::new(),
+        };
+        lock(&shared.steering).insert(seat, slot);
         shared.steering_changed();
         Self { shared, seat }
     }
@@ -6305,11 +6331,17 @@ impl Drop for Steering<'_> {
             return;
         };
         self.shared.steering_changed();
-        if slot.cancel.is_cancelled() {
-            return;
-        }
+        let stopped = slot.cancel.is_cancelled();
         for said in slot.said {
-            let _ = self.shared.internal.send(Internal::Unread(said));
+            self.shared.tracer.mark(
+                names::CORRECTION_RETURNED,
+                Some(said.utterance),
+                Some(&slot.agent),
+                json!({"outcome": if stopped { "dropped" } else { "request" }}),
+            );
+            if !stopped {
+                let _ = self.shared.internal.send(Internal::Unread(said));
+            }
         }
     }
 }
@@ -6338,6 +6370,14 @@ impl drive::DriveHost for PanelHost<'_> {
             .get_mut(&self.turn.seat)
             .map(|slot| std::mem::take(&mut slot.said))
             .unwrap_or_default();
+        for s in &said {
+            self.turn.shared.tracer.mark(
+                names::CORRECTION_READ,
+                Some(s.utterance),
+                Some(self.turn.name()),
+                json!({}),
+            );
+        }
         let words = texts(&said);
         lock(&self.added).extend(said);
         words

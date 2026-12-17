@@ -22,6 +22,7 @@ use wingsuit_pilot::events::PilotEvent;
 use wingsuit_proto::clock::now_ns;
 use wingsuit_proto::messages::{ActivityKind, AgentState};
 use wingsuit_proto::screen::{Rect, WindowRef, WindowSnapshot};
+use wingsuit_trace::names;
 
 // ---------------------------------------------------------------- a scripted loop model
 
@@ -791,6 +792,97 @@ async fn the_panel_never_says_typed_text_changes_a_task_it_would_not() {
     type_task(&p, "t1", "bump the font up a bit", None).await;
     until(|| llm.seen().len() == 1).await;
     assert!(!changes_task(&p), "an agent's task runs");
+}
+
+// ---------------------------------------------------------------- the trace
+
+/// The marks named `name`: their utterance, agent and attrs.
+fn marks(p: &P, name: &str) -> Vec<(Option<u64>, Option<String>, serde_json::Value)> {
+    marks_named(&p.sink, name)
+        .into_iter()
+        .map(|s| (s.utterance, s.agent, s.attrs))
+        .collect()
+}
+
+/// Breaks if the trace loses a correction's way into the loop (sent, then read by its next
+/// plan), or if a mark carries more than where the words came from: never the words.
+#[tokio::test(start_paused = true)]
+async fn the_trace_follows_a_correction_into_the_loop() {
+    let llm = script();
+    let p = pilot(llm.clone(), PilotConfig::default(), picker(&[]));
+    interrupt(&p, &llm).await;
+    say(&p, 2, "actually make it smaller").await;
+    idle(&p).await;
+
+    assert_eq!(
+        marks(&p, names::CORRECTION_SENT),
+        vec![(Some(2), Some("A".into()), json!({"source": "voice"}))]
+    );
+    assert_eq!(
+        marks(&p, names::CORRECTION_READ),
+        vec![(Some(2), Some("A".into()), json!({}))]
+    );
+    assert!(marks(&p, names::CORRECTION_RETURNED).is_empty());
+}
+
+/// Breaks if the trace misnames where a typed correction came from: the panel's field, or the
+/// older typed channel.
+#[tokio::test(start_paused = true)]
+async fn the_trace_says_where_a_typed_correction_came_from() {
+    let llm = script();
+    let p = pilot(llm.clone(), PilotConfig::default(), picker(&[]));
+    type_in(&p, "bump the font up a bit").await;
+    until(|| llm.seen().len() == 1).await;
+    panel_text(&p, "actually make it smaller").await;
+    idle(&p).await;
+    let sent = marks(&p, names::CORRECTION_SENT);
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    assert_eq!(sent[0].2, json!({"source": "panel"}));
+
+    let llm = script();
+    let p = pilot(llm.clone(), PilotConfig::default(), picker(&[]));
+    type_in(&p, "bump the font up a bit").await;
+    until(|| llm.seen().len() == 1).await;
+    type_in(&p, "actually make it smaller").await;
+    idle(&p).await;
+    let sent = marks(&p, names::CORRECTION_SENT);
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    assert_eq!(sent[0].2, json!({"source": "typed"}));
+}
+
+/// Breaks if the trace loses a correction the loop never planned with: it runs as a request of
+/// its own, or a stop drops it.
+#[tokio::test(start_paused = true)]
+async fn the_trace_says_how_an_unread_correction_came_back() {
+    let llm = ScriptLlm::slow(vec![
+        (Duration::ZERO, resize()),
+        (Duration::ZERO, resize()),
+        (Duration::ZERO, finished()),
+    ]);
+    let mut cfg = PilotConfig::default();
+    cfg.drive.max_turns = 1;
+    let p = pilot(llm.clone(), cfg, picker(&[]));
+    clicking(&p).await;
+    send(&p, PilotEvent::BargeIn { t_ns: now_ns() }).await;
+    say(&p, 2, "actually make it smaller").await;
+    idle(&p).await;
+    assert!(marks(&p, names::CORRECTION_READ).is_empty());
+    assert_eq!(
+        marks(&p, names::CORRECTION_RETURNED),
+        vec![(Some(2), Some("A".into()), json!({"outcome": "request"}))]
+    );
+
+    let p = pilot(script(), PilotConfig::default(), picker(&[]));
+    clicking(&p).await;
+    send(&p, PilotEvent::BargeIn { t_ns: now_ns() }).await;
+    say(&p, 2, "actually make it smaller").await;
+    send(&p, PilotEvent::BargeIn { t_ns: now_ns() }).await;
+    say(&p, 3, "stop").await;
+    idle(&p).await;
+    assert_eq!(
+        marks(&p, names::CORRECTION_RETURNED),
+        vec![(Some(2), Some("A".into()), json!({"outcome": "dropped"}))]
+    );
 }
 
 /// Breaks if a loop prompt stops saying how a correction reads in the goal, so a model could
