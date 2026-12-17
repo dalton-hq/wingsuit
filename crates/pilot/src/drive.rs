@@ -93,6 +93,14 @@ const MAX_MENUS: usize = 80;
 /// For a question: the answer is read, rarely pressed, so fewer elements and menus.
 const QUESTION_ELEMENTS: usize = 30;
 const QUESTION_MENUS: usize = 20;
+/// After a setback (a failed action, a press that changed nothing, a held question, a rejected
+/// "done"), the next turn shows much more of the window, so the model can find another route
+/// instead of rereading the best-scored part. The local model's smaller context takes less.
+const RECOVERY_ELEMENTS: usize = 200;
+const RECOVERY_TEXT_LINES: usize = 120;
+const RECOVERY_MENUS: usize = 200;
+const LOCAL_RECOVERY_ELEMENTS: usize = 150;
+const LOCAL_RECOVERY_TEXT_LINES: usize = MAX_TEXT_LINES;
 /// The most other windows listed.
 const MAX_WINDOWS: usize = 12;
 /// The most OCR lines in one observation.
@@ -520,6 +528,7 @@ fn other_text(
     snap: &WindowSnapshot,
     list: &CandidateList,
     typed: &[String],
+    max_lines: usize,
 ) -> Vec<(String, Option<Rect>)> {
     let offered: Vec<u32> = list.items.iter().map(|c| c.element_idx).collect();
     let said: Vec<(String, &Element)> = snap
@@ -558,7 +567,7 @@ fn other_text(
             candidates::hide(&clip(s, MAX_LINE_CHARS), typed),
             markable.then_some(el.frame),
         ));
-        if out.len() >= MAX_TEXT_LINES {
+        if out.len() >= max_lines {
             break;
         }
     }
@@ -687,6 +696,7 @@ async fn observe(
     goal: &Goal,
     look: Option<String>,
     page: bool,
+    wide: bool,
 ) -> Result<Observed, wingsuit_hands::DriverError> {
     let span = ctx
         .tracer
@@ -726,10 +736,19 @@ async fn observe(
     }
     let typed = ctx.typed_secrets();
     let question = is_question(&said_words(&goal.text));
-    let (max_elements, max_menus) = if question {
-        (QUESTION_ELEMENTS, QUESTION_MENUS)
-    } else {
-        (MAX_ELEMENTS, MAX_MENUS)
+    let cloud = ctx
+        .llm
+        .as_ref()
+        .is_some_and(|llm| llm.uses_cloud_for(LlmRole::Plan));
+    let (max_elements, max_menus, max_text) = match (wide, cloud) {
+        (true, true) => (RECOVERY_ELEMENTS, RECOVERY_MENUS, RECOVERY_TEXT_LINES),
+        (true, false) => (
+            LOCAL_RECOVERY_ELEMENTS,
+            MAX_MENUS,
+            LOCAL_RECOVERY_TEXT_LINES,
+        ),
+        (false, _) if question => (QUESTION_ELEMENTS, QUESTION_MENUS, MAX_TEXT_LINES),
+        (false, _) => (MAX_ELEMENTS, MAX_MENUS, MAX_TEXT_LINES),
     };
     // Page tasks may use only controls in the verified document. Keep the
     // original snapshot for address and permission checks. Do not offer the
@@ -782,7 +801,7 @@ async fn observe(
     }
     text.push_str("</window>\n");
     // What the window says first: a small model answers from what it reads first.
-    let other = other_text(visible, &list, &typed);
+    let other = other_text(visible, &list, &typed, max_text);
     let mut text_frames = Vec::new();
     if !other.is_empty() {
         // A line `show` can mark leads with its t-number, after every element number.
@@ -1508,6 +1527,8 @@ struct Scratch {
     delivered: Option<StepOutcome>,
     /// What a `look` saw, for the next observation.
     looked: Option<String>,
+    /// The last step was a setback: the next observation shows more of the window.
+    widen: bool,
     /// A risky or confirmed action whose check could not tell.
     cant_tell: Option<String>,
     /// The text field this batch last clicked or typed into: where a `type` with no number goes.
@@ -2410,6 +2431,8 @@ async fn act_one(
             {
                 scratch.unchanged_click =
                     Some((win.win, obs.state, Selector::of(el), scratch.batch));
+                // A press that changed nothing: the next turn shows more, to find another way.
+                scratch.widen = true;
                 // The rest of the batch was planned on a page this press was meant to change.
                 if unconfirmed {
                     return Did {
@@ -2889,6 +2912,7 @@ async fn run(
             goal,
             scratch.looked.take(),
             page.is_some() || existing_page.is_some(),
+            scratch.widen,
         );
         let mut obs = match ticket.read_only(ctx, read).await {
             Ok(Some(Ok(o))) => o,
@@ -2896,6 +2920,7 @@ async fn run(
             Ok(None) => continue,
             Err(end) => return end,
         };
+        scratch.widen = false;
         // A window that asks to Allow access is a macOS prompt, whatever app shows it: never
         // listed to the model, never clicked.
         if sysprompt::asks_to_allow(&obs.snap) {
@@ -3080,6 +3105,7 @@ async fn run(
                 reminded = true;
                 retry_plan = true;
                 harder = true;
+                scratch.widen = true;
                 history.push(message.into());
                 continue;
             }
@@ -3103,6 +3129,7 @@ async fn run(
                 mind = Mind::Deep;
                 retry_plan = true;
                 held_question = true;
+                scratch.widen = true;
                 history.push(format!("{BEFORE_ASKING} {q}"));
                 drafted = Some(q);
                 continue;
@@ -3113,6 +3140,7 @@ async fn run(
             if !held_question && *turns < limits.max_turns && !ends.passed() {
                 held_question = true;
                 retry_plan = true;
+                scratch.widen = true;
                 history.push(held(&q));
                 continue;
             }
@@ -3298,6 +3326,7 @@ async fn run(
                 *cant_tell = Some(t);
             }
             actions.observe(act, did.ok, scratch.delivered.take());
+            scratch.widen |= !did.ok;
             if did.ok
                 && act.verb == Verb::Open
                 && actions.saved

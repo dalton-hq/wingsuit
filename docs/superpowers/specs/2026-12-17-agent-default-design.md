@@ -79,7 +79,9 @@ correctly without human intervention.**
   shows inside it (a scrolled page with no viewport to bound it), no screenshot is taken and the
   look says so; the shot is also refused when its shape no longer matches the window.
 - **L5. Recovery view.** After a failed action, a press with no change, a held question or a
-  rejected "done", the next observation lists up to 200 elements instead of the top 60.
+  rejected "done", the next observation lists up to 200 elements instead of the top 60, with up
+  to 120 lines of other text and all the menu commands. The local model's 8K context takes 100
+  elements and 60 lines. The turn after a success is back to the usual view.
 - **L6. Escalation.** The same signals make the next turn use the Deep role at high effort with
   the window's screenshot attached (cloud, capture allowed) or the screen's text (local). At most
   three escalated turns per goal *(call: bounds cost and latency)*.

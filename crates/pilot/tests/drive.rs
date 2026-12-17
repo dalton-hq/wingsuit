@@ -2025,6 +2025,120 @@ async fn with_no_turn_left_a_question_goes_out_at_once() {
     assert_eq!(llm.requests().len(), 1);
 }
 
+const LEDGER: WindowRef = WindowRef {
+    pid: 30,
+    window_id: 300,
+};
+
+/// A window with 150 buttons, "Item 1" to "Item 150": more than one turn's list holds.
+fn ledger() -> WindowSnapshot {
+    let elements = (0..150)
+        .map(|i| {
+            el(
+                i,
+                "AXButton",
+                &format!("Item {}", i + 1),
+                r(10. + f64::from(i % 9) * 85., 10. + f64::from(i / 9) * 30.),
+            )
+        })
+        .collect();
+    WindowSnapshot {
+        info: info(LEDGER, "Ledger", "test.ledger", "Accounts", true),
+        elements,
+        t_ns: 1,
+    }
+}
+
+/// How many elements one turn's observation lists.
+fn listed(seen: &str) -> usize {
+    seen.split("<elements>\n")
+        .nth(1)
+        .and_then(|rest| rest.split("</elements>").next())
+        .map_or(0, |list| list.lines().count())
+}
+
+/// Drives `goal_text` in the ledger with `turns`, on the cloud model or the
+/// local one, and returns each turn's input.
+async fn in_ledger(goal_text: &str, turns: Vec<Turn>, cloud: bool) -> Vec<String> {
+    let llm = ScriptLlm::new(turns);
+    let mut h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    if cloud {
+        Arc::get_mut(&mut h.s.ctx).unwrap().llm = Some(llm_router(llm.clone(), llm.clone(), true));
+    }
+    let ledger = ledger();
+    h.s.fake.add_window(ledger.clone());
+    // Settling the last item shows: a press that lands is no setback.
+    h.s.fake
+        .on_click("m:149", |s| s.elements[149].value = Some("settled".into()));
+    drive(&h.s.ctx, &ledger.info, &goal(goal_text), h.host.as_ref()).await;
+    (0..llm.requests().len()).map(|i| llm.seen(i)).collect()
+}
+
+/// After a setback (a failed action, a held question, a rejected "done"), the
+/// next turn shows the whole window instead of the best-scored part, so the
+/// agent can find another route. The turn after a success is back to normal.
+/// The usual view lists 100; the local model's smaller context takes 150 after a setback.
+#[tokio::test(start_paused = true)]
+async fn after_a_setback_the_next_turn_sees_the_whole_window() {
+    // A failed action, then a success.
+    let seen = in_ledger(
+        "settle the account",
+        vec![
+            says(turn(
+                "Trying",
+                vec![act(json!({"do": "click", "n": 999}))],
+                false,
+            )),
+            Box::new(|seen: &str| {
+                let n = n_of(seen, "Item 150");
+                turn("Settling", vec![act(json!({"do": "click", "n": n}))], false).to_string()
+            }),
+            says(turn("Done", vec![], true)),
+        ],
+        true,
+    )
+    .await;
+    assert_eq!(seen.len(), 3);
+    assert!(listed(&seen[0]) <= 100, "{}", seen[0]);
+    assert!(!seen[0].contains("\"Item 150\""), "{}", seen[0]);
+    assert_eq!(listed(&seen[1]), 150, "{}", seen[1]);
+    assert!(listed(&seen[2]) <= 100, "{}", seen[2]);
+    // A held question, on the local model.
+    let seen = in_ledger(
+        "settle the account",
+        vec![asks("Which account?"), says(turn("Stopping", vec![], true))],
+        false,
+    )
+    .await;
+    assert!(listed(&seen[0]) <= 100, "{}", seen[0]);
+    assert_eq!(listed(&seen[1]), 150, "{}", seen[1]);
+    // A press that changed nothing.
+    let seen = in_ledger(
+        "settle the account",
+        vec![
+            Box::new(|seen: &str| {
+                let n = n_of(seen, "Item 3");
+                turn("Settling", vec![act(json!({"do": "click", "n": n}))], false).to_string()
+            }),
+            says(turn("Done", vec![], true)),
+        ],
+        true,
+    )
+    .await;
+    assert_eq!(listed(&seen[1]), 150, "{}", seen[1]);
+    // A "done" with the question still unanswered.
+    let seen = in_ledger(
+        "what is the balance on the account",
+        vec![
+            says(turn("Done", vec![], true)),
+            says(answer_turn("The balance is $12.")),
+        ],
+        true,
+    )
+    .await;
+    assert_eq!(listed(&seen[1]), 150, "{}", seen[1]);
+}
+
 fn browser_with_tabs() -> WindowSnapshot {
     let mut page = browser_page("https://example.com/topic");
     let mut tab = el(3, "AXRadioButton", "Music practice", r(100., 20.));
