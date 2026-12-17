@@ -904,16 +904,69 @@ fn the_rate_counts_only_tasks_done_in_time_without_asking() {
 
 // ---------------------------------------------------------------- live
 
+/// With `WINGSUIT_EVAL_TRACE` set, every planning turn of the live run is printed: what the
+/// model saw and what it answered. That is how a failed task is read.
+fn traced(client: Arc<dyn LlmClient>) -> Arc<dyn LlmClient> {
+    if std::env::var_os("WINGSUIT_EVAL_TRACE").is_some() {
+        Arc::new(Traced(client))
+    } else {
+        client
+    }
+}
+
+struct Traced(Arc<dyn LlmClient>);
+
+#[async_trait]
+impl LlmClient for Traced {
+    async fn complete(&self, model: &str, req: &LlmRequest) -> Result<LlmResponse, LlmError> {
+        let res = self.0.complete(model, req).await;
+        trace(model, req, &res);
+        res
+    }
+
+    async fn stream(
+        &self,
+        model: &str,
+        req: &LlmRequest,
+        tx: Sender<LlmEvent>,
+    ) -> Result<LlmResponse, LlmError> {
+        let res = self.0.stream(model, req, tx).await;
+        trace(model, req, &res);
+        res
+    }
+
+    fn provider(&self) -> &'static str {
+        self.0.provider()
+    }
+}
+
+fn trace(model: &str, req: &LlmRequest, res: &Result<LlmResponse, LlmError>) {
+    let seen = req
+        .messages
+        .iter()
+        .flat_map(|m| m.parts.iter())
+        .map(|p| match p {
+            Part::Text(t) => t.as_str(),
+            Part::ImagePng(_) => "[a picture of the window]",
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    match res {
+        Ok(r) => println!("--- {model} saw:\n{seen}\n--- answered:\n{}\n", r.text),
+        Err(e) => println!("--- {model} saw:\n{seen}\n--- failed: {e}\n"),
+    }
+}
+
 /// The model the live run plans with: the cloud models Wingsuit defaults to when an Anthropic
 /// credential resolves (and `WINGSUIT_EVAL_LOCAL` is unset), else the local Plan model on
 /// Ollama. `WINGSUIT_EVAL_PLAN` names another Plan model for whichever side runs.
 async fn live_router() -> (Arc<LlmRouter>, String) {
     use wingsuit_llm::{anthropic::AnthropicClient, credentials, ollama::OllamaClient};
     let mut cfg = LlmConfig::default();
-    let ollama: Arc<dyn LlmClient> = Arc::new(OllamaClient::new(
+    let ollama = traced(Arc::new(OllamaClient::new(
         url::Url::parse("http://127.0.0.1:11434").unwrap(),
         None,
-    ));
+    )));
     let credential = if std::env::var_os("WINGSUIT_EVAL_LOCAL").is_some() {
         None
     } else {
@@ -929,11 +982,11 @@ async fn live_router() -> (Arc<LlmRouter>, String) {
                 cfg.plan.0.model = model;
             }
             let label = format!("{} in the cloud", cfg.plan.0.model);
-            let cloud: Arc<dyn LlmClient> = Arc::new(AnthropicClient::new(
+            let cloud = traced(Arc::new(AnthropicClient::new(
                 url::Url::parse("https://api.anthropic.com").unwrap(),
                 credential,
                 false,
-            ));
+            )));
             (
                 Arc::new(LlmRouter::new(cfg, Some(cloud), ollama, true)),
                 label,
@@ -958,7 +1011,13 @@ async fn live_autonomous_completion_rate() {
     let (llm, model) = live_router().await;
     println!("Unfamiliar tasks, planned by {model}");
     let mut runs = Vec::new();
-    for task in tasks() {
+    // `WINGSUIT_EVAL_ONLY=lanes,hearth` runs just those tasks.
+    let only = std::env::var("WINGSUIT_EVAL_ONLY").ok();
+    let picked = |id: &str| {
+        only.as_deref()
+            .is_none_or(|o| o.split(',').any(|x| x.trim() == id))
+    };
+    for task in tasks().into_iter().filter(|t| picked(t.id)) {
         let run = attempt(&task, llm.clone(), Duration::from_secs(300)).await;
         println!(
             "{} {:<9} {:>6.1}s  {}",
