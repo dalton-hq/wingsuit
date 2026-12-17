@@ -9,6 +9,7 @@ pub mod compose;
 pub mod config;
 pub mod confirm;
 pub mod copy;
+pub mod crew;
 pub mod dictation;
 pub mod drive;
 pub mod events;

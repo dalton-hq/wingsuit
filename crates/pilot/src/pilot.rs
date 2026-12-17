@@ -55,6 +55,7 @@ use crate::answer::{AskReply, parse_answer};
 use crate::commit::{Phase, is_text_role};
 use crate::config::{ListenMode, PilotConfig};
 use crate::copy;
+use crate::crew;
 use crate::dictation::{keystrokes, parse_edit, try_apply};
 use crate::drive;
 use crate::events::{PilotEvent, TaskTag};
@@ -3428,6 +3429,20 @@ impl Turn {
                 return;
             }
         };
+        // Separate tasks the rules mangled into one sentence: one planner question, then one
+        // task loop per share. An obvious "in Mail, then in Numbers" stays on the rule split.
+        // An edit that ends by opening an app already has its own road (`after_edit`).
+        // A link click and an edit-then-launch already have their own roads, with no model.
+        // A page, a link, a named document, or an edit that ends in a launch already has
+        // its own road. The planner is for separate jobs the rules could not tell apart.
+        if after_edit.is_none()
+            && link.is_none()
+            && sources.is_empty()
+            && drive::web_target(&self.text).is_none()
+            && self.try_crew(&goal_tasks, to_loop, &windows).await
+        {
+            return;
+        }
         if unfamiliar {
             self.panel_goal(&windows, &spans).await;
             return;
@@ -5319,6 +5334,172 @@ impl Turn {
         })
     }
 
+    /// One planner question, then one task loop per share. `false` leaves the request on the
+    /// road it was already going to take: no model, one agent allowed, a secret, a request
+    /// that is not worth sharing, an obvious rule split, or an answer that did not parse.
+    async fn try_crew(
+        &mut self,
+        tasks: &[TaskSpec],
+        to_loop: bool,
+        windows: &[WindowInfo],
+    ) -> bool {
+        if self.ctx.llm.is_none() || self.shared.agents.max_agents() <= 1 {
+            return false;
+        }
+        // A value for a secret field stays out of the planner. Naming a locked app ("copy
+        // the wifi password") is still a share the other agents can run beside.
+        if tasks.iter().any(|t| t.secret != Secret::None) {
+            return false;
+        }
+        if !crew::may_share(&self.text, tasks, to_loop)
+            || rules_cover(tasks, windows, self.shared.agents.max_agents())
+            || tasks.iter().all(launch_only)
+        {
+            return false;
+        }
+        let Some(llm) = self.ctx.llm.clone() else {
+            return false;
+        };
+        let apps = open_apps(windows, &self.cfg);
+        self.progress(Progress::Plan);
+        let shares = tokio::select! {
+            biased;
+            () = self.cancel().cancelled() => return true,
+            found = crew::shares(&llm, &self.text, &apps, &self.cfg.instructions) => found,
+        };
+        if shares.is_empty() {
+            return false;
+        }
+        self.dispatch_crew(shares, windows).await;
+        true
+    }
+
+    /// Each share is one agent's whole goal, run with the task loop, at the same time as the
+    /// others. Shares past the agent cap queue on the last agent, in the order they were said.
+    async fn dispatch_crew(&mut self, shares: Vec<crew::Share>, windows: &[WindowInfo]) {
+        let grouped = bucket(shares, self.shared.agents.max_agents());
+        if grouped.len() <= 1 {
+            let shares = grouped.into_iter().next().unwrap_or_default();
+            let _end = self.run_shares(shares, windows).await;
+            return;
+        }
+        // Parallel agents never take the screen. Each one works in its own window.
+        self.open_mode = OpenMode::Background;
+        let names: Vec<String> = (0..grouped.len()).map(copy::agent_name).collect();
+        let group = self.start_group(&names);
+        let mut mine = Vec::new();
+        let mut joins = Vec::new();
+        for (name, shares) in names.iter().cloned().zip(grouped) {
+            if name == self.name() {
+                mine = shares;
+                continue;
+            }
+            let Some(mut agent) = self.helper(&name, &group).await else {
+                break;
+            };
+            let seat = agent.seat;
+            let windows = windows.to_vec();
+            joins.push(tokio::spawn(async move {
+                let end = agent.run_shares(shares, &windows).await;
+                agent.shared.agents.unregister(seat);
+                end
+            }));
+        }
+        let mut ends = vec![self.run_shares(mine, windows).await];
+        for join in joins {
+            if let Ok(end) = join.await {
+                ends.push(end);
+            }
+        }
+        *lock(&self.shared.group) = None;
+        *lock(&self.shared.last_apps) = names
+            .iter()
+            .map(|n| (n.clone(), self.shared.agent_app(n)))
+            .collect();
+        if ends.iter().all(|e| e.cancel.is_cancelled()) {
+            return;
+        }
+        let GroupNotice { bar, reply } = AgentEnd::notice(ends, &self.shared.status.borrow())
+            .unwrap_or_else(|| GroupNotice::new(rest_bar(&self.cfg)));
+        if self.task.is_none() {
+            *lock(&self.shared.last_bar) = Some(bar.clone());
+            *lock(&self.shared.drive_ask) = reply;
+        }
+        self.shared.bar(bar);
+    }
+
+    /// One agent's shares, in order. A share that names an app starts there, launching the app
+    /// in the background when it is not open. A blacked-out app is refused without a look.
+    async fn run_shares(&mut self, shares: Vec<crew::Share>, windows: &[WindowInfo]) -> AgentEnd {
+        let mut windows = windows.to_vec();
+        let mut last = None;
+        for (i, share) in shares.into_iter().enumerate() {
+            if self.cancel().is_cancelled() {
+                break;
+            }
+            if i > 0 {
+                match list_windows(&self.shared, self.cancel()).await {
+                    Ok(found) => windows = found,
+                    Err(None) => break,
+                    Err(Some(_)) => {}
+                }
+            }
+            self.text = share.goal.clone();
+            last = Some(self.drive_share(&share, &windows).await);
+        }
+        self.shared.agents.release_all(self.name());
+        self.shared.agents.finished(self.seat);
+        self.finish(last.as_ref());
+        let stopped = self.cancel().is_cancelled();
+        self.ui.end(stopped, self.cfg.mark_ttl_ms);
+        let notice = match &last {
+            Some(
+                StepOutcome::Done { .. }
+                | StepOutcome::Answered { .. }
+                | StepOutcome::WouldDo { .. },
+            ) => lock(&self.cant_tell).take().map(GroupNotice::new),
+            Some(out) => lock(&self.ui.asked)
+                .take()
+                .filter(|n| n.matches(self.name(), out)),
+            None => None,
+        };
+        AgentEnd {
+            cancel: self.cancel().clone(),
+            notice,
+        }
+    }
+
+    /// The task loop for one share, from the app it names or the window in front.
+    async fn drive_share(&self, share: &crew::Share, windows: &[WindowInfo]) -> StepOutcome {
+        let Some(app) = share
+            .app
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return self
+                .drive_goal(share.goal.clone(), start_window(windows, &[], &self.cfg))
+                .await;
+        };
+        if let Some(text) = native_launch::blocked(app, windows, &self.cfg) {
+            return self.drive_blocked(text);
+        }
+        if let Some(win) = front_window(windows, app)
+            .filter(|w| sysprompt::usable(w) && self.cfg.blackout_list().allows(&w.bundle_id))
+        {
+            return self.drive_goal(share.goal.clone(), Some(win.clone())).await;
+        }
+        match self.native_start(app, windows, None, true).await {
+            Ok(win) => self.drive_goal(share.goal.clone(), Some(win)).await,
+            Err(out) => {
+                self.show_unresolved(&out);
+                self.shared
+                    .push_outcome(self.task.as_deref(), &self.text, &out);
+                out
+            }
+        }
+    }
+
     /// The request's tasks, one agent per app, side by side. Agent A works its tasks here;
     /// B, C, … each get their own context (session, token, gate, inbox, undo log) and run at
     /// the same time. The bar shows them together until every agent is through.
@@ -6489,6 +6670,73 @@ fn handoff_goal(spec: &TaskSpec) -> String {
         }
         _ => spec.text.clone(),
     }
+}
+
+/// "open Calculator then open Mail": the fast path already opens each one. No planner.
+fn launch_only(task: &TaskSpec) -> bool {
+    let word = task
+        .text
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .to_ascii_lowercase();
+    matches!(word.as_str(), "open" | "launch" | "switch")
+}
+
+/// The rules already gave each task a real open app, and those apps are not all the same.
+/// An obvious "reply in Mail, then update Numbers" needs no planner question.
+fn rules_cover(tasks: &[TaskSpec], windows: &[WindowInfo], max_agents: usize) -> bool {
+    if tasks.len() < 2
+        || tasks.iter().any(|t| {
+            t.dictation
+                .as_deref()
+                .is_some_and(|d| d.trim() == t.text.trim())
+        })
+    {
+        return false;
+    }
+    let groups = agents::assign(tasks.to_vec(), windows, max_agents);
+    groups.len() >= 2
+        && groups.iter().all(|(_, group)| {
+            group.iter().all(|task| {
+                task.app_hint.as_deref().is_some_and(|hint| {
+                    hint.split_whitespace().count() == 1
+                        && agents::named_app(windows, hint).is_some()
+                })
+            })
+        })
+}
+
+/// Apps a share may be told about: on screen, not a prompt, and not on the blackout list.
+fn open_apps(windows: &[WindowInfo], cfg: &PilotConfig) -> Vec<String> {
+    let blackout = cfg.blackout_list();
+    let mut names = Vec::new();
+    for w in windows {
+        if w.on_screen
+            && !w.app_name.is_empty()
+            && blackout.allows(&w.bundle_id)
+            && sysprompt::usable(w)
+            && !names
+                .iter()
+                .any(|n: &String| n.eq_ignore_ascii_case(&w.app_name))
+        {
+            names.push(w.app_name.clone());
+        }
+    }
+    names
+}
+
+/// Shares past `max` queue on the last agent, in the order they were said.
+fn bucket<T>(mut items: Vec<T>, max: usize) -> Vec<Vec<T>> {
+    let max = max.max(1);
+    if items.len() <= max {
+        return items.into_iter().map(|item| vec![item]).collect();
+    }
+    let rest = items.split_off(max - 1);
+    let mut groups: Vec<Vec<T>> = items.into_iter().map(|item| vec![item]).collect();
+    groups.push(rest);
+    groups
 }
 
 /// The blackout copy when the focused window is on the blackout list and the request names no
