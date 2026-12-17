@@ -255,6 +255,8 @@ fn countdown_of(m: &CoreMsg) -> Option<u64> {
 
 // ---------------------------------------------------------------- tests
 
+/// Ask-field words are a goal for the agent, never text for the focused
+/// field. When the model cannot be reached, the agent says so and stops.
 #[tokio::test]
 async fn the_ask_field_preserves_task_intent_over_the_shell_socket() {
     let env = env().await;
@@ -264,8 +266,8 @@ async fn the_ask_field_preserves_task_intent_over_the_shell_socket() {
     editor.focused = true;
     editor.value = Some("Unsent draft".into());
     inbox.elements.push(editor);
-    // Nothing is in front: a request that names no app would otherwise start in the window
-    // in front. With none, the app is asked.
+    // Nothing is in front. The agent would start in the first usable window; with no model
+    // it says so and stops.
     let mut behind = inbox.clone();
     behind.info.focused = false;
     r.driver.add_window(behind);
@@ -279,13 +281,13 @@ async fn the_ask_field_preserves_task_intent_over_the_shell_socket() {
         })
         .await
         .unwrap();
-    let asked = shell
+    let refused = shell
         .recv_until(
-            |msg| matches!(msg, CoreMsg::Bar(b) if b.kind == BarKind::Waiting && b.text.contains("Which app")),
+            |msg| matches!(msg, CoreMsg::Bar(b) if b.kind == BarKind::Waiting && b.text == copy::DRIVE_NO_MODEL),
             T,
         )
         .await;
-    assert!(asked.is_some());
+    assert!(refused.is_some());
     assert!(rt.pilot().idle(T).await);
     shell
         .send(ShellMsg::UserDismiss { t_ns: now_ns() })
@@ -294,11 +296,16 @@ async fn the_ask_field_preserves_task_intent_over_the_shell_socket() {
     shell.recv_until(
         |msg| matches!(msg, CoreMsg::Bar(b) if matches!(b.kind, BarKind::Idle | BarKind::Listening)),
         T,
-    ).await.expect("dismissal retires the app question");
-    assert!(!r.driver.calls().iter().any(|call| matches!(
-        call,
-        DriverCall::TypeText { .. } | DriverCall::Click { .. } | DriverCall::Snapshot { .. }
-    )));
+    ).await.expect("dismissal retires the refusal");
+    // The agent may read the window; the words are never typed into the draft.
+    assert!(
+        !r.driver.calls().iter().any(|call| matches!(
+            call,
+            DriverCall::TypeText { .. } | DriverCall::Click { .. } | DriverCall::PressKeys { .. }
+        )),
+        "{:?}",
+        r.driver.calls()
+    );
     // The person brings Mail to the front and gives a command.
     r.driver.add_window(inbox);
     shell

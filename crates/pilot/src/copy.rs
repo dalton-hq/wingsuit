@@ -259,6 +259,9 @@ pub const NOTHING_TO_SHOW: &str = "I can't find anything here to show you.";
 /// The highlight's caption when a lesson is over.
 pub const TEACH_DONE: &str = "Done";
 
+/// The window in front (or the one the agent reached) is a private browsing window.
+pub const PRIVATE_WINDOW: &str = "That window is private, so I left it alone.";
+
 pub fn blackout(app: &str) -> String {
     format!("I don't look at {app}. It's on your Never look at list.")
 }

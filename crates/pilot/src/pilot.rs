@@ -462,6 +462,9 @@ struct DriveAsk {
     question: String,
     /// The window the loop was working in.
     win: WindowInfo,
+    /// When the question went up ([`wingsuit_proto::clock::now_ns`]). Words
+    /// typed before it could not have been an answer to it.
+    asked_at: u64,
     /// After this, a new request is a new request.
     until: Instant,
 }
@@ -3336,10 +3339,9 @@ impl Turn {
                         || document.is_some()
                         || compound_launch)));
         // Keep known launches and explicit commands on their existing paths.
-        // Unresolved panel text belongs to one goal for the planner, even when
-        // another clause looks like a valid command or the picker sees an
-        // editable field.
-        let unfamiliar = unresolved
+        // Words the rules cannot account for are one goal for the agent, even
+        // when another clause looks like a command or the picker sees a field.
+        let agent_task = unresolved
             && !to_loop
             && direct_scroll.is_none()
             && !how_to
@@ -3347,7 +3349,7 @@ impl Turn {
                 || drive::joined_clauses(&self.text).is_some());
         // One task from the rules, yet two or more command verbs: the LLM splits it.
         if !to_loop
-            && !unfamiliar
+            && !agent_task
             && direct_scroll.is_none()
             && fired.is_none()
             && let Some(llm) = self.ctx.llm.clone()
@@ -3443,8 +3445,8 @@ impl Turn {
         {
             return;
         }
-        if unfamiliar {
-            self.panel_goal(&windows, &spans).await;
+        if agent_task {
+            self.agent_goal(&windows).await;
             return;
         }
         // 4. In Always mode, were these words for us? Hold, Tap and typed input skip this: the
@@ -3720,6 +3722,14 @@ impl Turn {
     /// themselves).
     async fn answers_drive_ask(&self, ask: &DriveAsk, work: &[Work]) -> bool {
         if self.reply_to != Some(ask.utterance) || !ask.current() {
+            return false;
+        }
+        // Typed before the question went up: the words were not written for it.
+        if self
+            .panel_task
+            .as_ref()
+            .is_some_and(|s| !s.after(ask.asked_at))
+        {
             return false;
         }
         let shown = lock(&self.shared.last_bar).as_ref() == Some(&ask.prompt());
@@ -5228,6 +5238,7 @@ impl Turn {
                 goal: goal.adding(&added).text,
                 question: q.clone(),
                 win: driven.win.clone(),
+                asked_at: wingsuit_proto::clock::now_ns(),
                 until: Instant::now() + DRIVE_ASK_TTL,
             });
         }
@@ -6739,14 +6750,22 @@ fn bucket<T>(mut items: Vec<T>, max: usize) -> Vec<Vec<T>> {
     groups
 }
 
-/// The blackout copy when the focused window is on the blackout list and the request names no
-/// app with a window the loop may use: the loop never starts somewhere the user did not point.
+/// Why the loop may not start: the focused window is on the blackout list or a private browsing
+/// window, and the request names no app with a window the loop may use. The loop never starts
+/// somewhere the user did not point. A macOS prompt in front is not a refusal: the loop starts
+/// in the frontmost window it may use ([`start_window`]) and never reads the prompt.
 fn blackout_focus(windows: &[WindowInfo], tasks: &[TaskSpec], cfg: &PilotConfig) -> Option<String> {
     let blackout = cfg.blackout_list();
     let focused = windows.iter().find(|w| w.on_screen && w.focused)?;
-    if blackout.allows(&focused.bundle_id) {
+    // "This" means the window in front. When that one is off limits, another
+    // window is never a silent substitute.
+    let refusal = if !blackout.allows(&focused.bundle_id) {
+        copy::blackout(&focused.app_name)
+    } else if web::private_browser_window(focused) {
+        copy::PRIVATE_WINDOW.to_string()
+    } else {
         return None;
-    }
+    };
     let named = tasks.iter().any(|t| {
         t.app_hint
             .as_deref()
@@ -6754,12 +6773,12 @@ fn blackout_focus(windows: &[WindowInfo], tasks: &[TaskSpec], cfg: &PilotConfig)
             .and_then(|app| front_window(windows, &app))
             .is_some_and(|w| w.on_screen && blackout.allows(&w.bundle_id))
     });
-    (!named).then(|| copy::blackout(&focused.app_name))
+    (!named).then_some(refusal)
 }
 
 /// Where the task loop starts: the window of an app the request names, else the focused
 /// window, else the first one on screen. Never an app on the blackout list, and never another
-/// window when a blackout app has focus and no app is named ([`blackout_focus`]).
+/// window when an off-limits window has focus and no app is named ([`blackout_focus`]).
 fn start_window(
     windows: &[WindowInfo],
     tasks: &[TaskSpec],
@@ -7644,6 +7663,7 @@ mod tests {
                 goal: format!("Choose a color in {name}"),
                 question: question.into(),
                 win: window(name, id, false),
+                asked_at: 0,
                 until: Instant::now() + DRIVE_ASK_TTL,
             };
             let notice = GroupNotice {

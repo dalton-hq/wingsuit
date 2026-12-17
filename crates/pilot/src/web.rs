@@ -681,6 +681,17 @@ impl Opener for MacOpener {
 
 /// Browser privacy indicators are separate title components. Don't treat
 /// articles discussing private browsing as a browser mode.
+/// A browser window in private mode, by its title. Its pages are never read,
+/// captured or acted on.
+pub(crate) fn private_browser_window(win: &WindowInfo) -> bool {
+    Browser::from_bundle_id(&win.bundle_id).is_some()
+        && (private_window(&win.title)
+            || matches!(
+                win.title.trim().to_ascii_lowercase().as_str(),
+                "private browsing" | "private window" | "incognito" | "inprivate"
+            ))
+}
+
 pub(crate) fn private_window(title: &str) -> bool {
     let title = title.trim().to_ascii_lowercase();
     [" — ", " - ", " – "].iter().any(|separator| {

@@ -1,11 +1,9 @@
-//! One-turn clarifications in the visible Ask field. A named file open
-//! stays local. A planner goal must bind one window before any observation.
+//! The visible Ask field: a one-turn folder question for a named file, and
+//! the agent goal for words the phrase rules could not account for.
 use super::*;
 
 const WHICH_FOLDER: &str =
     "Which folder is the file in? Reply with its name directly under Home, such as Work.";
-const WHICH_APP: &str = "Which app should I use? Reply with the exact name of an open app.";
-const RESTATE: &str = "I need one visible window. Please repeat the task with the app's name.";
 const REPLY_TTL: Duration = Duration::from_secs(30);
 
 /// Only a question already displayed *before* submission may get this reply.
@@ -24,17 +22,12 @@ struct Question {
 }
 
 enum Context {
-    /// A goal that asked which app to use.
-    Goal {
-        goal: String,
-    },
     Open(files::PendingOpen),
 }
 
 impl Context {
     fn contains(&self, secret: &str) -> bool {
         match self {
-            Self::Goal { goal } => goal.contains(secret),
             Self::Open(file) => file.contains(secret),
         }
     }
@@ -43,6 +36,15 @@ impl Context {
 pub(super) struct Submission {
     generation: u64,
     reply: Option<Question>,
+    /// When the words were sent ([`wingsuit_proto::clock::now_ns`]).
+    t_ns: u64,
+}
+
+impl Submission {
+    /// Whether the words were sent after `t_ns`.
+    pub(super) fn after(&self, t_ns: u64) -> bool {
+        self.t_ns > t_ns
+    }
 }
 
 impl Questions {
@@ -72,6 +74,7 @@ impl Controller {
         Some(Submission {
             generation: state.generation,
             reply,
+            t_ns,
         })
     }
 
@@ -155,37 +158,7 @@ pub(super) fn eligible(win: &WindowInfo, cfg: &PilotConfig) -> bool {
         && !win.bundle_id.is_empty()
         && !win.app_name.trim().is_empty()
         && !crate::sources::confidential(&win.title)
-        && !(web::Browser::from_bundle_id(&win.bundle_id).is_some()
-            && (web::private_window(&win.title)
-                || matches!(
-                    win.title.trim().to_ascii_lowercase().as_str(),
-                    "private browsing" | "private window" | "incognito" | "inprivate"
-                )))
-}
-
-enum Target<'a> {
-    Window(&'a WindowInfo),
-    Unspecified,
-    Unavailable,
-}
-
-fn exact_app<'a>(
-    name: &str,
-    windows: &'a [WindowInfo],
-    cfg: &PilotConfig,
-) -> Option<&'a WindowInfo> {
-    let mut named = windows
-        .iter()
-        .filter(|w| w.app_name.eq_ignore_ascii_case(name));
-    let first = named.next()?;
-    if named.any(|w| w.bundle_id != first.bundle_id) {
-        return None;
-    }
-    let mut visible = windows
-        .iter()
-        .filter(|w| w.on_screen && w.app_name.eq_ignore_ascii_case(name));
-    let win = visible.next()?;
-    (visible.next().is_none() && eligible(win, cfg)).then_some(win)
+        && !web::private_browser_window(win)
 }
 
 fn current(word: &str) -> bool {
@@ -195,62 +168,30 @@ fn current(word: &str) -> bool {
     )
 }
 
-fn app_prefix(tail: &[&str], app: &str) -> bool {
-    let name = words(app);
-    !name.is_empty()
-        && (tail.first().is_some_and(|w| step::mentions_app(app, w))
-            || tail.starts_with(&name.split_whitespace().collect::<Vec<_>>()))
-}
-
-/// An application name is sufficient only for one window. An instruction
-/// about the current selection needs a focused window. Never fall through
-/// to the first window behind a missing app, modal or private window.
-fn target<'a>(text: &str, windows: &'a [WindowInfo], cfg: &PilotConfig) -> Target<'a> {
+/// Whether short words name no place: no open app, no "in …" and no current
+/// selection. Only such words can be a reply to the loop's question rather
+/// than a new request for somewhere else.
+fn unplaced(text: &str, windows: &[WindowInfo]) -> bool {
     let request = crate::spans::command_shape(text);
-    let mut named = windows.iter().filter(|w| {
+    let named = windows.iter().any(|w| {
         !w.app_name.is_empty()
             && step::app_named_in(std::slice::from_ref(&w.app_name), &request).is_some()
     });
-    let first = named.next();
-    if let Some(first) = first
-        && named.any(|w| w.app_name != first.app_name)
-    {
-        return Target::Unavailable;
-    }
-    let clean = words(&request);
-    let tokens: Vec<_> = clean.split_whitespace().collect();
-    for (i, word) in tokens.iter().enumerate() {
-        let tail = &tokens[i + 1..];
-        let tail = tail.strip_prefix(&["the"]).unwrap_or(tail);
-        // "In App A and App B" does not repeat the preposition. A second
-        // plausible place can veto the choice, never select one by itself.
-        if matches!(*word, "and" | "or")
-            && let Some(first) = first
-            && windows
-                .iter()
-                .any(|w| w.bundle_id != first.bundle_id && app_prefix(tail, &w.app_name))
-        {
-            return Target::Unavailable;
-        }
-        if matches!(*word, "in" | "into" | "on" | "from" | "inside" | "within")
-            && !tail.first().is_some_and(|s| current(s))
-            && !first.is_some_and(|w| app_prefix(tail, &w.app_name))
-        {
-            return Target::Unavailable;
-        }
-    }
-    if let Some(first) = first {
-        return exact_app(&first.app_name, windows, cfg)
-            .map_or(Target::Unavailable, Target::Window);
-    }
-    if !tokens.iter().any(|s| current(s)) {
-        return Target::Unspecified;
-    }
-    let mut focused = windows.iter().filter(|w| w.on_screen && w.focused);
-    match focused.next() {
-        Some(win) if focused.next().is_none() && eligible(win, cfg) => Target::Window(win),
-        _ => Target::Unavailable,
-    }
+    !named
+        && !words(&request)
+            .split_whitespace()
+            .any(|w| current(w) || matches!(w, "in" | "into" | "on" | "from" | "inside" | "within"))
+}
+
+/// Whether the words name an open app on the blackout list, even bare
+/// ("1Password"). Such words never go to the loop as an answer.
+fn names_blackout(text: &str, windows: &[WindowInfo], cfg: &PilotConfig) -> bool {
+    let said = format!(" {} ", words(text));
+    let blackout = cfg.blackout_list();
+    windows.iter().any(|w| {
+        let app = words(&w.app_name);
+        !blackout.allows(&w.bundle_id) && !app.is_empty() && said.contains(&format!(" {app} "))
+    })
 }
 
 impl Turn {
@@ -264,22 +205,14 @@ impl Turn {
         let Ok(windows) = list_windows(&self.shared, self.cancel()).await else {
             return false;
         };
-        matches!(target(&self.text, &windows, &self.cfg), Target::Unspecified)
+        unplaced(&self.text, &windows)
+            && !names_blackout(&self.text, &windows, &self.cfg)
             && windows.iter().any(|w| {
                 w.win == old.win
                     && w.bundle_id == old.bundle_id
                     && w.title == old.title
                     && eligible(w, &self.cfg)
             })
-    }
-
-    fn remember_question(&self, goal: &str, prompt: &str) {
-        self.remember(
-            prompt,
-            Context::Goal {
-                goal: goal.to_owned(),
-            },
-        );
     }
 
     fn remember(&self, prompt: &str, context: Context) {
@@ -412,59 +345,28 @@ impl Turn {
         true
     }
 
-    pub(super) async fn panel_goal(&self, windows: &[WindowInfo], spans: &[Span]) {
-        let mut goal = self.text.clone();
-        let mut place = target(&self.text, windows, &self.cfg);
-        if let Some(Context::Goal { goal: prior }) = self.reply(spans)
-            && windows
-                .iter()
-                .any(|w| w.app_name.eq_ignore_ascii_case(self.text.trim()))
-        {
-            goal = prior.clone();
-            place = exact_app(self.text.trim(), windows, &self.cfg)
-                .map_or(Target::Unavailable, Target::Window);
-        }
-        // Naming no app means the window in front, like a person at the desk
-        // would read it. Never the window behind a private or blacked-out one.
-        let mut blocked = None;
-        if matches!(place, Target::Unspecified) {
-            let mut focused = windows.iter().filter(|w| w.on_screen && w.focused);
-            place = match (focused.next(), focused.next()) {
-                (Some(win), None) if eligible(win, &self.cfg) => Target::Window(win),
-                (Some(win), None) if !self.cfg.blackout_list().allows(&win.bundle_id) => {
-                    blocked = Some(copy::blackout(&win.app_name));
-                    Target::Unavailable
-                }
-                _ => Target::Unspecified,
-            };
-        }
-        let out = match place {
-            _ if blocked.is_some() => self.drive_blocked(blocked.unwrap_or_default()),
-            Target::Window(win) if self.ctx.llm.is_some() => {
-                self.drive_goal(goal, Some(win.clone())).await
-            }
-            Target::Window(_) => self.drive_blocked(copy::DRIVE_NO_MODEL.into()),
-            Target::Unspecified | Target::Unavailable => {
-                let ask = matches!(place, Target::Unspecified);
-                let prompt = if ask { WHICH_APP } else { RESTATE };
-                self.ui.send(CoreMsg::Bar(bar_waiting(self.name(), prompt)));
-                if ask {
-                    self.remember_question(&self.text, prompt);
-                }
-                let out = StepOutcome::Question(prompt.into());
-                self.shared.push_outcome(None, &self.text, &out);
-                out
-            }
+    /// Words the phrase rules could not account for: the whole request goes
+    /// to the planning loop. It starts in the window the request names, else
+    /// the one in front, and opens whatever else the goal needs. Only privacy
+    /// stops it here: a focused blackout app, private window or macOS prompt
+    /// when the request names no other app.
+    pub(super) async fn agent_goal(&self, windows: &[WindowInfo]) {
+        let mut spec = TaskSpec {
+            text: self.text.clone(),
+            dictation: None,
+            app_hint: None,
+            secret: plan::Secret::None,
+        };
+        spec.app_hint = meant_app(windows, &spec);
+        let tasks = std::slice::from_ref(&spec);
+        let out = if let Some(text) = blackout_focus(windows, tasks, &self.cfg) {
+            self.drive_blocked(text)
+        } else if self.ctx.llm.is_none() {
+            self.drive_blocked(copy::DRIVE_NO_MODEL.into())
+        } else {
+            let start = start_window(windows, tasks, &self.cfg);
+            self.drive_goal(self.text.clone(), start).await
         };
         self.finish(Some(&out));
-        // A model can finish asking after the panel has closed. Its
-        // answer is not resumable and must not leave a stale reply prompt.
-        if let StepOutcome::Question(prompt) = &out
-            && let Some(submission) = &self.panel_task
-            && submission.generation != lock(&self.shared.panel_questions).generation
-        {
-            self.shared
-                .clear_panel_question(bar_waiting(self.name(), prompt), &self.cfg);
-        }
     }
 }

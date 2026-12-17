@@ -32,15 +32,6 @@ impl Files for OneOff {
 
 const OPEN: &str = "Open deck.pdf in Preview";
 
-/// A stale reply is a new request of its own: the planner may see the word,
-/// never the old file question it no longer answers.
-fn stale_question_reached_a_model(model: &FakeLlm) -> bool {
-    model
-        .requests()
-        .iter()
-        .any(|(_, request)| format!("{:?}", request.messages).contains("deck.pdf"))
-}
-
 fn setup() -> (P, Arc<FakeOpener>, Arc<FakeLlm>) {
     let opener = Arc::new(FakeOpener::default());
     let model = Arc::new(FakeLlm::new(vec![]));
@@ -52,6 +43,17 @@ fn setup() -> (P, Arc<FakeOpener>, Arc<FakeLlm>) {
         None,
     );
     (p, opener, model)
+}
+
+/// A retired file question leaves nothing behind. A late "Work" opens no
+/// file. If it reaches the agent as words of its own, it carries nothing of
+/// the earlier request.
+fn retired(opener: &FakeOpener, model: &FakeLlm) -> bool {
+    opener.files().is_empty()
+        && model
+            .requests()
+            .iter()
+            .all(|(_, req)| !format!("{:?}", req.messages).contains("deck"))
 }
 
 async fn ask(p: &P, request: &str) {
@@ -155,10 +157,7 @@ async fn dismissal_stop_session_and_later_requests_retire_file_questions() {
         )
         .await;
         idle(&p).await;
-        assert!(
-            opener.files().is_empty() && !stale_question_reached_a_model(&model),
-            "{change}"
-        );
+        assert!(retired(&opener, &model), "{change}");
         assert!(typed(&p.fake).is_empty(), "{change}");
     }
 }
@@ -199,10 +198,7 @@ async fn legacy_cli_background_and_follow_ups_do_not_arm_panel_replies() {
         }
         idle(&p).await;
         ask(&p, "Work").await;
-        assert!(
-            opener.files().is_empty() && !stale_question_reached_a_model(&model),
-            "{source}"
-        );
+        assert!(retired(&opener, &model), "{source}");
     }
 }
 
@@ -213,5 +209,5 @@ async fn an_explicit_command_replaces_the_file_question() {
     ask(&p, "click reply").await;
     assert_eq!(clicks(&p.fake), ["m:2"]);
     ask(&p, "Work").await;
-    assert!(opener.files().is_empty() && !stale_question_reached_a_model(&model));
+    assert!(retired(&opener, &model));
 }

@@ -40,16 +40,22 @@ correctly without human intervention.**
 ### Routing: rules accelerate, the agent decides
 
 - **R1.** Words the phrase rules cannot fully account for (`spans::segment_request` reports them
-  unresolved) go whole to the full planning loop when typed (Ask panel) or sent by another agent
-  (MCP `do_task`). Speech keeps its dictation reading *(call: spoken text that is not a command is
-  still dictation into the focused field; that is a voice feature, not a misunderstanding)*.
+  unresolved) go whole to the full planning loop when typed in the Ask panel. Speech keeps its
+  dictation reading, and so does MCP `do` text, whose contract is "what the user would have said"
+  *(call: spoken text that is not a command is still dictation into the focused field; that is a
+  voice feature, not a misunderstanding)*.
 - **R2.** The restricted fallback is deleted: `drive/scoped.rs`, `DriveHost::scoped_task`, the
   panel's control-label replies. An unfamiliar task gets the same loop, tools and safety floor as
   any other goal.
 - **R3.** The loop starts where `start_window` says (the named app's window, a titled document,
   the focused window, the frontmost usable one). No "Which app should I use?" question: the loop
   sees the other windows and opens what the goal needs. A focused blackout app or private browser
-  window with no app named still blocks, so "this" never silently means another window.
+  window with no app named still blocks, so "this" never silently means another window. A macOS
+  prompt in front does not block: the loop starts in the frontmost window it may use and never
+  reads the prompt (the existing teammate-suite behaviour).
+- **R5.** The agent's own question replaces the router's. A panel reply continues the goal only
+  when it was sent after the question went up, names no other place and no blackout app, and the
+  asking window still shows the same document.
 - **R4.** Rules keep the requests they fully understand (a bare launch, a calculation, a URL, a
   named file, undo, scroll). They are accelerators, not interpreters. *(call: the rule chain
   itself stays; rewriting every detector is out of scope for this pass.)*

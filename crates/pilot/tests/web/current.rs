@@ -395,10 +395,21 @@ async fn a_private_hidden_or_prompting_page_is_never_read_or_clicked() {
             }
             _ => unreachable!(),
         }
+        let page_win = page.info.win;
         p.fake.add_window(page);
         panel(&p, OPEN).await;
         assert!(opener.opened().is_empty(), "{case}");
-        assert!(clicks(&p.fake).is_empty(), "{case}");
+        if case != "permission" {
+            // A permission prompt is found by reading the page; the other two never are.
+            assert_eq!(snapshots_of(&p.fake, page_win), 0, "{case}");
+        }
+        assert!(
+            !p.fake
+                .calls()
+                .iter()
+                .any(|c| matches!(c, DriverCall::Click { target, .. } if target.win == page_win)),
+            "{case}"
+        );
         for (_, req) in llm.requests() {
             let input = format!("{:?}", req.messages);
             assert!(
@@ -406,6 +417,12 @@ async fn a_private_hidden_or_prompting_page_is_never_read_or_clicked() {
                 "{case}: {input}"
             );
         }
+        // A page nobody can see is not where the agent starts: it works from a window on
+        // screen and finds the one the request means (the agent-default design, R3).
+        if case == "hidden" {
+            continue;
+        }
+        assert!(clicks(&p.fake).is_empty(), "{case}");
         assert!(
             matches!(
                 outcomes(&p).as_slice(),

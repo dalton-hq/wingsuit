@@ -9,7 +9,7 @@ use wingsuit_llm::{Part, fake::FakeLlm};
 use wingsuit_pilot::{config::PilotConfig, events::PilotEvent, step::StepOutcome};
 use wingsuit_proto::{
     clock::now_ns,
-    messages::{AgentState, BarFeedback, BarKind},
+    messages::{AgentState, BarFeedback},
     screen::{WindowRef, WindowSnapshot},
 };
 
@@ -73,22 +73,6 @@ async fn dismiss_clears_an_idle_file_question_without_answering_it() {
     no_effect(&p);
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_declarative_clarification_without_an_agent_card_can_be_dismissed() {
-    let (p, brain) = harness(studio(), &[]);
-    panel(&p, "Illuminate this chart in MissingApp").await;
-    let bars = p.ui.rec.bars();
-    let prompt = bars.last().unwrap();
-    assert_eq!(prompt.feedback, Some(BarFeedback::Question));
-    assert!(!prompt.text.contains('?'));
-    assert!(status(&p).progress_panel().agents.is_empty());
-    send(&p, PilotEvent::UserDismiss).await;
-    until(|| p.ui.rec.bars().len() > bars.len()).await;
-    assert_ne!(p.ui.rec.bars().last().unwrap().kind, BarKind::Waiting);
-    assert!(brain.requests().is_empty());
-    no_effect(&p);
-}
-
 fn input(brain: &FakeLlm, i: usize) -> String {
     let calls = brain.requests();
     let Part::Text(text) = &calls[i].1.messages[0].parts[0] else {
@@ -134,6 +118,8 @@ async fn unknown_clauses_stay_together_even_when_a_neighbor_is_a_command() {
     }
 }
 
+/// The agent works in the app the request names. It sees the other open apps by
+/// name, never their contents, and never an app on the blackout list.
 #[tokio::test(start_paused = true)]
 async fn panel_clicks_a_named_control_in_only_the_named_app_and_checks_the_result() {
     let (p, brain) = harness(studio(), &[GLOW, DONE]);
@@ -151,19 +137,84 @@ async fn panel_clicks_a_named_control_in_only_the_named_app_and_checks_the_resul
         "{:?}",
         status(&p)
     );
-    // The other open windows are the loop's workspace, so their names may
-    // appear. Their contents and any blacked-out app never do.
     for i in 0..brain.requests().len() {
         let text = input(&brain, i);
-        for unrelated in ["1Password", "Vault", "Dana", "Lunch"] {
+        for unrelated in ["Thursday", "1Password", "Dana", "Lunch"] {
             assert!(!text.contains(unrelated), "{text}");
         }
     }
 }
 
+/// Two windows with `change` applied, for the target tests.
+fn target_driver(change: &str) -> Arc<FakeDriver> {
+    let driver = mail_driver();
+    let mut front = mail();
+    match change {
+        "no focus" => front.info.focused = false,
+        "private" => front.info.bundle_id = vault().info.bundle_id,
+        "prompt" => front.info.bundle_id = "com.apple.SecurityAgent".into(),
+        "private browser" => {
+            front.info.bundle_id = "com.apple.Safari".into();
+            front.info.app_name = "Safari".into();
+            front.info.title = "Private Browsing".into();
+        }
+        "duplicate" => {
+            let mut second = board();
+            second.info.win.window_id += 1;
+            driver.add_window(second);
+        }
+        _ => (),
+    }
+    driver.add_window(front);
+    driver.add_window(board());
+    if change == "hidden" {
+        driver.set_on_screen("Fresco", false);
+    }
+    driver
+}
+
+/// The only places the agent never starts: a private app or browsing window in
+/// front, and words that carry a secret. Nothing is read, and no model hears
+/// the request.
 #[tokio::test(start_paused = true)]
-async fn an_unclear_ambiguous_or_private_target_never_falls_back_to_a_field() {
+async fn a_private_window_prompt_or_secret_never_reaches_the_agent() {
     for (request, change) in [
+        ("Illuminate this chart", "private"),
+        ("Illuminate this chart", "private browser"),
+        ("Illuminate this chart with my API key SAMPLE", "none"),
+    ] {
+        let (p, brain) = harness(target_driver(change), &[ASK]);
+        panel(&p, request).await;
+        assert!(brain.requests().is_empty(), "{request} {change}");
+        assert_eq!(picks(&p.decider), 0);
+        assert!(
+            !p.fake
+                .calls()
+                .iter()
+                .any(|c| matches!(c, DriverCall::Snapshot { .. })),
+            "{change}"
+        );
+        assert!(
+            matches!(
+                status(&p).outcomes.as_slice(),
+                [(_, StepOutcome::Blocked(_))]
+            ),
+            "{change}: {:?}",
+            status(&p)
+        );
+        no_effect(&p);
+    }
+}
+
+/// Words no rule accounts for, an app that is not open, two apps, a hidden or
+/// duplicated window, a macOS prompt in front, or no focus at all: the agent
+/// gets the goal and works it out. Wingsuit never asks which app first, never
+/// reads the prompt, and never falls back to typing the words into the front
+/// field.
+#[tokio::test(start_paused = true)]
+async fn an_unclear_or_ambiguous_target_goes_to_the_agent_not_into_a_field() {
+    for (request, change) in [
+        ("Hello everyone", "none"),
         ("Illuminate this chart in MissingApp", "none"),
         ("Illuminate this chart inside MissingApp", "none"),
         ("Illuminate this chart in MissingApp from Fresco", "none"),
@@ -173,56 +224,36 @@ async fn an_unclear_ambiguous_or_private_target_never_falls_back_to_a_field() {
         ("Illuminate this chart in Fresco and in Mail", "none"),
         ("Illuminate this chart in Fresco or Mail", "none"),
         ("Illuminate this chart", "no focus"),
-        ("Illuminate this chart", "private"),
         ("Illuminate this chart", "prompt"),
-        ("Illuminate this chart", "private browser"),
-        ("Illuminate this chart with my API key SAMPLE", "none"),
     ] {
-        let driver = mail_driver();
-        let mut front = mail();
-        match change {
-            "no focus" => front.info.focused = false,
-            "private" => front.info.bundle_id = vault().info.bundle_id,
-            "prompt" => front.info.bundle_id = "com.apple.SecurityAgent".into(),
-            "private browser" => {
-                front.info.bundle_id = "com.apple.Safari".into();
-                front.info.app_name = "Safari".into();
-                front.info.title = "Private Browsing".into();
-            }
-            "duplicate" => {
-                let mut second = board();
-                second.info.win.window_id += 1;
-                driver.add_window(second);
-            }
-            _ => (),
-        }
-        driver.add_window(front);
-        driver.add_window(board());
-        if change == "hidden" {
-            driver.set_on_screen("Fresco", false);
-        }
-        let (p, brain) = harness(driver, &[ASK]);
+        let (p, brain) = harness(target_driver(change), &[ASK]);
         panel(&p, request).await;
-        assert!(brain.requests().is_empty(), "{request} {change}");
-        assert_eq!(picks(&p.decider), 0);
-        assert!(
-            !p.fake
-                .calls()
-                .iter()
-                .any(|c| matches!(c, DriverCall::Snapshot { .. }))
+        assert_eq!(
+            models_of(&brain),
+            ASKED,
+            "{request} {change}: {:?}",
+            status(&p)
         );
+        assert!(input(&brain, 0).contains(request), "{request} {change}");
+        assert_eq!(picks(&p.decider), 0);
+        assert_eq!(snapshots_of(&p.fake, VAULT), 0, "{request} {change}");
+        if change == "prompt" {
+            assert_eq!(snapshots_of(&p.fake, MAIL), 0, "the prompt is never read");
+        }
         assert!(
             matches!(
                 status(&p).outcomes.as_slice(),
-                [(_, StepOutcome::Question(_) | StepOutcome::Blocked(_))]
+                [(_, StepOutcome::Question(_))]
             ),
-            "{:?}",
+            "{request} {change}: {:?}",
             status(&p)
         );
         no_effect(&p);
     }
 }
 
+/// Words that are not an instruction still go to the planner, which may ask; they are never
+/// typed into the field in front.
 #[tokio::test(start_paused = true)]
 async fn words_that_are_not_an_instruction_go_to_the_planner_and_are_never_typed() {
     let (p, brain) = harness(mail_driver(), &[ASK]);
@@ -290,6 +321,89 @@ async fn an_unavailable_planner_never_falls_back_to_the_picker() {
 
 const GLOW: &str = r#"{"note":"Applying Glow","actions":[{"do":"click","n":1}],"done":false}"#;
 const DONE: &str = r#"{"note":"Checked","actions":[],"done":true}"#;
+const MENU_GLOW: &str =
+    r#"{"note":"Adding glow","actions":[{"do":"menu","path":["Effects","Glow"]}],"done":false}"#;
+
+fn menu_presses(d: &FakeDriver) -> Vec<Vec<String>> {
+    d.calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::PressMenu { path, .. } => Some(path),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Fresco with an Effects menu whose Glow item shows a confirmation in the board.
+fn studio_with_menus() -> Arc<FakeDriver> {
+    let driver = studio();
+    driver.set_menus(
+        BOARD.pid,
+        vec![wingsuit_proto::screen::MenuCommand {
+            path: vec!["Effects".into(), "Glow".into()],
+            enabled: true,
+            shortcut: None,
+        }],
+    );
+    driver.on_menu_press(&["Effects", "Glow"], |_, win| {
+        if let Some(s) = win {
+            s.elements
+                .push(el(1, "AXStaticText", "Glow enabled", r(20., 60.)));
+        }
+    });
+    driver
+}
+
+/// An instruction no phrase rule was written for gets the whole loop: the
+/// app's menus, its text and every kind of action, not a list of the
+/// controls whose labels the user happened to say.
+#[tokio::test(start_paused = true)]
+async fn an_unfamiliar_task_gets_the_whole_loop_with_menus_and_window_text() {
+    let (p, brain) = harness(studio_with_menus(), &[MENU_GLOW, DONE]);
+    panel(&p, "Illuminate this chart in Fresco").await;
+    assert_eq!(
+        menu_presses(&p.fake),
+        [vec!["Effects".to_string(), "Glow".to_string()]],
+        "{:?}",
+        status(&p)
+    );
+    assert!(
+        matches!(
+            status(&p).outcomes.as_slice(),
+            [(_, StepOutcome::Done { .. })]
+        ),
+        "{:?}",
+        status(&p)
+    );
+    assert!(input(&brain, 0).contains("Effects > Glow"));
+    assert_eq!(snapshots_of(&p.fake, VAULT), 0);
+}
+
+/// "Which app should I use?" is a question Wingsuit can answer itself: the
+/// task starts in the window in front, and the loop sees the others.
+#[tokio::test(start_paused = true)]
+async fn a_task_that_names_no_app_starts_in_the_window_in_front_without_asking() {
+    let driver = studio();
+    let mut front = board();
+    front.info.focused = true;
+    driver.add_window(front);
+    let mut behind = mail();
+    behind.info.focused = false;
+    driver.add_window(behind);
+    let (p, brain) = harness(driver, &[GLOW, DONE]);
+    panel(&p, "Illuminate the illustration").await;
+    assert_eq!(clicks(&p.fake), ["m:0"], "{:?}", status(&p));
+    assert!(
+        matches!(
+            status(&p).outcomes.as_slice(),
+            [(_, StepOutcome::Done { .. })]
+        ),
+        "{:?}",
+        status(&p)
+    );
+    assert!(input(&brain, 0).contains("Illuminate the illustration"));
+    assert_eq!(snapshots_of(&p.fake, VAULT), 0);
+}
 
 fn studio() -> Arc<FakeDriver> {
     let driver = mail_driver();
@@ -301,6 +415,44 @@ fn studio() -> Arc<FakeDriver> {
     driver
 }
 
+/// Every model input after the turns that drafted and confirmed the first question, as text.
+fn later_inputs(brain: &FakeLlm) -> Vec<String> {
+    (ASKED.len()..brain.requests().len())
+        .map(|i| input(brain, i))
+        .collect()
+}
+
+/// The agent's own question waits for one reply in the panel. The reply goes
+/// on with the same goal, in the window that asked.
+#[tokio::test(start_paused = true)]
+async fn a_reply_to_the_agents_question_continues_the_same_goal() {
+    let (p, brain) = harness(studio(), &[ASK, ASK, GLOW, DONE]);
+    let goal = "Illuminate the illustration in Fresco";
+    panel(&p, goal).await;
+    assert_eq!(models_of(&brain), ASKED);
+    assert!(
+        matches!(
+            status(&p).outcomes.as_slice(),
+            [(_, StepOutcome::Question(_))]
+        ),
+        "{:?}",
+        status(&p)
+    );
+    no_effect(&p);
+    panel(&p, "the sales chart").await;
+    assert_eq!(clicks(&p.fake), ["m:0"], "{:?}", status(&p));
+    let seen = input(&brain, ASKED.len());
+    for part in [goal, "Which chart?", "the sales chart"] {
+        assert!(seen.contains(part), "{part}: {seen}");
+    }
+    assert_eq!(snapshots_of(&p.fake, MAIL), 0);
+    assert_eq!(snapshots_of(&p.fake, VAULT), 0);
+    assert!(typed(&p.fake).is_empty());
+}
+
+/// A question the user closed, stopped, outlived or moved past is over. Words
+/// sent after it, or typed before it appeared, are a request of their own and
+/// never continue the old goal.
 #[tokio::test(start_paused = true)]
 async fn the_panel_forgets_old_questions_and_question_replies_cannot_be_commands() {
     for change in [
@@ -310,22 +462,15 @@ async fn the_panel_forgets_old_questions_and_question_replies_cannot_be_commands
         "expiry",
         "before ask",
         "new request",
-        "app missing",
-        "duplicate",
         "blocked",
         "command",
     ] {
-        // Nothing has focus, so a request that names no app has no window
-        // to start in and asks which app to use.
         let driver = studio();
-        let mut unfocused = mail();
-        unfocused.info.focused = false;
-        driver.add_window(unfocused);
-        let (p, brain) = harness(driver.clone(), &[GLOW, DONE]);
+        let (p, brain) = harness(driver.clone(), &[ASK]);
         let before = now_ns();
-        panel(&p, "Illuminate the illustration using Glow").await;
-        assert!(brain.requests().is_empty(), "{change} {:?}", status(&p));
-        let mut answer = "Fresco";
+        panel(&p, "Illuminate the illustration using Glow in Fresco").await;
+        assert_eq!(models_of(&brain), ASKED, "{change}");
+        let mut answer = "the sales chart";
         match change {
             "dismiss" => send(&p, PilotEvent::UserDismiss).await,
             "stop" => {
@@ -338,18 +483,12 @@ async fn the_panel_forgets_old_questions_and_question_replies_cannot_be_commands
                 )
                 .await
             }
-            "expiry" => tokio::time::advance(std::time::Duration::from_secs(31)).await,
+            "expiry" => tokio::time::advance(std::time::Duration::from_secs(46)).await,
             "lost shell" => {
                 send(&p, PilotEvent::Shell { attached: false }).await;
                 send(&p, PilotEvent::Shell { attached: true }).await;
             }
-            "new request" => panel(&p, "2+3").await,
-            "app missing" => driver.set_on_screen("Fresco", false),
-            "duplicate" => {
-                let mut other = board();
-                other.info.win.window_id += 1;
-                driver.add_window(other);
-            }
+            "new request" => panel(&p, "Summarize this email in Mail").await,
             "blocked" => answer = "1Password",
             "command" => answer = "type welcome",
             "before ask" => (),
@@ -369,9 +508,11 @@ async fn the_panel_forgets_old_questions_and_question_replies_cannot_be_commands
         )
         .await;
         idle(&p).await;
-        assert!(brain.requests().is_empty(), "{change} {:?}", status(&p));
-        assert_eq!(snapshots_of(&p.fake, BOARD), 0);
-        assert_eq!(snapshots_of(&p.fake, VAULT), 0);
+        for seen in later_inputs(&brain) {
+            assert!(!seen.contains("You asked"), "{change}: {seen}");
+        }
+        assert!(clicks(&p.fake).is_empty(), "{change}");
+        assert_eq!(snapshots_of(&p.fake, VAULT), 0, "{change}");
         if change == "command" {
             assert_eq!(typed(&p.fake), [(token_of("Body"), "welcome".into())]);
         } else {
@@ -380,8 +521,11 @@ async fn the_panel_forgets_old_questions_and_question_replies_cannot_be_commands
     }
 }
 
+/// A reply belongs to the exact window that asked. When that window now shows
+/// another document, belongs to another app or is gone, the old goal does not
+/// go on there.
 #[tokio::test(start_paused = true)]
-async fn a_native_control_reply_does_not_follow_a_recycled_window_or_another_task() {
+async fn a_reply_does_not_follow_a_recycled_window_or_another_task() {
     for change in [
         "different document",
         "different app",
@@ -391,12 +535,10 @@ async fn a_native_control_reply_does_not_follow_a_recycled_window_or_another_tas
         "new task",
     ] {
         let driver = studio();
-        let (p, brain) = harness(driver.clone(), &[ASK, ASK]);
+        let (p, brain) = harness(driver.clone(), &[ASK, ASK, ASK]);
         let original = "Illuminate the illustration in Fresco";
         panel(&p, original).await;
         assert_eq!(models_of(&brain), ASKED);
-        // The requests the later words make start here.
-        let later = brain.requests().len();
         let before = snapshots_of(&driver, BOARD);
         let mut other = board();
         match change {
@@ -414,29 +556,36 @@ async fn a_native_control_reply_does_not_follow_a_recycled_window_or_another_tas
         driver.add_window(other);
         if change == "new task" {
             panel(&p, "Soften this chart in Mail").await;
-            assert_eq!(brain.requests().len(), later + 1);
-            assert!(!input(&brain, later).contains(original));
         } else {
-            // Not a reply any more: the words are a request of their own,
-            // read in the window in front, never the old goal or window.
             panel(&p, "Glow").await;
-            for i in later..brain.requests().len() {
-                let seen = input(&brain, i);
-                assert!(!seen.contains(original), "{change}: {seen}");
-                assert!(!seen.contains("Which chart?"), "{change}: {seen}");
-            }
+        }
+        for seen in later_inputs(&brain) {
+            assert!(
+                !seen.contains("You asked") && !seen.contains(original),
+                "{change}: {seen}"
+            );
         }
         assert_eq!(snapshots_of(&driver, BOARD), before, "{change}");
         no_effect(&p);
     }
 }
 
+/// Closing the Ask panel while the agent works neither cancels the work nor
+/// hides the question it then asks: background work goes on.
 #[tokio::test(start_paused = true)]
-async fn a_late_answer_cannot_rearm_a_dismissed_question_or_cancel_valid_work() {
+async fn closing_the_panel_while_the_agent_works_keeps_its_work_and_its_question() {
     for (response, should_act) in [(ASK, false), (GLOW, true)] {
         let mut first = script(&[response]);
         first.gap = std::time::Duration::from_secs(1);
-        let brain = Arc::new(DeltaLlm::new(vec![first, script(&[DONE])]));
+        // A drafted question is confirmed by a reasoning turn before it goes up.
+        let rest: &[&str] = if should_act {
+            &[DONE, DONE]
+        } else {
+            &[ASK, GLOW, DONE]
+        };
+        let mut scripts = vec![first];
+        scripts.extend(rest.iter().map(|r| script(&[r])));
+        let brain = Arc::new(DeltaLlm::new(scripts));
         let router = llm_router(brain.clone(), brain.clone(), true);
         let p = llm_pilot_harness(
             studio(),
@@ -468,15 +617,21 @@ async fn a_late_answer_cannot_rearm_a_dismissed_question_or_cancel_valid_work() 
                 [(_, StepOutcome::Done { .. })]
             ));
         } else {
-            assert!(!p.ui.rec.bars().last().is_some_and(|b| b.text.contains('?')));
-            let later = brain.requests().len();
-            panel(&p, "Glow").await;
-            for (_, request) in brain.requests().iter().skip(later) {
-                let seen = format!("{:?}", request.messages);
-                assert!(!seen.contains("Illuminate this chart"), "{seen}");
-                assert!(!seen.contains("Which chart?"), "{seen}");
-            }
-            no_effect(&p);
+            assert!(
+                p.ui.rec.bars().last().is_some_and(|b| b.text.contains('?')),
+                "{:?}",
+                p.ui.rec.bars().last()
+            );
+            panel(&p, "the sales chart").await;
+            assert_eq!(clicks(&p.fake), ["m:0"], "{:?}", status(&p));
+            assert!(
+                matches!(
+                    status(&p).outcomes.as_slice(),
+                    [.., (_, StepOutcome::Done { .. })]
+                ),
+                "{:?}",
+                status(&p)
+            );
         }
     }
 }
