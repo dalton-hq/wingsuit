@@ -863,3 +863,24 @@ func settingsTests() {
         expect(names.contains("settings-models-consent"), "settings-models-consent: \(names)")
     }
 }
+
+/// Pasting a key into Settings: an accessory app gets ⌘V only through a main menu's Paste item.
+func editMenuTests() {
+    test("the app has an Edit menu, so ⌘V pastes, ⌘C copies, ⌘A selects all in every field") {
+        MainActor.assumeIsolated {
+            let menu = EditMenu.make()
+            let edit = menu.items.compactMap(\.submenu).first { $0.title == "Edit" }
+            guard let edit else { return expect(false, "an Edit menu: \(menu.items.map(\.title))") }
+            func item(_ action: String) -> NSMenuItem? { edit.items.first { $0.action == NSSelectorFromString(action) } }
+            expectEqual(item("paste:")?.keyEquivalent, "v")
+            expectEqual(item("copy:")?.keyEquivalent, "c")
+            expectEqual(item("cut:")?.keyEquivalent, "x")
+            expectEqual(item("selectAll:")?.keyEquivalent, "a")
+            expectEqual(item("undo:")?.keyEquivalent, "z")
+            expectEqual(item("redo:")?.keyEquivalent, "z")
+            expectEqual(item("redo:")?.keyEquivalentModifierMask, [.command, .shift])
+            // Sent to whatever field has the keyboard.
+            expect(edit.items.allSatisfy { $0.isSeparatorItem || $0.target == nil }, "first responder")
+        }
+    }
+}

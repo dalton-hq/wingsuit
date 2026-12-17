@@ -56,6 +56,7 @@ final class WingsuitApp: NSObject, NSApplicationDelegate {
         let delegate = WingsuitApp()
         app.delegate = delegate
         app.setActivationPolicy(.accessory)
+        app.mainMenu = EditMenu.make()  // ⌘V and the rest in Settings' fields
         app.run()
     }
 
