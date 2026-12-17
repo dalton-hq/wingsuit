@@ -1052,12 +1052,13 @@ async fn click_point_scale_is_per_window() {
         assert_eq!(click["capture_id"], "cap-7", "width {width}");
         assert_background_no_wait(&click, "click_point");
 
-        // A click's own capture is only for its id and scale: a small JPEG, which the driver
-        // takes far faster than a native-size PNG. The point is mapped through the capture's
-        // own scale, so it stays exact. The main display's scale is never asked.
+        // A click's own capture is only for its id and scale: a small PNG, which the driver
+        // takes far faster than a native-size one. (A JPEG capture comes back without a
+        // capture_id, read live 2026-12-18.) The point is mapped through the capture's own
+        // scale, so it stays exact. The main display's scale is never asked.
         let capture = fake.last_args("get_window_state");
         assert_eq!(capture["max_image_dimension"], 1000, "width {width}");
-        assert_eq!(capture["screenshot_format"], "jpeg", "width {width}");
+        assert_eq!(capture["screenshot_format"], "png", "width {width}");
         assert_eq!(capture["include_accessibility_tree"], false);
         assert_eq!(capture["include_screenshot"], true);
         assert_eq!(fake.count("get_screen_size"), 0);

@@ -690,7 +690,8 @@ struct Capture {
 enum Shot {
     /// The window's pixels, native size: what a model or the OCR reads.
     Pixels,
-    /// Only an id and a scale for one click: a small JPEG is many times faster to take.
+    /// Only an id and a scale for one click: a small PNG is many times faster to take. Not a
+    /// JPEG: the driver mints no capture_id for one (read live 2026-12-18).
     ForClick,
 }
 
@@ -1667,7 +1668,7 @@ impl CuaMcpDriver {
         }
         let (format, max) = match shot {
             Shot::Pixels => ("png", 0),
-            Shot::ForClick => ("jpeg", CLICK_CAPTURE_MAX),
+            Shot::ForClick => ("png", CLICK_CAPTURE_MAX),
         };
         let call = self.request(
             slot,
