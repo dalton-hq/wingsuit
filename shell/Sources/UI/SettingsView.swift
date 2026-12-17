@@ -12,7 +12,7 @@ import SwiftUI
 enum SettingsControl: String, CaseIterable {
     case listenMode, speakConfirms, trainingLog
     case stt, endOfTurn, pickerEndpoint, pickerModel, quickEndpoint, quickModel, decideTimeout, ollamaURL
-    case llmCompose, llmPlan, llmDeep, localCompose, localPlan, localDeep
+    case llmCompose, llmPlan, llmDeep, llmReason, localCompose, localPlan, localDeep
     case safeThreshold, stateThreshold, askThreshold, riskyScore, countdown
     case confirmSend, confirmDelete, confirmPay, confirmPost, captureOnlyLeased, blackout
     case localOnly, cloudConsent
@@ -48,6 +48,7 @@ func settingsKey(for control: SettingsControl) -> String {
     case .llmCompose: return "models.llm_compose"
     case .llmPlan: return "models.llm_plan"
     case .llmDeep: return "models.llm_deep"
+    case .llmReason: return "models.llm_reason"
     case .localCompose: return "models.local_compose"
     case .localPlan: return "models.local_plan"
     case .localDeep: return "models.local_deep"
@@ -93,6 +94,12 @@ enum ControlKind: Equatable {
     /// Bundle-id chips with "+ Add app".
     case apps
     case longText
+    /// The provider switch (`privacy.local_only`): "On this Mac | Claude", then the status line or the
+    /// consent prompt.
+    case provider
+    /// A job's model on one provider: the provider's list and "Other…". The row shows it only while
+    /// the switch is on that provider.
+    case model(ModelJob, Provider)
 }
 
 private func options(_ pairs: [(String, String)]) -> [SettingsOption] {
@@ -108,8 +115,10 @@ extension SettingsControl {
         switch self {
         case .listenMode:
             return .segments(options([("Hold", "hold"), ("Tap", "tap"), ("Always", "always")]))
-        case .speakConfirms, .trainingLog, .captureOnlyLeased, .localOnly, .cloudConsent:
+        case .speakConfirms, .trainingLog, .captureOnlyLeased, .cloudConsent:
             return .checkbox(label: "On")
+        case .localOnly:
+            return .provider
         case .confirmSend: return .checkbox(label: "Send")
         case .confirmDelete: return .checkbox(label: "Delete")
         case .confirmPay: return .checkbox(label: "Pay")
@@ -120,11 +129,13 @@ extension SettingsControl {
             return .choice(options([("Smart Turn v3 · on device", "smart_turn_v3")]))
         case .quickEndpoint:
             return kind(with: [:])
-        case .llmPlan:
-            // models.llm_plan is always the Anthropic model of the plan pair (core convert.rs). Local plans
-            // are privacy.local_only (General), which picks models.local_plan; no on-device entry here.
-            return .choice(options([("Claude Opus 5.5", "claude-opus-5-5"), ("Claude Fable 5.2", "claude-fable-5-2"),
-                                    ("Claude Haiku 5.5", "claude-haiku-5-5")]))
+        case .llmCompose: return .model(.writing, .claude)
+        case .llmPlan: return .model(.plans, .claude)
+        case .llmDeep: return .model(.deepThink, .claude)
+        case .llmReason: return .model(.hardSteps, .claude)
+        case .localCompose: return .model(.writing, .local)
+        case .localPlan: return .model(.plans, .local)
+        case .localDeep: return .model(.deepThink, .local)
         case .barCorner:
             return .choice(options([("Bottom center", "bottom_center"), ("Bottom left", "bottom_left"),
                                     ("Bottom right", "bottom_right"), ("Top left", "top_left"),
@@ -140,13 +151,9 @@ extension SettingsControl {
         case .pickerEndpoint:
             return .text(placeholder: SettingsOptions.kevEndpoint, monospaced: true)
         case .ollamaURL:
-            return .text(placeholder: "http://127.0.0.1:11434", monospaced: true)
+            return .text(placeholder: SettingsOptions.ollamaURL, monospaced: true)
         case .pickerModel, .quickModel:
             return .text(placeholder: "jaredpalmer/kev-0.8b", monospaced: false)
-        case .llmCompose, .llmDeep:
-            return .text(placeholder: "claude-…", monospaced: false)
-        case .localCompose, .localPlan, .localDeep:
-            return .text(placeholder: "an Ollama model", monospaced: false)
         case .mailTestAddress:
             return .text(placeholder: "you+wingsuit@example.com", monospaced: false)
         case .decideTimeout:
@@ -184,6 +191,34 @@ struct SettingsRow: Equatable {
     var title: String
     var subtitle: String
     var controls: [SettingsControl]
+
+    /// The controls drawn with these settings. A job row holds both providers' models and shows the
+    /// switch's; every other row shows all it has.
+    func visible(_ values: [String: JSONValue]) -> [SettingsControl] {
+        let shown = Provider.current(values)
+        return controls.filter { c in
+            guard case let .model(_, provider) = c.kind else { return true }
+            return provider == shown
+        }
+    }
+
+    /// What a job row says where its model would be, when the provider has none for it (hard steps
+    /// on this Mac).
+    func note(_ values: [String: JSONValue]) -> String? {
+        guard visible(values).isEmpty, case let .model(job, _)? = controls.first?.kind else { return nil }
+        return job.localNote
+    }
+
+    /// The subtitle's stand-in when the row's Ollama model isn't installed: how to pull it.
+    func hint(_ values: [String: JSONValue], report: ModelsReport?) -> String? {
+        for c in visible(values) {
+            guard case .model(_, .local) = c.kind else { continue }
+            if let hint = ModelOptions.pullHint(values[settingsKey(for: c)]?.stringValue ?? "", report: report) {
+                return hint
+            }
+        }
+        return nil
+    }
 }
 
 struct SettingsGroup: Equatable {
@@ -193,6 +228,11 @@ struct SettingsGroup: Equatable {
 
 private func row(_ title: String, _ subtitle: String, _ controls: SettingsControl...) -> SettingsRow {
     SettingsRow(title: title, subtitle: subtitle, controls: controls)
+}
+
+/// A job's row: its Claude model, then its Ollama model when it has one.
+private func jobRow(_ job: ModelJob) -> SettingsRow {
+    SettingsRow(title: job.title, subtitle: job.subtitle, controls: [job.cloud] + [job.local].compactMap { $0 })
 }
 
 /// The sidebar pages, in the PDF's order.
@@ -222,7 +262,7 @@ enum SettingsSection: String, CaseIterable {
                     row("Training log", "Keeps your sessions on this Mac to improve Wingsuit", .trainingLog),
                 ]),
                 SettingsGroup(heading: "Privacy", rows: [
-                    row("Local only", "Nothing leaves this Mac", .localOnly),
+                    // Local only is the provider switch on Models and safety; consent is withdrawn here.
                     row(ConsentCopy.question, ConsentCopy.details, .cloudConsent),
                 ]),
                 SettingsGroup(heading: "Evals", rows: [
@@ -238,12 +278,14 @@ enum SettingsSection: String, CaseIterable {
             ]
         case .models:
             return [
-                SettingsGroup(heading: "Models", rows: [
+                SettingsGroup(heading: "Provider and models", rows: [
+                    row("Provider", "Runs writing, plans, deep think and hard steps", .localOnly),
+                ] + ModelJob.allCases.map(jobRow)),
+                SettingsGroup(heading: "Speech and picker", rows: [
                     row("Speech to text", "Streams words as you talk", .stt),
                     row("End of turn", "Knows a pause from a finish", .endOfTurn),
                     row("Quick questions", "For me? Still talking? Risky?", .quickEndpoint),
                     row("Picker endpoint", "Any /v1/systemone server: Kev, Laya, Jev", .pickerEndpoint),
-                    row("LLM for plans and text", "Only when the picker is unsure", .llmPlan),
                 ]),
                 SettingsGroup(heading: "Safety and privacy", rows: [
                     row("Confirm before", "Shows a countdown first", .confirmSend, .confirmDelete, .confirmPay, .confirmPost),
@@ -259,12 +301,7 @@ enum SettingsSection: String, CaseIterable {
                     row("Act without asking", "Confidence for safe actions", .safeThreshold),
                     row("Act on changes", "Confidence for actions that change things", .stateThreshold),
                     row("Risky from score", "Risk scores at or above this always confirm", .riskyScore),
-                    row("Ollama", "Local models, used in local-only mode", .ollamaURL),
-                    row("Writing", "Cloud model for short text", .llmCompose),
-                    row("Deep think", "Cloud model for hard screens", .llmDeep),
-                    row("Local writing", "On-device model for short text", .localCompose),
-                    row("Local plans", "On-device model for plans", .localPlan),
-                    row("Local deep think", "On-device model for hard screens", .localDeep),
+                    row("Ollama address", "Where local models run, on this Mac", .ollamaURL),
                 ]),
             ]
         case .bar:
@@ -294,6 +331,8 @@ enum SettingsSection: String, CaseIterable {
 enum SettingsOptions {
     static let kevEndpoint = "http://127.0.0.1:8080/v1/systemone"
     static let layaEndpoint = "http://127.0.0.1:8081/v1/systemone"
+    /// The core's default `models.ollama_url`.
+    static let ollamaURL = "http://127.0.0.1:11434"
 
     /// "Kev · the picker's server · 127.0.0.1:8080": the quick-questions entry that reuses the picker.
     static func pickerServerLabel(_ endpoint: String) -> String {
@@ -413,7 +452,19 @@ final class SettingsModel: ObservableObject {
     @Published var latency: [LatencyRow]
     /// The page shown. Models and safety first, as on page 5; "Fix it" on a toast opens it too.
     @Published var section: SettingsSection = .models
+    /// The core's latest `models.report`: whether Claude works, and what Ollama has.
+    @Published var report: ModelsReport?
+    /// The consent prompt under the provider switch, while open.
+    @Published var prompt: ConsentPrompt?
+    /// The model row whose menu was swapped for a text field ("Other…").
+    @Published var editing: SettingsControl?
+    /// The window is on screen (the window says so). Only then does the page ask the core anything.
+    var visible = false
     var send: (ShellMsg) -> Void
+    /// The last `models.request` id; they rise from 1.
+    private var lastRequest: UInt64 = 0
+    /// The request "Use Claude" waits on: its answer, with Claude still off, means it didn't work.
+    private var consentRequest: UInt64?
 
     init(values: [String: JSONValue] = [:], latency: [LatencyRow] = [],
          send: @escaping (ShellMsg) -> Void = { _ in }) {
@@ -431,10 +482,103 @@ final class SettingsModel: ObservableObject {
         send(.settingsSet(key: key, value: v))
     }
 
-    /// Takes the core's latest snapshot and timings.
+    /// Takes the core's latest snapshot, timings and models report, and moves the consent prompt
+    /// with them.
     func update(from state: UIState) {
+        let before = values
         if values != state.settings { values = state.settings }
         if latency != state.latency { latency = state.latency }
+        if report != state.models { report = state.models }
+        settlePrompt(connected: state.connected)
+        // What the page can offer depends on these: ask again while it's on screen.
+        let asks = ["privacy.local_only", "privacy.cloud_consent", "models.ollama_url"]
+        if visible, section == .models, asks.contains(where: { before[$0] != values[$0] }) {
+            requestModels()
+        }
+    }
+
+    /// Asks the core for a fresh `models.report`.
+    func requestModels() {
+        lastRequest += 1
+        send(.modelsRequest(id: lastRequest))
+    }
+
+    /// The window came on screen, at `section` or where it was. Models asks the core at once.
+    func opened(at section: SettingsSection?) {
+        visible = true
+        show(section ?? self.section)
+    }
+
+    /// The window closed: the page asks the core nothing until it opens again.
+    func closed() {
+        visible = false
+    }
+
+    /// Shows a page. The Models page asks the core what it can offer each time it comes up.
+    func show(_ s: SettingsSection) {
+        section = s
+        if visible, s == .models { requestModels() }
+    }
+
+    /// The user picked a provider. The switch shows what the core saved, so nothing changes here
+    /// until its snapshot: this only asks for the change, or opens the consent prompt.
+    func choose(_ p: Provider) {
+        guard p != Provider.current(values) else {
+            if p == .local { prompt = nil }  // back to this Mac: the prompt closes, unanswered
+            return
+        }
+        switch p {
+        case .local:
+            prompt = nil
+            send(.settingsSet(key: settingsKey(for: .localOnly), value: .bool(true)))
+        case .claude:
+            if SettingsOptions.canTurnOffLocalOnly(values) {
+                send(.settingsSet(key: settingsKey(for: .localOnly), value: .bool(false)))
+            } else {
+                prompt = report?.claude == .signedOut ? .signIn : .ask
+                requestModels()
+            }
+        }
+    }
+
+    /// A button in the consent prompt, or the status line's "Check again".
+    func press(_ b: PromptButton) {
+        switch b {
+        case .stayLocal:
+            prompt = nil
+            consentRequest = nil
+            send(.uiConsent(cloud: false))
+        case .useClaude, .tryAgain:
+            send(.uiConsent(cloud: true))
+            requestModels()
+            consentRequest = lastRequest
+            prompt = .checking
+        case .checkAgain:
+            requestModels()
+        }
+    }
+
+    /// Claude on closes the prompt. While checking, the answer to "Use Claude"'s request with Claude
+    /// still off, or a lost connection, means it didn't work. Otherwise the latest report picks
+    /// between asking and asking to sign in first.
+    private func settlePrompt(connected: Bool) {
+        guard let open = prompt else { return }
+        var next: ConsentPrompt? = open
+        if Provider.current(values) == .claude {
+            next = nil
+        } else {
+            switch open {
+            case .checking:
+                let answered = consentRequest.map { want in (report?.id ?? 0) >= want } ?? true
+                if !connected || answered { next = .failed }
+            case .ask, .signIn:
+                if let report { next = report.claude == .signedOut ? .signIn : .ask }
+            case .failed:
+                break
+            }
+        }
+        if next != .checking { consentRequest = nil }
+        if next != prompt { prompt = next }  // update(from:) runs on every render: publish changes only
     }
 }
 
@@ -473,7 +617,7 @@ struct SettingsView: View {
             .padding(.leading, 14)
             .padding(.bottom, 18)
             ForEach(SettingsSection.allCases, id: \.self) { s in
-                Button { model.section = s } label: {
+                Button { model.show(s) } label: {
                     Text(s.title)
                         .font(.system(size: 13, weight: s == section ? .semibold : .regular))
                         .foregroundStyle(s == section ? Theme.text : Theme.secondary)
@@ -523,16 +667,23 @@ struct SettingsRowView: View {
     var pickApp: () -> String?
 
     var body: some View {
+        let shown = row.visible(model.values)
+        let hint = row.hint(model.values, report: model.report)
         HStack(alignment: .top, spacing: 16) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(row.title).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.text)
-                Text(row.subtitle).font(.system(size: 12)).foregroundStyle(Theme.secondary)
+                Text(hint ?? row.subtitle).font(.system(size: 12))
+                    .foregroundStyle(hint == nil ? Theme.secondary : Theme.amberInk)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .frame(width: SettingsView.titleColumn, alignment: .leading)
-            HStack(spacing: row.controls.count > 1 ? 24 : 10) {
-                ForEach(row.controls, id: \.self) { control in
+            HStack(spacing: shown.count > 1 ? 24 : 10) {
+                ForEach(shown, id: \.self) { control in
                     SettingsControlView(control: control, model: model, pickApp: pickApp)
+                }
+                if let note = row.note(model.values) {
+                    Text(note).font(.system(size: 13)).foregroundStyle(Theme.secondary)
+                        .frame(minHeight: 32, alignment: .leading)
                 }
                 if row.controls == [.pickerEndpoint],
                    let chip = SettingsOptions.modelChip(model.value(.pickerModel)?.stringValue ?? "") {
@@ -560,9 +711,7 @@ struct SettingsControlView: View {
         let value = model.value(control)
         switch control.kind(with: model.values) {
         case let .checkbox(label):
-            let locked = control == .localOnly && value?.boolValue == true
-                && !SettingsOptions.canTurnOffLocalOnly(model.values)
-            CheckBox(label: label, isOn: value?.boolValue ?? false, enabled: !locked) {
+            CheckBox(label: label, isOn: value?.boolValue ?? false) {
                 model.set(control, .bool(!(value?.boolValue ?? false)))
             }
         case let .choice(options):
@@ -592,6 +741,147 @@ struct SettingsControlView: View {
                      })
         case .longText:
             LongTextField(text: value?.stringValue ?? "") { model.set(control, .string($0)) }
+        case .provider:
+            ProviderControl(model: model)
+        case let .model(job, provider):
+            ModelPicker(control: control, job: job, provider: provider, model: model)
+        }
+    }
+}
+
+// MARK: - Provider and models
+
+/// The provider switch, then the status line, or the consent prompt while it's open. The switch
+/// shows what the core saved; a click only asks (`SettingsModel.choose`).
+struct ProviderControl: View {
+    @ObservedObject var model: SettingsModel
+
+    static let options = [SettingsOption(label: "On this Mac", value: .bool(true)),
+                          SettingsOption(label: "Claude", value: .bool(false))]
+
+    var body: some View {
+        let current = Provider.current(model.values)
+        VStack(alignment: .leading, spacing: 10) {
+            Segmented(options: ProviderControl.options, selected: .bool(current == .local)) { v in
+                model.choose(v == .bool(false) ? .claude : .local)
+            }
+            if let prompt = model.prompt {
+                ConsentPromptView(prompt: prompt) { model.press($0) }
+            } else {
+                let url = model.value(.ollamaURL)?.stringValue ?? SettingsOptions.ollamaURL
+                StatusLineView(line: ProviderStatus.line(current, report: model.report, ollamaURL: url)) {
+                    model.press(.checkAgain)
+                }
+            }
+        }
+    }
+}
+
+/// The line under the switch: a dot, sky when the provider works and amber when it doesn't, then
+/// the words. "Check again" in them is a link that asks the core again.
+struct StatusLineView: View {
+    var line: StatusLine
+    var checkAgain: () -> Void
+
+    private static let checkAgainURL = URL(string: "wingsuit-settings:check-again")!
+
+    /// The words, with "Check again" as a link: the one they end with, or one added after them.
+    static func text(_ line: StatusLine) -> AttributedString {
+        var s = AttributedString(line.text)
+        guard line.checkAgain else { return s }
+        let words = PromptButton.checkAgain.title
+        if s.range(of: words) == nil { s += AttributedString(" " + words) }
+        if let r = s.range(of: words, options: .backwards) { s[r].link = checkAgainURL }
+        return s
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Circle().fill(dot).frame(width: 7, height: 7).padding(.top, 4.5)
+            Text(StatusLineView.text(line))
+                .font(.system(size: 12))
+                .foregroundStyle(line.tone == .warn ? Theme.amberInk : Theme.secondary)
+                .tint(Theme.accentInk)
+                .fixedSize(horizontal: false, vertical: true)
+                .environment(\.openURL, OpenURLAction { _ in
+                    checkAgain()
+                    return .handled
+                })
+        }
+        .frame(maxWidth: 420, alignment: .leading)
+    }
+
+    private var dot: Color {
+        switch line.tone {
+        case .ok: return Theme.accentInk  // the theme has no green; this sky holds 3:1 on glass in light too
+        case .warn: return Theme.amber
+        case .plain: return Theme.secondary.opacity(0.5)
+        }
+    }
+}
+
+/// The consent prompt under the switch: the consent card's question, or what to do first, and its
+/// buttons in the card's order.
+struct ConsentPromptView: View {
+    var prompt: ConsentPrompt
+    var press: (PromptButton) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if prompt == .ask {
+                Text(ConsentCopy.question).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.text)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(ConsentCopy.details).font(.system(size: 12)).foregroundStyle(Theme.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 4)
+            } else {
+                Text(prompt.text).font(.system(size: 12.5))
+                    .foregroundStyle(prompt == .failed ? Theme.amberInk : Theme.text)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if !prompt.buttons.isEmpty {
+                HStack(spacing: 8) {
+                    ForEach(prompt.buttons, id: \.self) { b in
+                        PillButton(title: b.title, fill: b == .stayLocal ? Theme.fieldFill : Theme.accentWash,
+                                   ink: Theme.text, height: 28) { press(b) }
+                    }
+                }
+                .padding(.top, 12)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: 420, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.fieldFill))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.fieldBorder, lineWidth: 1))
+    }
+}
+
+/// A job's model: a menu of the provider's models and "Other…", which swaps the menu for a text field
+/// holding the current id. The core checks what is typed, as for any setting. The full id shows on
+/// hover.
+struct ModelPicker: View {
+    var control: SettingsControl
+    var job: ModelJob
+    var provider: Provider
+    @ObservedObject var model: SettingsModel
+
+    var body: some View {
+        let current = model.value(control)?.stringValue ?? ""
+        if model.editing == control {
+            CommitField(text: current, placeholder: provider == .claude ? "claude-…" : "an Ollama model",
+                        autofocus: true,
+                        onEnd: { if model.editing == control { model.editing = nil } }) {
+                model.set(control, .string($0))
+            }
+        } else {
+            let options = provider == .claude
+                ? ModelOptions.claude(job)
+                : ModelOptions.ollama(job, current: current, report: model.report)
+            Dropdown(label: SettingsOptions.label(for: model.value(control), in: options),
+                     options: options + [SettingsOption(label: ModelOptions.other, value: .null)]) { v in
+                if v == .null { model.editing = control } else { model.set(control, v) }
+            }
+            .help(current)
         }
     }
 }
@@ -712,6 +1002,10 @@ struct CommitField: View {
     var text: String
     var placeholder: String
     var monospaced = false
+    /// Takes the keyboard when it appears ("Other…" swapped it in).
+    var autofocus = false
+    /// Runs after Return or when the field loses focus, saved or not.
+    var onEnd: (() -> Void)? = nil
     var onCommit: (String) -> Void
     @State private var draft: String?
     @FocusState private var focused: Bool
@@ -730,8 +1024,9 @@ struct CommitField: View {
                     .font(font)
                     .foregroundStyle(Theme.text)
                     .focused($focused)
-                    .onSubmit(commit)
-                    .onChange(of: focused) { _, now in if !now { commit() } }
+                    .onSubmit { commit(); onEnd?() }
+                    .onChange(of: focused) { _, now in if !now { commit(); onEnd?() } }
+                    .onAppear { if autofocus { DispatchQueue.main.async { focused = true } } }
             }
         }
         .padding(.horizontal, 14)

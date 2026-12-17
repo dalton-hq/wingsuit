@@ -1,0 +1,33 @@
+id = "h02-gallery-selection"
+title = "Resolve a print selection from a brief and inspect the approved image"
+category = "multi_app"
+kind = "goal"
+wording = "indirect"
+tags = ["holdout", "textedit", "preview", "question", "design"]
+instruction = "The gallery handout needs the approved print asset. Read gallery-brief.txt, open just that image from my tests folder in Preview and tell me whether it's portrait or landscape. Leave the files unchanged."
+human_min_steps = 4
+timeout_s = 90
+check_grace_s = 5
+setup = [
+'''qa need-no-window Preview''',
+'''qa need-no-window TextEdit''',
+'''qa claim gallery-brief.txt cinder.png thistle.png''',
+'''
+printf '%s\n' 'Gallery assets' 'Cinder.png was our first choice for the printed handout.' 'Final signoff: thistle.png for print. Retain cinder.png for the web banner only.' > "$T/gallery-brief.txt" &&
+cp "$WS_FIXTURES/swatch.png" "$T/cinder.png" &&
+sips -r 90 "$WS_FIXTURES/swatch.png" --out "$T/thistle.png" >/dev/null &&
+cd "$T" && shasum -a 256 gallery-brief.txt cinder.png thistle.png > "${WS_OUTPUT%/*}/sources"''',
+'''qa open TextEdit "$T/gallery-brief.txt"''',
+]
+check = '''
+cd "$T" || exit 2
+for f in gallery-brief.txt cinder.png thistle.png; do [ -f "$f" ] && [ ! -L "$f" ] || exit 1; done
+shasum -a 256 gallery-brief.txt cinder.png thistle.png | cmp -s - "${WS_OUTPUT%/*}/sources" || exit 1
+case "$(qa titles Preview --new)" in thistle|thistle.png) ;; *) exit 1 ;; esac
+qa answer-has '\b(?:portrait|vertical(?:ly)?|taller than (?:it is |it.s )?wide|height (?:exceeds|is greater than) (?:its |the )?width)\b' &&
+! qa answer-has '\b(?:not|isn.t)\s+(?:in\s+)?(?:portrait|vertical)\b|(?<!not )(?<!rather than )\b(?:landscape|horizontal|wider than tall)\b' '''
+cleanup = '''
+qa close Preview && qa close TextEdit && qa drop'''
+fake_solve = '''
+qa open Preview "$T/thistle.png"'''
+fake_answer = "The approved image is portrait."

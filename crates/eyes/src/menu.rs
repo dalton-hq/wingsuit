@@ -144,6 +144,16 @@ fn volume_asked(transcript: &str) -> Option<Volume> {
     if said.iter().any(|w| NOT_VOLUME.contains(&w.as_str())) {
         return None;
     }
+    // A literal menu title also excludes the opposite item if this one is disabled.
+    if let [what, way] = said.as_slice()
+        && what == "volume"
+    {
+        return match way.as_str() {
+            "down" => Some(Volume::Down),
+            "up" => Some(Volume::Up),
+            _ => None,
+        };
+    }
     let says = |phrase: &&str| {
         let p: Vec<&str> = phrase.split(' ').collect();
         said.windows(p.len())
@@ -174,14 +184,16 @@ pub fn volume_item<'a>(cmds: &'a [MenuCommand], transcript: &str) -> Option<&'a 
 }
 
 /// The first greyed-out command whose whole title the words say ("flip shuffle" says
-/// "Shuffle").
+/// "Shuffle"). A volume request also names the item that moves it that way.
 pub fn greyed_out<'a>(cmds: &'a [MenuCommand], transcript: &str) -> Option<&'a MenuCommand> {
     let said = words(transcript);
+    let volume = volume_asked(transcript);
     cmds.iter().filter(|c| !c.enabled).find(|c| {
-        c.path.last().is_some_and(|title| {
-            let title = words(title);
-            !title.is_empty() && title.iter().all(|t| said.contains(t))
-        })
+        volume.is_some_and(|way| moves(c, way))
+            || c.path.last().is_some_and(|title| {
+                let title = words(title);
+                !title.is_empty() && title.iter().all(|t| said.contains(t))
+            })
     })
 }
 

@@ -121,19 +121,24 @@ pub struct Decision {
     pub t_ns: u64,
 }
 
+/// A step still needs the full risk check after speech routing is over.
+pub(crate) fn parse_risk(resp: &SystemOneResponse) -> Result<u8, DecideError> {
+    let level = match answer(resp, "risk")? {
+        Answer::Score { best, .. } => *best,
+        other => return Err(mismatch("risk", "score", other)),
+    };
+    u8::try_from(level.saturating_add(1))
+        .ok()
+        .filter(|r| (1..=5).contains(r))
+        .ok_or_else(|| parse_err(format!("`risk` answered level {level}, outside 0..=4")))
+}
+
 /// Reads the quick bundle's answers (see [`crate::bundles::quick_questions`]).
 pub fn parse_quick(resp: &SystemOneResponse) -> Result<QuickAnswers, DecideError> {
     let (kind_key, kind_conf) = choice(resp, "kind")?;
     let kind = SpeechKind::from_key(&kind_key)
         .ok_or_else(|| parse_err(format!("`kind` answered unknown option `{kind_key}`")))?;
-    let level = match answer(resp, "risk")? {
-        Answer::Score { best, .. } => *best,
-        other => return Err(mismatch("risk", "score", other)),
-    };
-    let risk = u8::try_from(level.saturating_add(1))
-        .ok()
-        .filter(|r| (1..=5).contains(r))
-        .ok_or_else(|| parse_err(format!("`risk` answered level {level}, outside 0..=4")))?;
+    let risk = parse_risk(resp)?;
     let window = match resp.answers.get("window") {
         None => None,
         Some(_) => Some(choice(resp, "window")?),

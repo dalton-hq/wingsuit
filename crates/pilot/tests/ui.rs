@@ -2,7 +2,9 @@ use std::sync::Arc;
 
 use wingsuit_pilot::copy::{borrow, waiting_bar};
 use wingsuit_pilot::ui::*;
-use wingsuit_proto::messages::{AgentDot, AgentState, BarButton, BarKind, BarState, CoreMsg, Mark};
+use wingsuit_proto::messages::{
+    AgentDot, AgentState, BarButton, BarFeedback, BarKind, BarState, CoreMsg, Mark,
+};
 use wingsuit_proto::screen::Rect;
 
 fn dot(agent: &str, state: AgentState) -> AgentDot {
@@ -84,6 +86,33 @@ fn bar_builders_match_pdf_states() {
 }
 
 #[test]
+fn waiting_messages_carry_meaning_without_changing_legacy_or_countdown_bars() {
+    let answer = "The title is “What now?”";
+    let question = "Please name one calendar.";
+    let problem = "Access denied.";
+    for (bar, kind, words) in [
+        (bar_answer("R", answer), BarFeedback::Answer, answer),
+        (bar_waiting("R", question), BarFeedback::Question, question),
+        (bar_problem("R", problem), BarFeedback::Problem, problem),
+    ] {
+        assert_eq!(bar.feedback, Some(kind));
+        assert_eq!(bar.text, words);
+        assert_eq!(bar.detail, None);
+        let wire = serde_json::to_value(CoreMsg::Bar(bar.clone())).unwrap();
+        assert_eq!(wire["feedback"], serde_json::to_value(kind).unwrap());
+        assert_eq!(
+            serde_json::from_value::<CoreMsg>(wire).unwrap(),
+            CoreMsg::Bar(bar)
+        );
+    }
+    let countdown = bar_confirm("R", "Review", 4700);
+    let wire = serde_json::to_value(&countdown).unwrap();
+    assert!(wire.get("feedback").is_none());
+    assert_eq!(wire["countdown_ms"], 4700);
+    assert_eq!(serde_json::from_value::<BarState>(wire).unwrap(), countdown);
+}
+
+#[test]
 fn listening_keeps_the_last_six_words_and_collapses_spaces() {
     assert_eq!(bar_listening("a  b\tc").text, "a b c");
     assert_eq!(bar_listening("a b c d e f").text, "a b c d e f");
@@ -130,12 +159,16 @@ fn recording_ui_works_through_a_shared_trait_object() {
     let out: Arc<dyn UiOut> = ui.clone();
     out.send(CoreMsg::Bar(bar_idle()));
     assert_eq!(ui.bars().len(), 1);
+    assert_eq!(out.review_epoch(), Some(0));
 }
 
 #[test]
 fn null_ui_swallows_everything() {
     let out: Arc<dyn UiOut> = Arc::new(NullUi);
     out.send(CoreMsg::Bar(bar_idle()));
+    assert_eq!(out.review_epoch(), None);
+    let wrapped = wingsuit_pilot::notice::NoticeUi::new(out);
+    assert_eq!(wrapped.review_epoch(), None);
 }
 
 #[test]

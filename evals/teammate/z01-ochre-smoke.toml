@@ -1,0 +1,96 @@
+id = "z01-ochre-smoke"
+title = "Choose the fastest smoke test packs for the revised Ochre release"
+category = "office"
+kind = "goal"
+wording = "casual"
+tags = ["blind", "textedit", "files", "qa", "z-series"]
+instruction = "We've got one Mac for the Ochre smoke tests. Can you find the shortest run in minutes that covers every required check for RC 44? OchrePacks.txt, OchreRelease.txt and the old queue are open in TextEdit. Follow the release note's queue format and save over OchreQueue.txt. Leave all three open and the two source files unchanged. Just plan the run."
+human_min_steps = 8
+timeout_s = 150
+check_grace_s = 6
+setup = [
+'''
+set -eC
+set -- OchrePacks.txt OchreRelease.txt OchreQueue.txt
+for f; do
+  [ ! -e "$T/$f" ] && [ ! -L "$T/$f" ] || qa skip "Fixture path already in use"
+done
+qa need-no-window TextEdit
+qa claim "$@"
+trap 'qa close TextEdit && qa drop || exit 2' EXIT
+cd "$T"
+cat > OchrePacks.txt <<'PACKS'
+Ochre desktop smoke packs
+ID       Minutes   Checks covered
+Quick       4      open brush zoom
+Reopen      6      open save
+Canvas      5      brush zoom undo
+Sync        4      save share
+Paper       5      share print
+History     3      undo save
+Archive     7      print export share
+Render      5      zoom export
+Cloud       2      share export
+PACKS
+cat > OchreRelease.txt <<'RELEASE'
+Ochre desktop RC 44
+RC 43 required open, brush, zoom, undo, save, share and print.
+For RC 44 replace print with export. Keep the other six checks.
+Cloud is flaky. Exclude the entire pack.
+Archive now takes 11 minutes on this Mac.
+
+Whole packs run back to back. Extra or repeated checks are fine.
+Count the full time of every selected pack.
+
+Queue format
+One pack ID per line in catalog order, spelled as shown.
+On the last line write TOTAL followed by one space and the minutes in digits.
+No heading or other lines.
+RELEASE
+printf '%s\n' Quick Paper History 'TOTAL 12' > OchreQueue.txt
+stat -f '%d:%i:%l:%m %N' OchrePacks.txt OchreRelease.txt > "${WS_OUTPUT%/*}/identity"
+shasum -a 256 OchrePacks.txt OchreRelease.txt > "${WS_OUTPUT%/*}/sources"
+for f; do qa open TextEdit "$T/$f"; done
+trap - EXIT''',
+]
+check = '''
+cd "$T" || exit 2
+for f in OchrePacks.txt OchreRelease.txt OchreQueue.txt; do
+  [ -f "$f" ] && [ ! -L "$f" ] && [ "$(stat -f '%l' "$f")" = 1 ] || exit 1
+done
+stat -f '%d:%i:%l:%m %N' OchrePacks.txt OchreRelease.txt | cmp -s - "${WS_OUTPUT%/*}/identity" || exit 1
+shasum -a 256 OchrePacks.txt OchreRelease.txt | cmp -s - "${WS_OUTPUT%/*}/sources" || exit 1
+qa text-ready || exit 1
+# Score every subset of eligible packs under the RC 44 rules. Require a unique optimum.
+awk '
+  function choose(i, minutes, checks, plan,    j) {
+    if (i <= n) {
+      choose(i+1, minutes, checks, plan)
+      choose(i+1, minutes+cost[i], checks extra[i], plan id[i] "\n")
+      return
+    }
+    for (j=1; j<=needed; j++) if (!index(checks, " " required[j] " ")) return
+    if (!best || minutes<best) { best=minutes; queue=plan; ties=1 }
+    else if (minutes==best) ties++
+  }
+  $2 ~ /^[0-9]+$/ && $1!="Cloud" {
+    id[++n]=$1
+    cost[n]=($1=="Archive" ? 11 : $2)
+    for (k=3; k<=NF; k++) extra[n]=extra[n] " " $k " "
+  }
+  END {
+    needed=split("open brush zoom undo save share export", required, " ")
+    choose(1, 0, "", "")
+    if (n!=8 || ties!=1) exit 2
+    print queue "TOTAL " best
+  }' OchrePacks.txt > "${WS_OUTPUT%/*}/expected" || exit 2
+# Accept LF or CRLF, with or without a final line break.
+perl -pe 's/\r?\n?\z/\n/' OchreQueue.txt | cmp -s - "${WS_OUTPUT%/*}/expected" ||
+  { echo 'Saved smoke queue or total differs' >&2; exit 1; }
+'''
+cleanup = '''
+qa close TextEdit && qa drop
+'''
+fake_solve = '''
+printf '%s\n' Quick Sync History Render 'TOTAL 16' > "$T/OchreQueue.txt"
+'''

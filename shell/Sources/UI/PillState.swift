@@ -156,40 +156,107 @@ enum AttachMove: Equatable {
 
 // MARK: - A note for a moment
 
-/// Work that ends on an idle pill says so for a moment ("Done"), and so do the core's own words on
-/// an idle bar ("Stopped"); then the three buttons come back. A failure or a question is never
-/// idle (the core sends a waiting bar), and a card left up (stuck, which one, confirm) means the
-/// work isn't done, so neither says Done.
+/// A fast action can begin and end before the next frame. Keep its label readable for a moment
+/// after the core rests, without leaving a Stop for work that is no longer running.
 struct PillNote: Equatable {
     static let done = "Done"
     /// How long a note stays.
     static let showNs: UInt64 = 2_000_000_000
 
+    /// A multi-line result needs more reading time than a one-word acknowledgement.
+    /// Replacing the bar always wins, including speech and new work.
+    static func readingNs(_ message: String) -> UInt64 {
+        let length = UInt64(message.prefix(216).count)
+        return min(12_000_000_000, max(showNs, length * 1_000_000_000 / 18))
+    }
+
     private var text: String?
     private var untilNs: UInt64 = 0
+    private var sources: Set<String> = []
+    private var awaitingCompletion = false
+    private var feedbackDot: AgentDot?
+    private var feedback: BarFeedback?
 
     /// The bar went from `previous` to `next`. `quietMarks`: no card that waits on the user is up.
     /// `failedAgents`: the panel's failed (or stopped) agents; work by one of them isn't done.
     mutating func barChanged(from previous: BarState, to next: BarState, nowNs: UInt64, quietMarks: Bool,
                              failedAgents: Set<String>) {
-        guard next.kind == .idle else {
-            text = nil
+        // The core also uses a waiting bar for a failure or short answer. A quick rest
+        // must not erase it before the next frame. Never replay choices or controls.
+        if next.kind == .waiting, quietMarks, next.detail == nil, next.button == nil,
+           next.countdownMs == nil, next.borrowId == nil, !next.text.isEmpty,
+           next.agents.count == 1, let dot = next.agents.first,
+           dot.state == .waiting || (dot.state == .failed && next.feedback == .problem) {
+            self = PillNote()
+            feedbackDot = dot
+            feedback = next.feedback
+            text = next.text
+            untilNs = nowNs &+ Self.readingNs(next.text)
             return
         }
+        if feedbackDot != nil, next.isEmptyRest, quietMarks { return }
+        guard next.kind == .idle || next.isEmptyRest else {
+            self = PillNote()
+            return
+        }
+        if next.isEmptyRest, next.kind == previous.kind, quietMarks { return }
+        self = PillNote()
         if !next.text.isEmpty {
             text = next.text
         } else if [.acting, .agents, .confirm].contains(previous.kind), quietMarks,
                   !previous.agents.contains(where: { failedAgents.contains($0.agent) }) {
-            text = Self.done
+            sources = Set(previous.agents.map(\.agent))
+            if previous.kind != .confirm, !previous.text.isEmpty {
+                text = "Last step · \(previous.text)"
+            } else if !sources.isEmpty {
+                // A countdown can expire, fail or be cancelled. Only the panel knows the outcome.
+                awaitingCompletion = true
+            }
         } else {
-            text = nil
             return
         }
         untilNs = nowNs &+ Self.showNs
     }
 
-    /// `bar` as the pill draws it: an idle bar shows the note while it lasts, else the buttons.
+    /// Panel updates may arrive after the bar rests. A late failure must retire the label,
+    /// even if the next task immediately reuses the same agent name.
+    mutating func reconcile(_ panel: PanelState) {
+        guard !sources.isEmpty else { return }
+        let matching = panel.agents.filter { sources.contains($0.agent) }
+        if matching.contains(where: { $0.state == .failed }) {
+            self = PillNote()
+        } else if awaitingCompletion, Set(matching.filter { $0.state == .done }.map(\.agent)) == sources {
+            text = Self.done
+            awaitingCompletion = false
+        }
+    }
+
+    /// Dismissing a question or failure also retires its brief original note,
+    /// without discarding a newer message such as "Stopped".
+    @discardableResult
+    mutating func dismissFeedback(_ message: BarState) -> Bool {
+        guard let feedbackDot, message.agents == [feedbackDot], text == message.text,
+              feedback == message.feedback else { return false }
+        self = PillNote()
+        return true
+    }
+
+    /// Only replace the generic progress label from this same waiting card.
+    func matchesWaiting(_ bar: BarState) -> Bool {
+        guard let feedbackDot, bar.kind == .waiting, bar.button == .stop else { return false }
+        return bar.agents == [feedbackDot]
+    }
+
+    /// In hands-free mode keep the mic and separate the note from live speech.
     func shown(_ bar: BarState, nowNs: UInt64) -> BarState {
+        if let feedbackDot, let text, nowNs < untilNs,
+           (bar.kind == .idle && bar.isEmptyRest) || matchesWaiting(bar) {
+            // Keep the agent attribution so a failed task retains its error styling.
+            return BarState(kind: .waiting, text: text, agents: [feedbackDot], button: bar.button, feedback: feedback)
+        }
+        if bar.kind == .listening, bar.isEmptyRest, let text, nowNs < untilNs {
+            return BarState(kind: .listening, text: "", detail: text)
+        }
         guard bar.kind == .idle else { return bar }
         if let text, nowNs < untilNs { return BarState(kind: .idle, text: text) }
         return BarState(kind: .idle, text: "")

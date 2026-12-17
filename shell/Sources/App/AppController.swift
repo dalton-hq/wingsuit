@@ -187,9 +187,24 @@ enum MicGate {
 
 // MARK: - Bar and menu bar, pure
 
-enum BarActions {
-    /// The bar's Stop and Resume buttons. Stop on a confirm bar stops the confirming agent; elsewhere
-    /// it stops every agent. Resume resumes the paused agent.
+struct BarActions {
+    private var lastAllowance: ShellMsg?
+
+    /// A press, SwiftUI's callback and the current bar must all describe the same request.
+    /// An accessibility action has no mouse-down. Stop stays available through every change.
+    mutating func tap(_ button: BarButton, tapped: BarState, current: BarState, pressed: BarState?,
+                      tNs: UInt64) -> ShellMsg? {
+        if button == .resume, tapped != current || (pressed != nil && pressed != tapped) { return nil }
+        guard let message = Self.message(for: button, bar: tapped, tNs: tNs) else { return nil }
+        if case .uiAllowForeground = message {
+            guard lastAllowance != message else { return nil }
+            lastAllowance = message
+        }
+        return message
+    }
+
+    /// Stop on a confirm bar stops the confirming agent. Only an explicit request ID can grant
+    /// foreground access. Every other Resume is scoped to the agent's existing pause.
     static func message(for button: BarButton, bar: BarState, tNs: UInt64) -> ShellMsg? {
         switch button {
         case .stop:
@@ -198,13 +213,23 @@ enum BarActions {
             }
             return .uiStop(agent: nil, tNs: tNs)
         case .resume:
-            guard let agent = bar.agents.first(where: { $0.state == .paused })?.agent else { return nil }
-            return .uiResume(agent: agent)
+            guard let agent = bar.pausedAgent else { return nil }
+            if let id = bar.borrowId { return .uiAllowForeground(agent: agent, borrowId: id) }
+            return .uiResume(agent: agent, pausedOnly: true)
         }
     }
 }
 
 enum StatusTitle {
+    /// Local builds often share the same release version. Include the packaged
+    /// shell and core fingerprint so the user can identify the running pair.
+    static func build(_ info: [String: Any]?) -> String {
+        var title = "Wingsuit"
+        if let version = info?["CFBundleShortVersionString"] as? String { title += " \(version)" }
+        if let id = info?["WingsuitBuildID"] as? String { title += " · \(id)" }
+        return title
+    }
+
     /// The text beside the menu-bar icon: the number of active agents and a dot while the mic is open.
     static func text(activeAgents: Int, micOpen: Bool) -> String {
         var parts: [String] = []
@@ -215,7 +240,7 @@ enum StatusTitle {
 
     /// Agents still running or waiting on the user (not done, not failed).
     static func activeAgents(_ panel: PanelState?) -> Int {
-        panel?.agents.filter { $0.state != .done && $0.state != .failed }.count ?? 0
+        panel?.agents.filter { $0.state.canStop }.count ?? 0
     }
 }
 
@@ -250,7 +275,7 @@ final class AppController: NSObject {
     private var stt = SttSwitch()
     /// `stt.appleActive`, for the audio thread: the mic feeds Apple's transcriber only while set.
     private let feedApple = Locked(false)
-    /// Warming and ending Apple's transcriber, in the order they were asked for.
+    /// Initial warm-ups are serialized. Stop invalidates even a queued warm-up.
     private let sttJobs = SerialTasks()
     private let hotkeys = Hotkeys()
     private let inputTap = InputTap()
@@ -269,30 +294,35 @@ final class AppController: NSObject {
     private var link = LinkWatch(nowNs: nowNs())
     /// Renders when the core has been away long enough to say so, or when a note ends.
     private var linkTimer: Timer?
-    /// "Done" (or the core's "Stopped") on the pill for a moment after work ends.
-    private var note = PillNote()
+    private var barActions = BarActions()
 
     func start() {
         buildStatusItem()
 
         pill = PillWindow()
         pill.onTap = { [weak self] in self?.togglePanel() }
-        pill.onBar = { [weak self] button in
-            guard let self, let msg = BarActions.message(for: button, bar: state.bar, tNs: nowNs()) else { return }
+        pill.onBar = { [weak self] button, tapped in
+            guard let self, let msg = barActions.tap(button, tapped: tapped, current: state.activityBar,
+                                                     pressed: pill.pressedBar, tNs: nowNs()) else { return }
             send(msg)
         }
         pill.onDock = { [weak self] in self?.perform(DockActions.action(for: $0, tNs: nowNs())) }
         // Dragged or snapping: the cards move with it; a morph: they spring to their new places.
         pill.onMove = { [weak self] _, rigid in self?.layoutAttached(animated: !rigid) }
+        pill.followContext = { [weak self] in
+            guard let self else { return ([], [:]) }
+            let cards = self.attachedCards.map { card in
+                let model = (card as? PanelWindow)?.model
+                return PillFollow.Card(size: card.cardSize, panelSide: model?.side, panelLimit: model?.maxHeight)
+            }
+            return (cards, self.state.marks)
+        }
         toast = ToastWindow()
         toast.onAction = { [weak self] in self?.perform($0) }
         toast.onLayout = { [weak self] in self?.layoutAttached(animated: true) }
         overlay = OverlayController(send: { [weak self] in self?.sendFromUI($0) })
-        panel = PanelWindow(send: { [weak self] in self?.sendFromUI($0) })
-        panel.onWindowGone = { [weak self] in
-            self?.state.bar = WindowJump.goneBar
-            self?.render()
-        }
+        panel = PanelWindow(send: { [weak self] in self?.sendFromUI($0) },
+                            sendTyped: { [weak self] in self?.send($0) ?? false })
         panel.onOpenSettings = { [weak self] in self?.perform(.openSettings(nil)) }
         panel.onLayout = { [weak self] in self?.layoutAttached(animated: false) }
         consent = ConsentWindow(send: { [weak self] msg in
@@ -302,6 +332,8 @@ final class AppController: NSObject {
         consent.onLayout = { [weak self] in self?.layoutAttached(animated: true) }
         settingsModel = SettingsModel(send: { [weak self] msg in
             guard let self else { return }
+            // The provider switch's consent prompt answers as the card does, so a pending card closes too.
+            if case let .uiConsent(cloud) = msg { return answerConsent(cloud) }
             // Picking a starting corner (even the one already set) sends the pill back to it.
             if case let .settingsSet(key, value) = msg, key == PillPositions.cornerKey,
                let corner = value.stringValue.flatMap(BarCorner.init(rawValue:)) {
@@ -313,9 +345,10 @@ final class AppController: NSObject {
         connection.onState = { [weak self] in self?.connectionChanged($0) }
         connection.onMessage = { [weak self] in self?.handle($0) }
 
-        mic.onChunk = { [connection, transcriber, feedApple] tNs, samples in
+        mic.onChunk = { [connection, transcriber, feedApple, meter = pill.model.micMeter] tNs, samples in
+            meter.feed(samples, atNs: tNs)
             connection.sendAudio(tNs: tNs, samples: samples)
-            if feedApple.with({ $0 }) { transcriber.feed(samples, tNs: tNs) }
+            feedApple.with { if $0 { transcriber.feed(samples, tNs: tNs) } }
         }
         transcriber.onPartial = { [weak self] utterance, text in
             guard let self else { return }
@@ -353,6 +386,9 @@ final class AppController: NSObject {
         }
         inputTap.start()
 
+        let events = NSWorkspace.shared.notificationCenter
+        events.addObserver(self, selector: #selector(sleeping), name: NSWorkspace.willSleepNotification, object: nil)
+        events.addObserver(self, selector: #selector(woke), name: NSWorkspace.didWakeNotification, object: nil)
         render()
         connection.connect()
         launcher.launchIfNoCore(connection)
@@ -366,6 +402,9 @@ final class AppController: NSObject {
     }
 
     func stop() {
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        pill.model.micMeter.setEnabled(false)
+        switchStt(stt.set(nil))
         mic.stop()
         hotkeys.stop()
         inputTap.stop()
@@ -461,10 +500,27 @@ final class AppController: NSObject {
     /// false for what the app sends on its own (a hands-free session's timeout): that never says so.
     @discardableResult
     private func send(_ msg: ShellMsg, userInitiated: Bool = true) -> Bool {
+        switch msg {
+        case .hotkey(.escEsc, _), .uiStop(nil, _):
+            // A global Stop discards a partial or pending voice command too.
+            // Stopping one agent leaves the user's conversation intact.
+            pill.model.micMeter.setEnabled(false)
+            if stt.appleActive {
+                feedApple.with { _ in transcriber.cancel() }
+                transcriber.prepare(on: sttJobs)
+            }
+        default: break
+        }
         let delivered = connection.send(msg)
+        var dismissed = state.dismissFailure(for: msg)
+        if delivered, case .userDismiss = msg {
+            dismissed = state.dismissQuestionNote(nowNs: nowNs()) || dismissed
+        }
         if linkProblem == nil,
            let notice = ConnectionNotice.bar(after: msg, delivered: delivered, userInitiated: userInitiated) {
             state.bar = notice
+            render()
+        } else if dismissed {
             render()
         }
         return delivered
@@ -485,6 +541,12 @@ final class AppController: NSObject {
         launcher.linkChanged(link)
         self.link.changed(link, nowNs: nowNs())
         let up = link == .connected
+        if !up {
+            switchStt(stt.set(nil))
+            inputTap.driverPid = nil
+            state.note = PillNote()
+            barActions = BarActions()
+        }
         coreUp = up
         if let setup = setupWindow, setup.isOpen { setup.feed(.link(up: up, nowNs: nowNs())) }
         switch link {
@@ -503,18 +565,7 @@ final class AppController: NSObject {
 
     private func handle(_ msg: CoreMsg) {
         let now = nowNs()
-        let before = state.bar
         reduce(&state, msg, nowNs: now)
-        if case .bar = msg {
-            let waitingOnUser = state.marks.values.contains { live in
-                switch live.mark {
-                case .stuck, .badges, .confirm: return true
-                default: return false
-                }
-            }
-            note.barChanged(from: before, to: state.bar, nowNs: now, quietMarks: !waitingOnUser,
-                            failedAgents: PillTone.failedAgents(state.panel))
-        }
         switch msg {
         case let .speak(text):
             speaker.speak(text, settings: state.settings)
@@ -523,10 +574,15 @@ final class AppController: NSObject {
                 self?.send(reply)
             }
         case let .sttFinalize(utterance, throughNs):
-            if stt.appleActive { transcriber.finalize(throughNs: throughNs, utterance: utterance) }
+            if stt.appleActive, transcriber.finalize(throughNs: throughNs, utterance: utterance) {
+                missedSpeech()
+            }
         case let .sttEngine(engine):
-            switchStt(to: engine)
+            switchStt(stt.set(engine))
         case .settings:
+            // The socket may connect before the driver starts. The initial settings
+            // snapshot arrives after startup, including on a core restart.
+            inputTap.driverPid = ActivityFilter.driverPid(home: Paths.home(), corePid: connection.peerPid)
             // bar.corner is where the pill starts; a new one picked in Settings moves it there.
             if let corner = state.settings["bar.corner"]?.stringValue.flatMap(BarCorner.init(rawValue:)) {
                 pill.startingCorner(corner)
@@ -559,7 +615,7 @@ final class AppController: NSObject {
         closeMic: { [weak self] in self?.mic.stop() },
         finalize: { [weak self] in
             guard let self, stt.appleActive else { return }
-            transcriber.finalize()
+            if transcriber.finalize(micClosed: !mic.isRunning) { missedSpeech() }
         },
         send: { [weak self] action, t, user in self?.send(.hotkey(action: action, tNs: t), userInitiated: user) },
         // Queued behind the tail chunks `closeMic` just sent: one write queue, in order.
@@ -570,7 +626,7 @@ final class AppController: NSObject {
         case .open:
             do { try mic.start() } catch { log.error("mic failed to open: \(error)") }
             if stt.appleActive, transcriber.currentStatus != .ready {
-                sttJobs.run { [transcriber] in await transcriber.warm() }
+                transcriber.prepare(on: sttJobs)
             }
         case let .note(note):
             // Say where to turn it on; never ask macOS here, and never raise a window over the user.
@@ -581,19 +637,34 @@ final class AppController: NSObject {
         }
     }
 
-    /// The core's `stt.engine`: Apple's transcriber warms (so the first word is fast) and hears the mic
-    /// only while the core says apple. On voxtral it stops hearing and its session ends; the core
-    /// ignores any transcript it still sends.
-    private func switchStt(to engine: SttEngine) {
-        switch stt.set(engine) {
+    private func missedSpeech() {
+        state.bar = BarState(kind: .waiting, text: "Speech was still starting. Please say that again.")
+        render()
+    }
+
+    @objc private func sleeping(_ note: Notification) {
+        if state.dismissFailure() { render() }
+        pill.model.micMeter.setEnabled(false)
+        switchStt(stt.suspend(true))
+    }
+
+    @objc private func woke(_ note: Notification) {
+        switchStt(stt.suspend(false))
+        updateStatusTitle()
+    }
+
+    /// The core selects the engine again after each connection. Nothing
+    /// captured before sleep or a switch can arrive in the new session.
+    private func switchStt(_ effect: SttSwitch.Effect?) {
+        switch effect {
         case .start?:
             log.info("speech to text: apple")
             feedApple.with { $0 = true }
-            sttJobs.run { [transcriber] in await transcriber.warm() }
+            transcriber.prepare(on: sttJobs)
         case .stop?:
-            log.info("speech to text: \(engine.rawValue), apple's transcriber stops")
+            log.info("apple's transcriber stops")
             feedApple.with { $0 = false }
-            sttJobs.run { [transcriber] in await transcriber.finishAndWait() }
+            transcriber.cancel()
         case nil:
             break
         }
@@ -618,17 +689,22 @@ final class AppController: NSObject {
     private func render() {
         let now = nowNs()
         // A core that is away says so on an idle pill, after a short grace.
-        let bar = link.shown(note.shown(state.bar, nowNs: now), nowNs: now)
+        let bar = link.shown(state.displayBar(nowNs: now), nowNs: now)
         let shown = hotkeyNotice.shown(bar)
-        pill.show(shown, countdown: barCountdown(state), micOpen: mic.isRunning,
-                  tone: PillTone.of(shown, failedAgents: PillTone.failedAgents(state.panel)))
+        let tone = PillTone.of(shown, failedAgents: PillTone.failedAgents(state.panel))
+        pill.show(shown, countdown: barCountdown(state), micOpen: mic.isRunning, tone: tone)
         hotkeyNotice.drew(bar, connected: state.connected, nowNs: now)
-        pill.setShown(PillVisibility.shown(setupOpen: setupWindow?.isOpen ?? false))
-        overlay.update(state)
-        panel.update(state.panel, countdowns: confirmCountdowns(state),
-                     status: link.panelStatus(agents: state.panel?.agents.count ?? 0, nowNs: now))
-        scheduleLinkNotice(nowNs: now)
         let setupOpen = setupWindow?.isOpen ?? false
+        pill.setShown(PillVisibility.shown(setupOpen: setupOpen, bar: shown))
+        overlay.update(state)
+        let projected = state.bar.isEmptyRest && shown == state.activityBar && shown != state.bar
+        let readout = PanelReadout(shown, tone: tone, projectsCards: projected, idle: state.idleForReadout)
+        panel.update(state.panel, readout: readout, countdowns: confirmCountdowns(state),
+                     workStartedNs: state.workStartedNs,
+                     status: link.panelStatus(agents: StatusTitle.activeAgents(state.panel), nowNs: now),
+                     resting: state.connected && shown.kind == .idle && shown.isEmptyRest
+                        && state.workStartedNs == nil && !state.waitingOnUser)
+        scheduleLinkNotice(nowNs: now)
         toast.update(PillVisibility.cardsShown(setupOpen: setupOpen) ? ToastRules.from(bar: state.bar) : nil)
         layoutAttached(animated: true)
         settingsModel.update(from: state)
@@ -641,6 +717,15 @@ final class AppController: NSObject {
         panel.toggle()
     }
 
+    @objc private func showPanelFromMenu() {
+        if panel.isOpen { panel.makeKeyAndOrderFront(nil) }
+        else { panel.show() }
+    }
+
+    private var attachedCards: [PillAttached] {
+        ([toast, consent, panel] as [PillAttached?]).compactMap { $0 }.filter(\.isAttached)
+    }
+
     /// Stacks the cards attached to the pill (the toast, the consent card, the panel, nearest first) on
     /// the side of the pill with room, and tells the overlay where its cards with no target go: beyond
     /// them. `animated`: cards spring to new places; otherwise they move with the pill at once.
@@ -649,17 +734,33 @@ final class AppController: NSObject {
         let anchor = pill.pillFrame
         let visible = PillWindow.visibleFrame(for: anchor)
         panel.setMaxHeight(PillAttach.maxCardHeight(in: visible))
-        let cards: [PillAttached] = ([toast, consent, panel] as [PillAttached?]).compactMap { $0 }.filter(\.isAttached)
-        let placed = PillAttach.stack(cards.map(\.cardSize), pill: anchor, visible: visible)
-        for (card, p) in zip(cards, placed) { card.attach(card: p.frame, side: p.side, animated: animated) }
-        overlay?.setPill(pill.isVisible ? placed.reduce(anchor) { $0.union($1.frame) } : nil)
+        var occupied = anchor
+        for card in attachedCards {
+            if card === panel {
+                // Avoid destinations, not the interpolated points in a glide.
+                let targets = PanelTargets.protectedAreas(state.marks.values.map(\.mark), screens: NSScreen.screens)
+                let previous = panel.model.side
+                let place = panel.clearTargets(targets, anchor: occupied, visible: visible,
+                                               holdingPill: pill.pressedBar != nil)
+                // A side-to-side spring would cross the control during preview.
+                panel.attach(card: place.frame, side: place.side,
+                             animated: animated && (targets.isEmpty || place.side == previous))
+                occupied = occupied.union(place.frame)
+            } else {
+                let place = PillAttach.place(size: card.cardSize, pill: occupied, visible: visible)
+                card.attach(card: place.frame, side: place.side, animated: animated)
+                occupied = occupied.union(place.frame)
+            }
+        }
+        overlay?.setPill(pill.isVisible ? occupied : nil)
     }
 
     /// Renders again when a core that is away has been away long enough to say so, or a note ends.
     private func scheduleLinkNotice(nowNs now: UInt64) {
         linkTimer?.invalidate()
         linkTimer = nil
-        guard let due = [link.noticeDueNs(nowNs: now), note.dueNs(nowNs: now)].compactMap({ $0 }).min() else { return }
+        let deadlines = [link.noticeDueNs(nowNs: now), state.note.dueNs(nowNs: now), state.failureDueNs]
+        guard let due = deadlines.compactMap({ $0 }).min() else { return }
         linkTimer = mainTimer(after: Double(due - now) / 1e9 + 0.01, repeats: false) { [weak self] in
             self?.render()
         }
@@ -684,6 +785,11 @@ final class AppController: NSObject {
         item.button?.image = MenuBarIcon.image()  // a template: macOS tints it
         item.button?.imagePosition = .imageLeading
         let menu = NSMenu()
+        menu.addItem(NSMenuItem(title: StatusTitle.build(Bundle.main.infoDictionary), action: nil, keyEquivalent: ""))
+        menu.addItem(.separator())
+        let show = NSMenuItem(title: "Show Wingsuit", action: #selector(showPanelFromMenu), keyEquivalent: "")
+        show.target = self
+        menu.addItem(show)
         let settings = NSMenuItem(title: "Settings…", action: #selector(showSettingsFromMenu), keyEquivalent: ",")
         settings.target = self
         menu.addItem(settings)

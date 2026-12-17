@@ -35,7 +35,7 @@ pub enum AgentInput {
         y: f64,
     },
     Resume,
-    Yes,
+    AllowForeground(u64),
     /// "Just do it": teach mode stops showing and the agent acts on the steps left.
     JustDoIt,
 }
@@ -46,17 +46,23 @@ pub enum AgentInput {
 pub struct Countdown {
     counting: AtomicBool,
     touched: Notify,
-    /// The window being counted down in.
-    win: std::sync::Mutex<Option<WindowRef>>,
+    /// Every window whose contents the pending action depends on.
+    windows: std::sync::Mutex<Vec<WindowRef>>,
 }
 
 impl Countdown {
     /// A countdown starts in `win`: the returned future completes when [`Countdown::touch`]
     /// is called for that window before [`Countdown::disarm`].
     pub fn arm(&self, win: WindowRef) -> Notified<'_> {
+        self.arm_windows([win])
+    }
+
+    pub(crate) fn arm_windows(&self, wins: impl IntoIterator<Item = WindowRef>) -> Notified<'_> {
         // Registered before the flag goes up, so no touch in between is lost.
         let touched = self.touched.notified();
-        *self.win.lock().unwrap_or_else(|e| e.into_inner()) = Some(win);
+        let mut windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
+        windows.clear();
+        windows.extend(wins);
         self.counting.store(true, Ordering::SeqCst);
         touched
     }
@@ -73,7 +79,11 @@ impl Countdown {
     /// The user touched `win`: cancels the running countdown if it is in that window. True
     /// when one was.
     pub fn touch(&self, win: WindowRef) -> bool {
-        let here = *self.win.lock().unwrap_or_else(|e| e.into_inner()) == Some(win);
+        let here = self
+            .windows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&win);
         if !self.is_counting() || !here {
             return false;
         }
@@ -128,6 +138,17 @@ impl Asks {
             .unwrap_or_else(|e| e.into_inner())
             .last()
             .map(|(_, agent)| agent.clone())
+    }
+
+    /// Dismiss only the question still open for this agent. Keep its guard
+    /// from closing and a later question from opening while sending the skip.
+    pub(crate) fn dismiss(&self, agent: &str, skip: impl FnOnce() -> bool) {
+        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = open.iter().position(|(_, name)| name == agent)
+            && skip()
+        {
+            open.remove(i);
+        }
     }
 }
 

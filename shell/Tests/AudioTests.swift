@@ -39,6 +39,60 @@ private func tone(count: Int, freq: Double, rate: Double, amp: Float = 0.5) -> [
 }
 
 func audioTests() {
+    // MARK: Local mic meter
+
+    test("mic meter rests on silence, ignores low noise and handles full-scale negative PCM") {
+        var level = MicEnvelope()
+        let loud = [Int16](repeating: .min, count: 512)
+        expect(!level.push(loud, atNs: 0), "no capture before listening")
+        level.setEnabled(true, atNs: 0)
+        expect(!level.push([], atNs: 0), "no samples")
+        expect(!level.push([0, 0], atNs: 32 * ms), "mute")
+        expect(!level.push([-20, 20], atNs: 64 * ms), "noise floor")
+        expectEqual(level.read(atNs: 96 * ms), 0)
+        expect(level.push(loud, atNs: 96 * ms), "first sound wakes the view")
+        let first = level.read(atNs: 128 * ms)
+        expect(first > 0.5 && first < 1, "attack is fast but smoothed")
+        for i in 4...12 {
+            expect(!level.push(loud, atNs: UInt64(i) * 32 * ms), "coalesce while a draw is pending")
+        }
+        let high = level.read(atNs: 400 * ms)
+        expect(high > first && high <= 1, "bounded under sustained clipping")
+    }
+
+    test("mic meter follows loudness, decays to exact silence and wakes on the next word") {
+        var level = MicEnvelope()
+        level.setEnabled(true, atNs: 0)
+        expect(level.push([-300, 300], atNs: 0), "quiet speech")
+        let soft = level.read(atNs: 32 * ms)
+        expect(!level.push([-6000, 6000], atNs: 32 * ms), "still drawing")
+        let loud = level.read(atNs: 64 * ms)
+        expect(soft > 0 && loud > soft, "soft and loud have different heights")
+        expect(!level.push([0, 0], atNs: 64 * ms), "first muted buffer")
+        let falling = level.read(atNs: 96 * ms)
+        expect(falling > 0 && falling < loud, "a word does not blink off between sounds")
+        for i in 3...11 { _ = level.push([0, 0], atNs: UInt64(i) * 32 * ms) }
+        expectEqual(level.read(atNs: 384 * ms), 0)
+        expect(!level.push([0], atNs: 384 * ms), "silence schedules nothing")
+        expect(level.push([2000], atNs: 416 * ms), "resume after silence")
+    }
+
+    test("mic meter forgets stalled, cancelled and pre-wake samples") {
+        var level = MicEnvelope()
+        level.setEnabled(true, atNs: 10 * ms)
+        expect(level.push([8000], atNs: 32 * ms), "cold start needs no transcript")
+        expectEqual(level.read(atNs: 300 * ms), 0, "no input callbacks after mute")
+        expect(level.push([8000], atNs: 320 * ms), "device resumed")
+        level.setEnabled(false, atNs: 360 * ms)
+        expect(!level.push([8000], atNs: 370 * ms), "disabled")
+        level.setEnabled(true, atNs: 400 * ms)
+        expect(!level.push([8000], atNs: 380 * ms), "late chunk from the last hold")
+        expectEqual(level.read(atNs: 420 * ms), 0, "old scheduled draw cannot replay a level")
+        expect(level.push([8000], atNs: 430 * ms), "new samples wake the meter")
+        level.setEnabled(true, atNs: 440 * ms)
+        expect(level.read(atNs: 450 * ms) > 0, "new partials must not clear the level")
+    }
+
     // MARK: Resampler
 
     test("resampler 48k to 16k keeps duration") {
@@ -256,6 +310,109 @@ func audioTests() {
         var tl = AudioTimeline()
         for k in 0..<chunks { tl.append(captureNs: t0 + UInt64(k) * 32 * ms, frames: 512, rate: 16_000) }
         return tl
+    }
+
+    test("speech input keeps the start of a cold command in capture order") {
+        var pending = StartupAudio()
+        let first = AudioChunk(tNs: 12 * ms, samples: [1, 2, 3])
+        let next = AudioChunk(tNs: 44 * ms, samples: [4, 5, 6])
+        pending.push(first)
+        pending.push(next)
+        expectEqual(pending.take(), [first, next])
+        expectEqual(pending.take(), [], "a second warmup never replays speech")
+        expect(!pending.discard(), "everything reached the analyzer")
+    }
+
+    test("speech input drops the whole cold command on overflow instead of replaying a suffix") {
+        var pending = StartupAudio()
+        let c = AudioChunk(tNs: 0, samples: [Int16](repeating: 1, count: Chunker.size))
+        for _ in 0...(StartupAudio.limit / Chunker.size) { pending.push(c) }
+        expect(pending.overflow, "the startup queue is bounded")
+        pending.push(c)
+        expectEqual(pending.take(), [], "no clipped words on warmup")
+        expect(pending.discard(), "the caller can tell the user to repeat it")
+        pending.push(c)
+        expectEqual(pending.take(), [c], "the following command starts clean")
+    }
+
+    test("speech input release and cancellation clear warming audio before the next turn") {
+        let t = Transcriber()
+        t.feed([1, 2], tNs: 2 * ms)
+        expect(t.finalize(), "signal a command that ended before readiness")
+        expect(!t.finalize(), "a duplicate release sees no audio")
+        t.feed([3, 4], tNs: 5 * ms)
+        t.cancel()
+        expect(!t.finalize(), "stop discarded the queued audio")
+        t.feed([5, 6], tNs: 7 * ms)
+        expect(t.finalize(throughNs: 8 * ms, utterance: 1), "an early turn end drops pending input too")
+        expect(!t.finalize(), "turn end cannot leak into the next hold")
+    }
+
+    test("speech input cancellation retires a partial and late callbacks cannot reuse its number") {
+        var a = TranscriptAssembler()
+        expectEqual(a.result(text: "open", isFinal: false, endSec: 0.1), .partial(utterance: 1, text: "open"))
+        a.cancel()
+        a.cancel()
+        expectEqual(a.finish(boundarySec: 0), nil)
+        expectEqual(a.result(text: "scroll", isFinal: false, endSec: 0.1), .partial(utterance: 2, text: "scroll"))
+    }
+
+    test("speech input closes file-like holds but keeps hands-free audio streaming") {
+        var p = FinalizePlanner()
+        p.timeline = timeline(chunks: 10)
+        let release = p.plan(micClosed: true, throughNs: nil)
+        expectEqual(release?.endInput, true, "without a next frame timed finalize can hang")
+        expectEqual(release?.through ?? -1, 0.32, accuracy: 1e-9)
+        expect(p.plan(micClosed: false, throughNs: 10_320 * ms) == nil, "same audio")
+        p.finished(sec: 0.32)
+        p.timeline.append(captureNs: 12_000 * ms, frames: 512, rate: 16_000)
+        let held = p.plan(micClosed: false, throughNs: nil)
+        expectEqual(held?.endInput, false, "always-on still captures after a hold")
+        expectEqual(held?.through ?? -1, 0.352, accuracy: 1e-9)
+    }
+
+    test("speech input never closes streaming audio at a timed turn end") {
+        var p = FinalizePlanner()
+        p.timeline = timeline(chunks: 10)
+        let turn = p.plan(micClosed: false, throughNs: 10_200 * ms)
+        expectEqual(turn?.through ?? -1, 0.2, accuracy: 1e-9)
+        expectEqual(turn?.endInput, false)
+        p.finished(sec: 0.2)
+        expectEqual(p.release() ?? -1, 0.32, accuracy: 1e-9)
+    }
+
+    test("speech input mic close supersedes a timed request for its very last frame") {
+        var p = FinalizePlanner()
+        p.timeline = timeline(chunks: 10)
+        let turn = p.plan(micClosed: false, throughNs: 10_320 * ms)
+        expectEqual(turn?.endInput, false)
+        expect(p.plan(micClosed: false, throughNs: 10_320 * ms) == nil, "duplicate timestamp")
+        let release = p.plan(micClosed: true, throughNs: nil)
+        expectEqual(release?.endInput, true, "the timed call cannot wait for the next press")
+        expectEqual(release?.through ?? -1, 0.32, accuracy: 1e-9)
+    }
+
+    test("speech input drops an expired turn end instead of cancelling the next cold request") {
+        let t = Transcriber()
+        t.feed([1, 2], tNs: 10 * ms)
+        expect(!t.finalize(throughNs: 8 * ms, utterance: 1), "the previous turn already closed")
+        expect(t.finalize(), "the new turn was still queued")
+    }
+
+    test("speech input forgets the old engine during sleep, disconnect and cancellation") {
+        var sw = SttSwitch()
+        expectEqual(sw.set(.apple), .start)
+        expectEqual(sw.suspend(true), .stop)
+        expect(!sw.appleActive, "no warmup during sleep")
+        expectEqual(sw.set(.apple), nil)
+        expectEqual(sw.suspend(false), .start)
+        expectEqual(sw.set(nil), .stop)
+        expectEqual(sw.suspend(true), nil)
+        expectEqual(sw.suspend(false), nil, "wait for the new connection's engine")
+        expectEqual(sw.set(.voxtral), nil)
+        expectEqual(sw.suspend(true), nil)
+        expectEqual(sw.set(.apple), nil)
+        expectEqual(sw.suspend(false), .start)
     }
 
     test("the audio timeline maps capture time to analyzer seconds across a gap") {

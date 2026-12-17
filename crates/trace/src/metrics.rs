@@ -76,6 +76,35 @@ fn is_final(s: &Span) -> bool {
     s.attrs.get("final") != Some(&Value::Bool(false))
 }
 
+/// Match each live first word to the latest unused onset in its run.
+/// VAD can confirm speech after a fast partial and backdate the onset.
+/// The segment known at receipt is therefore a lower bound. A null value
+/// means no detector was running. Older traces and bench fixtures have
+/// no such field, so only accept them when the original IDs still agree.
+fn first_partials(ordered: &[&Span]) -> Vec<f64> {
+    let mut active = BTreeMap::new();
+    let mut delays = Vec::new();
+    for s in ordered {
+        let run = s.run.as_str();
+        if s.name == names::VAD_SPEECH_START {
+            active.insert(run, (s.utterance, s.start_ns));
+        } else if s.name == names::STT_FIRST_PARTIAL {
+            let Some(&(Some(id), start)) = active.get(run) else {
+                continue;
+            };
+            let matched = match s.attrs.get("vad_at_receipt") {
+                Some(v) => v.as_u64().is_some_and(|last| id >= last),
+                None => s.utterance == Some(id),
+            };
+            if matched {
+                delays.push(ms(start, s.start_ns));
+                active.remove(run);
+            }
+        }
+    }
+    delays
+}
+
 fn row(metric: &str, values: Vec<f64>, target_ms: Option<f64>) -> Option<MetricRow> {
     if values.is_empty() {
         return None;
@@ -93,19 +122,12 @@ fn row(metric: &str, values: Vec<f64>, target_ms: Option<f64>) -> Option<MetricR
 pub fn compute(spans: &[Span]) -> Vec<MetricRow> {
     let utts = per_utterance(spans);
 
-    let mut first_partial = vec![];
     let mut end_of_turn = vec![];
     let mut ack = vec![];
     let mut reply_gap = vec![];
     let mut click = vec![];
 
     for t in utts.values() {
-        if let (Some(start), Some(partial)) = (
-            first(t, names::VAD_SPEECH_START),
-            first(t, names::STT_FIRST_PARTIAL),
-        ) {
-            first_partial.push(ms(start, partial));
-        }
         if let Some(turn) = first(t, names::TURN_END) {
             if let Some(se) = speech_end_before(t, turn) {
                 end_of_turn.push(ms(se, turn));
@@ -198,7 +220,7 @@ pub fn compute(spans: &[Span]) -> Vec<MetricRow> {
     }
 
     [
-        row("first_partial", first_partial, Some(300.0)),
+        row("first_partial", first_partials(&ordered), Some(300.0)),
         row("end_of_turn", end_of_turn, Some(500.0)),
         row("ack", ack, Some(300.0)),
         row("reply_gap", reply_gap, Some(500.0)),

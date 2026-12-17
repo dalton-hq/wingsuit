@@ -28,9 +28,15 @@ final class SettingsWindow: NSWindow {
     /// (Settings… in the menu, the dock's or the panel's gear, a toast's "Fix it"): a normal window,
     /// so it may activate Wingsuit.
     func show(section: SettingsSection? = nil) {
-        if let section { model.section = section }
+        model.opened(at: section)
         makeKeyAndOrderFront(nil)
         NSApp.activate()
+    }
+
+    /// The close button or ⌘W: the page stops asking the core until it opens again.
+    override func close() {
+        model.closed()
+        super.close()
     }
 }
 
@@ -66,8 +72,9 @@ enum SettingsSamples {
         "models.decide_timeout_ms": .int(1500),
         "models.ollama_url": .string("http://127.0.0.1:11434"),
         "models.llm_compose": .string("claude-haiku-5-5"),
-        "models.llm_plan": .string("claude-opus-5-5"),
-        "models.llm_deep": .string("claude-fable-5-2"),
+        "models.llm_plan": .string("claude-haiku-5-5"),
+        "models.llm_deep": .string("claude-haiku-5-5"),
+        "models.llm_reason": .string("claude-opus-5-5"),
         "models.local_compose": .string("qwen3.5:9b"),
         "models.local_plan": .string("qwen3.5:9b"),
         "models.local_deep": .string("hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M"),
@@ -101,15 +108,37 @@ enum SettingsSamples {
         LatencyRow(metric: "capture", n: 120, p50Ms: 38, p95Ms: 71.5, targetMs: nil),
     ]
 
-    /// One PNG per settings page, in a window frame like page 5.
+    /// What the core reports with Ollama serving the two defaults and a Claude sign-in that works.
+    static let report = ModelsReport(id: 1, claude: .ready, ollamaRunning: true, ollamaModels: [
+        OllamaModel(name: "qwen3.5:9b", vision: true),
+        OllamaModel(name: "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M", vision: true),
+    ])
+
+    /// One PNG per settings page, in a window frame like page 5, then Models from the Claude side, with
+    /// the consent prompt open, and in trouble: no Claude sign-in, and an Ollama with nothing installed.
     static func views() -> [(String, AnyView)] {
-        SettingsSection.allCases.map { section in
-            let model = SettingsModel(values: values, latency: latency)
-            model.section = section
-            return ("settings-\(section.rawValue)", AnyView(SettingsSnapshotFrame {
-                SettingsView(model: model)
-            }))
-        }
+        var claude = values
+        claude["privacy.local_only"] = .bool(false)
+        claude["privacy.cloud_consent"] = .bool(true)
+        var signedOut = report
+        signedOut.claude = .signedOut
+        var empty = report
+        empty.ollamaModels = []
+        return SettingsSection.allCases.map { ("settings-\($0.rawValue)", page($0)) } + [
+            ("settings-models-claude", page(.models, values: claude)),
+            ("settings-models-consent", page(.models, prompt: .ask)),
+            ("settings-models-signed-out", page(.models, values: claude, report: signedOut)),
+            ("settings-models-no-models", page(.models, report: empty)),
+        ]
+    }
+
+    private static func page(_ section: SettingsSection, values: [String: JSONValue] = values,
+                             report: ModelsReport = report, prompt: ConsentPrompt? = nil) -> AnyView {
+        let model = SettingsModel(values: values, latency: latency)
+        model.section = section
+        model.report = report
+        model.prompt = prompt
+        return AnyView(SettingsSnapshotFrame { SettingsView(model: model) })
     }
 }
 

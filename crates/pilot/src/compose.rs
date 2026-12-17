@@ -36,7 +36,7 @@ use crate::fallback::system_prompt;
 use crate::rollback::{UndoEntry, UndoKind};
 use crate::skills::Selector;
 use crate::spans::QUOTE_MARKERS;
-use crate::ui::bar_waiting;
+use crate::ui::bar_problem;
 use crate::verify;
 use crate::vision::user;
 
@@ -146,7 +146,7 @@ pub async fn compose_into(
     // Nothing from a blackout app goes to any model.
     if !ctx.cfg.blackout_list().allows(&snap.info.bundle_id) {
         let text = copy::blackout(&snap.info.app_name);
-        ctx.ui.send(CoreMsg::Bar(bar_waiting(&ctx.name, &text)));
+        ctx.ui.send(CoreMsg::Bar(bar_problem(&ctx.name, &text)));
         return Err(LlmError::Blocked(text));
     }
     let el = snap
@@ -270,7 +270,7 @@ pub(crate) async fn compose_with(
             log_undo(ctx, field).await;
             ctx.ui.send(CoreMsg::OverlayClear { id: Some(cursor) });
             ctx.ui
-                .send(CoreMsg::Bar(bar_waiting(&ctx.name, copy::COMPOSE_PARTIAL)));
+                .send(CoreMsg::Bar(bar_problem(&ctx.name, copy::COMPOSE_PARTIAL)));
             return Err(ComposeFailed {
                 err,
                 shown: copy::COMPOSE_PARTIAL,
@@ -283,7 +283,7 @@ pub(crate) async fn compose_with(
     }
     ctx.ui.send(CoreMsg::OverlayClear { id: Some(cursor) });
     ctx.ui
-        .send(CoreMsg::Bar(bar_waiting(&ctx.name, COMPOSE_FAILED)));
+        .send(CoreMsg::Bar(bar_problem(&ctx.name, COMPOSE_FAILED)));
     Err(failed(last))
 }
 

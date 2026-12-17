@@ -168,6 +168,10 @@ enum BarButton: String, Codable, CaseIterable {
     case stop, resume
 }
 
+enum BarFeedback: String, Codable, CaseIterable {
+    case answer, question, problem
+}
+
 enum AgentState: String, Codable, CaseIterable {
     case working, waiting, confirm, paused, done, failed
 }
@@ -191,20 +195,28 @@ struct BarState: Codable, Equatable {
     var agents: [AgentDot]
     var button: BarButton?
     var countdownMs: UInt32?
+    /// Present only while the core is asking for one use of the foreground.
+    var borrowId: UInt64?
+    /// Older cores leave the meaning of a waiting message unspecified.
+    var feedback: BarFeedback?
 
     init(kind: BarKind, text: String, detail: String? = nil, agents: [AgentDot] = [],
-         button: BarButton? = nil, countdownMs: UInt32? = nil) {
+         button: BarButton? = nil, countdownMs: UInt32? = nil, borrowId: UInt64? = nil,
+         feedback: BarFeedback? = nil) {
         self.kind = kind
         self.text = text
         self.detail = detail
         self.agents = agents
         self.button = button
         self.countdownMs = countdownMs
+        self.borrowId = borrowId
+        self.feedback = feedback
     }
 
     enum CodingKeys: String, CodingKey {
-        case kind, text, detail, agents, button
+        case kind, text, detail, agents, button, feedback
         case countdownMs = "countdown_ms"
+        case borrowId = "borrow_id"
     }
 
     func encode(to encoder: Encoder) throws {
@@ -215,6 +227,8 @@ struct BarState: Codable, Equatable {
         try c.encode(agents, forKey: .agents)
         try c.encodeNullable(button, forKey: .button)
         try c.encodeNullable(countdownMs, forKey: .countdownMs)
+        try c.encodeIfPresent(borrowId, forKey: .borrowId)
+        try c.encodeIfPresent(feedback, forKey: .feedback)
     }
 }
 
@@ -302,6 +316,41 @@ struct DoctorCheckMsg: Codable, Equatable {
         try c.encode(detail, forKey: .detail)
         try c.encodeNullable(fix, forKey: .fix)
     }
+}
+
+/// The answer to a `models.request` (the fields sit beside "type"): whether Claude is usable and
+/// which models the local Ollama has. `id` echoes the request's, so a late answer to an older
+/// question can be dropped.
+struct ModelsReport: Codable, Equatable {
+    var id: UInt64
+    var claude: ClaudeState
+    /// Always false for an Ollama address off this Mac: the core never contacts one.
+    var ollamaRunning: Bool
+    var ollamaModels: [OllamaModel]
+
+    enum CodingKeys: String, CodingKey {
+        case id, claude
+        case ollamaRunning = "ollama_running"
+        case ollamaModels = "ollama_models"
+    }
+}
+
+/// Whether Claude jobs can go to Claude (`models.report`).
+enum ClaudeState: String, Codable, CaseIterable {
+    /// The core holds a working credential.
+    case ready
+    /// A sign-in looks present but the core has none that works: not checked yet before consent,
+    /// a failed lookup after it.
+    case found
+    /// No credentials in sight.
+    case signedOut = "signed_out"
+}
+
+/// One installed Ollama model. `name` is the full tag, as `ollama pull` takes it.
+struct OllamaModel: Codable, Equatable {
+    var name: String
+    /// Ollama lists "vision" among the model's capabilities.
+    var vision: Bool
 }
 
 struct LatencyRow: Codable, Equatable {
@@ -461,12 +510,18 @@ enum ShellMsg: Codable, Equatable {
     case transcriptPartial(utterance: UInt64, text: String, tNs: UInt64)
     case transcriptFinal(utterance: UInt64, text: String, tNs: UInt64)
     case userTyped(text: String, tNs: UInt64)
+    /// The user asked the assistant to handle a task. Preserve explicit dictation commands.
+    case userTask(text: String, tNs: UInt64)
+    /// Forget the panel's outstanding follow-up, leaving active work running.
+    case userDismiss(tNs: UInt64)
     case hotkey(action: HotkeyAction, tNs: UInt64)
     case userActivity(win: WindowRef, kind: ActivityKind, x: Double, y: Double, tNs: UInt64)
     case uiAnswer(agent: String, question: UInt64, choice: UInt32)
     /// `agent: nil` stops every agent.
     case uiStop(agent: String?, tNs: UInt64)
-    case uiResume(agent: String)
+    /// New Resume taps always set pausedOnly. Old messages still decode without it.
+    case uiResume(agent: String, pausedOnly: Bool = false)
+    case uiAllowForeground(agent: String, borrowId: UInt64)
     case uiStuck(agent: String, reply: StuckReply)
     case uiConsent(cloud: Bool)
     case settingsSet(key: String, value: JSONValue)
@@ -478,11 +533,14 @@ enum ShellMsg: Codable, Equatable {
     /// The mic closed (the talk key let go, a hands-free session over). Sent after the last audio
     /// chunk: the core ends the open turn once it has heard it.
     case micClosed(tNs: UInt64)
+    /// Asks which models the settings page can offer; the `models.report` echoes `id`.
+    case modelsRequest(id: UInt64)
 
     static let allTypeNames = [
-        "hello", "transcript.partial", "transcript.final", "user.typed", "hotkey", "user.activity", "ui.answer",
-        "ui.stop", "ui.resume", "ui.stuck", "ui.consent", "settings.set", "ocr.result", "doctor.request",
-        "ui.intent", "mic.closed",
+        "hello", "transcript.partial", "transcript.final", "user.typed", "user.task", "user.dismiss",
+        "hotkey", "user.activity", "ui.answer",
+        "ui.stop", "ui.resume", "ui.allow_foreground", "ui.stuck", "ui.consent", "settings.set", "ocr.result", "doctor.request",
+        "ui.intent", "mic.closed", "models.request",
     ]
 
     var typeName: String {
@@ -491,11 +549,14 @@ enum ShellMsg: Codable, Equatable {
         case .transcriptPartial: return "transcript.partial"
         case .transcriptFinal: return "transcript.final"
         case .userTyped: return "user.typed"
+        case .userTask: return "user.task"
+        case .userDismiss: return "user.dismiss"
         case .hotkey: return "hotkey"
         case .userActivity: return "user.activity"
         case .uiAnswer: return "ui.answer"
         case .uiStop: return "ui.stop"
         case .uiResume: return "ui.resume"
+        case .uiAllowForeground: return "ui.allow_foreground"
         case .uiStuck: return "ui.stuck"
         case .uiConsent: return "ui.consent"
         case .settingsSet: return "settings.set"
@@ -503,6 +564,7 @@ enum ShellMsg: Codable, Equatable {
         case .doctorRequest: return "doctor.request"
         case .uiIntent: return "ui.intent"
         case .micClosed: return "mic.closed"
+        case .modelsRequest: return "models.request"
         }
     }
 
@@ -521,6 +583,11 @@ enum ShellMsg: Codable, Equatable {
             self = .transcriptFinal(utterance: try c.decode(UInt64.self, forKey: "utterance"),
                                     text: try c.decode(String.self, forKey: "text"),
                                     tNs: try c.decode(UInt64.self, forKey: "t_ns"))
+        case "user.task":
+            self = .userTask(text: try c.decode(String.self, forKey: "text"),
+                             tNs: try c.decode(UInt64.self, forKey: "t_ns"))
+        case "user.dismiss":
+            self = .userDismiss(tNs: try c.decode(UInt64.self, forKey: "t_ns"))
         case "user.typed":
             self = .userTyped(text: try c.decode(String.self, forKey: "text"),
                               tNs: try c.decode(UInt64.self, forKey: "t_ns"))
@@ -541,7 +608,11 @@ enum ShellMsg: Codable, Equatable {
             self = .uiStop(agent: try c.decodeIfPresent(String.self, forKey: "agent"),
                            tNs: try c.decode(UInt64.self, forKey: "t_ns"))
         case "ui.resume":
-            self = .uiResume(agent: try c.decode(String.self, forKey: "agent"))
+            self = .uiResume(agent: try c.decode(String.self, forKey: "agent"),
+                             pausedOnly: try c.decodeIfPresent(Bool.self, forKey: "paused_only") ?? false)
+        case "ui.allow_foreground":
+            self = .uiAllowForeground(agent: try c.decode(String.self, forKey: "agent"),
+                                      borrowId: try c.decode(UInt64.self, forKey: "borrow_id"))
         case "ui.stuck":
             self = .uiStuck(agent: try c.decode(String.self, forKey: "agent"),
                             reply: try c.decode(StuckReply.self, forKey: "reply"))
@@ -560,6 +631,8 @@ enum ShellMsg: Codable, Equatable {
                              tNs: try c.decode(UInt64.self, forKey: "t_ns"))
         case "mic.closed":
             self = .micClosed(tNs: try c.decode(UInt64.self, forKey: "t_ns"))
+        case "models.request":
+            self = .modelsRequest(id: try c.decode(UInt64.self, forKey: "id"))
         default:
             throw DecodingError.dataCorruptedError(forKey: "type", in: c, debugDescription: "unknown shell message \(type)")
         }
@@ -576,8 +649,10 @@ enum ShellMsg: Codable, Equatable {
             try c.encode(utterance, forKey: "utterance")
             try c.encode(text, forKey: "text")
             try c.encode(tNs, forKey: "t_ns")
-        case let .userTyped(text, tNs):
+        case let .userTyped(text, tNs), let .userTask(text, tNs):
             try c.encode(text, forKey: "text")
+            try c.encode(tNs, forKey: "t_ns")
+        case let .userDismiss(tNs):
             try c.encode(tNs, forKey: "t_ns")
         case let .hotkey(action, tNs):
             try c.encode(action, forKey: "action")
@@ -595,8 +670,12 @@ enum ShellMsg: Codable, Equatable {
         case let .uiStop(agent, tNs):
             try c.encodeNullable(agent, forKey: "agent")
             try c.encode(tNs, forKey: "t_ns")
-        case let .uiResume(agent):
+        case let .uiResume(agent, pausedOnly):
             try c.encode(agent, forKey: "agent")
+            if pausedOnly { try c.encode(true, forKey: "paused_only") }
+        case let .uiAllowForeground(agent, borrowId):
+            try c.encode(agent, forKey: "agent")
+            try c.encode(borrowId, forKey: "borrow_id")
         case let .uiStuck(agent, reply):
             try c.encode(agent, forKey: "agent")
             try c.encode(reply, forKey: "reply")
@@ -615,6 +694,8 @@ enum ShellMsg: Codable, Equatable {
             try c.encode(tNs, forKey: "t_ns")
         case let .micClosed(tNs):
             try c.encode(tNs, forKey: "t_ns")
+        case let .modelsRequest(id):
+            try c.encode(id, forKey: "id")
         }
     }
 }
@@ -643,11 +724,13 @@ enum CoreMsg: Codable, Equatable {
     case sttEngine(engine: SttEngine)
     /// The doctor's checks, answering `doctor.request`.
     case doctor(checks: [DoctorCheckMsg])
+    /// The answer to a `models.request`.
+    case modelsReport(ModelsReport)
 
     static let allTypeNames = [
         "hello", "bar.state", "overlay.draw", "overlay.clear", "panel.update", "speak", "ocr.request",
         "settings.snapshot", "latency.update", "consent.request", "stt.finalize", "stt.engine",
-        "doctor.report",
+        "doctor.report", "models.report",
     ]
 
     var typeName: String {
@@ -665,6 +748,7 @@ enum CoreMsg: Codable, Equatable {
         case .sttFinalize: return "stt.finalize"
         case .sttEngine: return "stt.engine"
         case .doctor: return "doctor.report"
+        case .modelsReport: return "models.report"
         }
     }
 
@@ -704,6 +788,8 @@ enum CoreMsg: Codable, Equatable {
             self = .sttEngine(engine: try c.decode(SttEngine.self, forKey: "engine"))
         case "doctor.report":
             self = .doctor(checks: try c.decode([DoctorCheckMsg].self, forKey: "checks"))
+        case "models.report":
+            self = .modelsReport(try ModelsReport(from: decoder))  // newtype variant, like bar.state
         default:
             throw DecodingError.dataCorruptedError(forKey: "type", in: c, debugDescription: "unknown core message \(type)")
         }
@@ -745,6 +831,8 @@ enum CoreMsg: Codable, Equatable {
             try c.encode(engine, forKey: "engine")
         case let .doctor(checks):
             try c.encode(checks, forKey: "checks")
+        case let .modelsReport(report):
+            try report.encode(to: encoder)
         }
     }
 }

@@ -1,7 +1,7 @@
 //! Task 39: `wingsuit mcp`, the MCP server that lets other agents drive the pilot over stdio.
 //!
-//! Hermetic: the client is a `tokio::io::duplex` pair, the runtime is headless on a
-//! `FakeDriver` and a `FakeDecider`, and nothing touches the network, a mic or a real app.
+//! The client uses a `tokio::io::duplex` pair. Reviews use a `FakeShell` over a private
+//! Unix socket. The driver and deciders are fakes. No network, mic or real app is used.
 //! `WINGSUIT_HOME` is process-wide, so every test holds [`ENV`].
 
 use std::collections::{BTreeMap, HashMap};
@@ -24,7 +24,7 @@ use wingsuit_decide::{
 };
 use wingsuit_hands::fake::{DriverCall, FakeDriver};
 use wingsuit_pilot::copy;
-use wingsuit_proto::messages::{CoreMsg, Mark};
+use wingsuit_proto::messages::{BarKind, CoreMsg, Mark};
 use wingsuit_proto::screen::{Element, Rect, WindowInfo, WindowRef, WindowSnapshot};
 use wingsuit_trace::MemorySink;
 
@@ -176,7 +176,7 @@ fn clicks(driver: &FakeDriver) -> Vec<String> {
         .collect()
 }
 
-/// A headless runtime on fakes, a client on the other end of a duplex pipe, and the server
+/// A runtime on fakes, a client on the other end of a duplex pipe, and the server
 /// task between them.
 struct Rig {
     _guard: tokio::sync::MutexGuard<'static, ()>,
@@ -187,11 +187,7 @@ struct Rig {
 }
 
 async fn rig(target: &'static str) -> Rig {
-    rig_with(target, None).await
-}
-
-async fn rig_with(target: &'static str, options: Option<McpOptions>) -> Rig {
-    rig_full(target, options, false).await
+    rig_full(target, false).await
 }
 
 /// Takes the env lock and points `WINGSUIT_HOME` at a fresh short dir.
@@ -237,18 +233,13 @@ async fn runtime(
     (rt, driver)
 }
 
-async fn rig_full(target: &'static str, options: Option<McpOptions>, headless: bool) -> Rig {
+async fn rig_full(target: &'static str, headless: bool) -> Rig {
     let (guard, home) = home().await;
     let (rt, driver) = runtime(target, None, headless).await;
 
     let (theirs, ours) = tokio::io::duplex(64 * 1024);
     let (server_read, server_write) = tokio::io::split(theirs);
-    let server = tokio::spawn(async move {
-        match options {
-            Some(o) => serve_with(server_read, server_write, rt, o).await,
-            None => serve(server_read, server_write, rt).await,
-        }
-    });
+    let server = tokio::spawn(serve(server_read, server_write, rt));
     let (read, write) = tokio::io::split(ours);
     Rig {
         _guard: guard,
@@ -261,6 +252,37 @@ async fn rig_full(target: &'static str, options: Option<McpOptions>, headless: b
         },
         server,
     }
+}
+
+/// Keep the shell connected for the full lifetime of the pending Send. The server
+/// still owns its runtime, so the local status, timeout and cancellation paths run.
+async fn send_rig(options: McpOptions) -> (Rig, FakeShell) {
+    let (guard, home) = home().await;
+    let socket = home.path().join("core.sock");
+    let (rt, driver) = runtime("Send", Some(socket.clone()), false).await;
+    let shell = attached_shell(&socket).await;
+    (serve_rig(guard, home, rt, driver, options), shell)
+}
+
+/// Wait for the real confirmation messages before racing the task with Stop,
+/// cancellation or EOF. A transient busy flag could precede a refused review.
+async fn pending_send(rig: &mut Rig, shell: &mut FakeShell) -> Value {
+    let bar = shell
+        .recv_until(
+            |m| matches!(m, CoreMsg::Bar(b) if b.kind == BarKind::Confirm),
+            T,
+        )
+        .await;
+    assert!(bar.is_some(), "no confirmation on the pill");
+    assert!(
+        shell.received().iter().any(is_confirm),
+        "no overlay confirmation"
+    );
+    assert!(clicks(&rig.driver).is_empty(), "Send landed before review");
+    let status = payload(&rig.client.tool("status", json!({})).await);
+    assert_eq!(status["busy"], true, "{status}");
+    assert!(!status["agents"].as_array().unwrap().is_empty(), "{status}");
+    status
 }
 
 /// The server on `rt` with `options`, and a client.
@@ -551,7 +573,7 @@ async fn do_task_dry_run_acts_on_nothing_and_the_next_task_acts() {
 
 #[tokio::test]
 async fn do_task_without_wait_returns_at_once() {
-    let mut rig = rig("Send").await;
+    let (mut rig, mut shell) = send_rig(McpOptions::default()).await;
     rig.client.handshake().await;
     let r = rig
         .client
@@ -565,11 +587,7 @@ async fn do_task_without_wait_returns_at_once() {
         "{out}"
     );
     assert!(out.get("outcomes").is_none(), "no outcomes yet: {out}");
-    // Sending is risky: it sits in its countdown, and `status` shows the agent.
-    let s = until_status(&mut rig.client, |s| {
-        s["busy"] == true && !s["agents"].as_array().unwrap().is_empty()
-    })
-    .await;
+    let s = pending_send(&mut rig, &mut shell).await;
     assert_eq!(s["you_said"], "click send");
     rig.client.tool("stop", json!({})).await;
     until_status(&mut rig.client, |s| s["busy"] == false).await;
@@ -583,7 +601,7 @@ async fn do_task_that_outlasts_the_timeout_says_so() {
         wait_timeout: Duration::ZERO,
         ..McpOptions::default()
     };
-    let mut rig = rig_with("Send", Some(options)).await;
+    let (mut rig, mut shell) = send_rig(options).await;
     rig.client.handshake().await;
     let r = rig
         .client
@@ -591,8 +609,10 @@ async fn do_task_that_outlasts_the_timeout_says_so() {
         .await;
     assert_eq!(r["result"]["isError"], true, "{r}");
     assert_eq!(payload(&r)["timed_out"], true);
+    pending_send(&mut rig, &mut shell).await;
     rig.client.tool("stop", json!({})).await;
     until_status(&mut rig.client, |s| s["busy"] == false).await;
+    assert!(clicks(&rig.driver).is_empty());
     hang_up(rig).await;
 }
 
@@ -633,7 +653,7 @@ async fn status_reports_agents() {
 
 #[tokio::test]
 async fn stop_cancels() {
-    let mut rig = rig("Send").await;
+    let (mut rig, mut shell) = send_rig(McpOptions::default()).await;
     rig.client.handshake().await;
     // A waiting do_task must not block the server: `stop` is answered while it waits.
     let task_id = rig
@@ -643,24 +663,11 @@ async fn stop_cancels() {
             json!({"name": "do_task", "arguments": {"text": "click send"}}),
         )
         .await;
-    // Sending is risky, so the step sits in its countdown (3 s) until it is stopped.
-    // (`status` calls interleave with the do_task reply, so read by id.)
-    let stop_id = loop {
-        let id = rig
-            .client
-            .request("tools/call", json!({"name": "status", "arguments": {}}))
-            .await;
-        let r = rig.client.recv().await;
-        assert_eq!(r["id"], id, "no do_task reply yet: {r}");
-        let s = payload(&r);
-        if s["busy"] == true && !s["agents"].as_array().unwrap().is_empty() {
-            break rig
-                .client
-                .request("tools/call", json!({"name": "stop", "arguments": {}}))
-                .await;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    };
+    pending_send(&mut rig, &mut shell).await;
+    let stop_id = rig
+        .client
+        .request("tools/call", json!({"name": "stop", "arguments": {}}))
+        .await;
     // Both replies arrive, in either order.
     let mut replies = HashMap::new();
     for _ in 0..2 {
@@ -676,12 +683,12 @@ async fn stop_cancels() {
 
 #[tokio::test]
 async fn stop_with_another_agents_name_leaves_the_task_running() {
-    let mut rig = rig("Send").await;
+    let (mut rig, mut shell) = send_rig(McpOptions::default()).await;
     rig.client.handshake().await;
     rig.client
         .tool("do_task", json!({"text": "click send", "wait": false}))
         .await;
-    until_status(&mut rig.client, |s| s["busy"] == true).await;
+    pending_send(&mut rig, &mut shell).await;
     let r = rig.client.tool("stop", json!({"agent": "Z"})).await;
     assert_eq!(r["result"]["isError"], false, "{r}");
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -887,7 +894,7 @@ async fn logs_go_to_stderr_and_never_to_the_writer() {
 
 #[tokio::test]
 async fn input_that_ends_mid_wait_stops_cleanly() {
-    let mut rig = rig("Send").await;
+    let (mut rig, mut shell) = send_rig(McpOptions::default()).await;
     rig.client.handshake().await;
     rig.client
         .request(
@@ -895,28 +902,12 @@ async fn input_that_ends_mid_wait_stops_cleanly() {
             json!({"name": "do_task", "arguments": {"text": "click send"}}),
         )
         .await;
-    until_status_or_skip(&mut rig).await;
+    pending_send(&mut rig, &mut shell).await;
     // The client goes away with a task waiting: the server stops, the runtime shuts down and
     // nothing is clicked.
     let driver = rig.driver.clone();
     hang_up(rig).await;
     assert!(clicks(&driver).is_empty());
-}
-
-/// `status` while a do_task reply is still pending: read replies by id.
-async fn until_status_or_skip(rig: &mut Rig) {
-    loop {
-        let id = rig
-            .client
-            .request("tools/call", json!({"name": "status", "arguments": {}}))
-            .await;
-        let r = rig.client.recv().await;
-        assert_eq!(r["id"], id);
-        if payload(&r)["busy"] == true {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
 }
 
 #[test]
@@ -1005,10 +996,26 @@ async fn each_waiting_call_returns_only_its_own_outcomes() {
     hang_up(rig).await;
 }
 
+/// A non-headless configuration cannot stand in for an actual review channel.
+#[tokio::test]
+async fn a_missing_review_channel_blocks_send_even_without_the_headless_flag() {
+    let mut rig = rig("Send").await;
+    rig.client.handshake().await;
+    let result = payload(
+        &rig.client
+            .tool("do_task", json!({"text": "click send"}))
+            .await,
+    );
+    assert_eq!(result["outcomes"][0]["outcome"], "blocked", "{result}");
+    assert_eq!(result["outcomes"][0]["reason"], copy::REVIEW_LOST);
+    assert!(clicks(&rig.driver).is_empty());
+    hang_up(rig).await;
+}
+
 /// Important 2b: with no shell attached, a send is refused, never counted down unseen.
 #[tokio::test]
 async fn headless_send_is_blocked_and_says_where_to_confirm() {
-    let mut rig = rig_full("Send", None, true).await;
+    let mut rig = rig_full("Send", true).await;
     rig.client.handshake().await;
     let r = rig
         .client
@@ -1032,12 +1039,12 @@ async fn headless_send_is_blocked_and_says_where_to_confirm() {
 /// Minor 1: cancelling a waiting do_task stops its task, and the cancelled id gets no reply.
 #[tokio::test]
 async fn cancelling_a_call_stops_its_task_and_sends_no_reply() {
-    let mut rig = rig("Send").await;
+    let (mut rig, mut shell) = send_rig(McpOptions::default()).await;
     rig.client.handshake().await;
     rig.client
         .send(call(301, "do_task", json!({"text": "click send"})))
         .await;
-    until_status_or_skip(&mut rig).await;
+    pending_send(&mut rig, &mut shell).await;
     rig.client
         .send(json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 301, "reason": "user pressed Esc"}}))
         .await;
@@ -1053,12 +1060,12 @@ async fn cancelling_a_call_stops_its_task_and_sends_no_reply() {
 /// Cancelling a queued call drops only that task; the running one goes on.
 #[tokio::test]
 async fn cancelling_a_queued_call_leaves_the_running_task_alone() {
-    let mut rig = rig("Send").await;
+    let (mut rig, mut shell) = send_rig(McpOptions::default()).await;
     rig.client.handshake().await;
     rig.client
         .send(call(401, "do_task", json!({"text": "click send"})))
         .await;
-    until_status_or_skip(&mut rig).await;
+    pending_send(&mut rig, &mut shell).await;
     rig.client
         .send(call(402, "do_task", json!({"text": "click reply"})))
         .await;
@@ -1227,6 +1234,7 @@ async fn over_the_relay_status_shows_only_our_own_tasks() {
             "click send",
             wingsuit_proto::messages::TaskOverrides {
                 dry_run: Some(true),
+                ..Default::default()
             },
         )
         .await

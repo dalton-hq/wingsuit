@@ -10,5 +10,5 @@ pub mod fake;
 pub mod mcp;
 pub mod menu;
 
-pub use driver::{ActionOutcome, Driver, Effect, ElementRef};
+pub use driver::{ActionOutcome, Driver, Effect, ElementRef, ScrollPosition};
 pub use error::DriverError;

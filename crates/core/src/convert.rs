@@ -92,6 +92,7 @@ pub fn llm_config(cfg: &Config) -> LlmConfig {
         compose: pair(&m.llm_compose, &m.local_compose),
         plan: pair(&m.llm_plan, &m.local_plan),
         deep: pair(&m.llm_deep, &m.local_deep),
+        reason: pair(&m.llm_reason, &m.local_plan),
     }
 }
 
@@ -184,7 +185,8 @@ impl OutcomeLine {
                 line.label = Some(label.clone());
                 line.n = Some(*n);
             }
-            StepOutcome::Waiting(reason)
+            StepOutcome::Question(reason)
+            | StepOutcome::Waiting(reason)
             | StepOutcome::Blocked(reason)
             | StepOutcome::NeedsForeground(reason)
             | StepOutcome::Failed(reason) => line.reason = Some(reason.clone()),
@@ -425,6 +427,13 @@ mod tests {
         assert_eq!(l.plan.1.model, "llama4:8b");
         assert_eq!(l.plan.1.provider, Provider::Ollama);
         assert_eq!(l.plan.0.provider, Provider::Anthropic);
+        // A hard loop turn escalates to the reasoning model, and offline to the local planner.
+        cfg.models.llm_reason = "claude-fable-5-2".into();
+        let l = llm_config(&cfg);
+        assert_eq!(l.reason.0.model, "claude-fable-5-2");
+        assert_eq!(l.reason.0.provider, Provider::Anthropic);
+        assert_eq!(l.reason.1.model, "llama4:8b");
+        assert_eq!(l.reason.1.provider, Provider::Ollama);
     }
 
     #[test]
@@ -478,6 +487,14 @@ mod tests {
             outcome_json("x", &StepOutcome::Asked { answered: false }),
             r#"{"task":"x","outcome":"asked","reason":"skipped"}"#
         );
+        let ask = StepOutcome::Question("Which budget?".into());
+        let wire: proto::OutcomeLine = OutcomeLine::new("x", &ask).into();
+        assert_eq!(
+            wire_json_line(&wire),
+            r#"{"task":"x","outcome":"asked","reason":"Which budget?"}"#
+        );
+        assert_eq!(wire_json_line(&wire), outcome_json("x", &ask));
+        assert!(!wire_outcome_ok(&wire));
         assert!(outcome_ok(&done) && outcome_ok(&would));
         assert!(!outcome_ok(&StepOutcome::Deferred));
     }

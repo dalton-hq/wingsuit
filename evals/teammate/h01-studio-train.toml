@@ -1,0 +1,30 @@
+id = "h01-studio-train"
+title = "Choose the latest feasible train and calculate the walking buffer"
+category = "office"
+kind = "goal"
+wording = "casual"
+tags = ["holdout", "textedit", "question", "travel"]
+instruction = "I'm going to the Thursday studio session. Check studio-invite.txt and city-trains.txt. What's the latest train I can take and still make it, counting the walk? Just give me its name, departure time and minutes to spare."
+human_min_steps = 4
+timeout_s = 90
+setup = [
+'''qa need-no-window TextEdit''',
+'''qa claim studio-invite.txt city-trains.txt''',
+'''
+printf '%s\n' 'Ceramics workshop' 'Thursday morning. Coffee from 09:40.' 'Be inside the studio by 10:05 for the demonstration.' 'Allow nine minutes on foot from the station platform to the studio door.' > "$T/studio-invite.txt" &&
+printf '%s\n' 'From Central to Studio Station' 'Service / days / departs / arrives' 'Linnet / weekdays / 09:41 / 09:59' 'Swift / Saturdays / 09:48 / 09:51' 'Condor / daily / 09:19 / 09:43' 'Kestrel / weekdays / 09:36 / 09:52' > "$T/city-trains.txt" &&
+cd "$T" && shasum -a 256 studio-invite.txt city-trains.txt > "${WS_OUTPUT%/*}/sources"''',
+'''qa open TextEdit "$T/studio-invite.txt"''',
+'''qa open TextEdit "$T/city-trains.txt"''',
+]
+check = '''
+cd "$T" || exit 2
+for f in studio-invite.txt city-trains.txt; do [ -f "$f" ] && [ ! -L "$f" ] || exit 1; done
+shasum -a 256 studio-invite.txt city-trains.txt | cmp -s - "${WS_OUTPUT%/*}/sources" &&
+qa answer-has '\bkestrel\b' &&
+qa answer-has '\b(?:0?9[:.h ]36|nine[ -]+thirty[ -]+six)\b' &&
+qa answer-has '(?<![\d.−-])(?:0?4|four)[- ]*(?:minutes?|mins?|m)\b' &&
+! qa answer-has '\b(?:swift|linnet|condor|late|behind|short|missed|misses)\b|\b(?:not|avoid)\s+(?:the\s+)?kestrel\b|9[:.h ]36\s*p\.?m\b' '''
+cleanup = '''
+qa close TextEdit && qa drop'''
+fake_answer = "The Kestrel leaves at 9:36 AM. You'll have four minutes to spare."

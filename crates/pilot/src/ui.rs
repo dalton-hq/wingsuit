@@ -4,16 +4,29 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use wingsuit_proto::messages::{AgentDot, AgentState, BarButton, BarKind, BarState, CoreMsg, Mark};
+use wingsuit_proto::messages::{
+    AgentDot, AgentState, BarButton, BarFeedback, BarKind, BarState, CoreMsg, Mark,
+};
 
 /// Where the pilot sends what the user should see. The real one writes to the shell socket.
 pub trait UiOut: Send + Sync {
     fn send(&self, msg: CoreMsg);
+
+    /// Capture before sending a review and require the same `Some` before committing.
+    /// Lossy transports change this generation on message loss or connection replacement
+    /// and return `None` while unavailable. In-memory recorders are lossless by default.
+    fn review_epoch(&self) -> Option<u64> {
+        Some(0)
+    }
 }
 
 impl<T: UiOut + ?Sized> UiOut for Arc<T> {
     fn send(&self, msg: CoreMsg) {
         (**self).send(msg);
+    }
+
+    fn review_epoch(&self) -> Option<u64> {
+        (**self).review_epoch()
     }
 }
 
@@ -23,6 +36,10 @@ pub struct NullUi;
 
 impl UiOut for NullUi {
     fn send(&self, _msg: CoreMsg) {}
+
+    fn review_epoch(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// Keeps everything it is sent, for tests.
@@ -86,6 +103,8 @@ fn bar(kind: BarKind, text: &str) -> BarState {
         agents: Vec::new(),
         button: None,
         countdown_ms: None,
+        borrow_id: None,
+        feedback: None,
     }
 }
 
@@ -143,7 +162,26 @@ pub fn bar_waiting(agent: &str, text: &str) -> BarState {
     BarState {
         agents: dot(agent, AgentState::Waiting),
         detail: (!hint.is_empty()).then(|| hint.to_string()),
+        feedback: Some(BarFeedback::Question),
         ..bar(BarKind::Waiting, question)
+    }
+}
+
+/// An answer can quote a question. Preserve the entire result verbatim.
+pub fn bar_answer(agent: &str, text: &str) -> BarState {
+    BarState {
+        agents: dot(agent, AgentState::Waiting),
+        feedback: Some(BarFeedback::Answer),
+        ..bar(BarKind::Waiting, text)
+    }
+}
+
+/// A refusal or failed action has no reply choices, even when no card was created.
+pub fn bar_problem(agent: &str, text: &str) -> BarState {
+    BarState {
+        agents: dot(agent, AgentState::Failed),
+        feedback: Some(BarFeedback::Problem),
+        ..bar(BarKind::Waiting, text)
     }
 }
 

@@ -1,0 +1,207 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "actions": {
+      "items": {
+        "anyOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "do": {
+                "enum": [
+                  "click",
+                  "select"
+                ],
+                "type": "string"
+              },
+              "n": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "do",
+              "n"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "do": {
+                "enum": [
+                  "type"
+                ],
+                "type": "string"
+              },
+              "n": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "text": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "do",
+              "n",
+              "text"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "do": {
+                "enum": [
+                  "key"
+                ],
+                "type": "string"
+              },
+              "keys": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "do",
+              "keys"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "do": {
+                "enum": [
+                  "menu"
+                ],
+                "type": "string"
+              },
+              "path": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "do",
+              "path"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "dir": {
+                "enum": [
+                  "up",
+                  "down"
+                ],
+                "type": "string"
+              },
+              "do": {
+                "enum": [
+                  "scroll"
+                ],
+                "type": "string"
+              },
+              "n": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "dir",
+              "do",
+              "n"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "app": {
+                "type": "string"
+              },
+              "do": {
+                "enum": [
+                  "open"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "app",
+              "do"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "do": {
+                "enum": [
+                  "wait",
+                  "look"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "do"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "maxItems": 12,
+      "type": "array"
+    },
+    "answer": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "ask": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "done": {
+      "type": "boolean"
+    },
+    "note": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "actions",
+    "answer",
+    "ask",
+    "done",
+    "note"
+  ],
+  "type": "object"
+}

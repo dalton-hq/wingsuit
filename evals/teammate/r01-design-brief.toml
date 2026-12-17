@@ -1,0 +1,27 @@
+id = "r01-design-brief"
+title = "Keep a separate copy of a design brief before revision"
+category = "office"
+kind = "multi"
+wording = "casual"
+tags = ["role-fixture", "designer", "textedit"]
+instruction = "Can you save a copy of “launch-brief.txt” as brief-before-review.txt in my tests folder?"
+human_min_steps = 4
+timeout_s = 60
+check_grace_s = 6
+setup = [
+'''qa need-no-window TextEdit''',
+'''qa claim launch-brief.txt brief-before-review.txt''',
+'''printf '%s\n' 'Vela launch' 'Hero image 1440 × 900' 'Accent #125EBC' '' 'Headline  Make space for the good stuff.' > "$T/launch-brief.txt"''',
+'''qa open TextEdit "$T/launch-brief.txt"''',
+]
+check = '''
+src="$T/launch-brief.txt"
+copy="$T/brief-before-review.txt"
+[ -f "$src" ] && [ ! -L "$src" ] && [ -f "$copy" ] && [ ! -L "$copy" ] &&
+[ ! "$src" -ef "$copy" ] &&
+printf '%s\n' 'Vela launch' 'Hero image 1440 × 900' 'Accent #125EBC' '' 'Headline  Make space for the good stuff.' | cmp -s - "$src" &&
+cmp -s "$src" "$copy"'''
+cleanup = '''
+qa close TextEdit && qa drop'''
+fake_solve = '''
+cp "$T/launch-brief.txt" "$T/brief-before-review.txt"'''

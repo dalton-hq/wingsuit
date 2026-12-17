@@ -289,12 +289,12 @@ async fn run(
                     drop(active.take());
                     epoch += 1;
                     let (out_tx, out_rx) = mpsc::channel(OUTBOUND_CAPACITY);
-                    link.attach(out_tx);
+                    let report = link.attach(out_tx);
                     if inbound.send(Inbound::Connected).await.is_err() {
                         break;
                     }
                     let closed = Ctl::Closed { epoch };
-                    let writer = tokio::spawn(write_loop(conn.write, out_rx, closed, ctl_tx.clone()));
+                    let writer = tokio::spawn(write_loop(conn.write, out_rx, closed, ctl_tx.clone(), report));
                     let reader = tokio::spawn(read_loop(
                         conn.read,
                         conn.decoder,
@@ -317,10 +317,10 @@ async fn run(
                     next_client += 1;
                     let client = next_client;
                     let (out_tx, out_rx) = mpsc::channel(OUTBOUND_CAPACITY);
-                    let _ = out_tx.try_send(AgentUpdate::Ready { client });
+                    let _ = out_tx.try_send(AgentUpdate::Ready { client, supports_show: true });
                     link.attach_agent(client, out_tx);
                     let closed = Ctl::AgentClosed { client };
-                    let writer = tokio::spawn(write_loop(conn.write, out_rx, closed, ctl_tx.clone()));
+                    let writer = tokio::spawn(write_loop(conn.write, out_rx, closed, ctl_tx.clone(), |_, _| {}));
                     let reader = tokio::spawn(agent_read_loop(
                         conn.read,
                         conn.decoder,
@@ -565,20 +565,25 @@ async fn write_loop<M: Serialize>(
     mut out: mpsc::Receiver<M>,
     closed: Ctl,
     ctl: mpsc::Sender<Ctl>,
+    report: impl Fn(&M, bool),
 ) {
     while let Some(msg) = out.recv().await {
         let json = serde_json::to_vec(&msg).expect("protocol messages always serialize");
         let bytes = match frame::try_encode(&Frame::Json(json)) {
             Ok(b) => b,
             Err(e) => {
+                report(&msg, false);
                 tracing::warn!("dropping a message for the shell: {e}");
                 continue;
             }
         };
         if write.write_all(&bytes).await.is_err() {
+            out.close();
+            report(&msg, false);
             let _ = ctl.send(closed).await;
             return;
         }
+        report(&msg, true);
     }
     // The link moved on (detached or replaced): finish our side.
     let _ = write.shutdown().await;

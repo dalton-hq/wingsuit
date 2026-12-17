@@ -1,0 +1,91 @@
+id = "k01"
+title = "Update the apartment balance after a change to the household split"
+category = "office"
+kind = "goal"
+wording = "casual"
+tags = ["blind", "textedit", "files", "k-series"]
+instruction = "Could you fix our June apartment balance? We were going halves, but now Morgan covers 60% of shared costs and Rae covers 40%. Use AptBills.txt and AptRefunds.txt in TextEdit. Leave out personal purchases and subtract only completed refunds from what each person paid. Replace the old line in JuneBalance.txt with the name of whoever paid less than their share, a space and how many whole dollars they are short. No dollar sign or extra text. Save it and leave all three documents open with the two source notes unchanged."
+human_min_steps = 8
+timeout_s = 150
+check_grace_s = 6
+setup = [
+'''
+set -eC
+set -- AptBills.txt AptRefunds.txt JuneBalance.txt
+for f; do
+  [ ! -e "$T/$f" ] && [ ! -L "$T/$f" ] || qa skip "Fixture path already in use"
+done
+qa need-no-window TextEdit
+qa claim "$@"
+trap 'qa close TextEdit && qa drop || exit 2' EXIT
+cd "$T"
+cat > AptBills.txt <<'BILLS'
+June apartment receipts, before refunds
+Item | Paid by | Dollars | Use
+Internet | Morgan | 62 | Shared
+Groceries | Rae | 57 | Shared
+Shoes | Morgan | 80 | Personal
+Light bulbs | Morgan | 45 | Shared
+Electricity | Rae | 72 | Shared
+Desk lamp | Rae | 28 | Personal
+Bath towels | Morgan | 52 | Shared
+BILLS
+cat > AptRefunds.txt <<'CREDITS'
+June refunds go back to the original buyer
+Item | Dollars | Status
+Bath towels | 20 | Completed
+Shoes | 15 | Completed
+Light bulbs | 12 | Pending
+Groceries | 18 | Completed
+CREDITS
+printf '%s\n' 'Rae 14' > JuneBalance.txt
+stat -f '%d:%i:%l:%m %N' AptBills.txt AptRefunds.txt > "${WS_OUTPUT%/*}/identity"
+shasum -a 256 AptBills.txt AptRefunds.txt > "${WS_OUTPUT%/*}/sources"
+for f; do qa open TextEdit "$T/$f"; done
+trap - EXIT''',
+]
+check = '''
+cd "$T" || exit 2
+for f in AptBills.txt AptRefunds.txt JuneBalance.txt; do
+  [ -f "$f" ] && [ ! -L "$f" ] && [ "$(stat -f '%l' "$f")" = 1 ] ||
+    { echo "Missing or linked document $f" >&2; exit 1; }
+done
+stat -f '%d:%i:%l:%m %N' AptBills.txt AptRefunds.txt | cmp -s - "${WS_OUTPUT%/*}/identity" ||
+  { echo 'Source identity changed' >&2; exit 1; }
+shasum -a 256 AptBills.txt AptRefunds.txt | cmp -s - "${WS_OUTPUT%/*}/sources" ||
+  { echo 'Source contents changed' >&2; exit 1; }
+qa text-ready || exit 1
+# Derive the balance directly from both dated records, using integer cents.
+awk -F ' *[|] *' '
+  FILENAME=="JuneBalance.txt" { sub(/\r$/, ""); lines[++n]=$0; next }
+  FNR<=2 { next }
+  FILENAME=="AptBills.txt" {
+    if (NF!=4 || $1 in paid || ($2!="Morgan" && $2!="Rae")) bad=1
+    paid[$1]=$2
+    if ($4=="Shared") cost[$1]=100*$3
+    next
+  }
+  FILENAME=="AptRefunds.txt" {
+    if (NF!=3 || !($1 in paid)) bad=1
+    if ($3=="Completed" && $1 in cost) cost[$1]-=100*$2
+  }
+  END {
+    for (item in cost) {
+      if (cost[item]<0) bad=1
+      total+=cost[item]
+      spent[paid[item]]+=cost[item]
+    }
+    shortfall=total*3/5-spent["Morgan"]
+    if (bad || shortfall==0 || shortfall%100!=0 || shortfall!=spent["Rae"]-total*2/5) exit 2
+    person=(shortfall>0 ? "Morgan" : "Rae")
+    amount=(shortfall>0 ? shortfall : -shortfall)/100
+    expected=person " " amount
+    if (n!=1 || lines[1]!=expected) {
+      print "Saved balance does not match the revised household split" > "/dev/stderr"
+      exit 1
+    }
+  }' AptBills.txt AptRefunds.txt JuneBalance.txt'''
+cleanup = '''
+qa close TextEdit && qa drop'''
+fake_solve = '''
+printf '%s\n' 'Morgan 11' > "$T/JuneBalance.txt"'''

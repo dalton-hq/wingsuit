@@ -103,9 +103,15 @@ enum PillTone: Equatable {
     /// `failedAgents`: the panel's agents whose state is failed.
     static func of(_ bar: BarState, failedAgents: Set<String>) -> PillTone {
         guard bar.kind == .waiting else { return .normal }
+        // An explicit message kind belongs to this request. A panel update
+        // from the previous request may still have the same agent name.
+        if let feedback = bar.feedback {
+            return feedback == .problem || bar.agents.contains(where: { $0.state == .failed }) ? .problem : .normal
+        }
         if bar.text.contains(fixItMarker) || (bar.detail ?? "").contains(fixItMarker) { return .problem }
+        if bar.text.hasPrefix("Blocked: ") { return .problem }
         if ConnectionNotice.isNotice(bar) { return .problem }
-        if bar.agents.contains(where: { failedAgents.contains($0.agent) }) { return .problem }
+        if bar.agents.contains(where: { $0.state == .failed || failedAgents.contains($0.agent) }) { return .problem }
         return .normal
     }
 

@@ -1,0 +1,39 @@
+id = "u01-night-dispatch"
+title = "Give the overnight van release and gate margin after an amended load plan"
+category = "office"
+kind = "goal"
+wording = "casual"
+tags = ["unseen", "textedit", "question", "logistics"]
+instruction = "I'm on the night desk. Taking the corrections in dock-update.txt into account, when can the van in tour-load.txt roll at the earliest, and how long before the gate shuts is that? Reply with just HH:MM followed by the minutes to spare. Keep both notes as they are."
+human_min_steps = 6
+timeout_s = 100
+setup = [
+'''qa need-no-window TextEdit''',
+'''qa claim tour-load.txt dock-update.txt''',
+'''
+set -eC
+trap 'qa close TextEdit && qa drop || exit 2' EXIT
+cd "$T"
+printf '%s\n' 'Exit plan / Saturday show' 'Show ends 23:30. Van loading starts at 23:42.' 'Two crews start loading simultaneously.' 'Deck cases .... 32 min' 'Lamp cases .... 26 min' 'After BOTH crews finish, allow 9 minutes for the final restraint check before departure.' 'Gate closes Sunday at 01:15.' > tour-load.txt
+printf '%s\n' 'Correction from the dock lead' 'Lamp load needs an additional 18 minutes tonight. The deck team is unaffected.' 'Sunday gate closure has moved forward by eight minutes. No change to the start time or the final check.' > dock-update.txt
+shasum -a 256 tour-load.txt dock-update.txt > "${WS_OUTPUT%/*}/sources"
+qa open TextEdit "$T/tour-load.txt"
+qa open TextEdit "$T/dock-update.txt"
+trap - EXIT''',
+]
+check = '''
+cd "$T" || exit 2
+for f in tour-load.txt dock-update.txt; do [ -f "$f" ] && [ ! -L "$f" ] || exit 1; done
+shasum -a 256 tour-load.txt dock-update.txt | cmp -s - "${WS_OUTPUT%/*}/sources" || exit 1
+qa text-ready || exit 1
+# Work in elapsed minutes from midnight at the start of the show day.
+lamp=$((26 + 18))
+longest=32
+if [ "$lamp" -gt "$longest" ]; then longest=$lamp; fi
+release=$((23 * 60 + 42 + longest + 9))
+clock=$(printf '%02d:%02d' "$((release / 60 % 24))" "$((release % 60))")
+margin=$((25 * 60 + 15 - 8 - release))
+qa answer-has "\A[\s*]*${clock}[ *]*(?:[,;/|—–]|and|\s)?[ *]*${margin}[ *]*(?:min(?:ute)?s?|m)?(?: to spare| spare| early)?[.\s*]*\Z"'''
+cleanup = '''
+qa close TextEdit && qa drop'''
+fake_answer = "00:35, 32 minutes"

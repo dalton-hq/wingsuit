@@ -1,0 +1,26 @@
+id = "r04-packing-and-calculator"
+title = "Update a packing list and bring up a calculator"
+category = "multi_app"
+kind = "multi"
+wording = "casual"
+tags = ["role-fixture", "everyday", "textedit", "calculator", "parallel"]
+instruction = "Add sunscreen to the bottom of my packing doc and save it, then open Calculator."
+human_min_steps = 4
+timeout_s = 60
+check_grace_s = 6
+setup = [
+'''qa need-no-window Calculator''',
+'''qa need-no-window TextEdit''',
+'''qa claim packing.txt''',
+'''printf '%s\n' 'Weekend at the lake' 'rain jacket' 'water bottle' 'phone charger' > "$T/packing.txt"''',
+'''qa open TextEdit "$T/packing.txt"''',
+]
+check = '''
+[ -f "$T/packing.txt" ] && [ ! -L "$T/packing.txt" ] &&
+printf '%s\n' 'Weekend at the lake' 'rain jacket' 'water bottle' 'phone charger' 'sunscreen' | cmp -s - "$T/packing.txt" &&
+[ "$(qa titles Calculator --new)" = "Calculator" ]'''
+cleanup = '''
+qa close Calculator --title Calculator && qa close TextEdit && qa drop'''
+fake_solve = '''
+printf '%s\n' 'sunscreen' >> "$T/packing.txt" &&
+qa fake window Calculator Calculator'''

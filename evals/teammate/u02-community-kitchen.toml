@@ -1,0 +1,48 @@
+id = "u02-community-kitchen"
+title = "Write a pantry restock plan from covers, portion sizes and usable stock"
+category = "office"
+kind = "goal"
+wording = "indirect"
+tags = ["unseen", "textedit", "files", "catering"]
+instruction = "The community kitchen needs tomorrow's rice restock plan. Use seat-count.txt, portion-card.txt and pantry-count.txt to work out the fewest extra whole bags needed and how much usable dry rice will remain after serving everyone. Save one line in a new file called rice-plan.txt in my tests folder using the format N bags, M g spare. Leave the reserve and all three records alone."
+human_min_steps = 9
+timeout_s = 120
+check_grace_s = 6
+setup = [
+'''qa need-no-window TextEdit''',
+'''qa claim seat-count.txt portion-card.txt pantry-count.txt rice-plan.txt''',
+'''
+set -eC
+trap 'qa close TextEdit && qa drop || exit 2' EXIT
+cd "$T"
+printf '%s\n' 'Tomorrow / reserved covers' 'Sitting | Adults | Children' 'Early | 31 | 8' 'Late | 21 | 13' 'Four adults in the late count are bringing their own meals. Everyone else eats here.' > seat-count.txt
+printf '%s\n' 'Portion card' 'Dry rice per adult   75 g' 'Dry rice per child   45 g' 'Cooked serving weights are recorded separately.' > portion-card.txt
+printf '%s\n' 'Pantry close / today' 'Dry rice on shelf = 1.2 kg including 300 g sealed for a later event.' 'Buy in 750 g bags only. Use the available stock first. No other deliveries.' > pantry-count.txt
+shasum -a 256 seat-count.txt portion-card.txt pantry-count.txt > "${WS_OUTPUT%/*}/sources"
+qa open TextEdit "$T/seat-count.txt"
+qa open TextEdit "$T/portion-card.txt"
+qa open TextEdit "$T/pantry-count.txt"
+trap - EXIT''',
+]
+check = '''
+cd "$T" || exit 2
+for f in seat-count.txt portion-card.txt pantry-count.txt; do
+  [ -f "$f" ] && [ ! -L "$f" ] && [ ! "$f" -ef rice-plan.txt ] || exit 1
+done
+[ -f rice-plan.txt ] && [ ! -L rice-plan.txt ] || exit 1
+shasum -a 256 seat-count.txt portion-card.txt pantry-count.txt | cmp -s - "${WS_OUTPUT%/*}/sources" || exit 1
+qa text-ready || exit 1
+# Check mass balance and minimality independently of the stub's answer.
+awk '
+  { sub(/\r$/, "") }
+  NF != 5 || $1 !~ /^[0-9]+$/ || $2 != "bags," || $3 !~ /^[0-9]+$/ || $4 != "g" || $5 != "spare" { bad=1 }
+  END {
+    required=(31+21-4)*75+(8+13)*45
+    usable=1200-300
+    left=usable+750*$1-required
+    exit !(NR==1 && !bad && left==$3 && left>=0 && left<750)
+  }' rice-plan.txt'''
+cleanup = '''
+qa close TextEdit && qa drop'''
+fake_solve = '''
+printf '%s\n' '5 bags, 105 g spare' > "$T/rice-plan.txt"'''

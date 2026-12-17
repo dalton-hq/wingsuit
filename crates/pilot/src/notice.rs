@@ -64,6 +64,10 @@ impl NoticeUi {
 }
 
 impl UiOut for NoticeUi {
+    fn review_epoch(&self) -> Option<u64> {
+        self.out.review_epoch()
+    }
+
     fn send(&self, msg: CoreMsg) {
         if let CoreMsg::Bar(bar) = &msg
             && !self.pass(bar)

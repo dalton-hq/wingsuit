@@ -158,6 +158,16 @@ final class CoreConnection {
         return ready
     }
 
+    /// The core may have been running before the shell launched.
+    var peerPid: Int32? {
+        lock.lock(); defer { lock.unlock() }
+        var pid: Int32 = 0
+        var size = socklen_t(MemoryLayout<Int32>.size)
+        guard ready, fd >= 0, getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &size) == 0,
+              pid > 1 else { return nil }
+        return pid
+    }
+
     /// How many connection loops are alive (0 or 1).
     var loops: Int {
         lock.lock(); defer { lock.unlock() }
@@ -416,15 +426,15 @@ enum ConnectionNotice {
     static let pathTooLong = "Wingsuit can't open its core socket: the path is too long."
 
     /// After a send: the notice for a message the user made that was dropped. Background traffic
-    /// (transcripts, activity, OCR, doctor requests, intents, mic.closed) and anything the app sent on its own
+    /// (transcripts, activity, OCR, doctor and model requests, intents, mic.closed) and anything the app sent on its own
     /// (`userInitiated` false: a hands-free timeout's toggle) are dropped quietly.
     static func bar(after msg: ShellMsg, delivered: Bool, userInitiated: Bool) -> BarState? {
         guard !delivered, userInitiated else { return nil }
         switch msg {
-        case .uiAnswer, .uiConsent, .userTyped, .uiResume, .uiStuck, .settingsSet, .hotkey, .uiStop:
+        case .uiAnswer, .uiConsent, .userTyped, .userTask, .uiResume, .uiAllowForeground, .uiStuck, .settingsSet, .hotkey, .uiStop:
             return BarState(kind: .waiting, text: notConnected)
-        case .hello, .transcriptPartial, .transcriptFinal, .userActivity, .ocrResult, .doctorRequest, .uiIntent,
-             .micClosed:
+        case .hello, .transcriptPartial, .transcriptFinal, .userActivity, .userDismiss, .ocrResult, .doctorRequest, .uiIntent,
+             .micClosed, .modelsRequest:
             return nil
         }
     }

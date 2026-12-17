@@ -19,8 +19,9 @@
 //! Voice edits and dictation take no lease, so the user's hand in that window does not pause
 //! them (tracked for later).
 //!
-//! **Zero stolen focus.** Nothing here activates an app or moves the user's cursor. The
-//! driver delivers everything in the background; the overlay only draws.
+//! **Focus.** Only an interactive user asking to open something can bring it forward,
+//! once the turn ends. Probes, automatic launches, parallel agents and tagged tasks use
+//! background input. Nothing moves the user's cursor.
 //!
 //! **Rollback and skills.** "undo that", "undo everything" and "roll back" are caught before
 //! anything is planned or decided, and put back what agent A changed (`rollback`). A request
@@ -42,8 +43,8 @@ use wingsuit_eyes::candidates;
 use wingsuit_hands::{Driver, DriverError, ElementRef};
 use wingsuit_llm::router::LlmRouter;
 use wingsuit_proto::messages::{
-    ActivityKind, AgentDot, AgentState, BarKind, BarState, CoreMsg, HotkeyAction, Mark, StepLine,
-    StepStatus, StuckReply, TaskState,
+    ActivityKind, AgentDot, AgentState, BarFeedback, BarKind, BarState, CoreMsg, HotkeyAction,
+    Mark, StepLine, StepStatus, StuckReply, TaskState,
 };
 use wingsuit_proto::screen::{ActionKind, Element, WindowInfo, WindowRef, WindowSnapshot};
 use wingsuit_trace::{SpanGuard, Tracer, names};
@@ -67,7 +68,7 @@ use crate::skills::{
     SKILLS_ERROR, Selector, Skill, SkillError, SkillStep, SkillStore, app_key, fingerprint,
 };
 use crate::spans::{Span, SpanLabel, segment, segment_in};
-use crate::status::{AgentStatus, PilotStatus, TASK_HISTORY, TaskRecord};
+use crate::status::{AgentStatus, PilotStatus, Progress, TASK_HISTORY, TaskRecord};
 use crate::step::{
     self, Intent, MODELS_UP, StepOutcome, Stepped, glide_ms, replay_step, run_step_detailed,
 };
@@ -75,13 +76,28 @@ use crate::sysprompt;
 use crate::teach::{self, TeachOutcome};
 use crate::text::words;
 use crate::ui::{
-    MarkIds, NullUi, UiOut, bar_acting, bar_agents, bar_idle, bar_listening, bar_paused,
-    bar_thinking, bar_waiting,
+    MarkIds, NullUi, UiOut, bar_acting, bar_agents, bar_answer, bar_driving, bar_idle,
+    bar_listening, bar_paused, bar_problem, bar_thinking, bar_waiting,
 };
 use crate::verify;
 use crate::verify::CaptureGate;
 use crate::vision::Ocr;
-use crate::web::{self, Opener};
+use crate::web::{self, OpenMode, Opener};
+
+mod destinations;
+mod documents;
+mod file_launch;
+#[cfg(target_os = "macos")]
+mod image_export;
+#[cfg(target_os = "macos")]
+mod image_selection;
+mod invoice_folder;
+mod native_launch;
+mod new_document;
+mod open_window;
+#[cfg(target_os = "macos")]
+mod subset;
+mod task_input;
 
 /// The agent every request starts on. A request across apps adds B, C, … (`agents::assign`).
 const AGENT: &str = "A";
@@ -89,6 +105,9 @@ const AGENT: &str = "A";
 const EVENTS: usize = 64;
 /// How long a turn end waits for the utterance's final transcript.
 const FINAL_WAIT: Duration = Duration::from_millis(300);
+// The last few words can change the destination or add a constraint. Wait
+// through the speech finalizer for an unresolved launch, waking on its final.
+const DESTINATION_WAIT: Duration = Duration::from_millis(1_600);
 /// Below this `for_me`, an utterance in Always mode is not for the pilot. Deliberately low:
 /// Kev's `for_me` sits at 0.43–0.70 whatever is said (`systemone.md` §8 item 2). Raise it only
 /// when `evals/quick/` shows a model that separates the cases.
@@ -256,6 +275,10 @@ impl Pilot {
             asks: Arc::default(),
             capture: Mutex::default(),
             drive_ask: Mutex::new(None),
+            panel_questions: Mutex::default(),
+            recent_web: Mutex::new(None),
+            file_ask: Mutex::new(None),
+            missing_source_until: Mutex::new(None),
         });
         let agents = shared.agents.clone();
         let (internal_tx, internal_rx) = mpsc::unbounded_channel();
@@ -378,7 +401,7 @@ struct Shared {
     /// The agent the user last answered, resumed or touched the window of.
     addressed: Mutex<Option<String>>,
     /// Agents waiting for a yes to borrow the screen, oldest first.
-    borrowing: Mutex<Vec<String>>,
+    borrowing: Mutex<Vec<(String, u64)>>,
     skills: Option<Arc<SkillStore>>,
     /// `(undo task, skill id)` of the last skill recorded or replayed: a rollback of that task
     /// forgets it.
@@ -403,11 +426,30 @@ struct Shared {
     /// The task loop's question, while it waits for the user's reply: the next request answers
     /// it and the loop goes on with the same goal.
     drive_ask: Mutex<Option<DriveAsk>>,
+    panel_questions: Mutex<task_input::Questions>,
+    /// One short-lived conversation belonging to the pill. Programmatic
+    /// tasks cannot read or overwrite it.
+    recent_web: Mutex<Option<destinations::Recent>>,
+    /// One interactive file destination. Tagged tasks neither read nor set it.
+    file_ask: Mutex<Option<FileAsk>>,
+    /// After a failed lookup, an implicit follow-up has no safe window.
+    /// Remember only the deadline, never the file name or its contents.
+    missing_source_until: Mutex<Option<Instant>>,
+}
+
+struct FileAsk {
+    pending: crate::sources::new_document::Pending,
+    until: Instant,
+    shell: watch::Receiver<bool>,
 }
 
 /// A question the task loop asked.
 #[derive(Debug, Clone)]
 struct DriveAsk {
+    agent: String,
+    utterance: u64,
+    shell: watch::Receiver<bool>,
+    cancel: CancellationToken,
     /// The goal, with any earlier questions and replies.
     goal: String,
     question: String,
@@ -415,6 +457,17 @@ struct DriveAsk {
     win: WindowInfo,
     /// After this, a new request is a new request.
     until: Instant,
+}
+
+impl DriveAsk {
+    fn prompt(&self) -> BarState {
+        bar_waiting(&self.agent, &self.question)
+    }
+
+    fn current(&self) -> bool {
+        let shell = self.shell.borrow();
+        *shell && !shell.has_changed() && !self.cancel.is_cancelled() && Instant::now() < self.until
+    }
 }
 
 /// How long a task loop's question waits for its reply.
@@ -473,10 +526,19 @@ fn end_lesson(shared: &Shared, utterance: u64) {
 }
 
 impl Shared {
+    fn needs_source(&self) -> bool {
+        lock(&self.missing_source_until).is_some_and(|until| Instant::now() < until)
+    }
+
     /// The file rule's plan for these words (`files`), when there is such a rule.
     async fn file_to_open(&self, text: &str, cfg: &PilotConfig) -> Option<FilePlan> {
-        self.opener.as_ref()?;
-        let found = self.files.as_deref()?;
+        let (Some(_), Some(found)) = (&self.opener, self.files.as_deref()) else {
+            if files::folder_request(text).is_some() {
+                return Some(FilePlan::Waiting("I can't access that folder here."));
+            }
+            return files::explicit(text)
+                .map(|_| FilePlan::Waiting("I can't access that file here."));
+        };
         files::plan(text, found, self.driver.as_ref(), &cfg.blackout_list()).await
     }
 
@@ -526,11 +588,13 @@ impl Shared {
     }
 
     /// A new request: a fresh panel.
-    fn new_request(&self, you_said: &str) {
+    fn new_request(&self, you_said: &str, interactive: bool) {
         self.board(|b| {
             b.generation += 1;
+            b.status.interactive = interactive;
             b.status.you_said = you_said.to_string();
             b.status.agents.clear();
+            b.status.progress.clear();
             b.status.outcomes.clear();
         });
     }
@@ -543,11 +607,12 @@ impl Shared {
         self.board(|b| b.status.busy = busy);
     }
 
-    fn card(&self, name: &str, win: &WindowInfo) {
+    fn card(&self, name: &str, win: &WindowInfo, cfg: &PilotConfig) {
+        let visible = sysprompt::usable(win) && cfg.blackout_list().allows(&win.bundle_id);
         self.board(|b| {
             let a = Self::agent(&mut b.status, name);
             a.app = win.app_name.clone();
-            a.win = Some(win.win);
+            a.win = visible.then_some(win.win);
             a.title = win.title.clone();
         });
     }
@@ -564,6 +629,7 @@ impl Shared {
         let mut line = None;
         self.board(|b| {
             let generation = b.generation;
+            b.status.progress.remove(name);
             let a = Self::agent(&mut b.status, name);
             a.state = AgentState::Working;
             a.steps.push(StepLine {
@@ -590,6 +656,9 @@ impl Shared {
         self.board(|b| {
             if b.generation != line.generation {
                 return;
+            }
+            if matches!(status, StepStatus::Question | StepStatus::Countdown) {
+                b.status.progress.remove(&line.agent);
             }
             let a = Self::agent(&mut b.status, &line.agent);
             if let Some(l) = a.steps.get_mut(line.idx) {
@@ -667,6 +736,9 @@ impl Shared {
             if let Some(r) = b.status.tasks.iter_mut().find(|r| r.id == id) {
                 r.state = TaskState::Running;
             }
+            // A task can have queued behind a user's request. Keep this board
+            // redacted until the user starts a fresh one, including after reconnect.
+            b.status.interactive = false;
             b.status.task = Some(id.to_string());
         });
     }
@@ -894,8 +966,8 @@ struct AgentUi {
     cursor: Mutex<Option<(u64, f64, f64)>>,
     /// That cursor says "waiting for you" now.
     waiting: AtomicBool,
-    /// The last question bar, in a group: shown again once every agent is through.
-    asked: Mutex<Option<BarState>>,
+    /// Only the question that survives its own agent's last step can take a reply.
+    asked: Mutex<Option<GroupNotice>>,
 }
 
 impl AgentUi {
@@ -925,8 +997,15 @@ impl AgentUi {
         lock(&self.group).clone()
     }
 
-    fn asked(&self) -> Option<BarState> {
-        lock(&self.asked).clone()
+    fn remember_question(&self, ask: DriveAsk) {
+        if self.group().is_none() {
+            *lock(&self.shared.drive_ask) = Some(ask);
+        } else if let Some(notice) = lock(&self.asked).as_mut()
+            && notice.bar == ask.prompt()
+        {
+            // Other agents may still ask. Never race them for the shared reply slot.
+            notice.reply = Some(ask);
+        }
     }
 
     /// The group's bar, unless this agent is stopped or paused.
@@ -1028,9 +1107,9 @@ impl AgentUi {
                 // A question, or the ask to borrow the screen (the paused shape, for its Resume
                 // button).
                 BarKind::Waiting | BarKind::Paused
-                    if bar.kind == BarKind::Waiting || copy::is_borrow(&bar.text) =>
+                    if bar.kind == BarKind::Waiting || bar.borrow_id.is_some() =>
                 {
-                    *lock(&self.asked) = Some(bar.clone());
+                    *lock(&self.asked) = Some(GroupNotice::new(bar.clone()));
                     if self.cancel.is_cancelled() {
                         return true;
                     }
@@ -1097,7 +1176,24 @@ impl AgentUi {
     }
 }
 
+impl Drop for AgentUi {
+    fn drop(&mut self) {
+        // Probes and single turns have no group completion tag. Retire their
+        // last working pointer as soon as the owner finishes. A late clear
+        // names only this mark, so it cannot erase the next action's cursor.
+        if self.group().is_none()
+            && let Some((id, ..)) = lock(&self.cursor).take()
+        {
+            self.shared.ui.send(CoreMsg::OverlayClear { id: Some(id) });
+        }
+    }
+}
+
 impl UiOut for AgentUi {
+    fn review_epoch(&self) -> Option<u64> {
+        self.shared.ui.review_epoch()
+    }
+
     fn send(&self, msg: CoreMsg) {
         let line = lock(&self.line).clone();
         let group = self.group();
@@ -1115,7 +1211,17 @@ impl UiOut for AgentUi {
                     *lock(&self.shared.last_bar) = Some(bar.clone());
                 }
             }
-            CoreMsg::OverlayDraw { mark, .. } => {
+            CoreMsg::OverlayDraw { id, mark, .. } => {
+                if group.is_none()
+                    && let Mark::GhostCursor {
+                        x,
+                        y,
+                        state: AgentState::Working,
+                        ..
+                    } = mark
+                {
+                    *lock(&self.cursor) = Some((*id, *x, *y));
+                }
                 let now = match mark {
                     Mark::Confirm { .. } => Some((StepStatus::Countdown, AgentState::Confirm)),
                     Mark::Badges { .. } => Some((StepStatus::Question, AgentState::Waiting)),
@@ -1130,6 +1236,9 @@ impl UiOut for AgentUi {
                 if let (Some(line), Some((status, _))) = (line, now) {
                     self.shared.set_line(&line, status, None, state);
                 }
+            }
+            CoreMsg::OverlayClear { id } if group.is_none() => {
+                lock(&self.cursor).take_if(|(active, ..)| id.is_none_or(|id| id == *active));
             }
             _ => {}
         }
@@ -1272,12 +1381,14 @@ struct Pending {
     utterance: Option<u64>,
     t_ns: u64,
     deadline: Instant,
+    destination: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Source {
     Voice,
     Typed,
+    UserTask(u64),
 }
 
 struct Controller {
@@ -1311,6 +1422,9 @@ impl Controller {
                 .as_ref()
                 .map_or_else(|| Instant::now() + FAR, |p| p.deadline);
             let has_deadline = self.pending.is_some();
+            let file_deadline = lock(&self.shared.file_ask).as_ref().map(|a| a.until);
+            let panel_deadline = lock(&self.shared.panel_questions).deadline();
+            let web_deadline = lock(&self.shared.recent_web).as_ref().map(|r| r.until);
             tokio::select! {
                 biased;
                 Some(msg) = self.internal_rx.recv() => self.internal(msg),
@@ -1319,10 +1433,30 @@ impl Controller {
                     Some(ev) => self.event(ev),
                 },
                 () = sleep_until(deadline), if has_deadline => self.finish_turn(),
+                () = sleep_until(web_deadline.unwrap_or(deadline)), if web_deadline.is_some() => {
+                    lock(&self.shared.recent_web).take_if(|r| Instant::now() >= r.until);
+                },
+                () = sleep_until(file_deadline.unwrap_or(deadline)), if file_deadline.is_some() => self.expire_file_ask(),
+                () = sleep_until(panel_deadline.unwrap_or(deadline)), if panel_deadline.is_some() => self.dismiss_panel_question(),
             }
             self.publish_busy();
         }
         self.shutdown().await;
+    }
+
+    fn expire_file_ask(&self) {
+        let expired = lock(&self.shared.file_ask).take_if(|a| Instant::now() >= a.until);
+        let Some(ask) = expired else { return };
+        if self.user_turn_open() || !lock(&self.shared.board).status.interactive {
+            return;
+        }
+        let prompt = bar_waiting(AGENT, ask.pending.question());
+        let shown = lock(&self.shared.last_bar)
+            .take_if(|b| b.text == prompt.text && b.detail == prompt.detail);
+        if shown.is_some() {
+            self.shared.agent_state(AGENT, AgentState::Done);
+            self.shared.bar(rest_bar(&self.cfg));
+        }
     }
 
     fn publish_busy(&mut self) {
@@ -1381,7 +1515,11 @@ impl Controller {
             }
             PilotEvent::TurnEnd { t_ns, .. } => self.turn_end(t_ns),
             PilotEvent::BargeIn { .. } => self.barge_in(),
-            PilotEvent::Typed { text, t_ns, task } => self.typed(text, t_ns, task),
+            PilotEvent::Typed { text, t_ns, task } => self.typed(text, t_ns, task, Source::Typed),
+            PilotEvent::UserTask { text, t_ns } => {
+                self.typed(text, t_ns, None, Source::UserTask(t_ns))
+            }
+            PilotEvent::UserDismiss => self.dismiss_idle_question(),
             PilotEvent::CancelTask { task, .. } => self.cancel_task(&task),
             PilotEvent::Hotkey {
                 action: HotkeyAction::EscEsc,
@@ -1413,19 +1551,45 @@ impl Controller {
                 }
             },
             PilotEvent::Resume { agent } => {
-                self.addressed(&agent);
-                self.resume_agent(&agent);
+                if self.shared.agents.is_paused(&agent) {
+                    self.addressed(&agent);
+                    if self.barged {
+                        self.resume(false);
+                    }
+                    if self.shared.agents.is_held(&agent) {
+                        self.shared.agents.resume(&agent);
+                        self.shared.working(&agent);
+                        self.restore_bar();
+                    }
+                }
+            }
+            PilotEvent::AllowForeground { agent, borrow_id } => {
+                if self
+                    .shown_borrower()
+                    .is_some_and(|(who, id)| who == agent && id == borrow_id)
+                {
+                    self.addressed(&agent);
+                    self.to_agent(&agent, AgentInput::AllowForeground(borrow_id));
+                }
             }
             PilotEvent::Stuck { agent, reply } => match reply {
                 StuckReply::Skip => self.to_agent(&agent, AgentInput::Skip),
                 StuckReply::ShowMe => self.show_me = Some(agent),
             },
             PilotEvent::Config(cfg) => {
+                *lock(&self.shared.recent_web) = None;
+                self.dismiss_panel_question();
                 self.shared.agents.set_max_agents(cfg.max_agents);
                 self.cfg = cfg;
             }
             PilotEvent::Shell { attached } => {
                 let was = self.shared.shell.send_replace(attached);
+                self.dismiss_panel_question();
+                if !attached {
+                    *lock(&self.shared.recent_web) = None;
+                    *lock(&self.shared.file_ask) = None;
+                    *lock(&self.shared.missing_source_until) = None;
+                }
                 // A shell that was there leaves: an agent's running task can no longer show a
                 // countdown or take a Stop, so it stops. Queued ones read the flag when they
                 // start. The user's own work runs on. A second "no shell" (a refused shell
@@ -1475,7 +1639,7 @@ impl Controller {
         }
         self.utt = Some(utt);
         if !self.agents_busy() {
-            self.shared.new_request("");
+            self.shared.new_request("", true);
         }
         self.prune_fired(u);
     }
@@ -1505,7 +1669,30 @@ impl Controller {
         }
         utt.partial = text.clone();
         let open = utt.state == TurnState::Open;
-        let first = first_command(&text).map(|s| command_key(&s));
+        let destination = self.shared.opener.is_some() && drive::destination::possible(&text);
+        if destination
+            && let Some(p) = self
+                .pending
+                .as_mut()
+                .filter(|p| !p.destination && p.utterance == Some(u))
+        {
+            // A partial can arrive after TurnEnd. Extend once, still measured
+            // from the original boundary. Further revisions cannot stall it.
+            p.destination = true;
+            p.deadline += DESTINATION_WAIT - FINAL_WAIT;
+        }
+        // A filename may briefly sound like a command. Wait for the entire
+        // answer, including the address check for always-listening speech.
+        let first = if lock(&self.shared.file_ask).is_some()
+            || self.shared.needs_source()
+            || lock(&self.shared.recent_web)
+                .as_ref()
+                .is_some_and(|r| r.hold_probe(&text))
+        {
+            None
+        } else {
+            first_command(&text).map(|s| command_key(&s))
+        };
         let prev = std::mem::replace(&mut utt.last_first, first.clone());
         self.shared.you_said(&text);
         if !busy || barged {
@@ -1597,11 +1784,19 @@ impl Controller {
         if !self.answers_undo(&text) && !answers_ask {
             self.ack(utterance, &text);
         }
-        // 2. Wait up to 300 ms for the final.
+        // 2. The final usually comes at once. Only extend for a destination
+        // that may still change, never for routine short commands.
+        let destination = self.shared.opener.is_some() && drive::destination::possible(&text);
+        let wait = if destination {
+            DESTINATION_WAIT
+        } else {
+            FINAL_WAIT
+        };
         self.pending = Some(Pending {
             utterance,
             t_ns,
-            deadline: Instant::now() + FINAL_WAIT,
+            deadline: Instant::now() + wait,
+            destination,
         });
         if has_final {
             self.finish_turn();
@@ -1625,6 +1820,33 @@ impl Controller {
         let (utterance, text) = match self.utt.as_mut() {
             Some(utt) if p.utterance == Some(utt.id) => {
                 utt.state = TurnState::Done;
+                // A timeout can close an utterance with just a hypothesis.
+                // A new file needs the user's final words for both turns.
+                if utt.final_text.is_none() {
+                    if p.destination
+                        && !lock(&self.shared.fired)
+                            .get(&utt.id)
+                            .is_some_and(|fired| native_launch::same_open(fired, utt.text()))
+                    {
+                        self.shared.bar(bar_waiting(
+                            AGENT,
+                            "I didn't catch the full request. Please say it again.",
+                        ));
+                        return;
+                    }
+                    let ask = lock(&self.shared.file_ask)
+                        .as_ref()
+                        .map(|a| a.pending.question());
+                    if ask.is_some() || crate::sources::new_document::parse(utt.text()).is_some() {
+                        self.shared.bar(bar_waiting(
+                            AGENT,
+                            ask.unwrap_or(
+                                "I didn't catch the full file request. Please say it again.",
+                            ),
+                        ));
+                        return;
+                    }
+                }
                 (Some(utt.id), utt.text().to_string())
             }
             _ => (p.utterance, String::new()),
@@ -1632,7 +1854,7 @@ impl Controller {
         self.request(utterance, text, p.t_ns, Source::Voice);
     }
 
-    fn typed(&mut self, text: String, t_ns: u64, task: Option<TaskTag>) {
+    fn typed(&mut self, text: String, t_ns: u64, task: Option<TaskTag>, source: Source) {
         if let Some(tag) = task {
             self.tagged(text, tag);
             return;
@@ -1653,13 +1875,13 @@ impl Controller {
             if self.agents_busy() {
                 self.shared.you_said(&text);
             } else {
-                self.shared.new_request(&text);
+                self.shared.new_request(&text, true);
             }
         }
         if !is_stop(&text) && !is_resume(&text) && !is_just_do_it(&text) && !answer {
             self.ack(Some(u), &text);
         }
-        self.request(Some(u), text, t_ns, Source::Typed);
+        self.request(Some(u), text, t_ns, source);
     }
 
     /// The agent whose ask `text` answers, and how: the most recently shown of the asks open
@@ -1712,8 +1934,24 @@ impl Controller {
         self.typed_seq += 1;
         let u = TYPED_UTTERANCES + self.typed_seq;
         if !self.user_turn_open() {
-            self.shared.new_request(&text);
-            self.ack(Some(u), &text);
+            let invoice = invoice_folder::mentions_folder(&text);
+            self.shared.new_request(
+                if invoice {
+                    "Check invoice folder"
+                } else {
+                    &text
+                },
+                false,
+            );
+            // The first acknowledgment arrives before the file rule can
+            // redact a background task's destination.
+            let command = drive::background_open(&text);
+            let said = command.as_deref().unwrap_or(&text);
+            let file = files::explicit(said).is_some()
+                || files::follow_up(said).is_some()
+                || files::folder_request(said).is_some()
+                || invoice;
+            self.ack(Some(u), if file { "" } else { &text });
         }
         self.spawn_turn(u, text, Source::Typed, Some(tag));
     }
@@ -1789,6 +2027,10 @@ impl Controller {
             self.stop(t_ns, utterance);
             return false;
         }
+        if is_resume(&text) || is_just_do_it(&text) {
+            self.dismiss_panel_question();
+            *lock(&self.shared.file_ask) = None;
+        }
         // "Undo which one, A or B?" is up: a bare agent name (or its app) answers it and is
         // never run as a command. Anything else drops the question and runs as usual.
         let asked = lock(&self.shared.undo_ask).take();
@@ -1799,11 +2041,22 @@ impl Controller {
             self.spawn_turn(u, ask.text, Source::Typed, None);
             return true;
         }
-        if text.is_empty() || is_resume(&text) {
+        let continues_goal = !self.barged
+            && !self.agents_busy()
+            && !self.shared.agents.any_paused()
+            && is_resume(&text)
+            && words(&text) != "yes"
+            && lock(&self.shared.recent_web)
+                .as_ref()
+                .is_some_and(|r| r.accepts(&text));
+        if text.is_empty() || (is_resume(&text) && !continues_goal) {
             // A yes to the ask to borrow the screen on the bar now. A resume word meant for a
             // pause is never one: an agent that is paused has no ask up.
-            if let Some(agent) = self.shown_borrower().filter(|_| is_resume(&text)) {
-                self.to_agent(&agent, AgentInput::Yes);
+            if let Some((agent, id)) = self
+                .shown_borrower()
+                .filter(|_| matches!(words(&text).as_str(), "yes" | "go ahead"))
+            {
+                self.to_agent(&agent, AgentInput::AllowForeground(id));
                 return false;
             }
             if self.barged || self.shared.agents.any_paused() {
@@ -1835,15 +2088,22 @@ impl Controller {
             return false;
         }
         let Some(u) = utterance else { return false };
+        // A fresh typed command is neither a badge answer nor permission to
+        // resume the action the user took over. Voice keeps its barge-in rules.
+        if source != Source::Voice {
+            for name in self.shared.agents.supersede_waits(&self.shared.asks) {
+                self.mark_stopped(&name);
+            }
+        }
         // A new request from the user ends a lesson: its marks come down, then it runs. An
         // agent's task never gets here: it queues behind the lesson.
         if let Some(lesson) = lock(&self.shared.lesson).as_ref() {
             lesson.cancel.cancel();
-            self.shared.new_request(&text);
+            self.shared.new_request(&text, true);
         }
         // A new request is a no to borrowing the screen.
         let borrowers = std::mem::take(&mut *lock(&self.shared.borrowing));
-        for agent in borrowers {
+        for (agent, _) in borrowers {
             self.to_agent(&agent, AgentInput::Skip);
         }
         self.spawn_turn(u, text, source, None);
@@ -1884,6 +2144,10 @@ impl Controller {
         lock(&self.shared.borrowing).clear();
         *lock(&self.shared.undo_ask) = None;
         *lock(&self.shared.drive_ask) = None;
+        self.dismiss_panel_question();
+        *lock(&self.shared.recent_web) = None;
+        *lock(&self.shared.file_ask) = None;
+        *lock(&self.shared.missing_source_until) = None;
         *lock(&self.shared.last_bar) = None;
         self.shared.ui.send(CoreMsg::OverlayClear { id: None });
         self.shared.bar(BarState {
@@ -1913,6 +2177,11 @@ impl Controller {
     /// Its windows are free for the others once they have, never while a driver call it already
     /// sent is still landing. Its card and dot say it did not finish (Failed), never Done.
     fn stop_one(&mut self, agent: &str, t_ns: u64) {
+        if agent == AGENT {
+            self.dismiss_panel_question();
+            *lock(&self.shared.recent_web) = None;
+            *lock(&self.shared.file_ask) = None;
+        }
         let tracer = self.shared.tracer.clone();
         tracer.mark_at(
             names::STOP_ALL_REQUESTED,
@@ -1936,7 +2205,11 @@ impl Controller {
                 json!({"only": name}),
             );
         });
-        lock(&self.shared.borrowing).retain(|n| n != agent);
+        lock(&self.shared.borrowing).retain(|(n, _)| n != agent);
+        self.mark_stopped(agent);
+    }
+
+    fn mark_stopped(&self, agent: &str) {
         self.shared.agent_state(agent, AgentState::Failed);
         if let Some(g) = self.shared.group() {
             g.ended(agent);
@@ -1984,35 +2257,21 @@ impl Controller {
         }
     }
 
-    /// Resume tapped for one agent: a yes when its ask to borrow the screen is the one on the
-    /// bar; otherwise it goes on after the user's hand in its window, or after a barge-in. A
-    /// tap on a paused bar is never a yes: a paused agent has no ask up.
-    fn resume_agent(&mut self, agent: &str) {
-        if self.shown_borrower().as_deref() == Some(agent) {
-            self.to_agent(agent, AgentInput::Yes);
-            return;
-        }
-        if self.shared.agents.is_held(agent) && !self.barged {
-            self.shared.agents.resume(agent);
-            self.shared.working(agent);
-            self.restore_bar();
-        } else if agent == AGENT || self.shared.agents.is_live(agent) {
-            self.resume(true);
-        }
-    }
-
-    /// The agent whose ask to borrow the screen is on the bar now: listed, and neither paused
-    /// nor held, with no barge-in going on.
-    fn shown_borrower(&self) -> Option<String> {
+    /// Only the current visible request is eligible for the foreground.
+    /// Check the id again at the point of use, after any queued UI messages.
+    fn shown_borrower(&self) -> Option<(String, u64)> {
         if self.barged {
             return None;
         }
         let borrowing = lock(&self.shared.borrowing).clone();
         let shown = match self.shared.group() {
-            Some(g) => g.shown_ask(),
-            None => borrowing.first().cloned(),
+            Some(g) => g.shown_ask()?,
+            None => borrowing.first()?.0.clone(),
         };
-        shown.filter(|a| borrowing.contains(a) && !self.shared.agents.is_paused(a))
+        if self.shared.agents.is_paused(&shown) {
+            return None;
+        }
+        borrowing.into_iter().find(|(name, _)| name == &shown)
     }
 
     fn restore_bar(&self) {
@@ -2056,7 +2315,13 @@ impl Controller {
     /// agent pauses ("Agent B paused in Numbers") until Resume. The other agents go on. A
     /// window no agent holds is the user's own business.
     fn activity(&mut self, win: WindowRef, kind: ActivityKind, x: f64, y: f64) {
-        if matches!(kind, ActivityKind::MouseDown | ActivityKind::KeyDown) {
+        // Wheel and momentum events are observation changes. Keep the lease,
+        // refresh the target before input, and leave any manual hold intact.
+        if kind == ActivityKind::Scroll {
+            lock(&self.shared.agents.leases()).scrolled(win);
+            return;
+        }
+        {
             let mut dictated = lock(&self.shared.dictated);
             if dictated.as_ref().is_some_and(|d| d.win.win == win) {
                 *dictated = None;
@@ -2090,11 +2355,12 @@ impl Controller {
         if self.shared.agents.touch(&holder, win) {
             return;
         }
-        // An agent's own click, keys or scroll, seen by the event tap, is not the user taking
-        // the window back.
-        if self.shared.agents.is_echo(win, kind) || !self.shared.agents.hold(&holder) {
+        if !self.shared.agents.hold(&holder) {
             return;
         }
+        self.shared
+            .tracer
+            .mark(names::TAKEOVER, None, Some(&holder), json!({"kind": kind}));
         self.shared.agent_state(&holder, AgentState::Paused);
         let app = self.shared.agent_app(&holder);
         let paused = bar_paused(&holder, &copy::paused(&holder, &app));
@@ -2192,6 +2458,7 @@ impl Controller {
                 pending: false,
             });
         }
+        let show_task = task.as_ref().is_some_and(|t| t.overrides.show);
         let id = task.map(|t| t.id);
         // A tagged task that ends without running says it was cancelled.
         let dropped = id
@@ -2200,12 +2467,19 @@ impl Controller {
         let turn = Turn {
             shared: self.shared.clone(),
             gated: source == Source::Voice && cfg.listen_mode == ListenMode::Always,
+            panel_task: self.submit_panel_task(source),
+            reply_to: lock(&self.shared.drive_ask)
+                .as_ref()
+                .map(|ask| ask.utterance),
             cfg,
             ctx,
             ui,
             utterance,
             text,
             task: id.clone(),
+            show_task,
+            open_mode: OpenMode::Background,
+            requested_app: Mutex::new(None),
             cant_tell: Mutex::new(None),
             ran_in: Mutex::new(None),
             seat: seat_id,
@@ -2257,11 +2531,46 @@ impl Probe {
         if lock(&self.shared.fired).contains_key(&self.utterance) {
             return;
         }
+        // Repeated fragments like “find me a…” can precede a destination.
+        // A stable verb alone does not authorize reading the foreground app.
+        if self.shared.opener.is_some() {
+            let command = words(&crate::text::unfilled(&self.text));
+            if command == "go"
+                || matches!(command.split_whitespace().next(), Some("find" | "search"))
+            {
+                return;
+            }
+        }
         // A web page to open is the turn end's, by rule: no picker hears of it here.
-        if self.shared.opener.is_some() && web::parse(&self.text).is_some() {
+        if drive::launch_goal(&self.said)
+            || drive::background_open(&self.said).is_some()
+            || (self.shared.opener.is_some() && web::parse(&self.text).is_some())
+        {
             return;
         }
+        // On a provisional launch only an installed, named app is safe.
+        // Never let a picker try the front window for an unresolved goal.
+        if self.shared.opener.is_some() && drive::destination::possible(&self.said) {
+            let Some(name) = drive::requested_app(&self.text) else {
+                return;
+            };
+            let apps = tokio::select! {
+                biased;
+                () = self.ctx.cancel.cancelled() => return,
+                res = self.ctx.driver.list_apps() => res.unwrap_or_default(),
+            };
+            if !step::names_an_app(&apps, &name) {
+                return;
+            }
+        }
         // So is a file to open (`files`).
+        if files::follow_up(&self.said).is_some()
+            || files::explicit(&self.text).is_some()
+            || files::folder_request(&self.said).is_some()
+            || invoice_folder::mentions_folder(&self.said)
+        {
+            return;
+        }
         if self
             .shared
             .file_to_open(&self.text, &self.cfg)
@@ -2273,10 +2582,21 @@ impl Probe {
         let Ok(windows) = list_windows(&self.shared, &self.ctx.cancel).await else {
             return;
         };
+        if drive::requested_app(&self.text)
+            .is_some_and(|name| native_launch::blocked(&name, &windows, &self.cfg).is_some())
+        {
+            return;
+        }
         // A reason before the command ("spotify's kinda loud, knock it down") is part of it,
         // and names where it goes: nothing of it fires without it.
         if segment_in(&self.said, |words| names_running_app(&windows, words)) != segment(&self.said)
         {
+            return;
+        }
+        let scroll = step::scroll::parse(&self.said);
+        // “Scroll down in …” hasn't named its destination yet. Never ask the
+        // picker about the front window on the strength of that partial.
+        if scroll.is_none() && plan::hint_for(&self.text, false) == Some(ActionKind::Scroll) {
             return;
         }
         let spec = plan::split(&[Span {
@@ -2304,16 +2624,33 @@ impl Probe {
         } else {
             None
         };
-        // An app that is not running: the turn end says so, nothing fires anywhere else.
-        if not_open(&self.shared, &windows, &spec, None)
-            .await
-            .is_some()
-        {
-            return;
-        }
-        let Where::Win(win) = target_window(&windows, &spec, quick.as_ref(), None, &self.cfg)
-        else {
-            return;
+        let win = if let Some(request) = &scroll {
+            let Ok(win) = request.window(&windows) else {
+                return;
+            };
+            if !matches!(
+                self.shared
+                    .agents
+                    .acquire(AGENT, win.win, &self.ctx.cancel, |_| {})
+                    .await,
+                Leased::Yes
+            ) {
+                return;
+            }
+            win.clone()
+        } else {
+            // An app that is not running: the turn end says so, nothing fires anywhere else.
+            if not_open(&self.shared, &windows, &spec, None)
+                .await
+                .is_some()
+            {
+                return;
+            }
+            let Where::Win(win) = target_window(&windows, &spec, quick.as_ref(), None, &self.cfg)
+            else {
+                return;
+            };
+            win
         };
         let ctx = &self.ctx;
         // A fire starts the request's undo task; its turn goes on in the same one.
@@ -2321,14 +2658,24 @@ impl Probe {
         let intent = Intent {
             utterance: self.utterance,
             text: spec.text.clone(),
-            hint: plan::hint_for(&spec.text, false),
+            hint: scroll
+                .as_ref()
+                .map(|_| ActionKind::Scroll)
+                .or_else(|| plan::hint_for(&spec.text, false)),
             dictation: None,
             keys: shortcut_for(&spec.text).map(str::to_string),
             phase: Phase::MidSentence,
         };
         let stepped = run_step_detailed(ctx, &win, &intent).await;
+        if scroll.is_some() {
+            self.shared.agents.release_all(AGENT);
+        }
         let out = stepped.out;
-        if let StepOutcome::Done { action, label, .. } = &out {
+        // A wheel event may already have reached the app when a partial is superseded.
+        // Remember an uncertain delivery too, so the final cannot send it again.
+        if matches!(out, StepOutcome::Done { .. })
+            || (intent.hint == Some(ActionKind::Scroll) && matches!(out, StepOutcome::Blocked(_)))
+        {
             lock(&self.shared.fired).insert(
                 self.utterance,
                 Fired {
@@ -2339,7 +2686,9 @@ impl Probe {
                     opened: stepped.opened,
                 },
             );
-            self.shared.card(AGENT, &win);
+        }
+        if let StepOutcome::Done { action, label, .. } = &out {
+            self.shared.card(AGENT, &win, &self.cfg);
             let line = self.shared.push_line(AGENT, &spec.text, StepStatus::Done);
             self.shared.set_line(
                 &line,
@@ -2364,10 +2713,19 @@ struct Turn {
     text: String,
     /// Ask whether the words were for us (voice in Always mode).
     gated: bool,
+    /// An explicit Ask request must never fall back to implicit dictation.
+    panel_task: Option<task_input::Submission>,
+    /// A queued request cannot become an answer to a question asked later.
+    reply_to: Option<u64>,
     /// The tagged task this turn runs.
     task: Option<String>,
-    /// A risky step's "can't tell" text: the bar keeps it when the request ends.
-    cant_tell: Mutex<Option<String>>,
+    /// Only the submitting user can request that a tagged task reveal its destination.
+    show_task: bool,
+    /// Set once from the original end-of-turn request, before any model can rewrite it.
+    open_mode: OpenMode,
+    requested_app: Mutex<Option<String>>,
+    /// The answer or uncertainty notice to keep after the request ends, including its kind.
+    cant_tell: Mutex<Option<BarState>>,
     /// The app of the window the last task ran in (`None` when it found none): what a skipped
     /// question holds (`Held`).
     ran_in: Mutex<Option<String>>,
@@ -2391,6 +2749,30 @@ enum Work {
 }
 
 impl Turn {
+    /// A phase is presentation only. It never counts as a step or supplies
+    /// text to the planner. Do not take over a pause, review or question.
+    fn progress(&self, phase: Progress) {
+        if self.cancel().is_cancelled() || self.ctx.gate.is_paused() {
+            return;
+        }
+        let mut changed = false;
+        self.shared.board(|b| {
+            let agent = Shared::agent(&mut b.status, self.name());
+            if matches!(
+                agent.state,
+                AgentState::Paused | AgentState::Confirm | AgentState::Waiting
+            ) {
+                return;
+            }
+            agent.state = AgentState::Working;
+            changed = b.status.progress.insert(self.name().to_owned(), phase) != Some(phase);
+        });
+        if changed {
+            self.ui
+                .send(CoreMsg::Bar(bar_driving(self.name(), phase.label())));
+        }
+    }
+
     fn cancel(&self) -> &CancellationToken {
         &self.ctx.cancel
     }
@@ -2406,6 +2788,9 @@ impl Turn {
         if !wait_all(&after, self.cancel()).await {
             end_lesson(&shared, utterance);
             return;
+        }
+        if self.task.is_none() {
+            shared.agents.start_user_turn(self.seat);
         }
         let name = self.ctx.name.clone();
         self.go().await;
@@ -2432,6 +2817,37 @@ impl Turn {
                 self.ctx.cfg = cfg;
             }
         }
+        if let Some(command) = drive::background_open(&self.text) {
+            self.text = command;
+        } else if self.show_task
+            && !self.cfg.dry_run
+            && (self.cfg.headless || self.shared.opener.is_none())
+        {
+            let out = StepOutcome::Blocked(crate::events::SHOW_NEEDS_APP.into());
+            self.shared
+                .push_outcome(self.task.as_deref(), &self.text, &out);
+            self.finish(Some(&out));
+            return;
+        } else if (self.task.is_none() || self.show_task)
+            && !self.cfg.headless
+            && !self.cfg.dry_run
+            && self.shared.opener.is_some()
+        {
+            self.open_mode = OpenMode::Visible;
+            *lock(&self.requested_app) = drive::requested_app(&self.text);
+        }
+        let recent = if self.task.is_none() {
+            lock(&self.shared.recent_web).take()
+        } else {
+            None
+        };
+        let file_ask = if self.task.is_none() {
+            lock(&self.shared.file_ask)
+                .take()
+                .filter(|a| Instant::now() < a.until)
+        } else {
+            None
+        };
         // Rollback phrases: caught here, before anything is planned, routed or decided. They
         // never become a ⌘Z. In Always mode they are asked "for me?" first, like any words: an
         // overheard "undo that" never rewrites a field.
@@ -2442,13 +2858,190 @@ impl Turn {
             self.undo(scope).await;
             return;
         }
+        if let Some(request) = invoice_folder::request(&self.text) {
+            if self.gated && request.is_none() {
+                self.ui.send(CoreMsg::Bar(rest_bar(&self.cfg)));
+            } else if !self.gated || self.addressed_by_voice(&[]).await {
+                self.invoice_question(request).await;
+            }
+            return;
+        }
         // 3. Segment and plan, before any model hears the words. Skip what already fired
         // mid-sentence.
-        let spans = match reason_apps(&self.shared, self.cancel(), &self.text).await {
-            Some(windows) => segment_in(&self.text, |words| names_running_app(&windows, words)),
-            None => segment(&self.text),
-        };
+        let context = reason_apps(&self.shared, self.cancel(), &self.text).await;
+        let (spans, unresolved) = crate::spans::segment_request(&self.text, |words| {
+            context
+                .as_ref()
+                .is_some_and(|windows| names_running_app(windows, words))
+        });
+        let unresolved = self.panel_task.is_some() && unresolved;
         let mut work = plan_work(&spans);
+        let private_file_request = || {
+            work.iter()
+                .any(|w| matches!(w, Work::Task(t) if t.secret != Secret::None))
+                || crate::sources::confidential(&self.text)
+                || self
+                    .ctx
+                    .typed_secrets()
+                    .iter()
+                    .any(|s| !s.is_empty() && self.text.contains(s))
+        };
+        // An unknown clause could contain a private value without its own
+        // command verb. Never reinterpret it as an answer, launch or input.
+        if unresolved && private_file_request() {
+            self.shared.you_said("Private request");
+            self.text = "Private request".into();
+            let out = self.drive_blocked("Please ask without including private values.".into());
+            self.finish(Some(&out));
+            return;
+        }
+        if self.resume_file_open(&spans).await {
+            return;
+        }
+        // Bind a multi-document copy as a single request, before either
+        // folder mention can turn into an unrelated open or click.
+        #[cfg(target_os = "macos")]
+        if let Some(request) = subset::request(&self.text) {
+            if private_file_request() {
+                lock(&self.shared.fired).remove(&self.utterance);
+                self.shared.you_said("Copy selection");
+                self.text = "Copy selection".into();
+                let out = self.drive_blocked("I can't use private fields to select files.".into());
+                self.finish(Some(&out));
+                return;
+            }
+            if self.gated && !self.addressed_by_voice(&[]).await {
+                return;
+            }
+            *lock(&self.shared.drive_ask) = None;
+            self.copy_subset(request).await;
+            return;
+        }
+        // A brief naming an image is a source even when its .txt name comes
+        // first. Resolve the whole request before a file or app launch can
+        // consume the opening clause. Conflicting instructions only clarify.
+        #[cfg(target_os = "macos")]
+        if let Some(request) = image_selection::request(&self.text) {
+            if private_file_request() {
+                lock(&self.shared.fired).remove(&self.utterance);
+                self.shared.you_said("Image selection");
+                self.text = "Image selection".into();
+                let out =
+                    self.drive_blocked("I can't use a private field to choose an image.".into());
+                self.finish(Some(&out));
+                return;
+            }
+            if self.gated && !self.addressed_by_voice(&[]).await {
+                return;
+            }
+            *lock(&self.shared.drive_ask) = None;
+            self.select_image(request).await;
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(request) = image_export::parse(&self.text) {
+            if private_file_request() {
+                lock(&self.shared.fired).remove(&self.utterance);
+                self.shared.you_said("Image export");
+                self.text = "Image export".into();
+                let out =
+                    self.drive_blocked("I can't use a private field for an image export.".into());
+                self.finish(Some(&out));
+                return;
+            }
+            if self.gated && !self.addressed_by_voice(&[]).await {
+                return;
+            }
+            self.export_image(request).await;
+            return;
+        }
+        // Bind the entire request before either a source or a trailing Save
+        // can be interpreted as an independent, single-window instruction.
+        if crate::sources::replacement::possible(&self.text) {
+            lock(&self.shared.fired).remove(&self.utterance);
+            if private_file_request() {
+                self.shared.you_said("Document update");
+                self.text = "Document update".into();
+                let out =
+                    self.drive_blocked("I can't use a private field to replace a document.".into());
+                self.finish(Some(&out));
+                return;
+            }
+            if self.gated && !self.addressed_by_voice(&[]).await {
+                return;
+            }
+            *lock(&self.shared.drive_ask) = None;
+            self.replace_document().await;
+            return;
+        }
+        // A file destination, even an incomplete one, owns its payload.
+        // Do not give it to the active field, a previous question, or the
+        // address picker when it contains a secret.
+        let file = crate::sources::new_document::parse(&self.text);
+        if file.is_some() || file_ask.is_some() {
+            use crate::sources::new_document::Intent;
+            let private = work
+                .iter()
+                .any(|w| matches!(w, Work::Task(t) if t.secret != Secret::None))
+                || crate::sources::confidential(&self.text)
+                || self
+                    .ctx
+                    .typed_secrets()
+                    .iter()
+                    .any(|s| self.text.contains(s));
+            if private {
+                lock(&self.shared.fired).remove(&self.utterance);
+                self.shared.board(|b| {
+                    if b.status.you_said == self.text {
+                        b.status.you_said = "New text file".into();
+                    }
+                });
+                self.text = "New text file".into();
+                let out = self.drive_blocked("I can't save private fields to a text file.".into());
+                self.finish(Some(&out));
+                return;
+            }
+            let (reply, shell) = match file_ask {
+                Some(a) => (a.pending.answer(&self.text), a.shell),
+                None => (None, self.shared.shell.subscribe()),
+            };
+            let answering = reply.is_some();
+            if let Some(request) = reply.or(file) {
+                if self.gated && !self.for_me().await {
+                    return;
+                }
+                if self.task.is_none() {
+                    *lock(&self.shared.drive_ask) = None;
+                }
+                let attached = || {
+                    let shown = shell.borrow();
+                    *shown && !shown.has_changed() && !self.cancel().is_cancelled()
+                };
+                if answering && !attached() {
+                    return;
+                }
+                let request = match request {
+                    Ok(Intent::Ask(pending)) => {
+                        let question = pending.question();
+                        if self.task.is_none() && !self.cfg.headless && !self.cfg.dry_run {
+                            let mut slot = lock(&self.shared.file_ask);
+                            if attached() {
+                                *slot = Some(FileAsk {
+                                    pending,
+                                    until: Instant::now() + DRIVE_ASK_TTL,
+                                    shell,
+                                });
+                            }
+                        }
+                        Err(question)
+                    }
+                    Ok(Intent::Save(req)) => Ok(req),
+                    Err(note) => Err(note),
+                };
+                self.new_document(request).await;
+                return;
+            }
+        }
         // A value for a password field that no rule could take out of the words: nothing of
         // the request runs or goes to a model.
         if let Some(held) = work.iter().find_map(|w| match w {
@@ -2461,6 +3054,21 @@ impl Turn {
             self.finish(Some(&out));
             return;
         }
+        if !work
+            .iter()
+            .any(|w| matches!(w, Work::Task(t) if t.secret != Secret::None))
+            && (self.open_window_goal().await
+                || self.resume_web(recent).await
+                || self.external_goal().await)
+        {
+            return;
+        }
+        // Recognize natural scroll requests before they can be interpreted as
+        // dictation, a reply to an old question or a goal for the task loop.
+        let direct_scroll = step::scroll::parse(&self.text);
+        if direct_scroll.is_some() && !plan::names_secret(&self.text) {
+            work = vec![Work::Task(as_command(&self.text))];
+        }
         // The task loop asked a question: these words answer it, and the loop goes on. Only
         // while the question is still on the bar, for a short while, and only when the words
         // are not a request of their own ("open Safari"): then the question is over and they
@@ -2471,16 +3079,16 @@ impl Turn {
                 self.task.is_none()
                     && self.ctx.llm.is_some()
                     && !plan::names_secret(&self.text)
+                    && !names_source(&self.text)
                     && self.answers_drive_ask(ask, &work).await
             }
             None => false,
         };
         let had_ask = pending.is_some();
-        if let Some(ask) = pending.filter(|_| answers) {
+        if let Some(ask) = pending.filter(|ask| answers && ask.current()) {
             if self.gated && !self.for_me().await {
                 // Not for the pilot: the question stays up, still waiting for its answer.
-                self.ui
-                    .send(CoreMsg::Bar(bar_waiting(self.name(), &ask.question)));
+                self.ui.send(CoreMsg::Bar(ask.prompt()));
                 return;
             }
             *lock(&self.shared.drive_ask) = None;
@@ -2497,7 +3105,12 @@ impl Turn {
                 .unwrap_or_default();
             let start = windows
                 .iter()
-                .find(|w| w.win == ask.win.win && w.on_screen)
+                .find(|w| {
+                    w.win == ask.win.win
+                        && w.bundle_id == ask.win.bundle_id
+                        && w.title == ask.win.title
+                        && sysprompt::usable(w)
+                })
                 .cloned();
             if start.is_none()
                 && let Some(text) = blackout_focus(&windows, &[], &self.cfg)
@@ -2506,7 +3119,8 @@ impl Turn {
                 self.finish(Some(&out));
                 return;
             }
-            let start = start.or_else(|| start_window(&windows, &[], &self.cfg));
+            // A reply belongs to the exact window that asked. A new front
+            // window can be a different document or an unrelated private app.
             let out = self.drive_goal(goal, start).await;
             self.finish(Some(&out));
             return;
@@ -2550,9 +3164,36 @@ impl Turn {
         if !secret && self.open_web().await {
             return;
         }
+        // Keep follow-ups attached to the file, including commands the fast
+        // splitter knows how to run on their own.
+        if !secret && let Some(file) = files::follow_up(&self.text) {
+            self.file_goal(&file).await;
+            return;
+        }
         // Only one named file to open: by rule too (`files`).
         if !secret && self.open_file().await {
             return;
+        }
+        if !secret {
+            let missing = crate::sources::unresolved_reference(&self.text);
+            let implicit = self.task.is_none()
+                && self.shared.needs_source()
+                && follows_missing_source(&self.text);
+            if let Some(note) = missing.or_else(|| {
+                implicit
+                    .then_some("Which file? Please open it and repeat your request with its name.")
+            }) {
+                if self.gated && !self.addressed_by_voice(&[]).await {
+                    return;
+                }
+                lock(&self.shared.fired).remove(&self.utterance);
+                let out = StepOutcome::Question(note.to_owned());
+                self.ui.send(CoreMsg::Bar(bar_waiting(self.name(), note)));
+                self.shared
+                    .push_outcome(self.task.as_deref(), &self.text, &out);
+                self.finish(Some(&out));
+                return;
+            }
         }
         // A how-to question about the current app is shown, not acted on (teach mode). Only
         // the user's own requests are taught: an agent's task has no one to click. Its words
@@ -2586,18 +3227,45 @@ impl Turn {
                 _ => None,
             })
             .collect();
-        let to_loop = fired.is_none()
+        let link = drive::link::Request::parse(&self.text);
+        let document = drive::local_document(&self.text);
+        let compound_launch = drive::launch_goal(&self.text);
+        let sources = crate::sources::references(&self.text);
+        let handoff = crate::sources::handoff::parse(&self.text);
+        let after_edit = (!secret && fired.is_none() && sources.len() <= 1 && !how_to)
+            .then(|| native_launch::after_edit(&self.text))
+            .flatten();
+        let to_loop = direct_scroll.is_none()
+            && (fired.is_none() || compound_launch)
             && !secret
-            && self.ctx.llm.is_some()
-            && goal_tasks.len() == work.len()
-            && drive::wants_loop(&self.text, &goal_tasks);
+            && (link.is_some()
+                || handoff.is_some()
+                || after_edit.is_some()
+                || !sources.is_empty()
+                || (goal_tasks.len() == work.len()
+                    && ((self.ctx.llm.is_some() && drive::wants_loop(&self.text, &goal_tasks))
+                        || document.is_some()
+                        || compound_launch)));
+        // Keep known launches and explicit commands on their existing paths.
+        // Unresolved panel text belongs to one goal for the planner, even when
+        // another clause looks like a valid command or the picker sees an
+        // editable field.
+        let unfamiliar = unresolved
+            && !to_loop
+            && direct_scroll.is_none()
+            && !how_to
+            && (native_launch::request(&self.text).is_none()
+                || drive::joined_clauses(&self.text).is_some());
         // One task from the rules, yet two or more command verbs: the LLM splits it.
         if !to_loop
+            && !unfamiliar
+            && direct_scroll.is_none()
             && fired.is_none()
             && let Some(llm) = self.ctx.llm.clone()
             && let [Work::Task(only)] = work.as_slice()
             && plan::needs_llm_split(std::slice::from_ref(only), &self.text)
         {
+            self.progress(Progress::Plan);
             let split = tokio::select! {
                 biased;
                 () = self.cancel().cancelled() => return,
@@ -2616,16 +3284,27 @@ impl Turn {
         // Only a request planned whole, with nothing fired before it, is a skill.
         let plain = fired.is_none() && work.iter().all(|w| matches!(w, Work::Task(_)));
         let mut context_app = None;
-        if let Some(f) = fired
+        if !to_loop
+            && let Some(f) = &fired
             && let Some(Work::Task(t)) = work.first()
-            && command_key(&t.text) == f.key
+            && (command_key(&t.text) == f.key
+                || native_launch::same_open(f, &t.text)
+                || direct_scroll
+                    .as_ref()
+                    .is_some_and(|request| request.already_fired(&f.key, &f.win)))
         {
+            if let StepOutcome::Blocked(note) = &f.outcome {
+                // Don't proceed to a dependent click after an uncertain scroll.
+                let out = self.drive_blocked(note.clone());
+                self.finish(Some(&out));
+                return;
+            }
             // The fire covers its own command only: the words said after it still go in.
             let Work::Task(t) = work.remove(0) else {
                 unreachable!("matched above")
             };
             if let Some(words) = t.dictation {
-                work.insert(0, after_fire(&f, words));
+                work.insert(0, after_fire(f, words));
             }
             // Later steps work in the app the fire opened, since the final kept that fire.
             if let StepOutcome::Done {
@@ -2638,6 +3317,15 @@ impl Turn {
             }
         }
         if work.is_empty() {
+            if let Some(app) = &context_app
+                && self.open_mode == OpenMode::Visible
+                && !secret
+            {
+                if self.gated && !self.for_me().await {
+                    return;
+                }
+                self.reveal_app(&app.app, app.win.as_ref()).await;
+            }
             self.finish(None);
             return;
         }
@@ -2652,20 +3340,36 @@ impl Turn {
                 return;
             }
         };
+        if unfamiliar {
+            self.panel_goal(&windows, &spans).await;
+            return;
+        }
         // 4. In Always mode, were these words for us? Hold, Tap and typed input skip this: the
         // hotkey (or the keyboard) is the signal. A how-to question that was not taught has
         // its answers already, and runs as a command.
         let quick = if asked.is_some() {
             asked
         } else if self.gated {
-            let heard = self.heard(&work, told.as_deref(), &windows).await;
+            // A named source determines the window. Even the local address
+            // check must not inspect the foreground text field or unrelated
+            // window titles while deciding who the user was speaking to.
+            let context: &[WindowInfo] = if !sources.is_empty()
+                || handoff.is_some()
+                || after_edit.is_some()
+                || document.as_ref().is_some_and(drive::LocalDocument::named)
+            {
+                &[]
+            } else {
+                &windows
+            };
+            let heard = self.heard(&work, told.as_deref(), context).await;
             match quick(
                 &self.shared,
                 &self.cfg,
                 self.cancel(),
                 self.utterance,
                 &heard,
-                &windows,
+                context,
             )
             .await
             {
@@ -2682,13 +3386,112 @@ impl Turn {
             None
         };
 
-        if to_loop {
-            if let Some(text) = blackout_focus(&windows, &goal_tasks, &self.cfg) {
+        if let Some(request) = direct_scroll
+            && !secret
+        {
+            let out = match request.window(&windows) {
+                Ok(win) => {
+                    self.task(
+                        &as_command(&self.text),
+                        0,
+                        1,
+                        &windows,
+                        quick.as_ref(),
+                        Some(win),
+                        &mut None,
+                        None,
+                    )
+                    .await
+                    .0
+                }
+                Err(text) => self.drive_blocked(text),
+            };
+            self.finish(Some(&out));
+            return;
+        }
+        // A matching early launch with more steps uses the same gate as those
+        // steps. In particular it never sends raw dictation back to the picker.
+        if let Some(app) = &context_app {
+            let win = app
+                .win
+                .as_ref()
+                .or_else(|| front_window(&windows, &app.app));
+            self.reveal_app(&app.app, win).await;
+        }
+
+        if to_loop && let Some(request) = handoff {
+            self.handoff_documents(request, &windows).await;
+            return;
+        }
+        let page = to_loop.then(|| drive::web_target(&self.text)).flatten();
+        if page.is_none()
+            && link.is_none()
+            && document.is_none()
+            && sources.is_empty()
+            && let Some(name) = native_launch::request(&self.text)
+        {
+            if let Some(text) = native_launch::blocked(&name, &windows, &self.cfg) {
                 let out = self.drive_blocked(text);
                 self.finish(Some(&out));
                 return;
             }
-            let start = start_window(&windows, &goal_tasks, &self.cfg);
+            // A goal must start in the named app. A plain launch needs no front window.
+            if to_loop || (plain && work.len() == 1 && front_usable(&windows, &self.cfg).is_none())
+            {
+                self.native_launch(&name, &windows, fired.as_ref(), to_loop)
+                    .await;
+                return;
+            }
+        }
+        if to_loop {
+            if page.is_none()
+                && let Some(text) = blackout_focus(&windows, &goal_tasks, &self.cfg)
+            {
+                let out = self.drive_blocked(text);
+                self.finish(Some(&out));
+                return;
+            }
+            if let Some((doc, job)) = after_edit {
+                self.edit_then_launch(doc, job, &windows).await;
+                return;
+            }
+            if page.is_none() && link.is_none() {
+                let single_text = sources.len() == 1
+                    && (sources[0].off_screen_hint(&windows, &self.cfg).is_some()
+                        || (document.is_none()
+                            && crate::sources::read_only(&self.text)
+                            && sources[0]
+                                .window(&windows, &self.cfg)
+                                .is_some_and(drive::edit::plain)));
+                if sources.len() > 1 || single_text {
+                    self.compare_documents(&sources, &windows).await;
+                    return;
+                }
+            }
+            let start = if let Some(page) = page {
+                // The page launch also presents its browser. Never launch that browser again.
+                lock(&self.requested_app).take();
+                match self.web_start(&page, &windows, None).await {
+                    Ok(win) => Some(win),
+                    Err(out) => {
+                        self.shared
+                            .push_outcome(self.task.as_deref(), &self.text, &out);
+                        self.finish(Some(&out));
+                        return;
+                    }
+                }
+            } else if let Some(request) = link {
+                request.window(&windows, &self.cfg)
+            } else if let Some(doc) = document.filter(drive::LocalDocument::named) {
+                self.named_document(&doc, &windows).await
+            } else if !sources.is_empty() {
+                match sources.as_slice() {
+                    [source] => source.window(&windows, &self.cfg).cloned(),
+                    _ => None,
+                }
+            } else {
+                start_window(&windows, &goal_tasks, &self.cfg)
+            };
             let out = self.drive_goal(self.text.clone(), start).await;
             self.finish(Some(&out));
             return;
@@ -2813,12 +3616,10 @@ impl Turn {
     /// menu command or a skill of the asking window's app, or a goal for the loop by
     /// themselves).
     async fn answers_drive_ask(&self, ask: &DriveAsk, work: &[Work]) -> bool {
-        if Instant::now() >= ask.until {
+        if self.reply_to != Some(ask.utterance) || !ask.current() {
             return false;
         }
-        let shown = lock(&self.shared.last_bar)
-            .as_ref()
-            .is_some_and(|b| b.text == ask.question);
+        let shown = lock(&self.shared.last_bar).as_ref() == Some(&ask.prompt());
         if !shown {
             return false;
         }
@@ -2846,6 +3647,12 @@ impl Turn {
             || plan::shortcut_for(&self.text).is_some()
             || drive::wants_loop(&self.text, &tasks)
         {
+            return false;
+        }
+        // A new panel request can name a target without a recognized
+        // command verb. Do not inspect the previous app's menus or send
+        // the new request to that app's ongoing conversation.
+        if self.panel_task.is_some() && !self.plausible_drive_reply(&ask.win).await {
             return false;
         }
         if !self.cfg.blackout_list().allows(&ask.win.bundle_id) {
@@ -3064,12 +3871,12 @@ impl Turn {
             Where::Win(w) => w,
             Where::NoWindow(app) => {
                 let text = copy::no_window(&app);
-                self.ui.send(CoreMsg::Bar(bar_waiting(self.name(), &text)));
+                self.ui.send(CoreMsg::Bar(bar_problem(self.name(), &text)));
                 return;
             }
             Where::NotOpen(app) => {
                 let text = copy::not_open(&app);
-                self.ui.send(CoreMsg::Bar(bar_waiting(self.name(), &text)));
+                self.ui.send(CoreMsg::Bar(bar_problem(self.name(), &text)));
                 return;
             }
             // The window in front is on the blackout list: say so (below), never "which
@@ -3086,7 +3893,7 @@ impl Turn {
                 }
             },
         };
-        self.shared.card(self.name(), &win);
+        self.shared.card(self.name(), &win, &self.cfg);
         let line = self
             .shared
             .push_line(self.name(), &self.text, StepStatus::Active);
@@ -3100,7 +3907,7 @@ impl Turn {
         // Never looked at, never sent to a model.
         if !self.cfg.blackout_list().allows(&win.bundle_id) {
             let text = copy::cant_look(&win.app_name);
-            self.ui.send(CoreMsg::Bar(bar_waiting(self.name(), &text)));
+            self.ui.send(CoreMsg::Bar(bar_problem(self.name(), &text)));
             failed(StepOutcome::Blocked(text));
             return;
         }
@@ -3108,7 +3915,7 @@ impl Turn {
             Ok(snap) => snap,
             Err(e) => {
                 let text = e.to_string();
-                self.ui.send(CoreMsg::Bar(bar_waiting(self.name(), &text)));
+                self.ui.send(CoreMsg::Bar(bar_problem(self.name(), &text)));
                 failed(StepOutcome::Failed(text));
                 return;
             }
@@ -3126,7 +3933,7 @@ impl Turn {
         };
         if steps.is_empty() {
             let text = copy::NOTHING_TO_SHOW.to_string();
-            self.ui.send(CoreMsg::Bar(bar_waiting(self.name(), &text)));
+            self.ui.send(CoreMsg::Bar(bar_problem(self.name(), &text)));
             failed(StepOutcome::Failed(text));
             return;
         }
@@ -3207,18 +4014,25 @@ impl Turn {
     /// Always mode: were these words for us? Ignored, uncertain or stopped is no. A picker
     /// that does not answer says so on the bar.
     async fn for_me(&self) -> bool {
+        if names_source(&self.text) || drive::destination::possible(&self.text) {
+            return self.addressed_by_voice(&[]).await;
+        }
         let windows = match list_windows(&self.shared, self.cancel()).await {
             Ok(w) => w,
             Err(None) => return false,
             Err(Some(_)) => Vec::new(),
         };
+        self.addressed_by_voice(&windows).await
+    }
+
+    async fn addressed_by_voice(&self, windows: &[WindowInfo]) -> bool {
         match quick(
             &self.shared,
             &self.cfg,
             self.cancel(),
             self.utterance,
             &self.text,
-            &windows,
+            windows,
         )
         .await
         {
@@ -3234,7 +4048,7 @@ impl Turn {
                     DecideError::Timeout => copy::picker_slow(name),
                     _ => copy::missing(name, MODELS_UP),
                 };
-                self.ui.send(CoreMsg::Bar(bar_waiting(self.name(), &text)));
+                self.ui.send(CoreMsg::Bar(bar_problem(self.name(), &text)));
                 false
             }
         }
@@ -3367,7 +4181,7 @@ impl Turn {
             self.shared.push_outcome(task_id, &self.text, &out);
             self.shared.set_line(&line, StepStatus::Failed, None, None);
             self.shared.agent_state(self.name(), AgentState::Waiting);
-            self.ui.send(CoreMsg::Bar(bar_waiting(
+            self.ui.send(CoreMsg::Bar(bar_problem(
                 self.name(),
                 copy::NOTHING_TO_UNDO,
             )));
@@ -3377,11 +4191,37 @@ impl Turn {
         self.finish(None);
     }
 
+    /// These outcomes need a message even when the request has no agent card.
+    /// Failed requests and answers are published by finish().
+    fn show_unresolved(&self, out: &StepOutcome) {
+        let bar = match out {
+            StepOutcome::Waiting(text) | StepOutcome::Question(text) => {
+                bar_waiting(self.name(), text)
+            }
+            StepOutcome::Blocked(text) => bar_problem(self.name(), text),
+            _ => return,
+        };
+        self.ui.send(CoreMsg::Bar(bar));
+    }
+
     /// The bar and the card once the request is over. Alongside other agents, the bar is the
     /// group's until every agent is through (`side_by_side`).
     fn finish(&self, last: Option<&StepOutcome>) {
         if self.cancel().is_cancelled() {
             return;
+        }
+        if self.task.is_none() && self.ui.group().is_none() {
+            let missed = matches!(
+                last,
+                Some(
+                    StepOutcome::Waiting(_)
+                        | StepOutcome::Blocked(_)
+                        | StepOutcome::Question(_)
+                        | StepOutcome::Failed(_)
+                )
+            ) && (self.shared.needs_source() || names_source(&self.text));
+            *lock(&self.shared.missing_source_until) =
+                missed.then(|| Instant::now() + DRIVE_ASK_TTL);
         }
         if let Some(g) = self.ui.group() {
             let done = matches!(
@@ -3406,21 +4246,31 @@ impl Turn {
             None | Some(StepOutcome::Done { .. } | StepOutcome::WouldDo { .. }) => {
                 self.shared.agent_state(self.name(), AgentState::Done);
                 // A risky step that may or may not have landed: the bar keeps saying so.
-                let bar = match lock(&self.cant_tell).take() {
-                    Some(text) => bar_waiting(self.name(), &text),
-                    None => rest_bar(&self.cfg),
-                };
+                let bar = lock(&self.cant_tell)
+                    .take()
+                    .unwrap_or_else(|| rest_bar(&self.cfg));
                 self.ui.send(CoreMsg::Bar(bar));
             }
             // The answer stays on the bar when the request ends.
             Some(StepOutcome::Answered { text }) => {
                 self.shared.agent_state(self.name(), AgentState::Done);
                 lock(&self.cant_tell).take();
-                self.ui.send(CoreMsg::Bar(bar_waiting(self.name(), text)));
+                self.ui.send(CoreMsg::Bar(bar_answer(self.name(), text)));
             }
             Some(StepOutcome::Failed(text)) => {
                 self.shared.agent_state(self.name(), AgentState::Failed);
-                self.ui.send(CoreMsg::Bar(bar_waiting(self.name(), text)));
+                self.ui.send(CoreMsg::Bar(bar_problem(self.name(), text)));
+            }
+            // A terminal block cannot accept a reply. Keeping the failed
+            // card gives the shell a typed error signal even when the
+            // explanation sounds like an ordinary sentence.
+            Some(StepOutcome::Blocked(_)) => {
+                self.shared.agent_state(self.name(), AgentState::Failed);
+            }
+            Some(StepOutcome::Question(_)) => {
+                if !self.ctx.gate.is_paused() {
+                    self.shared.agent_state(self.name(), AgentState::Waiting);
+                }
             }
             Some(StepOutcome::Asked { .. } | StepOutcome::Cancelled) => {
                 self.shared.agent_state(self.name(), AgentState::Done);
@@ -3431,10 +4281,7 @@ impl Turn {
             }
             // The step's own text is on the bar.
             Some(
-                StepOutcome::Waiting(_)
-                | StepOutcome::Blocked(_)
-                | StepOutcome::NeedsForeground(_)
-                | StepOutcome::Deferred,
+                StepOutcome::Waiting(_) | StepOutcome::NeedsForeground(_) | StepOutcome::Deferred,
             ) => self.shared.agent_state(self.name(), AgentState::Waiting),
         }
     }
@@ -3507,7 +4354,7 @@ impl Turn {
             }
             Where::NotOpen(app) => {
                 let text = copy::not_open(&app);
-                self.ui.send(CoreMsg::Bar(bar_waiting(self.name(), &text)));
+                self.ui.send(CoreMsg::Bar(bar_problem(self.name(), &text)));
                 Err(StepOutcome::Failed(text))
             }
             // Never the focused window instead: that would type into the wrong app.
@@ -3527,7 +4374,7 @@ impl Turn {
                 return (out, None);
             }
         };
-        self.shared.card(self.name(), &win);
+        self.shared.card(self.name(), &win, &self.cfg);
         *lock(&self.ran_in) = Some(win.app_name.clone());
         // The window is this agent's while it works there: another agent waits its turn.
         let mut waited = false;
@@ -3562,7 +4409,7 @@ impl Turn {
             Leased::Blocked(holder) => {
                 self.shared.agents.release_all(self.name());
                 let text = copy::blocked_by(&holder);
-                self.ui.send(CoreMsg::Bar(bar_waiting(self.name(), &text)));
+                self.ui.send(CoreMsg::Bar(bar_problem(self.name(), &text)));
                 let out = StepOutcome::Blocked(text.clone());
                 self.shared.set_line(
                     &line,
@@ -3606,7 +4453,7 @@ impl Turn {
                 StepOutcome::Done { .. }
                 | StepOutcome::WouldDo { .. }
                 | StepOutcome::Answered { .. } => StepStatus::Done,
-                StepOutcome::Asked { .. } => StepStatus::Question,
+                StepOutcome::Asked { .. } | StepOutcome::Question(_) => StepStatus::Question,
                 _ => StepStatus::Failed,
             };
             self.shared.set_line(&line, status, None, None);
@@ -3617,7 +4464,7 @@ impl Turn {
         }
         let learned = Learned::of(&stepped, &win, spec, &self.cfg);
         if let Some(text) = &stepped.cant_tell {
-            *lock(&self.cant_tell) = Some(text.clone());
+            *lock(&self.cant_tell) = Some(bar_problem(self.name(), text));
         }
         let out = stepped.out;
         // 6. A step that waited mid-sentence asks now: `run_step` at the end of the turn puts
@@ -3625,6 +4472,12 @@ impl Turn {
         let (status, text) = match &out {
             StepOutcome::Done { action, label, .. } => {
                 if *action == ActionKind::Open {
+                    let app = stepped.opened.as_ref().or_else(|| {
+                        windows
+                            .iter()
+                            .find(|w| w.app_name.eq_ignore_ascii_case(label))
+                    });
+                    self.reveal_app(label, app).await;
                     *context_app = Some(OpenedApp::from_step(label, stepped.opened));
                 }
                 match (&spec.dictation, *action) {
@@ -3642,6 +4495,7 @@ impl Turn {
             // The user's own click did it.
             StepOutcome::Stuck { skipped: false } => (StepStatus::Done, None),
             StepOutcome::Asked { .. }
+            | StepOutcome::Question(_)
             | StepOutcome::Cancelled
             | StepOutcome::Waiting(_)
             | StepOutcome::Blocked(_)
@@ -3674,6 +4528,511 @@ impl Turn {
         crate::facts::answer(asked, &facts)
     }
 
+    /// A dependent instruction on a URL needs a verified starting window. Only
+    /// consider matching browser titles or windows changed by this launch.
+    /// Never substitute the current foreground window when loading fails.
+    async fn web_start(
+        &self,
+        page: &web::WebRequest,
+        before: &[WindowInfo],
+        lookup: Option<&crate::sources::year::Lookup>,
+    ) -> Result<WindowInfo, StepOutcome> {
+        self.try_web_start(page, before, lookup, false)
+            .await?
+            .map(|(win, _)| win)
+            .ok_or_else(|| StepOutcome::Failed(copy::DRIVE_PAGE_CHANGED.into()))
+    }
+
+    /// None means a launch timed out without a single candidate window. A
+    /// changed or ambiguous page, refusal, takeover or cancellation is terminal.
+    async fn try_web_start(
+        &self,
+        page: &web::WebRequest,
+        before: &[WindowInfo],
+        lookup: Option<&crate::sources::year::Lookup>,
+        inspect_cover: bool,
+    ) -> Result<Option<(WindowInfo, String)>, StepOutcome> {
+        let failed = || StepOutcome::Failed(copy::DRIVE_PAGE_CHANGED.into());
+        if !page.url.starts_with("https://") {
+            return Err(failed());
+        }
+        let link = if lookup.is_some() {
+            None
+        } else {
+            drive::link::Request::parse(&self.text)
+        };
+        let note = |text: &str| {
+            self.ui
+                .send(CoreMsg::Bar(crate::ui::bar_driving(self.name(), text)));
+        };
+        note(&format!("Checking {}", page.host()));
+        let mut opened = false;
+        let mut saw_candidate = false;
+        let mut launch_issue = "no_candidate";
+        let mut pending_title = None;
+        let mut progress_note = false;
+        let mut visibility_note = false;
+        let mut presentation = self.ctx.gate.watch();
+        // Only an unbound, visible public destination may start afresh.
+        // A named link, document lookup or background task must remain
+        // unambiguous without using the foreground as a tie-breaker.
+        let fresh = self.open_mode == OpenMode::Visible
+            && !self.cfg.headless
+            && !self.cfg.dry_run
+            && lookup.is_none()
+            && link.is_none()
+            && page
+                .browser
+                .is_some_and(|b| self.cfg.blackout_list().allows(b.bundle_id()))
+            && drive::web_target(&self.text).is_none();
+        let mut old_copies = Vec::new();
+        let mut windows = before.to_owned();
+        let site = page.host().split('.').next().unwrap_or("");
+        let deadline = drive::Deadline::new(&self.ctx.gate, Duration::from_secs(12));
+        let mut waiting: Option<(WindowRef, drive::Deadline<'_>)> = None;
+        // A warm tab can appear in tens of milliseconds. Back off while the
+        // site loads so a slow network doesn't keep the driver busy.
+        let mut poll_ms = 40;
+        loop {
+            if !self.checkpoint().await {
+                return Err(StepOutcome::Cancelled);
+            }
+            if (opened || fresh)
+                && windows
+                    .iter()
+                    .any(|win| win.on_screen && sysprompt::is_prompt(win))
+            {
+                return Err(StepOutcome::Waiting(copy::MACOS_PROMPT.into()));
+            }
+            let requested_browser = |win: &WindowInfo| {
+                web::Browser::from_bundle_id(&win.bundle_id)
+                    .is_some_and(|b| page.browser.is_none_or(|want| want == b))
+            };
+            // The launch can succeed in a different Space. Never open another
+            // site over it just because we cannot see the new document here.
+            // Recompute this even if a loading tab was visible on a previous
+            // poll. A Space change can hide it before its toolbar is ready.
+            let offscreen = opened
+                && windows.iter().any(|win| {
+                    !win.on_screen
+                        && requested_browser(win)
+                        && !before
+                            .iter()
+                            .any(|w| !w.on_screen && w.win == win.win && w.title == win.title)
+                });
+            saw_candidate |= offscreen;
+            let mut candidates: Vec<_> = windows
+                .iter()
+                .filter(|win| {
+                    sysprompt::usable(win)
+                        && self.cfg.blackout_list().allows(&win.bundle_id)
+                        && requested_browser(win)
+                        && !old_copies.contains(&win.win)
+                        && match &waiting {
+                            None if lookup.is_some() => {
+                                lookup.is_some_and(|q| q.title_matches(win))
+                            }
+                            Some((bound, _)) => *bound == win.win,
+                            None => {
+                                win.title
+                                    .split(|ch: char| !ch.is_alphanumeric() && ch != '-')
+                                    .any(|word| word.eq_ignore_ascii_case(site))
+                                    || (site.len() >= 6
+                                        && win.title.split(['|', '–', '—', '-']).any(|part| {
+                                            let compact = part
+                                                .chars()
+                                                .filter(|ch| ch.is_alphanumeric())
+                                                .collect::<String>()
+                                                .to_ascii_lowercase();
+                                            compact.starts_with(&site.to_ascii_lowercase())
+                                        }))
+                                    || (opened
+                                        && !before
+                                            .iter()
+                                            .any(|w| w.win == win.win && w.title == win.title))
+                            }
+                        }
+                })
+                .collect();
+            // A racing title can identify at most the very next observation.
+            let observed = pending_title.take();
+            let mut rechecking_title = None;
+            // Safari can reuse both the active window and its title for a
+            // new document. For a visible launch only, identify a single
+            // focused window by URL metadata before reading any contents.
+            // A stale copy or a private tab is never eligible for this probe.
+            // Another window may mention the site in its title while the
+            // newly loaded tab does not. Include both in the ordinary
+            // ambiguity check. Focus never breaks a tie after a launch.
+            if fresh
+                && opened
+                && waiting.is_none()
+                && candidates.len() <= 4
+                && !candidates.iter().any(|w| w.focused)
+            {
+                let mut focused = windows.iter().filter(|win| {
+                    win.focused
+                        && sysprompt::usable(win)
+                        && requested_browser(win)
+                        && !web::private_window(&win.title)
+                        && !old_copies.contains(&win.win)
+                        && self.cfg.blackout_list().allows(&win.bundle_id)
+                        && before.iter().any(|old| {
+                            old.win == win.win
+                                && old.on_screen
+                                && old.title == win.title
+                                && old.bundle_id == win.bundle_id
+                        })
+                });
+                if let Some(win) = focused.next()
+                    && focused.next().is_none()
+                {
+                    let url = tokio::select! {
+                        biased;
+                        () = self.cancel().cancelled() => return Err(StepOutcome::Cancelled),
+                        _ = presentation.changed() => return Err(StepOutcome::Cancelled),
+                        address=self.ctx.driver.browser_address(win)=>address,
+                    };
+                    // Native URL metadata can be absent. If AX already saw
+                    // the exact document during a title change, re-read it
+                    // only after the independent window list catches up.
+                    rechecking_title =
+                        (url.is_none() && observed.as_ref() == Some(win)).then_some(win.win);
+                    if rechecking_title.is_some()
+                        || url.is_some_and(|address| {
+                            web::matches_destination(&page.url, &address)
+                                || (inspect_cover && web::added_fragment(&page.url, &address))
+                        })
+                    {
+                        candidates.push(win);
+                    }
+                }
+            }
+            // A focused name is a hint, never identity. Check its actual
+            // document before looking at or revealing any of the other copies.
+            let prefer_focus = fresh
+                && !opened
+                && candidates.len() > 1
+                && candidates.iter().filter(|w| w.focused).count() == 1;
+            if prefer_focus {
+                candidates.sort_by_key(|w| !w.focused);
+            }
+            let mut found = None;
+            let mut ambiguous = candidates.len() > 4;
+            let mut checks = BTreeMap::<&'static str, u8>::new();
+            for win in candidates.iter().copied().take(4) {
+                saw_candidate = true;
+                if fresh && web::private_window(&win.title) {
+                    return Err(StepOutcome::Failed(
+                        "That page is in a private window, so I left it alone.".into(),
+                    ));
+                }
+                if ambiguous && !(prefer_focus && win.focused) {
+                    break;
+                }
+                if !matches!(
+                    self.shared
+                        .agents
+                        .acquire(self.name(), win.win, self.cancel(), |_| {})
+                        .await,
+                    Leased::Yes
+                ) {
+                    return Err(failed());
+                }
+                let snap = tokio::select! {
+                    biased;
+                    () = self.cancel().cancelled() => return Err(StepOutcome::Cancelled),
+                    s = self.ctx.driver.page_snapshot(&self.ctx.session,win.win) => s,
+                };
+                if fresh && snap.as_ref().is_ok_and(sysprompt::asks_to_allow) {
+                    return Err(StepOutcome::Waiting(copy::MACOS_PROMPT.into()));
+                }
+                if rechecking_title == Some(win.win) {
+                    if self.cancel().is_cancelled() || presentation.borrow().has_changed() {
+                        return Err(StepOutcome::Cancelled);
+                    }
+                    if !drive::edit::leased(&self.ctx, win.win)
+                        || !snap
+                            .as_ref()
+                            .is_ok_and(|s| &s.info == win && page.launch_document(s, win))
+                    {
+                        return Err(failed());
+                    }
+                }
+                if opened && waiting.is_none() && lookup.is_none() {
+                    // Use only the same, verified window metadata we already
+                    // requested. A different URL never authorizes a redirect.
+                    let reason = match &snap {
+                        Ok(snap) => match web::checked_address(snap, win) {
+                            Ok(address) if !web::matches_destination(&page.url, address) => {
+                                "different_address"
+                            }
+                            Ok(_) => "loading",
+                            Err("title_changed") if fresh && page.launch_document(snap, win) => {
+                                pending_title = Some(snap.info.clone());
+                                "title_changed"
+                            }
+                            Err(reason) => reason,
+                        },
+                        Err(_) => "unreadable",
+                    };
+                    *checks.entry(reason).or_default() += 1;
+                }
+                if let Ok(snap) = snap
+                    && let Some(address) = match lookup {
+                        Some(q) => q.address(&snap, win),
+                        None => page.loaded_address(&snap, win).or_else(|| {
+                            // Some covers add a fragment before the browser
+                            // reports a loaded page. Inspect the same exact
+                            // document only when its controls are obstructed.
+                            // The interaction loop must re-prove the cover.
+                            if !inspect_cover || !fresh || !drive::dismiss::has_layer(&snap) {
+                                return None;
+                            }
+                            web::https_address(&snap, win)
+                                .filter(|address| web::added_fragment(&page.url, address))
+                        }),
+                    }
+                {
+                    let pending = match &link {
+                        Some(link) => link
+                            .waiting_for(&snap)
+                            .map_err(|e| StepOutcome::Failed(e.into()))?,
+                        None => None,
+                    };
+                    if found
+                        .replace((win.clone(), pending, address.to_owned()))
+                        .is_some()
+                    {
+                        ambiguous = true;
+                        break;
+                    }
+                    if prefer_focus && win.focused && snap.info.focused {
+                        ambiguous = false;
+                        break;
+                    }
+                }
+            }
+            // Only local categories from this observation belong in the
+            // timeout diagnostic. Never keep an earlier tab's failure or URL.
+            if let Some((&reason, _)) = checks.first_key_value() {
+                launch_issue = if checks.len() == 1 {
+                    reason
+                } else {
+                    "multiple_reasons"
+                };
+                if found.is_none() && !progress_note && fresh && poll_ms >= 350 {
+                    progress_note = true;
+                    note(if launch_issue == "different_address" {
+                        "The address changed. Checking where the page landed…"
+                    } else {
+                        "Waiting for the page to finish loading…"
+                    });
+                }
+            } else if opened && candidates.is_empty() {
+                launch_issue = if offscreen {
+                    "offscreen"
+                } else {
+                    "no_candidate"
+                };
+                if fresh && offscreen && !visibility_note && poll_ms >= 350 {
+                    visibility_note = true;
+                    note(&format!(
+                        "Bring {} into view. I’m still checking for the page.",
+                        page.browser.map_or("the browser", web::Browser::name)
+                    ));
+                }
+            }
+            if ambiguous {
+                if !fresh || opened || waiting.is_some() {
+                    return Err(failed());
+                }
+                // Opening the validated address is safe. Guessing which copy
+                // to operate is not. Ignore every old candidate, even if its
+                // title subsequently changes. A window becoming visible after
+                // a Space switch also cannot establish a new document.
+                old_copies = candidates
+                    .iter()
+                    .map(|win| win.win)
+                    .chain(before.iter().filter(|w| !w.on_screen).map(|w| w.win))
+                    .collect();
+                found = None;
+            }
+            if let Some((win, mut pending, address)) = found {
+                if waiting.is_none() && self.open_mode == OpenMode::Visible {
+                    let opener = self.shared.opener.as_ref().ok_or_else(failed)?;
+                    if !self.checkpoint().await {
+                        return Err(StepOutcome::Cancelled);
+                    }
+                    // LaunchServices can report success while a different window
+                    // still covers this document. Never infer exposure from focus.
+                    let exposed = opened
+                        && tokio::select! {
+                            biased;
+                            () = self.cancel().cancelled() => return Err(StepOutcome::Cancelled),
+                            _ = presentation.changed() => return Err(StepOutcome::Cancelled),
+                            result = opener.window_exposed(&win) => result.map_err(|_| failed())?,
+                        };
+                    if !exposed {
+                        let label = copy::web_label(
+                            page.host(),
+                            web::Browser::from_bundle_id(&win.bundle_id),
+                        );
+                        let shown = web::reveal_page(
+                            &self.ctx,
+                            opener.as_ref(),
+                            &win,
+                            &address,
+                            self.utterance,
+                            &label,
+                        )
+                        .await?;
+                        if let Some(link) = &link {
+                            pending = link
+                                .waiting_for(&shown)
+                                .map_err(|e| StepOutcome::Failed(e.into()))?;
+                        }
+                    }
+                }
+                let Some(label) = pending else {
+                    // Bind subsequent reads to the actual verified destination after
+                    // an allowed redirect. A transient cover fragment only grants
+                    // inspection and must be proven again in the interaction loop.
+                    let bound = if web::added_fragment(&page.url, &address) {
+                        page.url.clone()
+                    } else {
+                        address
+                    };
+                    return Ok(Some((win, bound)));
+                };
+                if waiting.is_none() {
+                    note(&format!("Looking for “{label}” on {}", page.host()));
+                    waiting = Some((
+                        win.win,
+                        drive::Deadline::new(&self.ctx.gate, Duration::from_secs(3)),
+                    ));
+                    poll_ms = 40;
+                }
+            } else if waiting.is_some() {
+                // The verified tab disappeared or navigated during rendering.
+                // Never restart in another tab or reopen over a user's change.
+                return Err(failed());
+            } else if !opened {
+                if self.ctx.llm.is_none() && link.is_none() && lookup.is_none() {
+                    return Err(StepOutcome::Failed(copy::DRIVE_NO_MODEL.into()));
+                }
+                if self.cfg.dry_run {
+                    return Err(StepOutcome::WouldDo {
+                        action: ActionKind::Open,
+                        label: copy::web_label(page.host(), page.browser),
+                        n: 0,
+                    });
+                }
+                let opener = self.shared.opener.as_ref().ok_or_else(failed)?;
+                let label = copy::web_label(
+                    if self.task.is_some() && self.open_mode != OpenMode::Visible {
+                        "a page"
+                    } else {
+                        page.host()
+                    },
+                    page.browser,
+                );
+                if !step::preview_open(&self.ctx, self.utterance, &label).await {
+                    return Err(StepOutcome::Cancelled);
+                }
+                let span = self
+                    .ctx
+                    .tracer
+                    .start(names::DRIVER_ACTION)
+                    .utterance(self.utterance)
+                    .agent(self.name());
+                let result = opener.open(&page.url, page.browser, self.open_mode).await;
+                span.attr("action", json!("open"))
+                    .attr("ok", json!(result.is_ok()))
+                    .end();
+                result.map_err(|_| StepOutcome::Failed(copy::web_failed(page.browser)))?;
+                *lock(&self.shared.dictated) = None;
+                opened = true;
+            }
+            if waiting.as_ref().is_some_and(|(_, limit)| limit.passed()) {
+                return Err(StepOutcome::Failed(
+                    "I couldn't find that control on the page, so I didn't click.".into(),
+                ));
+            }
+            if deadline.passed() {
+                self.ctx.tracer.mark(
+                    names::DECIDE_RULE,
+                    Some(self.utterance),
+                    Some(self.name()),
+                    json!({"rule":"web.launch","issue":launch_issue,"opened":opened,
+                           "candidate":saw_candidate,"current_candidates":candidates.len(),
+                           "checks":checks}),
+                );
+                if opened && !saw_candidate && self.checkpoint().await {
+                    return Ok(None);
+                }
+                if fresh && launch_issue == "offscreen" {
+                    let browser = page.browser.map_or("browser", web::Browser::name);
+                    return Err(StepOutcome::Failed(format!(
+                        "I can’t see the {browser} window on this desktop. Bring it into view and try again."
+                    )));
+                }
+                if fresh && launch_issue == "different_address" {
+                    return Err(StepOutcome::Failed(
+                        "The browser landed at a different address. I left that page alone.".into(),
+                    ));
+                }
+                return Err(failed());
+            }
+            tokio::select! {
+                biased;
+                () = self.cancel().cancelled() => return Err(StepOutcome::Cancelled),
+                () = sleep(Duration::from_millis(poll_ms)) => {}
+            }
+            poll_ms = (poll_ms * 2).min(350);
+            windows = windows_for(
+                &self.shared,
+                self.cancel(),
+                page.browser.map(web::Browser::bundle_id),
+            )
+            .await
+            .map_err(|err| err.map_or(StepOutcome::Cancelled, |_| failed()))?;
+        }
+    }
+
+    /// Opening a document in the background can publish its title before it
+    /// is on screen. Give it a short time to appear. A second match or a
+    /// blackout always stops here, before any app is observed or driven.
+    async fn named_document(
+        &self,
+        doc: &drive::LocalDocument,
+        windows: &[WindowInfo],
+    ) -> Option<WindowInfo> {
+        let mut list = windows;
+        let mut refreshed;
+        for delay in [100, 200, 400, 0] {
+            let mut matches = list
+                .iter()
+                .filter(|w| sysprompt::usable(w) && doc.matches(w));
+            if let Some(first) = matches.next() {
+                return (matches.next().is_none()
+                    && self.cfg.blackout_list().allows(&first.bundle_id))
+                .then(|| first.clone());
+            }
+            if delay == 0 {
+                break;
+            }
+            tokio::select! {
+                biased;
+                () = self.cancel().cancelled() => return None,
+                () = sleep(Duration::from_millis(delay)) => {}
+            }
+            refreshed = list_windows(&self.shared, self.cancel()).await.ok()?;
+            list = &refreshed;
+        }
+        None
+    }
+
     /// A goal for the task loop, from `start` (`None`: no window to start in). One panel line
     /// for the goal, then one per action. Returns the outcome to finish the request with.
     async fn drive_goal(&self, text: String, start: Option<WindowInfo>) -> StepOutcome {
@@ -3684,9 +5043,23 @@ impl Turn {
         self.ui.set_line(Some(line.clone()));
         let out = match start {
             None => {
+                let named = crate::sources::references(&text);
+                let question = match named.as_slice() {
+                    [source]
+                        if !crate::sources::confidential(&source.name)
+                            && !source.name.contains(char::is_control)
+                            && source.name.chars().count() < 80 =>
+                    {
+                        format!(
+                            "I need one open window for “{}”. Open it or give me the full filename.",
+                            source.name
+                        )
+                    }
+                    _ => copy::WHICH_WINDOW.to_string(),
+                };
                 self.ui
-                    .send(CoreMsg::Bar(bar_waiting(self.name(), copy::WHICH_WINDOW)));
-                StepOutcome::Waiting(copy::WHICH_WINDOW.to_string())
+                    .send(CoreMsg::Bar(bar_waiting(self.name(), &question)));
+                StepOutcome::Waiting(question)
             }
             Some(win) => {
                 let goal = drive::Goal {
@@ -3700,7 +5073,7 @@ impl Turn {
             StepOutcome::Done { .. }
             | StepOutcome::WouldDo { .. }
             | StepOutcome::Answered { .. } => (StepStatus::Done, None),
-            StepOutcome::Asked { .. } | StepOutcome::Waiting(_) => {
+            StepOutcome::Asked { .. } | StepOutcome::Question(_) | StepOutcome::Waiting(_) => {
                 (StepStatus::Question, Some(AgentState::Waiting))
             }
             _ => (StepStatus::Failed, None),
@@ -3718,7 +5091,7 @@ impl Turn {
         let line = self
             .shared
             .push_line(self.name(), &shown, StepStatus::Active);
-        self.ui.send(CoreMsg::Bar(bar_waiting(self.name(), &text)));
+        self.ui.send(CoreMsg::Bar(bar_problem(self.name(), &text)));
         let out = StepOutcome::Blocked(text);
         self.shared.set_line(&line, StepStatus::Failed, None, None);
         self.shared.push_outcome(self.task.as_deref(), &shown, &out);
@@ -3740,15 +5113,17 @@ impl Turn {
         seed: Vec<String>,
     ) -> StepOutcome {
         let host = PanelHost {
-            shared: &self.shared,
-            name: self.name(),
-            cancel: self.cancel(),
+            turn: self,
             lines: Mutex::new(Vec::new()),
         };
         let driven = drive::drive_seeded(&self.ctx, win, goal, &host, seed).await;
         match &driven.end {
             drive::DriveEnd::Asked(q) if self.task.is_none() => {
-                *lock(&self.shared.drive_ask) = Some(DriveAsk {
+                self.ui.remember_question(DriveAsk {
+                    agent: self.name().to_owned(),
+                    utterance: self.utterance,
+                    shell: self.shared.shell.subscribe(),
+                    cancel: self.cancel().clone(),
                     goal: goal.text.clone(),
                     question: q.clone(),
                     win: driven.win.clone(),
@@ -3758,13 +5133,65 @@ impl Turn {
             // The answer stays on the bar when the request ends.
             drive::DriveEnd::Done {
                 answer: Some(answer),
-            } => *lock(&self.cant_tell) = Some(answer.clone()),
+            } => *lock(&self.cant_tell) = Some(bar_answer(self.name(), answer)),
             _ => {}
         }
         if let Some(text) = &driven.cant_tell {
-            *lock(&self.cant_tell) = Some(text.clone());
+            *lock(&self.cant_tell) = Some(bar_problem(self.name(), text));
         }
         driven.outcome(goal)
+    }
+
+    fn start_group(&self, names: &[String]) -> Arc<Group> {
+        *lock(&self.shared.last_agents) = names.to_vec();
+        *lock(&self.shared.addressed) = None;
+        let group = Arc::new(Group::new(names));
+        *lock(&self.shared.group) = Some(group.clone());
+        // The cards in order, whichever agent gets going first.
+        self.shared.board(|b| {
+            for n in names {
+                Shared::agent(&mut b.status, n);
+            }
+        });
+        self.ui.join(group.clone());
+        group
+    }
+
+    async fn helper(&self, name: &str, group: &Arc<Group>) -> Option<Turn> {
+        // Never started after a stop-all. An agent's task is one task: cancelling it (or the
+        // shell going away) stops every agent it runs on.
+        let cancel = match &self.task {
+            Some(_) if self.cancel().is_cancelled() => return None,
+            Some(_) => self.cancel().child_token(),
+            None => self.shared.agents.child(self.cancel())?,
+        };
+        let (mut ctx, ui, seat_id) = seat(&self.shared, name, self.cfg.clone(), cancel, true);
+        if self.task.is_none() {
+            self.shared.agents.start_user_turn(seat_id);
+        }
+        ctx.llm = self.ctx.llm.clone();
+        ctx.capture = self.ctx.capture.clone();
+        ctx.hand_off = ctx.llm.is_some();
+        ctx.undo.lock().await.begin_task();
+        ui.join(group.clone());
+        Some(Turn {
+            shared: self.shared.clone(),
+            cfg: self.cfg.clone(),
+            ctx,
+            ui,
+            utterance: self.utterance,
+            text: self.text.clone(),
+            gated: false,
+            panel_task: None,
+            reply_to: None,
+            task: self.task.clone(),
+            show_task: false,
+            open_mode: OpenMode::Background,
+            requested_app: Mutex::new(None),
+            cant_tell: Mutex::new(None),
+            ran_in: Mutex::new(None),
+            seat: seat_id,
+        })
     }
 
     /// The request's tasks, one agent per app, side by side. Agent A works its tasks here;
@@ -3777,17 +5204,7 @@ impl Turn {
         quick: Option<&QuickAnswers>,
     ) {
         let names: Vec<String> = groups.iter().map(|(n, _)| n.clone()).collect();
-        *lock(&self.shared.last_agents) = names.clone();
-        *lock(&self.shared.addressed) = None;
-        let group = Arc::new(Group::new(&names));
-        *lock(&self.shared.group) = Some(group.clone());
-        // The cards in order, whichever agent gets going first.
-        self.shared.board(|b| {
-            for n in &names {
-                Shared::agent(&mut b.status, n);
-            }
-        });
-        self.ui.join(group.clone());
+        let group = self.start_group(&names);
         let mut mine = Vec::new();
         let mut others = Vec::new();
         for (name, tasks) in groups {
@@ -3795,35 +5212,10 @@ impl Turn {
                 mine = tasks;
                 continue;
             }
-            // Never started after a stop-all. An agent's task is one task: cancelling it (or the
-            // shell going away) stops every agent it runs on.
-            let cancel = match &self.task {
-                Some(_) if self.cancel().is_cancelled() => break,
-                Some(_) => self.cancel().child_token(),
-                None => match self.shared.agents.child(self.cancel()) {
-                    Some(cancel) => cancel,
-                    None => break,
-                },
+            let Some(agent) = self.helper(&name, &group).await else {
+                break;
             };
-            let (mut ctx, ui, seat_id) = seat(&self.shared, &name, self.cfg.clone(), cancel, true);
-            ctx.llm = self.ctx.llm.clone();
-            ctx.capture = self.ctx.capture.clone();
-            ctx.hand_off = ctx.llm.is_some();
-            ctx.undo.lock().await.begin_task();
-            ui.join(group.clone());
-            let agent = Turn {
-                shared: self.shared.clone(),
-                cfg: self.cfg.clone(),
-                ctx,
-                ui,
-                utterance: self.utterance,
-                text: self.text.clone(),
-                gated: false,
-                task: self.task.clone(),
-                cant_tell: Mutex::new(None),
-                ran_in: Mutex::new(None),
-                seat: seat_id,
-            };
+            let seat_id = agent.seat;
             let (windows, quick) = (windows.to_vec(), quick.cloned());
             others.push(tokio::spawn(async move {
                 let end = agent.run_tasks(tasks, &windows, quick.as_ref()).await;
@@ -3843,18 +5235,16 @@ impl Turn {
             .map(|n| (n.clone(), self.shared.agent_app(n)))
             .collect();
         // A stop-all: "Stopped" stays up.
-        if ends.iter().all(|e| e.stopped) {
+        if ends.iter().all(|e| e.cancel.is_cancelled()) {
             return;
         }
-        // An agent waiting for the user keeps the bar; then a step that may not have landed.
-        let bar = ends
-            .iter()
-            .find_map(|e| e.asked.clone())
-            .or_else(|| {
-                ends.iter()
-                    .find_map(|e| e.cant_tell.as_ref().map(|t| bar_waiting(&e.name, t)))
-            })
-            .unwrap_or_else(|| rest_bar(&self.cfg));
+        // The displayed words and their one reply context must have the same owner.
+        let GroupNotice { bar, reply } = AgentEnd::notice(ends, &self.shared.status.borrow())
+            .unwrap_or_else(|| GroupNotice::new(rest_bar(&self.cfg)));
+        if self.task.is_none() {
+            *lock(&self.shared.last_bar) = Some(bar.clone());
+            *lock(&self.shared.drive_ask) = reply;
+        }
         self.shared.bar(bar);
     }
 
@@ -3900,27 +5290,20 @@ impl Turn {
         self.finish(last.as_ref());
         let stopped = self.cancel().is_cancelled();
         self.ui.end(stopped, self.cfg.mark_ttl_ms);
-        let needs_user = matches!(
-            last,
+        let notice = match last {
             Some(
-                StepOutcome::Failed(_)
-                    | StepOutcome::Waiting(_)
-                    | StepOutcome::Blocked(_)
-                    | StepOutcome::NeedsForeground(_)
-                    | StepOutcome::Deferred
-            )
-        );
-        // The ask to borrow the screen ended with its `borrow()`: never shown again, since
-        // nothing would answer it.
-        let asked = self
-            .ui
-            .asked()
-            .filter(|bar| needs_user && !copy::is_borrow(&bar.text));
+                StepOutcome::Done { .. }
+                | StepOutcome::Answered { .. }
+                | StepOutcome::WouldDo { .. },
+            ) => lock(&self.cant_tell).take().map(GroupNotice::new),
+            Some(out) => lock(&self.ui.asked)
+                .take()
+                .filter(|n| n.matches(self.name(), &out)),
+            None => None,
+        };
         AgentEnd {
-            name: self.name().to_string(),
-            stopped,
-            asked,
-            cant_tell: lock(&self.cant_tell).take(),
+            cancel: self.cancel().clone(),
+            notice,
         }
     }
 
@@ -3956,14 +5339,11 @@ impl Turn {
             let mut inbox = self.ctx.inbox.lock().await;
             // A second yes to an earlier ask never approves this one.
             while inbox.try_recv().is_ok() {}
-            let ask = copy::borrow(&win.app_name);
-            self.ui.send(CoreMsg::Bar(bar_paused(&name, &ask)));
-            {
-                let mut borrowing = lock(&self.shared.borrowing);
-                if !borrowing.contains(&name) {
-                    borrowing.push(name.clone());
-                }
-            }
+            let borrow_id = wingsuit_proto::clock::now_ns();
+            let mut ask = bar_paused(&name, &copy::borrow(&win.app_name));
+            ask.borrow_id = Some(borrow_id);
+            lock(&self.shared.borrowing).push((name.clone(), borrow_id));
+            self.ui.send(CoreMsg::Bar(ask));
             let reply = loop {
                 // A detach first: when it also stops an agent's task, the outcome still says
                 // the user was needed.
@@ -3972,13 +5352,13 @@ impl Turn {
                     () = step::detached(&mut shell) => break Reply::Detached,
                     () = self.cancel().cancelled() => break Reply::No,
                     input = inbox.recv() => match input {
-                        Some(AgentInput::Yes) => break Reply::Yes,
+                        Some(AgentInput::AllowForeground(id)) if id == borrow_id => break Reply::Yes,
                         Some(AgentInput::Skip) | None => break Reply::No,
                         Some(_) => {}
                     },
                 }
             };
-            lock(&self.shared.borrowing).retain(|n| *n != name);
+            lock(&self.shared.borrowing).retain(|(_, id)| *id != borrow_id);
             self.ui.answered();
             reply
         };
@@ -4023,7 +5403,7 @@ impl Turn {
         // Refused in front too: said plainly, and never asked again unasked.
         if matches!(stepped.out, StepOutcome::NeedsForeground(_)) {
             let text = copy::still_refused(&win.app_name);
-            self.ui.send(CoreMsg::Bar(bar_waiting(&name, &text)));
+            self.ui.send(CoreMsg::Bar(bar_problem(&name, &text)));
             stepped.out = StepOutcome::Failed(text);
         }
         Some(stepped)
@@ -4033,7 +5413,7 @@ impl Turn {
     /// step is blocked on them.
     fn nobody_to_lend(&self, app: &str) -> Stepped {
         let text = copy::borrow_headless(app);
-        self.ui.send(CoreMsg::Bar(bar_waiting(self.name(), &text)));
+        self.ui.send(CoreMsg::Bar(bar_problem(self.name(), &text)));
         Stepped::from(StepOutcome::Blocked(text))
     }
 
@@ -4091,7 +5471,7 @@ impl Turn {
         self.ctx.undo.lock().await.begin_step();
         if !self.cfg.blackout_list().allows(&last.win.bundle_id) {
             let text = copy::blackout(&last.win.app_name);
-            self.ui.send(CoreMsg::Bar(bar_waiting(self.name(), &text)));
+            self.ui.send(CoreMsg::Bar(bar_problem(self.name(), &text)));
             return StepOutcome::Blocked(text);
         }
         let (back, typed) = keystrokes(&last.text, after);
@@ -4147,13 +5527,13 @@ impl Turn {
         self.ui.set_line(Some(line.clone()));
         self.ui
             .send(CoreMsg::Bar(bar_acting(self.name(), words, i + 1, n)));
-        self.shared.card(self.name(), win);
+        self.shared.card(self.name(), win, &self.cfg);
         self.ctx.undo.lock().await.begin_step();
         let out = if !self.checkpoint().await {
             StepOutcome::Cancelled
         } else if !self.cfg.blackout_list().allows(&win.bundle_id) {
             let text = copy::blackout(&win.app_name);
-            self.ui.send(CoreMsg::Bar(bar_waiting(self.name(), &text)));
+            self.ui.send(CoreMsg::Bar(bar_problem(self.name(), &text)));
             StepOutcome::Blocked(text)
         } else {
             let span = self.action_span(label);
@@ -4421,7 +5801,57 @@ impl Turn {
 }
 
 impl Turn {
-    /// A request that only opens a web page (`web`): handed to the browser in the background,
+    fn take_requested_app(&self, label: &str) -> bool {
+        lock(&self.requested_app)
+            .take_if(|words| step::names_an_app(&[label.to_owned()], words))
+            .is_some()
+    }
+
+    /// Reveal the requested app at most once, after the driver has verified the launch.
+    /// A speculative launch, helper app or generated plan cannot grant this permission.
+    async fn reveal_app(&self, label: &str, win: Option<&WindowInfo>) {
+        if self.open_mode != OpenMode::Visible || self.ui.group().is_some() {
+            return;
+        }
+        let Some(opener) = self.shared.opener.as_ref() else {
+            return;
+        };
+        if !self.take_requested_app(label) {
+            return;
+        }
+        let blackout = self.cfg.blackout_list();
+        if files::bundle_id(label).is_some_and(|id| !blackout.allows(id))
+            || win.is_some_and(|w| !blackout.allows(&w.bundle_id))
+            || !self.checkpoint().await
+        {
+            return;
+        }
+        // A probe can have found an already running app without launching it. Check
+        // its current bundle before revealing it, including user-defined blackouts.
+        if win.is_none() {
+            let Ok(windows) = list_windows(&self.shared, self.cancel()).await else {
+                return;
+            };
+            if !front_window(&windows, label).is_some_and(|w| blackout.allows(&w.bundle_id))
+                || !self.checkpoint().await
+            {
+                return;
+            }
+        }
+        let result = tokio::select! {
+            biased;
+            () = self.cancel().cancelled() => return,
+            result = opener.show_app(label) => result,
+        };
+        if result.is_err() {
+            *lock(&self.cant_tell) = Some(bar_problem(
+                self.name(),
+                &format!("I couldn't bring {label} to the front."),
+            ));
+        }
+    }
+
+    /// A request that only opens a web page (`web`): handed directly to the browser,
     /// with no model and no look at a window. False when the words are anything else, or name
     /// an installed app ("open draw.io").
     async fn open_web(&self) -> bool {
@@ -4460,6 +5890,11 @@ impl Turn {
                 label,
                 n: 0,
             }
+        } else if !self
+            .preview_launch(&label, || copy::web_label("a page", browser))
+            .await
+        {
+            StepOutcome::Cancelled
         } else {
             let span = self
                 .ctx
@@ -4467,13 +5902,14 @@ impl Turn {
                 .start(names::DRIVER_ACTION)
                 .utterance(self.utterance)
                 .agent(self.name());
-            let opened = opener.open(&page.url, page.browser).await;
+            let opened = opener.open(&page.url, page.browser, self.open_mode).await;
             span.attr("action", json!("open"))
                 .attr("ok", json!(opened.is_ok()))
                 .end();
             match opened {
                 Ok(()) => {
                     // The caret is somewhere else now: an edit no longer means the last words.
+                    self.remember_open(&page, browser);
                     *lock(&self.shared.dictated) = None;
                     StepOutcome::Done {
                         action: ActionKind::Open,
@@ -4489,24 +5925,71 @@ impl Turn {
         true
     }
 
-    /// A request that only opens one named file (`files`): found in the user's folders and
-    /// opened in the background, with no model. False when the words are anything else, or no
-    /// one file answers to them.
+    /// A named file owns its turn, including a miss. Falling through on a
+    /// miss would offer an unrelated foreground window to the picker.
     async fn open_file(&self) -> bool {
-        let Some(opener) = self.shared.opener.clone() else {
-            return false;
+        let plan = tokio::select! {
+            biased;
+            () = self.cancel().cancelled() => return true,
+            plan = self.shared.file_to_open(&self.text, &self.cfg) => plan,
         };
-        let Some(FilePlan { path, name, app }) =
-            self.shared.file_to_open(&self.text, &self.cfg).await
-        else {
-            return false;
-        };
+        let Some(plan) = plan else { return false };
+        self.present_file_plan(plan, false).await
+    }
+
+    async fn present_file_plan(&self, plan: FilePlan, folder_reply: bool) -> bool {
+        // In always-listening mode a miss authorizes no action. Don't send
+        // an overheard filename or the open windows to the address gate.
+        if self.gated && !matches!(plan, FilePlan::Open { .. }) {
+            self.ui.send(CoreMsg::Bar(rest_bar(&self.cfg)));
+            return true;
+        }
         // Overheard words are not a request.
         if self.gated && !self.for_me().await {
             return true;
         }
         let line = self.begin_open(files::RULE).await;
+        let (selection, name, app, folder) = match plan {
+            FilePlan::Open {
+                selection,
+                name,
+                app,
+                folder,
+            } => (selection, name, app, folder),
+            FilePlan::FolderQuestion(file) => {
+                self.ask_file_folder(line, file);
+                return true;
+            }
+            FilePlan::Waiting(text) | FilePlan::Blocked(text) => {
+                let out = if matches!(plan, FilePlan::Blocked(_)) {
+                    StepOutcome::Blocked(text.into())
+                } else {
+                    StepOutcome::Waiting(text.into())
+                };
+                self.show_unresolved(&out);
+                self.end_open(line, out);
+                return true;
+            }
+        };
+        let opener = self
+            .shared
+            .opener
+            .as_ref()
+            .expect("checked in file_to_open");
         let label = copy::file_label(&name, app.as_deref());
+        let what = if folder.is_some() {
+            "a folder"
+        } else {
+            "a file"
+        };
+        let mode = folder
+            .as_ref()
+            .map_or(self.open_mode, |f| f.mode(self.open_mode));
+        let files = self
+            .shared
+            .files
+            .as_deref()
+            .expect("checked in file_to_open");
         let out = if !self.checkpoint().await {
             StepOutcome::Cancelled
         } else if self.cfg.dry_run {
@@ -4515,14 +5998,83 @@ impl Turn {
                 label,
                 n: 0,
             }
+        } else if !self
+            .preview_launch(&label, || copy::file_label(what, app.as_deref()))
+            .await
+        {
+            StepOutcome::Cancelled
         } else {
+            let mut reuse = None;
+            if let Some(target) = &folder {
+                let ready = tokio::select! {
+                    biased;
+                    () = self.cancel().cancelled() => Err(()),
+                    ready = target.ready(files, self.ctx.driver.as_ref()) => ready,
+                };
+                let mut verified = ready.is_ok();
+                if let Ok(Some(win)) = ready {
+                    verified = matches!(
+                        self.shared
+                            .agents
+                            .acquire(self.name(), win.win, self.cancel(), |_| {})
+                            .await,
+                        Leased::Yes
+                    ) && target
+                        .confirmed(
+                            files,
+                            self.ctx.driver.as_ref(),
+                            OpenMode::Background,
+                            Some(&win),
+                        )
+                        .await;
+                    reuse = Some(win);
+                }
+                if !verified || self.cancel().is_cancelled() || self.ctx.gate.is_paused() {
+                    let out = if self.cancel().is_cancelled() || self.ctx.gate.is_paused() {
+                        StepOutcome::Cancelled
+                    } else {
+                        StepOutcome::Failed("I couldn't verify a unique folder in Finder.".into())
+                    };
+                    self.end_open(line, out);
+                    return true;
+                }
+            } else {
+                let ready = tokio::select! {
+                    biased;
+                    () = self.cancel().cancelled() => false,
+                    ready = selection.ready() => ready,
+                };
+                let cancelled = self.cancel().is_cancelled()
+                    || self.ctx.gate.is_paused()
+                    || (folder_reply && !self.file_reply_current());
+                if !ready || cancelled {
+                    let out = if cancelled {
+                        StepOutcome::Cancelled
+                    } else {
+                        StepOutcome::Waiting(files::FILE_CHANGED.into())
+                    };
+                    self.show_unresolved(&out);
+                    self.end_open(line, out);
+                    return true;
+                }
+            }
             let span = self
                 .ctx
                 .tracer
                 .start(names::DRIVER_ACTION)
                 .utterance(self.utterance)
                 .agent(self.name());
-            let opened = opener.open_file(&path, app.as_deref()).await;
+            let opened = match &reuse {
+                Some(win) if mode == OpenMode::Visible && !win.focused => {
+                    opener.show_window(win).await
+                }
+                Some(_) => Ok(()),
+                None => {
+                    opener
+                        .open_file(&selection.path, app.as_deref(), mode)
+                        .await
+                }
+            };
             span.attr("action", json!("open"))
                 .attr("ok", json!(opened.is_ok()))
                 .end();
@@ -4530,6 +6082,24 @@ impl Turn {
                 Ok(()) => {
                     // The caret is somewhere else now: an edit no longer means the last words.
                     *lock(&self.shared.dictated) = None;
+                    if let Some(target) = &folder {
+                        let verified = tokio::select! {
+                            biased;
+                            () = self.cancel().cancelled() => false,
+                            result = target.confirmed(files, self.ctx.driver.as_ref(), mode, reuse.as_ref()) => result,
+                        };
+                        if !verified {
+                            let out = if self.cancel().is_cancelled() {
+                                StepOutcome::Cancelled
+                            } else {
+                                StepOutcome::Failed(
+                                    "Finder didn't confirm the folder opened.".into(),
+                                )
+                            };
+                            self.end_open(line, out);
+                            return true;
+                        }
+                    }
                     StepOutcome::Done {
                         action: ActionKind::Open,
                         label,
@@ -4537,7 +6107,15 @@ impl Turn {
                         changed: true,
                     }
                 }
-                Err(_) => StepOutcome::Failed(copy::file_failed(&name)),
+                Err(_) => StepOutcome::Failed(copy::file_failed(if self.task.is_some() {
+                    if folder.is_some() {
+                        "the folder"
+                    } else {
+                        "the file"
+                    }
+                } else {
+                    &name
+                })),
             }
         };
         self.end_open(line, out);
@@ -4556,12 +6134,22 @@ impl Turn {
             Some(self.name()),
             json!({"rule": rule}),
         );
-        let line = self
-            .shared
-            .push_line(self.name(), &self.text, StepStatus::Active);
-        self.ui
-            .send(CoreMsg::Bar(bar_acting(self.name(), &self.text, 1, 1)));
-        line
+        let text = match rule {
+            files::RULE => "Checking the file",
+            web::RULE => "Checking the browser",
+            _ => "Checking the destination",
+        };
+        self.shared.push_line(self.name(), text, StepStatus::Active)
+    }
+
+    /// A tagged automation may contain a sensitive file or host. Keep the
+    /// destination on the user's own interactive turn only.
+    async fn preview_launch(&self, label: &str, background: impl FnOnce() -> String) -> bool {
+        if self.task.is_some() {
+            step::preview_open(&self.ctx, self.utterance, &background()).await
+        } else {
+            step::preview_open(&self.ctx, self.utterance, label).await
+        }
     }
 
     /// How an opening came out: its line, its outcome and the request's end.
@@ -4571,6 +6159,8 @@ impl Turn {
             | StepOutcome::WouldDo { action, label, .. } => {
                 (StepStatus::Done, Some(copy::step_text(*action, label)))
             }
+            StepOutcome::Answered { text } => (StepStatus::Done, Some(text.clone())),
+            StepOutcome::Question(_) => (StepStatus::Question, None),
             _ => (StepStatus::Failed, None),
         };
         self.shared.set_line(&line, status, text, None);
@@ -4580,30 +6170,60 @@ impl Turn {
     }
 }
 
-/// How one agent of several came out of its share of a request.
-/// The task loop's way to the panel and the window leases.
+/// The task loop’s connection to the panel and this turn’s window leases.
 struct PanelHost<'a> {
-    shared: &'a Shared,
-    name: &'a str,
-    cancel: &'a CancellationToken,
+    turn: &'a Turn,
     lines: Mutex<Vec<LineRef>>,
 }
 
 #[async_trait::async_trait]
 impl drive::DriveHost for PanelHost<'_> {
+    fn manages_leases(&self) -> bool {
+        true
+    }
+
+    fn progress(&self, phase: Progress) -> bool {
+        self.turn.progress(phase);
+        true
+    }
+
     async fn enter(&self, win: &WindowInfo) -> bool {
-        self.shared.card(self.name, win);
-        matches!(
-            self.shared
+        self.turn.shared.card(self.turn.name(), win, &self.turn.cfg);
+        let acquired = matches!(
+            self.turn
+                .shared
                 .agents
-                .acquire(self.name, win.win, self.cancel, |_| {})
+                .acquire(self.turn.name(), win.win, self.turn.cancel(), |_| {})
                 .await,
             Leased::Yes
-        )
+        );
+        if acquired {
+            self.turn.reveal_app(&win.app_name, Some(win)).await;
+        }
+        acquired
     }
 
     fn line(&self, text: &str) -> usize {
-        let line = self.shared.push_line(self.name, text, StepStatus::Active);
+        let line = self
+            .turn
+            .shared
+            .push_line(self.turn.name(), text, StepStatus::Active);
+        self.turn.ui.set_line(Some(line.clone()));
+        let label = crate::status::progress_label(text, StepStatus::Active);
+        let message = {
+            let board = lock(&self.turn.shared.board);
+            let app = board.status.agents.iter().find(|agent| {
+                board.status.interactive
+                    && agent.name == self.turn.name()
+                    && agent.win.is_some()
+                    && !agent.app.is_empty()
+                    && !label.starts_with("Opening")
+            });
+            app.map_or_else(|| label.into(), |a| format!("{label} in {}", a.app))
+        };
+        self.turn
+            .ui
+            .send(CoreMsg::Bar(bar_driving(self.turn.name(), &message)));
         let mut lines = lock(&self.lines);
         lines.push(line);
         lines.len() - 1
@@ -4617,7 +6237,8 @@ impl drive::DriveHost for PanelHost<'_> {
             } else {
                 StepStatus::Failed
             };
-            self.shared.set_line(&line, status, None, None);
+            self.turn.shared.set_line(&line, status, None, None);
+            self.turn.ui.set_line(None);
         }
     }
 }
@@ -4665,28 +6286,123 @@ fn start_window(
     let blackout = cfg.blackout_list();
     let usable =
         |w: &&WindowInfo| w.on_screen && blackout.allows(&w.bundle_id) && sysprompt::usable(w);
-    let named = tasks.iter().find_map(|t| {
-        let app = meant_app(windows, t)?;
-        front_window(windows, &app).filter(|w| usable(w)).cloned()
+    let named = tasks.iter().find_map(|t| meant_app(windows, t));
+    let in_app = |w: &&WindowInfo| {
+        usable(w)
+            && named
+                .as_ref()
+                .is_none_or(|app| w.app_name.eq_ignore_ascii_case(app))
+    };
+    // A short reference like “the packing doc” can mean packing-list.txt.
+    // Never guess between two such files or fall back to the unrelated front app.
+    let mut files = windows.iter().filter(in_app).filter(|w| {
+        tasks
+            .iter()
+            .any(|task| names_document(&w.title, &task.text))
     });
-    named
-        .or_else(|| {
-            tasks
-                .iter()
-                .find_map(|t| titled_window(windows.iter().filter(usable), &t.text))
-                .cloned()
-        })
-        .or_else(|| windows.iter().filter(usable).find(|w| w.focused).cloned())
-        .or_else(|| windows.iter().find(usable).cloned())
+    if let Some(first) = files.next() {
+        return files.next().is_none().then(|| first.clone());
+    }
+    if let Some(app) = named {
+        return front_window(windows, &app).filter(usable).cloned();
+    }
+    tasks
+        .iter()
+        .find_map(|t| titled_window(windows.iter().filter(usable), &t.text))
+        .or_else(|| windows.iter().filter(usable).find(|w| w.focused))
+        .or_else(|| windows.iter().find(usable))
+        .cloned()
+}
+
+/// Only a filename with an explicit matching kind of document qualifies. A
+/// passing mention of a word in a window title is not a request to work there.
+fn names_document(title: &str, text: &str) -> bool {
+    use wingsuit_eyes::text::words as tokens;
+    let Some((stem, ext)) = title.split(" — ").next().unwrap_or(title).rsplit_once('.') else {
+        return false;
+    };
+    let kinds: &[&str] = match ext.to_ascii_lowercase().as_str() {
+        "txt" | "rtf" | "md" | "doc" | "docx" | "pages" | "pdf" => {
+            &["doc", "document", "note", "list", "file"]
+        }
+        "png" | "jpg" | "jpeg" | "heic" | "tif" | "tiff" => {
+            &["picture", "pic", "photo", "image", "file"]
+        }
+        _ => return false,
+    };
+    let title = tokens(stem);
+    let said = tokens(text);
+    said.iter().enumerate().any(|(i, word)| {
+        kinds.contains(&word.as_str())
+            && (1..=i.min(title.len())).any(|n| {
+                title[..n] == said[i - n..i]
+                    && title[..n].iter().map(String::len).sum::<usize>() >= TITLE_MIN_CHARS
+            })
+    })
+}
+
+/// A passive message left by one agent. Only a task-loop question can have a reply.
+struct GroupNotice {
+    bar: BarState,
+    reply: Option<DriveAsk>,
+}
+
+impl GroupNotice {
+    fn new(bar: BarState) -> Self {
+        Self { bar, reply: None }
+    }
+
+    fn matches(&self, agent: &str, out: &StepOutcome) -> bool {
+        // A numbered choice, a countdown or a foreground request is over with its step.
+        if self.bar.kind != BarKind::Waiting
+            || self.bar.borrow_id.is_some()
+            || self.bar.button.is_some()
+            || self.bar.countdown_ms.is_some()
+        {
+            return false;
+        }
+        match out {
+            StepOutcome::Question(text) => self.bar == bar_waiting(agent, text),
+            StepOutcome::Failed(_) | StepOutcome::Blocked(_) => {
+                self.bar.feedback == Some(BarFeedback::Problem) && self.reply.is_none()
+            }
+            StepOutcome::Waiting(_) | StepOutcome::NeedsForeground(_) | StepOutcome::Deferred => {
+                self.reply.is_none()
+            }
+            _ => false,
+        }
+    }
 }
 
 struct AgentEnd {
-    name: String,
-    /// Stopped (by Stop for it, or a stop-all).
-    stopped: bool,
-    /// The question it left on the bar, when it ended waiting for the user.
-    asked: Option<BarState>,
-    cant_tell: Option<String>,
+    /// A finished agent can still be stopped while its peers are running.
+    cancel: CancellationToken,
+    notice: Option<GroupNotice>,
+}
+
+impl AgentEnd {
+    fn notice(ends: Vec<Self>, status: &PilotStatus) -> Option<GroupNotice> {
+        ends.into_iter()
+            .filter(|end| !end.cancel.is_cancelled())
+            .filter_map(|end| end.notice)
+            .filter(|notice| {
+                notice.reply.as_ref().is_none_or(|ask| {
+                    ask.current()
+                        && notice.bar == ask.prompt()
+                        && status.agents.iter().any(|a| {
+                            a.name == ask.agent
+                                && a.state == AgentState::Waiting
+                                && a.win == Some(ask.win.win)
+                        })
+                })
+            })
+            // Stable agent order, regardless of which planner answered first.
+            .min_by_key(|notice| match notice.bar.feedback {
+                Some(BarFeedback::Question) => 0,
+                Some(BarFeedback::Problem) => 1,
+                _ => 2,
+            })
+    }
 }
 
 /// The screen lent to an agent's session. Given back with `give_back`; dropped without it (a
@@ -4858,10 +6574,24 @@ async fn list_windows(
     shared: &Shared,
     cancel: &CancellationToken,
 ) -> Result<Vec<WindowInfo>, Option<DriverError>> {
+    windows_for(shared, cancel, None).await
+}
+
+/// Preserve hidden copies of the requested app. With an unknown target
+/// (including the default browser), keep the full cross-app inventory.
+async fn windows_for(
+    shared: &Shared,
+    cancel: &CancellationToken,
+    bundle: Option<&str>,
+) -> Result<Vec<WindowInfo>, Option<DriverError>> {
+    let query = match bundle {
+        Some(bundle) => shared.driver.windows_including_hidden(bundle),
+        None => shared.driver.list_windows(),
+    };
     tokio::select! {
         biased;
         () = cancel.cancelled() => Err(None),
-        r = shared.driver.list_windows() => r.map_err(Some),
+        r = query => r.map_err(Some),
     }
 }
 
@@ -4931,7 +6661,7 @@ async fn quick(
         biased;
         () = cancel.cancelled() => Err(None),
         () = timeout => Err(Some(DecideError::Timeout)),
-        r = shared.router.decide(input) => r.map(|d| d.quick).map_err(Some),
+        r = shared.router.quick(input) => r.map_err(Some),
     }
 }
 
@@ -4967,7 +6697,7 @@ impl Held {
             | StepOutcome::WouldDo { .. }
             | StepOutcome::Stuck { .. }
             | StepOutcome::Answered { .. } => true,
-            StepOutcome::Asked { .. } => match ran_in
+            StepOutcome::Asked { .. } | StepOutcome::Question(_) => match ran_in
                 .map(|app| app.trim().to_lowercase())
                 .filter(|app| !app.is_empty())
                 .or_else(|| task_app(spec, windows))
@@ -5165,28 +6895,8 @@ fn titled_window<'a>(
     windows: impl Iterator<Item = &'a WindowInfo>,
     said: &str,
 ) -> Option<&'a WindowInfo> {
-    use wingsuit_eyes::text::words as tokens;
-    let said = tokens(said);
-    let names = |w: &WindowInfo| {
-        let core = [" — ", " – ", " - "]
-            .iter()
-            .fold(w.title.as_str(), |t, sep| t.split(sep).next().unwrap_or(t));
-        let stem = match core.rsplit_once('.') {
-            Some((stem, ext))
-                if !stem.is_empty()
-                    && (1..=5).contains(&ext.len())
-                    && ext.chars().all(|c| c.is_ascii_alphanumeric()) =>
-            {
-                stem
-            }
-            _ => core,
-        };
-        let t = tokens(stem);
-        !t.is_empty()
-            && t.iter().map(String::len).sum::<usize>() >= TITLE_MIN_CHARS
-            && said.windows(t.len()).any(|s| s == t.as_slice())
-    };
-    let mut found = windows.filter(|w| names(w));
+    let said = wingsuit_eyes::text::words(said);
+    let mut found = windows.filter(|w| open_window::titled(&w.title, &said));
     let first = found.next()?;
     found.next().is_none().then_some(first)
 }
@@ -5221,11 +6931,12 @@ fn opened_front_window<'a>(windows: &'a [WindowInfo], app: &OpenedApp) -> Option
     by_pid.or_else(|| front_window(windows, &app.app))
 }
 
-/// "open X", "launch X" or "switch to X": a task that brings an app up.
 /// "open X", "launch X" or "switch to X" where X is the app `hint` names: it needs no window of
 /// X. "open the File menu in Numbers" is not: it acts inside a window of Numbers.
 fn opens_the_app(text: &str, hint: &str) -> bool {
-    let w = words(text);
+    // Match plan::app_hint and step::app_words. Otherwise "open up X for me"
+    // looks like a task inside X and not_open prepends a second launch.
+    let w = words(&crate::text::unfilled(text));
     ["open ", "launch ", "switch to "]
         .iter()
         .find_map(|verb| w.strip_prefix(verb))
@@ -5292,10 +7003,65 @@ fn as_command(text: &str) -> TaskSpec {
     })
 }
 
+fn names_source(text: &str) -> bool {
+    files::explicit(text).is_some()
+        || files::follow_up(text).is_some()
+        || files::folder_request(text).is_some()
+        || !crate::sources::references(text).is_empty()
+        || crate::sources::unresolved_reference(text).is_some()
+        || crate::sources::handoff::parse(text).is_some()
+}
+
+/// A pronoun, retry or question fragment after a failed file lookup does
+/// not give us permission to read or operate the newly focused application.
+fn follows_missing_source(text: &str) -> bool {
+    if names_source(text) {
+        return false;
+    }
+    let words = words(&crate::text::unfilled(text));
+    if drive::requested_app(text).is_some_and(|name| {
+        !matches!(
+            name.as_str(),
+            "it" | "that" | "there" | "that one" | "it again" | "the file" | "the document"
+        )
+    }) {
+        return false;
+    }
+    let mut tokens = words.split_whitespace();
+    let first = tokens.next().unwrap_or_default();
+    let explicit_focus = words.split_whitespace().any(|word| {
+        matches!(
+            word,
+            "screen" | "foreground" | "selected" | "focused" | "selection"
+        )
+    });
+    matches!(
+        first,
+        "and" | "then" | "also" | "retry" | "again" | "summarize" | "summarise"
+    ) || words == "try again"
+        || (!explicit_focus
+            && (crate::sources::read_only(text) || matches!(first, "give" | "show")))
+        || tokens.any(|word| {
+            matches!(
+                word,
+                "it" | "its" | "that" | "them" | "there" | "those" | "again"
+            )
+        })
+}
+
 /// The first command span's text, without a dangling connector.
 /// `None` when it says a value for a password field: nothing of it fires mid-sentence, and the
 /// turn end plans it.
 fn first_command(text: &str) -> Option<String> {
+    // File content never belongs to a foreground probe. Returning no key
+    // also retires a probe from a shorter, earlier partial.
+    if crate::sources::new_document::parse(text).is_some() || names_source(text) {
+        return None;
+    }
+    // Keep a leading destination ("In TextEdit, …") on the probe too.
+    if step::scroll::parse(text).is_some() && !plan::names_secret(text) {
+        return Some(text.to_owned());
+    }
     let span = segment(text)
         .into_iter()
         .find(|s| s.label == SpanLabel::Command)?;
@@ -5380,6 +7146,62 @@ mod tests {
         }
     }
 
+    #[test]
+    fn grouped_prompts_keep_only_the_displayed_agents_reply() {
+        let shell = watch::channel(true).0;
+        let question = "Please name the color.";
+        let end = |name: &str, id| {
+            let ask = DriveAsk {
+                agent: name.into(),
+                utterance: 1,
+                shell: shell.subscribe(),
+                cancel: CancellationToken::new(),
+                goal: format!("Choose a color in {name}"),
+                question: question.into(),
+                win: window(name, id, false),
+                until: Instant::now() + DRIVE_ASK_TTL,
+            };
+            let notice = GroupNotice {
+                bar: ask.prompt(),
+                reply: Some(ask),
+            };
+            assert!(notice.matches(name, &StepOutcome::Question(question.into())));
+            assert!(!notice.matches("Z", &StepOutcome::Question(question.into())));
+            assert!(!notice.matches(name, &StepOutcome::Blocked(question.into())));
+            assert!(!notice.matches(name, &StepOutcome::Cancelled));
+            AgentEnd {
+                cancel: CancellationToken::new(),
+                notice: Some(notice),
+            }
+        };
+        let mut status = PilotStatus::default();
+        for (name, id) in [("A", 1), ("B", 2)] {
+            let card = Shared::agent(&mut status, name);
+            card.state = AgentState::Waiting;
+            card.win = Some(window(name, id, false).win);
+        }
+        let choose = |ends, status: &PilotStatus| {
+            AgentEnd::notice(ends, status).map(|shown| {
+                let reply = shown.reply.unwrap();
+                assert_eq!(reply.prompt(), shown.bar);
+                reply.win.win.window_id
+            })
+        };
+        assert_eq!(choose(vec![end("A", 1), end("B", 2)], &status), Some(1));
+        let stopped = end("A", 1);
+        stopped.cancel.cancel();
+        assert_eq!(choose(vec![stopped, end("B", 2)], &status), Some(2));
+        assert_eq!(choose(vec![end("A", 2)], &status), None);
+        for state in [AgentState::Paused, AgentState::Failed, AgentState::Done] {
+            status.agents[0].state = state;
+            assert_eq!(choose(vec![end("A", 1), end("B", 2)], &status), Some(2));
+        }
+        let detached = end("B", 2);
+        shell.send_replace(false);
+        shell.send_replace(true);
+        assert_eq!(choose(vec![detached], &status), None);
+    }
+
     // ------------------------------------------------ QA 2026-12-16: the right window
 
     fn titled(app: &str, id: u32, title: &str, focused: bool) -> WindowInfo {
@@ -5448,6 +7270,46 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_named_document_behind_the_user_wins_only_when_unique() {
+        let cfg = PilotConfig::default();
+        let mut windows = vec![
+            titled("Notes", 1, "Today", true),
+            titled("TextEdit", 2, "packing-list.txt", false),
+            titled("Preview", 3, "panorama.png", false),
+        ];
+        let pick = |windows: &[WindowInfo], text: &str| {
+            let tasks = plan::split(&segment(text));
+            start_window(windows, &tasks, &cfg).map(|w| w.win.window_id)
+        };
+        let goal = "in that packing doc swap july for june and save it";
+        assert_eq!(pick(&windows, goal), Some(2));
+        assert_eq!(
+            pick(&windows, "what did we budget? it's in the packing document"),
+            Some(2)
+        );
+        assert_eq!(
+            pick(
+                &windows,
+                "that panorama picture is sideways, turn it upright and save"
+            ),
+            Some(3)
+        );
+        assert_eq!(
+            pick(&windows, "tell me about packing for the trip"),
+            Some(1)
+        );
+        assert_eq!(pick(&windows, "look at the picture in Notes"), Some(1));
+        windows.push(titled("TextEdit", 4, "packing-schedule.txt", false));
+        assert_eq!(
+            pick(&windows, goal),
+            None,
+            "ask instead of editing the front window"
+        );
+        windows[3].on_screen = false;
+        assert_eq!(pick(&windows, goal), Some(2));
     }
 
     /// A system prompt, Wingsuit or the Dock alone: nothing to act in, so the step asks.

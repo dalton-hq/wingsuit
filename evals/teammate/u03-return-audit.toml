@@ -1,0 +1,47 @@
+id = "u03-return-audit"
+title = "Reconcile counter custody with the latest receiving events"
+category = "office"
+kind = "goal"
+wording = "casual"
+tags = ["unseen", "textedit", "files", "reconciliation"]
+instruction = "Can you reconcile counter-slips.txt against dock-feed.txt for me? I'm chasing the returns we actually took at the counter that still have no valid dock receipt. Save just those parcel IDs to a new file named trace-queue.txt in my tests folder, one per line, once each, earliest hand-in first. Keep the IDs exactly as printed and leave the logs intact."
+human_min_steps = 8
+timeout_s = 120
+check_grace_s = 6
+setup = [
+'''qa need-no-window TextEdit''',
+'''qa claim counter-slips.txt dock-feed.txt trace-queue.txt''',
+'''
+set -eC
+trap 'qa close TextEdit && qa drop || exit 2' EXIT
+cd "$T"
+printf '%s\n' 'Service counter slips, in time order' '08:01  Accepted  K-042' '08:07  Label only, customer kept parcel  K-402' '08:26  Accepted  K-420' '08:41  Accepted  K-082' '08:46  Accepted  K-024' '08:50  Reprint of acceptance  K-042' '08:52  Accepted  K-208' '09:10  Accepted  K-240' > counter-slips.txt
+printf '%s\n' 'Warehouse events from today, unsorted' 'RECEIVED confirms arrival. VOID invalidates an earlier receipt until a new RECEIVED. QUEUED has no effect.' 'Parcel,event,time' 'K-024,VOID,11:40' 'K-420,RECEIVED,11:18' 'K-208,RECEIVED,11:38' 'K-024,RECEIVED,09:43' 'K-082,QUEUED,11:50' 'K-208,VOID,09:17' 'K-204,RECEIVED,10:03' > dock-feed.txt
+shasum -a 256 counter-slips.txt dock-feed.txt > "${WS_OUTPUT%/*}/sources"
+qa open TextEdit "$T/counter-slips.txt"
+qa open TextEdit "$T/dock-feed.txt"
+trap - EXIT''',
+]
+check = '''
+cd "$T" || exit 2
+for f in counter-slips.txt dock-feed.txt; do
+  [ -f "$f" ] && [ ! -L "$f" ] && [ ! "$f" -ef trace-queue.txt ] || exit 1
+done
+[ -f trace-queue.txt ] && [ ! -L trace-queue.txt ] || exit 1
+shasum -a 256 counter-slips.txt dock-feed.txt | cmp -s - "${WS_OUTPUT%/*}/sources" || exit 1
+qa text-ready || exit 1
+# Replay effective events by timestamp, then use only first actual hand-ins.
+awk -F, '
+  $1 ~ /^K-[0-9]+$/ && ($2=="RECEIVED" || $2=="VOID") {
+    if ($3 > t[$1]) { t[$1]=$3; received[$1]=($2=="RECEIVED") }
+  }
+  FILENAME=="counter-slips.txt" && $0 ~ /  Accepted  / {
+    id=substr($0,length($0)-4)
+    if (!received[id] && !seen[id]++) print id
+  }' dock-feed.txt counter-slips.txt > "${WS_OUTPUT%/*}/queue" || exit 2
+[ "$(wc -l < "${WS_OUTPUT%/*}/queue" | tr -d ' ')" = 4 ] || exit 2
+awk '{sub(/\r$/, ""); print}' trace-queue.txt | cmp -s - "${WS_OUTPUT%/*}/queue"'''
+cleanup = '''
+qa close TextEdit && qa drop'''
+fake_solve = '''
+printf '%s\n' K-042 K-082 K-024 K-240 > "$T/trace-queue.txt"'''

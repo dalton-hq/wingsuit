@@ -94,6 +94,11 @@ app: $(BUILD)/Wingsuit $(BUILD)/AppIcon.icns Resources/Info.plist $(ENTITLEMENTS
 	else \
 	  echo "note: $(CORE) not built; app has no bundled core (run make build at the root)"; \
 	fi
+	# Hash the binaries before signing. Paths, checkout state and signing time do not enter the fingerprint.
+	cd $(APP)/Contents/MacOS; \
+	  files=(Wingsuit); if [[ -f $(CORE_NAME) ]]; then files+=($(CORE_NAME)); fi; \
+	  build_id="$$(shasum -a 256 "$${files[@]}" | awk '{print $$1}' | shasum -a 256 | cut -c1-10)"; \
+	  plutil -insert WingsuitBuildID -string "$$build_id" ../Info.plist
 	if [[ -f "$(ORT_DYLIB)" ]]; then \
 	  cp -L "$(ORT_DYLIB)" $(APP)/Contents/Frameworks/libonnxruntime.dylib; \
 	  chmod u+w $(APP)/Contents/Frameworks/libonnxruntime.dylib; \

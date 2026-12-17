@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use wingsuit_proto::clock::now_ns;
 use wingsuit_proto::screen::{MenuCommand, Rect, WindowInfo, WindowRef, WindowSnapshot};
 
-use crate::driver::{ActionOutcome, Driver, Effect, ElementRef};
+use crate::driver::{ActionOutcome, Driver, Effect, ElementRef, ScrollPosition};
 use crate::error::DriverError;
 
 /// One recorded call, with its arguments.
@@ -141,7 +141,19 @@ pub enum OnOpen {
 #[derive(Default)]
 struct State {
     windows: BTreeMap<WindowRef, WindowSnapshot>,
+    server_rows: Vec<WindowInfo>,
+    stale_rows: HashMap<WindowRef, WindowInfo>,
+    browser_addresses: HashMap<WindowRef, Option<String>>,
     on_click: HashMap<String, ClickEffect>,
+    key_effects: HashMap<(WindowRef, String), Effect>,
+    selected_all: HashSet<WindowRef>,
+    font_sizes: HashMap<WindowRef, Vec<f64>>,
+    /// The sizes Bigger and Smaller step through, as the system font panel does.
+    font_ladders: HashMap<WindowRef, Vec<f64>>,
+    scroll_positions: HashMap<WindowRef, VecDeque<Option<ScrollPosition>>>,
+    finder_documents: HashMap<WindowRef, VecDeque<Option<String>>>,
+    document_urls: HashMap<WindowRef, String>,
+    finder_files: HashMap<WindowRef, VecDeque<Vec<crate::driver::FinderFile>>>,
     apps: Vec<String>,
     fail_next: Option<DriverError>,
     fail_on: HashMap<&'static str, VecDeque<DriverError>>,
@@ -246,7 +258,25 @@ impl FakeDriver {
     }
 
     pub fn add_window(&self, snapshot: WindowSnapshot) {
-        self.lock().windows.insert(snapshot.info.win, snapshot);
+        let mut s = self.lock();
+        s.selected_all.remove(&snapshot.info.win);
+        s.windows.insert(snapshot.info.win, snapshot);
+    }
+
+    /// Simulate a stale WindowServer entry with no live AX window.
+    pub fn add_window_server_row(&self, row: WindowInfo) {
+        self.lock().server_rows.push(row);
+    }
+
+    /// The desktop-wide listing still reports this older window state,
+    /// while process-scoped and document reads see the live window.
+    pub fn stale_window_row(&self, row: WindowInfo) {
+        self.lock().stale_rows.insert(row.win, row);
+    }
+
+    /// Simulate native window metadata independently of the page's AX tree.
+    pub fn set_browser_address(&self, win: WindowRef, address: Option<String>) {
+        self.lock().browser_addresses.insert(win, address);
     }
 
     /// Run `effect` on the clicked element's window whenever `token` is clicked.
@@ -270,6 +300,45 @@ impl FakeDriver {
                 snap.info.on_screen = on_screen;
             }
         }
+    }
+
+    /// Set the reported effect of one shortcut in one window. Other keys stay unverifiable.
+    pub fn set_key_effect(&self, win: WindowRef, keys: &str, effect: Effect) {
+        self.lock()
+            .key_effects
+            .insert((win, keys.to_owned()), effect);
+    }
+
+    /// Makes `cmd++` and `cmd+-` move every size in `win` to the next one up or down `ladder`
+    /// (ascending), and stay put at its ends.
+    pub fn set_font_ladder(&self, win: WindowRef, ladder: Vec<f64>) {
+        self.lock().font_ladders.insert(win, ladder);
+    }
+
+    pub fn set_font_sizes(&self, win: WindowRef, sizes: Vec<f64>) {
+        self.lock().font_sizes.insert(win, sizes);
+    }
+
+    /// Consecutive viewport samples, then None. A sample never changes a snapshot.
+    pub fn set_scroll_positions(&self, win: WindowRef, positions: Vec<Option<ScrollPosition>>) {
+        self.lock().scroll_positions.insert(win, positions.into());
+    }
+
+    pub fn set_finder_visible_files(
+        &self,
+        win: WindowRef,
+        lists: Vec<Vec<crate::driver::FinderFile>>,
+    ) {
+        self.lock().finder_files.insert(win, lists.into());
+    }
+
+    /// Window-level URLs in order of observation, never inferred from a row.
+    pub fn set_finder_documents(&self, win: WindowRef, urls: Vec<Option<String>>) {
+        self.lock().finder_documents.insert(win, urls.into());
+    }
+
+    pub fn set_document_url(&self, win: WindowRef, url: impl Into<String>) {
+        self.lock().document_urls.insert(win, url.into());
     }
 
     /// The menu-bar commands of app `pid` (`menu_commands`, `press_menu`).
@@ -326,7 +395,8 @@ impl FakeDriver {
     }
 
     /// The `nth` call of `method` from now (1 is the next one) is accepted but not delivered:
-    /// it returns `ok: false` and changes nothing. Only actions that return an outcome count.
+    /// it returns `ok: false` and changes nothing. The document reads return `None`
+    /// instead, so missing main-window and read-only proofs can be tested separately.
     pub fn refuse_nth(&self, method: &'static str, nth: usize) {
         assert!(nth > 0, "nth counts from 1");
         self.lock().refuse.entry(method).or_default().push(nth);
@@ -368,11 +438,37 @@ impl FakeDriver {
         self.lock().windows.get(&win).cloned()
     }
 
+    fn document_read(&self, win: &WindowInfo, method: &'static str) -> Option<String> {
+        let mut state = self.lock();
+        if state.refused(method) {
+            return None;
+        }
+        let snap = state.windows.get(&win.win)?;
+        let field = snap.elements.iter().find(|e| e.role == "AXTextArea")?;
+        field.value.clone()
+    }
+
     /// Records the call, applies latency, then returns the queued failure if any. `Ok(false)`
     /// means the call is refused: an action then reports `ok: false` and changes nothing.
     async fn enter(&self, call: DriverCall) -> Result<bool, DriverError> {
         let (latency, refused) = {
             let mut s = self.lock();
+            match &call {
+                DriverCall::Click { target, .. }
+                | DriverCall::TypeText { target, .. }
+                | DriverCall::SetValue { target, .. } => {
+                    s.selected_all.remove(&target.win);
+                }
+                DriverCall::ClickPoint { win, .. } => {
+                    s.selected_all.remove(win);
+                }
+                DriverCall::PressKeys { win, keys, .. }
+                    if !matches!(keys.as_str(), "cmd++" | "cmd+-" | "cmd+s") =>
+                {
+                    s.selected_all.remove(win);
+                }
+                _ => {}
+            }
             s.calls.push(call.clone());
             s.call_times.push(tokio::time::Instant::now());
             let latency = s
@@ -438,11 +534,12 @@ impl FakeDriver {
 impl Driver for FakeDriver {
     async fn list_windows(&self) -> Result<Vec<WindowInfo>, DriverError> {
         self.enter(DriverCall::ListWindows).await?;
-        Ok(self
-            .lock()
+        let state = self.lock();
+        Ok(state
             .windows
             .values()
-            .map(|s| s.info.clone())
+            .map(|s| state.stale_rows.get(&s.info.win).unwrap_or(&s.info).clone())
+            .chain(state.server_rows.iter().cloned())
             .collect())
     }
 
@@ -460,6 +557,118 @@ impl Driver for FakeDriver {
         let mut snap = self.snapshot_of(win).ok_or_else(|| not_found(win))?;
         snap.t_ns = now_ns();
         Ok(snap)
+    }
+
+    async fn browser_address(&self, win: &WindowInfo) -> Option<String> {
+        let state = self.lock();
+        let page = state.windows.get(&win.win)?;
+        if page.info != *win || !crate::driver::browser_window(win) {
+            return None;
+        }
+        if let Some(address) = state.browser_addresses.get(&win.win) {
+            return address.clone().filter(|s| crate::driver::browser_url(s));
+        }
+        let mut roots = page.elements.iter().filter(|el| {
+            el.role == "AXWebArea" && el.path.split('/').filter(|p| *p == "AXWebArea").count() == 1
+        });
+        let root = roots.next()?;
+        if roots.next().is_some()
+            || root.secure
+            || !root.path.starts_with("AXWindow/")
+            || !root.path.ends_with("/AXWebArea")
+        {
+            return None;
+        }
+        root.value
+            .as_ref()
+            .filter(|s| crate::driver::browser_url(s))
+            .cloned()
+    }
+
+    async fn finder_document(&self, win: &WindowInfo) -> Result<Option<String>, DriverError> {
+        let mut state = self.lock();
+        if !crate::driver::finder_window(win)
+            || !state.windows.get(&win.win).is_some_and(|s| s.info == *win)
+        {
+            return Err(not_found(win.win));
+        }
+        Ok(state
+            .finder_documents
+            .get_mut(&win.win)
+            .and_then(VecDeque::pop_front)
+            .flatten())
+    }
+
+    async fn finder_visible_files(
+        &self,
+        win: &WindowInfo,
+    ) -> Option<Vec<crate::driver::FinderFile>> {
+        let mut state = self.lock();
+        if !crate::driver::finder_window(win) || state.windows.get(&win.win)?.info != *win {
+            return None;
+        }
+        state.finder_files.get_mut(&win.win)?.pop_front()
+    }
+
+    async fn document_url(&self, win: &WindowInfo) -> Option<String> {
+        let mut state = self.lock();
+        if state.refused("document_url") || state.windows.get(&win.win)?.info != *win {
+            return None;
+        }
+        state.document_urls.get(&win.win).cloned()
+    }
+
+    async fn preview_windows(&self) -> Option<Vec<WindowInfo>> {
+        let state = self.lock();
+        let windows: Vec<_> = state
+            .windows
+            .values()
+            .filter(|s| s.info.bundle_id == "com.apple.Preview")
+            .map(|s| s.info.clone())
+            .collect();
+        let pid = windows.first()?.win.pid;
+        windows.iter().all(|w| w.win.pid == pid).then_some(windows)
+    }
+
+    async fn preview_has_no_peers(&self, win: &WindowInfo, hidden: &[WindowRef]) -> bool {
+        let state = self.lock();
+        let ids = state
+            .windows
+            .keys()
+            .filter(|id| id.pid == win.win.pid)
+            .map(|id| Some(id.window_id));
+        state.windows.get(&win.win).is_some_and(|w| w.info == *win)
+            && crate::driver::preview_peers_absent(win, hidden, ids)
+    }
+
+    async fn document_text(&self, win: &WindowInfo) -> Option<String> {
+        self.document_read(win, "document_text")
+    }
+
+    async fn read_only_document(&self, win: &WindowInfo) -> Option<String> {
+        self.document_read(win, "read_only_document")
+    }
+
+    async fn format_target(&self, win: &WindowInfo, require_selection: bool) -> bool {
+        let s = self.lock();
+        crate::driver::format_supported(win, require_selection)
+            && !s
+                .windows
+                .keys()
+                .any(|w| w.pid == win.win.pid && *w != win.win)
+            && s.windows.get(&win.win).is_some_and(|snap| {
+                snap.info.title == win.title
+                    && snap.info.bundle_id == win.bundle_id
+                    && !snap
+                        .elements
+                        .iter()
+                        .any(|e| matches!(e.role.as_str(), "AXSheet" | "AXDialog"))
+            })
+            && (!require_selection || s.selected_all.contains(&win.win))
+    }
+
+    async fn font_sizes(&self, win: &WindowInfo) -> Option<Vec<f64>> {
+        self.lock().font_sizes.get(&win.win).cloned()
     }
 
     async fn click(
@@ -563,7 +772,56 @@ impl Driver for FakeDriver {
             return Ok(refused());
         }
         self.require_window(win)?;
-        Ok(outcome(Effect::Unverifiable, "pressed keys"))
+        let mut s = self.lock();
+        if keys == "cmd+a" {
+            s.selected_all.insert(win);
+        }
+        if matches!(keys, "cmd++" | "cmd+-")
+            && let Some(ladder) = s.font_ladders.get(&win).cloned()
+            && let Some(sizes) = s.font_sizes.get_mut(&win)
+        {
+            for size in sizes {
+                *size = if keys == "cmd++" {
+                    ladder.iter().copied().find(|l| *l > *size)
+                } else {
+                    ladder.iter().rev().copied().find(|l| *l < *size)
+                }
+                .unwrap_or(*size);
+            }
+        }
+        let effect = s
+            .key_effects
+            .get(&(win, keys.to_owned()))
+            .copied()
+            .unwrap_or(Effect::Unverifiable);
+        Ok(outcome(effect, "pressed keys"))
+    }
+
+    async fn scroll_position(
+        &self,
+        win: &WindowInfo,
+        target: &ElementRef,
+    ) -> Option<ScrollPosition> {
+        let delay = self.lock().latency_for.get("scroll_position").copied();
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+        let mut s = self.lock();
+        let snap = s.windows.get(&win.win)?;
+        if !win.on_screen
+            || !snap.info.on_screen
+            || target.win != win.win
+            || snap.info.title != win.title
+            || snap.info.bundle_id != win.bundle_id
+            || target.token.is_empty()
+            || !snap
+                .elements
+                .iter()
+                .any(|e| e.token == target.token && !e.secure)
+        {
+            return None;
+        }
+        s.scroll_positions.get_mut(&win.win)?.pop_front()?
     }
 
     async fn scroll(
@@ -752,5 +1010,106 @@ impl Driver for FakeDriver {
             s.foreground.remove(session);
         }
         Ok(())
+    }
+}
+
+#[tokio::test]
+async fn unsupported_web_press_never_falls_back_to_a_coordinate_click() {
+    let driver = FakeDriver::default();
+    let win = driver.open_app("a", "Safari").await.unwrap();
+    let before = driver.calls().len();
+    let result = driver
+        .press_web_button(
+            &win,
+            "https://example.org/",
+            "Close",
+            Rect {
+                x: 400.0,
+                y: 300.0,
+                w: 30.0,
+                h: 30.0,
+            },
+            std::sync::Arc::new(|| true),
+        )
+        .await;
+    assert!(result.is_err());
+    let result = driver
+        .press_web_layer_button(
+            &win,
+            "https://example.org/#overlay",
+            &crate::driver::WebButtonLayer {
+                address: "https://example.org/".into(),
+                frame: win.frame,
+            },
+            "Close ad",
+            Rect {
+                x: 400.,
+                y: 300.,
+                w: 30.,
+                h: 30.,
+            },
+            std::sync::Arc::new(|| true),
+        )
+        .await;
+    assert!(matches!(result, Err(DriverError::BackgroundUnsupported(_))));
+    assert_eq!(driver.calls().len(), before);
+}
+
+#[tokio::test]
+async fn a_document_url_requires_a_current_snapshot_for_that_exact_window() {
+    let driver = FakeDriver::default();
+    let mut win = driver.open_app("a", "TextEdit").await.unwrap();
+    win.bundle_id = "com.apple.TextEdit".into();
+    win.title = "Packing.txt".into();
+    let mut snap = driver.snapshot_of(win.win).unwrap();
+    snap.info = win.clone();
+    driver.add_window(snap.clone());
+    assert_eq!(driver.document_url(&win).await, None);
+    let url = "file:///Users/sample/Packing.txt";
+    driver.set_document_url(win.win, url);
+    assert_eq!(driver.document_url(&win).await.as_deref(), Some(url));
+    snap.info.title = "Another.txt".into();
+    driver.add_window(snap);
+    assert_eq!(driver.document_url(&win).await, None);
+}
+
+#[tokio::test]
+async fn format_target_requires_a_successful_selection_in_the_same_document() {
+    let driver = FakeDriver::default();
+    let mut win = driver.open_app("a", "TextEdit").await.unwrap();
+    win.bundle_id = "com.apple.TextEdit".into();
+    win.title = "note.RTF".into();
+    let mut snap = driver.snapshot_of(win.win).unwrap();
+    snap.info = win.clone();
+    driver.add_window(snap.clone());
+    assert!(driver.format_target(&win, false).await);
+    assert!(!driver.format_target(&win, true).await);
+    driver.refuse_nth("press_keys", 1);
+    driver.press_keys("a", win.win, "cmd+a").await.unwrap();
+    assert!(!driver.format_target(&win, true).await);
+    driver.press_keys("a", win.win, "cmd+a").await.unwrap();
+    assert!(driver.format_target(&win, true).await);
+    driver.press_keys("a", win.win, "right").await.unwrap();
+    assert!(!driver.format_target(&win, true).await);
+    snap.info.title = "other.rtf".into();
+    driver.add_window(snap);
+    assert!(!driver.format_target(&win, false).await);
+}
+
+#[tokio::test]
+async fn preview_formatting_requires_a_supported_image() {
+    let driver = FakeDriver::default();
+    let mut win = driver.open_app("a", "Preview").await.unwrap();
+    win.bundle_id = "com.apple.Preview".into();
+    for ext in ["png", "JPG", "jpeg", "tiff", "tif", "heic", "pdf", "rtf"] {
+        win.title = format!("photo.{ext}");
+        let mut snap = driver.snapshot_of(win.win).unwrap();
+        snap.info = win.clone();
+        driver.add_window(snap);
+        assert_eq!(
+            driver.format_target(&win, false).await,
+            !matches!(ext, "pdf" | "rtf")
+        );
+        assert!(!driver.format_target(&win, true).await);
     }
 }

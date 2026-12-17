@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import SwiftUI
@@ -12,6 +13,21 @@ private let main1440 = FakeScreen(frame: CGRect(x: 0, y: 0, width: 1440, height:
 private let screenTL = CGRect(x: 0, y: 0, width: 1440, height: 900)
 
 func overlayGeometryTests() {
+    test("overlay windows and clickable marks never scale into place") {
+        MainActor.assumeIsolated {
+            // Construct the real surfaces without ordering them onto the desktop.
+            _ = NSApplication.shared
+            let panel = MarkPanel(frame: CGRect(x: 0, y: 0, width: 80, height: 30), content: Color.clear)
+            expectEqual(panel.animationBehavior, .none)
+            expect(!panel.isVisible, "a test panel stays offscreen")
+            if let screen = NSScreen.screens.first {
+                let window = OverlayWindow(screen: screen, model: OverlayModel(), primaryHeight: screen.frame.height)
+                expectEqual(window.animationBehavior, .none)
+                expect(!window.isVisible, "a test overlay stays offscreen")
+            }
+        }
+    }
+
     test("toAppKit flips y on main screen") {
         expectEqual(toAppKit(Rect(x: 10, y: 20, w: 30, h: 40), screens: [main1440]),
                     CGRect(x: 10, y: 840, width: 30, height: 40))
@@ -97,24 +113,107 @@ func overlayGeometryTests() {
         expectEqual(glide.position(at: 0), CGPoint(x: 10, y: 10))
     }
 
-    test("wiggle only while working and still for 300 ms") {
+    test("cursor animation ends on arrival and respects Reduce Motion") {
         let glide = Glide(from: .zero, to: CGPoint(x: 10, y: 10), startNs: 0, durationMs: 180)
-        // Moving, or settled under 300 ms: no wiggle.
-        expectEqual(wiggleOffset(state: .working, glide: glide, nowNs: 100 * ms), 0)
-        expectEqual(wiggleOffset(state: .working, glide: glide, nowNs: 470 * ms), 0)
-        // Settled 300 ms or more: within ±2 pt and not always zero.
-        let samples = (0..<40).map { wiggleOffset(state: .working, glide: glide, nowNs: (480 + UInt64($0) * 23) * ms) }
-        expect(samples.allSatisfy { abs($0) <= 2 }, "±2 pt: \(samples)")
-        expect(samples.contains { abs($0) > 0.5 }, "it moves: \(samples)")
-        // Other states never wiggle.
-        for state in [AgentState.waiting, .done, .paused, .confirm, .failed] {
-            expectEqual(wiggleOffset(state: state, glide: glide, nowNs: 900 * ms), 0)
+        expect(glide.animates(at: 90 * ms, motion: true, reduceMotion: false), "travel")
+        expect(!glide.animates(at: 90 * ms, motion: true, reduceMotion: true), "Reduce Motion")
+        expect(!glide.animates(at: 90 * ms, motion: false, reduceMotion: false), "still snapshots")
+        for now in [180, 480, 531, 950, 3_950] as [UInt64] {
+            expect(!glide.animates(at: now * ms, motion: true, reduceMotion: false), "no idle timeline")
+            expectEqual(glide.position(at: now * ms), glide.to)
         }
+    }
+
+    test("new action ids keep the live cursor in place, then glide once to a new target") {
+        let model = OverlayModel()
+        var state = UIState()
+        func draw(_ id: UInt64, _ x: Double, _ when: UInt64, _ status: AgentState = .working) -> Double? {
+            let mark = Mark.ghostCursor(agent: "A", x: x, y: 42, label: "Save", state: status)
+            reduce(&state, .overlayDraw(id: id, mark: mark, ttlMs: 4000), nowNs: when * ms)
+            return model.update(state.marks, nowNs: when * ms, durationMs: 180)
+        }
+        expectEqual(draw(1, 0, 0), nil)
+        let first = model.drawings
+        expectEqual(draw(2, 0, 500), nil)
+        expectEqual(model.drawings, first)
+        expectEqual(draw(3, 100, 600), 180)
+        guard let moving = model.drawings.first?.glide else { return expect(false, "missing glide") }
+        expectEqual(moving.from, CGPoint(x: 0, y: 42))
+        expectEqual(moving.to, CGPoint(x: 100, y: 42))
+        expectEqual(draw(4, 100, 630, .waiting), nil)
+        expectEqual(draw(4, 100.25, 700), nil)
+        expectEqual(draw(5, 100, 1_000, .done), nil)
+        expectEqual(model.drawings.first?.glide, moving)
+        expectEqual(model.drawings.first?.id, first.first?.id)
+        expectEqual(model.drawings.count, 1)
+        expectEqual(nextExpiry(state), 5_000 * ms)
+        expire(&state, nowNs: 5_000 * ms)
+        expectEqual(model.update(state.marks, nowNs: 5_000 * ms, durationMs: 180), nil)
+        expect(model.drawings.isEmpty, "no old target reappears")
+        expectEqual(draw(6, 40, 5_005), nil, "no travel from an expired cursor")
     }
 
     test("ghost cursor tag reads agent · label") {
         expectEqual(GhostCursorView.tagText(agent: "A", label: "replying"), "A · replying")
+        expectEqual(GhostCursorView.tagText(agent: "A", label: "A · replying"), "A · replying")
         expectEqual(GhostCursorView.tagText(agent: "C", label: ""), "C")
+    }
+
+    test("ghost cursor geometry keeps the tip fixed and its bounded tag clear at every corner") {
+        for size in [CGSize(width: 220, height: 112), screenTL.size] {
+            let bounds = CGRect(origin: .zero, size: size)
+            for x in [0, size.width / 2, size.width - 1] {
+                for y in [0, size.height / 2, size.height - 1] {
+                    let tip = CGPoint(x: x, y: y)
+                    for width in [80, 3_000] as [CGFloat] {
+                        guard let layout = GhostCursorLayout(tip: tip, in: bounds, tagWidth: width) else {
+                            return expect(false, "expected an on-screen cursor")
+                        }
+                        expectEqual(layout.tip, tip)
+                        expect(bounds.insetBy(dx: 8, dy: 8).contains(layout.tag), "whole tag on screen")
+                        expectEqual(layout.tag.width, min(width, 300, bounds.width - 16))
+                        expect(bounds.contains(layout.arrow), "arrow reaches the edge without clipping")
+                        expect(!layout.tag.intersects(layout.arrow), "the action never hides the tip")
+                    }
+                }
+            }
+        }
+        let middle = GhostCursorLayout(tip: CGPoint(x: 400, y: 200), in: screenTL, tagWidth: 90)
+        expectEqual(middle?.tag, CGRect(x: 418, y: 226, width: 90, height: 25))
+        expectEqual(GhostCursorLayout(tip: CGPoint(x: 1440, y: 20), in: screenTL, tagWidth: 90)?.tag, nil)
+    }
+
+    test("ghost cursor keeps a long action visible on just the display containing the tip") {
+        MainActor.assumeIsolated {
+            let label = "Clicking the international travel reimbursement instructions for December.pdf"
+            // Two raised displays side by side. Their top-left in AX space is (-240, -28) and (0, -28).
+            @MainActor func display(left: Int, tipY: Double) -> some View {
+                let screen = CGRect(x: left, y: 0, width: 240, height: 128)
+                let space = MarkSpace(screenFrame: screen, primaryHeight: 100)
+                let mark = Mark.ghostCursor(agent: "A", x: -4, y: tipY, label: label, state: .working)
+                return ZStack(alignment: .topLeading) {
+                    Color.clear
+                    MarkView(mark: mark, space: space)
+                }.frame(width: 240, height: 128).clipped()
+            }
+            let renderer = ImageRenderer(content: HStack(spacing: 0) {
+                display(left: -240, tipY: 96)  // four points from both edges
+                display(left: 0, tipY: 0)      // the tip is just on the neighbouring display
+            }.environment(\.motion, false).environment(\.snapshot, true))
+            guard let image = renderer.cgImage else { return expect(false, "rendered the cursor mark") }
+            let pixels = NSBitmapImageRep(cgImage: image)
+            // Ignore the outer 8pt so the clipped arrow alone cannot pass as a tag.
+            func hasTag(left: Int) -> Bool {
+                for y in stride(from: 8, to: 120, by: 4) {
+                    for x in stride(from: left + 8, to: left + 232, by: 4) {
+                        if (pixels.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.25 { return true }
+                    }
+                }
+                return false
+            }
+            expect(hasTag(left: 0), "the action stays on the left display")
+            expect(!hasTag(left: 240), "the action does not spill onto the next display")
+        }
     }
 
     test("a badge tap answers the mark's agent, from the core's real badges") {

@@ -45,6 +45,7 @@ pub const KEYS: &[&str] = &[
     "models.llm_compose",
     "models.llm_plan",
     "models.llm_deep",
+    "models.llm_reason",
     "models.local_compose",
     "models.local_plan",
     "models.local_deep",
@@ -173,6 +174,9 @@ pub struct Models {
     pub llm_compose: String,
     pub llm_plan: String,
     pub llm_deep: String,
+    /// The model a task loop turn escalates to when it needs harder thinking: after a
+    /// failure, when it is stuck, or before it would ask the user.
+    pub llm_reason: String,
     pub local_compose: String,
     pub local_plan: String,
     pub local_deep: String,
@@ -192,9 +196,10 @@ impl Default for Models {
             llm_pick_timeout_ms: 10_000,
             vision_timeout_ms: 20_000,
             ollama_url: "http://127.0.0.1:11434".into(),
-            llm_compose: "claude-haiku-5-5".into(),
-            llm_plan: "claude-opus-5-5".into(),
-            llm_deep: "claude-fable-5-2".into(),
+            llm_compose: wingsuit_llm::router::DEFAULT_CLOUD_MODEL.into(),
+            llm_plan: wingsuit_llm::router::DEFAULT_CLOUD_MODEL.into(),
+            llm_deep: wingsuit_llm::router::DEFAULT_CLOUD_MODEL.into(),
+            llm_reason: wingsuit_llm::router::DEFAULT_REASON_MODEL.into(),
             local_compose: "qwen3.5:9b".into(),
             local_plan: "qwen3.5:9b".into(),
             local_deep: "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M".into(),
@@ -391,13 +396,14 @@ impl Config {
     }
 
     /// The cloud slots and their keys: `models.llm_compose`, `models.llm_plan`,
-    /// `models.llm_deep`.
-    fn cloud_models(&self) -> [(&'static str, &str); 3] {
+    /// `models.llm_deep`, `models.llm_reason`.
+    fn cloud_models(&self) -> [(&'static str, &str); 4] {
         let m = &self.models;
         [
             ("models.llm_compose", m.llm_compose.as_str()),
             ("models.llm_plan", m.llm_plan.as_str()),
             ("models.llm_deep", m.llm_deep.as_str()),
+            ("models.llm_reason", m.llm_reason.as_str()),
         ]
     }
 
@@ -411,6 +417,7 @@ impl Config {
             ("models.llm_compose", &mut m.llm_compose, &d.llm_compose),
             ("models.llm_plan", &mut m.llm_plan, &d.llm_plan),
             ("models.llm_deep", &mut m.llm_deep, &d.llm_deep),
+            ("models.llm_reason", &mut m.llm_reason, &d.llm_reason),
         ] {
             if !is_claude_model(slot) {
                 tracing::warn!("{key} held a non-Claude model; using {default}");

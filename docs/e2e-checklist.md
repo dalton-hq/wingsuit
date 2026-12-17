@@ -28,6 +28,10 @@ code named in each item. Each item says what to do and what must happen.
   agent working there pauses and the bar says so. Before the fix the click named Wingsuit's overlay
   window, which matches no lease, so nothing paused. Click a different app's window too: the agent
   keeps working.
+- [ ] **Scroll during a preview.** Scroll the leased window while the cursor is moving, let trackpad
+  momentum finish and check that the agent stays active. It should follow a uniquely identifiable
+  control or stop if it disappears. The old screen position must receive no click. Repeat with the
+  pill focused, then click the target window during momentum. That click must pause the agent.
 - [ ] **A taken ⌥Space is reported** (`HotkeyNotice`). Have another app register ⌥Space (for example
   set it as a Raycast or Alfred hotkey), then launch Wingsuit. The bar says "⌥Space is taken by another
   app. Change it in Settings.", and Setup… shows the same line under its intro.

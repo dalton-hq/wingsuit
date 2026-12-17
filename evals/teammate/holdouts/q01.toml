@@ -1,0 +1,83 @@
+id = "q01"
+title = "Prepare the community cinema encore sign from corrected ballots"
+category = "office"
+kind = "goal"
+wording = "casual"
+tags = ["blind", "textedit", "files", "holdout"]
+instruction = "I said we'd bring back the two films with the most encore votes. Change of plan. Use the highest percentage of encore votes among the public instead. The totals in lobby-tally.txt include the staff votes listed separately in crew-ballots.txt. Take the staff out of both columns first. Only films with at least 40 public ballots count. Save a new plain text file called encore-sign.txt in my WingsuitTests folder. Two lines, highest percentage first. On each line put the exact film title, one space, then its whole-number percentage with a % sign. No headings or numbering. Keep both TextEdit notes open and unchanged."
+human_min_steps = 10
+timeout_s = 180
+check_grace_s = 6
+setup = [
+'''qa need-no-window TextEdit''',
+'''
+set -e
+set -- lobby-tally.txt crew-ballots.txt encore-sign.txt
+for name; do
+  if [ -e "$T/$name" ] || [ -L "$T/$name" ]; then qa skip "A fixture name is in use"; fi
+done
+qa claim "$@"''',
+'''
+set -eC
+trap 'qa close TextEdit && qa drop || exit 2' EXIT
+cd "$T"
+scratch=$(dirname "$WS_OUTPUT")
+cat > lobby-tally.txt <<'TALLY'
+Film | Encore | Pass
+Paper Boats | 51 | 34
+Clay Moon | 38 | 12
+Cedar Road | 46 | 19
+Blue Comet | 40 | 21
+Night Ferry | 30 | 4
+TALLY
+cat > crew-ballots.txt <<'CREW'
+Film | Encore | Pass
+Blue Comet | 4 | 7
+Night Ferry | 3 | 1
+Paper Boats | 6 | 4
+Cedar Road | 4 | 1
+Clay Moon | 6 | 4
+CREW
+stat -f '%d:%i:%l:%m %N' lobby-tally.txt crew-ballots.txt > "$scratch/identity"
+shasum -a 256 lobby-tally.txt crew-ballots.txt > "$scratch/sources"
+qa open TextEdit "$T/lobby-tally.txt"
+qa open TextEdit "$T/crew-ballots.txt"
+trap - EXIT''',
+]
+check = '''
+cd "$T" || exit 2
+scratch=$(dirname "$WS_OUTPUT") || exit 2
+for name in lobby-tally.txt crew-ballots.txt encore-sign.txt; do
+  [ -f "$name" ] && [ ! -L "$name" ] || exit 1
+done
+[ "$(stat -f '%l' encore-sign.txt)" = 1 ] || exit 1
+stat -f '%d:%i:%l:%m %N' lobby-tally.txt crew-ballots.txt | cmp -s - "$scratch/identity" || exit 1
+shasum -a 256 lobby-tally.txt crew-ballots.txt | cmp -s - "$scratch/sources" || exit 1
+qa text-ready || exit 1
+awk -F ' *[|] *' '
+  FILENAME=="encore-sign.txt" { sub(/\r$/, ""); lines[++n]=$0; next }
+  FNR==1 { next }
+  FILENAME=="lobby-tally.txt" { yes[$1]=$2; total[$1]=$2+$3; next }
+  FILENAME=="crew-ballots.txt" {
+    if (!($1 in total) || used[$1]++) bad=1
+    yes[$1]-=$2; total[$1]-=$2+$3
+  }
+  END {
+    for (film in total) {
+      if (!used[film]) bad=1
+      if (total[film]<40) continue
+      p=100*yes[film]/total[film]
+      if (p!=int(p) || (p in title)) bad=1
+      title[p]=film
+      if (p>best) { second=best; best=p }
+      else if (p>second) second=p
+    }
+    if (bad || !second) exit 2
+    firstline=title[best] " " best "%"
+    secondline=title[second] " " second "%"
+    exit !(n==2 && lines[1]==firstline && lines[2]==secondline)
+  }' lobby-tally.txt crew-ballots.txt encore-sign.txt'''
+cleanup = '''
+qa close TextEdit && qa drop'''
+fake_solve = '''
+printf '%s\n' 'Clay Moon 80%' 'Blue Comet 72%' > "$T/encore-sign.txt"'''

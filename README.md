@@ -5,10 +5,10 @@ Wingsuit is the open-source (MIT) computer-use fleet for the Mac. Ask the way yo
 <!-- demo: docs/launch/media/wingsuit-launch-16x9.mp4, added after the shoot -->
 
 - **Several agents at once.** A request that spans apps can be split across up to four agents, each on its own ghost cursor.
-- **Your cursor stays yours.** Agents never raise a window, take focus or move your pointer. Menu commands are pressed in the background. Touch a window an agent is using and only that agent pauses.
+- **Your cursor stays yours.** Ask the pill to open something and Wingsuit brings it into view. Say “in the background” to keep your place. Scroll while an agent works and it rechecks what moved. Click or type in its window to pause that agent.
 - **Private by default.** A fresh install runs every model on your Mac. Nothing leaves it until you sign in to Claude and agree. Apps on the "Never look at" list are never captured or sent.
 - **Visible before it lands.** Each action shows on screen first. Risky actions (send, delete, pay, post) count down, and you can stop them.
-- **One small pill.** Drag it anywhere. It shows what Wingsuit is doing, with a Stop while it works.
+- **One small pill.** Drag it anywhere. When your pointer moves to another display, the pill and its open panel follow. You can see what Wingsuit is doing and press Stop at any time.
 - **Fast.** Every stage runs on one clock and has a p50/p95 number. A safe first step can start before you finish the sentence.
 - **Any model.** Speech-to-text, end of turn, the picker and the LLM roles are all settings.
 
@@ -22,14 +22,59 @@ Say it or type it. Each example has a test behind it, mostly against a fake desk
 
 | You say | Wingsuit |
 |---|---|
-| "open Safari" | opens it without bringing it to the front |
+| "open Safari" | brings Safari forward |
+| "open Safari in the background" | opens Safari without changing focus |
+| "open example.com in Safari and click Learn more" | checks the page and link, clicks once and checks the resulting address |
+| "scroll down in TextEdit" | scrolls once and checks whether the document moved |
 | "play" | presses Playback › Play in Spotify's menu bar |
 | "skip this song" | presses Playback › Next |
 | "zoom in" | presses View › Zoom In |
 | "send it" | counts down first, so you can say "stop" |
 | "how do I export a PDF?" | shows you the steps on screen |
 
-**Goals and questions** (these need a local model from Ollama, or Claude)
+**Browser tasks**
+
+For a request such as “Find a way to practice colors and complete two exercises,” Wingsuit can choose a public site and check its controls. It can try another provider before entering anything. It checks each proposed completion against visible results and the goal. A screen change by itself is insufficient. Unreadable controls, a sign-in, or an unverified result can still prevent completion. An open-ended repetition request defaults to five verified outcomes. Ask for a specific count from one to ten to set a different limit.
+
+On a page with an on-screen keypad, Wingsuit can use the arrangement and colors of visible cells even if the browser omits their text. It checks each key against the current page. If you scroll mid-entry it tries to find the same control and preserve the confirmed input. If it cannot tell whether a key landed, it stops before risking a duplicate.
+
+Page overlays can leave the controls underneath exposed to Accessibility. When Wingsuit recognizes a cover, it withholds those controls. A named dismissal needs a fresh match between the visible button and its Accessibility identity. If the page shows a countdown, the pill can show the remaining wait. Stop stays available. An unidentified cover may require your help.
+
+For up to 150 seconds, a short reply in the pill can continue the previous browser task. Wingsuit keeps the goal and recent clarifications in memory and checks the original browser window and page again. Stop, a disconnected shell, or a new unrelated request clears this context. CLI clients do not inherit the pill’s conversation.
+
+CLI tasks run in the background by default. With Wingsuit.app running, use `--show` to bring the requested destination into view.
+
+```sh
+wingsuit do --show "open example.com in Safari and click Learn more"
+```
+
+**Working with documents**
+
+For a closed file, name the folder in your request, for example “Open budget.pdf from my Work folder in Preview.” If you type “Open budget.pdf in Preview” in the Ask field and Wingsuit asks which folder, reply “Work” or “my Work folder.” This answer applies to one open and expires after 30 seconds. Include the folder in the original request for multi-step tasks and filenames containing spaces.
+
+Wingsuit searches no folders by default. To set one search location for requests that omit the folder, start the app or headless core with `WINGSUIT_FILE_FOLDER=Work` in its environment. Use the exact name of an existing, visible, user-owned folder directly under Home. Links and protected locations such as Desktop, Documents and Downloads are excluded. The setting covers only files directly inside that folder. Unset it and restart the app to clear it. A CLI request sent to a running app uses the app’s setting.
+
+Open the source documents as separate plain-text windows in TextEdit. The names below refer to the window titles. If a source is missing, ambiguous or on another desktop, Wingsuit asks for it before proceeding.
+
+| You say | Wingsuit |
+|---|---|
+| "Add up the totals in the north doc and the south doc" | reads the two invoices separately and adds the labelled totals locally |
+| "How did the rehearsal day move between the original doc and the revised doc?" | gives the planner just the relevant documents, then checks that neither changed |
+| "Add up the totals in the east doc and the west doc, then append the result to the summary doc and save it" | shows the result for review, checks all three windows again and saves only the summary |
+| "Write “Lunch at four” in a new file" followed by "lunch.txt in Work" | checks the destination, gives you time to stop and shows the saved path |
+| "Pull the action items from the standup notes and save them in a new doc, save as todo.txt in Work" | copies explicitly marked tasks and leaves the rest out |
+| "What is the amount due for Acme in my invoices folder?" | checks the open Finder folder and returns the amount for one matching vendor |
+| "Read exhibit.txt and options.txt. What's the latest route I can take and how many minutes will I have left?" | reads the named notes, checks the alternatives and verifies the arithmetic |
+| "Use agenda.txt and locations.txt to make a new plain text file called events.txt in my Work folder. List each session and room, one per line." | checks the selections against the source text and shows a review before saving |
+| "Read routing.txt in TextEdit. In my Archive folder create a new folder named Sets alongside Drawings and copy the selected files into it. Show Sets in Finder." | matches the open brief to filenames, reviews the selection and verifies the folder shown in Finder |
+
+The Finder lookup shows what it will read and counts down before opening any invoice. It checks up to 12 plain-text files of at most 4 KiB each in one verified local folder. When Finder exposes only file URLs, Wingsuit checks only those listed files. Ambiguous matches stop the lookup.
+
+Use a folder that already exists directly under Home, such as `~/Work`. Direct file creation supports short UTF-8 `.txt` files up to 16 KiB. It skips protected folders such as Desktop, Documents and Downloads, refuses links and never replaces an existing file. Stop cancels a pending save. Undo after creation leaves the file in place.
+
+For selected copies, open the source folder in Finder and the saved brief in TextEdit. The source and new folder must share a parent directly under Home. Selection works from the brief and eligible `.txt` names, up to 64 files of at most 256 KiB each. The copies retain their original names. Review the list before the countdown ends. If either window changes or the destination already exists, Wingsuit leaves the destination alone.
+
+**Other goals and questions** can use a local model from Ollama or Claude.
 
 | You say | Wingsuit |
 |---|---|
@@ -42,6 +87,9 @@ Say it or type it. Each example has a test behind it, mostly against a fake desk
 | You say | Wingsuit |
 |---|---|
 | "reply to Dana in Mail, then update totals in Numbers" | sends one agent to each app, side by side |
+| "Scroll down in TextEdit and open Calculator" | one agent verifies that the document moved while another opens Calculator |
+
+Each agent keeps its letter and color on the pointer, label, pill and progress panel. A is sky blue, B is purple, C is mint and D is pink. Settings supports up to eight agents. Click an agent's window button to see its work, or Stop on its row to cancel that agent. The amber countdown includes the agent's letter.
 
 `./install.sh --pull-models` downloads the local models (about 13 GB, with [Ollama](https://ollama.com/download) installed and running).
 
@@ -52,7 +100,7 @@ Say it or type it. Each example has a test behind it, mostly against a fake desk
 3. **Goals get a loop:** look at the window, act a few steps, look again, until done. A local LLM runs it, or Claude if you allow it.
 4. **Vision only when the list isn't enough:** the window can't be read, or the models aren't sure.
 
-Local-only is the default. Goals are much faster with Claude in the cloud than with a 9B local model on a 16 GB Mac.
+Local-only is the default: the Provider switch in Settings › Models and safety reads On this Mac. On a 16 GB Mac, install `qwen3.5:4b` with `ollama pull qwen3.5:4b`, then pick it for Writing and Plans on the same page. The first request can still take several seconds while Ollama loads the model. See the [planner timings and test plan](docs/research/2026-12-16-speed-and-accuracy.md).
 
 ## Quick start
 
@@ -64,7 +112,7 @@ cd wingsuit
 ./install.sh
 ```
 
-**The picker.** Wingsuit needs a small local model, called the picker, to decide what to click for each request. It is [Kev](https://github.com/jaredpalmer/kev) (Apache-2.0), and it runs on your Mac. `./install.sh` asks once whether to set it up; press Enter for yes. It takes about 3 GB of disk, or about 11 GB on a Mac with 32 GB of memory or more, which gets the larger picker. Without it Wingsuit can do little more than open apps.
+**The picker.** Wingsuit needs a small local model, called the picker, to decide what to click for each request. It is [Kev](https://github.com/jaredpalmer/kev) (Apache-2.0), and it runs on your Mac. `./install.sh` asks once whether to set it up; press Enter for yes. It takes about 3 GB of disk, or about 11 GB on a Mac with 32 GB of memory or more, which gets the larger picker. Opening an explicit web address also works without the picker.
 
 `./install.sh` builds from source, so the app is signed on your Mac and keeps its permission grants. Keep the folder you cloned: `wingsuit models up` runs its scripts. The script prints each of its nine steps before it runs it, and it skips what is already done, so you can rerun it. To see the plan without changing anything:
 
@@ -109,7 +157,7 @@ Kev does not start on its own after a restart. Start it again with:
 wingsuit models up
 ```
 
-Check the install at any time:
+The Wingsuit menu shows the version and a build ID derived from the app and core binaries. Open the app, then check the installation at any time.
 
 ```sh
 wingsuit doctor
@@ -149,7 +197,7 @@ These are the defaults on a 16 GB Mac. Everything is a setting, and the first co
 
 | Role | Default | Where it runs | Notes |
 |---|---|---|---|
-| Speech-to-text | Apple `SpeechTranscriber` | on device, in the app | Voxtral Realtime is the default on Macs with 32 GB or more |
+| Speech-to-text | Apple `DictationTranscriber` | on device, in the app | Voxtral Realtime is the default on Macs with 32 GB or more |
 | Voice activity | Silero VAD (ONNX) | the core | about 2 MB |
 | End of turn | Smart Turn v3 (ONNX) | the core | decides when you are done, on every pause |
 | Picker (which element, which action) | Kev 0.8B (4B at 32 GB or more) | MLX on your Mac, started with `uv` | `http://127.0.0.1:8080/v1/systemone` |
@@ -157,8 +205,10 @@ These are the defaults on a 16 GB Mac. Everything is a setting, and the first co
 | Composed text, plans (private mode) | `qwen3.5:9b` | Ollama | loads on demand, one 9B model at a time |
 | Deep think (private mode) | Holo-3.1-9B (vision) | Ollama | for screen understanding when the list is not enough |
 | Composed text (Claude, opt-in) | `claude-haiku-5-5` | Anthropic API | needs sign-in and consent |
-| Plans (Claude, opt-in) | `claude-opus-5-5`, low effort | Anthropic API | needs sign-in and consent |
-| Deep think (Claude, opt-in) | `claude-fable-5-2` | Anthropic API | the only role that sends screenshots |
+| Plans (Claude, opt-in) | `claude-haiku-5-5`, low effort | Anthropic API | needs sign-in and consent |
+| Deep think (Claude, opt-in) | `claude-haiku-5-5`, low effort | Anthropic API | the only role that sends screenshots |
+
+Fresh installs use Haiku with [low effort](https://platform.claude.com/docs/en/build-with-claude/effort) for all three cloud roles once you opt in. Existing choices are preserved. Each job's Claude menu also offers Sonnet, Opus, Opus Fast and Fable, and Other… takes any other `claude-…` id. Only the optional `claude-opus-5-5:fast` preset asks for [premium Fast mode](https://platform.claude.com/docs/en/build-with-claude/fast-mode). The optional `claude-haiku-5-5:no-thinking` preset disables thinking. Changing a model leaves the privacy settings alone.
 
 Acting goes through [cua-driver](https://cua.ai/driver/) (MIT), which Wingsuit runs embedded so that it uses Wingsuit.app's permissions.
 
@@ -187,7 +237,7 @@ The app only hears and shows. The core decides. [docs/architecture.md](docs/arch
 
 ## Measure it
 
-Three kinds of runs, from cheapest to most involved.
+Start with offline checks. The [teammate suite](evals/teammate/README.md) also has focused live checks for scrolling, opening a page and collaborating across documents. The [December 16 test report](docs/research/2026-12-16-flight-check.md) explains which checks ran on the real Mac and where the latency targets still need work.
 
 **Tests (hermetic).** No real apps, no mic, no network:
 

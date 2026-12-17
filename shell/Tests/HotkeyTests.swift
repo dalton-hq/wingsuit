@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreGraphics
 import Foundation
 
 // ⌥Space hold/tap, Esc Esc, the listening modes (spec §7.4), the activity throttle and the bar's
@@ -166,22 +167,144 @@ func hotkeyTests() {
 
     // MARK: ActivityThrottle
 
-    test("activity is sent at most once per 100 ms per window") {
+    test("activity is sent at most once per 100 ms per window and kind") {
         var t = ActivityThrottle()
         let a = WindowRef(pid: 10, windowId: 1)
         let b = WindowRef(pid: 10, windowId: 2)
-        expect(t.allow(a, tNs: 1000 * ms), "first event")
-        expect(!t.allow(a, tNs: 1050 * ms), "50 ms later: dropped")
-        expect(t.allow(b, tNs: 1050 * ms), "another window has its own budget")
-        expect(!t.allow(a, tNs: 1099 * ms), "99 ms after the last sent")
-        expect(t.allow(a, tNs: 1100 * ms), "100 ms after the last sent")
+        for kind in ActivityKind.allCases {
+            expect(t.allow(a, kind: kind, tNs: 1000 * ms), "first event")
+            expect(!t.allow(a, kind: kind, tNs: 1050 * ms), "50 ms later: dropped")
+            expect(t.allow(b, kind: kind, tNs: 1050 * ms), "another window has its own budget")
+            expect(!t.allow(a, kind: kind, tNs: 1099 * ms), "99 ms after the last sent")
+            expect(t.allow(a, kind: kind, tNs: 1100 * ms), "100 ms after the last sent")
+        }
     }
 
-    test("activity from Wingsuit itself or while its panel is key is ignored") {
-        expect(!ActivityFilter.shouldReport(targetPid: 42, ownPid: 42, ownPanelIsKey: false), "own window")
-        expect(!ActivityFilter.shouldReport(targetPid: 7, ownPid: 42, ownPanelIsKey: true), "panel is key")
-        expect(!ActivityFilter.shouldReport(targetPid: 0, ownPid: 42, ownPanelIsKey: false), "no target")
-        expect(ActivityFilter.shouldReport(targetPid: 7, ownPid: 42, ownPanelIsKey: false), "someone else's window")
+    test("activity from a wheel or trackpad never spends the click or keyboard budget") {
+        let window = WindowRef(pid: 42, windowId: 71)
+        for realInput: ActivityKind in [.mouseDown, .keyDown] {
+            var t = ActivityThrottle()
+            expect(t.allow(window, kind: .scroll, tNs: 1000 * ms), "first wheel tick")
+            expect(t.allow(window, kind: realInput, tNs: 1001 * ms), "takeover immediately after scroll")
+            expect(!t.allow(window, kind: .scroll, tNs: 1002 * ms), "momentum still coalesces")
+            expect(t.allow(window, kind: .scroll, tNs: 1100 * ms), "next viewport sample")
+            expect(t.allow(window, kind: realInput, tNs: 1101 * ms), "a second takeover is never masked")
+            var reverse = ActivityThrottle()
+            expect(reverse.allow(window, kind: realInput, tNs: 1000 * ms), "manual input")
+            expect(reverse.allow(window, kind: .scroll, tNs: 1001 * ms), "new viewport immediately after input")
+        }
+    }
+
+    test("activity over an external window still reports viewport changes while the pill has focus") {
+        expect(ActivityFilter.shouldReport(targetPid: 7, ownPid: 42, ownPanelIsKey: true, kind: .scroll),
+               "a scroll follows the pointer, even if Wingsuit still has keyboard focus")
+        expect(!ActivityFilter.shouldReport(targetPid: 42, ownPid: 42, ownPanelIsKey: true, kind: .scroll),
+               "scrolls in our panel stay local")
+        expect(!ActivityFilter.shouldReport(targetPid: 7, ownPid: 42, ownPanelIsKey: true, kind: .keyDown),
+               "editing in the pill stays local")
+    }
+
+    test("a first external click signals takeover while Ask or Settings still has keyboard focus") {
+        let own: Int32 = 42, app: Int32 = 7
+        let window = WindowRef(pid: app, windowId: 10)
+        func click(_ pid: Int32, owner: Int32?, fallback: WindowRef?) -> WindowRef? {
+            guard let win = TakeoverWindow.resolve(targetPid: pid, underPointer: 10,
+                                                   owner: { _ in owner }, fallback: { fallback }),
+                  ActivityFilter.shouldReport(targetPid: win.pid, ownPid: own,
+                                              ownPanelIsKey: true, kind: .mouseDown) else { return nil }
+            return win
+        }
+        expectEqual(click(app, owner: app, fallback: nil), window)
+        expectEqual(click(app, owner: own, fallback: window), window, "click-through overlay")
+        expectEqual(click(own, owner: own, fallback: window), nil, "local button")
+        expectEqual(click(own, owner: nil, fallback: window), nil, "no hit through an unrecognized panel")
+        expectEqual(click(0, owner: app, fallback: window), nil, "no identified click target")
+        expectEqual(TakeoverWindow.resolve(targetPid: 0, underPointer: 0, kind: .scroll,
+                                           owner: { _ in nil }, fallback: { window }), window,
+                    "a wheel observation can still use the window at the pointer")
+        expectEqual(click(app, owner: nil, fallback: WindowRef(pid: 8, windowId: 20)), nil,
+                    "a window from a different process cannot receive the click")
+    }
+
+    test("activity for a scroll wheel, including momentum, is separate from takeover gestures") {
+        expectEqual(ActivityFilter.kind(for: .scrollWheel), .scroll)
+        for type: CGEventType in [.leftMouseDown, .rightMouseDown, .otherMouseDown] {
+            expectEqual(ActivityFilter.kind(for: type), .mouseDown)
+        }
+        expectEqual(ActivityFilter.kind(for: .keyDown), .keyDown)
+        expectEqual(ActivityFilter.kind(for: .mouseMoved), nil)
+    }
+
+    test("activity during trackpad momentum limits window server queries and notices a new target") {
+        var hit = ScrollTarget()
+        var lookups = 0
+        let a = WindowRef(pid: 7, windowId: 80), b = WindowRef(pid: 7, windowId: 81)
+        func scroll(_ win: WindowRef, x: Double, at t: UInt64) -> WindowRef? {
+            hit.resolve(pid: win.pid, underPointer: 0, point: CGPoint(x: x, y: 10), tNs: t * ms) {
+                lookups += 1
+                return win
+            }
+        }
+        for tick in stride(from: UInt64(1000), to: UInt64(1100), by: 4) {
+            expectEqual(scroll(a, x: -60, at: tick), a)
+        }
+        expectEqual(lookups, 1, "stationary wheel samples use one hit-test per interval")
+        expectEqual(scroll(a, x: -60, at: 1100), a)
+        expectEqual(lookups, 2, "the hit-test expires even during momentum")
+        expectEqual(scroll(b, x: 30, at: 1101), b)
+        expectEqual(lookups, 3, "moving onto another window rechecks the pointer immediately")
+        expectEqual(hit.resolve(pid: 7, underPointer: 80, point: CGPoint(x: 30, y: 10),
+                                tNs: 1102 * ms) { a }, a, "an event naming another window invalidates the cache")
+        expectEqual(hit.resolve(pid: 8, underPointer: 0, point: CGPoint(x: 30, y: 10),
+                                tNs: 1103 * ms) { a }, nil, "never report a window belonging to a different process")
+    }
+
+    test("the shell ignores only its current core's embedded driver pid") {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let pid = getpid()
+        let file = dir.appendingPathComponent("cua.pid")
+        func driver(_ core: Int32? = getppid()) -> Int32? {
+            ActivityFilter.driverPid(home: dir.path, corePid: core)
+        }
+        try Data("\(pid)".utf8).write(to: dir.appendingPathComponent("cua-doctor.pid"))
+        expectEqual(driver(), nil, "no embedded driver")
+        for text in ["\(pid)\n", "{\"pid\":\(pid),\"extra\":1}"] {
+            try Data(text.utf8).write(to: file)
+            expectEqual(driver(), pid)
+            expectEqual(driver(nil), nil, "disconnected")
+            expectEqual(driver(pid), nil, "an old core's pid file")
+        }
+        for text in ["", "0", "-1", "2147483648", "{\"pid\":", "{\"pid\":\"\(pid)\"}"] {
+            try Data(text.utf8).write(to: file)
+            expectEqual(driver(), nil)
+        }
+    }
+
+    test("a background wheel with no window id cannot pause the window covering its target") {
+        let cover = WindowRef(pid: 87, windowId: 42)
+        var throttle = ActivityThrottle()
+        func delivers(_ source: Int32, _ target: Int32) -> Bool {
+            guard !ActivityFilter.fromDriver(sourcePid: source, driverPid: 500),
+                  let win = TakeoverWindow.resolve(targetPid: target, underPointer: 0,
+                                                   owner: { _ in nil }, fallback: { cover }) else { return false }
+            return throttle.allow(win, kind: .scroll, tNs: 1_000 * ms)
+        }
+        expect(!delivers(500, 77), "the driver's scroll went to the background app")
+        expect(delivers(0, 87), "a real scroll at the same time still reports the new viewport")
+        expect(!ActivityFilter.fromDriver(sourcePid: 501, driverPid: 500), "another input source")
+        expect(!ActivityFilter.fromDriver(sourcePid: 0, driverPid: 0), "unknown is never our driver")
+        expect(!ActivityFilter.fromDriver(sourcePid: 500, driverPid: nil), "missing pid file")
+    }
+
+    test("activity from Wingsuit itself and typing while its panel is key are ignored") {
+        for kind in ActivityKind.allCases {
+            expect(!ActivityFilter.shouldReport(targetPid: 42, ownPid: 42, ownPanelIsKey: false, kind: kind), "own window")
+            expect(!ActivityFilter.shouldReport(targetPid: 0, ownPid: 42, ownPanelIsKey: false, kind: kind), "no target")
+            expect(ActivityFilter.shouldReport(targetPid: 7, ownPid: 42, ownPanelIsKey: false, kind: kind), "someone else's window")
+        }
+        expect(!ActivityFilter.shouldReport(targetPid: 7, ownPid: 42, ownPanelIsKey: true, kind: .keyDown), "panel is key")
     }
 
     // MARK: Hotkeys wrapper (injected clock and timer)
@@ -441,9 +564,50 @@ func hotkeyTests() {
         let paused = BarState(kind: .paused, text: "Agent A paused in Mail",
                               agents: [AgentDot(agent: "a", state: .working), AgentDot(agent: "c", state: .paused)],
                               button: .resume)
-        expectEqual(BarActions.message(for: .resume, bar: paused, tNs: 9), .uiResume(agent: "c"))
+        let request = ShellMsg.uiResume(agent: "c", pausedOnly: true)
+        expectEqual(BarActions.message(for: .resume, bar: paused, tNs: 9), request)
+        var borrow = paused
+        borrow.text = "Mail needs the screen for a moment. Say yes or tap Resume."
+        expectEqual(BarActions.message(for: .resume, bar: borrow, tNs: 9), request,
+                    "the old English wording is not permission")
         let nobody = BarState(kind: .paused, text: "", button: .resume)
         expectEqual(BarActions.message(for: .resume, bar: nobody, tNs: 9), nil)
+    }
+
+    test("only a current, explicit foreground request can turn a tap into Allow") {
+        let paused = BarState(kind: .paused, text: "Mail", agents: [AgentDot(agent: "A", state: .paused)],
+                              button: .resume)
+        var ask = paused
+        ask.borrowId = 123
+        var later = ask
+        later.borrowId = 124
+        var actions = BarActions()
+        func click(_ tapped: BarState, _ current: BarState, pressed: BarState? = nil) -> ShellMsg? {
+            actions.tap(.resume, tapped: tapped, current: current, pressed: pressed, tNs: 9)
+        }
+        expectEqual(BarText.resumeTitle(paused), "Resume")
+        expectEqual(BarText.resumeTitle(ask), "Allow")
+        expectEqual(click(ask, later), nil, "a stale SwiftUI callback")
+        expectEqual(click(later, later, pressed: ask), nil, "another request appeared during a click")
+        expectEqual(click(ask, ask, pressed: paused), nil, "a Resume press cannot become permission")
+        expectEqual(click(ask, paused), nil, "the borrower was paused by the user")
+        expectEqual(click(ask, ask, pressed: ask), .uiAllowForeground(agent: "A", borrowId: 123))
+        expectEqual(click(ask, ask), nil, "do not send two approvals while the core catches up")
+        expectEqual(click(later, later), .uiAllowForeground(agent: "A", borrowId: 124))
+        expectEqual(click(paused, paused), .uiResume(agent: "A", pausedOnly: true))
+        var ambiguous = ask
+        ambiguous.agents.append(AgentDot(agent: "B", state: .paused))
+        expectEqual(click(ambiguous, ambiguous), nil)
+        var wrongKind = ask
+        wrongKind.kind = .acting
+        expectEqual(click(wrongKind, wrongKind), nil)
+    }
+
+    test("the status menu identifies both packaged binaries even for builds with the same version") {
+        let info = ["CFBundleShortVersionString": "0.1.0", "WingsuitBuildID": "61b2e0159c"]
+        expectEqual(StatusTitle.build(info), "Wingsuit 0.1.0 · 61b2e0159c")
+        expectEqual(StatusTitle.build(["CFBundleShortVersionString": "0.1.0"]), "Wingsuit 0.1.0")
+        expectEqual(StatusTitle.build(nil), "Wingsuit")
     }
 
     test("the menu-bar title shows the agent count and a mic dot") {
@@ -459,5 +623,15 @@ func hotkeyTests() {
         ], footer: "")
         expectEqual(StatusTitle.activeAgents(panel), 2)  // done and failed are not active
         expectEqual(StatusTitle.activeAgents(nil), 0)
+    }
+
+    test("panel Stop controls and the active count exclude finished jobs") {
+        let active: Set<AgentState> = [.working, .paused, .waiting, .confirm]
+        expectEqual(Set(AgentState.allCases.filter { $0.canStop }), active)
+        let history = PanelState(youSaid: "", agents: [AgentState.done, .failed].map { state in
+            AgentCard(agent: state.rawValue, app: "", win: nil, title: "", state: state, steps: [], question: nil)
+        }, footer: "")
+        expectEqual(StatusTitle.activeAgents(history), 0)
+        expectEqual(PanelText.status(agents: StatusTitle.activeAgents(history)), "· ready")
     }
 }

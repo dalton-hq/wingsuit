@@ -17,7 +17,7 @@ use wingsuit_llm::router::LlmRouter;
 use wingsuit_pilot::events::PilotEvent;
 use wingsuit_pilot::pilot::{Pilot, PilotDeps};
 use wingsuit_pilot::ui::RecordingUi;
-use wingsuit_pilot::web::{Browser, Opener};
+use wingsuit_pilot::web::{Browser, OpenMode, Opener};
 use wingsuit_proto::clock::now_ns;
 use wingsuit_trace::{MemorySink, Tracer};
 
@@ -26,7 +26,12 @@ struct FakeOpener(Mutex<Vec<String>>);
 
 #[async_trait]
 impl Opener for FakeOpener {
-    async fn open(&self, url: &str, _browser: Option<Browser>) -> Result<(), String> {
+    async fn open(
+        &self,
+        url: &str,
+        _browser: Option<Browser>,
+        _mode: OpenMode,
+    ) -> Result<(), String> {
         self.0.lock().unwrap().push(url.into());
         Ok(())
     }

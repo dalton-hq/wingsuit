@@ -26,6 +26,94 @@ impl ElementRef {
     }
 }
 
+/// The exact, same-origin web area containing a verified overlay close button.
+/// Retain locally for native hit testing only. Do not trace its address.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WebButtonLayer {
+    pub address: String,
+    pub frame: Rect,
+}
+
+pub(crate) fn web_contains(outer: Rect, inner: Rect) -> bool {
+    [outer, inner].iter().all(|r| {
+        r.w > 0.
+            && r.h > 0.
+            && [r.x, r.y, r.w, r.h, r.x + r.w, r.y + r.h]
+                .iter()
+                .all(|n| n.is_finite())
+    }) && outer.x <= inner.x
+        && outer.y <= inner.y
+        && inner.x + inner.w <= outer.x + outer.w
+        && inner.y + inner.h <= outer.y + outer.h
+}
+
+impl WebButtonLayer {
+    pub(crate) fn substantial(frame: Rect, window: Rect) -> bool {
+        frame.w >= window.w * 0.70 && frame.h >= window.h * 0.65
+    }
+
+    /// Require literal HTTPS authorities, including any explicit port. Never
+    /// equate a sibling host, a path prefix or an address from a toolbar.
+    pub(crate) fn permits(&self, page: &str, window: Rect, label: &str, button: Rect) -> bool {
+        fn authority(address: &str) -> Option<&str> {
+            address
+                .strip_prefix("https://")?
+                .split(['/', '?', '#'])
+                .next()
+        }
+        matches!(label, "Close ad" | "Close advertisement")
+            && browser_url(page)
+            && browser_url(&self.address)
+            && !self.address.contains(['?', '#'])
+            && page != self.address
+            && authority(page)
+                .zip(authority(&self.address))
+                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+            && web_contains(window, self.frame)
+            && Self::substantial(self.frame, window)
+            && web_contains(self.frame, button)
+    }
+
+    pub(crate) fn covers_page(&self, page: Rect, window: Rect) -> bool {
+        let f = self.frame;
+        web_contains(page, f)
+            && f.x == page.x.max(window.x)
+            && f.y == page.y.max(window.y)
+            && f.x + f.w == (page.x + page.w).min(window.x + window.w)
+            && f.y + f.h == (page.y + page.h).min(window.y + window.h)
+    }
+}
+
+/// Read-only evidence of a vertical viewport. Contains neither text nor element labels.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ScrollPosition {
+    /// First visible UTF-16 offset, when reported by a text view.
+    pub start: Option<usize>,
+    /// Fraction of the way from top to bottom, in [0, 1].
+    pub bar: Option<f64>,
+}
+
+impl ScrollPosition {
+    /// A viewport may move part of a line before its first visible character changes.
+    /// Require one shared signal to move as requested and none to move against it.
+    pub fn moved(&self, after: &Self, dy: i32) -> bool {
+        let expected = dy.cmp(&0);
+        if dy == 0 {
+            return false;
+        }
+        let start = self.start.zip(after.start).map(|(a, b)| a.cmp(&b));
+        let bar = match self.bar.zip(after.bar) {
+            Some((a, b)) if (0.0..=1.0).contains(&a) && (0.0..=1.0).contains(&b) => {
+                a.partial_cmp(&b)
+            }
+            Some(_) => return false,
+            None => None,
+        };
+        let signals = [start, bar];
+        signals.contains(&Some(expected)) && !signals.contains(&Some(expected.reverse()))
+    }
+}
+
 /// What the driver could prove about an action. Mirrors cua-driver's `effect`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -52,6 +140,137 @@ pub struct ActionOutcome {
     pub detail: String,
 }
 
+/// Which background path delivered a document command. Safe to trace without
+/// copying driver summaries or document information.
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FormatRoute {
+    Shortcut,
+    Menu,
+    TextRange,
+}
+
+/// Only the document formats for which the pilot has a guarded operation.
+pub(crate) fn format_supported(win: &WindowInfo, require_selection: bool) -> bool {
+    let Some((_, suffix)) = win.title.rsplit_once('.') else {
+        return false;
+    };
+    match win.bundle_id.as_str() {
+        "com.apple.TextEdit" => suffix.eq_ignore_ascii_case("rtf"),
+        "com.apple.Preview" if !require_selection => matches!(
+            suffix.to_ascii_lowercase().as_str(),
+            "png" | "jpg" | "jpeg" | "tiff" | "tif" | "heic"
+        ),
+        _ => false,
+    }
+}
+
+/// A stale WindowServer entry must be absent from a complete, independently
+/// resolved list of this process's AXWindows. Missing IDs are not evidence.
+pub(crate) fn preview_peers_absent(
+    candidate: &WindowInfo,
+    hidden: &[WindowRef],
+    live: impl IntoIterator<Item = Option<u32>>,
+) -> bool {
+    if !candidate.on_screen
+        || candidate.bundle_id != "com.apple.Preview"
+        || candidate.win.pid <= 0
+        || candidate.win.window_id == 0
+        || hidden.is_empty()
+        || hidden.iter().any(|peer| {
+            peer.pid != candidate.win.pid || peer.window_id == 0 || *peer == candidate.win
+        })
+    {
+        return false;
+    }
+    let mut ids = std::collections::HashSet::new();
+    for id in live {
+        let Some(id) = id else { return false };
+        if id == 0 || !ids.insert(id) {
+            return false;
+        }
+    }
+    ids.contains(&candidate.win.window_id)
+        && hidden.iter().all(|peer| !ids.contains(&peer.window_id))
+}
+
+/// Local metadata for a visible Finder file. Never include in traces.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FinderFile {
+    pub filename: String,
+    pub url: String,
+}
+
+/// Only a visible Finder window can supply a directory URL.
+pub fn finder_window(win: &WindowInfo) -> bool {
+    win.on_screen
+        && win.win.pid > 0
+        && win.win.window_id != 0
+        && win.app_name == "Finder"
+        && win.bundle_id == "com.apple.finder"
+        && !win.title.trim().is_empty()
+}
+
+/// This narrow check is only for the front browser after a visible launch.
+pub fn browser_window(win: &WindowInfo) -> bool {
+    win.focused && web_window(win)
+}
+
+/// Background AX actions require the same verified browser, without focus.
+pub(crate) fn web_window(win: &WindowInfo) -> bool {
+    if !win.on_screen
+        || win.win.pid <= 0
+        || win.win.window_id == 0
+        || win.title.trim().is_empty()
+        || win.title.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let title = win.title.to_ascii_lowercase();
+    let private = title
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|part| matches!(part, "incognito" | "inprivate" | "private"));
+    !private
+        && matches!(
+            (
+                win.bundle_id.to_ascii_lowercase().as_str(),
+                win.app_name.as_str()
+            ),
+            ("com.apple.safari", "Safari")
+                | ("com.google.chrome", "Google Chrome" | "Chrome")
+                | ("org.mozilla.firefox", "Firefox")
+                | ("company.thebrowser.browser", "Arc")
+                | ("com.brave.browser", "Brave Browser" | "Brave")
+                | ("com.microsoft.edgemac", "Microsoft Edge" | "Edge")
+                | ("company.thebrowser.dia", "Dia")
+        )
+}
+
+/// Keep the exact URL for the caller's destination check. Do not expose
+/// non-web documents, credentials, or malformed authority strings.
+pub(crate) fn browser_url(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = match authority.rsplit_once(':') {
+        Some((host, port)) if port.parse::<u16>().is_ok_and(|n| n > 0) => host,
+        Some(_) => return false,
+        None => authority,
+    };
+    !value
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
 /// Background GUI automation. Every action is delivered without activating or
 /// raising the target app and without moving the user's cursor.
 ///
@@ -62,10 +281,141 @@ pub trait Driver: Send + Sync {
     /// Every window, front to back (z-order).
     async fn list_windows(&self) -> Result<Vec<WindowInfo>, DriverError>;
 
+    /// Current Space only. A missing window here says nothing about duplicates
+    /// on another desktop or a minimized document.
+    async fn visible_windows(&self) -> Result<Vec<WindowInfo>, DriverError> {
+        let mut windows = self.list_windows().await?;
+        windows.retain(|win| win.on_screen);
+        Ok(windows)
+    }
+
+    /// All visible windows, including system prompts, plus at least the hidden
+    /// windows of this bundle. Use a full listing when other hidden apps matter.
+    async fn windows_including_hidden(
+        &self,
+        _bundle: &str,
+    ) -> Result<Vec<WindowInfo>, DriverError> {
+        self.list_windows().await
+    }
+
     /// Running and installed app names.
     async fn list_apps(&self) -> Result<Vec<String>, DriverError>;
 
     async fn snapshot(&self, session: &str, win: WindowRef) -> Result<WindowSnapshot, DriverError>;
+
+    /// Local, exact browser window metadata only. Never log this address
+    /// or fall back to a screen read, toolbar draft or page snapshot.
+    async fn browser_address(&self, _win: &WindowInfo) -> Option<String> {
+        None
+    }
+
+    /// Press exactly the verified web button, never the point under it.
+    /// The caller's lease and cancellation guard runs at the native commit.
+    /// Unsupported platforms refuse this operation without a click fallback.
+    async fn press_web_button(
+        &self,
+        _win: &WindowInfo,
+        _address: &str,
+        _label: &str,
+        _frame: Rect,
+        _current: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<ActionOutcome, DriverError> {
+        Err(DriverError::BackgroundUnsupported("web button".into()))
+    }
+
+    /// Separate authority for a verified viewport overlay. A page-level button
+    /// press never accepts a nested document, even one on the same origin.
+    async fn press_web_layer_button(
+        &self,
+        _win: &WindowInfo,
+        _address: &str,
+        _layer: &WebButtonLayer,
+        _label: &str,
+        _frame: Rect,
+        _current: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<ActionOutcome, DriverError> {
+        Err(DriverError::BackgroundUnsupported(
+            "web layer button".into(),
+        ))
+    }
+
+    /// For a named website only. When available, put the loaded document URL
+    /// in the outer AXWebArea value and omit any pending toolbar search draft.
+    /// A bound same-origin dismissal layer can carry a second local URL.
+    /// Neither document address belongs in a model prompt or trace.
+    async fn page_snapshot(
+        &self,
+        session: &str,
+        win: WindowRef,
+    ) -> Result<WindowSnapshot, DriverError> {
+        self.snapshot(session, win).await
+    }
+
+    /// Read the leading table of a verified article. Its cells can be
+    /// beyond the ordinary page budget. Always recheck the returned URL.
+    async fn article_snapshot(
+        &self,
+        session: &str,
+        win: WindowRef,
+    ) -> Result<WindowSnapshot, DriverError> {
+        self.page_snapshot(session, win).await
+    }
+
+    /// The exact Finder window's AXDocument. None if the attribute is not
+    /// supplied. Never guess from a row, the title or a path control.
+    async fn finder_document(&self, _win: &WindowInfo) -> Result<Option<String>, DriverError> {
+        Ok(None)
+    }
+
+    /// All file rows of one entirely visible Finder list. A row never
+    /// authorizes access to sibling files or walking the parent folder.
+    async fn finder_visible_files(&self, _win: &WindowInfo) -> Option<Vec<FinderFile>> {
+        None
+    }
+
+    /// The local AXDocument URL for this exact TextEdit or Preview window.
+    /// Never infer a file from a title, log the URL, or send it to a model.
+    async fn document_url(&self, _win: &WindowInfo) -> Option<String> {
+        None
+    }
+
+    /// A second, process-scoped window listing after opening an image.
+    /// Include hidden windows so the caller can still check for duplicates.
+    /// This never launches or activates Preview and cannot attest to a file.
+    async fn preview_windows(&self) -> Option<Vec<WindowInfo>> {
+        None
+    }
+
+    /// True only if the requested Preview window exists and all competing
+    /// offscreen WindowServer IDs are demonstrably absent from AXWindows.
+    async fn preview_has_no_peers(&self, _win: &WindowInfo, _hidden: &[WindowRef]) -> bool {
+        false
+    }
+
+    /// The complete contents of the named plain-text document, with whitespace intact.
+    /// A display snapshot alone may be clipped or trimmed and cannot be used to rewrite it.
+    /// None if the driver cannot attest to the window, field or complete value.
+    async fn document_text(&self, _win: &WindowInfo) -> Option<String> {
+        None
+    }
+
+    /// Read-only evidence may come from a non-main window if its exact identity
+    /// can be attested. Never use this result as authorization to edit or save.
+    async fn read_only_document(&self, win: &WindowInfo) -> Option<String> {
+        self.document_text(win).await
+    }
+
+    /// The app's main window is this saved TextEdit RTF or Preview image, with no sheet.
+    /// When requested, also verify the full, nonempty TextEdit body is selected.
+    async fn format_target(&self, _win: &WindowInfo, _require_selection: bool) -> bool {
+        false
+    }
+
+    /// Point sizes indexed by UTF-16 offset for a short, verified TextEdit
+    /// document. No text or font names leave the native read.
+    async fn font_sizes(&self, _win: &WindowInfo) -> Option<Vec<f64>> {
+        None
+    }
 
     async fn click(&self, session: &str, target: &ElementRef)
     -> Result<ActionOutcome, DriverError>;
@@ -94,6 +444,29 @@ pub trait Driver: Send + Sync {
         win: WindowRef,
         keys: &str,
     ) -> Result<ActionOutcome, DriverError>;
+
+    /// A guarded TextEdit or Preview formatting command. Save always uses
+    /// `press_keys` so that the driver can verify its effect on disk.
+    async fn press_format_keys(
+        &self,
+        session: &str,
+        win: &WindowInfo,
+        keys: &str,
+    ) -> Result<(ActionOutcome, FormatRoute), DriverError> {
+        self.press_keys(session, win.win, keys)
+            .await
+            .map(|out| (out, FormatRoute::Shortcut))
+    }
+
+    /// Sample the exact window and target viewport without capturing pixels or document
+    /// contents. Returns None when no unique viewport can be established.
+    async fn scroll_position(
+        &self,
+        _win: &WindowInfo,
+        _target: &ElementRef,
+    ) -> Option<ScrollPosition> {
+        None
+    }
 
     /// Scroll by `dy` lines: negative scrolls down (content moves up), positive scrolls up.
     async fn scroll(

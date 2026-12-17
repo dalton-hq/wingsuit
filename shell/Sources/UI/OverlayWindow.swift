@@ -24,6 +24,22 @@ func toAppKit(_ r: Rect, screens: [any ScreenLike]) -> CGRect {
     CGRect(x: r.x, y: primaryHeight(screens) - (r.y + r.h), width: r.w, height: r.h)
 }
 
+enum PanelTargets {
+    static func protectedAreas(_ marks: [Mark], screens: [any ScreenLike]) -> [CGRect] {
+        marks.compactMap { mark in
+            let area: Rect
+            switch mark {
+            case let .ghostCursor(_, x, y, _, .working):
+                area = Rect(x: x - 32, y: y - 22, w: 64, h: 44)
+            case let .confirm(_, rect, _, _, _), let .arrowNote(rect, _), let .circle(rect):
+                area = rect
+            default: return nil
+            }
+            return toAppKit(area, screens: screens)
+        }
+    }
+}
+
 /// Global top-left → top-left coordinates inside one screen (what SwiftUI uses in that screen's overlay).
 func localRect(_ r: Rect, screenFrame: CGRect, primaryHeight: CGFloat) -> CGRect {
     let screenTop = primaryHeight - screenFrame.maxY  // the screen's top edge in global top-left y
@@ -178,6 +194,10 @@ struct Glide: Equatable {
 
     var settledNs: UInt64 { startNs &+ UInt64(max(durationMs, 0) * 1_000_000) }
 
+    func animates(at nowNs: UInt64, motion: Bool, reduceMotion: Bool) -> Bool {
+        motion && !reduceMotion && from != to && nowNs < settledNs
+    }
+
     func position(at nowNs: UInt64) -> CGPoint {
         guard durationMs > 0, nowNs < settledNs else { return to }
         let t = easeOut(Double(nowNs &- startNs) / (durationMs * 1_000_000))
@@ -185,7 +205,7 @@ struct Glide: Equatable {
     }
 
     /// Milliseconds until the last of `glides` settles, or nil when all have. The overlay redraws then,
-    /// so a cursor that is not working stops its animation timeline.
+    /// so every cursor stops its animation timeline.
     static func settleDelayMs(_ glides: [Glide], nowNs: UInt64) -> Double? {
         guard let last = glides.map(\.settledNs).max(), last > nowNs else { return nil }
         return Double(last - nowNs) / 1_000_000
@@ -193,18 +213,10 @@ struct Glide: Equatable {
 
     /// A new glide from wherever the cursor is now. The same target keeps the current glide.
     func retargeted(to target: CGPoint, nowNs: UInt64, durationMs: Double) -> Glide {
-        if target == to { return self }
+        // Fractional frame rounding on a fresh AX read is still the same target.
+        if hypot(target.x - to.x, target.y - to.y) < 1 { return self }
         return Glide(from: position(at: nowNs), to: target, startNs: nowNs, durationMs: durationMs)
     }
-}
-
-/// ±2 pt of horizontal life while an agent works and its cursor has not moved for 300 ms.
-func wiggleOffset(state: AgentState, glide: Glide, nowNs: UInt64) -> CGFloat {
-    guard state == .working else { return 0 }
-    let still = nowNs &- glide.settledNs
-    guard nowNs >= glide.settledNs, still >= 300_000_000 else { return 0 }
-    let t = Double(still - 300_000_000) / 1e9
-    return CGFloat(2 * sin(2 * .pi * 3.5 * t))
 }
 
 // MARK: - Click actions (pure, so they are testable)
@@ -273,14 +285,39 @@ enum OverlayCopy {
 
 // MARK: - Model and views
 
-/// What every overlay window draws. Ghost cursor glides are kept per mark id.
+/// The core clears marks by id, but the same agent keeps its cursor across actions.
 final class OverlayModel: ObservableObject {
-    @Published var marks: [UInt64: LiveMark] = [:]
-    @Published var glides: [UInt64: Glide] = [:]
+    struct Drawing: Identifiable, Equatable {
+        enum ID: Hashable { case cursor(String), mark(UInt64) }
+        let id: ID
+        let mark: Mark
+        var glide: Glide?
+        var shownAtNs: UInt64?
+    }
+    @Published private(set) var drawings: [Drawing] = []
     /// Bumped when glides settle: a changed input makes SwiftUI re-run the cursor bodies.
     @Published var settleTick = 0
     /// Where cards with no target open from: the pill and its attached cards, global top-left.
     @Published var pill: CGRect?
+
+    /// A TTL refresh changes expiry in UIState without restarting travel or rebuilding the tag.
+    func update(_ marks: [UInt64: LiveMark], nowNs: UInt64, durationMs: Double) -> Double? {
+        let next = marks.sorted { $0.key < $1.key }.map { id, live -> Drawing in
+            guard case let .ghostCursor(agent, x, y, _, _) = live.mark else {
+                return Drawing(id: .mark(id), mark: live.mark, shownAtNs: live.shownAtNs)
+            }
+            let target = CGPoint(x: x, y: y)
+            let old = drawings.first { $0.id == .cursor(agent) }?.glide
+            let glide = old?.retargeted(to: target, nowNs: nowNs, durationMs: durationMs)
+                ?? Glide(from: target, to: target, startNs: nowNs, durationMs: 0)
+            return Drawing(id: .cursor(agent), mark: live.mark, glide: glide)
+        }
+        guard drawings != next else { return nil }
+        let glides = next.compactMap(\.glide)
+        let changed = glides != drawings.compactMap(\.glide)
+        drawings = next
+        return changed ? Glide.settleDelayMs(glides, nowNs: nowNs) : nil
+    }
 }
 
 /// Everything one mark needs to place itself inside one screen.
@@ -320,17 +357,14 @@ struct OverlayRootView: View {
     var body: some View {
         ZStack(alignment: .topLeading) {
             Color.clear
-            ForEach(model.marks.keys.sorted(), id: \.self) { id in
-                if let live = model.marks[id] {
-                    MarkView(mark: live.mark, glide: model.glides[id], space: space.with(pill: model.pill),
-                             interactiveInPanels: true,
-                             settleTick: model.settleTick, shownAtNs: live.shownAtNs)
-                        .transition(OverlayMotion.transition(for: live.mark))
-                }
+            ForEach(model.drawings) { drawing in
+                MarkView(mark: drawing.mark, glide: drawing.glide, space: space.with(pill: model.pill),
+                         interactiveInPanels: true, settleTick: model.settleTick, shownAtNs: drawing.shownAtNs)
+                    .transition(OverlayMotion.transition(for: drawing.mark))
             }
         }
         .frame(width: space.size.width, height: space.size.height, alignment: .topLeading)
-        .animation(.easeOut(duration: 0.25), value: model.marks.keys.sorted())
+        .animation(.easeOut(duration: 0.25), value: model.drawings.map(\.id))
     }
 }
 
@@ -371,14 +405,14 @@ struct MarkView: View {
         case let .badges(_, badges, question, hint, anchor, _):
             BadgesMark(badges: badges, question: question, hint: hint, anchor: space.local(anchor), space: space,
                        drawBadges: !interactiveInPanels, onBadge: actions.badge)
-        case let .confirm(_, rect, title, subtitle, countdownMs):
+        case let .confirm(agent, rect, title, subtitle, countdownMs):
             let frame = OverlayLayout.sideCardFrame(target: space.local(rect),
                                                     size: ConfirmCard.size(title: title, subtitle: subtitle),
                                                     screen: space.bounds)
             if interactiveInPanels {
                 CardShadow(cornerRadius: ConfirmCard.cornerRadius).placed(in: frame)  // the panel draws the card
             } else {
-                ConfirmCard(title: title, subtitle: subtitle, countdownMs: countdownMs, startNs: shownAtNs,
+                ConfirmCard(agent: agent, title: title, subtitle: subtitle, countdownMs: countdownMs, startNs: shownAtNs,
                             onStop: actions.stop)
                     .placed(in: frame)
             }
@@ -423,6 +457,9 @@ final class OverlayWindow: NSWindow {
 
     init(screen: NSScreen, model: OverlayModel, primaryHeight: CGFloat) {
         super.init(contentRect: screen.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        // AppKit's opening zoom moves even a stationary tip by scaling the
+        // entire display. Only the cursor's own glide should move a target.
+        animationBehavior = .none
         setFrame(screen.frame, display: false)
         isOpaque = false
         backgroundColor = .clear
@@ -443,6 +480,8 @@ final class OverlayWindow: NSWindow {
 final class MarkPanel: NSPanel {
     init<V: View>(frame: CGRect, content: V) {
         super.init(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        // Keep Stop and each numbered hit target aligned from the first frame.
+        animationBehavior = .none
         isFloatingPanel = true
         level = NSWindow.Level(rawValue: OverlayWindow.overlayLevel.rawValue + 1)
         collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
@@ -505,19 +544,7 @@ final class OverlayController {
 
     func update(_ state: UIState, nowNs: UInt64 = nowNs()) {
         lastState = state
-        var glides = model.glides.filter { state.marks[$0.key] != nil }
-        for (id, live) in state.marks {
-            guard case let .ghostCursor(_, x, y, _, _) = live.mark else { continue }
-            // Glides live in global top-left coordinates; each screen maps them itself.
-            let target = CGPoint(x: x, y: y)
-            glides[id] = glides[id]?.retargeted(to: target, nowNs: nowNs, durationMs: cursorSpeedMs)
-                ?? Glide(from: target, to: target, startNs: nowNs, durationMs: 0)
-        }
-        withAnimation(.easeOut(duration: 0.25)) {
-            model.marks = state.marks
-        }
-        model.glides = glides
-        if let delay = Glide.settleDelayMs(Array(glides.values), nowNs: nowNs) {
+        if let delay = model.update(state.marks, nowNs: nowNs, durationMs: cursorSpeedMs) {
             DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(Int(delay) + 20)) { [weak self] in
                 self?.model.settleTick += 1
             }
@@ -569,8 +596,8 @@ final class OverlayController {
             return (card, AnyView(BadgeCircle(n: n, onTap: click)))
         case let .option(n, label, _, _):
             return (card, AnyView(OptionRow(n: n, label: label, onTap: click)))
-        case let .confirm(_, title, subtitle, countdown):
-            let view = ConfirmCard(title: title, subtitle: subtitle, countdownMs: countdown.totalMs,
+        case let .confirm(agent, title, subtitle, countdown):
+            let view = ConfirmCard(agent: agent, title: title, subtitle: subtitle, countdownMs: countdown.totalMs,
                                    startNs: countdown.startNs, shadow: false, onStop: click)
             return (OverlayLayout.panelFrame(card: card), AnyView(view))
         case let .stuck(agent, title, subtitle):

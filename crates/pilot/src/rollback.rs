@@ -28,6 +28,7 @@ use wingsuit_trace::names;
 
 use crate::agent::AgentCtx;
 use crate::copy;
+use crate::drive::edit;
 use crate::skills::Selector;
 use crate::step::glide_ms;
 
@@ -49,6 +50,12 @@ pub enum UndoKind {
         /// holds it: anything else is the user's own edit since.
         after: String,
     },
+    /// Exact TextEdit contents. A reused window must still show this document.
+    DocumentChange {
+        title: String,
+        before: String,
+        after: String,
+    },
     /// Something that cannot be put back, by its label ("Send").
     Irreversible(String),
 }
@@ -65,6 +72,7 @@ impl UndoEntry {
     fn label(&self) -> &str {
         match &self.kind {
             UndoKind::ValueChange { sel, .. } => &sel.label,
+            UndoKind::DocumentChange { .. } => edit::BODY,
             UndoKind::Irreversible(label) => label,
         }
     }
@@ -92,11 +100,28 @@ pub struct RollbackReport {
     pub would_undo: Vec<String>,
 }
 
+/// A file created without a window is still a change. Undo must never
+/// jump past it to edit a different document or silently delete a file.
+#[derive(Debug)]
+enum Change {
+    Window(Box<UndoEntry>),
+    NewFile,
+}
+
+impl Change {
+    fn label(&self) -> &str {
+        match self {
+            Self::Window(entry) => entry.label(),
+            Self::NewFile => "creating the new file",
+        }
+    }
+}
+
 /// One agent's log of changes, grouped by task and step.
 #[derive(Debug, Default)]
 pub struct UndoLog {
     /// `(task, step, entry)`, oldest first.
-    entries: Vec<(u64, u64, UndoEntry)>,
+    entries: Vec<(u64, u64, Change)>,
     task: u64,
     step: u64,
 }
@@ -119,7 +144,13 @@ impl UndoLog {
     }
 
     pub fn push(&mut self, entry: UndoEntry) {
-        self.entries.push((self.task, self.step, entry));
+        self.entries
+            .push((self.task, self.step, Change::Window(Box::new(entry))));
+    }
+
+    pub(crate) fn record_new_file(&mut self) {
+        self.begin_step();
+        self.entries.push((self.task, self.step, Change::NewFile));
     }
 
     pub fn len(&self) -> usize {
@@ -138,7 +169,7 @@ impl UndoLog {
     /// The index of the oldest entry `scope` covers.
     fn bound(&self, scope: Scope) -> Option<usize> {
         let (task, step) = self.entries.last().map(|(t, s, _)| (*t, *s))?;
-        let same = |(t, s, _): &(u64, u64, UndoEntry)| match scope {
+        let same = |(t, s, _): &(u64, u64, Change)| match scope {
             Scope::LastStep => *t == task && *s == step,
             Scope::Task => *t == task,
         };
@@ -161,10 +192,16 @@ impl UndoLog {
         };
         if ctx.cfg.dry_run {
             let blackout = ctx.cfg.blackout_list();
-            for (_, _, entry) in self.entries[bound..].iter().rev() {
+            for (_, _, change) in self.entries[bound..].iter().rev() {
+                let Change::Window(entry) = change else {
+                    report.not_undone.push(change.label().to_owned());
+                    continue;
+                };
                 match &entry.kind {
-                    UndoKind::ValueChange { sel, .. } if blackout.allows(&entry.bundle_id) => {
-                        report.would_undo.push(sel.label.clone());
+                    UndoKind::ValueChange { .. } | UndoKind::DocumentChange { .. }
+                        if blackout.allows(&entry.bundle_id) =>
+                    {
+                        report.would_undo.push(entry.label().to_string());
                     }
                     _ => report.not_undone.push(entry.label().to_string()),
                 }
@@ -176,7 +213,10 @@ impl UndoLog {
                 break;
             }
             let (task, step, entry) = self.entries.pop().expect("above the bound");
-            let restored = restore(ctx, &entry).await;
+            let restored = match &entry {
+                Change::Window(entry) => restore(ctx, entry).await,
+                Change::NewFile => Restored::Not,
+            };
             ctx.tracer.mark(
                 ROLLBACK_MARK,
                 None,
@@ -251,21 +291,18 @@ async fn restore(ctx: &AgentCtx, entry: &UndoEntry) -> Restored {
     if !ctx.cfg.blackout_list().allows(&entry.bundle_id) {
         return Restored::Not;
     }
-    let UndoKind::ValueChange {
-        target,
-        sel,
-        before,
-        after,
-    } = &entry.kind
-    else {
-        return Restored::Not;
+    let (before, after) = match &entry.kind {
+        UndoKind::ValueChange { before, after, .. }
+        | UndoKind::DocumentChange { before, after, .. } => (before, after),
+        UndoKind::Irreversible(_) => return Restored::Not,
     };
+    let document = matches!(&entry.kind, UndoKind::DocumentChange { .. });
     // Read the field first, before anything is shown: the recorded element, or its one match
     // when it went stale, and what it holds now.
     let read = tokio::select! {
         biased;
         () = ctx.cancel.cancelled() => return Restored::Stopped,
-        read = field_now(ctx, entry.win, target, sel) => read,
+        read = field_now(ctx, entry) => read,
     };
     let Some((mut field, now)) = read else {
         return Restored::Not;
@@ -276,7 +313,7 @@ async fn restore(ctx: &AgentCtx, entry: &UndoEntry) -> Restored {
     }
     // Show it before it lands: the cursor at the field, then the glide.
     let id = ctx.ids.next();
-    draw_cursor(ctx, id, field.frame, &sel.label);
+    draw_cursor(ctx, id, field.frame, entry.label());
     tokio::select! {
         biased;
         () = ctx.cancel.cancelled() => {
@@ -287,23 +324,26 @@ async fn restore(ctx: &AgentCtx, entry: &UndoEntry) -> Restored {
     }
     // Stop and the gate get their say. A pause means the user may have edited the field
     // meanwhile: read it again, still before the commit point, and leave their edit alone;
-    // that read is itself followed by another say.
+    // that read is itself followed by another say. Before a whole-document write,
+    // always check the title and exact text again after the glide.
+    let mut recheck = document;
     loop {
         let held = ctx.gate.is_paused();
         if !checkpoint(ctx).await {
             clear(ctx, id);
             return Restored::Stopped;
         }
-        if !held {
+        if !held && !recheck {
             break;
         }
+        recheck = false;
         let read = tokio::select! {
             biased;
             () = ctx.cancel.cancelled() => {
                 clear(ctx, id);
                 return Restored::Stopped;
             }
-            read = field_now(ctx, entry.win, target, sel) => read,
+            read = field_now(ctx, entry) => read,
         };
         match read {
             Some((fresh, now)) if now.as_deref() == Some(after.as_str()) => field = fresh,
@@ -313,7 +353,9 @@ async fn restore(ctx: &AgentCtx, entry: &UndoEntry) -> Restored {
             }
         }
         // The cursor's TTL may have run out. Redraw it in place.
-        draw_cursor(ctx, id, field.frame, &sel.label);
+        if held {
+            draw_cursor(ctx, id, field.frame, entry.label());
+        }
     }
     // The commit point: from here the restore is sent and allowed to finish.
     let out = ctx
@@ -321,6 +363,11 @@ async fn restore(ctx: &AgentCtx, entry: &UndoEntry) -> Restored {
         .set_value(ctx.session.as_str(), &field, before)
         .await
         .is_ok_and(|o| o.ok);
+    let out = out
+        && (!document
+            || field_now(ctx, entry)
+                .await
+                .is_some_and(|(_, now)| now.as_ref() == Some(before)));
     clear(ctx, id);
     if out { Restored::Done } else { Restored::Not }
 }
@@ -329,13 +376,24 @@ async fn restore(ctx: &AgentCtx, entry: &UndoEntry) -> Restored {
 /// element when it is still there, else the one element that matches its (role, label, path).
 /// `None` when neither is there, when more than one matches, or when the window's app is on
 /// the blackout list.
-async fn field_now(
-    ctx: &AgentCtx,
-    win: WindowRef,
-    target: &ElementRef,
-    sel: &Selector,
-) -> Option<(ElementRef, Option<String>)> {
-    let snap = ctx.driver.snapshot(&ctx.session, win).await.ok()?;
+async fn field_now(ctx: &AgentCtx, entry: &UndoEntry) -> Option<(ElementRef, Option<String>)> {
+    let (target, sel) = match &entry.kind {
+        UndoKind::DocumentChange { title, .. } => {
+            let snap = edit::read(ctx, entry.win).await.ok()?;
+            if snap.info.title != *title {
+                return None;
+            }
+            // edit::read has validated and labelled the single editable text area.
+            let el = snap
+                .elements
+                .iter()
+                .find(|e| e.role == "AXTextArea" && e.label == edit::BODY)?;
+            return Some((ElementRef::from_element(entry.win, el), el.value.clone()));
+        }
+        UndoKind::ValueChange { target, sel, .. } => (target, sel),
+        UndoKind::Irreversible(_) => return None,
+    };
+    let snap = ctx.driver.snapshot(&ctx.session, entry.win).await.ok()?;
     if !ctx.cfg.blackout_list().allows(&snap.info.bundle_id) {
         return None;
     }

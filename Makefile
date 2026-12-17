@@ -64,6 +64,7 @@ build:
 test:
 	$(CARGO) test --workspace
 	$(MAKE) -C shell test
+	python3 -B -m unittest scripts.test_bench_local_models
 	# The teammate suite's runner: fake desktop and stub wingsuit only.
 	scripts/qa-teammate.sh --self-test
 

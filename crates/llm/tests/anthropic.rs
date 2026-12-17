@@ -899,3 +899,41 @@ async fn no_credentials_error_is_distinct() {
     let e = LlmError::NoCredentials;
     assert!(e.to_string().to_lowercase().contains("credential"));
 }
+
+#[tokio::test]
+async fn low_effort_only_skips_up_front_thinking_on_supported_models() {
+    let server = MockServer::start().await;
+    mount_json(&server, json_fixture("msg-opus-plan-structured.json")).await;
+    let api = client(&server);
+    for (model, effort, thinking) in [
+        (HAIKU, Effort::Low, "adaptive"),
+        ("claude-haiku-5-5:no-thinking", Effort::Low, "disabled"),
+        (HAIKU, Effort::Medium, "adaptive"),
+        ("claude-sonnet-5-5", Effort::Low, "between_tools"),
+        (OPUS, Effort::Low, "adaptive"),
+        (FABLE, Effort::High, "adaptive"),
+    ] {
+        let mut request = req();
+        request.effort = Some(effort);
+        api.complete(model, &request).await.unwrap();
+        let body = body_of(&last_request(&server).await);
+        assert_eq!(body["model"], model.split(':').next().unwrap());
+        assert_eq!(body["thinking"]["type"], thinking, "{model}");
+        assert_eq!(body["output_config"]["effort"], effort.as_str());
+        assert!(body.get("speed").is_none(), "{model}");
+    }
+}
+
+#[tokio::test]
+async fn premium_speed_is_explicit_and_is_never_part_of_the_api_model_id() {
+    let server = MockServer::start().await;
+    mount_json(&server, json_fixture("msg-opus-plan-structured.json")).await;
+    let api = client(&server);
+    api.complete("claude-opus-5-5:fast", &req()).await.unwrap();
+    let body = body_of(&last_request(&server).await);
+    assert_eq!(body["model"], OPUS);
+    assert_eq!(body["speed"], "fast");
+    assert_eq!(body["output_config"]["effort"], "low");
+    assert!(api.complete("claude-haiku-5-5:fast", &req()).await.is_err());
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}

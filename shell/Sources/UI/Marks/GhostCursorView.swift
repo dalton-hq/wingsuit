@@ -1,9 +1,9 @@
 import AppKit
 import SwiftUI
 
-// Ghost cursors (PDF page 3): one per agent, a sage arrow with a pill name tag and its state
+// Ghost cursors (PDF page 3): one per agent, a colored arrow with a pill name tag and its state
 // ("A · replying" with a dot, a hollow dot when waiting, ✓ when done). The cursor glides to new
-// positions with an ease-out curve and wiggles ±2 pt while its agent works but has not moved.
+// positions with an ease-out curve and stays still between targets.
 
 /// Text sizes for cards whose frame must be known before they are drawn (placement, panels).
 enum TextMetrics {
@@ -37,60 +37,75 @@ struct CursorArrow: Shape {
     }
 }
 
-/// The arrow and its name tag, drawn with the arrow's tip at the view's top-left corner.
+/// Local to the display containing the tip. Pin the label to the right margin as it
+/// approaches the edge. Only reverse the arrow when the arrow itself would be clipped.
+struct GhostCursorLayout {
+    let tip: CGPoint
+    let arrow: CGRect
+    let tag: CGRect
+
+    init?(tip: CGPoint, in screen: CGRect, tagWidth: CGFloat) {
+        guard screen.contains(tip) else { return nil }
+        self.tip = tip
+        let w: CGFloat = 14, h: CGFloat = 22
+        arrow = CGRect(x: tip.x + w <= screen.maxX ? tip.x : tip.x - w,
+                       y: tip.y + h <= screen.maxY ? tip.y : tip.y - h, width: w, height: h)
+        let safe = screen.insetBy(dx: OverlayLayout.screenMargin, dy: OverlayLayout.screenMargin)
+        let width = min(tagWidth, 300, safe.width)
+        let height: CGFloat = 25
+        let x = min(tip.x + w + 4, safe.maxX - width)
+        let below = tip.y + h + 4
+        let y = below + height <= safe.maxY ? below : max(safe.minY, tip.y - h - 4 - height)
+        tag = CGRect(x: x, y: y, width: width, height: height)
+    }
+}
+
+/// Both pieces share one coordinate space, even when the label sits above the tip.
 struct GhostCursorView: View {
     var agent: String
-    var label: String
+    var text: String
     var state: AgentState
+    var layout: GhostCursorLayout
 
     static func tagText(agent: String, label: String) -> String {
-        label.isEmpty ? agent : "\(agent) · \(label)"
+        if label.isEmpty || label == agent { return agent }
+        let prefix = "\(agent) · "
+        return label.hasPrefix(prefix) ? label : prefix + label
     }
 
-    private var done: Bool { state == .done }
+    private var tint: AgentColor { AgentColor.forAgent(agent) }
 
     var body: some View {
         ZStack(alignment: .topLeading) {
             CursorArrow()
-                .fill(done ? Theme.secondary.opacity(0.5) : Accent.solid.alpha(0.85).color)
-                .overlay(CursorArrow().stroke(done ? Theme.secondary : Accent.onAccent.color,
+                .fill(tint.dark.color)
+                .overlay(CursorArrow().stroke(Accent.onAccent.color,
                                               style: StrokeStyle(lineWidth: 1.2, lineJoin: .round)))
-                .frame(width: 14, height: 22)
-            tag.offset(x: 18, y: 26)
+                .scaleEffect(x: layout.arrow.minX < layout.tip.x ? -1 : 1,
+                             y: layout.arrow.minY < layout.tip.y ? -1 : 1)
+                .placed(in: layout.arrow)
+            tag.placed(in: layout.tag)
         }
-        .fixedSize()
-        .accessibilityLabel("Agent \(GhostCursorView.tagText(agent: agent, label: label))")
+        .accessibilityLabel("Agent \(text)")
     }
 
     private var tag: some View {
         HStack(spacing: 6) {
-            glyph
-            Text(GhostCursorView.tagText(agent: agent, label: label))
+            AgentDotView(agent: agent, state: state)
+                .frame(width: 8, height: 8).frame(width: 10, height: 10)
+            Text("\(Text(verbatim: agent).foregroundStyle(tint.ink))\(Text(verbatim: String(text.dropFirst(agent.count))))")
                 .font(.system(size: Theme.fontSize, weight: .medium))
                 .foregroundStyle(Theme.text)
                 .lineLimit(1)
-                .fixedSize()
+                .truncationMode(.middle)
         }
         .padding(.horizontal, 10)
-        .frame(height: 25)
-        .glass(Capsule())
-    }
-
-    @ViewBuilder private var glyph: some View {
-        switch state {
-        case .done:
-            Image(systemName: "checkmark")
-                .font(.system(size: 9, weight: .bold))
-                .foregroundStyle(Theme.accent)
-        case .waiting:
-            Circle().strokeBorder(Theme.secondary, lineWidth: 1.2).frame(width: 7, height: 7)
-        default:
-            AgentDotView(state: state).frame(width: 6, height: 6)
-        }
+        .frame(width: layout.tag.width, height: layout.tag.height)
+        .glass(Capsule(), border: tint.ink.opacity(0.48))
     }
 }
 
-/// Places a ghost cursor in one screen's space, gliding and wiggling over time.
+/// Only travel between targets needs animation. The tag shows the agent's state.
 struct GhostCursorMark: View {
     var agent: String
     var label: String
@@ -98,27 +113,29 @@ struct GhostCursorMark: View {
     /// In global top-left coordinates.
     var glide: Glide
     var space: MarkSpace
-    /// Changes when glides settle, so this body runs again and stops the timeline of an idle cursor.
+    /// Changes when glides settle so even a busy agent stops its timeline.
     var settleTick = 0
     @Environment(\.motion) private var motion
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        // The overlay redraws when a glide settles (OverlayController), so `idle` is fresh then.
-        if motion && !(state != .working && nowNs() >= glide.settledNs) {
+        let text = GhostCursorView.tagText(agent: agent, label: label)
+        // Measure outside the animation loop. Glyph, gap, padding and rounding allowance.
+        let width = TextMetrics.width(text, weight: .medium) + 10 + 6 + 20 + 2
+        if glide.animates(at: nowNs(), motion: motion, reduceMotion: reduceMotion) {
             TimelineView(.animation(minimumInterval: 1.0 / 60)) { _ in
-                let now = nowNs()
-                cursor(at: reduceMotion ? glide.to : glide.position(at: now),
-                       wiggle: reduceMotion ? 0 : wiggleOffset(state: state, glide: glide, nowNs: now))
+                cursor(at: glide.position(at: nowNs()), text: text, width: width)
             }
         } else {
-            cursor(at: glide.to, wiggle: 0)
+            cursor(at: glide.to, text: text, width: width)
         }
     }
 
-    private func cursor(at p: CGPoint, wiggle: CGFloat) -> some View {
+    @ViewBuilder private func cursor(at p: CGPoint, text: String, width: CGFloat) -> some View {
         let local = space.local(x: p.x, y: p.y)
-        return GhostCursorView(agent: agent, label: label, state: state)
-            .offset(x: local.x + wiggle, y: local.y)
+        if let layout = GhostCursorLayout(tip: local, in: space.bounds, tagWidth: width) {
+            GhostCursorView(agent: agent, text: text, state: state, layout: layout)
+                .transaction { $0.animation = nil }  // other marks fading must not animate the tip or tag
+        }
     }
 }

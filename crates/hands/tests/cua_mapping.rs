@@ -467,6 +467,14 @@ fn error_code_extraction_order() {
 #[test]
 fn chord_uses_hotkey_mapping() {
     assert_eq!(
+        cua::key_call("cmd++").unwrap(),
+        ("hotkey", json!({"keys": ["cmd", "+"]}))
+    );
+    assert!(matches!(
+        cua::key_call("cmd+"),
+        Err(DriverError::Protocol(_))
+    ));
+    assert_eq!(
         cua::key_call("cmd+z").unwrap(),
         ("hotkey", json!({"keys": ["cmd", "z"]}))
     );
@@ -602,12 +610,29 @@ type Log = Arc<Mutex<Vec<(usize, Value)>>>;
 #[derive(Clone)]
 struct FakeCua {
     replies: Arc<Mutex<HashMap<String, Value>>>,
+    once: Arc<Mutex<HashMap<String, Value>>>,
     /// The `initialize` result; tests change `serverInfo.version`.
     init: Arc<Mutex<Value>>,
     log: Log,
     conns: Arc<AtomicUsize>,
     /// Tools the server takes and never answers.
     silent: Arc<Mutex<HashSet<String>>>,
+}
+
+#[tokio::test]
+async fn browser_metadata_never_starts_a_session_or_falls_back_to_contents() {
+    let server = FakeCua::new(&[]);
+    let driver = server.driver();
+    let mut win = cua::parse_window_state(&structured("get_window_state_elements.json"))
+        .unwrap()
+        .info;
+    win.focused = true;
+    assert!(driver.browser_address(&win).await.is_none());
+    win.app_name = "Safari".into();
+    win.bundle_id = "com.apple.Safari".into();
+    // Never probe an unverified PID, even if the description names a browser.
+    assert!(driver.browser_address(&win).await.is_none());
+    assert_eq!(server.conns.load(Ordering::SeqCst), 0);
 }
 
 impl FakeCua {
@@ -637,6 +662,7 @@ impl FakeCua {
         }
         Self {
             replies: Arc::new(Mutex::new(replies)),
+            once: Arc::default(),
             init: Arc::new(Mutex::new(result("initialize.json"))),
             log: Arc::default(),
             conns: Arc::default(),
@@ -676,13 +702,15 @@ impl FakeCua {
                 {
                     continue;
                 }
-                Some("tools/call") => self
-                    .replies
-                    .lock()
-                    .unwrap()
-                    .get(msg["params"]["name"].as_str().unwrap())
-                    .cloned()
-                    .unwrap_or(json!({"content": [], "structuredContent": {}})),
+                Some("tools/call") => {
+                    let name = msg["params"]["name"].as_str().unwrap();
+                    self.once
+                        .lock()
+                        .unwrap()
+                        .remove(name)
+                        .or_else(|| self.replies.lock().unwrap().get(name).cloned())
+                        .unwrap_or(json!({"content": [], "structuredContent": {}}))
+                }
                 _ => json!({}),
             };
             let mut out =
@@ -697,6 +725,10 @@ impl FakeCua {
     /// Replaces the `tools/call` result for `tool` from now on.
     fn set(&self, tool: &str, result: Value) {
         self.replies.lock().unwrap().insert(tool.into(), result);
+    }
+
+    fn refuse_once(&self, tool: &str) {
+        self.once.lock().unwrap().insert(tool.into(), collision());
     }
 
     /// Makes the server report `version` in `serverInfo` from now on.
@@ -1171,6 +1203,116 @@ async fn snapshot_reads_elements_without_screenshot() {
 }
 
 #[tokio::test]
+async fn discovery_refreshes_focus_and_keeps_unrelated_apps_out_of_hidden_queries() {
+    let fake = FakeCua::new(&[]);
+    let driver = fake.driver();
+    let mut apps = result("list_apps.json");
+    apps["structuredContent"]["apps"][1]["pid"] = json!(TEXTEDIT.pid);
+    apps["structuredContent"]["apps"][1]["active"] = json!(true);
+    fake.set("list_apps", apps.clone());
+    let mut view = result("list_windows_pid.json");
+    let mut top = view["structuredContent"]["windows"][0].clone();
+    top["window_id"] = json!(94015);
+    top["z_index"] = json!(9);
+    let mut hidden = top.clone();
+    hidden["window_id"] = json!(94017);
+    hidden["is_on_screen"] = json!(false);
+    hidden["z_index"] = Value::Null;
+    let mut other = hidden.clone();
+    other["pid"] = json!(607);
+    other["app_name"] = json!("Finder");
+    other["window_id"] = json!(94019);
+    other["is_on_screen"] = json!(true);
+    let mut scoped = view.clone();
+    scoped["structuredContent"]["windows"]
+        .as_array_mut()
+        .unwrap()
+        .extend([top.clone(), hidden]);
+    view["structuredContent"]["windows"]
+        .as_array_mut()
+        .unwrap()
+        .extend([top, other]);
+    fake.set("list_windows", view.clone());
+
+    let visible = driver.visible_windows().await.unwrap();
+    assert_eq!(
+        fake.last_args("list_windows"),
+        json!({"on_screen_only":true})
+    );
+    assert_eq!(visible.len(), 3);
+    assert_eq!(
+        visible
+            .iter()
+            .filter(|w| w.focused)
+            .map(|w| w.win.window_id)
+            .collect::<Vec<_>>(),
+        [94015]
+    );
+    assert_eq!(fake.count("list_apps"), 1);
+
+    apps["structuredContent"]["apps"][1]["active"] = json!(false);
+    apps["structuredContent"]["apps"][0]["active"] = json!(true);
+    fake.set("list_apps", apps);
+    fake.once
+        .lock()
+        .unwrap()
+        .insert("list_windows".into(), view);
+    fake.set("list_windows", scoped);
+    let windows = driver
+        .windows_including_hidden("com.apple.TextEdit")
+        .await
+        .unwrap();
+    assert_eq!(fake.last_args("list_windows"), json!({"pid":TEXTEDIT.pid}));
+    assert_eq!(windows.len(), 4);
+    assert_eq!(
+        windows
+            .iter()
+            .filter(|w| w.focused)
+            .map(|w| w.win.pid)
+            .collect::<Vec<_>>(),
+        [607]
+    );
+    assert_eq!(
+        windows
+            .iter()
+            .filter(|w| !w.on_screen)
+            .map(|w| w.win.window_id)
+            .collect::<Vec<_>>(),
+        [94017]
+    );
+    assert!(
+        !fake
+            .tool_calls()
+            .iter()
+            .any(|(_, tool, args)| tool == "list_windows" && *args == json!({}))
+    );
+}
+
+#[tokio::test]
+async fn scoped_discovery_does_not_mix_observations_across_window_changes() {
+    let fake = FakeCua::new(&[]);
+    let driver = fake.driver();
+    let mut apps = result("list_apps.json");
+    apps["structuredContent"]["apps"][1]["pid"] = json!(TEXTEDIT.pid);
+    fake.set("list_apps", apps);
+    let mut changed = result("list_windows_pid.json");
+    changed["structuredContent"]["windows"][0]["title"] = json!("New document");
+    fake.once
+        .lock()
+        .unwrap()
+        .insert("list_windows".into(), result("list_windows_pid.json"));
+    fake.set("list_windows", changed);
+    let windows = driver
+        .windows_including_hidden("com.apple.TextEdit")
+        .await
+        .unwrap();
+    assert_eq!(fake.count("list_windows"), 3);
+    assert_eq!(fake.last_args("list_windows"), json!({}));
+    assert_eq!(windows.len(), 1);
+    assert_eq!(windows[0].title, "New document");
+}
+
+#[tokio::test]
 async fn list_windows_and_apps() {
     let fake = FakeCua::new(&[]);
     let d = fake.driver();
@@ -1183,6 +1325,58 @@ async fn list_windows_and_apps() {
         vec!["Finder", "TextEdit", "Cua Driver", "Calculator", "Notes"]
     );
     assert_eq!(fake.last_args("list_apps"), json!({}));
+}
+
+#[tokio::test]
+async fn preview_refresh_is_scoped_to_one_running_process_and_keeps_offscreen_rows() {
+    let fake = FakeCua::new(&[]);
+    let driver = fake.driver();
+    let apps = |pid| {
+        json!({"structuredContent":{"apps":[
+            {"pid":pid,"bundle_id":"com.apple.Preview","running":true,"active":false}
+        ]}})
+    };
+    let list = |pid| {
+        json!({"structuredContent":{"windows":[
+            {"pid":pid,"window_id":501,"app_name":"Preview","title":"page.png","is_on_screen":true},
+            {"pid":pid,"window_id":502,"app_name":"Preview","title":"page.png","is_on_screen":false}
+        ]}})
+    };
+    fake.set("list_windows", list(900));
+    assert!(driver.preview_windows().await.is_none());
+    assert_eq!(fake.count("list_windows"), 0);
+    fake.set("list_apps", apps(900));
+    let windows = driver.preview_windows().await.unwrap();
+    assert_eq!(windows.len(), 2);
+    assert!(windows[0].on_screen && !windows[1].on_screen);
+    assert!(
+        windows
+            .iter()
+            .all(|win| win.bundle_id == "com.apple.Preview" && !win.focused)
+    );
+    assert_eq!(fake.last_args("list_windows"), json!({"pid":900}));
+    fake.set("list_windows", list(901));
+    assert!(driver.preview_windows().await.is_none());
+    fake.set("list_windows", list(900));
+    fake.once
+        .lock()
+        .unwrap()
+        .insert("list_apps".into(), apps(900));
+    fake.set("list_apps", apps(902));
+    assert!(driver.preview_windows().await.is_none());
+    let mut ambiguous = apps(900);
+    ambiguous["structuredContent"]["apps"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"pid":903,"bundle_id":"com.apple.Preview","running":true}));
+    fake.set("list_apps", ambiguous);
+    assert!(driver.preview_windows().await.is_none());
+    assert_eq!(fake.count("list_windows"), 3);
+    assert!(
+        fake.tool_calls()
+            .iter()
+            .all(|(_, tool, _)| matches!(tool.as_str(), "list_windows" | "list_apps"))
+    );
 }
 
 #[tokio::test]
@@ -1404,4 +1598,743 @@ async fn a_capture_that_never_answers_times_out_and_frees_the_session() {
     );
     driver.press_keys("s", TEXTEDIT, "return").await.unwrap();
     assert_eq!(fake.count("start_session"), 2);
+}
+
+#[tokio::test]
+async fn browser_reads_include_the_address_bar_after_late_page_content() {
+    let fake = FakeCua::new(&[]);
+    let d = fake.driver();
+    d.snapshot("A", TEXTEDIT).await.unwrap();
+    assert!(
+        fake.last_args("get_window_state")
+            .get("max_elements")
+            .is_none()
+    );
+    d.page_snapshot("A", TEXTEDIT).await.unwrap();
+    let args = fake.last_args("get_window_state");
+    assert_eq!(args["max_elements"], 768);
+    assert_eq!(args["include_screenshot"], false);
+    assert_eq!(args["window_id"], TEXTEDIT.window_id);
+    assert_eq!(args["session"], "A");
+    d.article_snapshot("A", TEXTEDIT).await.unwrap();
+    let args = fake.last_args("get_window_state");
+    assert_eq!(args["max_elements"], 768);
+    assert_eq!(args["include_screenshot"], false);
+    assert_eq!(args["window_id"], TEXTEDIT.window_id);
+    assert_eq!(args["session"], "A");
+}
+
+#[path = "cua_mapping/page_retry.rs"]
+mod page_retry;
+
+#[tokio::test]
+async fn page_reads_use_the_outer_browser_document_and_omit_the_toolbar_draft() {
+    let fake = FakeCua::new(&[]);
+    let driver = fake.driver();
+    fake.replies
+        .lock()
+        .unwrap()
+        .get_mut("get_window_state")
+        .unwrap()["structuredContent"]["elements"] = json!([
+        {"role":"AXWindow","element_index":0},
+        {"role":"AXWebArea","element_index":1,"parent_index":0,"url":"https://site.test/asked"},
+        {"role":"AXWebArea","element_index":2,"parent_index":1,"url":"https://frame.test/ad"},
+        {"role":"AXToolbar","element_index":3,"parent_index":0},
+        {"role":"AXTextField","element_index":4,"parent_index":3,"label":"smart search field","value":"private draft"}
+    ]);
+    let ordinary = driver.snapshot("A", TEXTEDIT).await.unwrap();
+    assert_eq!(ordinary.elements[1].value, None);
+    let page = driver.page_snapshot("A", TEXTEDIT).await.unwrap();
+    assert_eq!(
+        page.elements[1].value.as_deref(),
+        Some("https://site.test/asked")
+    );
+    assert_eq!(page.elements[2].value, None);
+    assert_eq!(page.elements[4].value, None);
+}
+
+fn browser_page(fake: &FakeCua, loaded: &str, shown: &str) {
+    fake.replies
+        .lock()
+        .unwrap()
+        .get_mut("get_window_state")
+        .unwrap()["structuredContent"]["elements"] = json!([
+        {"role":"AXWindow","element_index":0},
+        {"role":"AXToolbar","element_index":1,"parent_index":0},
+        {"role":"AXTextField","element_index":2,"parent_index":1,"label":"Smart Search Field","value":shown},
+        {"role":"AXWebArea","element_index":3,"parent_index":0,"url":loaded},
+        {"role":"AXWebArea","element_index":4,"parent_index":3,"url":shown},
+        {"role":"AXToolbar","element_index":5,"parent_index":3},
+        {"role":"AXTextField","element_index":6,"parent_index":5,"label":"Address bar","value":"https://other.test/"}
+    ]);
+}
+
+#[tokio::test]
+async fn navigation_in_progress_cannot_attest_to_either_address() {
+    let fake = FakeCua::new(&[]);
+    let driver = fake.driver();
+    for shown in [
+        "https://site.test/another",
+        "https://site.test/Asked",
+        "https://site.test/asked?different",
+        "https://site.test/asked#new",
+        "https://site.test:8443/asked",
+        "https://site.test.evil/asked",
+        "https://site.test@other.test/asked",
+        "http://site.test/asked",
+        "other.test",
+        "SITE.test.evil",
+        "other.test/asked",
+        "site.test:8443",
+        "sub.site.test",
+        "ite.test",
+    ] {
+        browser_page(&fake, "https://site.test/asked#old", shown);
+        for page in [
+            driver.page_snapshot("A", TEXTEDIT).await.unwrap(),
+            driver.article_snapshot("A", TEXTEDIT).await.unwrap(),
+        ] {
+            assert!(page.elements.iter().all(|e| e.value.is_none()), "{shown}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn safari_display_variants_keep_only_the_original_document_url() {
+    let fake = FakeCua::new(&[]);
+    let driver = fake.driver();
+    for (loaded, shown) in [
+        ("https://site.test/", "https://SITE.test:443"),
+        ("https://site.test:443/asked/", "https://site.test/asked"),
+        (
+            "https://site.test/asked?q=x#one",
+            "https://site.test/asked?q=x",
+        ),
+        ("https://site.test/asked", "site.test"),
+        ("https://www.site.test/asked", "SITE.test"),
+        ("https://app.site.test/asked", "site.test:443"),
+        ("https://app.site.test:8443/asked", "site.test:8443"),
+        ("https://site.test/asked", ""),
+    ] {
+        browser_page(&fake, loaded, shown);
+        let page = driver.page_snapshot("A", TEXTEDIT).await.unwrap();
+        assert_eq!(page.elements[3].value.as_deref(), Some(loaded), "{shown}");
+        for i in [2, 4, 6] {
+            assert_eq!(page.elements[i].value, None, "{shown}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_collapsed_toolbar_alone_never_identifies_a_document() {
+    let fake = FakeCua::new(&[]);
+    let driver = fake.driver();
+    browser_page(&fake, "", "site.test");
+    for page in [
+        driver.page_snapshot("A", TEXTEDIT).await.unwrap(),
+        driver.article_snapshot("A", TEXTEDIT).await.unwrap(),
+    ] {
+        assert!(page.elements.iter().all(|e| e.value.is_none()));
+    }
+}
+
+#[tokio::test]
+async fn a_matching_toolbar_cannot_pick_between_two_documents() {
+    let fake = FakeCua::new(&[]);
+    let driver = fake.driver();
+    browser_page(&fake, "https://site.test/old", "https://site.test/new");
+    fake.replies
+        .lock()
+        .unwrap()
+        .get_mut("get_window_state")
+        .unwrap()["structuredContent"]["elements"][4]["parent_index"] = json!(0);
+    let page = driver.page_snapshot("A", TEXTEDIT).await.unwrap();
+    assert!(page.elements.iter().all(|e| e.value.is_none()));
+}
+
+#[tokio::test]
+async fn a_detached_frame_cannot_pass_as_the_outer_document() {
+    let fake = FakeCua::new(&[]);
+    let driver = fake.driver();
+    browser_page(&fake, "https://site.test/", "https://site.test/");
+    fake.replies
+        .lock()
+        .unwrap()
+        .get_mut("get_window_state")
+        .unwrap()["structuredContent"]["elements"][3]["parent_index"] = json!(999);
+    let page = driver.page_snapshot("A", TEXTEDIT).await.unwrap();
+    assert!(page.elements.iter().all(|e| e.value.is_none()));
+}
+
+#[tokio::test]
+async fn a_driver_without_document_urls_only_keeps_a_committed_browser_url() {
+    let fake = FakeCua::new(&[]);
+    let driver = fake.driver();
+    for (shown, focused, expected) in [
+        ("https://site.test/", false, Some("https://site.test/")),
+        ("https://site.test/", true, None),
+        ("private draft", false, None),
+    ] {
+        browser_page(&fake, "", shown);
+        fake.replies
+            .lock()
+            .unwrap()
+            .get_mut("get_window_state")
+            .unwrap()["structuredContent"]["elements"][2]["focused"] = json!(focused);
+        let page = driver.page_snapshot("A", TEXTEDIT).await.unwrap();
+        assert_eq!(page.elements[2].value.as_deref(), expected, "{shown}");
+        for i in [3, 4, 6] {
+            assert_eq!(page.elements[i].value, None, "{shown}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn plain_web_labels_with_press_actions_act_as_exact_controls_only_on_verified_page_reads() {
+    let fake = FakeCua::new(&[]);
+    let driver = fake.driver();
+    browser_page(&fake, "https://site.test/tool", "https://site.test/tool");
+    {
+        let mut replies = fake.replies.lock().unwrap();
+        let rows = replies.get_mut("get_window_state").unwrap()["structuredContent"]["elements"]
+            .as_array_mut()
+            .unwrap();
+        rows.push(json!({"element_index":7,"role":"AXLink","parent_index":3}));
+        for (index, parent, press, label) in [
+            (8, 3, true, "M"),
+            (9, 3, false, "N"),
+            (10, 4, true, "A"),
+            (11, 5, true, "B"),
+            (12, 7, true, "C"),
+            (13, 3, true, "Run"),
+        ] {
+            let actions = if press {
+                vec!["AXPress", "AXShowMenu"]
+            } else {
+                vec!["AXShowMenu"]
+            };
+            rows.push(json!({"role":"AXStaticText","label":label,"element_index":index,"parent_index":parent,"actions":actions,"element_token":format!("bound-{index}"),"in_web_content":true}));
+        }
+    }
+    let page = driver.page_snapshot("A", TEXTEDIT).await.unwrap();
+    assert_eq!(page.elements[8].role, "AXButton");
+    assert_eq!(page.elements[8].token, "bound-8");
+    assert_eq!(page.elements[8].path, "AXWindow/AXWebArea/AXStaticText");
+    assert_eq!(page.elements[13].role, "AXButton");
+    for element in &page.elements[9..13] {
+        assert_eq!(element.role, "AXStaticText");
+    }
+    for snap in [
+        driver.snapshot("A", TEXTEDIT).await.unwrap(),
+        driver.article_snapshot("A", TEXTEDIT).await.unwrap(),
+    ] {
+        assert_eq!(snap.elements[8].role, "AXStaticText");
+    }
+}
+
+#[tokio::test]
+async fn a_current_page_hint_uses_exact_loaded_links_only_without_exporting_urls() {
+    let fake = FakeCua::new(&[]);
+    let driver = fake.driver();
+    let path = "https://site.test/session";
+    for (toolbar, valid) in [(path, true), ("https://site.test/unrelated", false)] {
+        browser_page(&fake, path, toolbar);
+        {
+            let mut replies = fake.replies.lock().unwrap();
+            let rows =
+                replies.get_mut("get_window_state").unwrap()["structuredContent"]["elements"]
+                    .as_array_mut()
+                    .unwrap();
+            for (parent, url) in [
+                (3, path),
+                (3, "https://site.test/session?token=secret"),
+                (3, "https://site.test/Session"),
+                (4, path),
+            ] {
+                rows.push(json!({"role":"AXLink","parent_index":parent,
+                    "element_index":rows.len(),"label":"Current","url":url,"value":"current",
+                    "in_web_content":true}));
+            }
+        }
+        let page = driver.page_snapshot("A", TEXTEDIT).await.unwrap();
+        assert_eq!(
+            page.elements[7].value.as_deref(),
+            valid.then_some("current")
+        );
+        assert!(page.elements[8..].iter().all(|e| e.value.is_none()));
+    }
+}
+
+#[tokio::test]
+async fn navigation_marker_requires_a_plain_link_on_the_same_public_origin() {
+    let fake = FakeCua::new(&[]);
+    let driver = fake.driver();
+    let path = "https://site.test/home";
+    browser_page(&fake, path, path);
+    {
+        let mut replies = fake.replies.lock().unwrap();
+        let rows = replies.get_mut("get_window_state").unwrap()["structuredContent"]["elements"]
+            .as_array_mut()
+            .unwrap();
+        for (parent, url) in [
+            (3, "https://site.test/practice"),
+            (3, "https://site.test/app/drafts?auth=abc"),
+            (4, "https://site.test/practice"),
+            (3, "https://other.test/practice"),
+            (3, "https://site.test:9443/play"),
+            (3, "https://site.test/confirm"),
+            (3, "https://site.test/session#previous"),
+            (3, "http://site.test/start"),
+            (3, "https://site.test/room/F4172"),
+        ] {
+            rows.push(json!({"role":"AXLink","parent_index":parent,
+                "element_index":rows.len(),"label":"Go","url":url,"value":"navigation",
+                "in_web_content":true}));
+        }
+    }
+    let page = driver.page_snapshot("A", TEXTEDIT).await.unwrap();
+    assert_eq!(page.elements[7].value.as_deref(), Some("navigation"));
+    assert!(page.elements[8..].iter().all(|e| e.value.is_none()));
+}
+
+#[tokio::test]
+async fn direct_navigation_requires_an_exact_single_word_path_and_a_verified_origin() {
+    let fake = FakeCua::new(&[]);
+    let driver = fake.driver();
+    let direct = Some("direct-navigation");
+    let ordinary = Some("navigation");
+    let cases = [
+        ("Library", "https://site.test/library", direct),
+        ("MAP", "https://site.test/map", direct),
+        (
+            "abcdefghijklmnopqrstuvwxyzABCDEF",
+            "https://site.test/abcdefghijklmnopqrstuvwxyzabcdef",
+            direct,
+        ),
+        ("Go", "https://site.test/go", ordinary),
+        (
+            "abcdefghijklmnopqrstuvwxyzABCDEFG",
+            "https://site.test/abcdefghijklmnopqrstuvwxyzabcdef",
+            ordinary,
+        ),
+        ("Library ", "https://site.test/library", ordinary),
+        ("My Library", "https://site.test/library", ordinary),
+        ("My-Library", "https://site.test/my-library", ordinary),
+        ("My_Library", "https://site.test/my_library", ordinary),
+        ("Líbrary", "https://site.test/library", ordinary),
+        ("Library", "https://site.test/Library", ordinary),
+        ("Library", "https://SITE.TEST/library", ordinary),
+        ("Library", "https://site.test/library/", ordinary),
+        ("Library", "https://site.test/about/library", ordinary),
+        ("Library", "https://site.test/catalog", ordinary),
+        ("Home", "https://site.test/home", Some("current")),
+        ("Library", "https://site.test/library?private=1", None),
+        ("Library", "https://site.test/library#fragment", None),
+        ("Library", "https://other.test/library", None),
+        ("Library", "https://site.test:443/library", None),
+        ("Library", "http://site.test/library", None),
+        ("Library", "https://site.test/%6cibrary", None),
+        ("Library", "https://site.test/library//", None),
+        ("Library2", "https://site.test/library2", None),
+        ("Delete", "https://site.test/delete", None),
+    ];
+    for (loaded, toolbar, verified) in [
+        ("https://site.test/home", "https://site.test/home", true),
+        ("https://site.test/home", "https://site.test/other", false),
+    ] {
+        browser_page(&fake, loaded, toolbar);
+        {
+            let mut replies = fake.replies.lock().unwrap();
+            let rows =
+                replies.get_mut("get_window_state").unwrap()["structuredContent"]["elements"]
+                    .as_array_mut()
+                    .unwrap();
+            for (label, url, _) in cases {
+                rows.push(
+                    json!({"role":"AXLink","parent_index":3, "element_index":rows.len(),
+                    "label":label,"url":url,"value":"direct-navigation","in_web_content":true}),
+                );
+            }
+            for (parent, web, secure) in [(4, true, false), (3, false, false), (3, true, true)] {
+                rows.push(
+                    json!({"role":"AXLink","parent_index":parent,"element_index":rows.len(),
+                    "label":"Library","url":"https://site.test/library","value":"direct-navigation",
+                    "in_web_content":web,"is_password":secure}),
+                );
+            }
+        }
+        let page = driver.page_snapshot("A", TEXTEDIT).await.unwrap();
+        for (i, (label, url, marker)) in cases.iter().enumerate() {
+            let expected = if verified { *marker } else { None };
+            assert_eq!(
+                page.elements[7 + i].value.as_deref(),
+                expected,
+                "{label} {url}"
+            );
+        }
+        assert!(
+            page.elements[7 + cases.len()..]
+                .iter()
+                .all(|e| e.value.is_none())
+        );
+    }
+}
+
+#[tokio::test]
+async fn page_snapshot_pins_a_unique_close_layer_without_exposing_embedded_urls() {
+    let fake = FakeCua::new(&[]);
+    let driver = fake.driver();
+    let layer = "https://site.test/report";
+    let page = "https://site.test/report#shown";
+    let rows = json!([
+        {"role":"AXWindow","element_index":0,"frame":{"x":-400,"y":30,"w":1200,"h":800}},
+        {"role":"AXWebArea","element_index":1,"parent_index":0,"url":page,"frame":{"x":-400,"y":100,"w":1200,"h":2060}},
+        {"role":"AXWebArea","element_index":30,"parent_index":1,"url":"https://site.test/sidebar","frame":{"x":-400,"y":100,"w":120,"h":350}},
+        {"role":"AXWebArea","element_index":55,"parent_index":1,"url":layer,"frame":{"x":-400,"y":100,"w":1200,"h":730}},
+        {"role":"AXButton","element_index":56,"parent_index":55,"description":"Close ad","actions":["AXPress","AXShowMenu"],"frame":{"x":540,"y":220,"w":50,"h":24}},
+        {"role":"AXWebArea","element_index":57,"parent_index":55,"url":"https://thirdparty.test/frame?id=private","value":"untrusted","frame":{"x":-190,"y":260,"w":780,"h":300}},
+        {"role":"AXLink","element_index":58,"parent_index":57,"url":"https://thirdparty.test/pay","value":"current"},
+        {"role":"AXToolbar","element_index":70,"parent_index":0},
+        {"role":"AXTextField","element_index":71,"parent_index":70,"label":"Smart Search Field","value":layer}
+    ]);
+    let install = |data: Value| {
+        let mut replies = fake.replies.lock().unwrap();
+        let structured = &mut replies.get_mut("get_window_state").unwrap()["structuredContent"];
+        structured.as_object_mut().unwrap().remove("window_bounds");
+        structured["elements"] = data;
+    };
+    install(rows.clone());
+    let snap = driver.page_snapshot("A", TEXTEDIT).await.unwrap();
+    assert_eq!(snap.elements[1].value.as_deref(), Some(page));
+    assert_eq!(snap.elements[3].value.as_deref(), Some(layer));
+    for i in [2, 5, 6, 8] {
+        assert!(snap.elements[i].value.is_none());
+    }
+    let article = driver.article_snapshot("A", TEXTEDIT).await.unwrap();
+    assert!(article.elements[3].value.is_none());
+    let ordinary = driver.snapshot("A", TEXTEDIT).await.unwrap();
+    assert!(ordinary.elements[3].value.is_none());
+
+    let changes: &[fn(&mut Value)] = &[
+        |r| r[3]["url"] = json!("https://site.test.evildomain.test/report"),
+        |r| r[3]["url"] = json!("https://site.test/report?secret=123"),
+        |r| r[3]["url"] = json!("https://site.test/report#other"),
+        |r| r[3]["url"] = json!("http://site.test/report"),
+        |r| r[3]["url"] = Value::Null,
+        |r| r[3]["frame"]["w"] = json!(400),
+        |r| r[3]["frame"]["h"] = json!(300),
+        |r| r[3]["frame"]["h"] = json!(729),
+        |r| r[3]["parent_index"] = json!(30),
+        |r| r[4]["description"] = json!("Close"),
+        |r| r[4]["role"] = json!("AXLink"),
+        |r| r[4]["actions"] = json!(["AXShowMenu"]),
+        |r| r[4]["enabled"] = json!(false),
+        |r| r[4]["frame"]["y"] = json!(290),
+        |r| r[4]["parent_index"] = json!(30),
+        |r| r[5]["parent_index"] = json!(30),
+        |r| r[5]["element_index"] = json!(56),
+        |r| r[6]["parent_index"] = json!(55),
+        |r| r[8]["value"] = json!("https://other.test/next"),
+        |r| r[8]["focused"] = json!(true),
+        |r| r[2]["frame"] = r[3]["frame"].clone(),
+    ];
+    for (n, change) in changes.iter().enumerate() {
+        let mut other = rows.clone();
+        change(&mut other);
+        install(other);
+        let snap = driver.page_snapshot("A", TEXTEDIT).await.unwrap();
+        assert!(snap.elements[3].value.is_none(), "case {n}");
+        assert!(snap.elements[5].value.is_none(), "case {n}");
+    }
+}
+
+fn collision() -> Value {
+    json!({"isError":true,"structuredContent":{"refusal":{"code":"session_owned_by_other_transport"}}})
+}
+
+fn recovered_wire(fake: &FakeCua, original: &str) -> String {
+    let calls = fake.tool_calls();
+    let starts: Vec<_> = calls
+        .iter()
+        .filter(|(_, tool, _)| tool == "start_session")
+        .collect();
+    assert_eq!(starts.len(), 2);
+    let (first, _, old) = starts[0];
+    let (last, _, new) = starts[1];
+    assert_ne!(first, last);
+    assert_eq!(old["session"], original);
+    let wire = new["session"].as_str().unwrap();
+    assert!(!wire.is_empty());
+    assert_ne!(wire, original);
+    for (connection, tool, args) in &calls {
+        if connection == last {
+            assert_eq!(args["session"], wire, "{tool}");
+        } else if connection == first {
+            assert_ne!(
+                tool, "end_session",
+                "never steal or end the previous owner's session"
+            );
+        }
+    }
+    wire.to_owned()
+}
+
+#[tokio::test(start_paused = true)]
+async fn capture_timeout_retires_all_window_captures_and_foreground_access() {
+    let fake = FakeCua::new(&[]);
+    let d = fake.driver();
+    fake.set(
+        "get_window_state",
+        capture_reply(1312., TEXTEDIT_BOUNDS, "before"),
+    );
+    d.capture_png("A", TEXTEDIT).await.unwrap();
+    d.set_foreground_allowed("A", true).await.unwrap();
+    fake.silent
+        .lock()
+        .unwrap()
+        .insert("get_window_state".into());
+    let other = WindowRef {
+        window_id: TEXTEDIT.window_id + 1,
+        ..TEXTEDIT
+    };
+    assert_eq!(d.capture_png("A", other).await, Err(DriverError::Timeout));
+    fake.silent.lock().unwrap().clear();
+    fake.set(
+        "get_window_state",
+        capture_reply(1312., TEXTEDIT_BOUNDS, "after"),
+    );
+    d.click_point("A", TEXTEDIT, 205., 134.).await.unwrap();
+    d.press_keys("A", TEXTEDIT, "return").await.unwrap();
+    d.open_app("A", "Calculator").await.unwrap();
+    d.end_session("A").await.unwrap();
+    let wire = recovered_wire(&fake, "A");
+    assert_eq!(fake.count("get_window_state"), 3);
+    assert_eq!(fake.last_args("click")["capture_id"], "after");
+    for name in ["click", "press_key"] {
+        assert_background_no_wait_for(&fake.last_args(name), &wire);
+    }
+    assert_eq!(fake.last_args("end_session")["session"], wire);
+}
+
+#[tokio::test]
+async fn a_single_ownership_collision_before_input_can_rebind_then_use_only_fresh_tokens() {
+    for conflict in ["start_session", "get_window_state"] {
+        let fake = FakeCua::new(&[]);
+        let d = fake.driver();
+        fake.refuse_once(conflict);
+        d.set_foreground_allowed("A", true).await.unwrap();
+        let snap = d.page_snapshot("A", TEXTEDIT).await.unwrap();
+        let fresh = ElementRef::from_element(TEXTEDIT, &snap.elements[1]);
+        let old = text_area();
+        // The daemon returns exactly the same raw token on every connection.
+        assert_ne!(fresh.token, old.token);
+        for reply in [
+            d.click("A", &old).await,
+            d.scroll("A", &old, 1).await,
+            d.type_text("A", &old, "old").await,
+            d.set_value("A", &old, "old").await,
+        ] {
+            assert!(matches!(reply, Err(DriverError::StaleElement(_))));
+        }
+        for action in ["click", "scroll", "type_text", "set_value"] {
+            assert_eq!(fake.count(action), 0);
+        }
+        d.click("A", &fresh).await.unwrap();
+        d.set_foreground_allowed("A", true).await.unwrap();
+        d.type_text("A", &fresh, "fresh").await.unwrap();
+        d.end_session("A").await.unwrap();
+        let wire = recovered_wire(&fake, "A");
+        let click = fake.last_args("click");
+        assert_eq!(click["element_token"], old.token);
+        assert_background_no_wait_for(&click, &wire);
+        assert_eq!(fake.last_args("type_text")["delivery_mode"], "foreground");
+        assert_eq!(fake.last_args("end_session")["session"], wire);
+    }
+}
+
+#[tokio::test]
+async fn capture_ownership_refusal_retries_only_the_read_before_the_first_click() {
+    let fake = FakeCua::new(&[]);
+    let d = fake.driver();
+    d.snapshot("A", TEXTEDIT).await.unwrap();
+    d.set_foreground_allowed("A", true).await.unwrap();
+    fake.refuse_once("get_window_state");
+    fake.set(
+        "get_window_state",
+        capture_reply(1312., TEXTEDIT_BOUNDS, "fresh"),
+    );
+    d.click_point("A", TEXTEDIT, 205., 134.).await.unwrap();
+    let wire = recovered_wire(&fake, "A");
+    assert_eq!(fake.count("get_window_state"), 3);
+    assert_eq!(fake.count("click"), 1);
+    let args = fake.last_args("click");
+    assert_eq!(args["capture_id"], "fresh");
+    assert_background_no_wait_for(&args, &wire);
+}
+
+#[tokio::test]
+async fn an_action_that_reaches_the_driver_is_never_replayed_on_collision() {
+    for action in ["click", "launch_app", "press_key"] {
+        let fake = FakeCua::new(&[]);
+        let d = fake.driver();
+        fake.refuse_once(action);
+        d.set_foreground_allowed("A", true).await.unwrap();
+        let response = match action {
+            "click" => d.click("A", &text_area()).await.map(|_| ()),
+            "launch_app" => d.open_app("A", "Calculator").await.map(|_| ()),
+            _ => d.press_keys("A", TEXTEDIT, "return").await.map(|_| ()),
+        };
+        assert_eq!(
+            response,
+            Err(DriverError::Protocol(
+                "session_owned_by_other_transport".into()
+            ))
+        );
+        assert_eq!(fake.count("start_session"), 1);
+        assert_eq!(fake.count(action), 1);
+        d.snapshot("A", TEXTEDIT).await.unwrap();
+        d.press_keys("A", TEXTEDIT, "cmd+z").await.unwrap();
+        let wire = recovered_wire(&fake, "A");
+        assert_background_no_wait_for(&fake.last_args("hotkey"), &wire);
+        assert_eq!(fake.count(action), 1);
+    }
+}
+
+#[tokio::test]
+async fn repeated_or_mixed_collisions_share_one_retry_budget() {
+    for conflict in ["start_session", "get_window_state", "both"] {
+        let fake = FakeCua::new(&[]);
+        let d = fake.driver();
+        if conflict == "both" {
+            fake.refuse_once("start_session");
+            fake.refuse_once("get_window_state");
+        } else {
+            fake.set(conflict, collision());
+        }
+        assert_eq!(
+            d.snapshot("A", TEXTEDIT).await,
+            Err(DriverError::Protocol(
+                "session_owned_by_other_transport".into()
+            ))
+        );
+        recovered_wire(&fake, "A");
+        assert_eq!(
+            fake.count("get_window_state"),
+            match conflict {
+                "both" => 1,
+                "start_session" => 0,
+                _ => 2,
+            }
+        );
+        assert_eq!(fake.count("end_session"), 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_one_transport_does_not_stall_or_revoke_another() {
+    let fake = FakeCua::new(&[]);
+    let d = fake.driver();
+    d.set_foreground_allowed("B", true).await.unwrap();
+    d.set_foreground_allowed("A", true).await.unwrap();
+    d.press_keys("B", TEXTEDIT, "return").await.unwrap();
+    fake.silent
+        .lock()
+        .unwrap()
+        .insert("get_window_state".into());
+    let interrupted = tokio::time::timeout(Duration::from_millis(80), d.snapshot("A", TEXTEDIT));
+    let other = async {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::timeout(
+            Duration::from_millis(10),
+            d.press_keys("B", TEXTEDIT, "return"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    };
+    let (cancelled, _) = tokio::join!(interrupted, other);
+    assert!(cancelled.is_err());
+    assert_eq!(fake.last_args("press_key")["session"], "B");
+    assert_eq!(fake.last_args("press_key")["delivery_mode"], "foreground");
+    d.press_keys("A", TEXTEDIT, "return").await.unwrap();
+    let args = fake.last_args("press_key");
+    assert_ne!(args["session"], "A");
+    assert_ne!(args["session"], "B");
+    assert_eq!(args["delivery_mode"], "background");
+    assert_eq!(fake.count("start_session"), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unacknowledged_close_does_not_hold_up_or_close_the_next_transport() {
+    let fake = FakeCua::new(&[]);
+    let d = fake.driver();
+    d.snapshot("A", TEXTEDIT).await.unwrap();
+    d.set_foreground_allowed("A", true).await.unwrap();
+    fake.silent.lock().unwrap().insert("end_session".into());
+    let blocked = tokio::time::timeout(Duration::from_millis(70), d.end_session("A"));
+    let replacement = async {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(fake.count("end_session"), 1);
+        tokio::time::timeout(
+            Duration::from_millis(20),
+            d.press_keys("A", TEXTEDIT, "return"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    };
+    let (close, _) = tokio::join!(blocked, replacement);
+    assert!(close.is_err());
+    d.snapshot("A", TEXTEDIT).await.unwrap();
+    let args = fake.last_args("press_key");
+    assert_ne!(args["session"], "A");
+    assert_eq!(args["delivery_mode"], "background");
+    assert_eq!(
+        fake.last_args("get_window_state")["session"],
+        args["session"]
+    );
+    assert_eq!(fake.count("start_session"), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn capture_budget_includes_waiting_for_an_occupied_session() {
+    let fake = FakeCua::new(&[]);
+    let d = fake.driver();
+    fake.silent.lock().unwrap().insert("press_key".into());
+    let occupied = tokio::time::timeout(
+        Duration::from_secs(3),
+        d.press_keys("A", TEXTEDIT, "return"),
+    );
+    let waiting = async {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let started = tokio::time::Instant::now();
+        assert_eq!(
+            d.capture_png("A", TEXTEDIT).await,
+            Err(DriverError::Timeout)
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(fake.count("get_window_state"), 0);
+    };
+    let (action, _) = tokio::join!(occupied, waiting);
+    assert!(action.is_err());
+    d.snapshot("A", TEXTEDIT).await.unwrap();
+    recovered_wire(&fake, "A");
+    assert_eq!(fake.count("press_key"), 1);
+}
+
+#[tokio::test]
+async fn a_fresh_capture_against_new_geometry_cannot_consume_an_old_point() {
+    let fake = FakeCua::new(&[]);
+    let d = fake.driver();
+    fake.refuse_once("get_window_state");
+    fake.set(
+        "get_window_state",
+        capture_reply(1312., (300., 92., 656., 422.), "moved"),
+    );
+    assert!(matches!(
+        d.click_point("A", TEXTEDIT, 205., 134.).await,
+        Err(DriverError::StaleElement(_))
+    ));
+    recovered_wire(&fake, "A");
+    assert_eq!(fake.count("click"), 0);
 }

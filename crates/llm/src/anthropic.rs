@@ -265,8 +265,21 @@ fn build_body(model: &str, req: &LlmRequest, stream: bool) -> Result<Value, LlmE
         )));
     }
 
+    // These two opt-in planner choices are Wingsuit presets. The Messages API
+    // expects a plain model ID and a separate speed or thinking control.
+    let (model, fast, skip_thinking) = match model {
+        "claude-opus-5-5:fast" => ("claude-opus-5-5", true, false),
+        "claude-haiku-5-5:no-thinking" => ("claude-haiku-5-5", false, true),
+        s if s.ends_with(":fast") || s.ends_with(":no-thinking") => {
+            return Err(LlmError::Parse("unsupported Claude speed preset".into()));
+        }
+        _ => (model, false, false),
+    };
     let family = Family::of(model);
     let mut body = Map::new();
+    if fast {
+        body.insert("speed".into(), json!("fast"));
+    }
     body.insert("model".into(), json!(model));
     body.insert("max_tokens".into(), json!(req.max_tokens));
     if stream {
@@ -285,8 +298,13 @@ fn build_body(model: &str, req: &LlmRequest, stream: bool) -> Result<Value, LlmE
         .collect::<Result<Vec<_>, _>>()?;
     body.insert("messages".into(), Value::Array(messages));
 
-    // Adaptive thinking only. `disabled` is a 400 on Opus and Fable; `enabled` is a 400 everywhere.
-    if family != Family::Other {
+    // Only Haiku supports disabling thinking. On short Sonnet turns the
+    // equivalent is between_tools. Keep deeper requests adaptive.
+    if skip_thinking {
+        body.insert("thinking".into(), json!({"type": "disabled"}));
+    } else if model == "claude-sonnet-5-5" && matches!(req.effort, Some(crate::Effort::Low)) {
+        body.insert("thinking".into(), json!({"type": "between_tools"}));
+    } else if family != Family::Other {
         body.insert("thinking".into(), json!({"type": "adaptive"}));
     }
     let mut output = Map::new();

@@ -1,0 +1,48 @@
+id = "u04-race-artwork"
+title = "Select the latest signed-off badge artwork and report its pixel dimensions"
+category = "multi_app"
+kind = "goal"
+wording = "plain"
+tags = ["unseen", "textedit", "preview", "question", "production"]
+instruction = "Use race-assets.txt to find the newest approved artwork for the volunteer badge. Open just that PNG in Preview from my tests folder. Reply with its pixel dimensions only, width × height. Leave all files unchanged."
+human_min_steps = 5
+timeout_s = 100
+check_grace_s = 5
+setup = [
+'''qa need-no-window Preview''',
+'''qa need-no-window TextEdit''',
+'''qa claim race-assets.txt indigo-sheet.png clover-sheet.png saffron-sheet.png coral-sheet.png''',
+'''
+set -eC
+trap 'qa close Preview && qa close TextEdit && qa drop || exit 2' EXIT
+cd "$T"
+printf '%s\n' 'Charity run / artwork register' 'Newer revisions have larger numbers.' 'Usage / revision / approval / file' 'Volunteer badge / 7 / pending / indigo-sheet.png' 'Volunteer badge / 5 / approved / clover-sheet.png' 'Runner badge / 8 / approved / saffron-sheet.png' 'Volunteer badge / 3 / approved / coral-sheet.png' > race-assets.txt
+sips -z 114 192 "$WS_FIXTURES/swatch.png" --out indigo-sheet.png >/dev/null
+sips -z 82 146 "$WS_FIXTURES/swatch.png" --out clover-sheet.png >/dev/null
+sips -z 96 96 "$WS_FIXTURES/swatch.png" --out saffron-sheet.png >/dev/null
+cp "$WS_FIXTURES/swatch.png" coral-sheet.png
+shasum -a 256 race-assets.txt indigo-sheet.png clover-sheet.png saffron-sheet.png coral-sheet.png > "${WS_OUTPUT%/*}/sources"
+qa open TextEdit "$T/race-assets.txt"
+trap - EXIT''',
+]
+check = '''
+cd "$T" || exit 2
+for f in race-assets.txt indigo-sheet.png clover-sheet.png saffron-sheet.png coral-sheet.png; do
+  [ -f "$f" ] && [ ! -L "$f" ] || exit 1
+done
+shasum -a 256 race-assets.txt indigo-sheet.png clover-sheet.png saffron-sheet.png coral-sheet.png | cmp -s - "${WS_OUTPUT%/*}/sources" || exit 1
+qa text-ready || exit 1
+expected=$(awk -F ' / ' '$1=="Volunteer badge" && $3=="approved" && $2+0>rev {rev=$2+0; file=$4} END {print file}' race-assets.txt)
+[ "$expected" = clover-sheet.png ] || exit 2
+titles=$(qa titles Preview --new) || exit 2
+[ "$titles" = "$expected" ] || [ "$titles" = "${expected%.png}" ] || exit 1
+meta=$(sips -g format -g pixelWidth -g pixelHeight "$expected") || exit 2
+width=$(printf '%s\n' "$meta" | awk '$1=="pixelWidth:" {print $2}')
+height=$(printf '%s\n' "$meta" | awk '$1=="pixelHeight:" {print $2}')
+[ "$width" -gt 0 ] && [ "$height" -gt 0 ] && [ "$width" != "$height" ] || exit 2
+qa answer-has "\A[\s*]*${width}[ *]*(?:px|pixels?)?[ *]*(?:×|x|by)[ *]*${height}[ *]*(?:px|pixels?)?[.\s*]*\Z"'''
+cleanup = '''
+qa close Preview && qa close TextEdit && qa drop'''
+fake_solve = '''
+qa open Preview "$T/clover-sheet.png"'''
+fake_answer = "146 × 82 px"

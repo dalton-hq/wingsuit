@@ -20,11 +20,12 @@ async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 rusqlite.workspace = true
+rustix.workspace = true
+url.workspace = true
 thiserror.workspace = true
 png.workspace = true
+tempfile.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
-tempfile.workspace = true
-url.workspace = true
 

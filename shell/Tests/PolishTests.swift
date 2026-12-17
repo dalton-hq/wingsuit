@@ -15,6 +15,58 @@ private func ratio(_ ink: RGBA, on fill: RGBA?, _ appearance: Appearance, over w
 }
 
 func polishTests() {
+    test("agent colors are distinct for all eight Settings slots and follow names across reordering") {
+        let names = "ABCDEFGH".map(String.init)
+        let colors = names.map(AgentColor.forAgent)
+        for (idx, color) in colors.enumerated() {
+            expect(!colors.prefix(idx).contains { $0.dark == color.dark || $0.light == color.light },
+                   "duplicate identity for \(names[idx])")
+            expect(color.dark != Accent.amber && color.dark != Accent.error, "reserve signal colors")
+        }
+        for (idx, name) in names.enumerated().reversed() {
+            expectEqual(AgentColor.forAgent(name).dark, colors[idx].dark)
+        }
+        expectEqual(AgentColor.forAgent("").dark, colors[0].dark)
+        expect(AgentColor.forAgent("AA").dark != AgentColor.forAgent("AB").dark, "multi-letter agents")
+    }
+
+    test("agent names and lettered pills hold 4.5:1 on dark and light glass at both wallpaper extremes") {
+        for name in "ABCDEFGH" {
+            let color = AgentColor.forAgent(String(name))
+            for appearance in [Appearance.dark, .light] {
+                for wall in [black, white] {
+                    let ink = appearance == .dark ? color.dark : color.light
+                    expect(ratio(ink, on: nil, appearance, over: wall) >= 4.5, "name \(name)")
+                }
+            }
+            expect(Contrast.ratio(Accent.onAccent, color.dark) >= 4.5, "letter \(name)")
+        }
+    }
+
+    test("mic meter runs only for a visible listening pill with motion allowed") {
+        func enabled(_ kind: BarKind, open: Bool = true, visible: Bool = true, reduced: Bool = false) -> Bool {
+            WaveformStyle.live(kind: kind, micOpen: open, visible: visible, reduceMotion: reduced)
+        }
+        expect(enabled(.listening), "live microphone")
+        expect(!enabled(.listening, open: false), "mic closed before the last transcript")
+        expect(!enabled(.listening, visible: false), "hidden pill")
+        expect(!enabled(.listening, reduced: true), "Reduce Motion")
+        for kind in [BarKind.idle, .thinking, .acting, .waiting, .paused, .confirm, .agents] {
+            expect(!enabled(kind), "no waveform updates for other states")
+        }
+    }
+
+    test("mic meter silence draws five small dots, speech stays inside the old waveform frame") {
+        func heights(_ level: Double) -> [CGFloat] {
+            (0..<5).map { WaveformStyle.height(index: $0, level: level, in: 12) }
+        }
+        expectEqual(heights(0), [3, 3, 3, 3, 3])
+        expect(heights(0.6)[2] > heights(0.2)[2], "voice changes height")
+        expectEqual(heights(1)[2], 12)
+        expect(heights(1)[1] > heights(1)[0], "the five bars keep their silhouette")
+        expect(heights(1).allSatisfy { (3...12).contains($0) }, "do not resize the pill")
+    }
+
     // MARK: Readable on any wallpaper
 
     test("every word on the pill and its cards holds 4.5:1 over white and black, light and dark") {
@@ -90,16 +142,32 @@ func polishTests() {
 
     // MARK: Done and stopped, at a glance
 
-    test("work that ends on an idle pill says Done for a moment, then the buttons come back") {
+    test("a fast open stays readable on the idle pill, even if the core repeats its rest bar") {
         var note = PillNote()
-        let acting = BarState(kind: .acting, text: "Opening Q4 totals", detail: "1 / 3", button: .stop)
+        let acting = BarState(kind: .acting, text: "Open Wordle", detail: "1 / 1", button: .stop)
         let idle = BarState(kind: .idle, text: "")
         note.barChanged(from: acting, to: idle, nowNs: 100, quietMarks: true, failedAgents: [])
-        expectEqual(note.shown(idle, nowNs: 100), BarState(kind: .idle, text: PillNote.done))
-        expectEqual(note.shown(idle, nowNs: 100 + PillNote.showNs - 1).text, PillNote.done)
+        expectEqual(note.shown(idle, nowNs: 100), BarState(kind: .idle, text: "Last step · Open Wordle"))
+        note.barChanged(from: idle, to: idle, nowNs: 200, quietMarks: true, failedAgents: [])
+        expectEqual(note.shown(idle, nowNs: 100 + PillNote.showNs - 1).text, "Last step · Open Wordle")
         expectEqual(note.shown(idle, nowNs: 100 + PillNote.showNs), idle, "then the three buttons")
         expectEqual(note.dueNs(nowNs: 100), 100 + PillNote.showNs)
         expectEqual(note.dueNs(nowNs: 100 + PillNote.showNs), nil)
+    }
+
+    test("a fast open in hands-free mode keeps the mic and shows the last step separately from speech") {
+        var note = PillNote()
+        let acting = BarState(kind: .acting, text: "Open Notes", button: .stop)
+        let listening = BarState(kind: .listening, text: "")
+        note.barChanged(from: acting, to: listening, nowNs: 100, quietMarks: true, failedAgents: [])
+        let line = note.shown(listening, nowNs: 101)
+        expectEqual(line, BarState(kind: .listening, text: "", detail: "Last step · Open Notes"))
+        expectEqual(BarTrailing.of(kind: line.kind, button: line.button), .mic)
+        expectEqual(note.shown(listening, nowNs: 100 + PillNote.showNs), listening)
+        let speech = BarState(kind: .listening, text: "next")
+        note.barChanged(from: listening, to: speech, nowNs: 102, quietMarks: true, failedAgents: [])
+        expectEqual(note.shown(speech, nowNs: 103), speech)
+        expectEqual(note.shown(listening, nowNs: 104), listening)
     }
 
     test("the core's own words on an idle bar show for a moment too (Stopped)") {
@@ -108,7 +176,19 @@ func polishTests() {
         let stopped = BarState(kind: .idle, text: "Stopped")
         note.barChanged(from: thinking, to: stopped, nowNs: 0, quietMarks: true, failedAgents: [])
         expectEqual(note.shown(stopped, nowNs: 1), stopped)
+        let idle = BarState(kind: .idle, text: "")
+        note.barChanged(from: stopped, to: idle, nowNs: 2, quietMarks: true, failedAgents: [])
+        expectEqual(note.shown(idle, nowNs: 3), stopped, "a rest tick cannot swallow Stopped")
         expectEqual(note.shown(stopped, nowNs: PillNote.showNs), BarState(kind: .idle, text: ""))
+    }
+
+    test("a fast parallel action names the work instead of guessing it succeeded") {
+        let idle = BarState(kind: .idle, text: "")
+        let agents = BarState(kind: .agents, text: "A Opening · B Reading",
+                              agents: [AgentDot(agent: "A", state: .working), AgentDot(agent: "B", state: .working)])
+        var note = PillNote()
+        note.barChanged(from: agents, to: idle, nowNs: 0, quietMarks: true, failedAgents: [])
+        expectEqual(note.shown(idle, nowNs: 1).text, "Last step · A Opening · B Reading")
     }
 
     test("no Done when the work didn't run, ended on a question, or left a card up") {
@@ -136,7 +216,72 @@ func polishTests() {
         note.barChanged(from: confirm, to: idle, nowNs: 0, quietMarks: true, failedAgents: ["A"])
         expectEqual(note.shown(idle, nowNs: 1), idle, "A's Stop: its card says failed, the pill says nothing")
         note.barChanged(from: confirm, to: idle, nowNs: 0, quietMarks: true, failedAgents: ["B"])
+        expectEqual(note.shown(idle, nowNs: 1), idle, "the end of a countdown is not evidence the action landed")
+        var panel = PanelSamples.panel
+        panel.agents[0].state = .done
+        panel.agents[1].state = .failed
+        note.reconcile(panel)
         expectEqual(note.shown(idle, nowNs: 1).text, PillNote.done, "another agent's old failure doesn't count")
+    }
+
+    test("a late failure retires the fast step and never turns into Done on the next task") {
+        let idle = BarState(kind: .idle, text: "")
+        var s = UIState()
+        reduce(&s, .hello(protocol: 1, coreVersion: "test"), nowNs: 1)
+        let acting = BarState(kind: .acting, text: "Open Notes", agents: [AgentDot(agent: "A", state: .working)])
+        reduce(&s, .bar(acting), nowNs: 2)
+        reduce(&s, .bar(idle), nowNs: 3)
+        expectEqual(s.note.shown(idle, nowNs: 4).text, "Last step · Open Notes")
+        var p = PanelSamples.panel
+        p.agents[0].state = .failed
+        reduce(&s, .panel(p), nowNs: 5)
+        expectEqual(s.note.shown(idle, nowNs: 6), idle)
+        p.agents[0].state = .done
+        reduce(&s, .panel(p), nowNs: 7)
+        expectEqual(s.note.shown(idle, nowNs: 8), idle)
+    }
+
+    test("panel-only progress is readable after a fast action and cleared on disconnect") {
+        var s = UIState()
+        reduce(&s, .hello(protocol: 1, coreVersion: "test"), nowNs: 1)
+        var p = crowdedPanel(1)
+        p.agents[0].steps = [StepLine(text: "Opening", status: .active)]
+        reduce(&s, .panel(p), nowNs: 2)
+        p.agents[0].state = .done
+        p.agents[0].steps = [StepLine(text: "Opening", status: .done)]
+        reduce(&s, .panel(p), nowNs: 3)
+        expectEqual(s.note.shown(s.activityBar, nowNs: 4).text, "Last step · Opening · Notes")
+        disconnected(&s)
+        expectEqual(s.note.shown(s.activityBar, nowNs: 5).text, "")
+    }
+
+    test("a previous task's finished card cannot acknowledge a new confirmation") {
+        var s = UIState()
+        reduce(&s, .hello(protocol: 1, coreVersion: "test"), nowNs: 1)
+        var p = crowdedPanel(1)
+        p.agents[0].state = .done
+        reduce(&s, .panel(p), nowNs: 2)
+        let confirm = BarState(kind: .confirm, text: "Sending in 3 s",
+                               agents: [AgentDot(agent: "A", state: .confirm)], button: .stop, countdownMs: 3000)
+        reduce(&s, .bar(confirm), nowNs: 3)
+        reduce(&s, .bar(BarState(kind: .idle, text: "")), nowNs: 4)
+        expectEqual(s.note.shown(s.activityBar, nowNs: 5).text, "")
+        p.agents[0].state = .failed
+        reduce(&s, .panel(p), nowNs: 6)
+        expectEqual(s.note.shown(s.activityBar, nowNs: 7).text, "")
+    }
+
+    test("a new panel task after Stop cannot be hidden behind the old idle message") {
+        var s = UIState()
+        reduce(&s, .hello(protocol: 1, coreVersion: "test"), nowNs: 1)
+        let stopped = BarState(kind: .idle, text: "Stopped")
+        reduce(&s, .bar(stopped), nowNs: 2)
+        reduce(&s, .panel(crowdedPanel(0)), nowNs: 3)
+        expectEqual(s.note.shown(s.activityBar, nowNs: 4), stopped)
+        var p = crowdedPanel(1)
+        p.agents[0].steps = [StepLine(text: "Reading", status: .active)]
+        reduce(&s, .panel(p), nowNs: 5 + PillNote.showNs)
+        expectEqual(s.note.shown(s.activityBar, nowNs: 6 + PillNote.showNs).text, "Reading · Notes")
     }
 
     test("an idle pill with words is a note: a check for Done, its words, no buttons") {

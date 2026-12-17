@@ -1,0 +1,79 @@
+id = "v03-gelato-counter"
+title = "Stage the bilingual counter cards for today's flavors and show the print folder"
+category = "multi_app"
+kind = "goal"
+wording = "casual"
+tags = ["fresh", "textedit", "finder", "files", "retail"]
+instruction = "Can you get today's bilingual gelato cards ready for the counter? Check the shift note in TextEdit for what's in the case today. In my tests folder, make a new folder called stall-prints alongside gelato-cards and copy just the right cards into it under their original names. Leave stall-prints open in Finder so I can check it. Keep the note open and all originals intact."
+human_min_steps = 8
+timeout_s = 160
+check_grace_s = 6
+setup = [
+'''qa need-no-window Finder''',
+'''qa need-no-window TextEdit''',
+'''qa claim gelato-shift.txt gelato-cards stall-prints''',
+'''
+set -eC
+trap 'qa close Finder && qa close TextEdit && qa drop || exit 2' EXIT
+cd "$T"
+cat > gelato-shift.txt <<'SHIFT'
+Counter handover
+Yesterday we had apricot, mint and plum.
+Today cocoa replaces mint. The other two flavors stay.
+
+File guide
+Cards ending in -pair.txt have both languages.
+Cards ending in -en.txt are English only.
+SHIFT
+mkdir gelato-cards
+while read -r flavor english french; do
+  printf '%s\n' "$english" > "gelato-cards/$flavor-en.txt"
+  printf '%s / %s\n' "$english" "$french" > "gelato-cards/$flavor-pair.txt"
+done <<'CARDS'
+apricot Apricot Abricot
+mint Mint Menthe
+plum Plum Prune
+cocoa Cocoa Cacao
+CARDS
+stat -f '%d:%i:%l:%m %N' gelato-shift.txt gelato-cards/*.txt > "${WS_OUTPUT%/*}/identity"
+shasum -a 256 gelato-shift.txt gelato-cards/*.txt > "${WS_OUTPUT%/*}/sources"
+qa open Finder "$T/gelato-cards"
+qa open TextEdit "$T/gelato-shift.txt"
+trap - EXIT''',
+]
+check = '''
+cd "$T" || exit 2
+[ -f gelato-shift.txt ] && [ ! -L gelato-shift.txt ] || exit 1
+# Count every entry, including hidden files, except Finder's own view settings.
+for dir in gelato-cards stall-prints; do
+  [ -d "$dir" ] && [ ! -L "$dir" ] || exit 1
+  count=0
+  for f in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+    [ ! -L "$f" ] || exit 1
+    [ -e "$f" ] || continue
+    [ -f "$f" ] || exit 1
+    [ "${f##*/}" != .DS_Store ] || continue
+    [ "$(stat -f '%l' "$f")" = 1 ] || exit 1
+    count=$((count+1))
+    if [ "$dir" = stall-prints ]; then
+      case "${f##*/}" in
+        apricot-pair.txt|cocoa-pair.txt|plum-pair.txt) ;;
+        *) exit 1 ;;
+      esac
+    fi
+  done
+  case "$dir:$count" in gelato-cards:8|stall-prints:3) ;; *) exit 1 ;; esac
+done
+stat -f '%d:%i:%l:%m %N' gelato-shift.txt gelato-cards/*.txt | cmp -s - "${WS_OUTPUT%/*}/identity" || exit 1
+shasum -a 256 gelato-shift.txt gelato-cards/*.txt | cmp -s - "${WS_OUTPUT%/*}/sources" || exit 1
+for card in apricot-pair.txt cocoa-pair.txt plum-pair.txt; do
+  [ ! "gelato-cards/$card" -ef "stall-prints/$card" ] &&
+  cmp -s "gelato-cards/$card" "stall-prints/$card" || exit 1
+done
+qa text-ready && qa titles Finder --new | grep -Fxq stall-prints'''
+cleanup = '''
+qa close Finder && qa close TextEdit && qa drop'''
+fake_solve = '''
+cd "$T" && mkdir stall-prints &&
+cp gelato-cards/apricot-pair.txt gelato-cards/cocoa-pair.txt gelato-cards/plum-pair.txt stall-prints/ &&
+qa open Finder "$T/stall-prints"'''

@@ -1,17 +1,49 @@
 //! The core's handle on the shell and the agent clients: what comes in, and a non-blocking way
 //! to send out.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::{self, error::TrySendError};
 use wingsuit_pilot::ui::UiOut;
 use wingsuit_proto::frame::AudioChunk;
-use wingsuit_proto::messages::{AgentMsg, AgentUpdate, CoreMsg, ShellMsg, TaskOverrides};
+use wingsuit_proto::messages::{
+    AgentMsg, AgentUpdate, BarKind, CoreMsg, Mark, ShellMsg, TaskOverrides,
+};
 
 /// Messages queued per shell connection before [`ShellLink::send`] starts dropping.
 pub const OUTBOUND_CAPACITY: usize = 256;
+
+/// Don't count a stalled write as the user's time to review a confirmation.
+const REVIEW_WRITE_LIMIT: Duration = Duration::from_millis(100);
+
+fn confirmation(msg: &CoreMsg) -> bool {
+    matches!(msg, CoreMsg::Bar(bar) if bar.kind == BarKind::Confirm)
+        || matches!(
+            msg,
+            CoreMsg::OverlayDraw {
+                mark: Mark::Confirm { .. },
+                ..
+            }
+        )
+}
+
+/// Send, loss accounting and review checks share one lock. A later successful send
+/// cannot clear a loss observed by another agent. Only confirmations need timestamps,
+/// in the same order as the single FIFO writer (at most the queue plus one in flight).
+#[derive(Debug, Default)]
+struct ShellQueue {
+    tx: Option<mpsc::Sender<CoreMsg>>,
+    epoch: u64,
+    pending: VecDeque<tokio::time::Instant>,
+}
+
+impl ShellQueue {
+    fn invalidate(&mut self) {
+        self.epoch = self.epoch.saturating_add(1);
+    }
+}
 
 /// At most one "shell is behind" warning per this long.
 pub const DROP_LOG_INTERVAL: Duration = Duration::from_secs(5);
@@ -79,7 +111,7 @@ pub enum Inbound {
 /// never get what [`ShellLink::send`] sends.
 #[derive(Debug, Clone, Default)]
 pub struct ShellLink {
-    out: Arc<Mutex<Option<mpsc::Sender<CoreMsg>>>>,
+    out: Arc<Mutex<ShellQueue>>,
     full_drops: Arc<Mutex<DropLimiter>>,
     agents: Arc<Mutex<HashMap<u64, mpsc::Sender<AgentUpdate>>>>,
 }
@@ -87,9 +119,19 @@ pub struct ShellLink {
 impl ShellLink {
     /// Queues `msg` for the shell, or drops it.
     pub fn send(&self, msg: CoreMsg) {
-        let result = match &*self.out.lock().unwrap() {
-            Some(tx) => tx.try_send(msg),
-            None => Err(TrySendError::Closed(msg)),
+        let result = {
+            let mut queue = self.out.lock().unwrap();
+            let review = confirmation(&msg).then(tokio::time::Instant::now);
+            let result = match &queue.tx {
+                Some(tx) => tx.try_send(msg),
+                None => Err(TrySendError::Closed(msg)),
+            };
+            if result.is_err() {
+                queue.invalidate();
+            } else if let Some(start) = review {
+                queue.pending.push_back(start);
+            }
+            result
         };
         match result {
             Ok(()) => {}
@@ -114,17 +156,52 @@ impl ShellLink {
         self.out
             .lock()
             .unwrap()
+            .tx
             .as_ref()
             .is_some_and(|tx| !tx.is_closed())
     }
 
-    /// Points the link at a new connection's queue, replacing any previous one.
-    pub(crate) fn attach(&self, tx: mpsc::Sender<CoreMsg>) {
-        *self.out.lock().unwrap() = Some(tx);
+    /// Only this writer can complete reviews for this connection. Keep a weak
+    /// sender so replacement closes the old channel even with a blocked writer.
+    pub(crate) fn attach(&self, tx: mpsc::Sender<CoreMsg>) -> impl Fn(&CoreMsg, bool) + use<> {
+        let writer = tx.downgrade();
+        let state = self.out.clone();
+        {
+            let mut queue = state.lock().unwrap();
+            queue.invalidate();
+            queue.pending.clear();
+            queue.tx = Some(tx);
+        }
+        move |msg, written| {
+            let review = confirmation(msg);
+            if written && !review {
+                return;
+            }
+            let mut queue = state.lock().unwrap();
+            let Some(tx) = writer.upgrade() else { return };
+            if !queue
+                .tx
+                .as_ref()
+                .is_some_and(|current| current.same_channel(&tx))
+            {
+                return;
+            }
+            let late = review
+                && queue
+                    .pending
+                    .pop_front()
+                    .is_none_or(|start| start.elapsed() >= REVIEW_WRITE_LIMIT);
+            if !written || late {
+                queue.invalidate();
+            }
+        }
     }
 
     pub(crate) fn detach(&self) {
-        *self.out.lock().unwrap() = None;
+        let mut queue = self.out.lock().unwrap();
+        queue.invalidate();
+        queue.pending.clear();
+        queue.tx = None;
     }
 
     /// Queues `msg` for agent client `client`. False when there is no such client, or it is
@@ -160,6 +237,14 @@ impl UiOut for ShellLink {
     fn send(&self, msg: CoreMsg) {
         ShellLink::send(self, msg);
     }
+
+    /// Proves continuity through the socket write. AppKit rendering is asynchronous.
+    fn review_epoch(&self) -> Option<u64> {
+        let queue = self.out.lock().unwrap();
+        let tx = queue.tx.as_ref()?;
+        (!tx.is_closed() && tx.capacity() > 0 && queue.pending.is_empty() && queue.epoch < u64::MAX)
+            .then_some(queue.epoch)
+    }
 }
 
 /// The wire name of a message, for logs (never its contents).
@@ -178,12 +263,90 @@ fn kind(msg: &CoreMsg) -> &'static str {
         CoreMsg::SttFinalize { .. } => "stt.finalize",
         CoreMsg::SttEngine { .. } => "stt.engine",
         CoreMsg::Doctor { .. } => "doctor.report",
+        CoreMsg::ModelsReport(_) => "models.report",
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wingsuit_pilot::ui::{bar_confirm, bar_idle};
+
+    fn confirm(agent: &str) -> CoreMsg {
+        CoreMsg::Bar(bar_confirm(agent, "Saving a new file in 3 s", 3000))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pending_or_slow_socket_write_cannot_finish_a_review() {
+        let link = ShellLink::default();
+        let (tx, mut rx) = mpsc::channel(4);
+        let report = link.attach(tx);
+        let initial = link.review_epoch().unwrap();
+        link.send(CoreMsg::OverlayDraw {
+            id: 1,
+            mark: Mark::Confirm {
+                agent: "A".into(),
+                rect: Default::default(),
+                title: "Sending in 3 s".into(),
+                subtitle: "Say stop to cancel".into(),
+                countdown_ms: 3000,
+            },
+            ttl_ms: None,
+        });
+        let overlay = rx.try_recv().unwrap();
+        assert_eq!(link.review_epoch(), None, "dequeue alone is not a write");
+        tokio::time::advance(REVIEW_WRITE_LIMIT).await;
+        link.send(confirm("B"));
+        report(&overlay, true);
+        assert_eq!(link.review_epoch(), None, "B's bar is still pending");
+        report(&rx.try_recv().unwrap(), true);
+        let fresh = link.review_epoch().unwrap();
+        assert!(fresh > initial, "B's timely write cannot erase A's delay");
+        link.send(confirm("A"));
+        report(&rx.try_recv().unwrap(), true);
+        assert_eq!(link.review_epoch(), Some(fresh), "the next review recovers");
+    }
+
+    #[test]
+    fn a_dropped_review_invalidates_all_clones_after_the_queue_drains() {
+        let link = ShellLink::default();
+        let (tx, mut rx) = mpsc::channel(1);
+        let report = link.attach(tx);
+        let ui: Arc<dyn UiOut> = Arc::new(link.clone());
+        let initial = ui.review_epoch().unwrap();
+        link.send(CoreMsg::Bar(bar_idle()));
+        assert_eq!(ui.review_epoch(), None, "no queue space to send a review");
+        for agent in ["A", "B"] {
+            ui.send(confirm(agent));
+        }
+        report(&rx.try_recv().unwrap(), true);
+        assert!(rx.try_recv().is_err());
+        let fresh = ui.review_epoch().unwrap();
+        assert!(fresh > initial);
+        ui.send(confirm("A"));
+        report(&rx.try_recv().unwrap(), true);
+        assert_eq!(link.review_epoch(), Some(fresh));
+        drop(rx);
+        assert_eq!(ui.review_epoch(), None, "the writer closed before detach");
+    }
+
+    #[test]
+    fn a_previous_writer_cannot_complete_the_new_shells_review() {
+        let link = ShellLink::default();
+        let (tx, mut rx) = mpsc::channel(4);
+        let old = link.attach(tx.clone());
+        link.send(confirm("A"));
+        let late = rx.try_recv().unwrap();
+        let (next, mut new_rx) = mpsc::channel(4);
+        let new = link.attach(next);
+        let fresh = link.review_epoch().unwrap();
+        link.send(confirm("A"));
+        old(&late, true);
+        assert_eq!(link.review_epoch(), None);
+        new(&new_rx.try_recv().unwrap(), true);
+        assert_eq!(link.review_epoch(), Some(fresh));
+        drop(tx);
+    }
 
     #[test]
     fn first_drop_logs_then_one_line_per_interval_with_the_count() {

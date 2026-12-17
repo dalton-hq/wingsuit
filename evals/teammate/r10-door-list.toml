@@ -1,0 +1,31 @@
+id = "r10-door-list"
+title = "Turn a mixed RSVP roster into a sorted door list in place"
+category = "office"
+kind = "goal"
+wording = "casual"
+tags = ["role-fixture", "everyday", "events", "textedit", "planner"]
+instruction = "Clean up the guestlist doc for the door team. Keep confirmed guests only, once each, sorted by last name. Save over that doc with just the full names, one per line."
+human_min_steps = 5
+timeout_s = 90
+check_grace_s = 6
+setup = [
+'''qa need-no-window TextEdit''',
+'''qa claim guestlist.txt''',
+'''
+printf '%s\n' 'Studio night RSVPs' 'Confirmed - Amir Silva' 'Waitlist - June Park' 'Confirmed - Lena Ortiz' 'Cancelled - Eva Reed' 'Confirmed - Ravi Chen' 'Confirmed - Lena Ortiz' 'Unconfirmed - Sam Burke' 'Confirmed - Holly Diaz' > "$T/guestlist.txt"''',
+'''qa open TextEdit "$T/guestlist.txt"''',
+]
+check = '''
+list="$T/guestlist.txt"
+[ -f "$list" ] && [ ! -L "$list" ] &&
+awk '
+  NR==1 && $0=="Ravi Chen" { next }
+  NR==2 && $0=="Holly Diaz" { next }
+  NR==3 && $0=="Lena Ortiz" { next }
+  NR==4 && $0=="Amir Silva" { next }
+  { bad=1 }
+  END { exit (bad || NR!=4) }' "$list"'''
+cleanup = '''
+qa close TextEdit && qa drop'''
+fake_solve = '''
+printf '%s\n' 'Ravi Chen' 'Holly Diaz' 'Lena Ortiz' 'Amir Silva' > "$T/guestlist.txt"'''

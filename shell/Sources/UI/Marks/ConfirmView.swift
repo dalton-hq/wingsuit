@@ -4,6 +4,7 @@ import SwiftUI
 // "Deleting old drafts in 3 s", "Say stop to cancel", and a sand Stop button.
 
 struct ConfirmCard: View {
+    var agent: String? = nil
     var title: String
     var subtitle: String = OverlayCopy.confirmSubtitle
     var countdownMs: UInt32
@@ -28,14 +29,15 @@ struct ConfirmCard: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            CountdownRing(totalMs: countdownMs, startNs: startNs).frame(width: 20, height: 20)
+            CountdownRing(totalMs: countdownMs, startNs: startNs, agent: agent).frame(width: 20, height: 20)
             VStack(alignment: .leading, spacing: 1) {
-                Text(title).font(Theme.fontStrong).foregroundStyle(Theme.text).lineLimit(1).fixedSize()
+                ConfirmationLine(title: title, countdown: startNs.map { Countdown(totalMs: countdownMs, startNs: $0) })
+                    .font(Theme.fontStrong).foregroundStyle(Theme.text).lineLimit(1).fixedSize()
                 Text(ConfirmCard.shown(subtitle)).font(Theme.font).foregroundStyle(Theme.secondary).lineLimit(1).fixedSize()
             }
             .padding(.leading, 12)
             Spacer(minLength: 16)
-            PillButton(title: OverlayCopy.stop, fill: Theme.amberWash, ink: Theme.amber, height: 34, action: onStop)
+            PillButton(title: OverlayCopy.stop, fill: Theme.amberWash, ink: Theme.amberInk, height: 34, action: onStop)
         }
         .padding(.leading, 12)
         .padding(.trailing, 9)

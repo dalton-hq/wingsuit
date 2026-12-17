@@ -8,9 +8,9 @@ import Speech
 // hands-free session, and when the core sends `stt.finalize` (its end-of-turn, carrying the turn end's
 // capture time: the shell finalizes by time, never by utterance number).
 //
-// One analyzer lives for the whole process (`modelRetention: .processLifetime`), prepared at launch so
-// the first utterance does not pay the 0.5–2.4 s cold start. Audio is fed only while the mic is open;
-// the analyzer's timeline is the audio fed, back to back.
+// The model stays warm for the process lifetime. A continuous stream finalizes by capture
+// time. Closing the mic ends its input sequence, drains all results and prepares the next
+// stream. A timed finalize at the very last sample can wait for a buffer that never comes.
 //
 // No Speech Recognition permission is needed (reference §4); only the microphone is.
 
@@ -72,6 +72,13 @@ struct TranscriptAssembler {
         closedThroughSec = -Double.infinity
     }
 
+    /// Stop retires a partial the pilot may have already seen. A new
+    /// utterance must not amend or execute the stopped one.
+    mutating func cancel() {
+        if lastSent != nil { utterance += 1 }
+        newTimeline()
+    }
+
     /// Joins transcript segments with one space, but none before punctuation.
     static func join(_ a: String, _ b: String) -> String {
         let a = a.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -80,6 +87,44 @@ struct TranscriptAssembler {
         if b.isEmpty { return a }
         if let c = b.first, ".,!?;:".contains(c) { return a + b }
         return a + " " + b
+    }
+}
+
+/// At launch the mic can beat the on-device analyzer. Keep the first three
+/// seconds (96 kB of 16 kHz mono PCM16) in memory, in capture order. Dropping
+/// a prefix could turn "don't send" into "send", so overflow silences the
+/// entire utterance until release, cancellation or a turn boundary.
+struct StartupAudio {
+    static let limit = 3 * 16_000
+    private var chunks: [AudioChunk] = []
+    private var samples = 0
+    private var firstNs: UInt64?
+    private(set) var overflow = false
+
+    mutating func push(_ chunk: AudioChunk) {
+        guard !overflow, !chunk.samples.isEmpty else { return }
+        if firstNs == nil { firstNs = chunk.tNs }
+        guard chunk.samples.count <= Self.limit - samples else {
+            chunks.removeAll()
+            overflow = true
+            return
+        }
+        chunks.append(chunk)
+        samples += chunk.samples.count
+    }
+
+    mutating func take() -> [AudioChunk] {
+        guard !overflow else { return [] }
+        defer { self = StartupAudio() }
+        return chunks
+    }
+
+    /// Ignore a stale turn-end receipt for an earlier hold.
+    mutating func discard(throughNs: UInt64? = nil) -> Bool {
+        if let throughNs, let firstNs, firstNs > throughNs { return false }
+        let lost = overflow || !chunks.isEmpty
+        self = StartupAudio()
+        return lost
     }
 }
 
@@ -97,11 +142,22 @@ struct SttSwitch: Equatable {
     /// nil until the core says.
     private(set) var engine: SttEngine?
 
-    var appleActive: Bool { engine == .apple }
+    private var suspended = false
+    var appleActive: Bool { engine == .apple && !suspended }
 
-    mutating func set(_ next: SttEngine) -> Effect? {
+    mutating func set(_ next: SttEngine?) -> Effect? {
         let was = appleActive
         engine = next
+        return change(from: was)
+    }
+
+    mutating func suspend(_ value: Bool) -> Effect? {
+        let was = appleActive
+        suspended = value
+        return change(from: was)
+    }
+
+    private func change(from was: Bool) -> Effect? {
         switch (was, appleActive) {
         case (false, true): return .start
         case (true, false): return .stop
@@ -205,6 +261,23 @@ struct FinalizePlanner: Equatable {
         return take(min(timeline.seconds(atCaptureNs: throughNs), timeline.endSec))
     }
 
+    struct Plan {
+        let through: Double
+        let endInput: Bool
+    }
+
+    mutating func plan(micClosed: Bool, throughNs: UInt64?) -> Plan? {
+        if let throughNs {
+            return turnEnd(throughNs: throughNs).map { Plan(through: $0, endInput: false) }
+        }
+        // A turn-end can arrive just before release. The timed operation
+        // cannot finish without another buffer, even at the same timestamp.
+        if micClosed, let pendingSec, abs(pendingSec - timeline.endSec) <= AudioTimeline.epsilonSec {
+            return Plan(through: pendingSec, endInput: true)
+        }
+        return release().map { Plan(through: $0, endInput: micClosed) }
+    }
+
     /// A finalize through `sec` is done.
     mutating func finished(sec: Double) {
         closedThroughSec = max(closedThroughSec, sec)
@@ -281,12 +354,18 @@ final class Transcriber: @unchecked Sendable {
         var reader: Task<Void, Never>
     }
 
-    private let engine = Locked<Engine?>(nil)
-    private let status = Locked<Status>(.cold)
-    /// The analyzer's timeline and how far each finalize goes.
-    private let planner = Locked(FinalizePlanner())
-    /// The latest finalize; the next one waits for it, so finishes happen in order.
-    private let lastFinalize = Locked<Task<Void, Never>?>(nil)
+    /// Only one stream can accept captured audio. Startup drain, normal feed,
+    /// and finalization share a lock so a new chunk cannot overtake the queue.
+    /// Session identity also guards callbacks already posted when Stop arrived.
+    private struct Session {
+        let id = UUID()
+        var engine: Engine?
+        var status: Status = .cold
+        var startup = StartupAudio()
+        var planner = FinalizePlanner()
+        var lastFinalize: Task<Void, Never>?
+    }
+    private let session = Locked(Session())
 
     /// How long a finalize may take before the utterance is closed with what has arrived. The verified
     /// figure is 56–240 ms (reference §3); this only guards against a stalled analyzer.
@@ -296,18 +375,29 @@ final class Transcriber: @unchecked Sendable {
         self.callbackQueue = callbackQueue
     }
 
-    var currentStatus: Status { status.with { $0 } }
+    var currentStatus: Status { session.with { $0.status } }
+
+    /// Jobs queued before a switch, sleep or Stop belong to the old stream.
+    func prepare(on jobs: SerialTasks) {
+        let id = session.with { $0.id }
+        jobs.run { [self] in await warm(install: true, ifCurrent: id) }
+    }
 
     /// Installs the locale's model on first run (unless `install` is false: then a missing model is a
     /// failure), then prepares one analyzer so the first utterance is fast. Safe to call again after a
     /// failure.
     func warm(install: Bool = true) async {
-        let proceed = status.with { s -> Bool in
-            if s == .warming || s == .ready { return false }
-            s = .warming
-            return true
+        await warm(install: install, ifCurrent: nil)
+    }
+
+    private func warm(install: Bool, ifCurrent expected: UUID?) async {
+        let id = session.with { s -> UUID? in
+            if let expected, s.id != expected { return nil }
+            if s.status == .warming || s.status == .ready { return nil }
+            s.status = .warming
+            return s.id
         }
-        guard proceed else { return }
+        guard let id else { return }
         do {
             let locale = await DictationTranscriber.supportedLocale(equivalentTo: Locale.current)
                 ?? Locale(identifier: "en-US")
@@ -333,34 +423,57 @@ final class Transcriber: @unchecked Sendable {
                     for try await r in module.results {
                         let end = r.range.end
                         let endSec = end.isValid && end.isNumeric ? end.seconds : Double.infinity
-                        self?.deliver(text: String(r.text.characters), isFinal: r.isFinal, endSec: endSec)
+                        self?.deliver(text: String(r.text.characters), isFinal: r.isFinal, endSec: endSec, id: id)
                     }
                 } catch {
-                    self?.fail("results ended: \(error)")
+                    self?.fail("results ended: \(error)", id: id)
                 }
             }
             try await analyzer.start(inputSequence: stream)
             let adapter = Self.isPCM16kMono(format) ? nil : PCMConverter(from: PCMConverter.pcm16k, to: format)
-            // The new analyzer's timeline starts at 0 s: reset before any audio reaches it.
-            planner.with { $0 = FinalizePlanner() }
+            // The new analyzer starts at 0 s. Do not revive a session that
+            // was cancelled while the framework prepared its model.
             await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
                 callbackQueue.async { [self] in
-                    assembler.newTimeline()
+                    if session.with({ $0.id == id }) { assembler.newTimeline() }
                     done.resume()
                 }
             }
-            engine.with { $0 = Engine(analyzer: analyzer, input: input, format: format, adapter: adapter, reader: reader) }
-            status.with { $0 = .ready }
+            let e = Engine(analyzer: analyzer, input: input, format: format, adapter: adapter, reader: reader)
+            let installedEngine = session.with { s -> Bool in
+                guard s.id == id else { return false }
+                s.engine = e
+                for chunk in s.startup.take() { Self.submit(chunk, to: e, planner: &s.planner) }
+                s.status = .ready
+                return true
+            }
+            guard installedEngine else {
+                input.finish()
+                await analyzer.cancelAndFinishNow()
+                return
+            }
             log.info("transcriber ready: \(locale.identifier), \(format)")
         } catch {
-            fail("warm-up failed: \(error)")
+            fail("warm-up failed: \(error)", id: id)
         }
     }
 
-    /// Feeds 16 kHz mono PCM16 (a mic chunk) whose first sample was captured at `tNs`. Thread-safe;
-    /// dropped until the transcriber is ready.
+    /// Only the selected engine receives mic input. A file always warms first.
     func feed(_ samples: [Int16], tNs: UInt64) {
-        guard !samples.isEmpty, let e = engine.with({ $0 }) else { return }
+        guard !samples.isEmpty else { return }
+        let chunk = AudioChunk(tNs: tNs, samples: samples)
+        session.with { s in
+            guard !s.startup.overflow else { return }
+            if let e = s.engine {
+                Self.submit(chunk, to: e, planner: &s.planner)
+            } else if s.status == .cold || s.status == .warming {
+                s.startup.push(chunk)
+            }
+        }
+    }
+
+    private static func submit(_ chunk: AudioChunk, to e: Engine, planner: inout FinalizePlanner) {
+        let samples = chunk.samples
         guard let pcm = AVAudioPCMBuffer(pcmFormat: PCMConverter.pcm16k, frameCapacity: AVAudioFrameCount(samples.count))
         else { return }
         pcm.frameLength = AVAudioFrameCount(samples.count)
@@ -372,75 +485,115 @@ final class Transcriber: @unchecked Sendable {
         } else {
             buffer = pcm
         }
-        planner.with { $0.timeline.append(captureNs: tNs, frames: Int(buffer.frameLength), rate: e.format.sampleRate) }
+        planner.timeline.append(captureNs: chunk.tNs, frames: Int(buffer.frameLength), rate: e.format.sampleRate)
         e.input.yield(AnalyzerInput(buffer: buffer))
     }
 
-    /// Finalizes the current utterance (⌥Space released, session over).
-    func finalize() {
-        guard let through = planner.with({ $0.release() }) else { return }
-        run(through: through)
-    }
+    /// True when release beat warm-up and the user needs to repeat the command.
+    /// Captured audio is never kept waiting for a model after listening ends.
+    @discardableResult
+    func finalize(micClosed: Bool = true) -> Bool { close(throughNs: nil, micClosed: micClosed) }
 
-    /// The core's `stt.finalize`: finalizes the open utterance through the turn end's capture time,
-    /// unless that utterance started after the turn end (it is already final). `utterance` is the
-    /// core's echo of the latest partial's number, for the log only.
-    func finalize(throughNs: UInt64, utterance: UInt64) {
-        guard let through = planner.with({ $0.turnEnd(throughNs: throughNs) }) else {
-            log.debug("stt.finalize for utterance \(utterance) names audio already final")
-            return
+    /// The core's turn-end refers to the capture clock. The utterance number
+    /// may still name the preceding command before the first words arrive.
+    @discardableResult
+    func finalize(throughNs: UInt64, utterance: UInt64) -> Bool { close(throughNs: throughNs) }
+
+    private func close(throughNs: UInt64?, micClosed: Bool = false) -> Bool {
+        session.with { s in
+            if s.startup.discard(throughNs: throughNs) { return true }
+            guard let e = s.engine else { return false }
+            guard let plan = s.planner.plan(micClosed: micClosed, throughNs: throughNs) else { return false }
+            let previous = s.lastFinalize
+            let id = s.id
+            if plan.endInput {
+                // Stop accepting input on this stream synchronously. A new
+                // press may arrive before the final result has been read.
+                e.input.finish()
+                s.engine = nil
+                s.status = .warming
+            }
+            s.lastFinalize = Task { [self] in
+                if plan.endInput {
+                    // Closing the stream releases any timed call blocked on
+                    // new input. Only the drain owns the final from here.
+                    guard session.with({ $0.id == id }) else { return }
+                    await drain(e, through: plan.through, id: id)
+                } else {
+                    await previous?.value
+                    guard session.with({ $0.id == id && $0.engine != nil }) else { return }
+                    await finalizeNow(e, through: plan.through, id: id)
+                }
+            }
+            return false
         }
-        run(through: through)
     }
 
-    /// Finalizes and returns after `onFinal` has run (or after deciding there was nothing to send).
+    /// Wait for the callbacks scheduled by this release.
     func finalizeAndWait() async {
         finalize()
-        await lastFinalize.with({ $0 })?.value
+        await session.with({ $0.lastFinalize })?.value
     }
 
-    /// Finalizes through `sec` after any finalize already running.
-    private func run(through sec: Double) {
-        lastFinalize.with { last in
-            let previous = last
-            last = Task { [self] in
-                await previous?.value
-                await finalizeNow(through: sec)
-            }
+    /// No next buffer is coming. Use the same complete-input API as file
+    /// replay and await the reader so even a final-only word is included.
+    private func drain(_ e: Engine, through sec: Double, id: UUID) async {
+        let ok = await Self.withTimeout(ns: Self.finalizeTimeoutNs) {
+            try await e.analyzer.finalizeAndFinishThroughEndOfInput()
+            await e.reader.value
         }
+        guard session.with({ $0.id == id }) else { return }
+        if ok {
+            await complete(boundary: sec, id: id)
+        } else {
+            log.error("speech stream did not finish")
+            Task { await e.analyzer.cancelAndFinishNow() }
+        }
+        let next = session.with { s -> UUID? in
+            guard s.id == id else { return nil }
+            if !ok { callbackQueue.async { [self] in assembler.cancel() } }
+            s = Session(startup: s.startup)
+            return s.id
+        }
+        if let next { Task { await warm(install: false, ifCurrent: next) } }
     }
 
-    private func finalizeNow(through sec: Double) async {
-        if let e = engine.with({ $0 }) {
-            let time = CMTime(value: CMTimeValue((sec * e.format.sampleRate).rounded()),
-                              timescale: CMTimeScale(e.format.sampleRate))
-            let ok = await Self.withTimeout(ns: Self.finalizeTimeoutNs) {
-                try await e.analyzer.finalize(through: time)
-            }
-            if !ok { log.error("finalize did not finish within \(Self.finalizeTimeoutNs / 1_000_000) ms") }
-            // finalize returns once the finals are published; give the reader a moment to hand them over.
-            try? await Task.sleep(nanoseconds: 30_000_000)
+    /// Hands-free listening continues on the current analyzer.
+    private func finalizeNow(_ e: Engine, through sec: Double, id: UUID) async {
+        let time = CMTime(value: CMTimeValue((sec * e.format.sampleRate).rounded()),
+                          timescale: CMTimeScale(e.format.sampleRate))
+        let ok = await Self.withTimeout(ns: Self.finalizeTimeoutNs) {
+            try await e.analyzer.finalize(through: time)
         }
-        planner.with { $0.finished(sec: sec) }
+        guard session.with({ $0.id == id && $0.engine != nil }) else { return }
+        guard ok else {
+            fail("speech finalization failed or timed out", id: id)
+            return
+        }
+        // The framework has published its finals. Let the reader enqueue them.
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        await complete(boundary: sec, id: id, streaming: true)
+    }
+
+    private func complete(boundary: Double, id: UUID, streaming: Bool = false) async {
         await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
             callbackQueue.async { [self] in
-                if case let .final(u, text)? = assembler.finish(boundarySec: sec) { onFinal(u, text) }
-                done.resume()
+                defer { done.resume() }
+                let current = session.with { s -> Bool in
+                    guard s.id == id, !streaming || s.engine != nil else { return false }
+                    s.planner.finished(sec: boundary)
+                    return true
+                }
+                if current, case let .final(u, text)? = assembler.finish(boundarySec: boundary) { onFinal(u, text) }
             }
         }
     }
 
-    /// End of input (the file is done): finishes the session through the last sample fed, the verified
-    /// path for a stream that stops (reference §2), and returns after `onFinal`. The transcriber is
-    /// cold afterwards.
+    /// File input has a real end. Finish it and await the reader before
+    /// publishing the final. Stop and engine changes use cancel() instead.
     func finishAndWait() async {
-        await lastFinalize.with({ $0 })?.value
-        let boundary = planner.with { $0.timeline.endSec }
-        let e = engine.with { e -> Engine? in
-            let old = e
-            e = nil
-            return old
-        }
+        await session.with({ $0.lastFinalize })?.value
+        let (id, e, boundary) = session.with { ($0.id, $0.engine, $0.planner.timeline.endSec) }
         if let e {
             e.input.finish()
             do {
@@ -448,36 +601,41 @@ final class Transcriber: @unchecked Sendable {
             } catch {
                 log.error("finish failed: \(error)")
             }
-            await e.reader.value  // the results stream ends with the session
+            await e.reader.value
         }
-        status.with { $0 = .cold }
-        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
-            callbackQueue.async { [self] in
-                if case let .final(u, text)? = assembler.finish(boundarySec: boundary) { onFinal(u, text) }
-                done.resume()
-            }
-        }
+        await complete(boundary: boundary, id: id)
+        session.with { if $0.id == id { $0 = Session() } }
     }
 
-    private func deliver(text: String, isFinal: Bool, endSec: Double) {
+    private func deliver(text: String, isFinal: Bool, endSec: Double, id: UUID) {
         callbackQueue.async { [self] in
+            guard session.with({ $0.id == id }) else { return }
             if case let .partial(u, t)? = assembler.result(text: text, isFinal: isFinal, endSec: endSec) {
                 onPartial(u, t)
             }
         }
     }
 
-    /// An error from a module ends the session (reference §2): drop the engine so the next warm-up
-    /// builds a new one.
-    private func fail(_ message: String) {
+    /// Discard pending input synchronously. Even a delayed warm-up, reader or
+    /// finalize from this stream can no longer publish a command.
+    func cancel() { invalidate() }
+
+    private func fail(_ message: String, id: UUID) {
         log.error(message)
-        let old = engine.with { e -> Engine? in
-            let old = e
-            e = nil
+        invalidate(id: id, status: .failed(message))
+    }
+
+    private func invalidate(id: UUID? = nil, status: Status = .cold) {
+        let old = session.with { s -> Engine? in
+            if let id, s.id != id { return nil }
+            let old = s.engine
+            s.lastFinalize?.cancel()
+            s = Session(status: status)
+            callbackQueue.async { [self] in assembler.cancel() }
             return old
         }
         old?.input.finish()
-        status.with { $0 = .failed(message) }
+        if let old { Task { await old.analyzer.cancelAndFinishNow() } }
     }
 
     /// Runs `body`, giving up after `ns`. True when it finished in time without throwing. Unstructured

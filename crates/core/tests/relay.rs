@@ -323,6 +323,7 @@ async fn an_agents_tasks_carry_their_own_settings_and_outcomes() {
     let relay = Relay::connect(&app.socket()).await.unwrap();
     let dry = TaskOverrides {
         dry_run: Some(true),
+        ..Default::default()
     };
     let first = relay.submit("click send", dry).await.unwrap();
     let second = relay
@@ -617,6 +618,7 @@ async fn status_over_the_relay_shows_only_this_clients_work() {
             "click send",
             TaskOverrides {
                 dry_run: Some(true),
+                ..Default::default()
             },
         )
         .await
@@ -627,6 +629,7 @@ async fn status_over_the_relay_shows_only_this_clients_work() {
             "send it now",
             TaskOverrides {
                 dry_run: Some(true),
+                ..Default::default()
             },
         )
         .await
@@ -889,4 +892,94 @@ async fn a_doctor_wait_ends_at_its_limit() {
     assert!(relay.is_idle());
     drop(relay);
     app.rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn show_requires_the_interactive_app_even_if_a_headless_socket_answers() {
+    let _guard = ENV.lock().await;
+    let home = tempfile::Builder::new()
+        .prefix("wsrl-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    // SAFETY: we hold `ENV`.
+    unsafe { std::env::set_var("WINGSUIT_HOME", home.path()) };
+    let socket = home.path().join("core.sock");
+    let driver = fake_driver();
+    let sink = Arc::new(MemorySink::new());
+    let submit = || {
+        relay_mod::do_text(
+            Some(&socket),
+            "open example.com",
+            TaskOverrides {
+                show: true,
+                ..Default::default()
+            },
+            T,
+            Config::default(),
+            opts(None, &driver, &sink, false),
+        )
+    };
+    let error = submit().await.unwrap_err();
+    assert!(error.to_string().contains("--show"));
+    assert!(driver.calls().is_empty());
+
+    let rt = Runtime::start(
+        Config::default(),
+        opts(Some(socket.clone()), &driver, &sink, true),
+    )
+    .await
+    .unwrap();
+    let report = submit().await.unwrap();
+    assert!(report.finished, "{report:?}");
+    assert_eq!(report.outcomes.len(), 1, "{report:?}");
+    assert_eq!(report.outcomes[0].outcome, "blocked");
+    assert!(
+        report.outcomes[0]
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("--show")
+    );
+    assert!(clicks(&driver).is_empty());
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn show_is_never_sent_to_an_older_core_that_would_ignore_it() {
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::UnixListener;
+    use wingsuit_proto::messages::{PROTOCOL_VERSION, encode_msg};
+    let home = tempfile::Builder::new()
+        .prefix("wsrl-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let path = home.path().join("core.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let (relay, _peer) = tokio::join!(Relay::connect(&path), async {
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let hello = CoreMsg::Hello {
+            protocol: PROTOCOL_VERSION,
+            core_version: "old".into(),
+        };
+        peer.write_all(&encode_msg(&hello)).await.unwrap();
+        peer.write_all(&encode_msg(
+            &serde_json::json!({"type":"agent.ready","client":3}),
+        ))
+        .await
+        .unwrap();
+        peer
+    });
+    let relay = relay.unwrap();
+    let show = TaskOverrides {
+        show: true,
+        ..Default::default()
+    };
+    let error = relay.submit("open example.com", show).await.unwrap_err();
+    assert!(error.to_string().contains("--show"));
+    assert!(
+        relay
+            .submit("open example.com", TaskOverrides::default())
+            .await
+            .is_ok()
+    );
 }

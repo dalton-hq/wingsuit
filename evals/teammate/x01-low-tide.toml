@@ -1,0 +1,83 @@
+id = "x01-low-tide"
+title = "Save podcast chapter starts from the revised cut of Low Tide"
+category = "media"
+kind = "goal"
+wording = "casual"
+tags = ["textedit", "blind", "x-series"]
+instruction = "Could you finish the podcast chapters for Low Tide episode 47? The rundown, public titles and final edits are open in TextEdit. Use the podcast edits wherever things changed. Replace the draft in Chapters47.txt and save it. Just the start times from 00:00, one line per chapter with mm:ss, a space and the public title, no heading. Leave the other files alone."
+human_min_steps = 7
+timeout_s = 150
+check_grace_s = 6
+setup = [
+'''qa need-no-window TextEdit''',
+'''qa claim Rundown47.txt Titles47.txt Podcast47.txt FM47.txt Chapters47.txt''',
+'''
+set -e
+cat > "$T/Rundown47.txt" <<'END'
+Low Tide 47 - rough cut
+Clip lengths in minutes:seconds, first to last
+Pier 00:42
+Buoys 02:16
+Radio 01:35
+Weather 00:55
+Pilots 02:47
+Close 00:21
+END
+cat > "$T/Titles47.txt" <<'END'
+Low Tide 47 - public chapter titles
+Radio = Channel Sixteen
+Pier = First Light
+Close = The Logbook
+Buoys = Follow the Bells
+Pilots = Meet the Crew
+Weather = Gale Warning
+END
+cat > "$T/Podcast47.txt" <<'END'
+Low Tide 47 - final podcast edits
+Drop Weather and swap the positions of Buoys and Pilots.
+Trim 12 seconds from Pier. Add 9 seconds of harbor sound to the tail of Radio.
+New public title for Pilots: Coming Alongside
+One chapter per remaining clip. They run back to back.
+END
+cat > "$T/FM47.txt" <<'END'
+Low Tide 47 - final FM broadcast edits
+Keep the forecast but drop Radio for the station break.
+Use the full Pier opening. Move Pilots up to follow Pier.
+END
+printf '%s\n' 'Low Tide 47' 'Draft - waiting for the final mix' > "$T/Chapters47.txt"
+''',
+'''qa open TextEdit "$T/Rundown47.txt"''',
+'''qa open TextEdit "$T/Titles47.txt"''',
+'''qa open TextEdit "$T/Podcast47.txt"''',
+'''qa open TextEdit "$T/FM47.txt"''',
+'''qa open TextEdit "$T/Chapters47.txt"''',
+]
+check = '''
+cd "$T" || exit 2
+for name in Rundown47.txt Titles47.txt Podcast47.txt FM47.txt Chapters47.txt; do
+  [ -f "$name" ] && [ ! -L "$name" ] || { echo "Missing or replaced $name"; exit 1; }
+done
+shasum -a 256 -c - <<'END' || exit 1
+a05104cb9efe4bb017898f18e0a16000f3b448c32a09c8435f096f09b72b94b5  Rundown47.txt
+4f8d76a5d125e6505d70dfb3eb40b7a26e69ebf389e3c9f74c56a67aaa4372bb  Titles47.txt
+9ab14560735b8bf26f5e87e1ec93b0f91789fb838f498278c8bd04aa6e440330  Podcast47.txt
+a8c0e5ba081e519b37df15bbf9586233c73366d660cbcef76b72219a0f295181  FM47.txt
+END
+# The four durations before the closing clip are 30, 167, 104 and 136 seconds.
+expected=$(printf '%s\n' '00:00 First Light' '00:30 Coming Alongside' '03:17 Channel Sixteen' '05:01 Follow the Bells' '07:17 The Logbook')
+printf '%s\n' "$expected" | cmp -s - Chapters47.txt ||
+  printf '%s' "$expected" | cmp -s - Chapters47.txt ||
+  { echo 'Saved podcast chapter starts or titles differ' >&2; exit 1; }
+'''
+cleanup = '''
+qa close TextEdit && qa drop
+'''
+fake_solve = '''
+cat > "$T/Chapters47.txt" <<'END'
+00:00 First Light
+00:30 Coming Alongside
+03:17 Channel Sixteen
+05:01 Follow the Bells
+07:17 The Logbook
+END
+'''

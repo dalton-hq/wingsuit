@@ -11,6 +11,7 @@ pub const DICTATION_NOTE: &str = "Typed from your words, not rewritten";
 pub const STOPPED: &str = "Stopped";
 pub const NO_SHORTCUT: &str = "I don't know the shortcut for that.";
 pub const WHICH_WINDOW: &str = "Which window?";
+pub const NO_MATCH: &str = "I couldn't find that here. Which app or website should I use?";
 /// A macOS prompt (a permission alert, a password sheet) is the user's to answer: never acted in.
 pub const MACOS_PROMPT: &str = "That's a macOS prompt. It's yours to answer.";
 /// The bar while vision looks at the window's pixels.
@@ -23,6 +24,7 @@ pub const SCREEN_CONSENT: &str =
 pub const THINKING_IT_OVER: &str = "Thinking it over\u{2026}";
 /// A risky step with no shell attached to show its countdown (`wingsuit mcp` without the app).
 pub const HEADLESS_RISKY: &str = "Open Wingsuit to confirm a send, delete, pay or post.";
+pub const REVIEW_LOST: &str = "I lost the confirmation. Nothing went through. Please ask again.";
 /// A question ("Which one?") with no shell to show it or take the answer: the user is needed.
 pub const HEADLESS_ASK: &str = "Open Wingsuit to pick which one.";
 /// An agent's task that is only a stop or resume word: those are the user's to say.
@@ -40,7 +42,7 @@ pub const COMPOSE_PARTIAL: &str =
     "I couldn't finish writing that. Some text was left in the field.";
 pub const CONSENT: &str = "Use Claude for hard steps? Text and, for deep think, screenshots of the window an agent is working in will be sent.";
 
-fn capitalize(s: &str) -> String {
+pub(crate) fn capitalize(s: &str) -> String {
     let mut chars = s.chars();
     match chars.next() {
         Some(first) => first.to_uppercase().chain(chars).collect(),
@@ -135,11 +137,19 @@ pub fn which_one(question: Option<&str>) -> String {
     }
 }
 
+pub(crate) fn target_question(n: usize, dictation: bool) -> String {
+    match (n, dictation) {
+        (1, true) => "Type here?".to_string(),
+        (1, false) => "Is this the one?".to_string(),
+        _ => which_one(None),
+    }
+}
+
 pub fn badges_hint(n: usize) -> String {
-    if n == 2 {
-        "Say 1 or 2, or click one".to_string()
-    } else {
-        "Say a number, or click one".to_string()
+    match n {
+        1 => "Say 1 or click it".to_string(),
+        2 => "Say 1 or 2, or click one".to_string(),
+        _ => "Say a number, or click one".to_string(),
     }
 }
 
@@ -289,7 +299,7 @@ pub fn picker_still_working(name: &str) -> String {
 }
 
 /// What follows the app's name in [`borrow`].
-const BORROW_TAIL: &str = " needs the screen for a moment. Say yes or tap Resume.";
+const BORROW_TAIL: &str = " needs the screen for a moment. Say yes or tap Allow.";
 
 pub fn borrow(app: &str) -> String {
     format!("{app}{BORROW_TAIL}")
@@ -373,6 +383,10 @@ pub const DRIVE_START: &str = "Looking at the screen";
 pub const DRIVE_BUDGET: &str = "That took more steps than I allow, so I stopped.";
 /// The task loop kept doing the same thing on the same screen.
 pub const DRIVE_LOOPED: &str = "I kept doing the same thing, so I stopped.";
+/// The planner repeatedly claimed completion after only opening an app.
+pub const DRIVE_INCOMPLETE: &str = "I couldn't verify the rest of your request, so I stopped.";
+/// The browser no longer proves the requested page is open.
+pub const DRIVE_PAGE_CHANGED: &str = "I couldn't verify the requested page, so I stopped.";
 /// The model did not answer within the loop's deadline.
 pub const DRIVE_SLOW: &str = "The model took too long, so I stopped.";
 /// The task loop ran past its time for one goal.

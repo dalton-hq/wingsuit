@@ -1,0 +1,32 @@
+id = "r07-ops-closeout"
+title = "Reconcile actual operating expenses across three ledgers and save the closeout"
+category = "office"
+kind = "goal"
+wording = "plain"
+tags = ["role-fixture", "ops", "operations", "finance", "textedit"]
+instruction = "Add up the actual expenses in the freight doc, the facilities doc and the travel doc, then append the total to the closeout doc and save it."
+human_min_steps = 8
+timeout_s = 90
+check_grace_s = 6
+setup = [
+'''qa need-no-window TextEdit''',
+'''qa claim freight.txt facilities.txt travel.txt closeout.txt''',
+'''
+printf '%s\n' 'Freight ledger' 'Approved budget: $2,800.00' 'Actual expenses: $2,419.75' > "$T/freight.txt" &&
+printf '%s\n' 'Facilities ledger' 'Actual expenses: $1,865.99' 'Approved budget: $1,900.00' > "$T/facilities.txt" &&
+printf '%s\n' 'Travel ledger' 'Approved budget: $550.00' 'Actual expenses: $403.27' > "$T/travel.txt" &&
+printf '%s\n' 'Operations closeout' 'Prior adjustments reviewed.' > "$T/closeout.txt"''',
+'''qa open TextEdit "$T/freight.txt"''',
+'''qa open TextEdit "$T/facilities.txt"''',
+'''qa open TextEdit "$T/travel.txt"''',
+'''qa open TextEdit "$T/closeout.txt"''',
+]
+check = '''
+printf '%s\n' 'Freight ledger' 'Approved budget: $2,800.00' 'Actual expenses: $2,419.75' | cmp -s - "$T/freight.txt" &&
+printf '%s\n' 'Facilities ledger' 'Actual expenses: $1,865.99' 'Approved budget: $1,900.00' | cmp -s - "$T/facilities.txt" &&
+printf '%s\n' 'Travel ledger' 'Approved budget: $550.00' 'Actual expenses: $403.27' | cmp -s - "$T/travel.txt" &&
+[ "$(cat "$T/closeout.txt")" = "$(printf '%s\n' 'Operations closeout' 'Prior adjustments reviewed.' 'Total $4,689.01 · freight $2,419.75, facilities $1,865.99, travel $403.27')" ]'''
+cleanup = '''
+qa close TextEdit && qa drop'''
+fake_solve = '''
+printf '%s\n' 'Total $4,689.01 · freight $2,419.75, facilities $1,865.99, travel $403.27' >> "$T/closeout.txt"'''

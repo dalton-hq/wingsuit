@@ -406,6 +406,42 @@ fn only_a_short_reason_naming_an_app_joins() {
 }
 
 #[test]
+fn a_period_only_joins_a_volume_preamble_to_a_volume_order() {
+    let said = "spotify's kinda loud. Knock it down a notch.";
+    assert_eq!(segment_in(said, running), vec![cmd(said)]);
+    assert_eq!(segment(said), vec![dict(said)]);
+    for said in [
+        "spotify's kinda loud. Tell me what you think.",
+        "spotify's kinda loud. Delete this file.",
+        "spotify's kinda loud. Turn it down when you get home.",
+        "I was on spotify. Open Notes.",
+        "I need more time. Knock it down a notch.",
+        "write to Dana that spotify's kinda loud. Knock it down.",
+    ] {
+        assert_eq!(segment_in(said, running), segment(said), "{said}");
+    }
+}
+
+#[test]
+fn only_an_explicit_reversal_of_a_named_apps_volume_becomes_a_second_command() {
+    let said = "turn spotify down a notch… nah wait, put it back up";
+    assert_eq!(
+        segment_in(said, running),
+        vec![cmd("turn spotify down a notch"), cmd("Volume Up")]
+    );
+    assert_eq!(segment(said), vec![cmd(said)]);
+    for said in [
+        "put it back up",
+        "turn spotify down a notch… nah wait, put it back down",
+        "turn spotify down a notch… nah wait, don't put it back up",
+        "turn the font down a notch… nah wait, put it back up",
+        "write to Dana that turn spotify down a notch… nah wait, put it back up",
+    ] {
+        assert_eq!(segment_in(said, running), segment(said), "{said}");
+    }
+}
+
+#[test]
 fn volume_and_switch_orders_are_commands() {
     for said in [
         "knock it down a notch",

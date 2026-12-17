@@ -869,6 +869,11 @@ fn typed_click_runs_from_the_typed_mark_to_the_first_action_after_it() {
 fn transcript_lines_become_stt_spans() {
     let lines = vec![
         TranscriptLine {
+            t_ms: 30,
+            text: "  ".into(),
+            r#final: false,
+        },
+        TranscriptLine {
             t_ms: 400,
             text: "open".into(),
             r#final: false,

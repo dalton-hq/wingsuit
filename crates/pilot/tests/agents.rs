@@ -470,6 +470,34 @@ async fn a_question_shows_waiting_for_you_and_its_answer_reaches_that_agent() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_new_typed_command_skips_unanswered_badges_but_keeps_other_work() {
+    let p = slow_decide();
+    type_in(
+        &p,
+        "reply to Dana in Mail, then update which totals in Numbers",
+    )
+    .await;
+    until(|| agent_state(&p, "B") == Some(AgentState::Waiting)).await;
+    type_in(&p, "click flag").await;
+    idle(&p).await;
+    assert_eq!(clicked_labels(&p), vec!["Reply", "Flag"]);
+    assert!(marks_named(&p.sink, names::STOP_ALL_REQUESTED).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_already_sent_to_the_badges_wins_over_the_next_request() {
+    let p = harness();
+    type_in(&p, "update which totals in Numbers").await;
+    until(|| agent_state(&p, "A") == Some(AgentState::Waiting)).await;
+    type_in(&p, "2").await;
+    type_in(&p, "click flag").await;
+    idle(&p).await;
+    let clicks = clicked_labels(&p);
+    assert_eq!(clicks.len(), 2, "{clicks:?}");
+    assert_eq!(clicks[1], "Flag");
+}
+
 // ---------------------------------------------------------------- leases
 
 #[tokio::test(start_paused = true)]
@@ -542,11 +570,9 @@ async fn leases_are_held_while_working_and_given_back() {
 
 // ---------------------------------------------------------------- takeover
 
-/// The event tap sees Wingsuit's own input too: cua-driver scrolls with wheel events. A
-/// scroll in a window while its agent's own scroll lands there is that scroll, not the user
-/// taking the window back; the user's click there still is.
+/// Trackpad and wheel activity moves the viewport without taking over the window.
 #[tokio::test(start_paused = true)]
-async fn an_agents_own_scroll_is_not_a_takeover() {
+async fn scrolling_during_an_agent_scroll_never_pauses_or_replays_it() {
     let fake = driver();
     fake.set_latency_for("scroll", ms(1000));
     let p = pilot_harness(
@@ -565,12 +591,57 @@ async fn an_agents_own_scroll_is_not_a_takeover() {
     })
     .await;
     activity(&p, MAIL, ActivityKind::Scroll).await;
-    tokio::time::sleep(ms(300)).await;
+    tokio::time::sleep(ms(10)).await;
     assert_ne!(agent_state(&p, "A"), Some(AgentState::Paused));
-    activity(&p, MAIL, ActivityKind::MouseDown).await;
-    until(|| agent_state(&p, "A") == Some(AgentState::Paused)).await;
-    send(&p, PilotEvent::Resume { agent: "A".into() }).await;
     idle(&p).await;
+    assert!(marks_named(&p.sink, names::TAKEOVER).is_empty());
+    assert_eq!(
+        p.fake
+            .calls()
+            .iter()
+            .filter(|c| matches!(c, DriverCall::Scroll { .. }))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn wheel_during_planning_follows_the_moved_target_without_touching_the_other_window() {
+    let p = slow_decide();
+    type_in(&p, TWO_APPS).await;
+    tokio::time::sleep(ms(100)).await;
+    let mut fresh = numbers();
+    fresh.elements[0].frame.y += 145.;
+    fresh.elements[0].token = "fresh-totals".into();
+    fresh.elements[1].token = "old-position".into();
+    fresh.elements[1].frame.y = 40.;
+    p.fake.add_window(fresh);
+    for _ in 0..3 {
+        activity(&p, NUMBERS, ActivityKind::Scroll).await;
+        tokio::time::sleep(ms(35)).await;
+    }
+    assert_ne!(agent_state(&p, "B"), Some(AgentState::Paused));
+    idle(&p).await;
+    let mut labels = clicked_labels(&p);
+    labels.sort();
+    assert_eq!(labels, ["Reply", "Update totals"]);
+    assert!(bars_of(&p).iter().all(|b| b.kind != BarKind::Paused));
+    assert!(marks_named(&p.sink, names::TAKEOVER).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn wheel_during_glide_never_clicks_an_unrelated_replacement() {
+    let p = harness();
+    type_in(&p, "update totals in Numbers").await;
+    until(|| captures(&p.fake) > 0).await;
+    let mut fresh = numbers();
+    fresh.elements[0].label = "Publish".into();
+    p.fake.add_window(fresh);
+    activity(&p, NUMBERS, ActivityKind::Scroll).await;
+    tokio::time::sleep(ms(100)).await;
+    assert_ne!(agent_state(&p, "A"), Some(AgentState::Paused));
+    idle(&p).await;
+    assert!(clicked_labels(&p).is_empty());
 }
 
 /// Both agents still deciding when the user touches a window.
@@ -600,6 +671,63 @@ async fn activity_pauses_only_owner() {
     // Clean up.
     send(&p, PilotEvent::Resume { agent: "B".into() }).await;
     idle(&p).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_typed_command_retires_only_the_agent_held_by_takeover() {
+    let p = slow_decide();
+    type_in(&p, TWO_APPS).await;
+    tokio::time::sleep(ms(100)).await;
+    activity(&p, NUMBERS, ActivityKind::MouseDown).await;
+    until(|| agent_state(&p, "B") == Some(AgentState::Paused)).await;
+    type_in(&p, "click flag").await;
+    idle(&p).await;
+    assert_eq!(clicked_labels(&p), vec!["Reply", "Flag"]);
+    assert_ne!(agent_state(&p, "B"), Some(AgentState::Paused));
+    assert!(marks_named(&p.sink, names::STOP_ALL_REQUESTED).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn takeover_does_not_hold_or_cancel_the_next_queued_turn_of_the_same_agent() {
+    let p = slow_decide();
+    type_in(&p, "reply to Dana in Mail").await;
+    type_in(&p, "update totals in Numbers").await;
+    tokio::time::sleep(ms(100)).await;
+    activity(&p, MAIL, ActivityKind::MouseDown).await;
+    until(|| agent_state(&p, "A") == Some(AgentState::Paused)).await;
+    type_in(&p, "click flag").await;
+    idle(&p).await;
+    assert_eq!(clicked_labels(&p), vec!["Update totals", "Flag"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_typed_command_keeps_a_tagged_task_paused_until_resume() {
+    let p = slow_decide();
+    type_task(&p, "task", "reply to Dana in Mail", None).await;
+    tokio::time::sleep(ms(100)).await;
+    activity(&p, MAIL, ActivityKind::MouseDown).await;
+    until(|| agent_state(&p, "A") == Some(AgentState::Paused)).await;
+    type_in(&p, "click flag").await;
+    tokio::time::sleep(ms(2000)).await;
+    assert!(clicked_labels(&p).is_empty());
+    type_in(&p, "keep going").await;
+    idle(&p).await;
+    assert_eq!(clicked_labels(&p), vec!["Reply", "Flag"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_spoken_request_leaves_the_users_manual_hold_in_place() {
+    let p = slow_decide();
+    type_in(&p, "reply to Dana in Mail").await;
+    tokio::time::sleep(ms(100)).await;
+    activity(&p, MAIL, ActivityKind::MouseDown).await;
+    until(|| agent_state(&p, "A") == Some(AgentState::Paused)).await;
+    say(&p, 1, "click flag").await;
+    tokio::time::sleep(ms(2000)).await;
+    assert!(clicked_labels(&p).is_empty());
+    type_in(&p, "keep going").await;
+    idle(&p).await;
+    assert_eq!(clicked_labels(&p), vec!["Reply", "Flag"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -768,14 +896,41 @@ async fn borrow_waits_for_yes_and_never_auto_foregrounds() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn tapping_resume_is_a_yes() {
+async fn only_tapping_allow_on_the_matching_request_is_a_yes() {
     let fake = driver();
     fake.needs_foreground("click");
     let p = harness_cfg(fake, fast());
     type_in(&p, "click flag").await;
     let text = copy::borrow("Mail");
     until(|| bars_of(&p).iter().any(|b| b.text == text)).await;
+    let id = borrow_id(&p);
     send(&p, PilotEvent::Resume { agent: "A".into() }).await;
+    send(
+        &p,
+        PilotEvent::AllowForeground {
+            agent: "B".into(),
+            borrow_id: id,
+        },
+    )
+    .await;
+    send(
+        &p,
+        PilotEvent::AllowForeground {
+            agent: "A".into(),
+            borrow_id: id + 1,
+        },
+    )
+    .await;
+    tokio::time::sleep(ms(200)).await;
+    assert!(foreground_calls(&p.fake).is_empty());
+    send(
+        &p,
+        PilotEvent::AllowForeground {
+            agent: "A".into(),
+            borrow_id: id,
+        },
+    )
+    .await;
     idle(&p).await;
     assert_eq!(foreground_calls(&p.fake), vec![true, false]);
 }
@@ -1331,6 +1486,14 @@ async fn a_grouped_task_of_another_agent_runs_in_its_app() {
 
 // ---------------------------------------------------------------- review 38: borrow
 
+fn borrow_id(p: &P) -> u64 {
+    bars_of(p)
+        .iter()
+        .rev()
+        .find_map(|b| b.borrow_id)
+        .expect("an explicit foreground request")
+}
+
 fn ask_shown(p: &P, app: &str) -> usize {
     let text = copy::borrow(app);
     bars_of(p).iter().filter(|b| b.text == text).count()
@@ -1358,8 +1521,19 @@ async fn a_resume_for_a_takeover_pause_is_never_a_borrow_yes() {
         foreground_calls(&p.fake).is_empty(),
         "the Resume was for the pause, not a yes"
     );
-    // Now a tap on the shown ask is the yes.
+    // A delayed second tap from the previous, paused bar must not lend the screen.
     send(&p, PilotEvent::Resume { agent: "A".into() }).await;
+    tokio::time::sleep(ms(500)).await;
+    assert!(foreground_calls(&p.fake).is_empty());
+    // Now a tap on the shown ask is the yes.
+    send(
+        &p,
+        PilotEvent::AllowForeground {
+            agent: "A".into(),
+            borrow_id: borrow_id(&p),
+        },
+    )
+    .await;
     idle(&p).await;
     assert_eq!(foreground_calls(&p.fake), vec![true, false]);
 }
@@ -1399,9 +1573,26 @@ async fn a_double_yes_does_not_approve_the_next_borrow() {
     let p = harness_cfg(fake, fast());
     type_in(&p, "click flag, then reply to dana").await;
     until(|| ask_shown(&p, "Mail") == 1).await;
-    send(&p, PilotEvent::Resume { agent: "A".into() }).await;
+    let first = borrow_id(&p);
+    send(
+        &p,
+        PilotEvent::AllowForeground {
+            agent: "A".into(),
+            borrow_id: first,
+        },
+    )
+    .await;
     type_in(&p, "yes").await;
     until(|| ask_shown(&p, "Mail") == 2).await;
+    assert_ne!(first, borrow_id(&p));
+    send(
+        &p,
+        PilotEvent::AllowForeground {
+            agent: "A".into(),
+            borrow_id: first,
+        },
+    )
+    .await;
     tokio::time::sleep(ms(2000)).await;
     assert_eq!(
         foreground_calls(&p.fake),
@@ -1478,7 +1669,14 @@ async fn the_borrow_ask_has_a_resume_button() {
         .map(|d| (d.agent.as_str(), d.state))
         .collect();
     assert_eq!(dots, vec![("A", AgentState::Paused)]);
-    send(&p, PilotEvent::Resume { agent: "A".into() }).await;
+    send(
+        &p,
+        PilotEvent::AllowForeground {
+            agent: "A".into(),
+            borrow_id: ask.borrow_id.unwrap(),
+        },
+    )
+    .await;
     idle(&p).await;
     assert_eq!(foreground_calls(&p.fake), vec![true, false]);
 }
@@ -1514,7 +1712,7 @@ async fn yes_to_first_then_wait_for_second(p: &P) {
 
 /// Out of scope 3 of the re-review: a declined borrow ask never comes back on the bar once no
 /// borrow is running. Both agents ask; the user declines both (Skip). The request's end shows
-/// no "…Say yes or tap Resume" that nothing would answer.
+/// no "…Say yes or tap Allow" that nothing would answer.
 #[tokio::test(start_paused = true)]
 async fn a_declined_borrow_ask_never_comes_back() {
     let fake = driver();
@@ -2147,4 +2345,60 @@ async fn a_borrow_after_the_shell_left_returns_at_once() {
         Some(StepOutcome::Blocked(copy::borrow_headless("Mail")))
     );
     assert!(!bars_of(&p).iter().any(|b| b.text == copy::borrow("Mail")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn progress_identifies_interactive_windows_without_repeating_titles_or_payloads() {
+    let p = harness();
+    type_in(&p, TWO_APPS).await;
+    idle(&p).await;
+    let panel = status(&p).progress_panel();
+    assert_eq!(panel.agents.len(), 2);
+    assert!(
+        panel
+            .agents
+            .iter()
+            .any(|a| a.app == "Mail" && a.win == Some(MAIL))
+    );
+    assert!(
+        panel
+            .agents
+            .iter()
+            .any(|a| a.app == "Numbers" && a.win == Some(NUMBERS))
+    );
+    assert!(panel.you_said.is_empty());
+    assert!(
+        panel
+            .agents
+            .iter()
+            .all(|a| a.title.is_empty() && a.steps.iter().all(|s| s.text == "Clicking"))
+    );
+    send(&p, tagged(TWO_APPS, "t1")).await;
+    idle(&p).await;
+    let panel = status(&p).progress_panel();
+    assert!(!panel.agents.is_empty());
+    assert!(
+        panel
+            .agents
+            .iter()
+            .all(|a| a.app.is_empty() && a.win.is_none() && a.title.is_empty())
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn progress_is_bounded_to_three_generated_action_labels() {
+    let p = harness();
+    type_in(&p, "click flag").await;
+    idle(&p).await;
+    let mut state = status(&p);
+    let step = state.agents[0].steps[0].clone();
+    state.agents[0].steps = vec![step; 4];
+    let panel = state.progress_panel();
+    assert_eq!(panel.agents[0].steps.len(), 3);
+    assert!(
+        panel.agents[0]
+            .steps
+            .iter()
+            .all(|s| s.text == "Clicking" && s.status == StepStatus::Done)
+    );
 }

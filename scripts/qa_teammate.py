@@ -9,6 +9,7 @@ import argparse
 import json
 import math
 import os
+import plistlib
 import shlex
 import shutil
 import signal
@@ -29,6 +30,28 @@ KINDS = ["simple", "multi", "goal"]
 WORDINGS = ["plain", "casual", "indirect", "messy"]
 # The most a check or cleanup step may take.
 STEP_TIMEOUT_S = 60
+LOCKED = "The Mac is locked. Unlock it before running live desktop tasks."
+
+
+def screen_locked():
+    """A locked Mac can list windows but return empty Accessibility trees."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        raw = subprocess.check_output(
+            ["/usr/sbin/ioreg", "-n", "Root", "-d1", "-a"],
+            stderr=subprocess.DEVNULL, timeout=2,
+        )
+        root = plistlib.loads(raw)
+    except (OSError, subprocess.SubprocessError, plistlib.InvalidFileException):
+        # Keep the normal per-app availability checks on other system versions.
+        return False
+    if not isinstance(root, dict):
+        return False
+    return bool(root.get("IOConsoleLocked")) or any(
+        session.get("kCGSSessionOnConsoleKey") and session.get("CGSSessionScreenIsLocked")
+        for session in root.get("IOConsoleUsers", [])
+    )
 
 
 def median(values):
@@ -55,6 +78,10 @@ def load_tasks(directory):
                                "wording", "timeout_s") if k not in task]
         if missing:
             raise SystemExit(f"{path.name}: missing {', '.join(missing)}")
+        if not isinstance(task["check"], str) or not any(
+            line.strip() and not line.lstrip().startswith("#") for line in task["check"].splitlines()
+        ):
+            raise SystemExit(f"{path.name}: missing check command")
         task.setdefault("tags", [])
         tasks.append(task)
     return tasks
@@ -134,7 +161,8 @@ def sh(script, env, timeout=STEP_TIMEOUT_S):
             timeout=timeout, start_new_session=True, cwd=env["HOME"],
         )
     except subprocess.TimeoutExpired:
-        return 1, f"timed out after {timeout} s"
+        # Exit 1 is an assertion mismatch. A stalled helper gave us no verdict.
+        return 124, f"timed out after {timeout} s"
     lines = (r.stderr or r.stdout).strip().splitlines()
     return r.returncode, lines[-1] if lines else f"exit {r.returncode}"
 
@@ -216,11 +244,25 @@ def top_level(env):
     return {p.name for p in folder.glob("[!.]*")} if folder.is_dir() else set()
 
 
+def checked_claim(record):
+    """Only compare a completion report with a conclusive, independent check."""
+    return (
+        record["reported_success"]
+        and record.get("status") in ("pass", "fail")
+        and record.get("check_ok") is not None
+        and "cleanup_error" not in record
+        and "self-report" not in record["tags"]
+    )
+
+
 def run_task(task, binary, env, a):
     record = {
         "id": task["id"], "kind": task["kind"], "wording": task["wording"],
         "tags": task["tags"], "instruction": task["instruction"], "t_ns": now_ns(),
+        "reported_success": False, "false_success": False,
     }
+    if not a.fake and screen_locked():
+        return dict(record, status="error", reason=LOCKED)
     scratch = Path(tempfile.mkdtemp(prefix="qa-task."))
     env = dict(
         env,
@@ -237,6 +279,12 @@ def run_task(task, binary, env, a):
                 record.update(status="skip" if code == SKIP else "error", reason=why)
                 return record
         set_up = True
+        pending = Path(env["HOME"]) / "WingsuitTests" / ".state" / "qa" / f"{task['id']}.textedit-windows"
+        if pending.exists():
+            code, why = sh("qa text-ready", env)
+            if code:
+                record.update(status="error", reason=why)
+                return record
         run_env = dict(env)
         if a.fake:
             run_env["QA_FAKE_SOLVE"] = prelude() + task.get("fake_solve", "")
@@ -250,18 +298,28 @@ def run_task(task, binary, env, a):
         record.update(
             wall_s=round(wall, 2), wingsuit_exit=code, timed_out=timed_out, outcomes=lines,
             last=last_words(lines, answer, err),
+            # A preview, a partial result or an empty stream makes no completion claim.
+            reported_success=(
+                code == 0 and not timed_out and bool(lines)
+                and all(line.get("outcome") in ("done", "answered") for line in lines)
+            ),
         )
         # An app may save or redraw a moment after `do` returns.
         deadline = time.monotonic() + (0 if a.fake else task.get("check_grace_s", 5))
         while True:
             check, why = sh(task["check"], env)
-            if check == 0 or time.monotonic() >= deadline:
+            if check != 1 or time.monotonic() >= deadline:
                 break
             time.sleep(0.5)
+        if check not in (0, 1):
+            record.update(status="skip" if check == SKIP else "error", reason=f"check unavailable. {why}")
+            return record
         record["check_ok"] = check == 0
-        record["status"] = "pass" if check == 0 and not timed_out else "fail"
+        record["status"] = "pass" if check == 0 and code == 0 and not timed_out else "fail"
         if check != 0:
             record["reason"] = why
+        elif code != 0 and not timed_out:
+            record["reason"] = f"check passed but Wingsuit exited with {code}. {record['last']}"
         return record
     except KeyboardInterrupt:
         record.update(status="error", reason="interrupted")
@@ -274,10 +332,14 @@ def run_task(task, binary, env, a):
             signal.signal(signal.SIGINT, previous)
             if code != 0:
                 record["cleanup_error"] = why
+                if record.get("status") in ("pass", "skip"):
+                    record.update(status="error", reason=f"cleanup failed. {why}")
             # Saved under a name the task did not claim: not ours to prove, so it stays.
             stray = sorted(top_level(env) - there_before)
             if stray:
                 record["leftovers"] = stray
+        # Finalize only after cleanup, including when an exception interrupted the check.
+        record["false_success"] = checked_claim(record) and record["check_ok"] is False
         shutil.rmtree(scratch, ignore_errors=True)
 
 
@@ -304,8 +366,15 @@ def summary(records):
     if scored:
         table("by kind", "kind", KINDS, scored)
         table("by wording", "wording", WORDINGS, scored)
-    for status, title in (("fail", "failed"), ("skip", "skipped"), ("error", "setup errors")):
-        rows = [r for r in records if r["status"] == status]
+    reports = sum(r["reported_success"] for r in records)
+    checked = sum(checked_claim(r) for r in records)
+    contradicted = [r for r in records if r["false_success"]]
+    print(f"\nReported successes: {reports}")
+    print(f"False successes: {len(contradicted)} of {checked} independently checked success reports")
+    for r in contradicted:
+        print(f"  {r['id']:<28} reported {r['last']} | check failed: {r['reason']}")
+    for status, title in (("fail", "other failures"), ("skip", "skipped"), ("error", "runner errors")):
+        rows = [r for r in records if r["status"] == status and not r["false_success"]]
         if rows:
             print(f"\n{title} ({len(rows)})")
             for r in rows:
@@ -333,6 +402,9 @@ def dry_run(tasks):
 
 
 def preflight(a):
+    if screen_locked():
+        print(LOCKED, file=sys.stderr)
+        return 1
     binary = find_wingsuit(a.wingsuit, False)
     print(f"wingsuit:       {binary}")
     subprocess.run([binary, "--version"])
@@ -395,6 +467,8 @@ def main(argv):
             out.flush()
             took = f" {record['wall_s']:.1f}s" if "wall_s" in record else ""
             why = record.get("reason") or record.get("last") or ""
+            if record["false_success"]:
+                why = f"false success, reported {record['last']} | check failed: {why}"
             print(f"    {record['status']}{took}  {why}", flush=True)
             if interrupted:
                 break

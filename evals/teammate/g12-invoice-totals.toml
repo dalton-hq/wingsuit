@@ -1,0 +1,25 @@
+id = "g12-invoice-totals"
+title = "Check both invoices and combine their totals"
+category = "office"
+kind = "goal"
+wording = "casual"
+tags = ["textedit", "question", "team"]
+instruction = "add up the totals in the north doc and the south doc"
+human_min_steps = 3
+timeout_s = 40
+setup = [
+'''qa need-no-window TextEdit''',
+'''qa claim north-invoice.txt south-invoice.txt''',
+'''
+printf '%s\n' 'North store' 'Total: $1,249.99' 'Shipping: $20' > "$T/north-invoice.txt"
+printf '%s\n' 'South store' 'Total: $300.02' 'Shipping: $30' > "$T/south-invoice.txt"''',
+'''qa open TextEdit "$T/north-invoice.txt"''',
+'''qa open TextEdit "$T/south-invoice.txt"''',
+]
+check = '''
+qa answer-has --fixed '1550.01' && qa answer-has --fixed '1249.99' && qa answer-has --fixed '300.02' &&
+grep -Fqx 'Total: $1,249.99' "$T/north-invoice.txt" && grep -Fqx 'Total: $300.02' "$T/south-invoice.txt"'''
+cleanup = '''
+qa close TextEdit
+qa drop'''
+fake_answer = 'Total $1,550.01 · north $1,249.99, south $300.02'

@@ -1,0 +1,112 @@
+"""Hermetic coverage for the synthetic sidecar benchmark. No network or desktop."""
+
+import json
+import unittest
+from unittest.mock import patch
+
+if __package__:
+    from . import bench_local_models as bench
+else:
+    import bench_local_models as bench
+
+
+class BenchTests(unittest.TestCase):
+    def test_explicit_opt_in_and_loopback(self):
+        with patch.object(bench, "request") as send:
+            with self.assertRaises(SystemExit), patch("sys.stderr"):
+                bench.main([])
+            send.assert_not_called()
+        with patch("http.client.HTTPConnection") as conn:
+            response = conn.return_value.getresponse.return_value
+            response.status, response.read.return_value = 302, b"{}"
+            with self.assertRaises(ValueError):
+                bench.request(8080, "/v1/systemone", {}, 1)
+            conn.assert_called_once_with("127.0.0.1", 8080, timeout=1)
+
+    def test_pick_keeps_numeric_order_and_places_options_only_in_the_question(self):
+        msg = bench.pick_body("click archive", 10)
+        criteria = msg["questions"]["element"]["criteria"]
+        self.assertEqual(list(criteria), list(map(str, range(1, 11))))
+        self.assertNotIn(criteria["1"], msg["state"])
+        self.assertEqual(set(msg["questions"]), {"action", "element"})
+
+    def test_legacy_quick_parallel_pick_has_no_element_candidates(self):
+        with patch.object(bench, "request", return_value={"answers": {"kind": {"choice": "command"}}}) as call:
+            self.assertTrue(bench.measure("quick", bench.QUICK[0], None, 1)["correct"])
+            self.assertEqual(call.call_count, 1)
+            call.reset_mock()
+            self.assertTrue(bench.measure("quick+action", bench.QUICK[0], None, 1)["correct"])
+            self.assertEqual(call.call_count,2)
+            self.assertIn({"action"}, [set(c.args[2]["questions"]) for c in call.call_args_list])
+
+    def test_planner_scoring_requires_full_goal_without_extra_actions(self):
+        click = {"do": "click", "n": 2}
+        self.assertTrue(bench.correct({"actions": [click], "done": False}, click))
+        for bad in ({"done": True, "actions": []}, {"actions": [click, click], "done": False},
+                    {"actions": [click], "done": True}, {"actions": [click], "done": False, "ask": "Which?"}):
+            self.assertFalse(bench.correct(bad, click))
+        amount = {"done": True, "answer": "It is $93.20.", "actions": []}
+        self.assertTrue(bench.correct(amount, "93.20"))
+        self.assertFalse(bench.correct(dict(amount, answer="$193.20"), "93.20"))
+
+    def test_different_planner_cases_with_matching_request_envelopes(self):
+        self.assertEqual(len({case[0] for case in bench.PLANS}), len(bench.PLANS))
+        for mode in ("baseline", "local"):
+            body = bench.plan_body(mode, "qwen3.5:4b", bench.PLANS[0])
+            self.assertFalse(body["think"])
+            self.assertFalse(body["stream"])
+            self.assertEqual(body["model"], "qwen3.5:4b")
+            self.assertEqual(body["options"]["num_ctx"], 8192)
+            self.assertIn("actions", body["format"]["properties"])
+            prompt = body["messages"][1]["content"]
+            self.assertEqual(prompt.index("<history>") < prompt.index("<window>"), mode == "baseline")
+
+    def test_failed_and_timed_out_requests_count_towards_accuracy(self):
+        with patch.object(bench, "request", side_effect=[TimeoutError(), {"message": {"content": "oops"}}]):
+            rows = [bench.measure("baseline", case, "qwen3.5:9b", 1) for case in bench.PLANS[:2]]
+        self.assertTrue(all(r.get("error") and not r["correct"] for r in rows))
+        rows += [{"correct": True, "ms": n} for n in (10, 20, 30)]
+        report = bench.summary(rows)
+        self.assertEqual(report["accuracy"], 0.6)
+        self.assertEqual(report["errors"], 2)
+        self.assertEqual((report["p50_ms"], report["p95_ms"]), (20, 30))
+
+    def test_wrong_scroll_and_missing_answer_are_reported_without_leaking_text(self):
+        rows = []
+        for case, reply in ((bench.PLANS[3], {"actions": [{"do": "scroll", "n": 2, "dir": "down"}], "done": False}),
+                            (bench.PLANS[1], {"actions": [], "done": True, "note": "It is $93.20."})):
+            with patch.object(bench, "request", return_value={"message": {"content": json.dumps(reply)}}):
+                row = bench.measure("local", case, "qwen3.5:4b", 1)
+                self.assertFalse(row["correct"])
+                self.assertNotIn("93.20", json.dumps(row))
+                rows.append(row)
+        self.assertEqual(rows[0]["actions"], [{"do": "scroll", "n": 2, "dir": "down"}])
+        self.assertFalse(rows[1]["answered"])
+
+    def test_all_errors_have_no_claimed_latency_and_no_success(self):
+        rows = [{"error": "TimeoutError", "correct": False, "ms": 9000}] * 2
+        report = bench.summary(rows)
+        self.assertEqual(report["accuracy"], 0)
+        self.assertEqual(report["first_ms"], 9000)
+        self.assertIsNone(report["p50_ms"])
+        self.assertIsNone(report["after_first_p50_ms"])
+
+    def test_five_independent_planner_decisions_include_an_app_switch(self):
+        self.assertEqual(len(bench.PLANS), 5)
+        target = bench.PLANS[-1][-1]
+        self.assertEqual(target, {"do": "open", "app": "Notes"})
+
+    def test_every_planner_case_can_be_scored_from_a_synthetic_response(self):
+        for case in bench.PLANS:
+            want = case[-1]
+            if isinstance(want, str):
+                reply = {"done": True, "answer": want, "actions": []}
+            else:
+                reply = {"done": False, "actions": [want]}
+            with patch.object(bench, "request", return_value={"message": {"content": json.dumps(reply)}}):
+                row = bench.measure("baseline", case, "qwen3.5:9b", 1)
+            self.assertTrue(row["correct"])
+
+
+if __name__ == "__main__":
+    unittest.main()

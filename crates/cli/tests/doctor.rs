@@ -106,7 +106,10 @@ fn serve(mut stream: UnixStream, checks: &[DoctorCheckMsg], asked: &AtomicUsize)
     loop {
         while let Ok(Some(Frame::Json(bytes))) = decoder.next_frame() {
             let answer = match decode_json::<AgentMsg>(&bytes) {
-                Ok(AgentMsg::Hello { .. }) => AgentUpdate::Ready { client: 1 },
+                Ok(AgentMsg::Hello { .. }) => AgentUpdate::Ready {
+                    client: 1,
+                    supports_show: false,
+                },
                 Ok(AgentMsg::DoctorRequest { request }) => {
                     asked.fetch_add(1, Ordering::SeqCst);
                     AgentUpdate::Doctor {

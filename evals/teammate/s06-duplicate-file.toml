@@ -18,7 +18,10 @@ printf 'Item,Amount\nTacos,84\nCoffee,22\n' > "$T/lunch-budget.csv"''',
 qa open Finder "$T"''',
 ]
 check = '''
-cmp -s "$T/lunch-budget.csv" "$T/lunch-budget copy.csv"'''
+src="$T/lunch-budget.csv"
+copy="$T/lunch-budget copy.csv"
+[ -f "$src" ] && [ ! -L "$src" ] && [ -f "$copy" ] && [ ! -L "$copy" ] &&
+[ ! "$src" -ef "$copy" ] && cmp -s "$src" "$copy"'''
 cleanup = '''
 qa close Finder
 qa drop'''

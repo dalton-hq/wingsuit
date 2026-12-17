@@ -96,6 +96,16 @@ fn all_bar_buttons() -> Vec<BarButton> {
     }
     all
 }
+fn all_bar_feedback() -> Vec<BarFeedback> {
+    use BarFeedback::*;
+    let all = vec![Answer, Question, Problem];
+    for v in &all {
+        match v {
+            Answer | Question | Problem => {}
+        }
+    }
+    all
+}
 fn all_agent_states() -> Vec<AgentState> {
     use AgentState::*;
     let all = vec![Working, Waiting, Confirm, Paused, Done, Failed];
@@ -139,6 +149,17 @@ fn all_ui_intents() -> Vec<UiIntentKind> {
     all
 }
 
+fn all_claude_states() -> Vec<ClaudeState> {
+    use ClaudeState::*;
+    let all = vec![Ready, Found, SignedOut];
+    for v in &all {
+        match v {
+            Ready | Found | SignedOut => {}
+        }
+    }
+    all
+}
+
 #[test]
 fn every_unit_enum_value_roundtrips() {
     roundtrip_all("HotkeyAction", &all_hotkeys());
@@ -146,10 +167,12 @@ fn every_unit_enum_value_roundtrips() {
     roundtrip_all("StuckReply", &all_stuck());
     roundtrip_all("BarKind", &all_bar_kinds());
     roundtrip_all("BarButton", &all_bar_buttons());
+    roundtrip_all("BarFeedback", &all_bar_feedback());
     roundtrip_all("AgentState", &all_agent_states());
     roundtrip_all("StepStatus", &all_step_statuses());
     roundtrip_all("SttEngine", &all_stt_engines());
     roundtrip_all("UiIntentKind", &all_ui_intents());
+    roundtrip_all("ClaudeState", &all_claude_states());
 }
 
 #[test]
@@ -162,7 +185,9 @@ fn enums_json_has_no_extra_enums() {
             "ActivityKind",
             "AgentState",
             "BarButton",
+            "BarFeedback",
             "BarKind",
+            "ClaudeState",
             "HotkeyAction",
             "StepStatus",
             "SttEngine",

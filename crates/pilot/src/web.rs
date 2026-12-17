@@ -1,7 +1,7 @@
 //! Web requests by rule: "open example.com in safari", "look up octopus on wikipedia".
 //!
 //! Opening a web page needs no model and no look at a window. [`parse`] reads the words (pure);
-//! [`Opener`] hands the address to the browser in the background.
+//! [`Opener`] hands the address to the browser in the mode selected by the pilot.
 //!
 //! Local-only mode does not block this rule. An address or a Wikipedia lookup the user asks
 //! for is their own browsing, in their own browser: Wingsuit itself sends nothing off this Mac.
@@ -13,10 +13,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio::process::Command;
 use tokio::time::timeout;
+use wingsuit_proto::screen::{Element, WindowInfo, WindowSnapshot};
 use wingsuit_proto::secret;
 
-use crate::files;
 use crate::spans::COMMAND_VERBS;
+use crate::{agent::AgentCtx, copy, drive::edit, files, step::StepOutcome};
 
 /// A browser the user can name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +58,75 @@ pub fn parse(text: &str) -> Option<WebRequest> {
         .filter(|_| !asks_more_after_a_pause(text))
         .or_else(|| address(&said, webby))?;
     Some(WebRequest { url, browser })
+}
+
+/// Prefer the loaded top-level document URL. An unfocused browser toolbar
+/// supplies it on drivers without AXWebArea.url. Never trust a page field.
+pub(crate) fn https_address<'a>(snap: &'a WindowSnapshot, win: &WindowInfo) -> Option<&'a str> {
+    checked_address(snap, win).ok()
+}
+
+fn top_level_document(e: &Element) -> bool {
+    e.role == "AXWebArea" && e.path.split('/').filter(|p| *p == "AXWebArea").count() == 1
+}
+
+/// Keep rejection reasons safe to record. Never log addresses, titles or field values.
+pub(crate) fn checked_address<'a>(
+    snap: &'a WindowSnapshot,
+    win: &WindowInfo,
+) -> Result<&'a str, &'static str> {
+    if !snap.info.on_screen {
+        return Err("window_hidden");
+    }
+    if snap.info.win != win.win || snap.info.bundle_id != win.bundle_id {
+        return Err("window_changed");
+    }
+    if snap.info.title != win.title {
+        return Err("title_changed");
+    }
+    if crate::sysprompt::asks_to_allow(snap) {
+        return Err("permission_prompt");
+    }
+    let inside = |e: &Element, role: &str| e.path.split('/').any(|part| part == role);
+    let mut bars = snap.elements.iter().filter(|e| {
+        e.role == "AXTextField"
+            && inside(e, "AXToolbar")
+            && !inside(e, "AXWebArea")
+            && matches!(
+                e.label.to_ascii_lowercase().as_str(),
+                "smart search field" | "address and search bar" | "address bar"
+            )
+    });
+    let bar = bars.next().ok_or("toolbar_missing")?;
+    if bars.next().is_some() {
+        return Err("toolbar_ambiguous");
+    }
+    if bar.focused {
+        return Err("toolbar_editing");
+    }
+    if bar.secure || !bar.enabled {
+        return Err("toolbar_unavailable");
+    }
+    let mut roots = snap.elements.iter().filter(|e| top_level_document(e));
+    let root = roots.next().ok_or("document_missing")?;
+    if roots.next().is_some() {
+        return Err("document_ambiguous");
+    }
+    let loaded = root.value.as_deref();
+    let shown = bar.value.as_deref();
+    // During navigation the old document can still be actionable while a new
+    // address is already in the toolbar. Wait for them to agree. Safari may
+    // instead show only a domain or no value at all when the bar is collapsed.
+    if let (Some(loaded), Some(shown)) = (loaded, shown)
+        && (wingsuit_hands::cua::toolbar_host_conflicts(loaded, shown)
+            || (shown.contains("://") && !same_address(loaded, shown)))
+    {
+        return Err("toolbar_disagrees");
+    }
+    loaded
+        .or(shown)
+        .filter(|url| url.starts_with("https://"))
+        .ok_or("https_unverified")
 }
 
 /// A word without the quotes and punctuation around it.
@@ -230,8 +300,14 @@ impl<'a> Said<'a> {
             if self.len() <= after || !self.low[1..after].iter().eq(name.iter()) {
                 continue;
             }
-            // "open safari and go to …": only with the "and", else it is the app itself.
-            if lead && !matches!(self.low[after].as_str(), "and" | "then") {
+            // "Open Safari, go to …" can lose its comma in transcription.
+            // Still require a connector or an explicit navigation verb.
+            if lead
+                && !matches!(self.low[after].as_str(), "and" | "then")
+                && !GO_THERE
+                    .iter()
+                    .any(|p| self.low[after..].iter().take(p.len()).eq(p.iter()))
+            {
                 return None;
             }
             self.drop_front(after);
@@ -240,6 +316,26 @@ impl<'a> Said<'a> {
         }
         None
     }
+}
+
+/// An explicit browser can qualify the whole request or just its opening
+/// clause. Only strip it for routing. The planner receives the original words.
+pub(crate) fn browser_goal(text: &str) -> Option<(Browser, String)> {
+    fn extract(text: &str) -> Option<(Browser, String)> {
+        let mut said = Said::new(
+            text.split_whitespace()
+                .map(bare)
+                .filter(|w| !w.is_empty())
+                .collect(),
+        );
+        let browser = said.take_browser()?;
+        Some((browser, said.words.join(" ")))
+    }
+    extract(text).or_else(|| {
+        let (first, rest) = crate::drive::joined_clauses(text)?;
+        let (browser, first) = extract(first)?;
+        Some((browser, format!("{first} and {rest}")))
+    })
 }
 
 impl Browser {
@@ -257,7 +353,7 @@ impl Browser {
     }
 
     /// The application's name, for `open -a`.
-    fn app(self) -> &'static str {
+    pub(crate) fn app(self) -> &'static str {
         match self {
             Browser::Chrome => "Google Chrome",
             Browser::Brave => "Brave Browser",
@@ -266,21 +362,79 @@ impl Browser {
         }
     }
 
-    fn from_bundle_id(id: &str) -> Option<Browser> {
-        match id.to_ascii_lowercase().as_str() {
-            "com.apple.safari" => Some(Browser::Safari),
-            "com.google.chrome" => Some(Browser::Chrome),
-            "org.mozilla.firefox" => Some(Browser::Firefox),
-            "company.thebrowser.browser" => Some(Browser::Arc),
-            "com.brave.browser" => Some(Browser::Brave),
-            "com.microsoft.edgemac" => Some(Browser::Edge),
-            "company.thebrowser.dia" => Some(Browser::Dia),
-            _ => None,
+    pub(crate) fn from_bundle_id(id: &str) -> Option<Browser> {
+        Self::ALL
+            .into_iter()
+            .find(|b| b.bundle_id().eq_ignore_ascii_case(id))
+    }
+
+    pub(crate) const ALL: [Self; 7] = [
+        Self::Safari,
+        Self::Chrome,
+        Self::Firefox,
+        Self::Arc,
+        Self::Brave,
+        Self::Edge,
+        Self::Dia,
+    ];
+
+    pub(crate) fn bundle_id(self) -> &'static str {
+        match self {
+            Self::Safari => "com.apple.Safari",
+            Self::Chrome => "com.google.Chrome",
+            Self::Firefox => "org.mozilla.firefox",
+            Self::Arc => "company.thebrowser.Browser",
+            Self::Brave => "com.brave.Browser",
+            Self::Edge => "com.microsoft.edgemac",
+            Self::Dia => "company.thebrowser.dia",
         }
     }
 }
 
 impl WebRequest {
+    /// The verified loaded URL. Keep the actual destination after a known
+    /// redirect so the subsequent action is pinned to that document.
+    pub(crate) fn loaded_address<'a>(
+        &self,
+        snap: &'a WindowSnapshot,
+        win: &WindowInfo,
+    ) -> Option<&'a str> {
+        let browser = Browser::from_bundle_id(&win.bundle_id)?;
+        if self.browser.is_some_and(|b| b != browser) {
+            return None;
+        }
+        let address = https_address(snap, win)?;
+        matches_destination(&self.url, address).then_some(address)
+    }
+
+    /// Once an action has been planned, a fresh redirect is a change.
+    pub(crate) fn matches_exactly(&self, snap: &WindowSnapshot, win: &WindowInfo) -> bool {
+        self.loaded_address(snap, win)
+            .is_some_and(|url| same_address(&self.url, url))
+    }
+
+    /// A title racing a visible launch can justify one more observation.
+    /// Require the requested URL on the document itself, even when the
+    /// browser normally supports a toolbar-only fallback. The caller must
+    /// still match the new title against an independent window enumeration.
+    pub(crate) fn launch_document(&self, snap: &WindowSnapshot, win: &WindowInfo) -> bool {
+        let seen = &snap.info;
+        wingsuit_hands::driver::browser_window(win)
+            && wingsuit_hands::driver::browser_window(seen)
+            && seen.win == win.win
+            && seen.bundle_id == win.bundle_id
+            && seen.app_name == win.app_name
+            && seen.frame == win.frame
+            && self.matches_exactly(snap, seen)
+            && snap.elements.iter().any(|e| {
+                top_level_document(e)
+                    && !e.secure
+                    && e.path.starts_with("AXWindow/")
+                    && e.path.ends_with("/AXWebArea")
+                    && e.value.is_some()
+            })
+    }
+
     /// The address's host, as the user would say it: no `www.`.
     pub fn host(&self) -> &str {
         let rest = self.url.split_once("://").map_or("", |(_, rest)| rest);
@@ -289,19 +443,145 @@ impl WebRequest {
     }
 }
 
+/// Keep ports, case-sensitive paths, queries and fragments intact. No URL
+/// supplied by page content is used for matching.
+pub(crate) fn https_parts(url: &str) -> Option<(&str, &str)> {
+    let rest = url.strip_prefix("https://")?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (host, path) = rest.split_at(end);
+    Some((host, path.strip_prefix('/').unwrap_or(path)))
+}
+
+fn same_address(expected: &str, loaded: &str) -> bool {
+    let (Some((host, path)), Some((actual, tail))) = (https_parts(expected), https_parts(loaded))
+    else {
+        return false;
+    };
+    host.eq_ignore_ascii_case(actual) && path == tail
+}
+
+/// The only extra component here is a new nonempty fragment. This is
+/// evidence for inspecting a possible cover, never permission to use a page.
+pub(crate) fn added_fragment(expected: &str, loaded: &str) -> bool {
+    !expected.contains('#')
+        && loaded
+            .split_once('#')
+            .is_some_and(|(base, fragment)| !fragment.is_empty() && same_address(expected, base))
+}
+
+/// A redirect is not blanket permission to act on another origin or path.
+/// Allow only known home-page redirects and a direct match for the exact
+/// Wikipedia article the user requested. An unknown alias or disambiguation
+/// stays unverified, as do changed queries, fragments and port numbers.
+pub(crate) fn matches_destination(expected: &str, loaded: &str) -> bool {
+    if same_address(expected, loaded) {
+        return true;
+    }
+    if let Some(topic) = expected.strip_prefix(SEARCH)
+        && !topic.is_empty()
+        && topic
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'_'))
+    {
+        let mut slug = topic.replace('+', "_");
+        slug[..1].make_ascii_uppercase();
+        return same_address(&format!("https://en.wikipedia.org/wiki/{slug}"), loaded);
+    }
+    let (Some((host, "")), Some((actual, ""))) = (https_parts(expected), https_parts(loaded))
+    else {
+        return false;
+    };
+    matches!(
+        (host, actual),
+        ("apple.com", "www.apple.com")
+            | ("google.com", "www.google.com")
+            | ("youtube.com", "www.youtube.com")
+            | ("reddit.com", "www.reddit.com")
+            | ("wikipedia.org", "www.wikipedia.org")
+            | ("nytimes.com", "www.nytimes.com")
+            | ("www.github.com", "github.com")
+    )
+}
+
 // ---------------------------------------------------------------- opening
 
 /// The rule's name in `decide.rule`.
 pub const RULE: &str = "web";
 
-/// Hands a page to a browser without bringing anything to the front.
+/// Only an interactive request can ask LaunchServices to bring its destination forward.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OpenMode {
+    #[default]
+    Background,
+    Visible,
+}
+
+impl OpenMode {
+    pub(crate) fn args(self, app: Option<&str>) -> Option<Vec<String>> {
+        let mut args = Vec::new();
+        if self == Self::Background {
+            args.push("-g".to_owned());
+        }
+        if let Some(app) = app {
+            // `open` has no end-of-options marker. Accept application names only,
+            // never paths, option-like strings or control characters.
+            if app.trim().is_empty()
+                || app.trim_start().starts_with('-')
+                || app.contains('/')
+                || app.contains(char::is_control)
+                || matches!(app, "." | "..")
+            {
+                return None;
+            }
+            args.extend(["-a".to_owned(), app.to_owned()]);
+        }
+        Some(args)
+    }
+}
+
+/// Hands a validated destination to LaunchServices. No shell reads its arguments.
 #[async_trait]
 pub trait Opener: Send + Sync {
-    /// Opens `url` in `browser` (`None`: the default one), in the background.
-    async fn open(&self, url: &str, browser: Option<Browser>) -> Result<(), String>;
+    /// Opens `url` in `browser` (or the default browser).
+    async fn open(&self, url: &str, browser: Option<Browser>, mode: OpenMode)
+    -> Result<(), String>;
 
-    /// Opens the file at `path` in `app` (`None`: the file's own), in the background (`files`).
-    async fn open_file(&self, _path: &Path, _app: Option<&str>) -> Result<(), String> {
+    /// Reveals a running application without resubmitting its file or URL.
+    async fn show_app(&self, _app: &str) -> Result<(), String> {
+        Err("this opener cannot show applications".into())
+    }
+
+    /// Present the exact requested window. An app-wide reveal can surface a
+    /// different document, so an opener without this capability must decline.
+    async fn show_window(&self, _win: &WindowInfo) -> Result<(), String> {
+        Err("this opener cannot show a specific window".into())
+    }
+
+    /// True only when the requested window is exposed on the current Space.
+    /// A missing window or an unavailable stack cannot authorize a raise.
+    async fn window_exposed(&self, _win: &WindowInfo) -> Result<bool, String> {
+        Err("this opener cannot check window order".into())
+    }
+
+    /// Openers that dispatch to a blocking worker must check again on that worker.
+    async fn show_window_if(
+        &self,
+        win: &WindowInfo,
+        current: Box<dyn Fn() -> bool + Send>,
+    ) -> Result<(), String> {
+        if !current() {
+            return Err("window presentation interrupted".into());
+        }
+        self.show_window(win).await
+    }
+
+    /// Opens the file at `path` in `app` (or the default handler).
+    async fn open_file(
+        &self,
+        _path: &Path,
+        _app: Option<&str>,
+        _mode: OpenMode,
+    ) -> Result<(), String> {
         Err("this opener opens no files".into())
     }
 
@@ -314,20 +594,65 @@ pub trait Opener: Send + Sync {
 /// How long `open` (or the preference read) gets to return.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The real thing: LaunchServices, through `/usr/bin/open -g`.
+/// LaunchServices through `/usr/bin/open`, with `-g` for background work.
 #[derive(Debug, Default)]
 pub struct MacOpener;
 
 #[async_trait]
 impl Opener for MacOpener {
-    async fn open(&self, url: &str, browser: Option<Browser>) -> Result<(), String> {
-        run("/usr/bin/open", &open_args(url, browser))
-            .await
-            .map(drop)
+    async fn open(
+        &self,
+        url: &str,
+        browser: Option<Browser>,
+        mode: OpenMode,
+    ) -> Result<(), String> {
+        let args = open_args(url, browser, mode).ok_or("invalid web address")?;
+        run("/usr/bin/open", &args).await.map(drop)
     }
 
-    async fn open_file(&self, path: &Path, app: Option<&str>) -> Result<(), String> {
-        let args = files::open_args(path, app).ok_or("not a whole path")?;
+    async fn show_app(&self, app: &str) -> Result<(), String> {
+        let args = OpenMode::Visible
+            .args(Some(app))
+            .ok_or("invalid application name")?;
+        run("/usr/bin/open", &args).await.map(drop)
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn show_window(&self, win: &WindowInfo) -> Result<(), String> {
+        self.show_window_if(win, Box::new(|| true)).await
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn window_exposed(&self, win: &WindowInfo) -> Result<bool, String> {
+        let win = win.clone();
+        tokio::task::spawn_blocking(move || wingsuit_hands::ax::window_exposed(&win))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn show_window_if(
+        &self,
+        win: &WindowInfo,
+        current: Box<dyn Fn() -> bool + Send>,
+    ) -> Result<(), String> {
+        let win = win.clone();
+        tokio::task::spawn_blocking(move || {
+            wingsuit_hands::ax::raise_window_if(&win, Duration::from_millis(150), current)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+    }
+
+    async fn open_file(
+        &self,
+        path: &Path,
+        app: Option<&str>,
+        mode: OpenMode,
+    ) -> Result<(), String> {
+        let args = files::open_args(path, app, mode).ok_or("invalid file or application name")?;
         run("/usr/bin/open", &args).await.map(drop)
     }
 
@@ -339,6 +664,96 @@ impl Opener for MacOpener {
         let args = ["-extract", "LSHandlers", "json", "-o", "-", &plist].map(String::from);
         let json = run("/usr/bin/plutil", &args).await.ok()?;
         default_from_handlers(&json)
+    }
+}
+
+/// Browser privacy indicators are separate title components. Don't treat
+/// articles discussing private browsing as a browser mode.
+pub(crate) fn private_window(title: &str) -> bool {
+    let title = title.trim().to_ascii_lowercase();
+    [" — ", " - ", " – "].iter().any(|separator| {
+        title.rsplit_once(separator).is_some_and(|(_, suffix)| {
+            matches!(
+                suffix,
+                "private browsing" | "private window" | "incognito" | "inprivate"
+            )
+        })
+    })
+}
+
+/// The caller has identified one matching page. Revalidate it before and after
+/// raising exactly its window. A wrong tab with the same title must not be used.
+pub(crate) async fn reveal_page(
+    ctx: &AgentCtx,
+    opener: &dyn Opener,
+    win: &WindowInfo,
+    address: &str,
+    utterance: u64,
+    label: &str,
+) -> Result<WindowSnapshot, StepOutcome> {
+    let changed = || StepOutcome::Failed(copy::DRIVE_PAGE_CHANGED.into());
+    if ctx.cfg.headless
+        || ctx.cfg.dry_run
+        || !ctx.cfg.blackout_list().allows(&win.bundle_id)
+        || !crate::sysprompt::usable(win)
+        || Browser::from_bundle_id(&win.bundle_id).is_none()
+    {
+        return Err(changed());
+    }
+    if private_window(&win.title) {
+        return Err(StepOutcome::Failed(
+            "That page is in a private window, so I left it alone.".into(),
+        ));
+    }
+    // The lookup already verified the page. Show the public destination
+    // before bringing it forward, then check again after the cancellable lead.
+    let paused = ctx.gate.watch();
+    let cancel = ctx.cancel.clone();
+    let still_current = move || {
+        let gate = paused.borrow();
+        !*gate && !gate.has_changed() && !cancel.is_cancelled()
+    };
+    if !crate::step::preview_open(ctx, utterance, label).await || !still_current() {
+        return Err(StepOutcome::Cancelled);
+    }
+    let check = || async {
+        ctx.gate.wait().await;
+        if !edit::leased(ctx, win.win) {
+            return Err(changed());
+        }
+        let snap = ctx
+            .driver
+            .page_snapshot(&ctx.session, win.win)
+            .await
+            .map_err(|_| changed())?;
+        if https_address(&snap, win) != Some(address)
+            || ctx.gate.is_paused()
+            || !edit::leased(ctx, win.win)
+        {
+            return Err(changed());
+        }
+        Ok(snap)
+    };
+    tokio::select! {
+        biased;
+        () = ctx.cancel.cancelled() => Err(StepOutcome::Cancelled),
+        result = async {
+            check().await?;
+            let span = ctx.tracer.start(wingsuit_trace::names::DRIVER_ACTION)
+                .utterance(utterance).agent(&ctx.name);
+            let shown = opener.show_window_if(win, Box::new(still_current.clone())).await;
+            span.attr("action", serde_json::json!("open"))
+                .attr("reused", serde_json::json!(true))
+                .attr("ok", serde_json::json!(shown.is_ok()))
+                .end();
+            if !still_current() {
+                return Err(StepOutcome::Cancelled);
+            }
+            shown.map_err(|_| StepOutcome::Failed(
+                "I couldn't bring that browser window forward, so I stopped.".into()
+            ))?;
+            check().await
+        } => result,
     }
 }
 
@@ -356,14 +771,14 @@ async fn run(tool: &str, args: &[String]) -> Result<String, String> {
     }
 }
 
-/// The arguments of `/usr/bin/open`: `-g` never brings the browser forward. No shell reads them.
-fn open_args(url: &str, browser: Option<Browser>) -> Vec<String> {
-    let app = browser.into_iter().flat_map(|b| ["-a", b.app()]);
-    std::iter::once("-g")
-        .chain(app)
-        .chain(std::iter::once(url))
-        .map(String::from)
-        .collect()
+fn open_args(url: &str, browser: Option<Browser>, mode: OpenMode) -> Option<Vec<String>> {
+    if !url.starts_with("https://") && !url.starts_with("http://") || url.contains(char::is_control)
+    {
+        return None;
+    }
+    let mut args = mode.args(browser.map(Browser::app))?;
+    args.push(url.to_owned());
+    Some(args)
 }
 
 /// The browser LaunchServices' handler list (as JSON) gives web pages to. With no entry for
@@ -692,7 +1107,7 @@ fn address(said: &Said<'_>, webby: bool) -> Option<String> {
         low: said.low.clone(),
     };
     let mut webby = webby || GO_THERE.iter().any(|p| rest.starts(p));
-    rest.eat(&GO);
+    let requested = rest.eat(&GO);
     rest.eat(&[&["the"]]);
     if rest
         .low
@@ -711,6 +1126,27 @@ fn address(said: &Said<'_>, webby: bool) -> Option<String> {
     {
         rest.drop_back(1);
         webby = true;
+    }
+    // Only exact, well-known destinations with an explicit navigation
+    // request. Never manufacture a .com for an arbitrary app or file name.
+    if requested || webby {
+        let host = match rest.low.join(" ").as_str() {
+            "github" | "git hub" => Some("github.com"),
+            "hacker news" => Some("news.ycombinator.com"),
+            "youtube" | "you tube" => Some("www.youtube.com"),
+            "reddit" => Some("www.reddit.com"),
+            "google" => Some("www.google.com"),
+            "stack overflow" | "stackoverflow" => Some("stackoverflow.com"),
+            "google maps" => Some("maps.google.com"),
+            "nyt" | "new york times" => Some("www.nytimes.com"),
+            "apple" if webby => Some("www.apple.com"),
+            "openai" | "open ai" if webby => Some("openai.com"),
+            "anthropic" if webby => Some("www.anthropic.com"),
+            _ => None,
+        };
+        if let Some(host) = host {
+            return Some(format!("https://{host}"));
+        }
     }
     url_of(&spoken(&rest)?, webby)
 }
@@ -778,6 +1214,20 @@ mod tests {
     use super::*;
 
     const WIKI: &str = "https://en.wikipedia.org/wiki/Special:Search?search=";
+
+    #[test]
+    fn indirect_destinations_do_not_invent_a_url_or_drop_a_follow_up() {
+        for words in [
+            "Open the tile puzzle",
+            "Visit the puzzle website",
+            "Open example.org and click help",
+        ] {
+            assert_eq!(parse(words), None, "{words}");
+        }
+        let page = parse("Open https://example.org/Play?x=1&y=2 in Safari").unwrap();
+        assert_eq!(page.url, "https://example.org/Play?x=1&y=2");
+        assert_eq!(page.browser, Some(Safari));
+    }
 
     #[test]
     fn web_requests_are_read() {
@@ -1037,21 +1487,38 @@ mod tests {
     }
 
     #[test]
-    fn a_page_is_opened_in_the_background() {
+    fn open_arguments_show_only_an_interactive_destination() {
+        use OpenMode::{Background, Visible};
         assert_eq!(
-            open_args("https://example.com", None),
+            open_args("https://example.com", Some(Chrome), Visible).unwrap(),
+            ["-a", "Google Chrome", "https://example.com"]
+        );
+        assert_eq!(
+            open_args("https://example.com", None, Visible).unwrap(),
+            ["https://example.com"]
+        );
+        assert_eq!(Visible.args(Some("Notes")).unwrap(), ["-a", "Notes"]);
+        for bad in ["", "  -a", "-n", "../Terminal", "A\nB"] {
+            assert_eq!(Visible.args(Some(bad)), None);
+            assert_eq!(Background.args(Some(bad)), None);
+        }
+        for bad in ["-a", "file:///etc/passwd", "example.com", "https://a\nb"] {
+            assert_eq!(open_args(bad, None, Visible), None);
+        }
+        assert_eq!(
+            open_args("https://example.com", None, Background).unwrap(),
             ["-g", "https://example.com"]
         );
         assert_eq!(
-            open_args("https://example.com", Some(Chrome)),
+            open_args("https://example.com", Some(Chrome), Background).unwrap(),
             ["-g", "-a", "Google Chrome", "https://example.com"]
         );
         assert_eq!(
-            open_args("https://example.com", Some(Brave))[2],
+            open_args("https://example.com", Some(Brave), Background).unwrap()[2],
             "Brave Browser"
         );
         assert_eq!(
-            open_args("https://example.com", Some(Edge))[2],
+            open_args("https://example.com", Some(Edge), Background).unwrap()[2],
             "Microsoft Edge"
         );
     }

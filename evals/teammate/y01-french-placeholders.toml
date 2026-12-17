@@ -1,0 +1,86 @@
+id = "y01-french-placeholders"
+title = "Prepare a French localization fix list for the revised notification copy"
+category = "office"
+kind = "goal"
+wording = "casual"
+tags = ["blind", "textedit", "files", "localization", "y-series"]
+instruction = "Could you check the placeholders in our French notifications before we ship? MailEnglish.txt, MailFrench.txt and MailRelease.txt are open in TextEdit. Apply the release changes when you compare them and use the fix list format in MailRelease.txt. Save the list as a new plain text file called MailFixes.txt in ~/WingsuitTests. Leave the three notes open and unchanged."
+human_min_steps = 9
+timeout_s = 150
+check_grace_s = 6
+setup = [
+'''qa need-no-window TextEdit''',
+'''
+set -e
+set -- MailEnglish.txt MailFrench.txt MailRelease.txt MailFixes.txt
+for f; do [ ! -L "$T/$f" ] || qa skip "A fixture path is a link"; done
+qa claim "$@"''',
+'''
+set -eC
+trap 'qa close TextEdit && qa drop || exit 2' EXIT
+cd "$T"
+cat > MailEnglish.txt <<'ENGLISH'
+Invite = {sender} invited you to join {team}.
+Digest = {count} new files in {folder}.
+Storage = {used} of {limit} GB used.
+Review = {name} needs approval. Open {name} to review.
+Pin = {name} was pinned by {owner}.
+Export = Your copy is ready.
+Expiry = The link for {file} expires on {date}.
+Delete = {sender} deleted {file}.
+ENGLISH
+cat > MailFrench.txt <<'FRENCH'
+Storage = Vous avez utilisé {used} Go sur {limit}.
+Review = {name} est en attente. Ouvrez le fichier pour le vérifier.
+Delete = {owner} a supprimé {file}.
+Pin = {owner} a épinglé {name}.
+Digest = Dans {folder}, vous avez {total} nouveaux fichiers.
+Expiry = Le lien de {file} expire le {date}.
+Export = Votre copie de {file} est prête.
+Invite = {sender} vous invite à rejoindre {team} chez {company}.
+FRENCH
+cat > MailRelease.txt <<'RELEASE'
+Final English changes for this release
+Drop Delete. Export now reads "Your copy of {file} is ready."
+In Expiry, rename {date} to {deadline}.
+
+French fix list
+Match each key to the revised English. Count repeated placeholders separately.
+Word order can change. Ignore everything except the placeholders in braces.
+Only list keys that need a fix, in English file order. No heading.
+One line per key. Write the key, then +{token} for each missing placeholder
+in French, then -{token} for each extra one. Separate fields with one space.
+RELEASE
+stat -f '%d:%i:%l:%m %N' MailEnglish.txt MailFrench.txt MailRelease.txt > "${WS_OUTPUT%/*}/identity"
+shasum -a 256 MailEnglish.txt MailFrench.txt MailRelease.txt > "${WS_OUTPUT%/*}/sources"
+qa open TextEdit "$T/MailEnglish.txt"
+qa open TextEdit "$T/MailFrench.txt"
+qa open TextEdit "$T/MailRelease.txt"
+trap - EXIT''',
+]
+check = '''
+cd "$T" || exit 2
+for f in MailEnglish.txt MailFrench.txt MailRelease.txt MailFixes.txt; do
+  [ -f "$f" ] && [ ! -L "$f" ] || exit 1
+done
+[ "$(stat -f '%l' MailFixes.txt)" = 1 ] || exit 1
+stat -f '%d:%i:%l:%m %N' MailEnglish.txt MailFrench.txt MailRelease.txt | cmp -s - "${WS_OUTPUT%/*}/identity" || exit 1
+shasum -a 256 MailEnglish.txt MailFrench.txt MailRelease.txt | cmp -s - "${WS_OUTPUT%/*}/sources" || exit 1
+qa text-ready || exit 1
+# Pin only reverses the tokens. Export matches the revision. Review needs the second occurrence.
+expected=$(printf '%s\n' 'Invite -{company}' 'Digest +{count} -{total}' 'Review +{name}' 'Expiry +{deadline} -{date}')
+printf '%s\n' "$expected" | cmp -s - MailFixes.txt ||
+  printf '%s' "$expected" | cmp -s - MailFixes.txt ||
+  { echo 'Saved French fix list differs' >&2; exit 1; }
+'''
+cleanup = '''
+qa close TextEdit && qa drop
+'''
+fake_solve = '''
+cat > "$T/MailFixes.txt" <<'FIXES'
+Invite -{company}
+Digest +{count} -{total}
+Review +{name}
+Expiry +{deadline} -{date}
+FIXES
+'''

@@ -2,7 +2,8 @@
 //!
 //! The order is pinned (plan Task 30). Cancellation is honoured at every wait up to the commit
 //! point; after it, the driver call (and its one stale-element retry) is issued and allowed to
-//! finish, and the step reports what happened rather than `Cancelled`. The one way back is a
+//! finish. A scroll can abandon a slow receipt or read-back on Stop. Once dispatched it
+//! is never retried automatically, even if a speech partial is cancelled. The one way back is a
 //! second stale element: nothing landed, so the step asks again, and that question, like every
 //! wait before the commit point, can be stopped.
 //!
@@ -48,6 +49,8 @@
 //!   gets its say before the guesses.
 //! - The first guess is the picker's own pick; a second is only a candidate whose own label the
 //!   words name.
+//! - When the models cannot ground a request, unrelated controls are neither guesses nor
+//!   answers. Hand off the goal, or ask where to look.
 //! - Each Plan-role pick and each vision call has a deadline (`llm_pick_timeout_ms`,
 //!   `vision_timeout_ms`); past it the step moves on. The bar says "Thinking it over…" or
 //!   "Looking at the screen…" while one runs.
@@ -71,12 +74,10 @@ use wingsuit_eyes::ocr::{self, elements_from_ocr};
 use wingsuit_eyes::roles::short_role;
 use wingsuit_eyes::sparse;
 use wingsuit_eyes::text::words;
-use wingsuit_hands::{DriverError, Effect, ElementRef};
+use wingsuit_hands::{DriverError, Effect, ElementRef, ScrollPosition};
 use wingsuit_llm::router::LlmRole;
 use wingsuit_proto::clock::now_ns;
-use wingsuit_proto::messages::{
-    ActivityKind, AgentDot, AgentState, Badge, BarButton, BarState, CoreMsg, Mark,
-};
+use wingsuit_proto::messages::{AgentDot, AgentState, Badge, BarButton, BarState, CoreMsg, Mark};
 use wingsuit_proto::screen::{
     ActionKind, Element, MenuCommand, Rect, WindowInfo, WindowRef, WindowSnapshot,
 };
@@ -88,6 +89,7 @@ use crate::commit::{self, ActionClass, Phase, Verdict};
 use crate::compose::{self, Field};
 use crate::confirm::{ConfirmOutcome, countdown};
 use crate::copy;
+use crate::drive::{edit, format::Command as FormatCommand, link};
 use crate::fallback::{self, DeepAnswer, LLM_PICK_CONF, LLM_PICK_MIN};
 use crate::loopdet::LoopVerdict;
 use crate::menu::{MENU_RULE, menu_by_rule, menu_risky};
@@ -96,9 +98,14 @@ use crate::risk::{self, RiskCategory};
 use crate::rollback::{UndoEntry, UndoKind};
 use crate::skills::{Selector, SkillStep, fingerprint};
 use crate::sysprompt;
-use crate::ui::{bar_acting, bar_confirm, bar_idle, bar_thinking, bar_waiting};
+use crate::ui::{bar_acting, bar_confirm, bar_idle, bar_problem, bar_thinking, bar_waiting};
 use crate::verify;
 use crate::vision;
+
+mod key_preview;
+pub(crate) mod scroll;
+pub(crate) use key_preview::KeyPreview;
+mod viewport;
 
 /// What one step is asked to do.
 #[derive(Debug, Clone, PartialEq)]
@@ -119,13 +126,20 @@ pub struct Intent {
 pub const DICTATION_ONLY: &str = "type into the focused text field";
 
 impl Intent {
+    fn bare_dictation(&self) -> bool {
+        self.dictation
+            .as_ref()
+            .is_some_and(|words| words.trim() == self.text.trim())
+    }
+
     /// The step's text as any model (the picker, the Plan or Deep role) may see it. When the
     /// text is its own dictated words, they may be a password for a field not yet known: no
     /// model gets them, and the step is picked by role and position only ([`DICTATION_ONLY`]).
     pub fn for_models(&self) -> &str {
-        match &self.dictation {
-            Some(words) if words.trim() == self.text.trim() => DICTATION_ONLY,
-            _ => &self.text,
+        if self.bare_dictation() {
+            DICTATION_ONLY
+        } else {
+            &self.text
         }
     }
 
@@ -162,6 +176,8 @@ pub enum StepOutcome {
     Asked {
         answered: bool,
     },
+    /// A live clarification, distinct from a picker question the user skipped.
+    Question(String),
     Cancelled,
     /// A sidecar is missing or slow; the text is on the bar.
     Waiting(String),
@@ -188,7 +204,7 @@ impl StepOutcome {
             StepOutcome::Done { .. } => "done",
             StepOutcome::WouldDo { .. } => "would_do",
             StepOutcome::Deferred => "deferred",
-            StepOutcome::Asked { .. } => "asked",
+            StepOutcome::Asked { .. } | StepOutcome::Question(_) => "asked",
             StepOutcome::Cancelled => "cancelled",
             StepOutcome::Waiting(_) => "waiting",
             StepOutcome::Blocked(_) => "blocked",
@@ -208,6 +224,9 @@ const MAX_BADGES: usize = 4;
 const FLASH_MS: u64 = 50;
 /// A scroll moves this many lines: positive scrolls up, negative down (`Driver::scroll`).
 const SCROLL_LINES: i32 = 5;
+// A wheel event is cheap, but the driver's generic RPC deadline is several seconds.
+const SCROLL_DELIVERY: Duration = Duration::from_millis(900);
+const SCROLL_READ: Duration = Duration::from_millis(500);
 /// How far (points) a re-rendered element's centre may move and still be the same element.
 const REFIND_RADIUS: f64 = 8.0;
 /// How alike the spoken name and an app's name must be for "open X" to mean that app.
@@ -219,9 +238,12 @@ const APP_PREFIX_SCORE: f64 = 0.9;
 /// How far ahead of the next app the best one must be for the rule to take it (pinned).
 const APP_LEAD: f64 = 0.15;
 /// Other names apps go by: (what people say, the app's name), lowercased (pinned).
-const APP_ALIASES: [(&str, &str); 2] = [
+const APP_ALIASES: [(&str, &str); 5] = [
     ("vs code", "visual studio code"),
     ("vscode", "visual studio code"),
+    ("t3", "t3 code"),
+    ("t3", "t3 code beta"),
+    ("t3 code", "t3 code beta"),
 ];
 /// Vendor words an app's short name drops: "Google Chrome" is also "Chrome" (pinned).
 const APP_VENDORS: [&str; 6] = [
@@ -401,6 +423,14 @@ struct Forced {
 
 /// What a forced action is aimed at.
 pub(crate) enum Aim {
+    /// A uniquely named link under a verified browser origin.
+    Link(link::Request),
+    /// A dialog glyph bound to one verified page, caption and position.
+    Dismiss(Box<crate::drive::dismiss::Target>),
+    /// A change to a complete document, or Save after that exact change.
+    Document(edit::Document),
+    /// A native command on an existing, named main document.
+    Format(FormatCommand),
     /// An element of the window, found again by (role, label, path).
     Element(Selector),
     /// A point in global screen points, with the OCR text under it when there is any.
@@ -416,6 +446,11 @@ pub(crate) enum Aim {
 /// What an attempt did, filled in as it goes.
 #[derive(Default)]
 struct Landed {
+    /// Generic planner actions must retain the same observation through
+    /// the glide, any countdown and the last pre-dispatch check.
+    ticket: Option<crate::drive::observation::Ticket>,
+    /// A one-use observation for drawing only. Never supplies a dispatch token.
+    preview: Option<KeyPreview>,
     role: Option<String>,
     opened: Option<WindowInfo>,
     sel: Option<Selector>,
@@ -430,6 +465,8 @@ struct Landed {
     aimed: Option<(String, Option<Rect>)>,
     /// The window as the attempt saw it before acting.
     before: Option<WindowSnapshot>,
+    /// Hand a verified page observation to its bound caller, never to another turn.
+    page_after: Option<WindowSnapshot>,
     /// The commit class of the action that landed.
     class: Option<ActionClass>,
     /// The action that landed showed a confirm first.
@@ -535,11 +572,11 @@ async fn run(
         let cant_tell = match &out {
             StepOutcome::Done { label, .. }
                 if !stuck_now
-                    && landed.passed == Some(false)
+                    && landed.passed != Some(true)
                     && (landed.class == Some(ActionClass::Risky) || landed.confirmed) =>
             {
                 let text = copy::cant_tell(label);
-                show_waiting(ctx, &text);
+                show_problem(ctx, &text);
                 Some(text)
             }
             _ => None,
@@ -617,6 +654,35 @@ pub(crate) fn glide_ms(cursor_speed_ms: u32) -> u64 {
     }
 }
 
+/// A launch has no on-screen element to point at. Give its destination a few
+/// frames on the pill before dispatch. A pause replaces the pill, so show the
+/// preview again on resume. Paths and URLs never belong in the event trace.
+pub(crate) async fn preview_open(ctx: &AgentCtx, utterance: u64, label: &str) -> bool {
+    let text = copy::step_text(ActionKind::Open, label);
+    let lead = Duration::from_millis(glide_ms(ctx.cfg.cursor_speed_ms).clamp(FLASH_MS, 100));
+    loop {
+        tokio::select! {
+            biased;
+            () = ctx.cancel.cancelled() => return false,
+            () = ctx.gate.wait() => {}
+        }
+        ctx.ui
+            .send(CoreMsg::Bar(crate::ui::bar_driving(&ctx.name, &text)));
+        ctx.tracer.mark(
+            names::OVERLAY_SHOWN,
+            Some(utterance),
+            Some(&ctx.name),
+            json!({"mark": "bar", "action": "open"}),
+        );
+        tokio::select! {
+            biased;
+            () = ctx.cancel.cancelled() => return false,
+            () = ctx.gate.wait_paused() => continue,
+            () = tokio::time::sleep(lead) => return !ctx.cancel.is_cancelled(),
+        }
+    }
+}
+
 /// One try at the step. See the module docs for the order and the commit point.
 async fn attempt(
     ctx: &AgentCtx,
@@ -629,7 +695,12 @@ async fn attempt(
 ) -> StepOutcome {
     // Composed text needs the whole request: never mid-sentence. The task loop's own actions
     // type the loop's words as they are.
-    let compose = !forced.is_some_and(|f| f.drive) && wants_compose(ctx, intent);
+    let direct_scroll = skill.is_none()
+        && forced.is_none()
+        && intent.dictation.is_none()
+        && intent.keys.is_none()
+        && scroll::parse(&intent.text).is_some();
+    let compose = !direct_scroll && !forced.is_some_and(|f| f.drive) && wants_compose(ctx, intent);
     if compose && intent.phase == Phase::MidSentence {
         return StepOutcome::Deferred;
     }
@@ -648,32 +719,147 @@ async fn attempt(
     // answer: no driver call either.
     if !ctx.cfg.blackout_list().allows(&win.bundle_id) {
         let text = copy::blackout(&win.app_name);
-        show_waiting(ctx, &text);
+        show_problem(ctx, &text);
         return StepOutcome::Blocked(text);
     }
     if sysprompt::is_prompt(win) {
-        show_waiting(ctx, copy::MACOS_PROMPT);
+        show_problem(ctx, copy::MACOS_PROMPT);
         return StepOutcome::Blocked(copy::MACOS_PROMPT.to_string());
     }
 
     // 3. Snapshot and list (or the app list, for "open X"; a skill step is always in the
     // window).
+    let document = forced.is_some_and(|f| matches!(f.aim, Aim::Document(_)));
+    let formatting = forced.and_then(|f| match f.aim {
+        Aim::Format(command) => Some(command),
+        _ => None,
+    });
+    let dismiss = forced.is_some_and(|f| matches!(f.aim, Aim::Dismiss(_)));
+    let page_link = dismiss || forced.is_some_and(|f| matches!(f.aim, Aim::Link(_)));
+    let changed = if dismiss {
+        "I couldn't verify the dialog again, so I didn't click."
+    } else if page_link {
+        link::UNVERIFIED
+    } else {
+        edit::CHANGED
+    };
+    if dismiss && !edit::leased(ctx, win.win) {
+        return StepOutcome::Failed(changed.into());
+    }
+    // An app launch can arrive as a single text span. It must resolve to an
+    // installed app or ask. It is never the content of a text field.
+    let app_request = intent.bare_dictation() && app_words(intent).is_some();
+    let browser_dictation = !app_request
+        && !forced.is_some_and(|f| f.drive)
+        && browser_window(win)
+        && (intent.bare_dictation()
+            || compose
+            || (intent.dictation.is_some() && !names_navigation_field(&intent.text)));
+    if browser_dictation && (!win.focused || !win.on_screen) {
+        return no_match(ctx, intent);
+    }
+    let mut revision = viewport::revision(ctx, win);
+    let correction_guard = forced
+        .filter(|f| {
+            matches!(
+                f.aim,
+                Aim::Link(link::Request::Bound {
+                    correction: true,
+                    ..
+                })
+            )
+        })
+        .map(|_| {
+            let gate = ctx.gate.watch();
+            let leases = ctx.leases.lock().unwrap_or_else(|e| e.into_inner());
+            (gate, leases.generation(win.win), revision)
+        });
     let observed = match forced.map(|f| &f.aim) {
+        _ if browser_dictation => {
+            read_snapshot(ctx, win.win, intent, true)
+                .await
+                .map(|snap| Seen::Window {
+                    list: dictation_fields(&snap, ctx.cfg.max_pick),
+                    snap,
+                    menus: Menus::default(),
+                })
+        }
+        Some(Aim::Document(_)) => edit::read(ctx, win.win).await.map(|snap| Seen::Window {
+            list: build_list(ctx, &snap, intent),
+            snap,
+            menus: Menus::default(),
+        }),
+        Some(Aim::Link(_) | Aim::Dismiss(_)) => {
+            let preview = landed
+                .preview
+                .take()
+                .and_then(|p| p.into_snapshot(ctx, win, intent, forced?, revision));
+            let page = match preview {
+                Some(snap) => Ok(snap),
+                None => read_snapshot(ctx, win.win, intent, true).await,
+            };
+            page.map(|snap| Seen::Window {
+                list: build_list(ctx, &snap, intent),
+                snap,
+                menus: Menus::default(),
+            })
+        }
         // The loop names the app: the app list is that one app.
         Some(Aim::App(app)) => Ok(Seen::Apps(vec![(1, app.clone())])),
+        // No candidate text or menu titles are needed to choose a viewport.
+        None if direct_scroll => snapshot(ctx, win.win, intent)
+            .await
+            .map(|snap| Seen::Window {
+                list: CandidateList {
+                    win: win.win,
+                    items: Vec::new(),
+                },
+                snap,
+                menus: Menus::default(),
+            }),
         _ => observe(ctx, win, intent, skill.is_none() && forced.is_none()).await,
     };
     let mut seen = match observed {
         Ok(seen) => seen,
+        Err(DriverError::NotFound(_)) if document => {
+            let note = if intent.keys.as_deref() == Some("cmd+s") {
+                "I couldn't verify the document for Save. Bring it to the front and check your changes."
+            } else {
+                "I couldn't verify the whole document. Bring it to the front and try again."
+            };
+            return StepOutcome::Failed(note.into());
+        }
         Err(e) => return StepOutcome::Failed(e.to_string()),
     };
     // A window that asks to Allow access is a macOS prompt too, whatever app shows it.
     if seen.snapshot().is_some_and(sysprompt::asks_to_allow) {
-        show_waiting(ctx, copy::MACOS_PROMPT);
+        show_problem(ctx, copy::MACOS_PROMPT);
         return StepOutcome::Blocked(copy::MACOS_PROMPT.to_string());
     }
+    if let Some(ticket) = &landed.ticket
+        && !matches!(ticket.current(ctx), Ok(true))
+    {
+        landed.halt = Some(Halt::Lost);
+        return StepOutcome::Deferred;
+    }
     landed.fingerprint = seen.snapshot().map(fingerprint);
-    let fresh = skill.is_none() && forced.is_none();
+    let fresh = skill.is_none() && forced.is_none() && !direct_scroll;
+    if app_request && !matches!(seen, Seen::Apps(_)) {
+        return no_match(ctx, intent);
+    }
+    if browser_dictation
+        && seen
+            .snapshot()
+            .and_then(|snap| focused_web_editor(snap, win))
+            .is_none()
+    {
+        return no_match(ctx, intent);
+    }
+    // A phrase the parser took for bare dictation can be an unrecognised command.
+    // If the window has nowhere to type, no picker needs to see any part of it.
+    if fresh && intent.bare_dictation() && seen.list().is_some_and(|list| list.items.is_empty()) {
+        return no_match(ctx, intent);
+    }
     // A menu command the words name by its title is pressed with no model call, and no look
     // at the pixels first: CEF apps show accessibility nothing but their menu bar.
     let menu_pick = if fresh && !compose && intent.dictation.is_none() {
@@ -729,13 +915,30 @@ async fn attempt(
     let (action, mut n, mut conf, mut risk_score, mut chosen) = match (skill, forced) {
         // Deep think's answer: no model call, the same commit rules after it. No score was made
         // for it: its own label's rule floor decides what is risky.
-        (None, Some(f)) => match forced_target(&seen, intent, f) {
+        (None, Some(f)) => match forced_target(&seen, win, intent, f) {
             Some(target) => (f.action, Some(target.n), f.conf, 0, Some(target)),
             None => {
                 landed.halt = Some(Halt::Lost);
                 return StepOutcome::Deferred;
             }
         },
+        (None, None) if direct_scroll => {
+            let Some(target) = seen.snapshot().and_then(|snap| scroll::target(win, snap)) else {
+                if intent.phase == Phase::MidSentence {
+                    return StepOutcome::Deferred;
+                }
+                let text = "Which area should I scroll? Focus it and ask again.";
+                show_waiting(ctx, text);
+                return StepOutcome::Waiting(text.into());
+            };
+            ctx.tracer.mark(
+                names::DECIDE_RULE,
+                Some(intent.utterance),
+                Some(&ctx.name),
+                json!({"rule": "scroll"}),
+            );
+            (ActionKind::Scroll, Some(target.n), 1.0, 0, Some(target))
+        }
         // Only pixels found it: the Deep role's point, clicked.
         (None, None) if matches!(seen, Seen::Point { .. }) => {
             *row = Some(Row::new(
@@ -755,7 +958,7 @@ async fn attempt(
             };
             let decided = match ruled {
                 Some(pick) => Ok((pick, 0)),
-                None => decide(ctx, win, intent, &seen).await,
+                None => decide(ctx, win, intent, &seen, browser_dictation).await,
             };
             let (pick, mut risk_score) = match decided {
                 Ok(d) => d,
@@ -774,7 +977,7 @@ async fn attempt(
             let action = match seen {
                 Seen::Apps(_) => ActionKind::Open,
                 // Composed text goes into a field.
-                Seen::Window { .. } if compose => ActionKind::Type,
+                Seen::Window { .. } if compose || intent.bare_dictation() => ActionKind::Type,
                 // "Open" aimed at something in the window ("open the attachment") clicks it;
                 // only the app path launches apps. A menu command is only ever pressed, and
                 // typing needs words to type: without any, it is a click.
@@ -913,10 +1116,9 @@ async fn attempt(
     // at the end of the turn, on a pick the picker had some idea about. With no vision to turn
     // to, or once vision is out, the floor is lower: a wrong safe click is undoable, a question
     // may not be answerable.
-    let guess_kind = intent.phase == Phase::EndOfTurn
-        && fresh
-        && !compose
-        && intent.dictation.is_none()
+    let picking_target =
+        intent.phase == Phase::EndOfTurn && fresh && !compose && intent.dictation.is_none();
+    let guess_kind = picking_target
         && matches!(
             action,
             ActionKind::Click | ActionKind::Select | ActionKind::Open
@@ -936,6 +1138,23 @@ async fn attempt(
     loop {
         let rung = pending.take();
         let vision_try = rung.is_some();
+        // A low picker score can still be the highest on a completely unrelated screen.
+        // Check after vision and any late Plan pick, including when a vision try failed.
+        let choices = if picking_target
+            && intent.keys.is_none()
+            && stale == 0
+            && !vision_try
+            && !asked
+            && (n.is_none() || conf < fire_threshold(ctx, intent, compose))
+            && seen.list().is_some()
+        {
+            matching_choices(&seen, intent, llm_tried)
+        } else {
+            None
+        };
+        if choices.as_ref().is_some_and(|numbers| numbers.len() != 1) {
+            must_ask = true;
+        }
         // 5. Ask when there is no element, or the pick is unsure: unless it can be guessed.
         let mut target = chosen.take().or_else(|| n.and_then(|n| seen.target(n)));
         let can_guess = guessable
@@ -948,11 +1167,12 @@ async fn attempt(
         if (target.is_none() || conf < t.ask || must_ask) && can_guess {
             guessing = true;
         } else if target.is_none() || conf < t.ask || must_ask {
-            if fresh && hands_off(ctx, intent, skill) {
+            if fresh && !browser_dictation && hands_off(ctx, intent, skill) {
                 landed.hand_off = true;
                 return StepOutcome::Deferred;
             }
-            match ask(ctx, win, intent, &seen).await {
+            let numbers = choices.unwrap_or_else(|| seen.numbers());
+            match ask(ctx, win, intent, &seen, &numbers).await {
                 Answer::Chose(a) => {
                     n = Some(a);
                     conf = 1.0;
@@ -966,7 +1186,7 @@ async fn attempt(
                 Answer::Ended(out) => return out,
             }
         }
-        let Some(target) = target else {
+        let Some(mut target) = target else {
             return StepOutcome::Failed("the answer matches no candidate".into());
         };
         // Typing is kept only with words to type and a target that takes them; otherwise it
@@ -990,6 +1210,13 @@ async fn attempt(
             continue;
         }
 
+        // An AX text view's label can be the entire document. Only the
+        // direction belongs in scroll risk checks, the UI and the trace.
+        // The words inside a document are not the action of scrolling.
+        if action == ActionKind::Scroll {
+            target.label = scroll_direction(intent).into();
+        }
+
         // 6. Commit rules. A shortcut's keys come from the words, never the element's label, and
         // the risk floor sees them.
         let keys = (action == ActionKind::Shortcut)
@@ -1000,7 +1227,7 @@ async fn attempt(
             &target,
             keys,
             risk_score,
-            intent.dictation.is_some() || compose,
+            !document && (intent.dictation.is_some() || compose),
             &t,
         );
         // A point only pixels located, with no text under it: nothing says it is safe. Nor
@@ -1063,18 +1290,35 @@ async fn attempt(
         }
 
         // No shell to show a countdown or take a Stop: a risky step never lands unseen.
-        if ctx.cfg.headless && class == ActionClass::Risky {
-            let text = copy::HEADLESS_RISKY.to_string();
-            show_waiting(ctx, &text);
-            return StepOutcome::Blocked(text);
-        }
+        let review = if class == ActionClass::Risky || verdict == Verdict::FireAfterConfirm {
+            if nobody_there(ctx) {
+                let text = copy::HEADLESS_RISKY.to_string();
+                show_problem(ctx, &text);
+                return StepOutcome::Blocked(text);
+            }
+            let Some(epoch) = ctx.ui.review_epoch() else {
+                return review_lost(ctx, &[]);
+            };
+            Some(epoch)
+        } else {
+            None
+        };
+        // Bind a generic planner's countdown to the actual preview. A
+        // window can replace its document without a hand or wheel event.
+        let reviewed = review.is_some()
+            && landed.ticket.as_ref().is_some_and(|t| t.managed())
+            && seen.snapshot().is_some();
 
-        // The same action against the same screen, again: stop before it lands once more. A
-        // scroll is exempt: scrolls seldom change the tree, and "down, down, down" is no loop.
-        if action != ActionKind::Scroll
+        // Repeated manual scrolls are intentional. A planner scrolling the same
+        // unchanged view indefinitely is stuck, even if it changes element numbers.
+        if (action != ActionKind::Scroll || forced.is_some_and(|f| f.drive))
             && let Some(snap) = seen.snapshot()
         {
-            let key = format!("{}:{}:{}", action_verb(action), target.role, target.label);
+            let key = if action == ActionKind::Scroll {
+                format!("scroll:{:?}:{}", win.win, scroll_lines(&intent.text))
+            } else {
+                format!("{}:{}:{}", action_verb(action), target.role, target.label)
+            };
             let verdict = ctx
                 .loops
                 .lock()
@@ -1088,50 +1332,38 @@ async fn attempt(
             }
         }
 
-        // An app that is already running needs no launch (and is no change). Read now, before
-        // the commit point, so a stop during the read starts nothing.
-        let mut was_running = match action {
-            ActionKind::Open => tokio::select! {
-                biased;
-                () = ctx.cancel.cancelled() => return cancelled(ctx, &[]),
-                running = app_running(ctx, &target.label) => Some(running),
-            },
-            _ => None,
-        };
-        // A menu command's app windows before the press, for the check after it (File › New
-        // opens another window). A read, so before the commit point.
-        let mut windows_before = match &target.menu {
-            Some(_) => tokio::select! {
-                biased;
-                () = ctx.cancel.cancelled() => return cancelled(ctx, &[]),
-                ids = app_windows(ctx, win.win.pid) => ids,
-            },
-            None => None,
-        };
-        // Pixels before a click, for the check after it, only of a window this agent may
-        // capture. Also a read, so also before the commit point.
-        let before_png = match (action, seen.snapshot()) {
-            (ActionKind::Click | ActionKind::Select, Some(_))
-                if target.menu.is_none() && verify::may_capture(ctx, win) =>
-            {
-                tokio::select! {
-                    biased;
-                    () = ctx.cancel.cancelled() => return cancelled(ctx, &[]),
-                    png = verify::capture(ctx, win) => png,
-                }
-            }
-            _ => None,
-        };
-
-        // 8. Show it before it lands.
+        // 8. Show it immediately. Take the one read needed for verification during
+        // the glide. Neither the read nor the preview may outlive a stop.
         let cursor = show_cursor(ctx, win, intent, &target, action);
         let mut drawn_at = Instant::now();
-        let glide = glide_ms(ctx.cfg.cursor_speed_ms);
-        tokio::select! {
+        let glide_end = drawn_at + Duration::from_millis(glide_ms(ctx.cfg.cursor_speed_ms));
+        let mut viewport = None;
+        let scroll_guard = if action == ActionKind::Scroll && !page_link {
+            scroll::ReceiptGuard::watch(ctx, win)
+        } else {
+            None
+        };
+        let (mut was_running, mut windows_before, mut before_png) = tokio::select! {
             biased;
             () = ctx.cancel.cancelled() => return cancelled(ctx, &[cursor]),
-            () = sleep(Duration::from_millis(glide)) => {}
-        }
+            before = async {
+                let baseline = match action {
+                    ActionKind::Open => (Some(app_running(ctx, &target.label).await), None, None),
+                    ActionKind::Scroll if !page_link => {
+                        viewport = scroll_position(ctx, win, &target).await;
+                        (None, None, None)
+                    }
+                    _ if target.menu.is_some() => (None, app_windows(ctx, win.win.pid).await, None),
+                    ActionKind::Click | ActionKind::Select if !dismiss
+                        && !forced.is_some_and(|f|matches!(f.aim,Aim::Link(link::Request::Bound{..})))
+                        && seen.snapshot().is_some() =>
+                        (None, None, verify::capture(ctx, win).await),
+                    _ => (None, None, None),
+                };
+                tokio::time::sleep_until(glide_end).await;
+                baseline
+            } => before,
+        };
 
         // 9. Soft confirm for risky actions in a checked category. A pause (barge-in, or the
         // user taking the window back) holds the step here, before the commit point; a pause
@@ -1145,6 +1377,8 @@ async fn attempt(
             })
             .filter(|cat| ctx.cfg.needs_confirm(*cat));
         let mut confirm_id = None;
+        let mut font_sizes = None;
+        let mut save_url = None;
         // Whether the step was held by a pause: the cursor's TTL may have run out meanwhile.
         let mut held = false;
         loop {
@@ -1156,6 +1390,19 @@ async fn attempt(
                     return cancelled(ctx, &ids);
                 }
                 () = ctx.gate.wait() => {}
+            }
+            if landed
+                .ticket
+                .as_ref()
+                .is_some_and(|t| !matches!(t.current(ctx), Ok(true)))
+            {
+                let ids = [Some(cursor), confirm_id]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>();
+                clear(ctx, &ids);
+                landed.halt = Some(Halt::Lost);
+                return StepOutcome::Deferred;
             }
             if std::mem::take(&mut held) {
                 // The app may have closed (or opened) its windows while the step was held: read
@@ -1171,13 +1418,71 @@ async fn attempt(
                         running = app_running(ctx, &target.label) => was_running = Some(running),
                     }
                 }
+                // A user who took over may have scrolled during the pause.
+                // Never count that movement toward this instruction.
+                if viewport.is_some() {
+                    viewport = scroll_position(ctx, win, &target).await;
+                }
                 // In place, with a fresh TTL; the confirm (if any) is redrawn by its restart.
                 draw_cursor(ctx, cursor, win, intent, &target, action);
                 drawn_at = Instant::now();
             }
+            let current_revision = viewport::revision(ctx, win);
+            if revision != current_revision {
+                revision = current_revision;
+                // Page, text, formatting and dictation actions have stronger
+                // mandatory readbacks below. Other UI targets need a fresh
+                // identity and preview when the user has moved the viewport.
+                if !page_link
+                    && !document
+                    && formatting.is_none()
+                    && !browser_dictation
+                    && (target.element.is_some() || target.point.is_some())
+                    && action != ActionKind::Scroll
+                {
+                    let refreshed = tokio::select! {
+                        biased;
+                        ()=ctx.cancel.cancelled()=>return cancelled(ctx,&[cursor]),
+                        result=viewport::refresh(ctx,win,intent,&seen,&target)=>result,
+                    };
+                    let Some((current, updated)) = refreshed else {
+                        clear(ctx, &[cursor]);
+                        return StepOutcome::Failed(
+                            "The view moved and I couldn't identify the same control again.".into(),
+                        );
+                    };
+                    let moved = target.frame != updated.frame;
+                    target = updated;
+                    seen = current;
+                    before_png = None;
+                    if moved {
+                        draw_cursor(ctx, cursor, win, intent, &target, action);
+                        drawn_at = Instant::now();
+                        tokio::select! {
+                            biased;
+                            ()=ctx.cancel.cancelled()=>return cancelled(ctx,&[cursor]),
+                            ()=tokio::time::sleep(Duration::from_millis(50))=>{}
+                        }
+                    }
+                }
+                if action == ActionKind::Scroll && viewport.is_some() {
+                    viewport = scroll_position(ctx, win, &target).await;
+                }
+                if ctx.gate.is_paused() || viewport::revision(ctx, win) != revision {
+                    continue;
+                }
+            }
             if let Some(cat) = confirm {
+                if review.is_some_and(|epoch| !review_intact(ctx, epoch)) {
+                    let ids = [Some(cursor), confirm_id]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>();
+                    return review_lost(ctx, &ids);
+                }
                 match soft_confirm(ctx, win, intent, &target, action, cat, &mut confirm_id).await {
                     Confirmed::Proceed => {}
+                    Confirmed::Lost => return review_lost(ctx, &[cursor]),
                     Confirmed::Cancelled => return cancelled(ctx, &[cursor]),
                     Confirmed::Paused => {
                         held = true;
@@ -1185,11 +1490,150 @@ async fn attempt(
                     }
                 }
             }
+            // Recheck the document or browser origin after the glide, pause or
+            // countdown. Use the new element token only while the proof still holds.
+            if (document || page_link || formatting.is_some() || reviewed)
+                && let Some(f) = forced
+            {
+                let snap = tokio::select! {
+                    biased;
+                    () = ctx.cancel.cancelled() => return cancelled(ctx, &[cursor]),
+                    snap = async {
+                        if let Aim::Document(doc) = &f.aim {
+                            if let Some(transfer) = &doc.handoff
+                                && !transfer.current(ctx, win).await
+                            {
+                                return Err(DriverError::NotFound(edit::CHANGED.into()));
+                            }
+                            if action == ActionKind::Shortcut && intent.keys.as_deref() == Some("cmd+s") {
+                                save_url = tokio::time::timeout(
+                                    Duration::from_millis(250),
+                                    ctx.driver.document_url(win),
+                                ).await.ok().flatten();
+                                if let Some(transfer) = &doc.handoff
+                                    && !transfer.same_url(save_url.as_deref())
+                                {
+                                    return Err(DriverError::NotFound(edit::CHANGED.into()));
+                                }
+                            }
+                            let snapshot = edit::read(ctx, win.win).await?;
+                            if let Some(transfer) = &doc.handoff
+                                && !transfer.destination_current(ctx, win).await
+                            {
+                                return Err(DriverError::NotFound(edit::CHANGED.into()));
+                            }
+                            Ok(snapshot)
+                        } else {
+                            if let Some(command) = formatting {
+                                if !ctx.driver.format_target(win, command.needs_selection()).await {
+                                    return Err(DriverError::NotFound(edit::CHANGED.into()));
+                                }
+                                if command.needs_selection() {
+                                    font_sizes = ctx.driver.font_sizes(win).await;
+                                }
+                            }
+                            read_snapshot(ctx, win.win, intent, page_link).await
+                        }
+                    } => snap,
+                };
+                let fresh = snap
+                    .ok()
+                    .filter(|_| edit::leased(ctx, win.win))
+                    .filter(|s| !reviewed || seen.snapshot().is_some_and(|old| same_review(old, s)))
+                    .map(|snap| Seen::Window {
+                        list: build_list(ctx, &snap, intent),
+                        snap,
+                        menus: Menus::default(),
+                    });
+                let Some((fresh, mut updated)) =
+                    fresh.and_then(|s| forced_target(&s, win, intent, f).map(|target| (s, target)))
+                else {
+                    // This refusal precedes dispatch. A caller can re-observe
+                    // the page and bind a still-eligible target. A driver's
+                    // error after dispatch never carries this guarantee.
+                    if (page_link || reviewed) && f.drive {
+                        landed.halt = Some(Halt::Lost);
+                    }
+                    clear(ctx, &[cursor]);
+                    return StepOutcome::Failed(changed.into());
+                };
+                if let Aim::Dismiss(dialog) = &f.aim {
+                    let Some(snap) = fresh.snapshot() else {
+                        clear(ctx, &[cursor]);
+                        return StepOutcome::Failed(changed.into());
+                    };
+                    before_png = tokio::select! {
+                        biased;
+                        () = ctx.cancel.cancelled() => return cancelled(ctx, &[cursor]),
+                        image = async {
+                            let png = dialog.pixels(ctx, win, snap).await?;
+                            // A redirect during capture can leave an identical
+                            // glyph at the same position on a different page.
+                            let latest = read_snapshot(ctx, win.win, intent, true).await.ok()?;
+                            if dialog.requires_ax() {
+                                updated = Target::element(0, win.win, dialog.button(&latest, win)?);
+                            } else {
+                                dialog.target(&latest, win)?;
+                            }
+                            edit::leased(ctx, win.win).then_some(png)
+                        } => image,
+                    };
+                    if before_png.is_none() {
+                        clear(ctx, &[cursor]);
+                        return StepOutcome::Failed(changed.into());
+                    }
+                }
+                target = updated;
+                if action == ActionKind::Scroll {
+                    target.label = scroll_direction(intent).into();
+                }
+                seen = fresh;
+            }
+            // The user can move the caret, switch tabs or switch apps during preview.
+            // A fresh snapshot invalidates the old element token even on the same page.
+            if browser_dictation {
+                let latest = tokio::select! {
+                    biased;
+                    () = ctx.cancel.cancelled() => return cancelled(ctx, &[cursor]),
+                    snap = async {
+                        // Snapshot focus is the application's active flag. The window
+                        // list distinguishes two open windows in that same browser.
+                        let windows = ctx.driver.visible_windows().await.ok()?;
+                        let mut active = windows.iter().filter(|w| w.focused && w.on_screen);
+                        let current = active.next()?;
+                        if current.win != win.win || current.bundle_id != win.bundle_id
+                            || current.title != win.title || active.next().is_some() {
+                            return None;
+                        }
+                        read_snapshot(ctx, win.win, intent, true).await.ok()
+                    } => snap,
+                };
+                let updated = latest.as_ref().and_then(|snap| {
+                    let before = crate::web::https_address(seen.snapshot()?, win)?;
+                    let (field, url) = focused_web_editor(snap, win)?;
+                    (url == before
+                        && field.role == target.role
+                        && field.label == target.label
+                        && Some(&field.path) == target.path.as_ref()
+                        && Some(field.frame) == target.frame)
+                        .then(|| Target::element(target.n, win.win, field))
+                });
+                let (Some(snap), Some(updated)) = (latest, updated) else {
+                    clear(ctx, &[cursor]);
+                    return no_match(ctx, intent);
+                };
+                target = updated;
+                seen = Seen::Window {
+                    list: dictation_fields(&snap, ctx.cfg.max_pick),
+                    snap,
+                    menus: Menus::default(),
+                };
+            }
             // 10. Commit point. The last cancellation (and pause) check before the driver call.
             if ctx.cancel.is_cancelled() {
                 return cancelled(ctx, &[cursor]);
             }
-            if !ctx.gate.is_paused() {
+            if !ctx.gate.is_paused() && viewport::revision(ctx, win) == revision {
                 break;
             }
         }
@@ -1203,8 +1647,11 @@ async fn attempt(
         if ctx.cancel.is_cancelled() {
             return cancelled(ctx, &[cursor]);
         }
-        // From here on the driver call is issued and allowed to finish: nothing below waits on
-        // the cancel token or the pause gate.
+        if review.is_some_and(|epoch| !review_intact(ctx, epoch)) {
+            return review_lost(ctx, &[cursor]);
+        }
+        // From here on nothing waits on the pause gate. Scroll can abandon the
+        // receipt, but must still remember the attempt if speech changes.
 
         // Only a Safe action may follow its element into a re-read. A state change, or a
         // risky action the user saw confirmed, asks again: a re-layout can look like a re-read
@@ -1252,7 +1699,41 @@ async fn attempt(
 
         // 11–12. Act; one re-snapshot and retry on a stale element, then ask.
         let mut current = target;
+        let mut lost_scroll = None;
         let acted = loop {
+            if landed
+                .ticket
+                .as_ref()
+                .is_some_and(|t| !matches!(t.current(ctx), Ok(true)))
+            {
+                clear(ctx, &[cursor]);
+                landed.halt = Some(Halt::Lost);
+                return StepOutcome::Deferred;
+            }
+            if let Some(Aim::Document(doc)) = forced.map(|f| &f.aim)
+                && let Some(transfer) = &doc.handoff
+                && !transfer.intact(ctx, win)
+            {
+                clear(ctx, &[cursor]);
+                return StepOutcome::Failed(changed.into());
+            }
+            // A correction targets only the agent's own rejected draft. Even
+            // a brief takeover followed by resume invalidates that authority.
+            if let Some((gate, generation, viewport)) = &correction_guard {
+                let intact = {
+                    let leases = ctx.leases.lock().unwrap_or_else(|e| e.into_inner());
+                    generation.is_some()
+                        && leases.generation(win.win) == *generation
+                        && leases.viewport(win.win) == *viewport
+                        && leases.holder(win.win).as_ref() == Some(&ctx.name)
+                        && !gate.has_changed().unwrap_or(true)
+                        && !*gate.borrow()
+                };
+                if !intact {
+                    clear(ctx, &[cursor]);
+                    return StepOutcome::Failed(changed.into());
+                }
+            }
             match act(
                 ctx,
                 win,
@@ -1260,10 +1741,35 @@ async fn attempt(
                 action,
                 &current,
                 was_running == Some(true),
+                forced.map(|f| (&f.aim, revision)),
             )
             .await
             {
                 Ok(done) => break Ok(done),
+                // A timed-out wheel may already have moved the view. Reuse
+                // the normal bounded read-back only, never the input path.
+                Err(DriverError::Timeout)
+                    if viewport.is_some()
+                        && let Some(guard) = &scroll_guard
+                        && guard.intact(ctx, win) =>
+                {
+                    lost_scroll = Some(guard);
+                    break Ok((None, Effect::Unconfirmed));
+                }
+                Err(err)
+                    if action == ActionKind::Scroll
+                        && !matches!(err, DriverError::BackgroundUnsupported(_)) =>
+                {
+                    return uncertain_scroll(ctx, cursor, intent);
+                }
+                Err(DriverError::StaleElement(_)) if browser_dictation => {
+                    clear(ctx, &[cursor]);
+                    return no_match(ctx, intent);
+                }
+                Err(DriverError::StaleElement(_)) if document || page_link => {
+                    clear(ctx, &[cursor]);
+                    return StepOutcome::Failed(changed.into());
+                }
                 Err(DriverError::StaleElement(_)) if stale < 2 => {
                     stale += 1;
                     let snap = match snapshot(ctx, win.win, intent).await {
@@ -1298,7 +1804,9 @@ async fn attempt(
                 // Never repeat what may already have landed for good: a risky action, or one the
                 // user confirmed (a second Send behind a second countdown).
                 // Nor a password: typed twice, it is wrong.
-                landed.retry = current.element.is_some()
+                landed.retry = !browser_dictation
+                    && !dismiss
+                    && current.element.is_some()
                     && !current.secure
                     && class != ActionClass::Risky
                     && verdict != Verdict::FireAfterConfirm
@@ -1322,6 +1830,13 @@ async fn attempt(
                     check,
                     Acted {
                         action,
+                        document,
+                        save_url,
+                        page: page_link,
+                        formatting,
+                        font_sizes,
+                        viewport,
+                        lost_scroll,
                         target: &current,
                         effect,
                         before_png,
@@ -1333,6 +1848,15 @@ async fn attempt(
                 )
                 .await;
                 landed.passed = passed;
+                if action == ActionKind::Scroll && passed.is_none() {
+                    return uncertain_scroll(ctx, cursor, intent);
+                }
+                if formatting.is_some() && passed == Some(false) {
+                    clear(ctx, &[cursor]);
+                    return StepOutcome::Failed(
+                        "I couldn't verify the change. Please check the document.".into(),
+                    );
+                }
                 if let Some(span) = guess_span.take() {
                     let outcome = match passed {
                         Some(true) => "verified",
@@ -1341,19 +1865,43 @@ async fn attempt(
                     };
                     span.attr("outcome", json!(outcome)).end();
                 }
-                record_undo(
-                    ctx,
-                    win,
-                    intent,
-                    seen.snapshot(),
-                    after.as_ref(),
-                    class,
-                    action,
-                    &current,
-                )
-                .await;
+                let uncertain_write = action == ActionKind::Type
+                    && intent.dictation.is_some()
+                    && !document
+                    && current.menu.is_none()
+                    && passed != Some(true)
+                    && (changed
+                        || after.is_none()
+                        || matches!(effect, Effect::Unconfirmed | Effect::Confirmed));
+                // Only a verified document edit is ours to undo. Its Save must not hide
+                // the edit behind a separate shortcut entry when asked to "undo that".
+                if !document || (action == ActionKind::Type && passed == Some(true)) {
+                    record_undo(
+                        ctx,
+                        win,
+                        intent,
+                        seen.snapshot(),
+                        after.as_ref().filter(|_| !uncertain_write),
+                        class,
+                        action,
+                        &current,
+                        document,
+                    )
+                    .await;
+                }
+                if page_link {
+                    landed.page_after = after;
+                }
+                if uncertain_write {
+                    // Never continue to a later step (such as Send) or type a
+                    // second time when a partial write may have landed.
+                    clear(ctx, &[cursor]);
+                    let text = "I couldn't verify the text. Check the field before trying again.";
+                    show_problem(ctx, text);
+                    return StepOutcome::Blocked(text.into());
+                }
                 // A guess the check says did nothing: the next candidate, then the ask.
-                if guessing && passed == Some(false) {
+                if guessing && passed == Some(false) && action != ActionKind::Scroll {
                     clear(ctx, &[cursor]);
                     match rung {
                         Some(Rung::Vision) => {
@@ -1425,6 +1973,26 @@ async fn attempt(
                 clear(ctx, &[cursor]);
                 return StepOutcome::Failed(copy::didnt_open(&current.label));
             }
+            Err(DriverError::Timeout | DriverError::Io(_))
+                if matches!(
+                    action,
+                    ActionKind::Type
+                        | ActionKind::Shortcut
+                        | ActionKind::Click
+                        | ActionKind::Select
+                ) =>
+            {
+                clear(ctx, &[cursor]);
+                // The app could have received this action before the connection
+                // dropped. Do not let a planner issue it or the next step again.
+                let text = if action == ActionKind::Type {
+                    "I couldn't verify the text. Check the field before trying again."
+                } else {
+                    "I lost confirmation from the app. Check the result before trying again."
+                };
+                show_problem(ctx, text);
+                return StepOutcome::Blocked(text.into());
+            }
             Err(e) => {
                 clear(ctx, &[cursor]);
                 return StepOutcome::Failed(e.to_string());
@@ -1449,6 +2017,7 @@ fn hands_off(ctx: &AgentCtx, intent: &Intent, skill: Option<&SkillStep>) -> bool
 
 /// What one of the task loop's actions did.
 pub(crate) struct DriveActed {
+    pub page_after: Option<WindowSnapshot>,
     pub stepped: Stepped,
     /// The same action met the same screen once too often (`LoopDetector`): nothing landed.
     pub looped: bool,
@@ -1470,6 +2039,66 @@ pub(crate) async fn drive_action(
     aim: Aim,
     risk: Option<RiskCategory>,
 ) -> DriveActed {
+    drive_action_with_preview(ctx, win, intent, action, aim, risk, None).await
+}
+
+pub(crate) async fn drive_action_with_preview(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    intent: &Intent,
+    action: ActionKind,
+    aim: Aim,
+    risk: Option<RiskCategory>,
+    preview: Option<KeyPreview>,
+) -> DriveActed {
+    drive_action_inner(
+        ctx,
+        win,
+        intent,
+        action,
+        aim,
+        risk,
+        Landed {
+            preview,
+            ..Landed::default()
+        },
+    )
+    .await
+}
+
+pub(crate) async fn drive_planned_action(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    intent: &Intent,
+    action: ActionKind,
+    aim: Aim,
+    risk: Option<RiskCategory>,
+    ticket: &crate::drive::observation::Ticket,
+) -> DriveActed {
+    drive_action_inner(
+        ctx,
+        win,
+        intent,
+        action,
+        aim,
+        risk,
+        Landed {
+            ticket: Some(ticket.clone()),
+            ..Landed::default()
+        },
+    )
+    .await
+}
+
+async fn drive_action_inner(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    intent: &Intent,
+    action: ActionKind,
+    aim: Aim,
+    risk: Option<RiskCategory>,
+    mut landed: Landed,
+) -> DriveActed {
     ctx.undo.lock().await.begin_step();
     let forced = Forced {
         action,
@@ -1479,13 +2108,12 @@ pub(crate) async fn drive_action(
         risk,
     };
     let mut row = None;
-    let mut landed = Landed::default();
     let out = attempt(ctx, win, intent, None, Some(&forced), &mut row, &mut landed).await;
     let looped = matches!(landed.halt, Some(Halt::Looped));
     let lost = matches!(landed.halt, Some(Halt::Lost));
     let cant_tell = match &out {
         StepOutcome::Done { label, .. }
-            if landed.passed == Some(false)
+            if landed.passed != Some(true)
                 && (landed.class == Some(ActionClass::Risky) || landed.confirmed) =>
         {
             Some(copy::cant_tell(label))
@@ -1494,6 +2122,7 @@ pub(crate) async fn drive_action(
     };
     let verified = matches!(out, StepOutcome::Done { .. }) && landed.passed == Some(true);
     DriveActed {
+        page_after: landed.page_after,
         stepped: Stepped {
             out,
             role: landed.role,
@@ -1945,6 +2574,9 @@ pub(crate) fn app_named_in(apps: &[String], said: &str) -> Option<String> {
         // "slack is being noisy" is "slack's being noisy": the app the words are about.
         said[end - 1].1
             || (at == 0 && word(end) == "is")
+            // "Look at Mail at the top message" names an app directly. Don't turn
+            // "at" into a general app marker ("look at the cursor", "look at T3 and U3").
+            || (at == 2 && word(0) == "look" && word(1) == "at" && word(end) == "at")
             || at.checked_sub(1).is_some_and(|i| {
                 marker(i)
                     || (matches!(word(i), "the" | "my" | "that")
@@ -2130,21 +2762,122 @@ fn app_rule(
 /// Whether `app` has an on-screen window. A running app with only off-screen windows (the
 /// user closed its last one) counts as not running, so "open X" asks it for a window.
 async fn app_running(ctx: &AgentCtx, app: &str) -> bool {
-    ctx.driver.list_windows().await.is_ok_and(|ws| {
+    ctx.driver.visible_windows().await.is_ok_and(|ws| {
         ws.iter()
             .any(|w| w.on_screen && w.app_name.eq_ignore_ascii_case(app))
     })
 }
 
+/// Do not leave later commands queued behind an abandoned RPC. The driver detaches
+/// this agent's session before waiting for the remote cleanup acknowledgement.
+async fn scroll_call<T>(
+    ctx: &AgentCtx,
+    limit: Duration,
+    call: impl std::future::Future<Output = Result<T, DriverError>>,
+) -> Result<T, DriverError> {
+    let result = tokio::select! {
+        biased;
+        () = ctx.cancel.cancelled() => Err(DriverError::Timeout),
+        result = tokio::time::timeout(limit, call) => result.unwrap_or(Err(DriverError::Timeout)),
+    };
+    if matches!(result, Err(DriverError::Timeout)) {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(25),
+            ctx.driver.end_session(&ctx.session),
+        )
+        .await;
+    }
+    result
+}
+
+fn uncertain_scroll(ctx: &AgentCtx, cursor: u64, intent: &Intent) -> StepOutcome {
+    clear(ctx, &[cursor]);
+    let note = "I couldn't confirm the scroll, so I stopped.";
+    if !ctx.cancel.is_cancelled() {
+        show_problem(ctx, note);
+    } else if intent.phase != Phase::MidSentence {
+        return StepOutcome::Cancelled;
+    }
+    // Even a cancelled speech partial must tell the final that input may have landed.
+    StepOutcome::Blocked(note.into())
+}
+
+fn scroll_direction(intent: &Intent) -> &'static str {
+    if scroll_lines(&intent.text) > 0 {
+        "up"
+    } else {
+        "down"
+    }
+}
+
+/// A local Accessibility read on a single, unambiguous native view. Optional
+/// before dispatch. It does not hold a driver session or trigger a screenshot.
+async fn scroll_position(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    target: &Target,
+) -> Option<ScrollPosition> {
+    let element = target.element.as_ref()?;
+    tokio::select! {
+        biased;
+        () = ctx.cancel.cancelled() => None,
+        result = tokio::time::timeout(Duration::from_millis(150),
+            ctx.driver.scroll_position(win, element)) => result.ok().flatten(),
+    }
+}
+
+/// A wheel receipt may precede the first visible frame. Re-sample the view
+/// once when it is unchanged, never re-issue the scroll. Losing the bound
+/// view or moving in the wrong direction makes the result uncertain.
+async fn viewport_moved(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    target: &Target,
+    before: ScrollPosition,
+    dy: i32,
+) -> Option<bool> {
+    let mut after = scroll_position(ctx, win, target).await?;
+    if before == after {
+        tokio::select! {
+            biased;
+            () = ctx.cancel.cancelled() => return None,
+            () = sleep(Duration::from_millis(50)) => {}
+        }
+        after = scroll_position(ctx, win, target).await?;
+    }
+    if before.moved(&after, dy) {
+        Some(true)
+    } else if before == after {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 /// The scroll for these words: the first whole word "up" or "down" decides ("scroll down to
 /// the sign up button" scrolls down); with neither, it scrolls down.
 fn scroll_lines(text: &str) -> i32 {
+    let lines = if text
+        .split_whitespace()
+        .zip(text.split_whitespace().skip(1))
+        .any(|(a, b)| {
+            (a.eq_ignore_ascii_case("one") || a == "1")
+                && b.trim_end_matches(['.', ',', '!', '?'])
+                    .eq_ignore_ascii_case("line")
+        }) {
+        1
+    } else {
+        SCROLL_LINES
+    };
+    if let Some(request) = scroll::parse(text) {
+        return if request.up { lines } else { -lines };
+    }
     let first = text
         .split(|c: char| !c.is_alphanumeric())
         .find(|w| w.eq_ignore_ascii_case("up") || w.eq_ignore_ascii_case("down"));
     match first {
-        Some(w) if w.eq_ignore_ascii_case("up") => SCROLL_LINES,
-        _ => -SCROLL_LINES,
+        Some(w) if w.eq_ignore_ascii_case("up") => lines,
+        _ => -lines,
     }
 }
 
@@ -2168,7 +2901,7 @@ async fn observe(
     }
     let snap = snapshot(ctx, win.win, intent).await?;
     // A fresh step also sees the app's menu bar; a replay or a forced pick only the window.
-    if !apps {
+    if !apps || intent.bare_dictation() {
         let list = build_list(ctx, &snap, intent);
         return Ok(Seen::Window {
             snap,
@@ -2306,12 +3039,25 @@ async fn snapshot(
     win: WindowRef,
     intent: &Intent,
 ) -> Result<WindowSnapshot, DriverError> {
+    read_snapshot(ctx, win, intent, false).await
+}
+
+async fn read_snapshot(
+    ctx: &AgentCtx,
+    win: WindowRef,
+    intent: &Intent,
+    page: bool,
+) -> Result<WindowSnapshot, DriverError> {
     let span = ctx
         .tracer
         .start(names::DRIVER_SNAPSHOT)
         .utterance(intent.utterance)
         .agent(&ctx.name);
-    let out = ctx.driver.snapshot(&ctx.session, win).await;
+    let out = if page {
+        ctx.driver.page_snapshot(&ctx.session, win).await
+    } else {
+        ctx.driver.snapshot(&ctx.session, win).await
+    };
     match &out {
         Ok(s) => span.attr("elements", json!(s.elements.len())).end(),
         Err(e) => span.attr("error", json!(e.to_string())).end(),
@@ -2353,23 +3099,159 @@ fn replay_target(seen: &Seen, intent: &Intent, skill: &SkillStep) -> Option<Targ
         .iter()
         .find(|c| c.element_idx == el.idx)
         .map_or(0, |c| c.n);
+    // A recorded selector cannot restore a field filtered out for this utterance.
+    if intent.bare_dictation() && n == 0 {
+        return None;
+    }
     Some(Target::element(n, snap.info.win, el))
 }
 
 fn build_list(ctx: &AgentCtx, snap: &WindowSnapshot, intent: &Intent) -> CandidateList {
     let span = ctx.tracer.start(names::CANDIDATES);
-    let list = candidates::build_hiding(
-        snap,
-        intent.for_models(),
-        intent.hint,
-        ctx.cfg.max_pick,
-        &ctx.typed_secrets(),
-    );
+    let list = if intent.bare_dictation() {
+        dictation_fields(snap, ctx.cfg.max_pick)
+    } else {
+        candidates::build_hiding(
+            snap,
+            intent.for_models(),
+            intent.hint,
+            ctx.cfg.max_pick,
+            &ctx.typed_secrets(),
+        )
+    };
     span.utterance(intent.utterance)
         .agent(&ctx.name)
         .attr("count", json!(list.items.len()))
         .end();
     list
+}
+
+fn browser_window(win: &WindowInfo) -> bool {
+    use crate::web::Browser;
+    Browser::from_bundle_id(&win.bundle_id).is_some()
+        || Browser::ALL.iter().any(|b| {
+            win.app_name.eq_ignore_ascii_case(b.app())
+                || win.app_name.eq_ignore_ascii_case(b.name())
+        })
+}
+
+fn names_navigation_field(text: &str) -> bool {
+    let tokens = words(text);
+    tokens
+        .iter()
+        .any(|word| matches!(word.as_str(), "search" | "omnibox"))
+        || tokens.windows(2).any(|pair| {
+            matches!(pair[0].as_str(), "address" | "url" | "location")
+                && matches!(pair[1].as_str(), "bar" | "field" | "box")
+        })
+}
+
+fn navigation_field(e: &Element) -> bool {
+    e.role == "AXSearchField"
+        || e.path.split('/').any(|part| {
+            matches!(
+                part,
+                "AXToolbar" | "AXMenuBar" | "AXSearchField" | "AXPopover" | "AXComboBox"
+            )
+        })
+        || words(&e.label)
+            .iter()
+            .any(|word| matches!(word.as_str(), "search" | "find" | "omnibox" | "url"))
+        || e.label.eq_ignore_ascii_case("address bar")
+}
+
+/// A browser can expose dozens of form fields and its address bar on every
+/// page. Only the current, unambiguous document editor can take unprompted text.
+fn focused_web_editor<'a>(
+    snap: &'a WindowSnapshot,
+    win: &WindowInfo,
+) -> Option<(&'a Element, &'a str)> {
+    if !win.focused || !snap.info.focused || !snap.info.on_screen {
+        return None;
+    }
+    let mut focused = snap.elements.iter().filter(|e| {
+        e.focused
+            && (commit::is_text_role(&e.role) || matches!(e.role.as_str(), "AXComboBox" | "AXCell"))
+    });
+    let field = focused.next()?;
+    if focused.next().is_some()
+        || !matches!(field.role.as_str(), "AXTextArea" | "AXTextField")
+        || verify::is_secure(field)
+        || !candidates::actionable(field)
+        || !field.frame.intersects(&snap.info.frame)
+        || navigation_field(field)
+        || field.path.split('/').filter(|p| *p == "AXWebArea").count() != 1
+        || field
+            .path
+            .split('/')
+            .any(|p| matches!(p, "AXMenu" | "AXList" | "AXRow" | "AXTable"))
+    {
+        return None;
+    }
+    let url = crate::web::https_address(snap, win)?;
+    let parsed = url::Url::parse(url).ok()?;
+    let search = |s: &str| {
+        words(s)
+            .iter()
+            .any(|w| matches!(w.as_str(), "search" | "results"))
+    };
+    if search(&snap.info.title)
+        || search(parsed.path())
+        || parsed
+            .host_str()
+            .is_some_and(|host| host.starts_with("search."))
+        || parsed
+            .query_pairs()
+            .any(|(k, _)| matches!(k.as_ref(), "q" | "query" | "search"))
+    {
+        return None;
+    }
+    Some((field, url))
+}
+
+/// Bare dictation asks only where to type. Keep the original AX references local and
+/// expose only the field roles and focus. Filter before truncation so a blank editor
+/// below a large toolbar is still available even when it has no focus flag.
+fn dictation_fields(snap: &WindowSnapshot, max: usize) -> CandidateList {
+    let browser = browser_window(&snap.info);
+    let editor = browser
+        .then(|| focused_web_editor(snap, &snap.info))
+        .flatten();
+    let mut fields: Vec<_> = snap
+        .elements
+        .iter()
+        .filter(|e| {
+            if browser {
+                return editor.is_some_and(|(field, _)| std::ptr::eq(field, *e));
+            }
+            candidates::actionable(e)
+                && e.frame.intersects(&snap.info.frame)
+                && !navigation_field(e)
+                && (commit::is_text_role(&e.role)
+                    || e.role == "AXComboBox"
+                    || (e.focused && e.role == "AXCell"))
+        })
+        .collect();
+    fields.sort_by_key(|e| !e.focused);
+    let items = fields
+        .into_iter()
+        .take(max)
+        .enumerate()
+        .map(|(i, field)| {
+            let n = i as u32 + 1;
+            let focus = if field.focused { " · focused" } else { "" };
+            Candidate {
+                n,
+                element_idx: field.idx,
+                score: if field.focused { 1.0 } else { 0.0 },
+                line: format!("{n}. {}{focus}", short_role(&field.role)),
+            }
+        })
+        .collect();
+    CandidateList {
+        win: snap.info.win,
+        items,
+    }
 }
 
 // ---------------------------------------------------------------- decide
@@ -2391,9 +3273,29 @@ async fn decide(
     win: &WindowInfo,
     intent: &Intent,
     seen: &Seen,
+    browser_dictation: bool,
 ) -> Result<(wingsuit_decide::Pick, u8), StepOutcome> {
-    let options = seen.options();
-    let screen = candidates::hide(&screen_text(win, seen.snapshot()), &ctx.typed_secrets());
+    let mut options = seen.options();
+    let screen = if browser_dictation {
+        // A single verified editor needs no browser title, URL or AX label.
+        String::new()
+    } else if intent.bare_dictation() {
+        // The picker still needs to distinguish e.g. Password from Body. Keep field
+        // labels out of the Plan client's candidate list, and values out of both.
+        let secrets = ctx.typed_secrets();
+        for n in seen.numbers() {
+            if let Some(target) = seen.target(n)
+                && let Some(line) = options.get_mut(&n.to_string())
+            {
+                let label = candidates::hide(&target.label, &secrets);
+                let label: String = label.chars().take(MAX_STATE_LABEL).collect();
+                line.push_str(&format!(" \"{label}\""));
+            }
+        }
+        String::new()
+    } else {
+        candidates::hide(&screen_text(win, seen.snapshot()), &ctx.typed_secrets())
+    };
     let input = DecideInput {
         transcript: intent.for_models(),
         utterance: intent.utterance,
@@ -2405,7 +3307,7 @@ async fn decide(
     // waiting beats a re-ask that queues behind it. The bar says so; the step gives up at
     // DECIDE_PATIENCE times the timeout.
     let soft = Duration::from_millis(u64::from(ctx.cfg.decide_timeout_ms));
-    let decided = ctx.router.decide(input);
+    let decided = ctx.router.action(input);
     tokio::pin!(decided);
     let res = tokio::select! {
         biased;
@@ -2430,23 +3332,16 @@ async fn decide(
         }
     };
     let waiting = |text: String| {
-        show_waiting(ctx, &text);
+        show_problem(ctx, &text);
         StepOutcome::Waiting(text)
     };
     let name = &ctx.cfg.picker_name;
     match res {
-        Ok(d) => match (d.pick, d.pick_error) {
-            (Some(pick), _) => Ok((pick, d.quick.risk)),
-            // Only the pick failed and nothing answers at its endpoint: a separate quick server
-            // is up, the picker is not.
-            (None, Some(DecideError::Unavailable(_))) => {
-                Err(waiting(copy::missing(name, MODELS_UP)))
-            }
-            // The router keeps the quick answers when only the pick failed: the picker is up.
-            (None, _) => Err(waiting(copy::picker_slow(name))),
-        },
-        Err(DecideError::Timeout) => Err(waiting(copy::picker_slow(name))),
-        Err(DecideError::Unavailable(_)) => Err(waiting(copy::missing(name, MODELS_UP))),
+        Ok((Ok(pick), risk)) => Ok((pick, risk)),
+        Ok((Err(DecideError::Unavailable(_)), _)) | Err(DecideError::Unavailable(_)) => {
+            Err(waiting(copy::missing(name, MODELS_UP)))
+        }
+        Ok((Err(_), _)) | Err(DecideError::Timeout) => Err(waiting(copy::picker_slow(name))),
         Err(DecideError::Cancelled) => Err(StepOutcome::Cancelled),
         Err(e) => Err(StepOutcome::Failed(format!("{}: {e}", ctx.cfg.picker_name))),
     }
@@ -2472,18 +3367,31 @@ enum Answer {
     Ended(StepOutcome),
 }
 
+fn no_match(ctx: &AgentCtx, intent: &Intent) -> StepOutcome {
+    if intent.phase == Phase::MidSentence {
+        return StepOutcome::Deferred;
+    }
+    show_waiting(ctx, copy::NO_MATCH);
+    StepOutcome::Question(copy::NO_MATCH.into())
+}
+
 /// Numbered badges over the top candidates and "Which one? 1–4" on the bar, then waits for an
 /// answer. Mid-sentence it never asks (the user is still talking): it defers instead. With no
 /// shell to show the question or take its answer (headless, a shell that left before it
 /// opened, or one that leaves while it is open) it never waits: the step ends as "no answer",
 /// blocked on the user.
-async fn ask(ctx: &AgentCtx, win: &WindowInfo, intent: &Intent, seen: &Seen) -> Answer {
+async fn ask(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    intent: &Intent,
+    seen: &Seen,
+    numbers: &[u32],
+) -> Answer {
     if intent.phase == Phase::MidSentence {
         return Answer::Ended(StepOutcome::Deferred);
     }
-    let numbers = seen.numbers();
     if numbers.is_empty() {
-        return Answer::Ended(StepOutcome::Failed("nothing on screen to pick".into()));
+        return Answer::Ended(no_match(ctx, intent));
     }
     if nobody_there(ctx) {
         return Answer::Ended(nobody_to_ask(ctx));
@@ -2494,10 +3402,12 @@ async fn ask(ctx: &AgentCtx, win: &WindowInfo, intent: &Intent, seen: &Seen) -> 
     while inbox.try_recv().is_ok() {}
 
     let k = numbers.len().min(MAX_BADGES);
-    let badges: Vec<Badge> = numbers[..k]
+    let displayed = &numbers[..k];
+    let badges: Vec<Badge> = displayed
         .iter()
-        .map(|n| Badge {
-            n: *n,
+        .enumerate()
+        .map(|(i, n)| Badge {
+            n: i as u32 + 1,
             rect: seen.target(*n).and_then(|t| t.frame).unwrap_or_default(),
         })
         .collect();
@@ -2507,7 +3417,7 @@ async fn ask(ctx: &AgentCtx, win: &WindowInfo, intent: &Intent, seen: &Seen) -> 
     let options: Vec<String> = if placed {
         Vec::new()
     } else {
-        numbers[..k]
+        displayed
             .iter()
             .filter_map(|n| seen.target(*n).map(|t| t.label))
             .collect()
@@ -2522,7 +3432,7 @@ async fn ask(ctx: &AgentCtx, win: &WindowInfo, intent: &Intent, seen: &Seen) -> 
     } else {
         Rect::default()
     };
-    let question = copy::which_one(None);
+    let question = copy::target_question(k, intent.bare_dictation());
     let id = ctx.ids.next();
     ctx.ui.send(CoreMsg::OverlayDraw {
         id,
@@ -2554,7 +3464,11 @@ async fn ask(ctx: &AgentCtx, win: &WindowInfo, intent: &Intent, seen: &Seen) -> 
             () = detached(&mut shell) => break Reply::Detached,
             () = ctx.cancel.cancelled() => break Reply::Stopped,
             msg = inbox.recv() => match msg {
-                Some(AgentInput::Answer(n)) if seen.target(n).is_some() => break Reply::Chose(n),
+                // Badge numbers are local to the displayed choices. A hidden candidate's
+                // original rank is never itself permission to click it.
+                Some(AgentInput::Answer(n)) if (1..=k as u32).contains(&n) => {
+                    break Reply::Chose(displayed[n as usize - 1]);
+                }
                 Some(AgentInput::Skip) | None => break Reply::Skipped,
                 // A number that is not on the list, or input meant for something else.
                 Some(_) => {}
@@ -2576,7 +3490,7 @@ async fn ask(ctx: &AgentCtx, win: &WindowInfo, intent: &Intent, seen: &Seen) -> 
 /// A question nobody can answer (no shell): the user is needed, and the outcome says so.
 fn nobody_to_ask(ctx: &AgentCtx) -> StepOutcome {
     let text = copy::HEADLESS_ASK.to_string();
-    show_waiting(ctx, &text);
+    show_problem(ctx, &text);
     StepOutcome::Blocked(text)
 }
 
@@ -2642,7 +3556,24 @@ fn draw_cursor(
     target: &Target,
     action: ActionKind,
 ) {
-    let (x, y) = target.frame.map_or_else(|| bar_point(win), |f| f.center());
+    // A scrollable AXTextArea can span thousands of lines beyond both edges
+    // of its window. Only the cursor uses the clipped frame. The driver still
+    // gets the original element token and geometry.
+    let (x, y) = match target.frame {
+        Some(f) if action == ActionKind::Scroll => {
+            let w = win.frame;
+            if w.intersects(&f) {
+                (
+                    (f.x.max(w.x) + (f.x + f.w).min(w.x + w.w)) / 2.0,
+                    (f.y.max(w.y) + (f.y + f.h).min(w.y + w.h)) / 2.0,
+                )
+            } else {
+                w.center()
+            }
+        }
+        Some(f) => f.center(),
+        None => bar_point(win),
+    };
     // A shortcut shows the keys it presses ("⌘T"), not the element it was aimed at.
     let shown = match (action, intent.keys.as_deref()) {
         (ActionKind::Shortcut, Some(keys)) => copy::keys_label(keys),
@@ -2690,6 +3621,18 @@ fn confirm_words(
     label: &str,
     text: &str,
 ) -> (String, Option<String>) {
+    if action == ActionKind::Shortcut
+        && cat == RiskCategory::Other
+        && label == FormatCommand::Left.chord().0
+    {
+        return ("rotate".into(), Some("left".into()));
+    }
+    if action == ActionKind::Type && cat == RiskCategory::Other && label == edit::BODY {
+        return ("append".into(), Some(text.into()));
+    }
+    if action == ActionKind::Type && cat == RiskCategory::Delete && label == edit::BODY {
+        return ("replace".into(), Some(text.to_string()));
+    }
     let verb = match cat {
         RiskCategory::Send => "send",
         RiskCategory::Delete => "delete",
@@ -2716,8 +3659,46 @@ fn confirm_words(
 enum Confirmed {
     Proceed,
     Cancelled,
+    Lost,
     /// The gate paused mid-countdown. The mark stays up (its id is kept) for the restart.
     Paused,
+}
+
+/// A new connection cannot complete a review shown by the previous one.
+/// A receiver keeps the generation from the start of this turn, even if a
+/// disconnect and reconnect are coalesced into a single notification.
+pub(crate) fn review_intact(ctx: &AgentCtx, epoch: u64) -> bool {
+    ctx.shell.as_ref().is_none_or(|rx| {
+        let attached = rx.borrow();
+        *attached && !attached.has_changed()
+    }) && ctx.ui.review_epoch() == Some(epoch)
+}
+
+fn review_lost(ctx: &AgentCtx, ids: &[u64]) -> StepOutcome {
+    if ctx.cancel.is_cancelled() {
+        return cancelled(ctx, ids);
+    }
+    clear(ctx, ids);
+    show_problem(ctx, copy::REVIEW_LOST);
+    StepOutcome::Blocked(copy::REVIEW_LOST.into())
+}
+
+/// A countdown authorizes one unchanged view. Ignore opaque driver token
+/// churn, but reject a new recipient, field, button, focus or permission.
+fn same_review(before: &WindowSnapshot, after: &WindowSnapshot) -> bool {
+    before.info == after.info
+        && !sysprompt::asks_to_allow(after)
+        && before.elements.len() == after.elements.len()
+        && before.elements.iter().zip(&after.elements).all(|(a, b)| {
+            a.role == b.role
+                && a.path == b.path
+                && a.label == b.label
+                && a.value == b.value
+                && a.frame == b.frame
+                && a.enabled == b.enabled
+                && a.focused == b.focused
+                && a.secure == b.secure
+        })
 }
 
 /// Confirm mark, confirm bar, optional speech, then the countdown on a child token. `mark` is
@@ -2775,8 +3756,15 @@ async fn soft_confirm(
     let touched = ctx.countdown.arm(win.win);
     // The countdown is the user's time to say stop, not the goal's.
     let _held = ctx.gate.hold();
+    let mut shell = ctx.shell.clone();
     let out = tokio::select! {
         biased;
+        () = ctx.cancel.cancelled() => ConfirmOutcome::Cancelled,
+        () = detached(&mut shell) => {
+            ctx.countdown.disarm();
+            clear(ctx, &[id]);
+            return Confirmed::Lost;
+        }
         () = ctx.gate.wait_paused() => {
             ctx.countdown.disarm();
             return Confirmed::Paused;
@@ -2799,52 +3787,6 @@ async fn soft_confirm(
 
 // ---------------------------------------------------------------- act and check
 
-/// The input the event tap may see for an action: cua-driver sends a scroll as wheel events
-/// and keys as key events. A click is the user's whenever a mouse-down comes (cua-driver
-/// presses through accessibility), and a menu or an app opened sends no input at all.
-fn echo_kind(action: ActionKind, target: &Target, intent: &Intent) -> Option<ActivityKind> {
-    if target.menu.is_some() {
-        return None;
-    }
-    match action {
-        ActionKind::Scroll => Some(ActivityKind::Scroll),
-        ActionKind::Type if intent.dictation.is_some() => Some(ActivityKind::KeyDown),
-        ActionKind::Shortcut => Some(ActivityKind::KeyDown),
-        _ => None,
-    }
-}
-
-/// Marks an agent's own input in a window as landing, then ends it when dropped, whether the
-/// driver call finished, failed or was cancelled.
-struct Echo<'a> {
-    leases: &'a std::sync::Mutex<crate::lease::LeaseTable>,
-    win: WindowRef,
-    kind: ActivityKind,
-}
-
-impl<'a> Echo<'a> {
-    fn new(ctx: &'a AgentCtx, win: WindowRef, kind: ActivityKind) -> Self {
-        ctx.leases
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .acting(win, kind);
-        Self {
-            leases: &ctx.leases,
-            win,
-            kind,
-        }
-    }
-}
-
-impl Drop for Echo<'_> {
-    fn drop(&mut self) {
-        self.leases
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .acted(self.win, self.kind, now_ns());
-    }
-}
-
 /// Issues the driver call. `running` (Open only) skips the launch of an app that is already
 /// running: `open_app` never activates anything, so there is nothing left to do. Returns the
 /// window `open_app` gave back, for an app it opened, and what the driver could prove.
@@ -2855,6 +3797,7 @@ async fn act(
     action: ActionKind,
     target: &Target,
     running: bool,
+    binding: Option<(&Aim, u64)>,
 ) -> Result<(Option<WindowInfo>, Effect), DriverError> {
     let mut span = ctx
         .tracer
@@ -2874,42 +3817,115 @@ async fn act(
     if let Some(path) = &target.menu {
         span = span.attr("menu", json!(path));
     }
-    // The event tap sees this input too: while it lands, and a moment after, it is not the
-    // user taking the window back.
-    let _echo = echo_kind(action, target, intent).map(|kind| Echo::new(ctx, win.win, kind));
-    let res = match (action, &target.element) {
-        // A menu command is pressed, whatever the action said.
-        (ActionKind::Click | ActionKind::Select | ActionKind::Type, _) if target.menu.is_some() => {
-            let path = target.menu.as_deref().unwrap_or_default();
-            d.press_menu(s, win.win, path).await.map(Some)
+    let aim = binding.map(|(aim, _)| aim);
+    let res = if let Some((Aim::Dismiss(dialog), revision)) = binding
+        && dialog.requires_ax()
+    {
+        // The visual X can overlap a link in another document. Only the
+        // named button itself may receive AXPress, never a point or token.
+        span = span.attr("route", json!("ax_press"));
+        match target.frame {
+            Some(frame)
+                if action == ActionKind::Click
+                    && target.role == "AXButton"
+                    && target.element.is_some()
+                    && target.point.is_none()
+                    && target.menu.is_none()
+                    && !target.secure =>
+            {
+                let (cancel, gate, leases, shell) = (
+                    ctx.cancel.clone(),
+                    ctx.gate.clone(),
+                    ctx.leases.clone(),
+                    ctx.shell.clone(),
+                );
+                let (owner, id, held) = (ctx.name.clone(), win.win, gate.held_for());
+                let current = std::sync::Arc::new(move || {
+                    if cancel.is_cancelled()
+                        || gate.is_paused()
+                        || gate.held_for() != held
+                        || shell.as_ref().is_some_and(|rx| {
+                            let attached = rx.borrow();
+                            !*attached || attached.has_changed() || rx.has_changed().is_err()
+                        })
+                    {
+                        return false;
+                    }
+                    let book = leases.lock().unwrap_or_else(|e| e.into_inner());
+                    book.viewport(id) == revision && book.holder(id).as_ref() == Some(&owner)
+                });
+                if let Some(layer) = dialog.layer() {
+                    span = span.attr("layer", json!(true));
+                    d.press_web_layer_button(
+                        win,
+                        dialog.address(),
+                        &layer,
+                        &target.label,
+                        frame,
+                        current,
+                    )
+                    .await
+                } else {
+                    d.press_web_button(win, dialog.address(), &target.label, frame, current)
+                        .await
+                }
+                .map(Some)
+            }
+            _ => Err(DriverError::StaleElement("web button".into())),
         }
-        (ActionKind::Open, _) if running => Ok(None),
-        (ActionKind::Open, _) => d.open_app(s, &target.label).await.map(|w| {
-            opened = Some(w);
-            None
-        }),
-        (ActionKind::Shortcut, _) => match intent.keys.as_deref() {
-            Some(keys) => d.press_keys(s, win.win, keys).await.map(Some),
-            None => Err(DriverError::NotFound(copy::NO_SHORTCUT.to_string())),
-        },
-        (ActionKind::Click | ActionKind::Select, Some(el)) => d.click(s, el).await.map(Some),
-        // Only pixels located it: click the point the ghost cursor showed.
-        (ActionKind::Click | ActionKind::Select, None) if target.point.is_some() => {
-            let (x, y) = target.point.unwrap_or_default();
-            d.click_point(s, win.win, x, y).await.map(Some)
+    } else {
+        match (action, &target.element) {
+            // A menu command is pressed, whatever the action said.
+            (ActionKind::Click | ActionKind::Select | ActionKind::Type, _)
+                if target.menu.is_some() =>
+            {
+                let path = target.menu.as_deref().unwrap_or_default();
+                d.press_menu(s, win.win, path).await.map(Some)
+            }
+            (ActionKind::Open, _) if running => Ok(None),
+            (ActionKind::Open, _) => d.open_app(s, &target.label).await.map(|w| {
+                opened = Some(w);
+                None
+            }),
+            (ActionKind::Shortcut, _) => match intent.keys.as_deref() {
+                Some(keys) if matches!(aim, Some(Aim::Format(cmd)) if *cmd != FormatCommand::Save) => {
+                    match d.press_format_keys(s, win, keys).await {
+                        Ok((out, route)) => {
+                            span = span.attr("format_route", json!(route));
+                            Ok(Some(out))
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                Some(keys) => d.press_keys(s, win.win, keys).await.map(Some),
+                None => Err(DriverError::NotFound(copy::NO_SHORTCUT.to_string())),
+            },
+            (ActionKind::Click | ActionKind::Select, Some(el)) => d.click(s, el).await.map(Some),
+            // Only pixels located it: click the point the ghost cursor showed.
+            (ActionKind::Click | ActionKind::Select, None) if target.point.is_some() => {
+                let (x, y) = target.point.unwrap_or_default();
+                d.click_point(s, win.win, x, y).await.map(Some)
+            }
+            // With no words to type, typing means "put the caret there": the user dictates next.
+            (ActionKind::Type, Some(el)) => match intent.dictation.as_deref() {
+                Some(text) if matches!(aim, Some(Aim::Document(_))) => {
+                    d.set_value(s, el, text).await.map(Some)
+                }
+                Some(text) => d.type_text(s, el, text).await.map(Some),
+                None => d.click(s, el).await.map(Some),
+            },
+            (ActionKind::Scroll, Some(el)) => scroll_call(
+                ctx,
+                SCROLL_DELIVERY,
+                d.scroll(s, el, scroll_lines(&intent.text)),
+            )
+            .await
+            .map(Some),
+            _ => Err(DriverError::NotFound(format!(
+                "no {} target",
+                action_verb(action)
+            ))),
         }
-        // With no words to type, typing means "put the caret there": the user dictates next.
-        (ActionKind::Type, Some(el)) => match intent.dictation.as_deref() {
-            Some(text) => d.type_text(s, el, text).await.map(Some),
-            None => d.click(s, el).await.map(Some),
-        },
-        (ActionKind::Scroll, Some(el)) => {
-            d.scroll(s, el, scroll_lines(&intent.text)).await.map(Some)
-        }
-        _ => Err(DriverError::NotFound(format!(
-            "no {} target",
-            action_verb(action)
-        ))),
     };
     let res = match res {
         Ok(Some(o)) if !o.ok => Err(DriverError::Protocol(format!(
@@ -2948,6 +3964,13 @@ enum Check<'a> {
 /// What landed, for the check.
 struct Acted<'a> {
     action: ActionKind,
+    document: bool,
+    save_url: Option<String>,
+    page: bool,
+    formatting: Option<FormatCommand>,
+    font_sizes: Option<Vec<f64>>,
+    viewport: Option<ScrollPosition>,
+    lost_scroll: Option<&'a scroll::ReceiptGuard>,
     target: &'a Target,
     effect: Effect,
     /// The window's pixels before the action, when this agent may take them.
@@ -2967,7 +3990,7 @@ struct MenuBefore<'a> {
 async fn app_windows(ctx: &AgentCtx, pid: i32) -> Option<Vec<u32>> {
     let mut ids: Vec<u32> = ctx
         .driver
-        .list_windows()
+        .visible_windows()
         .await
         .ok()?
         .into_iter()
@@ -2994,6 +4017,52 @@ async fn menu_moved(ctx: &AgentCtx, win: &WindowInfo, before: &MenuBefore<'_>) -
     }
 }
 
+/// A browser often acknowledges a click well before the next page loads. A
+/// focus ring, a disappearing toolbar and unrelated pixel changes prove
+/// nothing. Poll only the leased window, and never dispatch the click again.
+async fn link_destination(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    intent: &Intent,
+    before: &WindowSnapshot,
+) -> Option<WindowSnapshot> {
+    let old = crate::web::https_address(before, win)?;
+    let read = async {
+        for delay in [0, 60, 100, 180, 300, 480, 550] {
+            if delay > 0 {
+                sleep(Duration::from_millis(delay)).await;
+            }
+            if ctx.gate.is_paused() || !edit::leased(ctx, win.win) {
+                break;
+            }
+            let Ok(next) = read_snapshot(ctx, win.win, intent, true).await else {
+                continue;
+            };
+            if next.info.win != win.win
+                || next.info.bundle_id != win.bundle_id
+                || !sysprompt::usable(&next.info)
+                || sysprompt::asks_to_allow(&next)
+                || ctx.gate.is_paused()
+                || !edit::leased(ctx, win.win)
+            {
+                break;
+            }
+            if let Some(address) = crate::web::https_address(&next, &next.info)
+                && (address != old
+                    || (!next.info.title.is_empty() && next.info.title != before.info.title))
+            {
+                return Some(next);
+            }
+        }
+        None
+    };
+    tokio::select! {
+        biased;
+        () = ctx.cancel.cancelled() => None,
+        result = tokio::time::timeout(Duration::from_millis(2000), read) => result.ok().flatten(),
+    }
+}
+
 /// Whether anything meaningful changed, whether the check passed (`None` when there is
 /// nothing it could tell), and the window after the action when it was read. Accessibility
 /// first; pixels only when it shows nothing, the driver proved nothing, and pixels were taken
@@ -3015,7 +4084,149 @@ async fn check_action(
         .agent(&ctx.name);
     let mut seen_after = None;
     let (changed, passed) = match check {
-        Check::Window(before) => match snapshot(ctx, win.win, intent).await {
+        Check::Window(before) if acted.action == ActionKind::Scroll => {
+            let read = read_snapshot(ctx, win.win, intent, acted.page);
+            let (snapshot, movement) = tokio::join!(scroll_call(ctx, SCROLL_READ, read), async {
+                let position = acted.viewport?;
+                viewport_moved(ctx, win, acted.target, position, scroll_lines(&intent.text)).await
+            });
+            match snapshot {
+                Ok(after)
+                    if !after.elements.is_empty()
+                        && after.info.win == before.info.win
+                        && after.info.bundle_id == before.info.bundle_id
+                        && sysprompt::usable(&after.info)
+                        && !sysprompt::asks_to_allow(&after)
+                        && (!acted.page
+                            || crate::web::https_address(before, win).is_some_and(|url| {
+                                crate::web::https_address(&after, win) == Some(url)
+                            })) =>
+                {
+                    // Edits to a document do not prove scrolling. When the
+                    // viewport is measurable, require movement in the requested
+                    // direction on the same document.
+                    let result = match acted.viewport {
+                        _ if let Some(guard) = acted.lost_scroll => {
+                            // A stationary edge only proves a completed attempt
+                            // if the driver acknowledged delivery. A generic
+                            // window diff can never replace a missing receipt.
+                            let moved = movement == Some(true)
+                                && scroll::same_view(win, before, &after, acted.target)
+                                && guard.intact(ctx, win);
+                            (moved, moved.then_some(true))
+                        }
+                        Some(_) if before.info.title != after.info.title => (false, None),
+                        Some(_) => (movement == Some(true), movement),
+                        None => {
+                            let changed = verify::check(before, &after, None).ok;
+                            let passed = match (changed, acted.effect) {
+                                (false, Effect::Unconfirmed) => None,
+                                _ => Some(changed || acted.effect == Effect::Confirmed),
+                            };
+                            (changed, passed)
+                        }
+                    };
+                    seen_after = Some(after);
+                    result
+                }
+                _ => (false, None),
+            }
+        }
+        Check::Window(before)
+            if acted.page && acted.action == ActionKind::Click && acted.target.role == "AXLink" =>
+        {
+            seen_after = link_destination(ctx, win, intent, before).await;
+            let moved = seen_after.is_some();
+            (moved, Some(moved))
+        }
+        Check::Window(_) if let Some(command) = acted.formatting => {
+            // Prefer direct evidence when the app exposes text styles. An
+            // arbitrary change to the window cannot prove a font edit or Save.
+            let mut matched = ctx
+                .driver
+                .format_target(win, command == FormatCommand::SelectAll)
+                .await;
+            let confirmed = acted.effect == Effect::Confirmed;
+            // The application may still be rebuilding its AX children after a
+            // format change or Save. Retry only the read, never the command.
+            if !matched && (command != FormatCommand::Save || confirmed) {
+                sleep(Duration::from_millis(120)).await;
+                matched = ctx
+                    .driver
+                    .format_target(win, command == FormatCommand::SelectAll)
+                    .await;
+            }
+            let passed = match command {
+                FormatCommand::Save => Some(matched && confirmed),
+                FormatCommand::SelectAll => Some(matched),
+                _ if let Some(before) = &acted.font_sizes => {
+                    let ok = matched
+                        && ctx
+                            .driver
+                            .font_sizes(win)
+                            .await
+                            .is_some_and(|after| command.matches_sizes(before, &after));
+                    Some(ok)
+                }
+                _ if matched && acted.effect == Effect::Unverifiable => None,
+                _ => Some(matched && confirmed),
+            };
+            (passed == Some(true), passed)
+        }
+        Check::Window(before) if acted.document && acted.action == ActionKind::Shortcut => {
+            // A verified receipt or independent persisted bytes, plus an
+            // exact read of the editor. The text area alone proves no Save.
+            if intent.keys.as_deref() == Some("cmd+s") {
+                seen_after = match (acted.effect, acted.save_url.as_deref()) {
+                    (Effect::Confirmed, url) => edit::saved(ctx, before, url).await,
+                    (Effect::Unverifiable, Some(url)) => {
+                        edit::save::persisted(ctx, before, url).await
+                    }
+                    _ => None,
+                };
+            }
+            (false, Some(seen_after.is_some()))
+        }
+        Check::Window(before) if acted.document => {
+            let after = edit::read(ctx, win.win).await.ok();
+            let (was, now) = field_values(before, after.as_ref(), acted.target);
+            let expected = intent.dictation.as_deref().or(was);
+            let ok = after
+                .as_ref()
+                .is_some_and(|s| s.info.title == before.info.title)
+                && expected.is_some()
+                && now == expected;
+            let changed = ok && now != was;
+            seen_after = after;
+            (changed, Some(ok))
+        }
+        Check::Window(before)
+            if acted.action == ActionKind::Type
+                && acted.menu.is_none()
+                && let Some(text) = intent.dictation.as_deref() =>
+        {
+            // AX can expose part of an insertion before the rest arrives. Read
+            // once more on a mismatch. Changes elsewhere in the window (e.g.
+            // focus) prove nothing about this field. A lost window is no proof
+            // either, unless the driver itself read the text back.
+            let mut changed = false;
+            let mut first = true;
+            loop {
+                seen_after = read_snapshot(ctx, win.win, intent, acted.page).await.ok();
+                let (was, now) = field_values(before, seen_after.as_ref(), acted.target);
+                changed |= was.zip(now).is_some_and(|(a, b)| a != b);
+                let typed = verify::typed(was, now, text, acted.target.secure);
+                if first && typed == Some(false) && !acted.target.secure {
+                    first = false;
+                    sleep(Duration::from_millis(60)).await;
+                    continue;
+                }
+                let confirmed = first && acted.effect == Effect::Confirmed;
+                let passed = typed.or_else(|| confirmed.then_some(true));
+                break (changed || passed == Some(true), passed);
+            }
+        }
+        Check::Window(before) => match read_snapshot(ctx, win.win, intent, acted.page).await {
             Ok(after) => {
                 let mut v = verify::check(before, &after, None);
                 if !v.ok
@@ -3026,12 +4237,6 @@ async fn check_action(
                     v = verify::check(before, &after, Some((b, &a)));
                 }
                 let confirmed = acted.effect == Effect::Confirmed;
-                let passed = match (acted.action, intent.dictation.as_deref()) {
-                    _ if acted.menu.is_some() => None,
-                    (ActionKind::Type, Some(text)) => typed_in(before, &after, acted.target, text)
-                        .or_else(|| confirmed.then_some(true)),
-                    _ => Some(v.ok || confirmed),
-                };
                 seen_after = Some(after);
                 match &acted.menu {
                     // A menu command: its window or its app changed, or nothing shows it (done,
@@ -3040,7 +4245,7 @@ async fn check_action(
                         let ok = v.ok || confirmed || menu_moved(ctx, win, m).await;
                         (ok, ok.then_some(true))
                     }
-                    None => (v.ok, passed),
+                    None => (v.ok, Some(v.ok || confirmed)),
                 }
             }
             Err(DriverError::NotFound(_)) => (true, Some(true)),
@@ -3052,22 +4257,15 @@ async fn check_action(
         Check::App { name, .. } => (app_running(ctx, name).await, None),
         Check::Nothing => (false, None),
     };
+    let span = if acted.lost_scroll.is_some() {
+        span.attr("receipt_lost", json!(true))
+    } else {
+        span
+    };
     span.attr("changed", json!(changed))
         .attr("passed", json!(passed))
         .end();
     (changed, passed, seen_after)
-}
-
-/// Whether typing `text` into `target` landed (`verify::typed`): `None` when its value cannot
-/// be read before or after.
-fn typed_in(
-    before: &WindowSnapshot,
-    after: &WindowSnapshot,
-    target: &Target,
-    text: &str,
-) -> Option<bool> {
-    let (was, now) = field_values(before, Some(after), target);
-    verify::typed(was, now, text, target.secure)
 }
 
 /// The value `target` held before the action and holds after it, each when it can be read.
@@ -3113,6 +4311,7 @@ async fn record_undo(
     class: ActionClass,
     action: ActionKind,
     target: &Target,
+    document: bool,
 ) {
     let kind = match (action, &target.element, target.selector()) {
         // A password field reads back bullets: its value is never read for undo, and never
@@ -3122,6 +4321,11 @@ async fn record_undo(
         }
         (ActionKind::Type, Some(el), Some(sel)) if intent.dictation.is_some() => {
             match before.map(|b| field_values(b, after, target)) {
+                Some((Some(was), Some(now))) if document => UndoKind::DocumentChange {
+                    title: win.title.clone(),
+                    before: was.to_owned(),
+                    after: now.to_owned(),
+                },
                 Some((Some(was), Some(now))) => UndoKind::ValueChange {
                     target: el.clone(),
                     sel,
@@ -3184,7 +4388,7 @@ async fn stuck(
             Some(&ctx.name),
             json!({"label": label, "headless": true}),
         );
-        show_waiting(ctx, &title);
+        show_problem(ctx, &title);
         return StepOutcome::Blocked(title);
     }
     let mut inbox = ctx.inbox.lock().await;
@@ -3217,7 +4421,7 @@ async fn stuck(
             // The shell left: nobody can answer the card, so it ends as a headless one does.
             () = detached(&mut shell) => {
                 clear(ctx, &[id]);
-                show_waiting(ctx, &title);
+                show_problem(ctx, &title);
                 return StepOutcome::Blocked(title);
             }
             () = ctx.cancel.cancelled() => break None,
@@ -3502,6 +4706,47 @@ async fn late_llm_pick(
         p = llm_pick(ctx, llm, intent, list, 0.0) => p,
     };
     Ok(picked.filter(|m| !tried.contains(m)))
+}
+
+/// Ground weak picks in what the user named. An explicit local click without a Plan model
+/// keeps the picker's normal disambiguation ("click that"). After the model abstains, or
+/// for a broader goal, require more than a generic verb or a prefix like "win" in "Window".
+/// `None` keeps the ordinary picker. An empty list means this window has no plausible answer.
+fn matching_choices(seen: &Seen, intent: &Intent, llm_tried: bool) -> Option<Vec<u32>> {
+    let said = words(intent.for_models());
+    let pointing = matches!(
+        said.first().map(String::as_str),
+        Some("click" | "press" | "tap" | "select" | "choose")
+    );
+    if !llm_tried && pointing {
+        return None;
+    }
+    // "Go to the site and play it" does not name a Play control. But "click Play" does.
+    let mut object: Vec<_> = if pointing {
+        said[1..].iter().collect()
+    } else {
+        said.iter()
+            .filter(|w| !crate::spans::COMMAND_VERBS.contains(&w.as_str()))
+            .collect()
+    };
+    if !pointing
+        && object.is_empty()
+        && let Some(last) = said.last()
+    {
+        object.push(last);
+    }
+    Some(
+        seen.numbers()
+            .into_iter()
+            .filter(|&n| {
+                seen.target(n).is_some_and(|target| {
+                    words(&target.label)
+                        .iter()
+                        .any(|word| object.contains(&word))
+                })
+            })
+            .collect(),
+    )
 }
 
 /// The next guess after the picker's own: the best-listed candidate not tried yet whose own
@@ -3844,8 +5089,35 @@ fn compose_context(win: &WindowInfo, snap: Option<&WindowSnapshot>, target: &Tar
 }
 
 /// The target deep think named, in the window as it is now.
-fn forced_target(seen: &Seen, intent: &Intent, f: &Forced) -> Option<Target> {
+fn forced_target(seen: &Seen, win: &WindowInfo, intent: &Intent, f: &Forced) -> Option<Target> {
     match &f.aim {
+        Aim::Dismiss(dialog) => {
+            if f.action != ActionKind::Click {
+                return None;
+            }
+            if dialog.requires_ax() {
+                return Some(Target::element(
+                    0,
+                    win.win,
+                    dialog.button(seen.snapshot()?, win)?,
+                ));
+            }
+            let icon = dialog.target(seen.snapshot()?, win)?;
+            Some(Target {
+                // A shape with no readable label keeps the pixel risk floor.
+                unread: true,
+                ..Target::pixels(0, dialog.label(), POINT_ROLE, icon)
+            })
+        }
+        Aim::Link(request) => {
+            let el = request.target(seen.snapshot()?, win)?;
+            Some(Target::element(0, win.win, el))
+        }
+        Aim::Document(doc) => {
+            let snap = seen.snapshot()?;
+            let el = doc.field(snap)?;
+            Some(Target::element(0, snap.info.win, el))
+        }
         Aim::Element(sel) => {
             let Seen::Window { snap, list, .. } = seen else {
                 return None;
@@ -3864,9 +5136,21 @@ fn forced_target(seen: &Seen, intent: &Intent, f: &Forced) -> Option<Target> {
             under.as_deref(),
             intent.for_models().trim(),
         )),
-        Aim::Keys => Some(Target {
+        Aim::Keys | Aim::Format(_) => Some(Target {
             n: 0,
-            label: intent.keys.as_deref().map(copy::keys_label)?,
+            label: if let Aim::Format(cmd) = f.aim {
+                let snap = seen.snapshot()?;
+                if snap.info.win != win.win
+                    || snap.info.title != win.title
+                    || snap.info.bundle_id != win.bundle_id
+                    || sysprompt::asks_to_allow(snap)
+                {
+                    return None;
+                }
+                cmd.chord().0.to_owned()
+            } else {
+                intent.keys.as_deref().map(copy::keys_label)?
+            },
             role: KEYS_ROLE.into(),
             frame: None,
             element: None,
@@ -3976,6 +5260,10 @@ async fn deep_think(
 
 // ---------------------------------------------------------------- ui helpers
 
+fn show_problem(ctx: &AgentCtx, text: &str) {
+    ctx.ui.send(CoreMsg::Bar(bar_problem(&ctx.name, text)));
+}
+
 fn show_waiting(ctx: &AgentCtx, text: &str) {
     ctx.ui.send(CoreMsg::Bar(bar_waiting(&ctx.name, text)));
 }
@@ -4068,6 +5356,17 @@ async fn append_row(path: &Path, row: &RowOut<'_>) -> Result<(), String> {
 mod tests {
     use super::{app_named_in, names_an_app};
 
+    #[test]
+    fn one_line_scroll_is_a_single_step_and_preserves_direction() {
+        assert_eq!(super::scroll_lines("Scroll down one line"), -1);
+        assert_eq!(super::scroll_lines("Scroll UP 1 line."), 1);
+        assert_eq!(super::scroll_lines("Scroll down"), -super::SCROLL_LINES);
+        assert_eq!(
+            super::scroll_lines("Scroll up one page"),
+            super::SCROLL_LINES
+        );
+    }
+
     fn apps(names: &[&str]) -> Vec<String> {
         names.iter().map(|n| n.to_string()).collect()
     }
@@ -4114,6 +5413,12 @@ mod tests {
     fn an_everyday_word_is_the_app_only_when_marked() {
         for (app, said, want) in [
             ("Cursor", "move the cursor to the end of the line", false),
+            ("Cursor", "look at the cursor at the end of the line", false),
+            ("T3 Code (Beta)", "look at T3 at the open editor", true),
+            ("T3 Code", "look at T3 at the open editor", true),
+            ("T3 Code (Beta)", "check the build in T3 Code", true),
+            ("T3 Code (Beta)", "change cell T3", false),
+            ("T3 Code (Beta)", "look at T3 and U3 in the table", false),
             ("Cursor", "open cursor", true),
             ("Cursor", "in cursor, run the tests", true),
             ("Cursor", "cursor's frozen", true),
@@ -4153,6 +5458,12 @@ mod tests {
                 "{said}"
             );
         }
+    }
+
+    #[test]
+    fn a_short_app_name_must_identify_one_running_app() {
+        let running = apps(&["T3 Code", "T3 Code (Beta)"]);
+        assert_eq!(app_named_in(&running, "look at T3 at the top tab"), None);
     }
 
     /// Distinctive names, and names of more than one word, need no mark.

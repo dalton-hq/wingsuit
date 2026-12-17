@@ -215,7 +215,8 @@ func glassTests() {
 
     test("snapshots cover the pill, the toast and both appearances") {
         let names = MainActor.assumeIsolated { Snapshot.plannedNames() }
-        for name in ["pill-idle", "panel", "toast", "settings-general", "mark-badges", "setup-fresh"] {
+        for name in ["pill-idle", "pill-allow", "panel", "panel-parallel", "panel-reply", "toast", "settings-general",
+                     "mark-badges", "setup-fresh"] {
             expect(names.contains("\(name)-dark"), "\(name)-dark")
             expect(names.contains("\(name)-light"), "\(name)-light")
         }

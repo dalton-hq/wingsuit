@@ -2,48 +2,38 @@
 
 use std::collections::HashMap;
 
-use wingsuit_proto::messages::ActivityKind;
 use wingsuit_proto::screen::WindowRef;
-
-/// How long after its own input lands the event tap's report of it may still arrive.
-pub const ECHO_NS: u64 = 1_500_000_000;
 
 #[derive(Debug, Default)]
 pub struct LeaseTable {
-    holders: HashMap<WindowRef, String>,
-    /// Wingsuit's own input per window and kind: until when the event tap's report of it is
-    /// an echo, not the user. `u64::MAX` while the input is landing.
-    echoes: HashMap<(WindowRef, ActivityKind), u64>,
+    holders: HashMap<WindowRef, Holder>,
+    serial: u64,
+}
+
+#[derive(Debug)]
+struct Holder {
+    agent: String,
+    generation: u64,
+    viewport: u64,
 }
 
 impl LeaseTable {
-    /// Wingsuit's own `kind` of input starts landing in `win`.
-    pub fn acting(&mut self, win: WindowRef, kind: ActivityKind) {
-        self.echoes.insert((win, kind), u64::MAX);
-    }
-
-    /// Wingsuit's own `kind` of input in `win` ended at `now_ns`.
-    pub fn acted(&mut self, win: WindowRef, kind: ActivityKind, now_ns: u64) {
-        self.echoes.retain(|_, until| *until >= now_ns);
-        self.echoes
-            .insert((win, kind), now_ns.saturating_add(ECHO_NS));
-    }
-
-    /// Whether `kind` of input in `win` at `now_ns` is Wingsuit's own, seen by the event tap.
-    pub fn is_echo(&self, win: WindowRef, kind: ActivityKind, now_ns: u64) -> bool {
-        self.echoes
-            .get(&(win, kind))
-            .is_some_and(|until| now_ns <= *until)
-    }
-
     /// Takes the lease on `win`. Re-acquiring your own lease is fine. If another agent holds
     /// it, returns that agent's name.
     pub fn acquire(&mut self, agent: &str, win: WindowRef) -> Result<(), String> {
         match self.holders.get(&win) {
-            Some(holder) if holder != agent => Err(holder.clone()),
+            Some(holder) if holder.agent != agent => Err(holder.agent.clone()),
             Some(_) => Ok(()),
             None => {
-                self.holders.insert(win, agent.to_string());
+                self.serial = self.serial.wrapping_add(1);
+                self.holders.insert(
+                    win,
+                    Holder {
+                        agent: agent.to_owned(),
+                        generation: self.serial,
+                        viewport: 0,
+                    },
+                );
                 Ok(())
             }
         }
@@ -51,17 +41,33 @@ impl LeaseTable {
 
     /// Frees `win`, but only when `agent` is the one holding it.
     pub fn release(&mut self, agent: &str, win: WindowRef) {
-        if self.holders.get(&win).is_some_and(|h| h == agent) {
+        if self.holders.get(&win).is_some_and(|h| h.agent == agent) {
             self.holders.remove(&win);
         }
     }
 
     pub fn release_all(&mut self, agent: &str) {
-        self.holders.retain(|_, holder| holder != agent);
+        self.holders.retain(|_, holder| holder.agent != agent);
+    }
+
+    pub(crate) fn scrolled(&mut self, win: WindowRef) {
+        if let Some(holder) = self.holders.get_mut(&win) {
+            holder.viewport = holder.viewport.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn viewport(&self, win: WindowRef) -> u64 {
+        self.holders.get(&win).map_or(0, |h| h.viewport)
+    }
+
+    /// Scrolls and repeated checks keep the same lease. A release followed by
+    /// acquisition by another task in the same agent slot breaks continuity.
+    pub(crate) fn generation(&self, win: WindowRef) -> Option<u64> {
+        self.holders.get(&win).map(|h| h.generation)
     }
 
     pub fn holder(&self, win: WindowRef) -> Option<String> {
-        self.holders.get(&win).cloned()
+        self.holders.get(&win).map(|h| h.agent.clone())
     }
 
     /// The windows `agent` holds, sorted.
@@ -69,7 +75,7 @@ impl LeaseTable {
         let mut wins: Vec<_> = self
             .holders
             .iter()
-            .filter(|(_, h)| *h == agent)
+            .filter(|(_, h)| h.agent == agent)
             .map(|(w, _)| *w)
             .collect();
         wins.sort();
@@ -81,5 +87,31 @@ impl LeaseTable {
         let mut wins: Vec<_> = self.holders.keys().copied().collect();
         wins.sort();
         wins
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_agent_slot_and_viewport_are_not_proof_of_a_continuous_lease() {
+        let mut leases = LeaseTable::default();
+        let window = WindowRef {
+            pid: 21,
+            window_id: 14,
+        };
+        leases.acquire("A", window).unwrap();
+        let first = leases.generation(window).unwrap();
+        leases.scrolled(window);
+        leases.release("B", window);
+        leases.acquire("A", window).unwrap();
+        assert_eq!(leases.generation(window), Some(first));
+        assert_eq!(leases.viewport(window), 1);
+        leases.release_all("A");
+        assert_eq!(leases.generation(window), None);
+        leases.acquire("A", window).unwrap();
+        assert_ne!(leases.generation(window), Some(first));
+        assert_eq!(leases.viewport(window), 0);
     }
 }

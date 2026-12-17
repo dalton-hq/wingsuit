@@ -1,6 +1,6 @@
 # The teammate suite
 
-46 tasks said the way a teammate says them ("oh and butter, stick it at the bottom of that grocery
+Tasks said the way a teammate says them ("oh and butter, stick it at the bottom of that grocery
 doc n save"), run through `wingsuit do` and scored by what really changed.
 
 ```sh
@@ -8,17 +8,105 @@ scripts/qa-teammate.sh --preflight          # read-only: can this terminal see t
 scripts/qa-teammate.sh --dry-run            # what would run
 scripts/qa-teammate.sh                      # the whole suite
 scripts/qa-teammate.sh --kind goal          # or --wording messy, --tag spotify, or task ids
+scripts/qa-teammate.sh --tag team           # read two invoices, compare schedules, then write a third doc
+scripts/qa-teammate.sh --tag role-fixture   # ten tasks from everyday and professional work
+scripts/qa-teammate.sh --tag holdout       # four frozen requests scored separately
+scripts/qa-teammate.sh --tag unseen        # five additional multi-step requests
+scripts/qa-teammate.sh --tag fresh         # comparison, schedule amendments and staged copies
+scripts/qa-teammate.sh --tag blind         # two independently written tasks
+scripts/qa-teammate.sh s17-scroll-document  # verify actual downward movement in TextEdit
+scripts/qa-teammate.sh m20-scroll-and-open  # verify both movement and a new Calculator window
 scripts/qa-teammate.sh --fake               # tests the runner: fake desktop, stub wingsuit
 scripts/qa-teammate.sh --self-test          # the hermetic tests, also part of `make test`
 ```
 
-Results go to `evals/teammate/results/<timestamp>.jsonl` (gitignored), one line per task as it
-finishes: `status` (pass, fail, skip, error), `wall_s`, `last` (the answer, else the last step or
-error), `outcomes`. The summary shows pass rate, median and p95 by kind and by wording. Skips are
-left out of the rates. The exit status is 1 if anything failed or a setup broke.
+### Exercise the installed Ask panel
+
+The runner can send the exact same requests through the native Ask field. Open
+the signed app from `/Applications`, show the steps in Wingsuit and leave the
+field empty. The AX driver checks the running binary, enters each instruction
+once and reads the visible response. It refuses a draft, active job, paused
+worker, manual approval or ambiguous receipt. The original task checks still
+run separately. A file that looks right does not rescue a missing receipt.
+
+Four additional requests live in `holdouts/` so the original groups stay fixed.
+Run the ranking request last since its saved document may remain open in TextEdit
+after inspection.
+
+```sh
+scripts/qa-teammate.sh --wingsuit "$PWD/scripts/qa_panel.py" --tasks evals/teammate/holdouts j01 k01
+scripts/qa-teammate.sh --wingsuit "$PWD/scripts/qa_panel.py" --tasks evals/teammate/holdouts q02
+scripts/qa-teammate.sh --wingsuit "$PWD/scripts/qa_panel.py" --tasks evals/teammate/holdouts q01
+```
+
+- **j01** asks for a revised print layout from two open notes. It checks the
+  entire saved file, both source notes, and the open documents.
+- **k01** revises a shared household balance using a new percentage split,
+  checking the saved amount against the original bills and completed refunds.
+- **q02** checks a constrained cutting plan, the amount wasted, Calculator
+  opening and all three source notes.
+- **q01** changes the selection rule, removes staff votes and checks the saved
+  ranking, the output format and the untouched source notes.
+
+These were blind at first submission. After a failure becomes visible to an
+engineer, retain it and label further runs as regressions. Preserve the suite's
+original instruction, independent checker, time budget and success criteria.
+
+## Reading results
+
+Each task writes one line to `evals/teammate/results/<timestamp>.jsonl` (gitignored).
+The summary groups pass rates, median time and p95 by task kind and wording. Rates
+include passes and failures only. The runner exits with 1 on a failure or runner error.
+
+- `status` is `pass`, `fail`, `skip` or `error`. A pass requires a successful check,
+  an on-time zero exit from Wingsuit and confirmed cleanup.
+- `reported_success` is true when Wingsuit exits 0 on time and returns one or more
+  JSON outcomes, all `done` or `answered`. A dry-run preview makes no completion claim.
+- `check_ok` records the check's verdict when available. The check should exit 0 for a
+  match or 1 for a mismatch. Exit 75 skips an unavailable check. Other exits indicate
+  a runner error. Missing or empty checks are rejected before setup.
+- `false_success` is true when an independent check contradicts a reported success.
+  These tasks still count as failures. The summary lists the claim and the failed
+  check together and gives the count out of all independently checked success reports.
+  Timeouts, nonzero Wingsuit exits, skips, setup or cleanup failures, unavailable
+  checks and tasks tagged `self-report` are excluded from both counts.
+
+Use `last`, `outcomes`, `wall_s`, `wingsuit_exit` and `reason` to investigate a mismatch.
+For a repeatable check of the runner itself, run `scripts/qa-teammate.sh --fake --tag role-fixture`
+and repeat with `QA_STUB=noop`. The first stub performs the work on the fake desktop.
+The second claims completion without doing it and should yield ten false successes.
+These runs measure the checks. Live performance requires a separate desktop run.
+
+## Role fixtures
+
+| ID | What the check verifies |
+|---|---|
+| `r01-design-brief` | A designer's backup matches the original brief in a separate file. |
+| `r02-retest-checklist` | A QA checklist contains only the unfinished actions from triage. |
+| `r03-startup-regression` | An engineer's answer gives the old and new cold start times in order. |
+| `r04-packing-and-calculator` | The saved packing list includes sunscreen and Calculator opens. |
+| `r05-ceo-runway` | The selected hiring scenario meets the board's runway floor using existing cash. |
+| `r06-founder-launchbook` | The saved handoff preserves the previous text and pairs both commitments with owners and deadlines. |
+| `r07-ops-closeout` | The saved closeout adds actual expenses from three ledgers and preserves the source files. |
+| `r08-checkpoint-reload` | The answer identifies the first bad reload in a game tester's notes, with the expected and actual checkpoints in order. |
+| `r09-palette-export` | The JPEG keeps the source dimensions and approximate colors. The original PNG stays byte-for-byte intact. |
+| `r10-door-list` | The saved roster lists each confirmed guest once in surname order, with no status labels or extra lines. |
+
+The checkpoint task tests reading a playtest log. It does not run a game.
+The export check uses macOS `sips` to decode both files and compares eight color
+samples with a tolerance for JPEG compression. It checks for a recognizable copy
+and does not measure fine image quality.
+
+## Generalization checks
+
+Record the installed build ID, exact prompts and checks before each run. Preserve failures and skips alongside any reruns. The first attempt on a new set measures transfer. Once the developer has inspected a failure, subsequent attempts measure regression coverage. Keep case-specific logic in the checks. Do not give the product example answers or let it see the harness.
+
+The file checks read the actual outputs and compare the sources with their initial contents. The Finder case checks the newly revealed folder, the entire list of selected files and each copy's identity and bytes. The extra app checks require both the right answer and the new app window. A successful model response alone cannot pass these cases.
 
 ## Before a real run
 
+- Keep the Mac unlocked. A locked session can list windows while withholding their Accessibility elements. Preflight and live setup now report a locked screen before opening any test documents.
+- Run from a regular desktop with the test apps on the current Space. The runner verifies the window ID, document URL and saved state through Accessibility. An off-screen window still counts when checking for collisions, but it cannot establish readiness.
 - Wingsuit.app open (the tasks then go through it, where you can stop them). Without it
   `wingsuit do` runs headless and refuses risky steps. Which binary: `--wingsuit PATH`,
   `$WINGSUIT_BIN`, `wingsuit` on PATH, the app's, then `target/release/wingsuit`.
@@ -39,6 +127,7 @@ Task scripts touch the Mac only through `qa` (`helpers/desk.py`), and a test enf
   titled after a claimed file (or are blank). No record, nothing closed.
 - TextEdit and Preview are launched before their windows are counted, so a restored draft is seen
   and the task skips.
+- For TextEdit, the runner remembers each claimed document's process and window IDs. It waits for two consistent observations of closure before removing a fixture. An ambiguous close leaves the file intact. The scroll task also checks the file identity, contents and visible character range or scrollbar.
 - The only menu items pressed are Spotify's Volume Up, Volume Down and Shuffle, and Safari's New
   Window. Nothing plays, sends, deletes or changes a system setting.
 - Safari tasks work in a window they open, not among your tabs.

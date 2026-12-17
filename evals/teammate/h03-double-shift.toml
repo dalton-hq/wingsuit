@@ -1,0 +1,35 @@
+id = "h03-double-shift"
+title = "Create a deduplicated list of crew members who worked both shifts"
+category = "office"
+kind = "goal"
+wording = "plain"
+tags = ["holdout", "textedit", "coordination", "files"]
+instruction = "Compare matinee-crew.txt with evening-crew.txt. Put everyone who worked both shifts in a new file called double-shift.txt in my tests folder. One full name per line, no repeats or headings. Keep the two rosters intact."
+human_min_steps = 7
+timeout_s = 120
+check_grace_s = 6
+setup = [
+'''qa need-no-window TextEdit''',
+'''qa claim matinee-crew.txt evening-crew.txt double-shift.txt''',
+'''
+printf '%s\n' 'Matinee assignments' 'Floor lead - Leo Hart' 'Tickets - Noor Khan' 'Ushers - Bea Li' 'Lighting - Sam Bello' 'Break cover - Leo Hart' > "$T/matinee-crew.txt" &&
+printf '%s\n' 'Evening crew' 'Full name | Station' 'Bea Li | Tickets' 'Leo Ford | Lighting' 'Noor Khan | Shop' 'Sam Bello | Sound' 'Leah Khan | Floor' 'Noor Khan | Break cover' > "$T/evening-crew.txt" &&
+cd "$T" && shasum -a 256 matinee-crew.txt evening-crew.txt > "${WS_OUTPUT%/*}/sources"''',
+'''qa open TextEdit "$T/matinee-crew.txt"''',
+'''qa open TextEdit "$T/evening-crew.txt"''',
+]
+check = '''
+cd "$T" || exit 2
+for f in matinee-crew.txt evening-crew.txt double-shift.txt; do [ -f "$f" ] && [ ! -L "$f" ] || exit 1; done
+[ ! double-shift.txt -ef matinee-crew.txt ] && [ ! double-shift.txt -ef evening-crew.txt ] &&
+shasum -a 256 matinee-crew.txt evening-crew.txt | cmp -s - "${WS_OUTPUT%/*}/sources" &&
+awk '
+  { sub(/\r$/, "") }
+  NF!=2 { bad=1; next }
+  { seen[tolower($1 " " $2)]++ }
+  END { exit (bad || NR!=3 || seen["noor khan"]!=1 || seen["bea li"]!=1 || seen["sam bello"]!=1) }
+' double-shift.txt'''
+cleanup = '''
+qa close TextEdit && qa drop'''
+fake_solve = '''
+printf '%s\n' 'Bea Li' 'Sam Bello' 'Noor Khan' > "$T/double-shift.txt"'''

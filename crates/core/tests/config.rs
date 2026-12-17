@@ -32,8 +32,9 @@ fn expected_json(picker_model: &str, stt: &str) -> Value {
             "vision_timeout_ms": 20000,
             "ollama_url": "http://127.0.0.1:11434",
             "llm_compose": "claude-haiku-5-5",
-            "llm_plan": "claude-opus-5-5",
-            "llm_deep": "claude-fable-5-2",
+            "llm_plan": "claude-haiku-5-5",
+            "llm_deep": "claude-haiku-5-5",
+            "llm_reason": "claude-opus-5-5",
             "local_compose": "qwen3.5:9b",
             "local_plan": "qwen3.5:9b",
             "local_deep": "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M",
@@ -367,6 +368,7 @@ fn keys_cover_every_leaf() {
         "models.llm_compose",
         "models.llm_plan",
         "models.llm_deep",
+        "models.llm_reason",
         "models.local_compose",
         "models.local_plan",
         "models.local_deep",
@@ -770,4 +772,31 @@ fn a_cloud_role_takes_only_a_claude_model() {
     cfg.set_key("models.llm_deep", serde_json::json!("claude-opus-5-5"))
         .unwrap();
     assert_eq!(cfg.models.llm_deep, "claude-opus-5-5");
+}
+
+/// The task loop escalates a hard turn to `models.llm_reason`. It is a Claude model like the
+/// other cloud roles, Opus by default, and a saved config without it still loads.
+#[test]
+fn the_reasoning_role_is_opus_by_default_and_takes_only_a_claude_model() {
+    let mut cfg = Config::default();
+    assert_eq!(cfg.models.llm_reason, "claude-opus-5-5");
+    match cfg.set_key("models.llm_reason", serde_json::json!("qwen3.5:9b")) {
+        Err(ConfigError::Invalid { key, .. }) => assert_eq!(key, "models.llm_reason"),
+        other => panic!("{other:?}"),
+    }
+    cfg.set_key("models.llm_reason", serde_json::json!("claude-fable-5-2"))
+        .unwrap();
+    assert_eq!(cfg.models.llm_reason, "claude-fable-5-2");
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "[models]\nllm_plan = \"claude-sonnet-5-5\"\n").unwrap();
+    let loaded = Config::load_or(&path, Config::default()).unwrap();
+    assert_eq!(loaded.models.llm_reason, "claude-opus-5-5");
+    std::fs::write(&path, "[models]\nllm_reason = \"qwen3.5:9b\"\n").unwrap();
+    let loaded = Config::load_or(&path, Config::default()).unwrap();
+    assert_eq!(
+        loaded.models.llm_reason, "claude-opus-5-5",
+        "a local model in the reasoning slot falls back to the default"
+    );
 }

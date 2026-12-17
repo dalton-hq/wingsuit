@@ -56,10 +56,20 @@ pub fn action_description(action: ActionKind) -> &'static str {
 /// (`systemone.md` §7), so a longer list is not asked at all.
 pub const MAX_WINDOW_TITLES: usize = 10;
 
+pub(crate) fn risk_question() -> BTreeMap<String, Question> {
+    BTreeMap::from([(
+        "risk".into(),
+        Question::Score {
+            instructions: RISK.into(),
+            criteria: RISK_LEVELS.iter().map(|s| s.to_string()).collect(),
+        },
+    )])
+}
+
 /// `for_me`, `kind`, `still_talking` and `risk`, plus `window` when there are 2 to
 /// [`MAX_WINDOW_TITLES`] distinct titles to choose between.
 pub fn quick_questions(window_titles: &[String]) -> BTreeMap<String, Question> {
-    let mut q = BTreeMap::new();
+    let mut q = risk_question();
     q.insert(
         "for_me".to_string(),
         Question::Noul {
@@ -82,13 +92,6 @@ pub fn quick_questions(window_titles: &[String]) -> BTreeMap<String, Question> {
         Question::Noul {
             instructions: STILL_TALKING.into(),
             criteria: None,
-        },
-    );
-    q.insert(
-        "risk".to_string(),
-        Question::Score {
-            instructions: RISK.into(),
-            criteria: RISK_LEVELS.iter().map(|s| s.to_string()).collect(),
         },
     );
     let titles: BTreeSet<&String> = window_titles.iter().collect();

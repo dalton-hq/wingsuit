@@ -41,6 +41,13 @@ pub enum PilotEvent {
         t_ns: u64,
         task: Option<TaskTag>,
     },
+    /// The shell's Ask field. Only explicit requests can dictate text here.
+    UserTask {
+        text: String,
+        t_ns: u64,
+    },
+    /// The Ask panel closed. Forget its clarification, without stopping work.
+    UserDismiss,
     /// Cancels one tagged task, and nothing else: it stops at its next check when it is
     /// running, and is dropped when it is still queued. Never a stop-all. An unknown or
     /// finished task is nothing to cancel.
@@ -77,8 +84,14 @@ pub enum PilotEvent {
         agent: Option<String>,
         t_ns: u64,
     },
+    /// Resume a pause only, even if an ask to borrow the screen has since arrived.
     Resume {
         agent: String,
+    },
+    /// A one-time grant, bound to the request that was actually displayed.
+    AllowForeground {
+        agent: String,
+        borrow_id: u64,
     },
     Stuck {
         agent: String,
@@ -88,6 +101,9 @@ pub enum PilotEvent {
     Config(Arc<PilotConfig>),
     Shutdown,
 }
+
+/// A visible task cannot fall back to unattended execution.
+pub const SHOW_NEEDS_APP: &str = "Open Wingsuit.app and connect its pill before using --show.";
 
 /// A typed task's id and its own settings.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

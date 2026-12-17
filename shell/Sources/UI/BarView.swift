@@ -2,16 +2,20 @@ import SwiftUI
 
 // The bar's states, drawn inside the pill (Pill.swift): one quiet color and one motion per state (PDF
 // page 2's states, in the glass doc's colors and sizes). Idle is the pill's three buttons, not drawn here.
-//   listening  a quiet mark, a breathing waveform, the last few words, a caret
+//   listening  a quiet mark, the mic level, the last few words, a caret
 //   thinking   a spinning ring, secondary text
 //   acting     the accent mark, the step, "1 / 3", Stop
-//   agents     the accent mark, one dot per agent, the joint summary, Stop
+//   agents     the accent mark, colored initials, the joint summary, Stop
 //   waiting    a hollow dot, the question in bold, the choices secondary
 //   confirm    the amber countdown ring, the action, an amber Stop button
 //   paused     pause bars, "Agent A paused in Mail", an accent Resume button
 
 /// Pure text helpers, so the copy rules are testable.
 enum BarText {
+    static func resumeTitle(_ state: BarState) -> String {
+        state.foregroundAgent == nil ? "Resume" : "Allow"
+    }
+
     /// "Which column? 1 or 2" → ("Which column?", "1 or 2"). No "?" → the whole text is the question.
     static func waitingParts(_ text: String) -> (question: String, choices: String) {
         guard let q = text.lastIndex(of: "?") else { return (text, "") }
@@ -25,6 +29,41 @@ enum BarText {
     /// may hold a "?" that is not a question.
     static func waitingLine(_ state: BarState) -> (question: String, hint: String) {
         (state.text, state.detail ?? "")
+    }
+
+    /// The pilot lists the agents in the same order in both fields. Keep the
+    /// original summary intact if a label contains a separator or the order differs.
+    static func agentSteps(_ text: String, _ agents: [AgentDot]) -> [String]? {
+        let parts = text.components(separatedBy: " · ")
+        guard !agents.isEmpty, parts.count == agents.count else { return nil }
+        var steps: [String] = []
+        for (part, dot) in zip(parts, agents) {
+            let prefix = dot.agent + " "
+            guard !dot.agent.isEmpty, part == dot.agent || part.hasPrefix(prefix) else { return nil }
+            steps.append(String(part.dropFirst(prefix.count)))
+        }
+        return steps
+    }
+}
+
+/// Split only the exact suffix added by the pilot's confirm_title. A filename
+/// can itself contain "in 3 s". Leave all other titles intact.
+struct ConfirmationText {
+    let action: String
+    let seconds: UInt32?
+
+    init(_ title: String, totalMs: UInt32?) {
+        if let totalMs {
+            let initial = Countdown(totalMs: totalMs, startNs: 0).secondsLeft(atNs: 0)
+            let suffix = " in \(initial) s"
+            if title.hasSuffix(suffix), title.count > suffix.count {
+                action = String(title.dropLast(suffix.count))
+                seconds = initial
+                return
+            }
+        }
+        action = title
+        seconds = nil
     }
 }
 
@@ -48,10 +87,16 @@ enum BarTrailing: Equatable {
 
 /// Whether views animate. Snapshots turn it off to get one still, deterministic frame.
 private struct MotionKey: EnvironmentKey { static let defaultValue = true }
+private struct MicMeterKey: EnvironmentKey { static let defaultValue: MicMeter? = nil }
 /// Snapshot rendering: AppKit-backed controls (text fields, menus) draw a static stand-in.
 private struct SnapshotKey: EnvironmentKey { static let defaultValue = false }
 
 extension EnvironmentValues {
+    var micMeter: MicMeter? {
+        get { self[MicMeterKey.self] }
+        set { self[MicMeterKey.self] = newValue }
+    }
+
     var motion: Bool {
         get { self[MotionKey.self] }
         set { self[MotionKey.self] = newValue }
@@ -114,9 +159,13 @@ struct BarContent: View {
             case .listening:
                 GlideMark(style: .mono(Theme.secondary)).frame(width: 13, height: 13)
                 Waveform().frame(width: 17, height: 12)
-                HStack(spacing: 6) {  // the PDF leaves a space before the caret
-                    label(state.text, truncation: .head)
-                    Rectangle().fill(Theme.accentInk).frame(width: 1.5, height: 13)
+                if state.text.isEmpty, let note = state.detail {
+                    label(note, color: Theme.secondary)
+                } else {
+                    HStack(spacing: 6) {  // the PDF leaves a space before the caret
+                        label(state.text, truncation: .head)
+                        Rectangle().fill(Theme.accentInk).frame(width: 1.5, height: 13)
+                    }
                 }
                 trailingButton
             case .thinking:
@@ -124,28 +173,65 @@ struct BarContent: View {
                 label(state.text, color: Theme.secondary)
                 trailingButton
             case .acting:
-                ActingMark().frame(width: 13, height: 13)
+                ActingMark(agent: state.agents.count == 1 ? state.agents.first?.agent : nil)
+                    .frame(width: 13, height: 13)
                 label(state.text)
                 if let detail = state.detail { label(detail, color: Theme.secondary).layoutPriority(1) }
                 trailingButton
             case .agents:
                 ActingMark().frame(width: 13, height: 13)
-                AgentDots(agents: state.agents)
-                label(state.text)
+                if let steps = BarText.agentSteps(state.text, state.agents), steps.count <= 4 {
+                    HStack(spacing: 12) {
+                        ForEach(Array(state.agents.enumerated()), id: \.offset) { index, dot in
+                            HStack(spacing: 5) {
+                                AgentInitial(dot: dot)
+                                if !steps[index].isEmpty {
+                                    label(steps[index], maxWidth: 310 / CGFloat(steps.count))
+                                        .help(steps[index])
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    HStack(spacing: 3) {
+                        ForEach(Array(state.agents.prefix(8).enumerated()), id: \.offset) { _, dot in
+                            AgentInitial(dot: dot)
+                        }
+                    }
+                    label(state.text, maxWidth: 240).help(state.text)
+                }
                 trailingButton
             case .waiting:
                 WaitingDot(tone: tone).frame(width: 8, height: 8)
                 let line = BarText.waitingLine(state)
                 HStack(spacing: 6) {
-                    label(line.question, weight: .semibold)
+                    label(line.question, weight: .semibold, maxWidth: line.hint.isEmpty ? 380 : 250)
                     // The hint is lighter: regular weight, secondary (PDF page 2, "1 or 2").
-                    if !line.hint.isEmpty { label(line.hint, color: Theme.secondary).layoutPriority(1) }
+                    if !line.hint.isEmpty { label(line.hint, color: Theme.secondary, maxWidth: 130) }
                 }
+                .help([line.question, line.hint].filter { !$0.isEmpty }.joined(separator: "\n"))
+                Image(systemName: "chevron.up.chevron.down").font(.system(size: 9, weight: .medium))
+                    .foregroundStyle(Theme.secondary).accessibilityHidden(true)
+                trailingButton
             case .confirm:
                 // The ring restarts on each show of the confirm mark (`barCountdown`), not on new text.
-                CountdownRing(totalMs: countdown?.totalMs ?? state.countdownMs ?? 3000, startNs: countdown?.startNs)
+                CountdownRing(totalMs: countdown?.totalMs ?? state.countdownMs ?? 3000,
+                              startNs: countdown?.startNs, agent: state.confirmingAgent)
                     .frame(width: 15, height: 15)
-                label(state.text)
+                let title = ConfirmationText(state.text, totalMs: state.countdownMs ?? countdown?.totalMs)
+                HStack(spacing: 4) {
+                    label(title.action, truncation: .middle, maxWidth: title.seconds == nil ? 380 : 340)
+                        .accessibilityLabel(title.action)
+                        .help(title.action)
+                    if let initial = title.seconds {
+                        // The original slot fixes the pill width and Stop hit target across ticks.
+                        Text(verbatim: "in \(initial) s")
+                            .monospacedDigit().fixedSize().hidden()
+                            .overlay { ConfirmationClock(initial: initial, countdown: countdown).fixedSize() }
+                            .font(.system(size: Theme.barFontSize))
+                            .foregroundStyle(Theme.text)
+                    }
+                }
                 trailingButton
             case .paused:
                 PauseBars().frame(width: 7, height: 9)
@@ -156,13 +242,13 @@ struct BarContent: View {
     }
 
     private func label(_ text: String, color: Color = Theme.text, weight: Font.Weight = .regular,
-                       truncation: Text.TruncationMode = .tail) -> some View {
+                       truncation: Text.TruncationMode = .tail, maxWidth: CGFloat = 380) -> some View {
         Text(text)
             .font(.system(size: Theme.barFontSize, weight: weight))
             .foregroundStyle(color)
             .lineLimit(1)
             .truncationMode(truncation)
-            .frame(maxWidth: 380, alignment: .leading)
+            .frame(maxWidth: maxWidth, alignment: .leading)
             .fixedSize(horizontal: true, vertical: false)
     }
 
@@ -173,9 +259,12 @@ struct BarContent: View {
                 onButton(.stop)
             }
         case .resume?:
-            PillButton(title: "Resume", fill: Theme.accentWash, ink: Theme.text, height: 26, font: Theme.barFontStrong) {
+            PillButton(title: BarText.resumeTitle(state), fill: Theme.accentWash, ink: Theme.text,
+                       height: 26, font: Theme.barFontStrong) {
                 onButton(.resume)
             }
+            .id(state.borrowId)
+            .disabled(state.pausedAgent == nil)
         case .roundStop?:
             StopButton { onButton(.stop) }
         case .mic?:
@@ -203,16 +292,21 @@ enum Breath {
 
 /// The mark while Wingsuit acts: it breathes.
 struct ActingMark: View {
+    var agent: String? = nil
     @Environment(\.motion) private var motion
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var mark: GlideMark {
+        GlideMark(style: agent.map { .mono(AgentColor.forAgent($0).ink) } ?? .accent)
+    }
 
     var body: some View {
         if motion && !reduceMotion {
             TimelineView(.animation) { ctx in
-                GlideMark().opacity(Breath.opacity(at: ctx.date.timeIntervalSinceReferenceDate))
+                mark.opacity(Breath.opacity(at: ctx.date.timeIntervalSinceReferenceDate))
             }
         } else {
-            GlideMark()
+            mark
         }
     }
 }
@@ -232,37 +326,62 @@ struct WaitingDot: View {
     }
 }
 
-/// Five soft bars. While listening they breathe; still otherwise.
+enum WaveformStyle {
+    private static let shape: [CGFloat] = [0.4, 0.75, 1.0, 0.65, 0.4]
+
+    static func live(kind: BarKind, micOpen: Bool, visible: Bool, reduceMotion: Bool) -> Bool {
+        kind == .listening && micOpen && visible && !reduceMotion
+    }
+
+    static func height(index: Int, level: Double, in height: CGFloat) -> CGFloat {
+        3 + max(0, height * shape[index] - 3) * CGFloat(level)
+    }
+}
+
+/// Only the five bars observe live input. A snapshot or Reduce Motion uses the still glyph.
 struct Waveform: View {
     @Environment(\.motion) private var motion
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    private let base: [CGFloat] = [0.4, 0.75, 1.0, 0.65, 0.4]
+    @Environment(\.micMeter) private var meter
 
     var body: some View {
-        if motion && !reduceMotion {
-            TimelineView(.animation) { ctx in bars(t: ctx.date.timeIntervalSinceReferenceDate) }
+        if motion, !reduceMotion, let meter {
+            LiveWaveform(meter: meter)
         } else {
-            bars(t: nil)
+            WaveformBars(level: 1)
         }
     }
+}
 
-    private func bars(t: Double?) -> some View {
+private struct LiveWaveform: View {
+    @ObservedObject var meter: MicMeter
+
+    var body: some View {
+        WaveformBars(level: meter.level)
+    }
+}
+
+private struct WaveformBars: View {
+    let level: Double
+
+    var body: some View {
         GeometryReader { geo in
             HStack(alignment: .center, spacing: 2.2) {
-                ForEach(0..<base.count, id: \.self) { i in
-                    let breath = t.map { 0.7 + 0.3 * sin($0 * 2 * .pi * 0.9 + Double(i) * 1.1) } ?? 1
+                ForEach(0..<5, id: \.self) { i in
                     Capsule()
                         .fill(Theme.secondary)
-                        .frame(width: 2, height: max(3, geo.size.height * base[i] * breath))
+                        .frame(width: 2, height: WaveformStyle.height(index: i, level: level, in: geo.size.height))
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)
         }
+        .accessibilityHidden(true)
     }
 }
 
 /// A light track with a darker quarter arc, spinning.
 struct Spinner: View {
+    var ink = Theme.accentInk
     @Environment(\.motion) private var motion
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -279,8 +398,48 @@ struct Spinner: View {
     private var ring: some View {
         ZStack {
             Circle().stroke(Theme.secondary.opacity(0.35), lineWidth: 1.8)
-            Circle().trim(from: 0, to: 0.28).stroke(Theme.accentInk, style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
+            Circle().trim(from: 0, to: 0.28).stroke(ink, style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
         }
+    }
+}
+
+/// The full review in Activity and in the target's card shares the pill's clock.
+struct ConfirmationLine: View {
+    var title: String
+    var countdown: Countdown?
+
+    var body: some View {
+        let parts = ConfirmationText(title, totalMs: countdown?.totalMs)
+        if let initial = parts.seconds {
+            ConfirmationClock(initial: initial, countdown: countdown, prefix: parts.action + " ")
+        } else {
+            Text(verbatim: title)
+        }
+    }
+}
+
+/// Read the same monotonic clock as the ring. Reduce Motion keeps the changing
+/// time, with no digit transition or spring.
+private struct ConfirmationClock: View {
+    var initial: UInt32
+    var countdown: Countdown?
+    var prefix = ""
+    @Environment(\.motion) private var motion
+
+    var body: some View {
+        if motion, let countdown {
+            TimelineView(.periodic(from: .now, by: 0.1)) { _ in
+                label(countdown.secondsLeft(atNs: nowNs()))
+            }
+        } else {
+            label(countdown?.secondsLeft(atNs: nowNs()) ?? initial)
+        }
+    }
+
+    private func label(_ seconds: UInt32) -> some View {
+        Text(verbatim: "\(prefix)in \(seconds) s")
+            .monospacedDigit()
+            .accessibilityLabel("\(prefix)\(seconds) \(seconds == 1 ? "second" : "seconds") remaining")
     }
 }
 
@@ -292,6 +451,7 @@ struct Spinner: View {
 struct CountdownRing: View {
     var totalMs: UInt32
     var startNs: UInt64?
+    var agent: String? = nil
     @Environment(\.motion) private var motion
 
     var body: some View {
@@ -311,38 +471,54 @@ struct CountdownRing: View {
                 .trim(from: 0, to: remaining)
                 .stroke(Theme.amber, style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
                 .rotationEffect(.degrees(-90))
-        }
-    }
-}
-
-/// One dot per agent, colored by its state.
-struct AgentDots: View {
-    var agents: [AgentDot]
-
-    var body: some View {
-        HStack(spacing: 3) {
-            ForEach(Array(agents.enumerated()), id: \.offset) { _, dot in
-                AgentDotView(state: dot.state).frame(width: 8, height: 8)
+            if let agent {
+                Text(verbatim: agent).font(.system(size: 9, weight: .bold, design: .rounded))
+                    .foregroundStyle(AgentColor.forAgent(agent).ink)
+                    .lineLimit(1).minimumScaleFactor(0.65)
+                    .accessibilityLabel(PanelText.agentName(agent))
             }
         }
     }
 }
 
+/// Identity survives a reorder. The letter also distinguishes agents without color.
+struct AgentInitial: View {
+    var dot: AgentDot
+
+    var body: some View {
+        let tint = AgentColor.forAgent(dot.agent)
+        let hollow = dot.state == .paused || dot.state == .waiting
+        Text(verbatim: dot.agent)
+            .font(.system(size: 10, weight: .bold, design: .rounded))
+            .lineLimit(1).minimumScaleFactor(0.7)
+            .frame(width: 16, height: 16)
+            .foregroundStyle(hollow ? tint.ink : Theme.onAccent)
+            .background(Circle().fill(hollow ? Color.clear : tint.dark.color))
+            .overlay(Circle().strokeBorder(hollow ? tint.ink : tint.ink.opacity(0.28), lineWidth: 1))
+            .accessibilityLabel("\(PanelText.agentName(dot.agent)), \(dot.state.rawValue)")
+            .help("\(PanelText.agentName(dot.agent)) · \(dot.state.rawValue)")
+    }
+}
+
 struct AgentDotView: View {
+    var agent: String
     var state: AgentState
 
     var body: some View {
+        let ink = AgentColor.forAgent(agent).ink
         switch state {
         case .waiting:
-            Circle().strokeBorder(Theme.secondary, lineWidth: 1.2)
+            Circle().strokeBorder(ink, lineWidth: 1.2)
         case .confirm:
             Circle().fill(Theme.amber)
         case .paused:
-            Circle().fill(Theme.secondary)
+            Image(systemName: "pause.fill").resizable().scaledToFit().foregroundStyle(ink)
         case .failed:
             Circle().fill(Theme.error)
-        case .working, .done:
-            Circle().fill(Accent.gradient)
+        case .working:
+            Circle().fill(ink)
+        case .done:
+            Image(systemName: "checkmark").resizable().bold().scaledToFit().foregroundStyle(ink)
         }
     }
 }

@@ -81,6 +81,34 @@ enum PillSnap {
     }
 }
 
+// MARK: - Following the pointer
+
+/// Use the full display for hit testing, including the menu bar and Dock. AppKit mouse points
+/// include the top and left edges of a screen (the first row and column of pixels).
+struct PillFollow {
+    private var pending: CGRect?
+
+    static func screen(at point: CGPoint, frames: [CGRect]) -> Int? {
+        frames.firstIndex { NSMouseInRect(point, $0, false) }
+    }
+
+    /// Wait for two samples on the same other display. A short trip across a seam or a drag
+    /// leaves the pill alone. Check its home, which stays put while the window morphs.
+    mutating func shouldMove(pointer: CGPoint, home: CGRect, frames: [CGRect], pressed: Bool) -> Bool {
+        guard !pressed, let index = Self.screen(at: pointer, frames: frames),
+              !frames[index].contains(CGPoint(x: home.midX, y: home.midY)) else {
+            pending = nil
+            return false
+        }
+        guard pending == frames[index] else {
+            pending = frames[index]
+            return false
+        }
+        pending = nil
+        return true
+    }
+}
+
 // MARK: - The saved spot
 
 /// Where the saved spots live: UserDefaults, or a dictionary in tests.
@@ -160,17 +188,27 @@ final class PillPositions {
         return true
     }
 
-    /// The idle pill's frame for this arrangement: the saved spot clamped onto the screen it is on,
-    /// else the starting corner on screen `main`.
+    /// The idle pill on the requested display. Project a dragged spot between the two screens'
+    /// resting corners so snapped edges keep their exact insets. Always start from the saved
+    /// spot: travelling between displays never changes it.
     func home(frames: [CGRect], visibles: [CGRect], main: Int, size: CGSize) -> CGRect {
-        let fallback = visibles.indices.contains(main) ? visibles[main] : (visibles.first ?? CGRect(x: 0, y: 0, width: 1440, height: 900))
-        if let spot = saved(for: frames) {
-            let f = CGRect(origin: spot, size: size)
-            let i = PillDrag.screenIndex(for: f, frames: frames)
-            let v = i.flatMap { visibles.indices.contains($0) ? visibles[$0] : nil } ?? fallback
-            return PillDrag.clamp(f, into: v)
+        let target = visibles.indices.contains(main) ? visibles[main] : (visibles.first ?? CGRect(x: 0, y: 0, width: 1440, height: 900))
+        guard let spot = saved(for: frames) else {
+            return CGRect(origin: barOrigin(corner: corner, size: size, visible: target), size: size)
         }
-        return CGRect(origin: barOrigin(corner: corner, size: size, visible: fallback), size: size)
+        let original = CGRect(origin: spot, size: size)
+        guard let i = PillDrag.screenIndex(for: original, frames: frames), i != main,
+              visibles.indices.contains(i) else { return PillDrag.clamp(original, into: target) }
+        func travel(_ visible: CGRect) -> CGRect {
+            let lo = barOrigin(corner: .bottomLeft, size: size, visible: visible)
+            let hi = barOrigin(corner: .topRight, size: size, visible: visible)
+            return CGRect(x: lo.x, y: lo.y, width: max(1, hi.x - lo.x), height: max(1, hi.y - lo.y))
+        }
+        let from = travel(visibles[i]), to = travel(target)
+        let x = min(1, max(0, (spot.x - from.minX) / from.width))
+        let y = min(1, max(0, (spot.y - from.minY) / from.height))
+        let point = CGPoint(x: to.minX + x * to.width, y: to.minY + y * to.height)
+        return PillDrag.clamp(CGRect(origin: point, size: size), into: target)
     }
 }
 
@@ -196,7 +234,8 @@ enum PillAttach {
         visible.insetBy(dx: margin, dy: margin).height
     }
 
-    static func place(size wanted: CGSize, pill: CGRect, visible: CGRect) -> (frame: CGRect, side: AttachSide) {
+    static func place(size wanted: CGSize, pill: CGRect, visible: CGRect,
+                      preferred: AttachSide? = nil) -> (frame: CGRect, side: AttachSide) {
         let inner = visible.insetBy(dx: margin, dy: margin)
         let size = CGSize(width: min(wanted.width, inner.width), height: min(wanted.height, inner.height))
         func room(_ side: AttachSide) -> CGFloat {
@@ -207,7 +246,8 @@ enum PillAttach {
             case .right: return inner.maxX - (pill.maxX + gap) - size.width
             }
         }
-        let side = AttachSide.allCases.first { room($0) >= 0 }
+        let side = preferred.flatMap { room($0) >= 0 ? $0 : nil }
+            ?? AttachSide.allCases.first { room($0) >= 0 }
             ?? AttachSide.allCases.max { room($0) < room($1) }!
         func clampX(_ x: CGFloat) -> CGFloat { min(max(x, inner.minX), inner.maxX - size.width) }
         func clampY(_ y: CGFloat) -> CGFloat { min(max(y, inner.minY), inner.maxY - size.height) }
@@ -219,6 +259,36 @@ enum PillAttach {
         case .right: origin = CGPoint(x: clampX(pill.maxX + gap), y: clampY(pill.midY - size.height / 2))
         }
         return (CGRect(origin: origin, size: size), side)
+    }
+
+    /// Only the expanded panel yields to the work. Hold a usable side between
+    /// actions, including when an agent temporarily clears its cursor.
+    static func clearPanel(size: CGSize, anchor: CGRect, visible: CGRect, preferred: AttachSide?,
+                           targets: [CGRect], pointer: CGPoint, busy: Bool, margin: CGFloat)
+        -> (frame: CGRect, side: AttachSide) {
+        let base = place(size: size, pill: anchor, visible: visible)
+        func position(_ side: AttachSide) -> (frame: CGRect, side: AttachSide) {
+            if base.side == side { return base }
+            // The transparent padding is inside the NSPanel. Allow room
+            // for it before declaring every alternative obstructed.
+            let spaced = place(size: size, pill: anchor.insetBy(dx: -margin, dy: -margin),
+                               visible: visible, preferred: side)
+            if spaced.side == side { return spaced }
+            return place(size: size, pill: anchor, visible: visible, preferred: side)
+        }
+        let current = preferred.map(position) ?? base
+        func bounds(_ rect: CGRect) -> CGRect { rect.insetBy(dx: -margin, dy: -margin) }
+        func blocked(_ frame: CGRect) -> Bool {
+            targets.contains { $0.intersects(visible) && $0.intersects(bounds(frame)) }
+        }
+        guard !busy, blocked(current.frame) else { return current }
+        for side in AttachSide.allCases where side != current.side {
+            let candidate = position(side)
+            guard candidate.side == side, !blocked(candidate.frame),
+                  !bounds(candidate.frame).contains(pointer) else { continue }
+            return candidate
+        }
+        return current
     }
 
     /// Several cards at once, in order: each opens from the pill and the cards before it, so the first
@@ -287,12 +357,18 @@ enum PillMorph {
 }
 
 enum PillVisibility {
-    /// The pill is always shown, except while the Setup window is open. During a confirm it shows
-    /// the confirm itself.
-    static func shown(setupOpen: Bool) -> Bool { !setupOpen }
+    /// Setup has its own system notices. Keep actual work, agent questions and Stop in sight.
+    static func shown(setupOpen: Bool, bar: BarState) -> Bool {
+        guard setupOpen else { return true }
+        switch bar.kind {
+        case .idle, .listening: return !bar.isEmptyRest
+        case .waiting: return !bar.agents.isEmpty
+        case .acting, .agents, .thinking, .confirm, .paused: return true
+        }
+    }
 
-    /// The cards that open from the pill (toasts, the consent card) hide with it.
-    static func cardsShown(setupOpen: Bool) -> Bool { shown(setupOpen: setupOpen) }
+    /// Setup continues to own the toasts and consent flow.
+    static func cardsShown(setupOpen: Bool) -> Bool { !setupOpen }
 }
 
 // MARK: - Springs

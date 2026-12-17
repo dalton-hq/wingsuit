@@ -4,8 +4,10 @@
   "StuckReply": ["show_me", "skip"],
   "BarKind": ["idle", "listening", "thinking", "acting", "agents", "waiting", "confirm", "paused"],
   "BarButton": ["stop", "resume"],
+  "BarFeedback": ["answer", "question", "problem"],
   "AgentState": ["working", "waiting", "confirm", "paused", "done", "failed"],
   "StepStatus": ["done", "active", "countdown", "question", "failed"],
   "SttEngine": ["apple", "voxtral"],
-  "UiIntentKind": ["panel_open", "panel_typing"]
+  "UiIntentKind": ["panel_open", "panel_typing"],
+  "ClaudeState": ["ready", "found", "signed_out"]
 }

@@ -221,7 +221,9 @@ fn cut_clause(text: &str) -> Option<Vec<TaskSpec>> {
     if !names_secret(text) {
         return None;
     }
-    let lower = text.to_lowercase();
+    // Only split on a connector outside the quoted value. Both operations
+    // preserve byte offsets even in a value with non-ASCII characters.
+    let lower = crate::spans::command_shape(text).to_ascii_lowercase();
     let (at, sep, tail_first) = [(" before you ", false), (" after you ", true)]
         .into_iter()
         .filter_map(|(sep, tail_first)| lower.find(sep).map(|at| (at, sep, tail_first)))
@@ -433,8 +435,17 @@ pub fn command_key(text: &str) -> String {
 /// Filler at either end ("uhh …", "… will ya") is not part of it ([`crate::text::unfilled`]).
 fn app_hint(text: &str) -> Option<String> {
     let text = crate::text::unfilled(text);
-    let words: Vec<&str> = text
-        .split_whitespace()
+    // unfilled normalizes separators to one space. Keep a label such as
+    // “Open in Finder” together, while preserving the actual app spelling.
+    let shape = crate::spans::command_shape(&text);
+    let words: Vec<&str> = shape
+        .split(' ')
+        .scan(0, |start, word| {
+            let end = *start + word.len();
+            let original = &text[*start..end];
+            *start = end + 1;
+            Some(original)
+        })
         .map(|w| w.trim_end_matches(['.', ',', '!', '?', ';', ':']))
         .filter(|w| !w.is_empty())
         .collect();
@@ -547,13 +558,18 @@ const OBJECT_LEADS: &[&str] = &["the", "a", "an", "this", "that", "my", "its"];
 /// button"), so it does not count. A request that names a secret field ([`names_secret`])
 /// never does: it may hold the secret itself, so it is never sent whole to a model.
 pub fn needs_llm_split(tasks: &[TaskSpec], text: &str) -> bool {
-    if tasks.len() != 1 {
+    // Verbs inside text the user supplied verbatim are content, even if
+    // they happen to read like a sequence of commands.
+    if tasks.len() != 1 || tasks[0].dictation.is_some() {
         return false;
     }
     if names_secret(text) {
         return false;
     }
-    let words: Vec<String> = text.split_whitespace().map(secret::word).collect();
+    let words: Vec<String> = crate::spans::command_shape(text)
+        .split_whitespace()
+        .map(secret::word)
+        .collect();
     let is_verb = |w: &str| COMMAND_VERBS.contains(&w);
     let verbs = words
         .iter()

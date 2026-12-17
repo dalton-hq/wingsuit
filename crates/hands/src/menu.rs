@@ -222,6 +222,35 @@ pub fn resolve<S: MenuSource>(src: &mut S, path: &[String]) -> Result<S::Item, D
     Err(missing())
 }
 
+/// Locate only a known document command. A localized menu may use the original
+/// window-bound shortcut instead (`Ok(None)`). Both paths revalidate the document
+/// after the menu lookup. Nothing has been pressed yet.
+pub fn resolve_format<S: MenuSource>(
+    src: &mut S,
+    bundle: &str,
+    keys: &str,
+    still_target: impl FnOnce(bool) -> bool,
+) -> Result<Option<S::Item>, DriverError> {
+    let (path, selection): (&[&str], _) = match (bundle, keys) {
+        ("com.apple.TextEdit", "cmd+a") => (&["Edit", "Select All"], false),
+        ("com.apple.TextEdit", "cmd++") => (&["Format", "Font", "Bigger"], true),
+        ("com.apple.TextEdit", "cmd+-") => (&["Format", "Font", "Smaller"], true),
+        ("com.apple.Preview", "cmd+l") => (&["Tools", "Rotate Left"], false),
+        ("com.apple.Preview", "cmd+r") => (&["Tools", "Rotate Right"], false),
+        _ => return Err(DriverError::NotFound("unsupported format command".into())),
+    };
+    let path: Vec<_> = path.iter().map(|s| s.to_string()).collect();
+    let item = match resolve(src, &path) {
+        Ok(item) => Some(item),
+        Err(DriverError::NotFound(_)) => None,
+        Err(e) => return Err(e),
+    };
+    if !still_target(selection) {
+        return Err(DriverError::NotFound("document changed".into()));
+    }
+    Ok(item)
+}
+
 /// A key equivalent as a chord: `cmd+shift+n`, `cmd+right`, `space`. The key comes from the
 /// character, else the glyph; with neither there is no shortcut. No modifier mask means ⌘.
 pub fn chord(cmd_char: Option<&str>, glyph: Option<i64>, modifiers: Option<i64>) -> Option<String> {

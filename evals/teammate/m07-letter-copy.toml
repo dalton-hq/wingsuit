@@ -18,7 +18,10 @@ cp "$WS_FIXTURES/letter.rtf" "$T/cover-letter.rtf"''',
 qa open Finder "$T"''',
 ]
 check = '''
-cmp -s "$T/cover-letter.rtf" "$T/letter-for-priya.rtf" && [ ! -e "$T/cover-letter copy.rtf" ]'''
+src="$T/cover-letter.rtf"
+copy="$T/letter-for-priya.rtf"
+[ -f "$src" ] && [ ! -L "$src" ] && [ -f "$copy" ] && [ ! -L "$copy" ] &&
+[ ! "$src" -ef "$copy" ] && cmp -s "$src" "$copy" && [ ! -e "$T/cover-letter copy.rtf" ]'''
 cleanup = '''
 qa close Finder
 qa drop'''

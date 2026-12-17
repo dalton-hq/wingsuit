@@ -53,6 +53,7 @@ fn classic() -> TurnConfig {
         recheck_threshold: 0.5,
         recheck_ms: 0,
         max_rechecks: 0,
+        brief_pause_ms: 0,
         ..TurnConfig::default()
     }
 }
@@ -100,7 +101,7 @@ fn events(tagged: &[(usize, EarEvent)]) -> Vec<EarEvent> {
 
 #[test]
 fn turn_config_defaults() {
-    // Tuned on the bench's tune split (turn-tuning-report.md): first look at
+    // The first look is at
     // 300 ms of silence, sure at 0.7, and one second look 96 ms later while
     // unsure (0.3..0.7).
     let cfg = TurnConfig::default();
@@ -111,16 +112,16 @@ fn turn_config_defaults() {
     assert_eq!(cfg.recheck_threshold, 0.3);
     assert_eq!(cfg.recheck_ms, 96);
     assert_eq!(cfg.max_rechecks, 1);
+    assert_eq!(cfg.brief_pause_ms, 900);
     assert_eq!(cfg.max_silence_ms, 1500);
     assert_eq!(cfg.max_turn_audio_s, 8.0);
 }
 
 #[test]
 fn the_default_config_looks_again_when_unsure() {
-    // 0.5 is unsure at the defaults: looks at 320 ms of silence (frame 29),
-    // then once more at 416 ms (frame 32), which is sure.
+    // On a full utterance, 0.5 gets another look at 416 ms of silence.
     let (mut e, lens) = counted(
-        script(&[voiced(20), silent(1)]),
+        script(&[voiced(64), silent(1)]),
         vec![0.5, 0.75],
         TurnConfig::default(),
     );
@@ -128,9 +129,9 @@ fn the_default_config_looks_again_when_unsure() {
     assert_eq!(
         got.last(),
         Some(&(
-            32,
+            76,
             EarEvent::TurnEnd {
-                t_ns: t(33),
+                t_ns: t(77),
                 prob: 0.75,
                 forced: false
             }
@@ -1264,4 +1265,146 @@ fn a_forced_end_traces_its_looks_and_silence() {
         .expect("turn.end");
     assert_eq!(turn.attrs["looks"], json!([[224, 0.1_f32]]));
     assert_eq!(turn.attrs["silence_ms"], json!(1504));
+}
+
+#[test]
+fn a_brief_opening_can_resume_even_after_a_confident_first_look() {
+    // "Could you ... [the rest of the request]". Some voices have a falling
+    // contour on the opening words despite the speaker still holding the floor.
+    let vad = script(&[voiced(24), silent(25), voiced(40), silent(1)]);
+    let (mut e, lens) = counted(vad, vec![0.98, 0.93], TurnConfig::default());
+    let heard = events(&feed(&mut e, 0, 140));
+    assert_eq!(
+        heard,
+        [
+            EarEvent::SpeechStart { t_ns: t(0) },
+            EarEvent::SpeechPause { t_ns: t(24) },
+            EarEvent::SpeechResume { t_ns: t(49) },
+            EarEvent::SpeechPause { t_ns: t(89) },
+            EarEvent::TurnEnd {
+                t_ns: t(99),
+                prob: 0.93,
+                forced: false
+            },
+        ]
+    );
+    // Keep one turn, but let the model judge the cadence of the latest
+    // phrase, including 200 ms of pre-speech context.
+    assert_eq!(*lens.lock().unwrap(), [34 * FRAME, 3200 + 50 * FRAME]);
+}
+
+#[test]
+fn brief_opening_grace_expires_without_a_second_model_call() {
+    let (mut e, lens) = counted(
+        script(&[voiced(22), silent(1)]),
+        vec![0.96],
+        TurnConfig::default(),
+    );
+    let heard = feed(&mut e, 0, 80);
+    assert!(matches!(heard.last(), Some((_, EarEvent::TurnEnd {
+        t_ns, forced: false, ..
+    })) if *t_ns > t(22 + 20) && *t_ns <= t(22 + 29)));
+    assert_eq!(lens.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_barge_in_and_a_mic_release_never_pay_for_opening_grace() {
+    let (mut e, _) = ears_with(
+        script(&[voiced(22), silent(1)]),
+        vec![0.96],
+        TurnConfig::default(),
+    );
+    e.set_busy(true);
+    let first = events(&feed(&mut e, 0, 8));
+    assert!(first.contains(&EarEvent::BargeIn { t_ns: t(0) }));
+    e.set_busy(false);
+    assert!(events(&feed(&mut e, 8, 32)).contains(&EarEvent::TurnEnd {
+        t_ns: t(32),
+        prob: 0.96,
+        forced: false,
+    }));
+
+    let (mut e, _) = ears_with(
+        script(&[voiced(22), silent(1)]),
+        vec![0.96],
+        TurnConfig::default(),
+    );
+    feed(&mut e, 0, 33);
+    assert_eq!(
+        e.end_of_audio(),
+        [EarEvent::TurnEnd {
+            t_ns: t(33),
+            prob: 0.96,
+            forced: false,
+        }]
+    );
+    assert!(e.end_of_audio().is_empty());
+}
+
+#[test]
+fn an_old_or_revised_partial_never_releases_a_brief_opening() {
+    use wingsuit_ears::turn::OpeningCue;
+    for (vad_id, time, replacement, expect) in [
+        (1, t(28), None, true),
+        (0, t(28), None, false),
+        (1, t(16), None, false),
+        (1, t(28), Some((t(31), "Open music and")), false),
+        (1, t(28), Some((t(27), "Open music and")), true),
+    ] {
+        let (mut e, _) = ears_with(
+            script(&[voiced(22), silent(1)]),
+            vec![0.96],
+            TurnConfig::default(),
+        );
+        feed(&mut e, 0, 28);
+        e.cue(vad_id, time, OpeningCue::from_partial("Open music"));
+        let mut events = feed(&mut e, 28, 33);
+        if let Some((ns, text)) = replacement {
+            e.cue(1, ns, OpeningCue::from_partial(text));
+        }
+        events.extend(feed(&mut e, 33, 37));
+        assert_eq!(
+            events
+                .iter()
+                .any(|(_, e)| matches!(e, EarEvent::TurnEnd { .. })),
+            expect,
+            "{vad_id} {time} {replacement:?}"
+        );
+    }
+}
+
+#[test]
+fn a_cue_never_overrides_an_incomplete_acoustic_decision() {
+    use wingsuit_ears::turn::OpeningCue;
+    let (mut e, _) = ears_with(
+        script(&[voiced(22), silent(1)]),
+        vec![0.02],
+        TurnConfig::default(),
+    );
+    feed(&mut e, 0, 28);
+    e.cue(1, t(28), OpeningCue::from_partial("Stop"));
+    let heard = events(&feed(&mut e, 28, 80));
+    assert!(matches!(
+        heard.last(),
+        Some(EarEvent::TurnEnd { forced: true, .. })
+    ));
+}
+
+#[test]
+fn a_barely_complete_score_cannot_use_a_provisional_command_to_cut_in() {
+    use wingsuit_ears::turn::OpeningCue;
+    for (words, completes) in [("Play a song", false), ("Stop", true)] {
+        let (mut e, _) = ears_with(
+            script(&[voiced(22), silent(1)]),
+            vec![0.75],
+            TurnConfig::default(),
+        );
+        feed(&mut e, 0, 28);
+        e.cue(1, t(28), OpeningCue::from_partial(words));
+        let heard = events(&feed(&mut e, 28, 37));
+        assert_eq!(
+            heard.iter().any(|e| matches!(e, EarEvent::TurnEnd { .. })),
+            completes
+        );
+    }
 }

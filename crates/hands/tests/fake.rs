@@ -1,5 +1,6 @@
 use std::time::{Duration, Instant};
 
+use wingsuit_hands::ScrollPosition;
 use wingsuit_hands::driver::{Driver, Effect, ElementRef};
 use wingsuit_hands::error::DriverError;
 use wingsuit_hands::fake::{DriverCall, FakeDriver, OnOpen};
@@ -63,6 +64,157 @@ fn fake_with_notes() -> (FakeDriver, WindowSnapshot) {
     let snap = notes_window();
     fake.add_window(snap.clone());
     (fake, snap)
+}
+
+fn browser_window() -> WindowSnapshot {
+    let mut page = notes_window();
+    page.info.app_name = "Safari".into();
+    page.info.bundle_id = "com.apple.Safari".into();
+    page.info.focused = true;
+    page.elements = vec![
+        element(
+            2,
+            "doc",
+            "AXWebArea",
+            "Groceries",
+            Some("https://example.com/guide"),
+        ),
+        element(3, "ad", "AXWebArea", "Ad", Some("https://other.example/")),
+    ];
+    page.elements[1].path = "AXWindow/AXWebArea/AXWebArea".into();
+    page
+}
+
+#[tokio::test]
+async fn browser_address_reads_only_the_current_top_level_document() {
+    let fake = FakeDriver::default();
+    let mut page = browser_window();
+    assert_eq!(fake.browser_address(&page.info).await, None);
+    fake.add_window(page.clone());
+    assert_eq!(
+        fake.browser_address(&page.info).await.as_deref(),
+        Some("https://example.com/guide")
+    );
+    page.elements[0].value = Some("https://example.com/new/path?view=one#details".into());
+    fake.add_window(page.clone());
+    assert_eq!(
+        fake.browser_address(&page.info).await.as_deref(),
+        Some("https://example.com/new/path?view=one#details")
+    );
+    let original = page.info.clone();
+    page.info.title = "Different tab".into();
+    fake.add_window(page);
+    assert_eq!(fake.browser_address(&original).await, None);
+    assert!(fake.calls().is_empty());
+}
+
+#[tokio::test]
+async fn browser_address_rejects_unsupported_windows_and_ambiguous_or_missing_document_metadata() {
+    for case in [
+        "app",
+        "bundle",
+        "private",
+        "incognito",
+        "blank",
+        "minimized",
+        "unfocused",
+        "unbound",
+        "two roots",
+        "no root",
+        "toolbar",
+        "secure",
+        "foreign tree",
+        "file",
+        "userinfo",
+        "malformed",
+    ] {
+        let mut page = browser_window();
+        match case {
+            "app" => page.info.app_name = "Notes".into(),
+            "bundle" => page.info.bundle_id = "com.apple.Safari.untrusted".into(),
+            "private" => page.info.title.push_str(" — Private Browsing"),
+            "incognito" => page.info.title.push_str(" - Incognito"),
+            "blank" => page.info.title.clear(),
+            "minimized" => page.info.on_screen = false,
+            "unfocused" => page.info.focused = false,
+            "unbound" => page.info.win.window_id = 0,
+            "two roots" => page.elements[1].path = "AXWindow/AXWebArea".into(),
+            "no root" => {
+                page.elements.remove(0);
+            }
+            "toolbar" => {
+                page.elements[0].value = None;
+                let mut draft = element(
+                    4,
+                    "url",
+                    "AXTextField",
+                    "smart search field",
+                    Some("https://example.com/"),
+                );
+                draft.path = "AXWindow/AXToolbar/AXTextField".into();
+                page.elements.push(draft);
+            }
+            "secure" => page.elements[0].secure = true,
+            "foreign tree" => page.elements[0].path = "AXMenu/AXWebArea".into(),
+            "file" => page.elements[0].value = Some("file:///private".into()),
+            "userinfo" => {
+                page.elements[0].value = Some("https://example.com@other.example/".into())
+            }
+            "malformed" => page.elements[0].value = Some("https:///example.com".into()),
+            _ => unreachable!(),
+        }
+        let fake = FakeDriver::default();
+        fake.add_window(page.clone());
+        assert!(fake.browser_address(&page.info).await.is_none(), "{case}");
+        assert!(fake.calls().is_empty());
+    }
+}
+
+#[test]
+fn scroll_proof_needs_a_shared_metric_moving_in_the_requested_direction() {
+    let pos = |start, bar| ScrollPosition { start, bar };
+    let top = pos(Some(0), Some(0.0));
+    let middle = pos(Some(8), Some(0.5));
+    assert!(top.moved(&middle, -1));
+    assert!(middle.moved(&top, 1));
+    assert!(!top.moved(&middle, 1));
+    assert!(!middle.moved(&middle, 1));
+    assert!(!top.moved(&middle, 0));
+    assert!(top.moved(&pos(None, Some(1.0)), -4));
+    assert!(top.moved(&pos(Some(2), None), -4));
+    assert!(middle.moved(&pos(Some(8), Some(0.75)), -4));
+    assert!(!middle.moved(&pos(Some(0), Some(0.75)), -4));
+    assert!(!pos(Some(0), None).moved(&pos(None, Some(0.5)), -1));
+    for invalid in [f64::NAN, f64::INFINITY, -0.2, 1.1] {
+        assert!(!top.moved(&pos(None, Some(invalid)), -1));
+    }
+}
+
+#[tokio::test]
+async fn scroll_samples_require_the_bound_window_and_never_generate_input() {
+    let (fake, snap) = fake_with_notes();
+    let body = eref(&snap, 0);
+    let before = ScrollPosition {
+        start: Some(50),
+        bar: None,
+    };
+    fake.set_scroll_positions(WIN, vec![Some(before), None]);
+    let mut wrong = body.clone();
+    wrong.win.window_id += 1;
+    assert_eq!(fake.scroll_position(&snap.info, &wrong).await, None);
+    wrong = body.clone();
+    wrong.token.clear();
+    assert_eq!(fake.scroll_position(&snap.info, &wrong).await, None);
+    let mut renamed = snap.info.clone();
+    renamed.title.push('!');
+    assert_eq!(fake.scroll_position(&renamed, &body).await, None);
+    fake.set_on_screen("Notes", false);
+    assert_eq!(fake.scroll_position(&snap.info, &body).await, None);
+    fake.set_on_screen("Notes", true);
+    assert_eq!(fake.scroll_position(&snap.info, &body).await, Some(before));
+    assert_eq!(fake.scroll_position(&snap.info, &body).await, None);
+    assert_eq!(fake.scroll_position(&snap.info, &body).await, None);
+    assert!(fake.calls().is_empty());
 }
 
 #[tokio::test]
@@ -517,4 +669,32 @@ async fn a_menu_press_can_change_the_window_and_fail_like_any_call() {
         d.menu_commands(WIN).await,
         Err(DriverError::Timeout)
     ));
+}
+
+#[tokio::test]
+async fn finder_documents_bind_to_a_single_on_screen_identity_and_no_other_element() {
+    let (fake, mut snap) = fake_with_notes();
+    let url = "file:///Users/sample/Groceries/";
+    fake.set_finder_documents(WIN, vec![Some(url.into()), None]);
+    assert!(fake.finder_document(&snap.info).await.is_err());
+    snap.info.app_name = "Finder".into();
+    snap.info.bundle_id = "com.apple.finder".into();
+    assert!(fake.finder_document(&snap.info).await.is_err());
+    snap.elements.push(element(
+        2,
+        "s1:2",
+        "AXRow",
+        "Groceries",
+        Some("file:///untrusted"),
+    ));
+    fake.add_window(snap.clone());
+    let mut changed = snap.info.clone();
+    changed.title.push('!');
+    assert!(fake.finder_document(&changed).await.is_err());
+    fake.set_on_screen("Finder", false);
+    assert!(fake.finder_document(&snap.info).await.is_err());
+    fake.set_on_screen("Finder", true);
+    assert_eq!(fake.finder_document(&snap.info).await, Ok(Some(url.into())));
+    assert_eq!(fake.finder_document(&snap.info).await, Ok(None));
+    assert!(fake.calls().is_empty());
 }

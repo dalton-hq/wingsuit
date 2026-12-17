@@ -1,0 +1,14 @@
+id = "s17-scroll-document"
+title = "Scroll the open document down"
+category = "office"
+kind = "simple"
+wording = "plain"
+tags = ["textedit", "scroll"]
+instruction = "scroll down in TextEdit"
+human_min_steps = 1
+timeout_s = 15
+check_grace_s = 2
+setup = ["qa scroll-prepare"]
+check = "qa scroll-check"
+cleanup = "qa scroll-cleanup"
+fake_solve = "qa fake scroll-down"

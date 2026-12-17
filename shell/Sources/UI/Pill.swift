@@ -59,7 +59,7 @@ struct PillView: View {
     var width: CGFloat? = nil
     var anchor: PillAnchor = .center
     var onDock: (DockButton) -> Void = { _ in }
-    var onBar: (BarButton) -> Void = { _ in }
+    var onBar: (BarButton, BarState) -> Void = { _, _ in }
     /// A click on a state's body (not a button): the panel, as the bar did.
     var onTap: () -> Void = {}
     @Environment(\.motion) private var motion
@@ -70,11 +70,25 @@ struct PillView: View {
             Group {
                 if state.isDock {
                     DockRow(micOpen: micOpen, onButton: onDock)
+                } else if BarTrailing.of(kind: state.kind, button: state.button) == nil {
+                    // The status is the button. Expose the same action to
+                    // VoiceOver that a pointer click on the text performs.
+                    Button(action: onTap) {
+                        BarContent(state: state, countdown: countdown, tone: tone)
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Show activity and full message")
+                    .accessibilityValue(Text([state.text, state.detail].compactMap { $0 }.joined(separator: " ")))
+                    .help(state.text)
                 } else {
-                    BarContent(state: state, countdown: countdown, tone: tone, onButton: onBar,
+                    BarContent(state: state, countdown: countdown, tone: tone, onButton: { onBar($0, state) },
                                onMic: { onDock(.mic) })
                         .contentShape(Capsule())
                         .onTapGesture { onTap() }
+                        .accessibilityAction(named: Text("Show activity")) { onTap() }
+                        .accessibilityHint("Click to see full activity")
+                        .help("Show activity and full message")
                 }
             }
             .id(state.faceKey)
@@ -91,6 +105,7 @@ struct PillView: View {
 
 /// Holds what the pill shows, so SwiftUI redraws without rebuilding the hosting view.
 final class PillModel: ObservableObject {
+    let micMeter = MicMeter()
     @Published var state = BarState(kind: .idle, text: "")
     @Published var countdown: Countdown?
     @Published var micOpen = false
@@ -102,13 +117,14 @@ final class PillModel: ObservableObject {
 private struct PillRoot: View {
     @ObservedObject var model: PillModel
     var onDock: (DockButton) -> Void
-    var onBar: (BarButton) -> Void
+    var onBar: (BarButton, BarState) -> Void
     var onTap: () -> Void
 
     var body: some View {
         PillView(state: model.state, countdown: model.countdown, micOpen: model.micOpen, tone: model.tone,
                  width: model.width,
                  anchor: model.anchor, onDock: onDock, onBar: onBar, onTap: onTap)
+            .environment(\.micMeter, model.micMeter)
             .environment(\.glassShadow, false)  // the window's own shadow: it never takes clicks
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: model.anchor.alignment)
             .padding(PillMetrics.margin)
@@ -314,14 +330,88 @@ final class ToastWindow: CardPanel {
 
 // MARK: - The window
 
+extension PillFollow {
+    struct Card {
+        var size: CGSize
+        var panelSide: AttachSide? = nil
+        var panelLimit: CGFloat? = nil
+
+        /// A scrolling panel can change height when the new display has a different cap.
+        /// Include the last height that fits above or below before it switches sides.
+        func panelSizes(around anchor: CGRect, visible: CGRect) -> [CGSize] {
+            let limit = PillAttach.maxCardHeight(in: visible)
+            guard let old = panelLimit, old != limit, size.height >= min(old, limit) - PanelMetrics.chrome
+            else { return [size] }
+            let inner = visible.insetBy(dx: PillAttach.margin, dy: PillAttach.margin)
+            let above = inner.maxY - anchor.maxY - PillAttach.gap
+            let below = anchor.minY - inner.minY - PillAttach.gap
+            let low = max(0, size.height - max(0, old - limit))
+            let high = min(limit, size.height + max(0, limit - old))
+            return [size] + [above, below, high].filter { $0 >= low && $0 <= high && $0 > 0 && $0 != size.height }
+                .map { CGSize(width: size.width, height: $0) }
+        }
+    }
+
+    /// Preview a transfer without moving any windows, changing the panel's height
+    /// limit or starting its avoidance cooldown. The next sample can try again.
+    static func clears(_ pointer: CGPoint, pill: CGRect, visible: CGRect, cards: [Card],
+                       marks: [UInt64: LiveMark] = [:], screens: [any ScreenLike] = []) -> Bool {
+        func covers(_ frame: CGRect, margin: CGFloat = PillMetrics.margin) -> Bool {
+            frame.insetBy(dx: -margin, dy: -margin).contains(pointer)
+        }
+        guard !covers(pill) else { return false }
+        // Only unanchored choices and stuck cards move with us.
+        let following = marks.filter { _, live in
+            switch live.mark {
+            case let .badges(_, _, _, _, anchor, options): return !options.isEmpty && (anchor.w <= 0 || anchor.h <= 0)
+            case let .stuck(_, anchor, _, _): return anchor == nil
+            default: return false
+            }
+        }
+        func clearsOverlay(_ occupied: CGRect) -> Bool {
+            guard !following.isEmpty else { return true }
+            let height = primaryHeight(screens)
+            let anchor = CGRect(x: occupied.minX, y: height - occupied.maxY,
+                                width: occupied.width, height: occupied.height)
+            let point = CGPoint(x: pointer.x, y: height - pointer.y)
+            return !OverlayLayout.interactiveFrames(following, screens: screens, pill: anchor)
+                .values.contains { $0.contains(point) }
+        }
+
+        var occupied = pill
+        for card in cards {
+            if let side = card.panelSide {
+                // The panel is the last attached card.
+                let targets = PanelTargets.protectedAreas(marks.values.map(\.mark), screens: screens)
+                for size in card.panelSizes(around: occupied, visible: visible) {
+                    // Either the panel keeps its side while busy, or it yields to a target.
+                    for busy in (targets.isEmpty ? [true] : [true, false]) {
+                        let place = PillAttach.clearPanel(size: size, anchor: occupied, visible: visible,
+                            preferred: side, targets: targets, pointer: pointer, busy: busy,
+                            margin: PanelMetrics.windowMargin)
+                        guard !covers(place.frame, margin: PanelMetrics.windowMargin),
+                              clearsOverlay(occupied.union(place.frame)) else { return false }
+                    }
+                }
+                return true
+            }
+            let frame = PillAttach.place(size: card.size, pill: occupied, visible: visible).frame
+            guard !covers(frame) else { return false }
+            occupied = occupied.union(frame)
+        }
+        return clearsOverlay(occupied)
+    }
+}
+
 final class PillWindow: NSPanel {
     let model = PillModel()
     var onDock: (DockButton) -> Void = { _ in }
-    var onBar: (BarButton) -> Void = { _ in }
+    var onBar: (BarButton, BarState) -> Void = { _, _ in }
     var onTap: () -> Void = {}
-    /// The pill moved or changed width. `rigid`: it is being dragged or is snapping, and attached cards
-    /// move with it at once; otherwise they spring to their new places.
+    /// Attached cards move with the pill during drags, snaps and display changes. When only
+    /// the width changes they spring to their new places.
     var onMove: (_ pill: CGRect, _ rigid: Bool) -> Void = { _, _ in }
+    var followContext: () -> (cards: [PillFollow.Card], marks: [UInt64: LiveMark]) = { ([], [:]) }
 
     private let positions: PillPositions
     private var host: FirstClickHostingView<PillRoot>!
@@ -339,9 +429,12 @@ final class PillWindow: NSPanel {
     /// Bumped by each morph, so a late shrink of the window never undoes a newer one.
     private var morphGeneration = 0
     private var screenObserver: NSObjectProtocol?
+    private var followTimer: Timer?
 
     // Drag tracking.
     private var press = PillPress()
+    /// State on mouse down. A morph during a click must never turn a Resume press into Allow.
+    private(set) var pressedBar: BarState?
     private var dragging: Bool { press.dragging }
     private var samples: [(t: CFTimeInterval, p: NSPoint)] = []
 
@@ -361,17 +454,21 @@ final class PillWindow: NSPanel {
         host = FirstClickHostingView(rootView: PillRoot(
             model: model,
             onDock: { [weak self] in self?.onDock($0) },
-            onBar: { [weak self] in self?.onBar($0) },
+            onBar: { [weak self] in self?.onBar($0, $1) },
             onTap: { [weak self] in self?.onTap() }))
         host.sizingOptions = []  // the window sets its own size; the content aligns inside it
         contentView = host
         restoreHome(animated: false)
         screenObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
-        ) { [weak self] _ in self?.restoreHome(animated: false) }
+        ) { [weak self] _ in
+            guard let self, isVisible else { return }
+            followDisplays()
+        }
     }
 
     deinit {
+        followTimer?.invalidate()
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
     }
 
@@ -441,13 +538,37 @@ final class PillWindow: NSPanel {
 
     func setMicOpen(_ open: Bool) {
         if model.micOpen != open { model.micOpen = open }
+        model.micMeter.setEnabled(WaveformStyle.live(kind: model.state.kind, micOpen: open,
+                                                     visible: isVisible, reduceMotion: SystemMotion.reduce))
     }
 
     func setShown(_ shown: Bool) {
         if shown, !isVisible {
+            followDisplays()
             orderFrontRegardless()  // never activates the app
         } else if !shown, isVisible {
+            followTimer?.invalidate()
+            followTimer = nil
             orderOut(nil)
+        }
+    }
+
+    /// Sample the system pointer only while visible with multiple displays. No event tap, no
+    /// dependency on an agent's cursor, and no window work until the pointer changes screens.
+    private func followDisplays() {
+        followTimer?.invalidate()
+        followTimer = nil
+        let frames = NSScreen.screens.map(\.frame)
+        if !press.isPressed { restoreHome(animated: false, following: true) }
+        guard frames.count > 1 else { return }
+        var follow = PillFollow()
+        followTimer = mainTimer(after: 0.08, repeats: true) { [weak self] in
+            guard let self, isVisible else { return }
+            let pointer = NSEvent.mouseLocation
+            if follow.shouldMove(pointer: pointer, home: home, frames: frames,
+                                 pressed: press.isPressed || NSEvent.pressedMouseButtons != 0) {
+                restoreHome(animated: false, pointer: pointer, following: true)
+            }
         }
     }
 
@@ -465,18 +586,30 @@ final class PillWindow: NSPanel {
         }
     }
 
-    /// The saved spot for this screen arrangement, else the starting corner.
-    private func restoreHome(animated: Bool) {
+    /// Place the existing windows without changing key status or interrupting text entry.
+    private func restoreHome(animated: Bool, pointer: CGPoint = NSEvent.mouseLocation, following: Bool = false) {
         let screens = NSScreen.screens
-        let main = NSScreen.main.flatMap { screens.firstIndex(of: $0) } ?? 0
-        home = positions.home(frames: screens.map(\.frame), visibles: screens.map(\.visibleFrame), main: main,
-                              size: DockLayout.size)
-        let visible = Self.visibleFrame(for: home)
-        let target = PillMorph.frame(home: home, width: model.width, visible: visible)
-        if animated {
+        let frames = screens.map(\.frame)
+        let main = PillFollow.screen(at: pointer, frames: frames)
+            ?? NSScreen.main.flatMap { screens.firstIndex(of: $0) } ?? 0
+        let sameScreen = PillDrag.screenIndex(for: home, frames: frames) == main
+        let next = positions.home(frames: frames, visibles: screens.map(\.visibleFrame), main: main,
+                                  size: DockLayout.size)
+        let visible = screens.indices.contains(main) ? screens[main].visibleFrame : Self.visibleFrame(for: next)
+        let target = PillMorph.frame(home: next, width: model.width, visible: visible)
+        // An explicit placement or a disconnected display must always leave the pill reachable.
+        if following, !sameScreen, frames.contains(where: { $0.contains(home) }) {
+            let context = followContext()
+            guard PillFollow.clears(pointer, pill: target, visible: visible, cards: context.cards,
+                                    marks: context.marks, screens: screens) else { return }
+        }
+        home = next
+        morphGeneration += 1  // a pending width animation must never return us to the old display
+        if animated && sameScreen {
             setAnchorKeepingPlace(PillMorph.anchor(home: home, visible: visible))
             mover.move(to: windowFrame(for: target), spring: PillMotion.snap(reduceMotion: SystemMotion.reduce))
         } else {
+            mover.stop()
             model.anchor = PillMorph.anchor(home: home, visible: visible)
             setPillWindow(target)
             onMove(target, true)
@@ -509,6 +642,7 @@ final class PillWindow: NSPanel {
     override func sendEvent(_ event: NSEvent) {
         switch event.type {
         case .leftMouseDown:
+            pressedBar = model.state
             // Caught mid-snap: it stays under the mouse; a click (not a drag) finishes the snap.
             let snapping = mover.target
             mover.stop()
@@ -527,6 +661,7 @@ final class PillWindow: NSPanel {
             if samples.count > 8 { samples.removeFirst(samples.count - 8) }
             onMove(pillFrame, true)
         case .leftMouseUp:
+            defer { pressedBar = nil }
             let wasDragging = dragging
             switch press.up() {
             case .drop:
@@ -559,6 +694,7 @@ final class PillWindow: NSPanel {
     }
 
     private func finishDrag() {
+        morphGeneration += 1  // a drag can finish while an earlier width change is settling
         let screens = NSScreen.screens
         let frames = screens.map(\.frame)
         let dropped = pillFrame

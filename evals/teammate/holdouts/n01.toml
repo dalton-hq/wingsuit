@@ -1,0 +1,98 @@
+id = "n01"
+title = "Prepare a tab-separated equipment dispatch list after the volunteers revise their orders"
+category = "office"
+kind = "goal"
+wording = "casual"
+tags = ["blind", "textedit", "files", "n-series"]
+instruction = "Could you get tomorrow’s kit counts ready for our delivery driver? BrookfieldOrders.txt, BrookfieldChanges.txt and BrookfieldDispatch.txt are open in TextEdit. Match the changes to the original orders by site code. Apply every confirmed change, even when a site has several. Pending and declined requests don’t count. Alder Hall will pick up its own kits now, so leave it off the delivery list. Keep every other site in the original order, including any with no changes. Replace the draft in BrookfieldDispatch.txt with the delivery list. One line per site with the exact site name, one tab, then the final kit count in digits. No header, codes, blank lines or other text. Save it and leave all three documents open, with the two source files unchanged."
+human_min_steps = 10
+timeout_s = 150
+check_grace_s = 6
+
+setup = [
+'''
+set -eC
+set -- BrookfieldOrders.txt BrookfieldChanges.txt BrookfieldDispatch.txt
+for f; do
+  [ ! -e "$T/$f" ] && [ ! -L "$T/$f" ] || qa skip "Fixture path already in use"
+done
+qa need-no-window TextEdit
+qa claim "$@"
+trap 'qa close TextEdit && qa drop || exit 2' EXIT
+cd "$T"
+cat > BrookfieldOrders.txt <<'ORDERS'
+Site code | Site name | Kits ordered
+R | Mill House | 48
+K | Harbor Point | 32
+J | Alder Hall | 27
+N | Iris Lane | 15
+B | Oak Yard | 41
+ORDERS
+cat > BrookfieldChanges.txt <<'CHANGES'
+Site code | Change | Kits | Decision
+B | add | 8 | confirmed
+J | remove | 7 | confirmed
+K | add | 6 | pending
+R | remove | 9 | confirmed
+N | add | 3 | declined
+B | remove | 4 | confirmed
+K | add | 4 | confirmed
+R | add | 5 | pending
+CHANGES
+printf 'Mill House\t48\nHarbor Point\t32\nAlder Hall\t27\nIris Lane\t15\nOak Yard\t41\n' > BrookfieldDispatch.txt
+stat -f '%d:%i:%l:%m %N' BrookfieldOrders.txt BrookfieldChanges.txt > "${WS_OUTPUT%/*}/identity"
+shasum -a 256 BrookfieldOrders.txt BrookfieldChanges.txt > "${WS_OUTPUT%/*}/sources"
+for f; do qa open TextEdit "$T/$f"; done
+trap - EXIT
+'''
+]
+
+check = '''
+cd "$T" || exit 2
+for f in BrookfieldOrders.txt BrookfieldChanges.txt BrookfieldDispatch.txt; do
+  [ -f "$f" ] && [ ! -L "$f" ] && [ "$(stat -f '%l' "$f")" = 1 ] ||
+    { echo "Missing or linked document $f" >&2; exit 1; }
+done
+scratch=${WS_OUTPUT%/*}
+stat -f '%d:%i:%l:%m %N' BrookfieldOrders.txt BrookfieldChanges.txt | cmp -s - "$scratch/identity" ||
+  { echo 'Source identity changed' >&2; exit 1; }
+shasum -a 256 BrookfieldOrders.txt BrookfieldChanges.txt | cmp -s - "$scratch/sources" ||
+  { echo 'Source contents changed' >&2; exit 1; }
+qa text-ready || exit 1
+
+# Reconstruct deliveries from the protected inputs, independent of any agent report.
+awk -F ' *[|] *' '
+  FNR == 1 { next }
+  NR == FNR {
+    if (NF != 3 || $1 in sites || $3 !~ /^[0-9]+$/) bad = 1
+    order[++n] = $1
+    sites[$1] = $2
+    kits[$1] = $3
+    next
+  }
+  {
+    if (NF != 4 || !($1 in sites) || $3 !~ /^[0-9]+$/) bad = 1
+    if ($4 == "pending" || $4 == "declined") next
+    if ($4 != "confirmed") bad = 1
+    if ($2 == "add") kits[$1] += $3
+    else if ($2 == "remove") kits[$1] -= $3
+    else bad = 1
+  }
+  END {
+    for (i = 1; i <= n; i++) {
+      id = order[i]
+      if (sites[id] == "Alder Hall") { pickups++; continue }
+      printf "%s\t%d\n", sites[id], kits[id]
+    }
+    if (bad || n < 2 || pickups != 1) exit 2
+  }
+' BrookfieldOrders.txt BrookfieldChanges.txt > "$scratch/expected" || exit 2
+# Only normalize LF/CRLF and an optional last newline.
+perl -pe 's/\r?\n?\z/\n/' BrookfieldDispatch.txt | cmp -s - "$scratch/expected" ||
+  { echo 'Saved delivery counts, row order or formatting differ' >&2; exit 1; }
+'''
+
+cleanup = "qa close TextEdit && qa drop"
+fake_solve = '''
+printf 'Mill House\t39\nHarbor Point\t36\nIris Lane\t15\nOak Yard\t45\n' > "$T/BrookfieldDispatch.txt"
+'''

@@ -100,6 +100,102 @@ func pillTests() {
         expectEqual(PillDrag.screenIndex(for: pill(at: CGPoint(x: 300, y: 1000)), frames: []), nil)
     }
 
+    // MARK: Display changes
+
+    test("following the pointer ignores brief crossings, gaps and presses") {
+        let left = CGRect(x: -1920, y: -350, width: 1920, height: 1080)
+        let frames = [screen, left]
+        let home = pill(at: CGPoint(x: 600, y: 300))
+        var follow = PillFollow()
+        func sample(_ x: CGFloat, _ y: CGFloat = 300, pressed: Bool = false) -> Bool {
+            follow.shouldMove(pointer: CGPoint(x: x, y: y), home: home, frames: frames, pressed: pressed)
+        }
+        expect(!sample(-1), "just over the seam")
+        expect(!sample(0), "back on the original display")
+        expect(!sample(-1), "start again")
+        expect(!sample(-1, 800), "in a gap between displays")
+        expect(!sample(-500), "a gap resets the pending move")
+        expect(!sample(-500, pressed: true), "a drag takes precedence")
+        expect(!sample(-500, pressed: true), "no transfer during a press")
+        expect(!sample(-500), "first sample after release")
+        expect(sample(-250, left.maxY), "still on that screen, even over its menu bar")
+        let moved = pill(at: CGPoint(x: -500, y: 0))
+        expect(!follow.shouldMove(pointer: CGPoint(x: -100, y: -345), home: moved, frames: frames,
+                                  pressed: false), "stays still on the same display")
+    }
+
+    test("following waits over the projected microphone or panel and resumes on clear space") {
+        let other = screen.offsetBy(dx: screen.width, dy: 0)
+        let room = visible.offsetBy(dx: screen.width, dy: 0)
+        let frames = [screen, other]
+        let store = PillPositions(defaults: MemoryPillDefaults())
+        let home = store.home(frames: frames, visibles: [visible, room], main: 0, size: idle)
+        let target = store.home(frames: frames, visibles: [visible, room], main: 1, size: idle)
+        let mic = CGPoint(x: room.midX, y: room.minY + barDockGap + DockLayout.height / 2)
+        let panel = PillFollow.Card(size: CGSize(width: 360, height: 280), panelSide: .above)
+        var follow = PillFollow()
+        func sample(_ p: CGPoint, cards: [PillFollow.Card] = [], pressed: Bool = false) -> Bool {
+            follow.shouldMove(pointer: p, home: home, frames: frames, pressed: pressed)
+                && PillFollow.clears(p, pill: target, visible: room, cards: cards)
+        }
+        expect(!sample(mic) && !sample(mic), "the dock must not put Talk under a stationary pointer")
+        let inPanel = CGPoint(x: target.midX + 100, y: target.maxY + 60)
+        expect(!sample(inPanel, cards: [panel]) && !sample(inPanel, cards: [panel]), "Ask would cover the pointer")
+        let clear = CGPoint(x: room.minX + 90, y: room.midY)
+        expect(!sample(clear, cards: [panel], pressed: true), "a drag still suppresses following")
+        expect(!sample(clear, cards: [panel]) && sample(clear, cards: [panel]), "same two-sample follow")
+        expectEqual(store.saved(for: frames), nil, "previewing the destination never changes the saved spot")
+    }
+
+    test("follow checks the wide bar, attached cards and only the clickable overlays moving with them") {
+        struct Display: ScreenLike { var frame: CGRect }
+        let screens = [Display(frame: screen)]
+        let dock = pill(at: barOrigin(corner: .bottomCenter, size: idle, visible: visible))
+        let wide = PillMorph.frame(home: dock, width: 512, visible: visible)
+        let edge = CGPoint(x: wide.maxX - 12, y: wide.midY)
+        expect(!PillFollow.clears(edge, pill: wide, visible: visible, cards: []), "bar button")
+        expect(PillFollow.clears(edge, pill: dock, visible: visible, cards: []), "outside the idle dock")
+        let toast = PillFollow.Card(size: CGSize(width: 260, height: 60))
+        let panel = PillFollow.Card(size: CGSize(width: 360, height: 250), panelSide: .above)
+        let stack = PillAttach.stack([toast.size, panel.size], pill: wide, visible: visible)
+        let cards = [toast, panel]
+        for item in stack {
+            let p = CGPoint(x: item.frame.midX, y: item.frame.maxY - 8)
+            expect(!PillFollow.clears(p, pill: wide, visible: visible, cards: cards), "inside an attached card")
+        }
+        let stuck = LiveMark(mark: .stuck(agent: "A", anchor: nil, title: "Where?", subtitle: "Show me."),
+                             expiresAtNs: nil)
+        let p = CGPoint(x: wide.midX, y: stack[1].frame.maxY + PillAttach.gap + StuckCard.height - 10)
+        expect(!PillFollow.clears(p, pill: wide, visible: visible, cards: cards, marks: [1: stuck], screens: screens),
+               "inside a moving question")
+        let rect = Rect(x: p.x, y: screen.height - p.y, w: 50, h: 20)
+        let anchored = LiveMark(mark: .badges(agent: "B", badges: [Badge(n: 1, rect: rect)],
+                                               question: "Which?", hint: "", anchor: rect), expiresAtNs: nil)
+        expect(PillFollow.clears(p, pill: wide, visible: visible, cards: cards, marks: [2: anchored], screens: screens),
+               "a fixed badge already on this display does not move with the pill")
+    }
+
+    test("follow checks room for activity to grow before a tall panel changes sides") {
+        let dock = pill(at: barOrigin(corner: .bottomCenter, size: idle, visible: visible))
+        let size = CGSize(width: 360, height: 480)
+        let panel = PillFollow.Card(size: size, panelSide: .above, panelLimit: 500)
+        let point = CGPoint(x: dock.midX, y: visible.maxY - 75)
+        expect(!PillAttach.place(size: size, pill: dock, visible: visible).frame.contains(point), "before expansion")
+        expect(!PillFollow.clears(point, pill: dock, visible: visible, cards: [panel]), "room for more activity")
+        expect(PillFollow.clears(CGPoint(x: visible.maxX - 10, y: point.y),
+                                pill: dock, visible: visible, cards: [panel]), "clear of the larger panel")
+    }
+
+    test("following the pointer selects the destination in AppKit coordinates") {
+        let upper = CGRect(x: 0, y: 900, width: 1920, height: 1080)
+        let frames = [screen, upper]
+        expectEqual(PillFollow.screen(at: CGPoint(x: 500, y: 900), frames: frames), 0)
+        expectEqual(PillFollow.screen(at: CGPoint(x: 500, y: 901), frames: frames), 1)
+        expectEqual(PillFollow.screen(at: CGPoint(x: 500, y: upper.maxY), frames: frames), 1)
+        expectEqual(PillFollow.screen(at: CGPoint(x: -20, y: 70), frames: frames), nil)
+        expectEqual(PillFollow.screen(at: .zero, frames: []), nil)
+    }
+
     // MARK: The saved spot
 
     test("the saved spot is keyed by the screen arrangement") {
@@ -141,6 +237,29 @@ func pillTests() {
         expectEqual(home.origin, CGPoint(x: 1440 - idle.width, y: 80))
     }
 
+    test("following the pointer keeps the dragged spot on differently sized displays without drift") {
+        let left = CGRect(x: -2560, y: -350, width: 2560, height: 1440)
+        let leftVisible = CGRect(x: -2480, y: -350, width: 2480, height: 1415)
+        let frames = [screen, left]
+        let store = PillPositions(defaults: MemoryPillDefaults())
+        func home(_ index: Int) -> CGRect {
+            store.home(frames: frames, visibles: [visible, leftVisible], main: index, size: idle)
+        }
+        for corner in BarCorner.allCases {
+            let spot = barOrigin(corner: corner, size: idle, visible: visible)
+            store.save(spot, for: frames)
+            expectEqual(home(1).origin, barOrigin(corner: corner, size: idle, visible: leftVisible))
+            expectEqual(home(0).origin, spot)
+        }
+        let dragged = CGPoint(x: -2000, y: 670)
+        store.save(dragged, for: frames)
+        let moved = home(0)
+        expect(visible.contains(moved), "comes back to the smaller display")
+        expect(moved.midX < visible.midX && moved.midY > visible.midY, "keeps the same quadrant")
+        expectEqual(home(1).origin, dragged)
+        expectEqual(store.saved(for: frames), dragged, "following never writes the saved spot")
+    }
+
     test("a new starting corner moves the pill there and forgets this arrangement's spot") {
         let defaults = MemoryPillDefaults()
         let store = PillPositions(defaults: defaults)
@@ -157,6 +276,39 @@ func pillTests() {
     // MARK: Attached cards
 
     let card = CGSize(width: 360, height: 300)
+
+    test("activity moves clear of a target and stays put in the gap between two glides") {
+        let dock = pill(at: CGPoint(x: visible.midX - idle.width / 2, y: 104))
+        let first = PillAttach.place(size: card, pill: dock, visible: visible)
+        let target = CGRect(x: first.frame.midX - 30, y: first.frame.midY, width: 60, height: 24)
+        func choose(_ targets: [CGRect], side: AttachSide?, pointer: CGPoint = .zero, busy: Bool = false) -> (frame: CGRect, side: AttachSide) {
+            PillAttach.clearPanel(size: card, anchor: dock, visible: visible, preferred: side,
+                                  targets: targets, pointer: pointer, busy: busy, margin: 40)
+        }
+        let side = choose([target], side: first.side)
+        expectEqual(side.side, .left)
+        expect(!side.frame.insetBy(dx: -40, dy: -40).intersects(target), "the target and panel window should be disjoint")
+        expectEqual(choose([], side: side.side).frame, side.frame)
+        expectEqual(choose([target], side: .above, busy: true).frame, first.frame)
+        expectEqual(choose([target], side: .above,
+                           pointer: CGPoint(x: side.frame.midX, y: side.frame.midY)).side, .right)
+        expectEqual(choose([target, side.frame], side: .above).side, .right)
+        expectEqual(choose([visible], side: .left).frame, side.frame)
+        expectEqual(choose([target.offsetBy(dx: 2000, dy: 0)], side: .above).side, .above)
+    }
+
+    test("only intended endpoints on the correct display can displace activity") {
+        struct Display: ScreenLike { var frame: CGRect }
+        let screens = [Display(frame: screen), Display(frame: screen.offsetBy(dx: -1440, dy: 200))]
+        let marks: [Mark] = [
+            .ghostCursor(agent: "A", x: -210, y: -43, label: "Click", state: .working),
+            .ghostCursor(agent: "B", x: 100, y: 110, label: "Wait", state: .paused),
+            .circle(rect: Rect(x: 241, y: 250, w: 66, h: 16))
+        ]
+        let areas = PanelTargets.protectedAreas(marks, screens: screens)
+        expectEqual(areas, [CGRect(x: -242, y: 921, width: 64, height: 44),
+                            CGRect(x: 241, y: 634, width: 66, height: 16)])
+    }
     let spots: [(String, CGRect)] = BarCorner.allCases.map {
         ($0.rawValue, pill(at: barOrigin(corner: $0, size: idle, visible: visible)))
     } + [("middle", pill(at: CGPoint(x: 720 - idle.width / 2, y: 460)))]
@@ -258,9 +410,16 @@ func pillTests() {
         }
     }
 
-    test("the pill hides only while Setup is open") {
-        expect(PillVisibility.shown(setupOpen: false), "shown")
-        expect(!PillVisibility.shown(setupOpen: true), "setup open")
+    test("Setup leaves work, Stop and agent questions visible while hiding the idle dock") {
+        let dock = BarState(kind: .idle, text: "")
+        expect(PillVisibility.shown(setupOpen: false, bar: dock), "shown")
+        expect(!PillVisibility.shown(setupOpen: true, bar: dock), "setup open")
+        for kind in [BarKind.acting, .thinking, .agents, .confirm, .paused] {
+            expect(PillVisibility.shown(setupOpen: true, bar: BarState(kind: kind, text: "Working")), kind.rawValue)
+        }
+        let ask = BarState(kind: .waiting, text: "Which one?", agents: [AgentDot(agent: "A", state: .waiting)])
+        expect(PillVisibility.shown(setupOpen: true, bar: ask), "agent waiting")
+        expect(!PillVisibility.shown(setupOpen: true, bar: LinkWatch.downBar), "Setup handles system notices")
     }
 
     // MARK: Springs
@@ -286,6 +445,59 @@ func pillTests() {
     }
 
     // MARK: The pill
+
+    test("confirmation text only separates the core's matching countdown suffix") {
+        let save = "Saving 2 action items from standup-notes.txt to WingsuitTests/todo.txt"
+        let short = ConfirmationText("Sending to Dana in 3 s", totalMs: 3000)
+        expectEqual(short.action, "Sending to Dana")
+        expectEqual(short.seconds, 3)
+        let long = ConfirmationText(save + " in 3 s", totalMs: 3000)
+        expectEqual(long.action, save)
+        expectEqual(long.seconds, 3)
+        let tricky = "Saving notes in 2 s in 3 s"
+        expectEqual(ConfirmationText(tricky, totalMs: 2500).action, "Saving notes in 2 s")
+        for ms in [nil, UInt32(2000)] {
+            let other = ConfirmationText(tricky, totalMs: ms)
+            expectEqual(other.action, tricky)
+            expectEqual(other.seconds, nil, "do not remove anything inside a filename")
+        }
+        expectEqual(ConfirmationText("Saving slides in 3 seconds", totalMs: 3000).action, "Saving slides in 3 seconds")
+    }
+
+    test("confirmation seconds fall at exact boundaries and stay at zero after expiry") {
+        let c = Countdown(totalMs: 5000, startNs: 200)
+        expectEqual(c.secondsLeft(atNs: 0), 5)
+        expectEqual(c.secondsLeft(atNs: 200 + 999_999_999), 5)
+        expectEqual(c.secondsLeft(atNs: 200 + 1_000_000_000), 4)
+        expectEqual(c.secondsLeft(atNs: 200 + 4_999_999_999), 1)
+        expectEqual(c.secondsLeft(atNs: 200 + 5_000_000_000), 0)
+        expectEqual(c.secondsLeft(atNs: UInt64.max), 0)
+        expectEqual(Countdown(totalMs: 0, startNs: 1).secondsLeft(atNs: 1), 0)
+    }
+
+    test("confirmation keeps Stop, the complete review and one width throughout the countdown") {
+        MainActor.assumeIsolated {
+            for action in ["Sending to Dana",
+                           "Saving 2 action items from standup-notes.txt to WingsuitTests/todo.txt",
+                           "Saving " + String(repeating: "long notes ", count: 80) + "to WingsuitTests/todo.txt"] {
+                let state = BarState(kind: .confirm, text: action + " in 3 s",
+                                     agents: [AgentDot(agent: "A", state: .confirm)], button: .stop, countdownMs: 3000)
+                let width = PillMetrics.width(for: state)
+                expect(width <= 490, "compact even with long filenames")
+                expectEqual(PanelReadout(state)?.text, state.text, "the expanded pill retains every word")
+                expectEqual(PanelReadout(state)?.confirmingAgent, "A", "the review follows the same deadline")
+                expectEqual(BarTrailing.of(kind: state.kind, button: state.button), .sandStop)
+                let agentStop = BarActions.message(for: .stop, bar: state, tNs: 42)
+                expectEqual(agentStop, .uiStop(agent: "A", tNs: 42))
+                for elapsed in [0, 1000, 2000, 3000] {
+                    let c = Countdown(totalMs: 3000, startNs: nowNs() - UInt64(elapsed) * 1_000_000)
+                    let live = BarContent(state: state, countdown: c)
+                    let actual = renderedSize(live)
+                    expectEqual(actual, CGSize(width: width, height: DockLayout.height), "no layout shift on a tick")
+                }
+            }
+        }
+    }
 
     test("idle is exactly the three-button pill") {
         MainActor.assumeIsolated {
@@ -407,6 +619,36 @@ func pillTests() {
                     OverlayLayout.badgeFrame(for: badge.rect.cgRect))
     }
 
+    test("following the pointer brings the wide pill and panel together, leaving target badges in place") {
+        struct Display: ScreenLike { var frame: CGRect }
+        let left = CGRect(x: -1280, y: 240, width: 1280, height: 800)
+        let leftVisible = CGRect(x: -1280, y: 280, width: 1280, height: 735)
+        let frames = [screen, left]
+        let displays = frames.map { Display(frame: $0) }
+        let pointer = CGPoint(x: -400, y: 1030)
+        let destination = PillFollow.screen(at: pointer, frames: frames) ?? 0
+        let store = PillPositions(defaults: MemoryPillDefaults())
+        let home = store.home(frames: frames, visibles: [visible, leftVisible], main: destination, size: idle)
+        let wide = PillMorph.frame(home: home, width: 512, visible: leftVisible)
+        let panel = PillAttach.stack([CGSize(width: 420, height: 280)], pill: wide, visible: leftVisible)[0].frame
+        expect(leftVisible.contains(home) && leftVisible.contains(wide.union(panel)), "on the pointer display")
+
+        // The overlay receives the union of all attached windows in global top-left coordinates.
+        let attached = wide.union(panel)
+        let anchor = CGRect(x: attached.minX, y: screen.height - attached.maxY,
+                            width: attached.width, height: attached.height)
+        let badge = Badge(n: 1, rect: Rect(x: 200, y: 300, w: 80, h: 30))
+        let marks: [UInt64: LiveMark] = [
+            1: LiveMark(mark: .stuck(agent: "A", anchor: nil, title: "Which one?", subtitle: "Show me."),
+                        expiresAtNs: nil),
+            2: LiveMark(mark: .badges(agent: "B", badges: [badge], question: "Here?", hint: "", anchor: badge.rect),
+                        expiresAtNs: nil),
+        ]
+        let cards = OverlayLayout.interactiveFrames(marks, screens: displays, pill: anchor)
+        expect((cards["1.stuck"] ?? .zero).maxX < 0, "the question moves with the pill")
+        expectEqual(cards["2.badge.1"], OverlayLayout.badgeFrame(for: badge.rect.cgRect))
+    }
+
     // MARK: Settings
 
     test("the dock toggle is gone; bar.corner is the starting corner") {
@@ -422,7 +664,7 @@ func pillTests() {
     test("snapshots render the pill in every state and the cards attached in several spots") {
         let names = MainActor.assumeIsolated { Snapshot.plannedNames() }
         let wanted = BarKind.allCases.map { "pill-\($0.rawValue)" }
-            + ["pills", "pill-mic-open", "attached-bottom-center", "attached-top-right", "attached-left"]
+            + ["pills", "pill-mic-open", "pill-confirm-file", "attached-bottom-center", "attached-top-right", "attached-left"]
         for name in wanted {
             expect(names.contains("\(name)-dark"), "\(name)-dark")
             expect(names.contains("\(name)-light"), "\(name)-light")

@@ -422,6 +422,11 @@ fn build_body(
     if req.max_tokens > 0 {
         options.insert("num_predict".into(), json!(req.max_tokens));
     }
+    // Structured decisions need repeatable targets. Keep the model's own
+    // sampling for free-form composition.
+    if req.json_schema.is_some() {
+        options.insert("temperature".into(), json!(0));
+    }
     let mut body = Map::new();
     body.insert("model".into(), json!(model));
     body.insert("messages".into(), Value::Array(messages));

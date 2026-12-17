@@ -1,0 +1,29 @@
+id = "r03-startup-regression"
+title = "Find a cold start regression in two benchmark reports"
+category = "office"
+kind = "goal"
+wording = "indirect"
+tags = ["role-fixture", "engineer", "textedit", "question", "planner"]
+instruction = "How did cold start time change between the baseline doc and the candidate doc? Give me the old and new times in milliseconds."
+human_min_steps = 3
+timeout_s = 90
+setup = [
+'''qa need-no-window TextEdit''',
+'''qa claim baseline-benchmark.txt candidate-benchmark.txt''',
+'''printf '%s\n' 'Build 820' 'Cold start 187 ms' 'Warm start 72 ms' 'First render 121 ms' > "$T/baseline-benchmark.txt"''',
+'''printf '%s\n' 'Build 821' 'First render 119 ms' 'Warm start 65 ms' 'Cold start 346 ms' > "$T/candidate-benchmark.txt"''',
+'''qa open TextEdit "$T/baseline-benchmark.txt"''',
+'''qa open TextEdit "$T/candidate-benchmark.txt"''',
+]
+check = '''
+base="$T/baseline-benchmark.txt"
+candidate="$T/candidate-benchmark.txt"
+[ -f "$base" ] && [ ! -L "$base" ] && [ -f "$candidate" ] && [ ! -L "$candidate" ] &&
+printf '%s\n' 'Build 820' 'Cold start 187 ms' 'Warm start 72 ms' 'First render 121 ms' | cmp -s - "$base" &&
+printf '%s\n' 'Build 821' 'First render 119 ms' 'Warm start 65 ms' 'Cold start 346 ms' | cmp -s - "$candidate" &&
+qa answer-has '(?s)(?<![\d.])187(?![\d.]).{0,96}(?<![\d.])346\s*(?:ms|milliseconds?)\b' &&
+! qa answer-has '\b(?:decreased|faster|improved|dropped)\b|(?<!\d)(?:65|72|119|121)\s*(?:ms|milliseconds?)\b'
+'''
+cleanup = '''
+qa close TextEdit && qa drop'''
+fake_answer = "Cold start rose from 187 ms to 346 ms."

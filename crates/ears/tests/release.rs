@@ -152,7 +152,8 @@ fn the_end_of_audio_after_the_turn_ended_adds_nothing() {
     let mut vad = voiced(20);
     vad.extend(silent(1));
     let mut r = rig(vad, vec![0.9], TurnConfig::default());
-    let heard = feed(&mut r.ears, 0, 40);
+    // Allow the opening guard to end before the user releases the key.
+    let heard = feed(&mut r.ears, 0, 60);
     assert_eq!(turn_ends(&heard), 1, "a sure look ended it: {heard:?}");
     assert_eq!(r.ears.end_of_audio(), vec![]);
 }

@@ -1,0 +1,10 @@
+{
+  "type": "models.report",
+  "id": 3,
+  "claude": "ready",
+  "ollama_running": true,
+  "ollama_models": [
+    {"name": "qwen3.5:9b", "vision": true},
+    {"name": "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M", "vision": true}
+  ]
+}

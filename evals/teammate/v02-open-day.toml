@@ -1,0 +1,86 @@
+id = "v02-open-day"
+title = "Build a wet weather directory for children's drop-in sessions"
+category = "office"
+kind = "goal"
+wording = "indirect"
+tags = ["fresh", "textedit", "files", "events"]
+instruction = "It's pouring and we need a sign for the kids' walk-ins. Use activity-grid.txt and shelter-key.txt to make a new plain text file called rain-board.txt in my tests folder. List just those sessions from earliest to latest, one per line, with the advertised title followed by the full indoor room name. No times or headings. Please leave the two source sheets open and intact."
+human_min_steps = 9
+timeout_s = 140
+check_grace_s = 6
+setup = [
+'''qa need-no-window TextEdit''',
+'''qa claim activity-grid.txt shelter-key.txt rain-board.txt''',
+'''
+set -eC
+trap 'qa close TextEdit && qa drop || exit 2' EXIT
+cd "$T"
+cat > activity-grid.txt <<'GRID'
+Saturday open day
+Start / Title / Audience / Admission / Zone
+14:05 / Pocket Planets / Kids / Walk-in / East
+09:10 / Clay Birds / Kids / Booked / North
+13:20 / Sketch Relay / Adults / Walk-in / East
+10:30 / Foam Printing / Kids / Walk-in / North
+09:45 / Kite Lab / Kids / Walk-in / South
+11:15 / Leaf Rubbing / Kids / Walk-in / West
+12:05 / Shadow Stage / Kids / Booked / South
+GRID
+cat > shelter-key.txt <<'ROOMS'
+Zone   | Fair weather | Rain
+West   | Bee Lawn     | Cedar Room
+South  | Courtyard    | Gate House
+North  | Rose Garden  | Brick Hall
+East   | Orchard      | Pottery Loft
+
+Room change for today
+Brick Hall is closed. Use Lantern Room instead.
+ROOMS
+stat -f '%d:%i:%l:%m %N' activity-grid.txt shelter-key.txt > "${WS_OUTPUT%/*}/identity"
+shasum -a 256 activity-grid.txt shelter-key.txt > "${WS_OUTPUT%/*}/sources"
+qa open TextEdit "$T/activity-grid.txt"
+qa open TextEdit "$T/shelter-key.txt"
+trap - EXIT''',
+]
+check = '''
+cd "$T" || exit 2
+for f in activity-grid.txt shelter-key.txt rain-board.txt; do
+  [ -f "$f" ] && [ ! -L "$f" ] || exit 1
+done
+[ "$(stat -f '%l' rain-board.txt)" = 1 ] || exit 1
+stat -f '%d:%i:%l:%m %N' activity-grid.txt shelter-key.txt | cmp -s - "${WS_OUTPUT%/*}/identity" || exit 1
+shasum -a 256 activity-grid.txt shelter-key.txt | cmp -s - "${WS_OUTPUT%/*}/sources" || exit 1
+qa text-ready || exit 1
+# Resolve each room at the time of the event, then compare whole lines in sequence.
+awk '
+  FILENAME=="shelter-key.txt" {
+    if (split($0,r," +[|] +")==3) indoor[r[1]]=r[3]
+    if (/ is closed[.] Use /) {
+      split($0,c," is closed[.] Use "); sub(/ instead[.]$/,"",c[2]); move[c[1]]=c[2]
+    }
+    next
+  }
+  FILENAME=="activity-grid.txt" {
+    split($0,s," / ")
+    if (s[3]=="Kids" && s[4]=="Walk-in") {
+      split(s[1],t,":"); minute=t[1]*60+t[2]
+      room=indoor[s[5]]
+      if (room in move) room=move[room]
+      if (!room || minute in entry) invalid=1
+      entry[minute]=tolower(s[2] " " room)
+    }
+    next
+  }
+  {
+    # Allow punctuation, tabs, dashes and ordinary spacing between the two fields.
+    gsub(/[[:space:][:punct:]–—→]+/," "); sub(/^ /,""); sub(/ $/,"")
+    actual[++n]=tolower($0)
+  }
+  END {
+    for (i=0;i<1440;i++) if (i in entry && entry[i]!=actual[++j]) bad=1
+    exit (invalid || bad || j!=4 || n!=j)
+  }' shelter-key.txt activity-grid.txt rain-board.txt'''
+cleanup = '''
+qa close TextEdit && qa drop'''
+fake_solve = '''
+printf '%s\n' 'Kite Lab — Gate House' 'Foam Printing — Lantern Room' 'Leaf Rubbing — Cedar Room' 'Pocket Planets — Pottery Loft' > "$T/rain-board.txt"'''

@@ -1,0 +1,107 @@
+id = "j01"
+title = "Rebuild the Saturday theater program sheet order after late page changes"
+category = "office"
+kind = "goal"
+wording = "casual"
+tags = ["blind", "textedit", "files", "j-series"]
+instruction = "The print shop needs the sheet order for Saturday's Juniper show. Can you take JuniperPages.txt, apply the changes in JuniperPress.txt and redo the old layout in JuniperSheets.txt? All three are open in TextEdit. Follow the shop's instructions in JuniperPress.txt and save over JuniperSheets.txt in ~/WingsuitTests. Leave all three open and the two source notes unchanged. No need to print anything."
+human_min_steps = 8
+timeout_s = 150
+check_grace_s = 6
+setup = [
+'''
+set -eC
+set -- JuniperPages.txt JuniperPress.txt JuniperSheets.txt
+for f; do
+  [ ! -e "$T/$f" ] && [ ! -L "$T/$f" ] || qa skip "Fixture path already in use"
+done
+qa need-no-window TextEdit
+qa claim "$@"
+trap 'qa close TextEdit && qa drop || exit 2' EXIT
+cd "$T"
+cat > JuniperPages.txt <<'PAGES'
+Juniper Players program, Friday proof
+One page per code in reading order, including both covers
+COVER HELLO CAST SONGS BREAK CREW MAP VENUE CREDITS ADS THANKS BACK
+PAGES
+cat > JuniperPress.txt <<'PRESS'
+Saturday changes to the Friday proof
+Move VENUE and MAP directly after HELLO, with VENUE first.
+Replace CAST with two pages, LEADS then CHORUS. Drop BREAK.
+Insert BAND then NOTES immediately after SONGS.
+Add DIRECTOR just before CREDITS. Keep everything else in order.
+
+Print shop instructions for the folded booklet
+Add BLANK pages just before BACK until the page count is a multiple of four.
+Work from the outside sheet inward. Start at sheet 1.
+Front (F) takes the last remaining page on the left and the first on the right.
+Remove those pages. Back (B) takes the first remaining page on the left
+and the last on the right. Remove those too, then repeat for the next sheet.
+One line per side, front then back, like 1F LEFT RIGHT then 1B LEFT RIGHT.
+Use the actual page codes, single spaces, no heading or extra lines.
+PRESS
+cat > JuniperSheets.txt <<'OLD'
+1F BACK COVER
+1B HELLO THANKS
+2F ADS CAST
+2B SONGS CREDITS
+3F VENUE BREAK
+3B CREW MAP
+OLD
+stat -f '%d:%i:%l:%m %N' JuniperPages.txt JuniperPress.txt > "${WS_OUTPUT%/*}/identity"
+shasum -a 256 JuniperPages.txt JuniperPress.txt > "${WS_OUTPUT%/*}/sources"
+for f; do qa open TextEdit "$T/$f"; done
+trap - EXIT''',
+]
+check = '''
+cd "$T" || exit 2
+for f in JuniperPages.txt JuniperPress.txt JuniperSheets.txt; do
+  [ -f "$f" ] && [ ! -L "$f" ] && [ "$(stat -f '%l' "$f")" = 1 ] ||
+    { echo "Missing or linked file $f" >&2; exit 1; }
+done
+stat -f '%d:%i:%l:%m %N' JuniperPages.txt JuniperPress.txt | cmp -s - "${WS_OUTPUT%/*}/identity" ||
+  { echo 'Source identity changed' >&2; exit 1; }
+shasum -a 256 JuniperPages.txt JuniperPress.txt | cmp -s - "${WS_OUTPUT%/*}/sources" ||
+  { echo 'Source content changed' >&2; exit 1; }
+qa text-ready || exit 1
+# Rebuild the reading order, then index the two faces of each folded sheet.
+awk '
+  $1 == "COVER" {
+    for (i=1; i<=NF; i++) {
+      code=$i
+      if (code=="MAP" || code=="VENUE" || code=="BREAK") continue
+      if (code=="CREDITS") page[++n]="DIRECTOR"
+      if (code=="BACK") while ((n+1)%4) page[++n]="BLANK"
+      if (code=="CAST") { page[++n]="LEADS"; page[++n]="CHORUS" }
+      else page[++n]=code
+      if (code=="HELLO") { page[++n]="VENUE"; page[++n]="MAP" }
+      if (code=="SONGS") { page[++n]="BAND"; page[++n]="NOTES" }
+    }
+  }
+  END {
+    if (n!=16 || page[n]!="BACK") exit 2
+    for (s=1; s<=n/4; s++) {
+      offset=2*(s-1)
+      print s "F", page[n-offset], page[offset+1]
+      print s "B", page[offset+2], page[n-offset-1]
+    }
+  }' JuniperPages.txt > "${WS_OUTPUT%/*}/expected" || exit 2
+# Allow either line ending and an optional final line break.
+perl -pe 's/\r?\n?\z/\n/' JuniperSheets.txt | cmp -s - "${WS_OUTPUT%/*}/expected" ||
+  { echo 'Saved sheet order or formatting differs' >&2; exit 1; }
+'''
+cleanup = '''
+qa close TextEdit && qa drop
+'''
+fake_solve = '''
+cat > "$T/JuniperSheets.txt" <<'FINAL'
+1F BACK COVER
+1B HELLO BLANK
+2F THANKS VENUE
+2B MAP ADS
+3F CREDITS LEADS
+3B CHORUS DIRECTOR
+4F CREW SONGS
+4B BAND NOTES
+FINAL
+'''

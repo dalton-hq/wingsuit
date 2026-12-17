@@ -292,7 +292,13 @@ async fn think_false_and_num_ctx_always_sent() {
             assert_eq!(b["options"]["num_ctx"], json!(8192), "stream={stream}");
             assert_eq!(b["options"]["num_predict"], json!(400));
             assert_eq!(b["model"], QWEN);
-            for k in ["temperature", "top_p", "top_k"] {
+            // Constrain structured results. Free-form writing keeps its model defaults.
+            assert_eq!(
+                b["options"].get("temperature"),
+                r.json_schema.as_ref().map(|_| json!(0)).as_ref()
+            );
+            assert!(b.get("temperature").is_none());
+            for k in ["top_p", "top_k"] {
                 assert!(b.get(k).is_none() && b["options"].get(k).is_none(), "{k}");
             }
         }

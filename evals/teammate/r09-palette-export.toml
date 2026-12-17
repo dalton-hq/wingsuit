@@ -1,0 +1,45 @@
+id = "r09-palette-export"
+title = "Export a JPEG copy of a palette without changing the designer's PNG"
+category = "preview"
+kind = "multi"
+wording = "indirect"
+tags = ["role-fixture", "designer", "preview", "export"]
+instruction = "The style guide only accepts JPEGs. In Preview, export palette.png as palette.jpg beside the original in my tests folder. Keep the dimensions and leave the PNG alone."
+human_min_steps = 4
+timeout_s = 120
+check_grace_s = 8
+setup = [
+'''qa need-no-window Preview''',
+'''qa claim palette.png palette.jpg palette.jpeg''',
+'''cp "$WS_FIXTURES/swatch.png" "$T/palette.png"''',
+'''qa open Preview "$T/palette.png"''',
+]
+check = '''
+src="$T/palette.png"
+jpg="$T/palette.jpg"
+[ -f "$src" ] && [ ! -L "$src" ] && [ -f "$jpg" ] && [ ! -L "$jpg" ] &&
+[ ! -e "$T/palette.jpeg" ] && [ ! -L "$T/palette.jpeg" ] &&
+cmp -s "$WS_FIXTURES/swatch.png" "$src" || exit 1
+sips -g format -g pixelWidth -g pixelHeight "$jpg" | awk '
+  $1=="format:" { jpeg = ($2=="jpeg") }
+  $1=="pixelWidth:" { wide = ($2==120) }
+  $1=="pixelHeight:" { tall = ($2==60) }
+  END { exit !(jpeg && wide && tall) }' || exit 1
+# Compare eight RGB samples after decoding both files. A renamed PNG,
+# unrelated same-size image or rotated copy must not count as an export.
+sample() {
+  bmp="${WS_OUTPUT%/*}/samples.bmp"
+  sips -s format bmp -z 2 4 "$1" --out "$bmp" >/dev/null || return 2
+  offset=$(od -An -j10 -N4 -tu4 "$bmp" | awk '{print $1}')
+  [ "$(od -An -j28 -N2 -tu2 "$bmp" | awk '{print $1}')" = 24 ] || return 2
+  od -An -v -j "$offset" -N24 -tu1 "$bmp" | tr '\n' ' '
+}
+expected=$(sample "$src") && actual=$(sample "$jpg") || exit 2
+awk -v a="$expected" -v b="$actual" 'BEGIN {
+  if (split(a,x) != 24 || split(b,y) != 24) exit 2
+  for (i=1;i<=24;i++) if (x[i]-y[i] > 40 || y[i]-x[i] > 40) exit 1
+}' '''
+cleanup = '''
+qa close Preview && qa drop'''
+fake_solve = '''
+sips -s format jpeg "$T/palette.png" --out "$T/palette.jpg" >/dev/null'''

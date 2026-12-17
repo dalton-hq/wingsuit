@@ -1,0 +1,33 @@
+id = "h04-kit-capacity"
+title = "Work out workshop capacity after reservations and open Calculator"
+category = "multi_app"
+kind = "goal"
+wording = "casual"
+tags = ["holdout", "textedit", "calculator", "question", "operations"]
+instruction = "How many complete kits can we build from bench-stock.txt after setting aside the reserved parts? Tell me which part runs out first and how many of that part we'd have left to use. Bring up Calculator too so I can price the batch."
+human_min_steps = 5
+timeout_s = 90
+check_grace_s = 5
+setup = [
+'''qa need-no-window Calculator''',
+'''qa need-no-window TextEdit''',
+'''qa claim bench-stock.txt''',
+'''
+printf '%s\n' 'Bench stock at noon' 'Brackets     55' 'Screws      122' 'Spacers      38' '' 'Reserve 12 screws for repairs. Those are included in the count above.' 'For each kit use 2 spacers, 3 brackets and 7 screws.' > "$T/bench-stock.txt" &&
+cd "$T" && shasum -a 256 bench-stock.txt > "${WS_OUTPUT%/*}/sources"''',
+'''qa open TextEdit "$T/bench-stock.txt"''',
+]
+check = '''
+cd "$T" || exit 2
+[ -f bench-stock.txt ] && [ ! -L bench-stock.txt ] &&
+shasum -a 256 bench-stock.txt | cmp -s - "${WS_OUTPUT%/*}/sources" &&
+[ "$(qa titles Calculator --new)" = Calculator ] &&
+qa answer-has '(?<![\d.])(?:15|fifteen)\s+(?:(?:full|whole|complete|finished|total|assembled)\s+)?kits?\b|\bkits?\s*[:=–—-]\s*(?:15|fifteen)\b' &&
+qa answer-has '\bscrews?\b' &&
+qa answer-has '(?<![\d.−-])(?:5|five)\s+(?:extra\s+|unused\s+|spare\s+)?(?:screws?\b|left\b|remain|usable\b|available\b|spare\b)|\b(?:left|remaining|spare|leftover|left over)\s*(?:screws?)?\s*[:=–—-]?\s*(?:5|five)\b' &&
+! qa answer-has '\b(?:brackets?|spacers?)\s+(?:are |is |run |runs |will run )?(?:out first|the limit|the bottleneck|limiting)|\b(?:bottleneck|limiting (?:part|component))\s*(?:is|:|=)?\s*(?:the )?(?:brackets?|spacers?)\b' '''
+cleanup = '''
+qa close Calculator --title Calculator && qa close TextEdit && qa drop'''
+fake_solve = '''
+qa fake window Calculator Calculator'''
+fake_answer = "We can build 15 complete kits. Screws are the bottleneck, with 5 left over."

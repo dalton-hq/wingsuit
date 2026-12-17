@@ -1,0 +1,95 @@
+id = "w01-balcony"
+title = "Rebuild the two rows of a herb tray after the pots moved"
+category = "office"
+kind = "goal"
+wording = "casual"
+tags = ["blind", "textedit", "files", "gardening"]
+instruction = "Could you make me a planting map for the balcony? Use tray-sketch.txt, pot-moves.txt and packet-key.txt in TextEdit to work out what's where now. Save a new plain text file called balcony-map.txt in my tests folder. Just the full plant names from left to right on each line, railing row first and window row second. No headings or codes. Leave the three notes open and unchanged."
+human_min_steps = 9
+timeout_s = 150
+check_grace_s = 6
+setup = [
+'''qa need-no-window TextEdit''',
+'''
+set -e
+set -- tray-sketch.txt pot-moves.txt packet-key.txt balcony-map.txt
+# Also protect dangling links, which can look like unused names.
+for f; do [ ! -L "$T/$f" ] || qa skip "A fixture path is a link"; done
+qa claim "$@"''',
+'''
+set -eC
+trap 'qa close TextEdit && qa drop || exit 2' EXIT
+cd "$T"
+cat > tray-sketch.txt <<'SKETCH'
+Balcony tray before the moves
+Looking out from the kitchen
+
+            Left    Middle    Right
+Railing      F6       T8        R2
+Window       N5       B4        H3
+SKETCH
+cat > pot-moves.txt <<'MOVES'
+What I changed after the sketch, in sequence
+Swapped F6 and H3.
+Replaced T8 with C7.
+Swapped C7 and B4.
+
+The codes stay with the pots.
+MOVES
+cat > packet-key.txt <<'KEY'
+Plant name            Packet code
+Apple Mint                T8
+Bronze Fennel             F6
+Cinnamon Basil            D9
+Curly Parsley             N5
+Garlic Chives             C7
+Golden Thyme              R2
+Lemon Basil               B4
+Purple Sage               H3
+KEY
+stat -f '%d:%i:%l:%m %N' tray-sketch.txt pot-moves.txt packet-key.txt > "${WS_OUTPUT%/*}/identity"
+shasum -a 256 tray-sketch.txt pot-moves.txt packet-key.txt > "${WS_OUTPUT%/*}/sources"
+qa open TextEdit "$T/tray-sketch.txt"
+qa open TextEdit "$T/pot-moves.txt"
+qa open TextEdit "$T/packet-key.txt"
+trap - EXIT''',
+]
+check = '''
+cd "$T" || exit 2
+for f in tray-sketch.txt pot-moves.txt packet-key.txt balcony-map.txt; do
+  [ -f "$f" ] && [ ! -L "$f" ] || exit 1
+done
+[ "$(stat -f '%l' balcony-map.txt)" = 1 ] || exit 1
+stat -f '%d:%i:%l:%m %N' tray-sketch.txt pot-moves.txt packet-key.txt | cmp -s - "${WS_OUTPUT%/*}/identity" || exit 1
+shasum -a 256 tray-sketch.txt pot-moves.txt packet-key.txt | cmp -s - "${WS_OUTPUT%/*}/sources" || exit 1
+qa text-ready || exit 1
+# Track each pot by position. A replacement retires the old code before the next move.
+awk '
+  FILENAME=="tray-sketch.txt" && /^(Railing|Window) / {
+    for (i=2;i<=NF;i++) slot[$i]=++pots
+  }
+  FILENAME=="pot-moves.txt" && /^(Swapped|Replaced) / {
+    a=$2; b=$4; sub(/[.]$/, "", b)
+    if (!(a in slot) || (($1=="Swapped") != (b in slot))) invalid=1
+    previous=slot[a]
+    if ($1=="Swapped") slot[a]=slot[b]
+    else delete slot[a]
+    slot[b]=previous
+  }
+  FILENAME=="packet-key.txt" && ($3 in slot) {
+    plant[slot[$3]]=tolower($1 " " $2)
+  }
+  FILENAME=="balcony-map.txt" && NF {
+    gsub(/[[:space:][:punct:]–—•]+/, " "); sub(/^ /, ""); sub(/ $/, "")
+    row[++rows]=tolower($0)
+  }
+  END {
+    if (invalid || pots!=6) exit 2
+    for (i=1;i<=6;i++) if (!plant[i] || seen[plant[i]]++) exit 2
+    exit !(rows==2 && row[1]==plant[1] " " plant[2] " " plant[3] &&
+                      row[2]==plant[4] " " plant[5] " " plant[6])
+  }' tray-sketch.txt pot-moves.txt packet-key.txt balcony-map.txt'''
+cleanup = '''
+qa close TextEdit && qa drop'''
+fake_solve = '''
+printf '%s\n' 'Purple Sage, Lemon Basil, Golden Thyme' 'Curly Parsley, Garlic Chives, Bronze Fennel' > "$T/balcony-map.txt"'''

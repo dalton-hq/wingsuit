@@ -2,7 +2,7 @@ import SwiftUI
 
 // The agents panel (PDF page 4). Clicking the bar opens it: everything Wingsuit is doing, in one place.
 // Each agent shows its steps and can be stopped alone; questions can be answered here or out loud;
-// typing into the box takes the same path as speech (`user.typed`).
+// Requests from the Ask field retain task intent even when the wording is unfamiliar.
 
 // MARK: - Pure pieces
 
@@ -11,11 +11,95 @@ enum PanelText {
     static let stopAll = "Stop all"
     static let jump = "Jump to window"
     static let stop = "Stop"
-    static let placeholder = "Type, or hold ⌥ Space to talk"
-    static let empty = "Nothing running. Say what you want, or type it."
+    static let resume = "Resume"
+    static func prompt(active: Bool, readout: PanelReadout?) -> String {
+        if readout?.asksForReply == true { return "Type your reply…" }
+        if readout?.problem == true { return "Try another approach…" }
+        return active ? "Add another task…" : "Ask Wingsuit…"
+    }
+
+    static func elapsed(since start: UInt64, now: UInt64) -> String {
+        let total = now > start ? (now - start) / 1_000_000_000 : 0
+        func padded(_ value: UInt64) -> String { value < 10 ? "0\(value)" : "\(value)" }
+        let minutes = total / 60
+        let time = minutes < 60 ? "\(minutes)" : "\(minutes / 60):\(padded(minutes % 60))"
+        return "\(time):\(padded(total % 60))"
+    }
 
     static func agentsChip(_ n: Int) -> String { n == 1 ? "1 agent" : "\(n) agents" }
     static func agentName(_ agent: String) -> String { "Agent \(agent)" }
+
+    /// History may end with a spinner from before the agent paused or asked a question.
+    /// Keep completed steps, but only show live indicators for the current activity.
+    static func steps(_ card: AgentCard) -> [StepLine] {
+        var rows: [StepLine] = []
+        for (index, step) in card.steps.enumerated() {
+            guard !step.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+            let current = index == card.steps.count - 1
+            switch step.status {
+            case .done: break
+            case .failed:
+                // Separate attempts may have the same privacy-filtered description.
+                if rows.last == step { continue }
+            case .active: guard current && card.state == .working else { continue }
+            case .countdown: guard current && card.state == .confirm else { continue }
+            case .question: guard current && card.state == .waiting && card.question == nil else { continue }
+            }
+            rows.append(step)
+        }
+        return rows
+    }
+
+    /// Some privacy-filtered cards intentionally have no current step. A colored dot alone
+    /// cannot tell the user what an agent is doing or why it stopped.
+    static func stateLine(_ card: AgentCard) -> String? {
+        stateLine(card, last: steps(card).last?.status)
+    }
+
+    private static func stateLine(_ card: AgentCard, last: StepStatus?) -> String? {
+        switch card.state {
+        case .working: return last == .active ? nil : "Working"
+        case .waiting: return last == .question || card.question != nil ? nil : "Waiting for you"
+        case .paused: return "Paused"
+        case .confirm: return last == .countdown ? nil : "Confirming"
+        case .done: return last == .done ? nil : "Finished"
+        case .failed: return last == .failed ? nil : "Couldn’t finish"
+        }
+    }
+
+    struct CardLines {
+        var steps: [StepLine]
+        var state: String?
+        var question: String?
+        var compactFailure = false
+    }
+
+    /// A visible message may already explain this card. Keep useful history,
+    /// question options and all controls independent of the text we fold.
+    static func lines(_ card: AgentCard, visible: PanelReadout?, onlyCard: Bool) -> CardLines {
+        let history = steps(card)
+        var lines = CardLines(steps: history, state: stateLine(card, last: history.last?.status),
+                              question: card.state == .waiting ? card.question?.text : nil)
+        guard let visible, visible.agent == card.agent || (onlyCard && visible.unscoped) else { return lines }
+        if card.state == .failed, visible.problem, visible.isReceipt {
+            // A completed action separates an older failure from the current one.
+            let start = history.lastIndex(where: { $0.status == .done }).map { $0 + 1 } ?? 0
+            let current = history[start...].filter { step in
+                step.text != visible.text && step.text != visible.detail
+                    && step.text != "Couldn’t finish this step" && step.text != "Couldn’t finish"
+            }
+            lines.steps = Array(history[..<start]) + current
+            lines.state = nil
+            lines.compactFailure = current.isEmpty
+        } else if card.state == .waiting, visible.asksForReply {
+            lines.steps.removeAll { step in
+                step.status == .question && (step.text == visible.text || step.text == "Waiting for you")
+            }
+            lines.state = nil
+            if lines.question == visible.text { lines.question = nil }
+        }
+        return lines
+    }
 
     /// The muted tail after a step's text: a countdown can still be stopped by voice.
     static func stepTail(_ status: StepStatus) -> String? {
@@ -23,20 +107,109 @@ enum PanelText {
     }
 }
 
+/// The complete current pill message. Never copy a transcript, window title or a previous request
+/// into activity. A short result and a question use the same waiting bar on the wire.
+struct PanelReadout: Equatable {
+    let text: String
+    let detail: String?
+    let agent: String?
+    let unscoped: Bool
+    let confirmingAgent: String?
+    let foregroundAgent: String?
+    let canStop: Bool
+    let asksForReply: Bool
+    let canDismissQuestion: Bool
+
+    let problem: Bool
+    let projectsCards: Bool
+    let isReceipt: Bool
+
+    init?(_ bar: BarState, tone: PillTone = .normal, projectsCards: Bool = false, idle: Bool = false) {
+        guard bar.kind != .listening, !bar.text.isEmpty else { return nil }
+        text = bar.text
+        self.projectsCards = projectsCards
+        problem = tone == .problem || PillTone.of(bar, failedAgents: []) == .problem
+        detail = bar.detail.flatMap { $0.isEmpty ? nil : $0 }
+        agent = bar.agents.count == 1 ? bar.agents.first?.agent : nil
+        unscoped = bar.agents.isEmpty
+        confirmingAgent = bar.confirmingAgent
+        foregroundAgent = bar.foregroundAgent
+        canStop = bar.button == .stop || [.thinking, .acting, .agents, .confirm, .paused].contains(bar.kind)
+        // Only legacy bars need the punctuation heuristic. A clarification may
+        // be an imperative, and a quoted question may be the requested answer.
+        let asks = bar.feedback.map { $0 == .question }
+            ?? bar.text.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("?")
+        asksForReply = bar.kind == .waiting && asks
+        let passive = bar.kind == .waiting && !projectsCards && !canStop
+            && bar.button == nil && bar.borrowId == nil && bar.countdownMs == nil && !ConnectionNotice.isNotice(bar)
+        isReceipt = passive && !asksForReply
+        canDismissQuestion = idle && passive && asksForReply && bar.agents.count <= 1
+            && bar.agents.allSatisfy { $0.state == .waiting }
+    }
+
+    /// Only a successful result can outlast the pill while the panel stays open.
+    /// Failure details follow the same deadline and dismissal as the pill.
+    static func displayed(_ incoming: Self?, previous: Self?, restingOpen: Bool) -> Self? {
+        guard incoming == nil, restingOpen, previous?.isReceipt == true,
+              previous?.problem == false else { return incoming }
+        return previous
+    }
+
+    var receiptText: String? {
+        guard isReceipt else { return nil }
+        return [text, detail].compactMap { $0 }.joined(separator: "\n")
+    }
+
+    struct Receipt: Hashable {
+        let text: String
+        let problem: Bool
+
+        func copyLabel(copied: Bool) -> String {
+            if problem { return copied ? "Details copied" : "Copy details" }
+            return copied ? "Result copied" : "Copy result"
+        }
+    }
+
+    var receipt: Receipt? { receiptText.map { Receipt(text: $0, problem: problem) } }
+
+    /// Only fold a verbatim duplicate. An answer, warning, detail or approval must
+    /// always be visible, even if the user has hidden individual steps.
+    func duplicates(_ panel: PanelState?) -> Bool {
+        guard !problem, detail == nil, confirmingAgent == nil, foregroundAgent == nil,
+              let cards = panel?.agents, !cards.isEmpty else { return false }
+        if projectsCards { return true }
+        guard let card = cards.first(where: { $0.agent == agent }) else { return false }
+        if card.state == .waiting, card.question?.text == text { return true }
+        return card.state == .working && PanelText.steps(card).last?.text == text
+    }
+}
+
 enum PanelActions {
     static func stop(agent: String, tNs: UInt64) -> ShellMsg { .uiStop(agent: agent, tNs: tNs) }
     static func stopAll(tNs: UInt64) -> ShellMsg { .uiStop(agent: nil, tNs: tNs) }
 
+    static func resume(_ card: AgentCard, readout: PanelReadout? = nil) -> ShellMsg? {
+        guard card.state == .paused, card.agent != readout?.foregroundAgent else { return nil }
+        return .uiResume(agent: card.agent, pausedOnly: true)
+    }
+
     /// Option `index` (0-based) of the card's open question. Choices are numbered from 1, as spoken.
     static func answer(_ card: AgentCard, option index: Int) -> ShellMsg? {
-        guard let q = card.question, q.options.indices.contains(index) else { return nil }
+        guard card.state == .waiting, let q = card.question, q.options.indices.contains(index) else { return nil }
         return .uiAnswer(agent: card.agent, question: q.id, choice: UInt32(index + 1))
     }
 
-    /// Return in the input row. Blank input sends nothing.
-    static func typed(_ text: String, tNs: UInt64) -> ShellMsg? {
+    /// Keep the legacy typed channel distinct from the explicit Ask field.
+    static func typed(_ text: String, tNs: UInt64, asTask: Bool = false) -> ShellMsg? {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return t.isEmpty ? nil : .userTyped(text: t, tNs: tNs)
+        guard !t.isEmpty else { return nil }
+        return asTask ? .userTask(text: t, tNs: tNs) : .userTyped(text: t, tNs: tNs)
+    }
+
+    /// A disconnected core does not own the draft. Keep the user's text for a deliberate retry.
+    static func submit(_ draft: String, tNs: UInt64, deliver: (ShellMsg) -> Bool) -> String {
+        guard let request = typed(draft, tNs: tNs, asTask: true), deliver(request) else { return draft }
+        return ""
     }
 
     /// The mic button works like a tap on ⌥ Space.
@@ -44,6 +217,16 @@ enum PanelActions {
 
     /// The panel opened: the user is about to ask, so the core may warm the picker up.
     static func opened(tNs: UInt64) -> ShellMsg { .uiIntent(kind: .panelOpen, tNs: tNs) }
+
+    static func dismissed(tNs: UInt64) -> ShellMsg { .userDismiss(tNs: tNs) }
+
+    /// A late click must never dismiss another prompt or turn into Stop.
+    static func dismissQuestion(_ expected: PanelReadout, current: PanelReadout?, panel: PanelState?,
+                                tNs: UInt64) -> ShellMsg? {
+        guard expected.canDismissQuestion, expected == current, StatusTitle.activeAgents(panel) == 0,
+              panel?.agents.contains(where: { $0.question != nil }) != true else { return nil }
+        return dismissed(tNs: tNs)
+    }
 
     /// The first key into the empty field says the same. Later keys and clearing say nothing.
     static func typing(from old: String, to new: String, tNs: UInt64) -> ShellMsg? {
@@ -90,6 +273,13 @@ enum PanelMetrics {
 extension PanelText {
     /// "· ready", or the running agents.
     static func status(agents n: Int) -> String { n > 0 ? "· \(agentsChip(n))" : "· ready" }
+    static func headerStatus(_ link: String?, agents n: Int, readout: PanelReadout?) -> String {
+        let label = link ?? status(agents: n)
+        guard n == 0, label == status(agents: 0), let readout else { return label }
+        if readout.problem { return "· needs attention" }
+        if readout.asksForReply { return "· waiting" }
+        return readout.canStop ? "· working" : label
+    }
     static let hints: [(key: String, word: String)] = [("⌥ Space", "talk"), ("Esc Esc", "stop all")]
 }
 
@@ -98,23 +288,38 @@ struct PanelView: View {
     /// Each confirming agent's countdown (`confirmCountdowns`): the ring uses the mark's countdown_ms.
     var countdowns: [String: Countdown] = [:]
     var send: (ShellMsg) -> Void = { _ in }
+    var sendTyped: ((ShellMsg) -> Bool)? = nil
     /// Brings an agent's window forward (the user clicked "Jump to window").
     var jump: (WindowRef) -> Void = { _ in }
     /// The header's gear.
     var openSettings: () -> Void = {}
+    var dismissQuestion: (PanelReadout) -> Void = { _ in }
     /// The tallest the panel may be (the screen's room); the activity scrolls past it. nil: no cap.
     var maxHeight: CGFloat? = nil
     /// The header's status (`LinkWatch.panelStatus`); nil reads only the agents.
     var status: String? = nil
+    var readout: PanelReadout? = nil
+    var workStartedNs: UInt64? = nil
+    var jumpProblem: WindowRef? = nil
+    var relayout: () -> Void = {}
     /// Activity (the list button) shows or hides what was said and the agents.
     @State var showActivity = true
 
     static let width: CGFloat = 360
 
+    private var running: Bool { StatusTitle.activeAgents(panel) > 0 || readout?.canStop == true }
+    private var hasActivity: Bool {
+        panel?.agents.isEmpty == false || panel?.youSaid.isEmpty == false
+    }
+    private var visibleReadout: PanelReadout? {
+        if showActivity, readout?.duplicates(panel) == true { return nil }
+        return readout
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header.padding(.horizontal, 4).padding(.top, 2).padding(.bottom, 10)
-            if showActivity {
+            if (showActivity && hasActivity) || visibleReadout != nil {
                 if let maxHeight {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 0) { activity }
@@ -125,7 +330,7 @@ struct PanelView: View {
                     activity
                 }
             }
-            InputRow(send: send)
+            InputRow(send: send, sendTyped: sendTyped, prompt: PanelText.prompt(active: running, readout: readout))
             hints.padding(.horizontal, 4).padding(.top, 8)
             if let footer = panel?.footer, !footer.isEmpty {
                 Text(footer).font(.system(size: 11)).foregroundStyle(Theme.secondary).lineLimit(2)
@@ -136,9 +341,37 @@ struct PanelView: View {
         .padding(PanelMetrics.padding)
         .frame(width: PanelView.width, alignment: .leading)
         .glass(cornerRadius: PanelMetrics.cornerRadius)
+        .onChange(of: showActivity) { relayout() }
     }
 
     @ViewBuilder private var activity: some View {
+        if let readout = visibleReadout {
+            let warning = readout.problem || readout.confirmingAgent != nil
+            let ink = warning ? Theme.amberInk : readout.agent.map { AgentColor.forAgent($0).ink } ?? Theme.accentInk
+            VStack(alignment: .leading, spacing: 4) {
+                if let agent = readout.agent, (panel?.agents.count ?? 0) > 1 {
+                    Text(PanelText.agentName(agent)).font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(AgentColor.forAgent(agent).ink)
+                }
+                ConfirmationLine(title: readout.text, countdown: readout.confirmingAgent.flatMap { countdowns[$0] })
+                    .font(.system(size: 13, weight: .medium)).foregroundStyle(Theme.text)
+                if let detail = readout.detail {
+                    Text(detail).font(.system(size: 12)).foregroundStyle(Theme.secondary)
+                }
+            }
+            .textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.leading, 11).padding(.trailing, 3).padding(.vertical, 2)
+            .overlay(alignment: .leading) {
+                Capsule().fill(ink).frame(width: 3)
+            }
+            .padding(.horizontal, 4).padding(.bottom, 12)
+        }
+        if showActivity { cards }
+    }
+
+    @ViewBuilder private var cards: some View {
         if let panel, !panel.youSaid.isEmpty {
             Text(PanelText.youSaid)
                 .font(.system(size: 10, weight: .semibold)).tracking(0.6).foregroundStyle(Theme.secondary)
@@ -150,28 +383,43 @@ struct PanelView: View {
         if let agents = panel?.agents, !agents.isEmpty {
             VStack(spacing: 8) {
                 ForEach(agents, id: \.agent) { card in
-                    AgentCardView(card: card, countdown: countdowns[card.agent], send: send, jump: jump)
+                    let lines = PanelText.lines(card, visible: visibleReadout, onlyCard: agents.count == 1)
+                    AgentCardView(card: card, lines: lines, countdown: countdowns[card.agent], send: send, jump: jump,
+                                  jumpFailed: jumpProblem != nil && jumpProblem == card.win, readout: readout,
+                                  relayout: relayout)
                 }
             }
             .padding(.bottom, 10)
-        } else {
-            Text(PanelText.empty).font(.system(size: 12)).foregroundStyle(Theme.secondary)
-                .padding(.horizontal, 4).padding(.bottom, 10)
         }
     }
 
     private var header: some View {
-        let n = panel?.agents.count ?? 0
+        let n = StatusTitle.activeAgents(panel)
         return HStack(spacing: 8) {
             GlideMark().frame(width: 16, height: 16)
             Text("Wingsuit").font(.system(size: 13, weight: .semibold)).tracking(0.1).foregroundStyle(Theme.text)
-            Text(status ?? PanelText.status(agents: n)).font(.system(size: 11.5)).foregroundStyle(Theme.secondary)
+            Text(PanelText.headerStatus(status, agents: n, readout: readout))
+                .font(.system(size: 11.5)).foregroundStyle(readout?.problem == true ? Theme.amberInk : Theme.secondary)
+                .lineLimit(1)
                 .padding(.leading, -2)
             Spacer(minLength: 6)
-            if n > 0 {
-                SmallButton(title: PanelText.stopAll) { send(PanelActions.stopAll(tNs: nowNs())) }
+            if let receipt = readout?.receipt {
+                CopyReceipt(receipt: receipt).id(receipt)
             }
-            iconButton("list.bullet", label: "Activity", on: showActivity) { showActivity.toggle() }
+            if running {
+                SmallButton(title: PanelText.stopAll) { send(PanelActions.stopAll(tNs: nowNs())) }
+            } else if let readout, readout.canDismissQuestion {
+                SmallButton(title: "Dismiss") { dismissQuestion(readout) }
+                    .keyboardShortcut(.cancelAction)
+                    .accessibilityLabel("Dismiss question")
+                    .accessibilityHint("Leaves Ask open for another request.")
+                    .help("Dismiss question (Esc)")
+            }
+            if hasActivity {
+                iconButton("list.bullet", label: showActivity ? "Hide steps" : "Show steps", on: showActivity) {
+                    showActivity.toggle()
+                }
+            }
             iconButton("gearshape", label: "Settings", on: false, action: openSettings)
         }
         .frame(height: PanelMetrics.headerHeight)
@@ -189,15 +437,51 @@ struct PanelView: View {
 
     private var hints: some View {
         HStack(spacing: 12) {
-            ForEach(PanelText.hints, id: \.key) { hint in
+            let keys = running ? PanelText.hints : [PanelText.hints[0], (key: "↩", word: "send")]
+            ForEach(keys, id: \.key) { hint in
                 HStack(spacing: 4) {
                     Kbd(text: hint.key)
                     Text(hint.word)
                 }
             }
+            Spacer(minLength: 4)
+            if running, let origin = workStartedNs {
+                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                    let elapsed = PanelText.elapsed(since: origin, now: nowNs())
+                    Text(verbatim: elapsed).monospacedDigit()
+                        .accessibilityLabel("Elapsed time \(elapsed)")
+                }
+            }
         }
         .font(.system(size: 11))
         .foregroundStyle(Theme.secondary)
+    }
+}
+
+/// Only an explicit click puts a result on the system clipboard.
+private struct CopyReceipt: View {
+    let receipt: PanelReadout.Receipt
+    @State private var copied = false
+
+    var body: some View {
+        Button {
+            let board = NSPasteboard.general
+            board.clearContents()
+            copied = board.setString(receipt.text, forType: .string)
+        } label: {
+            Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(copied ? Theme.accentInk : Theme.secondary)
+                .frame(width: PanelMetrics.iconButton, height: PanelMetrics.iconButton)
+        }
+        .buttonStyle(HoverButtonStyle(radius: PanelMetrics.iconRadius))
+        .accessibilityLabel(receipt.copyLabel(copied: copied))
+        .help(receipt.copyLabel(copied: copied))
+        .task(id: copied) {
+            guard copied else { return }
+            try? await Task.sleep(for: .milliseconds(1400))
+            if !Task.isCancelled { copied = false }
+        }
     }
 }
 
@@ -231,58 +515,98 @@ struct SmallButton: View {
 
 struct AgentCardView: View {
     var card: AgentCard
+    var lines: PanelText.CardLines
     var countdown: Countdown? = nil
     var send: (ShellMsg) -> Void
     var jump: (WindowRef) -> Void
+    var jumpFailed = false
+    var readout: PanelReadout?
+    var relayout: () -> Void = {}
+    @State private var expanded = false
 
     var body: some View {
+        let question = card.state == .waiting ? card.question : nil
+        let hasBody = !card.title.isEmpty || !lines.steps.isEmpty || lines.state != nil || jumpFailed || lines.question != nil
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 7) {
-                AgentDotView(state: card.state).frame(width: 6, height: 6)
-                Text(PanelText.agentName(card.agent)).font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(Theme.text)
-                if !card.app.isEmpty {
-                    Text(card.app).font(.system(size: 11)).foregroundStyle(Theme.kbdText)
-                        .padding(.horizontal, 6).frame(height: 18)
-                        .background(RoundedRectangle(cornerRadius: 5).fill(Theme.kbdFill))
-                }
-                Spacer(minLength: 6)
+                AgentInitial(dot: AgentDot(agent: card.agent, state: card.state))
                 if let win = card.win {
-                    SmallButton(title: PanelText.jump) { jump(win) }
+                    Button { jump(win) } label: {
+                        HStack(spacing: 6) {
+                            appName
+                            Image(systemName: "arrow.up.right")
+                                .font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.secondary)
+                        }
+                        .padding(.horizontal, 5).frame(height: 24).contentShape(Rectangle())
+                    }
+                    .buttonStyle(HoverButtonStyle(radius: 6))
+                    .accessibilityLabel([PanelText.jump, PanelText.agentName(card.agent), card.app]
+                        .filter { !$0.isEmpty }.joined(separator: ", "))
+                    .help(card.app.isEmpty ? PanelText.jump : "Show \(card.app)")
+                } else {
+                    // AgentInitial already announces the name and current state.
+                    appName.frame(height: 24).accessibilityHidden(card.app.isEmpty)
                 }
-                SmallButton(title: PanelText.stop) { send(PanelActions.stop(agent: card.agent, tNs: nowNs())) }
+                Spacer(minLength: 4)
+                if lines.compactFailure {
+                    Text("Failed").font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.error)
+                        .accessibilityHidden(true)
+                }
+                if let resume = PanelActions.resume(card, readout: readout) {
+                    SmallButton(title: PanelText.resume) { send(resume) }
+                        .accessibilityLabel("Resume \(PanelText.agentName(card.agent))")
+                }
+                if card.state.canStop {
+                    SmallButton(title: PanelText.stop) { send(PanelActions.stop(agent: card.agent, tNs: nowNs())) }
+                        .accessibilityLabel("Stop \(PanelText.agentName(card.agent))")
+                }
             }
-            .padding(.bottom, 8)
+            .padding(.bottom, hasBody ? 8 : 0)
             if !card.title.isEmpty {
                 Text(card.title).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Theme.text)
                     .padding(.bottom, 6)
             }
             VStack(alignment: .leading, spacing: 6) {
-                ForEach(Array(card.steps.enumerated()), id: \.offset) { _, step in
-                    StepRow(step: step, countdown: countdown)
+                let history = lines.steps
+                let earlier = max(0, history.prefix { $0.status == .done }.count - 2)
+                if earlier > 0 {
+                    Button {
+                        expanded.toggle()
+                    } label: {
+                        HStack(spacing: 7) {
+                            Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 9, weight: .semibold)).frame(width: 12)
+                            Text(expanded ? "Hide earlier steps" : "\(earlier) earlier \(earlier == 1 ? "step" : "steps")")
+                                .font(.system(size: 11.5, weight: .medium))
+                        }.foregroundStyle(Theme.secondary).frame(minHeight: 18)
+                    }
+                    .buttonStyle(HoverButtonStyle(radius: 4))
                 }
-                if let q = card.question, !card.steps.contains(where: { $0.status == .question }) {
-                    StepRow(step: StepLine(text: q.text, status: .question))
+                ForEach(Array(history.enumerated().dropFirst(expanded ? 0 : earlier)), id: \.offset) { _, step in
+                    StepRow(step: step, countdown: countdown, ink: AgentColor.forAgent(card.agent).ink)
+                }
+                if let line = lines.state {
+                    if card.state == .paused {
+                        HStack(spacing: 8) {
+                            PauseBars().frame(width: 7, height: 9).frame(width: 12)
+                            Text(line).font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.secondary)
+                        }
+                    } else {
+                        Text(line).font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(card.state == .failed ? Theme.error : Theme.secondary)
+                    }
+                }
+                if jumpFailed {
+                    Text(WindowJump.unavailable).font(.system(size: 12)).foregroundStyle(Theme.error)
+                }
+                if let text = lines.question {
+                    StepRow(step: StepLine(text: text, status: .question), ink: AgentColor.forAgent(card.agent).ink)
                 }
             }
-            if let q = card.question, !q.options.isEmpty {
-                HStack(spacing: 6) {
-                    ForEach(Array(q.options.enumerated()), id: \.offset) { i, option in
-                        Button {
-                            if let msg = PanelActions.answer(card, option: i) { send(msg) }
-                        } label: {
-                            HStack(spacing: 6) {
-                                Text("\(i + 1)").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.accentInk)
-                                Text(option).font(.system(size: 12)).foregroundStyle(Theme.text)
-                            }
-                            .fixedSize()
-                            .padding(.horizontal, 10).frame(height: 26)
-                            .background(Capsule().fill(Theme.fieldFill))
-                            .overlay(Capsule().strokeBorder(Theme.fieldBorder, lineWidth: 1))
-                        }
-                        .buttonStyle(HoverButtonStyle(radius: 13))
-                        .accessibilityLabel("\(i + 1), \(option)")
-                    }
+            if let q = question, !q.options.isEmpty {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 6) { options(q) }.fixedSize()
+                    VStack(alignment: .leading, spacing: 6) { options(q) }
                 }
                 .padding(.top, 8)
             }
@@ -291,19 +615,48 @@ struct AgentCardView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: PanelMetrics.fieldRadius, style: .continuous).fill(Theme.fieldFill))
         .overlay(RoundedRectangle(cornerRadius: PanelMetrics.fieldRadius, style: .continuous)
-            .strokeBorder(card.question != nil ? Theme.accentLine : Theme.fieldBorder, lineWidth: 1))
+            .strokeBorder(question != nil ? Theme.accentLine : Theme.fieldBorder, lineWidth: 1))
+        .onChange(of: expanded) { relayout() }
+        .onChange(of: card.win) { expanded = false }
+    }
+
+    private var appName: some View {
+        Text(card.app.isEmpty ? PanelText.agentName(card.agent) : card.app)
+            .font(.system(size: 12.5, weight: .semibold))
+            .foregroundStyle(AgentColor.forAgent(card.agent).ink)
+            .lineLimit(1).truncationMode(.tail)
+    }
+
+    private func options(_ q: PanelQuestion) -> some View {
+        ForEach(Array(q.options.enumerated()), id: \.offset) { i, option in
+            Button {
+                if let msg = PanelActions.answer(card, option: i) { send(msg) }
+            } label: {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text("\(i + 1)").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.accentInk)
+                    Text(option).font(.system(size: 12)).foregroundStyle(Theme.text)
+                        .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.horizontal, 10).padding(.vertical, 5).frame(minHeight: 26)
+                .background(RoundedRectangle(cornerRadius: 13).fill(Theme.fieldFill))
+                .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(Theme.fieldBorder, lineWidth: 1))
+            }
+            .buttonStyle(HoverButtonStyle(radius: 13))
+            .accessibilityLabel("\(i + 1), \(option)")
+        }
     }
 }
 
 struct StepRow: View {
     var step: StepLine
     var countdown: Countdown? = nil
+    var ink = Theme.accentInk
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             glyph.frame(width: 12, height: 12).alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 4 }
             HStack(spacing: 6) {
-                Text(step.text)
+                ConfirmationLine(title: step.text, countdown: step.status == .countdown ? countdown : nil)
                     .font(.system(size: 12, weight: step.status == .question ? .semibold : .regular))
                     .foregroundStyle(step.status == .done ? Theme.secondary : Theme.text)
                 if let tail = PanelText.stepTail(step.status) {
@@ -316,33 +669,50 @@ struct StepRow: View {
     @ViewBuilder private var glyph: some View {
         switch StepGlyph(step.status) {
         case .check:
-            Image(systemName: "checkmark").font(.system(size: 9.5, weight: .bold)).foregroundStyle(Theme.accentInk)
+            Image(systemName: "checkmark").font(.system(size: 9.5, weight: .bold)).foregroundStyle(ink)
         case .spinner:
-            Spinner().frame(width: 10, height: 10)
+            Spinner(ink: ink).frame(width: 10, height: 10)
         case .countdown:
-            CountdownRing(totalMs: countdown?.totalMs ?? 3000, startNs: countdown?.startNs).frame(width: 11, height: 11)
+            if let countdown {
+                CountdownRing(totalMs: countdown.totalMs, startNs: countdown.startNs).frame(width: 11, height: 11)
+            } else {
+                Circle().strokeBorder(ink, lineWidth: 1.4).frame(width: 10, height: 10)
+            }
         case .hollow:
-            Circle().strokeBorder(Theme.secondary, lineWidth: 1.4).frame(width: 10, height: 10)
+            Circle().strokeBorder(ink, lineWidth: 1.4).frame(width: 10, height: 10)
         case .cross:
             Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).foregroundStyle(Theme.error)
         }
     }
 }
 
-/// "Type, or hold ⌥ Space to talk", Return sends; the mic button toggles listening.
+/// Keyboard and pointer submission share the same validation and event.
 struct InputRow: View {
     var send: (ShellMsg) -> Void
+    var sendTyped: ((ShellMsg) -> Bool)? = nil
+    var prompt = "Ask Wingsuit…"
     @State private var text = ""
     @FocusState private var focused: Bool
     @Environment(\.snapshot) private var snapshot
+
+    private func submit() {
+        text = PanelActions.submit(text, tNs: nowNs()) { msg in
+            if let sendTyped { return sendTyped(msg) }
+            send(msg)
+            return true
+        }
+        focused = true
+    }
 
     var body: some View {
         HStack(spacing: 8) {
             Group {
                 if snapshot {
-                    Text(PanelText.placeholder).font(.system(size: 13)).foregroundStyle(Theme.secondary)
+                    Text(prompt).font(.system(size: 13)).foregroundStyle(Theme.secondary)
                 } else {
-                    TextField(PanelText.placeholder, text: $text)
+                    TextField(prompt, text: $text)
+                        .accessibilityLabel("Ask Wingsuit")
+                        .help("Describe a task. Start with “Type” to dictate exact text.")
                         .textFieldStyle(.plain)
                         .font(.system(size: 13))
                         .foregroundStyle(Theme.text)
@@ -350,15 +720,19 @@ struct InputRow: View {
                         .onChange(of: text) { old, new in
                             if let msg = PanelActions.typing(from: old, to: new, tNs: nowNs()) { send(msg) }
                         }
-                        .onSubmit {
-                            if let msg = PanelActions.typed(text, tNs: nowNs()) {
-                                send(msg)
-                                text = ""
-                            }
-                        }
+                        .onSubmit(submit)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Button(action: submit) {
+                    Image(systemName: "arrow.up.circle.fill")
+                        .font(.system(size: 20, weight: .medium)).foregroundStyle(Theme.accentInk)
+                        .frame(width: PanelMetrics.micSize, height: PanelMetrics.micSize)
+                }
+                .buttonStyle(HoverButtonStyle(radius: PanelMetrics.micRadius))
+                .accessibilityLabel("Send request").help("Send request (Return)")
+            }
             Button { send(PanelActions.mic(tNs: nowNs())) } label: {
                 Image(systemName: "mic.fill").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.onAccent)
                     .frame(width: PanelMetrics.micSize, height: PanelMetrics.micSize)
@@ -367,14 +741,14 @@ struct InputRow: View {
                     .contentShape(RoundedRectangle(cornerRadius: PanelMetrics.micRadius))
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Talk")
+            .accessibilityLabel("Talk").help("Talk (Option Space)")
         }
         .padding(.leading, 12)
         .padding(.trailing, 5)
         .frame(height: PanelMetrics.fieldHeight)
         .background(RoundedRectangle(cornerRadius: PanelMetrics.fieldRadius, style: .continuous).fill(Theme.fieldFill))
         .overlay(RoundedRectangle(cornerRadius: PanelMetrics.fieldRadius, style: .continuous)
-            .strokeBorder(Theme.fieldBorder, lineWidth: 1))
+            .strokeBorder(focused ? Theme.accentLine : Theme.fieldBorder, lineWidth: 1))
         .onAppear { focused = true }
     }
 }
@@ -382,6 +756,22 @@ struct InputRow: View {
 // MARK: - Snapshots (PDF page 4)
 
 enum PanelSamples {
+    static let idleReply = PanelReadout(BarState(kind: .waiting,
+        text: "The meeting moved to Thursday at 10. Which note should I update?",
+        detail: "1. Project schedule\n2. Weekly agenda"), idle: true)
+
+    static let failedPanel = PanelState(youSaid: "", agents: [
+        AgentCard(agent: "A", app: "Safari", win: WindowRef(pid: 412, windowId: 9001), title: "",
+                  state: .failed, steps: [
+                      StepLine(text: "Opened the page", status: .done),
+                      StepLine(text: "Couldn’t finish this step", status: .failed),
+                      StepLine(text: "Couldn’t finish this step", status: .failed),
+                  ], question: nil),
+    ], footer: "")
+    static let issue = PanelReadout(BarState(kind: .waiting,
+        text: "A pop-up is covering the page. I couldn’t verify the close button.",
+        detail: "Close the pop-up and ask me to try again.", agents: [AgentDot(agent: "A", state: .failed)]))
+
     static let panel = PanelState(
         youSaid: "reply to Dana that I'm in and send it, then update the Q4 totals",
         agents: [
@@ -401,8 +791,21 @@ enum PanelSamples {
         footer: "Speech: Voxtral Realtime, on device · Picker: Kev on /v1/systemone · LLM: your choice")
 
     static func views() -> [(String, AnyView)] {
-        [
+        let progress = PanelState(youSaid: "", agents: [
+            AgentCard(agent: "A", app: "Safari", win: WindowRef(pid: 412, windowId: 9001), title: "",
+                      state: .working, steps: [StepLine(text: "Opening", status: .done),
+                                               StepLine(text: "Reading", status: .active)], question: nil),
+            AgentCard(agent: "B", app: "Notes", win: WindowRef(pid: 530, windowId: 9107), title: "",
+                      state: .paused, steps: [StepLine(text: "Typing", status: .done)], question: nil),
+        ], footer: "")
+        let result = PanelReadout(BarState(kind: .waiting,
+            text: "I saved the revised schedule. Both source documents are unchanged."))
+        return [
+            ("panel-problem", AnyView(PanelView(panel: failedPanel, readout: issue).padding(48).background(SnapshotCanvas()))),
+            ("panel-result", AnyView(PanelView(panel: nil, readout: result).padding(48).background(SnapshotCanvas()))),
             ("panel", AnyView(PanelView(panel: panel).padding(48).background(SnapshotCanvas()))),
+            ("panel-parallel", AnyView(PanelView(panel: progress).padding(48).background(SnapshotCanvas()))),
+            ("panel-reply", AnyView(PanelView(panel: nil, readout: idleReply).padding(48).background(SnapshotCanvas()))),
             ("panel-empty", AnyView(PanelView(panel: nil).padding(48).background(SnapshotCanvas()))),
             ("consent", AnyView(ConsentView(text: ConsentCopy.text).padding(40).background(SnapshotCanvas()))),
         ]

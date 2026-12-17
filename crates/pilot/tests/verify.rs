@@ -277,6 +277,67 @@ async fn accessibility_change_needs_no_pixels() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_preview_and_capture_share_time_but_both_finish_before_the_click() {
+    for (speed, capture_ms) in [(180, 120), (180, 300), (0, 20)] {
+        let fake = mail_driver();
+        fake.set_latency_for("capture_png", ms(capture_ms));
+        fake.on_click(&token_of("Reply"), |s| s.info.title = "Reply".into());
+        let s = step_harness(
+            fake,
+            true,
+            picker(&[rule("reply", "Reply", "click")]),
+            PilotConfig {
+                cursor_speed_ms: speed,
+                ..PilotConfig::default()
+            },
+        );
+        s.ctx.leases.lock().unwrap().acquire("A", MAIL).unwrap();
+        let start = tokio::time::Instant::now();
+        let out = run_step(&s.ctx, &mail_win(), &intent("click reply")).await;
+        assert!(matches!(out, StepOutcome::Done { changed: true, .. }));
+        let preview_ms = if speed == 0 { 50 } else { u64::from(speed) };
+        let expected = ms(capture_ms.max(preview_ms));
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= expected && elapsed <= expected + ms(5),
+            "preview {preview_ms} ms, capture {capture_ms} ms, took {elapsed:?}"
+        );
+        assert_eq!(captures(&s.fake), 1);
+        assert_eq!(*s.ui.actions_at_cursor.lock().unwrap(), [0]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_during_a_slow_capture_clears_the_visible_preview_and_never_clicks() {
+    use wingsuit_proto::messages::CoreMsg;
+    let fake = mail_driver();
+    fake.set_latency_for("capture_png", ms(1_500));
+    let s = step_harness(
+        fake,
+        true,
+        picker(&[rule("reply", "Reply", "click")]),
+        PilotConfig::default(),
+    );
+    s.ctx.leases.lock().unwrap().acquire("A", MAIL).unwrap();
+    let stop = async {
+        until(|| captures(&s.fake) == 1).await;
+        assert_eq!(cursors(&s.ui).len(), 1);
+        s.ctx.cancel.cancel();
+    };
+    let win = mail_win();
+    let ask = intent("click reply");
+    let (out, ()) = tokio::join!(run_step(&s.ctx, &win, &ask), stop);
+    assert_eq!(out, StepOutcome::Cancelled);
+    assert!(clicks(&s.fake).is_empty());
+    assert!(
+        s.ui.rec
+            .msgs()
+            .iter()
+            .any(|m| matches!(m, CoreMsg::OverlayClear { id: Some(_) }))
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn failed_check_retries_once_as_a_fresh_background_step() {
     // The first click does nothing; the retry lands. Each try decides afresh, shows the
     // cursor before it acts, and nothing is ever brought to the front.
@@ -453,6 +514,102 @@ fn type_into(text: &str, words: &str) -> Intent {
         dictation: Some(words.into()),
         ..intent(text)
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn losing_the_window_does_not_verify_or_repeat_unconfirmed_typing() {
+    use wingsuit_hands::DriverError;
+    for error in [DriverError::NotFound("window".into()), DriverError::Timeout] {
+        let fake = mail_driver();
+        fake.set_latency_for("type_text", ms(60));
+        let s = step_harness_with(
+            fake.clone(),
+            std::sync::Arc::new(blind(&fake, "Body")),
+            picker(&[rule("write", "Body", "type")]),
+            PilotConfig::default(),
+        );
+        let lose_window = async {
+            until(|| !typed(&fake).is_empty()).await;
+            fake.fail_on("snapshot", error);
+        };
+        let win = mail_win();
+        let ask = type_into("write that see you", "see you");
+        let (out, ()) = tokio::join!(run_step(&s.ctx, &win, &ask), lose_window);
+        assert!(matches!(out, StepOutcome::Blocked(_)), "{out:?}");
+        let verification = marks_named(&s.sink, wingsuit_trace::names::VERIFY);
+        assert!(verification[0].attrs["passed"].is_null());
+        assert_eq!(typed(&fake).len(), 1);
+        assert!(stucks(&s.ui).is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_partial_write_gets_a_read_back_instead_of_a_second_write() {
+    for settles in [true, false] {
+        let fake = mail_driver();
+        fake.set_latency_for("snapshot", ms(30));
+        let s = step_harness_with(
+            fake.clone(),
+            std::sync::Arc::new(Blind {
+                fake: fake.clone(),
+                hidden: vec![],
+                confirms: false,
+            }),
+            picker(&[rule("write", "Body", "type")]),
+            PilotConfig::default(),
+        );
+        let partial = async {
+            until(|| !typed(&fake).is_empty()).await;
+            let finished = fake.snapshot_of(MAIL).unwrap();
+            let mut partial = finished.clone();
+            partial.elements[5].value = Some("Hi Dana, see".into());
+            fake.add_window(partial);
+            if settles {
+                tokio::time::sleep(ms(55)).await;
+                fake.add_window(finished);
+            }
+        };
+        let win = mail_win();
+        let ask = type_into("write that see you", "see you");
+        let (out, ()) = tokio::join!(run_step(&s.ctx, &win, &ask), partial);
+        assert_eq!(typed(&fake).len(), 1, "{out:?}");
+        if settles {
+            assert!(
+                matches!(out, StepOutcome::Done { changed: true, .. }),
+                "{out:?}"
+            );
+            assert_eq!(value_of(&fake, "Body").as_deref(), Some("Hi Dana, see you"));
+        } else {
+            assert!(matches!(out, StepOutcome::Blocked(_)), "{out:?}");
+            assert_eq!(value_of(&fake, "Body").as_deref(), Some("Hi Dana, see"));
+        }
+        assert!(stucks(&s.ui).is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_timed_out_check_after_send_never_claims_success_or_retries() {
+    let fake = mail_driver();
+    fake.set_latency_for("click", ms(60));
+    let s = step_harness(
+        fake.clone(),
+        true,
+        picker(&[rule("send", "Send", "click")]),
+        PilotConfig::default(),
+    );
+    let fail_check = async {
+        until(|| !clicks(&fake).is_empty()).await;
+        fake.fail_on("snapshot", wingsuit_hands::DriverError::Timeout);
+    };
+    let win = mail_win();
+    let ask = intent("send it");
+    let (_, ()) = tokio::join!(run_step(&s.ctx, &win, &ask), fail_check);
+    assert_eq!(clicks(&fake), [token_of("Send")]);
+    assert!(
+        bars(&s.ui)
+            .iter()
+            .any(|b| b.text == wingsuit_pilot::copy::cant_tell("Send"))
+    );
 }
 
 /// Important 2: a field whose value cannot be read is typed into exactly once: the check

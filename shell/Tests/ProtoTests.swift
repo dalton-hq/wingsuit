@@ -38,6 +38,39 @@ func spinMain(timeout: TimeInterval, until done: () -> Bool) {
 }
 
 func protoTests() {
+    test("bar feedback round trips independently of punctuation, including the legacy wire format") {
+        for kind in ["answer", "question", "problem"] {
+            let wire = Data(#"{"type":"bar.state","kind":"waiting","text":"Please choose a day.","agents":[],"detail":null,"button":null,"countdown_ms":null,"feedback":"\#(kind)"}"#.utf8)
+            let message = try ProtoCoding.decode(CoreMsg.self, from: wire)
+            guard case let .bar(bar) = message else { return expect(false, "expected a bar") }
+            expectEqual(bar.feedback?.rawValue, kind)
+            let encoded = try ProtoCoding.encode(message)
+            expectEqual(jsonDict(encoded), jsonDict(wire))
+        }
+        let legacy = Data(#"{"type":"bar.state","kind":"confirm","text":"Review","agents":[{"agent":"R","state":"confirm"}],"detail":null,"button":"stop","countdown_ms":4700}"#.utf8)
+        let back = try reencode(CoreMsg.self, legacy)
+        expectEqual(jsonDict(back), jsonDict(legacy))
+    }
+
+    test("foreground requests round trip as explicit one-use UInt64 identifiers") {
+        let bar = Data(#"{"type":"bar.state","kind":"paused","text":"Use the screen?","agents":[{"agent":"B","state":"paused"}],"detail":null,"button":"resume","countdown_ms":null,"borrow_id":18446744073709551615}"#.utf8)
+        let back = try reencode(CoreMsg.self, bar)
+        expectEqual(jsonDict(back), jsonDict(bar))
+        let request = Data(#"{"type":"ui.allow_foreground","agent":"B","borrow_id":18446744073709551615}"#.utf8)
+        let encoded = try reencode(ShellMsg.self, request)
+        expectEqual(jsonDict(encoded), jsonDict(request))
+        for bad in [#"{"type":"ui.allow_foreground","agent":"B"}"#,
+                    #"{"type":"ui.allow_foreground","agent":"B","borrow_id":-1}"#] {
+            expect((try? ProtoCoding.decode(ShellMsg.self, from: Data(bad.utf8))) == nil, "reject \(bad)")
+        }
+    }
+
+    test("ui.resume keeps the optional paused_only guard across the wire") {
+        let request = Data(#"{"type":"ui.resume","agent":"B","paused_only":true}"#.utf8)
+        let back = try reencode(ShellMsg.self, request)
+        expectEqual(jsonDict(back), jsonDict(request))
+    }
+
     test("every rust fixture decodes and re-encodes equal") {
         for side in ["shell", "core"] {
             let files = try fixtureFiles(side)
@@ -150,6 +183,23 @@ func protoTests() {
         let closedWire = jsonDict(try ProtoCoding.encode(ShellMsg.micClosed(tNs: 5)))
         expect(closedWire == ["type": "mic.closed", "t_ns": 5] as NSDictionary,
                "\(String(describing: closedWire))")
+        let models = try ProtoCoding.decode(
+            ShellMsg.self, from: Data(contentsOf: fixturesDir.appendingPathComponent("shell/models.request.json")))
+        expectEqual(models, .modelsRequest(id: 3))
+        let modelsWire = jsonDict(try ProtoCoding.encode(ShellMsg.modelsRequest(id: 9)))
+        expect(modelsWire == ["type": "models.request", "id": 9] as NSDictionary,
+               "\(String(describing: modelsWire))")
+        let modelsReport = try ProtoCoding.decode(
+            CoreMsg.self, from: Data(contentsOf: fixturesDir.appendingPathComponent("core/models.report.json")))
+        expectEqual(modelsReport, .modelsReport(ModelsReport(
+            id: 3, claude: .ready, ollamaRunning: true,
+            ollamaModels: [OllamaModel(name: "qwen3.5:9b", vision: true),
+                           OllamaModel(name: "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M", vision: true)])))
+        let signedOut = jsonDict(try ProtoCoding.encode(CoreMsg.modelsReport(ModelsReport(
+            id: 4, claude: .signedOut, ollamaRunning: false, ollamaModels: []))))
+        expect(signedOut == ["type": "models.report", "id": 4, "claude": "signed_out",
+                             "ollama_running": false, "ollama_models": [] as NSArray] as NSDictionary,
+               "\(String(describing: signedOut))")
     }
 
     test("none encodes as explicit null") {
@@ -177,10 +227,12 @@ func protoTests() {
             "StuckReply": enumRoundtrip(StuckReply.self),
             "BarKind": enumRoundtrip(BarKind.self),
             "BarButton": enumRoundtrip(BarButton.self),
+            "BarFeedback": enumRoundtrip(BarFeedback.self),
             "AgentState": enumRoundtrip(AgentState.self),
             "StepStatus": enumRoundtrip(StepStatus.self),
             "SttEngine": enumRoundtrip(SttEngine.self),
             "UiIntentKind": enumRoundtrip(UiIntentKind.self),
+            "ClaudeState": enumRoundtrip(ClaudeState.self),
         ]
         expectEqual(Set(enums.keys), Set(checks.keys))
         for (name, values) in enums.sorted(by: { $0.key < $1.key }) {
@@ -535,11 +587,13 @@ private func coreConnectionTests() {
         expect(server.accepted, "the socket opened")
         expectEqual(states, [])
         expect(!conn.isConnected, "no hello yet")
+        expectEqual(conn.peerPid, nil)
         expect(!conn.send(.userTyped(text: "x", tNs: 1)), "nothing goes out before the hello")
         try server.send(.hello(protocol: protocolVersion, coreVersion: "late"))
         spinMain(timeout: 3) { states == [.connected] }
         expectEqual(states, [.connected])
         expect(conn.isConnected, "hello arrived")
+        expectEqual(conn.peerPid, getpid())
     }
 
     test("a core with another protocol is one mismatch state, with no retry") {
@@ -642,10 +696,12 @@ private func coreConnectionTests() {
         server.stop()
         spinMain(timeout: 3) { states == [.connected, .disconnected] }
         expectEqual(states, [.connected, .disconnected])
+        expectEqual(conn.peerPid, nil)
         server = try TestCoreServer(path: path)
         defer { server.stop() }
         spinMain(timeout: 3) { states == [.connected, .disconnected, .connected] }
         expectEqual(states, [.connected, .disconnected, .connected])
+        expectEqual(conn.peerPid, getpid())
     }
 
     test("a bad frame from the core drops the connection and reconnects") {
@@ -1006,6 +1062,8 @@ private func coreConnectionTests() {
         let notice = BarState(kind: .waiting, text: "Not connected to the core")
         expectEqual(ConnectionNotice.bar(after: .uiAnswer(agent: "A", question: 1, choice: 2), delivered: false, userInitiated: true), notice)
         expectEqual(ConnectionNotice.bar(after: .uiConsent(cloud: false), delivered: false, userInitiated: true), notice)
+        expectEqual(ConnectionNotice.bar(after: .userTask(text: "hi", tNs: 1), delivered: false, userInitiated: true), notice)
+        expectEqual(ConnectionNotice.bar(after: .userDismiss(tNs: 1), delivered: false, userInitiated: true), nil)
         expectEqual(ConnectionNotice.bar(after: .userTyped(text: "hi", tNs: 1), delivered: false, userInitiated: true), notice)
         expectEqual(ConnectionNotice.bar(after: .uiAnswer(agent: "A", question: 1, choice: 2), delivered: true, userInitiated: true), nil)
         // Background traffic is dropped quietly.
@@ -1015,6 +1073,8 @@ private func coreConnectionTests() {
         expectEqual(ConnectionNotice.bar(after: .uiIntent(kind: .panelOpen, tNs: 1), delivered: false, userInitiated: true), nil)
         // So is the end-of-audio marker: the mic closing while the core is away says nothing.
         expectEqual(ConnectionNotice.bar(after: .micClosed(tNs: 1), delivered: false, userInitiated: true), nil)
+        // The settings page's model question is background traffic: its own status line says checking failed.
+        expectEqual(ConnectionNotice.bar(after: .modelsRequest(id: 1), delivered: false, userInitiated: true), nil)
         // What the user didn't make says nothing, even a hotkey message (a hands-free timeout's toggle).
         expectEqual(ConnectionNotice.bar(after: .hotkey(action: .toggle, tNs: 1), delivered: false, userInitiated: true),
                     notice)

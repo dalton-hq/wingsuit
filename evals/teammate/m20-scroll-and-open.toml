@@ -1,0 +1,19 @@
+id = "m20-scroll-and-open"
+title = "Scroll a document and open a second app"
+category = "multi_app"
+kind = "multi"
+wording = "plain"
+tags = ["textedit", "calculator", "scroll", "parallel"]
+instruction = "scroll down in TextEdit and open Calculator"
+human_min_steps = 2
+timeout_s = 20
+check_grace_s = 3
+setup = ["qa need-no-window Calculator", "qa scroll-prepare"]
+check = '''
+qa scroll-check && qa titles Calculator --new | grep -qx Calculator'''
+cleanup = '''
+qa close Calculator --title Calculator
+qa scroll-cleanup'''
+fake_solve = '''
+qa fake scroll-down
+qa fake window Calculator Calculator'''

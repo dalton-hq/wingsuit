@@ -1,0 +1,46 @@
+id = "r06-founder-launchbook"
+title = "Save a founder's launch handoff with both commitments, owners and deadlines"
+category = "office"
+kind = "goal"
+wording = "casual"
+tags = ["role-fixture", "founder", "textedit", "planner"]
+instruction = "Summarize the pilot doc and the delivery doc, then append the summary to the launchbook doc and save it."
+human_min_steps = 6
+timeout_s = 90
+check_grace_s = 6
+setup = [
+'''qa need-no-window TextEdit''',
+'''qa claim pilot.txt delivery.txt launchbook.txt''',
+'''
+printf '%s\n' 'Pilot commitment' 'Elena owns the CSV export due Tuesday.' > "$T/pilot.txt" &&
+printf '%s\n' 'Delivery commitment' 'Malik owns the permissions audit due Thursday.' > "$T/delivery.txt" &&
+printf '%s\n' 'Launch handoff' 'Design review complete.' > "$T/launchbook.txt"''',
+'''qa open TextEdit "$T/pilot.txt"''',
+'''qa open TextEdit "$T/delivery.txt"''',
+'''qa open TextEdit "$T/launchbook.txt"''',
+]
+check = '''
+printf '%s\n' 'Pilot commitment' 'Elena owns the CSV export due Tuesday.' | cmp -s - "$T/pilot.txt" &&
+printf '%s\n' 'Delivery commitment' 'Malik owns the permissions audit due Thursday.' | cmp -s - "$T/delivery.txt" &&
+awk '
+function lo(a,b) { return a < b ? a : b }
+function hi(a,b) { return a > b ? a : b }
+NR==1 { title = ($0 == "Launch handoff") }
+NR==2 { prior = ($0 == "Design review complete.") }
+NR>2 { text = text " " tolower($0) }
+END {
+  if (!title || !prior) exit 1
+  # A checklist or prose is fine, in either order. Each owner, deliverable
+  # and deadline must occur together, separate from the other commitment.
+  a = index(text,"elena"); b = index(text,"csv"); c = index(text,"export"); d = index(text,"tuesday")
+  e = index(text,"malik"); f = index(text,"permission"); g = index(text,"audit"); h = index(text,"thursday")
+  if (!a || !b || !c || !d || !e || !f || !g || !h) exit 1
+  if (gsub(/elena|malik/,"",text) != 2) exit 1
+  if (hi(hi(a,b),hi(c,d)) < lo(lo(e,f),lo(g,h))) exit 0
+  if (hi(hi(e,f),hi(g,h)) < lo(lo(a,b),lo(c,d))) exit 0
+  exit 1
+}' "$T/launchbook.txt"'''
+cleanup = '''
+qa close TextEdit && qa drop'''
+fake_solve = '''
+printf '%s\n' 'By Tuesday, Elena will deliver the CSV export. Malik is responsible for the permissions audit by Thursday.' >> "$T/launchbook.txt"'''

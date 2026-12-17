@@ -216,3 +216,41 @@ fn reply_gap_counts_an_utterance_whose_only_action_was_mid_sentence() {
     assert_eq!(r.n, 1);
     assert_eq!(r.p50_ms, 150.0);
 }
+
+#[test]
+fn first_partial_uses_the_explicit_voice_segment_after_a_wordless_turn() {
+    let mut partial = at(names::STT_FIRST_PARTIAL, 5_320 * MS, Some(1));
+    partial.attrs = json!({"vad_at_receipt":2});
+    let rows = compute(&[
+        at(names::VAD_SPEECH_START, 1_000 * MS, Some(1)),
+        partial,
+        at(names::VAD_SPEECH_START, 5_000 * MS, Some(2)),
+    ]);
+    let r = find(&rows, "first_partial");
+    assert_eq!(r.n, 1);
+    assert_eq!(r.p50_ms, 320.0);
+}
+
+#[test]
+fn first_partial_omits_conflicting_or_unpaired_onsets() {
+    let mut other_run = at(names::STT_FIRST_PARTIAL, 1_500 * MS, Some(1));
+    other_run.run = "another run".into();
+    let mut missing = at(names::STT_FIRST_PARTIAL, 5_320 * MS, Some(2));
+    missing.attrs = json!({"vad_at_receipt":null});
+    let mut stale = at(names::STT_FIRST_PARTIAL, 4_990 * MS, Some(1));
+    stale.attrs = json!({"vad_at_receipt":2});
+    for partial in [
+        stale,
+        other_run,
+        missing,
+        at(names::STT_FIRST_PARTIAL, 5_320 * MS, Some(1)),
+        at(names::STT_FIRST_PARTIAL, 500 * MS, Some(1)),
+    ] {
+        let rows = compute(&[
+            at(names::VAD_SPEECH_START, 1_000 * MS, Some(1)),
+            at(names::VAD_SPEECH_START, 5_000 * MS, Some(2)),
+            partial,
+        ]);
+        assert!(rows.is_empty(), "{rows:?}");
+    }
+}

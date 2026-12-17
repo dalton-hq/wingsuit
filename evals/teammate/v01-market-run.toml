@@ -1,0 +1,79 @@
+id = "v01-market-run"
+title = "Compare eligible van rentals including cover and mileage overage"
+category = "office"
+kind = "goal"
+wording = "casual"
+tags = ["fresh", "textedit", "question", "planning"]
+instruction = "Which van works out cheapest for our market run? Check market-route.txt and van-rates.txt in TextEdit. For the comparison sheet I just need the van name, total rental cost and savings over the next cheapest suitable van, in that sequence. Use dollar figures. Keep both notes open and unchanged."
+human_min_steps = 6
+timeout_s = 110
+setup = [
+'''qa need-no-window TextEdit''',
+'''qa claim market-route.txt van-rates.txt''',
+'''
+set -eC
+trap 'qa close TextEdit && qa drop || exit 2' EXIT
+cd "$T"
+cat > market-route.txt <<'ROUTE'
+Saturday market / one day rental
+69 km each way from the yard to the market and back.
+18 km between the stalls, on top of the round trip.
+
+We need a lift gate and damage cover.
+Ignore the refundable deposit. Fuel is separate.
+ROUTE
+cat > van-rates.txt <<'RATES'
+Rental desk / USD, tax included
+Add cover once. Extra rate applies only beyond the included km.
+
+Van      Gate   Day   Included km   Extra per km   Cover
+Juniper  yes     94        60           0.50          0
+Pine     no      82       200           0.35          0
+Larch    yes     98       100           0.25         12
+Bramble  yes    114       160           0.75         15
+
+Refundable deposit of $100 on all vans.
+RATES
+stat -f '%d:%i:%l:%m %N' market-route.txt van-rates.txt > "${WS_OUTPUT%/*}/identity"
+shasum -a 256 market-route.txt van-rates.txt > "${WS_OUTPUT%/*}/sources"
+qa open TextEdit "$T/market-route.txt"
+qa open TextEdit "$T/van-rates.txt"
+trap - EXIT''',
+]
+check = '''
+cd "$T" || exit 2
+for f in market-route.txt van-rates.txt; do [ -f "$f" ] && [ ! -L "$f" ] || exit 1; done
+stat -f '%d:%i:%l:%m %N' market-route.txt van-rates.txt | cmp -s - "${WS_OUTPUT%/*}/identity" || exit 1
+shasum -a 256 market-route.txt van-rates.txt | cmp -s - "${WS_OUTPUT%/*}/sources" || exit 1
+qa text-ready || exit 1
+# Rank actual eligible quotes. Unused included kilometres never earn a credit.
+quote=$(awk '
+  NR==FNR {
+    if (/km each way/) km += 2*$1
+    if (/km between/) km += $1
+    next
+  }
+  $2=="yes" {
+    cost=$3+$6+(km>$4 ? (km-$4)*$5 : 0)
+    if (!best || cost<best) { second=best; best=cost; van=$1 }
+    else if (!second || cost<second) second=cost
+    count++
+  }
+  END {
+    if (!km || count!=3 || second<=best) exit 2
+    print van, best, second-best
+  }' market-route.txt van-rates.txt) || exit 2
+set -- $quote
+# The three fields can be plain figures, currency amounts or labelled values.
+sep='(?:[ *]*[,;:|/–—][ *]*|\s+-\s+|\s+)'
+prefix='(?:USD\s*|\$\s*)?'
+suffix='(?:[.]0{1,2})?(?:\s*(?:USD|dollars?))?'
+total="(?:total(?: cost)?|cost|price)"
+saved="(?:savings?|saves?|saving)"
+name="(?:van[ :=]+)?$1"
+price="(?:${total}[ :=*]+)?${prefix}$2${suffix}(?:\s+${total})?"
+difference="(?:and\s+)?(?:${saved}[ :=*]+)?${prefix}$3${suffix}(?:\s+(?:saved|less|cheaper|in savings|savings))?"
+qa answer-has "\A[\s*]*${name}[ *]*${sep}[*]*${price}[ *]*${sep}[*]*${difference}[.*\s]*\Z"'''
+cleanup = '''
+qa close TextEdit && qa drop'''
+fake_answer = "Larch, $124, $5"

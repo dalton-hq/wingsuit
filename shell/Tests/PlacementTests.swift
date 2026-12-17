@@ -74,6 +74,16 @@ func placementTests() {
         expectEqual(SnapshotSamples.bars.first { $0.state.kind == .agents }?.state.button, .stop)
     }
 
+    test("agent initials replace only their own prefixes and preserve embedded labels") {
+        let agents = [AgentDot(agent: "A", state: .working), AgentDot(agent: "B", state: .paused)]
+        expectEqual(BarText.agentSteps("A clicking Reply · B paused", agents), ["clicking Reply", "paused"])
+        expectEqual(BarText.agentSteps("A · B editing A", agents), ["", "editing A"])
+        expectEqual(BarText.agentSteps("B editing · A typing", agents), nil)
+        expectEqual(BarText.agentSteps("A Topic · B · B typing", agents), nil)
+        expectEqual(BarText.agentSteps("Aardvark · B reading", agents), nil)
+        expectEqual(BarText.agentSteps("Working", []), nil)
+    }
+
     test("a confirm bar always has its trailing Stop, so the padding is right") {
         expectEqual(BarTrailing.of(kind: .confirm, button: nil), .sandStop)
         expectEqual(BarTrailing.of(kind: .confirm, button: .stop), .sandStop)

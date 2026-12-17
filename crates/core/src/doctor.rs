@@ -32,6 +32,7 @@ use wingsuit_llm::credentials::{Credential, locate_ant};
 use wingsuit_proto::messages::DoctorCheckMsg;
 
 use crate::config::{Config, KEV_ENDPOINT, SttEngine, is_loopback_url};
+use crate::ollama_tags::{self, TagsError};
 use crate::relay::Relay;
 use crate::runtime::CredentialChoice;
 use crate::{paths, server};
@@ -711,57 +712,35 @@ pub fn ollama_has(tags: &Value, model: &str) -> bool {
 pub async fn ollama_check(cfg: &Config) -> Check {
     let raw = &cfg.models.ollama_url;
     let at = where_(raw);
-    // Ollama is always local, whatever the privacy mode.
-    if !is_loopback_url(raw) {
-        return Check::fail(
-            "ollama",
-            format!("{at} is not loopback; not contacted"),
-            "Set models.ollama_url to http://127.0.0.1:11434.",
-        );
-    }
-    let Ok(base) = Url::parse(raw) else {
-        return Check::fail(
-            "ollama",
-            "models.ollama_url is not a URL",
-            "Set models.ollama_url to http://127.0.0.1:11434.",
-        );
-    };
-    let Ok(url) = base.join("api/tags") else {
-        return Check::fail(
-            "ollama",
-            "models.ollama_url is not a URL",
-            "Set models.ollama_url to http://127.0.0.1:11434.",
-        );
-    };
+    let local = "Set models.ollama_url to http://127.0.0.1:11434.";
     let start = "Start Ollama (ollama serve), or install it from ollama.com.";
-    let http = match reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(HTTP_TIMEOUT)
-        .build()
-    {
-        Ok(h) => h,
-        Err(e) => return Check::fail("ollama", e.to_string(), start),
-    };
-    let tags: Value = match http.get(url).send().await {
-        Ok(resp) if resp.status().is_success() => match resp.json().await {
-            Ok(v) => v,
-            Err(_) => {
-                return Check::fail(
-                    "ollama",
-                    format!("{at} sent something that is not Ollama's /api/tags"),
-                    start,
-                );
-            }
-        },
-        Ok(resp) => {
+    // Ollama is always local, whatever the privacy mode.
+    let tags = match ollama_tags::fetch(raw).await {
+        Ok(tags) => tags,
+        Err(TagsError::NotLoopback) => {
             return Check::fail(
                 "ollama",
-                format!("{at} answered status {}", resp.status().as_u16()),
+                format!("{at} is not loopback; not contacted"),
+                local,
+            );
+        }
+        Err(TagsError::NotUrl) => {
+            return Check::fail("ollama", "models.ollama_url is not a URL", local);
+        }
+        Err(TagsError::Client(e)) => return Check::fail("ollama", e, start),
+        Err(TagsError::Status(code)) => {
+            return Check::fail("ollama", format!("{at} answered status {code}"), start);
+        }
+        Err(TagsError::NotTags) => {
+            return Check::fail(
+                "ollama",
+                format!("{at} sent something that is not Ollama's /api/tags"),
                 start,
             );
         }
-        Err(_) => return Check::fail("ollama", format!("nothing answers at {at}"), start),
+        Err(TagsError::NoAnswer) => {
+            return Check::fail("ollama", format!("nothing answers at {at}"), start);
+        }
     };
     let missing: Vec<String> = local_models(cfg)
         .into_iter()
@@ -1299,6 +1278,88 @@ mod tests {
             ["cua_driver", "cua_permissions", "picker", "app_location"]
         );
         assert!(by(&report, "cua_permissions").is_warning(), "{report:?}");
+    }
+
+    /// A loopback port that nothing listens on.
+    fn closed_port() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    fn ollama_at(url: &str) -> Config {
+        let mut cfg = Config::default();
+        cfg.models.ollama_url = url.into();
+        cfg
+    }
+
+    /// The Ollama check keeps its words for each way the lookup can fail, and for a pass.
+    #[tokio::test]
+    async fn ollama_check_says_what_went_wrong() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let start = Some("Start Ollama (ollama serve), or install it from ollama.com.".to_string());
+
+        let check = ollama_check(&ollama_at("http://192.0.2.1:11434")).await;
+        assert_eq!(
+            check.detail,
+            "192.0.2.1:11434 is not loopback; not contacted"
+        );
+        assert_eq!(
+            check.fix.as_deref(),
+            Some("Set models.ollama_url to http://127.0.0.1:11434.")
+        );
+
+        let port = closed_port();
+        let check = ollama_check(&ollama_at(&format!("http://127.0.0.1:{port}"))).await;
+        assert!(!check.ok);
+        assert_eq!(check.detail, format!("nothing answers at 127.0.0.1:{port}"));
+        assert_eq!(check.fix, start);
+
+        let server = MockServer::start().await;
+        let at = server.address().to_string();
+        Mock::given(method("GET"))
+            .and(path("/api/tags"))
+            .respond_with(ResponseTemplate::new(500))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        let check = ollama_check(&ollama_at(&server.uri())).await;
+        assert_eq!(check.detail, format!("{at} answered status 500"));
+        assert_eq!(check.fix, start);
+
+        Mock::given(method("GET"))
+            .and(path("/api/tags"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("Ollama is running"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        let check = ollama_check(&ollama_at(&server.uri())).await;
+        assert_eq!(
+            check.detail,
+            format!("{at} sent something that is not Ollama's /api/tags")
+        );
+        assert_eq!(check.fix, start);
+
+        Mock::given(method("GET"))
+            .and(path("/api/tags"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"models": [{"name": "qwen3.5:9b"}]})),
+            )
+            .mount(&server)
+            .await;
+        let mut cfg = ollama_at(&server.uri());
+        cfg.models.local_compose = "qwen3.5:9b".into();
+        cfg.models.local_plan = "qwen3.5:9b".into();
+        cfg.models.local_deep = "qwen3.5:9b".into();
+        let check = ollama_check(&cfg).await;
+        assert!(check.ok && check.fix.is_none(), "{check:?}");
+        assert_eq!(check.detail, format!("{at} has qwen3.5:9b"));
+        cfg.models.local_deep = "holo".into();
+        let check = ollama_check(&cfg).await;
+        assert!(!check.ok);
+        assert_eq!(check.detail, format!("{at} is missing holo"));
+        assert_eq!(check.fix.as_deref(), Some("Run: ollama pull holo"));
     }
 
     #[tokio::test]

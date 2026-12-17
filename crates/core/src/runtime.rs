@@ -26,6 +26,7 @@ use wingsuit_decide::{
     DecideError, Decider, HttpDecider, Router, SystemOneRequest, SystemOneResponse,
 };
 use wingsuit_ears::models::{silero_path, smart_turn_path};
+use wingsuit_ears::turn::OpeningCue;
 use wingsuit_ears::voxtral::VoxtralOpts;
 use wingsuit_ears::{EarEvent, Ears, SileroVad, SmartTurn, SttEvent, TurnConfig, TurnModel, Vad};
 use wingsuit_hands::Driver;
@@ -50,8 +51,8 @@ use wingsuit_pilot::web::{MacOpener, Opener};
 use wingsuit_proto::clock::now_ns;
 use wingsuit_proto::frame::AudioChunk;
 use wingsuit_proto::messages::{
-    AgentMsg, AgentUpdate, BarKind, BarState, CoreMsg, DoctorCheckMsg, HotkeyAction, ShellMsg,
-    TaskOverrides, TaskState, TextBox, UiIntentKind,
+    AgentMsg, AgentUpdate, BarKind, BarState, ClaudeState, CoreMsg, DoctorCheckMsg, HotkeyAction,
+    ModelsReport, ShellMsg, TaskOverrides, TaskState, TextBox, UiIntentKind,
 };
 use wingsuit_proto::screen::Rect;
 use wingsuit_trace::{MemorySink, SqliteSink, Tracer, names};
@@ -60,7 +61,7 @@ use crate::config::{Config, ConfigError, is_loopback_url};
 use crate::convert::{self, cloud_allowed, llm_config, pilot_config};
 use crate::link::{Inbound, ShellLink};
 use crate::warm::{self, Warmer};
-use crate::{doctor, paths, server};
+use crate::{doctor, ollama_tags, paths, server};
 
 mod driver_down;
 mod stt;
@@ -101,11 +102,37 @@ fn web_opener(driver: &DriverChoice) -> Option<Arc<dyn Opener>> {
 }
 
 /// The rule that opens a named file reads the user's folders only beside the real desktop.
-fn file_finder(driver: &DriverChoice) -> Option<Arc<dyn Files>> {
+fn file_finder(driver: &DriverChoice) -> Option<MacFiles> {
     match driver {
-        DriverChoice::Cua => MacFiles::new().map(|f| Arc::new(f) as Arc<dyn Files>),
+        DriverChoice::Cua => MacFiles::new(),
         DriverChoice::Fake(_) => None,
     }
+}
+
+/// An isolated runtime's directory always replaces the process setting.
+/// The environment supplies a single literal name, never a path or a list.
+async fn configure_files(
+    files: MacFiles,
+    directory: Option<PathBuf>,
+    setting: impl FnOnce() -> Option<String>,
+) -> Result<MacFiles> {
+    let Some(path) = directory else {
+        return Ok(match setting() {
+            Some(name) => files.with_search_folder(name).await,
+            None => files,
+        });
+    };
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|_| path.parent() == Some(files.home().as_path()))
+        .context("Expected a folder directly under Home")?;
+    let files = files.with_search_folder(name.to_owned()).await;
+    anyhow::ensure!(
+        !files.search_roots().is_empty(),
+        "Could not verify the selected folder"
+    );
+    Ok(files)
 }
 
 /// Where spans go.
@@ -134,6 +161,9 @@ pub enum CredentialChoice {
     Env(HashMap<String, String>),
     /// Like `Env`, and counts the full lookups (tests).
     Counting(HashMap<String, String>, Arc<AtomicUsize>),
+    /// Like `Env`, but the test can change the variables while the core runs (a sign-in that
+    /// happens after launch).
+    Shared(Arc<std::sync::Mutex<HashMap<String, String>>>),
 }
 
 impl CredentialChoice {
@@ -165,6 +195,10 @@ impl CredentialChoice {
                 n.fetch_add(1, Ordering::SeqCst);
                 credentials::resolve_with(|k| vars.get(k).cloned(), |_, _| None)
             }
+            CredentialChoice::Shared(vars) => {
+                let vars = vars.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                credentials::resolve_with(|k| vars.get(k).cloned(), |_, _| None)
+            }
         }
     }
 
@@ -176,6 +210,10 @@ impl CredentialChoice {
             CredentialChoice::Env(vars) | CredentialChoice::Counting(vars, _) => {
                 credentials::present_with(|k| vars.get(k).cloned(), |_| false)
             }
+            CredentialChoice::Shared(vars) => {
+                let vars = vars.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                credentials::present_with(|k| vars.get(k).cloned(), |_| false)
+            }
         }
     }
 
@@ -184,6 +222,10 @@ impl CredentialChoice {
         match self {
             CredentialChoice::Resolve => credentials::needs_ant_offline(),
             CredentialChoice::Env(vars) | CredentialChoice::Counting(vars, _) => {
+                credentials::needs_ant_with(|k| vars.get(k).cloned(), |_| false)
+            }
+            CredentialChoice::Shared(vars) => {
+                let vars = vars.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 credentials::needs_ant_with(|k| vars.get(k).cloned(), |_| false)
             }
         }
@@ -282,10 +324,55 @@ impl Runtime {
     /// Starts everything. Refuses a non-loopback picker or quick endpoint in local-only mode
     /// before anything is built.
     pub async fn start(cfg: Config, opts: RunOpts) -> Result<Runtime> {
+        Self::start_in(cfg, opts, paths::home(), None, None).await
+    }
+
+    /// Use only the caller's directory for unqualified file opens.
+    pub(crate) async fn start_with_search_folder(
+        cfg: Config,
+        opts: RunOpts,
+        directory: PathBuf,
+    ) -> Result<Runtime> {
+        Self::start_in(cfg, opts, paths::home(), None, Some(directory)).await
+    }
+
+    /// Exercise the shell and agent sockets with browser planning enabled on
+    /// a fake desktop. No native browser, user files or persisted skills.
+    pub async fn start_with_fake_browser(
+        cfg: Config,
+        opts: RunOpts,
+        home: PathBuf,
+        browser: Arc<crate::testing::FakeBrowser>,
+    ) -> Result<Runtime> {
+        anyhow::ensure!(matches!(opts.driver, DriverChoice::Fake(_)));
+        anyhow::ensure!(matches!(opts.trace, TraceChoice::Memory(_)));
+        Self::start_in(cfg, opts, home, Some(browser), None).await
+    }
+
+    async fn start_in(
+        cfg: Config,
+        opts: RunOpts,
+        home: PathBuf,
+        fake_browser: Option<Arc<crate::testing::FakeBrowser>>,
+        directory: Option<PathBuf>,
+    ) -> Result<Runtime> {
         check_endpoints(&cfg)?;
         cfg.validate().context("config")?;
-        let home = paths::home();
         paths::ensure_dirs_in(&home).context("creating the Wingsuit directory")?;
+
+        let files = match file_finder(&opts.driver) {
+            Some(provider) => {
+                let provider = configure_files(provider, directory, || {
+                    std::env::var("WINGSUIT_FILE_FOLDER").ok()
+                })
+                .await?;
+                Some(Arc::new(provider) as Arc<dyn Files>)
+            }
+            None => {
+                anyhow::ensure!(directory.is_none(), "No local file provider");
+                None
+            }
+        };
 
         // Skills persist alongside the traces: a run that keeps its traces in memory (tests, a
         // fake driver) learns nothing it would replay later.
@@ -342,8 +429,9 @@ impl Runtime {
             None => (ShellLink::default(), None, None),
         };
 
-        let opener = web_opener(&opts.driver);
-        let files = file_finder(&opts.driver);
+        let opener = fake_browser
+            .map(|b| b as Arc<dyn Opener>)
+            .or_else(|| web_opener(&opts.driver));
         // Without a working driver the core stays up and says why (see `driver_down`).
         let (driver, cua, driver_down): (Arc<dyn Driver>, _, _) = match opts.driver {
             DriverChoice::Fake(d) => (d, None, None),
@@ -434,6 +522,7 @@ impl Runtime {
             link: link.clone(),
             pilot: pilot.tx.clone(),
             status: pilot.status.clone(),
+            panel_task: None,
             tracer: tracer.clone(),
             ears,
             ears_missing,
@@ -449,9 +538,11 @@ impl Runtime {
             ocr: ocr.clone(),
             swaps,
             seen: BTreeSet::new(),
+            last_vad: 0,
             shell_utterance: None,
             doctor: Arc::new(Mutex::new(DoctorRuns::default())),
             doctor_task: None,
+            models_task: None,
             headless: opts.headless,
             stt: stt::SttState::default(),
             warmer,
@@ -792,6 +883,12 @@ const EARS_STOP: Duration = Duration::from_secs(2);
 /// To the ears thread, in arrival order.
 enum ToEars {
     Audio(AudioChunk),
+    /// Ordered with the audio. Only a coarse hint crosses the thread boundary.
+    Cue {
+        vad: u64,
+        t_ns: u64,
+        cue: OpeningCue,
+    },
     /// The mic closed (`mic.closed`): the open turn ends, after every chunk sent before it.
     EndOfAudio,
     /// Answered once every chunk sent before it was heard.
@@ -872,6 +969,10 @@ impl EarsThread {
                                 utterance: ears.utterance(),
                             })
                         }
+                        Some(ToEars::Cue { vad, t_ns, cue }) => {
+                            ears.cue(vad, t_ns, cue);
+                            None
+                        }
                         Some(ToEars::EndOfAudio) => {
                             let events = ears.end_of_audio();
                             stt.heard(&events);
@@ -931,6 +1032,8 @@ fn system_bar(text: &str) -> CoreMsg {
         agents: Vec::new(),
         button: None,
         countdown_ms: None,
+        borrow_id: None,
+        feedback: Some(wingsuit_proto::messages::BarFeedback::Problem),
     })
 }
 
@@ -944,6 +1047,8 @@ struct Core {
     link: ShellLink,
     pilot: mpsc::Sender<PilotEvent>,
     status: tokio::sync::watch::Receiver<PilotStatus>,
+    /// Only the connected shell needs progress updates. Reconnecting starts a fresh feed.
+    panel_task: Option<AbortOnDrop>,
     tracer: Tracer,
     /// `None` with no ears: then the final transcript stands in for the turn end.
     ears: Option<EarsThread>,
@@ -972,12 +1077,18 @@ struct Core {
     swaps: Option<(Arc<SwapDecider>, Arc<SwapDecider>)>,
     /// Utterances that had their first partial.
     seen: BTreeSet<u64>,
+    /// Correlates STT timings and hints to the active VAD segment. A wordless
+    /// segment advances the ears' counter without advancing the transcriber's.
+    last_vad: u64,
     /// The utterance the shell is transcribing, from its latest transcript.
     shell_utterance: Option<u64>,
     /// `doctor.request` runs (see [`Core::doctor`]).
     doctor: Arc<Mutex<DoctorRuns>>,
     /// The running doctor task, stopped when the loop stops.
     doctor_task: Option<AbortOnDrop>,
+    /// The running `models.request` lookup. A newer request stops it: the page keeps only the
+    /// newest answer anyway.
+    models_task: Option<AbortOnDrop>,
     /// See [`RunOpts::headless`]; kept across settings changes.
     headless: bool,
     /// Which engine transcribes (see `stt`).
@@ -1153,8 +1264,11 @@ impl Core {
                 if let Some(why) = self.driver_down {
                     self.link.send(system_bar(why));
                 }
+                let task = tokio::spawn(forward_panel(self.link.clone(), self.status.clone()));
+                self.panel_task = Some(AbortOnDrop(task.abort_handle()));
             }
             Inbound::Disconnected => {
+                self.panel_task = None;
                 self.tell_pilot(PilotEvent::Shell { attached: false }).await;
             }
             Inbound::Audio(chunk) => self.audio(chunk),
@@ -1277,6 +1391,7 @@ impl Core {
         for ev in events {
             match ev {
                 EarEvent::SpeechStart { t_ns } => {
+                    self.last_vad = ears_utterance;
                     self.warm("speech");
                     self.tell_pilot(PilotEvent::SpeechStart { t_ns }).await;
                 }
@@ -1345,6 +1460,8 @@ impl Core {
                 t_ns,
                 task: None,
             },
+            ShellMsg::UserTask { text, t_ns } => PilotEvent::UserTask { text, t_ns },
+            ShellMsg::UserDismiss { .. } => PilotEvent::UserDismiss,
             ShellMsg::Hotkey { action, t_ns } => {
                 if matches!(action, HotkeyAction::PttDown | HotkeyAction::Toggle) {
                     self.warm("hotkey");
@@ -1375,7 +1492,10 @@ impl Core {
                 choice,
             },
             ShellMsg::UiStop { agent, t_ns } => PilotEvent::Stop { agent, t_ns },
-            ShellMsg::UiResume { agent } => PilotEvent::Resume { agent },
+            ShellMsg::UiResume { agent, .. } => PilotEvent::Resume { agent },
+            ShellMsg::UiAllowForeground { agent, borrow_id } => {
+                PilotEvent::AllowForeground { agent, borrow_id }
+            }
             ShellMsg::UiStuck { agent, reply } => PilotEvent::Stuck { agent, reply },
             ShellMsg::UiConsent { cloud } => return self.consent(cloud).await,
             ShellMsg::SettingsSet { key, value } => return self.set(&key, value).await,
@@ -1388,6 +1508,7 @@ impl Core {
             }
             ShellMsg::Hello { .. } => return,
             ShellMsg::DoctorRequest(_) => return self.doctor(DoctorAsker::Shell),
+            ShellMsg::ModelsRequest { id } => return self.models(id).await,
             ShellMsg::MicClosed { .. } => return self.mic_closed(),
             ShellMsg::UiIntent { kind, .. } => {
                 return self.warm(match kind {
@@ -1401,11 +1522,26 @@ impl Core {
 
     /// A partial transcript, from the shell or Voxtral.
     async fn transcript_partial(&mut self, utterance: u64, text: String, t_ns: u64) {
-        if self.seen.insert(utterance) {
+        if let Some(ears) = &self.ears
+            && self.last_vad != 0
+        {
+            let _ = ears.tx.send(ToEars::Cue {
+                vad: self.last_vad,
+                t_ns,
+                cue: OpeningCue::from_partial(&text),
+            });
+        }
+        if !text.trim().is_empty() && self.seen.insert(utterance) {
             if self.seen.len() > SEEN_UTTERANCES {
                 self.seen.pop_first();
             }
-            self.mark(names::STT_FIRST_PARTIAL, t_ns, utterance);
+            self.tracer.mark_at(
+                names::STT_FIRST_PARTIAL,
+                t_ns,
+                Some(utterance),
+                None,
+                serde_json::json!({"vad_at_receipt": self.ears.is_some().then_some(self.last_vad)}),
+            );
         }
         self.mark(names::STT_PARTIAL, t_ns, utterance);
         self.tell_pilot(PilotEvent::Partial {
@@ -1577,22 +1713,9 @@ impl Core {
         if cloud_allowed(cfg) && self.cred.is_none() {
             self.cred = self.credentials.resolve().await;
         }
-        let cfg = &self.cfg;
-        if prev.models != cfg.models || prev.privacy != cfg.privacy {
-            if !self.llm_injected {
-                match build_llm(
-                    cfg,
-                    self.cred.clone(),
-                    &self.credentials,
-                    &self.gate,
-                    self.clients.as_ref(),
-                ) {
-                    Ok(llm) => {
-                        self.llm.send_replace(llm);
-                    }
-                    Err(e) => tracing::warn!("keeping the previous LLM router: {e:#}"),
-                }
-            }
+        if prev.models != self.cfg.models || prev.privacy != self.cfg.privacy {
+            self.rebuild_llm();
+            let cfg = &self.cfg;
             if let Some((quick, pick)) = &self.swaps {
                 match http_deciders(cfg) {
                     Ok((q, p)) => {
@@ -1617,6 +1740,84 @@ impl Core {
         });
         self.tell_pilot(PilotEvent::Config(pilot_cfg)).await;
         self.snapshot();
+    }
+
+    /// Publishes a new LLM router for the current config and credential. A step already
+    /// running keeps the router it started with. An injected router ([`RunOpts::llm`]) stays.
+    fn rebuild_llm(&mut self) {
+        if self.llm_injected {
+            return;
+        }
+        match build_llm(
+            &self.cfg,
+            self.cred.clone(),
+            &self.credentials,
+            &self.gate,
+            self.clients.as_ref(),
+        ) {
+            Ok(llm) => {
+                self.llm.send_replace(llm);
+            }
+            Err(e) => tracing::warn!("keeping the previous LLM router: {e:#}"),
+        }
+    }
+
+    /// Answers `models.request` with a `models.report`. With the cloud allowed and no
+    /// credential held, it looks the credentials up again first (as a settings change does), so
+    /// "Check again" after `ant auth login` puts Claude to work with no other change. Before
+    /// consent nothing runs `ant`. The Ollama lookup runs off this loop.
+    async fn models(&mut self, id: u64) {
+        if cloud_allowed(&self.cfg) && self.cred.is_none() {
+            self.cred = self.credentials.resolve().await;
+            if self.cred.is_some() {
+                self.rebuild_llm();
+            }
+        }
+        let claude = self.claude_state();
+        let url = self.cfg.models.ollama_url.clone();
+        let link = self.link.clone();
+        let task = tokio::spawn(async move {
+            let (ollama_running, ollama_models) = match ollama_tags::fetch(&url).await {
+                Ok(tags) => (true, ollama_tags::installed(&tags)),
+                Err(_) => (false, Vec::new()),
+            };
+            link.send(CoreMsg::ModelsReport(ModelsReport {
+                id,
+                claude,
+                ollama_running,
+                ollama_models,
+            }));
+        });
+        self.models_task = Some(AbortOnDrop(task.abort_handle()));
+    }
+
+    /// What the router can use: a credential the core holds, one that only looks present
+    /// (offline), or none.
+    fn claude_state(&self) -> ClaudeState {
+        if self.cred.is_some() {
+            ClaudeState::Ready
+        } else if self.credentials.present() {
+            ClaudeState::Found
+        } else {
+            ClaudeState::SignedOut
+        }
+    }
+}
+
+/// Send a snapshot on attach, then coalesce board writes for one short frame.
+/// The pilot still sends acknowledgments, stops and countdowns directly.
+async fn forward_panel(link: ShellLink, mut status: watch::Receiver<PilotStatus>) {
+    let mut previous = None;
+    loop {
+        let panel = status.borrow_and_update().progress_panel();
+        if previous.as_ref() != Some(&panel) {
+            link.send(CoreMsg::Panel(panel.clone()));
+            previous = Some(panel);
+        }
+        if status.changed().await.is_err() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
 
@@ -1899,6 +2100,46 @@ mod tests {
         assert!(file_finder(&DriverChoice::Cua).is_some());
         let fake = DriverChoice::Fake(Arc::new(FakeDriver::default()));
         assert!(file_finder(&fake).is_none());
+    }
+
+    #[tokio::test]
+    async fn an_isolated_file_search_never_adds_the_process_setting() {
+        use wingsuit_pilot::files::{find, parse};
+
+        let home = tempfile::tempdir().unwrap();
+        let provider = || MacFiles::at(home.path().to_path_buf());
+        let setting = || Some("Personal".to_owned());
+        let isolated = home.path().join("Scratch");
+        let personal = home.path().join("Personal");
+        for dir in [&isolated, &personal] {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::write(dir.join("brief.txt"), b"summary").unwrap();
+        }
+        let request = parse("open brief.txt").unwrap();
+        let files = configure_files(provider(), None, setting).await.unwrap();
+        assert_eq!(
+            find(&files, &request).await,
+            Some(personal.join("brief.txt"))
+        );
+        let files = configure_files(provider(), Some(isolated.clone()), || {
+            panic!("read setting")
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            find(&files, &request).await,
+            Some(isolated.join("brief.txt"))
+        );
+        assert!(
+            configure_files(provider(), Some(isolated.join("Personal")), setting)
+                .await
+                .is_err()
+        );
+        assert!(
+            configure_files(provider(), Some(home.path().join("Missing")), setting)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

@@ -1,0 +1,455 @@
+//! The planner is the default for any request the exact rules don't cover.
+//! It starts in the window the request names, or the one in front, and keeps
+//! its whole toolset: it never gets a cut-down mode that asks for a label.
+//!
+//! Paused tokio time and fakes only: no real app, mic or network.
+mod common;
+
+use common::*;
+use std::sync::Arc;
+use wingsuit_hands::fake::FakeDriver;
+use wingsuit_llm::{Effort, LlmRequest, Part, fake::FakeLlm};
+use wingsuit_pilot::{config::PilotConfig, events::PilotEvent, step::StepOutcome};
+use wingsuit_proto::{
+    clock::now_ns,
+    screen::{WindowRef, WindowSnapshot},
+};
+
+const STUDIO: WindowRef = WindowRef {
+    pid: 19,
+    window_id: 4,
+};
+
+/// A focused drawing app with a focused caption field and one button.
+fn studio() -> WindowSnapshot {
+    let mut caption = el(1, "AXTextField", "Caption", r(10., 60.));
+    caption.focused = true;
+    WindowSnapshot {
+        info: info(STUDIO, "Fresco", "test.fresco", "Swatches", true),
+        elements: vec![el(0, "AXButton", "Glow", r(10., 10.)), caption],
+        t_ns: 1,
+    }
+}
+
+/// Mail behind the studio, and the password manager further back.
+fn desk() -> Arc<FakeDriver> {
+    let d = Arc::new(FakeDriver::default());
+    let mut behind = mail();
+    behind.info.focused = false;
+    d.add_window(behind);
+    d.add_window(vault());
+    d.add_window(studio());
+    d
+}
+
+fn harness(driver: Arc<FakeDriver>, replies: &[&str]) -> (P, Arc<FakeLlm>) {
+    let brain = Arc::new(FakeLlm::new(replies.iter().map(|s| end_turn(s)).collect()));
+    let router = llm_router(brain.clone(), brain.clone(), true);
+    let p = llm_pilot_harness(
+        driver,
+        picker(&[]),
+        PilotConfig::default(),
+        tokio::sync::watch::channel(router).1,
+    );
+    (p, brain)
+}
+
+async fn panel(p: &P, request: &str) {
+    send(
+        p,
+        PilotEvent::UserTask {
+            text: request.into(),
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    idle(p).await;
+}
+
+fn input(brain: &FakeLlm, i: usize) -> String {
+    let calls = brain.requests();
+    let Part::Text(text) = &calls[i].1.messages[0].parts[0] else {
+        panic!("only a text observation was expected");
+    };
+    text.clone()
+}
+
+const TYPE_OCEAN: &str =
+    r#"{"note":"Annotating","actions":[{"do":"type","n":null,"text":"ocean"}],"done":false}"#;
+const DONE: &str = r#"{"note":"Checked","actions":[],"done":true}"#;
+
+#[tokio::test(start_paused = true)]
+async fn an_unfamiliar_request_gets_the_full_planner_in_the_front_window() {
+    let (p, brain) = harness(desk(), &[TYPE_OCEAN, DONE]);
+    panel(&p, "Annotate these swatches").await;
+    assert_eq!(
+        typed(&p.fake),
+        [("m:1".to_string(), "ocean".to_string())],
+        "{:?}",
+        status(&p)
+    );
+    assert!(
+        matches!(
+            status(&p).outcomes.as_slice(),
+            [(_, StepOutcome::Done { .. })]
+        ),
+        "{:?}",
+        status(&p)
+    );
+    let system = &brain.requests()[0].1.system;
+    assert!(
+        system.starts_with("You are the hands of Wingsuit"),
+        "{system}"
+    );
+    assert!(input(&brain, 0).contains("Annotate these swatches"));
+    assert_eq!(snapshots_of(&p.fake, VAULT), 0);
+    assert_eq!(snapshots_of(&p.fake, MAIL), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_that_names_no_app_starts_in_the_front_window_instead_of_asking() {
+    let (p, brain) = harness(desk(), &[TYPE_OCEAN, DONE]);
+    panel(&p, "Annotate the swatches").await;
+    assert_eq!(
+        typed(&p.fake),
+        [("m:1".to_string(), "ocean".to_string())],
+        "{:?}",
+        status(&p)
+    );
+    assert!(
+        matches!(
+            status(&p).outcomes.as_slice(),
+            [(_, StepOutcome::Done { .. })]
+        ),
+        "{:?}",
+        status(&p)
+    );
+    assert!(input(&brain, 0).contains("Annotate the swatches"));
+    assert_eq!(snapshots_of(&p.fake, VAULT), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_blackout_app_in_front_is_never_the_start_when_no_app_is_named() {
+    let d = Arc::new(FakeDriver::default());
+    let mut back = studio();
+    back.info.focused = false;
+    d.add_window(back);
+    let mut front = vault();
+    front.info.focused = true;
+    d.add_window(front);
+    let (p, brain) = harness(d, &[TYPE_OCEAN, DONE]);
+    panel(&p, "Annotate the drawing").await;
+    assert!(typed(&p.fake).is_empty(), "{:?}", status(&p));
+    assert_eq!(snapshots_of(&p.fake, VAULT), 0);
+    assert!(
+        brain.requests().is_empty(),
+        "nothing may reach a model while the vault has focus"
+    );
+    assert!(
+        matches!(status(&p).outcomes.as_slice(), [(_, StepOutcome::Blocked(why))] if why.contains("Never look at")),
+        "{:?}",
+        status(&p)
+    );
+}
+
+// ---------------------------------------------------------------- escalation
+//
+// A hard turn gets a stronger mind: after an action fails, after the loop believed it was done
+// and was not, after an answer it could not read, or before it would ask the person. The next
+// turn goes to the reasoning model with room to think, and the goal stays there.
+
+const CLICK_MISSING: &str =
+    r#"{"note":"Trying the glow","actions":[{"do":"click","n":7}],"done":false}"#;
+const ASK_CAPTION: &str =
+    r#"{"note":"Unsure","actions":[],"done":false,"ask":"Which caption should I write?"}"#;
+const ASK_AGAIN: &str = r#"{"note":"Still unsure","actions":[],"done":false,"ask":"Which word should the caption say?"}"#;
+const NOT_YET: &str = r#"{"verdict":"not_achieved","reason":"the caption is still empty"}"#;
+const ACHIEVED: &str = r#"{"verdict":"achieved","reason":""}"#;
+
+/// The planner's turns: the requests with the task loop's system prompt, in order.
+fn turns(brain: &FakeLlm) -> Vec<(String, LlmRequest)> {
+    brain
+        .requests()
+        .into_iter()
+        .filter(|(_, req)| {
+            req.json_schema
+                .as_ref()
+                .is_some_and(|s| s.to_string().contains("actions"))
+        })
+        .collect()
+}
+
+fn thinks_hard(req: &LlmRequest) -> bool {
+    matches!(req.effort, Some(Effort::Medium | Effort::High)) && req.max_tokens >= 8_000
+}
+
+fn done(p: &P) -> bool {
+    matches!(
+        status(p).outcomes.as_slice(),
+        [(_, StepOutcome::Done { .. })]
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_action_hands_the_rest_of_the_goal_to_the_reasoning_model() {
+    let (p, brain) = harness(desk(), &[CLICK_MISSING, TYPE_OCEAN, DONE]);
+    panel(&p, "Annotate these swatches").await;
+    assert_eq!(
+        typed(&p.fake),
+        [("m:1".to_string(), "ocean".to_string())],
+        "{:?}",
+        status(&p)
+    );
+    assert!(done(&p), "{:?}", status(&p));
+    let turns = turns(&brain);
+    assert_eq!(turns[0].0, PLAN_MODEL);
+    assert_eq!(turns[0].1.effort, Some(Effort::Low));
+    assert_eq!(
+        turns[1].0, REASON_MODEL,
+        "the turn after a failure escalates"
+    );
+    assert!(thinks_hard(&turns[1].1), "{:?}", turns[1].1.effort);
+    assert_eq!(turns[2].0, REASON_MODEL, "the goal stays escalated");
+    assert!(input(&brain, 1).contains("7 is not in the list"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn before_asking_the_loop_tries_again_with_the_reasoning_model() {
+    let (p, brain) = harness(desk(), &[ASK_CAPTION, TYPE_OCEAN, DONE]);
+    panel(&p, "Annotate these swatches").await;
+    assert_eq!(
+        typed(&p.fake),
+        [("m:1".to_string(), "ocean".to_string())],
+        "{:?}",
+        status(&p)
+    );
+    assert!(done(&p), "the person is never asked: {:?}", status(&p));
+    let turns = turns(&brain);
+    assert_eq!(turns[0].0, PLAN_MODEL);
+    assert_eq!(turns[1].0, REASON_MODEL);
+    assert!(thinks_hard(&turns[1].1));
+    assert!(
+        input(&brain, 1).contains("Which caption should I write?"),
+        "the stronger turn sees the question it should resolve"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_question_the_reasoning_model_still_needs_reaches_the_person() {
+    let (p, brain) = harness(desk(), &[ASK_CAPTION, ASK_AGAIN]);
+    panel(&p, "Annotate these swatches").await;
+    assert!(typed(&p.fake).is_empty());
+    assert!(
+        matches!(status(&p).outcomes.as_slice(), [(_, StepOutcome::Question(q))] if q == "Which word should the caption say?"),
+        "{:?}",
+        status(&p)
+    );
+    assert_eq!(turns(&brain).len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn when_the_reasoning_model_is_unavailable_the_drafted_question_still_reaches_the_person() {
+    let (p, brain) = harness(desk(), &[ASK_CAPTION]);
+    panel(&p, "Annotate these swatches").await;
+    assert!(
+        matches!(status(&p).outcomes.as_slice(), [(_, StepOutcome::Question(q))] if q == "Which caption should I write?"),
+        "{:?}",
+        status(&p)
+    );
+    assert_eq!(turns(&brain)[1].0, REASON_MODEL);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_done_the_audit_rejects_hands_the_next_turn_to_the_reasoning_model() {
+    let (p, brain) = harness(desk(), &[TYPE_OCEAN, DONE, NOT_YET, DONE, ACHIEVED]);
+    panel(&p, "Annotate these swatches").await;
+    assert!(done(&p), "{:?}", status(&p));
+    let turns = turns(&brain);
+    assert_eq!(turns[1].0, PLAN_MODEL);
+    assert_eq!(turns[2].0, REASON_MODEL, "a rejected done escalates");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_the_planner_garbles_twice_goes_to_the_reasoning_model() {
+    let (p, brain) = harness(desk(), &["not json", "still not json", TYPE_OCEAN, DONE]);
+    panel(&p, "Annotate these swatches").await;
+    assert_eq!(
+        typed(&p.fake),
+        [("m:1".to_string(), "ocean".to_string())],
+        "{:?}",
+        status(&p)
+    );
+    assert!(done(&p), "{:?}", status(&p));
+    let calls = brain.requests();
+    assert_eq!(calls[0].0, PLAN_MODEL);
+    assert_eq!(calls[2].0, REASON_MODEL);
+}
+
+/// Local-only mode never leaves this Mac: the reasoning role there is the local planner, the
+/// same model, so a failure or a drafted question does not cost a second local call.
+#[tokio::test(start_paused = true)]
+async fn local_only_mode_stays_on_this_mac_and_asks_without_a_second_call() {
+    let brain = Arc::new(FakeLlm::new(
+        [ASK_CAPTION, TYPE_OCEAN, DONE]
+            .iter()
+            .map(|s| end_turn(s))
+            .collect(),
+    ));
+    let router = llm_router(brain.clone(), brain.clone(), false);
+    let p = llm_pilot_harness(
+        desk(),
+        picker(&[]),
+        PilotConfig::default(),
+        tokio::sync::watch::channel(router).1,
+    );
+    panel(&p, "Annotate these swatches").await;
+    assert!(
+        brain
+            .requests()
+            .iter()
+            .all(|(model, _)| model == LOCAL_MODEL),
+        "{:?}",
+        brain.requests().iter().map(|(m, _)| m).collect::<Vec<_>>()
+    );
+    assert!(
+        matches!(status(&p).outcomes.as_slice(), [(_, StepOutcome::Question(q))] if q == "Which caption should I write?"),
+        "{:?}",
+        status(&p)
+    );
+}
+
+/// A cloud model that answers like `inner`, each call after its scripted delay.
+struct Slow {
+    inner: Arc<FakeLlm>,
+    delays: std::sync::Mutex<std::collections::VecDeque<std::time::Duration>>,
+}
+
+#[async_trait::async_trait]
+impl wingsuit_llm::LlmClient for Slow {
+    async fn complete(
+        &self,
+        model: &str,
+        req: &LlmRequest,
+    ) -> Result<wingsuit_llm::LlmResponse, wingsuit_llm::LlmError> {
+        let delay = self.delays.lock().unwrap().pop_front().unwrap_or_default();
+        tokio::time::sleep(delay).await;
+        self.inner.complete(model, req).await
+    }
+
+    async fn stream(
+        &self,
+        model: &str,
+        req: &LlmRequest,
+        _tx: tokio::sync::mpsc::Sender<wingsuit_llm::LlmEvent>,
+    ) -> Result<wingsuit_llm::LlmResponse, wingsuit_llm::LlmError> {
+        self.complete(model, req).await
+    }
+
+    fn provider(&self) -> &'static str {
+        "slow"
+    }
+}
+
+/// The reasoning model thinks before it answers: an escalated turn has far longer than a quick
+/// turn's ten seconds, and the goal keeps it.
+#[tokio::test(start_paused = true)]
+async fn the_reasoning_model_has_time_to_think() {
+    let brain = Arc::new(FakeLlm::new(
+        [CLICK_MISSING, TYPE_OCEAN, DONE]
+            .iter()
+            .map(|s| end_turn(s))
+            .collect(),
+    ));
+    let secs = std::time::Duration::from_secs;
+    let slow = Arc::new(Slow {
+        inner: brain.clone(),
+        delays: std::sync::Mutex::new([secs(1), secs(40), secs(1)].into()),
+    });
+    let router = llm_router(slow.clone(), slow, true);
+    let p = llm_pilot_harness(
+        desk(),
+        picker(&[]),
+        PilotConfig::default(),
+        tokio::sync::watch::channel(router).1,
+    );
+    panel(&p, "Annotate these swatches").await;
+    assert_eq!(
+        typed(&p.fake),
+        [("m:1".to_string(), "ocean".to_string())],
+        "{:?}",
+        status(&p)
+    );
+    assert!(done(&p), "{:?}", status(&p));
+    let turns = turns(&brain);
+    assert_eq!(turns[1].0, REASON_MODEL);
+    assert_eq!(
+        turns[2].0, REASON_MODEL,
+        "a slow but working reasoning model is kept"
+    );
+}
+
+const THINK: &str = r#"{"note":"Working it out","actions":[{"do":"think"}],"done":false}"#;
+
+/// The planner knows when a step needs careful reasoning (a puzzle, a plan with many
+/// constraints): it can hand the next turn to the reasoning model itself. Thinking touches
+/// nothing on screen.
+#[tokio::test(start_paused = true)]
+async fn the_planner_can_hand_a_hard_step_to_the_reasoning_model_itself() {
+    let (p, brain) = harness(desk(), &[THINK, TYPE_OCEAN, DONE]);
+    panel(&p, "Annotate these swatches").await;
+    assert_eq!(
+        typed(&p.fake),
+        [("m:1".to_string(), "ocean".to_string())],
+        "{:?}",
+        status(&p)
+    );
+    assert!(done(&p), "{:?}", status(&p));
+    let turns = turns(&brain);
+    assert_eq!(turns[0].0, PLAN_MODEL);
+    assert_eq!(turns[1].0, REASON_MODEL);
+    assert!(thinks_hard(&turns[1].1));
+    assert!(clicks(&p.fake).is_empty(), "thinking presses nothing");
+}
+
+/// On this Mac the reasoning role is the local planner itself: a think there would only cost a
+/// slow turn, so the local schema never offers it.
+#[test]
+fn the_cloud_schema_offers_think_and_the_local_one_does_not() {
+    let cloud = wingsuit_pilot::drive::drive_schema().to_string();
+    assert!(cloud.contains("\"think\""), "{cloud}");
+    let local = include_str!("../src/prompts/drive-local.json");
+    assert!(!local.contains("\"think\""));
+}
+
+/// The prompts promise what the loop does: up to a dozen actions a turn on any window, web
+/// pages included; a think on the cloud planner; and a planner that works out labels, moves and
+/// answers itself instead of asking for them.
+#[test]
+fn the_prompts_promise_what_the_loop_does() {
+    use wingsuit_pilot::drive::{DRIVE_PROMPT, LOCAL_DRIVE_PROMPT, MAX_BATCH};
+    assert_eq!(MAX_BATCH, 12);
+    assert!(
+        DRIVE_PROMPT.contains("one to twelve actions"),
+        "{DRIVE_PROMPT}"
+    );
+    assert!(
+        LOCAL_DRIVE_PROMPT.contains("1 to 12 actions"),
+        "{LOCAL_DRIVE_PROMPT}"
+    );
+    assert!(!LOCAL_DRIVE_PROMPT.contains("one numbered page control per turn"));
+    assert!(DRIVE_PROMPT.contains(r#"{"do": "think"}"#));
+    assert!(!LOCAL_DRIVE_PROMPT.contains("think"));
+    for prompt in [DRIVE_PROMPT, LOCAL_DRIVE_PROMPT] {
+        assert!(prompt.contains("Never ask which"), "{prompt}");
+    }
+}
+
+/// Some pages show state only by color: a tile's result, a red error border, a greyed-out key.
+/// The element list cannot carry it, so the planner knows to look, and a look reports it.
+#[test]
+fn color_is_state_the_planner_looks_for() {
+    use wingsuit_pilot::drive::{DRIVE_PROMPT, LOOK_PROMPT};
+    assert!(DRIVE_PROMPT.contains("only by color"), "{DRIVE_PROMPT}");
+    assert!(LOOK_PROMPT.contains("color"), "{LOOK_PROMPT}");
+    assert!(LOOK_PROMPT.contains("row by row"), "{LOOK_PROMPT}");
+}

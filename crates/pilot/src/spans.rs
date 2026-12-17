@@ -1,6 +1,7 @@
 //! Splits one utterance into command, dictation and edit spans.
 
 use crate::dictation::{EditOp, parse_edit};
+use std::ops::Range;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpanLabel {
@@ -77,7 +78,7 @@ const NOT_SWITCHES: [&str; 5] = ["side", "a", "of", "flop", "flops"];
 /// Orders that start with no [`COMMAND_VERBS`] verb, taken only in these shapes so the same
 /// words stay dictation elsewhere ("knock on wood", "bump into Dana", "make me a sandwich"):
 /// "knock|bump|crank|nudge it|the volume up|down", "crank it", "lower it|the volume",
-/// "make X [a bit] quieter|louder|softer" and "flip|toggle X".
+/// "make X [a bit] quieter|louder|softer", "flip|toggle X" and "flag this message".
 fn is_control_order(s: &str) -> bool {
     let said = crate::text::unfilled(s);
     let w: Vec<String> = crate::text::words(&said)
@@ -107,33 +108,163 @@ fn is_control_order(s: &str) -> bool {
                 && VOLUME_COMPARATIVES.contains(&at(w.len() - 1))
         }
         "flip" | "toggle" => !at(1).is_empty() && !NOT_SWITCHES.contains(&at(1)),
+        // A noun in "flag day" or "flag of…", an action when pointing at an object.
+        "flag" => {
+            ORDER_OBJECTS.contains(&at(1))
+                || (matches!(at(1), "the" | "these" | "those") && !at(2).is_empty())
+        }
         _ => false,
     }
 }
 
 fn starts_with_verb(s: &str) -> bool {
-    is_command_verb(&first_word(s)) || is_control_order(s)
+    !s.trim_start().starts_with(['"', '\'', '“', '‘', '«'])
+        && (is_command_verb(&first_word(s)) || is_control_order(s))
 }
 
 /// The most words a reason before a command may have to join it (pinned).
 const CONTEXT_WORDS: usize = 8;
 
+/// Speech recognition sometimes puts a period between a volume complaint and its order.
+/// A period alone never turns the next sentence into a command.
+fn volume_sentences(reason: &str, order: &str) -> bool {
+    let order = crate::text::words(order);
+    let order = order.strip_suffix(" a notch").unwrap_or(&order);
+    match reason.split_whitespace().last() {
+        Some("loud") => matches!(order, "knock it down" | "turn it down" | "lower it"),
+        Some("quiet") => matches!(order, "bump it up" | "turn it up" | "crank it"),
+        _ => false,
+    }
+}
+
 /// Where the command starts in "REASON, COMMAND": the reason names a running app
-/// (`names_app`), holds no command verb, is short, and the words after its comma are a
-/// command. "spotify's kinda loud, knock it down a notch" is one command: the reason goes
-/// with it, so the app it names and the words said about it both reach the step.
+/// (`names_app`), holds no command verb, is short, and the words after its comma (or period
+/// for volume) are a command. "spotify's kinda loud, knock it down a notch" is one command.
+/// The app it names and the words said about it both reach the step.
 fn context_end(clause: &str, names_app: &dyn Fn(&str) -> bool) -> Option<usize> {
-    clause.match_indices(", ").find_map(|(i, sep)| {
+    let quotes = quotations(clause);
+    clause.match_indices([',', '.']).find_map(|(i, sep)| {
+        if quotes.iter().any(|q| q.range.contains(&i)) {
+            return None;
+        }
         let (reason, at) = (&clause[..i], i + sep.len());
-        let command = crate::text::unfilled(&clause[at..]);
+        let command = crate::text::unfilled(clause[at..].strip_prefix(' ')?);
         let said = crate::text::words(reason);
-        let plain = said.split(' ').count() <= CONTEXT_WORDS
+        let plain = (sep == "," || volume_sentences(&said, &command))
+            && said.split(' ').count() <= CONTEXT_WORDS
             && !said.split(' ').any(is_command_verb)
             && !starts_with_verb(reason)
             && !wingsuit_proto::secret::names_secret(reason);
         (plain && starts_with_verb(&command) && parse_edit(&command).is_none() && names_app(reason))
-            .then_some(at)
+            .then_some(at + 1)
     })
+}
+
+/// Resolve "put it back up" only after a one-notch command in a named, running app.
+/// The second command names the menu item so the ordinary planner keeps it in that app.
+fn volume_reversal<'a>(
+    clause: &'a str,
+    names_app: &dyn Fn(&str) -> bool,
+) -> Option<(&'a str, &'static str)> {
+    if !starts_with_ci(clause, "turn ") {
+        return None;
+    }
+    let ws = words(clause);
+    let [_, app, way, a, notch, rest @ ..] = ws.as_slice() else {
+        return None;
+    };
+    if a.norm != "a" || notch.norm != "notch" || rest.len() < 4 {
+        return None;
+    }
+    let tail = crate::text::words(&clause[rest[0].start..]);
+    let correction = ["nah wait ", "no wait ", "wait ", "actually ", "nah ", "no "]
+        .iter()
+        .find_map(|prefix| tail.strip_prefix(prefix))
+        .unwrap_or(&tail);
+    let title = match (way.norm.as_str(), correction) {
+        ("down", "put it back up") => "Volume Up",
+        ("up", "put it back down") => "Volume Down",
+        _ => return None,
+    };
+    names_app(&app.norm).then(|| {
+        let first = clause[..notch.end].trim_end_matches(|c: char| !c.is_alphanumeric());
+        (first, title)
+    })
+}
+
+/// Quoted text is an operand. Protect even an unfinished quotation in a partial
+/// transcript. A contraction or a possessive apostrophe does not start a quote.
+struct Quotation {
+    range: Range<usize>,
+    value: Option<Range<usize>>,
+}
+
+fn quotations(text: &str) -> Vec<Quotation> {
+    let mut quotes = Vec::new();
+    let mut chars = text.char_indices().peekable();
+    while let Some((start, delimiter)) = chars.next() {
+        let close = match delimiter {
+            '"' | '\'' => delimiter,
+            '“' => '”',
+            '‘' => '’',
+            '«' => '»',
+            _ => continue,
+        };
+        if text[..start].ends_with(|c: char| c.is_alphanumeric() || c == '\\') {
+            continue;
+        }
+        let mut value = None;
+        while let Some((end, c)) = chars.next() {
+            if c == '\\' {
+                chars.next();
+            } else if c == close
+                && !(matches!(c, '\'' | '’')
+                    && chars.peek().is_some_and(|(_, n)| n.is_alphanumeric()))
+            {
+                value = Some(start + delimiter.len_utf8()..end);
+                break;
+            }
+        }
+        let end = value
+            .as_ref()
+            .map_or(text.len(), |v| v.end + close.len_utf8());
+        quotes.push(Quotation {
+            range: start..end,
+            value,
+        });
+    }
+    quotes
+}
+
+/// A value immediately after the verb in “open Notes then write ‘…’”.
+/// “Write a story about ‘…’” still asks for composition.
+pub(crate) fn quoted_after(text: &str, verb: &str) -> bool {
+    quotations(text).first().is_some_and(|q| {
+        text[..q.range.start]
+            .split_whitespace()
+            .next_back()
+            .is_some_and(|w| w.eq_ignore_ascii_case(verb))
+    })
+}
+
+/// Keep the shape of a command while testing its grammar. A button named
+/// “Review and Send” is one operand, even if the name contains more verbs.
+/// Collapse a quoted phrase into one word of the same byte length so the
+/// caller can slice the original text at the boundaries it finds.
+pub(crate) fn command_shape(text: &str) -> std::borrow::Cow<'_, str> {
+    let quotes = quotations(text);
+    if quotes.is_empty() {
+        return text.into();
+    }
+    let mut result = String::with_capacity(text.len());
+    let mut start = 0;
+    for q in quotes {
+        result.push_str(&text[start..q.range.start]);
+        result.extend(std::iter::repeat_n('x', q.range.len()));
+        start = q.range.end;
+    }
+    result.push_str(&text[start..]);
+    result.into()
 }
 
 /// Splits `s` at every separator in `seps` (case-insensitive) whose following text satisfies
@@ -141,8 +272,13 @@ fn context_end(clause: &str, names_app: &dyn Fn(&str) -> bool) -> Option<usize> 
 /// before a split is trimmed.
 fn split_at_separators(s: &str, seps: &[&str], follows: impl Fn(&str) -> bool) -> Vec<String> {
     let mut parts = Vec::new();
+    let mut quotes = quotations(s).into_iter().peekable();
     let (mut start, mut i) = (0, 0);
     while i < s.len() {
+        if let Some(quote) = quotes.next_if(|q| q.range.start == i) {
+            i = quote.range.end;
+            continue;
+        }
         if s.is_char_boundary(i)
             && let Some(sep) = seps
                 .iter()
@@ -169,6 +305,7 @@ fn trim_dangling(s: &str) -> String {
 /// A marker that begins with a determiner and sits right after a command verb is the verb's
 /// object, not a quote introducer, unless the verb introduces dictation itself.
 fn find_marker(clause: &str) -> Option<(usize, usize)> {
+    let quotes = quotations(clause);
     let object_start = match clause.find(char::is_whitespace) {
         Some(i) if !DICTATION_VERBS.contains(&first_word(clause).as_str()) => {
             Some(i + clause[i..].len() - clause[i..].trim_start().len())
@@ -185,7 +322,7 @@ fn find_marker(clause: &str) -> Option<(usize, usize)> {
             from = start + 1;
             let is_object = object_start == Some(start)
                 && DETERMINERS.contains(&first_word(&lower[start..]).as_str());
-            if is_object {
+            if is_object || quotes.iter().any(|q| q.range.contains(&start)) {
                 continue;
             }
             let before_ok = start > 0 && lower[..start].ends_with(char::is_whitespace);
@@ -204,6 +341,42 @@ fn find_marker(clause: &str) -> Option<(usize, usize)> {
         }
     }
     best
+}
+
+/// "Write ‘call and then send it’ in Notes" has one text value and one
+/// destination. A quote within a longer body stays in the body, punctuation
+/// and all. Keep secret fields on their dedicated extraction path.
+fn quoted_command(clause: &str) -> Option<(String, &str)> {
+    let quotes = quotations(clause);
+    let [q] = quotes.as_slice() else { return None };
+    let value = &clause[q.value.clone()?];
+    if value.is_empty() || wingsuit_proto::secret::names_secret(clause) {
+        return None;
+    }
+    let mut prefix = &clause[..q.range.start];
+    if let Some((start, end)) = find_marker(clause) {
+        if end > q.range.start || !clause[end..q.range.start].trim().is_empty() {
+            return None;
+        }
+        prefix = &clause[..start];
+    }
+    let command = crate::text::unfilled(prefix);
+    let words = crate::text::words(&command);
+    if !matches!(words.as_str(), "type" | "write" | "reply")
+        && !words.starts_with("reply to ")
+        && !words.starts_with("write to ")
+    {
+        return None;
+    }
+    let suffix = clause[q.range.end..]
+        .trim()
+        .trim_end_matches(['.', ',', '!', '?']);
+    if suffix.is_empty() {
+        return Some((command, value));
+    }
+    let destination = matches!(first_word(suffix).as_str(), "in" | "into" | "on")
+        && suffix.split_whitespace().count() >= 2;
+    destination.then(|| (format!("{command} {suffix}"), value))
 }
 
 /// Words that, straight before an edit phrase, make the phrase part of the sentence:
@@ -321,8 +494,13 @@ fn edit_at(text: &str, ws: &[Word], w: usize) -> Option<usize> {
 /// Pushes a stretch of dictation, splitting out the spoken edits inside it.
 fn push_dictation(spans: &mut Vec<Span>, text: &str) {
     let ws = words(text);
+    let quotes = quotations(text);
     let (mut from, mut w) = (0, 0);
     while w < ws.len() {
+        if quotes.iter().any(|q| q.range.contains(&ws[w].start)) {
+            w += 1;
+            continue;
+        }
         match edit_at(text, &ws, w) {
             Some(end) => {
                 push(
@@ -364,7 +542,19 @@ pub fn segment(utterance: &str) -> Vec<Span> {
 /// running app: a short reason that does, before a command, is part of that command
 /// ([`context_end`]).
 pub fn segment_in(utterance: &str, names_app: impl Fn(&str) -> bool) -> Vec<Span> {
+    segment_request(utterance, names_app).0
+}
+
+/// Keep track of text that starts a clause without a recognized command.
+/// After segmentation, a stand-alone clause following "then" can look just
+/// like a literal supplied to the preceding command. The Ask field must be
+/// able to keep that instruction whole without changing speech dictation.
+pub(crate) fn segment_request(
+    utterance: &str,
+    names_app: impl Fn(&str) -> bool,
+) -> (Vec<Span>, bool) {
     let mut spans = Vec::new();
+    let mut unresolved = false;
     for part in split_at_separators(utterance, &CONNECTORS, |_| true) {
         let reason = context_end(&part, &names_app);
         let commands = &part[reason.unwrap_or(0)..];
@@ -373,7 +563,15 @@ pub fn segment_in(utterance: &str, names_app: impl Fn(&str) -> bool) -> Vec<Span
             let clause = clause.trim();
             // The reason goes back in front of the command it was said for.
             let reason = reason.filter(|_| i == 0).map_or("", |at| &part[..at]);
-            if reason.is_empty() && parse_edit(clause).is_some() {
+            if reason.is_empty()
+                && let Some((command, value)) = quoted_command(clause)
+            {
+                push(&mut spans, SpanLabel::Command, &command);
+                spans.push(Span {
+                    label: SpanLabel::Dictation,
+                    text: value.to_string(),
+                });
+            } else if reason.is_empty() && parse_edit(clause).is_some() {
                 push(&mut spans, SpanLabel::Edit, clause);
             } else if !reason.is_empty() || starts_with_verb(clause) {
                 match find_marker(clause) {
@@ -382,12 +580,21 @@ pub fn segment_in(utterance: &str, names_app: impl Fn(&str) -> bool) -> Vec<Span
                         push(&mut spans, SpanLabel::Command, &command);
                         push_dictation(&mut spans, &clause[end..]);
                     }
-                    None => push(&mut spans, SpanLabel::Command, &format!("{reason}{clause}")),
+                    None => {
+                        let command = format!("{reason}{clause}");
+                        if let Some((first, back)) = volume_reversal(&command, &names_app) {
+                            push(&mut spans, SpanLabel::Command, first);
+                            push(&mut spans, SpanLabel::Command, back);
+                        } else {
+                            push(&mut spans, SpanLabel::Command, &command);
+                        }
+                    }
                 }
             } else {
+                unresolved |= !clause.is_empty();
                 push_dictation(&mut spans, clause);
             }
         }
     }
-    spans
+    (spans, unresolved)
 }

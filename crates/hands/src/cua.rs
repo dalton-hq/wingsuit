@@ -16,18 +16,19 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use tokio::process::{Child, Command};
 use wingsuit_proto::clock::now_ns;
 use wingsuit_proto::screen::{Element, MenuCommand, Rect, WindowInfo, WindowRef, WindowSnapshot};
 use wingsuit_proto::secret::names_secret;
 
 use crate::daemon::{self, ProcessTable, SystemProcesses};
-use crate::driver::{ActionOutcome, Driver, Effect, ElementRef};
+use crate::driver::{ActionOutcome, Driver, Effect, ElementRef, WebButtonLayer, web_contains};
 use crate::error::DriverError;
 use crate::mcp::McpClient;
 use crate::menu::{MenuCache, MenuRead};
@@ -183,6 +184,11 @@ pub fn map_error_code(code: &str) -> DriverError {
 /// whole result when there is none). `isError`, `status:"refused"` and
 /// `effect:"refused"` become a [`DriverError`].
 pub fn check_result(result: &Value) -> Result<Value, DriverError> {
+    check_refusal(result)?;
+    Ok(result.get("structuredContent").unwrap_or(result).clone())
+}
+
+fn check_refusal(result: &Value) -> Result<(), DriverError> {
     let structured = result.get("structuredContent");
     let is_error = result
         .get("isError")
@@ -198,7 +204,7 @@ pub fn check_result(result: &Value) -> Result<Value, DriverError> {
             .map(map_error_code)
             .unwrap_or_else(|| DriverError::Protocol("tool error without a code".into())));
     }
-    Ok(structured.cloned().unwrap_or_else(|| result.clone()))
+    Ok(())
 }
 
 /// The action's own sentence. Only the first paragraph of the summary is kept
@@ -309,6 +315,23 @@ fn frame(v: Option<&Value>) -> Rect {
         h: f(b, "h"),
     })
     .unwrap_or_default()
+}
+
+/// A scoped query is safe only when the live app and PID identify each other uniquely.
+fn unique_process(apps: &[Value], bundle: &str) -> Option<i32> {
+    if bundle.is_empty() {
+        return None;
+    }
+    let mut matching = apps.iter().filter(|app| app["bundle_id"] == bundle);
+    let app = matching.next()?;
+    let pid = i32::try_from(app.get("pid")?.as_i64()?).ok()?;
+    (pid > 0
+        && app["running"] == true
+        && matching.next().is_none()
+        && !apps
+            .iter()
+            .any(|other| other["pid"] == pid && other["bundle_id"] != bundle))
+    .then_some(pid)
 }
 
 struct RawWindow {
@@ -593,11 +616,21 @@ fn consent_code(value: &Value) -> Option<&str> {
 /// Chords go through `hotkey`, which resolves menu key-equivalents correctly
 /// in the background; `press_key` with modifiers does not.
 pub fn key_call(keys: &str) -> Result<(&'static str, Value), DriverError> {
-    let parts: Vec<String> = keys
+    // In a chord like ⌘+ the last + is the key itself. Never silently
+    // turn a broken chord into a different, shorter shortcut.
+    let keys = keys.trim();
+    let plus = keys.strip_suffix("++");
+    let mut parts: Vec<String> = plus
+        .unwrap_or(keys)
         .split('+')
         .map(|k| k.trim().to_lowercase())
-        .filter(|k| !k.is_empty())
         .collect();
+    if parts.iter().any(String::is_empty) {
+        return Err(DriverError::Protocol(format!("missing key in {keys:?}")));
+    }
+    if plus.is_some() {
+        parts.push("+".into());
+    }
     match parts.len() {
         0 => Err(DriverError::Protocol(format!("no keys in {keys:?}"))),
         1 => Ok(("press_key", json!({"key": parts[0]}))),
@@ -667,22 +700,551 @@ struct Apps {
     refreshed: Option<Instant>,
 }
 
+/// A logical agent keeps one slot. Its transport owns *all* server-issued
+/// references and any permission to use foreground input. While an RPC is in
+/// flight it owns the transport, leaving None here. Cancelling the future
+/// thus drops that transport and the next request uses a new wire label.
+type Session = tokio::sync::Mutex<Option<Transport>>;
+
+struct Transport {
+    wire: String,
+    token_prefix: String,
+    client: Option<McpClient>,
+    captures: HashMap<WindowRef, Capture>,
+    foreground: bool,
+}
+
+const RECOVERED_TOKEN: &str = "@ws:";
+
+impl Transport {
+    fn first(label: &str) -> Self {
+        Self {
+            wire: label.to_owned(),
+            token_prefix: String::new(),
+            client: None,
+            captures: HashMap::new(),
+            foreground: false,
+        }
+    }
+
+    fn fresh() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("ws-{:x}-{id:x}-{:x}", std::process::id(), now_ns());
+        // The daemon may issue exactly the same raw element_token in the
+        // replacement session. Expose an opaque revision only to our caller.
+        Self {
+            token_prefix: format!("{RECOVERED_TOKEN}{name}:"),
+            ..Self::first(&name)
+        }
+    }
+
+    fn bind(&self, args: &mut Value, action: Option<WindowRef>) -> Result<(), DriverError> {
+        args["session"] = json!(self.wire);
+        if let Some(token) = args.get("element_token").and_then(Value::as_str) {
+            let raw = token
+                .strip_prefix(&self.token_prefix)
+                .filter(|raw| !raw.is_empty() && !raw.starts_with(RECOVERED_TOKEN))
+                .ok_or_else(|| DriverError::StaleElement("stale_element_token".into()))?;
+            args["element_token"] = json!(raw);
+        }
+        if let Some(win) = action {
+            args[DELIVERY_MODE] = json!(if self.foreground {
+                FOREGROUND
+            } else {
+                BACKGROUND
+            });
+            if self.foreground {
+                args["pid"] = json!(win.pid);
+                args["window_id"] = json!(win.window_id);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// cua-driver over MCP. One connection per session plus one for
 /// session-less calls (window and app lists, permissions, health).
 pub struct CuaMcpDriver {
     connector: Connector,
     daemon: Option<Daemon>,
     control: tokio::sync::Mutex<Option<Arc<McpClient>>>,
-    sessions: tokio::sync::Mutex<HashMap<String, Arc<McpClient>>>,
+    sessions: Mutex<HashMap<String, Arc<Session>>>,
     apps: Mutex<Apps>,
-    captures: Mutex<HashMap<(String, WindowRef), Capture>>,
-    /// Sessions the user lent the screen to (`set_foreground_allowed`).
-    foreground: Mutex<HashSet<String>>,
     /// Each app's last menu read (`menu_commands`).
     menus: Mutex<MenuCache>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum SnapshotKind {
+    Window,
+    Page,
+    Article,
+}
+
+const PAGE_NODES: u32 = 768;
+
+/// Taken only from the loaded outer document, never from a toolbar draft,
+/// the window title or a child frame.
+struct LoadedPage<'a> {
+    url: &'a str,
+    toolbar: bool,
+}
+
+impl LoadedPage<'_> {
+    fn needs_more(&self, structured: &Value, snap: &WindowSnapshot) -> bool {
+        // elements_complete can be false on a tiny, untruncated tree. A
+        // higher node cap won't fix a timed-out or degraded accessibility walk.
+        let reason = &structured["truncation_reason"];
+        if structured["truncated"] != true
+            || structured["degraded"] == true
+            || (!reason.is_null() && reason != "max_elements")
+        {
+            return false;
+        }
+        // Disabled and private controls count as present. The caller
+        // still decides which controls may be offered.
+        !self.toolbar
+            || !snap.elements.iter().any(|e| {
+                matches!(
+                    e.role.as_str(),
+                    "AXButton"
+                        | "AXLink"
+                        | "AXTextField"
+                        | "AXTextArea"
+                        | "AXSearchField"
+                        | "AXPopUpButton"
+                        | "AXCheckBox"
+                        | "AXRadioButton"
+                ) && e.path.starts_with("AXWindow/")
+                    && e.path.split('/').filter(|p| *p == "AXWebArea").count() == 1
+            })
+    }
+}
+
+/// A collapsed toolbar can veto a stale document. It cannot supply a URL.
+/// Safari may omit leading labels of the loaded host. Compare whole DNS
+/// labels and keep any explicit port. Ignore drafts and placeholders.
+pub fn toolbar_host_conflicts(loaded: &str, shown: &str) -> bool {
+    fn authority(s: &str) -> &str {
+        s.split(['/', '?', '#']).next().unwrap_or_default()
+    }
+    let Some(rest) = loaded.strip_prefix("https://") else {
+        return false;
+    };
+    let shown = authority(shown.trim());
+    let (host, port) = shown.split_once(':').unwrap_or((shown, ""));
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if !host.contains('.')
+        || !host.split('.').all(|part| {
+            !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    {
+        return false;
+    }
+    let loaded = authority(rest);
+    let (actual, actual_port) = loaded.split_once(':').unwrap_or((loaded, "443"));
+    let mut labels = actual.strip_suffix('.').unwrap_or(actual).rsplit('.');
+    (!port.is_empty() && port != actual_port)
+        || host.rsplit('.').any(|label| {
+            !labels
+                .next()
+                .is_some_and(|part| part.eq_ignore_ascii_case(label))
+        })
+}
+
+/// Compare a browser's full address with the loaded URL before discarding the
+/// toolbar value. This only vetoes a snapshot. The caller still checks the
+/// original document URL against the requested destination.
+fn toolbar_agrees(loaded: &str, shown: &str) -> bool {
+    fn parts(url: &str) -> Option<(&str, &str, &str, &str)> {
+        let (scheme, rest) = url.split_once("://")?;
+        if !scheme.eq_ignore_ascii_case("https") {
+            return None;
+        }
+        let (host, tail) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+        if host.is_empty() || host.contains(['@', '\\']) {
+            return None;
+        }
+        let host = host.strip_suffix(":443").unwrap_or(host);
+        let (resource, fragment) = tail.split_once('#').unwrap_or((tail, ""));
+        let (path, query) = resource.split_at(resource.find('?').unwrap_or(resource.len()));
+        Some((
+            host,
+            path.strip_suffix('/').unwrap_or(path),
+            query,
+            fragment,
+        ))
+    }
+    let (Some((host, path, query, fragment)), Some((other, target, search, anchor))) =
+        (parts(loaded), parts(shown))
+    else {
+        return false;
+    };
+    // Safari may omit the fragment. Never fold path case, decode escapes,
+    // discard query parameters or accept an explicitly different fragment.
+    host.eq_ignore_ascii_case(other)
+        && path == target
+        && query == search
+        && (anchor.is_empty() || fragment == anchor)
+}
+
+/// WebKit can expose scripted controls as pressable text. Normalize the
+/// actionable role only for top-level page operations. Keep the original AX
+/// path and token so an ordinary replacement label cannot receive a click.
+fn page_buttons(elements: &mut [Element], rows: &[Value]) {
+    for (el, row) in elements.iter_mut().zip(rows) {
+        if el.role != "AXStaticText"
+            || !el.enabled
+            || el.secure
+            || el.token.is_empty()
+            || el.label.trim().is_empty()
+            || row.get("in_web_content").and_then(Value::as_bool) != Some(true)
+            || !row
+                .get("actions")
+                .and_then(Value::as_array)
+                .is_some_and(|actions| actions.iter().any(|a| a.as_str() == Some("AXPress")))
+            || !el.path.starts_with("AXWindow/")
+            || el.path.split('/').filter(|p| *p == "AXWebArea").count() != 1
+            || el.path.split('/').any(|p| {
+                matches!(
+                    p,
+                    "AXButton"
+                        | "AXLink"
+                        | "AXCheckBox"
+                        | "AXRadioButton"
+                        | "AXToolbar"
+                        | "AXTextArea"
+                        | "AXComboBox"
+                        | "AXMenu"
+                        | "AXMenuItem"
+                ) || p.ends_with("Field")
+            })
+        {
+            continue;
+        }
+        el.role = "AXButton".into();
+    }
+}
+
+/// Mark only simple public, same-site navigation links. A marker is local
+/// evidence for abandoning an obstructed page before any actual input. It
+/// cannot authorize a click and carries no part of the link address.
+fn plain_navigation(loaded: &str, target: &str) -> bool {
+    fn parts(address: &str) -> Option<(&str, &str)> {
+        let rest = address.strip_prefix("https://")?;
+        let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let path = path.strip_suffix('/').unwrap_or(path);
+        if host.contains(['?', '#', ':']) || path.len() > 96 || path.split('/').count() > 4 {
+            return None;
+        }
+        if !path.is_empty()
+            && !path.split('/').all(|slug| {
+                !slug.is_empty()
+                    && slug.len() <= 32
+                    && slug.starts_with(|c: char| c.is_ascii_alphabetic())
+                    && slug
+                        .bytes()
+                        .all(|c| c.is_ascii_alphabetic() || matches!(c, b'-' | b'_'))
+            })
+        {
+            return None;
+        }
+        Some((host, path))
+    }
+    let (Some((a, from)), Some((b, to))) = (parts(loaded), parts(target)) else {
+        return false;
+    };
+    a.eq_ignore_ascii_case(b)
+        && !from.eq_ignore_ascii_case(to)
+        && !to.split(['-', '_', '/']).any(|verb| {
+            matches!(
+                verb.to_ascii_lowercase().as_str(),
+                "logout"
+                    | "signout"
+                    | "login"
+                    | "delete"
+                    | "unsubscribe"
+                    | "buy"
+                    | "subscribe"
+                    | "send"
+                    | "submit"
+                    | "checkout"
+                    | "download"
+                    | "reset"
+                    | "remove"
+                    | "deleteaccount"
+                    | "confirm"
+                    | "cancel"
+                    | "accept"
+                    | "pay"
+                    | "post"
+                    | "approve"
+            )
+        })
+}
+
+/// Only refine links that passed plain_navigation. Here even a trailing
+/// slash or different authority casing prevents an exact reconstruction.
+fn direct_navigation(loaded: &str, target: &str, label: &str) -> bool {
+    (3..=32).contains(&label.len())
+        && label.bytes().all(|c| c.is_ascii_alphabetic())
+        && loaded
+            .strip_prefix("https://")
+            .and_then(|rest| rest.split('/').next())
+            .is_some_and(|authority| {
+                target == format!("https://{authority}/{}", label.to_ascii_lowercase())
+            })
+}
+
+/// Read provenance from the same AX observation as the controls. An old
+/// document can still be live after the toolbar has started navigating.
+/// During that interval expose neither URL, including the toolbar fallback.
+fn page_addresses<'a>(elements: &mut [Element], rows: &'a [Value]) -> Option<LoadedPage<'a>> {
+    let mut root = None;
+    let mut bar = None;
+    let mut invalid = false;
+    for (i, e) in elements.iter_mut().enumerate() {
+        if e.role == "AXLink" {
+            // Never trust a page-supplied value as a current-location hint.
+            e.value = None;
+        } else if e.role == "AXWebArea" {
+            e.value = None;
+            if e.path.split('/').filter(|p| *p == "AXWebArea").count() == 1 {
+                invalid |= !e.path.starts_with("AXWindow/") || root.replace(i).is_some();
+            }
+        } else if e.role == "AXTextField" && e.path.split('/').any(|p| p == "AXToolbar") {
+            let value = e.value.take();
+            if !e.path.split('/').any(|p| p == "AXWebArea")
+                && matches!(
+                    e.label.to_ascii_lowercase().as_str(),
+                    "smart search field" | "address and search bar" | "address bar"
+                )
+            {
+                invalid |= !e.path.starts_with("AXWindow/") || e.focused || e.secure || !e.enabled;
+                invalid |= bar.replace((i, value)).is_some();
+            }
+        }
+    }
+    let root = root.filter(|_| !invalid)?;
+    if let Some(loaded) = rows[root]
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some((_, Some(shown))) = &bar
+            && (toolbar_host_conflicts(loaded, shown)
+                || (shown.contains("://") && !toolbar_agrees(loaded, shown)))
+        {
+            return None;
+        }
+        elements[root].value = Some(loaded.to_owned());
+        // A navigation item can look like an inactive alternative even
+        // after a successful mode switch. Export only local classifications, no
+        // link URLs, query strings, fragments or values from nested frames.
+        if crate::driver::browser_url(loaded) {
+            for (el, row) in elements.iter_mut().zip(rows) {
+                if el.role == "AXLink"
+                    && !el.secure
+                    && el.path.starts_with("AXWindow/")
+                    && el
+                        .path
+                        .split('/')
+                        .filter(|part| *part == "AXWebArea")
+                        .count()
+                        == 1
+                    && row.get("in_web_content").and_then(Value::as_bool) == Some(true)
+                    && let Some(target) = row.get("url").and_then(Value::as_str)
+                {
+                    if target == loaded {
+                        el.value = Some("current".into());
+                    } else if plain_navigation(loaded, target) {
+                        let marker = if direct_navigation(loaded, target, &el.label) {
+                            "direct-navigation"
+                        } else {
+                            "navigation"
+                        };
+                        el.value = Some(marker.into());
+                    }
+                }
+            }
+            return Some(LoadedPage {
+                url: loaded,
+                toolbar: bar.is_some(),
+            });
+        }
+    } else if let Some((i, Some(shown))) = bar
+        && shown.starts_with("https://")
+    {
+        // Some driver versions omit AXWebArea.url. Never return a draft.
+        elements[i].value = Some(shown);
+    }
+    None
+}
+
+/// Preserve one local binding only. The ordinary role path loses sibling
+/// identities, so prove the button and the inner document share one parent
+/// using the original element indices before releasing even the layer URL.
+fn page_layer(snap: &WindowSnapshot, rows: &[Value]) -> Option<(usize, String)> {
+    let elements = &snap.elements;
+    let index = |i: usize| rows.get(i)?.get("element_index")?.as_u64();
+    let parent = |i: usize| rows.get(i)?.get("parent_index")?.as_u64();
+    let root = elements
+        .iter()
+        .position(|e| e.role == "AXWebArea" && e.value.is_some())?;
+    let page = elements[root].value.as_deref()?;
+    let root_id = index(root)?;
+    let mut layers = elements.iter().enumerate().filter(|(i, el)| {
+        el.role == "AXWebArea"
+            && parent(*i) == Some(root_id)
+            && WebButtonLayer::substantial(el.frame, snap.info.frame)
+    });
+    let (i, el) = layers.next()?;
+    if layers.next().is_some() || el.secure || !el.enabled {
+        return None;
+    }
+    // Keep ordinary snapshots allocation-free here. Resolve potentially
+    // ambiguous parent references only when a cover is actually present.
+    let mut seen = HashSet::new();
+    for i in 0..rows.len() {
+        if let Some(id) = index(i)
+            && !seen.insert(id)
+        {
+            return None;
+        }
+    }
+    let layer_id = index(i)?;
+    let mut children = elements
+        .iter()
+        .enumerate()
+        .filter(|(j, _)| parent(*j) == Some(layer_id));
+    let (button_row, button) = children.next()?;
+    let (material_row, material) = children.next()?;
+    if children.next().is_some()
+        || !(root < i && i < button_row && button_row < material_row)
+        || index(button_row).is_none()
+        || index(material_row).is_none()
+        || button.role != "AXButton"
+        || button.secure
+        || !button.enabled
+        || !rows[button_row]
+            .get("actions")?
+            .as_array()?
+            .iter()
+            .any(|a| a == "AXPress")
+        || material.role != "AXWebArea"
+        || !web_contains(el.frame, material.frame)
+        || button.frame.y + button.frame.h > material.frame.y
+    {
+        return None;
+    }
+    let layer = WebButtonLayer {
+        address: rows[i].get("url")?.as_str()?.to_owned(),
+        frame: el.frame,
+    };
+    (layer.covers_page(elements[root].frame, snap.info.frame)
+        && layer.permits(page, snap.info.frame, &button.label, button.frame))
+    .then_some((i, layer.address))
+}
+
+fn map_snapshot(
+    structured: &Value,
+    kind: SnapshotKind,
+) -> Result<(WindowSnapshot, Option<LoadedPage<'_>>), DriverError> {
+    let mut snap = parse_window_state(structured)?;
+    let mut origin = None;
+    if kind != SnapshotKind::Window
+        && let Some(rows) = structured.get("elements").and_then(Value::as_array)
+    {
+        origin = page_addresses(&mut snap.elements, rows);
+        if kind == SnapshotKind::Page {
+            if let Some((i, address)) = page_layer(&snap, rows) {
+                snap.elements[i].value = Some(address);
+            }
+            page_buttons(&mut snap.elements, rows);
+        }
+    }
+    Ok((snap, origin))
+}
+
 impl CuaMcpDriver {
+    async fn read_snapshot(
+        &self,
+        session: &str,
+        win: WindowRef,
+        kind: SnapshotKind,
+    ) -> Result<WindowSnapshot, DriverError> {
+        let arguments = || {
+            json!({
+                "pid": win.pid,
+                "window_id": win.window_id,
+                "tree_format": "elements",
+                "include_screenshot": false,
+            })
+        };
+        let mut args = arguments();
+        if kind != SnapshotKind::Window {
+            // Browser chrome follows the web content in Safari. Stop too
+            // early and a late-loading frame can hide the address field.
+            // The driver counts hidden ancestors too. A 512-node query can
+            // stop before the 380th returned element in a Safari infobox.
+            args["max_elements"] = json!(PAGE_NODES);
+        }
+        let channel = self.session(session);
+        let mut slot = channel.lock().await;
+        let result = self
+            .request(&mut slot, "get_window_state", args, None)
+            .await?;
+        let structured = result.get("structuredContent").unwrap_or(&result);
+        let (mut snap, loaded) = map_snapshot(structured, kind)?;
+        let retry = loaded.as_ref().filter(|page| {
+            kind == SnapshotKind::Page && snap.info.win == win && page.needs_more(structured, &snap)
+        });
+        if let Some(first) = retry {
+            self.fill_app(&mut snap.info).await;
+            if crate::driver::web_window(&snap.info) {
+                // One additional read in the same session. It invalidates every
+                // earlier token, so never splice observations or fall back.
+                let mut args = arguments();
+                args["max_elements"] = json!(PAGE_NODES * 2);
+                args["timeout_ms"] = json!(1000);
+                let result = tokio::time::timeout(
+                    Duration::from_millis(1350),
+                    self.request(&mut slot, "get_window_state", args, None),
+                )
+                .await
+                .map_err(|_| DriverError::Timeout)??;
+                let structured = result.get("structuredContent").unwrap_or(&result);
+                let (mut next, loaded) = map_snapshot(structured, kind)?;
+                let stale = || DriverError::StaleElement("browser document".into());
+                if structured["degraded"] == true
+                    || next.info.win != win
+                    || next.info.app_name != snap.info.app_name
+                    || next.info.title != snap.info.title
+                    || !loaded.is_some_and(|p| p.toolbar && p.url == first.url)
+                {
+                    return Err(stale());
+                }
+                self.fill_app(&mut next.info).await;
+                if next.info.bundle_id != snap.info.bundle_id {
+                    return Err(stale());
+                }
+                snap = next;
+            }
+        }
+        let prefix = &slot.as_ref().expect("successful observation").token_prefix;
+        if !prefix.is_empty() {
+            for element in snap.elements.iter_mut().filter(|e| !e.token.is_empty()) {
+                element.token.insert_str(0, prefix);
+            }
+        }
+        drop(slot);
+        if retry.is_none() {
+            self.fill_app(&mut snap.info).await;
+        }
+        Ok(snap)
+    }
+
     /// Spawn the embedded daemon on `socket` and connect proxies to it.
     pub async fn start(binary: PathBuf, socket: PathBuf) -> Result<Self, DriverError> {
         Self::start_with(binary, socket, &SystemProcesses).await
@@ -777,10 +1339,8 @@ impl CuaMcpDriver {
             connector: Arc::new(connector),
             daemon: None,
             control: tokio::sync::Mutex::new(None),
-            sessions: tokio::sync::Mutex::new(HashMap::new()),
+            sessions: Mutex::new(HashMap::new()),
             apps: Mutex::new(Apps::default()),
-            captures: Mutex::new(HashMap::new()),
-            foreground: Mutex::new(HashSet::new()),
             menus: Mutex::new(MenuCache::new(MENU_TTL)),
         }
     }
@@ -799,7 +1359,10 @@ impl CuaMcpDriver {
 
     /// Close every connection and stop the embedded daemon, if any.
     pub async fn shutdown(mut self) {
-        self.sessions.get_mut().clear();
+        self.sessions
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         *self.control.get_mut() = None;
         let Some(mut daemon) = self.daemon.take() else {
             return;
@@ -834,70 +1397,64 @@ impl CuaMcpDriver {
         Ok(c)
     }
 
-    /// The session's own connection, opened with `start_session` on first use.
-    async fn session(&self, label: &str) -> Result<Arc<McpClient>, DriverError> {
-        let mut map = self.sessions.lock().await;
-        if let Some(c) = map.get(label) {
-            return Ok(c.clone());
-        }
-        let c = Arc::new(self.connect().await?);
-        check_result(
-            &c.call_tool("start_session", json!({"session": label}))
-                .await?,
-        )?;
-        map.insert(label.to_string(), c.clone());
-        Ok(c)
-    }
-
-    /// Drops a connection that failed with an I/O error so the next call reopens it.
-    async fn forget(&self, session: Option<&str>, client: &Arc<McpClient>) {
-        match session {
-            Some(label) => {
-                // Captures belong to the dropped connection; their ids are gone too.
-                self.captures
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .retain(|(s, _), _| s != label);
-                let mut map = self.sessions.lock().await;
-                if map.get(label).is_some_and(|c| Arc::ptr_eq(c, client)) {
-                    map.remove(label);
-                }
-            }
-            None => {
-                let mut slot = self.control.lock().await;
-                if slot.as_ref().is_some_and(|c| Arc::ptr_eq(c, client)) {
-                    *slot = None;
-                }
-            }
-        }
-    }
-
-    /// Closes the session's connection, which runs one call at a time: a call stuck on it would
-    /// hold up every later one. The next call opens a fresh connection.
-    async fn drop_session(&self, label: &str) {
-        self.captures
+    /// A blocked transport must not hold up a different agent.
+    fn session(&self, label: &str) -> Arc<Session> {
+        self.sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|(s, _), _| s != label);
-        self.sessions.lock().await.remove(label);
+            .entry(label.to_owned())
+            .or_insert_with(|| Arc::new(Session::new(Some(Transport::first(label)))))
+            .clone()
     }
 
-    /// The raw `tools/call` result on the session's (or the control) connection.
-    async fn raw(
+    /// The daemon can keep a disconnected proxy's session lease until it
+    /// notices the disconnect. Never request ownership of that label again.
+    /// Allow one fresh start or one fresh observation, never replay an action.
+    async fn request(
         &self,
-        session: Option<&str>,
+        slot: &mut Option<Transport>,
         tool: &str,
-        args: Value,
+        mut args: Value,
+        action: Option<WindowRef>,
     ) -> Result<Value, DriverError> {
-        let client = match session {
-            Some(label) => self.session(label).await?,
-            None => self.control().await?,
-        };
-        let result = client.call_tool(tool, args).await;
-        if matches!(result, Err(DriverError::Io(_))) {
-            self.forget(session, &client).await;
+        let collision = |e: &DriverError| matches!(e, DriverError::Protocol(code) if code == "session_owned_by_other_transport");
+        let mut retried = false;
+        loop {
+            let mut transport = slot.take().unwrap_or_else(Transport::fresh);
+            if transport.client.is_none() {
+                let client = self.connect().await?;
+                let start = client
+                    .call_tool("start_session", json!({"session": transport.wire}))
+                    .await?;
+                if let Err(err) = check_refusal(&start) {
+                    if !retried && collision(&err) {
+                        retried = true;
+                        continue;
+                    }
+                    return Err(err);
+                }
+                transport.client = Some(client);
+            }
+            if let Err(err) = transport.bind(&mut args, action) {
+                *slot = Some(transport);
+                return Err(err);
+            }
+            let client = transport.client.as_ref().expect("opened session");
+            let retryable = !retried && tool == "get_window_state";
+            let payload = if retryable { args.clone() } else { args.take() };
+            let response = client.call_tool(tool, payload).await?;
+            let status = check_refusal(&response);
+            if status.as_ref().is_err_and(collision) {
+                if retryable {
+                    retried = true;
+                    continue;
+                }
+            } else {
+                *slot = Some(transport);
+            }
+            status?;
+            return Ok(response);
         }
-        result
     }
 
     async fn call(
@@ -906,13 +1463,23 @@ impl CuaMcpDriver {
         tool: &str,
         args: Value,
     ) -> Result<Value, DriverError> {
-        check_result(&self.raw(session, tool, args).await?)
+        if let Some(label) = session {
+            let channel = self.session(label);
+            let mut slot = channel.lock().await;
+            let result = self.request(&mut slot, tool, args, None).await?;
+            return Ok(result.get("structuredContent").unwrap_or(&result).clone());
+        }
+        let client = self.control().await?;
+        let result = client.call_tool(tool, args).await;
+        if matches!(result, Err(DriverError::Io(_) | DriverError::Timeout)) {
+            let mut slot = self.control.lock().await;
+            if slot.as_ref().is_some_and(|c| Arc::ptr_eq(c, &client)) {
+                *slot = None;
+            }
+        }
+        check_result(&result?)
     }
 
-    /// An action on the session's connection: background, unless the user lent this session
-    /// the screen (`set_foreground_allowed`); never waits for new windows. `set_value` takes no
-    /// `delivery_mode` (closed schema). The foreground needs the window (`win`), so its pid
-    /// and window id go along.
     async fn act(
         &self,
         session: &str,
@@ -920,29 +1487,26 @@ impl CuaMcpDriver {
         tool: &str,
         args: Value,
     ) -> Result<ActionOutcome, DriverError> {
-        let mut args: Map<String, Value> = match args {
-            Value::Object(m) => m,
-            _ => Map::new(),
-        };
-        if tool != "set_value" {
-            let lent = self
-                .foreground
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(session);
-            let mode = if lent { FOREGROUND } else { BACKGROUND };
-            args.insert(DELIVERY_MODE.into(), json!(mode));
-            if lent {
-                args.entry("pid").or_insert(json!(win.pid));
-                args.entry("window_id").or_insert(json!(win.window_id));
-            }
-        }
-        args.insert("post_action_wait".into(), json!("none"));
-        args.insert("session".into(), json!(session));
-        // Whatever this does may change what the app's menus say.
+        let channel = self.session(session);
+        let mut slot = channel.lock().await;
+        self.act_on(&mut slot, win, tool, args).await
+    }
+
+    async fn act_on(
+        &self,
+        slot: &mut Option<Transport>,
+        win: WindowRef,
+        tool: &str,
+        mut args: Value,
+    ) -> Result<ActionOutcome, DriverError> {
+        args["post_action_wait"] = json!("none");
         self.forget_menus(win.pid);
-        let structured = self.call(Some(session), tool, Value::Object(args)).await?;
-        Ok(parse_action(&structured))
+        // set_value has a closed schema and never takes delivery_mode.
+        let mode = (tool != "set_value").then_some(win);
+        let result = self.request(slot, tool, args, mode).await?;
+        Ok(parse_action(
+            result.get("structuredContent").unwrap_or(&result),
+        ))
     }
 
     fn forget_menus(&self, pid: i32) {
@@ -1025,18 +1589,18 @@ impl CuaMcpDriver {
         }
     }
 
-    /// A native-size, pixels-only capture of the window (`max_image_dimension: 0`,
-    /// so the image the vision model sees and the space `click` pixels are
-    /// measured in agree; tokens from the last tree read stay valid). Remembers
-    /// the capture for [`Self::click_point`], or forgets the old one when the
-    /// result carries no usable capture.
+    /// Captures are scoped to the same transport as their eventual click.
     async fn take_capture(
         &self,
-        session: &str,
+        slot: &mut Option<Transport>,
         win: WindowRef,
-    ) -> Result<(Value, Option<Capture>), DriverError> {
-        let call = self.raw(
-            Some(session),
+        deadline: tokio::time::Instant,
+    ) -> Result<Value, DriverError> {
+        if let Some(t) = slot {
+            t.captures.remove(&win);
+        }
+        let call = self.request(
+            slot,
             "get_window_state",
             json!({
                 "pid": win.pid,
@@ -1045,47 +1609,70 @@ impl CuaMcpDriver {
                 "include_screenshot": true,
                 "screenshot_format": "png",
                 "max_image_dimension": 0,
-                "session": session,
             }),
+            None,
         );
-        let result = match tokio::time::timeout(CAPTURE_TIMEOUT, call).await {
-            Ok(result) => result?,
-            Err(_) => {
-                self.drop_session(session).await;
-                return Err(DriverError::Timeout);
-            }
-        };
-        let structured = check_result(&result)?;
-        let capture = parse_capture(&structured);
-        let mut captures = self.captures.lock().unwrap_or_else(|e| e.into_inner());
-        match &capture {
-            Some(c) => captures.insert((session.to_string(), win), c.clone()),
-            None => captures.remove(&(session.to_string(), win)),
-        };
-        Ok((result, capture))
+        let result = tokio::time::timeout_at(deadline, call)
+            .await
+            .map_err(|_| DriverError::Timeout)??;
+        if let Some(capture) = parse_capture(result.get("structuredContent").unwrap_or(&result)) {
+            slot.as_mut()
+                .expect("successful capture")
+                .captures
+                .insert(win, capture);
+        }
+        Ok(result)
     }
 
-    async fn window_on(&self, session: &str, win: WindowRef) -> Result<WindowInfo, DriverError> {
-        let structured = self
-            .call(
-                Some(session),
-                "list_windows",
-                json!({"pid": win.pid, "session": session}),
+    #[cfg(target_os = "macos")]
+    async fn press_web_native(
+        &self,
+        win: &WindowInfo,
+        address: &str,
+        layer: Option<&WebButtonLayer>,
+        label: &str,
+        frame: Rect,
+        current: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<ActionOutcome, DriverError> {
+        let stale = || DriverError::StaleElement("web button".into());
+        if !current() || !crate::driver::web_window(win) || !crate::driver::browser_url(address) {
+            return Err(stale());
+        }
+        if !self.cached_app(win.win.pid).1 {
+            self.refresh_apps().await.map_err(|_| stale())?;
+        }
+        if !matches!(self.cached_app(win.win.pid), (Some(app), true) if app.bundle_id == win.bundle_id)
+        {
+            return Err(stale());
+        }
+        self.forget_menus(win.win.pid);
+        let layer = layer.cloned();
+        let (win, address, label) = (win.clone(), address.to_owned(), label.to_owned());
+        // Dropping this future also vetoes a blocking worker that has not
+        // committed yet, even if the caller retains its lease for recovery.
+        let (pending, hold) = tokio::sync::oneshot::channel::<()>();
+        let deadline = Instant::now() + MENU_BUDGET;
+        let result = tokio::task::spawn_blocking(move || {
+            crate::ax::web_button::press(
+                &win,
+                &address,
+                layer.as_ref(),
+                &label,
+                frame,
+                deadline,
+                &|| !pending.is_closed() && current(),
             )
-            .await?;
-        parse_window_list(&structured)?
-            .into_iter()
-            .find(|w| w.win == win)
-            .ok_or_else(|| DriverError::NotFound(format!("window {}:{}", win.pid, win.window_id)))
+        })
+        .await
+        .map_err(|_| DriverError::Io("web button".into()))?;
+        drop(hold);
+        result
     }
-}
 
-#[async_trait]
-impl Driver for CuaMcpDriver {
-    async fn list_windows(&self) -> Result<Vec<WindowInfo>, DriverError> {
-        let structured = self.call(None, "list_windows", json!({})).await?;
+    async fn discover(&self, args: Value) -> Result<(Vec<WindowInfo>, Vec<Value>), DriverError> {
+        let structured = self.call(None, "list_windows", args).await?;
         let mut windows = raw_windows(structured.get("windows").unwrap_or(&Value::Null))?;
-        self.refresh_apps().await?;
+        let apps = self.refresh_apps().await?;
         // The frontmost on-screen window of each pid, by z_index.
         let mut front: HashMap<i32, (i64, u32)> = HashMap::new();
         for w in windows.iter().filter(|w| w.info.on_screen) {
@@ -1105,7 +1692,61 @@ impl Driver for CuaMcpDriver {
                     && front.get(&w.info.win.pid).map(|f| f.1) == Some(w.info.win.window_id);
             }
         }
-        Ok(windows.into_iter().map(|w| w.info).collect())
+        Ok((windows.into_iter().map(|w| w.info).collect(), apps))
+    }
+
+    async fn window_on(
+        &self,
+        slot: &mut Option<Transport>,
+        win: WindowRef,
+    ) -> Result<WindowInfo, DriverError> {
+        let result = self
+            .request(slot, "list_windows", json!({"pid": win.pid}), None)
+            .await?;
+        parse_window_list(result.get("structuredContent").unwrap_or(&result))?
+            .into_iter()
+            .find(|w| w.win == win)
+            .ok_or_else(|| DriverError::NotFound(format!("window {}:{}", win.pid, win.window_id)))
+    }
+}
+
+#[async_trait]
+impl Driver for CuaMcpDriver {
+    async fn list_windows(&self) -> Result<Vec<WindowInfo>, DriverError> {
+        self.discover(json!({})).await.map(|(windows, _)| windows)
+    }
+
+    async fn visible_windows(&self) -> Result<Vec<WindowInfo>, DriverError> {
+        let (mut windows, _) = self.discover(json!({"on_screen_only":true})).await?;
+        windows.retain(|w| w.on_screen);
+        Ok(windows)
+    }
+
+    async fn windows_including_hidden(&self, bundle: &str) -> Result<Vec<WindowInfo>, DriverError> {
+        // The unfiltered query asks every process about every Space. Read
+        // only the current Space and the one app whose hidden peers matter.
+        // Never combine lists if the process or its visible windows changed.
+        let (mut visible, apps) = self.discover(json!({"on_screen_only":true})).await?;
+        let Some(pid) = unique_process(&apps, bundle) else {
+            return self.list_windows().await;
+        };
+        let (scoped, now) = self.discover(json!({"pid":pid})).await?;
+        if unique_process(&now, bundle) != Some(pid)
+            || visible
+                .iter()
+                .any(|w| !w.on_screen || (w.bundle_id == bundle && w.win.pid != pid))
+            || scoped
+                .iter()
+                .any(|w| w.win.pid != pid || w.win.window_id == 0 || w.bundle_id != bundle)
+            || !scoped
+                .iter()
+                .filter(|w| w.on_screen)
+                .eq(visible.iter().filter(|w| w.win.pid == pid))
+        {
+            return self.list_windows().await;
+        }
+        visible.extend(scoped.into_iter().filter(|w| !w.on_screen));
+        Ok(visible)
     }
 
     async fn list_apps(&self) -> Result<Vec<String>, DriverError> {
@@ -1120,22 +1761,175 @@ impl Driver for CuaMcpDriver {
     }
 
     async fn snapshot(&self, session: &str, win: WindowRef) -> Result<WindowSnapshot, DriverError> {
-        let structured = self
-            .call(
-                Some(session),
-                "get_window_state",
-                json!({
-                    "pid": win.pid,
-                    "window_id": win.window_id,
-                    "tree_format": "elements",
-                    "include_screenshot": false,
-                    "session": session,
-                }),
-            )
-            .await?;
-        let mut snap = parse_window_state(&structured)?;
-        self.fill_app(&mut snap.info).await;
-        Ok(snap)
+        self.read_snapshot(session, win, SnapshotKind::Window).await
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn browser_address(&self, win: &WindowInfo) -> Option<String> {
+        // list_windows must have just identified this browser. A forged
+        // description or stale PID must not initiate an accessibility read.
+        let (Some(app), true) = self.cached_app(win.win.pid) else {
+            return None;
+        };
+        if !app.active || app.bundle_id != win.bundle_id || !crate::driver::browser_window(win) {
+            return None;
+        }
+        let win = win.clone();
+        let budget = crate::ax::viewport::BUDGET;
+        let deadline = Instant::now() + budget;
+        let read = tokio::task::spawn_blocking(move || crate::ax::browser_address(&win, deadline));
+        tokio::time::timeout(budget, read).await.ok()?.ok()?
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn press_web_button(
+        &self,
+        win: &WindowInfo,
+        address: &str,
+        label: &str,
+        frame: Rect,
+        current: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<ActionOutcome, DriverError> {
+        self.press_web_native(win, address, None, label, frame, current)
+            .await
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn press_web_layer_button(
+        &self,
+        win: &WindowInfo,
+        address: &str,
+        layer: &WebButtonLayer,
+        label: &str,
+        frame: Rect,
+        current: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<ActionOutcome, DriverError> {
+        if !layer.permits(address, win.frame, label, frame) {
+            return Err(DriverError::StaleElement("web button".into()));
+        }
+        self.press_web_native(win, address, Some(layer), label, frame, current)
+            .await
+    }
+
+    async fn page_snapshot(
+        &self,
+        session: &str,
+        win: WindowRef,
+    ) -> Result<WindowSnapshot, DriverError> {
+        self.read_snapshot(session, win, SnapshotKind::Page).await
+    }
+
+    async fn article_snapshot(
+        &self,
+        session: &str,
+        win: WindowRef,
+    ) -> Result<WindowSnapshot, DriverError> {
+        self.read_snapshot(session, win, SnapshotKind::Article)
+            .await
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn finder_document(&self, win: &WindowInfo) -> Result<Option<String>, DriverError> {
+        let win = win.clone();
+        tokio::task::spawn_blocking(move || crate::ax::finder_document(&win, MENU_AX_TIMEOUT))
+            .await
+            .map_err(|_| DriverError::Io("finder_document".into()))?
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn finder_visible_files(
+        &self,
+        win: &WindowInfo,
+    ) -> Option<Vec<crate::driver::FinderFile>> {
+        let win = win.clone();
+        tokio::task::spawn_blocking(move || crate::ax::finder::visible_files(&win, MENU_AX_TIMEOUT))
+            .await
+            .ok()?
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn document_url(&self, win: &WindowInfo) -> Option<String> {
+        // Preview can publish its window before its AX document metadata
+        // responds. Give the exact-window check time to finish during launch.
+        let timeout = if win.bundle_id == "com.apple.Preview" {
+            Duration::from_millis(500)
+        } else {
+            MENU_AX_TIMEOUT
+        };
+        let win = win.clone();
+        tokio::task::spawn_blocking(move || crate::ax::document_url(&win, timeout))
+            .await
+            .ok()?
+    }
+
+    async fn preview_windows(&self) -> Option<Vec<WindowInfo>> {
+        const PREVIEW: &str = "com.apple.Preview";
+        // A global window list can lag LaunchServices. Read just the
+        // running Preview process and check its identity across the read.
+        let pid = unique_process(&self.refresh_apps().await.ok()?, PREVIEW)?;
+        let list = self
+            .call(None, "list_windows", json!({"pid":pid}))
+            .await
+            .ok()?;
+        let mut windows = parse_window_list(&list).ok()?;
+        if windows
+            .iter()
+            .any(|w| w.win.pid != pid || w.win.window_id == 0)
+            || unique_process(&self.refresh_apps().await.ok()?, PREVIEW) != Some(pid)
+        {
+            return None;
+        }
+        for win in &mut windows {
+            win.bundle_id = PREVIEW.into();
+        }
+        Some(windows)
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn preview_has_no_peers(&self, win: &WindowInfo, hidden: &[WindowRef]) -> bool {
+        let win = win.clone();
+        let hidden = hidden.to_vec();
+        tokio::task::spawn_blocking(move || {
+            crate::ax::preview_has_no_peers(&win, &hidden, MENU_AX_TIMEOUT)
+        })
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(false)
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn document_text(&self, win: &WindowInfo) -> Option<String> {
+        let win = win.clone();
+        tokio::task::spawn_blocking(move || crate::ax::document_text(&win, MENU_AX_TIMEOUT))
+            .await
+            .ok()?
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn read_only_document(&self, win: &WindowInfo) -> Option<String> {
+        let win = win.clone();
+        tokio::task::spawn_blocking(move || crate::ax::read_only_document(&win, MENU_AX_TIMEOUT))
+            .await
+            .ok()?
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn format_target(&self, win: &WindowInfo, require_selection: bool) -> bool {
+        let win = win.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::ax::format_target(&win, require_selection, MENU_AX_TIMEOUT)
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn font_sizes(&self, win: &WindowInfo) -> Option<Vec<f64>> {
+        let win = win.clone();
+        tokio::task::spawn_blocking(move || crate::ax::font_sizes(&win, MENU_AX_TIMEOUT))
+            .await
+            .ok()?
     }
 
     async fn click(
@@ -1167,31 +1961,36 @@ impl Driver for CuaMcpDriver {
         // point against the same image. A click consumes its capture_id
         // atomically (click schema), so the capture is taken out of the cache:
         // it serves exactly one click.
-        let window = self.window_on(session, win).await?;
-        let known = self
-            .captures
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&(session.to_string(), win))
+        let channel = self.session(session);
+        let mut slot = channel.lock().await;
+        let window = self.window_on(&mut slot, win).await?;
+        let known = slot
+            .as_mut()
+            .and_then(|t| t.captures.remove(&win))
             .filter(|c| c.bounds == window.frame);
         let capture = match known {
             Some(c) => c,
             None => {
-                let fresh = self.take_capture(session, win).await?.1;
-                // take_capture caches it; this click consumes it.
-                self.captures
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&(session.to_string(), win));
-                fresh.ok_or_else(|| {
-                    DriverError::Protocol(
-                        "capture without capture_id, screenshot_width or window_bounds".into(),
-                    )
-                })?
+                self.take_capture(
+                    &mut slot,
+                    win,
+                    tokio::time::Instant::now() + CAPTURE_TIMEOUT,
+                )
+                .await?;
+                slot.as_mut()
+                    .and_then(|t| t.captures.remove(&win))
+                    .ok_or_else(|| {
+                        DriverError::Protocol(
+                            "capture without capture_id, screenshot_width or window_bounds".into(),
+                        )
+                    })?
             }
         };
-        self.act(
-            session,
+        if capture.bounds != window.frame {
+            return Err(DriverError::StaleElement("capture_bounds".into()));
+        }
+        self.act_on(
+            &mut slot,
             win,
             "click",
             json!({
@@ -1230,6 +2029,51 @@ impl Driver for CuaMcpDriver {
         args["pid"] = json!(win.pid);
         args["window_id"] = json!(win.window_id);
         self.act(session, win, tool, args).await
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn press_format_keys(
+        &self,
+        session: &str,
+        win: &WindowInfo,
+        keys: &str,
+    ) -> Result<(ActionOutcome, crate::driver::FormatRoute), DriverError> {
+        let document = win.clone();
+        let chord = keys.to_owned();
+        self.forget_menus(win.win.pid);
+        let pressed = tokio::task::spawn_blocking(move || {
+            crate::ax::press_format(&document, &chord, MENU_AX_TIMEOUT, MENU_BUDGET)
+        })
+        .await
+        .map_err(|e| DriverError::Io(e.to_string()))?;
+        self.forget_menus(win.win.pid);
+        match pressed? {
+            Some(outcome) => Ok(outcome),
+            None => self
+                .press_keys(session, win.win, keys)
+                .await
+                .map(|out| (out, crate::driver::FormatRoute::Shortcut)),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn scroll_position(
+        &self,
+        win: &WindowInfo,
+        target: &ElementRef,
+    ) -> Option<crate::ScrollPosition> {
+        use crate::ax::viewport;
+        if target.win != win.win || target.token.is_empty() {
+            return None;
+        }
+        let win = win.clone();
+        let frame = target.frame;
+        let deadline = Instant::now() + viewport::BUDGET;
+        let read = tokio::task::spawn_blocking(move || viewport::position(&win, frame, deadline));
+        tokio::time::timeout(viewport::BUDGET, read)
+            .await
+            .ok()?
+            .ok()?
     }
 
     async fn scroll(
@@ -1283,11 +2127,7 @@ impl Driver for CuaMcpDriver {
             "name"
         };
         let launched = self
-            .call(
-                Some(session),
-                "launch_app",
-                json!({key: app, "session": session}),
-            )
+            .call(Some(session), "launch_app", json!({key: app}))
             .await?;
         let bundle_id = s(&launched, "bundle_id");
         let with_bundle = |mut w: WindowInfo| {
@@ -1303,11 +2143,7 @@ impl Driver for CuaMcpDriver {
         for _ in 0..OPEN_POLLS {
             tokio::time::sleep(OPEN_POLL_EVERY).await;
             let listed = self
-                .call(
-                    Some(session),
-                    "list_windows",
-                    json!({"pid": pid, "session": session}),
-                )
+                .call(Some(session), "list_windows", json!({"pid": pid}))
                 .await?;
             if let Some(w) = listed.get("windows").and_then(pick_main_window) {
                 return Ok(with_bundle(w));
@@ -1352,7 +2188,13 @@ impl Driver for CuaMcpDriver {
     }
 
     async fn capture_png(&self, session: &str, win: WindowRef) -> Result<Vec<u8>, DriverError> {
-        let (result, _) = self.take_capture(session, win).await?;
+        let channel = self.session(session);
+        let deadline = tokio::time::Instant::now() + CAPTURE_TIMEOUT;
+        let mut slot = tokio::time::timeout_at(deadline, channel.lock())
+            .await
+            .map_err(|_| DriverError::Timeout)?;
+        let result = self.take_capture(&mut slot, win, deadline).await?;
+        drop(slot);
         image_from_result(&result).map_err(|e| {
             match result.get("structuredContent").and_then(consent_code) {
                 Some(code) => DriverError::Permission(code.to_string()),
@@ -1362,25 +2204,40 @@ impl Driver for CuaMcpDriver {
     }
 
     async fn end_session(&self, session: &str) -> Result<(), DriverError> {
-        self.captures
+        let channel = self
+            .sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|(s, _), _| s != session);
-        self.foreground
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(session);
-        let Some(client) = self.sessions.lock().await.remove(session) else {
+            .get(session)
+            .cloned();
+        let Some(channel) = channel else {
             return Ok(());
         };
-        let result = client
-            .call_tool("end_session", json!({"session": session}))
-            .await?;
-        check_result(&result).map(|_| ())
+        let old = channel.lock().await.take();
+        let Some(transport) = old else {
+            return Ok(());
+        };
+        // Detach before waiting for cleanup. A slow acknowledgement must
+        // never block new work or retire the replacement's connection.
+        if let Some(client) = transport.client {
+            let result = client
+                .call_tool("end_session", json!({"session": transport.wire}))
+                .await?;
+            check_refusal(&result)?;
+        }
+        // Only an acknowledged shutdown can safely revive the original
+        // wire label. Even then pre-shutdown element tokens have expired.
+        if transport.wire == session
+            && let Ok(mut slot) = channel.try_lock()
+            && slot.is_none()
+        {
+            let mut next = Transport::fresh();
+            next.wire = session.to_owned();
+            *slot = Some(next);
+        }
+        Ok(())
     }
 
-    /// Local: the session's later actions carry `delivery_mode:"foreground"` while allowed.
-    /// Nothing is sent to cua-driver, and `foreground_fallback` is never used.
     async fn menu_commands(&self, win: WindowRef) -> Result<Vec<MenuCommand>, DriverError> {
         Ok(self.menu_read(win.pid).await?.commands)
     }
@@ -1411,12 +2268,9 @@ impl Driver for CuaMcpDriver {
         session: &str,
         allowed: bool,
     ) -> Result<(), DriverError> {
-        let mut lent = self.foreground.lock().unwrap_or_else(|e| e.into_inner());
-        if allowed {
-            lent.insert(session.to_string());
-        } else {
-            lent.remove(session);
-        }
+        let channel = self.session(session);
+        let mut slot = channel.lock().await;
+        slot.get_or_insert_with(Transport::fresh).foreground = allowed;
         Ok(())
     }
 }

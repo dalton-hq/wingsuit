@@ -5,8 +5,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use wingsuit_proto::frame::{Frame, FrameDecoder, encode};
 use wingsuit_proto::messages::{
-    AgentMsg, AgentUpdate, ClientRole, CoreMsg, NoFields, PROTOCOL_VERSION, ShellMsg, SttEngine,
-    TaskState, decode_json, encode_msg,
+    AgentMsg, AgentUpdate, ClaudeState, ClientRole, CoreMsg, ModelsReport, NoFields, OllamaModel,
+    PROTOCOL_VERSION, ShellMsg, SttEngine, TaskState, decode_json, encode_msg,
 };
 
 fn dir(name: &str) -> PathBuf {
@@ -51,10 +51,31 @@ fn every_fixture_roundtrips() {
 
 #[test]
 fn fixture_counts() {
-    assert_eq!(files("shell").len(), 16);
-    assert_eq!(files("core").len(), 22);
+    assert_eq!(files("shell").len(), 20);
+    assert_eq!(files("core").len(), 23);
     assert_eq!(files("agent").len(), 6);
     assert_eq!(files("to_agent").len(), 6);
+}
+
+#[test]
+fn an_ask_is_distinct_from_dictation_and_agent_input() {
+    let bytes = fs::read(dir("shell").join("user.task.json")).unwrap();
+    assert_eq!(
+        decode_json::<ShellMsg>(&bytes).unwrap(),
+        ShellMsg::UserTask {
+            text: "Align the selected shapes".into(),
+            t_ns: 61_008_000_000,
+        }
+    );
+    assert!(decode_json::<AgentMsg>(&bytes).is_err());
+    let bytes = fs::read(dir("shell").join("user.dismiss.json")).unwrap();
+    assert_eq!(
+        decode_json::<ShellMsg>(&bytes).unwrap(),
+        ShellMsg::UserDismiss {
+            t_ns: 61_009_000_000
+        }
+    );
+    assert!(decode_json::<AgentMsg>(&bytes).is_err());
 }
 
 /// A shell's hello and an agent's hello never parse as each other, so the server can tell
@@ -151,6 +172,36 @@ fn mic_closed_marks_the_end_of_the_audio() {
     );
 }
 
+/// The settings page asks which models it can offer, and the answer carries the same `id`,
+/// so the page can drop a late answer to an older question.
+#[test]
+fn models_messages_carry_the_request_id() {
+    let text = std::fs::read(dir("shell").join("models.request.json")).unwrap();
+    assert_eq!(
+        decode_json::<ShellMsg>(&text).unwrap(),
+        ShellMsg::ModelsRequest { id: 3 }
+    );
+    let text = std::fs::read(dir("core").join("models.report.json")).unwrap();
+    assert_eq!(
+        decode_json::<CoreMsg>(&text).unwrap(),
+        CoreMsg::ModelsReport(ModelsReport {
+            id: 3,
+            claude: ClaudeState::Ready,
+            ollama_running: true,
+            ollama_models: vec![
+                OllamaModel {
+                    name: "qwen3.5:9b".into(),
+                    vision: true,
+                },
+                OllamaModel {
+                    name: "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M".into(),
+                    vision: true,
+                },
+            ],
+        })
+    );
+}
+
 #[test]
 fn task_states_are_snake_case() {
     for (state, wire) in [
@@ -170,7 +221,10 @@ fn protocol_version_is_one() {
 
 #[test]
 fn encode_msg_is_a_json_frame() {
-    let msg = ShellMsg::UiResume { agent: "A".into() };
+    let msg = ShellMsg::UiResume {
+        agent: "A".into(),
+        paused_only: false,
+    };
     let bytes = encode_msg(&msg);
     let mut d = FrameDecoder::default();
     d.push(&bytes);
@@ -227,4 +281,30 @@ fn badges_carry_their_options_only_when_there_are_any() {
         panic!("not badges");
     };
     assert!(options.is_empty());
+}
+
+#[test]
+fn paused_panel_resume_is_distinct_from_a_foreground_grant() {
+    let msg =
+        decode_json::<ShellMsg>(br#"{"type":"ui.resume","agent":"B","paused_only":true}"#).unwrap();
+    assert_eq!(
+        msg,
+        ShellMsg::UiResume {
+            agent: "B".into(),
+            paused_only: true
+        }
+    );
+    assert_eq!(serde_json::to_value(msg).unwrap()["paused_only"], true);
+}
+
+#[test]
+fn show_override_is_opt_in_and_legacy_wire_stays_unchanged() {
+    use wingsuit_proto::messages::TaskOverrides;
+    for payload in [
+        serde_json::json!({"dry_run":false}),
+        serde_json::json!({"dry_run":false,"show":true}),
+    ] {
+        let x: TaskOverrides = serde_json::from_value(payload.clone()).unwrap();
+        assert_eq!(serde_json::to_value(x).unwrap(), payload);
+    }
 }

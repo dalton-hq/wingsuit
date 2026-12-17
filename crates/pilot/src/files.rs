@@ -1,8 +1,9 @@
 //! "Open that X file" by rule: no model, no look at a window.
 //!
-//! [`parse`] reads the words (pure); [`find`] looks for the one file they name in a few of the
-//! user's folders, through [`Files`]; the web rule's `Opener` hands it to its app in the
-//! background. Names only: no file is ever read.
+//! [`parse`] reads the words. [`find`] checks only a named folder or a provider's
+//! selected search roots. The web rule's `Opener` hands the result to its app.
+//! Only names are checked on existing files. Creating a new text file is a separate
+//! two-stage operation that verifies only the bytes of its own new file.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -14,6 +15,23 @@ use wingsuit_hands::Driver;
 use wingsuit_proto::secret;
 
 use crate::{step, web};
+
+mod folder;
+pub(crate) mod invoice;
+pub use invoice::InvoiceFolder;
+mod new_text;
+mod open_reply;
+mod search;
+mod subset;
+pub use folder::HomeFolder;
+pub(crate) use folder::request as folder_request;
+#[cfg(target_os = "macos")]
+pub use new_text::image_export;
+pub use new_text::{PreparedText, TextFailure};
+pub(crate) use open_reply::PendingOpen;
+pub use search::SearchRoot;
+use search::Selection;
+pub use subset::{PreparedSubset, SavedSubset};
 
 /// The rule's name in `decide.rule`.
 pub const RULE: &str = "file";
@@ -338,6 +356,28 @@ pub fn parse(text: &str) -> Option<FileRequest> {
     })
 }
 
+/// An explicit file reference can be recognized even before a matching
+/// path or window is available. "Open Mail" alone still names an app.
+pub(crate) fn explicit(text: &str) -> Option<FileRequest> {
+    parse(text).filter(identified)
+}
+
+fn identified(req: &FileRequest) -> bool {
+    req.kind.is_some()
+        || req.ext.is_some()
+        || req.folder.is_some()
+        || req.app.as_deref().and_then(known_app).is_some()
+}
+
+pub(crate) fn follow_up(text: &str) -> Option<FileRequest> {
+    let text = crate::text::unfilled(text);
+    let (head, tail) = crate::drive::joined_clauses(&text)?;
+    if tail.trim().is_empty() {
+        return None;
+    }
+    explicit(head)
+}
+
 // ---------------------------------------------------------------- finding
 
 /// One thing in a folder. A symlink is neither a file nor a folder: it is never followed.
@@ -359,24 +399,83 @@ impl Entry {
     }
 }
 
-/// The file system as the rule sees it: folder listings, nothing else.
+/// Folder listings and optional, separately reviewed text file creation.
 #[async_trait]
 pub trait Files: Send + Sync {
     /// The user's home folder.
     fn home(&self) -> PathBuf;
     /// What is directly in `dir`; empty when it cannot be listed.
     async fn list(&self, dir: &Path) -> Vec<Entry>;
+
+    /// Direct, non-recursive listings for a file request that omits the folder.
+    /// A provider must opt in. Naming a folder never adds it to this scope.
+    fn search_roots(&self) -> Vec<SearchRoot> {
+        Vec::new()
+    }
+
+    /// A single reply names one literal direct child. It does not amend
+    /// the provider's configured roots or permit abbreviated folder names.
+    async fn reply_folder(&self, name: &str) -> Option<SearchRoot> {
+        let home = self.home();
+        if !home.is_absolute() || home.file_name().is_none() || !new_text::folder_allowed(name) {
+            return None;
+        }
+        let mut found = self.list(&home).await.into_iter().filter(|entry| {
+            entry.path.parent() == Some(home.as_path()) && entry.name().eq_ignore_ascii_case(name)
+        });
+        let entry = found.next()?;
+        (entry.dir && found.next().is_none()).then(|| SearchRoot::listed(entry.path))
+    }
+
+    /// Claim a verified on-screen folder without reading any entries.
+    /// A listing-only provider cannot grant filesystem access.
+    async fn invoice_folder(&self, _path: &Path) -> Option<InvoiceFolder> {
+        None
+    }
+
+    /// Resolve a single ordinary home directory without reading its contents.
+    async fn home_folder(&self, name: &str) -> Option<HomeFolder> {
+        HomeFolder::listed(self, name).await
+    }
+
+    /// Bind a proposed destination without creating anything. Existing file providers
+    /// are read-only by default.
+    async fn prepare_text(&self, _folder: &str, _name: &str) -> Result<PreparedText, TextFailure> {
+        Err(TextFailure::Invalid)
+    }
+
+    /// Pin a named source and a new sibling without granting a listing-only
+    /// provider authority to create or copy files.
+    async fn prepare_subset(
+        &self,
+        _parent: &str,
+        _source: &str,
+        _destination: &str,
+    ) -> Result<PreparedSubset, TextFailure> {
+        Err(TextFailure::Invalid)
+    }
+
+    /// Bind the original saved image and an unused, same-folder destination.
+    #[cfg(target_os = "macos")]
+    async fn prepare_image(
+        &self,
+        _path: &Path,
+        _name: &str,
+        _folder: Option<&str>,
+    ) -> Result<image_export::PreparedImage, &'static str> {
+        Err(image_export::CHANGED)
+    }
+
+    /// Inspect exactly one named image. Listing access does not authorize
+    /// reading an image, so only a provider with file binding opts in.
+    #[cfg(target_os = "macos")]
+    async fn inspect_image(&self, _folder: &str, _name: &str) -> Option<image_export::Inspection> {
+        None
+    }
 }
 
-/// The folders searched when none is named, under home. On the Mac the guarded ones list
-/// as empty (see [`MacFiles`]).
-const USUAL: [&str; 4] = ["Desktop", "Documents", "Downloads", "WingsuitTests"];
 /// Where a named folder may be, under home ("" is home itself).
 const PARENTS: [&str; 4] = ["", "Desktop", "Documents", "Downloads"];
-/// The test folder's own name, which "the tests folder" means.
-const TESTS: &str = "WingsuitTests";
-/// More matches than this and the words did not name a file.
-const MOST_MATCHES: usize = 5;
 /// Files never opened by rule: opening runs them, or they hold secrets, or are half there.
 const NEVER: [&str; 31] = [
     "command",
@@ -420,12 +519,9 @@ fn squash(name: &str) -> String {
         .collect()
 }
 
-fn matches(entry: &Entry, req: &FileRequest) -> bool {
-    if !entry.file || entry.hidden() {
-        return false;
-    }
+fn matches_name(name: &str, req: &FileRequest) -> bool {
     // No extension: it may be a program.
-    let Some((stem, ext)) = entry.name().rsplit_once('.') else {
+    let Some((stem, ext)) = name.rsplit_once('.') else {
         return false;
     };
     let ext = ext.to_lowercase();
@@ -440,68 +536,183 @@ fn matches(entry: &Entry, req: &FileRequest) -> bool {
     narrowed && !NEVER.contains(&ext.as_str()) && req.name.iter().all(|w| stem.contains(&squash(w)))
 }
 
-/// The folder the words name: a home folder, the test folder, or a folder of that name
-/// directly under home, Desktop, Documents or Downloads.
-async fn named_folder(files: &dyn Files, folder: &str) -> Option<PathBuf> {
+/// Before working on a file require the whole spoken stem, not a substring.
+/// "Edit plan" cannot select "backup-plan" or a newer version by date.
+pub(crate) fn exact_name(name: &str, req: &FileRequest) -> bool {
+    !name.starts_with('.')
+        && !name.contains(['/', '\\'])
+        && !crate::sources::confidential(name)
+        && name.rsplit_once('.').is_some_and(|(stem, ext)| {
+            SAID_EXTENSIONS.contains(&ext.to_lowercase().as_str())
+                && squash(stem) == squash(&req.name.join(""))
+        })
+        && matches_name(name, req)
+}
+
+enum LookupError {
+    NoScope,
+    Missing,
+    Ambiguous,
+}
+
+/// Prefer a complete name (with the same case and separator normalization as
+/// spoken filenames). Only use a shortened name if the entire search scope
+/// contains exactly one match. A later exact match can supersede any number
+/// of abbreviated matches, so directory iteration order is immaterial.
+struct FolderMatches<T> {
+    key: String,
+    allow_short: bool,
+    exact: Result<T, LookupError>,
+    short: Result<T, LookupError>,
+}
+
+impl<T> FolderMatches<T> {
+    fn new(requested: &str) -> Self {
+        Self {
+            key: squash(requested),
+            allow_short: new_text::folder_allowed(requested),
+            exact: Err(LookupError::Missing),
+            short: Err(LookupError::Missing),
+        }
+    }
+
+    fn consider(&mut self, name: &str, value: impl FnOnce() -> T) {
+        let full = squash(name);
+        let slot = if full == self.key {
+            &mut self.exact
+        } else if self.allow_short
+            && matches!(self.exact, Err(LookupError::Missing))
+            && folder_suffix(name, &full, &self.key)
+        {
+            &mut self.short
+        } else {
+            return;
+        };
+        *slot = if matches!(slot, Err(LookupError::Missing)) {
+            Ok(value())
+        } else {
+            Err(LookupError::Ambiguous)
+        };
+    }
+
+    fn unique(self) -> Result<T, LookupError> {
+        match self.exact {
+            Err(LookupError::Missing) => self.short,
+            found => found,
+        }
+    }
+}
+
+/// A spoken suffix must begin at a word boundary, including the end of
+/// an acronym in CamelCase. A singular word can describe a plural folder.
+/// Never strip an arbitrary prefix from a word or abbreviate a private name.
+fn folder_suffix(name: &str, full: &str, key: &str) -> bool {
+    let matches_suffix =
+        |s: &str| s == key || (!key.ends_with('s') && s.strip_suffix('s') == Some(key));
+    if key.is_empty()
+        || !(full.ends_with(key) || full.strip_suffix('s').is_some_and(|s| s.ends_with(key)))
+        || !new_text::folder_allowed(name)
+    {
+        return false;
+    }
+    let mut found = matches_suffix(full);
+    let mut prev: Option<char> = None;
+    let mut words = String::with_capacity(name.len());
+    let mut chars = name.char_indices().peekable();
+    while let Some((i, ch)) = chars.next() {
+        if prev.is_some_and(|last| {
+            matches!(last, ' ' | '-' | '_')
+                || ch.is_uppercase()
+                    && (last.is_lowercase()
+                        || last.is_numeric()
+                        || last.is_uppercase()
+                            && chars.peek().is_some_and(|(_, c)| c.is_lowercase()))
+        }) {
+            if !matches!(prev, Some(' ' | '-' | '_')) {
+                words.push(' ');
+            }
+            found |= matches_suffix(&squash(&name[i..]));
+        }
+        words.push(ch);
+        prev = Some(ch);
+    }
+    found && new_text::component(&words)
+}
+
+/// A named directory is resolved before looking for any file inside it.
+/// Search only the conventional parents, never every folder under home.
+async fn named_folder(files: &dyn Files, folder: &str) -> Result<PathBuf, LookupError> {
     let home = files.home();
     if let Some((_, dir)) = HOME_FOLDERS.iter().find(|(w, _)| *w == folder) {
-        return Some(home.join(dir));
+        return Ok(home.join(dir));
     }
-    let want = squash(folder);
-    if matches!(want.as_str(), "tests" | "test") {
-        let tests = home.join(TESTS);
-        if files
-            .list(&home)
-            .await
-            .iter()
-            .any(|e| e.dir && e.path == tests)
-        {
-            return Some(tests);
-        }
-    }
+    let mut candidates = FolderMatches::new(folder);
     for parent in PARENTS {
-        let found = files
-            .list(&home.join(parent))
-            .await
-            .into_iter()
-            .find(|e| e.dir && !e.hidden() && squash(e.name()) == want);
-        if let Some(e) = found {
-            return Some(e.path);
+        let dir = home.join(parent);
+        for entry in files.list(&dir).await {
+            if !entry.hidden() && entry.path.parent() == Some(dir.as_path()) {
+                candidates.consider(entry.name(), || entry.clone());
+            }
         }
     }
-    None
+    let chosen = candidates.unique()?;
+    chosen
+        .dir
+        .then_some(chosen.path)
+        .ok_or(LookupError::Missing)
 }
 
-async fn matching(files: &dyn Files, dir: &Path, req: &FileRequest) -> Vec<Entry> {
-    let mut found = files.list(dir).await;
-    found.retain(|e| matches(e, req));
-    found
-}
+pub(crate) const NEED_FOLDER: &str = "Which folder is the file in? Repeat the request with “from my Work folder” or another folder directly under Home.";
+pub(crate) const FILE_CHANGED: &str =
+    "The file or folder changed. Check the folder and repeat the request.";
 
-/// The newest of the matches, when the words name few enough.
-fn newest(found: Vec<Entry>) -> Option<PathBuf> {
-    if found.len() > MOST_MATCHES {
-        return None;
-    }
-    found.into_iter().max_by_key(|e| e.modified).map(|e| e.path)
-}
-
-/// The file the request names: in the folder named, else in the usual ones. `None` when there
-/// is none, or more than [`MOST_MATCHES`].
+/// Return one unambiguous file. A named folder bounds the entire search.
 pub async fn find(files: &dyn Files, req: &FileRequest) -> Option<PathBuf> {
-    if let Some(folder) = &req.folder
-        && let Some(dir) = named_folder(files, folder).await
-    {
-        let found = matching(files, &dir, req).await;
-        if !found.is_empty() {
-            return newest(found);
+    locate(files, req, req.ext.is_some())
+        .await
+        .ok()
+        .map(|s| s.path)
+}
+
+/// A follow-up can change the file. Require the whole stem and a unique
+/// match in the named folder or the provider's selected search scope.
+pub async fn find_unique(files: &dyn Files, req: &FileRequest) -> Option<PathBuf> {
+    follow_up_target(files, req).await.ok().map(|s| s.path)
+}
+
+pub(crate) async fn follow_up_target(
+    files: &dyn Files,
+    req: &FileRequest,
+) -> Result<Selection, &'static str> {
+    locate(files, req, true).await.map_err(|err| match err {
+        LookupError::NoScope => NEED_FOLDER,
+        LookupError::Missing | LookupError::Ambiguous => {
+            "Which file should I use? Open one copy or give me the full filename and folder."
+        }
+    })
+}
+
+async fn locate(
+    files: &dyn Files,
+    req: &FileRequest,
+    exact: bool,
+) -> Result<Selection, LookupError> {
+    let roots = match &req.folder {
+        Some(folder) => vec![SearchRoot::listed(named_folder(files, folder).await?)],
+        None => files.search_roots(),
+    };
+    if roots.is_empty() {
+        return Err(LookupError::NoScope);
+    }
+    let mut selected = None;
+    for root in roots {
+        if let Some(found) = root.select(files, req, exact).await?
+            && selected.replace(found).is_some()
+        {
+            return Err(LookupError::Ambiguous);
         }
     }
-    let mut found = Vec::new();
-    for dir in USUAL {
-        found.extend(matching(files, &files.home().join(dir), req).await);
-    }
-    newest(found)
+    selected.ok_or(LookupError::Missing)
 }
 
 /// How long one folder gets to be listed.
@@ -511,14 +722,27 @@ const LIST_TIMEOUT: Duration = Duration::from_secs(2);
 const GUARDED: [&str; 3] = ["Desktop", "Documents", "Downloads"];
 
 /// The real thing: the user's own folders.
-#[derive(Debug)]
 pub struct MacFiles {
     home: PathBuf,
+    search: Option<SearchRoot>,
+}
+
+impl std::fmt::Debug for MacFiles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MacFiles").finish_non_exhaustive()
+    }
 }
 
 impl MacFiles {
     pub fn at(home: PathBuf) -> Self {
-        Self { home }
+        Self { home, search: None }
+    }
+
+    /// Opt into one existing folder directly in Home, pinned for this session.
+    /// A missing or unsuitable folder leaves unqualified searches disabled.
+    pub async fn with_search_folder(mut self, name: String) -> Self {
+        self.search = SearchRoot::local(self.home.clone(), name).await;
+        self
     }
 
     /// `$HOME`'s folders; `None` without one.
@@ -546,6 +770,22 @@ impl Files for MacFiles {
         self.home.clone()
     }
 
+    fn search_roots(&self) -> Vec<SearchRoot> {
+        self.search.iter().cloned().collect()
+    }
+
+    async fn reply_folder(&self, name: &str) -> Option<SearchRoot> {
+        SearchRoot::local(self.home(), name.to_owned()).await
+    }
+
+    async fn home_folder(&self, name: &str) -> Option<HomeFolder> {
+        HomeFolder::local(self.home(), name).await
+    }
+
+    async fn invoice_folder(&self, path: &Path) -> Option<InvoiceFolder> {
+        InvoiceFolder::pin(self.home(), path.to_owned()).await
+    }
+
     async fn list(&self, dir: &Path) -> Vec<Entry> {
         if self.guarded(dir) {
             return Vec::new();
@@ -556,6 +796,40 @@ impl Files for MacFiles {
             Ok(Ok(found)) => found,
             _ => Vec::new(),
         }
+    }
+
+    async fn prepare_text(&self, folder: &str, name: &str) -> Result<PreparedText, TextFailure> {
+        new_text::prepare(self.home(), folder, name).await
+    }
+
+    async fn prepare_subset(
+        &self,
+        parent: &str,
+        source: &str,
+        destination: &str,
+    ) -> Result<PreparedSubset, TextFailure> {
+        subset::prepare(self.home(), parent, source, destination).await
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn prepare_image(
+        &self,
+        path: &Path,
+        name: &str,
+        folder: Option<&str>,
+    ) -> Result<image_export::PreparedImage, &'static str> {
+        image_export::PreparedImage::prepare(
+            self.home(),
+            path.to_owned(),
+            name.to_owned(),
+            folder.map(str::to_owned),
+        )
+        .await
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn inspect_image(&self, folder: &str, name: &str) -> Option<image_export::Inspection> {
+        image_export::Inspection::read(self.home(), folder.to_owned(), name.to_owned()).await
     }
 }
 
@@ -583,65 +857,122 @@ fn read(dir: &Path) -> Vec<Entry> {
 
 // ---------------------------------------------------------------- the rule
 
-/// The file to open, and the app to open it in (`None`: its own).
-pub(crate) struct FilePlan {
-    pub path: PathBuf,
-    pub name: String,
-    pub app: Option<String>,
+/// A recognized file request owns the turn, even when it cannot be resolved.
+pub(crate) enum FilePlan {
+    Open {
+        selection: Selection,
+        name: String,
+        app: Option<String>,
+        folder: Option<folder::Target>,
+    },
+    FolderQuestion(PendingOpen),
+    Waiting(&'static str),
+    Blocked(&'static str),
 }
 
-/// What the rule would open for these words; `None` when it is not the rule's: not a file
-/// request, an installed app's name, an app that is unknown or on the blackout list, or a
-/// name that no file (or too many) answers to.
+/// Only unrelated words can fall through to the desktop picker. Resolve the
+/// file before looking up its viewer, so a miss needs no window information.
 pub(crate) async fn plan(
     text: &str,
     files: &dyn Files,
     driver: &dyn Driver,
     blackout: &Blackout,
 ) -> Option<FilePlan> {
+    if let Some(request) = folder_request(text) {
+        return Some(request.plan(files, blackout).await);
+    }
     let req = parse(text)?;
-    let alone = req.kind.is_none() && req.ext.is_none() && req.folder.is_none();
-    let installed = if req.app.is_some() || alone {
-        driver.list_apps().await.ok()?
-    } else {
-        Vec::new()
-    };
     // "open Slack" is the app rule's, whatever files are called that.
-    if alone && req.app.is_none() && step::names_an_app(&installed, &req.said) {
+    if !identified(&req)
+        && req.app.is_none()
+        && step::names_an_app(&driver.list_apps().await.ok()?, &req.said)
+    {
         return None;
     }
+    let selection = match locate(files, &req, req.ext.is_some()).await {
+        Ok(selected) => selected,
+        Err(LookupError::Missing | LookupError::NoScope) if !identified(&req) => return None,
+        Err(LookupError::NoScope) => {
+            return Some(match PendingOpen::capture(text, req) {
+                Some(request) => FilePlan::FolderQuestion(request),
+                None => FilePlan::Waiting(NEED_FOLDER),
+            });
+        }
+        Err(LookupError::Missing) => {
+            return Some(FilePlan::Waiting(
+                "I couldn't find that file. Check the filename and folder.",
+            ));
+        }
+        Err(LookupError::Ambiguous) => {
+            return Some(FilePlan::Waiting(
+                "I found more than one match. Which filename and folder should I use?",
+            ));
+        }
+    };
+    plan_selected(&req, selection, driver, blackout).await
+}
+
+async fn plan_selected(
+    req: &FileRequest,
+    selection: Selection,
+    driver: &dyn Driver,
+    blackout: &Blackout,
+) -> Option<FilePlan> {
     let app = match &req.app {
         None => None,
         Some(said) => {
-            let app = resolve_app(said, &installed)?;
-            let windows = driver.list_windows().await.ok()?;
-            let private = windows
+            let app = if let Some(app) = known_app(said) {
+                app.to_string()
+            } else {
+                // Never substitute a similar-sounding app for a file viewer.
+                let installed = driver.list_apps().await.unwrap_or_default();
+                let mut apps = installed
+                    .into_iter()
+                    .filter(|a| a.eq_ignore_ascii_case(said));
+                let (Some(app), None) = (apps.next(), apps.next()) else {
+                    return Some(FilePlan::Waiting(
+                        "Which installed app should open the file?",
+                    ));
+                };
+                app
+            };
+            let expected = bundle_id(&app);
+            let blocked = || {
+                Some(FilePlan::Blocked(
+                    "I can't open that file in a private app.",
+                ))
+            };
+            if expected.is_some_and(|id| !blackout.allows(id)) {
+                return blocked();
+            }
+            let Ok(windows) = driver.list_windows().await else {
+                return Some(FilePlan::Waiting(
+                    "I couldn't verify the app for that file.",
+                ));
+            };
+            for win in windows
                 .iter()
                 .filter(|w| w.app_name.eq_ignore_ascii_case(&app))
-                .map(|w| w.bundle_id.as_str())
-                .chain(bundle_id(&app))
-                .any(|id| !blackout.allows(id));
-            if private {
-                return None;
+            {
+                if !blackout.allows(&win.bundle_id) {
+                    return blocked();
+                }
+                if expected.is_some_and(|id| !id.eq_ignore_ascii_case(&win.bundle_id)) {
+                    return Some(FilePlan::Waiting(
+                        "I couldn't verify the app for that file.",
+                    ));
+                }
             }
             Some(app)
         }
     };
-    let path = find(files, &req).await?;
-    let name = path.file_name()?.to_str()?.to_string();
-    Some(FilePlan { path, name, app })
-}
-
-/// The app these words name: one on the fixed list, else one that is running or installed.
-/// What is returned is a known name, never the words said.
-fn resolve_app(said: &str, installed: &[String]) -> Option<String> {
-    if let Some(app) = known_app(said) {
-        return Some(app.to_string());
-    }
-    if !step::names_an_app(installed, said) {
-        return None;
-    }
-    step::app_by_rule(installed, said)
+    let name = selection.path.file_name()?.to_str()?.to_string();
+    Some(FilePlan::Open {
+        selection,
+        name,
+        app,
+        folder: None,
+    })
 }
 
 // ---------------------------------------------------------------- apps and opening
@@ -698,18 +1029,16 @@ pub fn bundle_id(app: &str) -> Option<&'static str> {
         .map(|(_, id)| id)
 }
 
-/// The arguments of `/usr/bin/open` for a file: `-g` never brings the app forward. `open` has
-/// no `--`, so only an absolute path is passed: it can never read as an option.
-pub(crate) fn open_args(path: &Path, app: Option<&str>) -> Option<Vec<String>> {
+/// An absolute path cannot be mistaken for an option, even for a file named `-n`.
+pub(crate) fn open_args(
+    path: &Path,
+    app: Option<&str>,
+    mode: web::OpenMode,
+) -> Option<Vec<String>> {
     let path = path.to_str().filter(|_| path.is_absolute())?;
-    let app = app.into_iter().flat_map(|a| ["-a", a]);
-    Some(
-        std::iter::once("-g")
-            .chain(app)
-            .chain(std::iter::once(path))
-            .map(String::from)
-            .collect(),
-    )
+    let mut args = mode.args(app)?;
+    args.push(path.to_owned());
+    Some(args)
 }
 
 #[cfg(test)]
@@ -875,6 +1204,13 @@ mod tests {
             HOME.into()
         }
 
+        fn search_roots(&self) -> Vec<SearchRoot> {
+            ["Desktop", "Documents", "Downloads", "WingsuitTests"]
+                .into_iter()
+                .map(|name| SearchRoot::listed(self.home().join(name)))
+                .collect()
+        }
+
         async fn list(&self, dir: &Path) -> Vec<Entry> {
             self.0
                 .iter()
@@ -915,6 +1251,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_short_folder_name_needs_a_whole_word_suffix() {
+        for (directory, spoken) in [
+            ("NorthReports", "reports"),
+            ("QAReports", "report"),
+            ("North-Weekly-Reports", "weekly reports"),
+            ("North Reports", "reports"),
+            ("North_Reports", "reports"),
+        ] {
+            let file = format!("{directory}/list.txt");
+            let t = tree(&[&format!("{directory}/"), &file]);
+            let request = format!("open list.txt from the {spoken} folder");
+            assert_eq!(found(&t, &request).await, Some(file), "{directory}");
+            assert!(t.home_folder(spoken).await.is_some(), "{directory}");
+        }
+        for (directory, spoken) in [
+            ("Interviews", "views"),
+            ("NorthReportsOld", "reports"),
+            ("SecretReports", "reports"),
+            ("PinReports", "reports"),
+            ("North Library", "library"),
+            (".OldReports", "reports"),
+        ] {
+            let t = tree(&[&format!("{directory}/")]);
+            assert!(
+                matches!(named_folder(&t, spoken).await, Err(LookupError::Missing)),
+                "{directory}"
+            );
+            assert!(t.home_folder(spoken).await.is_none(), "{directory}");
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_the_directory_before_looking_for_the_file() {
+        let request = "open sums.txt from the ledger folder";
+        let ambiguous = tree(&["WestLedger/", "WestLedger/sums.txt", "EastLedger/"]);
+        assert!(matches!(
+            named_folder(&ambiguous, "ledger").await,
+            Err(LookupError::Ambiguous)
+        ));
+        assert!(ambiguous.home_folder("ledger").await.is_none());
+        assert_eq!(found(&ambiguous, request).await, None);
+
+        for exact in ["Ledger", "Documents/Ledger"] {
+            let file = format!("{exact}/sums.txt");
+            let t = tree(&[
+                "WestLedger/",
+                "WestLedger/sums.txt",
+                "EastLedger/",
+                &format!("{exact}/"),
+                &file,
+            ]);
+            assert_eq!(found(&t, request).await, Some(file));
+        }
+        for exact in ["Ledger/", "Ledger@", "Ledger"] {
+            let t = tree(&[exact, "WestLedger/", "WestLedger/sums.txt"]);
+            assert_eq!(found(&t, request).await, None, "{exact}");
+        }
+    }
+
+    #[tokio::test]
     async fn one_match_is_found_whatever_the_separators() {
         let t = tree(&["WingsuitTests/blue-swatch.png", "WingsuitTests/red.png"]);
         for said in [
@@ -931,29 +1327,52 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn of_several_the_newest_wins() {
-        // The earlier in the list, the newer.
+    async fn edit_targets_require_one_exact_match_in_the_requested_folder() {
+        let t = tree(&[
+            "Downloads/swatch.png",
+            "WingsuitTests/swatch.png",
+            "WingsuitTests/old-logo.png",
+        ]);
+        for (said, file) in [
+            ("open the swatch pic", None),
+            ("open a logo pic", None),
+            ("open swatch.png from the missing folder", None),
+            (
+                "open swatch.png from the tests folder",
+                Some("WingsuitTests/swatch.png"),
+            ),
+        ] {
+            let req = parse(said).unwrap();
+            assert_eq!(
+                find_unique(&t, &req).await,
+                file.map(|name| Path::new(HOME).join(name)),
+                "{said}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_more_recent_match_cannot_decide_which_document_was_meant() {
         let t = tree(&[
             "Downloads/acme-invoice-2.pdf",
             "Documents/acme invoice.pdf",
             "Desktop/acme_invoice_old.pdf",
         ]);
+        assert_eq!(found(&t, "pull up the acme invoice pdf").await, None);
         assert_eq!(
-            found(&t, "pull up the acme invoice pdf").await.as_deref(),
-            Some("Downloads/acme-invoice-2.pdf")
+            found(&t, "open acme-invoice.pdf").await.as_deref(),
+            Some("Documents/acme invoice.pdf")
         );
+        assert_eq!(found(&t, "open invoice.pdf").await, None);
     }
 
     #[tokio::test]
-    async fn none_or_more_than_five_is_not_found() {
+    async fn a_broad_match_does_not_choose_between_similar_files() {
         let t = tree(&["Desktop/notes.txt"]);
         assert_eq!(found(&t, "open my resume").await, None);
         let five: Vec<String> = (0..5).map(|i| format!("Desktop/shot {i}.png")).collect();
         let mut five: Vec<&str> = five.iter().map(String::as_str).collect();
-        assert_eq!(
-            found(&tree(&five), "open the shot pic").await.as_deref(),
-            Some("Desktop/shot 0.png")
-        );
+        assert_eq!(found(&tree(&five), "open the shot pic").await, None);
         five.push("Downloads/shot 5.png");
         assert_eq!(found(&tree(&five), "open the shot pic").await, None);
     }
@@ -992,14 +1411,14 @@ mod tests {
             ("open the budget document", "Desktop/budget.md"),
             ("open the budget deck", "Desktop/budget.key"),
             ("open budget.png", "Desktop/budget.png"),
-            ("open the budget file", "Desktop/budget.pdf"),
         ] {
             assert_eq!(found(&t, said).await.as_deref(), Some(file), "{said:?}");
         }
+        assert_eq!(found(&t, "open the budget file").await, None);
     }
 
     #[tokio::test]
-    async fn a_named_folder_comes_first() {
+    async fn a_named_folder_is_the_only_place_searched() {
         // The Downloads one is newer: the folder the user named still wins.
         let t = tree(&[
             "Downloads/swatch.png",
@@ -1025,17 +1444,36 @@ mod tests {
                 "open the swatch pic in my downloads",
                 "Downloads/swatch.png",
             ),
-            // Not in the folder named: the usual folders.
-            ("open the swatch pic on the desktop", "Downloads/swatch.png"),
-            (
-                "open the swatch pic from the nowhere folder",
-                "Downloads/swatch.png",
-            ),
         ] {
             assert_eq!(found(&t, said).await.as_deref(), Some(file), "{said:?}");
         }
+        for said in [
+            "open the swatch pic on the desktop",
+            "open the swatch pic from the nowhere folder",
+        ] {
+            assert_eq!(found(&t, said).await, None, "{said}");
+        }
         // A folder nobody named is not searched.
         assert_eq!(found(&t, "open the logo pic").await, None);
+    }
+
+    #[tokio::test]
+    async fn duplicate_named_folders_or_exact_basenames_need_clarification() {
+        let t = tree(&[
+            "Desktop/Acme/",
+            "Downloads/Acme/",
+            "Desktop/Acme/cover.pdf",
+            "Downloads/budget.xlsx",
+            "Documents/budget.xlsx",
+        ]);
+        assert_eq!(found(&t, "open cover.pdf from the Acme folder").await, None);
+        assert_eq!(found(&t, "open budget.xlsx").await, None);
+        assert_eq!(
+            found(&t, "open budget.xlsx from Downloads")
+                .await
+                .as_deref(),
+            Some("Downloads/budget.xlsx")
+        );
     }
 
     #[tokio::test]
@@ -1119,15 +1557,25 @@ mod tests {
     // ------------------------------------------------------------ opening
 
     #[test]
-    fn a_file_is_opened_in_the_background() {
+    fn a_file_is_opened_only_with_a_validated_path_and_app() {
+        use web::OpenMode::{Background, Visible};
         let path = Path::new("/h/Desktop/-a.png");
-        assert_eq!(open_args(path, None).unwrap(), ["-g", "/h/Desktop/-a.png"]);
         assert_eq!(
-            open_args(path, Some("Preview")).unwrap(),
+            open_args(path, None, Background).unwrap(),
+            ["-g", "/h/Desktop/-a.png"]
+        );
+        assert_eq!(
+            open_args(path, Some("Preview"), Background).unwrap(),
             ["-g", "-a", "Preview", "/h/Desktop/-a.png"]
         );
         // A path that is not absolute could read as an option: never passed on.
-        assert_eq!(open_args(Path::new("-n.png"), None), None);
+        assert_eq!(open_args(Path::new("-n.png"), None, Background), None);
+        assert_eq!(open_args(Path::new("-n.png"), None, Visible), None);
+        assert_eq!(open_args(path, Some("-n"), Visible), None);
+        assert_eq!(
+            open_args(path, Some("Preview"), Visible).unwrap(),
+            ["-a", "Preview", "/h/Desktop/-a.png"]
+        );
     }
 
     #[test]

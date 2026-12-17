@@ -37,6 +37,8 @@ pub const VERIFY: &str = "verify.done";
 pub const LLM_FIRST_TOKEN: &str = "llm.first_token";
 pub const LLM_DONE: &str = "llm.done";
 pub const CONFIRM_START: &str = "confirm.start";
+/// A user event took a leased window back. Only the input kind, never keys or coordinates.
+pub const TAKEOVER: &str = "agent.takeover";
 pub const STOP_ALL_REQUESTED: &str = "stop_all.requested";
 pub const STOP_ALL_DONE: &str = "stop_all.done";
 pub const TRUTH_UTTERANCE_END: &str = "truth.utterance_end";
@@ -45,5 +47,7 @@ pub const TASK_DONE: &str = "task.done";
 /// One turn of the task loop: observe, one model call, its actions. Attrs: `model`, `ms` (the
 /// model call), `actions`, `done`, `turn`.
 pub const DRIVE_TURN: &str = "drive.turn";
+/// The second look at a loop's "done".
+pub const DRIVE_VERIFY: &str = "drive.verify";
 /// One action of the task loop. Attrs: `do`, `outcome`.
 pub const DRIVE_ACTION: &str = "drive.action";

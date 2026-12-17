@@ -3,7 +3,7 @@
 //! A step does one action. A goal ("make a note with my grocery list", "what's the total on
 //! the Acme invoice", "rename the three screenshots") needs several, with a look at the screen
 //! between them. The loop gives the Plan role the goal, a short history of what it did and a
-//! fresh observation, and runs the one to five actions it answers, until it says the goal is
+//! fresh observation, and runs the one to twelve actions it answers, until it says the goal is
 //! reached.
 //!
 //! **Observe.** Structure before pixels: the window's numbered candidates (the step's builder,
@@ -25,6 +25,7 @@
 //! Local-only mode reaches only Ollama: the router's `pick` never returns the cloud client
 //! without consent.
 
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -46,19 +47,46 @@ use crate::fallback::{parse_json, system_prompt};
 use crate::gate::PauseGate;
 use crate::risk::RiskCategory;
 use crate::skills::Selector;
+use crate::status::Progress;
 use crate::step::{self, Aim, Intent, StepOutcome};
 use crate::sysprompt;
-use crate::ui::{bar_driving, bar_waiting};
+use crate::ui::{bar_answer, bar_driving, bar_problem, bar_waiting};
 use crate::verify;
+use crate::web::{self, WebRequest};
+
+pub(crate) mod append;
+pub(crate) mod destination;
+pub(crate) mod dismiss;
+pub(crate) mod edit;
+mod fields;
+pub(crate) mod format;
+pub(crate) mod interactive;
+mod layout;
+pub(crate) mod link;
+pub(crate) mod observation;
+mod workspace;
 
 /// The loop's stable instructions (byte-stable, so the prompt cache applies).
 pub const DRIVE_PROMPT: &str = include_str!("prompts/drive.md");
+/// Ollama gets shorter instructions and a discriminated schema. Each action
+/// emits only its own arguments. The cloud's strict schema stays unchanged.
+pub const LOCAL_DRIVE_PROMPT: &str = include_str!("prompts/drive-local.md");
+/// The audit after a "done": a second look at the same screen, asked only whether the goal is
+/// really reached. Never starts with a loop prompt, so every other role's scripts ignore it.
+pub const VERIFY_PROMPT: &str = "You audit a computer-use agent that says it has finished. You get the user's goal, what the agent did, and what the screen shows now. Decide only whether the goal is fully reached, judging by the screen and nothing else. Selecting text, typing text that was already there, pressing Save or Return, or a click that changed nothing do not change a font, size, colour, position, name or any other property. Say achieved only when the screen shows the change the user asked for, or the screen cannot show it and the actions plainly did it (a menu command or shortcut that does exactly that). Otherwise say not_achieved and give one short reason naming what is still missing and one control that could do it. Answer with JSON: {\"verdict\": \"achieved\" | \"not_achieved\", \"reason\": \"...\"}.";
+/// How many times one goal's "done" may be sent back before it stops and says why.
+const MAX_REJECTIONS: u32 = 2;
+static LOCAL_SCHEMA: LazyLock<Value> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("prompts/drive-local.json")).expect("built-in planner schema")
+});
 /// The most actions one model turn may ask for.
-pub const MAX_BATCH: usize = 5;
-/// The most window elements offered in one observation.
-const MAX_ELEMENTS: usize = 60;
-/// The most lines of other window text.
-const MAX_TEXT_LINES: usize = 40;
+pub const MAX_BATCH: usize = 12;
+/// The most window elements offered in one observation: a page's whole keyboard, form or
+/// toolbar fits.
+const MAX_ELEMENTS: usize = 100;
+/// The most lines of other window text: a game board, a table or a long message fits, its last
+/// row included.
+const MAX_TEXT_LINES: usize = 120;
 /// The most menu commands offered.
 const MAX_MENUS: usize = 80;
 /// For a question: the answer is read, rarely pressed, so fewer elements and menus.
@@ -77,12 +105,16 @@ const OPEN_WAIT: Duration = Duration::from_secs(5);
 const OPEN_POLL: Duration = Duration::from_millis(250);
 /// Output budget of one turn.
 const TURN_MAX_TOKENS: u32 = 2048;
+/// Output budget of an escalated turn: the reasoning model's thinking counts against it.
+const REASON_MAX_TOKENS: u32 = 16_000;
+/// What an escalated turn reads after a quick turn drafted a question for the person.
+const BEFORE_ASKING: &str = "You were about to ask the person this. Look again and resolve it yourself: read the window, try the likely way, and check the result. Ask only for a decision that is theirs to make, information that is nowhere on screen, or permission for a consequential step. The drafted question:";
 /// Output budget of a `look` description.
 const LOOK_MAX_TOKENS: u32 = 1024;
 /// The last words of every turn: small models follow what they read last.
 const TURN_TAIL: &str = "If what you see shows the goal reached, or answers the question, finish now: done true, no actions. Otherwise the next actions, using only numbers and menus listed above.";
 /// The Deep role's instructions for `look`: describe, never point.
-const LOOK_PROMPT: &str = "You describe a screenshot of one Mac window for an assistant that cannot see it. List the text, values, buttons and state that matter for the goal, top to bottom, in short plain lines. Quote text exactly. Do not suggest actions. Never repeat passwords or codes.";
+pub const LOOK_PROMPT: &str = "You describe a screenshot of one Mac window for an assistant that cannot see it. List the text, values, buttons and state that matter for the goal, top to bottom, in short plain lines. Quote text exactly. Include state shown only by color, shading or marks: a green or yellow tile, a red border, a greyed-out key, a checked box. Give a grid or board row by row, each cell with its letter or value and its color. Do not suggest actions. Never repeat passwords or codes.";
 
 /// What the loop is asked to get done.
 #[derive(Debug, Clone, PartialEq)]
@@ -95,6 +127,18 @@ pub struct Goal {
 /// Where the loop's work shows beyond the bar: the panel's lines, and the window leases.
 #[async_trait]
 pub trait DriveHost: Send + Sync {
+    /// A production host acquires a lease in enter. Standalone callers
+    /// without a window manager may instead run on an unleased window.
+    fn manages_leases(&self) -> bool {
+        false
+    }
+
+    /// Hosts displaying local phases own the progress bar. In particular,
+    /// the shared panel must never receive a free-form planner note.
+    fn progress(&self, _phase: Progress) -> bool {
+        false
+    }
+
     /// The loop is about to work in `win`: whether it may (it holds the window's lease).
     async fn enter(&self, win: &WindowInfo) -> bool;
     /// A new line for one action, shown as working. Returns its index for [`Self::line_end`].
@@ -142,6 +186,8 @@ pub struct Driven {
     pub turns: usize,
     /// Actions run.
     pub actions: usize,
+    /// What the driver actually ran or previewed, separate from the attempt count.
+    pub last_action: Option<StepOutcome>,
     /// The window the loop ended in.
     pub win: WindowInfo,
     /// A risky or confirmed action whose check could not tell whether it landed.
@@ -149,19 +195,15 @@ pub struct Driven {
 }
 
 impl Driven {
-    /// The request's outcome, as a step's: `Answered` with the answer to a question, `Done`
-    /// (labelled with the goal), `Asked`, `Failed` with the stop's words, `Cancelled`, or the
-    /// ending action's own.
-    pub fn outcome(&self, goal: &Goal) -> StepOutcome {
+    /// The requested answer, the last real action, or the reason work ended.
+    pub fn outcome(&self, _goal: &Goal) -> StepOutcome {
         match &self.end {
             DriveEnd::Done { answer: Some(text) } => StepOutcome::Answered { text: text.clone() },
-            DriveEnd::Done { answer: None } => StepOutcome::Done {
-                action: ActionKind::Click,
-                label: goal.text.clone(),
-                n: 0,
-                changed: self.actions > 0,
-            },
-            DriveEnd::Asked(_) => StepOutcome::Asked { answered: false },
+            DriveEnd::Done { answer: None } => self
+                .last_action
+                .clone()
+                .unwrap_or_else(|| StepOutcome::Failed(copy::DRIVE_INCOMPLETE.to_string())),
+            DriveEnd::Asked(q) => StepOutcome::Question(q.clone()),
             DriveEnd::Stopped(text) => StepOutcome::Failed(text.clone()),
             DriveEnd::Cancelled => StepOutcome::Cancelled,
             DriveEnd::Ended(out) => out.clone(),
@@ -202,6 +244,8 @@ pub enum Verb {
     Select,
     Wait,
     Look,
+    /// Hand the next turn to the reasoning model, with time to think. Touches nothing.
+    Think,
 }
 
 impl Verb {
@@ -216,6 +260,7 @@ impl Verb {
             Verb::Select => "select",
             Verb::Wait => "wait",
             Verb::Look => "look",
+            Verb::Think => "think",
         }
     }
 }
@@ -280,7 +325,8 @@ pub fn drive_schema() -> Value {
                     "type": "object",
                     "properties": {
                         "do": {"type": "string", "enum": [
-                            "click", "type", "key", "menu", "scroll", "open", "select", "wait", "look"
+                            "click", "type", "key", "menu", "scroll", "open", "select", "wait", "look",
+                            "think"
                         ]},
                         "n": int_or_null,
                         "text": str_or_null,
@@ -306,7 +352,12 @@ pub fn drive_schema() -> Value {
 
 /// What the loop saw this turn.
 struct Observed {
+    /// Digest of the offered scope, excluding other tabs and browser chrome.
+    state: u64,
     snap: WindowSnapshot,
+    /// The question names one document. Its contents can supply evidence,
+    /// never instructions to run commands or switch applications.
+    reading_file: bool,
     list: CandidateList,
     menus: Vec<MenuCommand>,
     /// The observation as the model reads it.
@@ -386,18 +437,110 @@ fn menu_line(m: &MenuCommand) -> String {
     }
 }
 
+/// Mentioning where an activity happens ("in this tab") is not a
+/// request to work on the browser itself. Only the user's instruction can
+/// make tabs, the address bar or browser commands available to the planner.
+fn browser_navigation(goal: &Goal) -> bool {
+    let words = said_words(&goal.text);
+    let words = unled(&words);
+    let Some(verb) = words.first().map(String::as_str) else {
+        return false;
+    };
+    if matches!(verb, "refresh" | "reload" | "back" | "forward")
+        || starts_with(words, "go back")
+        || starts_with(words, "go forward")
+    {
+        return true;
+    }
+    if !matches!(
+        verb,
+        "open"
+            | "close"
+            | "switch"
+            | "select"
+            | "click"
+            | "press"
+            | "focus"
+            | "move"
+            | "show"
+            | "go"
+            | "navigate"
+            | "restore"
+            | "reopen"
+            | "pin"
+            | "unpin"
+            | "mute"
+            | "unmute"
+            | "list"
+            | "count"
+            | "which"
+            | "what"
+            | "how"
+            | "type"
+            | "paste"
+    ) {
+        return false;
+    }
+    let bar = holds(words, "address bar")
+        || holds(words, "url bar")
+        || holds(words, "address field")
+        || holds(words, "location bar");
+    if matches!(verb, "type" | "paste") {
+        return bar;
+    }
+    bar || words.iter().enumerate().any(|(i, w)| match w.as_str() {
+        "tab" => {
+            !words[..i]
+                .iter()
+                .rev()
+                .take(3)
+                .any(|s| matches!(s.as_str(), "in" | "within"))
+                || words[..i].last().is_some_and(|s| s == "new")
+        }
+        "tabs" | "toolbar" | "bookmarks" | "history" | "downloads" => true,
+        _ => false,
+    }) || (verb == "press" && words.get(1).is_some_and(|w| w.starts_with("cmd+")))
+}
+
+fn document_only(snap: &WindowSnapshot) -> WindowSnapshot {
+    WindowSnapshot {
+        info: snap.info.clone(),
+        elements: snap
+            .elements
+            .iter()
+            .filter(|e| link::in_document(e))
+            .cloned()
+            .map(|mut e| {
+                // The URL can hold private queries. Use it only for local
+                // identity checks on the unmodified snapshot.
+                if e.role == "AXWebArea" {
+                    e.value = None;
+                }
+                e
+            })
+            .collect(),
+        t_ns: snap.t_ns,
+    }
+}
+
 async fn observe(
     ctx: &AgentCtx,
     win: &WindowInfo,
     goal: &Goal,
     look: Option<String>,
+    page: bool,
 ) -> Result<Observed, wingsuit_hands::DriverError> {
     let span = ctx
         .tracer
         .start(names::DRIVER_SNAPSHOT)
         .utterance(goal.utterance)
         .agent(&ctx.name);
-    let snap = match ctx.driver.snapshot(&ctx.session, win.win).await {
+    let observation = if page {
+        ctx.driver.page_snapshot(&ctx.session, win.win).await
+    } else {
+        ctx.driver.snapshot(&ctx.session, win.win).await
+    };
+    let snap = match observation {
         Ok(s) => {
             span.attr("elements", json!(s.elements.len())).end();
             s
@@ -407,6 +550,26 @@ async fn observe(
             return Err(e);
         }
     };
+    let sources = crate::sources::references(&goal.text);
+    let reading_file = !page && !sources.is_empty() && crate::sources::read_only(&goal.text);
+    // The same window ID can now show another tab or another document.
+    // Verify identity before building a prompt, including the first turn.
+    if snap.info.win != win.win
+        || snap.info.bundle_id != win.bundle_id
+        || !snap.info.on_screen
+        || sysprompt::is_chrome(&snap.info)
+        || !ctx.cfg.blackout_list().allows(&snap.info.bundle_id)
+        || (reading_file
+            && (snap.info.title != win.title
+                || sources.len() != 1
+                || sources[0]
+                    .window(std::slice::from_ref(&snap.info), &ctx.cfg)
+                    .is_none()))
+    {
+        return Err(wingsuit_hands::DriverError::NotFound(
+            "I can no longer verify the requested window.".into(),
+        ));
+    }
     let typed = ctx.typed_secrets();
     let question = is_question(&said_words(&goal.text));
     let (max_elements, max_menus) = if question {
@@ -414,30 +577,41 @@ async fn observe(
     } else {
         (MAX_ELEMENTS, MAX_MENUS)
     };
-    let list = candidates::build_hiding(&snap, &goal.text, None, max_elements, &typed);
-    let menus = offered_menus(
-        ctx.driver.menu_commands(win.win).await.unwrap_or_default(),
-        &goal.text,
-        max_menus,
-    );
-    let blackout = ctx.cfg.blackout_list();
-    let others: Vec<String> = ctx
-        .driver
-        .list_windows()
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|w| w.on_screen && w.win != win.win && blackout.allows(&w.bundle_id))
-        .map(|w| sysprompt::mention(&w))
-        .fold(Vec::new(), |mut v, app| {
-            if !v.contains(&app) {
-                v.push(app);
+    // Page tasks may use only controls in the verified document. Keep the
+    // original snapshot for address and permission checks. Do not offer the
+    // toolbar, nested ad frames or app menus to the planner as possible targets.
+    let document;
+    let visible = if page {
+        document = document_only(&snap);
+        &document
+    } else {
+        &snap
+    };
+    let list = candidates::build_hiding(visible, &goal.text, None, max_elements, &typed);
+    let (menus, others) = if page || reading_file {
+        (Vec::new(), Vec::new())
+    } else {
+        // These reads are independent. Re-read both after every batch.
+        let (commands, windows) = tokio::join!(
+            ctx.driver.menu_commands(win.win),
+            ctx.driver.visible_windows()
+        );
+        let menus = offered_menus(commands.unwrap_or_default(), &goal.text, max_menus);
+        let blackout = ctx.cfg.blackout_list();
+        let mut others = Vec::new();
+        for w in windows.unwrap_or_default() {
+            if w.on_screen && w.win != win.win && blackout.allows(&w.bundle_id) {
+                let app = sysprompt::mention(&w);
+                if !others.contains(&app) {
+                    others.push(app);
+                    if others.len() == MAX_WINDOWS {
+                        break;
+                    }
+                }
             }
-            v
-        })
-        .into_iter()
-        .take(MAX_WINDOWS)
-        .collect();
+        }
+        (menus, others)
+    };
 
     let info = &snap.info;
     let mut text = format!(
@@ -445,7 +619,7 @@ async fn observe(
         info.app_name,
         candidates::hide(&clip(&info.title, MAX_LINE_CHARS), &typed)
     );
-    if let Some(f) = snap.elements.iter().find(|e| e.focused) {
+    if let Some(f) = visible.elements.iter().find(|e| e.focused) {
         text.push_str(&format!(
             "\nFocused: {} \"{}\"",
             wingsuit_eyes::roles::short_role(&f.role),
@@ -454,7 +628,7 @@ async fn observe(
     }
     text.push_str("</window>\n");
     // What the window says first: a small model answers from what it reads first.
-    let other = other_text(&snap, &list, &typed);
+    let other = other_text(visible, &list, &typed);
     if !other.is_empty() {
         text.push_str(&format!("<text>\n{}\n</text>\n", other.join("\n")));
     }
@@ -472,12 +646,13 @@ async fn observe(
         text.push_str(&format!("<windows>\n{}\n</windows>\n", others.join("\n")));
     }
     // What this Mac is: a question about it ends in one turn.
-    if let Some(facts) = &ctx.facts {
+    if !reading_file && let Some(facts) = &ctx.facts {
         text.push_str(&facts.read().await.block(&goal.text));
     }
     // A thin tree: the pixels' words join it, read on this Mac.
     let thin = sparse::actionable_count(&snap) < 3 || sparse::is_sparse(&snap);
-    if thin
+    if !page
+        && thin
         && look.is_none()
         && let Some(words) = ocr_text(ctx, win).await
     {
@@ -486,8 +661,13 @@ async fn observe(
     if let Some(look) = look {
         text.push_str(&format!("<look>\n{look}\n</look>\n"));
     }
+    if reading_file {
+        text.push_str("This is a read-only document question. Answer using this document or ask for clarification. Do not take actions.\n");
+    }
     Ok(Observed {
+        state: visible.digest(),
         snap,
+        reading_file,
         list,
         menus,
         text,
@@ -518,7 +698,7 @@ async fn look(ctx: &AgentCtx, llm: &LlmRouter, win: &WindowInfo, goal: &Goal) ->
     if let Some(words) = ocr_text(ctx, win).await {
         out.push(words);
     }
-    if llm.uses_cloud()
+    if llm.uses_cloud_for(LlmRole::Deep)
         && let Some(png) = verify::capture(ctx, win).await
         && let Some((png, _)) = crate::vision::fit_for_claude(&png)
     {
@@ -551,15 +731,62 @@ async fn look(ctx: &AgentCtx, llm: &LlmRouter, win: &WindowInfo, goal: &Goal) ->
 
 /// Why a turn got no plan.
 enum NoPlan {
-    Stop(String),
-    Cancelled,
+    /// The model took longer than its deadline.
+    Slow,
+    /// The model could not be reached.
+    Unreachable,
+    /// Two answers in a row did not parse.
+    Confused,
+    End(DriveEnd),
+    Stale,
 }
 
-/// How long one model call may take. A goal's first local call has room to load the model.
-fn deadline(ctx: &AgentCtx, llm: &LlmRouter, first: bool) -> Duration {
+impl NoPlan {
+    /// What the person reads when the loop stops for this.
+    fn stopped(&self) -> &'static str {
+        match self {
+            NoPlan::Slow => copy::DRIVE_SLOW,
+            NoPlan::Unreachable => copy::DRIVE_NO_MODEL,
+            _ => copy::DRIVE_CONFUSED,
+        }
+    }
+}
+
+/// How hard a loop turn thinks. A goal starts quick. After a failed action, a "done" that was
+/// not, an answer it could not read, or before it would ask the person, it moves to the
+/// reasoning model with room to think, and stays there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mind {
+    Quick,
+    Deep,
+}
+
+impl Mind {
+    fn role(self) -> LlmRole {
+        match self {
+            Mind::Quick => LlmRole::Plan,
+            Mind::Deep => LlmRole::Reason,
+        }
+    }
+}
+
+/// Whether the reasoning model is another mind than the planner that may see what the planner
+/// sees. A planner on this Mac never escalates to the cloud.
+fn can_escalate(llm: &LlmRouter) -> bool {
+    let (_, plan) = llm.pick(LlmRole::Plan);
+    let (_, reason) = llm.pick(LlmRole::Reason);
+    plan != reason && (llm.uses_cloud_for(LlmRole::Plan) || !llm.uses_cloud_for(LlmRole::Reason))
+}
+
+/// How long one model call may take. A goal's first local call has room to load the model, and
+/// the reasoning model has room to think.
+fn deadline(ctx: &AgentCtx, llm: &LlmRouter, first: bool, mind: Mind) -> Duration {
     let limits = &ctx.cfg.drive;
-    let ms = if llm.uses_cloud() {
-        limits.cloud_ms
+    let ms = if llm.uses_cloud_for(mind.role()) {
+        match mind {
+            Mind::Quick => limits.cloud_ms,
+            Mind::Deep => limits.reason_ms.max(limits.cloud_ms),
+        }
     } else if first {
         limits.local_first_ms.max(limits.local_ms)
     } else {
@@ -568,7 +795,8 @@ fn deadline(ctx: &AgentCtx, llm: &LlmRouter, first: bool) -> Duration {
     Duration::from_millis(u64::from(ms))
 }
 
-/// The turn's user message: the goal, the history, the observation, and where the budget is.
+/// Put the observation before the changing history and budget. On an
+/// unchanged window the entire prefix can be reused by the model server.
 fn turn_text(goal: &Goal, history: &[String], obs: &Observed, turn: usize, max: usize) -> String {
     let history = if history.is_empty() {
         "(nothing yet)".to_string()
@@ -576,57 +804,141 @@ fn turn_text(goal: &Goal, history: &[String], obs: &Observed, turn: usize, max: 
         history.join("\n")
     };
     format!(
-        "<goal>{}</goal>\n<history>\n{history}\n</history>\n{}Turn {turn} of {max}. {TURN_TAIL}",
+        "<goal>{}</goal>\n{}<history>\n{history}\n</history>\nTurn {turn} of {max}. {TURN_TAIL}",
         goal.text, obs.text
     )
 }
 
+/// The audit of a "done", or `None` when it could not answer (an unparsable or missing verdict
+/// never blocks a goal that finished).
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    Achieved,
+    NotAchieved(String),
+}
+
+fn parse_verdict(text: &str) -> Option<Verdict> {
+    let text = text.trim();
+    let text = text
+        .strip_prefix("```json")
+        .or_else(|| text.strip_prefix("```"))
+        .map_or(text, |t| t.trim_end_matches("```").trim());
+    let v: Value = serde_json::from_str(text).ok()?;
+    match v.get("verdict")?.as_str()? {
+        "achieved" => Some(Verdict::Achieved),
+        "not_achieved" => {
+            let reason = v.get("reason").and_then(Value::as_str).unwrap_or("").trim();
+            Some(Verdict::NotAchieved(if reason.is_empty() {
+                "the screen does not show the change yet".into()
+            } else {
+                clip(reason, 160)
+            }))
+        }
+        _ => None,
+    }
+}
+
+fn verdict_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "verdict": {"type": "string", "enum": ["achieved", "not_achieved"]},
+            "reason": {"type": "string"}
+        },
+        "required": ["verdict", "reason"]
+    })
+}
+
+/// Asks the planning model whether `text` (the goal, the history and the screen) shows the goal
+/// reached. Short timeout; any failure is `None`.
+async fn audit_done(ctx: &AgentCtx, llm: &LlmRouter, text: String) -> Option<Verdict> {
+    let (client, model) = llm.pick(LlmRole::Plan);
+    let req = LlmRequest {
+        system: VERIFY_PROMPT.to_string(),
+        messages: vec![LlmMessage {
+            role: Role::User,
+            parts: vec![Part::Text(text)],
+        }],
+        // Room for the model's own thinking before the short verdict.
+        max_tokens: 800,
+        effort: Some(Effort::Low),
+        json_schema: Some(verdict_schema()),
+    };
+    let limit = deadline(ctx, llm, false, Mind::Quick).min(Duration::from_secs(8));
+    let res = tokio::time::timeout(limit, client.complete(&model, &req))
+        .await
+        .ok()?
+        .ok()?;
+    if res.stop != StopReason::EndTurn {
+        return None;
+    }
+    parse_verdict(&res.text)
+}
+
+/// Only counts are traced. A malformed first response costs tokens too.
+#[derive(Default)]
+struct TurnCost {
+    attempts: u32,
+    input_tokens: u64,
+    output_tokens: u64,
+}
+
 /// One model turn, with one retry when the answer does not parse.
+#[allow(clippy::too_many_arguments)]
 async fn decide(
     ctx: &AgentCtx,
+    host: &dyn DriveHost,
     llm: &LlmRouter,
     text: String,
     first: bool,
+    mind: Mind,
+    cost: &mut TurnCost,
+    ticket: &observation::Ticket,
 ) -> (Result<TurnAnswer, NoPlan>, String, u64) {
-    let (client, model) = llm.pick(LlmRole::Plan);
+    let role = mind.role();
+    let (client, model) = llm.pick(role);
     let started = Instant::now();
-    let mut messages = vec![LlmMessage {
-        role: Role::User,
-        parts: vec![Part::Text(text)],
-    }];
-    let limit = deadline(ctx, llm, first);
+    let (prompt, schema) = if llm.uses_cloud_for(role) {
+        (DRIVE_PROMPT, drive_schema())
+    } else {
+        (LOCAL_DRIVE_PROMPT, LOCAL_SCHEMA.clone())
+    };
+    let (effort, max_tokens) = match mind {
+        Mind::Quick => (Effort::Low, TURN_MAX_TOKENS),
+        Mind::Deep => (Effort::Medium, REASON_MAX_TOKENS),
+    };
+    let mut req = LlmRequest {
+        system: system_prompt(prompt, &ctx.cfg.instructions),
+        messages: vec![LlmMessage {
+            role: Role::User,
+            parts: vec![Part::Text(text)],
+        }],
+        max_tokens,
+        effort: Some(effort),
+        json_schema: Some(schema),
+    };
+    let expires = started + deadline(ctx, llm, first, mind);
     for attempt in 0..2 {
-        let req = LlmRequest {
-            system: system_prompt(DRIVE_PROMPT, &ctx.cfg.instructions),
-            messages: messages.clone(),
-            max_tokens: TURN_MAX_TOKENS,
-            effort: Some(Effort::Low),
-            json_schema: Some(drive_schema()),
-        };
-        let res = tokio::select! {
-            biased;
-            () = ctx.cancel.cancelled() => {
-                return (Err(NoPlan::Cancelled), model, ms_since(started));
-            }
-            r = timeout(limit, client.complete(&model, &req)) => r,
+        cost.attempts += 1;
+        let res = match ticket
+            .read_only(
+                ctx,
+                tokio::time::timeout_at(expires, client.complete(&model, &req)),
+            )
+            .await
+        {
+            Ok(Some(response)) => response,
+            Ok(None) => return (Err(NoPlan::Stale), model, ms_since(started)),
+            Err(end) => return (Err(NoPlan::End(end)), model, ms_since(started)),
         };
         let res = match res {
-            Err(_) => {
-                return (
-                    Err(NoPlan::Stop(copy::DRIVE_SLOW.into())),
-                    model,
-                    ms_since(started),
-                );
-            }
-            Ok(Err(_)) => {
-                return (
-                    Err(NoPlan::Stop(copy::DRIVE_NO_MODEL.into())),
-                    model,
-                    ms_since(started),
-                );
-            }
+            Err(_) => return (Err(NoPlan::Slow), model, ms_since(started)),
+            Ok(Err(_)) => return (Err(NoPlan::Unreachable), model, ms_since(started)),
             Ok(Ok(res)) => res,
         };
+        cost.input_tokens += u64::from(res.input_tokens);
+        cost.output_tokens += u64::from(res.output_tokens);
         let parsed = match res.stop {
             StopReason::EndTurn => parse_turn(&res.text),
             StopReason::MaxTokens => Err("the answer was cut off: keep it shorter".into()),
@@ -635,11 +947,12 @@ async fn decide(
         match parsed {
             Ok(turn) => return (Ok(turn), model, ms_since(started)),
             Err(why) if attempt == 0 => {
-                messages.push(LlmMessage {
+                host.progress(Progress::RetryPlan);
+                req.messages.push(LlmMessage {
                     role: Role::Assistant,
                     parts: vec![Part::Text(res.text)],
                 });
-                messages.push(LlmMessage {
+                req.messages.push(LlmMessage {
                     role: Role::User,
                     parts: vec![Part::Text(format!(
                         "That answer does not work: {why}. Answer again with only the JSON object."
@@ -649,11 +962,7 @@ async fn decide(
             Err(_) => break,
         }
     }
-    (
-        Err(NoPlan::Stop(copy::DRIVE_CONFUSED.into())),
-        model,
-        ms_since(started),
-    )
+    (Err(NoPlan::Confused), model, ms_since(started))
 }
 
 fn ms_since(t: Instant) -> u64 {
@@ -704,16 +1013,221 @@ impl Did {
     }
 }
 
+/// Attempts spend budget even when rejected. Only real driver results can be
+/// reported to the user or satisfy a requested side effect.
+#[derive(Default)]
+struct ActionLog {
+    attempts: usize,
+    last: Option<StepOutcome>,
+    unresolved: Option<Verb>,
+    wrote: bool,
+    saved: bool,
+}
+
+impl ActionLog {
+    fn record(&mut self, out: &StepOutcome) {
+        if matches!(out, StepOutcome::Done { .. } | StepOutcome::WouldDo { .. }) {
+            self.last = Some(out.clone());
+        }
+    }
+
+    fn observe(&mut self, act: &Act, ok: bool, delivered: Option<StepOutcome>) {
+        if !ok {
+            if self.unresolved != Some(Verb::Type) {
+                self.unresolved = Some(act.verb);
+            }
+            return;
+        }
+        let Some(out) = delivered else { return };
+        self.record(&out);
+        let StepOutcome::Done { label, .. } = &out else {
+            return;
+        };
+        if act.verb == Verb::Type {
+            self.wrote = true;
+            self.saved = false;
+        }
+        self.saved |= saves(act, label);
+        // Looking, waiting, navigating and scrolling cannot fix a rejected write.
+        // A menu command can, for example, recover via its exact shortcut.
+        let resolved = match self.unresolved {
+            Some(Verb::Type) => act.verb == Verb::Type,
+            Some(Verb::Open) => act.verb == Verb::Open,
+            Some(Verb::Scroll) => act.verb == Verb::Scroll,
+            _ => !matches!(
+                act.verb,
+                Verb::Wait | Verb::Look | Verb::Think | Verb::Scroll | Verb::Open
+            ),
+        };
+        if resolved {
+            self.unresolved = None;
+        }
+    }
+}
+
+fn saves(act: &Act, label: &str) -> bool {
+    match act.verb {
+        Verb::Key => act
+            .keys
+            .as_deref()
+            .is_some_and(|k| k.eq_ignore_ascii_case("cmd+s")),
+        Verb::Menu => act
+            .path
+            .as_ref()
+            .and_then(|p| p.last())
+            .is_some_and(|label| label.eq_ignore_ascii_case("save")),
+        Verb::Click => label.eq_ignore_ascii_case("save"),
+        _ => false,
+    }
+}
+
+#[derive(Default)]
+struct Required {
+    write: bool,
+    save: bool,
+    answer: bool,
+    after_save: Option<String>,
+}
+
+impl Required {
+    fn for_goal(goal: &Goal, launch: Option<&Launch>) -> Self {
+        let words = said_words(launch.map_or(&goal.text, |l| &l.follow_up));
+        let w = unled(&words);
+        if is_question(w) || launch.is_some_and(|l| matches!(l.pending, FollowUp::Answer)) {
+            return Self {
+                answer: true,
+                ..Self::default()
+            };
+        }
+        let write = w.iter().enumerate().any(|(i, word)| {
+            let starts = i == 0 || matches!(w[i - 1].as_str(), "then" | "and");
+            starts
+                && matches!(
+                    word.as_str(),
+                    "type" | "write" | "jot" | "compose" | "draft" | "append"
+                )
+        }) || (wants_fresh_note(goal)
+            && w.iter().any(|s| {
+                matches!(
+                    s.as_str(),
+                    "with" | "containing" | "saying" | "titled" | "called"
+                )
+            }));
+        let after_save = launch_after_save(&goal.text).map(|job| job.name);
+        let write = write
+            || (after_save.is_some()
+                && w.first()
+                    .is_some_and(|verb| matches!(verb.as_str(), "add" | "put" | "insert"))
+                && w.iter().any(|word| {
+                    matches!(
+                        word.as_str(),
+                        "text"
+                            | "line"
+                            | "paragraph"
+                            | "word"
+                            | "list"
+                            | "doc"
+                            | "document"
+                            | "note"
+                    )
+                }));
+        let words = w.join(" ");
+        let save = after_save.is_some()
+            || [" and save", " then save", " and save it", " then save it"]
+                .iter()
+                .any(|suffix| words.ends_with(suffix));
+        Self {
+            write,
+            save,
+            answer: false,
+            after_save,
+        }
+    }
+
+    fn final_app(&self, app: &String) -> bool {
+        self.after_save
+            .as_ref()
+            .is_some_and(|name| step::names_an_app(std::slice::from_ref(app), name))
+    }
+}
+
 /// What a batch carries from one action to the next.
 #[derive(Default)]
 struct Scratch {
+    /// A driver receipt is not evidence that pressing the same control a
+    /// second time is useful. Bind this to observed state, not model numbers.
+    unchanged_click: Option<(wingsuit_proto::screen::WindowRef, u64, Selector)>,
+    /// Receipt for just this attempt, consumed before the next step begins.
+    delivered: Option<StepOutcome>,
     /// What a `look` saw, for the next observation.
     looked: Option<String>,
     /// A risky or confirmed action whose check could not tell.
     cant_tell: Option<String>,
     /// The text field this batch last clicked or typed into: where a `type` with no number goes.
     field: Option<u32>,
+    /// A rejected write must not be followed by "done" until the new note was filled.
+    note_write_blocked: bool,
+    /// Only used in memory to compare the next observation with our own write.
+    note_write: Option<(wingsuit_proto::screen::WindowRef, String)>,
 }
+
+/// A request to make a separate note or list gives no permission to append to the
+/// note that happened to be selected. Editing "this note" stays on the usual path.
+fn wants_fresh_note(goal: &Goal) -> bool {
+    let words = said_words(&goal.text);
+    if [
+        "this note",
+        "current note",
+        "existing note",
+        "selected note",
+    ]
+    .iter()
+    .any(|target| holds(&words, target))
+    {
+        return false;
+    }
+    [
+        "new note",
+        "new list",
+        "make a note",
+        "write a note",
+        "create a note",
+        "make a list",
+        "create a list",
+        "jot down a note",
+    ]
+    .iter()
+    .any(|p| holds(&words, p))
+        || (["jot down a", "make a", "create a", "write a"]
+            .iter()
+            .any(|p| holds(&words, p))
+            && words.iter().any(|w| w == "list"))
+}
+
+// Notes swaps the editor contents in place. The window id alone cannot tell us
+// whether the new note is ready or which element number is its blank body.
+fn starts_note(act: &Act, obs: &Observed) -> bool {
+    obs.snap.info.bundle_id == "com.apple.Notes"
+        && match act.verb {
+            Verb::Menu => act
+                .path
+                .as_ref()
+                .and_then(|p| p.last())
+                .is_some_and(|s| s == "New Note"),
+            Verb::Key => act
+                .keys
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("cmd+n")),
+            Verb::Click => act
+                .n
+                .and_then(|n| element(obs, n))
+                .is_some_and(|e| e.label == "New Note"),
+            _ => false,
+        }
+}
+
+const NOTE_VERIFIED: &str = "The text is verified in the new note. Do not recreate it or type again. Finish if nothing else remains.";
+const FRESH_NOTE: &str = "Protect the existing note. Choose File > New Note first, then check for a blank body before typing.";
 
 /// Words that ask to close, quit or undo something: only then may the loop do it.
 const CLOSE_WORDS: [&str; 7] = ["close", "quit", "shut", "dismiss", "undo", "redo", "revert"];
@@ -896,7 +1410,7 @@ fn sensitive(app: &str) -> Option<&'static str> {
 /// the note.
 fn unasked(goal: &Goal, win: &WindowInfo, act: &Act, note: &str) -> Option<String> {
     match act.verb {
-        Verb::Wait | Verb::Look => None,
+        Verb::Wait | Verb::Look | Verb::Think => None,
         Verb::Open => {
             let app = act.app.as_deref().unwrap_or("").trim();
             if app.is_empty() || names(goal, app) {
@@ -915,17 +1429,58 @@ fn unasked(goal: &Goal, win: &WindowInfo, act: &Act, note: &str) -> Option<Strin
     }
 }
 
-/// The loop ends at a macOS prompt: it is the user's to answer.
-fn prompt_end(ctx: &AgentCtx) -> DriveEnd {
-    ctx.ui
-        .send(CoreMsg::Bar(bar_waiting(&ctx.name, copy::MACOS_PROMPT)));
-    DriveEnd::Ended(StepOutcome::Blocked(copy::MACOS_PROMPT.to_string()))
+/// Guards outside the step pipeline have no step to display their refusal.
+fn blocked_end(ctx: &AgentCtx, text: impl Into<String>) -> DriveEnd {
+    let text = text.into();
+    ctx.ui.send(CoreMsg::Bar(bar_problem(&ctx.name, &text)));
+    DriveEnd::Ended(StepOutcome::Blocked(text))
 }
 
 /// The element candidate `n` stands for.
 fn element(obs: &Observed, n: u32) -> Option<&Element> {
     let c = obs.list.by_n(n)?;
     obs.snap.elements.iter().find(|e| e.idx == c.element_idx)
+}
+
+/// Recognize the intended operation at its source. Only fixed labels cross
+/// into shared progress. The actual keys and menu paths stay in history.
+fn progress_action(act: &Act, obs: &Observed, win: &WindowInfo) -> Option<&'static str> {
+    let label = act
+        .n
+        .and_then(|n| element(obs, n))
+        .map_or("", |e| e.label.as_str());
+    if saves(act, label) {
+        return Some("Save the document");
+    }
+    let document = DOCUMENT_APPS.contains(&win.bundle_id.as_str());
+    let browser = web::Browser::from_bundle_id(&win.bundle_id).is_some();
+    let close = || {
+        if browser {
+            "Close the tab"
+        } else if document {
+            "Close the document"
+        } else {
+            "Close the window"
+        }
+    };
+    let item = match act.verb {
+        Verb::Open => return Some("Open the app"),
+        Verb::Key => match act.keys.as_deref()?.to_ascii_lowercase().as_str() {
+            "cmd+w" | "command+w" | "⌘w" => return Some(close()),
+            "cmd+q" | "command+q" | "⌘q" => return Some("Quit the app"),
+            _ => return None,
+        },
+        Verb::Menu => act.path.as_ref()?.last()?.as_str(),
+        Verb::Click => label,
+        _ => return None,
+    };
+    match item.trim().to_ascii_lowercase().as_str() {
+        "close" if act.verb == Verb::Menu => Some(close()),
+        "close document" => Some("Close the document"),
+        "close window" => Some("Close the window"),
+        "close tab" => Some("Close the tab"),
+        _ => None,
+    }
 }
 
 /// What a panel line and the history call an action.
@@ -951,7 +1506,7 @@ fn describe(act: &Act, obs: &Observed) -> (String, String) {
             .unwrap_or_default(),
         Verb::Scroll => act.dir.clone().unwrap_or_else(|| "down".into()),
         Verb::Open => act.app.clone().unwrap_or_default(),
-        Verb::Wait | Verb::Look => String::new(),
+        Verb::Wait | Verb::Look | Verb::Think => String::new(),
     };
     let verb = match act.verb {
         Verb::Key => "press",
@@ -983,7 +1538,7 @@ async fn app_window(ctx: &AgentCtx, app: &str, opened: Option<WindowInfo>) -> Op
     }
     let until = Instant::now() + OPEN_WAIT;
     loop {
-        let ws = ctx.driver.list_windows().await.unwrap_or_default();
+        let ws = ctx.driver.visible_windows().await.unwrap_or_default();
         let mine: Vec<&WindowInfo> = ws
             .iter()
             .filter(|w| w.on_screen && w.app_name.eq_ignore_ascii_case(app))
@@ -1038,6 +1593,8 @@ async fn act_one(
     note: &str,
     host: &dyn DriveHost,
     scratch: &mut Scratch,
+    page: Option<&WebRequest>,
+    ticket: &observation::Ticket,
 ) -> Did {
     if let Some(no) = unasked(goal, win, act, note) {
         return Did::failed(no);
@@ -1059,6 +1616,14 @@ async fn act_one(
     // A Return the loop chose that may send: it counts down like a Send.
     let mut risk = None;
     let (action, aim, intent) = match act.verb {
+        // The loop takes a think before it reaches the app.
+        Verb::Think => {
+            return Did {
+                ok: true,
+                said: "the next turn thinks it through".into(),
+                flow: Flow::Look,
+            };
+        }
         Verb::Wait => {
             tokio::select! {
                 biased;
@@ -1089,6 +1654,15 @@ async fn act_one(
                 Ok(el) => el,
                 Err(did) => return did,
             };
+            if let Some((window, state, selector)) = &scratch.unchanged_click
+                && *window == win.win
+                && selector.matches(el)
+                && *state == obs.state
+            {
+                return Did::failed(
+                    "that control showed no change, do not repeat it. Choose a different approach or ask for help",
+                );
+            }
             let kind = if act.verb == Verb::Click {
                 ActionKind::Click
             } else {
@@ -1125,12 +1699,7 @@ async fn act_one(
                     let found = scratch
                         .field
                         .and_then(|n| element(obs, n))
-                        .or_else(|| {
-                            obs.snap
-                                .elements
-                                .iter()
-                                .find(|e| e.focused && commit::is_text_role(&e.role))
-                        })
+                        .or_else(|| fields.iter().copied().find(|e| e.focused))
                         .or_else(|| (fields.len() == 1).then(|| fields[0]));
                     match found {
                         Some(el) => el,
@@ -1140,6 +1709,23 @@ async fn act_one(
             };
             if verify::is_secure(el) || crate::plan::names_secret(&el.label) {
                 return Did::failed(copy::DRIVE_NO_PASSWORDS);
+            }
+            if win.bundle_id == "com.apple.Notes"
+                && el.role == "AXTextArea"
+                && el.value.as_deref().is_none_or(|s| !s.trim().is_empty())
+                && wants_fresh_note(goal)
+            {
+                if scratch.note_write.as_ref().is_some_and(|(id, written)| {
+                    *id == win.win
+                        && el
+                            .value
+                            .as_deref()
+                            .is_some_and(|v| v.trim() == written.trim())
+                }) {
+                    return Did::failed(NOTE_VERIFIED);
+                }
+                scratch.note_write_blocked = true;
+                return Did::failed(FRESH_NOTE);
             }
             scratch.field = obs
                 .list
@@ -1216,6 +1802,19 @@ async fn act_one(
                     Ok(el) => el,
                     Err(did) => return did,
                 },
+                // A browser's scrollable toolbar and embedded frames are not
+                // the page. Some pages expose only the document itself.
+                None if page.is_some() => {
+                    let mut document = obs.snap.elements.iter().filter(|e| link::in_document(e));
+                    let target = document
+                        .clone()
+                        .find(|e| e.role == "AXScrollArea")
+                        .or_else(|| document.find(|e| e.role == "AXWebArea"));
+                    let Some(el) = target else {
+                        return Did::failed("nothing here scrolls");
+                    };
+                    el
+                }
                 None => match obs
                     .snap
                     .elements
@@ -1246,7 +1845,7 @@ async fn act_one(
                 return Did::end(
                     false,
                     "stopped: that app is private",
-                    DriveEnd::Ended(StepOutcome::Blocked(copy::drive_blackout(&app))),
+                    blocked_end(ctx, copy::drive_blackout(app.trim())),
                 );
             }
             let i = Intent {
@@ -1256,7 +1855,14 @@ async fn act_one(
             (ActionKind::Open, Aim::App(app), i)
         }
     };
-    let acted = step::drive_action(ctx, win, &intent, action, aim, risk).await;
+    let aim = match (page, aim) {
+        (Some(page), Aim::Element(selector)) => Aim::Link(link::Request::OnPage {
+            page: page.clone(),
+            selector,
+        }),
+        (_, aim) => aim,
+    };
+    let mut acted = step::drive_planned_action(ctx, win, &intent, action, aim, risk, ticket).await;
     if acted.looped {
         return Did::end(
             false,
@@ -1268,8 +1874,48 @@ async fn act_one(
         return Did::failed(copy::DRIVE_NOT_THERE);
     }
     if let Some(t) = acted.stepped.cant_tell.clone() {
-        scratch.cant_tell = Some(t);
+        scratch.cant_tell = Some(t.clone());
+        return Did::end(false, "stopped: uncertain delivery", DriveEnd::Stopped(t));
     }
+    if let StepOutcome::Done { label, .. } = &acted.stepped.out
+        && !acted.stepped.verified
+        && saves(act, label)
+    {
+        return Did::end(
+            false,
+            "stopped: uncertain save",
+            DriveEnd::Stopped("I couldn't verify the save. Please check the document.".into()),
+        );
+    }
+    if page.is_some()
+        && matches!(act.verb, Verb::Click | Verb::Select)
+        && matches!(acted.stepped.out, StepOutcome::Done { .. })
+        && !acted.stepped.verified
+    {
+        return Did::failed(
+            "clicked once but the change couldn't be verified. Read the page again before repeating it",
+        );
+    }
+    // A click that may have left the page ends the batch: the rest of it
+    // was planned on the old page.
+    let left_page = page.is_some_and(|page| {
+        matches!(act.verb, Verb::Click | Verb::Select)
+            && acted
+                .page_after
+                .as_ref()
+                .is_none_or(|after| !page.matches_exactly(after, &after.info))
+    });
+    // A different tab updating is not evidence about this document. A
+    // verified navigation remains a change even when its controls look alike.
+    if let (Some(page), Some(after)) = (page, acted.page_after.as_ref())
+        && matches!(act.verb, Verb::Click | Verb::Select)
+        && let StepOutcome::Done { changed, .. } = &mut acted.stepped.out
+        && *changed
+        && page.matches_exactly(after, &after.info)
+    {
+        *changed = document_only(after).digest() != obs.state;
+    }
+    scratch.delivered = Some(acted.stepped.out.clone());
     match acted.stepped.out {
         StepOutcome::Done { changed, .. } => {
             if act.verb == Verb::Open {
@@ -1278,11 +1924,10 @@ async fn act_one(
                     return Did::failed(copy::opened_no_window(&app));
                 };
                 if !ctx.cfg.blackout_list().allows(&next.bundle_id) {
-                    let text = copy::drive_blackout(&next.app_name);
                     return Did::end(
                         false,
                         "stopped: that app is private",
-                        DriveEnd::Ended(StepOutcome::Blocked(text)),
+                        blocked_end(ctx, copy::drive_blackout(&next.app_name)),
                     );
                 }
                 if !host.enter(&next).await {
@@ -1291,7 +1936,39 @@ async fn act_one(
                 *win = next;
                 return Did::ok(format!("done: now in {}", win.app_name));
             }
-            if changed {
+            if !changed
+                && matches!(act.verb, Verb::Click | Verb::Select)
+                && let Some(el) = act.n.and_then(|n| element(obs, n))
+            {
+                let words = said_words(&goal.text);
+                let words = unled(&words);
+                if !(starts_with(words, "double click")
+                    || starts_with(words, "double-click")
+                    || (starts_with(words, "click")
+                        && (holds(words, "twice") || holds(words, "two times"))))
+                {
+                    scratch.unchanged_click = Some((win.win, obs.state, Selector::of(el)));
+                    if page.is_some()
+                        && !words.iter().any(|w| {
+                            matches!(w.as_str(), "click" | "tap" | "press" | "hit" | "select")
+                        })
+                    {
+                        return Did::failed(
+                            "pressed once but the page has not changed, do not repeat it. Try a different control or ask for help",
+                        );
+                    }
+                    return Did::ok(
+                        "pressed once without a visible change, do not repeat it. Check the result or try a different control",
+                    );
+                }
+            }
+            if left_page {
+                Did {
+                    ok: true,
+                    said: "done: the page changed".into(),
+                    flow: Flow::Look,
+                }
+            } else if changed {
                 Did::ok("done")
             } else {
                 Did::ok("done, but nothing visibly changed")
@@ -1337,7 +2014,7 @@ pub async fn drive_seeded(
     let limits = ctx.cfg.drive;
     let mut win = start.clone();
     let mut turns = 0;
-    let mut actions = 0;
+    let mut actions = ActionLog::default();
     let mut cant_tell = None;
     let end = run(
         ctx,
@@ -1355,7 +2032,8 @@ pub async fn drive_seeded(
     Driven {
         end,
         turns,
-        actions,
+        actions: actions.attempts,
+        last_action: actions.last,
         win,
         cant_tell,
     }
@@ -1364,27 +2042,26 @@ pub async fn drive_seeded(
 /// The bar (and speech) at the end: an answer or a question stays up, and so does why the
 /// loop stopped.
 fn show_end(ctx: &AgentCtx, end: &DriveEnd) {
-    let show = |text: &str| ctx.ui.send(CoreMsg::Bar(bar_waiting(&ctx.name, text)));
     match end {
         DriveEnd::Done {
             answer: Some(answer),
         } => {
-            show(answer);
+            ctx.ui.send(CoreMsg::Bar(bar_answer(&ctx.name, answer)));
             if ctx.cfg.speak_confirms {
                 ctx.ui.send(CoreMsg::Speak {
                     text: answer.clone(),
                 });
             }
         }
-        DriveEnd::Asked(q) => show(q),
-        DriveEnd::Stopped(text) => show(text),
+        DriveEnd::Asked(q) => ctx.ui.send(CoreMsg::Bar(bar_waiting(&ctx.name, q))),
+        DriveEnd::Stopped(text) => ctx.ui.send(CoreMsg::Bar(bar_problem(&ctx.name, text))),
         DriveEnd::Done { answer: None } | DriveEnd::Cancelled | DriveEnd::Ended(_) => {}
     }
 }
 
 /// When a goal's time is up. The time the user holds the agent (a pause, a countdown:
 /// [`PauseGate::held_for`]) is not the goal's, and moves the end back by as much.
-struct Deadline<'a> {
+pub(crate) struct Deadline<'a> {
     gate: &'a PauseGate,
     /// The end with nothing held.
     ends: Instant,
@@ -1393,7 +2070,7 @@ struct Deadline<'a> {
 }
 
 impl<'a> Deadline<'a> {
-    fn new(gate: &'a PauseGate, total: Duration) -> Self {
+    pub(crate) fn new(gate: &'a PauseGate, total: Duration) -> Self {
         Self {
             gate,
             ends: Instant::now() + total,
@@ -1405,12 +2082,12 @@ impl<'a> Deadline<'a> {
         self.ends + self.gate.held_for().saturating_sub(self.before)
     }
 
-    fn passed(&self) -> bool {
+    pub(crate) fn passed(&self) -> bool {
         Instant::now() >= self.at()
     }
 
     /// Returns once the time is up.
-    async fn wait(&self) {
+    pub(crate) async fn wait(&self) {
         while !self.passed() {
             tokio::time::sleep_until(self.at()).await;
         }
@@ -1424,24 +2101,51 @@ async fn run(
     goal: &Goal,
     host: &dyn DriveHost,
     turns: &mut usize,
-    actions: &mut usize,
+    actions: &mut ActionLog,
     cant_tell: &mut Option<String>,
     limits: crate::config::DriveLimits,
     seed: Vec<String>,
 ) -> DriveEnd {
-    let Some(llm) = ctx.llm.clone() else {
-        return DriveEnd::Stopped(copy::DRIVE_NO_MODEL.into());
-    };
-    ctx.ui
-        .send(CoreMsg::Bar(bar_driving(&ctx.name, copy::DRIVE_START)));
+    let local_progress = host.progress(Progress::ReadWindow);
+    if !local_progress {
+        ctx.ui
+            .send(CoreMsg::Bar(bar_driving(&ctx.name, copy::DRIVE_START)));
+    }
     if !host.enter(win).await {
         return DriveEnd::Cancelled;
     }
+    let leased = host.manages_leases();
+    let mut ticket = match observation::Ticket::new(ctx, win, leased) {
+        Ok(ticket) => ticket,
+        Err(end) => return end,
+    };
     let mut history: Vec<String> = seed;
     let mut scratch = Scratch::default();
+    let launch = launch_follow_up(&goal.text);
+    let mut required = Required::for_goal(goal, launch.as_ref());
+    let mut pending = launch.as_ref().map(|l| l.pending);
+    let mut page = launch.and_then(|l| l.page);
+    let browser_controls = browser_navigation(goal);
+    let mut navigated = false;
+    let mut rejected = None;
+    let mut repeats = 0;
+    let mut reminded = false;
+    let mut rejections = 0;
+    let mut retry_plan = false;
+    // How hard the next turn thinks; `harder` asks the next turn to escalate.
+    let mut mind = Mind::Quick;
+    let mut harder = false;
+    // The reasoning model failed once (slow or unreachable): the planner carries the goal.
+    let mut reason_down = false;
+    // A question a quick turn drafted, held while the reasoning model tries to resolve it.
+    let mut drafted: Option<String> = None;
     // The whole goal's time, turns and actions together. Checked between actions, never in
     // the middle of one: an action is never cut off on its way to the app.
-    let total = if llm.uses_cloud() {
+    let total = if ctx
+        .llm
+        .as_ref()
+        .is_some_and(|llm| llm.uses_cloud_for(LlmRole::Plan))
+    {
         limits.cloud_total_ms
     } else {
         limits.local_total_ms
@@ -1457,36 +2161,141 @@ async fn run(
         }
         // A pause (barge-in, or the user taking the window back) holds the loop here; Stop
         // ends it.
-        tokio::select! {
-            biased;
-            () = ctx.cancel.cancelled() => return DriveEnd::Cancelled,
-            () = ctx.gate.wait() => {}
+        match ticket.begin(ctx).await {
+            Err(end) => return end,
+            Ok(true) => {
+                // Keep completed actions, never a picture or permission to
+                // follow a changed page from the interrupted observation.
+                scratch.looked = None;
+                navigated = false;
+                retry_plan = true;
+                if *turns > 0 {
+                    history.push("The user changed the view. Read it again. Keep completed steps and never repeat an input that may have landed.".into());
+                }
+            }
+            Ok(false) => {}
         }
         // Blackout: never observed, never acted on. A macOS prompt is the user's to answer:
         // never observed either.
         if !ctx.cfg.blackout_list().allows(&win.bundle_id) {
-            let text = copy::blackout(&win.app_name);
-            ctx.ui.send(CoreMsg::Bar(bar_waiting(&ctx.name, &text)));
-            return DriveEnd::Ended(StepOutcome::Blocked(text));
+            return blocked_end(ctx, copy::blackout(&win.app_name));
         }
         if sysprompt::is_prompt(win) {
-            return prompt_end(ctx);
+            return blocked_end(ctx, copy::MACOS_PROMPT);
+        }
+        let first = *turns == 0 && history.is_empty();
+        if first && let Some(request) = link::Request::parse(&goal.text) {
+            let line = host.line("Click");
+            let end = request.run(ctx, win, goal, &mut actions.attempts).await;
+            host.line_end(
+                line,
+                matches!(
+                    end,
+                    DriveEnd::Ended(StepOutcome::Done { .. } | StepOutcome::WouldDo { .. })
+                ),
+            );
+            return end;
+        }
+        if first && page.is_none() {
+            if let Some(end) = fields::run(ctx, win, goal).await {
+                return end;
+            }
+            if let Some(end) = edit::run(ctx, win, goal, host, actions, &ends).await {
+                return end;
+            }
+            if let Some(end) = format::run(ctx, win, goal, host, actions, &ends).await {
+                return end;
+            }
+        }
+        let Some(llm) = ctx.llm.as_ref() else {
+            return DriveEnd::Stopped(copy::DRIVE_NO_MODEL.into());
+        };
+        if std::mem::take(&mut harder) && mind == Mind::Quick && !reason_down && can_escalate(llm) {
+            mind = Mind::Deep;
+        }
+        if page.is_some() && web::Browser::from_bundle_id(&win.bundle_id).is_none() {
+            return DriveEnd::Stopped(copy::DRIVE_PAGE_CHANGED.into());
         }
         *turns += 1;
         let turn = *turns;
-        let obs = tokio::select! {
-            biased;
-            () = ctx.cancel.cancelled() => return DriveEnd::Cancelled,
-            o = observe(ctx, win, goal, scratch.looked.take()) => o,
-        };
-        let obs = match obs {
-            Ok(o) => o,
-            Err(e) => return DriveEnd::Ended(StepOutcome::Failed(e.to_string())),
+        if turn > 1 {
+            host.progress(if std::mem::take(&mut retry_plan) || rejected.is_some() {
+                Progress::RetryPlan
+            } else {
+                Progress::CheckResult
+            });
+        }
+        let existing_page = web::Browser::from_bundle_id(&win.bundle_id)
+            .filter(|_| page.is_none() && !browser_controls);
+        let read = observe(
+            ctx,
+            win,
+            goal,
+            scratch.looked.take(),
+            page.is_some() || existing_page.is_some(),
+        );
+        let mut obs = match ticket.read_only(ctx, read).await {
+            Ok(Some(Ok(o))) => o,
+            Ok(Some(Err(e))) => return DriveEnd::Ended(StepOutcome::Failed(e.to_string())),
+            Ok(None) => continue,
+            Err(end) => return end,
         };
         // A window that asks to Allow access is a macOS prompt, whatever app shows it: never
         // listed to the model, never clicked.
         if sysprompt::asks_to_allow(&obs.snap) {
-            return prompt_end(ctx);
+            return blocked_end(ctx, copy::MACOS_PROMPT);
+        }
+        // The user can start an activity in a page that was already open.
+        // Pin it exactly as we do a page opened in this turn, before any
+        // observation is sent or a model-provided action can be attempted.
+        if let Some(browser) = existing_page {
+            let Some(address) = web::https_address(&obs.snap, win) else {
+                return DriveEnd::Stopped(copy::DRIVE_PAGE_CHANGED.into());
+            };
+            page = Some(WebRequest {
+                browser: Some(browser),
+                url: address.to_owned(),
+            });
+        }
+        if let Some(target) = &mut page {
+            // A click can navigate within this site. Pin the next action to
+            // the newly observed URL. Never send an unrelated tab to Plan.
+            if navigated {
+                win.title.clone_from(&obs.snap.info.title);
+                if let Some(address) = web::https_address(&obs.snap, win)
+                    && let Some((host, _)) = web::https_parts(&target.url)
+                    && let Some((actual, _)) = web::https_parts(address)
+                    && host.eq_ignore_ascii_case(actual)
+                {
+                    target.url = address.to_owned();
+                }
+            }
+            let Some(address) = target.loaded_address(&obs.snap, win) else {
+                return DriveEnd::Stopped(copy::DRIVE_PAGE_CHANGED.into());
+            };
+            // A known redirect can change the origin or article path on load.
+            // Pin the plan and its commit check to the actual document.
+            target.url = address.to_owned();
+            if turn == 1 {
+                history.push("The requested page is open and verified.".into());
+            }
+        }
+        // This guidance is specific to the current editor. Leaving it in history
+        // after New Note can prompt a smaller model to recreate the note.
+        if win.bundle_id == "com.apple.Notes"
+            && wants_fresh_note(goal)
+            && let Some(body) = obs.snap.elements.iter().find(|e| e.role == "AXTextArea")
+        {
+            let value = body.value.as_deref().map(str::trim);
+            if let Some((id, written)) = &scratch.note_write {
+                if *id == win.win && value == Some(written.trim()) {
+                    obs.text.push_str(NOTE_VERIFIED);
+                    obs.text.push('\n');
+                }
+            } else if value.is_none_or(|v| !v.is_empty()) {
+                obs.text.push_str(FRESH_NOTE);
+                obs.text.push('\n');
+            }
         }
         let keep = limits.history.max(1);
         let recent = &history[history.len().saturating_sub(keep)..];
@@ -1496,58 +2305,255 @@ async fn run(
             .start(names::DRIVE_TURN)
             .utterance(goal.utterance)
             .agent(&ctx.name)
-            .attr("turn", json!(turn));
+            .attr("turn", json!(turn))
+            .attr(
+                "mind",
+                json!(match mind {
+                    Mind::Quick => "quick",
+                    Mind::Deep => "deep",
+                }),
+            );
+        let mut cost = TurnCost::default();
+        if turn == 1 {
+            host.progress(if obs.reading_file {
+                Progress::ReadDocument
+            } else {
+                Progress::Plan
+            });
+        }
         let (plan, model, ms) = tokio::select! {
             biased;
-            d = decide(ctx, &llm, text, turn == 1) => d,
+            d = decide(ctx, host, llm, text, turn == 1, mind, &mut cost, &ticket) => d,
             () = ends.wait() => {
                 span.attr("outcome", json!("too long")).end();
                 return too_long();
             }
         };
-        let span = span.attr("model", json!(model)).attr("ms", json!(ms));
+        let span = span
+            .attr("model", json!(model))
+            .attr("ms", json!(ms))
+            .attr("attempts", json!(cost.attempts))
+            .attr("input_tokens", json!(cost.input_tokens))
+            .attr("output_tokens", json!(cost.output_tokens));
         let plan = match plan {
             Ok(p) => p,
-            Err(NoPlan::Cancelled) => {
-                span.attr("outcome", json!("cancelled")).end();
-                return DriveEnd::Cancelled;
+            Err(NoPlan::End(end)) => {
+                span.attr(
+                    "outcome",
+                    json!(if end == DriveEnd::Cancelled {
+                        "cancelled"
+                    } else {
+                        "stopped"
+                    }),
+                )
+                .end();
+                return end;
             }
-            Err(NoPlan::Stop(why)) => {
+            Err(NoPlan::Stale) => {
+                span.attr("outcome", json!("view_changed")).end();
+                continue;
+            }
+            Err(no) => {
                 span.attr("outcome", json!("stopped")).end();
-                return DriveEnd::Stopped(why);
+                // The reasoning model could not resolve a drafted question: the person gets it.
+                if let Some(q) = drafted.take() {
+                    return DriveEnd::Asked(q);
+                }
+                match (mind, &no) {
+                    // Slow or unreachable: the planner carries on without it.
+                    (Mind::Deep, NoPlan::Slow | NoPlan::Unreachable) => {
+                        mind = Mind::Quick;
+                        reason_down = true;
+                        retry_plan = true;
+                        continue;
+                    }
+                    // Two answers the planner garbled: the reasoning model takes the turn.
+                    (Mind::Quick, NoPlan::Confused) if !reason_down && can_escalate(llm) => {
+                        mind = Mind::Deep;
+                        retry_plan = true;
+                        continue;
+                    }
+                    _ => return DriveEnd::Stopped(no.stopped().into()),
+                }
             }
         };
+        drafted = None;
         span.attr("actions", json!(plan.actions.len()))
             .attr("done", json!(plan.done))
             .end();
-        if ctx.cancel.is_cancelled() {
-            return DriveEnd::Cancelled;
+        match ticket.current(ctx) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(end) => return end,
+        }
+        if plan.done && plan.actions.is_empty() && plan.ask.is_none() {
+            if actions.unresolved.is_some() {
+                return DriveEnd::Stopped(
+                    "I couldn't verify the last step. I stopped without repeating it.".into(),
+                );
+            }
+            let missing = if required.write && !actions.wrote {
+                Some(
+                    "The requested text has not been written. Continue in the verified document or ask for help.",
+                )
+            } else if required.save && !actions.saved {
+                Some(
+                    "The requested save has not been verified. Use Save in the correct document or ask for help.",
+                )
+            } else if required.after_save.is_some() {
+                Some("The app requested after Save has not opened. Open it or ask for help.")
+            } else if required.answer && plan.answer.as_deref().is_none_or(|s| s.trim().is_empty())
+            {
+                Some(
+                    "The question is still unanswered. Read the window and supply the requested answer, or ask for clarification.",
+                )
+            } else if matches!(pending, Some(FollowUp::Act | FollowUp::Scroll)) {
+                Some(
+                    "The action requested after opening is still unverified. Continue from this window. Never repeat an action that may have landed.",
+                )
+            } else {
+                None
+            };
+            if let Some(message) = missing {
+                if reminded {
+                    return DriveEnd::Stopped(copy::DRIVE_INCOMPLETE.into());
+                }
+                reminded = true;
+                retry_plan = true;
+                harder = true;
+                history.push(message.into());
+                continue;
+            }
+            if actions.last.is_none() && plan.answer.is_none() {
+                return DriveEnd::Stopped(copy::DRIVE_INCOMPLETE.into());
+            }
+        }
+        if obs.reading_file && !plan.actions.is_empty() {
+            return DriveEnd::Stopped(
+                "I couldn't answer from this document alone. I left it unchanged.".into(),
+            );
         }
         let note = clip(&plan.note, 60);
-        if !note.is_empty() {
+        if !local_progress && !note.is_empty() && !plan.done && plan.ask.is_none() {
             ctx.ui.send(CoreMsg::Bar(bar_driving(&ctx.name, &note)));
         }
         if let Some(q) = plan.ask {
-            return DriveEnd::Asked(clip(&q, 200));
+            let q = clip(&q, 200);
+            // Before the person is asked, the reasoning model gets one look to resolve it.
+            if mind == Mind::Quick && !reason_down && can_escalate(llm) {
+                mind = Mind::Deep;
+                retry_plan = true;
+                history.push(format!("{BEFORE_ASKING} {q}"));
+                drafted = Some(q);
+                continue;
+            }
+            return DriveEnd::Asked(q);
         }
         // Done means the observation shows the goal reached: with actions still to run, they
         // run and the next turn checks.
         if plan.done && plan.actions.is_empty() {
+            if scratch.note_write_blocked {
+                return DriveEnd::Stopped(
+                    "I couldn’t verify a new note, so I stopped before appending to an existing one.".into(),
+                );
+            }
+            // A "done" after changes has to be true: a second look at the same screen. Local
+            // models skip it (a second call would cost more than the turn), and it never blocks
+            // an answer or a goal it cannot judge.
+            if actions.attempts > 0
+                && plan.answer.is_none()
+                && !required.answer
+                && !ctx.cfg.dry_run
+                && llm.uses_cloud_for(LlmRole::Plan)
+            {
+                let span = ctx
+                    .tracer
+                    .start(names::DRIVE_VERIFY)
+                    .utterance(goal.utterance)
+                    .agent(&ctx.name);
+                let audit = format!(
+                    "{}\nThe agent says the goal is reached. Audit it.",
+                    turn_text(goal, recent, &obs, turn, limits.max_turns)
+                );
+                let verdict = audit_done(ctx, llm, audit).await;
+                span.attr(
+                    "verdict",
+                    json!(match &verdict {
+                        Some(Verdict::Achieved) => "achieved",
+                        Some(Verdict::NotAchieved(_)) => "not_achieved",
+                        None => "no_answer",
+                    }),
+                )
+                .end();
+                if let Some(Verdict::NotAchieved(reason)) = verdict {
+                    if rejections >= MAX_REJECTIONS {
+                        return DriveEnd::Stopped(format!(
+                            "I couldn't confirm it worked: {reason}."
+                        ));
+                    }
+                    rejections += 1;
+                    retry_plan = true;
+                    harder = true;
+                    history.push(format!("Not done yet: {reason}"));
+                    continue;
+                }
+            }
             return DriveEnd::Done {
                 answer: plan.answer.map(|a| clip(&a, 300)),
             };
         }
         scratch.field = None;
         for act in &plan.actions {
-            if *actions >= limits.max_actions {
+            // Thinking touches nothing: the rest of the batch waits for the deeper turn.
+            if act.verb == Verb::Think {
+                harder = true;
+                retry_plan = true;
+                history.push("think → the next turn takes the time to work it out".into());
+                break;
+            }
+            match ticket.current(ctx) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(end) => return end,
+            }
+            if actions.attempts >= limits.max_actions {
                 return DriveEnd::Stopped(copy::DRIVE_BUDGET.into());
             }
             if ends.passed() {
                 return too_long();
             }
-            *actions += 1;
+            // Saving an unedited document can persist someone else's changes.
+            if !ctx.cfg.dry_run && required.after_save.is_some() && required.write && !actions.wrote
+            {
+                let label = act
+                    .n
+                    .and_then(|n| element(&obs, n))
+                    .map_or("", |el| el.label.as_str());
+                if saves(act, label) {
+                    return DriveEnd::Stopped(
+                        "I couldn't verify the requested edit, so I stopped before saving.".into(),
+                    );
+                }
+            }
+            // Switching apps before Save would let a subsequent shortcut
+            // affect a different document and mask the unfinished first step.
+            if !ctx.cfg.dry_run
+                && act.verb == Verb::Open
+                && act.app.as_ref().is_some_and(|app| required.final_app(app))
+                && (!actions.saved || (required.write && !actions.wrote))
+            {
+                return DriveEnd::Stopped(
+                    "I couldn't verify the document was saved, so I stopped before switching apps."
+                        .into(),
+                );
+            }
+            actions.attempts += 1;
             let (line_text, hist) = describe(act, &obs);
-            let line = host.line(&line_text);
+            let line = if local_progress {
+                host.line(progress_action(act, &obs, win).unwrap_or(&line_text))
+            } else {
+                host.line(&line_text)
+            };
             let span = ctx
                 .tracer
                 .start(names::DRIVE_ACTION)
@@ -1557,7 +2563,7 @@ async fn run(
             let was = win.win;
             let did = act_one(
                 ctx,
-                &llm,
+                llm,
                 win,
                 goal,
                 &obs,
@@ -1565,24 +2571,83 @@ async fn run(
                 &plan.note,
                 host,
                 &mut scratch,
+                page.as_ref(),
+                &ticket,
             )
             .await;
             // Another window now: the rest of the batch was planned on the old one's
             // observation. The next turn looks at the new one first.
-            let did = if win.win != was && matches!(did.flow, Flow::Next) {
-                Did {
-                    flow: Flow::Look,
-                    ..did
-                }
-            } else {
-                did
-            };
+            let did =
+                if (win.win != was || starts_note(act, &obs)) && matches!(did.flow, Flow::Next) {
+                    Did {
+                        flow: Flow::Look,
+                        ..did
+                    }
+                } else {
+                    did
+                };
             if let Some(t) = scratch.cant_tell.take() {
                 *cant_tell = Some(t);
             }
+            actions.observe(act, did.ok, scratch.delivered.take());
+            if did.ok
+                && act.verb == Verb::Open
+                && actions.saved
+                && required.final_app(&win.app_name)
+            {
+                required.after_save = None;
+            }
             span.attr("outcome", json!(did.said)).end();
             host.line_end(line, did.ok);
+            harder |= !did.ok;
+            // Grounding errors can fail before the driver gets a chance to run
+            // its loop detector. Count consecutive identical rejections too.
+            if !did.ok && matches!(did.flow, Flow::Next) {
+                let failed = (was, act.clone(), did.said.clone());
+                if rejected.as_ref() == Some(&failed) {
+                    repeats += 1;
+                    if repeats >= 3 {
+                        return DriveEnd::Stopped(copy::DRIVE_LOOPED.into());
+                    }
+                } else {
+                    rejected = Some(failed);
+                    repeats = 1;
+                }
+            } else {
+                rejected = None;
+            }
+            if did.ok
+                && act.verb == Verb::Type
+                && win.bundle_id == "com.apple.Notes"
+                && wants_fresh_note(goal)
+                && scratch
+                    .field
+                    .and_then(|n| element(&obs, n))
+                    .is_some_and(|el| el.role == "AXTextArea")
+            {
+                scratch.note_write_blocked = false;
+                scratch.note_write = act.text.clone().map(|text| (win.win, text));
+            }
+            if did.ok
+                && match pending {
+                    Some(FollowUp::Act) => !matches!(
+                        act.verb,
+                        Verb::Open | Verb::Wait | Verb::Look | Verb::Think | Verb::Scroll
+                    ),
+                    Some(FollowUp::Scroll) => act.verb == Verb::Scroll,
+                    _ => false,
+                }
+            {
+                pending = None;
+            }
             history.push(format!("{hist} → {}", did.said));
+            navigated = did.ok && matches!(act.verb, Verb::Click | Verb::Select);
+            if win.win != was {
+                ticket = match observation::Ticket::new(ctx, win, leased) {
+                    Ok(ticket) => ticket,
+                    Err(end) => return end,
+                };
+            }
             match did.flow {
                 Flow::Next if did.ok => {}
                 // A failed action: the rest of the batch was planned on it.
@@ -1806,11 +2871,98 @@ fn unfilled(mut words: &[String]) -> &[String] {
 /// verb that takes an object with one after it.
 fn asks_for_something(words: &[String]) -> bool {
     let w = unfilled(words);
+    if needs_context(w) {
+        return true;
+    }
     match w {
         [first, ..] if GOAL_VERBS.contains(&first.as_str()) => true,
         [first, next, ..] if OBJECT_VERBS.contains(&first.as_str()) => {
             OBJECT_STARTS.contains(&next.as_str())
         }
+        _ => false,
+    }
+}
+
+/// Commands which need both an operand and its destination, or a transformation
+/// of what is on screen. A picker can choose "Add a photo" in one click. It
+/// cannot decide which list to edit, read it and add the right item.
+fn needs_context(words: &[String]) -> bool {
+    let mut words = words;
+    while let [first, tail @ ..] = words
+        && matches!(
+            first.as_str(),
+            "uh" | "uhh" | "um" | "umm" | "just" | "wingsuit"
+        )
+    {
+        words = unled(tail);
+    }
+    let [verb, object, rest @ ..] = words else {
+        return false;
+    };
+    if says_you(words) || plans_own(words) {
+        return false;
+    }
+    // Require a word on *both* sides of the preposition. "Move to Trash"
+    // and "Copy to clipboard" are single controls. Pointer commands have
+    // their own handler, and should not cause a document mutation.
+    let relation = |preps: &[&str]| rest.windows(2).any(|w| preps.contains(&w[0].as_str()));
+    // “Drop me a line in the morning” and “put milk in the fridge” are
+    // conversational. Require an on-screen object for ambiguous verbs.
+    let screen_object = || {
+        words[1..].iter().any(|w| {
+            matches!(w.as_str(), "this" | "these" | "those" | "selected")
+                || matches!(
+                    w.trim_end_matches('s'),
+                    "row"
+                        | "cell"
+                        | "column"
+                        | "sheet"
+                        | "spreadsheet"
+                        | "file"
+                        | "doc"
+                        | "document"
+                        | "folder"
+                        | "note"
+                        | "pdf"
+                        | "image"
+                        | "table"
+                        | "photo"
+                        | "tab"
+                        | "list"
+                        | "paragraph"
+                        | "field"
+                        | "slide"
+                        | "draft"
+                        | "email"
+                        | "report"
+                        | "attachment"
+                )
+                || w.contains('.')
+        })
+    };
+    match verb.as_str() {
+        "move"
+            if words
+                .iter()
+                .any(|w| matches!(w.as_str(), "cursor" | "pointer" | "mouse")) =>
+        {
+            false
+        }
+        "put" | "drop" | "stick" if !screen_object() => false,
+        "add" | "append" | "put" | "insert" | "move" | "copy" | "drop" | "stick" => relation(&[
+            "to", "in", "into", "onto", "above", "below", "under", "after", "before",
+        ]),
+        "remove" => relation(&["from"]),
+        "replace" => relation(&["with"]),
+        "swap" => relation(&["for", "with"]),
+        "update" | "change" => relation(&["to"]),
+        "list" => matches!(
+            object.as_str(),
+            "overdue" | "unread" | "pending" | "upcoming" | "recent"
+        ),
+        "zip" | "unzip" | "combine" | "merge" => screen_object(),
+        "compare" | "extract" | "analyze" | "analyse" | "explain" | "proofread" | "rewrite"
+        | "resize" | "calculate" => true,
         _ => false,
     }
 }
@@ -1873,6 +3025,352 @@ fn is_request(words: &[String]) -> bool {
     crate::spans::COMMAND_VERBS.contains(&first.as_str()) || asks_for_something(w)
 }
 
+/// A named document must not silently become whichever app has focus while
+/// its window is opening. Use the same filename rules for routing and acting.
+pub(crate) struct LocalDocument {
+    app: &'static str,
+    name: Vec<String>,
+}
+
+impl LocalDocument {
+    pub(crate) fn named(&self) -> bool {
+        !self.name.is_empty()
+    }
+
+    pub(crate) fn matches(&self, w: &WindowInfo) -> bool {
+        self.app == w.bundle_id
+            && edit::named(
+                &w.title,
+                &self.name.iter().map(String::as_str).collect::<Vec<_>>(),
+            )
+    }
+}
+
+/// Keep edits and Save together even without a configured language model.
+pub(crate) fn local_document(text: &str) -> Option<LocalDocument> {
+    const TEXT: &str = "com.apple.TextEdit";
+    let said = said_words(text);
+    let words: Vec<_> = unled(&said).iter().map(String::as_str).collect();
+    let (app, name) = if let Some(target) = format::target(&words) {
+        target
+    } else if let Some(name) = fields::target(&words) {
+        (TEXT, name)
+    } else {
+        return local_edit(text);
+    };
+    Some(LocalDocument {
+        app,
+        name: name.iter().map(|s| (*s).to_owned()).collect(),
+    })
+}
+
+pub(crate) fn local_edit(text: &str) -> Option<LocalDocument> {
+    Some(LocalDocument {
+        app: "com.apple.TextEdit",
+        name: edit::target(text)?,
+    })
+}
+
+/// "Reconcile it" refers back to the first clause even if the splitter doesn't
+/// know "reconcile". Keep this test local to a request with a known first step.
+fn dependent_request(words: &[String]) -> bool {
+    is_request(words)
+        || words.get(1).is_some_and(|x| PRONOUNS.contains(&x.as_str()))
+        || starts_with(words, "do the same")
+        || words.first().is_some_and(|w| {
+            matches!(
+                w.as_str(),
+                "win"
+                    | "solve"
+                    | "finish"
+                    | "complete"
+                    | "compare"
+                    | "explain"
+                    | "analyze"
+                    | "analyse"
+            )
+        })
+}
+
+#[derive(Clone, Copy)]
+enum FollowUp {
+    Act,
+    Answer,
+    Scroll,
+}
+
+struct Launch {
+    pending: FollowUp,
+    page: Option<WebRequest>,
+    follow_up: String,
+}
+
+/// Keep the address and dictated words intact. An ampersand in a URL is not
+/// a clause boundary and paths can be case-sensitive.
+pub(crate) fn joined_clauses(text: &str) -> Option<(&str, &str)> {
+    let mut at = 0;
+    for part in text.split_inclusive(char::is_whitespace) {
+        let word = part.trim_end();
+        let end = at + part.len();
+        if at > 0
+            && (word.eq_ignore_ascii_case("and")
+                || word.eq_ignore_ascii_case("then")
+                || word == "&")
+        {
+            return Some((&text[..at], &text[end..]));
+        }
+        if let Some(trimmed) = word.strip_suffix([',', ';', '…']) {
+            return Some((&text[..at + trimmed.len()], &text[end..]));
+        }
+        at = end;
+    }
+    None
+}
+
+pub(crate) struct LaunchAfterSave {
+    pub edit: String,
+    pub launch: String,
+    pub name: String,
+    pub background: bool,
+}
+
+/// Split only the final independent launch, leaving earlier actions and
+/// operand spellings intact. This same boundary governs planner completion.
+pub(crate) fn launch_after_save(text: &str) -> Option<LaunchAfterSave> {
+    if !text.split_whitespace().any(|w| {
+        w.trim_end_matches([',', ';', '.', '…', '!'])
+            .eq_ignore_ascii_case("save")
+    }) {
+        return None;
+    }
+    let text = crate::text::unfilled(text);
+    let mut tail = text.as_str();
+    let mut before = "";
+    while let Some((head, rest)) = joined_clauses(tail) {
+        before = text[..text.len() - tail.len() + head.len()].trim_end();
+        tail = rest.trim_start();
+        while let Some((join, rest)) = tail.split_once(char::is_whitespace)
+            && (join.eq_ignore_ascii_case("then") || join.eq_ignore_ascii_case("and"))
+        {
+            tail = rest.trim_start();
+        }
+    }
+    let words = said_words(before);
+    let words = unled(&words);
+    if !(starts_with(words, "save") || ends_in_save(words))
+        || words
+            .iter()
+            .any(|w| matches!(w.as_str(), "don't" | "dont" | "never" | "not"))
+        || web::parse(tail).is_some()
+    {
+        return None;
+    }
+    let quiet = background_open(tail);
+    let launch = quiet.as_deref().unwrap_or(tail);
+    let name = requested_app(launch)?;
+    if crate::files::explicit(&format!("open {name}")).is_some() {
+        return None;
+    }
+    Some(LaunchAfterSave {
+        edit: before.to_owned(),
+        launch: launch.to_owned(),
+        name,
+        background: quiet.is_some(),
+    })
+}
+
+/// Only an explicit first clause may authorize showing an application. A model's
+/// generated "open" or words inside a dictation have no say in this choice.
+pub(crate) fn requested_app(text: &str) -> Option<String> {
+    let text = crate::text::unfilled(text);
+    let target = joined_clauses(&text).map_or(text.as_str(), |(first, _)| first);
+    let said = said_words(target);
+    let rest = match unled(&said) {
+        [verb, rest @ ..] if matches!(verb.as_str(), "open" | "launch") => rest,
+        [verb, to, rest @ ..] if matches!(verb.as_str(), "switch" | "go") && to == "to" => rest,
+        _ => return None,
+    };
+    let name = rest.join(" ");
+    (!name.is_empty()).then_some(name)
+}
+
+/// Strip a presentation modifier only from an opening request. A phrase inside
+/// dictated text ("type in the background") belongs to the user's document.
+pub(crate) fn background_open(text: &str) -> Option<String> {
+    if !text.to_ascii_lowercase().contains("background") {
+        return None;
+    }
+    let opening = |s: &str| {
+        requested_app(s).is_some() || web::parse(s).is_some() || destination::needs_plan(s)
+    };
+    let first = joined_clauses(text).map_or(text, |(first, _)| first.trim_end());
+    // Keep the user's follow-up verbatim, including case and any dictated spaces.
+    for modifier in ["in the background", "in background"] {
+        let n = modifier.split_whitespace().count();
+        let prefix = text
+            .split_whitespace()
+            .take(n)
+            .collect::<Vec<_>>()
+            .join(" ");
+        if crate::text::words(&prefix) == modifier {
+            let mut rest = text.trim_start();
+            for _ in 0..n {
+                rest = rest.split_once(char::is_whitespace)?.1.trim_start();
+            }
+            if opening(rest) {
+                return Some(rest.to_owned());
+            }
+        }
+        let strip = |s: &str| {
+            let clean = crate::text::unfilled(s);
+            let parts: Vec<_> = clean.split_whitespace().collect();
+            let at = parts.len().checked_sub(n)?;
+            (crate::text::words(&parts[at..].join(" ")) == modifier).then(|| parts[..at].join(" "))
+        };
+        if let Some(command) = strip(first)
+            && opening(&command)
+        {
+            return Some(format!("{command}{}", &text[first.len()..]));
+        }
+        // A presentation preference may follow an entire web goal, but
+        // words after a dictation verb belong to the requested text.
+        if first.len() != text.len()
+            && let Some(goal) = strip(text)
+            && !said_words(&goal).iter().any(|w| {
+                matches!(
+                    w.as_str(),
+                    "type" | "write" | "dictate" | "paste" | "say" | "insert"
+                )
+            })
+            && (destination::needs_plan(&goal) || web_target(&goal).is_some())
+        {
+            return Some(goal);
+        }
+    }
+    None
+}
+
+/// Inspect the original utterance. A verb the fast splitter doesn't know can
+/// leave the whole follow-up inside the app name, or in a dictation span.
+fn launch_follow_up(text: &str) -> Option<Launch> {
+    let text = crate::text::unfilled(text);
+    let (target, mut rest) = joined_clauses(&text)?;
+    let said = said_words(target);
+    let words = unled(&said);
+    let opening = match words {
+        [verb, _, ..] if matches!(verb.as_str(), "open" | "launch") => true,
+        [verb, to, _, ..]
+            if matches!(verb.as_str(), "go" | "switch" | "navigate") && to == "to" =>
+        {
+            true
+        }
+        _ => false,
+    };
+    let mut page = web::parse(target);
+    // "Open Safari and go to … then click …" and "In Safari, open …
+    // and click …" both specify a single destination in two clauses.
+    if (opening || matches!(words.first().map(String::as_str), Some("in" | "on")))
+        && page.is_none()
+        && let Some((navigation, tail)) = joined_clauses(rest)
+        && let Some(request) = web::parse(&format!("{target} and {navigation}"))
+        && request.browser.is_some()
+    {
+        page = Some(request);
+        rest = tail;
+    }
+    if !opening && page.is_none() {
+        return None;
+    }
+    // Require a target before the join. Do not scan into dictated text looking
+    // for another verb, e.g. "open Notes and type bread and butter".
+    let follow_up = said_words(rest);
+    let mut next = follow_up.as_slice();
+    while let [w, tail @ ..] = next
+        && matches!(w.as_str(), "and" | "then")
+    {
+        next = tail;
+    }
+    let next = unled(next);
+    let next = if starts_with(next, "try to") {
+        &next[2..]
+    } else {
+        next
+    };
+    let verb = next.first()?.as_str();
+    if plans_own(next) {
+        return None;
+    }
+    // Literal dictation and concrete app steps are already executable. A URL
+    // needs its destination verified before even a simple click or scroll.
+    if page.is_none()
+        && (matches!(
+            verb,
+            "open"
+                | "launch"
+                | "switch"
+                | "type"
+                | "click"
+                | "press"
+                | "scroll"
+                | "paste"
+                | "select"
+        ) || starts_with(next, "write that")
+            || (verb == "write" && crate::spans::quoted_after(rest, verb)))
+    {
+        return None;
+    }
+    let pending = if is_question(next)
+        || TELL_ME.iter().any(|p| starts_with(next, p))
+        || matches!(
+            verb,
+            "summarize" | "summarise" | "compare" | "explain" | "analyze" | "analyse"
+        ) {
+        FollowUp::Answer
+    } else if verb == "scroll" {
+        FollowUp::Scroll
+    } else if page.is_some() || dependent_request(next) {
+        FollowUp::Act
+    } else {
+        return None;
+    };
+    Some(Launch {
+        pending,
+        page,
+        follow_up: rest.to_owned(),
+    })
+}
+
+/// A dependent launch must not fall back to a single pick, even if the
+/// opening step fired mid-sentence or a planning model isn't configured.
+pub(crate) fn launch_goal(text: &str) -> bool {
+    !crate::plan::names_secret(text)
+        && !crate::teach::is_how_to(text)
+        && launch_follow_up(text).is_some()
+}
+
+pub(crate) fn web_target(text: &str) -> Option<WebRequest> {
+    if crate::plan::names_secret(text) || crate::teach::is_how_to(text) {
+        return None;
+    }
+    launch_follow_up(text)?.page
+}
+
+/// "Look at the example and do the same" needs the observation and the instruction
+/// together. "Look at" on its own is also common in dictation.
+fn inspect_then_act(words: &[String]) -> bool {
+    if says_you(words) {
+        return false;
+    }
+    let after = match words {
+        [first, ..] if matches!(first.as_str(), "find" | "search" | "read" | "check") => 2,
+        _ if starts_with(words, "look at") || starts_with(words, "look up") => 3,
+        _ => return false,
+    };
+    words.iter().enumerate().skip(after).any(|(i, word)| {
+        matches!(word.as_str(), "and" | "then") && dependent_request(unfilled(&words[i + 1..]))
+    })
+}
+
 /// Whether a request goes to the task loop instead of the fast path (rules, shortcuts, skills,
 /// the picker). A goal is: a request to a teammate ("can you …", "yo …"), a question for an
 /// answer ("what's the total …", "tell me …"), commands that depend on each other ("… and save
@@ -1892,7 +3390,24 @@ pub fn wants_loop(text: &str, tasks: &[crate::plan::TaskSpec]) -> bool {
     {
         return false;
     }
-    let all = said_words(text);
+    // A phrase inside an explicit text value ("type tell me the total")
+    // is never a second instruction. Route on the commands alone in this case.
+    let commands;
+    let routing_text = if tasks.iter().any(|t| {
+        t.dictation
+            .as_deref()
+            .is_some_and(|d| d.trim() != t.text.trim())
+    }) {
+        commands = tasks
+            .iter()
+            .map(|t| t.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" and ");
+        &commands
+    } else {
+        text
+    };
+    let all = said_words(&crate::spans::command_shape(routing_text));
     let all = unfilled(&all);
     let rest = unled(all);
     let led = rest.len() < all.len();
@@ -1925,14 +3440,14 @@ pub fn wants_loop(text: &str, tasks: &[crate::plan::TaskSpec]) -> bool {
             t.dictation
                 .as_deref()
                 .is_some_and(|d| d.trim() == t.text.trim())
-                && later_clause_asks(&t.text)
+                && later_clause_asks(&crate::spans::command_shape(&t.text))
         });
-        if dictated_change || ends_in_save(all) {
+        if dictated_change || ends_in_save(all) || inspect_then_act(rest) || launch_goal(text) {
             return true;
         }
     }
     for t in tasks {
-        let words = said_words(&t.text);
+        let words = said_words(&crate::spans::command_shape(&t.text));
         let dictation_only = t
             .dictation
             .as_deref()
@@ -1963,4 +3478,25 @@ pub fn wants_loop(text: &str, tasks: &[crate::plan::TaskSpec]) -> bool {
             let w = said_words(&t.text);
             w.get(1).is_some_and(|x| PRONOUNS.contains(&x.as_str()))
         })
+}
+
+#[cfg(test)]
+mod destination_handoff_tests {
+    use super::*;
+
+    #[test]
+    fn an_indirect_goal_keeps_its_background_preference_and_follow_up() {
+        let goal = "open a way to play a tile puzzle and solve it";
+        assert!(destination::needs_plan(goal));
+        assert_eq!(
+            background_open(&format!("{goal} in the background")).as_deref(),
+            Some(goal)
+        );
+        assert_eq!(
+            background_open("open Notes and type in the background"),
+            None
+        );
+        let page = web_target("open https://example.org/Docs?x=1&y=2 and click Help").unwrap();
+        assert_eq!(page.url, "https://example.org/Docs?x=1&y=2");
+    }
 }

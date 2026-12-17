@@ -11,6 +11,8 @@ A short tour of how Wingsuit is put together. The build decisions and their reas
 
 The app starts the core as a child process and connects to it over a Unix socket at `~/Library/Application Support/Wingsuit/core.sock`. The core also runs without the app (`wingsuit run --headless`, `wingsuit do "…"`, `wingsuit bench`, `wingsuit eval`, `wingsuit mcp`), with audio and text from files, so most behaviour is testable with no UI.
 
+`wingsuit do --show "open example.com"` asks the running app to bring the requested page into view. It stays a tracked task with the pill's Stop controls. Each request opts in separately. Dry runs and explicit background requests keep their existing behavior. A missing app, a disconnected pill, a headless core or an older core without `supports_show` prevents a visible task from running.
+
 The app is native because the bar and overlay must be non-activating, click-through windows above every other app, and because the mic, global hotkeys, the input tap, Apple's transcriber and text recognition are only reachable from native code.
 
 ## The core's crates
@@ -41,21 +43,51 @@ A faster loop never waits for a slower one. Each loop is its own task, and every
 
 ## From a request to an action
 
-1. **Hear.** The app captures 16 kHz mono audio and streams it to the core in 512-sample (32 ms) frames. At the same time Apple's transcriber streams partial and final text.
-2. **Detect the turn.** `ears` runs Silero on each frame and Smart Turn on each pause, and decides whether you are finished or only thinking.
+1. **Hear.** The app captures 16 kHz mono audio and streams it to the core in 512-sample (32 ms) frames. Apple's transcriber streams partial and final text. A local level meter drives the listening pill. Push-to-talk release closes the current utterance even if an automatic turn end arrives at the same time. Stale callbacks cannot finish a subsequent command.
+2. **Detect the turn.** `ears` runs Silero on each frame and Smart Turn on each pause. It gives incomplete short phrases more time and uses recent English partials as an additional cue. A visible listening indicator can respond before a reliable first word arrives.
 3. **Look.** `eyes` takes the target window's accessibility snapshot from cua-driver, keeps the visible, actionable elements, scores them against your words, and numbers the top ones. Apps on the blackout list are never captured.
-4. **Decide.** On every new partial transcript, `decide` sends the transcript and the numbered list to the picker and drops any request still in flight. The reply carries calibrated probabilities.
+4. **Decide.** Speech classification asks only the quick questions. Selecting a control runs the risk check and the target and action choice in parallel. A newer partial cancels the stale request. Exact rules can skip both calls.
 5. **Commit or ask.** `pilot` applies the commit rules. Above 0.8 a safe, reversible step starts mid-sentence. A state change waits for the end of the turn at 0.7. A risky step (send, delete, pay, post) also waits for a soft confirm with a countdown. Below 0.45 Wingsuit shows numbered badges and asks "Which one?". Anything whose label matches a risky word is risky whatever the model says.
-6. **Show, then act.** The core sends `overlay.draw`: the ghost cursor glides to the target. When it arrives, `hands` makes the driver call.
+6. **Show, then act.** Launches get a cancellable pill preview. An action with a screen target gets an overlay before the driver call. Each agent has one cursor. It glides to a new target and stays still while the agent works or its label changes. Reduce Motion skips the glide.
 7. **Check.** `eyes` re-snapshots the window and looks for the expected change. If the same state-and-action repeats three times, the agent stops and shows the "Stuck" card. Reversible steps can be rolled back.
 
 Dictation is typed exactly as spoken. An utterance is split into command and dictation spans, and a low-confidence span goes to the LLM.
 
+## Requests with follow-up steps
+
+An explicit open request from the pill or voice can show the named app, document or page after the utterance is complete. Saying “in the background” keeps the destination in the background. Early speech probes, helper apps chosen by the planner, parallel jobs and MCP tasks stay in the background. CLI tasks can request a visible destination with `--show`. A speculative launch can be revealed after the final request without opening the same URL twice.
+
+The shell receives a progress snapshot on connection and subsequent state changes. The core groups changes over 25 ms and filters duplicate snapshots. The feed contains agent names, states, up to three action categories per agent and the number of pending CLI or MCP requests. Only interactive cards include the app and window ID used by Jump. The feed omits task text, window titles and typed values. Stop, confirmations and acknowledgments go directly to the pill.
+
+Simple directional scrolls have a local route. It measures the visible character range or scrollbar, issues one scroll, then checks for movement with a deadline. An inconclusive receipt or unchanged viewport cannot cause a second scroll. Only the direction is needed as the action label.
+
+When a request names a document, Wingsuit resolves it before asking the picker or planner about the active window. Missing or ambiguous sources prompt a question. A brief follow-up stays with that question. A read of multiple documents checks the window identities and source content again before applying an edit. A Finder invoice lookup holds a directory descriptor or a list of verified visible file URLs across review. It reads small text files locally and returns only a unique matching amount.
+
+The core ties a countdown to one shell connection. A dropped frame, a new connection or a confirmation write taking 100 ms or more invalidates that review. An outstanding confirmation write also prevents approval. A completed socket write establishes delivery to the socket. AppKit can still be delayed before rendering the frame.
+
+The pilot keeps dependent instructions together even if the opening step fired during speech. For an explicit web address, it verifies the full HTTPS destination in the browser toolbar before handing the page to the planner. It checks the destination and target again before each action. A click can take the agent to another page on the same site. Navigation to a different site stops the task. A planner that claims completion after opening the app gets one reminder about the outstanding request.
+
+Interactive web tasks use a shared planner. The pilot combines the current page address, accessible controls, locally measured geometry and visible feedback. Blank cells can identify an input surface but cannot prove a result. In recovery, a cloud-enabled planner can receive a masked crop of the leased window after a fresh identity and privacy check. A separate check evaluates the proposed action against the requested mode before entering text or using a keypad. Each symbol needs an observed receipt. A preview that was refused before dispatch can be rebound. Uncertain delivery stops the sequence.
+
+When a named close button overlaps a link in another frame, the pilot withholds the underlying controls. The native path checks the exact browser, window, top-level URL, label, bounds and hit element again before pressing the button through Accessibility. It cannot fall back to clicking a coordinate. Dismissing a cover does not count as completing the task. Each requested repetition needs fresh result evidence and a separate goal check.
+
+Some sites put a close control in a second document covering the viewport. The driver can retain the address of one same-origin HTTPS layer for a native identity check. The planner never receives that address. Its dismiss button must sit outside the embedded content and match two native hit tests. A missing, ambiguous or foreign layer can veto ordinary input. A newly added fragment can trigger inspection of a cover on the same page. Dismissing it allows the same URL to lose that fragment. It gives no permission to change paths, queries, or sites.
+
 ## Agents and leases
+
+The shell derives each agent's color from its letter, so a reordering or display change preserves identity. The first eight letters have distinct colors. The pill, pointer, card and review ring retain a text identifier, and the amber review and red failure signals keep their meanings. The cursor moves only to a new target and is cleared when its action ends.
 
 Each subtask runs as an agent: its own task, its own cua-driver session, its own window lease and its own ghost cursor (A, B, C…). A lease maps a window to one agent, so two agents never work in the same window; the second one waits.
 
-When the input tap sees you use a leased window, only that agent pauses, and it resumes on Resume or when you say "keep going". An agent never takes focus on its own: if an app refuses background input, it asks for a few seconds of the foreground and waits for a yes. Esc Esc cancels every agent's token.
+Clicking or typing in a leased window pauses its agent. A wheel or trackpad scroll instead advances that window’s viewport revision. Before dispatch the agent rechecks the target and refreshes its preview if necessary. A missing or ambiguous target can still stop the action. Resume or “keep going” resumes a paused agent. An app that needs foreground input gets a separate request with an agent name and a one-use ID. A stale approval or ordinary Resume cannot approve it. Esc Esc cancels every agent's token.
+
+For a named-document question the pilot resolves all sources before reading the first. Each reader holds a lease on an exact TextEdit window and checks a complete plain-text value of at most 4,096 UTF-16 units. Labelled monetary totals are computed locally. A comparison that needs prose uses a single synthesis request without tools. Inputs are checked again after synthesis. An explicit append-and-save handoff has one writer in a separate destination. The countdown covers the handoff, and changes to any source or destination stop the write.
+
+A new-file request keeps its name and folder separate from generated or retrieved text. Only an explicit destination in an eligible existing home folder can be used. The worker checks cancellation and the attached shell before staging and again before atomic publication with no replacement. It reads the file back and checks its identity and contents again after the preview before asking TextEdit to reveal it. Creating a file adds an irreversible entry to the undo history so the next Undo cannot edit an unrelated window.
+
+For derived quantities, the pilot indexes each numeric operand in the named sources. It evaluates a bounded set of decimal, time and unit operations locally and has a separate model call check the proposed answer against the original records. For ordered extracts, two independent reads identify exact spans. A disputed result gets one independent recheck. The renderer copies the verified source spans, preserving spelling and punctuation. Two readings must agree. A shared model can still make the same mistake twice.
+
+For reviewed copies, a saved TextEdit brief and a separate Finder window provide the source set. The user names the parent and new folder. The selection calls see the brief and a numbered filename inventory. They have no filesystem access. The pilot checks complete partitions and agreement, verifies both windows after review, stages the selected contents and publishes the folder with a no-replacement rename. It verifies the Finder destination separately, so an unverified reveal can report that the files were copied but opening the folder failed.
 
 ## cua-driver, embedded
 
@@ -65,8 +97,8 @@ The core spawns `cua-driver serve --embedded` from inside Wingsuit.app's process
 
 Each frame is `[u32 big-endian length][u8 kind][payload]`, where the length counts the kind byte and the payload. Kind 1 is a UTF-8 JSON message. Kind 2 is audio: a `u64` big-endian capture time followed by little-endian `i16` samples. A frame is at most 1 MiB, and `PROTOCOL_VERSION` is 1.
 
-- **Shell to core:** audio frames, `transcript.partial` and `transcript.final`, `user.typed`, `hotkey`, `user.activity`, `ui.answer`, `ui.stop`, `ui.resume`, `ui.consent`, `settings.set`.
-- **Core to shell:** `bar.state`, `overlay.draw` and `overlay.clear`, `panel.update`, `speak`, `settings.snapshot`, `consent.request`.
+- **Shell to core** includes audio frames, `transcript.partial` and `transcript.final`, `user.typed`, `hotkey`, `user.activity`, `ui.answer`, `ui.stop`, `ui.resume`, `ui.allow_foreground`, `ui.consent`, `settings.set` and `models.request` (the settings page asks which models it can offer, with a rising `id`).
+- **Core to shell:** `bar.state`, `overlay.draw` and `overlay.clear`, `panel.update`, `speak`, `settings.snapshot`, `consent.request`, `models.report` (whether Claude is usable, and which models the local Ollama has; it echoes the request's `id`, so the page drops a late answer).
 
 The UI state on the Swift side is a pure reducer, `(state, message) → state`, so every bar state is testable without drawing a window.
 

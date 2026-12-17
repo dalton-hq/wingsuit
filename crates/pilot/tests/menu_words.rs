@@ -229,6 +229,63 @@ async fn teammate_volume_words_press_the_right_item() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_volume_correction_runs_both_menu_steps_in_the_named_app() {
+    for (said, first, second) in [
+        (
+            "turn spotify down a notch… nah wait, put it back up",
+            "Volume Down",
+            "Volume Up",
+        ),
+        (
+            "Turn Spotify up a notch... wait, put it back down.",
+            "Volume Up",
+            "Volume Down",
+        ),
+    ] {
+        let llm = Arc::new(wingsuit_llm::fake::FakeLlm::new(vec![]));
+        let router = llm_router(llm.clone(), llm.clone(), false);
+        let (_tx, rx) = tokio::sync::watch::channel(router);
+        let p = llm_pilot_harness(desk(true), first_pick(), PilotConfig::default(), rx);
+        type_in(&p, said).await;
+        idle(&p).await;
+        assert_eq!(
+            presses(&p.fake),
+            vec![path(&["Playback", first]), path(&["Playback", second])],
+            "{said}: {:?}",
+            status(&p).outcomes
+        );
+        assert_eq!(snapshots_of(&p.fake, notes_window().info.win), 0);
+        assert!(typed(&p.fake).is_empty());
+        assert!(llm.requests().is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_disabled_volume_step_never_presses_the_opposite_item_instead() {
+    for (disabled, expected) in [
+        ("Volume Down", vec![]),
+        ("Volume Up", vec![path(&["Playback", "Volume Down"])]),
+    ] {
+        let d = desk(true);
+        let mut items = menus(true);
+        for item in &mut items {
+            item.enabled = item.path.last().is_some_and(|title| title != disabled);
+        }
+        d.set_menus(SPOTIFY.pid, items);
+        let p = pilot_harness(d, false, first_pick(), PilotConfig::default(), None);
+        type_in(&p, "turn spotify down a notch… nah wait, put it back up").await;
+        idle(&p).await;
+        assert_eq!(presses(&p.fake), expected, "{disabled}");
+        assert_eq!(
+            status(&p).outcomes.last().map(|(_, o)| o.clone()),
+            Some(StepOutcome::Failed(format!(
+                "{disabled} is greyed out in Spotify right now."
+            )))
+        );
+    }
+}
+
 /// With a model for the task loop, the s12 words still take the one-step path.
 #[tokio::test(start_paused = true)]
 async fn the_reason_and_command_keep_the_fast_path() {
@@ -236,9 +293,18 @@ async fn the_reason_and_command_keep_the_fast_path() {
     let router = llm_router(llm.clone(), llm.clone(), false);
     let (_tx, rx) = tokio::sync::watch::channel(router);
     let p = llm_pilot_harness(desk(true), first_pick(), PilotConfig::default(), rx);
-    type_in(&p, "spotify's kinda loud, knock it down a notch").await;
-    idle(&p).await;
-    assert_eq!(presses(&p.fake), vec![path(&["Playback", "Volume Down"])]);
+    for said in [
+        "spotify's kinda loud, knock it down a notch",
+        "Spotify’s kinda loud. Knock it down a notch.",
+    ] {
+        type_in(&p, said).await;
+        idle(&p).await;
+    }
+    assert_eq!(
+        presses(&p.fake),
+        vec![path(&["Playback", "Volume Down"]); 2]
+    );
+    assert!(typed(&p.fake).is_empty());
     let asked: Vec<_> = llm.requests().into_iter().map(|(_, r)| r).collect();
     assert!(asked.is_empty(), "{asked:#?}");
 }

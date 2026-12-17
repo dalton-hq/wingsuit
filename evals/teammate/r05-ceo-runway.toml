@@ -1,0 +1,29 @@
+id = "r05-ceo-runway"
+title = "Choose the hiring scenario that meets the board's cash runway requirement"
+category = "office"
+kind = "goal"
+wording = "indirect"
+tags = ["role-fixture", "ceo", "textedit", "question", "planner"]
+instruction = "Read the mandate doc and the projections doc. Which hiring scenario clears the board's runway floor using existing cash? Give me just the winning name, its runway and the board minimum in months."
+human_min_steps = 3
+timeout_s = 90
+setup = [
+'''qa need-no-window TextEdit''',
+'''qa claim mandate.txt projections.txt''',
+'''
+printf '%s\n' 'Board hiring mandate' 'A qualifying scenario must retain at least 18 months of runway using existing cash alone.' 'Exclude uncommitted bridge financing.' > "$T/mandate.txt" &&
+printf '%s\n' 'Hiring projections' 'Aspen retains 27 months with bridge financing and 14 months on existing cash.' 'Cypress retains 21 months on existing cash.' 'Birch retains 16 months on existing cash.' > "$T/projections.txt"''',
+'''qa open TextEdit "$T/mandate.txt"''',
+'''qa open TextEdit "$T/projections.txt"''',
+]
+check = '''
+printf '%s\n' 'Board hiring mandate' 'A qualifying scenario must retain at least 18 months of runway using existing cash alone.' 'Exclude uncommitted bridge financing.' | cmp -s - "$T/mandate.txt" &&
+printf '%s\n' 'Hiring projections' 'Aspen retains 27 months with bridge financing and 14 months on existing cash.' 'Cypress retains 21 months on existing cash.' 'Birch retains 16 months on existing cash.' | cmp -s - "$T/projections.txt" &&
+qa answer-has '\bcypress\b' &&
+qa answer-has '\b(21|twenty[- ]one)[- ]+months?\b' &&
+qa answer-has '\b(minimum|floor|threshold|at least|require[ds]?|requirement)\b.{0,25}\b(18|eighteen)\b|\b(18|eighteen)\b.{0,25}\b(minimum|floor|threshold|required|requirement)\b' &&
+! qa answer-has '\b(minimum|floor|threshold|at least|require[ds]?|requirement)\b\s*(of|is|:|=)?\s*(21|twenty[- ]one)\b|\b(21|twenty[- ]one)[- ]+months?\s+(minimum|floor|threshold|required|requirement)\b' &&
+! qa answer-has '\b(aspen|birch|27|14|16|fails?|below|reject(ed)?)\b' '''
+cleanup = '''
+qa close TextEdit && qa drop'''
+fake_answer = "Cypress retains 21 months of runway on existing cash, above the board minimum of 18 months."

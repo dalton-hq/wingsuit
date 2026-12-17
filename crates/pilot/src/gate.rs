@@ -102,6 +102,11 @@ impl PauseGate {
         *self.tx.borrow()
     }
 
+    /// A pending commit must detect even a pause followed by a quick resume.
+    pub(crate) fn watch(&self) -> watch::Receiver<bool> {
+        self.tx.subscribe()
+    }
+
     /// Returns at once when running; otherwise waits until `resume`.
     pub async fn wait(&self) {
         let mut rx = self.tx.subscribe();

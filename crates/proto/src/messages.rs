@@ -41,6 +41,13 @@ pub enum ShellMsg {
     },
     #[serde(rename = "user.typed")]
     UserTyped { text: String, t_ns: u64 },
+    /// The Ask field requests a task. Unrecognized words are never implicit dictation.
+    /// Older clients keep the speech-like behavior of user.typed.
+    #[serde(rename = "user.task")]
+    UserTask { text: String, t_ns: u64 },
+    /// Drop the Ask field's optional follow-up. Never a cancellation.
+    #[serde(rename = "user.dismiss")]
+    UserDismiss { t_ns: u64 },
     #[serde(rename = "hotkey")]
     Hotkey { action: HotkeyAction, t_ns: u64 },
     #[serde(rename = "user.activity")]
@@ -59,8 +66,15 @@ pub enum ShellMsg {
     },
     #[serde(rename = "ui.stop")]
     UiStop { agent: Option<String>, t_ns: u64 },
+    #[serde(rename = "ui.allow_foreground")]
+    UiAllowForeground { agent: String, borrow_id: u64 },
     #[serde(rename = "ui.resume")]
-    UiResume { agent: String },
+    UiResume {
+        agent: String,
+        /// A tap on a pause can never grant foreground access if the UI changes in flight.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        paused_only: bool,
+    },
     #[serde(rename = "ui.stuck")]
     UiStuck { agent: String, reply: StuckReply },
     #[serde(rename = "ui.consent")]
@@ -87,6 +101,11 @@ pub enum ShellMsg {
     /// while the mic stays open (always on). `t_ns` is when the mic closed.
     #[serde(rename = "mic.closed")]
     MicClosed { t_ns: u64 },
+    /// The settings page asks which models it can offer and whether Claude is usable. The
+    /// answer is a `models.report` with the same `id`; ids rise, so the page keeps the answer
+    /// with the highest one and drops a late answer to an older question.
+    #[serde(rename = "models.request")]
+    ModelsRequest { id: u64 },
 }
 
 /// The body of a message that has no fields, and refuses any (`deny_unknown_fields`).
@@ -182,6 +201,49 @@ pub enum CoreMsg {
     /// The doctor's checks, answering a `doctor.request` (the setup window shows them).
     #[serde(rename = "doctor.report")]
     Doctor { checks: Vec<DoctorCheckMsg> },
+    /// The answer to a `models.request`: whether Claude is usable and which models the local
+    /// Ollama has, for the settings page's provider switch and model lists.
+    #[serde(rename = "models.report")]
+    ModelsReport(ModelsReport),
+}
+
+/// The body of a `models.report`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelsReport {
+    /// The `id` of the `models.request` this answers.
+    pub id: u64,
+    /// What the LLM router can use right now, not a guess.
+    pub claude: ClaudeState,
+    /// Ollama answered `GET /api/tags` at `models.ollama_url`. Always false for an address
+    /// off this Mac: the core never contacts one.
+    pub ollama_running: bool,
+    /// The installed models, in Ollama's order. Empty when Ollama is not running.
+    pub ollama_models: Vec<OllamaModel>,
+}
+
+/// Whether Claude jobs can go to Claude (`models.report`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaudeState {
+    /// The core holds a credential from the full lookup, so Claude jobs go to Claude whenever
+    /// the provider switch is on Claude.
+    Ready,
+    /// No usable credential, but one looks present offline. Before consent this means "not
+    /// checked yet" (nothing runs `ant` before consent); after it, the lookup failed (no `ant`
+    /// program, or an expired login).
+    Found,
+    /// No credentials in sight.
+    SignedOut,
+}
+
+/// One installed Ollama model (`models.report`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OllamaModel {
+    /// The full tag, as `ollama pull` takes it (`qwen3.5:9b`).
+    pub name: String,
+    /// Ollama lists `"vision"` among the model's capabilities. False on older Ollama versions,
+    /// which list none.
+    pub vision: bool,
 }
 
 /// A speech-to-text engine (`stt.engine`).
@@ -218,6 +280,21 @@ pub struct BarState {
     pub agents: Vec<AgentDot>,
     pub button: Option<BarButton>,
     pub countdown_ms: Option<u32>,
+    /// Only present while the named agent asks to borrow the foreground.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub borrow_id: Option<u64>,
+    /// The meaning of a waiting message, independent of its words or agent cards.
+    /// Older peers omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feedback: Option<BarFeedback>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BarFeedback {
+    Answer,
+    Question,
+    Problem,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -427,6 +504,9 @@ pub enum ClientRole {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskOverrides {
     pub dry_run: Option<bool>,
+    /// Reveal the requested app or page, as a user typing in the pill would.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub show: bool,
 }
 
 /// What the core sends an agent client after the core's `hello` ([`CoreMsg::Hello`]).
@@ -435,7 +515,13 @@ pub struct TaskOverrides {
 pub enum AgentUpdate {
     /// The client was taken; `client` is its number on this core.
     #[serde(rename = "agent.ready")]
-    Ready { client: u64 },
+    Ready {
+        client: u64,
+        /// Older cores silently discard unknown task overrides. Negotiate
+        /// before a visible task can be submitted to one of them.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        supports_show: bool,
+    },
     /// The client was not taken (too many agents, or a wrong protocol); the core hangs up.
     #[serde(rename = "agent.refused")]
     Refused { reason: String },

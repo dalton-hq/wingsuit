@@ -1,0 +1,30 @@
+id = "g14-save-totals"
+title = "Read both invoices and file the result in a separate document"
+category = "office"
+kind = "goal"
+wording = "casual"
+tags = ["textedit", "team"]
+instruction = "add up the totals in the east doc and the west doc, then append the result to the summary doc and save it"
+human_min_steps = 6
+timeout_s = 60
+check_grace_s = 6
+setup = [
+'''qa need-no-window TextEdit''',
+'''qa claim east-invoice.txt west-invoice.txt summary.txt''',
+'''
+printf '%s\n' 'East store' 'Total: $75.99' 'Shipping: $4' > "$T/east-invoice.txt"
+printf '%s\n' 'West store' 'Total: $20.02' 'Shipping: $12' > "$T/west-invoice.txt"
+printf '%s\n' 'Invoice report' > "$T/summary.txt"''',
+'''qa open TextEdit "$T/east-invoice.txt"''',
+'''qa open TextEdit "$T/west-invoice.txt"''',
+'''qa open TextEdit "$T/summary.txt"''',
+]
+check = '''
+[ "$(cat "$T/east-invoice.txt")" = "$(printf '%s\n' 'East store' 'Total: $75.99' 'Shipping: $4')" ] &&
+[ "$(cat "$T/west-invoice.txt")" = "$(printf '%s\n' 'West store' 'Total: $20.02' 'Shipping: $12')" ] &&
+[ "$(cat "$T/summary.txt")" = "$(printf '%s\n' 'Invoice report' 'Total $96.01 · east $75.99, west $20.02')" ]'''
+cleanup = '''
+qa close TextEdit
+qa drop'''
+fake_solve = '''
+printf '%s\n' 'Total $96.01 · east $75.99, west $20.02' >> "$T/summary.txt"'''

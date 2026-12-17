@@ -4,7 +4,7 @@ import SwiftUI
 // The Glass tokens (docs/superpowers/specs/2026-12-16-glass-redesign-design.md). Surfaces are
 // translucent and blurred, tinted on top, and follow the system appearance live: every color here
 // is a dynamic NSColor that resolves per appearance, so `Theme.text` is right in light and dark
-// without the views knowing which one they are in. One accent: the sky gradient.
+// without the views knowing which one they are in. The sky gradient is the app accent.
 
 extension Color {
     /// An sRGB color from 0xRRGGBB.
@@ -182,6 +182,46 @@ enum Accent {
 
     static var gradient: LinearGradient {
         LinearGradient(colors: [start.color, end.color], startPoint: .topLeading, endPoint: .bottomTrailing)
+    }
+}
+
+/// Agent identity is independent of task state, row order and display. The eight
+/// slots match Settings. Use the bright fill against a dark pointer outline and
+/// the appearance-specific ink on glass. Reserve amber and red for warnings.
+struct AgentColor {
+    let dark: RGBA
+    let light: RGBA
+    let ink: Color
+
+    private init(_ bright: UInt32, _ deep: UInt32) {
+        let d = RGBA(hex: bright), l = RGBA(hex: deep)
+        dark = d
+        light = l
+        ink = Color(nsColor: NSColor(name: nil) { appearance in
+            (Appearance(appearance) == .dark ? d : l).nsColor
+        })
+    }
+
+    private static let palette = [
+        AgentColor(0x73C9FF, 0x00588B), // A · sky
+        AgentColor(0xD5A5FF, 0x7330A3), // B · orchid
+        AgentColor(0x5EE1AD, 0x00613D), // C · mint
+        AgentColor(0xFF9DCF, 0x9E185F), // D · rose
+        AgentColor(0xC3E56A, 0x405B00), // E · lime
+        AgentColor(0xA7B4FF, 0x3741A8), // F · iris
+        AgentColor(0x5EE2E8, 0x006065), // G · turquoise
+        AgentColor(0xFFAC8C, 0x98330D), // H · peach
+    ]
+
+    static func forAgent(_ name: String) -> AgentColor {
+        // Invert the pilot's A…Z, AA… ordering, reducing as we go to avoid
+        // overflow. A process-randomized String hash would change at launch.
+        var n = 0
+        for byte in name.utf8 {
+            guard (65...90).contains(byte) else { return palette[0] }
+            n = (26 * n + Int(byte) - 64) % palette.count
+        }
+        return name.isEmpty ? palette[0] : palette[(n + palette.count - 1) % palette.count]
     }
 }
 

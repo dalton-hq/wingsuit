@@ -2461,6 +2461,7 @@ dependencies = [
  "futures",
  "png",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

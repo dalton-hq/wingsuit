@@ -31,7 +31,7 @@ use crate::agent::{AgentCtx, AgentInput};
 use crate::copy;
 use crate::fallback::{parse_json, system_prompt};
 use crate::text::words;
-use crate::ui::bar_waiting;
+use crate::ui::{bar_problem, bar_waiting};
 use crate::vision::user;
 
 /// The words a how-to question starts with (pinned).
@@ -359,7 +359,7 @@ impl Marks<'_> {
 pub async fn run(ctx: &AgentCtx, win: &WindowInfo, steps: &[TeachStep]) -> TeachOutcome {
     if !ctx.cfg.blackout_list().allows(&win.bundle_id) {
         let text = copy::cant_look(&win.app_name);
-        ctx.ui.send(CoreMsg::Bar(bar_waiting(&ctx.name, &text)));
+        ctx.ui.send(CoreMsg::Bar(bar_problem(&ctx.name, &text)));
         return TeachOutcome::Blocked(text);
     }
     if steps.is_empty() {

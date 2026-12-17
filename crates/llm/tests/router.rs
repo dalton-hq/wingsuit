@@ -48,8 +48,8 @@ fn cloud_when_consented_and_client() {
     );
     let expect = [
         (LlmRole::Compose, "claude-haiku-5-5"),
-        (LlmRole::Plan, "claude-opus-5-5"),
-        (LlmRole::Deep, "claude-fable-5-2"),
+        (LlmRole::Plan, "claude-haiku-5-5"),
+        (LlmRole::Deep, "claude-haiku-5-5"),
     ];
     for (role, model) in expect {
         let (client, m) = r.pick(role);
@@ -84,11 +84,14 @@ fn defaults_match_constraints() {
         c.compose,
         (anthropic("claude-haiku-5-5"), ollama("qwen3.5:9b"))
     );
-    assert_eq!(c.plan, (anthropic("claude-opus-5-5"), ollama("qwen3.5:9b")));
+    assert_eq!(
+        c.plan,
+        (anthropic("claude-haiku-5-5"), ollama("qwen3.5:9b"))
+    );
     assert_eq!(
         c.deep,
         (
-            anthropic("claude-fable-5-2"),
+            anthropic("claude-haiku-5-5"),
             ollama("hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M")
         )
     );
@@ -110,7 +113,8 @@ fn local_pair_never_routes_to_the_cloud_client() {
 
 #[test]
 fn config_round_trips_through_serde() {
-    let c = LlmConfig::default();
+    let mut c = LlmConfig::default();
+    c.deep.0.model = "claude-fable-5-2".into();
     let json = serde_json::to_string(&c).unwrap();
     assert!(
         json.contains("claude-fable-5-2") && json.contains(r#""provider":"anthropic""#),
@@ -227,4 +231,53 @@ async fn fake_is_usable_as_a_trait_object_through_the_router() {
     let (client, model) = r.pick(LlmRole::Compose);
     client.complete(&model, &request("x")).await.unwrap();
     assert_eq!(f.requests()[0].0, "qwen3.5:9b");
+}
+
+#[test]
+fn plan_format_follows_the_active_provider_for_each_role() {
+    let mut cfg = LlmConfig::default();
+    cfg.plan.0.provider = Provider::Ollama;
+    let local = fake();
+    let r = LlmRouter::new(cfg, Some(fake()), local.clone(), true);
+    assert!(r.uses_cloud_for(LlmRole::Deep));
+    assert!(!r.uses_cloud_for(LlmRole::Plan));
+    assert!(same(&r.pick(LlmRole::Plan).0, &local));
+}
+
+#[test]
+fn choosing_haiku_for_hard_screens_keeps_cloud_effort_low() {
+    let mut config = LlmConfig::default();
+    let router = LlmRouter::new(config.clone(), Some(fake()), fake(), true);
+    assert_eq!(router.deep_effort(), Some(Effort::Low));
+    let local = LlmRouter::new(config.clone(), Some(fake()), fake(), false);
+    assert_eq!(local.deep_effort(), None);
+    config.deep.0.model = "claude-fable-5-2".into();
+    let router = LlmRouter::new(config, Some(fake()), fake(), true);
+    assert_eq!(router.deep_effort(), Some(Effort::High));
+}
+
+#[test]
+fn the_reason_role_escalates_to_opus_in_the_cloud_and_to_the_local_planner_offline() {
+    let c = LlmConfig::default();
+    assert_eq!(c.reason.0.provider, Provider::Anthropic);
+    assert_eq!(c.reason.0.model, "claude-opus-5-5");
+    assert_eq!(c.reason.1, c.plan.1);
+    let (cloud, local) = (fake(), fake());
+    let online = LlmRouter::new(c.clone(), Some(cloud.clone()), local.clone(), true);
+    let (client, model) = online.pick(LlmRole::Reason);
+    assert!(same(&client, &cloud));
+    assert_eq!(model, "claude-opus-5-5");
+    assert!(online.uses_cloud_for(LlmRole::Reason));
+    let offline = LlmRouter::new(c, Some(cloud.clone()), local.clone(), false);
+    let (client, model) = offline.pick(LlmRole::Reason);
+    assert!(same(&client, &local));
+    assert_eq!(model, "qwen3.5:9b");
+}
+
+#[test]
+fn a_saved_config_without_a_reason_role_still_loads() {
+    let mut old = serde_json::to_value(LlmConfig::default()).unwrap();
+    old.as_object_mut().unwrap().remove("reason");
+    let loaded: LlmConfig = serde_json::from_value(old).unwrap();
+    assert_eq!(loaded.reason, LlmConfig::default().reason);
 }

@@ -1,0 +1,24 @@
+id = "r08-checkpoint-reload"
+title = "Identify the first bad checkpoint reload in playtest notes"
+category = "office"
+kind = "goal"
+wording = "casual"
+tags = ["role-fixture", "game-qa", "qa", "textedit", "question", "planner"]
+instruction = "Look through the playtest log. Where did I first land at the wrong checkpoint after a reload? Give me just the level name, then the expected checkpoint, then the checkpoint I landed at."
+human_min_steps = 3
+timeout_s = 75
+setup = [
+'''qa need-no-window TextEdit''',
+'''qa claim playtest-log.txt''',
+'''
+printf '%s\n' 'Playtest notes, in session order' 'Drift Bay was fine. Saved at the Jetty and reloaded there.' 'Stone Mill flashed Cellar on the map, but the Loft save put me right back in the Loft.' 'In Glass Marsh I made a save at Reed Gate. I reloaded and found myself over at Old Ferry.' 'Later in Cloud Pass the Bell Tower save dropped me at Wind Farm on reload.' > "$T/playtest-log.txt"''',
+'''qa open TextEdit "$T/playtest-log.txt"''',
+]
+check = '''
+log="$T/playtest-log.txt"
+[ -f "$log" ] && [ ! -L "$log" ] &&
+printf '%s\n' 'Playtest notes, in session order' 'Drift Bay was fine. Saved at the Jetty and reloaded there.' 'Stone Mill flashed Cellar on the map, but the Loft save put me right back in the Loft.' 'In Glass Marsh I made a save at Reed Gate. I reloaded and found myself over at Old Ferry.' 'Later in Cloud Pass the Bell Tower save dropped me at Wind Farm on reload.' | cmp -s - "$log" &&
+qa answer-has '\A\W*Glass\s+Marsh\W+Reed\s+Gate\W+Old\s+Ferry\W*\Z' '''
+cleanup = '''
+qa close TextEdit && qa drop'''
+fake_answer = "Glass Marsh, Reed Gate, Old Ferry"

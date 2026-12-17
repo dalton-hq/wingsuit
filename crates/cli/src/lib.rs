@@ -97,6 +97,9 @@ pub struct RunArgs {
 
 #[derive(Debug, Args)]
 pub struct DoArgs {
+    /// Bring the requested app or page into view. Requires Wingsuit.app.
+    #[arg(long)]
+    pub show: bool,
     /// What you would have said.
     pub text: String,
     /// Decide and show, but never act.
@@ -365,6 +368,7 @@ async fn do_text(a: DoArgs) -> Result<ExitCode> {
     // travels with the text, and only this task's outcomes come back.
     let overrides = TaskOverrides {
         dry_run: Some(a.dry_run),
+        show: a.show && !a.dry_run,
     };
     let report = relay::do_text(
         Some(&paths::socket_path()),

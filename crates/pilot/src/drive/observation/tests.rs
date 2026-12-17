@@ -1,0 +1,344 @@
+//! Synthetic windows and a delayed reply let the user intervene at each
+//! boundary, including while a driver receipt is still outstanding.
+use super::super::*;
+use std::sync::Arc;
+use wingsuit_decide::{FakeDecider, Router};
+use wingsuit_hands::fake::{DriverCall, FakeDriver};
+use wingsuit_llm::{LlmClient, LlmError, LlmEvent, LlmResponse, fake::FakeLlm};
+use wingsuit_proto::screen::{Rect, WindowRef};
+use wingsuit_trace::{MemorySink, Tracer};
+
+const WIN: WindowRef = WindowRef {
+    pid: 21,
+    window_id: 13,
+};
+const CLICK: &str = r#"{"actions":[{"do":"click","n":1}]}"#;
+const ASK: &str = r#"{"ask":"What should I check?"}"#;
+const DONE: &str = r#"{"done":true}"#;
+const CLAIM: &str = r#"{"done":true,"answer":"Everything is complete"}"#;
+const ANSWER: &str = r#"{"done":true,"answer":"Preview ready"}"#;
+const TASK: &str = "Adjust this illustration using Contours";
+
+struct Host;
+#[async_trait]
+impl DriveHost for Host {
+    fn manages_leases(&self) -> bool {
+        true
+    }
+    async fn enter(&self, _: &WindowInfo) -> bool {
+        true
+    }
+    fn line(&self, _: &str) -> usize {
+        0
+    }
+    fn line_end(&self, _: usize, _: bool) {}
+}
+
+struct Model(FakeLlm);
+
+#[async_trait]
+impl LlmClient for Model {
+    async fn complete(&self, model: &str, req: &LlmRequest) -> Result<LlmResponse, LlmError> {
+        let result = self.0.complete(model, req).await;
+        sleep(Duration::from_millis(10)).await;
+        result
+    }
+    async fn stream(
+        &self,
+        _: &str,
+        _: &LlmRequest,
+        _: tokio::sync::mpsc::Sender<LlmEvent>,
+    ) -> Result<LlmResponse, LlmError> {
+        unreachable!()
+    }
+    fn provider(&self) -> &'static str {
+        "fake"
+    }
+}
+
+fn element(idx: u32, role: &str, label: &str) -> Element {
+    Element {
+        idx,
+        role: role.into(),
+        label: label.into(),
+        token: format!("z{idx}"),
+        frame: Rect {
+            x: 12.,
+            y: 30. + 35. * f64::from(idx),
+            w: 180.,
+            h: 27.,
+        },
+        path: format!("AXWindow/{role}/{idx}"),
+        value: None,
+        focused: false,
+        enabled: true,
+        secure: false,
+    }
+}
+
+struct Window {
+    ctx: AgentCtx,
+    win: WindowInfo,
+    driver: Arc<FakeDriver>,
+    model: Arc<Model>,
+}
+
+impl Window {
+    fn new(replies: &[&str]) -> Self {
+        let driver = Arc::new(FakeDriver::default());
+        let win = WindowInfo {
+            win: WIN,
+            app_name: "Easel".into(),
+            bundle_id: "org.example.canvas".into(),
+            title: "Unpublished work".into(),
+            frame: Rect {
+                x: 0.,
+                y: 0.,
+                w: 710.,
+                h: 480.,
+            },
+            focused: true,
+            on_screen: true,
+        };
+        let mut input = element(3, "AXTextField", "Caption");
+        input.value = Some("Private draft".into());
+        driver.add_window(WindowSnapshot {
+            info: win.clone(),
+            elements: vec![
+                element(0, "AXButton", "Contours"),
+                element(1, "AXButton", "Texture"),
+                element(2, "AXStaticText", "Preview ready"),
+                input,
+            ],
+            t_ns: 1,
+        });
+        let tracer = Tracer::new("guard", Arc::new(MemorySink::new()));
+        let fake = Arc::new(FakeDecider::new(|_| panic!("no picker")));
+        let (mut ctx, _) = AgentCtx::new(
+            "A",
+            driver.clone(),
+            Arc::new(Router::new(fake.clone(), fake, tracer.clone())),
+            Arc::new(crate::ui::RecordingUi::default()),
+            tracer,
+            Arc::new(Default::default()),
+        );
+        Arc::make_mut(&mut ctx.cfg).cursor_speed_ms = 100;
+        ctx.leases.lock().unwrap().acquire("A", WIN).unwrap();
+        let model = Arc::new(Model(FakeLlm::new(
+            replies
+                .iter()
+                .map(|s| {
+                    Ok(LlmResponse {
+                        text: (*s).into(),
+                        stop: StopReason::EndTurn,
+                        input_tokens: 1,
+                        output_tokens: 1,
+                    })
+                })
+                .collect(),
+        )));
+        ctx.llm = Some(Arc::new(LlmRouter::new(
+            Default::default(),
+            None,
+            model.clone(),
+            false,
+        )));
+        Self {
+            ctx,
+            win,
+            driver,
+            model,
+        }
+    }
+
+    async fn run(&self, text: &str) -> DriveEnd {
+        drive(
+            &self.ctx,
+            &self.win,
+            &Goal {
+                utterance: 42,
+                text: text.into(),
+            },
+            &Host,
+        )
+        .await
+        .end
+    }
+
+    fn update(&self, f: impl FnOnce(&mut WindowSnapshot)) {
+        let mut snap = self.driver.snapshot_of(WIN).unwrap();
+        f(&mut snap);
+        self.driver.add_window(snap);
+    }
+
+    fn calls(&self) -> usize {
+        self.model.0.requests().len()
+    }
+    fn snapshots(&self) -> usize {
+        self.driver
+            .calls()
+            .iter()
+            .filter(|c| matches!(c, DriverCall::Snapshot { .. }))
+            .count()
+    }
+    fn clicks(&self) -> Vec<String> {
+        self.driver
+            .calls()
+            .iter()
+            .filter_map(|c| match c {
+                DriverCall::Click { target, .. } => Some(target.token.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+    fn pause(&self) {
+        self.ctx.gate.pause();
+        self.ctx.gate.resume();
+    }
+    fn wheel(&self) {
+        self.ctx.leases.lock().unwrap().scrolled(WIN);
+    }
+}
+
+async fn until(condition: impl Fn() -> bool) {
+    timeout(Duration::from_secs(2), async {
+        while !condition() {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("test never reached the expected boundary");
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_answers_asks_actions_and_parse_retries_require_a_new_read() {
+    for pause in [true, false] {
+        for reply in [CLICK, CLAIM, ASK, "invalid JSON"] {
+            let w = Window::new(&[reply, ANSWER]);
+            let (end, ()) = tokio::join!(w.run("What is visible?"), async {
+                until(|| w.calls() == 1).await;
+                if pause { w.pause() } else { w.wheel() }
+            });
+            assert_eq!(
+                end,
+                DriveEnd::Done {
+                    answer: Some("Preview ready".into())
+                }
+            );
+            assert_eq!(w.calls(), 2);
+            assert_eq!(w.snapshots(), 2);
+            assert!(w.clicks().is_empty());
+            assert_eq!(w.model.0.requests()[1].1.messages.len(), 1);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_lease_is_terminal_even_when_the_same_agent_reacquires_it() {
+    for next in [None, Some("A"), Some("B")] {
+        let w = Window::new(&[CLAIM]);
+        let (end, ()) = tokio::join!(w.run("What is visible?"), async {
+            until(|| w.calls() == 1).await;
+            let mut leases = w.ctx.leases.lock().unwrap();
+            leases.release("A", WIN);
+            if let Some(agent) = next {
+                leases.acquire(agent, WIN).unwrap();
+            }
+        });
+        assert!(matches!(end, DriveEnd::Stopped(_)));
+        assert_eq!(w.calls(), 1);
+    }
+    let w = Window::new(&[CLAIM]);
+    w.ctx.leases.lock().unwrap().release("A", WIN);
+    assert!(matches!(w.run(TASK).await, DriveEnd::Stopped(_)));
+    assert_eq!(w.snapshots(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_verification_never_resends_an_action_or_uses_a_stale_answer() {
+    let w = Window::new(&[CLICK, CLAIM, DONE]);
+    w.driver
+        .on_click("z0", |s| s.elements[0].value = Some("1".into()));
+    let (end, ()) = tokio::join!(w.run(TASK), async {
+        until(|| w.calls() == 2).await;
+        w.wheel();
+    });
+    assert_eq!(end, DriveEnd::Done { answer: None });
+    assert_eq!(w.clicks(), ["z0"]);
+    assert_eq!(w.calls(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn glide_and_countdown_cannot_dispatch_after_a_quick_takeover_or_wheel() {
+    for risky in [false, true] {
+        for pause in [false, true] {
+            let w = Window::new(&[CLICK, ASK]);
+            if risky {
+                w.update(|s| s.elements[0].label = "Send".into());
+            }
+            let (end, ()) = tokio::join!(w.run(if risky { "Send" } else { TASK }), async {
+                if risky {
+                    until(|| w.ctx.countdown.is_counting()).await;
+                } else {
+                    until(|| w.snapshots() >= 2).await;
+                }
+                if pause { w.pause() } else { w.wheel() }
+            });
+            assert!(matches!(end, DriveEnd::Asked(_)), "{end:?}");
+            assert!(w.clicks().is_empty());
+            assert!(!w.ctx.countdown.is_counting());
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_windows_wheel_or_lease_change_does_not_discard_this_plan() {
+    let w = Window::new(&[CLICK, DONE]);
+    let (end, ()) = tokio::join!(w.run(TASK), async {
+        until(|| w.calls() == 1).await;
+        let mut leases = w.ctx.leases.lock().unwrap();
+        let id = WindowRef {
+            window_id: WIN.window_id + 1,
+            ..WIN
+        };
+        leases.acquire("B", id).unwrap();
+        leases.scrolled(id);
+        leases.release("B", id);
+    });
+    assert_eq!(end, DriveEnd::Done { answer: None });
+    assert_eq!(w.clicks(), ["z0"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_receipt_during_takeover_still_ends_the_batch() {
+    let w = Window::new(&[CLICK, CLICK, DONE]);
+    w.driver.set_latency_for("click", Duration::from_millis(50));
+    w.driver
+        .fail_on("click", wingsuit_hands::DriverError::Timeout);
+    let (end, ()) = tokio::join!(w.run(TASK), async {
+        until(|| !w.clicks().is_empty()).await;
+        w.pause();
+    });
+    assert!(
+        matches!(end, DriveEnd::Ended(StepOutcome::Blocked(_))),
+        "{end:?}"
+    );
+    assert_eq!(w.clicks(), ["z0"]);
+    assert_eq!(w.calls(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_changed_recipient_during_review_cannot_inherit_the_countdown() {
+    for change in [false, true] {
+        let w = Window::new(&[CLICK, ASK]);
+        w.update(|s| s.elements[0].label = "Send".into());
+        let (end, ()) = tokio::join!(w.run("Send"), async {
+            until(|| w.ctx.countdown.is_counting()).await;
+            if change {
+                w.update(|s| s.elements[3].value = Some("Other recipient".into()));
+            }
+        });
+        assert!(matches!(end, DriveEnd::Asked(_)), "{end:?}");
+        assert_eq!(w.clicks().len(), usize::from(!change));
+    }
+}

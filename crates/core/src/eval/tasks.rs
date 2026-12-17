@@ -250,9 +250,10 @@ pub async fn run(
 /// saved to `traces.db` under the runtime's run id. Drives real apps: only
 /// `wingsuit eval tasks` calls it.
 pub async fn run_live(cfg: Config, opts: &TasksOpts, tasks: &[TaskDef]) -> Result<TasksReport> {
-    super::copy_fixtures(&opts.env.fixtures_dir(), &paths::tests_dir())?;
+    let directory = paths::tests_dir();
+    super::copy_fixtures(&opts.env.fixtures_dir(), &directory)?;
     let sink = Arc::new(MemorySink::new());
-    let rt = Runtime::start(
+    let rt = Runtime::start_with_search_folder(
         cfg,
         RunOpts {
             socket: None,
@@ -260,6 +261,7 @@ pub async fn run_live(cfg: Config, opts: &TasksOpts, tasks: &[TaskDef]) -> Resul
             ears: EarsChoice::Off,
             ..RunOpts::default()
         },
+        directory,
     )
     .await?;
     let mut report = run(&rt, &sink, opts, tasks).await;

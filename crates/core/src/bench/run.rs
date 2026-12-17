@@ -297,7 +297,10 @@ pub async fn bench_run(opts: BenchOpts) -> Result<String> {
             marks.push(m);
         }
         if let Some(lines) = transcripts.get(i) {
-            let first = lines.first().map_or(base, |l| base + l.t_ms * NS_PER_MS);
+            let first = lines
+                .iter()
+                .find(|l| !l.text.trim().is_empty())
+                .map_or(base, |l| base + l.t_ms * NS_PER_MS);
             marks.extend(transcript_marks(lines, &run, base, utterance_at(first)));
         }
     }
@@ -403,7 +406,7 @@ pub fn transcript_marks(
 ) -> Vec<Span> {
     let mut out = Vec::new();
     let mut first = true;
-    for line in lines {
+    for line in lines.iter().filter(|l| !l.text.trim().is_empty()) {
         let t = base_ns + line.t_ms * NS_PER_MS;
         if first {
             out.push(mark(run, names::STT_FIRST_PARTIAL, t, utterance));

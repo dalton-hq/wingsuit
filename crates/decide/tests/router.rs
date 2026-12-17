@@ -326,3 +326,65 @@ async fn window_is_not_asked_over_ten_titles() {
     assert_eq!(d.quick.window, None);
     assert!(!quick.requests()[0].questions.contains_key("window"));
 }
+
+#[tokio::test(start_paused = true)]
+async fn quick_alone_does_not_wait_for_or_send_an_unused_pick() {
+    let quick = Arc::new(FakeDecider::new(responder(0.86)));
+    let pick = Arc::new(FakeDecider::new(responder(0.3)).with_delay(Duration::from_secs(2)));
+    let router = Router::new(quick.clone(), pick.clone(), Tracer::noop());
+    let before = Instant::now();
+    let q = router
+        .quick(input(&["Mail".into(), "Notes".into()], &options()))
+        .await
+        .unwrap();
+    assert_eq!(q.for_me, 0.86);
+    assert!(q.window.is_some());
+    assert!(pick.requests().is_empty());
+    assert!(before.elapsed() < Duration::from_millis(10));
+    assert_eq!(quick.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn only_quick_unavailability_falls_back_and_never_adds_an_action() {
+    let down = Arc::new(FakeDecider::new(|_| {
+        Err(DecideError::Unavailable("down".into()))
+    }));
+    let pick = Arc::new(FakeDecider::new(responder(0.78)));
+    let router = Router::new(down, pick.clone(), Tracer::noop());
+    assert_eq!(
+        router.quick(input(&[], &options())).await.unwrap().for_me,
+        0.78
+    );
+    assert_eq!(pick.requests().len(), 1);
+    assert_eq!(
+        question_keys(&pick.requests()[0]),
+        ["for_me", "kind", "risk", "still_talking"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_step_only_needs_a_pick_and_a_risk_score_asked_concurrently() {
+    let quick = Arc::new(FakeDecider::new(responder(0.9)).with_delay(Duration::from_millis(90)));
+    let pick = Arc::new(FakeDecider::new(responder(0.9)).with_delay(Duration::from_millis(90)));
+    let router = Router::new(quick.clone(), pick.clone(), Tracer::noop());
+    let before = Instant::now();
+    let (target, risk) = router.action(input(&[], &options())).await.unwrap();
+    assert_eq!(target.unwrap().element_n, Some(3));
+    assert_eq!(risk, 1);
+    assert!(before.elapsed() < Duration::from_millis(120));
+    assert_eq!(question_keys(&quick.requests()[0]), ["risk"]);
+    assert_eq!(question_keys(&pick.requests()[0]), ["action", "element"]);
+}
+
+#[tokio::test]
+async fn the_short_action_path_never_invents_a_missing_risk_score() {
+    let broken = Arc::new(FakeDecider::new(|_| {
+        Ok(SystemOneResponse {
+            answers: BTreeMap::new(),
+            server_ms: None,
+        })
+    }));
+    let pick = Arc::new(FakeDecider::new(responder(0.8)));
+    let router = Router::new(broken, pick, Tracer::noop());
+    assert!(router.action(input(&[], &options())).await.is_err());
+}

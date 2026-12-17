@@ -11,6 +11,7 @@ use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout_at};
+use wingsuit_pilot::web::{Browser, OpenMode, Opener};
 use wingsuit_proto::frame::{self, AudioChunk, Frame, FrameDecoder};
 use wingsuit_proto::messages::{CoreMsg, PROTOCOL_VERSION, ShellMsg, decode_json};
 
@@ -138,5 +139,23 @@ impl FakeShell {
 impl Drop for FakeShell {
     fn drop(&mut self) {
         self.reader.abort();
+    }
+}
+
+/// Browser presentation requests recorded in memory, without a system opener.
+#[derive(Default)]
+pub struct FakeBrowser(Mutex<Vec<(String, OpenMode)>>);
+
+impl FakeBrowser {
+    pub fn opened(&self) -> Vec<(String, OpenMode)> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl Opener for FakeBrowser {
+    async fn open(&self, url: &str, _: Option<Browser>, mode: OpenMode) -> Result<(), String> {
+        self.0.lock().unwrap().push((url.into(), mode));
+        Ok(())
     }
 }

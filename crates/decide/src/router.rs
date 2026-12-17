@@ -1,9 +1,9 @@
 //! Sends the quick and pick bundles to their deciders, concurrently.
 
-use crate::bundles::{pick_questions, quick_questions, state_text};
-use crate::decision::{Decision, parse_pick, parse_quick};
+use crate::bundles::{pick_questions, quick_questions, risk_question, state_text};
+use crate::decision::{Decision, Pick, QuickAnswers, parse_pick, parse_quick, parse_risk};
 use crate::wire::{SystemOneRequest, SystemOneResponse};
-use crate::{DecideError, Decider};
+use crate::{DecideError, Decider, Question};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -39,6 +39,26 @@ impl Router {
         }
     }
 
+    /// Routing or addressed speech only. An action would be discarded by
+    /// the caller, but a queued request would still occupy the server.
+    pub async fn quick(&self, req: DecideInput<'_>) -> Result<QuickAnswers, DecideError> {
+        self.ask_quick(&req, quick_questions(req.window_titles), parse_quick)
+            .await
+    }
+
+    /// An already routed step needs the risk score and the action/target.
+    /// Keep separate rows in flight so long choices cannot pad the risk row.
+    pub async fn action(
+        &self,
+        req: DecideInput<'_>,
+    ) -> Result<(Result<Pick, DecideError>, u8), DecideError> {
+        let (risk, pick) = tokio::join!(
+            self.ask_quick(&req, risk_question(), parse_risk),
+            self.ask_pick(&req)
+        );
+        Ok((pick, risk?))
+    }
+
     /// Asks both bundles at once (two requests, so Kev does not pad the short rows).
     ///
     /// - When the quick decider is `Unavailable`, the quick bundle is asked once more on the
@@ -47,43 +67,10 @@ impl Router {
     /// - A pick failure leaves `pick` as `None`; the quick answers still stand.
     /// - Every failure is recorded on its `decide` span as `error`.
     pub async fn decide(&self, req: DecideInput<'_>) -> Result<Decision, DecideError> {
-        let state = state_text(req.transcript, req.screen_text);
-        // An empty model means "the decider's own" (see `HttpDecider`).
-        let quick_req = SystemOneRequest {
-            state: state.clone(),
-            model: String::new(),
-            questions: quick_questions(req.window_titles),
-        };
-        let pick_req = SystemOneRequest {
-            state,
-            model: String::new(),
-            questions: pick_questions(req.options),
-        };
-        let utt = req.utterance;
-
-        let quick = async {
-            let first = self.quick.as_ref();
-            match self
-                .ask(first, &quick_req, "quick", utt, false, parse_quick)
-                .await
-            {
-                Err(DecideError::Unavailable(_)) if !self.same_decider() => {
-                    let pick = self.pick.as_ref();
-                    self.ask(pick, &quick_req, "quick", utt, true, parse_quick)
-                        .await
-                }
-                other => other,
-            }
-        };
-        let pick = self.ask(
-            self.pick.as_ref(),
-            &pick_req,
-            "pick",
-            utt,
-            false,
-            parse_pick,
+        let (quick, pick) = tokio::join!(
+            self.ask_quick(&req, quick_questions(req.window_titles), parse_quick),
+            self.ask_pick(&req)
         );
-        let (quick, pick) = tokio::join!(quick, pick);
         let (pick, pick_error) = match pick {
             Ok(p) => (Some(p), None),
             Err(e) => (None, Some(e)),
@@ -95,6 +82,60 @@ impl Router {
             pick_error,
             t_ns: now_ns(),
         })
+    }
+
+    async fn ask_quick<P>(
+        &self,
+        input: &DecideInput<'_>,
+        questions: BTreeMap<String, Question>,
+        parse: fn(&SystemOneResponse) -> Result<P, DecideError>,
+    ) -> Result<P, DecideError> {
+        let req = SystemOneRequest {
+            state: state_text(input.transcript, input.screen_text),
+            model: String::new(),
+            questions,
+        };
+        match self
+            .ask(
+                self.quick.as_ref(),
+                &req,
+                "quick",
+                input.utterance,
+                false,
+                parse,
+            )
+            .await
+        {
+            Err(DecideError::Unavailable(_)) if !self.same_decider() => {
+                self.ask(
+                    self.pick.as_ref(),
+                    &req,
+                    "quick",
+                    input.utterance,
+                    true,
+                    parse,
+                )
+                .await
+            }
+            other => other,
+        }
+    }
+
+    async fn ask_pick(&self, input: &DecideInput<'_>) -> Result<Pick, DecideError> {
+        let req = SystemOneRequest {
+            state: state_text(input.transcript, input.screen_text),
+            model: String::new(),
+            questions: pick_questions(input.options),
+        };
+        self.ask(
+            self.pick.as_ref(),
+            &req,
+            "pick",
+            input.utterance,
+            false,
+            parse_pick,
+        )
+        .await
     }
 
     /// Asks one bundle and reads the answers, inside a `decide` span. Any failure, from the
@@ -118,7 +159,13 @@ impl Router {
         if fallback {
             span = span.attr("fallback", json!(true));
         }
-        let out = decider.ask(req).await.and_then(|r| parse(&r));
+        let response = decider.ask(req).await;
+        if let Ok(reply) = &response
+            && let Some(ms) = reply.server_ms
+        {
+            span = span.attr("server_ms", json!(ms));
+        }
+        let out = response.and_then(|r| parse(&r));
         if let Err(e) = &out {
             span = span.attr("error", json!(e.to_string()));
         }

@@ -287,6 +287,7 @@ fn respond(b: &Brain, req: &SystemOneRequest) -> Result<SystemOneResponse, Decid
 /// Keeps every message, with how many driver calls and decide requests had happened when it
 /// was sent.
 struct ProbeUi {
+    generation: Mutex<u64>,
     driver: Arc<FakeDriver>,
     decider: Arc<FakeDecider>,
     log: Mutex<Vec<(CoreMsg, usize, usize)>>,
@@ -295,6 +296,10 @@ struct ProbeUi {
 }
 
 impl UiOut for ProbeUi {
+    fn review_epoch(&self) -> Option<u64> {
+        Some(*self.generation.lock().unwrap())
+    }
+
     fn send(&self, msg: CoreMsg) {
         let calls = self.driver.calls().len();
         let asked = self.decider.requests().len();
@@ -326,6 +331,7 @@ fn harness_full(b: Brain, cfg: PilotConfig, delay: Duration, windows: Vec<Window
         tracer.clone(),
     ));
     let ui = Arc::new(ProbeUi {
+        generation: Mutex::default(),
         driver: driver.clone(),
         decider: decider.clone(),
         log: Mutex::new(Vec::new()),
@@ -430,7 +436,10 @@ async fn typed_task(h: &H, id: &str, text: &str, dry_run: Option<bool>) {
             t_ns: now_ns(),
             task: Some(TaskTag {
                 id: id.into(),
-                overrides: TaskOverrides { dry_run },
+                overrides: TaskOverrides {
+                    dry_run,
+                    ..Default::default()
+                },
             }),
         },
     )
@@ -2273,11 +2282,13 @@ async fn the_running_task_is_published_and_its_outcomes_tagged() {
     assert_eq!(st.task.as_deref(), Some("t1"));
     assert_eq!(task_state(&h, "t1"), Some(TaskState::Running));
     assert_eq!(task_state(&h, "t2"), Some(TaskState::Queued));
+    assert_eq!(st.progress_panel().footer, "1 request queued");
 
     until(|| status(&h).task.as_deref() == Some("t2")).await;
     until(|| task_state(&h, "t2") == Some(TaskState::Done)).await;
     idle(&h).await;
     assert_eq!(status(&h).task, None);
+    assert!(status(&h).progress_panel().footer.is_empty());
     assert_eq!(clicks(&h), ["Send", "Reply"]);
     let t1 = record(&h, "t1").unwrap();
     let t2 = record(&h, "t2").unwrap();
@@ -2285,6 +2296,26 @@ async fn the_running_task_is_published_and_its_outcomes_tagged() {
     assert_eq!(done_label(&t1.outcomes[0].1), Some(("done", "Send")));
     assert_eq!(t2.outcomes.len(), 1, "{t2:?}");
     assert_eq!(done_label(&t2.outcomes[0].1), Some(("done", "Reply")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn activity_counts_the_queue_without_disclosing_requests_or_covering_review() {
+    let h = harness();
+    typed_task(&h, "review", "send it", None).await;
+    until(|| confirms(&h) == 1).await;
+    typed_task(&h, "sensitive-id", "click reply", None).await;
+    typed_task(&h, "third", "click reply", None).await;
+    until(|| task_state(&h, "third") == Some(TaskState::Queued)).await;
+    let panel = status(&h).progress_panel();
+    assert_eq!(panel.footer, "2 requests queued");
+    assert!(!format!("{panel:?}").contains("sensitive-id"));
+    assert_eq!(bars(&h).last().unwrap().kind, BarKind::Confirm);
+    cancel(&h, "sensitive-id").await;
+    until(|| task_state(&h, "sensitive-id") == Some(TaskState::Done)).await;
+    assert_eq!(status(&h).progress_panel().footer, "1 request queued");
+    idle(&h).await;
+    assert!(status(&h).progress_panel().footer.is_empty());
+    assert_eq!(clicks(&h), ["Send", "Reply"]);
 }
 
 async fn cancel(h: &H, id: &str) {
@@ -2559,8 +2590,7 @@ async fn shell_attached(h: &H, attached: bool) {
     send(h, PilotEvent::Shell { attached }).await;
 }
 
-/// Re-review Important 3: with no shell attached, an agent's risky step is refused in any
-/// core. The user's own input (a file source) keeps today's behaviour.
+/// No source of input substitutes for a visible, stoppable confirmation.
 #[tokio::test(start_paused = true)]
 async fn with_no_shell_a_tagged_risky_step_is_refused() {
     let h = harness();
@@ -2582,11 +2612,11 @@ async fn with_no_shell_a_tagged_risky_step_is_refused() {
     until(|| task_state(&h, "t2") == Some(TaskState::Done)).await;
     assert_eq!(clicks(&h), ["Reply"]);
 
-    // Untagged input is not an agent's: it counts down as before.
+    // An interactive turn must also refuse an unseen countdown.
     typed(&h, "send it").await;
-    until(|| confirms(&h) == 1).await;
     idle(&h).await;
-    assert_eq!(clicks(&h), ["Reply", "Send"]);
+    assert_eq!(confirms(&h), 0);
+    assert_eq!(clicks(&h), ["Reply"]);
 }
 
 /// Once a shell attaches, the same task counts down; when it goes, the running task stops
@@ -2654,16 +2684,57 @@ async fn a_later_risky_step_never_runs_once_the_shell_leaves() {
     assert_eq!(clicks(&h), ["Reply"], "Send is never clicked");
 }
 
-/// The user's own work is not an agent's: a shell leaving doesn't cancel it.
 #[tokio::test(start_paused = true)]
-async fn the_users_own_task_is_not_cancelled_when_the_shell_leaves() {
+async fn dropped_confirmation_cannot_authorize_a_click_or_poison_the_next_review() {
     let h = harness();
-    shell_attached(&h, true).await;
     typed(&h, "send it").await;
     until(|| confirms(&h) == 1).await;
-    shell_attached(&h, false).await;
+    *h.ui.generation.lock().unwrap() += 1;
+    idle(&h).await;
+    assert!(clicks(&h).is_empty());
+    assert!(matches!(
+        status(&h).outcomes.last(),
+        Some((_, StepOutcome::Blocked(_)))
+    ));
+    typed(&h, "send it").await;
     idle(&h).await;
     assert_eq!(clicks(&h), ["Send"]);
+    assert_eq!(confirms(&h), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn losing_the_pill_invalidates_a_user_countdown_even_if_it_reconnects() {
+    for reconnect in [false, true] {
+        let h = harness();
+        typed(&h, "send it").await;
+        until(|| confirms(&h) == 1).await;
+        shell_attached(&h, false).await;
+        if reconnect {
+            shell_attached(&h, true).await;
+        }
+        idle(&h).await;
+        assert!(clicks(&h).is_empty(), "reconnect={reconnect}");
+        assert!(matches!(
+            status(&h).outcomes.last(),
+            Some((_, StepOutcome::Blocked(_)))
+        ));
+        if reconnect {
+            typed(&h, "send it").await;
+            idle(&h).await;
+            assert_eq!(clicks(&h), ["Send"]);
+            assert_eq!(confirms(&h), 2);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_interactive_safe_step_can_finish_as_the_shell_leaves() {
+    let h = harness();
+    typed(&h, "click reply").await;
+    until(|| !marks(&h).is_empty()).await;
+    shell_attached(&h, false).await;
+    idle(&h).await;
+    assert_eq!(clicks(&h), ["Reply"]);
 }
 
 /// Re-review 2, Minor 2: cancelling a running task never puts the rest bar over a bar the

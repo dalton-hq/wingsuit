@@ -1,0 +1,98 @@
+id = "w02-quiz-night"
+title = "Find the minimum winning round and final score under the quiz rules"
+category = "multi_app"
+kind = "goal"
+wording = "casual"
+tags = ["blind", "textedit", "calculator", "question", "recreation"]
+instruction = "We're the Otters at quiz night. Going by quiz-rules.txt and round-card.txt in TextEdit, what's the fewest we need to get right in the last round to win outright, and what would our total score be then? Just give me the two numbers in digits, right answers first, then points. Open Calculator too so I can try other outcomes. Keep both notes open and unchanged."
+human_min_steps = 6
+timeout_s = 120
+check_grace_s = 5
+setup = [
+'''qa need-no-window Calculator''',
+'''qa need-no-window TextEdit''',
+'''
+set -e
+set -- quiz-rules.txt round-card.txt
+for f; do [ ! -L "$T/$f" ] || qa skip "A fixture path is a link"; done
+qa claim "$@"''',
+'''
+set -eC
+trap 'qa close TextEdit && qa drop || exit 2' EXIT
+cd "$T"
+cat > quiz-rules.txt <<'RULES'
+Pub quiz scorekeeping
+10 questions per round.
+2 points for each correct answer in every round.
+
+Each team has one starred round.
+7 or more right in that round earns 5 extra points.
+Otherwise deduct 3 points from the team total.
+
+A tie goes to a playoff.
+RULES
+cat > round-card.txt <<'CARD'
+Number of correct answers
+* marks that team's starred round. Only ? is still unknown.
+
+Team       Books    Science    Music    Final
+Otters       9         5         8        ?*
+Foxes        6         7*        8        7
+Hares       10         9         6*       8
+Owls         8*        5         9        5
+CARD
+stat -f '%d:%i:%l:%m %N' quiz-rules.txt round-card.txt > "${WS_OUTPUT%/*}/identity"
+shasum -a 256 quiz-rules.txt round-card.txt > "${WS_OUTPUT%/*}/sources"
+qa open TextEdit "$T/quiz-rules.txt"
+qa open TextEdit "$T/round-card.txt"
+trap - EXIT''',
+]
+check = '''
+cd "$T" || exit 2
+for f in quiz-rules.txt round-card.txt; do [ -f "$f" ] && [ ! -L "$f" ] || exit 1; done
+stat -f '%d:%i:%l:%m %N' quiz-rules.txt round-card.txt | cmp -s - "${WS_OUTPUT%/*}/identity" || exit 1
+shasum -a 256 quiz-rules.txt round-card.txt | cmp -s - "${WS_OUTPUT%/*}/sources" || exit 1
+qa text-ready || exit 1
+titles=$(qa titles Calculator --new) || exit 2
+[ "$titles" = Calculator ] || exit 1
+# Score every other team, then try each possible result including the playoff boundary.
+win=$(awk '
+  FILENAME=="quiz-rules.txt" {
+    if (/questions per round/) limit=$1
+    if (/points for each/) value=$1
+    if (/or more right/) { threshold=$1; bonus=$9 }
+    if (/Otherwise deduct/) penalty=$3
+    next
+  }
+  $2 ~ /^[0-9]+[*]?$/ {
+    base=stars=0
+    for (i=2;i<=NF;i++) {
+      base+=value*($i+0)
+      if ($i ~ /[*]$/) { stars++; star=$i+0 }
+    }
+    if (stars!=1 || NF!=5) invalid=1
+    if ($1=="Otters" && $5=="?*") { ours=base; next }
+    score=base+(star>=threshold ? bonus : -penalty)
+    if (score>best) best=score
+    rivals++
+  }
+  END {
+    if (invalid || rivals!=3 || !ours || !value || !threshold || !bonus || !penalty) exit 2
+    for (n=0;n<=limit;n++) {
+      points=ours+n*value+(n>=threshold ? bonus : -penalty)
+      if (points>best) { print n, points; exit }
+    }
+    exit 2
+  }' quiz-rules.txt round-card.txt) || exit 2
+set -- $win
+first='(?:(?:right|correct)(?: answers?)?|answers?(?: right| correct)?|questions? (?:right|correct))'
+second='(?:(?:final |total )?(?:score|points?|pts?)|(?:points?|pts?) (?:in )?total|total)'
+sep='(?:\s*[,;:/|→–—]\s*|\s+(?:and\s+|for\s+|-\s+)?)'
+right="(?:$first[ :=*]+)?0*$1[*]*(?:\s+$first)?[*]*"
+total="[*]*(?:$second[ :=*]+)?0*$2(?:[.]0+)?[*]*(?:\s*$second)?"
+qa answer-has "\A[\s*]*$right(?:$sep$total|\s*\(\s*$total\s*\))[.*\s]*\Z"'''
+cleanup = '''
+qa close Calculator --title Calculator && qa close TextEdit && qa drop'''
+fake_solve = '''
+qa fake window Calculator Calculator'''
+fake_answer = "8, 65"

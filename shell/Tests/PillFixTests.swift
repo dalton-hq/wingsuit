@@ -172,6 +172,27 @@ func crowdedPanel(_ n: Int) -> PanelState {
 }
 
 func panelCapTests() {
+    test("long choices wrap inside the agent card and keep their full labels") {
+        MainActor.assumeIsolated {
+            var p = PanelSamples.panel
+            let short = renderedSize(PanelView(panel: p))
+            p.agents[1].question?.options = ["Revenue estimates for international accounts",
+                                            "Operating costs for this quarter", "Current tax expenses"]
+            let wrapped = renderedSize(PanelView(panel: p))
+            expectEqual(wrapped.width, PanelView.width)
+            expect(wrapped.height > short.height + 40, "the options need more than one row")
+        }
+    }
+
+    test("long waiting text with a long hint still fits a narrow display") {
+        MainActor.assumeIsolated {
+            let state = BarState(kind: .waiting, text: String(repeating: "Which window ", count: 10) + "?",
+                                 detail: String(repeating: "1 or 2 ", count: 16))
+            let width = PillMetrics.width(for: state)
+            expect(width <= 480, "waiting pill measures \(width) points")
+        }
+    }
+
     test("a panel with many agents scrolls inside its cap, so the input row stays on screen (M6)") {
         MainActor.assumeIsolated {
             let free = renderedSize(PanelView(panel: crowdedPanel(8)))

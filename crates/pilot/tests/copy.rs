@@ -120,7 +120,7 @@ fn status_lines() {
     );
     assert_eq!(
         borrow("Mail"),
-        "Mail needs the screen for a moment. Say yes or tap Resume."
+        "Mail needs the screen for a moment. Say yes or tap Allow."
     );
     assert_eq!(DICTATION_NOTE, "Typed from your words, not rewritten");
     assert_eq!(STOPPED, "Stopped");

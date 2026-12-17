@@ -652,6 +652,7 @@ impl Server {
         }
         let overrides = TaskOverrides {
             dry_run: Some(dry_run),
+            ..Default::default()
         };
         let backend = tokio::select! {
             b = self.backend() => b,

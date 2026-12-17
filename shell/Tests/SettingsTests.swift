@@ -20,6 +20,7 @@ private let coreConfigKeys = [
     "models.llm_compose",
     "models.llm_plan",
     "models.llm_deep",
+    "models.llm_reason",
     "models.local_compose",
     "models.local_plan",
     "models.local_deep",
@@ -91,14 +92,169 @@ func settingsTests() {
         expectEqual(placed.count, SettingsControl.allCases.count)
     }
 
-    test("the LLM for plans offers only Anthropic ids") {
-        guard case let .choice(options) = SettingsControl.llmPlan.kind else {
-            return expect(false, "llm_plan is a dropdown")
+    test("every model control is one job's dropdown for one provider") {
+        // The lists themselves (Claude ids with effort labels, what Ollama has) are ProviderTests'.
+        for job in ModelJob.allCases {
+            expectEqual(job.cloud.kind, .model(job, .claude))
+            if let local = job.local { expectEqual(local.kind, .model(job, .local)) }
         }
-        expect(!options.isEmpty, "has options")
-        for o in options {
-            expect(o.value.stringValue?.hasPrefix("claude-") == true, "\(o.label) writes \(o.value)")
+        expectEqual(ModelJob.plans.control(.claude)?.kind, .model(.plans, .claude))
+        expectEqual(ModelJob.deepThink.control(.local)?.kind, .model(.deepThink, .local))
+    }
+
+    test("picking a model sends that model only, and privacy stays as it was") {
+        for role in ["compose", "plan", "deep"] {
+            expectEqual(SettingsSamples.values["models.llm_" + role], .string("claude-haiku-5-5"))
         }
+        let fast = "claude-opus-5-5:fast"
+        var messages: [ShellMsg] = []
+        let model = SettingsModel(values: SettingsSamples.values) { messages.append($0) }
+        model.set(.llmPlan, .string(fast))
+        expectEqual(messages, [.settingsSet(key: "models.llm_plan", value: .string(fast))])
+        expectEqual(model.value(.localPlan), SettingsSamples.values["models.local_plan"])
+        expectEqual(model.value(.localOnly), .bool(true))
+        expectEqual(model.value(.cloudConsent), .bool(false))
+    }
+
+    test("job rows show the active provider's control") {
+        let rows = SettingsSection.models.rows
+        func row(_ title: String) -> SettingsRow? { rows.first { $0.title == title } }
+        let local: [String: JSONValue] = ["privacy.local_only": .bool(true)]
+        let claude: [String: JSONValue] = ["privacy.local_only": .bool(false)]
+        // Both slots stay in the row, so each control is still placed once; one is shown.
+        expectEqual(row("Writing")?.controls, [.llmCompose, .localCompose])
+        expectEqual(row("Writing")?.visible(local), [.localCompose])
+        expectEqual(row("Writing")?.visible(claude), [.llmCompose])
+        expectEqual(row("Writing")?.visible([:]), [.localCompose])  // no snapshot yet reads as this Mac
+        expectEqual(row("Plans")?.visible(local), [.localPlan])
+        expectEqual(row("Plans")?.visible(claude), [.llmPlan])
+        expectEqual(row("Deep think")?.visible(local), [.localDeep])
+        expectEqual(row("Deep think")?.visible(claude), [.llmDeep])
+        // Hard steps has no model of its own on this Mac: the row says which one it uses.
+        expectEqual(row("Hard steps")?.controls, [.llmReason])
+        expectEqual(row("Hard steps")?.visible(local), [])
+        expectEqual(row("Hard steps")?.note(local), "Uses the Plans model")
+        expectEqual(row("Hard steps")?.visible(claude), [.llmReason])
+        expectEqual(row("Hard steps")?.note(claude), nil)
+        expectEqual(row("Writing")?.note(local), nil)
+        // Every other row shows all it has, on either side.
+        for other in rows where !ModelJob.allCases.map(\.title).contains(other.title) {
+            expectEqual(other.visible(local), other.controls)
+            expectEqual(other.visible(claude), other.controls)
+            expectEqual(other.note(local), nil)
+        }
+    }
+
+    test("local only is the provider switch, at the top of Models and safety") {
+        expectEqual(SettingsControl.localOnly.kind, .provider)
+        let first = SettingsSection.models.rows.first
+        expectEqual(first?.title, "Provider")
+        expectEqual(first?.controls, [.localOnly])
+        expect(!SettingsSection.general.rows.contains { $0.controls.contains(.localOnly) }, "General has no Local only")
+        // General › Privacy keeps the consent row: the place to withdraw consent.
+        expectEqual(SettingsSection.general.groups.first { $0.heading == "Privacy" }?.rows.map(\.controls),
+                    [[.cloudConsent]])
+    }
+
+    test("Advanced keeps the tuning knobs and the Ollama address, not the model ids") {
+        let advanced = SettingsSection.models.groups.first { $0.heading == "Advanced" }
+        let titles = advanced?.rows.map(\.title) ?? []
+        expectEqual(titles, ["Picker model", "Quick questions model", "Picker timeout", "Act without asking",
+                             "Act on changes", "Risky from score", "Ollama address"])
+        for gone in ["Writing", "Deep think", "Local writing", "Local deep think", "Hard steps", "Ollama"] {
+            expect(!titles.contains(gone), "\(gone) left Advanced")
+        }
+        let ollama = advanced?.rows.first { $0.controls == [.ollamaURL] }
+        expectEqual(ollama?.title, "Ollama address")
+        expectEqual(ollama?.subtitle, "Where local models run, on this Mac")
+    }
+
+    test("a job row says how to pull a saved Ollama model that isn't installed") {
+        let plans = SettingsSection.models.rows.first { $0.title == "Plans" }
+        let running = ModelsReport(id: 1, claude: .signedOut, ollamaRunning: true,
+                                   ollamaModels: [OllamaModel(name: "qwen3.5:9b", vision: false)])
+        var values: [String: JSONValue] = ["privacy.local_only": .bool(true),
+                                           "models.local_plan": .string("qwen3.5:4b"),
+                                           "models.llm_plan": .string("claude-haiku-5-5")]
+        expectEqual(plans?.hint(values, report: running), "Run ollama pull qwen3.5:4b")
+        expectEqual(plans?.hint(values, report: nil), nil)  // nothing known yet
+        values["models.local_plan"] = .string("qwen3.5:9b")
+        expectEqual(plans?.hint(values, report: running), nil)  // installed
+        values["models.local_plan"] = .string("qwen3.5:4b")
+        values["privacy.local_only"] = .bool(false)
+        expectEqual(plans?.hint(values, report: running), nil)  // on Claude, Ollama's models don't matter
+        let speech = SettingsSection.models.rows.first { $0.title == "Speech to text" }
+        expectEqual(speech?.hint(values, report: running), nil)
+    }
+
+    test("the status line's Check again is one link, added when the words don't say it") {
+        func links(_ s: AttributedString) -> [String] {
+            s.runs.compactMap { run in run.link == nil ? nil : String(s[run.range].characters) }
+        }
+        let down = ProviderStatus.line(.local, report: ModelsReport(id: 1, claude: .signedOut, ollamaRunning: false,
+                                                                   ollamaModels: []),
+                                       ollamaURL: "http://127.0.0.1:11434")
+        let downText = StatusLineView.text(down)
+        expectEqual(String(downText.characters), down.text + " Check again")
+        expectEqual(links(downText), ["Check again"])
+        let signedOut = ProviderStatus.line(.claude, report: ModelsReport(id: 1, claude: .signedOut,
+                                                                          ollamaRunning: true, ollamaModels: []),
+                                            ollamaURL: "")
+        let signedOutText = StatusLineView.text(signedOut)
+        expectEqual(String(signedOutText.characters), signedOut.text)  // "…then Check again." is the link
+        expectEqual(links(signedOutText), ["Check again"])
+        let ready = ProviderStatus.line(.claude, report: ModelsReport(id: 1, claude: .ready, ollamaRunning: true,
+                                                                      ollamaModels: []), ollamaURL: "")
+        expectEqual(links(StatusLineView.text(ready)), [])
+    }
+
+    test("opening Settings on Models asks the core, and a closed window asks nothing") {
+        var sent: [ShellMsg] = []
+        let model = SettingsModel(values: [:]) { sent.append($0) }
+        model.section = .general
+        model.opened(at: nil)  // where it was: General
+        expectEqual(sent, [])
+        expect(model.visible, "on screen")
+        model.opened(at: .models)
+        expectEqual(sent, [.modelsRequest(id: 1)])
+        expectEqual(model.section, .models)
+        model.closed()
+        expect(!model.visible, "off screen")
+        model.show(.models)
+        model.update(from: {
+            var s = UIState()
+            s.settings = ["privacy.local_only": .bool(false)]
+            return s
+        }())
+        expectEqual(sent.count, 1)
+        model.opened(at: nil)  // back where it was, Models: asks again
+        expectEqual(sent.last, .modelsRequest(id: 2))
+    }
+
+    test("the provider row shows the consent prompt in place of the status line") {
+        MainActor.assumeIsolated {
+            let model = SettingsModel(values: SettingsSamples.values)
+            guard let row = SettingsSection.models.rows.first else { return expect(false, "a provider row") }
+            let status = renderedSize(SettingsRowView(row: row, model: model, pickApp: { nil }))
+            model.prompt = .ask
+            let ask = renderedSize(SettingsRowView(row: row, model: model, pickApp: { nil }))
+            model.prompt = .checking
+            let checking = renderedSize(SettingsRowView(row: row, model: model, pickApp: { nil }))
+            expect(ask.height > status.height + 30, "the question, details and buttons: \(ask) vs \(status)")
+            expect(checking.height < ask.height, "no buttons while checking: \(checking) vs \(ask)")
+        }
+    }
+
+    test("a consent answer from Settings closes the pill's consent card too") {
+        let app = (try? String(contentsOf: repoRoot.appendingPathComponent("shell/Sources/App/AppController.swift"),
+                               encoding: .utf8)) ?? ""
+        guard let start = app.range(of: "settingsModel = SettingsModel(send:") else {
+            return expect(false, "the app makes the settings model")
+        }
+        let rest = app[start.lowerBound...]
+        let closure = rest[..<(rest.range(of: "\n        })")?.lowerBound ?? rest.endIndex)]
+        expect(closure.contains("case let .uiConsent(cloud) = msg"), "the settings page's consent answer")
+        expect(closure.contains("answerConsent(cloud)"), "goes through answerConsent, as the card's does")
     }
 
     test("quick questions' Kev entry is the configured picker endpoint") {
@@ -138,7 +294,7 @@ func settingsTests() {
         expectEqual(WindowJump.choose(target: nil, candidates: one), nil)  // not in the window list any more
         expectEqual(WindowJump.choose(target: target, candidates: []), nil)
         expectEqual(WindowJump.choose(target: target, candidates: one + [target]), 1)
-        expectEqual(WindowJump.goneBar, BarState(kind: .waiting, text: "That window is gone"))
+        expectEqual(WindowJump.unavailable, "I couldn’t bring this window forward.")
     }
 
     test("countdown segments are 2000 3000 5000") {
@@ -152,12 +308,17 @@ func settingsTests() {
     test("settings pages are the PDF's sidebar") {
         expectEqual(SettingsSection.allCases.map(\.title),
                     ["General", "Voice", "Models and safety", "Bar and overlay", "Custom instructions", "Latency"])
-        // Models and safety starts as on page 5.
+        // One provider switch, then a row per LLM job, then speech and the picker as before.
         let rows = SettingsSection.modelsAndSafety.rows.map(\.title)
-        expectEqual(Array(rows.prefix(10)), [
-            "Speech to text", "End of turn", "Quick questions", "Picker endpoint", "LLM for plans and text",
+        expectEqual(Array(rows.prefix(14)), [
+            "Provider", "Writing", "Plans", "Deep think", "Hard steps",
+            "Speech to text", "End of turn", "Quick questions", "Picker endpoint",
             "Confirm before", "Countdown", "Ask when unsure", "Capture only leased windows", "Never look at",
         ])
+        expectEqual(SettingsSection.modelsAndSafety.groups.map(\.heading),
+                    ["Provider and models", "Speech and picker", "Safety and privacy", "Advanced"])
+        expectEqual(SettingsSection.modelsAndSafety.rows.first?.subtitle,
+                    "Runs writing, plans, deep think and hard steps")
     }
 
     test("a change sends settings.set with the dotted key and a typed value") {
@@ -225,6 +386,149 @@ func settingsTests() {
         expectEqual(PanelText.agentsChip(2), "2 agents")
         expectEqual(PanelText.agentsChip(1), "1 agent")
         expectEqual(PanelText.agentName("A"), "Agent A")
+        let question = PanelReadout(BarState(kind: .waiting, text: "Which column?", detail: "1 or 2"))
+        let result = PanelReadout(BarState(kind: .waiting, text: "The total is 42."))
+        expectEqual(PanelText.headerStatus(nil, agents: 0, readout: question), "· waiting")
+        expectEqual(PanelText.headerStatus(nil, agents: 0, readout: result), "· ready")
+        expectEqual(PanelText.headerStatus(nil, agents: 2, readout: question), "· 2 agents")
+        expectEqual(PanelText.headerStatus("· reconnecting", agents: 0, readout: question), "· reconnecting")
+    }
+
+    test("bar feedback distinguishes a declarative question, a refusal and a quoted answer without cards") {
+        let prompt = BarState(kind: .waiting, text: "Please name one calendar.", feedback: .question)
+        guard let ask = PanelReadout(prompt, idle: true) else { return expect(false, "missing prompt") }
+        expectEqual(PanelText.headerStatus(nil, agents: 0, readout: ask), "· waiting")
+        expectEqual(ask.receipt, nil)
+        expectEqual(PanelActions.dismissQuestion(ask, current: ask, panel: nil, tNs: 42), .userDismiss(tNs: 42))
+        expectEqual(PanelReadout(prompt, idle: false)?.canDismissQuestion, false)
+        let failure = PanelReadout(BarState(kind: .waiting, text: "Access was refused.", feedback: .problem), idle: true)
+        expectEqual(PanelText.headerStatus(nil, agents: 0, readout: failure), "· needs attention")
+        expectEqual(failure?.receipt?.copyLabel(copied: false), "Copy details")
+        expectEqual(failure?.canDismissQuestion, false)
+        let answer = PanelReadout(BarState(kind: .waiting, text: "What happens next?", feedback: .answer), idle: true)
+        expectEqual(PanelText.headerStatus(nil, agents: 0, readout: answer), "· ready")
+        expectEqual(answer?.receipt?.copyLabel(copied: false), "Copy result")
+        expectEqual(answer?.canDismissQuestion, false)
+        let legacy = PanelReadout(BarState(kind: .waiting, text: "Which day?"), idle: true)
+        expectEqual(legacy?.canDismissQuestion, true)
+    }
+
+    test("bar feedback survives a quick rest without defeating countdowns or user decisions") {
+        let idle = BarState(kind: .idle, text: "")
+        for feedback in BarFeedback.allCases {
+            var s = UIState()
+            let dot = AgentDot(agent: "B", state: feedback == .problem ? .failed : .waiting)
+            let prompt = BarState(kind: .waiting, text: "Please choose a day.", agents: [dot], feedback: feedback)
+            reduce(&s, .hello(protocol: 1, coreVersion: "test"), nowNs: 1)
+            reduce(&s, .bar(prompt), nowNs: 2)
+            reduce(&s, .bar(idle), nowNs: 3)
+            expectEqual(s.displayBar(nowNs: 4), prompt)
+            let review = BarState(kind: .confirm, text: "Review",
+                                  agents: [AgentDot(agent: "B", state: .confirm)], button: .stop, countdownMs: 4700)
+            reduce(&s, .bar(review), nowNs: 5)
+            expectEqual(s.displayBar(nowNs: 6), review)
+            expectEqual(barCountdown(s), Countdown(totalMs: 4700, startNs: 5))
+            expectEqual(PanelReadout(review, idle: true)?.canDismissQuestion, false)
+            expectEqual(PanelReadout(review, idle: true)?.receipt, nil)
+        }
+        for guarded in [BarState(kind: .waiting, text: "Decide.", button: .stop, feedback: .question),
+                        BarState(kind: .waiting, text: "Decide.", countdownMs: 4000, feedback: .question),
+                        BarState(kind: .waiting, text: "Decide.", borrowId: 55, feedback: .question)] {
+            expectEqual(PanelReadout(guarded, idle: true)?.canDismissQuestion, false)
+        }
+    }
+
+    test("the expanded and compact pill agree on failures and give actionable context") {
+        let reason = BarState(kind: .waiting, text: "I couldn’t finish that edit.")
+        let issue = PanelReadout(reason, tone: .problem)
+        expectEqual(PanelText.headerStatus(nil, agents: 0, readout: issue), "· needs attention")
+        expectEqual(PanelText.headerStatus("· reconnecting", agents: 0, readout: issue), "· reconnecting")
+        expectEqual(PanelText.prompt(active: false, readout: issue), "Try another approach…")
+        let blocked = BarState(kind: .waiting, text: "Blocked: an approval is required.")
+        expectEqual(PillTone.of(blocked, failedAgents: []), .problem)
+        expectEqual(PanelReadout(blocked)?.problem, true)
+        expectEqual(PanelText.prompt(active: false, readout: nil), "Ask Wingsuit…")
+        expectEqual(PanelText.prompt(active: true, readout: nil), "Add another task…")
+        let reply = PanelReadout(BarState(kind: .waiting, text: "Which file?"))
+        expectEqual(PanelText.prompt(active: true, readout: reply), "Type your reply…")
+    }
+
+    test("duplicate panel summaries fold while warnings and requested details remain readable") {
+        let panel = samplePanel()
+        let summary = BarState(kind: .agents, text: "Two tasks", button: .stop)
+        expectEqual(PanelReadout(summary, projectsCards: true)?.duplicates(panel), true)
+        expectEqual(PanelReadout(summary, projectsCards: true)?.duplicates(nil), false)
+        expectEqual(PanelReadout(summary, tone: .problem, projectsCards: true)?.duplicates(panel), false)
+        let details = BarState(kind: .waiting, text: "Which window?", detail: "1. Work")
+        expectEqual(PanelReadout(details, projectsCards: true)?.duplicates(panel), false)
+    }
+
+    test("elapsed time includes overlapping work without wrapping on clock skew") {
+        expectEqual(PanelText.elapsed(since: 1, now: 0), "0:00")
+        expectEqual(PanelText.elapsed(since: 0, now: 89_000_000_000), "1:29")
+        expectEqual(PanelText.elapsed(since: 0, now: 3_732_000_000_000), "1:02:12")
+        var ui = UIState()
+        reduce(&ui, .bar(BarState(kind: .thinking, text: "Planning")), nowNs: 4)
+        reduce(&ui, .panel(samplePanel()), nowNs: 8)
+        reduce(&ui, .bar(BarState(kind: .idle, text: "")), nowNs: 14)
+        expectEqual(ui.workStartedNs, 4)
+        reduce(&ui, .panel(PanelState(youSaid: "", agents: [], footer: "")), nowNs: 17)
+        expectEqual(ui.workStartedNs, nil)
+        reduce(&ui, .bar(BarState(kind: .acting, text: "Checking")), nowNs: 21)
+        expectEqual(ui.workStartedNs, 21)
+        disconnected(&ui)
+        expectEqual(ui.workStartedNs, nil)
+    }
+
+    test("long messages give readers more time but never restore a control") {
+        expectEqual(PillNote.readingNs("Saved"), PillNote.showNs)
+        expectEqual(PillNote.readingNs(String(repeating: "q", count: 108)), 6_000_000_000)
+        expectEqual(PillNote.readingNs(String(repeating: "q", count: 2000)), 12_000_000_000)
+        var note = PillNote()
+        let dot = AgentDot(agent: "A", state: .waiting)
+        let report = BarState(kind: .waiting, text: String(repeating: "Q", count: 140), agents: [dot])
+        let idle = BarState(kind: .idle, text: "")
+        note.barChanged(from: idle, to: report, nowNs: 0, quietMarks: true, failedAgents: [])
+        note.barChanged(from: report, to: idle, nowNs: 1, quietMarks: true, failedAgents: [])
+        expectEqual(note.shown(idle, nowNs: 6_000_000_000).text, report.text)
+        expectEqual(note.shown(idle, nowNs: 6_000_000_000).button, nil)
+        note.barChanged(from: idle, to: BarState(kind: .listening, text: "new"),
+                        nowNs: 7_000_000_000, quietMarks: true, failedAgents: [])
+        expectEqual(note.shown(idle, nowNs: 7_000_000_001), idle)
+    }
+
+    test("the panel keeps a result while it is being read, never a stale decision") {
+        let result = PanelReadout(BarState(kind: .waiting, text: "The quote is ready.", detail: "Delivery tomorrow."))
+        expectEqual(result?.receiptText, "The quote is ready.\nDelivery tomorrow.")
+        expectEqual(PanelReadout.displayed(nil, previous: result, restingOpen: true), result)
+        expectEqual(PanelReadout.displayed(nil, previous: result, restingOpen: false), nil)
+        for bar in [
+            BarState(kind: .waiting, text: "Which file?"),
+            BarState(kind: .waiting, text: "Pick one", button: .stop),
+            BarState(kind: .confirm, text: "Saving"),
+            BarState(kind: .paused, text: "Waiting"),
+            BarState(kind: .acting, text: "Editing"),
+            BarState(kind: .listening, text: "Not a receipt"),
+        ] {
+            let transient = PanelReadout(bar)
+            expectEqual(transient?.receiptText, nil)
+            expectEqual(PanelReadout.displayed(nil, previous: transient, restingOpen: true), nil)
+            if transient != nil {
+                expectEqual(PanelReadout.displayed(transient, previous: result, restingOpen: true), transient)
+            }
+        }
+    }
+
+    test("an undelivered draft stays intact and is never replayed automatically") {
+        var calls = [ShellMsg]()
+        let draft = "  Read both notes.  "
+        let retained = PanelActions.submit(draft, tNs: 8) { calls.append($0); return false }
+        expectEqual(retained, draft)
+        expectEqual(calls, [.userTask(text: "Read both notes.", tNs: 8)])
+        expectEqual(PanelActions.submit(retained, tNs: 9) { calls.append($0); return true }, "")
+        expectEqual(calls.count, 2)
+        expectEqual(PanelActions.submit(" ", tNs: 10) { calls.append($0); return true }, " ")
+        expectEqual(calls.count, 2)
     }
 
     test("panel buttons send stop, stop all, answers and typed text") {
@@ -238,8 +542,161 @@ func settingsTests() {
         expectEqual(PanelActions.mic(tNs: 3), .hotkey(action: .toggle, tNs: 3))
     }
 
+    test("Resume targets one held agent and cannot grant a foreground request") {
+        var card = samplePanel().agents[0]
+        for state in AgentState.allCases {
+            card.state = state
+            let expected: ShellMsg? = state == .paused ? .uiResume(agent: "A", pausedOnly: true) : nil
+            expectEqual(PanelActions.resume(card), expected)
+        }
+        card.state = .paused
+        let ask = BarState(kind: .paused, text: "Mail", agents: [AgentDot(agent: "A", state: .paused)],
+                           button: .resume, borrowId: 64)
+        expectEqual(PanelActions.resume(card, readout: PanelReadout(ask)), nil, "the panel cannot grant access")
+        card.agent = "B"
+        expectEqual(PanelActions.resume(card, readout: PanelReadout(ask)), .uiResume(agent: "B", pausedOnly: true))
+    }
+
+    test("an empty activity card still says what the agent needs, without inventing a deadline") {
+        var card = AgentCard(agent: "B", app: "Notes", win: nil, title: "", state: .working,
+                             steps: [], question: nil)
+        for (state, label) in [(AgentState.working, "Working"), (.waiting, "Waiting for you"),
+                               (.paused, "Paused"), (.confirm, "Confirming"), (.done, "Finished"),
+                               (.failed, "Couldn’t finish")] {
+            card.state = state
+            expectEqual(PanelText.stateLine(card), label)
+        }
+        card.state = .working
+        card.steps = [StepLine(text: "Reading", status: .active)]
+        expectEqual(PanelText.stateLine(card), nil, "an active step already explains the work")
+    }
+
+    test("an old Working spinner cannot survive a question, pause, confirmation or result") {
+        MainActor.assumeIsolated {
+            var card = AgentCard(agent: "A", app: "Safari", win: nil, title: "", state: .waiting,
+                                 steps: [StepLine(text: "Opening", status: .done)], question: nil)
+            for state in [AgentState.waiting, .paused, .confirm, .failed, .done] {
+                card.state = state
+                let clean = PanelState(youSaid: "", agents: [card], footer: "")
+                var stale = clean
+                stale.agents[0].steps.append(StepLine(text: "Working", status: .active))
+                expectEqual(renderedSize(PanelView(panel: stale)), renderedSize(PanelView(panel: clean)),
+                            "stale spinner on \(state)")
+            }
+        }
+    }
+
+    test("an empty line cannot hide a question or failure status") {
+        var card = AgentCard(agent: "A", app: "Safari", win: nil, title: "", state: .waiting,
+                             steps: [StepLine(text: " ", status: .question)], question: nil)
+        expectEqual(PanelText.stateLine(card), "Waiting for you")
+        card.state = .failed
+        card.steps = [StepLine(text: "", status: .failed)]
+        expectEqual(PanelText.stateLine(card), "Couldn’t finish")
+    }
+
+    test("panel card lines fold adjacent failures without erasing completed actions") {
+        var card = PanelSamples.failedPanel.agents[0]
+        let failure = StepLine(text: "Couldn’t finish this step", status: .failed)
+        let action = StepLine(text: "Scrolled down", status: .done)
+        card.steps = [failure, failure, action, action, failure, failure]
+        expectEqual(PanelText.steps(card), [failure, action, action, failure])
+        let lines = PanelText.lines(card, visible: PanelSamples.issue, onlyCard: true)
+        expectEqual(lines.steps, [failure, action, action])
+        expectEqual(lines.state, nil)
+        expect(lines.compactFailure, "the matching explanation leaves a compact failure status")
+        expectEqual(PanelSamples.issue?.receipt?.copyLabel(copied: false), "Copy details")
+        let withoutMessage = PanelText.lines(card, visible: nil, onlyCard: true)
+        expectEqual(withoutMessage.steps, [failure, action, action, failure])
+        expectEqual(withoutMessage.compactFailure, false)
+    }
+
+    test("panel card lines keep useful failure details and respect agent identity") {
+        var card = PanelSamples.failedPanel.agents[0]
+        let explicit = StepLine(text: "Couldn’t verify the edit", status: .failed)
+        let generic = StepLine(text: "Couldn’t finish this step", status: .failed)
+        card.steps = [generic, explicit, explicit]
+        let lines = PanelText.lines(card, visible: PanelSamples.issue, onlyCard: false)
+        expectEqual(lines.steps, [explicit])
+        expectEqual(lines.compactFailure, false)
+        let reason = PanelReadout(BarState(kind: .waiting, text: "Blocked: no permission.", detail: explicit.text))
+        expectEqual(PanelText.lines(card, visible: reason, onlyCard: true).steps, [])
+        expectEqual(PanelText.lines(card, visible: reason, onlyCard: false).steps, [generic, explicit])
+        card.agent = "R"
+        expectEqual(PanelText.lines(card, visible: PanelSamples.issue, onlyCard: true).steps, [generic, explicit])
+        let unrelated = PanelReadout(BarState(kind: .waiting, text: "Saved."))
+        expectEqual(PanelText.lines(card, visible: unrelated, onlyCard: true).steps, [generic, explicit])
+        card.steps = []
+        expectEqual(PanelText.lines(card, visible: nil, onlyCard: true).state, "Couldn’t finish")
+    }
+
+    test("panel card lines show a question once and retain its answer controls") {
+        var card = samplePanel().agents[1]
+        let message = PanelReadout(BarState(kind: .waiting, text: "Which column should I update?",
+                                             detail: "Choose one", agents: [AgentDot(agent: "B", state: .waiting)]))
+        let lines = PanelText.lines(card, visible: message, onlyCard: false)
+        expectEqual(lines.question, nil)
+        expectEqual(PanelActions.answer(card, option: 1), .uiAnswer(agent: "B", question: 3, choice: 2))
+        expectEqual(PanelText.lines(card, visible: nil, onlyCard: false).question, card.question?.text)
+        card.question = nil
+        card.steps = [StepLine(text: "Waiting for you", status: .question)]
+        expectEqual(PanelText.lines(card, visible: message, onlyCard: false).steps, [])
+        expectEqual(PanelText.lines(card, visible: nil, onlyCard: false).steps, card.steps)
+        expectEqual(PanelSamples.idleReply?.canDismissQuestion, true)
+        expectEqual(PanelSamples.idleReply?.receipt, nil)
+    }
+
+    test("the current question replaces the generic step and old answers retire with it") {
+        var card = samplePanel().agents[1]
+        let history = StepLine(text: "Opening", status: .done)
+        card.steps = [history, StepLine(text: "Working", status: .active),
+                      StepLine(text: "Waiting for you", status: .question)]
+        expectEqual(PanelText.steps(card), [history], "the real question is shown separately")
+        expectEqual(PanelText.stateLine(card), nil)
+        card.state = .failed
+        expectEqual(PanelActions.answer(card, option: 0), nil)
+        expectEqual(PanelText.steps(card), [history])
+        card.state = .working
+        card.steps = [history, StepLine(text: "Confirming", status: .countdown)]
+        expectEqual(PanelText.steps(card), [history])
+        card.state = .confirm
+        expectEqual(PanelText.steps(card), card.steps)
+    }
+
+    test("a failed Jump stays in the matching agent card alongside the current question") {
+        MainActor.assumeIsolated {
+            let panel = PanelSamples.panel
+            let message = PanelReadout(BarState(kind: .waiting, text: "Which one?"))
+            let before = renderedSize(PanelView(panel: panel, readout: message))
+            let failed = renderedSize(PanelView(panel: panel, readout: message, jumpProblem: panel.agents[1].win))
+            let stale = renderedSize(PanelView(panel: panel, readout: message,
+                                               jumpProblem: WindowRef(pid: 12, windowId: 8)))
+            expect(failed.height > before.height, "the failure gets its own line")
+            expectEqual(stale, before, "a previous window's problem cannot cover new activity")
+        }
+    }
+
+    test("an expanded pill shows questions, hints and results in full without transcribing a live mic") {
+        let question = String(repeating: "Which window should I use? ", count: 8)
+        let hint = "1. Revenue estimates\n2. Projected costs"
+        let waiting = BarState(kind: .waiting, text: question, detail: hint)
+        let message = PanelReadout(waiting)
+        expectEqual(message?.text, question)
+        expectEqual(message?.detail, hint)
+        expectEqual(PanelReadout(BarState(kind: .listening, text: "private transcript")), nil)
+        expectEqual(PanelReadout(BarState(kind: .idle, text: "")), nil)
+        MainActor.assumeIsolated {
+            let expanded = renderedSize(PanelView(panel: nil, readout: message))
+            let empty = renderedSize(PanelView(panel: nil))
+            expect(expanded.height > empty.height + 40, "the reply wraps")
+            let compact = renderedSize(PanelView(panel: nil, maxHeight: 260, readout: message))
+            expect(compact.height <= 260, "the input stays on screen")
+        }
+    }
+
     test("the panel tells the core the user is about to ask, so it can warm the picker") {
         expectEqual(PanelActions.opened(tNs: 4), .uiIntent(kind: .panelOpen, tNs: 4))
+        expectEqual(PanelActions.dismissed(tNs: 5), .userDismiss(tNs: 5))
         // Only the first key into an empty field; later keys and clearing send nothing.
         expectEqual(PanelActions.typing(from: "", to: "o", tNs: 6), .uiIntent(kind: .panelTyping, tNs: 6))
         expectEqual(PanelActions.typing(from: "o", to: "op", tNs: 7), nil)
@@ -279,6 +736,31 @@ func settingsTests() {
         // The target itself is there: that one is raised.
         expect(WindowJump.perform(target: target, candidates: other + [target]) { raised.append($0) }, "found")
         expectEqual(raised, [1])
+    }
+
+    test("jump refuses conflicting titles and ambiguous overlapping windows") {
+        let frame = CGRect(x: 100, y: 100, width: 800, height: 600)
+        let target = WindowMatch.Info(title: "Mail", frame: frame)
+        let wrong = WindowMatch.Info(title: "Inbox", frame: frame)
+        let blank = WindowMatch.Info(title: "", frame: frame)
+        expectEqual(WindowMatch.best(target, in: [wrong]), nil, "the same frame is not enough")
+        expectEqual(WindowMatch.best(target, in: [target, target]), nil)
+        expectEqual(WindowMatch.best(blank, in: [wrong, target]), nil)
+    }
+
+    test("Jump checks the owning process and exact window number before considering titles") {
+        let frame = CGRect(x: 100, y: 100, width: 800, height: 600)
+        let target = WindowMatch.Info(title: "Mail", frame: frame, windowId: 7)
+        let twin = WindowMatch.Info(title: "Mail", frame: frame, windowId: 8)
+        let info: [String: Any] = [kCGWindowNumber as String: 7, kCGWindowOwnerPID as String: 12,
+                                   kCGWindowLayer as String: 0, kCGWindowName as String: "Mail",
+                                   kCGWindowBounds as String: frame.dictionaryRepresentation]
+        expectEqual(WindowJump.serverInfo(info, for: WindowRef(pid: 12, windowId: 7)), target)
+        expectEqual(WindowJump.serverInfo(info, for: WindowRef(pid: 13, windowId: 7)), nil)
+        expectEqual(WindowJump.serverInfo(info, for: WindowRef(pid: 12, windowId: 8)), nil)
+        expectEqual(WindowMatch.best(target, in: [twin]), nil)
+        expectEqual(WindowMatch.best(target, in: [twin, target]), 1)
+        expectEqual(WindowMatch.best(target, in: [target, target]), nil)
     }
 
     test("a window matches by title, or by a frame within 24 pt on each edge") {
@@ -355,5 +837,8 @@ func settingsTests() {
         for section in SettingsSection.allCases {
             expect(names.contains("settings-\(section.rawValue)"), "settings-\(section.rawValue): \(names)")
         }
+        // The Models page from the Claude side, and with the consent prompt open.
+        expect(names.contains("settings-models-claude"), "settings-models-claude: \(names)")
+        expect(names.contains("settings-models-consent"), "settings-models-consent: \(names)")
     }
 }

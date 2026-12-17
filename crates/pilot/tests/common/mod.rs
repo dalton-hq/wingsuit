@@ -1093,7 +1093,10 @@ pub async fn type_task(p: &P, id: &str, text: &str, dry_run: Option<bool>) {
             t_ns: now_ns(),
             task: Some(wingsuit_pilot::events::TaskTag {
                 id: id.into(),
-                overrides: wingsuit_proto::messages::TaskOverrides { dry_run },
+                overrides: wingsuit_proto::messages::TaskOverrides {
+                    dry_run,
+                    ..Default::default()
+                },
             }),
         },
     )
@@ -1221,17 +1224,34 @@ pub fn llm_pilot_harness_facts(
 // ---------------------------------------------------------------- language models
 
 /// A router over a cloud and a local client. `use_cloud` is the user's consent.
+/// The test router's cloud planner.
+pub const PLAN_MODEL: &str = "claude-opus-5-5";
+/// The test router's cloud reasoning model, where a hard loop turn escalates.
+pub const REASON_MODEL: &str = "claude-reason-test";
+/// Every role's model on this Mac in the test router.
+pub const LOCAL_MODEL: &str = "qwen3.5:9b";
+
+/// The model each request went to, in order.
+pub fn models_of(llm: &wingsuit_llm::fake::FakeLlm) -> Vec<String> {
+    llm.requests().into_iter().map(|(model, _)| model).collect()
+}
+
+/// A drafted question costs one planner turn and one reasoning turn before it reaches the
+/// person.
+pub const ASKED: [&str; 2] = [PLAN_MODEL, REASON_MODEL];
+
 pub fn llm_router(
     cloud: Arc<dyn LlmClient>,
     local: Arc<dyn LlmClient>,
     use_cloud: bool,
 ) -> Arc<LlmRouter> {
-    Arc::new(LlmRouter::new(
-        LlmConfig::default(),
-        Some(cloud),
-        local,
-        use_cloud,
-    ))
+    // Explicitly distinct fake roles let integration tests detect accidental
+    // cross-routing even when a fresh install uses Haiku for all three.
+    let mut config = LlmConfig::default();
+    config.plan.0.model = PLAN_MODEL.into();
+    config.deep.0.model = "claude-fable-5-2".into();
+    config.reason.0.model = REASON_MODEL.into();
+    Arc::new(LlmRouter::new(config, Some(cloud), local, use_cloud))
 }
 
 pub fn end_turn(text: &str) -> Result<LlmResponse, LlmError> {

@@ -16,7 +16,7 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use wingsuit_llm::router::{LlmRole, LlmRouter};
-use wingsuit_llm::{Effort, LlmMessage, LlmRequest, Part, Role, StopReason};
+use wingsuit_llm::{LlmMessage, LlmRequest, Part, Role, StopReason};
 use wingsuit_proto::messages::TextBox;
 use wingsuit_proto::screen::Rect;
 
@@ -180,7 +180,7 @@ pub fn fit_for_claude(png: &[u8]) -> Option<(Vec<u8>, (u32, u32))> {
     Some((encode_rgba(&small, tw, th)?, (tw, th)))
 }
 
-fn decode_rgba(png: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn decode_rgba(png: &[u8]) -> Option<Vec<u8>> {
     let mut dec = png::Decoder::new(Cursor::new(png));
     dec.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = dec.read_info().ok()?;
@@ -231,7 +231,7 @@ fn box_downscale(src: &[u8], w: u32, h: u32, tw: u32, th: u32) -> Vec<u8> {
     out
 }
 
-fn encode_rgba(rgba: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
+pub(crate) fn encode_rgba(rgba: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     {
         let mut enc = png::Encoder::new(&mut out, w, h);
@@ -267,7 +267,7 @@ pub(crate) async fn deep_point(
 ) -> Option<(f64, f64)> {
     let (client, model) = llm.pick(LlmRole::Deep);
     let system = system_prompt(DEEP_PROMPT, &ctx.cfg.instructions);
-    if llm.uses_cloud() {
+    if let Some(effort) = llm.deep_effort() {
         let (image, (w, h)) = fit_for_claude(png)?;
         let req = LlmRequest {
             system,
@@ -278,7 +278,7 @@ pub(crate) async fn deep_point(
                 )),
             ]),
             max_tokens: CLAUDE_MAX_TOKENS_OUT,
-            effort: Some(Effort::High),
+            effort: Some(effort),
             json_schema: Some(claude_xy_schema()),
         };
         let res = client.complete(&model, &req).await.ok()?;

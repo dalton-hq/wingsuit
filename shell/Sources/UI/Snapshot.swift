@@ -26,16 +26,22 @@ enum SnapshotSamples {
             kind: .acting, text: "Opening Q4 totals", detail: "1 / 3",
             agents: [AgentDot(agent: "A", state: .working)], button: .stop)),
         SnapshotSample(name: "pill-agents", state: BarState(
-            kind: .agents, text: "Replying, updating Q4",
+            kind: .agents, text: "A replying · B updating Q4",
             agents: [AgentDot(agent: "A", state: .working), AgentDot(agent: "B", state: .working)], button: .stop)),
         SnapshotSample(name: "pill-waiting", state: BarState(
             kind: .waiting, text: "Which column?", detail: "1 or 2", agents: [AgentDot(agent: "B", state: .waiting)])),
         SnapshotSample(name: "pill-confirm", state: BarState(
             kind: .confirm, text: "Sending to Dana in 3 s", agents: [AgentDot(agent: "A", state: .confirm)],
             button: .stop, countdownMs: 3000)),
+        SnapshotSample(name: "pill-confirm-file", state: BarState(
+            kind: .confirm, text: "Saving 2 action items from standup-notes.txt to WingsuitTests/todo.txt in 3 s",
+            agents: [AgentDot(agent: "B", state: .confirm)], button: .stop, countdownMs: 3000)),
         SnapshotSample(name: "pill-paused", state: BarState(
             kind: .paused, text: "Agent A paused in Mail", agents: [AgentDot(agent: "A", state: .paused)],
             button: .resume)),
+        SnapshotSample(name: "pill-allow", state: BarState(
+            kind: .paused, text: "Mail needs the screen for a moment. Say yes or tap Allow.",
+            agents: [AgentDot(agent: "A", state: .paused)], button: .resume, borrowId: 123)),
         // Work that ended: Done for a moment, then the three buttons.
         SnapshotSample(name: "pill-done", state: BarState(kind: .idle, text: PillNote.done)),
         // A problem only the user can fix: the warm dot and the one fix.

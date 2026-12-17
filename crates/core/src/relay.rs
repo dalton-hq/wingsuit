@@ -95,6 +95,7 @@ pub const FINISHED_KEPT: usize = 32;
 /// A connection to a running core, as an agent client.
 pub struct Relay {
     client: u64,
+    supports_show: bool,
     out: mpsc::UnboundedSender<AgentMsg>,
     pending: Arc<Mutex<Pending>>,
     /// Cancelled once the connection is gone.
@@ -122,7 +123,7 @@ impl Relay {
         let (mut read, mut write) = stream.into_split();
         let mut decoder = FrameDecoder::default();
         let mut buf = vec![0u8; READ_BUF];
-        let client = timeout(ANSWER_TIMEOUT, async {
+        let (client, supports_show) = timeout(ANSWER_TIMEOUT, async {
             match next_json(&mut read, &mut decoder, &mut buf).await? {
                 bytes if matches!(decode_json::<CoreMsg>(&bytes), Ok(CoreMsg::Hello { .. })) => {}
                 bytes => {
@@ -139,7 +140,10 @@ impl Relay {
             write.write_all(&encode_msg(&hello)).await?;
             let bytes = next_json(&mut read, &mut decoder, &mut buf).await?;
             match decode_json::<AgentUpdate>(&bytes) {
-                Ok(AgentUpdate::Ready { client }) => Ok(client),
+                Ok(AgentUpdate::Ready {
+                    client,
+                    supports_show,
+                }) => Ok((client, supports_show)),
                 Ok(AgentUpdate::Refused { reason }) => Err(RelayError::Refused(reason)),
                 _ => Err(RelayError::Protocol(
                     String::from_utf8_lossy(&bytes).into_owned(),
@@ -163,6 +167,7 @@ impl Relay {
         tracing::info!(client, "relaying through the running Wingsuit core");
         Ok(Relay {
             client,
+            supports_show,
             out,
             pending,
             closed,
@@ -202,6 +207,11 @@ impl Relay {
         text: &str,
         overrides: TaskOverrides,
     ) -> Result<RelayTicket, RelayError> {
+        if overrides.show && overrides.dry_run != Some(true) && !self.supports_show {
+            return Err(RelayError::Refused(
+                "The running core doesn't support --show. Update and reopen Wingsuit.app.".into(),
+            ));
+        }
         let (tx, updates) = watch::channel(None);
         lock(&self.pending).tasks.insert(id.to_string(), tx);
         let sent = self.send(AgentMsg::TaskSubmit {
@@ -468,6 +478,9 @@ pub async fn do_text(
             finished: report.finished,
             error,
         });
+    }
+    if overrides.show && overrides.dry_run != Some(true) {
+        anyhow::bail!(wingsuit_pilot::events::SHOW_NEEDS_APP);
     }
     let rt = Runtime::start(
         cfg,

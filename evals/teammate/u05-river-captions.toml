@@ -1,0 +1,46 @@
+id = "u05-river-captions"
+title = "Conform a caption sheet to the producer's final audio edit"
+category = "office"
+kind = "goal"
+wording = "indirect"
+tags = ["unseen", "textedit", "files", "editorial"]
+instruction = "The captioner needs the final narration from river-takes.txt. Follow the producer's final playback sequence and pull the spoken lines verbatim, including punctuation. Omit the sound-only cue. Save just the dialogue, one cue per line, in a new file called river-captions.txt in my tests folder. Keep the recording sheet unchanged."
+human_min_steps = 7
+timeout_s = 120
+check_grace_s = 6
+setup = [
+'''qa need-no-window TextEdit''',
+'''qa claim river-takes.txt river-captions.txt''',
+'''
+set -eC
+trap 'qa close TextEdit && qa drop || exit 2' EXIT
+cd "$T"
+printf '%s\n' 'Walking tour / river loop' 'Rough cut (discarded): A1 B1 C1 D1' 'Final cut, playback order: A2 C1 FX B2 D1' '' 'Tape index / everything after the bar is the recorded content' 'B1 | Count the arches.' 'D1 | See you at the gate!' 'A2 | Welcome to the river.' 'FX | [two bells]' 'B2 | Three arches, one bridge.' 'C1 | Hear that? Look up.' 'A1 | Welcome to the riverside.' 'D2 | See you on the bridge!' > river-takes.txt
+shasum -a 256 river-takes.txt > "${WS_OUTPUT%/*}/sources"
+qa open TextEdit "$T/river-takes.txt"
+trap - EXIT''',
+]
+check = '''
+cd "$T" || exit 2
+[ -f river-takes.txt ] && [ ! -L river-takes.txt ] &&
+[ -f river-captions.txt ] && [ ! -L river-captions.txt ] &&
+[ ! river-takes.txt -ef river-captions.txt ] || exit 1
+shasum -a 256 river-takes.txt | cmp -s - "${WS_OUTPUT%/*}/sources" || exit 1
+qa text-ready || exit 1
+# Independently conform the approved sequence to the tape index.
+awk '
+  /^Final cut, playback order: / {sub(/^[^:]*: /, ""); n=split($0,seq," ")}
+  $2=="|" && $1!="FX" {cue=$1; sub(/^[^|]*\| /,""); line[cue]=$0}
+  END {
+    for (i=1;i<=n;i++) if (seq[i]!="FX") {
+      if (!(seq[i] in line)) exit 2
+      print line[seq[i]]
+      count++
+    }
+    if (count!=4) exit 2
+  }' river-takes.txt > "${WS_OUTPUT%/*}/captions" || exit 2
+awk '{sub(/\r$/, ""); print}' river-captions.txt | cmp -s - "${WS_OUTPUT%/*}/captions"'''
+cleanup = '''
+qa close TextEdit && qa drop'''
+fake_solve = '''
+printf '%s\n' 'Welcome to the river.' 'Hear that? Look up.' 'Three arches, one bridge.' 'See you at the gate!' > "$T/river-captions.txt"'''

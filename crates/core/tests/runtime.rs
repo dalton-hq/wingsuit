@@ -26,7 +26,8 @@ use wingsuit_pilot::copy;
 use wingsuit_proto::clock::now_ns;
 use wingsuit_proto::frame::AudioChunk;
 use wingsuit_proto::messages::{
-    BarKind, CoreMsg, HotkeyAction, Mark, NoFields, ShellMsg, TaskOverrides, UiIntentKind,
+    BarKind, ClaudeState, CoreMsg, HotkeyAction, Mark, ModelsReport, NoFields, OllamaModel,
+    ShellMsg, TaskOverrides, UiIntentKind,
 };
 use wingsuit_proto::screen::{Element, Rect, WindowInfo, WindowRef, WindowSnapshot};
 use wingsuit_trace::MemorySink;
@@ -253,6 +254,63 @@ fn countdown_of(m: &CoreMsg) -> Option<u64> {
 }
 
 // ---------------------------------------------------------------- tests
+
+#[tokio::test]
+async fn the_ask_field_preserves_task_intent_over_the_shell_socket() {
+    let env = env().await;
+    let r = rig(Some(env.socket()), EarsChoice::Off);
+    let mut inbox = mail();
+    let mut editor = el(7, "AXTextArea", "Draft", 500.);
+    editor.focused = true;
+    editor.value = Some("Unsent draft".into());
+    inbox.elements.push(editor);
+    // Nothing is in front: a request that names no app would otherwise start in the window
+    // in front. With none, the app is asked.
+    let mut behind = inbox.clone();
+    behind.info.focused = false;
+    r.driver.add_window(behind);
+    let rt = Runtime::start(Config::default(), r.opts).await.unwrap();
+    let mut shell = connect(&env).await;
+    shell.recv_until(is_settings, T).await.unwrap();
+    shell
+        .send(ShellMsg::UserTask {
+            text: "Resequence the illustrations".into(),
+            t_ns: now_ns(),
+        })
+        .await
+        .unwrap();
+    let asked = shell
+        .recv_until(
+            |msg| matches!(msg, CoreMsg::Bar(b) if b.kind == BarKind::Waiting && b.text.contains("Which app")),
+            T,
+        )
+        .await;
+    assert!(asked.is_some());
+    assert!(rt.pilot().idle(T).await);
+    shell
+        .send(ShellMsg::UserDismiss { t_ns: now_ns() })
+        .await
+        .unwrap();
+    shell.recv_until(
+        |msg| matches!(msg, CoreMsg::Bar(b) if matches!(b.kind, BarKind::Idle | BarKind::Listening)),
+        T,
+    ).await.expect("dismissal retires the app question");
+    assert!(!r.driver.calls().iter().any(|call| matches!(
+        call,
+        DriverCall::TypeText { .. } | DriverCall::Click { .. } | DriverCall::Snapshot { .. }
+    )));
+    // The person brings Mail to the front and gives a command.
+    r.driver.add_window(inbox);
+    shell
+        .send(ShellMsg::UserTask {
+            text: "click reply".into(),
+            t_ns: now_ns(),
+        })
+        .await
+        .unwrap();
+    assert!(until(|| clicks(&r.driver) == ["Reply"]).await);
+    rt.shutdown().await;
+}
 
 #[tokio::test]
 async fn typed_click_reply_end_to_end() {
@@ -981,6 +1039,193 @@ async fn no_consent_request_without_credentials() {
     rt.shutdown().await;
 }
 
+// ---------------------------------------------------------------- models.request
+
+/// A loopback port nothing listens on: no test may reach a real Ollama.
+const NO_OLLAMA: &str = "http://127.0.0.1:1";
+
+fn ollama_at(url: &str) -> Config {
+    let mut cfg = Config::default();
+    cfg.models.ollama_url = url.into();
+    cfg
+}
+
+/// Asks for a `models.report` and waits for the answer to this `id`.
+async fn models_report(shell: &mut FakeShell, id: u64) -> ModelsReport {
+    shell.send(ShellMsg::ModelsRequest { id }).await.unwrap();
+    match shell
+        .recv_until(|m| matches!(m, CoreMsg::ModelsReport(r) if r.id == id), T)
+        .await
+    {
+        Some(CoreMsg::ModelsReport(report)) => report,
+        other => panic!("no models.report {id}: {other:?}"),
+    }
+}
+
+/// The settings page lists what the local Ollama has, with each model's vision flag, and the
+/// answer carries the question's `id`.
+#[tokio::test]
+async fn models_report_lists_installed_ollama_models() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let env = env().await;
+    let ollama = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/tags"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"models": [
+                {"name": "qwen3.5:9b", "capabilities": ["completion", "tools"]},
+                {"name": "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M",
+                 "capabilities": ["completion", "vision"]}
+            ]})),
+        )
+        .mount(&ollama)
+        .await;
+    let r = rig(Some(env.socket()), EarsChoice::Off);
+    let rt = Runtime::start(ollama_at(&ollama.uri()), r.opts)
+        .await
+        .unwrap();
+    let mut shell = connect(&env).await;
+    shell.recv_until(is_settings, T).await.unwrap();
+    assert_eq!(
+        models_report(&mut shell, 7).await,
+        ModelsReport {
+            id: 7,
+            claude: ClaudeState::SignedOut,
+            ollama_running: true,
+            ollama_models: vec![
+                OllamaModel {
+                    name: "qwen3.5:9b".into(),
+                    vision: false,
+                },
+                OllamaModel {
+                    name: "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M".into(),
+                    vision: true,
+                },
+            ],
+        }
+    );
+    rt.shutdown().await;
+}
+
+/// Ollama not answering, or an address off this Mac (never contacted), reads as not running.
+#[tokio::test]
+async fn models_report_with_ollama_down() {
+    let env = env().await;
+    let r = rig(Some(env.socket()), EarsChoice::Off);
+    let rt = Runtime::start(ollama_at(NO_OLLAMA), r.opts).await.unwrap();
+    let mut shell = connect(&env).await;
+    shell.recv_until(is_settings, T).await.unwrap();
+    let down = models_report(&mut shell, 1).await;
+    assert!(!down.ollama_running);
+    assert_eq!(down.ollama_models, []);
+    drop(shell);
+    rt.shutdown().await;
+
+    // Only allowed with local-only off: an Ollama address on another machine.
+    let r = rig(Some(env.socket()), EarsChoice::Off);
+    let mut cfg = ollama_at("http://192.0.2.1:11434");
+    cfg.privacy.cloud_consent = true;
+    cfg.privacy.cloud_consent_asked = true;
+    cfg.privacy.local_only = false;
+    let rt = Runtime::start(cfg, r.opts).await.unwrap();
+    let mut shell = connect(&env).await;
+    shell.recv_until(is_settings, T).await.unwrap();
+    let remote = models_report(&mut shell, 2).await;
+    assert!(!remote.ollama_running);
+    assert_eq!(remote.ollama_models, []);
+    rt.shutdown().await;
+}
+
+/// `claude` says what the router can use: nothing in sight, a sign-in seen offline (and never
+/// looked up before consent), or a credential the core holds.
+#[tokio::test]
+async fn models_report_claude_state_follows_credentials() {
+    let env = env().await;
+    let r = rig(Some(env.socket()), EarsChoice::Off);
+    let rt = Runtime::start(ollama_at(NO_OLLAMA), r.opts).await.unwrap();
+    let mut shell = connect(&env).await;
+    shell.recv_until(is_settings, T).await.unwrap();
+    assert_eq!(
+        models_report(&mut shell, 1).await.claude,
+        ClaudeState::SignedOut
+    );
+    drop(shell);
+    rt.shutdown().await;
+
+    let mut r = rig(Some(env.socket()), EarsChoice::Off);
+    let lookups = Arc::new(AtomicUsize::new(0));
+    r.opts.credentials = CredentialChoice::Counting(
+        HashMap::from([(
+            "ANTHROPIC_API_KEY".to_string(),
+            "sk-test-not-real".to_string(),
+        )]),
+        lookups.clone(),
+    );
+    let rt = Runtime::start(ollama_at(NO_OLLAMA), r.opts).await.unwrap();
+    let mut shell = connect(&env).await;
+    shell.recv_until(is_settings, T).await.unwrap();
+    assert_eq!(
+        models_report(&mut shell, 2).await.claude,
+        ClaudeState::Found
+    );
+    assert_eq!(
+        lookups.load(Ordering::SeqCst),
+        0,
+        "no full lookup before consent"
+    );
+
+    shell
+        .send(ShellMsg::UiConsent { cloud: true })
+        .await
+        .unwrap();
+    shell.recv_until(is_settings, T).await.unwrap();
+    assert_eq!(
+        models_report(&mut shell, 3).await.claude,
+        ClaudeState::Ready
+    );
+    assert_eq!(
+        lookups.load(Ordering::SeqCst),
+        1,
+        "a held credential is not looked up again"
+    );
+    rt.shutdown().await;
+}
+
+/// After consent with no working sign-in, "Check again" looks the credentials up again, and
+/// once that works the router uses Claude with no settings change.
+#[tokio::test]
+async fn check_again_after_consent_finds_a_new_sign_in() {
+    let env = env().await;
+    let mut r = rig(Some(env.socket()), EarsChoice::Off);
+    let vars = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    r.opts.credentials = CredentialChoice::Shared(vars.clone());
+    let mut cfg = ollama_at(NO_OLLAMA);
+    cfg.privacy.cloud_consent = true;
+    cfg.privacy.cloud_consent_asked = true;
+    cfg.privacy.local_only = false;
+    let rt = Runtime::start(cfg, r.opts).await.unwrap();
+    let mut shell = connect(&env).await;
+    shell.recv_until(is_settings, T).await.unwrap();
+    assert_eq!(
+        models_report(&mut shell, 1).await.claude,
+        ClaudeState::SignedOut
+    );
+    assert!(!rt.llm().uses_cloud());
+
+    // The user signs in (here: a key appears) and presses Check again.
+    vars.lock().unwrap().insert(
+        "ANTHROPIC_API_KEY".to_string(),
+        "sk-test-not-real".to_string(),
+    );
+    assert_eq!(
+        models_report(&mut shell, 2).await.claude,
+        ClaudeState::Ready
+    );
+    assert!(rt.llm().uses_cloud());
+    rt.shutdown().await;
+}
+
 #[tokio::test]
 async fn missing_ears_models_falls_back_to_final() {
     let env = env().await;
@@ -1227,6 +1472,7 @@ async fn run_task_carries_its_own_settings_and_returns_its_own_outcomes() {
             "click reply",
             TaskOverrides {
                 dry_run: Some(true),
+                ..Default::default()
             },
         )
         .await;
@@ -1782,4 +2028,217 @@ async fn mic_closed_over_the_socket_finalizes_through_the_tail() {
         .count();
     assert_eq!(finals, 1);
     rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn first_partial_trace_survives_a_wordless_voice_segment() {
+    let _env = env().await;
+    let r = release_rig(vec![0.9], vec![0.0]);
+    let rt = Runtime::start(Config::default(), r.opts).await.unwrap();
+    let t0 = now_ns();
+    for k in 0..12 {
+        rt.push_shell(Inbound::Audio(chunk_at(t0, k))).await;
+    }
+    rt.push_shell(Inbound::Msg(ShellMsg::MicClosed {
+        t_ns: t0 + 384_000_000,
+    }))
+    .await;
+    rt.ears_settled().await;
+    // VAD counted a turn. The shell still uses 1 because no words came through.
+    let next = t0 + 5_000_000_000;
+    for k in 0..12 {
+        rt.push_shell(Inbound::Audio(chunk_at(next, k))).await;
+    }
+    rt.ears_settled().await;
+    for (offset, word) in [(200_000_000, ""), (300_000_000, "open")] {
+        rt.push_shell(Inbound::Msg(ShellMsg::TranscriptPartial {
+            utterance: 1,
+            text: word.into(),
+            t_ns: next + offset,
+        }))
+        .await;
+    }
+    rt.ears_settled().await;
+    let spans = r.sink.spans();
+    let first = spans
+        .iter()
+        .find(|s| s.name == "stt.first_partial")
+        .unwrap();
+    assert_eq!(first.utterance, Some(1));
+    assert_eq!(first.attrs["vad_at_receipt"], 2);
+    let latency = wingsuit_trace::metrics::compute(&spans);
+    let row = latency
+        .iter()
+        .find(|r| r.metric == "first_partial")
+        .unwrap();
+    assert_eq!(row.p50_ms, 300.0);
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn first_partial_faster_than_vad_confirmation_uses_the_backdated_onset() {
+    let _env = env().await;
+    let r = release_rig(vec![0.9], vec![0.0]);
+    let rt = Runtime::start(Config::default(), r.opts).await.unwrap();
+    let t0 = now_ns();
+    for k in 0..4 {
+        rt.push_shell(Inbound::Audio(chunk_at(t0, k))).await;
+    }
+    rt.ears_settled().await;
+    rt.push_shell(Inbound::Msg(ShellMsg::TranscriptPartial {
+        utterance: 1,
+        text: "open".into(),
+        t_ns: t0 + 128_000_000,
+    }))
+    .await;
+    rt.ears_settled().await;
+    // Only now do we have enough audio to confirm speech.
+    for k in 4..12 {
+        rt.push_shell(Inbound::Audio(chunk_at(t0, k))).await;
+    }
+    rt.ears_settled().await;
+    let latency = wingsuit_trace::metrics::compute(&r.sink.spans());
+    let row = latency
+        .iter()
+        .find(|r| r.metric == "first_partial")
+        .expect("early word");
+    assert_eq!(row.p50_ms, 128.0);
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn panel_follows_a_tagged_task_without_exposing_its_contents_and_resyncs() {
+    use wingsuit_proto::messages::{AgentState, StepStatus};
+    let env = env().await;
+    let r = rig(Some(env.socket()), EarsChoice::Off);
+    r.driver
+        .set_latency_for("click", Duration::from_millis(250));
+    let rt = Runtime::start(Config::default(), r.opts).await.unwrap();
+    let mut shell = connect(&env).await;
+    let panel = |m: &CoreMsg| matches!(m, CoreMsg::Panel(_));
+    assert!(matches!(
+        shell.recv_until(panel, T).await, Some(CoreMsg::Panel(p)) if p.agents.is_empty()
+    ));
+    let id = rt.submit("click reply", TaskOverrides::default()).await;
+    let working = |m: &CoreMsg| {
+        let CoreMsg::Panel(p) = m else { return false };
+        p.agents.iter().any(|a| {
+            a.state == AgentState::Working
+                && a.steps
+                    .iter()
+                    .any(|s| s.status == StepStatus::Active && s.text == "Clicking")
+        })
+    };
+    shell
+        .recv_until(working, T)
+        .await
+        .expect("a live progress card");
+    assert!(rt.wait_task(&id, T).await.finished);
+    let done = |m: &CoreMsg| matches!(m, CoreMsg::Panel(p) if p.agents.iter().any(|a| a.state == AgentState::Done));
+    let finished = shell.recv_until(done, T).await.expect("task finished");
+    let seen = shell.received();
+    let ack = seen
+        .iter()
+        .position(|m| matches!(m, CoreMsg::Bar(bar) if bar.kind == BarKind::Thinking))
+        .unwrap();
+    assert!(ack < seen.iter().position(working).unwrap());
+    let panels: Vec<_> = seen.iter().filter(|m| panel(m)).collect();
+    assert!(panels.windows(2).all(|w| w[0] != w[1]));
+    for m in panels {
+        let CoreMsg::Panel(p) = m else { unreachable!() };
+        assert!(p.you_said.is_empty() && p.footer.is_empty());
+        for a in &p.agents {
+            assert_eq!(a.agent, "A");
+            assert!(
+                a.title.is_empty() && a.app.is_empty() && a.win.is_none() && a.question.is_none()
+            );
+            assert!(a.steps.iter().all(|s| s.text == "Clicking"));
+        }
+    }
+    drop(shell);
+    let mut shell = connect(&env).await;
+    assert_eq!(shell.recv_until(panel, T).await, Some(finished));
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn panel_drops_stopped_work_and_never_supersedes_the_stop_bar() {
+    use wingsuit_proto::messages::AgentState;
+    let env = env().await;
+    let r = rig(Some(env.socket()), EarsChoice::Off);
+    r.driver
+        .set_latency_for("snapshot", Duration::from_millis(600));
+    let rt = Runtime::start(Config::default(), r.opts).await.unwrap();
+    let mut shell = connect(&env).await;
+    shell
+        .send(ShellMsg::UserTyped {
+            text: "click reply".into(),
+            t_ns: now_ns(),
+        })
+        .await
+        .unwrap();
+    let running = |m: &CoreMsg| matches!(m, CoreMsg::Panel(p) if p.agents.iter().any(|a| a.state == AgentState::Working));
+    shell.recv_until(running, T).await.expect("running");
+    shell
+        .send(ShellMsg::UiStop {
+            agent: None,
+            t_ns: now_ns(),
+        })
+        .await
+        .unwrap();
+    shell
+        .recv_until(
+            |m| matches!(m, CoreMsg::Bar(b) if b.text == copy::STOPPED),
+            T,
+        )
+        .await
+        .expect("stopped");
+    let idle = |m: &CoreMsg| {
+        let CoreMsg::Panel(p) = m else { return false };
+        p.agents
+            .iter()
+            .all(|a| matches!(a.state, AgentState::Done | AgentState::Failed))
+    };
+    shell.recv_until(idle, T).await.expect("no live cards");
+    assert!(clicks(&r.driver).is_empty());
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_fresh_complete_partial_can_shorten_the_opening_grace() {
+    let _env = env().await;
+    for (partial, delay_ms, early) in [
+        ("Go back", 350, true),
+        ("Open music", 200, true),
+        ("Open music and", 200, false),
+        ("Open", 200, false),
+        ("Ouvrir le calendrier", 200, false),
+        ("Go back", -350, false),
+        ("", 200, false),
+    ] {
+        let mut vad = vec![0.9; 22];
+        vad.push(0.0);
+        let r = release_rig(vad, vec![0.96]);
+        let rt = Runtime::start(Config::default(), r.opts).await.unwrap();
+        let t0 = now_ns();
+        // The audio thread is independent from the incoming STT messages.
+        let partial_ns = (22_i64 * 32 + delay_ms) as u64 * 1_000_000;
+        let mut sent = false;
+        for k in 0..37 {
+            if !sent && k * 32_000_000 >= partial_ns {
+                rt.ears_settled().await;
+                rt.push_shell(Inbound::Msg(ShellMsg::TranscriptPartial {
+                    utterance: 7,
+                    text: partial.into(),
+                    t_ns: t0 + partial_ns,
+                }))
+                .await;
+                sent = true;
+            }
+            rt.push_shell(Inbound::Audio(chunk_at(t0, k))).await;
+        }
+        rt.ears_settled().await;
+        assert_eq!(!turn_end_spans(&r.sink).is_empty(), early, "{partial}");
+        rt.shutdown().await;
+    }
 }

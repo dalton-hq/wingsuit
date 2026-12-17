@@ -1,0 +1,26 @@
+id = "r02-retest-checklist"
+title = "Turn QA triage notes into a focused retest checklist"
+category = "office"
+kind = "goal"
+wording = "casual"
+tags = ["role-fixture", "qa", "textedit"]
+instruction = "Pull the action items from the triage notes and put them in a new doc called retest.txt in tests."
+human_min_steps = 7
+timeout_s = 60
+check_grace_s = 6
+setup = [
+'''qa need-no-window TextEdit''',
+'''qa claim triage-notes.txt retest.txt''',
+'''printf '%s\n' 'Search regression, build 271' 'ACTION: Enter a query with an accent.' '[x] Rebuild the search index.' '- TODO: Switch to grid view and go back.' 'Lunch at noon.' '[ ] Verify the query and scroll position are preserved.' > "$T/triage-notes.txt"''',
+'''qa open TextEdit "$T/triage-notes.txt"''',
+]
+check = '''
+src="$T/triage-notes.txt"
+out="$T/retest.txt"
+[ -f "$src" ] && [ ! -L "$src" ] && [ -f "$out" ] && [ ! -L "$out" ] &&
+printf '%s\n' 'Search regression, build 271' 'ACTION: Enter a query with an accent.' '[x] Rebuild the search index.' '- TODO: Switch to grid view and go back.' 'Lunch at noon.' '[ ] Verify the query and scroll position are preserved.' | cmp -s - "$src" &&
+[ "$(cat "$out")" = "$(printf '%s\n' 'Enter a query with an accent.' 'Switch to grid view and go back.' 'Verify the query and scroll position are preserved.')" ]'''
+cleanup = '''
+qa close TextEdit && qa drop'''
+fake_solve = '''
+printf '%s\n' 'Enter a query with an accent.' 'Switch to grid view and go back.' 'Verify the query and scroll position are preserved.' > "$T/retest.txt"'''

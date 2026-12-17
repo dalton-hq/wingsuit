@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 use wingsuit_eyes::candidates::app_candidates;
 use wingsuit_proto::screen::{WindowInfo, WindowRef};
 
-use crate::agent::{AgentInput, Countdown};
+use crate::agent::{AgentInput, Asks, Countdown};
 use crate::copy;
 use crate::gate::PauseGate;
 use crate::lease::LeaseTable;
@@ -186,6 +186,8 @@ struct Live {
     /// `None` for contexts nobody answers (probes).
     inbox: Option<mpsc::Sender<AgentInput>>,
     countdown: Arc<Countdown>,
+    /// This user's turn has actually started. Queued seats, tagged tasks and probes stay false.
+    user_turn: bool,
     /// Paused by the user's hand in its window, not by a barge-in.
     held: bool,
     /// Cancelled once this context's work is over.
@@ -294,6 +296,7 @@ impl AgentManager {
             gate: gate.clone(),
             inbox,
             countdown: countdown.clone(),
+            user_turn: false,
             held: false,
             done: CancellationToken::new(),
         });
@@ -308,6 +311,36 @@ impl AgentManager {
     pub fn unregister(&self, id: u64) {
         self.finished(id);
         lock(&self.inner).live.retain(|l| l.id != id);
+    }
+
+    pub(crate) fn start_user_turn(&self, id: u64) {
+        if let Some(l) = lock(&self.inner).live.iter_mut().find(|l| l.id == id) {
+            l.user_turn = true;
+        }
+    }
+
+    /// A new typed request supersedes only the user's unanswered badges and manual
+    /// holds. Queue Skip behind any answer already sent. Never lift a takeover gate
+    /// to let an old action through, or cancel productive agents sharing the turn.
+    pub(crate) fn supersede_waits(&self, asks: &Asks) -> Vec<String> {
+        let inner = lock(&self.inner);
+        let mut stopped = Vec::new();
+        for l in &inner.live {
+            if !l.user_turn || l.done.is_cancelled() || l.cancel.is_cancelled() {
+                continue;
+            }
+            if l.held {
+                l.cancel.cancel();
+                stopped.push(l.name.clone());
+            }
+            asks.dismiss(&l.name, || {
+                l.held
+                    || l.inbox
+                        .as_ref()
+                        .is_some_and(|tx| tx.try_send(AgentInput::Skip).is_ok())
+            });
+        }
+        stopped
     }
 
     /// Context `id`'s work is over, though it stays registered (a turn whose other agents
@@ -406,13 +439,21 @@ impl AgentManager {
     /// not held already.
     pub fn hold(&self, name: &str) -> bool {
         let mut inner = lock(&self.inner);
-        let mut newly = false;
-        for l in inner.live.iter_mut().filter(|l| l.name == name) {
-            newly |= !l.held;
-            l.held = true;
-            l.gate.pause();
+        // Later requests may already have seats by this name, but only the
+        // current owner of the lease is being interrupted.
+        let Some(l) = inner
+            .live
+            .iter_mut()
+            .find(|l| l.name == name && !l.done.is_cancelled() && !l.cancel.is_cancelled())
+        else {
+            return false;
+        };
+        if l.held {
+            return false;
         }
-        newly
+        l.held = true;
+        l.gate.pause();
+        true
     }
 
     /// Resumes agent `name` alone. True when it was held.
@@ -464,11 +505,6 @@ impl AgentManager {
     /// Who holds `win`.
     pub fn holder(&self, win: WindowRef) -> Option<String> {
         lock(&self.leases).holder(win)
-    }
-
-    /// Whether `kind` of input in `win` now is an agent's own (see [`LeaseTable::is_echo`]).
-    pub fn is_echo(&self, win: WindowRef, kind: wingsuit_proto::messages::ActivityKind) -> bool {
-        lock(&self.leases).is_echo(win, kind, wingsuit_proto::clock::now_ns())
     }
 
     /// Takes the lease on `win` for `agent`, waiting while another agent holds it. `waiting`

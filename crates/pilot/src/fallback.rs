@@ -141,7 +141,7 @@ pub(crate) async fn deep_on_stuck(
         "<goal>{goal}</goal>\n<tried>{tried}</tried>\n<elements>\n{}\n</elements>",
         lines.join("\n")
     );
-    if llm.uses_cloud() {
+    if let Some(effort) = llm.deep_effort() {
         let image = png.as_deref().and_then(fit_for_claude);
         let mut parts = Vec::new();
         let text = match &image {
@@ -156,7 +156,7 @@ pub(crate) async fn deep_on_stuck(
             system,
             messages: user(parts),
             max_tokens: DEEP_MAX_TOKENS,
-            effort: Some(Effort::High),
+            effort: Some(effort),
             json_schema: Some(stuck_schema()),
         };
         let res = client.complete(&model, &req).await.ok()?;

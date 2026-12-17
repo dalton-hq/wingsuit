@@ -381,6 +381,70 @@ fn resolve_finds_an_enabled_item_live_and_refuses_the_rest() {
 }
 
 #[test]
+fn formatting_uses_only_the_exact_command_and_rechecks_the_target_after_lookup() {
+    let mut tree = Tree::new(vec![
+        top("Edit", 0.0, vec![key(item("Select All"), "A", 0)]),
+        top(
+            "Format",
+            60.0,
+            vec![sub(
+                item("Font"),
+                vec![key(item("Bigger"), "=", 0), key(item("Smaller"), "-", 0)],
+            )],
+        ),
+        top(
+            "Tools",
+            120.0,
+            vec![
+                key(item("Rotate Left"), "L", 0),
+                key(item("Rotate Right"), "R", 0),
+            ],
+        ),
+    ]);
+    let text = "com.apple.TextEdit";
+    let preview = "com.apple.Preview";
+    for (app, keys, requires_selection, expected) in [
+        (text, "cmd+a", false, vec![0, 0]),
+        (text, "cmd++", true, vec![1, 0, 0]),
+        (text, "cmd+-", true, vec![1, 0, 1]),
+        (preview, "cmd+l", false, vec![2, 0]),
+        (preview, "cmd+r", false, vec![2, 1]),
+    ] {
+        let item = menu::resolve_format(&mut tree, app, keys, |selection| {
+            assert_eq!(selection, requires_selection);
+            true
+        })
+        .unwrap();
+        assert_eq!(item, Some(expected));
+        assert!(menu::resolve_format(&mut tree, app, keys, |_| false).is_err());
+    }
+    for (app, keys) in [
+        (text, "cmd+s"),
+        (text, "cmd+l"),
+        (preview, "cmd+a"),
+        ("com.example.Other", "cmd+a"),
+    ] {
+        assert!(menu::resolve_format(&mut tree, app, keys, |_| true).is_err());
+    }
+}
+
+#[test]
+fn localized_menus_may_fall_back_only_before_a_press_on_a_revalidated_document() {
+    let app = "com.apple.TextEdit";
+    let mut tree = Tree::new(vec![top("Edit", 0.0, vec![item("Alles auswählen")])]);
+    assert_eq!(
+        menu::resolve_format(&mut tree, app, "cmd+a", |_| true).unwrap(),
+        None
+    );
+    assert!(menu::resolve_format(&mut tree, app, "cmd+a", |_| false).is_err());
+    tree.bar_error = Some(DriverError::Timeout);
+    assert_eq!(
+        menu::resolve_format(&mut tree, app, "cmd+a", |_| true).unwrap_err(),
+        DriverError::Timeout
+    );
+}
+
+#[test]
 fn the_cache_keeps_an_apps_commands_for_a_few_seconds_and_drops_them_on_any_action() {
     let t0 = Instant::now();
     let mut cache = MenuCache::new(Duration::from_secs(3));

@@ -1,0 +1,5 @@
+{
+  "type": "ui.allow_foreground",
+  "agent": "A",
+  "borrow_id": 123
+}

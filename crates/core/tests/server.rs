@@ -137,6 +137,8 @@ async fn json_and_audio_frames_both_ways() {
         agents: vec![],
         button: Some(BarButton::Stop),
         countdown_ms: None,
+        borrow_id: None,
+        feedback: None,
     });
     link.send(bar.clone());
     link.send(CoreMsg::SttFinalize {
@@ -346,6 +348,7 @@ async fn link_drops_when_full_without_blocking() {
     .await
     .unwrap();
     assert_eq!(next(&mut rx).await, Inbound::Connected);
+    let before = link.review_epoch().expect("fresh connection");
 
     // ~20 MB: far more than the socket buffer plus 256 queued messages.
     let text = "x".repeat(1000);
@@ -360,6 +363,7 @@ async fn link_drops_when_full_without_blocking() {
         started.elapsed()
     );
     assert!(link.is_connected(), "dropping is not disconnecting");
+    assert_ne!(link.review_epoch(), Some(before));
 
     // Now read what made it through: some, but far from all.
     let mut decoder = FrameDecoder::default();
@@ -379,6 +383,50 @@ async fn link_drops_when_full_without_blocking() {
     // The core's hello is one of the frames.
     assert!(frames > 1, "nothing arrived");
     assert!(frames < sent, "{frames} frames: nothing was dropped");
+    assert!(link.review_epoch().is_some_and(|now| now > before));
+}
+
+#[tokio::test]
+async fn a_review_delayed_before_the_socket_write_cannot_be_used_after_delivery() {
+    let dir = short_dir();
+    let path = sock(&dir);
+    let (link, mut rx, _server) = serve(&path).await.unwrap();
+    let mut shell = connected_shell(&path, &mut rx).await;
+    let before = link.review_epoch().unwrap();
+    let confirm = CoreMsg::Bar(wingsuit_pilot::ui::bar_confirm("A", "Saving in 3 s", 3000));
+
+    // Hold this runtime's writer off the CPU until the virtual clock has advanced.
+    // Don't let paused time affect handshakes or the bounded peer read.
+    tokio::time::pause();
+    link.send(confirm.clone());
+    assert_eq!(link.review_epoch(), None);
+    tokio::time::advance(Duration::from_millis(150)).await;
+    tokio::time::resume();
+    assert_eq!(shell.recv_until(not_hello, T).await, Some(confirm));
+    assert!(link.review_epoch().is_some_and(|fresh| fresh > before));
+}
+
+#[tokio::test]
+async fn oversized_review_invalidates_the_epoch_and_the_next_review_can_recover() {
+    let dir = short_dir();
+    let path = sock(&dir);
+    let (link, mut rx, _server) = serve(&path).await.unwrap();
+    let mut shell = connected_shell(&path, &mut rx).await;
+    let before = link.review_epoch().unwrap();
+    let confirm = |title: &str| CoreMsg::Bar(wingsuit_pilot::ui::bar_confirm("A", title, 3000));
+    link.send(confirm(&"x".repeat(wingsuit_proto::frame::MAX_FRAME)));
+    let marker = speak("after the rejected frame");
+    link.send(marker.clone());
+    assert_eq!(shell.recv_until(not_hello, T).await, Some(marker));
+    let fresh = link.review_epoch().unwrap();
+    assert!(
+        fresh > before,
+        "a rejected confirmation must invalidate its review"
+    );
+    let next = confirm("Saving a new file in 3 s");
+    link.send(next.clone());
+    assert_eq!(shell.recv_until(not_hello, T).await, Some(next));
+    assert_eq!(link.review_epoch(), Some(fresh));
 }
 
 #[tokio::test]
@@ -388,7 +436,9 @@ async fn new_shell_replaces_old() {
     let (link, mut rx, _server) = serve(&path).await.unwrap();
 
     let mut old = connected_shell(&path, &mut rx).await;
+    let before = link.review_epoch().unwrap();
     let mut new = connected_shell(&path, &mut rx).await;
+    assert!(link.review_epoch().is_some_and(|now| now > before));
     assert!(old.wait_closed(T).await, "the old shell is closed");
     // A shell is still connected, so no Disconnected.
     assert_quiet(&mut rx).await;
@@ -413,11 +463,14 @@ async fn shell_hangup_emits_disconnected() {
     let dir = short_dir();
     let path = sock(&dir);
     let (link, mut rx, _server) = serve(&path).await.unwrap();
+    assert_eq!(link.review_epoch(), None);
     let shell = connected_shell(&path, &mut rx).await;
     assert!(link.is_connected());
+    assert!(link.review_epoch().is_some());
     drop(shell);
     assert_eq!(next(&mut rx).await, Inbound::Disconnected);
     assert!(!link.is_connected());
+    assert_eq!(link.review_epoch(), None);
 }
 
 #[tokio::test]
@@ -612,7 +665,10 @@ impl RawAgent {
         let mut agent = Self::connect(path).await;
         agent.hello(PROTOCOL_VERSION).await;
         match agent.update(T).await {
-            Some(AgentUpdate::Ready { client }) => (agent, client),
+            Some(AgentUpdate::Ready {
+                client,
+                supports_show: true,
+            }) => (agent, client),
             other => panic!("expected ready, got {other:?}"),
         }
     }
@@ -656,6 +712,8 @@ async fn an_agent_client_joins_beside_the_shell() {
         agents: Vec::new(),
         button: Some(BarButton::Stop),
         countdown_ms: None,
+        borrow_id: None,
+        feedback: None,
     }));
     assert!(
         shell
@@ -674,6 +732,7 @@ async fn an_agent_client_joins_beside_the_shell() {
         text: "click reply".into(),
         overrides: TaskOverrides {
             dry_run: Some(true),
+            ..Default::default()
         },
         t_ns: 5,
     };
@@ -703,7 +762,13 @@ async fn an_agent_client_joins_beside_the_shell() {
     };
     assert!(link.send_agent(client, update.clone()));
     assert_eq!(agent.update(T).await, Some(update));
-    assert!(!link.send_agent(client + 100, AgentUpdate::Ready { client: 0 }));
+    assert!(!link.send_agent(
+        client + 100,
+        AgentUpdate::Ready {
+            client: 0,
+            supports_show: true
+        }
+    ));
     assert_eq!(
         shell.recv_timeout(QUIET).await,
         None,

@@ -34,6 +34,8 @@ PRESSABLE = {
 }
 # Apps that bring unsaved drafts back when they launch.
 DOCUMENT_APPS = {"TextEdit", "Preview"}
+SCROLL_FILE = "wingsuit-scroll.txt"
+SCROLL_TEXT = "".join(f"Line {n:04d} of the sample.\n" for n in range(1, 401))
 INVISIBLE = re.compile("[‎‏‪-‮⁦-⁩]")
 
 
@@ -129,6 +131,12 @@ def claim(names):
     names = [safe_name(n) for n in names]
     ours = all_claims()
     # Check everything before changing anything.
+    for record in state_dir().glob("*.textedit-windows"):
+        pending = read_json(record)
+        if not isinstance(pending, dict):
+            pending = claims_of(record.stem)
+        if set(names).intersection(pending):
+            die(SKIP, "a previous TextEdit cleanup is still unresolved")
     for name in names:
         if (root / name).exists() and name not in ours:
             die(SKIP, f"~/WingsuitTests/{name} exists and this suite did not make it")
@@ -150,10 +158,21 @@ def owned_titles():
     return titles
 
 
+def pending_documents():
+    return state_dir() / f"{task_id()}.textedit-windows"
+
+
 def drop():
     root = tests_dir()
+    # Each qa command runs in its own process. A lost close receipt or even
+    # a crashed qa close must not let the following qa drop delete its files.
+    pending = pending_documents()
+    keep = read_json(pending) if pending.exists() else {}
+    if not isinstance(keep, dict):
+        die(FAIL, "invalid TextEdit cleanup record, kept all fixtures")
     for name in claims_of(task_id()):
-        remove(root / safe_name(name))
+        if name not in keep:
+            remove(root / safe_name(name))
     for f in state_dir().glob(f"{task_id()}.*"):
         f.unlink()
     for d in (state_dir(), state_dir().parent):
@@ -161,6 +180,10 @@ def drop():
             d.rmdir()
         except OSError:
             break
+    if keep:
+        # Relinquish the claims too. A subsequent run cannot take them back
+        # automatically while the document may still be open.
+        die(FAIL, "could not confirm TextEdit closed, kept " + ", ".join(sorted(keep)))
 
 
 # ------------------------------------------------------------------ the fake desktop
@@ -181,6 +204,14 @@ class FakeDesk:
             {"id": w["id"], "pid": 1, "title": w["title"]}
             for w in self.s["windows"] if w["app"] == app
         ]
+
+    def textedit_windows(self):
+        return self.windows("TextEdit", everything=True)
+
+    def document_ready(self, win, path):
+        return (win in self.windows("TextEdit")
+                and any(w["id"] == win["id"] and w.get("document") == str(path)
+                        and not w.get("edited") for w in self.s["windows"]))
 
     def add(self, app, title, text=""):
         self.s["windows"].append({"id": self.s["next"], "app": app, "title": title, "text": text})
@@ -204,6 +235,13 @@ class FakeDesk:
 
     def document_text(self, win):
         return self.text(win)
+
+    def scroll_position(self, win, path):
+        for w in self.s["windows"]:
+            if (w["id"] == win["id"] and not w.get("edited") and w.get("document") == str(path)
+                    and w["text"] == SCROLL_TEXT):
+                return w.get("position", {})
+        return None
 
     def close(self, win):
         self.s["windows"] = [w for w in self.s["windows"] if w["id"] != win["id"]]
@@ -232,6 +270,10 @@ class FakeDesk:
                 text = path.read_bytes().decode("utf-8", "replace")
             if not any(w["title"] == title for w in self.windows(app)):
                 self.add(app, title, text)
+                if app == "TextEdit":
+                    self.s["windows"][-1]["document"] = str(path)
+                    if path.name == SCROLL_FILE:
+                        self.s["windows"][-1]["position"] = {"start": 0, "bar": 0}
         self.save()
 
     def has_item(self, app, menu, item):
@@ -311,8 +353,8 @@ class AXMenus:
         ok = self.cf.CFStringGetCString(value, buf, len(buf), 0x08000100)
         return buf.value.decode("utf-8", "replace") if ok else ""
 
-    def children(self, element):
-        array = self.attr(element, "AXChildren")
+    def children(self, element, name="AXChildren"):
+        array = self.attr(element, name)
         if not array:
             return []
         count = self.cf.CFArrayGetCount(array)
@@ -332,6 +374,108 @@ class AXMenus:
                     if self.text(child, "AXTitle") == item:
                         return child
         return None
+
+
+class AXScroll(AXMenus):
+    """Read only the viewport of the exact TextEdit document created by this task."""
+
+    class Range(ctypes.Structure):
+        _fields_ = [("location", ctypes.c_long), ("length", ctypes.c_long)]
+
+    def __init__(self):
+        super().__init__()
+        p = ctypes.c_void_p
+        self.window_id = getattr(self.ax, "_AXUIElementGetWindow", None)
+        if self.window_id:
+            self.window_id.argtypes = [p, ctypes.POINTER(ctypes.c_uint32)]
+            self.window_id.restype = ctypes.c_int32
+        self.cf.CFEqual.argtypes = [p, p]
+        self.cf.CFEqual.restype = ctypes.c_bool
+        self.cf.CFBooleanGetTypeID.restype = ctypes.c_ulong
+        self.cf.CFBooleanGetValue.argtypes = [p]
+        self.cf.CFBooleanGetValue.restype = ctypes.c_bool
+        self.cf.CFNumberGetTypeID.restype = ctypes.c_ulong
+        self.cf.CFNumberGetValue.argtypes = [p, ctypes.c_int32, p]
+        self.cf.CFNumberGetValue.restype = ctypes.c_bool
+        self.ax.AXValueGetTypeID.restype = ctypes.c_ulong
+        self.ax.AXValueGetValue.argtypes = [p, ctypes.c_uint32, p]
+        self.ax.AXValueGetValue.restype = ctypes.c_bool
+
+    def only(self, parent, role):
+        items = [c for c in self.children(parent) if self.text(c, "AXRole") == role]
+        return items[0] if len(items) == 1 else None
+
+    def window_ids(self, pid):
+        """Includes minimized windows. None on failure, distinct from an empty list."""
+        if not self.window_id:
+            return None
+        app = self.ax.AXUIElementCreateApplication(pid)
+        if not app:
+            return None
+        self.ax.AXUIElementSetMessagingTimeout(app, 0.5)
+        windows = self.attr(app, "AXWindows")
+        self.cf.CFArrayGetTypeID.restype = ctypes.c_ulong
+        if not windows or self.cf.CFGetTypeID(windows) != self.cf.CFArrayGetTypeID():
+            return None
+        ids = set()
+        for i in range(self.cf.CFArrayGetCount(windows)):
+            win = self.cf.CFArrayGetValueAtIndex(windows, i)
+            number = ctypes.c_uint32()
+            if not win or self.window_id(win, ctypes.byref(number)) or not number.value:
+                return None
+            ids.add(number.value)
+        return ids
+
+    def document(self, win, path, only=False):
+        if not self.window_id:
+            return None
+        app = self.ax.AXUIElementCreateApplication(win["pid"])
+        if not app:
+            return None
+        self.ax.AXUIElementSetMessagingTimeout(app, 0.5)
+        windows = self.children(app, "AXWindows")
+        if only and len(windows) != 1:
+            return None
+        for window in windows:
+            number = ctypes.c_uint32()
+            if not self.window_id(window, ctypes.byref(number)) and number.value == win["id"]:
+                break
+        else:
+            return None
+        if (self.text(window, "AXTitle") != win["title"]
+                or self.text(window, "AXDocument") != path.as_uri()):
+            return None
+        edited = self.attr(window, "AXEdited")
+        if edited and (self.cf.CFGetTypeID(edited) != self.cf.CFBooleanGetTypeID()
+                       or self.cf.CFBooleanGetValue(edited)):
+            return None
+        return window
+
+    def position(self, win, path):
+        window = self.document(win, path, only=True)
+        if not window:
+            return None
+        scroll = self.only(window, "AXScrollArea")
+        area = scroll and self.only(scroll, "AXTextArea")
+        value = area and self.attr(area, "AXValue")
+        # An edited window isn't ours to close. Compare in CoreFoundation without
+        # copying the window's contents into Python, a test log or a screenshot.
+        if not value or not self.cf.CFEqual(value, self.string(SCROLL_TEXT)):
+            return None
+        position = {}
+        visible = self.attr(area, "AXVisibleCharacterRange")
+        r = self.Range()
+        if (visible and self.cf.CFGetTypeID(visible) == self.ax.AXValueGetTypeID()
+                and self.ax.AXValueGetValue(visible, 4, ctypes.byref(r))  # kAXValueCFRangeType
+                and r.length > 0 and r.location >= 0 and r.location + r.length <= len(SCROLL_TEXT)):
+            position["start"] = r.location
+        bar = self.attr(scroll, "AXVerticalScrollBar")
+        fraction = bar and self.attr(bar, "AXValue")
+        v = ctypes.c_double()
+        if (fraction and self.cf.CFGetTypeID(fraction) == self.cf.CFNumberGetTypeID()
+                and self.cf.CFNumberGetValue(fraction, 13, ctypes.byref(v))):  # kCFNumberDoubleType
+            position["bar"] = v.value
+        return position
 
 
 class CuaClient:
@@ -413,6 +557,8 @@ class RealDesk:
     def windows(self, app, everything=False):
         """The app's windows you could see; with `everything`, minimized ones too."""
         found = self.cua.call("list_windows", {"app": app, "session": "qa"}).get("windows", [])
+        if app == "TextEdit" and everything:
+            found = self.live_textedit_rows(found)
         return [
             {"id": w["window_id"], "pid": w["pid"], "title": w.get("title") or ""}
             for w in found
@@ -420,6 +566,35 @@ class RealDesk:
             and (everything or w.get("is_on_screen") or not w.get("on_current_space", True))
             and w.get("kind") != "window_sharing_indicator"
         ]
+
+    @staticmethod
+    def live_textedit_rows(rows):
+        # A closed TextEdit window can stay in WindowServer until another
+        # document closes. Require both a same-Space tombstone and the app's
+        # own window list. Another Space or an AX error is never proof.
+        ids = {}
+        for row in rows:
+            if (row.get("is_on_screen") is False and row.get("on_current_space") is True
+                    and "z_index" in row and row["z_index"] is None and row.get("title")
+                    and row.get("app_name") == "TextEdit" and row.get("pid")):
+                pid = row["pid"]
+                if pid not in ids:
+                    ids[pid] = AXScroll().window_ids(pid)
+                if ids[pid] is not None and row.get("window_id") not in ids[pid]:
+                    continue
+            yield row
+
+    def textedit_windows(self):
+        # A closing window can lose its title or leave the screen before
+        # disappearing. Keep minimized and other-Space IDs as well.
+        result = self.cua.call("list_windows", {
+            "app": "TextEdit", "on_screen_only": False, "session": "qa",
+        })
+        rows = result.get("windows")
+        if not isinstance(rows, list) or any(not w.get("pid") or not w.get("window_id") for w in rows):
+            die(FAIL, "could not verify the TextEdit window list")
+        return [{"id": w["window_id"], "pid": w["pid"], "title": w.get("title") or ""}
+                for w in self.live_textedit_rows(rows)]
 
     def elements(self, win):
         return self.cua.call("get_window_state", {
@@ -437,6 +612,15 @@ class RealDesk:
         """What is typed in the window, or None when it has no text area to read."""
         areas = [e for e in self.elements(win) if e.get("role") == "AXTextArea"]
         return "".join(str(e.get("value") or "") for e in areas) if areas else None
+
+    def scroll_position(self, win, path):
+        return AXScroll().position(win, path)
+
+    def document_ready(self, win, path):
+        # windows() retains off-Space rows as a collision guard. They are
+        # insufficient evidence that this specific document can be used.
+        return (any(w["id"] == win["id"] for w in self.windows_of(win))
+                and bool(AXScroll().document(win, path)))
 
     def press_element(self, element):
         self.cua.call("click", {
@@ -630,6 +814,15 @@ def cmd_open(d, args):
             f"a {app} window showing {names[0]}",
             lambda: any(title_shows(w["title"], names) for w in d.windows(app)),
         )
+        if app == "TextEdit" and path.parent == tests_dir():
+            claims = claims_of(task_id())
+            if path.name in claims:
+                # Remember each file's exact window. No title-only fallback
+                # to a replacement window, even for a single document.
+                matches = [w for w in new_windows(d, app) if w["title"] in names]
+                pending = read_json(pending_documents(), {})
+                pending[path.name] = matches[0] if len(matches) == 1 else None
+                write_json(pending_documents(), pending)
 
 
 def default_browser():
@@ -673,6 +866,52 @@ def cmd_safari_window(d):
     wait_for("a new Safari window", lambda: any(w["id"] not in seen for w in d.windows("Safari")))
 
 
+def text_documents_ready(d):
+    pending = read_json(pending_documents())
+    return (isinstance(pending, dict) and bool(pending)
+            and all(win and name in claims_of(task_id())
+                    and d.document_ready(win, tests_dir() / safe_name(name))
+                    for name, win in pending.items()))
+
+
+def close_text_documents(d, before):
+    pending = read_json(pending_documents())
+    if not isinstance(pending, dict):
+        die(FAIL, "invalid TextEdit cleanup record")
+    for name, win in list(pending.items()):
+        if not win or win["id"] in before or name not in claims_of(task_id()):
+            continue
+        names = (name, Path(name).stem)
+        if win["title"] not in names or win["title"].startswith("Untitled"):
+            continue
+
+        def related():
+            return [w for w in d.textedit_windows()
+                    if (w["pid"], w["id"]) == (win["pid"], win["id"])
+                    or title_shows(w["title"], names)]
+
+        current = related()
+        if current:
+            if (current != [win] or win not in d.windows("TextEdit")
+                    or not d.document_ready(win, tests_dir() / safe_name(name))):
+                continue  # renamed, edited, ambiguous, or a different window
+            d.close(win)
+        # AXPress returns before the WindowServer transition has finished.
+        # Two consecutive empty reads guard against a transient absence. A
+        # timeout leaves this and any unprocessed documents protected.
+        deadline = time.monotonic() + 3
+        absent = 0
+        while time.monotonic() < deadline:
+            absent = 0 if related() else absent + 1
+            if absent == 2:
+                del pending[name]
+                write_json(pending_documents(), pending)
+                break
+            time.sleep(0.1)
+        else:
+            return
+
+
 def cmd_close(d, args):
     app, rest = args[0], args[1:]
     any_new, extra = False, set()
@@ -687,8 +926,12 @@ def cmd_close(d, args):
     names = owned_titles() | extra
     if app == "Finder":
         names.add("WingsuitTests")
-    if read_json(before_path(app)) is None:
+    before = read_json(before_path(app))
+    if before is None:
         print(f"qa: skip: no record of {app}'s windows; closed nothing", file=sys.stderr)
+        return
+    if app == "TextEdit" and pending_documents().exists():
+        close_text_documents(d, before)
         return
     for win in new_windows(d, app):
         ours = any_new or title_shows(win["title"], names) or win["title"].startswith("Untitled")
@@ -796,6 +1039,86 @@ def cmd_text(d, args, pattern=None):
         sys.exit(0 if matches(pattern, text, False) else FAIL)
 
 
+def scroll_probe(d, path, expected=None):
+    """None means unverified. An empty position means ours, but no usable AX scroll metric."""
+    before = read_json(before_path("TextEdit"))
+    windows = d.windows("TextEdit", everything=True)
+    if before is None or len(windows) != 1:
+        return None
+    win = windows[0]
+    if (win["id"] in before or win["title"] not in (path.name, path.stem)
+            or (expected is not None and win != expected) or win not in d.windows("TextEdit")):
+        return None
+    values = d.scroll_position(win, path)
+    if values is None:
+        return None
+    position = {}
+    start, bar = values.get("start"), values.get("bar")
+    if type(start) is int and 0 <= start < len(SCROLL_TEXT):
+        position["start"] = start
+    if type(bar) in (float, int) and 0 <= bar <= 1:
+        position["bar"] = bar
+    return {"window": win, "position": position}
+
+
+def cmd_scroll(d, verb):
+    app, path = "TextEdit", tests_dir() / SCROLL_FILE
+    state = tests_dir() / ".state" / "qa" / f"{task_id()}.scroll"
+
+    def identity():
+        stat = path.lstat()
+        return [stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size]
+
+    if verb == "scroll-prepare":
+        launch_first(d, app)
+        # Unlike a writing task we never need to inspect an Untitled document.
+        existing = d.windows(app, everything=True)
+        if any(w["title"] != "Open" for w in existing):
+            die(SKIP, "close your TextEdit windows first")
+        if path.exists() or path.is_symlink() or claims_of(task_id()):
+            die(SKIP, "the scroll fixture name is already in use")
+        claim([SCROLL_FILE])
+        write_json(before_path(app), [w["id"] for w in existing])
+        with path.open("x") as out:
+            out.write(SCROLL_TEXT)
+        created = identity()
+        try:
+            cmd_open(d, [app, str(path)])
+            before = scroll_probe(d, path)
+        except SystemExit as err:
+            if err.code != FAIL:
+                raise
+            before = None
+        if before is None or not path.is_file() or identity() != created:
+            die(SKIP, "could not verify the new TextEdit document, left it untouched")
+        if not before["position"]:
+            # The runner only calls cleanup after a successful setup.
+            cmd_close(d, [app])
+            drop()
+            die(SKIP, "TextEdit did not expose a scroll position")
+        write_json(state, dict(before, file=created))
+        return
+
+    before = read_json(state)
+    if (not before or claims_of(task_id()) != [SCROLL_FILE] or path.is_symlink()
+            or not path.is_file() or identity() != before.get("file")):
+        die(FAIL, "the scroll fixture is missing or changed")
+    after = scroll_probe(d, path, before["window"])
+    if verb == "scroll-cleanup":
+        if after is not None:
+            cmd_close(d, [app])
+            drop()
+        else:
+            print("qa: could not verify the scroll window, left it untouched", file=sys.stderr)
+        return
+    if not after:
+        die(FAIL, "the original TextEdit document is no longer the only window")
+    old, new = before["position"], after["position"]
+    changes = [new[key] - old[key] for key in old.keys() & new.keys()]
+    if not changes or min(changes) < 0 or max(changes) <= 0:
+        die(FAIL, "no downward movement in TextEdit's visible range or vertical scrollbar")
+
+
 def cmd_fake(args):
     if os.environ.get("QA_FAKE") != "1":
         die(USAGE, "fake only works with QA_FAKE=1")
@@ -811,6 +1134,11 @@ def cmd_fake(args):
         d.save()
     elif verb == "toggle":
         d.press(*rest)
+    elif verb == "scroll-down":
+        for win in d.s["windows"]:
+            if win.get("document") == str(tests_dir() / SCROLL_FILE):
+                win["position"] = {"start": 120, "bar": 0.02}
+        d.save()
     else:
         die(USAGE, f"unknown fake verb {verb}")
 
@@ -839,8 +1167,14 @@ def main(argv):
         desk().press(*args)
     elif verb == "fake":
         cmd_fake(args)
+    elif verb in ("scroll-prepare", "scroll-check", "scroll-cleanup"):
+        cmd_scroll(desk(), verb)
     elif verb == "open":
         cmd_open(desk(), args)
+    elif verb == "text-ready":
+        d = desk()
+        wait_for("the test documents on this desktop in TextEdit",
+                 lambda: text_documents_ready(d), seconds=3)
     elif verb == "safari-window":
         cmd_safari_window(desk())
     elif verb == "need-default-browser":

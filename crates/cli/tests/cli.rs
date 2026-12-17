@@ -60,7 +60,7 @@ fn cli_parses_every_subcommand() {
         other => panic!("{other:?}"),
     }
     match parse(&["do", "open notes"]).cmd {
-        Cmd::Do(d) => assert!(!d.dry_run && !d.json && d.timeout_s == 120),
+        Cmd::Do(d) => assert!(!d.show && !d.dry_run && !d.json && d.timeout_s == 120),
         other => panic!("{other:?}"),
     }
     match parse(&["doctor", "--json"]).cmd {
@@ -216,4 +216,75 @@ fn config_set_get_roundtrip() {
 fn mcp_subcommand_parses() {
     assert!(matches!(parse(&["mcp"]).cmd, Cmd::Mcp));
     assert!(Cli::try_parse_from(["wingsuit", "mcp", "--extra"]).is_err());
+}
+
+#[test]
+fn show_is_a_task_option() {
+    let Cmd::Do(d) = parse(&["do", "--show", "--json", "open example.com"]).cmd else {
+        panic!()
+    };
+    assert!(d.show && d.json && !d.dry_run);
+}
+
+/// The test binary submits a tracked task, even for a visible open.
+#[tokio::test]
+async fn show_travels_from_the_binary_to_the_agent_socket() {
+    use std::time::Duration;
+    use wingsuit_core::{convert, link::Inbound, server};
+    use wingsuit_pilot::step::StepOutcome;
+    use wingsuit_proto::messages::{AgentMsg, AgentUpdate, TaskState};
+
+    let home = tempfile::Builder::new()
+        .prefix("wscli-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let (link, mut inbound, server) = server::serve(&home.path().join("core.sock")).await.unwrap();
+    let path = home.path().to_owned();
+    let cli = tokio::task::spawn_blocking(move || {
+        wingsuit(
+            &path,
+            &["do", "--show", "--timeout-s", "3", "open example.com"],
+        )
+    });
+    let submitted = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Inbound::Agent {
+                client,
+                msg:
+                    AgentMsg::TaskSubmit {
+                        task,
+                        text,
+                        overrides,
+                        ..
+                    },
+            } = inbound
+                .recv()
+                .await
+                .expect("server ended before submission")
+            {
+                break (client, task, text, overrides);
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let (client, task, text, overrides) = submitted;
+    assert!(overrides.show);
+    assert_eq!(overrides.dry_run, Some(false));
+    assert_eq!(text, "open example.com");
+    let reply = StepOutcome::Answered {
+        text: "recorded".into(),
+    };
+    assert!(link.send_agent(
+        client,
+        AgentUpdate::TaskUpdate {
+            task,
+            state: TaskState::Done,
+            outcomes: convert::outcome_lines(&[(text, reply)]),
+            agents: vec![]
+        }
+    ));
+    assert!(stdout(&cli.await.unwrap()).contains("recorded"));
+    drop(inbound);
+    server.await.unwrap();
 }

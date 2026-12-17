@@ -36,27 +36,35 @@ pub struct DriveLimits {
     /// the model first (a 9B model takes about 15 s cold on a 16 GB Mac). Never less than
     /// `local_ms`.
     pub local_first_ms: u32,
-    /// How long one model call may take in the cloud.
+    /// How long one ordinary model call may take in the cloud.
     pub cloud_ms: u32,
+    /// A single read-only extraction, calculation plan or independent arithmetic check.
+    /// Interactive predictions still use `cloud_ms`.
+    pub cloud_calculation_ms: u32,
     /// How many past actions (with their outcomes) each turn shows the model.
     pub history: usize,
     /// How long one goal may take in all on the local model, turns and actions together.
     pub local_total_ms: u32,
     /// How long one goal may take in all in the cloud.
     pub cloud_total_ms: u32,
+    /// How long one escalated turn may take on the cloud reasoning model, which thinks before
+    /// it answers. Never less than `cloud_ms`.
+    pub reason_ms: u32,
 }
 
 impl Default for DriveLimits {
     fn default() -> Self {
         Self {
-            max_turns: 15,
-            max_actions: 40,
+            max_turns: 40,
+            max_actions: 150,
             local_ms: 20_000,
             local_first_ms: 45_000,
             cloud_ms: 10_000,
-            history: 8,
-            local_total_ms: 180_000,
-            cloud_total_ms: 90_000,
+            cloud_calculation_ms: 18_000,
+            history: 24,
+            local_total_ms: 900_000,
+            cloud_total_ms: 600_000,
+            reason_ms: 60_000,
         }
     }
 }

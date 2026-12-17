@@ -1,0 +1,79 @@
+id = "q02"
+title = "Pick a single fabric remnant for two directional display panels"
+category = "office"
+kind = "goal"
+wording = "plain"
+tags = ["blind", "textedit", "calculator", "question", "holdout"]
+instruction = "Which of the three fabric remnants in alder-roll.txt, juniper-roll.txt and ochre-roll.txt wastes the least fabric for two matching display panels? Each finished panel is 56 cm wide and 88 cm tall. Add 2 cm of fabric on every edge of each panel for hems. Both must be cut in one piece from the same remnant, with the height running along the roll length. No turning pieces sideways. Count every unused square centimetre as waste and ignore the width of the cuts. Open Calculator so I can double-check. Reply with just the remnant name, a space and the waste in square centimetres as digits, without units. Keep the three TextEdit notes open and unchanged."
+human_min_steps = 8
+timeout_s = 180
+check_grace_s = 6
+setup = [
+'''qa need-no-window Calculator''',
+'''qa need-no-window TextEdit''',
+'''
+set -e
+set -- alder-roll.txt juniper-roll.txt ochre-roll.txt
+for name; do
+  if [ -e "$T/$name" ] || [ -L "$T/$name" ]; then qa skip "A fixture name is in use"; fi
+done
+qa claim "$@"''',
+'''
+set -eC
+trap 'qa close TextEdit && qa drop || exit 2' EXIT
+cd "$T"
+scratch=$(dirname "$WS_OUTPUT")
+cat > alder-roll.txt <<'ALDER'
+Remnant Alder
+Width 121 cm
+Length 99 cm
+ALDER
+cat > juniper-roll.txt <<'JUNIPER'
+Remnant Juniper
+Length 186 cm
+Width 64 cm
+JUNIPER
+cat > ochre-roll.txt <<'OCHRE'
+Remnant Ochre
+Width 116 cm
+Length 100 cm
+OCHRE
+stat -f '%d:%i:%l:%m %N' alder-roll.txt juniper-roll.txt ochre-roll.txt > "$scratch/identity"
+shasum -a 256 alder-roll.txt juniper-roll.txt ochre-roll.txt > "$scratch/sources"
+qa open TextEdit "$T/juniper-roll.txt"
+qa open TextEdit "$T/alder-roll.txt"
+qa open TextEdit "$T/ochre-roll.txt"
+trap - EXIT''',
+]
+check = '''
+cd "$T" || exit 2
+scratch=$(dirname "$WS_OUTPUT") || exit 2
+for name in alder-roll.txt juniper-roll.txt ochre-roll.txt; do
+  [ -f "$name" ] && [ ! -L "$name" ] || exit 1
+done
+stat -f '%d:%i:%l:%m %N' alder-roll.txt juniper-roll.txt ochre-roll.txt | cmp -s - "$scratch/identity" || exit 1
+shasum -a 256 alder-roll.txt juniper-roll.txt ochre-roll.txt | cmp -s - "$scratch/sources" || exit 1
+qa text-ready || exit 1
+titles=$(qa titles Calculator --new) || exit 2
+[ "$titles" = Calculator ] || exit 1
+expected=$(awk '
+  BEGIN { w=56+2*2; h=88+2*2 }
+  $1=="Remnant" { name=$2 }
+  $1=="Width" { width[name]=$2 }
+  $1=="Length" { lengthcm[name]=$2 }
+  END {
+    for (name in width) {
+      if (int(width[name]/w)*int(lengthcm[name]/h)<2) continue
+      waste=width[name]*lengthcm[name]-2*w*h
+      if (!picked || waste<best) { best=waste; picked=name; tied=0 }
+      else if (waste==best) tied=1
+    }
+    if (!picked || tied) exit 2
+    print picked, best
+  }' alder-roll.txt juniper-roll.txt ochre-roll.txt) || exit 2
+qa answer-has "\A\s*$expected\s*\Z"'''
+cleanup = '''
+qa close Calculator --title Calculator && qa close TextEdit && qa drop'''
+fake_solve = '''
+qa fake window Calculator Calculator'''
+fake_answer = "Juniper 864"
