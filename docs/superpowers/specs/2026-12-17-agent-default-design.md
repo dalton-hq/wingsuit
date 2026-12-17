@@ -57,8 +57,21 @@ correctly without human intervention.**
   when it was sent after the question went up, names no other place and no blackout app, and the
   asking window still shows the same document.
 - **R4.** Rules keep the requests they fully understand (a bare launch, a calculation, a URL, a
-  named file, undo, scroll). They are accelerators, not interpreters. *(call: the rule chain
-  itself stays; rewriting every detector is out of scope for this pass.)*
+  named file, undo, scroll, text spelled out to type, a short key shortcut). They are
+  accelerators, not interpreters. *(call: the rule chain itself stays; rewriting every detector
+  is out of scope for this pass.)*
+- **R6.** A command the rules can read is still the agent's in the Ask panel. "click Glow" has
+  to be matched to the screen, and one step may not finish it: "add Dana Reyes as a member, her
+  email is …" read as one command clicked the Email field and reported done. With a planner, the
+  panel gives every command to the agent unless the rules finish it alone (R4). *(call: with no
+  planner configured the rules still run it; a planner that cannot be reached is reported as for
+  any goal, "I couldn't reach the model", rather than run on the picker's guess. Speech and the
+  legacy typed path keep the fast path.)*
+- **R7.** A document guess is not a question. "Which document should I use? Open it on this
+  desktop…" came from the words alone ("the march invoice", "the acme invoice"), before anything
+  looked at the screen, where the invoice was a row or a card. In the Ask panel such words count
+  as unresolved and the agent looks in front first. Speech keeps the question, since its
+  unknown words would otherwise be dictation.
 
 ### The loop: see more, try more, ask less
 
@@ -110,11 +123,18 @@ correctly without human intervention.**
 
 ### Metric: the unfamiliar-task eval
 
-`crates/pilot/tests/unfamiliar.rs`: simulated apps (FakeDriver with behaviour) and naturally
-phrased requests that no phrase rule was written for. A task passes only when its end state is
-checked true **and** nothing was asked of the user. Hermetic tests prove the scorer (a model that
-asks, or claims done without doing it, fails). The live run (`#[ignore]`, `make eval-agent`) uses
-the configured model and prints the autonomous completion rate.
+`crates/pilot/tests/unfamiliar.rs`: eight invented apps simulated on the FakeDriver (a habit
+tracker, a thermostat, a shopping list, a music player, a rating popup, a kanban board with
+menus, a member form, a settings web page) and requests worded the way a teammate would say them.
+No phrase rule was written for any of them. A task passes only when its end state is checked true
+**and** nothing was asked of the user (a question, "which window?", a Stuck card or a request for
+the screen all count as asking). Hermetic tests prove the scorer: every task can be done through
+the loop's own actions, and a model that asks, or claims done without doing it, fails. The live
+run (`#[ignore]`, `make eval-agent`) gives the real planner the same apps, prints the autonomous
+completion rate and writes one line per task to `evals/results/`.
+
+Building it found two routing faults before any model was involved; R6 and R7 fix them. The
+kanban task drew "Which document should I use?", and the member form was read as one click.
 
 ## Non-goals
 

@@ -153,6 +153,16 @@ eval: evals-ready
 	$(CARGO) run --release -p wingsuit -- eval spans
 	$(CARGO) run --release -p wingsuit -- eval commands --mode text
 
+# The primary metric: how often the agent finishes an unfamiliar, naturally worded task without
+# help. Eight invented apps no phrase rule was written for, simulated on the fake driver
+# (crates/pilot/tests/unfamiliar.rs); a task passes only when its end state checks out and
+# nothing was asked. Drives no real app, but calls a model: Anthropic with your credential, or
+# Ollama on this Mac with WINGSUIT_EVAL_LOCAL=1. WINGSUIT_EVAL_PLAN names another planner model.
+# Prints the rate; one line per task goes to evals/results/agent-<time>.jsonl (gitignored).
+.PHONY: eval-agent
+eval-agent:
+	$(CARGO) test -p wingsuit-pilot --test unfamiliar -- --ignored --nocapture
+
 # The live end-to-end tests (Task 40): zero stolen focus with two agents, the hero demo
 # cancelled at its countdown, Esc Esc under 100 ms, and every action shown before it lands.
 # They drive TextEdit, Notes, Stickies, Mail and Numbers on this Mac, so run them only with

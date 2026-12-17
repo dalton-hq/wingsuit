@@ -279,3 +279,19 @@ once, in one sitting, with you at the keyboard, printing what it is about to do 
 `~/Library/Application Support/Wingsuit/evals-setup-ok`. `make eval` depends on `make evals-ready`
 (`scripts/setup-evals.sh --check`) and **refuses to start** until that marker exists. `eval_data.rs` checks that
 the app list in the script covers every app any eval script drives.
+
+## The agent metric: `make eval-agent`
+
+The primary measure of the autonomous loop: how often Wingsuit finishes an unfamiliar, naturally worded
+task correctly without anyone's help. It needs none of the setup above, because it drives no real app.
+`crates/pilot/tests/unfamiliar.rs` invents eight small apps (a habit tracker, a thermostat, a shopping
+list, a music player, a rating popup, a kanban board, a member form and a settings web page), simulates
+them on the fake driver, and asks for something in each the way a teammate would ("we're out of oat
+milk, stick it on the list"). No phrase rule was written for any of them.
+
+A task passes only when the app's end state is right **and** nothing was asked: no question, no "which
+window?", no Stuck card. What the reply says counts for nothing. `make test` proves the scorer with
+scripted models (every task can be done; a model that asks, or that only says it is done, fails).
+`make eval-agent` gives the real planner the same apps and prints the rate. It calls Anthropic with your
+credential, or Ollama on this Mac with `WINGSUIT_EVAL_LOCAL=1`; `WINGSUIT_EVAL_PLAN` names another
+model. One line per task goes to `evals/results/agent-<time>.jsonl`.
