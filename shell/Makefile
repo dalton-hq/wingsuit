@@ -34,6 +34,8 @@ SIGN         ?= $(REPO_ROOT)/shell/scripts/sign.sh
 # - audio-input: under the hardened runtime the mic is silently denied without it.
 # - disable-library-validation: the core dlopens Homebrew's libonnxruntime.dylib (ort
 #   load-dynamic). A self-signed identity has no Team ID, so library validation refuses it.
+# - automation.apple-events: under the hardened runtime macOS refuses Apple Events without it.
+#   The core sets text sizes in TextEdit through its scripting interface (one consent prompt).
 # No App Sandbox: it blocks event taps and AX.
 ENTITLEMENTS := $(CURDIR)/Resources/Wingsuit.entitlements
 APP_ID       := dev.wingsuit.app

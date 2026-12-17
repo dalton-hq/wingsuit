@@ -3,7 +3,8 @@ mod common;
 
 use common::*;
 use std::sync::Arc;
-use wingsuit_hands::{Effect, fake::FakeDriver};
+use wingsuit_hands::Effect;
+use wingsuit_hands::fake::{DriverCall, FakeDriver, Scripting};
 use wingsuit_llm::fake::FakeLlm;
 use wingsuit_pilot::config::PilotConfig;
 use wingsuit_pilot::drive::{DriveEnd, Goal, NoHost, drive};
@@ -410,4 +411,92 @@ async fn the_size_tool_is_only_for_a_rich_text_document_the_agent_holds() {
         .unwrap();
     let _ = drive(&s.ctx, &win, &goal("make the text 14 pt"), &NoHost).await;
     assert!(pressed(&s.fake).is_empty(), "{:?}", pressed(&s.fake));
+}
+
+/// The sizes the size tool asked the app's scripting interface for, in order.
+fn scripted(d: &FakeDriver) -> Vec<u32> {
+    d.calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::SetFontSize { points, .. } => Some(points),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_size_tool_sets_the_exact_size_through_the_apps_scripting_when_it_can() {
+    // TextEdit's Bigger and Smaller only work while it is the active app; its scripting
+    // interface sets the size in the background, in one step.
+    let (s, win) = sizing(Some(vec![12., 12.]), LADDER.to_vec(), 14, SAVE);
+    s.fake.set_scripting(win.win, Scripting::Lands);
+    let out = drive(&s.ctx, &win, &goal(SIZE_GOAL), &NoHost).await;
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    assert_eq!(scripted(&s.fake), [14]);
+    assert_eq!(pressed(&s.fake), ["cmd+a", "cmd+s"]);
+    assert_eq!(
+        wingsuit_hands::Driver::font_sizes(s.fake.as_ref(), &win).await,
+        Some(vec![14., 14.])
+    );
+    let routes: Vec<_> = marks_named(&s.sink, wingsuit_trace::names::DRIVER_ACTION)
+        .into_iter()
+        .filter_map(|span| span.attrs.get("format_route").cloned())
+        .collect();
+    // The fake's select-all is a shortcut; the size itself went through scripting.
+    assert_eq!(routes, ["shortcut", "apple_events"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_automation_grant_falls_back_to_pressing() {
+    let (s, win) = sizing(Some(vec![12., 12.]), LADDER.to_vec(), 14, SAVE);
+    s.fake.set_scripting(win.win, Scripting::Refused);
+    let out = drive(&s.ctx, &win, &goal(SIZE_GOAL), &NoHost).await;
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    assert_eq!(scripted(&s.fake), [14]);
+    assert_eq!(pressed(&s.fake), ["cmd+a", "cmd++", "cmd++", "cmd+s"]);
+    assert_eq!(
+        wingsuit_hands::Driver::font_sizes(s.fake.as_ref(), &win).await,
+        Some(vec![14., 14.])
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_scripted_size_that_changed_nothing_falls_back_to_pressing() {
+    // The app took the event and the size read back unchanged: the presses still get there.
+    let (s, win) = sizing(Some(vec![12.]), LADDER.to_vec(), 14, SAVE);
+    s.fake.set_scripting(win.win, Scripting::ChangesNothing);
+    let out = drive(&s.ctx, &win, &goal(SIZE_GOAL), &NoHost).await;
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    assert_eq!(scripted(&s.fake), [14]);
+    assert_eq!(pressed(&s.fake), ["cmd+a", "cmd++", "cmd++", "cmd+s"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_a_scripting_route_the_size_tool_only_presses() {
+    let (s, win) = sizing(Some(vec![12.]), LADDER.to_vec(), 14, SAVE);
+    let out = drive(&s.ctx, &win, &goal(SIZE_GOAL), &NoHost).await;
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    assert!(scripted(&s.fake).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_document_already_at_the_size_is_never_scripted() {
+    let (s, win) = sizing(Some(vec![14.]), LADDER.to_vec(), 14, SAVE);
+    s.fake.set_scripting(win.win, Scripting::Lands);
+    let out = drive(&s.ctx, &win, &goal(SIZE_GOAL), &NoHost).await;
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    assert!(scripted(&s.fake).is_empty());
+    assert_eq!(pressed(&s.fake), ["cmd+a", "cmd+s"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn mixed_sizes_are_never_flattened_by_scripting_either() {
+    let (s, win) = sizing(Some(vec![12., 18.]), LADDER.to_vec(), 14, SAVE);
+    s.fake.set_scripting(win.win, Scripting::Lands);
+    let _ = drive(&s.ctx, &win, &goal(SIZE_GOAL), &NoHost).await;
+    assert!(scripted(&s.fake).is_empty());
+    assert_eq!(
+        wingsuit_hands::Driver::font_sizes(s.fake.as_ref(), &win).await,
+        Some(vec![12., 18.])
+    );
 }

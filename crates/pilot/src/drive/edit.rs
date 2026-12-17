@@ -890,12 +890,14 @@ pub(super) async fn execute(
             return DriveEnd::Stopped(copy::DRIVE_TOO_LONG.into());
         }
         let line = host.line(title);
+        // A format command is a shortcut even when no key does it (an exact size).
+        let shortcut = keys.is_some() || matches!(aim, Aim::Format(_));
         let span = ctx
             .tracer
             .start(names::DRIVE_ACTION)
             .utterance(goal.utterance)
             .agent(&ctx.name)
-            .attr("do", json!(if keys.is_some() { "key" } else { "edit" }));
+            .attr("do", json!(if shortcut { "key" } else { "edit" }));
         actions.attempts += 1;
         let intent = Intent {
             utterance: goal.utterance,
@@ -923,7 +925,7 @@ pub(super) async fn execute(
             hint: None,
             keys: keys.map(str::to_owned),
         };
-        let kind = if keys.is_some() {
+        let kind = if shortcut {
             ActionKind::Shortcut
         } else {
             ActionKind::Type

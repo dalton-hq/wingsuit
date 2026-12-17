@@ -1276,7 +1276,11 @@ async fn attempt(
         if matches!(action, ActionKind::Drag | ActionKind::Focus) {
             return StepOutcome::Failed(format!("{} is not supported", action_verb(action)));
         }
-        if action == ActionKind::Shortcut && keys.is_none() {
+        // An exact size has no key: the driver sets it through the app's scripting.
+        if action == ActionKind::Shortcut
+            && keys.is_none()
+            && !matches!(formatting, Some(FormatCommand::Size(_)))
+        {
             return StepOutcome::Failed(copy::NO_SHORTCUT.to_string());
         }
 
@@ -3887,6 +3891,20 @@ async fn act(
                 opened = Some(w);
                 None
             }),
+            (ActionKind::Shortcut, _)
+                if let Some(Aim::Format(FormatCommand::Size(points))) = aim =>
+            {
+                match d.set_font_size(win, *points).await {
+                    Ok(out) => {
+                        span = span.attr(
+                            "format_route",
+                            json!(wingsuit_hands::driver::FormatRoute::AppleEvents),
+                        );
+                        Ok(Some(out))
+                    }
+                    Err(error) => Err(error),
+                }
+            }
             (ActionKind::Shortcut, _) => match intent.keys.as_deref() {
                 Some(keys) if matches!(aim, Some(Aim::Format(cmd)) if *cmd != FormatCommand::Save) => {
                     match d.press_format_keys(s, win, keys).await {

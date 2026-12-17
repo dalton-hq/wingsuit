@@ -138,8 +138,11 @@ grep -q 'flags=0x10000(runtime)' <<<"$(codesign -dvv "$APP/Contents/MacOS/helper
 # non-Apple library unless the executable has disable-library-validation.
 helper_out="$("$APP/Contents/MacOS/helper" "$APP/Contents/Frameworks/libprobe.dylib" 2>&1)" \
   || fail "hardened helper could not load its library: $helper_out"
-grep -q 'com.apple.security.device.audio-input' <<<"$(codesign -d --entitlements - --xml "$APP" 2>/dev/null)" \
+entitlements="$(codesign -d --entitlements - --xml "$APP" 2>/dev/null)"
+grep -q 'com.apple.security.device.audio-input' <<<"$entitlements" \
   || fail "app entitlements missing audio-input"
+grep -q 'com.apple.security.automation.apple-events' <<<"$entitlements" \
+  || fail "app entitlements missing apple-events"
 dr_app="$(dr_of "$APP")"
 [[ "$dr_app" == *'identifier "dev.wingsuit.signing-probe" and certificate leaf = H"'* ]] || fail "bundle DR: $dr_app"
 ok "bundle, nested helper and dylib signed; hardened helper loads its library; deep verify passes"

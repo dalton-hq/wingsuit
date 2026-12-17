@@ -148,6 +148,8 @@ pub enum FormatRoute {
     Shortcut,
     Menu,
     TextRange,
+    /// The app's scripting interface: an exact change, sent without activating the app.
+    AppleEvents,
 }
 
 /// Only the document formats for which the pilot has a guarded operation.
@@ -444,6 +446,24 @@ pub trait Driver: Send + Sync {
         win: WindowRef,
         keys: &str,
     ) -> Result<ActionOutcome, DriverError>;
+
+    /// Whether [`set_font_size`](Self::set_font_size) can reach this saved TextEdit RTF: the
+    /// route exists and macOS has not refused it. Asks nobody, so it never shows a prompt.
+    async fn scripted_font_size(&self, _win: &WindowInfo) -> bool {
+        false
+    }
+
+    /// Sets every character of `win`'s document to `points` through the app's scripting
+    /// interface, without activating it. TextEdit's Bigger and Smaller only work while it is
+    /// the active app; this works in the background. The first use may show macOS's one-time
+    /// Automation consent prompt. The effect is unverifiable: read the sizes back.
+    async fn set_font_size(
+        &self,
+        _win: &WindowInfo,
+        _points: u32,
+    ) -> Result<ActionOutcome, DriverError> {
+        Err(DriverError::NotFound("no scripting route".into()))
+    }
 
     /// A guarded TextEdit or Preview formatting command. Save always uses
     /// `press_keys` so that the driver can verify its effect on disk.

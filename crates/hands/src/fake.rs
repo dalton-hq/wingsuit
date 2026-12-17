@@ -74,6 +74,22 @@ pub enum DriverCall {
         win: WindowRef,
         path: Vec<String>,
     },
+    /// The whole document's text set to `points` through the app's scripting interface.
+    SetFontSize {
+        win: WindowRef,
+        points: u32,
+    },
+}
+
+/// What setting a document's font size through the app's scripting interface does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scripting {
+    /// Every character takes the size.
+    Lands,
+    /// The app takes the event and nothing changes.
+    ChangesNothing,
+    /// macOS refuses the event: the user turned the Automation grant down.
+    Refused,
 }
 
 impl DriverCall {
@@ -95,13 +111,17 @@ impl DriverCall {
             Self::SetForegroundAllowed { .. } => "set_foreground_allowed",
             Self::MenuCommands { .. } => "menu_commands",
             Self::PressMenu { .. } => "press_menu",
+            Self::SetFontSize { .. } => "set_font_size",
         }
     }
 
     /// The session the call ran in, if it has one.
     pub fn session(&self) -> Option<&str> {
         match self {
-            Self::ListWindows | Self::ListApps | Self::MenuCommands { .. } => None,
+            Self::ListWindows
+            | Self::ListApps
+            | Self::MenuCommands { .. }
+            | Self::SetFontSize { .. } => None,
             Self::Snapshot { session, .. }
             | Self::Click { session, .. }
             | Self::ClickPoint { session, .. }
@@ -153,6 +173,8 @@ struct State {
     /// How many of the next Bigger and Smaller presses change nothing, as a shortcut that
     /// never reached the app.
     dropped_font_presses: HashMap<WindowRef, u32>,
+    /// Windows whose app can set a font size through its scripting interface, and how.
+    scripting: HashMap<WindowRef, Scripting>,
     scroll_positions: HashMap<WindowRef, VecDeque<Option<ScrollPosition>>>,
     finder_documents: HashMap<WindowRef, VecDeque<Option<String>>>,
     document_urls: HashMap<WindowRef, String>,
@@ -317,6 +339,11 @@ impl FakeDriver {
     /// The next `n` Bigger and Smaller presses on `win` are delivered but change nothing.
     pub fn drop_font_presses(&self, win: WindowRef, n: u32) {
         self.lock().dropped_font_presses.insert(win, n);
+    }
+
+    /// Lets `win`'s app set its document's font size through scripting, to the effect `how`.
+    pub fn set_scripting(&self, win: WindowRef, how: Scripting) {
+        self.lock().scripting.insert(win, how);
     }
 
     pub fn set_font_ladder(&self, win: WindowRef, ladder: Vec<f64>) {
@@ -677,6 +704,40 @@ impl Driver for FakeDriver {
 
     async fn font_sizes(&self, win: &WindowInfo) -> Option<Vec<f64>> {
         self.lock().font_sizes.get(&win.win).cloned()
+    }
+
+    async fn scripted_font_size(&self, win: &WindowInfo) -> bool {
+        crate::driver::format_supported(win, true) && self.lock().scripting.contains_key(&win.win)
+    }
+
+    async fn set_font_size(
+        &self,
+        win: &WindowInfo,
+        points: u32,
+    ) -> Result<ActionOutcome, DriverError> {
+        if !self
+            .enter(DriverCall::SetFontSize {
+                win: win.win,
+                points,
+            })
+            .await?
+        {
+            return Ok(refused());
+        }
+        self.require_window(win.win)?;
+        let mut s = self.lock();
+        match s.scripting.get(&win.win).copied() {
+            None => Err(DriverError::NotFound("no scripting route".into())),
+            Some(Scripting::Refused) => Err(DriverError::Permission("automation".into())),
+            Some(how) => {
+                if how == Scripting::Lands
+                    && let Some(sizes) = s.font_sizes.get_mut(&win.win)
+                {
+                    sizes.fill(f64::from(points));
+                }
+                Ok(outcome(Effect::Unverifiable, "set the font size"))
+            }
+        }
     }
 
     async fn click(
@@ -1125,4 +1186,38 @@ async fn preview_formatting_requires_a_supported_image() {
         );
         assert!(!driver.format_target(&win, true).await);
     }
+}
+
+#[tokio::test]
+async fn a_scripted_font_size_reaches_only_a_set_up_rich_text_document() {
+    let driver = FakeDriver::default();
+    let mut win = driver.open_app("a", "TextEdit").await.unwrap();
+    win.bundle_id = "com.apple.TextEdit".into();
+    win.title = "note.rtf".into();
+    let mut snap = driver.snapshot_of(win.win).unwrap();
+    snap.info = win.clone();
+    driver.add_window(snap);
+    driver.set_font_sizes(win.win, vec![12., 12.]);
+    assert!(!driver.scripted_font_size(&win).await);
+    assert!(driver.set_font_size(&win, 14).await.is_err());
+
+    driver.set_scripting(win.win, Scripting::Lands);
+    assert!(driver.scripted_font_size(&win).await);
+    let out = driver.set_font_size(&win, 14).await.unwrap();
+    assert_eq!(out.effect, Effect::Unverifiable);
+    assert_eq!(driver.font_sizes(&win).await, Some(vec![14., 14.]));
+
+    driver.set_scripting(win.win, Scripting::ChangesNothing);
+    driver.set_font_size(&win, 18).await.unwrap();
+    assert_eq!(driver.font_sizes(&win).await, Some(vec![14., 14.]));
+
+    driver.set_scripting(win.win, Scripting::Refused);
+    assert_eq!(
+        driver.set_font_size(&win, 18).await,
+        Err(DriverError::Permission("automation".into()))
+    );
+
+    let mut plain = win.clone();
+    plain.title = "note.txt".into();
+    assert!(!driver.scripted_font_size(&plain).await);
 }

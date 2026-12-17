@@ -11,6 +11,8 @@ pub(crate) enum Command {
     Left,
     Right,
     Save,
+    /// The whole selection at one exact size, in points, through the app's scripting.
+    Size(u32),
 }
 
 impl Command {
@@ -22,11 +24,13 @@ impl Command {
             Self::Left => ("Rotate left", "cmd+l"),
             Self::Right => ("Rotate right", "cmd+r"),
             Self::Save => ("Save the document", "cmd+s"),
+            // No key does this: the driver sets it through the app's scripting interface.
+            Self::Size(_) => ("Set the font size", ""),
         }
     }
 
     pub(crate) fn needs_selection(self) -> bool {
-        matches!(self, Self::Bigger | Self::Smaller)
+        matches!(self, Self::Bigger | Self::Smaller | Self::Size(_))
     }
 
     pub(crate) fn matches_sizes(self, before: &[f64], after: &[f64]) -> bool {
@@ -35,6 +39,9 @@ impl Command {
             && before.iter().zip(after).all(|(old, new)| match self {
                 Self::Bigger => old < new,
                 Self::Smaller => old > new,
+                Self::Size(points) => {
+                    (new - f64::from(points)).abs() < 0.01 && (old - new).abs() >= 0.01
+                }
                 _ => false,
             })
     }
@@ -176,7 +183,7 @@ fn step(command: Command) -> edit::Step {
     edit::Step {
         title,
         aim: super::Aim::Format(command),
-        keys: Some(keys),
+        keys: (!keys.is_empty()).then_some(keys),
         text: None,
         count: 0,
         risk: None,
@@ -184,10 +191,12 @@ fn step(command: Command) -> edit::Step {
 }
 
 /// The loop's `size` tool: the whole document at one exact size, in points. It selects
-/// everything, then presses Bigger or Smaller and reads the size back after each press, until it
-/// lands. The font panel's steps are not a fixed ladder, so nothing is counted in advance. It
-/// never saves: Save stays the loop's own next action. A refusal is `Stopped(why)` with nothing
-/// pressed, or pressed no further than the select-all.
+/// everything, then sets the size through the app's scripting interface when the driver can
+/// (TextEdit's Bigger and Smaller only work while it is the active app). Otherwise, or when
+/// that is refused or does not land, it presses Bigger or Smaller and reads the size back after
+/// each press, until it lands. The font panel's steps are not a fixed ladder, so nothing is
+/// counted in advance. It never saves: Save stays the loop's own next action. A refusal is
+/// `Stopped(why)` with nothing changed, or changed no further than the select-all.
 pub(super) async fn set_size(
     ctx: &AgentCtx,
     win: &WindowInfo,
@@ -227,6 +236,9 @@ pub(super) async fn set_size(
     let mut last: Option<f64> = None;
     // One press that changed nothing is tried again; a second is a real failure.
     let mut retry = true;
+    // The scripting route is tried once, before any press.
+    let mut script = true;
+    let mut changed = false;
     for _ in 0..=MAX_SIZE_STEPS {
         let sizes = match ctx.driver.font_sizes(win).await {
             Some(sizes) if !sizes.is_empty() => sizes,
@@ -244,7 +256,7 @@ pub(super) async fn set_size(
         }
         if (now - target).abs() < 0.01 {
             return DriveEnd::Done {
-                answer: Some(if last.is_none() {
+                answer: Some(if last.is_none() && !changed {
                     format!("It's already {size} pt.")
                 } else {
                     format!("The text is now {size} pt.")
@@ -262,6 +274,25 @@ pub(super) async fn set_size(
                     "The size went from {before} to {now} pt and skipped {size}."
                 ));
             }
+        }
+        if std::mem::take(&mut script) && ctx.driver.scripted_font_size(win).await {
+            let end = edit::execute(
+                ctx,
+                win,
+                goal,
+                host,
+                actions,
+                ends,
+                vec![step(Command::Size(size))],
+            )
+            .await;
+            match end {
+                DriveEnd::Done { .. } => changed = true,
+                // Refused, or it did not land: the size is read again and pressed toward.
+                DriveEnd::Stopped(_) if edit::leased(ctx, win.win) => {}
+                other => return other,
+            }
+            continue;
         }
         let before = last.replace(now);
         let command = if now < target {
