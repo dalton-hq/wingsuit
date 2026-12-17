@@ -153,6 +153,25 @@
             "properties": {
               "do": {
                 "enum": [
+                  "go"
+                ],
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "do",
+              "url"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "do": {
+                "enum": [
                   "wait",
                   "look",
                   "close"

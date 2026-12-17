@@ -24,6 +24,7 @@ use wingsuit_pilot::drive::{DriveEnd, DriveHost, Goal, drive, parse_turn};
 use wingsuit_pilot::events::PilotEvent;
 use wingsuit_pilot::facts::{Battery, Facts, MacFacts};
 use wingsuit_pilot::step::StepOutcome;
+use wingsuit_pilot::web::WebRequest;
 use wingsuit_proto::clock::now_ns;
 use wingsuit_proto::messages::{AgentState, BarFeedback, BarKind, CoreMsg};
 use wingsuit_proto::screen::{MenuCommand, Rect, WindowInfo, WindowRef, WindowSnapshot};
@@ -444,6 +445,10 @@ struct Harness {
 struct RecHost {
     lines: Mutex<Vec<(String, Option<bool>)>>,
     entered: Mutex<Vec<WindowRef>>,
+    /// Every address the loop asked the browser to open.
+    went: Mutex<Vec<String>>,
+    /// The browser window that then shows the page, and its verified address.
+    loads: Mutex<Option<(WindowInfo, String)>>,
 }
 
 #[async_trait]
@@ -451,6 +456,14 @@ impl DriveHost for RecHost {
     async fn enter(&self, win: &WindowInfo) -> bool {
         self.entered.lock().unwrap().push(win.win);
         true
+    }
+    async fn go(&self, page: &WebRequest) -> Result<(WindowInfo, String), StepOutcome> {
+        self.went.lock().unwrap().push(page.url.clone());
+        self.loads
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| StepOutcome::Failed("The page didn't open.".into()))
     }
     fn line(&self, text: &str) -> usize {
         let mut l = self.lines.lock().unwrap();
@@ -5139,6 +5152,7 @@ async fn planner_speed_local_actions_have_only_applicable_fields() {
         ("scroll", vec!["dir", "do", "n"]),
         ("wait", vec!["do"]),
         ("look", vec!["do"]),
+        ("go", vec!["do", "url"]),
     ] {
         let variant = kinds
             .iter()
@@ -6982,4 +6996,243 @@ fn the_prompt_says_close_a_cover_before_marking() {
         DRIVE_PROMPT.contains("covers what you would mark, close it first"),
         "{DRIVE_PROMPT}"
     );
+}
+
+// ---------------------------------------------------------------- go: the agent opens a page
+
+const SAFARI: WindowRef = WindowRef {
+    pid: 40,
+    window_id: 400,
+};
+const PRICING: &str = "https://example.com/pricing";
+
+/// example.com's pricing page in Safari, once loaded: a "Pro plan" link that shows the price.
+fn pricing() -> WindowSnapshot {
+    let mut bar = el(0, "AXTextField", "Address bar", r(50., 30.));
+    bar.value = Some(PRICING.into());
+    bar.path = "AXWindow/AXToolbar/AXTextField".into();
+    let mut root = el(1, "AXWebArea", "Pricing", r(0., 60.));
+    root.path = "AXWindow/AXWebArea".into();
+    root.value = Some(PRICING.into());
+    let mut pro = el(2, "AXLink", "Pro plan", r(35., 190.));
+    pro.path = "AXWindow/AXWebArea/AXLink".into();
+    WindowSnapshot {
+        info: info(SAFARI, "Safari", "com.apple.Safari", "Pricing", false),
+        elements: vec![bar, root, pro],
+        t_ns: 1,
+    }
+}
+
+/// The text the Pro plan link reveals on the page.
+fn show_price(s: &mut WindowSnapshot) {
+    let mut price = el(3, "AXStaticText", "Pro: $12 a month", r(35., 230.));
+    price.path = "AXWindow/AXWebArea/AXStaticText".into();
+    s.elements.push(price);
+}
+
+/// A harness whose browser shows `page` after a `go`, with the page's window leased.
+fn go_harness(llm: &Arc<ScriptLlm>, cloud: bool, page: &WindowSnapshot) -> Harness {
+    let mut h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    if cloud {
+        Arc::get_mut(&mut h.s.ctx).unwrap().llm = Some(llm_router(llm.clone(), llm.clone(), true));
+    }
+    h.s.fake.add_window(page.clone());
+    h.s.fake.on_click("m:2", show_price);
+    h.s.ctx
+        .leases
+        .lock()
+        .unwrap()
+        .acquire(&h.s.ctx.name, page.info.win)
+        .unwrap();
+    *h.host.loads.lock().unwrap() = Some((page.info.clone(), PRICING.into()));
+    h
+}
+
+/// The agent opens a web address itself and then works on that page like any page the person
+/// opened: the loop moves to the browser window, and every click there is checked against the
+/// verified address.
+#[tokio::test(start_paused = true)]
+async fn the_agent_opens_a_web_address_itself_and_works_on_that_page() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Opening the pricing page",
+            vec![act(json!({"do": "go", "url": PRICING}))],
+            false,
+        )),
+        Box::new(|seen: &str| {
+            assert!(seen.contains("App: Safari"), "{seen}");
+            let n = n_of(seen, "Pro plan");
+            turn(
+                "Opening the Pro plan",
+                vec![act(json!({"do": "click", "n": n}))],
+                false,
+            )
+            .to_string()
+        }),
+        Box::new(|seen: &str| {
+            assert!(seen.contains("$12 a month"), "{seen}");
+            answer_turn("The Pro plan is $12 a month.").to_string()
+        }),
+    ]);
+    let h = go_harness(&llm, true, &pricing());
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("how much is the pro plan on their pricing page"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(
+        out.end,
+        DriveEnd::Done {
+            answer: Some("The Pro plan is $12 a month.".into())
+        },
+        "{out:?}"
+    );
+    assert_eq!(*h.host.went.lock().unwrap(), [PRICING]);
+    assert!(h.host.entered.lock().unwrap().contains(&SAFARI));
+    assert_eq!(clicks(&h.s.fake), ["m:2"]);
+    assert_eq!(out.win.win, SAFARI);
+}
+
+/// On this Mac alone (no cloud), the agent opens only a site the person's words named, so
+/// nothing it read on screen goes to a site of its own choosing. It hears why, and goes on.
+#[tokio::test(start_paused = true)]
+async fn in_local_only_mode_the_agent_opens_only_a_site_the_person_named() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Searching for the price",
+            vec![act(
+                json!({"do": "go", "url": "https://search.example.org/?q=pro+plan"}),
+            )],
+            false,
+        )),
+        Box::new(|seen: &str| {
+            assert!(seen.contains(copy::GO_NAMED_SITES), "{seen}");
+            turn(
+                "Opening the pricing page",
+                vec![act(
+                    json!({"do": "go", "url": "https://www.example.com/pricing"}),
+                )],
+                false,
+            )
+            .to_string()
+        }),
+        says(answer_turn("The pricing page is open.")),
+    ]);
+    let h = go_harness(&llm, false, &pricing());
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("check the pro plan price on example.com"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(matches!(out.end, DriveEnd::Done { .. }), "{out:?}");
+    assert_eq!(
+        *h.host.went.lock().unwrap(),
+        ["https://www.example.com/pricing"]
+    );
+}
+
+/// A page does not hold the agent: from it the agent can open another app to finish the goal,
+/// and from then on it works in that app's window, not on the page.
+#[tokio::test(start_paused = true)]
+async fn from_a_page_the_agent_can_open_another_app_to_finish_the_goal() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Opening Notes for the price",
+            vec![act(json!({"do": "open", "app": "Notes"}))],
+            false,
+        )),
+        Box::new(|seen: &str| {
+            assert!(seen.contains("App: Notes"), "{seen}");
+            let n = n_of(seen, "Note");
+            turn(
+                "Adding the price",
+                vec![act(
+                    json!({"do": "type", "n": n, "text": " Pro: $12 a month"}),
+                )],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Done", vec![], true)),
+    ]);
+    let mut page = pricing();
+    show_price(&mut page);
+    let h = go_harness(&llm, true, &page);
+    let out = drive(
+        &h.s.ctx,
+        &page.info,
+        &goal("put the pro plan price in my current note"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(out.end, DriveEnd::Done { answer: None }, "{out:?}");
+    assert_eq!(out.win.win, NOTES);
+    assert_eq!(
+        typed(&h.s.fake),
+        [("m:1".to_string(), " Pro: $12 a month".to_string())]
+    );
+}
+
+/// A page the agent opens is checked like any other window before anything is read: a
+/// private browsing window, or a browser on the blackout list, ends the goal unread.
+#[tokio::test(start_paused = true)]
+async fn a_page_the_agent_opens_in_a_private_or_blackout_browser_is_never_read() {
+    for (title, bundle, blackout) in [
+        ("Pricing — Private Browsing", "com.apple.Safari", false),
+        ("Pricing", "com.google.Chrome", true),
+    ] {
+        let llm = ScriptLlm::new(vec![says(turn(
+            "Opening the pricing page",
+            vec![act(json!({"do": "go", "url": PRICING}))],
+            false,
+        ))]);
+        let mut cfg = PilotConfig::default();
+        if blackout {
+            cfg.blackout.push("com.google.Chrome".into());
+        }
+        let mut page = pricing();
+        page.info.title = title.into();
+        page.info.bundle_id = bundle.into();
+        let mut h = go_harness(&llm, true, &page);
+        Arc::get_mut(&mut h.s.ctx).unwrap().cfg = Arc::new(cfg);
+        let out = drive(
+            &h.s.ctx,
+            &notes_win(),
+            &goal("how much is the pro plan on their pricing page"),
+            h.host.as_ref(),
+        )
+        .await;
+        assert!(
+            matches!(out.end, DriveEnd::Ended(StepOutcome::Blocked(_))),
+            "{title}: {out:?}"
+        );
+        assert_eq!(snapshots_of(&h.s.fake, SAFARI), 0, "{title}");
+        assert_eq!(captures(&h.s.fake), 0, "{title}");
+        assert_eq!(llm.requests().len(), 1, "{title}");
+    }
+}
+
+/// Both planners know they can open a web address themselves, and the cloud schema carries it.
+#[test]
+fn both_planners_can_open_a_web_address() {
+    use wingsuit_pilot::drive::{DRIVE_PROMPT, LOCAL_DRIVE_PROMPT, drive_schema};
+    for prompt in [DRIVE_PROMPT, LOCAL_DRIVE_PROMPT] {
+        assert!(
+            prompt.contains(r#"{"do": "go", "url": "#) || prompt.contains(r#"{"do":"go","url":"#),
+            "{prompt}"
+        );
+    }
+    let schema = drive_schema();
+    let item = &schema["properties"]["actions"]["items"];
+    assert!(
+        item["properties"]["do"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("go"))
+    );
+    assert!(item["required"].as_array().unwrap().contains(&json!("url")));
 }

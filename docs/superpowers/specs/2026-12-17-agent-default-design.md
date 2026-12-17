@@ -97,8 +97,14 @@ correctly without human intervention.**
 
 ### Tools: deterministic paths inside the loop
 
-- **T1.** `go` opens a web address in the user's browser in the background, through the same
-  opener and checks as the web rule, and pins the loop to that page.
+- **T1.** `go` opens a web address in the user's browser in the background, through the web
+  rule's own launch (opener, preview, window match, address check), and pins the loop to the
+  verified page; nothing is raised. The address is one https address with no user, password or
+  secret word in it, and never a value the person typed as a secret. The page's window is
+  checked like any other (blackout, private browsing) before it is read. A page no longer holds
+  the loop: `open` from a page reaches another app, and the pin goes with the window. *(call: on
+  this Mac alone, `go` opens only a site the person's words name, or a page under it, so the
+  agent cannot carry what it read on screen to a site of its own choosing.)*
 - **T2.** Further tools (open a named file, the calculator) follow the same pattern. *(call:
   T1 first; the rest are listed as next steps if time runs out.)*
 

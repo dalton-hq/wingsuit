@@ -4665,15 +4665,30 @@ impl Turn {
         lookup: Option<&crate::sources::year::Lookup>,
         inspect_cover: bool,
     ) -> Result<Option<(WindowInfo, String)>, StepOutcome> {
-        let failed = || StepOutcome::Failed(copy::DRIVE_PAGE_CHANGED.into());
-        if !page.url.starts_with("https://") {
-            return Err(failed());
-        }
         let link = if lookup.is_some() {
             None
         } else {
             drive::link::Request::parse(&self.text)
         };
+        self.launch_page(page, before, lookup, inspect_cover, link, self.open_mode)
+            .await
+    }
+
+    /// [`Self::try_web_start`] with the link to look for and the open mode given: the task
+    /// loop's own `go` names no link and always opens in the background.
+    async fn launch_page(
+        &self,
+        page: &web::WebRequest,
+        before: &[WindowInfo],
+        lookup: Option<&crate::sources::year::Lookup>,
+        inspect_cover: bool,
+        link: Option<drive::link::Request>,
+        mode: OpenMode,
+    ) -> Result<Option<(WindowInfo, String)>, StepOutcome> {
+        let failed = || StepOutcome::Failed(copy::DRIVE_PAGE_CHANGED.into());
+        if !page.url.starts_with("https://") {
+            return Err(failed());
+        }
         let note = |text: &str| {
             self.ui
                 .send(CoreMsg::Bar(crate::ui::bar_driving(self.name(), text)));
@@ -4689,7 +4704,7 @@ impl Turn {
         // Only an unbound, visible public destination may start afresh.
         // A named link, document lookup or background task must remain
         // unambiguous without using the foreground as a tie-breaker.
-        let fresh = self.open_mode == OpenMode::Visible
+        let fresh = mode == OpenMode::Visible
             && !self.cfg.headless
             && !self.cfg.dry_run
             && lookup.is_none()
@@ -4972,7 +4987,7 @@ impl Turn {
                 found = None;
             }
             if let Some((win, mut pending, address)) = found {
-                if waiting.is_none() && self.open_mode == OpenMode::Visible {
+                if waiting.is_none() && mode == OpenMode::Visible {
                     let opener = self.shared.opener.as_ref().ok_or_else(failed)?;
                     if !self.checkpoint().await {
                         return Err(StepOutcome::Cancelled);
@@ -5043,7 +5058,7 @@ impl Turn {
                 }
                 let opener = self.shared.opener.as_ref().ok_or_else(failed)?;
                 let label = copy::web_label(
-                    if self.task.is_some() && self.open_mode != OpenMode::Visible {
+                    if self.task.is_some() && mode != OpenMode::Visible {
                         "a page"
                     } else {
                         page.host()
@@ -5059,7 +5074,7 @@ impl Turn {
                     .start(names::DRIVER_ACTION)
                     .utterance(self.utterance)
                     .agent(self.name());
-                let result = opener.open(&page.url, page.browser, self.open_mode).await;
+                let result = opener.open(&page.url, page.browser, mode).await;
                 span.attr("action", json!("open"))
                     .attr("ok", json!(result.is_ok()))
                     .end();
@@ -6630,6 +6645,23 @@ impl drive::DriveHost for PanelHost<'_> {
             self.turn.reveal_app(&win.app_name, Some(win)).await;
         }
         acquired
+    }
+
+    /// The web rule's own launch: the same opener, preview, window match and address check,
+    /// always in the background, looking for no link.
+    async fn go(&self, page: &web::WebRequest) -> Result<(WindowInfo, String), StepOutcome> {
+        let turn = self.turn;
+        // `Err(None)` is a cancel; a driver error is a page that could not be checked.
+        let windows = list_windows(&turn.shared, turn.cancel())
+            .await
+            .map_err(|err| {
+                err.map_or(StepOutcome::Cancelled, |_| {
+                    StepOutcome::Failed(copy::web_failed(page.browser))
+                })
+            })?;
+        turn.launch_page(page, &windows, None, false, None, OpenMode::Background)
+            .await?
+            .ok_or_else(|| StepOutcome::Failed(copy::web_failed(page.browser)))
     }
 
     fn line(&self, text: &str) -> usize {

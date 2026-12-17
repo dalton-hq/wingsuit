@@ -733,6 +733,39 @@ impl Opener for MacOpener {
     }
 }
 
+/// The one web address the agent asked to open, as the web rule would open it: https only,
+/// with no user or password in it and naming no secret. `None` for anything else.
+pub(crate) fn agent_address(url: &str) -> Option<WebRequest> {
+    let url = url.trim();
+    // An address is one word: its path and query words ("reset-password", "otp=…") count.
+    let words = url.replace(|c: char| !c.is_alphanumeric(), " ");
+    if url.is_empty() || url.contains(char::is_whitespace) || secret::names_secret(&words) {
+        return None;
+    }
+    let url = url_of(url, true)?;
+    url.starts_with("https://")
+        .then_some(WebRequest { url, browser: None })
+}
+
+/// Whether `url` is on a site the words name as an address ("example.com", a Wikipedia
+/// lookup): the same host, with or without "www.", or a page under it.
+pub(crate) fn names_site(text: &str, url: &str) -> bool {
+    fn site(host: &str) -> String {
+        let host = host.to_ascii_lowercase();
+        host.strip_prefix("www.")
+            .map_or(host.clone(), str::to_owned)
+    }
+    let Some((host, _)) = https_parts(url) else {
+        return false;
+    };
+    let host = site(host);
+    text.split_whitespace()
+        .filter_map(|word| url_of(bare(word), false))
+        .chain(parse(text).map(|page| page.url))
+        .filter_map(|named| https_parts(&named).map(|(named, _)| site(named)))
+        .any(|named| host == named || host.ends_with(&format!(".{named}")))
+}
+
 /// Browser privacy indicators are separate title components. Don't treat
 /// articles discussing private browsing as a browser mode.
 /// A browser window in private mode, by its title. Its pages are never read,
@@ -1899,5 +1932,85 @@ mod tests {
             Err("toolbar_missing"),
             "an app's own web view is not a browser page"
         );
+    }
+
+    /// The agent's own `go`: one plain https address, as the web rule would open it.
+    #[test]
+    fn the_agent_opens_only_one_plain_https_address() {
+        for (asked, opened) in [
+            ("https://example.com/pricing", "https://example.com/pricing"),
+            (
+                "  https://en.wikipedia.org/wiki/Octopus ",
+                "https://en.wikipedia.org/wiki/Octopus",
+            ),
+            ("example.com", "https://example.com"),
+            ("www.example.com/a?b=1#c", "https://www.example.com/a?b=1#c"),
+        ] {
+            assert_eq!(
+                agent_address(asked),
+                Some(WebRequest {
+                    url: opened.into(),
+                    browser: None
+                }),
+                "{asked}"
+            );
+        }
+        for asked in [
+            "",
+            "http://example.com",
+            "localhost:3000",
+            "https://me:hunter2@example.com",
+            "https://example.com/a b",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "notes.txt",
+            "https://example.com/reset-password",
+            "example.com and other.org",
+        ] {
+            assert_eq!(agent_address(asked), None, "{asked:?}");
+        }
+    }
+
+    /// In local-only mode the agent may open only a site the person's own words named, or a
+    /// page under it.
+    #[test]
+    fn a_site_counts_as_named_only_when_the_words_give_it() {
+        for (said, url) in [
+            (
+                "check the pro plan price on example.com",
+                "https://example.com/pricing",
+            ),
+            (
+                "check the pro plan price on example.com.",
+                "https://www.example.com/pricing",
+            ),
+            ("what does www.example.com say", "https://example.com/"),
+            (
+                "what's on https://news.example.com/today",
+                "https://news.example.com/x",
+            ),
+            (
+                "look up octopus on wikipedia",
+                "https://en.wikipedia.org/wiki/Octopus",
+            ),
+        ] {
+            assert!(names_site(said, url), "{said} {url}");
+        }
+        for (said, url) in [
+            (
+                "check the pro plan price on example.com",
+                "https://example.com.evil.org/",
+            ),
+            (
+                "check the pro plan price on example.com",
+                "https://other.org/",
+            ),
+            ("check the pro plan price", "https://example.com/pricing"),
+            ("open notes.txt", "https://notes.txt/"),
+            ("what does news.example.com say", "https://example.com/"),
+            ("check example.com", "http://example.com/"),
+        ] {
+            assert!(!names_site(said, url), "{said} {url}");
+        }
     }
 }

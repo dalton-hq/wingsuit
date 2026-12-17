@@ -241,6 +241,11 @@ pub trait DriveHost: Send + Sync {
 
     /// The loop is about to work in `win`: whether it may (it holds the window's lease).
     async fn enter(&self, win: &WindowInfo) -> bool;
+    /// Opens `page` in the browser in the background, as the web rule does, and returns the
+    /// browser window that shows it with the address verified there.
+    async fn go(&self, _page: &WebRequest) -> Result<(WindowInfo, String), StepOutcome> {
+        Err(StepOutcome::Failed(copy::web_failed(None)))
+    }
     /// A new line for one action, shown as working. Returns its index for [`Self::line_end`].
     fn line(&self, text: &str) -> usize;
     /// The action of line `i` is over.
@@ -337,6 +342,9 @@ pub struct Act {
     pub app: Option<String>,
     #[serde(default)]
     pub dir: Option<String>,
+    /// For `go`: the web address to open.
+    #[serde(default)]
+    pub url: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -360,6 +368,8 @@ pub enum Verb {
     /// Close what covers a web page (an ad, a dialog, a pop-up) by its own verified close
     /// control, after waiting out a countdown. Pages only.
     Close,
+    /// Open a web address in the background and work on that page.
+    Go,
 }
 
 impl Verb {
@@ -378,6 +388,7 @@ impl Verb {
             Verb::Size => "size",
             Verb::Leave => "leave",
             Verb::Close => "close",
+            Verb::Go => "go",
         }
     }
 }
@@ -457,16 +468,17 @@ pub fn drive_schema() -> Value {
                     "properties": {
                         "do": {"type": "string", "enum": [
                             "click", "type", "key", "menu", "scroll", "open", "select", "wait", "look",
-                            "think", "size", "leave", "close"
+                            "think", "size", "leave", "close", "go"
                         ]},
                         "n": int_or_null,
                         "text": str_or_null,
                         "keys": str_or_null,
                         "path": path,
                         "app": str_or_null,
-                        "dir": {"anyOf": [{"type": "string", "enum": ["up", "down"]}, {"type": "null"}]}
+                        "dir": {"anyOf": [{"type": "string", "enum": ["up", "down"]}, {"type": "null"}]},
+                        "url": str_or_null
                     },
-                    "required": ["do", "n", "text", "keys", "path", "app", "dir"],
+                    "required": ["do", "n", "text", "keys", "path", "app", "dir", "url"],
                     "additionalProperties": false
                 }
             },
@@ -1436,9 +1448,11 @@ impl ActionLog {
             Some(Verb::Type) => act.verb == Verb::Type,
             Some(Verb::Open) => act.verb == Verb::Open,
             Some(Verb::Scroll) => act.verb == Verb::Scroll,
+            // A page that did not open: any real step after it is another route.
+            Some(Verb::Go) => !matches!(act.verb, Verb::Wait | Verb::Look | Verb::Scroll),
             _ => !matches!(
                 act.verb,
-                Verb::Wait | Verb::Look | Verb::Think | Verb::Scroll | Verb::Open
+                Verb::Wait | Verb::Look | Verb::Think | Verb::Scroll | Verb::Open | Verb::Go
             ),
         };
         if resolved {
@@ -1572,6 +1586,8 @@ struct Scratch {
     note_write_blocked: bool,
     /// Only used in memory to compare the next observation with our own write.
     note_write: Option<(wingsuit_proto::screen::WindowRef, String)>,
+    /// The page a `go` just opened and verified: the loop works on it from the next turn.
+    went: Option<WebRequest>,
 }
 
 /// A request to make a separate note or list gives no permission to append to the
@@ -1921,6 +1937,7 @@ fn progress_action(
     };
     let item = match act.verb {
         Verb::Open => return Some("Open the app"),
+        Verb::Go => return Some("Open the page"),
         Verb::Key => match act.keys.as_deref()?.to_ascii_lowercase().as_str() {
             "cmd+w" | "command+w" | "⌘w" => return Some(close()),
             "cmd+q" | "command+q" | "⌘q" => return Some("Quit the app"),
@@ -1964,10 +1981,18 @@ fn describe(act: &Act, obs: &Observed) -> (String, String) {
         Verb::Open => act.app.clone().unwrap_or_default(),
         Verb::Size => act.n.map(|n| format!("{n} pt")).unwrap_or_default(),
         Verb::Wait | Verb::Look | Verb::Think | Verb::Leave | Verb::Close => String::new(),
+        // The site, not the whole address: the line is shown, and paths can be private.
+        Verb::Go => act
+            .url
+            .as_deref()
+            .and_then(web::agent_address)
+            .map(|page| page.host().to_owned())
+            .unwrap_or_default(),
     };
     let verb = match act.verb {
         Verb::Key => "press",
         Verb::Menu => "choose",
+        Verb::Go => "open",
         v => v.as_str(),
     };
     let line = copy::drive_line(verb, &what);
@@ -2052,6 +2077,81 @@ async fn size_one(
         DriveEnd::Done { answer } => Did::ok(answer.unwrap_or_else(|| "done".into())),
         DriveEnd::Stopped(why) => Did::failed(why),
         end => Did::end(false, "stopped", end),
+    }
+}
+
+/// `go`: open a web address in the background, the way the web rule does, and work on that
+/// page from the next turn. The page is checked like any window before anything is read.
+async fn go(
+    ctx: &AgentCtx,
+    llm: &LlmRouter,
+    win: &mut WindowInfo,
+    goal: &Goal,
+    act: &Act,
+    host: &dyn DriveHost,
+    scratch: &mut Scratch,
+) -> Did {
+    let Some(asked) = act.url.as_deref().and_then(web::agent_address) else {
+        return Did::failed("it needs one https web address, with no password or code in it");
+    };
+    // On this Mac alone, an address of the agent's own choosing could carry what it read on
+    // screen to a site the person never named.
+    if !llm.uses_cloud() && !web::names_site(&goal.text, &asked.url) {
+        return Did::failed(copy::GO_NAMED_SITES);
+    }
+    if ctx
+        .typed_secrets()
+        .iter()
+        .any(|secret| !secret.is_empty() && asked.url.contains(secret.as_str()))
+    {
+        return Did::failed(copy::DRIVE_NO_PASSWORDS);
+    }
+    let (next, address) = match host.go(&asked).await {
+        Ok(found) => found,
+        Err(StepOutcome::Cancelled) => return Did::end(false, "stopped", DriveEnd::Cancelled),
+        Err(out @ StepOutcome::WouldDo { .. }) => {
+            scratch.delivered = Some(out);
+            return Did::ok("done (a dry run: nothing opened)");
+        }
+        Err(StepOutcome::Failed(why)) => return Did::failed(why),
+        Err(out) => return Did::end(false, "stopped", DriveEnd::Ended(out)),
+    };
+    if !ctx.cfg.blackout_list().allows(&next.bundle_id) {
+        return Did::end(
+            false,
+            "stopped: that browser is private",
+            blocked_end(ctx, copy::drive_blackout(&next.app_name)),
+        );
+    }
+    if web::private_browser_window(&next) {
+        return Did::end(
+            false,
+            "stopped: that window is private",
+            blocked_end(ctx, copy::PRIVATE_WINDOW),
+        );
+    }
+    if !host.enter(&next).await {
+        return Did::end(false, "stopped", DriveEnd::Cancelled);
+    }
+    *win = next;
+    scratch.delivered = Some(StepOutcome::Done {
+        action: ActionKind::Open,
+        label: asked.host().to_owned(),
+        n: 0,
+        changed: true,
+    });
+    let said = format!(
+        "done: {address} is open in {} and checked. On the page use its numbered controls",
+        win.app_name
+    );
+    scratch.went = Some(WebRequest {
+        url: address,
+        browser: web::Browser::from_bundle_id(&win.bundle_id),
+    });
+    Did {
+        ok: true,
+        said,
+        flow: Flow::Look,
     }
 }
 
@@ -2149,6 +2249,7 @@ async fn act_one(
                 flow: Flow::Look,
             };
         }
+        Verb::Go => return go(ctx, llm, win, goal, act, host, scratch).await,
         Verb::Click | Verb::Select => {
             let el = match by_n(act.n) {
                 Ok(el) => el,
@@ -3428,6 +3529,13 @@ async fn run(
             }
             history.push(format!("{hist} → {}", did.said));
             navigated = did.ok && matches!(act.verb, Verb::Click | Verb::Select);
+            // The page goes with its window: a `go` pins the page it opened; another app's
+            // window has none (a browser there is pinned afresh to what it shows).
+            if let Some(went) = scratch.went.take() {
+                *page = Some(went);
+            } else if win.win != was {
+                *page = None;
+            }
             if win.win != was {
                 ticket = match observation::Ticket::new(ctx, win, leased) {
                     Ok(ticket) => ticket,

@@ -416,6 +416,9 @@ pub const DRIVE_NO_CLOSE: &str = "I only close, quit or undo things when you ask
 pub const DRIVE_NOT_ASKED: &str = "I only connect to servers or delete things when you ask.";
 /// The loop opened an app the words do not name without saying why.
 pub const DRIVE_SAY_WHY: &str = "Say in your note why the goal needs that app, or don't open it.";
+/// On this Mac alone, the agent opens only sites the request named.
+pub const GO_NAMED_SITES: &str =
+    "Working on this Mac only, I open just the sites the request names.";
 /// The model named an element or menu that is not on screen.
 pub const DRIVE_NOT_THERE: &str = "That isn't on screen any more.";
 /// The goal is done and nothing more needs saying.
