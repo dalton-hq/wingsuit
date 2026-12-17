@@ -68,11 +68,13 @@ QA_ASK_TRACES=/tmp/ws-traces make eval-agent-real      # keep each core's traces
 Each request goes through `scripts/qa_ask.py` instead of `wingsuit do`, because `do`, MCP and
 agent clients take the rules-first path, while the Ask panel's path is the agent's. The driver
 starts a fresh core (`wingsuit run`) with a temporary `WINGSUIT_HOME` and a copy of your
-config, speaks the shell socket like Wingsuit.app, sends the request once as typed text and
-reads the bar and panel until the request finishes, asks or fails. It answers nothing: a
-question, a pause or a consent request counts as asked, which fails the task. A soft-confirm
-countdown runs out by itself, as it does when you let it. The driver has no mic, speaks
-nothing and leaves OCR requests unanswered. The core and its cua-driver stop with the task.
+config set to `models.stt = "apple"`: Voxtral loads about 9 GB as a core starts, and nothing
+here uses the mic. It talks to the core over the shell socket like Wingsuit.app, sends the
+request once as typed text and reads the bar and panel until the request finishes, asks or
+fails. It answers nothing: a question, a pause or a consent request counts as asked, which
+fails the task. A soft-confirm countdown runs out by itself, as it does when you let it. The
+driver has no mic, speaks nothing and leaves OCR requests unanswered. The core and its
+cua-driver stop with the task.
 
 | ID | Request | What the check verifies |
 |---|---|---|

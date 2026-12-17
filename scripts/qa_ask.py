@@ -6,9 +6,10 @@
 
 The runner calls `<wingsuit> do --json --timeout-s N "<instruction>"`, and this driver keeps
 that convention. Each call starts a fresh core (`$QA_ASK_CORE run --socket`) in a private home
-that holds a copy of your settings. It talks to that core the way the menu-bar app's Ask
-panel does: hello, then the request as a typed `user.task`. It follows what the bar and the
-panel would show you until the request ends, and prints one JSON line:
+that holds a copy of your settings, with Apple's transcriber in place of Voxtral: nothing here
+speaks, and Voxtral loads about 9 GB as a core starts. It talks to that core the way the
+menu-bar app's Ask panel does: hello, then the request as a typed `user.task`. It follows what
+the bar and the panel would show you until the request ends, and prints one JSON line:
 
   done       a card finished and nothing was left for you              exit 0
   answered   it finished with an answer on the bar                     exit 0
@@ -45,6 +46,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from collections import namedtuple
 from pathlib import Path
 
@@ -216,6 +218,46 @@ def find_config(env):
     return mine if mine.is_file() else None
 
 
+MODELS_TABLE = re.compile(r"^\s*\[\s*models\s*\]\s*(#.*)?$")
+ANY_TABLE = re.compile(r"^\s*\[")
+STT_KEY = re.compile(r"""^\s*(stt|"stt"|'stt')\s*=""")
+APPLE_STT = 'stt = "apple"'
+CANNOT_QUIET = ("cannot give the core Apple's transcriber: set models.stt on its own line "
+                "under [models] in your settings, or leave it out")
+
+
+def settings_for_eval(text):
+    """Your settings (`text`, "" for none) with `models.stt = "apple"`, everything else as you
+    wrote it. Voxtral loads a model of about 9 GB as a core starts, and this driver never
+    speaks, so no run's core loads it. Settings that set the transcriber in a form this does
+    not edit (a dotted key, an inline table, a multi-line string) are refused, not guessed at.
+    """
+    lines = text.splitlines()
+    start = next((i for i, line in enumerate(lines) if MODELS_TABLE.match(line)), None)
+    if start is None:
+        lines += ["", "[models]", APPLE_STT]
+    else:
+        end = next((i for i in range(start + 1, len(lines)) if ANY_TABLE.match(lines[i])),
+                   len(lines))
+        found = [i for i in range(start + 1, end) if STT_KEY.match(lines[i])]
+        for i in found:
+            lines[i] = APPLE_STT
+        if not found:
+            lines.insert(start + 1, APPLE_STT)
+    out = "\n".join(lines).lstrip("\n") + "\n"
+    try:
+        expected, got = tomllib.loads(text), tomllib.loads(out)
+    except tomllib.TOMLDecodeError:
+        raise Refused(CANNOT_QUIET) from None
+    models = expected.setdefault("models", {})
+    if not isinstance(models, dict):
+        raise Refused(CANNOT_QUIET)
+    models["stt"] = "apple"
+    if got != expected:
+        raise Refused(CANNOT_QUIET)
+    return out
+
+
 def plain(text):
     return re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text)
 
@@ -224,13 +266,12 @@ class Core:
     """A fresh core in a private home, serving the shell socket, in this process group (the
     runner's kill reaches it). It also leaves by itself when this driver dies."""
 
-    def __init__(self, binary, config, env):
+    def __init__(self, binary, settings, env):
         # /tmp keeps the socket paths (core.sock, cua.sock) far below the 104-byte limit.
         self.home = Path(tempfile.mkdtemp(prefix="wsqa.", dir="/tmp"))
         os.chmod(self.home, 0o700)
-        if config:
-            shutil.copyfile(config, self.home / "config.toml")
-            os.chmod(self.home / "config.toml", 0o600)
+        (self.home / "config.toml").write_text(settings)
+        os.chmod(self.home / "config.toml", 0o600)
         self.socket_path = self.home / "core.sock"
         self.err_path = self.home / "core-stderr.log"
         child = dict(env, WINGSUIT_HOME=str(self.home))
@@ -382,7 +423,9 @@ def run(instruction, timeout_s, env):
         binary = find_core(env, ROOT)
         if not binary:
             raise Refused("no core to test: set QA_ASK_CORE to a wingsuit binary, or `make build`")
-        core = Core(binary, find_config(env), env)
+        config = find_config(env)
+        settings = settings_for_eval(config.read_text() if config else "")
+        core = Core(binary, settings, env)
         core.connect(min(deadline, started + STARTUP_S))
         hello = core.wait_for("hello", deadline)
         if hello.get("protocol") != PROTOCOL:

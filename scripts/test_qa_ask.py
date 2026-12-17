@@ -13,6 +13,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -198,6 +199,48 @@ class FindingTheCore(unittest.TestCase):
         self.assertEqual(ask.find_core({"QA_ASK_CORE": str(debug)}, root), str(debug))
 
 
+class SettingsForTheCore(unittest.TestCase):
+    """Each run's core gets your settings with Apple's transcriber: Voxtral loads a model of
+    about 9 GB at start, and nothing here speaks to it."""
+
+    def test_voxtral_gives_way_to_apples_transcriber_and_nothing_else_changes(self):
+        mine = ('[general]\nmode = "tap"\n\n[models]  # mine\nstt = "voxtral"  # the big one\n'
+                'quick_endpoint = "http://127.0.0.1:8080/v1/systemone"\n\n'
+                '[privacy]\ncloud_consent = true\n')
+        theirs = tomllib.loads(mine)
+        theirs["models"]["stt"] = "apple"
+        self.assertEqual(tomllib.loads(ask.settings_for_eval(mine)), theirs)
+
+    def test_a_models_table_without_a_transcriber_gets_apples(self):
+        mine = '[models]\nquick_model = "kev"\n\n[privacy]\ncloud_consent = true\n'
+        self.assertEqual(tomllib.loads(ask.settings_for_eval(mine)), {
+            "models": {"stt": "apple", "quick_model": "kev"},
+            "privacy": {"cloud_consent": True},
+        })
+
+    def test_settings_without_a_models_table_get_one(self):
+        mine = '[privacy]\ncloud_consent = true'
+        self.assertEqual(tomllib.loads(ask.settings_for_eval(mine)), {
+            "privacy": {"cloud_consent": True}, "models": {"stt": "apple"},
+        })
+
+    def test_no_settings_give_the_defaults_with_apples_transcriber(self):
+        self.assertEqual(tomllib.loads(ask.settings_for_eval("")), {"models": {"stt": "apple"}})
+
+    def test_settings_it_cannot_change_safely_are_refused_without_quoting_them(self):
+        for mine in (
+            'models.stt = "voxtral"\n',
+            'models = { stt = "voxtral" }\n',
+            '[models]\nstt = """\nvoxtral"""\n',
+            '[models\nstt = "voxtral"\n',
+        ):
+            with self.subTest(mine=mine):
+                with self.assertRaises(ask.Refused) as caught:
+                    ask.settings_for_eval(mine)
+                self.assertIn("models.stt", str(caught.exception))
+                self.assertNotIn("voxtral", str(caught.exception))
+
+
 # A stand-in core: serves `run --socket PATH` and plays one request, chosen by its words.
 FAKE_CORE = r'''
 import json, os, signal, socket, struct, sys, time
@@ -379,12 +422,22 @@ class Driving(unittest.TestCase):
         self.drive("went for my run, tick it off")
         start = self.started()
         self.assertEqual(start["home_mode"], "0o700")
-        self.assertEqual(start["config"], self.config.read_text())
+        self.assertEqual(tomllib.loads(start["config"]), {
+            "privacy": {"cloud_consent": True}, "models": {"stt": "apple"},
+        })
         self.assertFalse(Path(start["home"]).exists())
 
-    def test_without_settings_the_core_runs_on_its_defaults(self):
+    def test_without_settings_the_core_runs_on_its_defaults_with_apples_transcriber(self):
         self.drive("went for my run, tick it off", QA_ASK_CONFIG=None)
-        self.assertIsNone(self.started()["config"])
+        self.assertEqual(tomllib.loads(self.started()["config"]), {"models": {"stt": "apple"}})
+
+    def test_settings_it_cannot_change_safely_stop_the_request_before_any_core_starts(self):
+        self.config.write_text('models = { stt = "voxtral" }\n')
+        proc, out = self.drive("went for my run, tick it off")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertEqual(out["outcome"], "failed")
+        self.assertIn("models.stt", out["reason"])
+        self.assertEqual(self.events(), [])
 
     def test_an_answer_is_reported_with_its_words(self):
         proc, out = self.drive("what is it")
