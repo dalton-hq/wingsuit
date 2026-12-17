@@ -638,3 +638,89 @@ async fn a_frame_that_shows_keeps_the_page_covered_and_says_so() {
     assert!(after.contains("something covers the page"), "{after}");
     assert!(!after.contains(copy::DRIVE_NOT_THERE), "{after}");
 }
+
+const BOARD: &str = "https://www.linkedin.com/games/tango/";
+
+/// A logic board: a row of identical empty cells, the way a grid game names them.
+fn board() -> WindowSnapshot {
+    let mut page = guide_page();
+    page.info.title = "Tango | LinkedIn".into();
+    page.info.focused = true;
+    page.elements[0].label = "Tango | LinkedIn".into();
+    page.elements[0].value = Some(BOARD.into());
+    page.elements[1].value = Some(BOARD.into());
+    page.elements.truncate(2);
+    for i in 0..4u32 {
+        let mut cell = el(
+            40 + i,
+            "AXButton",
+            "Empty",
+            r(20. + 70. * f64::from(i), 150.),
+        );
+        cell.path = "AXWindow/AXWebArea/AXGroup/AXButton".into();
+        page.elements.push(cell);
+    }
+    page
+}
+
+/// The numbers the observation gives every element labelled `label`, top to bottom.
+fn numbers(observation: &str, label: &str) -> Vec<u32> {
+    observation
+        .lines()
+        .filter_map(|line| {
+            let (n, rest) = line.trim().split_once(". ")?;
+            (rest.split('"').nth(1) == Some(label))
+                .then(|| n.parse().ok())
+                .flatten()
+        })
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cell_among_identical_cells_is_clicked_where_the_planner_chose() {
+    let (probe, _, probe_llm) = page_pilot_on(board(), &[SOLVED]);
+    panel(&probe, "play the tango game that's open").await;
+    let first = observation(&probe_llm, 0);
+    let cells = numbers(&first, "Empty");
+    assert_eq!(cells.len(), 4, "{first}");
+    let play = format!(
+        r#"{{"note":"Placing a sun","actions":[{{"do":"click","n":{}}},{{"do":"click","n":{}}}],"answer":null,"ask":null,"done":false}}"#,
+        cells[2], cells[0]
+    );
+
+    let (p, _, _) = page_pilot_on(board(), &[&play, SOLVED]);
+    p.fake.on_click("m:42", |s| {
+        if let Some(cell) = s.elements.iter_mut().find(|e| e.idx == 42) {
+            cell.label = "Sun".into();
+        }
+    });
+    p.fake.on_click("m:40", |s| {
+        if let Some(cell) = s.elements.iter_mut().find(|e| e.idx == 40) {
+            cell.label = "Sun".into();
+        }
+    });
+    panel(&p, "play the tango game that's open").await;
+    assert_eq!(clicks(&p.fake), ["m:42", "m:40"], "{:?}", outcomes(&p));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cell_among_identical_cells_is_refused_when_the_board_moved() {
+    let (probe, _, probe_llm) = page_pilot_on(board(), &[SOLVED]);
+    panel(&probe, "play the tango game that's open").await;
+    let first = observation(&probe_llm, 0);
+    let cells = numbers(&first, "Empty");
+    let play = format!(
+        r#"{{"note":"Placing suns","actions":[{{"do":"click","n":{}}},{{"do":"click","n":{}}}],"answer":null,"ask":null,"done":false}}"#,
+        cells[0], cells[2]
+    );
+
+    // The first press shifts every cell along: the third twin is no longer where the planner saw it.
+    let (p, _, _) = page_pilot_on(board(), &[&play, SOLVED]);
+    p.fake.on_click("m:40", |s| {
+        for cell in s.elements.iter_mut().filter(|e| e.label == "Empty") {
+            cell.frame.x += 35.;
+        }
+    });
+    panel(&p, "play the tango game that's open").await;
+    assert_eq!(clicks(&p.fake), ["m:40"], "{:?}", outcomes(&p));
+}

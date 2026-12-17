@@ -1650,6 +1650,7 @@ async fn attempt(
                     role: target.role.clone(),
                     label: target.label.clone(),
                     path: String::new(),
+                    twin: None,
                 }),
                 frame: target.frame.unwrap_or_default(),
                 target: el,
@@ -2201,6 +2202,7 @@ impl Target {
             role: self.role.clone(),
             label: self.label.clone(),
             path: path.clone(),
+            twin: None,
         })
     }
 }

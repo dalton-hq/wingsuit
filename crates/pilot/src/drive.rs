@@ -2022,7 +2022,7 @@ async fn act_one(
             }
             (
                 kind,
-                Aim::Element(Selector::of(el)),
+                Aim::Element(Selector::within(&obs.snap, el)),
                 intent(el.label.clone()),
             )
         }
@@ -2092,7 +2092,11 @@ async fn act_one(
                 el.label.clone()
             });
             i.dictation = Some(text);
-            (ActionKind::Type, Aim::Element(Selector::of(el)), i)
+            (
+                ActionKind::Type,
+                Aim::Element(Selector::within(&obs.snap, el)),
+                i,
+            )
         }
         Verb::Key => {
             let Some(keys) = act.keys.clone().filter(|k| !k.trim().is_empty()) else {
@@ -2181,7 +2185,7 @@ async fn act_one(
             };
             (
                 ActionKind::Scroll,
-                Aim::Element(Selector::of(el)),
+                Aim::Element(Selector::within(&obs.snap, el)),
                 intent(format!("scroll {dir}")),
             )
         }

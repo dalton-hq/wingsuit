@@ -44,6 +44,26 @@ pub struct Selector {
     pub role: String,
     pub label: String,
     pub path: String,
+    /// Which of several look-alikes (a grid's identical cells) was chosen. Never stored with a
+    /// skill: it holds only for the screen it was read from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub twin: Option<Twin>,
+}
+
+/// One of several elements with the same role, label and path, seen at `at` (whole points). It
+/// binds again only to the one look-alike still exactly there: a board that moved is read again,
+/// never guessed. A twin that changed (an empty cell now holding a piece) is no longer a
+/// look-alike, so the others keep their places through a batch of moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Twin {
+    pub at: [i64; 4],
+}
+
+fn whole(el: &Element) -> [i64; 4] {
+    let f = &el.frame;
+    // Rounded to whole points: a frame read twice may differ in a fraction.
+    #[allow(clippy::cast_possible_truncation)]
+    [f.x, f.y, f.w, f.h].map(|v| v.round() as i64)
 }
 
 impl Selector {
@@ -52,7 +72,24 @@ impl Selector {
             role: el.role.clone(),
             label: el.label.clone(),
             path: el.path.clone(),
+            twin: None,
         }
+    }
+
+    /// `el` as read in `snap`: when look-alikes share its role, label and path, which of them
+    /// it is and where it sat, so a planned click on one cell of a grid finds that cell again.
+    pub fn within(snap: &WindowSnapshot, el: &Element) -> Self {
+        let mut sel = Self::of(el);
+        if snap
+            .elements
+            .iter()
+            .filter(|e| sel.matches(e))
+            .nth(1)
+            .is_some()
+        {
+            sel.twin = Some(Twin { at: whole(el) });
+        }
+        sel
     }
 
     pub fn matches(&self, el: &Element) -> bool {
@@ -60,9 +97,13 @@ impl Selector {
     }
 
     /// The one element of `snap` this selects. `None` when none or more than one match: a
-    /// selector never guesses between look-alikes.
+    /// selector never guesses between look-alikes. A selector read with its twins takes back
+    /// the one look-alike exactly where it was.
     pub fn find_unique<'a>(&self, snap: &'a WindowSnapshot) -> Option<&'a Element> {
-        let mut it = snap.elements.iter().filter(|e| self.matches(e));
+        let mut it = snap
+            .elements
+            .iter()
+            .filter(|e| self.matches(e) && self.twin.is_none_or(|twin| whole(e) == twin.at));
         let first = it.next()?;
         it.next().is_none().then_some(first)
     }
@@ -110,6 +151,7 @@ impl SkillStep {
             role: self.role.clone(),
             label: self.label.clone(),
             path: self.path.clone(),
+            twin: None,
         }
     }
 }
