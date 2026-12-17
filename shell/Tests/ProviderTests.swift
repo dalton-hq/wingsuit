@@ -76,14 +76,15 @@ func providerTests() {
                         ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5", "claude-opus-5-5:fast",
                          "claude-fable-5-2"])
         }
-        let low = ["Claude Haiku 5.5 · Low effort", "Claude Sonnet 5.5 · Low effort", "Claude Opus 5.5",
-                   "Claude Opus 5.5 Fast · Premium API pricing", "Claude Fable 5.2"]
+        // Writing and plans run every model at low effort (wingsuit-pilot compose.rs, plan.rs).
+        let low = ["Claude Haiku 5.5 · Low effort", "Claude Sonnet 5.5 · Low effort", "Claude Opus 5.5 · Low effort",
+                   "Claude Opus 5.5 Fast · Low effort · Premium API pricing", "Claude Fable 5.2 · Low effort"]
         expectEqual(labels(ModelOptions.claude(.writing)), low)
         expectEqual(labels(ModelOptions.claude(.plans)), low)
         // Deep think runs Haiku at low effort and the rest at high (wingsuit-llm deep_effort).
         expectEqual(labels(ModelOptions.claude(.deepThink)),
-                    ["Claude Haiku 5.5 · Low effort", "Claude Sonnet 5.5", "Claude Opus 5.5",
-                     "Claude Opus 5.5 Fast · Premium API pricing", "Claude Fable 5.2"])
+                    ["Claude Haiku 5.5 · Low effort", "Claude Sonnet 5.5 · High effort", "Claude Opus 5.5 · High effort",
+                     "Claude Opus 5.5 Fast · High effort · Premium API pricing", "Claude Fable 5.2 · High effort"])
         // The task loop runs hard steps at medium effort, whatever the model.
         expectEqual(labels(ModelOptions.claude(.hardSteps)),
                     ["Claude Haiku 5.5 · Medium effort", "Claude Sonnet 5.5 · Medium effort",
@@ -137,7 +138,8 @@ func providerTests() {
         expectEqual(line(.local, report(models: [qwen, holoModel, qwen])).text,
                     "Nothing leaves this Mac · Ollama has 3 models")
         expectEqual(line(.local, report(models: [])),
-                    StatusLine(tone: .warn, text: "Ollama has no models yet. Run ollama pull qwen3.5:9b", checkAgain: true))
+                    StatusLine(tone: .warn, text: "Ollama has no models yet. Run ollama pull qwen3.5:9b in Terminal, then Check again.",
+                               checkAgain: true))
         expectEqual(line(.local, report(running: false, models: [])),
                     StatusLine(tone: .warn, text: "Ollama isn't answering at 127.0.0.1:11434. Start it with ollama serve, or get it at ollama.com.",
                                checkAgain: true))
@@ -332,6 +334,164 @@ func providerTests() {
         // The same snapshot again asks nothing.
         r.model.update(from: state(next))
         expectEqual(r.take(), [])
+    }
+
+    test("provider: the page asks again when the core comes back") {
+        let r = Recorder(saved(localOnly: true, consent: false), visible: true)
+        r.model.show(.models)
+        expectEqual(r.take(), [.modelsRequest(id: 1)])
+        // The core goes away before it answers, then comes back with the same settings: ask again.
+        r.model.update(from: state(saved(localOnly: true, consent: false), connected: false))
+        expectEqual(r.take(), [])
+        r.model.update(from: state(saved(localOnly: true, consent: false)))
+        expectEqual(r.take(), [.modelsRequest(id: 2)])
+        r.model.update(from: state(saved(localOnly: true, consent: false)))
+        expectEqual(r.take(), [])
+        // Off the page, its return asks nothing: the page asks when it comes up.
+        r.model.show(.general)
+        r.model.update(from: state(saved(localOnly: true, consent: false), connected: false))
+        r.model.update(from: state(saved(localOnly: true, consent: false)))
+        expectEqual(r.take(), [])
+    }
+
+    test("provider: an Other… field closes when the switch moves") {
+        let r = Recorder(saved(localOnly: true, consent: true))
+        r.model.editing = .localCompose  // "Other…" on Writing, on this Mac
+        r.model.update(from: state(saved(localOnly: true, consent: true)))
+        expectEqual(r.model.editing, .localCompose)
+        // The row now shows Claude's menu, and flipping back must not bring back a field that takes
+        // the keyboard.
+        r.model.update(from: state(saved(localOnly: false, consent: true)))
+        expectEqual(r.model.editing, nil)
+        r.model.update(from: state(saved(localOnly: true, consent: true)))
+        expectEqual(r.model.editing, nil)
+    }
+
+    test("provider: Other… saves the id without spaces, and an empty one not at all") {
+        let r = Recorder(saved(localOnly: true, consent: true))
+        r.model.editing = .localCompose
+        r.model.setTyped(.localCompose, "  qwen3.5:4b \n")
+        expectEqual(r.take(), [.settingsSet(key: settingsKey(for: .localCompose), value: .string("qwen3.5:4b"))])
+        // Cleared, or only spaces: the row keeps its model.
+        r.model.setTyped(.localCompose, "")
+        r.model.setTyped(.localCompose, "   ")
+        expectEqual(r.take(), [])
+        expectEqual(r.model.value(.localCompose), .string("qwen3.5:4b"))
+    }
+
+    test("provider: a closed Other… field saves nothing, so a late save can't undo a pick") {
+        let r = Recorder(saved(localOnly: true, consent: true))
+        r.model.pick(.localCompose, .null)
+        r.model.pick(.localCompose, .string("qwen3.5:9b"))  // from the field's menu: the field closes
+        _ = r.take()
+        r.model.setTyped(.localCompose, "qwen3.5:4b")  // the field's text, arriving as it goes
+        expectEqual(r.take(), [])
+        expectEqual(r.model.value(.localCompose), .string("qwen3.5:9b"))
+    }
+
+    test("provider: right after a flip to Claude, the old report doesn't read as a failure") {
+        let r = Recorder(saved(localOnly: true, consent: false), visible: true)
+        r.model.show(.models)
+        // Before consent the core only sees the sign-in on disk: found.
+        r.model.update(from: state(saved(localOnly: true, consent: false), report(id: 1, claude: .found)))
+        r.model.choose(.claude)
+        r.model.press(.useClaude)
+        _ = r.take()
+        // Consent lands and the switch flips. Report 1 answered for this Mac, so Claude is unknown yet.
+        r.model.update(from: state(saved(localOnly: false, consent: true), report(id: 1, claude: .found)))
+        expectEqual(r.model.prompt, nil)
+        expectEqual(r.model.statusLine, StatusLine(tone: .plain, text: "Checking your Claude sign-in…", checkAgain: false))
+        // A report asked before the flip that lands after it doesn't count either.
+        r.model.update(from: state(saved(localOnly: false, consent: true), report(id: 2, claude: .found)))
+        expectEqual(r.model.statusLine.text, "Checking your Claude sign-in…")
+        // The answer for Claude.
+        let asked = r.take()
+        guard case let .modelsRequest(id)? = asked.last else { return expect(false, "asks again: \(asked)") }
+        r.model.update(from: state(saved(localOnly: false, consent: true), report(id: id, claude: .ready)))
+        expectEqual(r.model.statusLine, StatusLine(tone: .ok, text: "Using Claude", checkAgain: false))
+        // Check again with the same settings keeps the answer up while it asks.
+        r.model.press(.checkAgain)
+        expectEqual(r.model.statusLine.text, "Using Claude")
+    }
+
+    test("provider: an Other… field's menu leads back: a listed model closes it, the same one saves nothing") {
+        let r = Recorder(saved(localOnly: true, consent: true), visible: true)
+        r.model.show(.models)
+        _ = r.take()
+        r.model.pick(.localCompose, .null)  // "Other…"
+        expectEqual(r.model.editing, .localCompose)
+        expectEqual(r.take(), [])
+        // The field's menu, picking the model the row already had: back to the menu, nothing sent.
+        r.model.values[settingsKey(for: .localCompose)] = .string("qwen3.5:9b")
+        r.model.pick(.localCompose, .string("qwen3.5:9b"))
+        expectEqual(r.model.editing, nil)
+        expectEqual(r.take(), [])
+        // Another listed model: saved, and the field closes.
+        r.model.pick(.localCompose, .null)
+        r.model.pick(.localCompose, .string("qwen3.5:4b"))
+        expectEqual(r.model.editing, nil)
+        expectEqual(r.take(), [.settingsSet(key: settingsKey(for: .localCompose), value: .string("qwen3.5:4b"))])
+    }
+
+    test("provider: the menu offers Other… until the field is open, then only the models") {
+        let models = [SettingsOption(label: "Qwen 3.5 9B", value: .string("qwen3.5:9b"))]
+        expectEqual(ModelPicker.menu(models, editing: false).map(\.label), ["Qwen 3.5 9B", ModelOptions.other])
+        expectEqual(ModelPicker.menu(models, editing: true).map(\.label), ["Qwen 3.5 9B"])
+    }
+
+    test("provider: an Other… field closes when its page or the window does") {
+        let r = Recorder(saved(localOnly: true, consent: true), visible: true)
+        r.model.show(.models)
+        r.model.editing = .localCompose
+        r.model.show(.models)  // the same page again (a Fix it toast): the field stays
+        expectEqual(r.model.editing, .localCompose)
+        r.model.show(.general)
+        expectEqual(r.model.editing, nil)
+        r.model.show(.models)
+        r.model.editing = .localCompose
+        r.model.closed()
+        expectEqual(r.model.editing, nil)
+    }
+
+    test("provider: after the core comes back, its old answer reads as Checking until the new one") {
+        let claude = saved(localOnly: false, consent: true)
+        let r = Recorder(claude, visible: true)
+        r.model.show(.models)
+        r.model.update(from: state(claude, report(id: 1, claude: .ready)))
+        expectEqual(r.model.statusLine.text, "Using Claude")
+        // Away: the page shows what it knew.
+        r.model.update(from: state(claude, report(id: 1, claude: .ready), connected: false))
+        expectEqual(r.model.statusLine.text, "Using Claude")
+        // Back, maybe as a new process: the old answer doesn't count.
+        r.model.update(from: state(claude, report(id: 1, claude: .ready)))
+        expectEqual(r.model.statusLine, StatusLine(tone: .plain, text: "Checking your Claude sign-in…", checkAgain: false))
+        expectEqual(r.model.ollamaReport, nil)
+        r.model.update(from: state(claude, report(id: 2, claude: .signedOut)))
+        expectEqual(r.model.statusLine.tone, .warn)
+        expectEqual(r.model.ollamaReport?.id, 2)
+    }
+
+    test("provider: a flip keeps Ollama's answer, and a new Ollama address checks again everywhere") {
+        let r = Recorder(saved(localOnly: false, consent: true), visible: true)
+        r.model.show(.models)
+        r.model.update(from: state(saved(localOnly: false, consent: true), report(id: 1, models: [qwen])))
+        // To this Mac: the address is the same, so Ollama's answer holds and shows at once.
+        r.model.update(from: state(saved(localOnly: true, consent: true), report(id: 1, models: [qwen])))
+        expectEqual(r.model.statusLine.text, "Nothing leaves this Mac · Ollama has 1 model")
+        expectEqual(r.model.ollamaReport?.id, 1)
+        // A new address: that answer was about the old one, for the line and the rows' menus alike.
+        var moved = saved(localOnly: true, consent: true)
+        moved["models.ollama_url"] = .string("http://127.0.0.1:11435")
+        r.model.update(from: state(moved, report(id: 1, models: [qwen])))
+        expectEqual(r.model.statusLine, StatusLine(tone: .plain, text: "Checking Ollama…", checkAgain: false))
+        expectEqual(r.model.ollamaReport, nil)
+        // One asked before the change that lands after it doesn't count; the one asked after does.
+        expectEqual(r.take(), [.modelsRequest(id: 1), .modelsRequest(id: 2), .modelsRequest(id: 3)])
+        r.model.update(from: state(moved, report(id: 2, models: [qwen])))
+        expectEqual(r.model.ollamaReport, nil)
+        r.model.update(from: state(moved, report(id: 3, models: [])))
+        expectEqual(r.model.statusLine.tone, .warn)
+        expectEqual(r.model.ollamaReport?.id, 3)
     }
 
     test("provider: a late report never replaces a newer one") {

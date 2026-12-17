@@ -1,6 +1,6 @@
 # One provider switch for models (Settings › Models and safety)
 
-Date: 2026-12-17. Status: built. The decisions made while building it and the problems still open are in [2026-12-17-provider-switch-decisions.md](2026-12-17-provider-switch-decisions.md).
+Date: 2026-12-17. Status: built. The decisions made while building it, and the problems the final review left open, are in [2026-12-17-provider-switch-decisions.md](2026-12-17-provider-switch-decisions.md).
 
 ## Why
 
@@ -116,6 +116,9 @@ One line under the switch: a dot, then text. Green when the provider works, ambe
 - Claude, report `ready`: "Using Claude" (green)
 - Claude, report `found` (a sign-in is on disk but the core couldn't use it: no `ant` program, or an expired login): "Your Claude sign-in didn't work, so everything runs on this Mac. Run ant auth login in Terminal, then Check again." with "Check again" (amber)
 - Claude, report `signed_out`: "Not signed in, so everything runs on this Mac. Run ant auth login in Terminal, then Check again." with "Check again" (amber)
+- On this Mac, Ollama answers with no models: "Ollama has no models yet. Run ollama pull qwen3.5:9b in Terminal, then Check again." with "Check again" (amber). A period right after the tag would read as part of it.
+
+A report counts only for the settings it was asked with, in two parts. Its Claude answer counts for `privacy.local_only` and `privacy.cloud_consent`, and its Ollama answer counts for `models.ollama_url`. Right after one of those changes, the line says Checking until the report for the new settings comes. This keeps the report from before consent (a sign-in that was `found` but not used) from flashing as a failure. After an address change, the rows' menus and hints also wait for the new report. A flip to this Mac keeps Ollama's answer, because the address is the same. When the core comes back after being away, none of its earlier answers count. "Check again" with the same settings keeps the last answer up while it asks. (Added after the build.)
 
 The copy never suggests `ANTHROPIC_API_KEY`: apps opened from Finder don't see shell variables (`docs/onboarding.md`).
 
@@ -125,9 +128,9 @@ A chosen Ollama model that isn't installed shows in its dropdown as "qwen3.5:4b 
 
 Each job row shows one control: the Claude slot (`models.llm_*`) when the switch is on Claude, the Ollama slot (`models.local_*`) otherwise. Both stay in the row's `controls`, so every control is still placed once.
 
-- **Claude:** the planner list we have today, for all three jobs: Claude Haiku 5.5, Claude Sonnet 5.5, Claude Opus 5.5, Claude Opus 5.5 Fast · Premium API pricing, Claude Fable 5.2. Writing and Plans run at low effort, so their Haiku and Sonnet entries keep "· Low effort". Deep think runs Sonnet at high effort, so its Sonnet entry drops the suffix. Every value is a `claude-…` id.
+- **Claude:** the same five models for all four jobs: Claude Haiku 5.5, Claude Sonnet 5.5, Claude Opus 5.5, Claude Opus 5.5 Fast and Claude Fable 5.2. Each label ends with the effort its job runs that model at. Writing and Plans run every model at low effort ("· Low effort"). Deep think runs Haiku at low and the rest at high ("· High effort"). Hard steps run at medium. Opus Fast adds "· Premium API pricing" after the effort. Every value is a `claude-…` id. (Fixed after the build: Opus and Fable on Writing and Plans had no label, so they read as thinking harder than they do.)
 - **Ollama:** the installed models from the report, in Ollama's order. In the Deep think list, models whose capabilities include vision get "· vision". If the saved model isn't installed, it stays first with "· not installed". With no report, or Ollama down, the list is the saved model plus the defaults (`qwen3.5:9b` and the Holo 3.1 tag).
-- **Both:** a last item, "Other…", swaps the dropdown for a text field with the current id. Return or leaving the field saves it with `settings.set`, and the core validates it as today.
+- **Both:** a last item, "Other…", swaps the dropdown for a text field with the current id. Return or leaving the field saves it with `settings.set`, without the spaces around it, and the core validates it as today. A cleared field saves nothing: the row keeps its model. Escape closes the field without saving. The field keeps the dropdown's arrows, which list the models without "Other…": a pick there saves that model and closes the field, so there is always a visible way back. A closed field saves nothing, even if its text arrives late. Moving the switch, changing the page or closing the window also closes it. (These rules were added after the build.)
 
 ### New messages
 
@@ -159,7 +162,7 @@ The core handles a request in two parts:
 1. **In a spawned task.** If the cloud is allowed (consent given, `local_only` off) and the core has no credential, the task runs the full lookup again, as a settings change does (`Runtime::apply`). `ant` can take 10 s refreshing a token, so the core loop never waits on it (changed in the final review: the first build ran it on the loop). Alongside, it runs `GET {models.ollama_url}/api/tags` with the doctor's client rules: loopback only (a non-loopback URL is never contacted and reports `ollama_running: false`), no proxy, no redirects, a 3 s timeout. `vision` is true when the model's `capabilities` list has `"vision"`. Older Ollama versions send no capabilities, so `vision` is false. The doctor's `ollama_check` and the report share one tags lookup and one parser. Before consent nothing runs `ant`; the check stays offline.
 2. **Back on the core loop.** If the lookup found a credential, the cloud is still allowed and the core still holds none, the loop keeps it and rebuilds the LLM router through the same code as `apply`. This is how "Check again" recovers after `ant auth login`. A lookup that ends after the user picked On this Mac puts nothing to work. Then the loop reads `claude` as above and sends the report.
 
-When the app asks: when Settings opens on Models and safety, when the user switches to that page, on "Check again", after a `ui.consent`, and when a snapshot's `privacy.local_only`, `privacy.cloud_consent` or `models.ollama_url` differs from what the last request went out with. The last one covers flipping the switch to Claude (`apply` runs the lookup, and the new report shows whether it worked) and an address typed on the page, which is already in the page's values when the core echoes it (final review).
+When the app asks: when Settings opens on Models and safety, when the user switches to that page, on "Check again", after a `ui.consent`, when the core comes back while the page is on screen (a restart, or a request lost while it was away; added after the build), and when a snapshot's `privacy.local_only`, `privacy.cloud_consent` or `models.ollama_url` differs from what the last request went out with. The last one covers flipping the switch to Claude (`apply` runs the lookup, and the new report shows whether it worked) and an address typed on the page, which is already in the page's values when the core echoes it (final review).
 
 The app keeps the latest report (the highest `id`) in `UIState`, and `SettingsModel.update(from:)` copies it to the page. An older report that arrives late is dropped.
 

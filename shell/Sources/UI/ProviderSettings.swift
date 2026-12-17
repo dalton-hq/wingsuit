@@ -70,14 +70,15 @@ enum ModelOptions {
     /// The core's Ollama defaults (`config.rs`): the writing and plans model, then deep think's.
     static let localDefaults = ["qwen3.5:9b", "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M"]
 
-    /// The Claude models for a job, every value a `claude-…` id. The labels name the effort the job
-    /// runs at: writing and plans at low effort, deep think Haiku at low and the rest at high
-    /// (wingsuit-llm `deep_effort`), hard steps at medium.
+    /// The Claude models for a job, every value a `claude-…` id. Every label names the effort the job
+    /// runs that model at: writing and plans at low for every model (wingsuit-pilot `compose.rs`,
+    /// `plan.rs`), deep think Haiku at low and the rest at high (wingsuit-llm `deep_effort`), hard
+    /// steps at medium (the task loop).
     static func claude(_ job: ModelJob) -> [SettingsOption] {
         func effort(_ model: String) -> String {
             switch job {
-            case .writing, .plans: return ["haiku", "sonnet"].contains(model) ? " · Low effort" : ""
-            case .deepThink: return model == "haiku" ? " · Low effort" : ""
+            case .writing, .plans: return " · Low effort"
+            case .deepThink: return model == "haiku" ? " · Low effort" : " · High effort"
             case .hardSteps: return " · Medium effort"
             }
         }
@@ -162,7 +163,9 @@ enum ProviderStatus {
             }
             let n = report.ollamaModels.count
             guard n > 0 else {
-                return StatusLine(tone: .warn, text: "Ollama has no models yet. Run ollama pull qwen3.5:9b", checkAgain: true)
+                return StatusLine(tone: .warn,
+                                  text: "Ollama has no models yet. Run ollama pull qwen3.5:9b in Terminal, then Check again.",
+                                  checkAgain: true)
             }
             return StatusLine(tone: .ok, text: "Nothing leaves this Mac · Ollama has \(n) \(n == 1 ? "model" : "models")",
                               checkAgain: false)

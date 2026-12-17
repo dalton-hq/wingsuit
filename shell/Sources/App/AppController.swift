@@ -332,14 +332,13 @@ final class AppController: NSObject {
         consent.onLayout = { [weak self] in self?.layoutAttached(animated: true) }
         settingsModel = SettingsModel(send: { [weak self] msg in
             guard let self else { return }
-            // The provider switch's consent prompt answers as the card does, so a pending card closes too.
-            if case let .uiConsent(cloud) = msg { return answerConsent(cloud) }
-            // Picking a starting corner (even the one already set) sends the pill back to it.
-            if case let .settingsSet(key, value) = msg, key == PillPositions.cornerKey,
-               let corner = value.stringValue.flatMap(BarCorner.init(rawValue:)) {
-                pill.cornerPicked(corner)
+            for effect in SettingsActions.effects(of: msg) {
+                switch effect {
+                case let .answerConsent(cloud): answerConsent(cloud)
+                case let .movePill(corner): pill.cornerPicked(corner)
+                case let .send(msg): send(msg)
+                }
             }
-            send(msg)
         })
 
         connection.onState = { [weak self] in self?.connectionChanged($0) }

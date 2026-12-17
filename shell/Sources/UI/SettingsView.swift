@@ -467,10 +467,17 @@ final class SettingsModel: ObservableObject {
     private var consentRequest: UInt64?
     /// Whether the core was there at the last snapshot. Without it, nothing will answer.
     private var connected = true
-    /// What the page can offer depends on these settings.
-    private static let asks = ["privacy.local_only", "privacy.cloud_consent", "models.ollama_url"]
+    /// A report's Claude answer depends on these settings, and its Ollama answer on the address.
+    private static let claudeAsks = ["privacy.local_only", "privacy.cloud_consent"]
+    private static let ollamaAsks = ["models.ollama_url"]
+    /// What the page can offer depends on all of them.
+    private static let asks = claudeAsks + ollamaAsks
     /// Those settings as the last `models.request` went out: a snapshot that differs asks again.
     private var askedWith: [String: JSONValue] = [:]
+    /// The first request that went out with the Claude settings in effect now, and the first with
+    /// the Ollama address in effect now. A report older than one answered that part for other settings.
+    private var claudeAsk: UInt64 = 0
+    private var ollamaAsk: UInt64 = 0
 
     init(values: [String: JSONValue] = [:], latency: [LatencyRow] = [],
          send: @escaping (ShellMsg) -> Void = { _ in }) {
@@ -488,17 +495,61 @@ final class SettingsModel: ObservableObject {
         send(.settingsSet(key: key, value: v))
     }
 
+    /// What "Other…" typed, as the row's model, without the spaces around it. A cleared field keeps
+    /// the model the row had, and a field already closed (a pick from its menu, the switch, the page)
+    /// saves nothing: its text can arrive as it goes.
+    func setTyped(_ c: SettingsControl, _ typed: String) {
+        let id = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard editing == c, !id.isEmpty else { return }
+        set(c, .string(id))
+    }
+
+    /// A pick from a model row's menu. "Other…" swaps the menu for a text field; a listed model saves
+    /// and closes that field, which is how an open field leads back to the list.
+    func pick(_ c: SettingsControl, _ v: JSONValue) {
+        if v == .null { editing = c; return }
+        if editing == c { editing = nil }
+        set(c, v)
+    }
+
+    /// The line under the switch, for the provider the core saved. A report asked for before that
+    /// provider's settings changed (the switch moved, consent landed, a new Ollama address) answered
+    /// for the old ones, so the line says Checking until the new answer comes.
+    var statusLine: StatusLine {
+        let p = Provider.current(values)
+        return ProviderStatus.line(p, report: p == .claude ? claudeReport : ollamaReport,
+                                   ollamaURL: value(.ollamaURL)?.stringValue ?? SettingsOptions.ollamaURL)
+    }
+
+    /// The report, if its Claude answer is for the privacy settings in effect now.
+    private var claudeReport: ModelsReport? { report.flatMap { $0.id >= claudeAsk ? $0 : nil } }
+
+    /// The report, if its Ollama answer is for the address in effect now: the rows' menus and hints
+    /// use it too.
+    var ollamaReport: ModelsReport? { report.flatMap { $0.id >= ollamaAsk ? $0 : nil } }
+
     /// Takes the core's latest snapshot, timings and models report, and moves the consent prompt
     /// with them.
     func update(from state: UIState) {
+        let cameBack = !connected && state.connected
         connected = state.connected
         if values != state.settings { values = state.settings }
         if latency != state.latency { latency = state.latency }
         if report != state.models { report = state.models }
+        // An "Other…" field stays open only while its row shows it: the switch moving closes it.
+        if let open = editing, !ModelJob.allCases.contains(where: { $0.control(Provider.current(values)) == open }) {
+            editing = nil
+        }
+        if cameBack {
+            // Maybe a new core: what the old one said doesn't count, so the next request's answer does.
+            claudeAsk = lastRequest + 1
+            ollamaAsk = lastRequest + 1
+        }
         settlePrompt()
-        // Ask again while the page is on screen, once the core has the change. Compared with the
+        // Ask again while the page is on screen: when the core comes back (a restart, or a question
+        // lost while it was away), and once the core has a change. A change is compared with the
         // last request, not the last snapshot: an address typed here is already in `values`.
-        if visible, section == .models, Self.asks.contains(where: { askedWith[$0] != values[$0] }) {
+        if visible, section == .models, cameBack || Self.asks.contains(where: { askedWith[$0] != values[$0] }) {
             requestModels()
         }
     }
@@ -506,7 +557,10 @@ final class SettingsModel: ObservableObject {
     /// Asks the core for a fresh `models.report`.
     func requestModels() {
         lastRequest += 1
-        askedWith = values.filter { Self.asks.contains($0.key) }
+        let now = values.filter { Self.asks.contains($0.key) }
+        if Self.claudeAsks.contains(where: { now[$0] != askedWith[$0] }) { claudeAsk = lastRequest }
+        if Self.ollamaAsks.contains(where: { now[$0] != askedWith[$0] }) { ollamaAsk = lastRequest }
+        askedWith = now
         send(.modelsRequest(id: lastRequest))
     }
 
@@ -516,13 +570,16 @@ final class SettingsModel: ObservableObject {
         show(section ?? self.section)
     }
 
-    /// The window closed: the page asks the core nothing until it opens again.
+    /// The window closed: the page asks the core nothing until it opens again, and an "Other…" field
+    /// closes.
     func closed() {
         visible = false
+        editing = nil
     }
 
     /// Shows a page. The Models page asks the core what it can offer each time it comes up.
     func show(_ s: SettingsSection) {
+        if s != section { editing = nil }  // an "Other…" field closes with its page
         section = s
         if visible, s == .models { requestModels() }
     }
@@ -602,6 +659,28 @@ final class SettingsModel: ObservableObject {
         }
         if next != .checking { consentRequest = nil }
         if next != prompt { prompt = next }  // update(from:) runs on every render: publish changes only
+    }
+}
+
+/// Where a message from the Settings page goes. The app runs the effects in order.
+enum SettingsActions {
+    enum Effect: Equatable {
+        /// The provider switch's consent prompt answers as the pill's card does, so a pending card
+        /// closes too (AppController.answerConsent).
+        case answerConsent(cloud: Bool)
+        /// Picking a starting corner, even the one already set, sends the pill back to it.
+        case movePill(BarCorner)
+        /// To the core.
+        case send(ShellMsg)
+    }
+
+    static func effects(of msg: ShellMsg) -> [Effect] {
+        if case let .uiConsent(cloud) = msg { return [.answerConsent(cloud: cloud)] }
+        if case let .settingsSet(key, value) = msg, key == PillPositions.cornerKey,
+           let corner = value.stringValue.flatMap(BarCorner.init(rawValue:)) {
+            return [.movePill(corner), .send(msg)]
+        }
+        return [.send(msg)]
     }
 }
 
@@ -691,7 +770,7 @@ struct SettingsRowView: View {
 
     var body: some View {
         let shown = row.visible(model.values)
-        let hint = row.hint(model.values, report: model.report)
+        let hint = row.hint(model.values, report: model.ollamaReport)
         HStack(alignment: .top, spacing: 16) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(row.title).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.text)
@@ -791,10 +870,7 @@ struct ProviderControl: View {
             if let prompt = model.prompt {
                 ConsentPromptView(prompt: prompt) { model.press($0) }
             } else {
-                let url = model.value(.ollamaURL)?.stringValue ?? SettingsOptions.ollamaURL
-                StatusLineView(line: ProviderStatus.line(current, report: model.report, ollamaURL: url)) {
-                    model.press(.checkAgain)
-                }
+                StatusLineView(line: model.statusLine) { model.press(.checkAgain) }
             }
         }
     }
@@ -888,23 +964,28 @@ struct ModelPicker: View {
     var provider: Provider
     @ObservedObject var model: SettingsModel
 
+    /// The menu's items: the provider's models, and "Other…" while the menu shows. An open field
+    /// keeps the menu's arrows with only the models, so a pick there leads back.
+    static func menu(_ models: [SettingsOption], editing: Bool) -> [SettingsOption] {
+        editing ? models : models + [SettingsOption(label: ModelOptions.other, value: .null)]
+    }
+
     var body: some View {
         let current = model.value(control)?.stringValue ?? ""
+        let options = provider == .claude
+            ? ModelOptions.claude(job)
+            : ModelOptions.ollama(job, current: current, report: model.ollamaReport)
         if model.editing == control {
             CommitField(text: current, placeholder: provider == .claude ? "claude-…" : "an Ollama model",
                         autofocus: true,
+                        menu: Self.menu(options, editing: true).map { o in (o.label, { model.pick(control, o.value) }) },
                         onEnd: { if model.editing == control { model.editing = nil } }) {
-                model.set(control, .string($0))
+                model.setTyped(control, $0)
             }
         } else {
-            let options = provider == .claude
-                ? ModelOptions.claude(job)
-                : ModelOptions.ollama(job, current: current, report: model.report)
             Dropdown(label: SettingsOptions.label(for: model.value(control), in: options),
-                     options: options + [SettingsOption(label: ModelOptions.other, value: .null)]) { v in
-                if v == .null { model.editing = control } else { model.set(control, v) }
-            }
-            .help(current)
+                     options: Self.menu(options, editing: false)) { model.pick(control, $0) }
+                .help(current)
         }
     }
 }
@@ -1027,7 +1108,9 @@ struct CommitField: View {
     var monospaced = false
     /// Takes the keyboard when it appears ("Other…" swapped it in).
     var autofocus = false
-    /// Runs after Return or when the field loses focus, saved or not.
+    /// Items for arrows at the field's end, as a Dropdown has ("Other…" lists the models there).
+    var menu: [(String, () -> Void)]? = nil
+    /// Runs after Return, Escape, or when the field loses focus, saved or not.
     var onEnd: (() -> Void)? = nil
     var onCommit: (String) -> Void
     @State private var draft: String?
@@ -1037,7 +1120,7 @@ struct CommitField: View {
     private var font: Font { monospaced ? .system(size: 13, design: .monospaced) : .system(size: 14) }
 
     var body: some View {
-        Group {
+        HStack(spacing: 0) {
             if snapshot {
                 Text(text.isEmpty ? placeholder : text).font(font)
                     .foregroundStyle(text.isEmpty ? Theme.secondary : Theme.text).lineLimit(1)
@@ -1048,8 +1131,22 @@ struct CommitField: View {
                     .foregroundStyle(Theme.text)
                     .focused($focused)
                     .onSubmit { commit(); onEnd?() }
+                    // Escape drops the edit, in fields that end ("Other…"): nothing is sent.
+                    .onExitCommand(perform: onEnd.map { end in { draft = nil; end() } })
                     .onChange(of: focused) { _, now in if !now { commit(); onEnd?() } }
                     .onAppear { if autofocus { DispatchQueue.main.async { focused = true } } }
+            }
+            if let menu {
+                Spacer(minLength: 8)
+                // A pick closes the field, dropping what was typed; a menu closed without one keeps it.
+                Button { ClosureMenu.popUp(menu) } label: {
+                    Image(systemName: "chevron.up.chevron.down").font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Theme.text)
+                        .frame(width: 20, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Pick from the list")
             }
         }
         .padding(.horizontal, 14)

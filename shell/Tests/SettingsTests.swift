@@ -206,6 +206,20 @@ func settingsTests() {
         let ready = ProviderStatus.line(.claude, report: ModelsReport(id: 1, claude: .ready, ollamaRunning: true,
                                                                       ollamaModels: []), ollamaURL: "")
         expectEqual(links(StatusLineView.text(ready)), [])
+        // The link never reads as a command's last word: a sentence ends before it, or "then" leads into it.
+        let ollama: [(Bool, [OllamaModel])] = [(true, []), (false, []), (true, [OllamaModel(name: "qwen3.5:9b", vision: false)])]
+        for p in [Provider.local, .claude] {
+            for c in ClaudeState.allCases {
+                for (running, models) in ollama {
+                    let s = StatusLineView.text(ProviderStatus.line(
+                        p, report: ModelsReport(id: 1, claude: c, ollamaRunning: running, ollamaModels: models),
+                        ollamaURL: "http://127.0.0.1:11434"))
+                    guard let link = s.runs.first(where: { $0.link != nil }) else { continue }
+                    let before = String(s[s.startIndex..<link.range.lowerBound].characters)
+                    expect(before.hasSuffix(". ") || before.hasSuffix(", then "), "\(before)[Check again]")
+                }
+            }
+        }
     }
 
     test("opening Settings on Models asks the core, and a closed window asks nothing") {
@@ -245,16 +259,18 @@ func settingsTests() {
         }
     }
 
-    test("a consent answer from Settings closes the pill's consent card too") {
-        let app = (try? String(contentsOf: repoRoot.appendingPathComponent("shell/Sources/App/AppController.swift"),
-                               encoding: .utf8)) ?? ""
-        guard let start = app.range(of: "settingsModel = SettingsModel(send:") else {
-            return expect(false, "the app makes the settings model")
-        }
-        let rest = app[start.lowerBound...]
-        let closure = rest[..<(rest.range(of: "\n        })")?.lowerBound ?? rest.endIndex)]
-        expect(closure.contains("case let .uiConsent(cloud) = msg"), "the settings page's consent answer")
-        expect(closure.contains("answerConsent(cloud)"), "goes through answerConsent, as the card's does")
+    test("a consent answer from Settings is answered as the pill's card does, never sent straight to the core") {
+        // AppController runs .answerConsent through answerConsent, which also closes a pending card.
+        expectEqual(SettingsActions.effects(of: .uiConsent(cloud: true)), [.answerConsent(cloud: true)])
+        expectEqual(SettingsActions.effects(of: .uiConsent(cloud: false)), [.answerConsent(cloud: false)])
+    }
+
+    test("Settings sends the pill to a picked corner, and everything else to the core") {
+        let corner = ShellMsg.settingsSet(key: PillPositions.cornerKey, value: .string(BarCorner.bottomCenter.rawValue))
+        expectEqual(SettingsActions.effects(of: corner), [.movePill(.bottomCenter), .send(corner)])
+        let countdown = ShellMsg.settingsSet(key: "safety.countdown_ms", value: .int(5000))
+        expectEqual(SettingsActions.effects(of: countdown), [.send(countdown)])
+        expectEqual(SettingsActions.effects(of: .modelsRequest(id: 1)), [.send(.modelsRequest(id: 1))])
     }
 
     test("quick questions' Kev entry is the configured picker endpoint") {
