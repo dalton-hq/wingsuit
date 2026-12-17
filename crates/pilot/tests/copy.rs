@@ -156,7 +156,7 @@ fn footer_and_consent() {
     );
     assert_eq!(
         CONSENT,
-        "Use Claude for hard steps? Text and, for deep think, screenshots of the window an agent is working in will be sent."
+        "Use cloud models for hard steps? Text and, for deep think, screenshots of the window an agent is working in will be sent to Claude or the provider you pick."
     );
 }
 

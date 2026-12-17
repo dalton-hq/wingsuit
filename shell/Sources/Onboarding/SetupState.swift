@@ -174,7 +174,7 @@ struct SetupRow: Equatable {
     var detail: String?
     /// The row's button, if any.
     var button: String?
-    /// A second button (Claude's consent: "Stay local" beside "Use Claude").
+    /// A second button (the cloud consent: "Stay local" beside "Use cloud").
     var altButton: String?
 }
 

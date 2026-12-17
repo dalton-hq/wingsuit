@@ -40,7 +40,7 @@ pub const THAT_FIELD: &str = "that field";
 /// can put it back, so it is not tried again.
 pub const COMPOSE_PARTIAL: &str =
     "I couldn't finish writing that. Some text was left in the field.";
-pub const CONSENT: &str = "Use Claude for hard steps? Text and, for deep think, screenshots of the window an agent is working in will be sent.";
+pub const CONSENT: &str = "Use cloud models for hard steps? Text and, for deep think, screenshots of the window an agent is working in will be sent to Claude or the provider you pick.";
 
 pub(crate) fn capitalize(s: &str) -> String {
     let mut chars = s.chars();

@@ -5,8 +5,8 @@ import SwiftUI
 // after the user says yes here. Shown on `consent.request`; the answer goes back as `ui.consent`.
 
 enum ConsentCopy {
-    static let text = "Use Claude for hard steps? Text and, for deep think, screenshots of the window an agent is working in will be sent."
-    static let useClaude = "Use Claude"
+    static let text = "Use cloud models for hard steps? Text and, for deep think, screenshots of the window an agent is working in will be sent to Claude or the provider you pick."
+    static let useClaude = "Use cloud"
     static let stayLocal = "Stay local"
 
     /// The question and its details, as the card shows them and the General checkbox reads them.

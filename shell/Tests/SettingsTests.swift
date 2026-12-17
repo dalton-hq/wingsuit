@@ -288,9 +288,9 @@ func settingsTests() {
 
     test("the General consent row uses the consent card's words") {
         let rowForConsent = SettingsSection.general.rows.first { $0.controls == [.cloudConsent] }
-        expectEqual(rowForConsent?.title, "Use Claude for hard steps?")
+        expectEqual(rowForConsent?.title, "Use cloud models for hard steps?")
         expectEqual(rowForConsent?.subtitle,
-                    "Text and, for deep think, screenshots of the window an agent is working in will be sent.")
+                    "Text and, for deep think, screenshots of the window an agent is working in will be sent to Claude or the provider you pick.")
         expectEqual(ConsentCopy.question + " " + ConsentCopy.details, ConsentCopy.text)
     }
 
@@ -332,7 +332,7 @@ func settingsTests() {
             "Confirm before", "Countdown", "Ask when unsure", "Capture only leased windows", "Never look at",
         ])
         expectEqual(SettingsSection.modelsAndSafety.groups.map(\.heading),
-                    ["Provider and models", "Speech and picker", "Safety and privacy", "Advanced"])
+                    ["Provider and models", "API keys", "Speech and picker", "Safety and privacy", "Advanced"])
         expectEqual(SettingsSection.modelsAndSafety.rows.first?.subtitle,
                     "Runs writing, plans, deep think and hard steps")
     }
@@ -844,9 +844,9 @@ func settingsTests() {
     // MARK: Consent
 
     test("consent buttons send ui.consent and the copy is the spec's") {
-        expectEqual(ConsentCopy.useClaude, "Use Claude")
+        expectEqual(ConsentCopy.useClaude, "Use cloud")
         expectEqual(ConsentCopy.stayLocal, "Stay local")
-        expectEqual(ConsentCopy.text, "Use Claude for hard steps? Text and, for deep think, screenshots of the window an agent is working in will be sent.")
+        expectEqual(ConsentCopy.text, "Use cloud models for hard steps? Text and, for deep think, screenshots of the window an agent is working in will be sent to Claude or the provider you pick.")
         expectEqual(ConsentActions.answer(useClaude: true), .uiConsent(cloud: true))
         expectEqual(ConsentActions.answer(useClaude: false), .uiConsent(cloud: false))
         // The core's text wins; an empty one falls back to the spec's copy.

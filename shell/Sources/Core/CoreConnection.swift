@@ -431,7 +431,8 @@ enum ConnectionNotice {
     static func bar(after msg: ShellMsg, delivered: Bool, userInitiated: Bool) -> BarState? {
         guard !delivered, userInitiated else { return nil }
         switch msg {
-        case .uiAnswer, .uiConsent, .userTyped, .userTask, .uiResume, .uiAllowForeground, .uiStuck, .settingsSet, .hotkey, .uiStop:
+        case .uiAnswer, .uiConsent, .userTyped, .userTask, .uiResume, .uiAllowForeground, .uiStuck, .settingsSet, .keysSet, .hotkey,
+             .uiStop:
             return BarState(kind: .waiting, text: notConnected)
         case .hello, .transcriptPartial, .transcriptFinal, .userActivity, .userDismiss, .ocrResult, .doctorRequest, .uiIntent,
              .micClosed, .modelsRequest:

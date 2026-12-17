@@ -117,7 +117,7 @@ Relaunch once at the end, even if macOS didn't offer to, because the embedded cu
 
 When Wingsuit first finds your Claude sign-in, it asks once:
 
-> Use Claude for hard steps? Text and, for deep think, screenshots of the window an agent is working in will be sent.
+> Use cloud models for hard steps? Text and, for deep think, screenshots of the window an agent is working in will be sent to Claude or the provider you pick.
 
 It asks in the Setup window's Claude row while that window is open, and otherwise in a card above the bar. If you close Setup without answering, the card comes back.
 

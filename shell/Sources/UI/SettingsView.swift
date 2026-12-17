@@ -78,6 +78,10 @@ func settingsKey(for control: SettingsControl) -> String {
 struct SettingsOption: Equatable {
     var label: String
     var value: JSONValue
+    /// The submenus it sits in, outermost first ("OpenRouter", "google"). Empty: the top menu.
+    var group: [String] = []
+    /// False for a line that only says something ("Add a key under API keys").
+    var enabled = true
 }
 
 /// How a control is drawn.
@@ -224,6 +228,9 @@ struct SettingsRow: Equatable {
 struct SettingsGroup: Equatable {
     var heading: String
     var rows: [SettingsRow]
+    /// The API keys group: one row per cloud provider, drawn from the core's report. Keys are not
+    /// settings: they never reach the config or the snapshot.
+    var keys = false
 }
 
 private func row(_ title: String, _ subtitle: String, _ controls: SettingsControl...) -> SettingsRow {
@@ -281,6 +288,7 @@ enum SettingsSection: String, CaseIterable {
                 SettingsGroup(heading: "Provider and models", rows: [
                     row("Provider", "Runs writing, plans, deep think and hard steps", .localOnly),
                 ] + ModelJob.allCases.map(jobRow)),
+                SettingsGroup(heading: "API keys", rows: [], keys: true),
                 SettingsGroup(heading: "Speech and picker", rows: [
                     row("Speech to text", "Streams words as you talk", .stt),
                     row("End of turn", "Knows a pause from a finish", .endOfTurn),
@@ -463,7 +471,7 @@ final class SettingsModel: ObservableObject {
     var send: (ShellMsg) -> Void
     /// The last `models.request` id; they rise from 1.
     private var lastRequest: UInt64 = 0
-    /// The request "Use Claude" waits on: its answer, with Claude still off, means it didn't work.
+    /// The request "Use cloud" waits on: its answer, with Claude still off, means it didn't work.
     private var consentRequest: UInt64?
     /// Whether the core was there at the last snapshot. Without it, nothing will answer.
     private var connected = true
@@ -512,13 +520,31 @@ final class SettingsModel: ObservableObject {
         set(c, v)
     }
 
+    /// A key typed under API keys: sent to the core once, without the spaces around it, and never
+    /// kept here. The page asks again, so the row says whether it works.
+    func saveKey(_ provider: String, _ typed: String) {
+        let key = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return }
+        send(.keysSet(provider: provider, key: key))
+        requestModels()
+    }
+
+    func removeKey(_ provider: String) {
+        send(.keysSet(provider: provider, key: nil))
+        requestModels()
+    }
+
+    /// Whether consent can work without a Claude sign-in: some provider has a key.
+    private var anyKey: Bool { report?.providers.contains(where: ProviderKeys.hasKey) ?? false }
+
     /// The line under the switch, for the provider the core saved. A report asked for before that
     /// provider's settings changed (the switch moved, consent landed, a new Ollama address) answered
     /// for the old ones, so the line says Checking until the new answer comes.
     var statusLine: StatusLine {
         let p = Provider.current(values)
         return ProviderStatus.line(p, report: p == .claude ? claudeReport : ollamaReport,
-                                   ollamaURL: value(.ollamaURL)?.stringValue ?? SettingsOptions.ollamaURL)
+                                   ollamaURL: value(.ollamaURL)?.stringValue ?? SettingsOptions.ollamaURL,
+                                   models: CloudJobs.models(values))
     }
 
     /// The report, if its Claude answer is for the privacy settings in effect now.
@@ -590,7 +616,7 @@ final class SettingsModel: ObservableObject {
         guard p != Provider.current(values) else {
             guard p == .local else { return }
             if prompt == .checking {
-                // "Use Claude" is on its way and may still turn Claude on: ask for this Mac after it.
+                // "Use cloud" is on its way and may still turn Claude on: ask for this Mac after it.
                 consentRequest = nil
                 send(.settingsSet(key: settingsKey(for: .localOnly), value: .bool(true)))
             }
@@ -605,7 +631,7 @@ final class SettingsModel: ObservableObject {
             if SettingsOptions.canTurnOffLocalOnly(values) {
                 send(.settingsSet(key: settingsKey(for: .localOnly), value: .bool(false)))
             } else {
-                prompt = report?.claude == .signedOut ? .signIn : .ask
+                prompt = report?.claude == .signedOut && !anyKey ? .signIn : .ask
                 requestModels()
             }
         }
@@ -634,7 +660,7 @@ final class SettingsModel: ObservableObject {
         }
     }
 
-    /// Claude on closes the prompt. While checking, the answer to "Use Claude"'s request with Claude
+    /// Claude on closes the prompt. While checking, the answer to "Use cloud"'s request with Claude
     /// still off means it didn't work, and a lost connection means no answer is coming. Otherwise
     /// the latest report picks between asking and asking to sign in first.
     private func settlePrompt() {
@@ -652,7 +678,7 @@ final class SettingsModel: ObservableObject {
                     next = .failed
                 }
             case .ask, .signIn:
-                if let report { next = report.claude == .signedOut ? .signIn : .ask }
+                if let report { next = report.claude == .signedOut && !anyKey ? .signIn : .ask }
             case .failed, .away:
                 break
             }
@@ -749,9 +775,13 @@ struct SettingsView: View {
                     if i > 0 { Rectangle().fill(Theme.fieldBorder).frame(height: 1).padding(.vertical, 24) }
                     Text(group.heading).font(.system(size: 17, weight: .bold)).foregroundStyle(Theme.text)
                         .padding(.bottom, 16)
-                    VStack(alignment: .leading, spacing: 18) {
-                        ForEach(group.rows, id: \.title) { row in
-                            SettingsRowView(row: row, model: model, pickApp: pickApp)
+                    if group.keys {
+                        ApiKeysView(model: model)
+                    } else {
+                        VStack(alignment: .leading, spacing: 18) {
+                            ForEach(group.rows, id: \.title) { row in
+                                SettingsRowView(row: row, model: model, pickApp: pickApp)
+                            }
                         }
                     }
                 }
@@ -859,7 +889,7 @@ struct ProviderControl: View {
     @ObservedObject var model: SettingsModel
 
     static let options = [SettingsOption(label: "On this Mac", value: .bool(true)),
-                          SettingsOption(label: "Claude", value: .bool(false))]
+                          SettingsOption(label: "Cloud", value: .bool(false))]
 
     var body: some View {
         let current = Provider.current(model.values)
@@ -955,6 +985,49 @@ struct ConsentPromptView: View {
     }
 }
 
+/// API keys: one row per cloud provider besides Claude, in the core's order. Each says where its key
+/// stands, takes a key in a field that never shows one, and offers Remove once it has one, or
+/// where to get one. The key goes to the core, which keeps it in keys.toml.
+struct ApiKeysView: View {
+    @ObservedObject var model: SettingsModel
+
+    var body: some View {
+        let providers = model.report?.providers ?? []
+        VStack(alignment: .leading, spacing: 18) {
+            if providers.isEmpty {
+                Text("Checking which providers have a key…").font(.system(size: 13)).foregroundStyle(Theme.secondary)
+            }
+            ForEach(providers, id: \.name) { p in
+                let has = ProviderKeys.hasKey(p)
+                HStack(alignment: .top, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(p.label).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.text)
+                        StatusLineView(line: ProviderKeys.status(p)) { model.press(.checkAgain) }
+                    }
+                    .frame(width: SettingsView.titleColumn, alignment: .leading)
+                    HStack(spacing: 10) {
+                        CommitField(text: "", placeholder: has ? "Paste a new key to replace it" : "Paste a key",
+                                    secure: true) { model.saveKey(p.name, $0) }
+                        if has {
+                            PillButton(title: "Remove", fill: Theme.fieldFill, ink: Theme.text, height: 28) {
+                                model.removeKey(p.name)
+                            }
+                        } else if let url = URL(string: p.keysURL) {
+                            // Opens the provider's page in the browser, on this click only.
+                            Button { NSWorkspace.shared.open(url) } label: {
+                                Text("Get a key").font(.system(size: 13)).foregroundStyle(Theme.accentInk).fixedSize()
+                            }
+                            .buttonStyle(.plain)
+                            .help(p.keysURL)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
+    }
+}
+
 /// A job's model: a menu of the provider's models and "Other…", which swaps the menu for a text field
 /// holding the current id. The core checks what is typed, as for any setting. The full id shows on
 /// hover.
@@ -973,18 +1046,21 @@ struct ModelPicker: View {
     var body: some View {
         let current = model.value(control)?.stringValue ?? ""
         let options = provider == .claude
-            ? ModelOptions.claude(job)
+            ? ModelOptions.cloud(job, report: model.report)
             : ModelOptions.ollama(job, current: current, report: model.ollamaReport)
+        let label = provider == .claude
+            ? ModelOptions.shown(current, job: job, report: model.report)
+            : SettingsOptions.label(for: model.value(control), in: options)
         if model.editing == control {
-            CommitField(text: current, placeholder: provider == .claude ? "claude-…" : "an Ollama model",
+            CommitField(text: current, placeholder: provider == .claude ? "claude-… or openrouter:…" : "an Ollama model",
                         autofocus: true,
-                        menu: Self.menu(options, editing: true).map { o in (o.label, { model.pick(control, o.value) }) },
+                        options: Self.menu(options, editing: true),
+                        onPick: { model.pick(control, $0) },
                         onEnd: { if model.editing == control { model.editing = nil } }) {
                 model.setTyped(control, $0)
             }
         } else {
-            Dropdown(label: SettingsOptions.label(for: model.value(control), in: options),
-                     options: Self.menu(options, editing: false)) { model.pick(control, $0) }
+            Dropdown(label: label, options: Self.menu(options, editing: false)) { model.pick(control, $0) }
                 .help(current)
         }
     }
@@ -1059,7 +1135,7 @@ struct Dropdown: View {
 
     var body: some View {
         Button {
-            ClosureMenu.popUp(options.map { o in (o.label, { onSelect(o.value) }) })
+            ClosureMenu.popUp(MenuTree.build(options), onSelect: onSelect)
         } label: {
             HStack {
                 Text(label).font(.system(size: 13)).foregroundStyle(Theme.text).lineLimit(1)
@@ -1099,6 +1175,39 @@ final class ClosureMenu: NSObject {
     }
 
     @objc private func run(_ sender: NSMenuItem) { actions[sender.tag]() }
+
+    /// A menu of `tree`, its groups as submenus; a pick runs `onSelect` with the item's value.
+    static func popUp(_ tree: [MenuTree], onSelect: @escaping (JSONValue) -> Void) {
+        let target = ClosureMenu()
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        target.add(tree, to: menu, onSelect: onSelect)
+        withExtendedLifetime(target) {
+            _ = menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+        }
+    }
+
+    private func add(_ nodes: [MenuTree], to menu: NSMenu, onSelect: @escaping (JSONValue) -> Void) {
+        for node in nodes {
+            let mi = NSMenuItem(title: node.title, action: nil, keyEquivalent: "")
+            if node.children.isEmpty {
+                if let value = node.value, node.enabled {
+                    mi.action = #selector(run(_:))
+                    mi.target = self
+                    mi.tag = actions.count
+                    actions.append { onSelect(value) }
+                } else {
+                    mi.isEnabled = false
+                }
+            } else {
+                let sub = NSMenu(title: node.title)
+                sub.autoenablesItems = false
+                add(node.children, to: sub, onSelect: onSelect)
+                mi.submenu = sub
+            }
+            menu.addItem(mi)
+        }
+    }
 }
 
 /// A text field that sends its value on Return or when it loses focus. Snapshots draw its text.
@@ -1109,7 +1218,10 @@ struct CommitField: View {
     /// Takes the keyboard when it appears ("Other…" swapped it in).
     var autofocus = false
     /// Items for arrows at the field's end, as a Dropdown has ("Other…" lists the models there).
-    var menu: [(String, () -> Void)]? = nil
+    var options: [SettingsOption]? = nil
+    var onPick: (JSONValue) -> Void = { _ in }
+    /// Dots for a secret (an API key); snapshots draw only the placeholder.
+    var secure = false
     /// Runs after Return, Escape, or when the field loses focus, saved or not.
     var onEnd: (() -> Void)? = nil
     var onCommit: (String) -> Void
@@ -1122,8 +1234,16 @@ struct CommitField: View {
     var body: some View {
         HStack(spacing: 0) {
             if snapshot {
-                Text(text.isEmpty ? placeholder : text).font(font)
-                    .foregroundStyle(text.isEmpty ? Theme.secondary : Theme.text).lineLimit(1)
+                Text(text.isEmpty || secure ? placeholder : text).font(font)
+                    .foregroundStyle(text.isEmpty || secure ? Theme.secondary : Theme.text).lineLimit(1)
+            } else if secure {
+                SecureField(placeholder, text: Binding(get: { draft ?? text }, set: { draft = $0 }))
+                    .textFieldStyle(.plain)
+                    .font(font)
+                    .foregroundStyle(Theme.text)
+                    .focused($focused)
+                    .onSubmit { commit(); onEnd?() }
+                    .onChange(of: focused) { _, now in if !now { commit(); onEnd?() } }
             } else {
                 TextField(placeholder, text: Binding(get: { draft ?? text }, set: { draft = $0 }))
                     .textFieldStyle(.plain)
@@ -1136,10 +1256,10 @@ struct CommitField: View {
                     .onChange(of: focused) { _, now in if !now { commit(); onEnd?() } }
                     .onAppear { if autofocus { DispatchQueue.main.async { focused = true } } }
             }
-            if let menu {
+            if let options {
                 Spacer(minLength: 8)
                 // A pick closes the field, dropping what was typed; a menu closed without one keeps it.
-                Button { ClosureMenu.popUp(menu) } label: {
+                Button { ClosureMenu.popUp(MenuTree.build(options), onSelect: onPick) } label: {
                     Image(systemName: "chevron.up.chevron.down").font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(Theme.text)
                         .frame(width: 20, height: 28)

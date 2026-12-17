@@ -213,7 +213,7 @@ func setupTests() {
         let ask = row(inn, .claude)
         expectEqual(ask.dot, .amber)
         expectEqual(ask.detail, ConsentCopy.text)
-        expectEqual(ask.button, "Use Claude")
+        expectEqual(ask.button, "Use cloud")
         expectEqual(ask.altButton, "Stay local")
         expect(allRequiredGreen(inn), "an unanswered consent never blocks")
 
@@ -230,7 +230,7 @@ func setupTests() {
         expectEqual(row(no, .claude).dot, .green)
         expectEqual(row(no, .claude).detail, "Staying local")
         // The user can change their mind from the row.
-        expectEqual(row(no, .claude).button, "Use Claude")
+        expectEqual(row(no, .claude).button, "Use cloud")
         expectEqual(row(no, .claude).altButton, nil)
     }
 
@@ -248,7 +248,7 @@ func setupTests() {
         if let event { _ = reduce(&s, event) }
         expectEqual(row(s, .claude).dot, .green)
         expectEqual(row(s, .claude).detail, "Staying local")
-        expectEqual(row(s, .claude).button, "Use Claude")
+        expectEqual(row(s, .claude).button, "Use cloud")
         expectEqual(reduce(&s, .consentTapped(cloud: true)), [.sendConsent(true)])
         expectEqual(row(s, .claude).detail, "Using Claude for hard steps")
 
@@ -485,7 +485,7 @@ func setupTests() {
         _ = r2.answered(cloud: false)
         for case let .feedSetup(e) in r2.setupOpened(settings: stale) { _ = reduce(&local, e) }
         expectEqual(row(local, .claude).detail, "Staying local")
-        expectEqual(row(local, .claude).button, "Use Claude")
+        expectEqual(row(local, .claude).button, "Use cloud")
         expectEqual(row(local, .claude).altButton, nil)
 
         // Once the core's snapshot carries the answer, the snapshot alone says it.

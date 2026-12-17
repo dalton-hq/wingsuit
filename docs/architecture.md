@@ -97,8 +97,8 @@ The core spawns `cua-driver serve --embedded` from inside Wingsuit.app's process
 
 Each frame is `[u32 big-endian length][u8 kind][payload]`, where the length counts the kind byte and the payload. Kind 1 is a UTF-8 JSON message. Kind 2 is audio: a `u64` big-endian capture time followed by little-endian `i16` samples. A frame is at most 1 MiB, and `PROTOCOL_VERSION` is 1.
 
-- **Shell to core** includes audio frames, `transcript.partial` and `transcript.final`, `user.typed`, `hotkey`, `user.activity`, `ui.answer`, `ui.stop`, `ui.resume`, `ui.allow_foreground`, `ui.consent`, `settings.set` and `models.request` (the settings page asks which models it can offer, with a rising `id`).
-- **Core to shell:** `bar.state`, `overlay.draw` and `overlay.clear`, `panel.update`, `speak`, `settings.snapshot`, `consent.request`, `models.report` (whether Claude is usable, and which models the local Ollama has; it echoes the request's `id`, so the page drops a late answer).
+- **Shell to core** includes audio frames, `transcript.partial` and `transcript.final`, `user.typed`, `hotkey`, `user.activity`, `ui.answer`, `ui.stop`, `ui.resume`, `ui.allow_foreground`, `ui.consent`, `settings.set`, `models.request` (the settings page asks which models it can offer, with a rising `id`) and `keys.set` (a cloud provider's API key typed in Settings; the core keeps it in `keys.toml` and never sends it back).
+- **Core to shell:** `bar.state`, `overlay.draw` and `overlay.clear`, `panel.update`, `speak`, `settings.snapshot`, `consent.request`, `models.report` (whether Claude is usable, which models the local Ollama has, and for every other cloud provider whether it has a key and the models it lists; it echoes the request's `id`, so the page drops a late answer).
 
 The UI state on the Swift side is a pure reducer, `(state, message) → state`, so every bar state is testable without drawing a window.
 

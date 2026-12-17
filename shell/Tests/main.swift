@@ -12,6 +12,7 @@ let suites: [() -> Void] = [
     overlayGeometryTests,
     settingsTests,
     providerTests,
+    cloudProviderTests,
     hotkeyTests,
     audioTests,
     setupTests,

@@ -510,7 +510,7 @@ func providerTests() {
     test("provider: the prompt's words and buttons") {
         expectEqual(ConsentPrompt.ask.text, ConsentCopy.text)
         expectEqual(ConsentPrompt.ask.buttons, [.stayLocal, .useClaude])
-        expectEqual(ConsentPrompt.signIn.text, "Sign in to Claude first: run ant auth login in Terminal.")
+        expectEqual(ConsentPrompt.signIn.text, "Sign in to Claude first (run ant auth login in Terminal), or add a key under API keys.")
         expectEqual(ConsentPrompt.signIn.buttons, [.stayLocal, .checkAgain])
         expectEqual(ConsentPrompt.checking.text, "Checking your Claude sign-in…")
         expectEqual(ConsentPrompt.checking.buttons, [])
@@ -521,6 +521,6 @@ func providerTests() {
         expectEqual(ConsentPrompt.away.text, "Not connected to the core. Try again once it's back.")
         expectEqual(ConsentPrompt.away.buttons, [.stayLocal, .tryAgain])
         expectEqual([PromptButton.stayLocal, .useClaude, .checkAgain, .tryAgain].map(\.title),
-                    ["Stay local", "Use Claude", "Check again", "Try again"])
+                    ["Stay local", "Use cloud", "Check again", "Try again"])
     }
 }

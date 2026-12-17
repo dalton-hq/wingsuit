@@ -112,6 +112,15 @@ enum SettingsSamples {
     static let report = ModelsReport(id: 1, claude: .ready, ollamaRunning: true, ollamaModels: [
         OllamaModel(name: "qwen3.5:9b", vision: true),
         OllamaModel(name: "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M", vision: true),
+    ], providers: [
+        CloudProvider(name: "openrouter", label: "OpenRouter", keysURL: "https://openrouter.ai/settings/keys",
+                      state: .ready, models: [
+                          CloudModel(id: "google/gemini-3.5-flash", name: "Google: Gemini 3.5 Flash", vision: true),
+                          CloudModel(id: "openai/gpt-oss-120b", name: "OpenAI: gpt-oss-120b", vision: false),
+                      ]),
+        CloudProvider(name: "xai", label: "xAI Grok", keysURL: "https://console.x.ai", state: .noKey, models: []),
+        CloudProvider(name: "groq", label: "Groq", keysURL: "https://console.groq.com/keys", state: .failed, models: []),
+        CloudProvider(name: "cerebras", label: "Cerebras", keysURL: "https://cloud.cerebras.ai", state: .noKey, models: []),
     ])
 
     /// One PNG per settings page, in a window frame like page 5, then Models from the Claude side, with
@@ -120,6 +129,8 @@ enum SettingsSamples {
         var claude = values
         claude["privacy.local_only"] = .bool(false)
         claude["privacy.cloud_consent"] = .bool(true)
+        var mixed = claude
+        mixed["models.llm_reason"] = .string("openrouter:google/gemini-3.5-flash")
         var signedOut = report
         signedOut.claude = .signedOut
         var empty = report
@@ -129,6 +140,7 @@ enum SettingsSamples {
             ("settings-models-consent", page(.models, prompt: .ask)),
             ("settings-models-signed-out", page(.models, values: claude, report: signedOut)),
             ("settings-models-no-models", page(.models, report: empty)),
+            ("settings-models-providers", page(.models, values: mixed)),
         ]
     }
 

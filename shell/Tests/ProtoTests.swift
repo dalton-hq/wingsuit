@@ -207,12 +207,29 @@ func protoTests() {
         expectEqual(modelsReport, .modelsReport(ModelsReport(
             id: 3, claude: .ready, ollamaRunning: true,
             ollamaModels: [OllamaModel(name: "qwen3.5:9b", vision: true),
-                           OllamaModel(name: "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M", vision: true)])))
+                           OllamaModel(name: "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M", vision: true)],
+            providers: [
+                CloudProvider(name: "openrouter", label: "OpenRouter", keysURL: "https://openrouter.ai/settings/keys",
+                              state: .ready,
+                              models: [CloudModel(id: "google/gemini-3.5-flash", name: "Google: Gemini 3.5 Flash",
+                                                  vision: true)]),
+                CloudProvider(name: "xai", label: "xAI Grok", keysURL: "https://console.x.ai", state: .noKey, models: []),
+            ])))
         let signedOut = jsonDict(try ProtoCoding.encode(CoreMsg.modelsReport(ModelsReport(
             id: 4, claude: .signedOut, ollamaRunning: false, ollamaModels: []))))
         expect(signedOut == ["type": "models.report", "id": 4, "claude": "signed_out",
-                             "ollama_running": false, "ollama_models": [] as NSArray] as NSDictionary,
+                             "ollama_running": false, "ollama_models": [] as NSArray,
+                             "providers": [] as NSArray] as NSDictionary,
                "\(String(describing: signedOut))")
+        // An older core's report, without providers, still reads.
+        let older = try ProtoCoding.decode(CoreMsg.self, from: Data(
+            #"{"type":"models.report","id":1,"claude":"ready","ollama_running":false,"ollama_models":[]}"#.utf8))
+        expectEqual(older, .modelsReport(ModelsReport(id: 1, claude: .ready, ollamaRunning: false, ollamaModels: [])))
+        let key = try ProtoCoding.decode(
+            ShellMsg.self, from: Data(contentsOf: fixturesDir.appendingPathComponent("shell/keys.set.json")))
+        expectEqual(key, .keysSet(provider: "openrouter", key: "sk-or-example"))
+        let removed = jsonDict(try ProtoCoding.encode(ShellMsg.keysSet(provider: "xai", key: nil)))
+        expect(removed?["key"] is NSNull, "a removed key is an explicit null")
     }
 
     test("none encodes as explicit null") {

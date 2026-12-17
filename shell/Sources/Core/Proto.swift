@@ -349,12 +349,71 @@ struct ModelsReport: Codable, Equatable {
     /// Always false for an Ollama address off this Mac: the core never contacts one.
     var ollamaRunning: Bool
     var ollamaModels: [OllamaModel]
+    /// Every cloud provider besides Claude, in the core's order. An older core sends none.
+    var providers: [CloudProvider] = []
 
     enum CodingKeys: String, CodingKey {
-        case id, claude
+        case id, claude, providers
         case ollamaRunning = "ollama_running"
         case ollamaModels = "ollama_models"
     }
+
+    init(id: UInt64, claude: ClaudeState, ollamaRunning: Bool, ollamaModels: [OllamaModel],
+         providers: [CloudProvider] = []) {
+        self.id = id
+        self.claude = claude
+        self.ollamaRunning = ollamaRunning
+        self.ollamaModels = ollamaModels
+        self.providers = providers
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UInt64.self, forKey: .id)
+        claude = try c.decode(ClaudeState.self, forKey: .claude)
+        ollamaRunning = try c.decode(Bool.self, forKey: .ollamaRunning)
+        ollamaModels = try c.decode([OllamaModel].self, forKey: .ollamaModels)
+        providers = try c.decodeIfPresent([CloudProvider].self, forKey: .providers) ?? []
+    }
+
+    /// The provider named `name` (`openrouter`), if the core listed it.
+    func provider(_ name: String) -> CloudProvider? { providers.first { $0.name == name } }
+}
+
+/// A cloud provider besides Claude (`models.report`): whether it has a key, and what it lists.
+struct CloudProvider: Codable, Equatable {
+    /// The model id prefix: `openrouter` in `openrouter:google/gemini-3.5-flash`.
+    var name: String
+    var label: String
+    /// Where to get a key.
+    var keysURL: String
+    var state: ProviderState
+    /// Sorted by id; empty unless `ready`.
+    var models: [CloudModel]
+
+    enum CodingKeys: String, CodingKey {
+        case name, label, state, models
+        case keysURL = "keys_url"
+    }
+}
+
+/// Whether a cloud provider can take jobs.
+enum ProviderState: String, Codable, CaseIterable {
+    /// No key: its jobs run on this Mac.
+    case noKey = "no_key"
+    /// A key, not checked: before cloud consent nothing asks the provider.
+    case unchecked
+    /// It listed its models for the key.
+    case ready
+    /// It refused the key or didn't answer.
+    case failed
+}
+
+/// One model a cloud provider lists. `id` has no provider prefix.
+struct CloudModel: Codable, Equatable {
+    var id: String
+    var name: String
+    var vision: Bool
 }
 
 /// Whether Claude jobs can go to Claude (`models.report`).
@@ -557,12 +616,15 @@ enum ShellMsg: Codable, Equatable {
     case micClosed(tNs: UInt64)
     /// Asks which models the settings page can offer; the `models.report` echoes `id`.
     case modelsRequest(id: UInt64)
+    /// A cloud provider's API key, typed in Settings; nil removes it. The core keeps it and never
+    /// sends it back.
+    case keysSet(provider: String, key: String?)
 
     static let allTypeNames = [
         "hello", "transcript.partial", "transcript.final", "user.typed", "user.task", "user.dismiss",
         "hotkey", "user.activity", "ui.answer",
         "ui.stop", "ui.resume", "ui.allow_foreground", "ui.stuck", "ui.consent", "settings.set", "ocr.result", "doctor.request",
-        "ui.intent", "mic.closed", "models.request",
+        "ui.intent", "mic.closed", "models.request", "keys.set",
     ]
 
     var typeName: String {
@@ -587,6 +649,7 @@ enum ShellMsg: Codable, Equatable {
         case .uiIntent: return "ui.intent"
         case .micClosed: return "mic.closed"
         case .modelsRequest: return "models.request"
+        case .keysSet: return "keys.set"
         }
     }
 
@@ -655,6 +718,9 @@ enum ShellMsg: Codable, Equatable {
             self = .micClosed(tNs: try c.decode(UInt64.self, forKey: "t_ns"))
         case "models.request":
             self = .modelsRequest(id: try c.decode(UInt64.self, forKey: "id"))
+        case "keys.set":
+            self = .keysSet(provider: try c.decode(String.self, forKey: "provider"),
+                            key: try c.decodeIfPresent(String.self, forKey: "key"))
         default:
             throw DecodingError.dataCorruptedError(forKey: "type", in: c, debugDescription: "unknown shell message \(type)")
         }
@@ -718,6 +784,9 @@ enum ShellMsg: Codable, Equatable {
             try c.encode(tNs, forKey: "t_ns")
         case let .modelsRequest(id):
             try c.encode(id, forKey: "id")
+        case let .keysSet(provider, key):
+            try c.encode(provider, forKey: "provider")
+            try c.encodeNullable(key, forKey: "key")
         }
     }
 }
