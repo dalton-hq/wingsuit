@@ -3592,11 +3592,15 @@ impl Turn {
                     return;
                 }
             }
+            let mut verified = None;
             let start = if let Some(page) = page {
                 // The page launch also presents its browser. Never launch that browser again.
                 lock(&self.requested_app).take();
                 match self.web_start(&page, &windows, None).await {
-                    Ok(win) => Some(win),
+                    Ok((win, page)) => {
+                        verified = Some(page);
+                        Some(win)
+                    }
                     Err(out) => {
                         self.shared
                             .push_outcome(self.task.as_deref(), &self.text, &out);
@@ -3616,7 +3620,7 @@ impl Turn {
             } else {
                 start_window(&windows, &goal_tasks, &self.cfg)
             };
-            let out = self.drive_goal(self.text.clone(), start).await;
+            let out = self.drive_goal_on(self.text.clone(), start, verified).await;
             self.finish(Some(&out));
             return;
         }
@@ -4663,15 +4667,23 @@ impl Turn {
     /// A dependent instruction on a URL needs a verified starting window. Only
     /// consider matching browser titles or windows changed by this launch.
     /// Never substitute the current foreground window when loading fails.
+    /// Returns the window and the page pinned to the address it was verified at,
+    /// which a redirect can have moved within the site.
     async fn web_start(
         &self,
         page: &web::WebRequest,
         before: &[WindowInfo],
         lookup: Option<&crate::sources::year::Lookup>,
-    ) -> Result<WindowInfo, StepOutcome> {
+    ) -> Result<(WindowInfo, web::WebRequest), StepOutcome> {
         self.try_web_start(page, before, lookup, false)
             .await?
-            .map(|(win, _)| win)
+            .map(|(win, url)| {
+                let verified = web::WebRequest {
+                    url,
+                    browser: page.browser,
+                };
+                (win, verified)
+            })
             .ok_or_else(|| StepOutcome::Failed(copy::DRIVE_PAGE_CHANGED.into()))
     }
 
@@ -4733,6 +4745,10 @@ impl Turn {
                 .is_some_and(|b| self.cfg.blackout_list().allows(b.bundle_id()))
             && drive::web_target(&self.text).is_none();
         let mut old_copies = Vec::new();
+        // Windows whose title changed at some point after the open. A tab that loads into a
+        // window the person already had changes its title while it loads, and can settle back
+        // on the very title it had (the same page, asked again).
+        let mut touched: Vec<WindowRef> = Vec::new();
         let mut windows = before.to_owned();
         let site = page.host().split('.').next().unwrap_or("");
         let deadline = drive::Deadline::new(&self.ctx.gate, Duration::from_secs(12));
@@ -4768,6 +4784,31 @@ impl Turn {
                             .any(|w| !w.on_screen && w.win == win.win && w.title == win.title)
                 });
             saw_candidate |= offscreen;
+            if opened {
+                for win in windows.iter().filter(|w| requested_browser(w)) {
+                    if !touched.contains(&win.win)
+                        && !before
+                            .iter()
+                            .any(|w| w.win == win.win && w.title == win.title)
+                    {
+                        touched.push(win.win);
+                    }
+                }
+            }
+            // Where this open can have landed: a new window, or one it changed. A visible
+            // launch checks a window that went back to its old title through the focused
+            // window below, which wants the exact document; elsewhere a window the open
+            // changed at any point is where it landed.
+            let landed = |win: &WindowInfo| {
+                opened
+                    && if fresh {
+                        !before
+                            .iter()
+                            .any(|w| w.win == win.win && w.title == win.title)
+                    } else {
+                        touched.contains(&win.win)
+                    }
+            };
             let mut candidates: Vec<_> = windows
                 .iter()
                 .filter(|win| {
@@ -4793,10 +4834,7 @@ impl Turn {
                                                 .to_ascii_lowercase();
                                             compact.starts_with(&site.to_ascii_lowercase())
                                         }))
-                                    || (opened
-                                        && !before
-                                            .iter()
-                                            .any(|w| w.win == win.win && w.title == win.title))
+                                    || landed(win)
                             }
                         }
                 })
@@ -4936,10 +4974,7 @@ impl Turn {
                                 // window that appeared or changed since the open may
                                 // show it; a page the person already had keeps the
                                 // exact rule.
-                                let changed = !before
-                                    .iter()
-                                    .any(|w| w.win == win.win && w.title == win.title);
-                                if !opened || !changed {
+                                if !landed(win) {
                                     return None;
                                 }
                                 web::https_address(&snap, win)
@@ -5200,6 +5235,16 @@ impl Turn {
     /// A goal for the task loop, from `start` (`None`: no window to start in). One panel line
     /// for the goal, then one per action. Returns the outcome to finish the request with.
     async fn drive_goal(&self, text: String, start: Option<WindowInfo>) -> StepOutcome {
+        self.drive_goal_on(text, start, None).await
+    }
+
+    /// [`Self::drive_goal`], on `page` when this request opened and verified one in `start`.
+    async fn drive_goal_on(
+        &self,
+        text: String,
+        start: Option<WindowInfo>,
+        page: Option<web::WebRequest>,
+    ) -> StepOutcome {
         let shown = self.text.clone();
         let line = self
             .shared
@@ -5230,7 +5275,7 @@ impl Turn {
                     utterance: self.utterance,
                     text,
                 };
-                self.drive_in(&goal, &win).await
+                self.drive_in_on(&goal, &win, Vec::new(), page).await
             }
         };
         let (status, state) = match &out {
@@ -5276,7 +5321,18 @@ impl Turn {
         win: &WindowInfo,
         seed: Vec<String>,
     ) -> StepOutcome {
-        let (driven, added) = self.run_loop(goal, win, seed, None).await;
+        self.drive_in_on(goal, win, seed, None).await
+    }
+
+    /// [`Self::drive_in_seeded`], on `page` when one is open and verified in `win`.
+    async fn drive_in_on(
+        &self,
+        goal: &drive::Goal,
+        win: &WindowInfo,
+        seed: Vec<String>,
+        page: Option<web::WebRequest>,
+    ) -> StepOutcome {
+        let (driven, added) = self.run_loop(goal, win, seed, page).await;
         if let drive::DriveEnd::Asked(q) = &driven.end
             && self.task.is_none()
         {

@@ -265,7 +265,7 @@ impl Turn {
         let windows = list_windows(&self.shared, self.cancel())
             .await
             .map_err(|_| StepOutcome::Failed(copy::DRIVE_PAGE_CHANGED.into()))?;
-        let win = self.web_start(&page, &windows, Some(query)).await?;
+        let (win, _) = self.web_start(&page, &windows, Some(query)).await?;
         self.shared.card(self.name(), &win, &self.cfg);
         self.ui.send(CoreMsg::Bar(bar_driving(
             self.name(),

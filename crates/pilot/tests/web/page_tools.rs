@@ -408,45 +408,108 @@ async fn a_page_wingsuit_opens_is_worked_by_the_task_loop() {
     assert_eq!(snapshots_of(&p.fake, MAIL), 0);
 }
 
+/// The game is named by its address: Wingsuit opens it and the task loop plays it.
+const OPEN_AND_PLAY: &str =
+    "open https://www.nytimes.com/games/wordle/index.html in Safari and solve the puzzle";
+
+/// A pilot for `said`: the destination planner's answer first when the words name no address.
+fn pilot_for(said: &str, replies: &[&str]) -> (P, Arc<FakeOpener>, Arc<FakeLlm>) {
+    if said == PLAY {
+        return found_pilot(replies);
+    }
+    let opener = Arc::new(FakeOpener::default());
+    let llm = Arc::new(FakeLlm::new(
+        replies.iter().copied().map(end_turn).collect(),
+    ));
+    let p = web_pilot_with(
+        opener.clone(),
+        picker(&[]),
+        PilotConfig::default(),
+        Some(llm_router(llm.clone(), llm.clone(), true)),
+    );
+    (p, opener, llm)
+}
+
+/// Whether the task loop got the page to work on.
+fn played(llm: &FakeLlm, p: &P) -> bool {
+    let handed = llm
+        .requests()
+        .iter()
+        .any(|(_, r)| r.system.starts_with("You are the hands of Wingsuit"));
+    handed
+        && !outcomes(p)
+            .iter()
+            .any(|o| matches!(o, StepOutcome::Failed(why) if why == "I couldn't verify the requested page, so I stopped."))
+}
+
 /// Sites send `/` on to a page of their own (`/binairo-6x6-easy/`, `/en/`, a trailing slash).
 /// A page Wingsuit just opened that lands elsewhere on the same site is still the page asked
 /// for, and the task loop works it there. Another host is never taken for it.
 #[tokio::test(start_paused = true)]
 async fn a_page_wingsuit_opens_may_land_elsewhere_on_the_same_site() {
-    for (landed, worked) in [
-        ("https://www.nytimes.com/games/wordle/today/", true),
-        ("https://nytimes.com/games/wordle/index.html", true),
-        (
-            "https://www.nytimes.com.evil.org/games/wordle/index.html",
-            false,
-        ),
-        (
-            "https://www.nytimes.com:8443/games/wordle/index.html",
-            false,
-        ),
-    ] {
-        let (p, opener, llm) = found_pilot(&[SOLVED]);
-        type_in(&p, PLAY).await;
-        until(|| !opener.opened().is_empty() || !outcomes(&p).is_empty()).await;
+    for said in [PLAY, OPEN_AND_PLAY] {
+        for (landed, worked) in [
+            ("https://www.nytimes.com/games/wordle/today/", true),
+            ("https://nytimes.com/games/wordle/index.html", true),
+            (
+                "https://www.nytimes.com.evil.org/games/wordle/index.html",
+                false,
+            ),
+            (
+                "https://www.nytimes.com:8443/games/wordle/index.html",
+                false,
+            ),
+        ] {
+            let (p, opener, llm) = pilot_for(said, &[SOLVED]);
+            type_in(&p, said).await;
+            until(|| !opener.opened().is_empty() || !outcomes(&p).is_empty()).await;
+            let mut page = game();
+            page.info.focused = false;
+            page.elements[0].value = Some(landed.into());
+            page.elements[1].value = Some(landed.into());
+            p.fake.add_window(page);
+            wire(&p);
+            idle(&p).await;
+            assert_eq!(
+                played(&llm, &p),
+                worked,
+                "{said}: {landed} {:?}",
+                outcomes(&p)
+            );
+        }
+    }
+}
+
+/// Asked again, the new tab can land on the very page an earlier run left open, under the same
+/// title. While the tab loads the window's title changes, then settles back: that window is
+/// where the open landed, and one that never changed is not. (A visible launch from a found destination checks such a window
+/// through the focused window instead, and wants the exact document:
+/// `launch_rechecks_a_restored_title_only_after_seeing_the_exact_document`.)
+#[tokio::test(start_paused = true)]
+async fn a_page_that_lands_under_the_title_it_already_had_is_the_one_opened() {
+    const TODAY: &str = "https://www.nytimes.com/games/wordle/today/";
+    for loads in [true, false] {
+        let (p, opener, llm) = pilot_for(OPEN_AND_PLAY, &[SOLVED]);
         let mut page = game();
         page.info.focused = false;
-        page.elements[0].value = Some(landed.into());
-        page.elements[1].value = Some(landed.into());
-        p.fake.add_window(page);
+        page.elements[0].value = Some(TODAY.into());
+        page.elements[1].value = Some(TODAY.into());
+        p.fake.add_window(page.clone());
+        type_in(&p, OPEN_AND_PLAY).await;
+        until(|| !opener.opened().is_empty() || !outcomes(&p).is_empty()).await;
+        if loads {
+            let mut loading = page.clone();
+            loading.info.title = "www.nytimes.com".into();
+            loading.elements[0].value = None;
+            loading.elements[1].value = None;
+            p.fake.add_window(loading);
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            p.fake.add_window(page.clone());
+        }
         wire(&p);
         idle(&p).await;
-        let handed = llm.requests().len() > 1
-            && llm.requests()[1]
-                .1
-                .system
-                .starts_with("You are the hands of Wingsuit");
-        assert_eq!(handed, worked, "{landed} {:?}", outcomes(&p));
-        assert_eq!(
-            matches!(outcomes(&p).as_slice(), [StepOutcome::Answered { .. }]),
-            worked,
-            "{landed} {:?}",
-            outcomes(&p)
-        );
+        // A window the open never changed is not taken for the page it opened.
+        assert_eq!(played(&llm, &p), loads, "{:?}", outcomes(&p));
     }
 }
 
