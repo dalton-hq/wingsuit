@@ -1,0 +1,428 @@
+//! Mid-task corrections: words the user says after speaking over a running task loop join
+//! that loop's goal. They never wait in the queue as a new request that runs after it.
+//!
+//! Hermetic: a scripted LLM whose turns read the goal they are sent, a `FakeDriver` editor
+//! with Bigger and Smaller buttons, a picker that is never asked, and paused time.
+
+mod common;
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use common::*;
+use serde_json::json;
+use tokio::sync::mpsc::Sender;
+use wingsuit_hands::fake::{DriverCall, FakeDriver};
+use wingsuit_llm::{LlmClient, LlmError, LlmEvent, LlmRequest, LlmResponse, Part, StopReason};
+use wingsuit_pilot::config::{ListenMode, PilotConfig};
+use wingsuit_pilot::events::PilotEvent;
+use wingsuit_proto::clock::now_ns;
+use wingsuit_proto::screen::{Rect, WindowRef, WindowSnapshot};
+
+// ---------------------------------------------------------------- a scripted loop model
+
+type Turn = Box<dyn Fn(&str) -> String + Send + Sync>;
+
+/// Answers each task-loop call with the next scripted turn, after that turn's delay. A turn
+/// reads the user text it was sent. Calls of other roles find nothing.
+struct ScriptLlm {
+    turns: Mutex<VecDeque<(Duration, Turn)>>,
+    seen: Mutex<Vec<String>>,
+}
+
+impl ScriptLlm {
+    fn slow(turns: Vec<(Duration, Turn)>) -> Arc<Self> {
+        Arc::new(Self {
+            turns: Mutex::new(turns.into()),
+            seen: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// The user text of every task-loop call so far, in order.
+    fn seen(&self) -> Vec<String> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+fn last_text(req: &LlmRequest) -> String {
+    req.messages
+        .last()
+        .map(|m| {
+            m.parts
+                .iter()
+                .filter_map(|p| match p {
+                    Part::Text(t) => Some(t.as_str()),
+                    Part::ImagePng(_) => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[async_trait]
+impl LlmClient for ScriptLlm {
+    async fn complete(&self, _model: &str, req: &LlmRequest) -> Result<LlmResponse, LlmError> {
+        let looped = req.system.starts_with(wingsuit_pilot::drive::DRIVE_PROMPT)
+            || req
+                .system
+                .starts_with(wingsuit_pilot::drive::LOCAL_DRIVE_PROMPT);
+        if !looped {
+            return Ok(answer("{}".into()));
+        }
+        let text = last_text(req);
+        self.seen.lock().unwrap().push(text.clone());
+        let next = self.turns.lock().unwrap().pop_front();
+        let Some((delay, turn)) = next else {
+            return Err(LlmError::Http("ScriptLlm: no turn left".into()));
+        };
+        tokio::time::sleep(delay).await;
+        Ok(answer(turn(&text)))
+    }
+
+    async fn stream(
+        &self,
+        model: &str,
+        req: &LlmRequest,
+        _tx: Sender<LlmEvent>,
+    ) -> Result<LlmResponse, LlmError> {
+        self.complete(model, req).await
+    }
+
+    fn provider(&self) -> &'static str {
+        "script"
+    }
+}
+
+fn answer(text: String) -> LlmResponse {
+    LlmResponse {
+        text,
+        stop: StopReason::EndTurn,
+        input_tokens: 10,
+        output_tokens: 5,
+    }
+}
+
+fn turn(note: &str, actions: Vec<serde_json::Value>, done: bool) -> serde_json::Value {
+    json!({"note": note, "actions": actions, "done": done, "answer": null, "ask": null})
+}
+
+fn click(n: u64) -> serde_json::Value {
+    json!({"do": "click", "n": n, "text": null, "keys": null, "path": null, "app": null, "dir": null})
+}
+
+/// The number the observation gives the element labelled `label`.
+fn n_of(seen: &str, label: &str) -> u64 {
+    seen.lines()
+        .find(|l| {
+            l.contains(&format!("\"{label}\""))
+                && l.split('.')
+                    .next()
+                    .is_some_and(|n| n.trim().parse::<u64>().is_ok())
+        })
+        .and_then(|l| l.split('.').next())
+        .and_then(|n| n.trim().parse().ok())
+        .unwrap_or_else(|| panic!("no {label} in:\n{seen}"))
+}
+
+/// Clicks Smaller once the goal it is sent says so, else Bigger.
+fn resize() -> Turn {
+    Box::new(|seen: &str| {
+        let label = if seen.contains("make it smaller") {
+            "Smaller"
+        } else {
+            "Bigger"
+        };
+        turn("Changing the size", vec![click(n_of(seen, label))], false).to_string()
+    })
+}
+
+fn finished() -> Turn {
+    let text = turn("Done", vec![], true).to_string();
+    Box::new(move |_| text.clone())
+}
+
+// ---------------------------------------------------------------- an editor
+
+const EDITOR: WindowRef = WindowRef {
+    pid: 3,
+    window_id: 30,
+};
+const BIGGER: &str = "m:0";
+const SMALLER: &str = "m:1";
+
+/// A Notes-like window with a note and buttons that make its text bigger or smaller.
+fn editor() -> WindowSnapshot {
+    let mut body = el(
+        2,
+        "AXTextArea",
+        "Note",
+        Rect {
+            x: 200.0,
+            y: 100.0,
+            w: 500.0,
+            h: 400.0,
+        },
+    );
+    body.value = Some("Old note".into());
+    WindowSnapshot {
+        info: info(EDITOR, "Notes", "com.apple.Notes", "Notes", true),
+        elements: vec![
+            el(0, "AXButton", "Bigger", r(500.0, 10.0)),
+            el(1, "AXButton", "Smaller", r(600.0, 10.0)),
+            body,
+        ],
+        t_ns: 1,
+    }
+}
+
+/// A pilot with the editor in front (Mail behind it) and `llm` as its local task-loop model.
+fn pilot(llm: Arc<ScriptLlm>, cfg: PilotConfig, decider: wingsuit_decide::FakeDecider) -> P {
+    let fake = mail_driver();
+    fake.add_window(editor());
+    let mut m = mail();
+    m.info.focused = false;
+    fake.add_window(m);
+    fake.on_click(BIGGER, |s| s.info.title = "Notes (bigger)".into());
+    fake.on_click(SMALLER, |s| s.info.title = "Notes (smaller)".into());
+    let router = llm_router(
+        Arc::new(wingsuit_llm::fake::FakeLlm::new(vec![])),
+        llm,
+        false,
+    );
+    let (tx, rx) = tokio::sync::watch::channel(router);
+    std::mem::forget(tx);
+    llm_pilot_harness(fake, decider, cfg, rx)
+}
+
+/// The editor's buttons that were clicked, in order.
+fn clicked(fake: &FakeDriver) -> Vec<String> {
+    fake.calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::Click { target, .. } if target.win == EDITOR => Some(target.token),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Starts "bump the font up a bit" and speaks over the loop while it plans its first step.
+async fn interrupt(p: &P, llm: &ScriptLlm) {
+    type_in(p, "bump the font up a bit").await;
+    until(|| llm.seen().len() == 1).await;
+    send(p, PilotEvent::BargeIn { t_ns: now_ns() }).await;
+}
+
+/// A first plan that is still thinking when the user speaks, then two fast ones.
+fn script() -> Arc<ScriptLlm> {
+    ScriptLlm::slow(vec![
+        (Duration::from_secs(5), resize()),
+        (Duration::ZERO, resize()),
+        (Duration::ZERO, finished()),
+    ])
+}
+
+// ---------------------------------------------------------------- corrections
+
+/// Breaks if a correction spoken over a running loop waits in the queue as a new request
+/// instead of reaching the loop's goal.
+#[tokio::test(start_paused = true)]
+async fn words_said_over_a_running_loop_join_its_goal() {
+    let llm = script();
+    let p = pilot(llm.clone(), PilotConfig::default(), picker(&[]));
+    interrupt(&p, &llm).await;
+    say(&p, 2, "actually make it smaller").await;
+    idle(&p).await;
+
+    let seen = llm.seen();
+    assert!(
+        seen.get(1)
+            .is_some_and(|s| s.contains("actually make it smaller")),
+        "the loop's next plan never saw the correction: {seen:#?}"
+    );
+    assert_eq!(
+        clicked(&p.fake),
+        vec![SMALLER],
+        "only the corrected step ran"
+    );
+    let outcomes = status(&p).outcomes;
+    assert!(
+        outcomes
+            .iter()
+            .all(|(said, _)| said != "actually make it smaller"),
+        "the correction also ran as a request of its own: {outcomes:#?}"
+    );
+}
+
+/// Breaks if, while the pilot always listens, words the user says to someone else in the room
+/// join the loop's goal before the pilot has checked that they were for it.
+#[tokio::test(start_paused = true)]
+async fn always_listening_words_for_someone_else_never_reach_the_loop() {
+    let llm = script();
+    let cfg = PilotConfig {
+        listen_mode: ListenMode::Always,
+        ..PilotConfig::default()
+    };
+    let not_for_me = Tune {
+        for_me: 0.01,
+        ..Tune::default()
+    };
+    let p = pilot(llm.clone(), cfg, picker_tuned(&[], not_for_me));
+    interrupt(&p, &llm).await;
+    say(&p, 2, "sure, I'll make it smaller for you later").await;
+    idle(&p).await;
+
+    let seen = llm.seen();
+    assert!(
+        seen.iter().all(|s| !s.contains("make it smaller")),
+        "words for someone else reached the loop: {seen:#?}"
+    );
+    assert_eq!(
+        clicked(&p.fake),
+        vec![BIGGER],
+        "the loop kept the user's own goal"
+    );
+}
+
+/// Breaks if words the loop took but never read (it ran out of turns while the user spoke)
+/// are dropped instead of running as a request of their own, as they did before.
+#[tokio::test(start_paused = true)]
+async fn words_the_loop_never_read_run_as_their_own_request() {
+    let llm = ScriptLlm::slow(vec![
+        (Duration::ZERO, resize()),
+        (Duration::ZERO, resize()),
+        (Duration::ZERO, finished()),
+    ]);
+    let mut cfg = PilotConfig::default();
+    cfg.drive.max_turns = 1;
+    let p = pilot(llm.clone(), cfg, picker(&[]));
+    // The loop's only click is still landing when the user speaks over it.
+    p.fake.set_latency_for("click", Duration::from_secs(3));
+    type_in(&p, "bump the font up a bit").await;
+    until(|| clicked(&p.fake).len() == 1).await;
+    send(&p, PilotEvent::BargeIn { t_ns: now_ns() }).await;
+    say(&p, 2, "actually make it smaller").await;
+    idle(&p).await;
+
+    let outcomes = status(&p).outcomes;
+    assert!(
+        outcomes
+            .iter()
+            .any(|(said, _)| said == "actually make it smaller"),
+        "the words never ran: {outcomes:#?}"
+    );
+}
+
+/// Breaks if the pilot's own words lose their meaning while a loop runs: "just do it" (for a
+/// lesson), an undo, or a how-to question said over the loop must never join its goal.
+#[tokio::test(start_paused = true)]
+async fn the_pilots_own_words_said_over_a_loop_keep_their_meaning() {
+    for said in ["just do it", "undo that", "how do I make it smaller"] {
+        let llm = script();
+        let p = pilot(llm.clone(), PilotConfig::default(), picker(&[]));
+        interrupt(&p, &llm).await;
+        say(&p, 2, said).await;
+        idle(&p).await;
+
+        let seen = llm.seen();
+        assert!(
+            seen.iter().all(|s| !s.contains(said)),
+            "{said:?} joined the loop's goal: {seen:#?}"
+        );
+    }
+}
+
+/// Starts "bump the font up a bit" with its first click still landing (3 s) on return.
+async fn clicking(p: &P) {
+    p.fake.set_latency_for("click", Duration::from_secs(3));
+    type_in(p, "bump the font up a bit").await;
+    until(|| clicked(&p.fake).len() == 1).await;
+}
+
+/// Breaks if words the loop took but never read still run after the user said stop.
+#[tokio::test(start_paused = true)]
+async fn stop_drops_words_the_loop_never_read() {
+    let llm = script();
+    let p = pilot(llm.clone(), PilotConfig::default(), picker(&[]));
+    clicking(&p).await;
+    send(&p, PilotEvent::BargeIn { t_ns: now_ns() }).await;
+    say(&p, 2, "actually make it smaller").await;
+    send(&p, PilotEvent::BargeIn { t_ns: now_ns() }).await;
+    say(&p, 3, "stop").await;
+    idle(&p).await;
+
+    let outcomes = status(&p).outcomes;
+    assert!(
+        outcomes
+            .iter()
+            .all(|(said, _)| said != "actually make it smaller"),
+        "the words ran after stop: {outcomes:#?}"
+    );
+    assert_eq!(clicked(&p.fake), vec![BIGGER], "nothing ran after stop");
+}
+
+/// Breaks if words said over a stopped loop that is still winding down go to that loop, which
+/// never reads them, instead of running as a request of their own.
+#[tokio::test(start_paused = true)]
+async fn words_said_over_a_stopped_loop_run_as_their_own_request() {
+    let llm = script();
+    let p = pilot(llm.clone(), PilotConfig::default(), picker(&[]));
+    clicking(&p).await;
+    say(&p, 2, "stop").await;
+    send(&p, PilotEvent::BargeIn { t_ns: now_ns() }).await;
+    say(&p, 3, "actually make it smaller").await;
+    idle(&p).await;
+
+    let outcomes = status(&p).outcomes;
+    assert!(
+        outcomes
+            .iter()
+            .any(|(said, _)| said == "actually make it smaller"),
+        "the words never ran: {outcomes:#?}"
+    );
+}
+
+/// Breaks if words said over two loops at once (one per app) join either loop: which task
+/// they correct is unclear, so they run as a request of their own.
+#[tokio::test(start_paused = true)]
+async fn words_said_over_two_loops_at_once_join_neither() {
+    let answered = || -> Turn {
+        let mut done = turn("Checked", vec![], true);
+        done["answer"] = json!("Done.");
+        let done = done.to_string();
+        Box::new(move |_| done.clone())
+    };
+    let llm = ScriptLlm::slow(vec![
+        (Duration::from_secs(5), answered()),
+        (Duration::from_secs(5), answered()),
+        (Duration::ZERO, answered()),
+        (Duration::ZERO, answered()),
+    ]);
+    let unsure = unsure_picker(
+        &[
+            rule("thingy", "Bigger", "click"),
+            rule("gizmo", "Reply", "click"),
+        ],
+        0.01,
+    );
+    let p = pilot(llm.clone(), PilotConfig::default(), unsure);
+    type_in(
+        &p,
+        "click the thingy in Notes, then click the gizmo in Mail",
+    )
+    .await;
+    until(|| llm.seen().len() == 2).await;
+    send(&p, PilotEvent::BargeIn { t_ns: now_ns() }).await;
+    say(&p, 2, "actually make it smaller").await;
+    // Both loops reach their goals. The words then wait their turn as a request: with an
+    // unsure picker it asks which control, so the pilot never goes idle here.
+    until(|| status(&p).outcomes.len() == 2).await;
+
+    let seen = llm.seen();
+    assert_eq!(seen.len(), 4, "{seen:#?}");
+    assert!(
+        seen.iter().all(|s| !s.contains("They added:")),
+        "the words joined one of two loops: {seen:#?}"
+    );
+}

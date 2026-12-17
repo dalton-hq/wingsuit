@@ -245,6 +245,7 @@ impl Pilot {
         } = deps;
         let (tx, rx) = mpsc::channel(EVENTS);
         let (status_tx, status) = watch::channel(PilotStatus::default());
+        let (internal_tx, internal_rx) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
             driver,
             router,
@@ -279,9 +280,10 @@ impl Pilot {
             recent_web: Mutex::new(None),
             file_ask: Mutex::new(None),
             missing_source_until: Mutex::new(None),
+            steering: Mutex::default(),
+            internal: internal_tx.clone(),
         });
         let agents = shared.agents.clone();
-        let (internal_tx, internal_rx) = mpsc::unbounded_channel();
         let controller = Controller {
             shared,
             cfg,
@@ -435,6 +437,10 @@ struct Shared {
     /// After a failed lookup, an implicit follow-up has no safe window.
     /// Remember only the deadline, never the file name or its contents.
     missing_source_until: Mutex<Option<Instant>>,
+    /// The task loops of the user's own requests that run now, by seat (see `Steering`).
+    steering: Mutex<HashMap<u64, Steer>>,
+    /// To the controller: words a loop took but never read go back as a request.
+    internal: mpsc::UnboundedSender<Internal>,
 }
 
 struct FileAsk {
@@ -1308,6 +1314,8 @@ enum Internal {
     Finished(u64),
     /// Every task a stop-all cancelled has returned.
     Stopped,
+    /// Words the user said over a task loop that it took but never read: it ended first.
+    Unread { utterance: u64, text: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1491,6 +1499,10 @@ impl Controller {
                 self.running.retain(|r| r.id != id);
             }
             Internal::Stopped => self.stopping = self.stopping.saturating_sub(1),
+            // They run as a request of their own, as they did before loops took words.
+            Internal::Unread { utterance, text } => {
+                self.spawn_turn(utterance, text, Source::Voice, None);
+            }
         }
     }
 
@@ -2069,6 +2081,11 @@ impl Controller {
             }
             return false;
         }
+        // Words said over the one task loop running go to its goal, and it goes on.
+        if self.steer(source, utterance, &text) {
+            self.resume(false);
+            return false;
+        }
         // Anything else resumes the agents and runs as a new request. An agent the user took a
         // window from stays paused.
         if self.barged {
@@ -2236,6 +2253,29 @@ impl Controller {
             }
         }
         self.shared.bar(bar_listening(""));
+    }
+
+    /// Words the user said over working agents, for the one task loop running: they join its
+    /// goal (`DriveHost::steer`). False, and nothing taken, when no single loop runs.
+    fn steer(&self, source: Source, utterance: Option<u64>, text: &str) -> bool {
+        // Always listening, spoken words must first pass the check that they were for the
+        // pilot: only a request of their own makes it.
+        let gated = source == Source::Voice && self.cfg.listen_mode == ListenMode::Always;
+        // The pilot's own words keep their meaning.
+        let own = is_just_do_it(text) || undo_scope(text).is_some() || teach::is_how_to(text);
+        if !self.barged || gated || own {
+            return false;
+        }
+        let Some(u) = utterance else { return false };
+        let mut steering = lock(&self.shared.steering);
+        let mut open = steering.values_mut().filter(|s| !s.cancel.is_cancelled());
+        match (open.next(), open.next()) {
+            (Some(slot), None) => {
+                slot.said.push((u, text.to_string()));
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Ends a barge-in pause and, with `all`, the user's holds too.
@@ -5116,7 +5156,13 @@ impl Turn {
             turn: self,
             lines: Mutex::new(Vec::new()),
         };
+        // The user's own request takes what they say over it while it runs.
+        let steering = self
+            .task
+            .is_none()
+            .then(|| Steering::open(&self.shared, self.seat, self.cancel().clone()));
         let driven = drive::drive_seeded(&self.ctx, win, goal, &host, seed).await;
+        drop(steering);
         match &driven.end {
             drive::DriveEnd::Asked(q) if self.task.is_none() => {
                 self.ui.remember_question(DriveAsk {
@@ -6170,6 +6216,47 @@ impl Turn {
     }
 }
 
+/// A task loop of the user's own request, while it runs (see `Steering`).
+struct Steer {
+    /// The loop's turn: words never go to a loop that was stopped.
+    cancel: CancellationToken,
+    /// What the user said over the loop that it has not read yet: `(utterance, words)`.
+    said: Vec<(u64, String)>,
+}
+
+/// While the user's own task loop runs, what they say over it goes to its goal
+/// (`Controller::steer`). Closing it hands back what the loop never read: those words run as a
+/// request of their own, unless the loop was stopped.
+struct Steering<'a> {
+    shared: &'a Shared,
+    seat: u64,
+}
+
+impl<'a> Steering<'a> {
+    fn open(shared: &'a Shared, seat: u64, cancel: CancellationToken) -> Self {
+        let said = Vec::new();
+        lock(&shared.steering).insert(seat, Steer { cancel, said });
+        Self { shared, seat }
+    }
+}
+
+impl Drop for Steering<'_> {
+    fn drop(&mut self) {
+        let Some(slot) = lock(&self.shared.steering).remove(&self.seat) else {
+            return;
+        };
+        if slot.cancel.is_cancelled() {
+            return;
+        }
+        for (utterance, text) in slot.said {
+            let _ = self
+                .shared
+                .internal
+                .send(Internal::Unread { utterance, text });
+        }
+    }
+}
+
 /// The task loop’s connection to the panel and this turn’s window leases.
 struct PanelHost<'a> {
     turn: &'a Turn,
@@ -6185,6 +6272,18 @@ impl drive::DriveHost for PanelHost<'_> {
     fn progress(&self, phase: Progress) -> bool {
         self.turn.progress(phase);
         true
+    }
+
+    fn steer(&self) -> Vec<String> {
+        lock(&self.turn.shared.steering)
+            .get_mut(&self.turn.seat)
+            .map(|slot| {
+                std::mem::take(&mut slot.said)
+                    .into_iter()
+                    .map(|(_, t)| t)
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     async fn enter(&self, win: &WindowInfo) -> bool {
