@@ -283,6 +283,7 @@ pub(crate) fn progress_label(line: &str, status: StepStatus) -> &'static str {
             "Press on-screen keys" => return "Pressed on-screen keys",
             "Scroll the page" | "Reveal the covered controls" => return "Scrolled the page",
             "Wait for the page" => return "Waited for the page",
+            "Close the pop-up" => return "Closed the pop-up",
             _ => {}
         }
     }
@@ -347,6 +348,7 @@ pub(crate) fn progress_label(line: &str, status: StepStatus) -> &'static str {
         _ if line == "Close the window" => "Closing the window",
         _ if line == "Close the document" => "Closing the document",
         _ if line == "Close the tab" => "Closing the tab",
+        _ if line == "Close the pop-up" => "Closing the pop-up",
         _ if line == "Would save" || line.starts_with("Would save ") => "Save preview",
         _ => match verb.to_ascii_lowercase().as_str() {
             "open" | "opening" => "Opening the destination",
@@ -510,5 +512,20 @@ mod tests {
             assert_eq!(progress_label(line, StepStatus::Active), expected);
             assert!(!progress_label(line, StepStatus::Failed).contains("private"));
         }
+    }
+    #[test]
+    fn closing_a_pop_up_has_its_own_words() {
+        assert_eq!(
+            progress_label("Close the pop-up", StepStatus::Active),
+            "Closing the pop-up"
+        );
+        assert_eq!(
+            progress_label("Close the pop-up", StepStatus::Done),
+            "Closed the pop-up"
+        );
+        assert_eq!(
+            progress_label("Close the pop-up", StepStatus::Failed),
+            "Couldn’t verify the close"
+        );
     }
 }

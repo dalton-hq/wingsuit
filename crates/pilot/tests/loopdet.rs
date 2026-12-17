@@ -63,3 +63,60 @@ fn reset_clears_cycle_memory() {
     d.reset();
     assert_eq!(d.observe(0xA, "x"), LoopVerdict::Ok);
 }
+
+/// Breaks if a task the model works (another round of a game, a step back to a list) is
+/// stopped for coming back to a screen it saw before: only the model can tell a new round
+/// from going in circles, and it sees its own history.
+#[test]
+fn a_model_driven_round_that_comes_back_to_the_same_screens_is_no_loop() {
+    let mut d = LoopDetector::new(3);
+    for round in 0..4 {
+        assert_eq!(
+            d.observe_in_a_row(0xA, "click:Start"),
+            LoopVerdict::Ok,
+            "{round}"
+        );
+        assert_eq!(
+            d.observe_in_a_row(0xB, "click:Blue"),
+            LoopVerdict::Ok,
+            "{round}"
+        );
+        assert_eq!(
+            d.observe_in_a_row(0xC, "click:Again"),
+            LoopVerdict::Ok,
+            "{round}"
+        );
+    }
+}
+
+/// Breaks if the model can press the same control on a screen it does not change, again and
+/// again: that is stuck, whatever the model believes.
+#[test]
+fn a_model_driven_action_that_changes_nothing_is_a_loop_on_the_limit() {
+    let mut d = LoopDetector::new(3);
+    assert_eq!(d.observe_in_a_row(0xA, "click:Save"), LoopVerdict::Ok);
+    assert_eq!(d.observe_in_a_row(0xA, "click:Save"), LoopVerdict::Ok);
+    assert_eq!(
+        d.observe_in_a_row(0xA, "click:Save"),
+        LoopVerdict::Loop { repeats: 3 }
+    );
+}
+
+#[test]
+fn another_action_in_between_starts_the_count_again() {
+    let mut d = LoopDetector::new(3);
+    d.observe_in_a_row(0xA, "click:Save");
+    d.observe_in_a_row(0xA, "click:Save");
+    assert_eq!(d.observe_in_a_row(0xA, "type:Name"), LoopVerdict::Ok);
+    assert_eq!(d.observe_in_a_row(0xA, "click:Save"), LoopVerdict::Ok);
+    assert_eq!(d.observe_in_a_row(0xA, "click:Save"), LoopVerdict::Ok);
+}
+
+#[test]
+fn reset_clears_the_run_in_a_row() {
+    let mut d = LoopDetector::new(3);
+    d.observe_in_a_row(0xA, "click:Save");
+    d.observe_in_a_row(0xA, "click:Save");
+    d.reset();
+    assert_eq!(d.observe_in_a_row(0xA, "click:Save"), LoopVerdict::Ok);
+}

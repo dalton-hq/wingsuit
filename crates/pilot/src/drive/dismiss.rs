@@ -12,7 +12,6 @@ use wingsuit_hands::driver::WebButtonLayer;
 use wingsuit_proto::screen::{Element, Rect, WindowInfo, WindowSnapshot};
 
 mod edge;
-pub(super) use edge::docked;
 mod floating;
 mod layer;
 mod timed;
@@ -1481,12 +1480,15 @@ mod tests {
     // window a real local image and optionally navigate during its capture.
     struct PageDriver {
         fake: Arc<FakeDriver>,
-        image: Vec<u8>,
+        image: std::sync::Mutex<Vec<u8>>,
         navigate: bool,
         stop: Option<tokio_util::sync::CancellationToken>,
         change: Option<&'static str>,
         refuse: bool,
         presses: AtomicUsize,
+        /// Stamp snapshots on the test's paused clock, from this start, so a countdown that
+        /// the task loop waits out also ends in the snapshots' own timestamps.
+        clock: Option<(tokio::time::Instant, u64)>,
     }
     #[async_trait::async_trait]
     impl Driver for PageDriver {
@@ -1501,7 +1503,11 @@ mod tests {
             session: &str,
             win: WindowRef,
         ) -> Result<WindowSnapshot, DriverError> {
-            self.fake.snapshot(session, win).await
+            let mut snap = self.fake.snapshot(session, win).await?;
+            if let Some((start, base)) = self.clock {
+                snap.t_ns = base + start.elapsed().as_nanos() as u64;
+            }
+            Ok(snap)
         }
         async fn click_point(
             &self,
@@ -1598,7 +1604,7 @@ mod tests {
                 }
                 self.fake.add_window(next);
             }
-            Ok(self.image.clone())
+            Ok(self.image.lock().unwrap().clone())
         }
         async fn click(&self, _: &str, _: &ElementRef) -> Result<ActionOutcome, DriverError> {
             unreachable!()
@@ -1728,7 +1734,7 @@ mod tests {
             let stop = tokio_util::sync::CancellationToken::new();
             let driver = Arc::new(PageDriver {
                 fake: fake.clone(),
-                image: if scenario == "changed pixels" {
+                image: std::sync::Mutex::new(if scenario == "changed pixels" {
                     sample(1, true, &[175], true).1
                 } else if scenario == "native changed pixels" {
                     detached(1, "single stroke").1
@@ -1744,7 +1750,7 @@ mod tests {
                     detached(1, "normal").1
                 } else {
                     png.clone()
-                },
+                }),
                 navigate: scenario.ends_with("redirect"),
                 stop: (scenario == "stop").then(|| stop.clone()),
                 change: match scenario {
@@ -1758,6 +1764,7 @@ mod tests {
                 },
                 refuse: scenario.ends_with("unsupported"),
                 presses: AtomicUsize::new(0),
+                clock: None,
             });
             let (mut ctx, _input) = AgentCtx::new(
                 "A",
@@ -1849,6 +1856,227 @@ mod tests {
                     "{scenario}: {out:?}, {clicks:?}"
                 ),
             }
+        }
+    }
+
+    /// The task loop's `close` tool: the model sees that something covers the page and decides
+    /// to close it. The tool finds, binds and presses the verified close control, waits out a
+    /// countdown first, and says so when nothing covers the page.
+    mod task_loop {
+        use super::*;
+        use crate::{
+            config::PilotConfig,
+            drive::{DriveEnd, DriveHost, Goal, drive, drive_page},
+            ui::RecordingUi,
+        };
+        use std::time::Duration;
+        use wingsuit_decide::{FakeDecider, Router};
+        use wingsuit_llm::{LlmResponse, Part, StopReason, fake::FakeLlm, router::LlmRouter};
+        use wingsuit_trace::{MemorySink, Tracer};
+
+        const CLOSE: &str = r#"{"note":"Something covers the article","actions":[{"do":"close"}]}"#;
+        const DONE: &str = r#"{"done":true,"answer":"The article is open."}"#;
+        const COVERED: &str = "covers this page";
+
+        struct Host;
+        #[async_trait::async_trait]
+        impl DriveHost for Host {
+            fn manages_leases(&self) -> bool {
+                true
+            }
+            async fn enter(&self, _: &WindowInfo) -> bool {
+                true
+            }
+            fn line(&self, _: &str) -> usize {
+                0
+            }
+            fn line_end(&self, _: usize, _: bool) {}
+        }
+
+        /// The same Safari page as the other fixtures, with nothing over it.
+        fn plain_page() -> (WindowSnapshot, Vec<u8>, WebRequest) {
+            let (base, _, _, page) = named_page();
+            let (mut snap, png) = sample(1, true, &[], false);
+            snap.info = base.info;
+            snap.elements[0].value = Some(page.url.clone());
+            snap.elements.push(base.elements.last().unwrap().clone());
+            (snap, png, page)
+        }
+
+        /// A local task loop on `snap`, whose pixels are `png`, answering with `replies`.
+        fn setup(
+            snap: &WindowSnapshot,
+            png: Vec<u8>,
+            replies: &[&str],
+        ) -> (AgentCtx, Arc<PageDriver>, Arc<FakeLlm>) {
+            let fake = Arc::new(FakeDriver::default());
+            fake.add_window(snap.clone());
+            let driver = Arc::new(PageDriver {
+                fake,
+                image: std::sync::Mutex::new(png),
+                navigate: false,
+                stop: None,
+                change: None,
+                refuse: false,
+                presses: AtomicUsize::new(0),
+                clock: Some((tokio::time::Instant::now(), wingsuit_proto::clock::now_ns())),
+            });
+            let tracer = Tracer::new("close", Arc::new(MemorySink::new()));
+            let d = Arc::new(FakeDecider::new(|_| panic!("no picker")));
+            let (mut ctx, _input) = AgentCtx::new(
+                "A",
+                driver.clone(),
+                Arc::new(Router::new(d.clone(), d, tracer.clone())),
+                Arc::new(RecordingUi::default()),
+                tracer,
+                Arc::new(PilotConfig::default()),
+            );
+            Arc::make_mut(&mut ctx.cfg).cursor_speed_ms = 100;
+            ctx.leases
+                .lock()
+                .unwrap()
+                .acquire("A", snap.info.win)
+                .unwrap();
+            let llm = Arc::new(FakeLlm::new(
+                replies
+                    .iter()
+                    .map(|text| {
+                        Ok(LlmResponse {
+                            text: (*text).into(),
+                            stop: StopReason::EndTurn,
+                            input_tokens: 1,
+                            output_tokens: 1,
+                        })
+                    })
+                    .collect(),
+            ));
+            ctx.llm = Some(Arc::new(LlmRouter::new(
+                Default::default(),
+                None,
+                llm.clone(),
+                false,
+            )));
+            (ctx, driver, llm)
+        }
+
+        fn goal() -> Goal {
+            Goal {
+                utterance: 7,
+                text: "read the help article".into(),
+            }
+        }
+
+        fn observation(llm: &FakeLlm, i: usize) -> String {
+            match llm.requests()[i]
+                .1
+                .messages
+                .first()
+                .and_then(|m| m.parts.first())
+            {
+                Some(Part::Text(text)) => text.clone(),
+                _ => String::new(),
+            }
+        }
+
+        fn clicked(driver: &PageDriver) -> bool {
+            driver
+                .fake
+                .calls()
+                .iter()
+                .any(|c| matches!(c, DriverCall::ClickPoint { .. } | DriverCall::Click { .. }))
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_covering_pop_up_is_noted_and_closed_by_its_own_button() {
+            let (snap, png, page) = layer::sample("normal");
+            let (ctx, driver, llm) = setup(&snap, png, &[CLOSE, DONE]);
+            let end = drive_page(&ctx, &snap.info, &goal(), &Host, page).await.end;
+            let first = observation(&llm, 0);
+            assert!(first.contains(COVERED), "{first}");
+            assert_eq!(driver.presses.load(Ordering::SeqCst), 1, "{end:?}");
+            assert!(!clicked(&driver), "a cover is never pressed by coordinates");
+            let second = observation(&llm, 1);
+            assert!(second.contains("close → done"), "{second}");
+            assert!(!second.contains(COVERED), "{second}");
+            assert!(matches!(end, DriveEnd::Done { .. }), "{end:?}");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn the_model_may_close_an_ad_that_does_not_block_the_page() {
+            let (snap, png, page) = advertised(1, true);
+            let (ctx, driver, llm) = setup(&snap, png, &[CLOSE, DONE]);
+            let end = drive_page(&ctx, &snap.info, &goal(), &Host, page).await.end;
+            assert!(!observation(&llm, 0).contains(COVERED));
+            assert_eq!(driver.presses.load(Ordering::SeqCst), 1, "{end:?}");
+            let second = observation(&llm, 1);
+            assert!(second.contains("close → done"), "{second}");
+            assert!(matches!(end, DriveEnd::Done { .. }), "{end:?}");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_countdown_is_waited_out_before_its_button_is_pressed() {
+            let (waiting, first) = embedded(false);
+            let (ready, done) = embedded(true);
+            let page = WebRequest {
+                url: waiting.elements[0].value.clone().unwrap(),
+                browser: Some(crate::web::Browser::Safari),
+            };
+            let (ctx, driver, llm) = setup(&waiting, first, &[CLOSE, DONE]);
+            // The ad's own countdown ends on its own: its footer becomes a Continue button.
+            let ends = {
+                let driver = driver.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(9_500)).await;
+                    driver.fake.add_window(ready);
+                    *driver.image.lock().unwrap() = done;
+                })
+            };
+            let started = tokio::time::Instant::now();
+            let end = drive_page(&ctx, &waiting.info, &goal(), &Host, page)
+                .await
+                .end;
+            ends.await.unwrap();
+            assert!(observation(&llm, 0).contains(COVERED));
+            assert!(
+                started.elapsed() >= Duration::from_secs(10),
+                "{:?}",
+                started.elapsed()
+            );
+            assert_eq!(driver.presses.load(Ordering::SeqCst), 1, "{end:?}");
+            let second = observation(&llm, 1);
+            assert!(second.contains("close → done"), "{second}");
+            assert!(matches!(end, DriveEnd::Done { .. }), "{end:?}");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn closing_a_page_nothing_covers_presses_nothing_and_says_so() {
+            let (snap, png, page) = plain_page();
+            let (ctx, driver, llm) = setup(&snap, png, &[CLOSE, DONE]);
+            drive_page(&ctx, &snap.info, &goal(), &Host, page).await;
+            assert!(!observation(&llm, 0).contains(COVERED));
+            assert_eq!(driver.presses.load(Ordering::SeqCst), 0);
+            assert!(!clicked(&driver));
+            let second = observation(&llm, 1);
+            assert!(
+                second.contains("close → failed: nothing covers the page"),
+                "{second}"
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn close_is_only_for_a_web_page() {
+            let (mut snap, png, _) = advertised(1, true);
+            snap.info.app_name = "Reader".into();
+            snap.info.bundle_id = "org.example.reader".into();
+            let (ctx, driver, llm) = setup(&snap, png, &[CLOSE, DONE]);
+            drive(&ctx, &snap.info, &goal(), &Host).await;
+            assert_eq!(driver.presses.load(Ordering::SeqCst), 0);
+            assert!(!clicked(&driver));
+            let second = observation(&llm, 1);
+            assert!(
+                second.contains("close → failed: close is for a pop-up on a web page"),
+                "{second}"
+            );
         }
     }
 }

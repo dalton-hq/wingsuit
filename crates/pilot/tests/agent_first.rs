@@ -508,3 +508,24 @@ fn the_cloud_planner_is_offered_the_size_tool() {
     assert!(wingsuit_pilot::drive::DRIVE_PROMPT.contains(r#"{"do": "size""#));
     assert!(!include_str!("../src/prompts/drive-local.json").contains("\"size\""));
 }
+
+/// Both planners can close what covers a page and leave a page that cannot do the request:
+/// the deterministic dismissal and the site fallback are tools the model chooses.
+#[test]
+fn both_planners_are_offered_the_close_and_leave_tools() {
+    use wingsuit_pilot::drive::{DRIVE_PROMPT, LOCAL_DRIVE_PROMPT, drive_schema};
+    let cloud = drive_schema().to_string();
+    let local = include_str!("../src/prompts/drive-local.json");
+    for verb in ["\"close\"", "\"leave\""] {
+        assert!(cloud.contains(verb), "{verb}: {cloud}");
+        assert!(local.contains(verb), "{verb}: {local}");
+    }
+    assert!(
+        DRIVE_PROMPT.contains(r#"{"do": "close"}"#),
+        "{DRIVE_PROMPT}"
+    );
+    assert!(
+        LOCAL_DRIVE_PROMPT.contains(r#"{"do":"close"}"#),
+        "{LOCAL_DRIVE_PROMPT}"
+    );
+}

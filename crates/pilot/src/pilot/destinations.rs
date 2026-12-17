@@ -1,9 +1,8 @@
 //! Resolve a new goal from the user's words alone. Explicit, local destinations
-//! keep their fast paths. Model guesses never pick a foreground window.
+//! keep their fast paths. Model guesses never pick a foreground window. Once a
+//! found page is open and verified, the task loop works it, pinned to that page.
 use super::*;
 use crate::drive::destination::{self, Intent, Resolution};
-
-use crate::drive::interactive::Progress;
 
 const CONTEXT_TTL: Duration = Duration::from_secs(150);
 
@@ -12,7 +11,8 @@ struct Active {
     /// focused, exactly matching browser page may claim the first follow-up.
     win: Option<WindowRef>,
     plan: destination::Plan,
-    progress: Progress,
+    /// The page at its last verified address. A follow-up resumes only on it.
+    page: web::WebRequest,
 }
 
 /// The user's goal survives a clarification, a recoverable failure, or
@@ -215,6 +215,22 @@ impl Recent {
         }
         text
     }
+
+    /// Keeps a reply or a correction for the next run, with the first clarification and the
+    /// latest four.
+    fn remember(&mut self, reply: String) {
+        if self.replies.len() >= 5 {
+            self.replies.remove(1);
+        }
+        self.replies.push(reply);
+    }
+
+    /// Words the user said over the task loop stay part of the goal for the next run.
+    fn keep_added(&mut self, added: Vec<String>) {
+        for said in added {
+            self.remember(format!("They added: {said}"));
+        }
+    }
 }
 
 impl Turn {
@@ -254,7 +270,7 @@ impl Turn {
             active: Some(Active {
                 win: None,
                 plan,
-                progress: Progress::new(page),
+                page,
             }),
             replies: Vec::new(),
             question: None,
@@ -359,35 +375,23 @@ impl Turn {
             *lock(&self.shared.recent_web) = Some(recent);
             return true;
         }
-        let address = recent.address_reply(&self.text);
-        let reply = if address {
-            "User specified the destination directly.".into()
-        } else if recent.pending_count.is_some() {
-            "The user is setting the requested repetition count.".into()
+        // An address or a count still has to be read against its question, before any page.
+        let question = if recent.address_reply(&self.text) || recent.pending_count.is_some() {
+            recent.question.clone()
         } else {
-            match recent.question.take() {
-                Some(question) => format!(
-                    "Prior question (context only): {question:?}\nUser reply: {:?}",
-                    self.text
-                ),
-                None => format!("User follow-up: {:?}", self.text),
-            }
+            recent.question.take()
         };
-        if recent.replies.len() >= 5 {
-            // Preserve the original clarification and the latest four turns.
-            recent.replies.remove(1);
-        }
-        recent.replies.push(reply);
+        // The goal reads the way the task loop's own replies and corrections read.
+        let reply = match question {
+            Some(question) => format!("You asked: {question}\nThey answered: {}", self.text),
+            None => format!("They added: {}", self.text),
+        };
+        recent.remember(reply);
         if let Some(bound) = &mut recent.active
-            && (bound.progress.completed >= bound.plan.count || bound.plan.intent == Intent::Open)
+            && bound.plan.intent == Intent::Open
         {
-            bound.progress.completed = 0;
-            bound.plan.count = 1;
+            // The page alone was the request. These words are the work to do on it.
             bound.plan.intent = Intent::Act;
-            bound.plan.success = format!(
-                "Perform the latest follow-up on this page. Verify a new result for {:?}.",
-                self.text
-            );
         }
         self.run_goal(recent).await
     }
@@ -421,7 +425,7 @@ impl Turn {
             _ => "failed",
         };
         self.ctx.tracer.mark(names::DECIDE_RULE,Some(self.utterance),Some(self.name()),
-            json!({"rule":"web.end","status":end,"resumed":resumed,"bound":bound,"client":self.task.is_some(),"completed":recent.active.as_ref().map(|a|a.progress.completed)}));
+            json!({"rule":"web.end","status":end,"resumed":resumed,"bound":bound,"client":self.task.is_some()}));
         if self.task.is_none()
             && self.open_mode == OpenMode::Visible
             && !self.cancel().is_cancelled()
@@ -491,14 +495,9 @@ impl Turn {
             self.ui
                 .send(CoreMsg::Bar(crate::ui::bar_driving(self.name(), s)))
         };
-        let goal = drive::Goal {
+        let mut goal = drive::Goal {
             utterance: self.utterance,
             text: recent.goal(),
-        };
-        let host = PanelHost {
-            turn: self,
-            lines: Mutex::new(Vec::new()),
-            added: Mutex::new(Vec::new()),
         };
         if let Some(active) = &mut recent.active {
             note("Checking the same page…");
@@ -511,16 +510,14 @@ impl Turn {
             };
             verified_page();
             active.win = Some(win.win);
-            return drive::interactive::run(
-                &self.ctx,
-                &win,
-                &goal,
-                &host,
-                &mut active.progress,
-                &active.plan,
-            )
-            .await
-            .unwrap_or_else(StepOutcome::Failed);
+            let (driven, added) = self.drive_on_page(&goal, &win, active.page.clone()).await;
+            if let Some(page) = driven.page.clone()
+                && driven.win.win == win.win
+            {
+                active.page = page;
+            }
+            recent.keep_added(added);
+            return driven.outcome(&goal);
         }
         let resolution = if recent.pending_count.is_some() {
             let Some(n) = repeat_answer(&self.text) else {
@@ -559,8 +556,6 @@ impl Turn {
         };
         let mut reason = None;
         let mut remaining = plan.pages.clone().into_iter();
-        let mut direct = None;
-        let mut reopened = false;
         let mut tried = Vec::new();
         let mut retry = recent.replies.is_empty()
             && plan.intent == Intent::Act
@@ -571,7 +566,7 @@ impl Turn {
             if !self.checkpoint().await {
                 return StepOutcome::Cancelled;
             }
-            if direct.is_none() && remaining.len() == 0 && retry {
+            if remaining.len() == 0 && retry {
                 retry = false;
                 note("Looking for another way…");
                 remaining = match destination::alternatives(
@@ -588,15 +583,13 @@ impl Turn {
                     Err(_) => break,
                 };
             }
-            let recovering = direct.is_some();
-            let Some(mut page) = direct.take().or_else(|| remaining.next()) else {
+            let Some(mut page) = remaining.next() else {
                 break;
             };
             if tried.contains(&page) {
                 continue;
             }
-            if !recovering
-                && !tried.is_empty()
+            if !tried.is_empty()
                 && recent.replies.is_empty()
                 && plan.choose_method
                 && plan.count > 1
@@ -628,9 +621,7 @@ impl Turn {
                     _ => {}
                 }
             }
-            if recovering {
-                note("Opening the requested section directly…");
-            } else if !tried.is_empty() {
+            if !tried.is_empty() {
                 note(&format!("Trying {} instead", page.host()));
             }
             tried.push(page.clone());
@@ -660,13 +651,12 @@ impl Turn {
                 Err(out) => return out,
             };
             verified_page();
-            let mut progress = Progress::new(page.clone());
             if plan.intent == Intent::Open {
                 let label = copy::web_label(page.host(), page.browser);
                 recent.active = Some(Active {
                     win: Some(win.win),
                     plan,
-                    progress,
+                    page,
                 });
                 return StepOutcome::Done {
                     action: ActionKind::Open,
@@ -675,31 +665,37 @@ impl Turn {
                     changed: true,
                 };
             }
-            match drive::interactive::run(&self.ctx, &win, &goal, &host, &mut progress, &plan).await
+            // The verified page goes to the task loop, pinned: it plans, batches, looks and
+            // thinks on it like on any window, and every action checks the address first.
+            let (driven, added) = self.drive_on_page(&goal, &win, page.clone()).await;
+            // The site cannot do it, and nothing ran on it: the next candidate gets the goal,
+            // with what the user added meanwhile. The page's words stay out of the next pick.
+            if let drive::DriveEnd::Unsuitable(why) = &driven.end
+                && driven.last_action.is_none()
             {
-                Ok(out) => {
-                    recent.active = Some(Active {
-                        win: Some(win.win),
-                        plan,
-                        progress,
-                    });
-                    return out;
-                }
-                Err(why) => {
-                    // This section came from a verified public link before
-                    // any submission. Use the same site and original limit.
-                    if !reopened
-                        && recent.replies.is_empty()
-                        && progress.completed == 0
-                        && let Some(link) = progress.section.take()
-                        && !tried.contains(&link)
-                    {
-                        direct = Some(link);
-                        reopened = true;
-                    }
-                    reason = Some(why);
-                }
+                self.ctx.tracer.mark(
+                    names::DECIDE_RULE,
+                    Some(self.utterance),
+                    Some(self.name()),
+                    json!({"rule":"web.unsuitable"}),
+                );
+                reason = Some(why.clone());
+                goal = goal.adding(&added);
+                recent.keep_added(added);
+                continue;
             }
+            let page = driven
+                .page
+                .clone()
+                .filter(|_| driven.win.win == win.win)
+                .unwrap_or(page);
+            recent.active = Some(Active {
+                win: Some(win.win),
+                plan,
+                page,
+            });
+            recent.keep_added(added);
+            return driven.outcome(&goal);
         }
         StepOutcome::Failed(reason.unwrap_or_else(|| copy::DRIVE_INCOMPLETE.into()))
     }
@@ -745,7 +741,7 @@ impl Turn {
             .page_snapshot(&self.ctx.session, win.win)
             .await
             .map_err(|_| changed())?;
-        let page = &active.progress.page;
+        let page = &active.page;
         if (active.win.is_none() && !snap.info.focused) || !page.matches_exactly(&snap, &win) {
             return Err(changed());
         }

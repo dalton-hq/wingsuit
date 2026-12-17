@@ -154,13 +154,33 @@
               "do": {
                 "enum": [
                   "wait",
-                  "look"
+                  "look",
+                  "close"
                 ],
                 "type": "string"
               }
             },
             "required": [
               "do"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "do": {
+                "enum": [
+                  "leave"
+                ],
+                "type": "string"
+              },
+              "text": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "do",
+              "text"
             ],
             "type": "object"
           }

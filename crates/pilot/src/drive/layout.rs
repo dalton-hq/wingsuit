@@ -1,26 +1,19 @@
 //! Read-only spatial context for a verified top-level document.
 
-mod grid;
-
 use crate::vision::{decode_rgba, png_size};
 use wingsuit_proto::screen::{Element, Rect, WindowSnapshot};
 
-/// Coordinates are centers in window points. Rows and cells are observations,
-/// never control numbers. Keep repeated labels and stop at a complete cell.
-#[cfg(test)]
+/// The page's visible text in rows, top to bottom, each cell with its center in window points
+/// and, when the pixels allow, the color behind it. Rows and cells are observations, never
+/// control numbers. Keep repeated labels and stop at a complete cell.
 pub(super) fn summary(snap: &WindowSnapshot, png: Option<&[u8]>, secrets: &[String]) -> String {
     let image = png.and_then(|bytes| Image::read(bytes, snap.info.frame));
-    with_fills(snap, image.as_ref(), secrets, &mut Default::default())
+    rows(snap, image.as_ref(), secrets)
 }
 
-/// Capture the controls' appearance in the same decode as the visible rows.
-/// Associate samples with AX indices, never with page-supplied text.
-pub(super) fn with_fills(
-    snap: &WindowSnapshot,
-    image: Option<&Image>,
-    secrets: &[String],
-    fills: &mut std::collections::HashMap<u32, String>,
-) -> String {
+/// Sample each cell's fill in the same decode as the visible rows, by its position, never by
+/// page-supplied text.
+fn rows(snap: &WindowSnapshot, image: Option<&Image>, secrets: &[String]) -> String {
     let win = snap.info.frame;
     if !snap.info.on_screen || win.w <= 0. || win.h <= 0. {
         return String::new();
@@ -60,7 +53,7 @@ pub(super) fn with_fills(
             {
                 return None;
             }
-            Some((e.frame, text, e.idx))
+            Some((e.frame, text))
         })
         .collect();
     if cells.is_empty() {
@@ -69,17 +62,17 @@ pub(super) fn with_fills(
     cells.sort_by(|a, b| a.0.center().1.total_cmp(&b.0.center().1));
     let mut rest = cells.as_mut_slice();
     let mut out = String::new();
-    while let Some(&(first, _, _)) = rest.first() {
+    while let Some(&(first, _)) = rest.first() {
         let y = first.center().1;
         // Anchor the row to the first center so small offsets cannot chain into the next row.
         let count = rest
             .iter()
-            .take_while(|(r, _, _)| r.center().1 - y <= (first.h.min(r.h) * 0.4).clamp(2., 12.))
+            .take_while(|(r, _)| r.center().1 - y <= (first.h.min(r.h) * 0.4).clamp(2., 12.))
             .count();
         let (row, tail) = rest.split_at_mut(count);
         rest = tail;
         row.sort_by(|a, b| a.0.center().0.total_cmp(&b.0.center().0));
-        for (n, (rect, text, idx)) in row.iter().enumerate() {
+        for (n, (rect, text)) in row.iter().enumerate() {
             let prefix = if n > 0 {
                 " | ".into()
             } else {
@@ -92,9 +85,6 @@ pub(super) fn with_fills(
             let color = image
                 .and_then(|im| im.background(*rect))
                 .unwrap_or_default();
-            if !color.is_empty() {
-                fills.insert(*idx, color.trim().to_owned());
-            }
             let cell = format!("{prefix}x={:.0} {text:?}{color}", rect.center().0 - win.x);
             if out.len() + cell.len() > 3200 {
                 return out;
@@ -146,7 +136,7 @@ fn label(e: &Element, secrets: &[String]) -> Option<String> {
     Some(super::clip(raw, 48))
 }
 
-pub(super) struct Image {
+struct Image {
     rgba: Vec<u8>,
     win: Rect,
     w: usize,
@@ -154,7 +144,7 @@ pub(super) struct Image {
 }
 
 impl Image {
-    pub(super) fn read(png: &[u8], win: Rect) -> Option<Self> {
+    fn read(png: &[u8], win: Rect) -> Option<Self> {
         let (w, h) = png_size(png)?;
         if u64::from(w) * u64::from(h) > 24_000_000
             || ((w as f64 / win.w) / (h as f64 / win.h) - 1.).abs() > 0.02

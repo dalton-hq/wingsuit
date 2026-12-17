@@ -3,10 +3,7 @@
 //! A label, an arrow or the presence of an iframe alone is insufficient.
 use super::*;
 
-pub(in crate::drive) fn docked<'a>(
-    snap: &'a WindowSnapshot,
-    root: &Element,
-) -> Option<&'a Element> {
+fn docked<'a>(snap: &'a WindowSnapshot, root: &Element) -> Option<&'a Element> {
     let win = snap.info.frame;
     if !outer(root) || !win.intersects(&root.frame) || !snap.info.on_screen {
         return None;
@@ -78,7 +75,7 @@ pub(super) fn bind(snap: &WindowSnapshot, root: &Element, icon: Rect) -> Option<
     }
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut hash = DefaultHasher::new();
-    super::super::interactive::control_state(snap).hash(&mut hash);
+    super::super::page_controls::control_state(snap).hash(&mut hash);
     for button in snap.elements.iter().filter(|e| {
         super::super::link::in_document(e) && e.role == "AXButton" && e.frame.intersects(&f)
     }) {

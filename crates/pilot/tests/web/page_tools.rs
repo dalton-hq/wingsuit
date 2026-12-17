@@ -1,8 +1,8 @@
 //! On an open page the planner keeps its tools: several actions per turn,
 //! keys, and a fresh read when a click can't be verified. The page address is
-//! still checked before every action, so a navigation ends the batch.
+//! still checked before every action, so a navigation ends the batch. A page
+//! Wingsuit finds and opens itself goes to the same loop, pinned to that page.
 use super::*;
-use wingsuit_llm::Part;
 use wingsuit_proto::screen::WindowSnapshot;
 
 const GAME: &str = "https://www.nytimes.com/games/wordle/index.html";
@@ -98,25 +98,6 @@ async fn panel(p: &P, request: &str) {
     idle(p).await;
 }
 
-fn observation(llm: &FakeLlm, i: usize) -> String {
-    let Part::Text(text) = &llm.requests()[i].1.messages[0].parts[0] else {
-        panic!("a text observation");
-    };
-    text.clone()
-}
-
-/// The number the observation gives the element labelled `label`.
-fn number(observation: &str, label: &str) -> u32 {
-    observation
-        .lines()
-        .find_map(|line| {
-            let (n, rest) = line.split_once(". ")?;
-            rest.ends_with(&format!("\"{label}\""))
-                .then(|| n.trim().parse().ok())?
-        })
-        .unwrap_or_else(|| panic!("{label} is not listed in {observation}"))
-}
-
 const SOLVED: &str =
     r#"{"note":"Solved","actions":[],"answer":"Solved in one guess","ask":null,"done":true}"#;
 
@@ -198,6 +179,37 @@ async fn a_click_that_leaves_the_page_ends_the_batch() {
     assert_eq!(clicks(&p.fake), ["m:50"], "{:?}", outcomes(&p));
 }
 
+/// Breaks if a link that changes its own page in place (a tab, the next step of an exercise,
+/// a key drawn as a link) is an unverified click: the batch would stop there, and the next
+/// turn would hear the click may not have happened.
+#[tokio::test(start_paused = true)]
+async fn a_link_that_changes_its_page_in_place_is_a_verified_click() {
+    let mut page = game();
+    let key = page
+        .elements
+        .iter_mut()
+        .find(|e| e.label == "add c")
+        .expect("the c key");
+    key.role = "AXLink".into();
+    key.path = "AXWindow/AXWebArea/AXGroup/AXLink".into();
+    let (probe, _, probe_llm) = page_pilot_on(page.clone(), &[SOLVED]);
+    panel(&probe, "nyt wordle is open in safari, finish the game").await;
+    let first = observation(&probe_llm, 0);
+    let c = number(&first, "add c");
+    let r = number(&first, "add r");
+    let batch = format!(
+        r#"{{"note":"Guessing","actions":[{{"do":"click","n":{c}}},{{"do":"click","n":{r}}}],"answer":null,"ask":null,"done":false}}"#
+    );
+    let (p, _, llm) = page_pilot_on(page, &[&batch, SOLVED]);
+    panel(&p, "nyt wordle is open in safari, finish the game").await;
+    assert_eq!(clicks(&p.fake), ["m:50", "m:51"], "{:?}", outcomes(&p));
+    let after = observation(&llm, 1);
+    assert!(
+        after.contains("1st letter, C") && !after.contains("couldn't be verified"),
+        "{after}"
+    );
+}
+
 /// A full board: six rows of five tiles under a page's worth of its own text. Every tile
 /// reaches the planner, the newest row included, and so does every key.
 #[tokio::test(start_paused = true)]
@@ -259,4 +271,151 @@ async fn the_whole_board_reaches_the_planner() {
     for i in 0..50 {
         number(&first, &format!("Section {i}"));
     }
+}
+
+/// What the destination planner answers for a request that names no address.
+const FOUND: &str = r#"{"kind":"web","target":"https://www.nytimes.com/games/wordle/index.html","service":"Wordle","success":"Solve today's puzzle","intent":"act","count":1}"#;
+
+/// The game is not open yet: the destination planner finds it and Wingsuit opens it.
+fn found_pilot(replies: &[&str]) -> (P, Arc<FakeOpener>, Arc<FakeLlm>) {
+    let opener = Arc::new(FakeOpener::default());
+    let script = std::iter::once(FOUND)
+        .chain(replies.iter().copied())
+        .map(end_turn)
+        .collect();
+    let llm = Arc::new(FakeLlm::new(script));
+    let p = web_pilot_with(
+        opener.clone(),
+        picker(&[]),
+        PilotConfig::default(),
+        Some(llm_router(llm.clone(), llm.clone(), true)),
+    );
+    (p, opener, llm)
+}
+
+/// Says `request`, and shows the game once Wingsuit has asked the browser for it.
+async fn open_and_play(p: &P, opener: &FakeOpener, request: &str) {
+    type_in(p, request).await;
+    until(|| !opener.opened().is_empty() || !outcomes(p).is_empty()).await;
+    let mut page = game();
+    page.info.focused = false;
+    p.fake.add_window(page);
+    wire(p);
+    idle(p).await;
+}
+
+const PLAY: &str = "play today's wordle for me";
+
+#[tokio::test(start_paused = true)]
+async fn a_page_wingsuit_opens_is_worked_by_the_task_loop() {
+    let (probe, probe_opener, probe_llm) = found_pilot(&[SOLVED]);
+    open_and_play(&probe, &probe_opener, PLAY).await;
+    let requests = probe_llm.requests();
+    assert!(requests.len() > 1, "{:?}", outcomes(&probe));
+    assert!(
+        requests[1]
+            .1
+            .system
+            .starts_with("You are the hands of Wingsuit"),
+        "{}",
+        requests[1].1.system
+    );
+    let first = observation(&probe_llm, 1);
+    let mut actions: Vec<String> = KEYS
+        .iter()
+        .map(|k| {
+            format!(
+                r#"{{"do":"click","n":{}}}"#,
+                number(&first, &format!("add {k}"))
+            )
+        })
+        .collect();
+    actions.push(format!(
+        r#"{{"do":"click","n":{}}}"#,
+        number(&first, "enter")
+    ));
+    let guess = format!(
+        r#"{{"note":"Guessing CRANE","actions":[{}],"answer":null,"ask":null,"done":false}}"#,
+        actions.join(",")
+    );
+
+    let (p, opener, llm) = found_pilot(&[&guess, SOLVED]);
+    open_and_play(&p, &opener, PLAY).await;
+    assert_eq!(opener.opened(), [(GAME.to_owned(), Some(Browser::Safari))]);
+    assert_eq!(
+        clicks(&p.fake),
+        ["m:50", "m:51", "m:52", "m:53", "m:54", "m:60"],
+        "{:?}",
+        outcomes(&p)
+    );
+    assert_eq!(llm.requests().len(), 3, "{:?}", outcomes(&p));
+    let after = observation(&llm, 2);
+    assert!(after.contains("1st letter, C, correct"), "{after}");
+    assert!(
+        matches!(outcomes(&p).as_slice(), [StepOutcome::Answered { text }] if text == "Solved in one guess"),
+        "{:?}",
+        outcomes(&p)
+    );
+    // The page was never handed to anything but its own browser window.
+    assert_eq!(snapshots_of(&p.fake, MAIL), 0);
+}
+
+/// A look at a page also reads the page's own rows: each cell where it is, with the color
+/// behind it, measured on this Mac. A game's key colors reach even a planner that cannot see
+/// the pixels.
+#[tokio::test(start_paused = true)]
+async fn a_look_at_a_page_reads_its_rows_and_their_colors() {
+    use wingsuit_proto::screen::Rect;
+    let mut page = game();
+    page.elements.truncate(2);
+    page.elements[0].frame = Rect {
+        x: 0.,
+        y: 80.,
+        w: 800.,
+        h: 520.,
+    };
+    for (i, key) in ["c", "r"].iter().enumerate() {
+        let mut button = el(
+            50 + i as u32,
+            "AXButton",
+            &format!("add {key}"),
+            r(20. + 100. * i as f64, 300.),
+        );
+        button.path = "AXWindow/AXWebArea/AXGroup/AXButton".into();
+        page.elements.push(button);
+    }
+    // White, with a green key and a yellow key, at the window's own scale.
+    let (green, yellow) = ([0x6a, 0xaa, 0x64], [0xc9, 0xb4, 0x58]);
+    let pixels: Vec<u8> = (0..800 * 600)
+        .flat_map(|i| {
+            let (x, y) = (i % 800, i / 800);
+            match (x, y) {
+                (20..100, 300..324) => green,
+                (120..200, 300..324) => yellow,
+                _ => [255, 255, 255],
+            }
+        })
+        .collect();
+    let mut png = Vec::new();
+    let mut encoder = png::Encoder::new(&mut png, 800, 600);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder
+        .write_header()
+        .unwrap()
+        .write_image_data(&pixels)
+        .unwrap();
+    let win = page.info.win;
+    let look = r#"{"note":"Reading the board","actions":[{"do":"look"}],"answer":null,"ask":null,"done":false}"#;
+    let (p, _, llm) = page_pilot_on(page, &[look, "A word game's keyboard.", SOLVED]);
+    p.fake.set_capture(win, png);
+    panel(&p, "nyt wordle is open in safari, finish the game").await;
+    let seen = llm
+        .requests()
+        .iter()
+        .map(|(_, request)| shown(request))
+        .find(|text| text.contains("<look>"))
+        .expect("a turn after the look");
+    assert!(seen.contains("\"add c\" green#6aaa64"), "{seen}");
+    assert!(seen.contains("\"add r\" yellow#c9b458"), "{seen}");
 }

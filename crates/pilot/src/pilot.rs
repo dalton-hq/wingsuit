@@ -5200,42 +5200,71 @@ impl Turn {
         win: &WindowInfo,
         seed: Vec<String>,
     ) -> StepOutcome {
+        let (driven, added) = self.run_loop(goal, win, seed, None).await;
+        if let drive::DriveEnd::Asked(q) = &driven.end
+            && self.task.is_none()
+        {
+            self.ui.remember_question(DriveAsk {
+                agent: self.name().to_owned(),
+                utterance: self.utterance,
+                shell: self.shared.shell.subscribe(),
+                cancel: self.cancel().clone(),
+                // The reply goes on with the goal as the user corrected it.
+                goal: goal.adding(&added).text,
+                question: q.clone(),
+                win: driven.win.clone(),
+                until: Instant::now() + DRIVE_ASK_TTL,
+            });
+        }
+        driven.outcome(goal)
+    }
+
+    /// The task loop on `page`, a web page this request opened and verified in `win`. A question
+    /// it asks is the caller's to keep, with the words the user added while it worked.
+    async fn drive_on_page(
+        &self,
+        goal: &drive::Goal,
+        win: &WindowInfo,
+        page: web::WebRequest,
+    ) -> (drive::Driven, Vec<String>) {
+        self.run_loop(goal, win, Vec::new(), Some(page)).await
+    }
+
+    /// The loop itself, from `win` or on `page` (which starts with no `seed`). The user's own
+    /// request takes what they say over it while it runs, and an answer it gives stays on the
+    /// bar. Returns what it did and the words the user added, oldest first.
+    async fn run_loop(
+        &self,
+        goal: &drive::Goal,
+        win: &WindowInfo,
+        seed: Vec<String>,
+        page: Option<web::WebRequest>,
+    ) -> (drive::Driven, Vec<String>) {
         let host = PanelHost {
             turn: self,
             lines: Mutex::new(Vec::new()),
             added: Mutex::new(Vec::new()),
         };
-        // The user's own request takes what they say or type over it while it runs.
         let steering = self
             .task
             .is_none()
             .then(|| Steering::open(&self.shared, self.seat, self.name(), self.cancel().clone()));
-        let driven = drive::drive_seeded(&self.ctx, win, goal, &host, seed).await;
+        let driven = match page {
+            Some(page) => drive::drive_page(&self.ctx, win, goal, &host, page).await,
+            None => drive::drive_seeded(&self.ctx, win, goal, &host, seed).await,
+        };
         drop(steering);
-        match &driven.end {
-            drive::DriveEnd::Asked(q) if self.task.is_none() => {
-                self.ui.remember_question(DriveAsk {
-                    agent: self.name().to_owned(),
-                    utterance: self.utterance,
-                    shell: self.shared.shell.subscribe(),
-                    cancel: self.cancel().clone(),
-                    // The reply goes on with the goal as the user corrected it.
-                    goal: goal.adding(&texts(&lock(&host.added))).text,
-                    question: q.clone(),
-                    win: driven.win.clone(),
-                    until: Instant::now() + DRIVE_ASK_TTL,
-                });
-            }
-            // The answer stays on the bar when the request ends.
-            drive::DriveEnd::Done {
-                answer: Some(answer),
-            } => *lock(&self.cant_tell) = Some(bar_answer(self.name(), answer)),
-            _ => {}
+        if let drive::DriveEnd::Done {
+            answer: Some(answer),
+        } = &driven.end
+        {
+            *lock(&self.cant_tell) = Some(bar_answer(self.name(), answer));
         }
         if let Some(text) = &driven.cant_tell {
             *lock(&self.cant_tell) = Some(bar_problem(self.name(), text));
         }
-        driven.outcome(goal)
+        let added = texts(&lock(&host.added));
+        (driven, added)
     }
 
     fn start_group(&self, names: &[String]) -> Arc<Group> {

@@ -60,10 +60,10 @@ pub(crate) mod dismiss;
 pub(crate) mod edit;
 mod fields;
 pub(crate) mod format;
-pub(crate) mod interactive;
 mod layout;
 pub(crate) mod link;
 pub(crate) mod observation;
+pub(crate) mod page_controls;
 mod workspace;
 
 /// The loop's stable instructions (byte-stable, so the prompt cache applies).
@@ -111,6 +111,13 @@ const REASON_MAX_TOKENS: u32 = 16_000;
 const BEFORE_ASKING: &str = "You were about to ask the person this. Look again and resolve it yourself: read the window, try the likely way, and check the result. Ask only for a decision that is theirs to make, information that is nowhere on screen, or permission for a consequential step. The drafted question:";
 /// Output budget of a `look` description.
 const LOOK_MAX_TOKENS: u32 = 1024;
+/// The longest the close tool waits out a pop-up's countdown, from its first look.
+const COVER_WAIT: Duration = Duration::from_secs(34);
+/// What a page observation says when something covers the page: every control under it is
+/// refused until the cover is closed.
+const COVER_NOTE: &str = "<cover>Something covers this page (an ad, a dialog or a pop-up), so the controls under it can't be pressed. Close it first: {\"do\":\"close\"}.</cover>\n";
+/// Why the close tool pressed nothing on a cover it could not bind.
+const COVER_UNVERIFIED: &str = "something covers the page, but its close control can't be verified. Wait for it, or leave the page";
 /// The last words of every turn: small models follow what they read last.
 const TURN_TAIL: &str = "If what you see shows the goal reached, or answers the question, finish now: done true, no actions. Otherwise the next actions, using only numbers and menus listed above.";
 /// The Deep role's instructions for `look`: describe, never point.
@@ -218,6 +225,9 @@ pub enum DriveEnd {
     Asked(String),
     /// The loop stopped itself (a limit, a loop, the model); the text says why.
     Stopped(String),
+    /// The model found the page cannot do the goal at all (the wrong variant, only a demo, an
+    /// account needed); the text says why. A caller that chose the page can try another.
+    Unsuitable(String),
     Cancelled,
     /// An action ended the loop with this outcome (a blackout window, a refused risky action).
     Ended(StepOutcome),
@@ -235,6 +245,8 @@ pub struct Driven {
     pub last_action: Option<StepOutcome>,
     /// The window the loop ended in.
     pub win: WindowInfo,
+    /// The web page the loop worked on, at its last verified address.
+    pub page: Option<WebRequest>,
     /// A risky or confirmed action whose check could not tell whether it landed.
     pub cant_tell: Option<String>,
 }
@@ -249,7 +261,9 @@ impl Driven {
                 .clone()
                 .unwrap_or_else(|| StepOutcome::Failed(copy::DRIVE_INCOMPLETE.to_string())),
             DriveEnd::Asked(q) => StepOutcome::Question(q.clone()),
-            DriveEnd::Stopped(text) => StepOutcome::Failed(text.clone()),
+            DriveEnd::Stopped(text) | DriveEnd::Unsuitable(text) => {
+                StepOutcome::Failed(text.clone())
+            }
             DriveEnd::Cancelled => StepOutcome::Cancelled,
             DriveEnd::Ended(out) => out.clone(),
         }
@@ -293,6 +307,11 @@ pub enum Verb {
     Think,
     /// The whole rich-text document at `n` points, stepped and read back (never saved).
     Size,
+    /// The page cannot do the goal at all; `text` says why. Ends the run before anything else.
+    Leave,
+    /// Close what covers a web page (an ad, a dialog, a pop-up) by its own verified close
+    /// control, after waiting out a countdown. Pages only.
+    Close,
 }
 
 impl Verb {
@@ -309,6 +328,8 @@ impl Verb {
             Verb::Look => "look",
             Verb::Think => "think",
             Verb::Size => "size",
+            Verb::Leave => "leave",
+            Verb::Close => "close",
         }
     }
 }
@@ -374,7 +395,7 @@ pub fn drive_schema() -> Value {
                     "properties": {
                         "do": {"type": "string", "enum": [
                             "click", "type", "key", "menu", "scroll", "open", "select", "wait", "look",
-                            "think", "size"
+                            "think", "size", "leave", "close"
                         ]},
                         "n": int_or_null,
                         "text": str_or_null,
@@ -706,6 +727,10 @@ async fn observe(
     {
         text.push_str(&format!("<screen_text>\n{words}\n</screen_text>\n"));
     }
+    // A cover refuses every click under it: the model has to close it first.
+    if page && dismiss::obstructed(&snap) {
+        text.push_str(COVER_NOTE);
+    }
     if let Some(look) = look {
         text.push_str(&format!("<look>\n{look}\n</look>\n"));
     }
@@ -724,9 +749,14 @@ async fn observe(
 
 /// The OCR's words for `win`, when this agent may take its pixels and has OCR.
 async fn ocr_text(ctx: &AgentCtx, win: &WindowInfo) -> Option<String> {
+    ctx.ocr.as_ref()?;
+    ocr_words(ctx, win, &verify::capture(ctx, win).await?).await
+}
+
+/// The OCR's words in `png`, a capture of `win`.
+async fn ocr_words(ctx: &AgentCtx, win: &WindowInfo, png: &[u8]) -> Option<String> {
     let engine = ctx.ocr.clone()?;
-    let png = verify::capture(ctx, win).await?;
-    let boxes = engine.recognize(&png, win.frame).await.ok()?;
+    let boxes = engine.recognize(png, win.frame).await.ok()?;
     let lines: Vec<String> = boxes
         .iter()
         .map(|b| clip(&b.text, MAX_LINE_CHARS))
@@ -738,16 +768,36 @@ async fn ocr_text(ctx: &AgentCtx, win: &WindowInfo) -> Option<String> {
 
 /// What the window's pixels show, as text: the OCR's words, and in the cloud the Deep role's
 /// description. Never for a window this agent may not capture.
-async fn look(ctx: &AgentCtx, llm: &LlmRouter, win: &WindowInfo, goal: &Goal) -> String {
+async fn look(
+    ctx: &AgentCtx,
+    llm: &LlmRouter,
+    win: &WindowInfo,
+    goal: &Goal,
+    page: bool,
+) -> String {
     if !verify::may_capture(ctx, win) {
         return "(I may not look at this window.)".into();
     }
     let mut out = Vec::new();
-    if let Some(words) = ocr_text(ctx, win).await {
+    // One capture serves the OCR, the page's rows and the description; none when none reads it.
+    let png = if ctx.ocr.is_some() || page || llm.uses_cloud_for(LlmRole::Deep) {
+        verify::capture(ctx, win).await
+    } else {
+        None
+    };
+    if let Some(png) = &png
+        && let Some(words) = ocr_words(ctx, win, png).await
+    {
         out.push(words);
     }
+    // A page's own rows, measured on this Mac: where each cell is and the color behind it.
+    if page && let Some(rows) = page_rows(ctx, win, png.clone()).await {
+        out.push(format!(
+            "The page's rows, top to bottom (y and x in window points; a color is the fill behind the text):\n{rows}"
+        ));
+    }
     if llm.uses_cloud_for(LlmRole::Deep)
-        && let Some(png) = verify::capture(ctx, win).await
+        && let Some(png) = png
         && let Some((png, _)) = crate::vision::fit_for_claude(&png)
     {
         let (client, model) = llm.pick(LlmRole::Deep);
@@ -773,6 +823,24 @@ async fn look(ctx: &AgentCtx, llm: &LlmRouter, win: &WindowInfo, goal: &Goal) ->
     } else {
         out.join("\n")
     }
+}
+
+/// The current page's visible text in rows, with the fill behind each cell when `png` shows
+/// the same window. Typed secrets and other documents never appear.
+async fn page_rows(ctx: &AgentCtx, win: &WindowInfo, png: Option<Vec<u8>>) -> Option<String> {
+    let snap = ctx.driver.page_snapshot(&ctx.session, win.win).await.ok()?;
+    if snap.info.win != win.win
+        || snap.info.bundle_id != win.bundle_id
+        || !ctx.cfg.blackout_list().allows(&snap.info.bundle_id)
+    {
+        return None;
+    }
+    let secrets = ctx.typed_secrets();
+    let rows =
+        tokio::task::spawn_blocking(move || layout::summary(&snap, png.as_deref(), &secrets))
+            .await
+            .ok()?;
+    (!rows.is_empty()).then_some(rows)
 }
 
 // ---------------------------------------------------------------- decide
@@ -1473,7 +1541,7 @@ fn sensitive(app: &str) -> Option<&'static str> {
 /// the note.
 fn unasked(goal: &Goal, win: &WindowInfo, act: &Act, note: &str) -> Option<String> {
     match act.verb {
-        Verb::Wait | Verb::Look | Verb::Think | Verb::Size => None,
+        Verb::Wait | Verb::Look | Verb::Think | Verb::Size | Verb::Leave | Verb::Close => None,
         Verb::Open => {
             let app = act.app.as_deref().unwrap_or("").trim();
             if app.is_empty() || names(goal, app) {
@@ -1507,13 +1575,30 @@ fn element(obs: &Observed, n: u32) -> Option<&Element> {
 
 /// Recognize the intended operation at its source. Only fixed labels cross
 /// into shared progress. The actual keys and menu paths stay in history.
-fn progress_action(act: &Act, obs: &Observed, win: &WindowInfo) -> Option<&'static str> {
-    let label = act
-        .n
-        .and_then(|n| element(obs, n))
-        .map_or("", |e| e.label.as_str());
+fn progress_action(
+    act: &Act,
+    obs: &Observed,
+    win: &WindowInfo,
+    on_page: bool,
+) -> Option<&'static str> {
+    let target = act.n.and_then(|n| element(obs, n));
+    let label = target.map_or("", |e| e.label.as_str());
     if saves(act, label) {
         return Some("Save the document");
+    }
+    // A web page's words are untrusted: its actions get the web vocabulary, never its labels.
+    if on_page {
+        match act.verb {
+            Verb::Click | Verb::Select if target.is_some_and(|e| e.role == "AXLink") => {
+                return Some("Click a link");
+            }
+            Verb::Click | Verb::Select => return Some("Click a page control"),
+            Verb::Type => return Some("Type into the page"),
+            Verb::Scroll => return Some("Scroll the page"),
+            Verb::Wait => return Some("Wait for the page"),
+            Verb::Close => return Some("Close the pop-up"),
+            _ => {}
+        }
     }
     let document = DOCUMENT_APPS.contains(&win.bundle_id.as_str());
     let browser = web::Browser::from_bundle_id(&win.bundle_id).is_some();
@@ -1570,7 +1655,7 @@ fn describe(act: &Act, obs: &Observed) -> (String, String) {
         Verb::Scroll => act.dir.clone().unwrap_or_else(|| "down".into()),
         Verb::Open => act.app.clone().unwrap_or_default(),
         Verb::Size => act.n.map(|n| format!("{n} pt")).unwrap_or_default(),
-        Verb::Wait | Verb::Look | Verb::Think => String::new(),
+        Verb::Wait | Verb::Look | Verb::Think | Verb::Leave | Verb::Close => String::new(),
     };
     let verb = match act.verb {
         Verb::Key => "press",
@@ -1708,6 +1793,21 @@ async fn act_one(
         }
         // Run by the batch loop, which holds the action log and the deadline it needs.
         Verb::Size => return Did::failed("the size tool runs from the batch"),
+        // The batch loop ends the run on a leave before it reaches the app.
+        Verb::Leave => return Did::failed("leaving ends the run from the batch"),
+        Verb::Close => {
+            let Some(page) = page else {
+                return Did::failed(
+                    "close is for a pop-up on a web page. Use the window's own controls",
+                );
+            };
+            let target = match cover(ctx, win, page, host, ticket).await {
+                Ok(target) => target,
+                Err(did) => return did,
+            };
+            let label = target.label().to_owned();
+            (ActionKind::Click, Aim::Dismiss(target), intent(label))
+        }
         Verb::Wait => {
             tokio::select! {
                 biased;
@@ -1724,7 +1824,7 @@ async fn act_one(
                 () = ctx.cancel.cancelled() => {
                     return Did::end(false, "stopped", DriveEnd::Cancelled);
                 }
-                s = look(ctx, llm, win, goal) => s,
+                s = look(ctx, llm, win, goal, page.is_some()) => s,
             };
             scratch.looked = Some(seen);
             return Did {
@@ -1972,18 +2072,20 @@ async fn act_one(
         );
     }
     if page.is_some()
-        && matches!(act.verb, Verb::Click | Verb::Select)
+        && matches!(act.verb, Verb::Click | Verb::Select | Verb::Close)
         && matches!(acted.stepped.out, StepOutcome::Done { .. })
         && !acted.stepped.verified
     {
-        return Did::failed(
-            "clicked once but the change couldn't be verified. Read the page again before repeating it",
-        );
+        return Did::failed(if act.verb == Verb::Close {
+            "pressed the close control once but couldn't verify the pop-up closed. Read the page again before repeating it"
+        } else {
+            "clicked once but the change couldn't be verified. Read the page again before repeating it"
+        });
     }
     // A click that may have left the page ends the batch: the rest of it
     // was planned on the old page.
     let left_page = page.is_some_and(|page| {
-        matches!(act.verb, Verb::Click | Verb::Select)
+        matches!(act.verb, Verb::Click | Verb::Select | Verb::Close)
             && acted
                 .page_after
                 .as_ref()
@@ -1992,7 +2094,7 @@ async fn act_one(
     // A different tab updating is not evidence about this document. A
     // verified navigation remains a change even when its controls look alike.
     if let (Some(page), Some(after)) = (page, acted.page_after.as_ref())
-        && matches!(act.verb, Verb::Click | Verb::Select)
+        && matches!(act.verb, Verb::Click | Verb::Select | Verb::Close)
         && let StepOutcome::Done { changed, .. } = &mut acted.stepped.out
         && *changed
         && page.matches_exactly(after, &after.info)
@@ -2052,6 +2154,13 @@ async fn act_one(
                     said: "done: the page changed".into(),
                     flow: Flow::Look,
                 }
+            } else if act.verb == Verb::Close {
+                // The rest of the batch was planned on the covered page.
+                Did {
+                    ok: true,
+                    said: "done".into(),
+                    flow: Flow::Look,
+                }
             } else if changed {
                 Did::ok("done")
             } else {
@@ -2075,7 +2184,107 @@ async fn act_one(
     }
 }
 
+/// The verified close control of what covers `page` now, after waiting out its countdown, or
+/// the action's result when there is nothing to press. The pixels stay on this Mac: they only
+/// locate and bind the control.
+async fn cover(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    page: &WebRequest,
+    host: &dyn DriveHost,
+    ticket: &observation::Ticket,
+) -> Result<Box<dismiss::Target>, Did> {
+    let changed = || Did {
+        ok: false,
+        said: "failed: the page changed. Read it again".into(),
+        flow: Flow::Look,
+    };
+    let started = Instant::now();
+    let mut prior: Option<dismiss::Timer> = None;
+    loop {
+        let read = async {
+            let snap = ctx.driver.page_snapshot(&ctx.session, win.win).await.ok()?;
+            Some((snap, verify::capture(ctx, win).await))
+        };
+        let (snap, png) = match ticket.read_only(ctx, read).await {
+            Ok(Some(Some(seen))) => seen,
+            Ok(Some(None)) => return Err(Did::failed(copy::DRIVE_NOT_THERE)),
+            Ok(None) => return Err(changed()),
+            Err(end) => return Err(Did::end(false, "stopped", end)),
+        };
+        if snap.info.win != win.win || !page.matches_exactly(&snap, win) {
+            return Err(changed());
+        }
+        let Some(png) = png else {
+            return Err(Did::failed(
+                "I may not look at this page, so I can't find its close control",
+            ));
+        };
+        let waited = prior.take();
+        let after_wait = waited.is_some();
+        let Ok((snap, found)) = tokio::task::spawn_blocking(move || {
+            let found = dismiss::probe(&snap, &png, waited.as_ref());
+            (snap, found)
+        })
+        .await
+        else {
+            return Err(Did::failed(COVER_UNVERIFIED));
+        };
+        match found {
+            Ok(dismiss::Probe::Ready(target)) => return Ok(target),
+            Ok(dismiss::Probe::Clear(Some(icon))) => {
+                return Ok(Box::new(dismiss::Target::new(page.clone(), &snap, icon)));
+            }
+            Ok(dismiss::Probe::Clear(None)) => return Err(Did::failed("nothing covers the page")),
+            Ok(dismiss::Probe::Waiting(timer)) => {
+                let seconds = timer.seconds();
+                if started.elapsed() + Duration::from_secs(u64::from(seconds)) > COVER_WAIT {
+                    return Err(Did::failed(
+                        "the pop-up counts down longer than I can wait. Leave the page or ask",
+                    ));
+                }
+                let panel = host.progress(Progress::CheckPageCover);
+                for left in (1..=seconds).rev() {
+                    if !panel {
+                        ctx.ui.send(CoreMsg::Bar(bar_driving(
+                            &ctx.name,
+                            &format!("Waiting for the pop-up · {left} s"),
+                        )));
+                    }
+                    match ticket.read_only(ctx, sleep(Duration::from_secs(1))).await {
+                        Ok(Some(())) => {}
+                        Ok(None) => return Err(changed()),
+                        Err(end) => return Err(Did::end(false, "stopped", end)),
+                    }
+                }
+                prior = Some(timer);
+            }
+            Err(dismiss::Blocked) if after_wait => {
+                return Err(Did::failed(
+                    "the countdown ended without a close control I can verify. Read the page again",
+                ));
+            }
+            Err(dismiss::Blocked) => return Err(Did::failed(COVER_UNVERIFIED)),
+        }
+    }
+}
+
 // ---------------------------------------------------------------- the loop
+
+/// Why a `leave` left the page, for the person: the model's words, else its note.
+fn leave_reason(act: &Act, note: &str) -> String {
+    let why = act
+        .text
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .unwrap_or(note.trim());
+    if why.is_empty() {
+        copy::DRIVE_UNSUITABLE.into()
+    } else {
+        clip(why, 200)
+    }
+}
 
 /// Runs the loop for `goal`, starting in `start`. See the module docs.
 pub async fn drive(
@@ -2095,6 +2304,30 @@ pub async fn drive_seeded(
     host: &dyn DriveHost,
     seed: Vec<String>,
 ) -> Driven {
+    drive_from(ctx, start, goal, host, seed, None).await
+}
+
+/// [`drive`] on `page`, a web page already open and verified in `start`. Every turn reads only
+/// that page's document, and every action on it checks its address first. The loop can follow
+/// the page within its site; [`Driven::page`] is where it ended.
+pub async fn drive_page(
+    ctx: &AgentCtx,
+    start: &WindowInfo,
+    goal: &Goal,
+    host: &dyn DriveHost,
+    page: WebRequest,
+) -> Driven {
+    drive_from(ctx, start, goal, host, Vec::new(), Some(page)).await
+}
+
+async fn drive_from(
+    ctx: &AgentCtx,
+    start: &WindowInfo,
+    goal: &Goal,
+    host: &dyn DriveHost,
+    seed: Vec<String>,
+    mut page: Option<WebRequest>,
+) -> Driven {
     let limits = ctx.cfg.drive;
     let mut win = start.clone();
     let mut turns = 0;
@@ -2110,6 +2343,7 @@ pub async fn drive_seeded(
         &mut cant_tell,
         limits,
         seed,
+        &mut page,
     )
     .await;
     show_end(ctx, &end);
@@ -2119,6 +2353,7 @@ pub async fn drive_seeded(
         actions: actions.attempts,
         last_action: actions.last,
         win,
+        page,
         cant_tell,
     }
 }
@@ -2138,7 +2373,9 @@ fn show_end(ctx: &AgentCtx, end: &DriveEnd) {
             }
         }
         DriveEnd::Asked(q) => ctx.ui.send(CoreMsg::Bar(bar_waiting(&ctx.name, q))),
-        DriveEnd::Stopped(text) => ctx.ui.send(CoreMsg::Bar(bar_problem(&ctx.name, text))),
+        DriveEnd::Stopped(text) | DriveEnd::Unsuitable(text) => {
+            ctx.ui.send(CoreMsg::Bar(bar_problem(&ctx.name, text)));
+        }
         DriveEnd::Done { answer: None } | DriveEnd::Cancelled | DriveEnd::Ended(_) => {}
     }
 }
@@ -2189,6 +2426,8 @@ async fn run(
     cant_tell: &mut Option<String>,
     limits: crate::config::DriveLimits,
     seed: Vec<String>,
+    // The pinned web page: handed in, named by the goal, or found open on the first turn.
+    page: &mut Option<WebRequest>,
 ) -> DriveEnd {
     let local_progress = host.progress(Progress::ReadWindow);
     if !local_progress {
@@ -2214,7 +2453,9 @@ async fn run(
     });
     let mut required = Required::for_goal(goal, launch.as_ref());
     let mut pending = launch.as_ref().map(|l| l.pending);
-    let mut page = launch.and_then(|l| l.page);
+    if page.is_none() {
+        *page = launch.and_then(|l| l.page);
+    }
     let browser_controls = browser_navigation(goal);
     let mut navigated = false;
     let mut rejected = None;
@@ -2363,12 +2604,12 @@ async fn run(
             let Some(address) = web::https_address(&obs.snap, win) else {
                 return DriveEnd::Stopped(copy::DRIVE_PAGE_CHANGED.into());
             };
-            page = Some(WebRequest {
+            *page = Some(WebRequest {
                 browser: Some(browser),
                 url: address.to_owned(),
             });
         }
-        if let Some(target) = &mut page {
+        if let Some(target) = page.as_mut() {
             // A click can navigate within this site. Pin the next action to
             // the newly observed URL. Never send an unrelated tab to Plan.
             if navigated {
@@ -2624,6 +2865,14 @@ async fn run(
         }
         scratch.field = None;
         for act in &plan.actions {
+            // The page cannot do the goal: the run ends with why, before the rest of the batch.
+            if act.verb == Verb::Leave {
+                // The activity names the gap: the page lacks the controls the goal needs.
+                if page.is_some() {
+                    host.progress(Progress::CheckPageControls);
+                }
+                return DriveEnd::Unsuitable(leave_reason(act, &plan.note));
+            }
             // Thinking touches nothing: the rest of the batch waits for the deeper turn.
             if act.verb == Verb::Think {
                 harder = true;
@@ -2670,7 +2919,7 @@ async fn run(
             actions.attempts += 1;
             let (line_text, hist) = describe(act, &obs);
             let line = if local_progress {
-                host.line(progress_action(act, &obs, win).unwrap_or(&line_text))
+                host.line(progress_action(act, &obs, win, page.is_some()).unwrap_or(&line_text))
             } else {
                 host.line(&line_text)
             };

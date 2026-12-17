@@ -326,7 +326,9 @@ impl Handoff {
             DriveEnd::Stopped(_) if log.last.is_some() => StepOutcome::Failed(
                 "The text changed, but I couldn't verify Save. Please check the document.".into(),
             ),
-            DriveEnd::Stopped(message) => StepOutcome::Failed(message),
+            DriveEnd::Stopped(message) | DriveEnd::Unsuitable(message) => {
+                StepOutcome::Failed(message)
+            }
         }
     }
 }

@@ -387,6 +387,8 @@ pub const DRIVE_LOOPED: &str = "I kept doing the same thing, so I stopped.";
 pub const DRIVE_INCOMPLETE: &str = "I couldn't verify the rest of your request, so I stopped.";
 /// The browser no longer proves the requested page is open.
 pub const DRIVE_PAGE_CHANGED: &str = "I couldn't verify the requested page, so I stopped.";
+/// The task loop left a page that cannot do the request, without saying why.
+pub const DRIVE_UNSUITABLE: &str = "This page can't do that, so I left it alone.";
 /// The model did not answer within the loop's deadline.
 pub const DRIVE_SLOW: &str = "The model took too long, so I stopped.";
 /// The task loop ran past its time for one goal.

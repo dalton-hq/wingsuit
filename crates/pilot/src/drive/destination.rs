@@ -461,7 +461,6 @@ pub(crate) struct Plan {
     pub choose_method: bool,
     pub intent: Intent,
     pub count: usize,
-    pub success: String,
 }
 
 /// A provider suggestion can launch only a public HTTPS landing page. Never
@@ -718,7 +717,6 @@ pub(crate) fn at_address(request: &str, browser: Browser, address: &str) -> Opti
         }],
         intent: required_intent(request, Intent::Open),
         count: 1,
-        success: request.into(),
     };
     Some(plan.authorize(request))
 }
@@ -769,11 +767,6 @@ pub(crate) async fn resolve(
         pages,
         intent,
         count: plan.count,
-        success: if intent == plan.intent {
-            plan.success
-        } else {
-            original.to_owned()
-        },
     }
     .authorize(original))
 }

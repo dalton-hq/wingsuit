@@ -161,6 +161,8 @@ pub enum OnOpen {
 #[derive(Default)]
 struct State {
     windows: BTreeMap<WindowRef, WindowSnapshot>,
+    /// What a capture of the window returns, instead of [`TINY_PNG`].
+    captures: HashMap<WindowRef, Vec<u8>>,
     server_rows: Vec<WindowInfo>,
     stale_rows: HashMap<WindowRef, WindowInfo>,
     browser_addresses: HashMap<WindowRef, Option<String>>,
@@ -286,6 +288,11 @@ impl FakeDriver {
         let mut s = self.lock();
         s.selected_all.remove(&snapshot.info.win);
         s.windows.insert(snapshot.info.win, snapshot);
+    }
+
+    /// The pixels a capture of `win` returns from now on.
+    pub fn set_capture(&self, win: WindowRef, png: Vec<u8>) {
+        self.lock().captures.insert(win, png);
     }
 
     /// Simulate a stale WindowServer entry with no live AX window.
@@ -1002,7 +1009,12 @@ impl Driver for FakeDriver {
         })
         .await?;
         self.require_window(win)?;
-        Ok(TINY_PNG.to_vec())
+        Ok(self
+            .lock()
+            .captures
+            .get(&win)
+            .cloned()
+            .unwrap_or_else(|| TINY_PNG.to_vec()))
     }
 
     async fn end_session(&self, session: &str) -> Result<(), DriverError> {

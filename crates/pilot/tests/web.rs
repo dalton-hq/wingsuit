@@ -166,6 +166,117 @@ fn untouched(p: &P) {
     );
 }
 
+// ---------------------------------------------------------------- the task loop on a page
+
+/// What request `i` showed the model: its first text part.
+fn observation(llm: &FakeLlm, i: usize) -> String {
+    shown(&llm.requests()[i].1)
+}
+
+fn shown(request: &wingsuit_llm::LlmRequest) -> String {
+    match request.messages.first().and_then(|m| m.parts.first()) {
+        Some(wingsuit_llm::Part::Text(text)) => text.clone(),
+        _ => String::new(),
+    }
+}
+
+/// The number the task loop's observation gives the element labelled `label`.
+fn listed(observation: &str, label: &str) -> Option<u32> {
+    observation.lines().find_map(|line| {
+        let (n, rest) = line.trim().split_once(". ")?;
+        (rest.split('"').nth(1) == Some(label))
+            .then(|| n.parse().ok())
+            .flatten()
+    })
+}
+
+fn number(observation: &str, label: &str) -> u32 {
+    listed(observation, label).unwrap_or_else(|| panic!("{label} is not listed in {observation}"))
+}
+
+/// A model that answers from a script, read against what it was shown: `«label»` in a reply
+/// becomes the number the request's observation gives that element (0, no number, when it
+/// is not listed), so a scripted loop turn clicks by label the way the planner does.
+struct Labels(Arc<FakeLlm>);
+
+#[async_trait]
+impl wingsuit_llm::LlmClient for Labels {
+    async fn complete(
+        &self,
+        model: &str,
+        request: &wingsuit_llm::LlmRequest,
+    ) -> Result<wingsuit_llm::LlmResponse, wingsuit_llm::LlmError> {
+        let mut answer = self.0.complete(model, request).await?;
+        let seen = shown(request);
+        while let Some(start) = answer.text.find('«') {
+            let open = start + '«'.len_utf8();
+            let Some(len) = answer.text[open..].find('»') else {
+                break;
+            };
+            let n = listed(&seen, &answer.text[open..open + len]).unwrap_or(0);
+            answer
+                .text
+                .replace_range(start..open + len + '»'.len_utf8(), &n.to_string());
+        }
+        Ok(answer)
+    }
+
+    async fn stream(
+        &self,
+        _: &str,
+        _: &wingsuit_llm::LlmRequest,
+        _: tokio::sync::mpsc::Sender<wingsuit_llm::LlmEvent>,
+    ) -> Result<wingsuit_llm::LlmResponse, wingsuit_llm::LlmError> {
+        unreachable!("the pilot completes loop turns")
+    }
+
+    fn provider(&self) -> &'static str {
+        "fake"
+    }
+}
+
+/// A web pilot whose model answers `replies` in order, on this Mac (one model for every
+/// role, so a loop turn never escalates).
+fn labelled_pilot(opener: &Arc<FakeOpener>, replies: &[&str]) -> (P, Arc<FakeLlm>) {
+    let llm = Arc::new(FakeLlm::new(replies.iter().map(|r| end_turn(r)).collect()));
+    let labels: Arc<dyn wingsuit_llm::LlmClient> = Arc::new(Labels(llm.clone()));
+    let p = web_pilot_with(
+        opener.clone(),
+        picker(&[]),
+        PilotConfig::default(),
+        Some(llm_router(labels.clone(), labels, false)),
+    );
+    (p, llm)
+}
+
+/// One loop turn that runs `actions` in order.
+fn acts(note: &str, actions: &[&str]) -> String {
+    format!(
+        r#"{{"note":"{note}","actions":[{}],"answer":null,"ask":null,"done":false}}"#,
+        actions.join(",")
+    )
+}
+
+/// A click on the element labelled `label`.
+fn click(label: &str) -> String {
+    format!(r#"{{"do":"click","n":«{label}»}}"#)
+}
+
+/// One loop turn that asks the person `question`.
+fn asks(question: &str) -> String {
+    format!(r#"{{"note":"Checking","actions":[],"answer":null,"ask":"{question}","done":false}}"#)
+}
+
+/// One loop turn that sees the goal reached and says `answer`.
+fn finished(answer: &str) -> String {
+    format!(r#"{{"note":"Done","actions":[],"answer":"{answer}","ask":null,"done":true}}"#)
+}
+
+/// One loop turn that leaves the page, because `why`.
+fn leaves(why: &str) -> String {
+    acts("Leaving", &[&format!(r#"{{"do":"leave","text":"{why}"}}"#)])
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_address_goes_straight_to_the_browser() {
     let opener = Arc::new(FakeOpener::default());
@@ -1488,9 +1599,7 @@ fn suggested_site(intent: &str) -> (P, Arc<FakeOpener>, Arc<FakeLlm>) {
     });
     let llm = Arc::new(FakeLlm::new(vec![
         end_turn(&plan.to_string()),
-        end_turn(
-            r#"{"note":"Checking","action":"ask","value":"Which difficulty?","proof":"","target":0}"#,
-        ),
+        end_turn(&asks("Which difficulty?")),
     ]));
     let p = web_pilot_with(
         opener.clone(),
@@ -1745,14 +1854,10 @@ fn conversation() -> (P, Arc<FakeOpener>, Arc<FakeLlm>) {
         end_turn(
             r#"{"kind":"web","target":"https://example.com/","service":"Atlas Practice","success":"Complete the challenge","intent":"act","count":1}"#,
         ),
-        end_turn(
-            r#"{"note":"Ready","action":"ask","value":"Which difficulty?","proof":"","target":0}"#,
-        ),
-        end_turn(
-            r#"{"note":"Ready","action":"ask","value":"Which region?","proof":"","target":0}"#,
-        ),
-        end_turn(r#"{"note":"Ready","action":"ask","value":"Which level?","proof":"","target":0}"#),
-        end_turn(r#"{"note":"Ready","action":"ask","value":"Which map?","proof":"","target":0}"#),
+        end_turn(&asks("Which difficulty?")),
+        end_turn(&asks("Which region?")),
+        end_turn(&asks("Which level?")),
+        end_turn(&asks("Which map?")),
     ]));
     let p = web_pilot_with(
         opener.clone(),
@@ -2020,62 +2125,6 @@ async fn a_clean_launch_can_be_cancelled_or_load_a_tab_in_a_different_window() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_used_mode_control_is_not_pressed_again_even_after_waiting_and_new_labels() {
-    let opener = Arc::new(FakeOpener::default());
-    let llm = Arc::new(FakeLlm::new(vec![
-        end_turn(
-            r#"{"kind":"web","target":"https://example.com/","service":"Study","success":"Complete a lesson","intent":"act","count":1}"#,
-        ),
-        end_turn(r#"{"action":"click","target":1,"note":"Switch mode","value":"","proof":""}"#),
-        end_turn(
-            r#"{"action":"wait","target":0,"note":"Wait for delivery","value":"","proof":""}"#,
-        ),
-        end_turn(
-            r#"{"action":"click","target":1,"note":"Try mode again","value":"go","proof":""}"#,
-        ),
-        end_turn(
-            r#"{"action":"ask","target":0,"note":"Next","value":"Which subject?","proof":""}"#,
-        ),
-    ]));
-    let p = web_pilot_with(
-        opener.clone(),
-        picker(&[]),
-        PilotConfig::default(),
-        Some(llm_router(llm.clone(), llm.clone(), false)),
-    );
-    type_in(&p, "Open a way to study online and complete a lesson").await;
-    until(|| !opener.opened().is_empty()).await;
-    let make = |txt: &str| {
-        let mut site = link_page("https://example.com/", "Example", "Practice");
-        site.elements[0].frame = site.info.frame;
-        site.elements[2].role = "AXButton".into();
-        site.elements[2].path = "AXWindow/AXWebArea/AXButton".into();
-        let mut status = site.elements[2].clone();
-        status.role = "AXStaticText".into();
-        status.path = "AXWindow/AXWebArea/AXStaticText".into();
-        status.idx = 33;
-        status.token = "status".to_string();
-        status.label = txt.to_string();
-        status.frame.y += 50.;
-        site.elements.push(status);
-        site
-    };
-    p.fake.add_window(make("Notes"));
-    until(|| !clicks(&p.fake).is_empty() || !outcomes(&p).is_empty()).await;
-    p.fake.add_window(make("Notes updated"));
-    idle(&p).await;
-    assert_eq!(clicks(&p.fake).len(), 1, "{:?}", outcomes(&p));
-    assert!(
-        matches!(outcomes(&p).as_slice(),[StepOutcome::Question(q)]if q=="Which subject?"),
-        "{:?}",
-        outcomes(&p)
-    );
-    let calls = llm.requests();
-    let second = format!("{:?}", calls[2].1.messages);
-    assert!(second.contains("Already pressed"), "{second}");
-}
-
-#[tokio::test(start_paused = true)]
 async fn a_recent_page_is_scoped_to_the_same_session_and_the_next_related_turn() {
     for event in ["other request", "stop", "expiry", "detached", "settings"] {
         let (p, opener, llm) = conversation();
@@ -2114,7 +2163,7 @@ fn missing_detail(first: &str) -> (P, Arc<FakeOpener>, Arc<FakeLlm>) {
     let opener = Arc::new(FakeOpener::default());
     let llm = Arc::new(FakeLlm::new(vec![
         end_turn(first),
-        end_turn(r#"{"action":"ask","target":0,"note":"Ready","value":"Which style?","proof":""}"#),
+        end_turn(&asks("Which style?")),
     ]));
     let p = web_pilot_with(
         opener.clone(),
@@ -2127,21 +2176,18 @@ fn missing_detail(first: &str) -> (P, Arc<FakeOpener>, Arc<FakeLlm>) {
 
 #[tokio::test(start_paused = true)]
 async fn an_answer_to_a_destination_question_is_bound_locally_without_an_extra_model_prediction() {
-    for (response, reply, expected_count) in [
+    for (response, reply) in [
         (
             r#"{"kind":"web","service":"Practice","success":"Finish a lesson","target":"https://example.com/practice","intent":"act","count":99}"#,
             "3",
-            3,
         ),
         (
             r#"{"kind":"web","service":"Practice","success":"Finish a lesson","target":"http://localhost/","intent":"act","count":1}"#,
             "https://example.com/practice",
-            1,
         ),
         (
             r#"{"kind":"ask","target":"What site should I use to run five times?","intent":"act","count":5}"#,
             "example.com/practice",
-            1,
         ),
     ] {
         let (p, opener, llm) = missing_detail(response);
@@ -2174,10 +2220,11 @@ async fn an_answer_to_a_destination_question_is_bound_locally_without_an_extra_m
         assert_eq!(snapshots_of(&p.fake, MAIL), 0);
         let calls = llm.requests();
         assert_eq!(calls.len(), 2);
-        let input = format!("{:?}", calls[1].1.messages);
+        // The task loop gets the person's words and their answer, never a planner's reading.
+        let input = observation(&llm, 1);
         assert!(
             input.contains("finish the lesson")
-                && input.contains(&format!("Repetition 1 of {expected_count}")),
+                && input.contains(&format!("They answered: {reply}")),
             "{input}"
         );
         assert!(matches!(outcomes(&p).as_slice(),[StepOutcome::Question(q)] if q=="Which style?"));
@@ -2186,9 +2233,6 @@ async fn an_answer_to_a_destination_question_is_bound_locally_without_an_extra_m
 
 #[path = "web/achievement.rs"]
 mod achievement;
-
-#[path = "web/stepper.rs"]
-mod stepper;
 
 #[path = "web/transfer.rs"]
 mod transfer;

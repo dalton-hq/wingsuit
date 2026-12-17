@@ -92,7 +92,7 @@ pub(super) fn suspected(snap: &WindowSnapshot, root: &Element) -> bool {
 mod tests {
     use super::*;
     use crate::{
-        drive::{dismiss, interactive, link},
+        drive::{dismiss, link},
         skills::Selector,
         web::WebRequest,
     };
@@ -135,16 +135,12 @@ mod tests {
         let mut clear = sample();
         clear.elements.truncate(5);
         let button = &clear.elements[4];
-        let target = link::Request::Bound {
+        let target = link::Request::OnPage {
             page: WebRequest {
                 url: clear.elements[1].value.clone().unwrap(),
                 browser: None,
             },
             selector: Selector::of(button),
-            siblings: vec![button.frame],
-            frame: button.frame,
-            state: interactive::target_state(&clear, button),
-            correction: false,
         };
         assert!(target.target(&clear, &clear.info).is_some());
         for signal in ["countdown", "loading", "frame", "direct"] {

@@ -102,9 +102,7 @@ use crate::ui::{bar_acting, bar_confirm, bar_idle, bar_problem, bar_thinking, ba
 use crate::verify;
 use crate::vision;
 
-mod key_preview;
 pub(crate) mod scroll;
-pub(crate) use key_preview::KeyPreview;
 mod viewport;
 
 /// What one step is asked to do.
@@ -449,8 +447,6 @@ struct Landed {
     /// Generic planner actions must retain the same observation through
     /// the glide, any countdown and the last pre-dispatch check.
     ticket: Option<crate::drive::observation::Ticket>,
-    /// A one-use observation for drawing only. Never supplies a dispatch token.
-    preview: Option<KeyPreview>,
     role: Option<String>,
     opened: Option<WindowInfo>,
     sel: Option<Selector>,
@@ -759,21 +755,6 @@ async fn attempt(
         return no_match(ctx, intent);
     }
     let mut revision = viewport::revision(ctx, win);
-    let correction_guard = forced
-        .filter(|f| {
-            matches!(
-                f.aim,
-                Aim::Link(link::Request::Bound {
-                    correction: true,
-                    ..
-                })
-            )
-        })
-        .map(|_| {
-            let gate = ctx.gate.watch();
-            let leases = ctx.leases.lock().unwrap_or_else(|e| e.into_inner());
-            (gate, leases.generation(win.win), revision)
-        });
     let observed = match forced.map(|f| &f.aim) {
         _ if browser_dictation => {
             read_snapshot(ctx, win.win, intent, true)
@@ -789,21 +770,13 @@ async fn attempt(
             snap,
             menus: Menus::default(),
         }),
-        Some(Aim::Link(_) | Aim::Dismiss(_)) => {
-            let preview = landed
-                .preview
-                .take()
-                .and_then(|p| p.into_snapshot(ctx, win, intent, forced?, revision));
-            let page = match preview {
-                Some(snap) => Ok(snap),
-                None => read_snapshot(ctx, win.win, intent, true).await,
-            };
-            page.map(|snap| Seen::Window {
+        Some(Aim::Link(_) | Aim::Dismiss(_)) => read_snapshot(ctx, win.win, intent, true)
+            .await
+            .map(|snap| Seen::Window {
                 list: build_list(ctx, &snap, intent),
                 snap,
                 menus: Menus::default(),
-            })
-        }
+            }),
         // The loop names the app: the app list is that one app.
         Some(Aim::App(app)) => Ok(Seen::Apps(vec![(1, app.clone())])),
         // No candidate text or menu titles are needed to choose a viewport.
@@ -1323,11 +1296,15 @@ async fn attempt(
             } else {
                 format!("{}:{}:{}", action_verb(action), target.role, target.label)
             };
-            let verdict = ctx
-                .loops
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .observe(snap.digest(), &key);
+            // The task loop sees its own history: coming back to a screen (another round)
+            // is its call. Only the same action on a screen it did not change is stuck.
+            let mut loops = ctx.loops.lock().unwrap_or_else(|e| e.into_inner());
+            let verdict = if forced.is_some_and(|f| f.drive) {
+                loops.observe_in_a_row(snap.digest(), &key)
+            } else {
+                loops.observe(snap.digest(), &key)
+            };
+            drop(loops);
             if let LoopVerdict::Loop { .. } = verdict {
                 landed.halt = Some(Halt::Looped);
                 landed.aimed = Some((target.label.clone(), target.frame));
@@ -1359,7 +1336,6 @@ async fn attempt(
                     }
                     _ if target.menu.is_some() => (None, app_windows(ctx, win.win.pid).await, None),
                     ActionKind::Click | ActionKind::Select if !dismiss
-                        && !forced.is_some_and(|f|matches!(f.aim,Aim::Link(link::Request::Bound{..})))
                         && seen.snapshot().is_some() =>
                         (None, None, verify::capture(ctx, win).await),
                     _ => (None, None, None),
@@ -1721,23 +1697,6 @@ async fn attempt(
                 clear(ctx, &[cursor]);
                 return StepOutcome::Failed(changed.into());
             }
-            // A correction targets only the agent's own rejected draft. Even
-            // a brief takeover followed by resume invalidates that authority.
-            if let Some((gate, generation, viewport)) = &correction_guard {
-                let intact = {
-                    let leases = ctx.leases.lock().unwrap_or_else(|e| e.into_inner());
-                    generation.is_some()
-                        && leases.generation(win.win) == *generation
-                        && leases.viewport(win.win) == *viewport
-                        && leases.holder(win.win).as_ref() == Some(&ctx.name)
-                        && !gate.has_changed().unwrap_or(true)
-                        && !*gate.borrow()
-                };
-                if !intact {
-                    clear(ctx, &[cursor]);
-                    return StepOutcome::Failed(changed.into());
-                }
-            }
             match act(
                 ctx,
                 win,
@@ -2043,31 +2002,7 @@ pub(crate) async fn drive_action(
     aim: Aim,
     risk: Option<RiskCategory>,
 ) -> DriveActed {
-    drive_action_with_preview(ctx, win, intent, action, aim, risk, None).await
-}
-
-pub(crate) async fn drive_action_with_preview(
-    ctx: &AgentCtx,
-    win: &WindowInfo,
-    intent: &Intent,
-    action: ActionKind,
-    aim: Aim,
-    risk: Option<RiskCategory>,
-    preview: Option<KeyPreview>,
-) -> DriveActed {
-    drive_action_inner(
-        ctx,
-        win,
-        intent,
-        action,
-        aim,
-        risk,
-        Landed {
-            preview,
-            ..Landed::default()
-        },
-    )
-    .await
+    drive_action_inner(ctx, win, intent, action, aim, risk, Landed::default()).await
 }
 
 pub(crate) async fn drive_planned_action(
@@ -4081,6 +4016,35 @@ async fn link_destination(
     }
 }
 
+/// The page after a link click that kept its address, when the click changed the document in
+/// place (a tab, the next step of an exercise): the diff a button on the page is held to.
+/// `None` when paused, off the lease, in another window, or when nothing changed.
+async fn changed_in_place(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    intent: &Intent,
+    before: &WindowSnapshot,
+) -> Option<WindowSnapshot> {
+    let old = crate::web::https_address(before, win)?;
+    let ours = || !ctx.gate.is_paused() && edit::leased(ctx, win.win);
+    if !ours() {
+        return None;
+    }
+    let after = tokio::select! {
+        biased;
+        () = ctx.cancel.cancelled() => return None,
+        read = read_snapshot(ctx, win.win, intent, true) => read.ok()?,
+    };
+    (ours()
+        && after.info.win == win.win
+        && after.info.bundle_id == win.bundle_id
+        && sysprompt::usable(&after.info)
+        && !sysprompt::asks_to_allow(&after)
+        && crate::web::https_address(&after, &after.info) == Some(old)
+        && verify::check(before, &after, None).ok)
+        .then_some(after)
+}
+
 /// Whether anything meaningful changed, whether the check passed (`None` when there is
 /// nothing it could tell), and the window after the action when it was read. Accessibility
 /// first; pixels only when it shows nothing, the driver proved nothing, and pixels were taken
@@ -4154,6 +4118,9 @@ async fn check_action(
             if acted.page && acted.action == ActionKind::Click && acted.target.role == "AXLink" =>
         {
             seen_after = link_destination(ctx, win, intent, before).await;
+            if seen_after.is_none() {
+                seen_after = changed_in_place(ctx, win, intent, before).await;
+            }
             let moved = seen_after.is_some();
             (moved, Some(moved))
         }

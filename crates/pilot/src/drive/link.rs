@@ -36,7 +36,7 @@ pub(super) fn current_link(el: &Element) -> bool {
 /// visible headings, active choices and short labels stable through a
 /// preview, independent of button order, reflow, focus and token churn.
 pub(super) fn active_context(snap: &WindowSnapshot) -> u64 {
-    let mut markers = super::interactive::visible(snap)
+    let mut markers = super::page_controls::visible(snap)
         .filter(|e| {
             current_link(e)
                 || e.role == "AXHeading"
@@ -183,16 +183,6 @@ impl Control {
     }
 }
 
-/// Track the whole matching set, so even a control that moved into a
-/// different copy's former position is rejected after the cursor preview.
-pub(super) fn positions(snap: &WindowSnapshot, selector: &Selector) -> Vec<Rect> {
-    snap.elements
-        .iter()
-        .filter(|el| selector.matches(el))
-        .map(|el| el.frame)
-        .collect()
-}
-
 pub(crate) enum Request {
     Named {
         host: String,
@@ -201,16 +191,6 @@ pub(crate) enum Request {
     Launch {
         page: WebRequest,
         control: Control,
-    },
-    /// The model selected a particular control on an explicitly requested
-    /// page. Check both again after the cursor glide or countdown.
-    Bound {
-        page: WebRequest,
-        selector: Selector,
-        siblings: Vec<Rect>,
-        frame: Rect,
-        state: u64,
-        correction: bool,
     },
     OnPage {
         page: WebRequest,
@@ -324,31 +304,6 @@ impl Request {
             return None;
         }
         let el = match self {
-            Self::Bound {
-                page,
-                selector,
-                siblings,
-                frame,
-                state,
-                ..
-            } => {
-                if !page.matches_exactly(snap, win)
-                    || positions(snap, selector) != *siblings
-                    || siblings.iter().filter(|r| r.intersects(frame)).count() != 1
-                {
-                    return None;
-                }
-                let el = snap
-                    .elements
-                    .iter()
-                    .find(|el| selector.matches(el) && el.frame == *frame)?;
-                // The planner never offers a reload. Check again here, even
-                // if another identical link retained the old active marker.
-                (!current_link(el)
-                    && super::interactive::exposed(snap, el)
-                    && super::interactive::target_state(snap, el) == *state)
-                    .then_some(el)?
-            }
             Self::OnPage { page, selector } => {
                 if !page.matches_exactly(snap, win) {
                     return None;
