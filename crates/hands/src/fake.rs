@@ -207,6 +207,8 @@ struct State {
     needs_foreground: HashSet<&'static str>,
     /// Windows that answer only the real pointer: presses and background clicks change nothing.
     pointer_only: HashSet<WindowRef>,
+    /// What changes in a window on its own each time it is read (a game's clock).
+    on_read: HashMap<WindowRef, ClickEffect>,
     /// Each app's menu-bar commands, by pid.
     menus: HashMap<i32, Vec<MenuCommand>>,
     /// Menu-bar title frames, by pid and title.
@@ -481,6 +483,15 @@ impl FakeDriver {
         self.lock().pointer_only.insert(win);
     }
 
+    /// `win` changes on its own: `tick` runs on it before every read, like a page's ticking clock.
+    pub fn on_read(
+        &self,
+        win: WindowRef,
+        tick: impl Fn(&mut WindowSnapshot) + Send + Sync + 'static,
+    ) {
+        self.lock().on_read.insert(win, Arc::new(tick));
+    }
+
     /// Whether `session` may act in the foreground now.
     pub fn foreground_allowed(&self, session: &str) -> bool {
         self.lock().foreground.contains(session)
@@ -635,6 +646,14 @@ impl Driver for FakeDriver {
             win,
         })
         .await?;
+        {
+            let mut state = self.lock();
+            if let Some(tick) = state.on_read.get(&win).cloned()
+                && let Some(snap) = state.windows.get_mut(&win)
+            {
+                tick(snap);
+            }
+        }
         let mut snap = self.snapshot_of(win).ok_or_else(|| not_found(win))?;
         snap.t_ns = now_ns();
         Ok(snap)

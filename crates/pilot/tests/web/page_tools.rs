@@ -922,3 +922,56 @@ async fn a_background_click_that_errors_still_leads_to_the_mouse_ask() {
         "{traced:?}"
     );
 }
+
+/// Breaks if a page's own clock counts as a click landing. Tango's timer ticks every second, so
+/// a press that changed nothing looked like a change, and the loop never asked for the mouse.
+#[tokio::test(start_paused = true)]
+async fn a_ticking_clock_is_not_a_click_that_landed() {
+    let mut page = board();
+    let mut clock = el(39, "AXStaticText", "0:01", r(300., 100.));
+    clock.value = Some("0:01".into());
+    clock.path = "AXWindow/AXWebArea/AXStaticText".into();
+    page.elements.insert(2, clock);
+    let (probe, _, probe_llm) = page_pilot_on(page.clone(), &[SOLVED]);
+    panel(&probe, "play the tango game that's open").await;
+    let cells = numbers(&observation(&probe_llm, 0), "Empty");
+    let play = format!(
+        r#"{{"note":"Placing a sun","actions":[{{"do":"click","n":{}}}],"answer":null,"ask":null,"done":false}}"#,
+        cells[1]
+    );
+    let win = page.info.win;
+    let (p, _, _) = page_pilot_on(page, &[&play, SOLVED]);
+    p.fake.pointer_only(win);
+    p.fake.on_read(win, |s| {
+        if let Some(clock) = s.elements.iter_mut().find(|e| e.idx == 39) {
+            let next = format!("0:{:02}", clock.label[2..].parse::<u32>().unwrap_or(0) + 1);
+            clock.label.clone_from(&next);
+            clock.value = Some(next);
+        }
+    });
+    p.fake.on_click("m:41", |s| {
+        if let Some(cell) = s.elements.iter_mut().find(|e| e.idx == 41) {
+            cell.label = "Sun".into();
+        }
+    });
+    send(
+        &p,
+        PilotEvent::UserTask {
+            text: "play the tango game that's open".into(),
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    until(|| !pointer_asks(&p).is_empty()).await;
+    let ask = pointer_asks(&p).pop().unwrap();
+    send(
+        &p,
+        PilotEvent::AllowForeground {
+            agent: "A".into(),
+            borrow_id: ask.borrow_id.unwrap(),
+        },
+    )
+    .await;
+    idle(&p).await;
+    assert_eq!(label_now(&p, win, 41), "Sun", "{:?}", outcomes(&p));
+}

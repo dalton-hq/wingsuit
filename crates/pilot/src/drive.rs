@@ -703,6 +703,30 @@ fn browser_navigation(goal: &Goal) -> bool {
     }) || (verb == "press" && words.get(1).is_some_and(|w| w.starts_with("cmd+")))
 }
 
+/// The digest of `snap` as an action could change it. A page's ticking clock or timer (text
+/// that is only digits and separators, like Tango's "8:49") changes every second on its own: it
+/// reads the same at every tick, so it is never taken for a press that landed.
+fn steady(snap: &WindowSnapshot) -> u64 {
+    fn ticks(text: &str) -> bool {
+        let text = text.trim();
+        text.chars().any(|c| c.is_ascii_digit())
+            && text
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, ':' | '.' | ' '))
+    }
+    let mut steady = snap.clone();
+    for e in &mut steady.elements {
+        if e.role == "AXStaticText"
+            && (e.label.is_empty() || ticks(&e.label))
+            && e.value.as_deref().is_none_or(ticks)
+        {
+            e.label.clear();
+            e.value = None;
+        }
+    }
+    steady.digest()
+}
+
 fn document_only(snap: &WindowSnapshot) -> WindowSnapshot {
     WindowSnapshot {
         info: snap.info.clone(),
@@ -945,7 +969,7 @@ async fn observe(
         text.push_str("This is a read-only document question. Answer using this document or ask for clarification. Do not take actions.\n");
     }
     Ok(Observed {
-        state: visible.digest(),
+        state: steady(visible),
         snap,
         reading_file,
         list,
@@ -2635,7 +2659,7 @@ async fn act_one(
         && *changed
         && page.matches_exactly(after, &after.info)
     {
-        *changed = document_only(after).digest() != obs.state;
+        *changed = steady(&document_only(after)) != obs.state;
     }
     scratch.delivered = Some(acted.stepped.out.clone());
     match acted.stepped.out {
@@ -2673,7 +2697,7 @@ async fn act_one(
                 let baseline = acted
                     .page_after
                     .as_ref()
-                    .map(|after| document_only(after).digest());
+                    .map(|after| steady(&document_only(after)));
                 match pointer_ladder(ctx, win, request, baseline, host, ticket, scratch, goal).await
                 {
                     Ok(true) => return Did::ok("done"),
@@ -2827,7 +2851,7 @@ async fn by_pointer(
         settle().await?;
     }
     let before = read().await?;
-    let before_state = document_only(&before).digest();
+    let before_state = steady(&document_only(&before));
     if baseline.is_some_and(|b| b != before_state) {
         return Ok(true);
     }
@@ -2869,7 +2893,7 @@ async fn by_pointer(
     }
     settle().await?;
     let after = read().await?;
-    let moved = document_only(&after).digest() != before_state;
+    let moved = steady(&document_only(&after)) != before_state;
     ctx.tracer.mark(
         names::DRIVE_POINTER,
         Some(goal.utterance),
