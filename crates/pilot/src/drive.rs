@@ -2563,14 +2563,19 @@ async fn run(
                     turn_text(goal, recent, &obs, turn, limits.max_turns)
                 );
                 let verdict = audit_done(ctx, llm, audit).await;
-                span.attr(
+                let span = span.attr(
                     "verdict",
                     json!(match &verdict {
                         Some(Verdict::Achieved) => "achieved",
                         Some(Verdict::NotAchieved(_)) => "not_achieved",
                         None => "no_answer",
                     }),
-                )
+                );
+                // A rejection says why, so a too-strict audit can be told from a right one.
+                match &verdict {
+                    Some(Verdict::NotAchieved(reason)) => span.attr("reason", json!(reason)),
+                    _ => span,
+                }
                 .end();
                 if let Some(Verdict::NotAchieved(reason)) = verdict {
                     if rejections >= MAX_REJECTIONS {

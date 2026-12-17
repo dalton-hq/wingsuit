@@ -4783,6 +4783,31 @@ async fn a_done_the_screen_does_not_back_up_goes_back_to_work() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_audit_trace_records_why_a_done_was_rejected() {
+    let llm = type_then_done(2);
+    llm.script_verdicts(&[
+        r#"{"verdict":"not_achieved","reason":"the font size is still 12"}"#,
+        r#"{"verdict":"achieved","reason":"the note says hello"}"#,
+    ]);
+    let h = cloud_harness(llm.clone());
+    drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("put hello in the note"),
+        h.host.as_ref(),
+    )
+    .await;
+
+    let audits = marks_named(&h.s.sink, "drive.verify");
+    assert_eq!(audits.len(), 2);
+    assert_eq!(audits[0].attrs["verdict"], "not_achieved");
+    assert_eq!(audits[0].attrs["reason"], "the font size is still 12");
+    // A pass has nothing to explain.
+    assert_eq!(audits[1].attrs["verdict"], "achieved");
+    assert!(audits[1].attrs.get("reason").is_none());
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_done_that_keeps_failing_the_audit_stops_and_says_why() {
     let llm = type_then_done(3);
     llm.script_verdicts(&[
