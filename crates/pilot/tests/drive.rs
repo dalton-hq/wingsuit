@@ -1142,6 +1142,76 @@ async fn opening_a_blackout_app_stops_before_looking_at_it() {
     );
 }
 
+const PRIVATE_SAFARI: WindowRef = WindowRef {
+    pid: 9,
+    window_id: 90,
+};
+
+/// A Safari window in private browsing, showing a bank's sign-in.
+fn private_safari() -> WindowSnapshot {
+    WindowSnapshot {
+        info: info(
+            PRIVATE_SAFARI,
+            "Safari",
+            "com.apple.Safari",
+            "Bank — Private Browsing",
+            false,
+        ),
+        elements: vec![el(0, "AXButton", "Sign In", r(10.0, 10.0))],
+        t_ns: 1,
+    }
+}
+
+/// A private browsing window is as off limits as a blackout app: the loop
+/// never reads it, never captures it and never asks a model about it.
+#[tokio::test(start_paused = true)]
+async fn a_private_browsing_window_is_never_observed() {
+    let llm = ScriptLlm::new(vec![says(answer_turn("Checked the page."))]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    h.s.fake.add_window(private_safari());
+    let out = drive(
+        &h.s.ctx,
+        &private_safari().info,
+        &goal("what does this page say"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(
+        out.end,
+        DriveEnd::Ended(StepOutcome::Blocked(copy::PRIVATE_WINDOW.into()))
+    );
+    assert!(llm.requests().is_empty());
+    assert_eq!(snapshots_of(&h.s.fake, PRIVATE_SAFARI), 0);
+    assert_eq!(captures(&h.s.fake), 0);
+}
+
+/// Switching to a browser whose window is private stops before looking.
+#[tokio::test(start_paused = true)]
+async fn opening_a_browser_on_a_private_window_stops_before_looking_at_it() {
+    let llm = ScriptLlm::new(vec![says(turn(
+        "Opening Safari",
+        vec![act(json!({"do": "open", "app": "Safari"}))],
+        false,
+    ))]);
+    let h = harness(PilotConfig::default(), llm, vec![]);
+    h.s.fake.add_window(private_safari());
+    let out = drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("check my bank balance in safari"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(
+        out.end,
+        DriveEnd::Ended(StepOutcome::Blocked(copy::PRIVATE_WINDOW.into())),
+        "{:?}",
+        out.end
+    );
+    assert_eq!(snapshots_of(&h.s.fake, PRIVATE_SAFARI), 0);
+    assert_eq!(out.win.win, MAIL);
+}
+
 #[tokio::test(start_paused = true)]
 async fn open_switches_the_loop_to_that_apps_window() {
     let llm = ScriptLlm::new(vec![

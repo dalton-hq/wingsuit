@@ -712,6 +712,7 @@ async fn observe(
         || !snap.info.on_screen
         || sysprompt::is_chrome(&snap.info)
         || !ctx.cfg.blackout_list().allows(&snap.info.bundle_id)
+        || web::private_browser_window(&snap.info)
         || (reading_file
             && (snap.info.title != win.title
                 || sources.len() != 1
@@ -2290,6 +2291,13 @@ async fn act_one(
                         blocked_end(ctx, copy::drive_blackout(&next.app_name)),
                     );
                 }
+                if web::private_browser_window(&next) {
+                    return Did::end(
+                        false,
+                        "stopped: that window is private",
+                        blocked_end(ctx, copy::PRIVATE_WINDOW),
+                    );
+                }
                 if !host.enter(&next).await {
                     return Did::end(false, "stopped", DriveEnd::Cancelled);
                 }
@@ -2677,10 +2685,13 @@ async fn run(
             }
             Ok(false) => {}
         }
-        // Blackout: never observed, never acted on. A macOS prompt is the user's to answer:
-        // never observed either.
+        // Blackout: never observed, never acted on. A private browsing window neither. A macOS
+        // prompt is the user's to answer: never observed either.
         if !ctx.cfg.blackout_list().allows(&win.bundle_id) {
             return blocked_end(ctx, copy::blackout(&win.app_name));
+        }
+        if web::private_browser_window(win) {
+            return blocked_end(ctx, copy::PRIVATE_WINDOW);
         }
         if sysprompt::is_prompt(win) {
             return blocked_end(ctx, copy::MACOS_PROMPT);
