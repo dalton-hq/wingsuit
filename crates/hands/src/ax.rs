@@ -601,6 +601,15 @@ fn supports_document_url(win: &WindowInfo) -> bool {
         }
 }
 
+/// A saved rich-text document whose path an Apple Event may name ([`rich_text_url`]).
+fn supports_rich_text_url(win: &WindowInfo) -> bool {
+    win.on_screen
+        && win.win.pid > 0
+        && win.win.window_id != 0
+        && !win.title.chars().any(char::is_control)
+        && crate::driver::format_supported(win, true)
+}
+
 /// Identity for a read only. A document may cease to be the main window
 /// during Save. Editing and shortcuts still require document_root.
 fn document_by_id(win: &WindowInfo, timeout: Duration) -> Option<Cf> {
@@ -645,6 +654,19 @@ pub(crate) fn document_url(win: &WindowInfo, timeout: Duration) -> Option<String
     if !supports_document_url(win) {
         return None;
     }
+    exact_document_url(win, timeout)
+}
+
+/// The saved file of this exact TextEdit RTF window, for an Apple Event to name. The same
+/// checks as [`document_url`], which serves only plain text and images.
+pub(crate) fn rich_text_url(win: &WindowInfo, timeout: Duration) -> Option<String> {
+    if !supports_rich_text_url(win) {
+        return None;
+    }
+    exact_document_url(win, timeout)
+}
+
+fn exact_document_url(win: &WindowInfo, timeout: Duration) -> Option<String> {
     // Background launches can leave a different document as AXMainWindow.
     // This lookup only reads metadata. Require the same unique window ID
     // twice, just as when TextEdit loses its main window during Save.
@@ -1177,6 +1199,42 @@ fn only_a_current_plain_text_or_image_window_can_supply_a_file_url() {
     win.on_screen = true;
     win.win.window_id = 0;
     assert!(!supports_document_url(&win));
+}
+
+#[test]
+fn only_a_current_rich_text_window_can_name_its_file_for_scripting() {
+    let mut win = WindowInfo {
+        win: wingsuit_proto::screen::WindowRef {
+            pid: 12,
+            window_id: 7,
+        },
+        app_name: "TextEdit".into(),
+        bundle_id: "com.apple.TextEdit".into(),
+        title: "proposal.rtf".into(),
+        frame: Default::default(),
+        on_screen: true,
+        focused: false,
+    };
+    assert!(supports_rich_text_url(&win));
+    win.title = "proposal.RTF".into();
+    assert!(supports_rich_text_url(&win));
+    for title in ["proposal.txt", "proposal", "proposal.rtf\n", "Untitled"] {
+        win.title = title.into();
+        assert!(!supports_rich_text_url(&win), "{title}");
+    }
+    win.title = "proposal.rtf".into();
+    win.on_screen = false;
+    assert!(!supports_rich_text_url(&win));
+    win.on_screen = true;
+    win.win.window_id = 0;
+    assert!(!supports_rich_text_url(&win));
+    win.win.window_id = 7;
+    win.win.pid = 0;
+    assert!(!supports_rich_text_url(&win));
+    win.win.pid = 12;
+    win.bundle_id = "com.apple.Preview".into();
+    win.app_name = "Preview".into();
+    assert!(!supports_rich_text_url(&win));
 }
 
 #[test]

@@ -266,7 +266,7 @@ pub(crate) fn set_font_size(
     if !crate::driver::format_supported(win, true) || win.win.pid <= 0 {
         return Err(DriverError::NotFound("no scripting route".into()));
     }
-    let url = crate::ax::document_url(win, timeout)
+    let url = crate::ax::rich_text_url(win, timeout)
         .ok_or_else(|| DriverError::NotFound("document".into()))?;
     let path = file_path(&url).ok_or_else(|| DriverError::NotFound("document path".into()))?;
     let allowed = permission(win.win.pid, true);
