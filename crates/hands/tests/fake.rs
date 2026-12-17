@@ -300,6 +300,32 @@ async fn click_effect_mutates_snapshot() {
     assert_eq!(fake.snapshot_of(WIN).unwrap(), after);
 }
 
+/// A key with an effect changes its window, like a click's: Return in a field can add the
+/// item. Other keys, and the same key in another window, change nothing.
+#[tokio::test]
+async fn key_effect_mutates_snapshot() {
+    let (fake, _) = fake_with_notes();
+    fake.on_keys(WIN, "return", |s: &mut WindowSnapshot| {
+        s.info.title = "Groceries (added)".into();
+    });
+    let out = fake.press_keys("A", WIN, "return").await.unwrap();
+    assert!(out.ok);
+    assert_eq!(out.effect, Effect::Confirmed);
+    assert_eq!(
+        fake.snapshot_of(WIN).unwrap().info.title,
+        "Groceries (added)"
+    );
+
+    fake.on_keys(WIN, "return", |s: &mut WindowSnapshot| {
+        s.info.title = "Again".into();
+    });
+    fake.press_keys("A", WIN, "tab").await.unwrap();
+    assert_eq!(
+        fake.snapshot_of(WIN).unwrap().info.title,
+        "Groceries (added)"
+    );
+}
+
 #[tokio::test]
 async fn click_unknown_token_is_stale() {
     let (fake, snap) = fake_with_notes();

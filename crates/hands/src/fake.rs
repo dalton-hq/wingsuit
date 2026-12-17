@@ -169,6 +169,7 @@ struct State {
     stale_rows: HashMap<WindowRef, WindowInfo>,
     browser_addresses: HashMap<WindowRef, Option<String>>,
     on_click: HashMap<String, ClickEffect>,
+    on_keys: HashMap<(WindowRef, String), ClickEffect>,
     key_effects: HashMap<(WindowRef, String), Effect>,
     selected_all: HashSet<WindowRef>,
     font_sizes: HashMap<WindowRef, Vec<f64>>,
@@ -330,6 +331,19 @@ impl FakeDriver {
         self.lock()
             .on_click
             .insert(token.to_string(), Arc::new(effect));
+    }
+
+    /// Run `effect` on window `win` whenever `keys` are pressed there, as [`Self::on_click`]
+    /// does for a click; such a press reports a confirmed effect.
+    pub fn on_keys(
+        &self,
+        win: WindowRef,
+        keys: &str,
+        effect: impl Fn(&mut WindowSnapshot) + Send + Sync + 'static,
+    ) {
+        self.lock()
+            .on_keys
+            .insert((win, keys.to_owned()), Arc::new(effect));
     }
 
     /// Shows or hides every window of `app` (by name, any case), as if the user closed or
@@ -864,34 +878,48 @@ impl Driver for FakeDriver {
             return Ok(refused());
         }
         self.require_window(win)?;
-        let mut s = self.lock();
-        if keys == "cmd+a" {
-            s.selected_all.insert(win);
-        }
-        let dropped = matches!(keys, "cmd++" | "cmd+-")
-            && s.dropped_font_presses
-                .get_mut(&win)
-                .is_some_and(|n| std::mem::replace(n, n.saturating_sub(1)) > 0);
-        if matches!(keys, "cmd++" | "cmd+-")
-            && !dropped
-            && let Some(ladder) = s.font_ladders.get(&win).cloned()
-            && let Some(sizes) = s.font_sizes.get_mut(&win)
-        {
-            for size in sizes {
-                *size = if keys == "cmd++" {
-                    ladder.iter().copied().find(|l| *l > *size)
-                } else {
-                    ladder.iter().rev().copied().find(|l| *l < *size)
-                }
-                .unwrap_or(*size);
+        let (mut snap, change) = {
+            let mut s = self.lock();
+            if keys == "cmd+a" {
+                s.selected_all.insert(win);
             }
+            let dropped = matches!(keys, "cmd++" | "cmd+-")
+                && s.dropped_font_presses
+                    .get_mut(&win)
+                    .is_some_and(|n| std::mem::replace(n, n.saturating_sub(1)) > 0);
+            if matches!(keys, "cmd++" | "cmd+-")
+                && !dropped
+                && let Some(ladder) = s.font_ladders.get(&win).cloned()
+                && let Some(sizes) = s.font_sizes.get_mut(&win)
+            {
+                for size in sizes {
+                    *size = if keys == "cmd++" {
+                        ladder.iter().copied().find(|l| *l > *size)
+                    } else {
+                        ladder.iter().rev().copied().find(|l| *l < *size)
+                    }
+                    .unwrap_or(*size);
+                }
+            }
+            let Some(change) = s.on_keys.get(&(win, keys.to_owned())).cloned() else {
+                let effect = s
+                    .key_effects
+                    .get(&(win, keys.to_owned()))
+                    .copied()
+                    .unwrap_or(Effect::Unverifiable);
+                return Ok(outcome(effect, "pressed keys"));
+            };
+            (
+                s.windows.get(&win).cloned().ok_or_else(|| not_found(win))?,
+                change,
+            )
+        };
+        // As for a click: on a copy, outside the lock.
+        change(&mut snap);
+        if let Some(slot) = self.lock().windows.get_mut(&win) {
+            *slot = snap;
         }
-        let effect = s
-            .key_effects
-            .get(&(win, keys.to_owned()))
-            .copied()
-            .unwrap_or(Effect::Unverifiable);
-        Ok(outcome(effect, "pressed keys"))
+        Ok(outcome(Effect::Confirmed, "pressed keys"))
     }
 
     async fn scroll_position(
