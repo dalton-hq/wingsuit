@@ -4836,6 +4836,29 @@ async fn a_long_audit_reason_is_traced_whole_but_the_agent_and_user_see_it_short
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_audit_counts_a_tools_read_back_as_proof_but_not_a_save() {
+    let llm = type_then_done(1);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let h = cloud_harness(llm.clone());
+    drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("put hello in the note"),
+        h.host.as_ref(),
+    )
+    .await;
+
+    let system = llm.audits()[0].system.clone();
+    // A tool that reads the value back from the document is evidence the screen may not show.
+    assert!(
+        system.contains("read the value back"),
+        "the audit is not told a read-back counts: {system}"
+    );
+    // Saving, selecting and clicking still prove nothing about a property.
+    assert!(system.contains("pressing Save or Return"), "{system}");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_done_that_keeps_failing_the_audit_stops_and_says_why() {
     let llm = type_then_done(3);
     llm.script_verdicts(&[
