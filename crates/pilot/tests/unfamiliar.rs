@@ -612,9 +612,18 @@ async fn attempt(task: &Task, llm: Arc<LlmRouter>, wait: Duration) -> Run {
         },
     )
     .await;
-    // Let the request start before asking whether the pilot is idle.
+    // Let the request start before asking whether the pilot is idle. On the real clock a
+    // quiet moment can come before the request has begun, so it settles only with an outcome.
     tokio::task::yield_now().await;
-    let settled = p.pilot.idle(wait).await;
+    let deadline = started + wait;
+    let mut settled = p.pilot.idle(wait).await;
+    while settled && status(&p).outcomes.is_empty() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        settled = p
+            .pilot
+            .idle(deadline.saturating_duration_since(tokio::time::Instant::now()))
+            .await;
+    }
     let outcomes: Vec<StepOutcome> = status(&p).outcomes.into_iter().map(|(_, o)| o).collect();
     let asked = outcomes.iter().any(asks)
         || bars(&p.ui)
@@ -831,6 +840,16 @@ async fn no_task_starts_done() {
 async fn every_task_passes_for_a_model_that_knows_the_app() {
     for task in tasks() {
         let run = attempt(&task, scripted(oracle(task.id)), WAIT).await;
+        assert!(run.passed(), "{}: {}", task.id, run.why());
+    }
+}
+
+/// The live run keeps real time, where a request takes a moment to start: the scorer waits
+/// for it, not just for the first quiet moment. The same scripted models, on the real clock.
+#[tokio::test(flavor = "multi_thread")]
+async fn on_the_real_clock_the_scorer_waits_for_the_request_to_start() {
+    for task in tasks() {
+        let run = attempt(&task, scripted(oracle(task.id)), Duration::from_secs(60)).await;
         assert!(run.passed(), "{}: {}", task.id, run.why());
     }
 }
