@@ -82,9 +82,18 @@ correctly without human intervention.**
   rejected "done", the next observation lists up to 200 elements instead of the top 60, with up
   to 120 lines of other text and all the menu commands. The local model's 8K context takes 100
   elements and 60 lines. The turn after a success is back to the usual view.
-- **L6. Escalation.** The same signals make the next turn use the Deep role at high effort with
-  the window's screenshot attached (cloud, capture allowed) or the screen's text (local). At most
-  three escalated turns per goal *(call: bounds cost and latency)*.
+- **L6. Escalation.** The same signals make the next turn think harder. In the cloud the Deep
+  role plans it at the model's own high effort, with twice the usual turn time and, when this
+  agent may capture, a picture of the window attached (on a page, cut to the page as in L4; no
+  clear page area, no picture). On this Mac the local model gets the screen's words read by OCR
+  instead, since it takes no images. Blackout and private windows are never captured, as
+  everywhere. At most three turns per goal escalate *(call: bounds cost and latency)*.
+  *Merged onto build/wingsuit:* the escalated turn is build/wingsuit's reasoning-model turn
+  (the Reason role at medium effort, which then carries the rest of the goal); its held
+  question (L2) is the first one the reasoning model gets before the person does, and only
+  where no other model can take it does the same model hear the hold. The picture (cloud) or
+  the screen's words (this Mac) go with the first three setback turns. The usual view there
+  is already 100 elements, so L5's local recovery view is 150 elements and 120 lines.
 
 ### Tools: deterministic paths inside the loop
 

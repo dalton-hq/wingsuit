@@ -75,24 +75,35 @@ async fn dismiss_clears_an_idle_file_question_without_answering_it() {
     no_effect(&p);
 }
 
+/// The words of model input `i`. A turn after a setback also carries a picture
+/// of the window before them.
 fn input(brain: &FakeLlm, i: usize) -> String {
     let calls = brain.requests();
-    let Part::Text(text) = &calls[i].1.messages[0].parts[0] else {
-        panic!("only a text observation was expected");
-    };
-    text.clone()
+    calls[i].1.messages[0]
+        .parts
+        .iter()
+        .find_map(|part| match part {
+            Part::Text(text) => Some(text.clone()),
+            _ => None,
+        })
+        .expect("every model input has words")
 }
 
+/// Nothing was done to any app. Reading and looking are fine, except that the
+/// blackout app is never captured.
 fn no_effect(p: &P) {
     assert!(
-        p.fake.calls().iter().all(|call| matches!(
-            call,
-            DriverCall::ListWindows
-                | DriverCall::ListApps
-                | DriverCall::Snapshot { .. }
-                | DriverCall::MenuCommands { .. }
-                | DriverCall::EndSession { .. }
-        )),
+        p.fake.calls().iter().all(|call| match call {
+            DriverCall::CapturePng { win, .. } => *win != VAULT,
+            call => matches!(
+                call,
+                DriverCall::ListWindows
+                    | DriverCall::ListApps
+                    | DriverCall::Snapshot { .. }
+                    | DriverCall::MenuCommands { .. }
+                    | DriverCall::EndSession { .. }
+            ),
+        }),
         "{:?}",
         p.fake.calls()
     );

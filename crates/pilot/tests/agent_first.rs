@@ -66,12 +66,18 @@ async fn panel(p: &P, request: &str) {
     idle(p).await;
 }
 
+/// The words of model input `i`. A turn after a setback also carries a picture of the window
+/// before them.
 fn input(brain: &FakeLlm, i: usize) -> String {
     let calls = brain.requests();
-    let Part::Text(text) = &calls[i].1.messages[0].parts[0] else {
-        panic!("only a text observation was expected");
-    };
-    text.clone()
+    calls[i].1.messages[0]
+        .parts
+        .iter()
+        .find_map(|part| match part {
+            Part::Text(text) => Some(text.clone()),
+            _ => None,
+        })
+        .expect("every model input has words")
 }
 
 const TYPE_OCEAN: &str =

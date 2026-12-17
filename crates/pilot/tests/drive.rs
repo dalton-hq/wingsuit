@@ -2057,21 +2057,174 @@ fn listed(seen: &str) -> usize {
         .map_or(0, |list| list.lines().count())
 }
 
+/// The ledger, leased, on the cloud model or the local one, with a 2×
+/// screenshot and OCR that reads "Row 1: C A T". Settling the first or the
+/// last item shows.
+fn ledger_harness(llm: Arc<ScriptLlm>, cloud: bool) -> (Harness, Arc<RecordingOcr>, WindowInfo) {
+    let mut h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    let ocr = Arc::new(RecordingOcr::default());
+    {
+        let ctx = Arc::get_mut(&mut h.s.ctx).unwrap();
+        ctx.ocr = Some(ocr.clone());
+        if cloud {
+            ctx.llm = Some(llm_router(llm.clone(), llm, true));
+        }
+    }
+    let ledger = ledger();
+    h.s.fake.add_window(ledger.clone());
+    // Settling the first or the last item shows: a press that lands is no setback.
+    for i in [0, 149] {
+        h.s.fake.on_click(&format!("m:{i}"), move |s| {
+            s.elements[i].value = Some("settled".into());
+        });
+    }
+    *h.menus.screen.lock().unwrap() = Some(grey_png(1600, 1200));
+    h.s.ctx
+        .leases
+        .lock()
+        .unwrap()
+        .acquire(&h.s.ctx.name, LEDGER)
+        .unwrap();
+    (h, ocr, ledger.info)
+}
+
 /// Drives `goal_text` in the ledger with `turns`, on the cloud model or the
 /// local one, and returns each turn's input.
 async fn in_ledger(goal_text: &str, turns: Vec<Turn>, cloud: bool) -> Vec<String> {
     let llm = ScriptLlm::new(turns);
-    let mut h = harness(PilotConfig::default(), llm.clone(), vec![]);
-    if cloud {
-        Arc::get_mut(&mut h.s.ctx).unwrap().llm = Some(llm_router(llm.clone(), llm.clone(), true));
-    }
-    let ledger = ledger();
-    h.s.fake.add_window(ledger.clone());
-    // Settling the last item shows: a press that lands is no setback.
-    h.s.fake
-        .on_click("m:149", |s| s.elements[149].value = Some("settled".into()));
-    drive(&h.s.ctx, &ledger.info, &goal(goal_text), h.host.as_ref()).await;
+    let (h, _, win) = ledger_harness(llm.clone(), cloud);
+    drive(&h.s.ctx, &win, &goal(goal_text), h.host.as_ref()).await;
     (0..llm.requests().len()).map(|i| llm.seen(i)).collect()
+}
+
+/// The sizes of the images in a request.
+fn images(req: &LlmRequest) -> Vec<(u32, u32)> {
+    req.messages
+        .iter()
+        .flat_map(|m| m.parts.iter())
+        .filter_map(|part| match part {
+            Part::ImagePng(png) => wingsuit_pilot::vision::png_size(png),
+            Part::Text(_) => None,
+        })
+        .collect()
+}
+
+/// A failed click, a click on `item` that lands, then done.
+fn fail_then_settle(item: &'static str) -> Vec<Turn> {
+    vec![
+        says(turn(
+            "Trying",
+            vec![act(json!({"do": "click", "n": 999}))],
+            false,
+        )),
+        Box::new(move |seen: &str| {
+            let n = n_of(seen, item);
+            turn("Settling", vec![act(json!({"do": "click", "n": n}))], false).to_string()
+        }),
+        says(turn("Done", vec![], true)),
+    ]
+}
+
+/// After a setback the next turn escalates: in the cloud the reasoning model
+/// takes the rest of the goal, and the turn right after the setback has the
+/// window's pixels attached, when this agent may take them. A turn after a
+/// success has no picture.
+#[tokio::test(start_paused = true)]
+async fn after_a_setback_the_reasoning_model_plans_the_next_turn_with_the_window() {
+    for leased in [true, false] {
+        let llm = ScriptLlm::new(fail_then_settle("Item 150"));
+        let (h, _, win) = ledger_harness(llm.clone(), true);
+        if !leased {
+            h.s.ctx
+                .leases
+                .lock()
+                .unwrap()
+                .release(&h.s.ctx.name, LEDGER);
+        }
+        drive(&h.s.ctx, &win, &goal("settle the account"), h.host.as_ref()).await;
+        let reqs = llm.requests();
+        let models: Vec<&str> = reqs.iter().map(|(m, _)| m.as_str()).collect();
+        assert_eq!(
+            models,
+            [PLAN_MODEL, REASON_MODEL, REASON_MODEL],
+            "leased {leased}"
+        );
+        assert_eq!(reqs[0].1.effort, Some(wingsuit_llm::Effort::Low));
+        assert_eq!(reqs[1].1.effort, Some(wingsuit_llm::Effort::Medium));
+        let pictures: Vec<_> = reqs.iter().map(|(_, r)| images(r)).collect();
+        let shot = if leased { vec![(1600, 1200)] } else { vec![] };
+        assert_eq!(pictures, [vec![], shot, vec![]], "leased {leased}");
+    }
+}
+
+/// On a page, an escalated turn's picture is the page itself.
+#[tokio::test(start_paused = true)]
+async fn an_escalated_turn_on_a_page_sees_only_the_page() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Trying",
+            vec![act(json!({"do": "click", "n": 999}))],
+            false,
+        )),
+        says(answer_turn("The first row reads CAT.")),
+    ]);
+    let (mut h, _, page) = thin_page(llm.clone(), DOCUMENT);
+    Arc::get_mut(&mut h.s.ctx).unwrap().llm = Some(llm_router(llm.clone(), llm.clone(), true));
+    drive(
+        &h.s.ctx,
+        &page.info,
+        &goal("what does the first row of this word game say"),
+        h.host.as_ref(),
+    )
+    .await;
+    let reqs = llm.requests();
+    assert_eq!(reqs[1].0, REASON_MODEL);
+    assert_eq!(images(&reqs[1].1), [(1600, 1000)]);
+}
+
+/// Escalation's picture is bounded: at most three turns of a goal get one.
+#[tokio::test(start_paused = true)]
+async fn at_most_three_turns_of_a_goal_get_a_picture() {
+    let mut turns: Vec<Turn> = (0..5)
+        .map(|i| {
+            says(turn(
+                "Trying",
+                vec![act(json!({"do": "click", "n": 900 + i}))],
+                false,
+            ))
+        })
+        .collect();
+    turns.push(says(turn("Done", vec![], true)));
+    let llm = ScriptLlm::new(turns);
+    let (h, _, win) = ledger_harness(llm.clone(), true);
+    drive(&h.s.ctx, &win, &goal("settle the account"), h.host.as_ref()).await;
+    let pictured: Vec<bool> = llm
+        .requests()
+        .iter()
+        .map(|(_, r)| !images(r).is_empty())
+        .collect();
+    assert_eq!(pictured, [false, true, true, true, false, false]);
+}
+
+/// On this Mac the planner stays the same, and the escalated turn gets the
+/// screen's words instead of a picture.
+#[tokio::test(start_paused = true)]
+async fn on_this_mac_an_escalated_turn_reads_the_screens_words() {
+    let llm = ScriptLlm::new(fail_then_settle("Item 1"));
+    let (h, ocr, win) = ledger_harness(llm.clone(), false);
+    drive(&h.s.ctx, &win, &goal("settle the account"), h.host.as_ref()).await;
+    let reqs = llm.requests();
+    assert_eq!(reqs.len(), 3);
+    assert!(reqs.iter().all(|(m, _)| *m == reqs[0].0));
+    assert!(reqs.iter().all(|(_, r)| images(r).is_empty()));
+    assert!(!llm.seen(0).contains("<screen_text>"), "{}", llm.seen(0));
+    assert!(
+        llm.seen(1).contains("<screen_text>\nRow 1: C A T"),
+        "{}",
+        llm.seen(1)
+    );
+    assert!(!llm.seen(2).contains("<screen_text>"), "{}", llm.seen(2));
+    assert_eq!(ocr.seen.lock().unwrap().len(), 1);
 }
 
 /// After a setback (a failed action, a held question, a rejected "done"), the

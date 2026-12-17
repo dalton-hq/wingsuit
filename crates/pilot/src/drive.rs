@@ -101,6 +101,10 @@ const RECOVERY_TEXT_LINES: usize = 120;
 const RECOVERY_MENUS: usize = 200;
 const LOCAL_RECOVERY_ELEMENTS: usize = 150;
 const LOCAL_RECOVERY_TEXT_LINES: usize = MAX_TEXT_LINES;
+/// After a setback the escalated turn also sees more: in the cloud a picture of the window,
+/// on this Mac the screen's words. At most this many turns of one goal get them, which bounds
+/// the cost and the wait.
+const MAX_ESCALATIONS: usize = 3;
 /// The most other windows listed.
 const MAX_WINDOWS: usize = 12;
 /// The most OCR lines in one observation.
@@ -697,6 +701,7 @@ async fn observe(
     look: Option<String>,
     page: bool,
     wide: bool,
+    read_screen: bool,
 ) -> Result<Observed, wingsuit_hands::DriverError> {
     let span = ctx
         .tracer
@@ -836,10 +841,11 @@ async fn observe(
     if !reading_file && let Some(facts) = &ctx.facts {
         text.push_str(&facts.read().await.block(&goal.text));
     }
-    // A thin tree: the pixels' words join it, read on this Mac. On a page, only the document's
-    // own area is read, and nothing when it cannot be told apart from the browser's.
+    // A thin tree, or an escalated turn on this Mac: the pixels' words join it, read on this
+    // Mac. On a page, only the document's own area is read, and nothing when it cannot be told
+    // apart from the browser's.
     let thin = sparse::actionable_count(visible) < 3 || sparse::is_sparse(visible);
-    if thin && look.is_none() {
+    if (thin || read_screen) && look.is_none() {
         let words = match page.then(|| web::document_area(&snap)) {
             None => ocr_text(ctx, win, None).await,
             Some(Some(area)) => {
@@ -907,6 +913,26 @@ async fn ocr_text(ctx: &AgentCtx, win: &WindowInfo, cut: Option<Cut>) -> Option<
     ctx.ocr.as_ref()?;
     let (png, origin) = pixels(ctx, win, cut).await?;
     ocr_lines(ctx, &png, origin).await
+}
+
+/// The window's pixels for an escalated turn, sized for Claude: on a page, only the document,
+/// and nothing when its area cannot be told apart from the browser's.
+async fn turn_image(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    obs: &Observed,
+    page: bool,
+) -> Option<Vec<u8>> {
+    let cut = if page {
+        Some(Cut {
+            window: obs.snap.info.frame,
+            area: web::document_area(&obs.snap)?,
+        })
+    } else {
+        None
+    };
+    let (png, _) = pixels(ctx, win, cut).await?;
+    crate::vision::fit_for_claude(&png).map(|(png, _)| png)
 }
 
 /// The window's pixels (with a cut, only that part of them) and the screen area they show.
@@ -1234,6 +1260,7 @@ async fn decide(
     mind: Mind,
     cost: &mut TurnCost,
     ticket: &observation::Ticket,
+    image: Option<Vec<u8>>,
 ) -> (Result<TurnAnswer, NoPlan>, String, u64) {
     let role = mind.role();
     let (client, model) = llm.pick(role);
@@ -1247,11 +1274,19 @@ async fn decide(
         Mind::Quick => (Effort::Low, TURN_MAX_TOKENS),
         Mind::Deep => (Effort::Medium, REASON_MAX_TOKENS),
     };
+    // After a setback in the cloud, the window as it is now (cut to the page on a page).
+    let parts = match image {
+        Some(png) => vec![
+            Part::ImagePng(png),
+            Part::Text(format!("{text}The image shows the window as it is now.\n")),
+        ],
+        None => vec![Part::Text(text)],
+    };
     let mut req = LlmRequest {
         system: system_prompt(prompt, &ctx.cfg.instructions),
         messages: vec![LlmMessage {
             role: Role::User,
-            parts: vec![Part::Text(text)],
+            parts,
         }],
         max_tokens,
         effort: Some(effort),
@@ -2774,6 +2809,7 @@ async fn run(
     let mut drafted: Option<String> = None;
     // Whether this goal already held a question back from the person once.
     let mut held_question = false;
+    let mut escalations = 0;
     // The whole goal's time, turns and actions together. Checked between actions, never in
     // the middle of one: an action is never cut off on its way to the app.
     let total = if ctx
@@ -2906,6 +2942,10 @@ async fn run(
         }
         let existing_page = web::Browser::from_bundle_id(&win.bundle_id)
             .filter(|_| page.is_none() && !browser_controls);
+        // After a setback the turn sees more, a bounded number of times per goal: in the cloud
+        // a picture of the window, on this Mac the screen's words.
+        let escalate = scratch.widen && escalations < MAX_ESCALATIONS;
+        let deep = escalate && llm.uses_cloud_for(mind.role());
         let read = observe(
             ctx,
             win,
@@ -2913,6 +2953,7 @@ async fn run(
             scratch.looked.take(),
             page.is_some() || existing_page.is_some(),
             scratch.widen,
+            escalate && !deep,
         );
         let mut obs = match ticket.read_only(ctx, read).await {
             Ok(Some(Ok(o))) => o,
@@ -3002,9 +3043,17 @@ async fn run(
                 Progress::Plan
             });
         }
+        let image = if deep {
+            turn_image(ctx, win, &obs, page.is_some()).await
+        } else {
+            None
+        };
+        if escalate {
+            escalations += 1;
+        }
         let (plan, model, ms) = tokio::select! {
             biased;
-            d = decide(ctx, host, llm, text, turn == 1, mind, &mut cost, &ticket) => d,
+            d = decide(ctx, host, llm, text, turn == 1, mind, &mut cost, &ticket, image) => d,
             () = ends.wait() => {
                 span.attr("outcome", json!("too long")).end();
                 return too_long();
