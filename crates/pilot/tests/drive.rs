@@ -1359,6 +1359,91 @@ async fn the_first_cloud_turn_has_no_load_allowance() {
     assert_eq!(out.end, DriveEnd::Stopped(copy::DRIVE_SLOW.into()));
 }
 
+/// `text` streamed in pieces of `size` characters, `gap` apart.
+fn streamed(text: &str, size: usize, gap: Duration) -> Script {
+    let chars: Vec<char> = text.chars().collect();
+    Script {
+        deltas: chars
+            .chunks(size)
+            .map(|c| &*Box::leak(c.iter().collect::<String>().into_boxed_str()))
+            .collect(),
+        gap,
+        end: Ok(StopReason::EndTurn),
+    }
+}
+
+fn cloud_streaming(scripts: Vec<Script>) -> (S, Arc<DeltaLlm>) {
+    let cloud = Arc::new(DeltaLlm::new(scripts));
+    let fake = mail_driver();
+    fake.add_window(notes());
+    let m = Menus::new(fake.clone(), vec![], new_note);
+    let router = llm_router(cloud.clone(), ScriptLlm::new(vec![]), true);
+    (
+        llm_step_harness_with_driver(fake, m, PilotConfig::default(), router),
+        cloud,
+    )
+}
+
+/// QA 2026-12-17: a planner writing out a whole solved puzzle was cut off at ten seconds every
+/// turn, so the goal looped on "The model took too long". A turn that keeps writing keeps going.
+#[tokio::test(start_paused = true)]
+async fn a_cloud_turn_that_keeps_writing_is_never_cut_off() {
+    let answer = answer_turn("Checked the window.").to_string();
+    // About forty seconds of steady writing, far past the quick turn's ten.
+    let size = answer.len().div_ceil(40);
+    let (s, _) = cloud_streaming(vec![streamed(&answer, size, Duration::from_secs(1))]);
+    let host = RecHost::default();
+    let out = drive(&s.ctx, &notes_win(), &goal("anything"), &host).await;
+    assert_eq!(
+        out.end,
+        DriveEnd::Done {
+            answer: Some("Checked the window.".into())
+        }
+    );
+}
+
+/// Writes the start of an answer at once, then goes quiet for ten minutes.
+struct Stalls;
+
+#[async_trait]
+impl LlmClient for Stalls {
+    async fn complete(&self, _: &str, _: &LlmRequest) -> Result<LlmResponse, LlmError> {
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        Err(LlmError::Http("stalled".into()))
+    }
+
+    async fn stream(
+        &self,
+        _: &str,
+        _: &LlmRequest,
+        tx: Sender<LlmEvent>,
+    ) -> Result<LlmResponse, LlmError> {
+        let _ = tx.send(LlmEvent::TextDelta("{\"note\":".into())).await;
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        Err(LlmError::Http("stalled".into()))
+    }
+
+    fn provider(&self) -> &'static str {
+        "stalls"
+    }
+}
+
+/// A turn that started writing and then went quiet for longer than a turn's deadline has
+/// stalled.
+#[tokio::test(start_paused = true)]
+async fn a_cloud_turn_that_stops_writing_hits_the_deadline() {
+    let fake = mail_driver();
+    fake.add_window(notes());
+    let m = Menus::new(fake.clone(), vec![], new_note);
+    let router = llm_router(Arc::new(Stalls), ScriptLlm::new(vec![]), true);
+    let s = llm_step_harness_with_driver(fake, m, PilotConfig::default(), router);
+    let host = RecHost::default();
+    let started = tokio::time::Instant::now();
+    let out = drive(&s.ctx, &notes_win(), &goal("anything"), &host).await;
+    assert_eq!(out.end, DriveEnd::Stopped(copy::DRIVE_SLOW.into()));
+    assert!(started.elapsed() < Duration::from_secs(25));
+}
+
 #[tokio::test(start_paused = true)]
 async fn local_only_never_reaches_the_cloud_client() {
     let local = ScriptLlm::new(vec![says(answer_turn("Checked the window."))]);

@@ -45,11 +45,11 @@ impl LlmClient for Model {
     }
     async fn stream(
         &self,
-        _: &str,
-        _: &LlmRequest,
+        model: &str,
+        req: &LlmRequest,
         _: tokio::sync::mpsc::Sender<LlmEvent>,
     ) -> Result<LlmResponse, LlmError> {
-        unreachable!()
+        self.complete(model, req).await
     }
     fn provider(&self) -> &'static str {
         "fake"

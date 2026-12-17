@@ -652,11 +652,11 @@ impl wingsuit_llm::LlmClient for SyntheticObserver {
     }
     async fn stream(
         &self,
-        _: &str,
-        _: &wingsuit_llm::LlmRequest,
+        model: &str,
+        req: &wingsuit_llm::LlmRequest,
         _: tokio::sync::mpsc::Sender<wingsuit_llm::LlmEvent>,
     ) -> Result<wingsuit_llm::LlmResponse, wingsuit_llm::LlmError> {
-        unreachable!()
+        self.complete(model, req).await
     }
     fn provider(&self) -> &'static str {
         self.0.provider()

@@ -80,11 +80,11 @@ impl wingsuit_llm::LlmClient for SlowReader {
 
     async fn stream(
         &self,
-        _: &str,
-        _: &wingsuit_llm::LlmRequest,
+        model: &str,
+        req: &wingsuit_llm::LlmRequest,
         _: tokio::sync::mpsc::Sender<wingsuit_llm::LlmEvent>,
     ) -> Result<wingsuit_llm::LlmResponse, wingsuit_llm::LlmError> {
-        unreachable!()
+        self.complete(model, req).await
     }
 
     fn provider(&self) -> &'static str {
@@ -276,11 +276,11 @@ async fn cloud_extracts_ordered_facts_from_synthetic_records() {
         }
         async fn stream(
             &self,
-            _: &str,
-            _: &LlmRequest,
+            model: &str,
+            req: &LlmRequest,
             _: tokio::sync::mpsc::Sender<LlmEvent>,
         ) -> Result<LlmResponse, LlmError> {
-            unreachable!()
+            self.complete(model, req).await
         }
         fn provider(&self) -> &'static str {
             self.0.provider()

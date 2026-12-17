@@ -234,11 +234,11 @@ impl wingsuit_llm::LlmClient for Labels {
 
     async fn stream(
         &self,
-        _: &str,
-        _: &wingsuit_llm::LlmRequest,
+        model: &str,
+        req: &wingsuit_llm::LlmRequest,
         _: tokio::sync::mpsc::Sender<wingsuit_llm::LlmEvent>,
     ) -> Result<wingsuit_llm::LlmResponse, wingsuit_llm::LlmError> {
-        unreachable!("the pilot completes loop turns")
+        self.complete(model, req).await
     }
 
     fn provider(&self) -> &'static str {

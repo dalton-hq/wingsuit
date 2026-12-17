@@ -1402,13 +1402,16 @@ async fn decide(
         effort: Some(effort),
         json_schema: Some(schema),
     };
-    let expires = started + deadline(ctx, llm, first, mind);
+    // The deadline is for the first words; a turn that keeps writing may go on.
+    let gap = deadline(ctx, llm, first, mind);
+    let expires = started + gap;
+    let cap = started + TURN_CAP.max(gap);
     for attempt in 0..2 {
         cost.attempts += 1;
         let res = match ticket
             .read_only(
                 ctx,
-                tokio::time::timeout_at(expires, client.complete(&model, &req)),
+                while_writing(client.as_ref(), &model, &req, expires, gap, cap),
             )
             .await
         {
@@ -1447,6 +1450,37 @@ async fn decide(
         }
     }
     (Err(NoPlan::Confused), model, ms_since(started))
+}
+
+/// The longest one turn may take while its model keeps writing, a whole solved puzzle included.
+const TURN_CAP: Duration = Duration::from_secs(120);
+
+/// The model's answer, or `Err(())` when it was too slow: its first words did not come by
+/// `first`, it went quiet for longer than `gap` after them, or it was still writing at `cap`.
+async fn while_writing(
+    client: &dyn wingsuit_llm::LlmClient,
+    model: &str,
+    req: &LlmRequest,
+    first: Instant,
+    gap: Duration,
+    cap: Instant,
+) -> Result<Result<wingsuit_llm::LlmResponse, wingsuit_llm::LlmError>, ()> {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+    let call = client.stream(model, req, tx);
+    tokio::pin!(call);
+    let mut by = first.min(cap);
+    let mut open = true;
+    loop {
+        tokio::select! {
+            biased;
+            res = &mut call => return Ok(res),
+            got = rx.recv(), if open => match got {
+                Some(_) => by = (Instant::now() + gap).min(cap),
+                None => open = false,
+            },
+            () = sleep(by.saturating_duration_since(Instant::now())) => return Err(()),
+        }
+    }
 }
 
 fn ms_since(t: Instant) -> u64 {
