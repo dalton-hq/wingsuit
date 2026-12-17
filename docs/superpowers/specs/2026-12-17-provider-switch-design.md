@@ -96,12 +96,15 @@ A small state machine under the switch. It lives in the app only and opens when 
 | Sign in (report says `signed_out`) | "Sign in to Claude first: run ant auth login in Terminal." | "Stay local", "Check again" |
 | Checking (after "Use Claude") | "Checking your Claude sign-in…" | none |
 | Failed (the answer to the post-consent report is not `ready`, and consent is still off) | "Your Claude sign-in didn't work. Run ant auth login in Terminal, then try again." | "Stay local", "Try again" |
+| Away (the core was away when the button was pressed, or went away before it answered) | "Not connected to the core. Try again once it's back." | "Stay local", "Try again" |
 
 - "Use Claude" and "Try again" send `ui.consent { cloud: true }`, then a `models.request`. The prompt shows Checking.
 - Success is the snapshot with `local_only = false`. The switch flips and the prompt closes.
 - Failure is the report that answers that `models.request` (matched by its `id`). The core refuses consent without credentials, as today, and puts "Sign in first: run ant auth login." on the bar too.
 - "Check again" sends only a `models.request`. Before consent the core may not run `ant`, so it can only look again offline.
 - "Stay local" sends `ui.consent { cloud: false }` and closes the prompt, as the consent card's button does.
+- With the core away, no answer is coming: "Use Claude" and "Try again" go straight to Away, and a connection lost while Checking does too. Away stays until the user acts, or a snapshot shows Claude on (a consent that landed before the core went away). (Added in the final review: Checking used to hang, and Failed blamed the sign-in.)
+- Picking On this Mac while Checking closes the prompt and sends `settings.set privacy.local_only = true`, so it lands after the consent already on its way and the switch ends on this Mac. (Added in the final review.)
 
 ### The status line
 
@@ -153,10 +156,10 @@ Core to shell, `models.report`:
 
 The core handles a request in two parts:
 
-1. **On the core loop.** If the cloud is allowed (consent given, `local_only` off) and the core has no credential, it runs the full lookup again, exactly as a settings change does today (`Runtime::apply`). If that finds one, it rebuilds the LLM router through the same code as `apply`. This is how "Check again" recovers after `ant auth login`. Then it reads `claude` as above. Before consent nothing runs `ant`; the check stays offline.
-2. **In a spawned task.** It runs `GET {models.ollama_url}/api/tags` with the doctor's client rules: loopback only (a non-loopback URL is never contacted and reports `ollama_running: false`), no proxy, no redirects, a 3 s timeout. Then it sends the report. `vision` is true when the model's `capabilities` list has `"vision"`. Older Ollama versions send no capabilities, so `vision` is false. The doctor's `ollama_check` and the report share one tags lookup and one parser.
+1. **In a spawned task.** If the cloud is allowed (consent given, `local_only` off) and the core has no credential, the task runs the full lookup again, as a settings change does (`Runtime::apply`). `ant` can take 10 s refreshing a token, so the core loop never waits on it (changed in the final review: the first build ran it on the loop). Alongside, it runs `GET {models.ollama_url}/api/tags` with the doctor's client rules: loopback only (a non-loopback URL is never contacted and reports `ollama_running: false`), no proxy, no redirects, a 3 s timeout. `vision` is true when the model's `capabilities` list has `"vision"`. Older Ollama versions send no capabilities, so `vision` is false. The doctor's `ollama_check` and the report share one tags lookup and one parser. Before consent nothing runs `ant`; the check stays offline.
+2. **Back on the core loop.** If the lookup found a credential, the cloud is still allowed and the core still holds none, the loop keeps it and rebuilds the LLM router through the same code as `apply`. This is how "Check again" recovers after `ant auth login`. A lookup that ends after the user picked On this Mac puts nothing to work. Then the loop reads `claude` as above and sends the report.
 
-When the app asks: when Settings opens on Models and safety, when the user switches to that page, on "Check again", after a `ui.consent`, and when a snapshot changes `privacy.local_only`, `privacy.cloud_consent` or `models.ollama_url`. The last one covers flipping the switch to Claude: `apply` runs the lookup, and the new report shows whether it worked.
+When the app asks: when Settings opens on Models and safety, when the user switches to that page, on "Check again", after a `ui.consent`, and when a snapshot's `privacy.local_only`, `privacy.cloud_consent` or `models.ollama_url` differs from what the last request went out with. The last one covers flipping the switch to Claude (`apply` runs the lookup, and the new report shows whether it worked) and an address typed on the page, which is already in the page's values when the core echoes it (final review).
 
 The app keeps the latest report (the highest `id`) in `UIState`, and `SettingsModel.update(from:)` copies it to the page. An older report that arrives late is dropped.
 
