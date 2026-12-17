@@ -8,14 +8,16 @@
 #   scripts/install-local.sh --dry-run       say what would happen; change nothing
 #   scripts/install-local.sh --no-kev        skip the picker
 #   scripts/install-local.sh --no-speech     skip the speech models (Silero, Smart Turn, Voxtral)
-#   scripts/install-local.sh --no-voxtral    skip only Voxtral (about 9 GB)
+#   scripts/install-local.sh --voxtral       also fetch Voxtral Realtime speech-to-text (about 9 GB)
+#   scripts/install-local.sh --no-voxtral    never fetch Voxtral, even when your config picks it
 #   scripts/install-local.sh --with-laya     also start Laya (quick questions) with docker compose
 #   scripts/install-local.sh --with-kev      also Kev on a Mac under 16 GB (skipped there by default)
 #   scripts/install-local.sh --any-size      also pull models too big for this Mac's memory
 #
-# What you get depends on this Mac's memory. 32 GB or more: qwen3.5:9b for writing and plans,
-# Kev 4B, Voxtral Realtime for speech (about 28 GB of downloads). Less: qwen3.5:4b, Kev 0.8B
-# and Apple's own speech-to-text (about 8 GB). The 9B vision model for deep think comes from 24 GB.
+# What you get depends on this Mac's memory. 32 GB or more: qwen3.5:9b for writing and plans
+# and Kev 4B (about 19 GB of downloads). Less: qwen3.5:4b and Kev 0.8B (about 8 GB). The 9B
+# vision model for deep think comes from 24 GB. Speech-to-text is Apple's own on every Mac:
+# Voxtral Realtime is fetched only with --voxtral, or when your config already picks it.
 # A model this Mac cannot load is not pulled (Wingsuit would refuse it anyway, so the Mac doesn't
 # swap itself to a halt): the same memory rule as wingsuit_llm::ollama::model_fits.
 # The models named in your config (wingsuit config get models.local_compose, ...) are the ones
@@ -26,7 +28,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 dry=0
 kev=1
 speech=1
-voxtral=1
+voxtral=auto   # --voxtral: 1, --no-voxtral: 0, otherwise only when the config picks Voxtral
 laya=0
 with_kev=0
 any_size=0
@@ -35,11 +37,12 @@ for arg in "$@"; do
     --dry-run) dry=1 ;;
     --no-kev) kev=0 ;;
     --no-speech) speech=0 ;;
+    --voxtral) voxtral=1 ;;
     --no-voxtral) voxtral=0 ;;
     --with-laya) laya=1 ;;
     --with-kev) with_kev=1 ;;
     --any-size) any_size=1 ;;
-    -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
+    -h|--help) sed -n '/^set -euo pipefail/q;2,$p' "$0"; exit 0 ;;
     *) echo "install-local.sh: unknown argument: $arg (try --help)" >&2; exit 2 ;;
   esac
 done
@@ -240,10 +243,11 @@ else
 fi
 
 # --- 4. speech models --------------------------------------------------------
-step 4 "Speech models (Silero VAD and Smart Turn, about 10 MB; Voxtral, about 9 GB, on 32 GB Macs)"
-# Voxtral comes with a Mac that can carry it, or when the config asks for it.
+step 4 "Speech models (Silero VAD and Smart Turn, about 10 MB; Voxtral, about 9 GB, if asked for)"
+# Voxtral is never a default, however much memory the Mac has: it comes with --voxtral, or when
+# the config already picks it. --no-voxtral wins over both.
 want_voxtral=0
-if [[ $voxtral == 1 && ( $big == 1 || "$stt" == "voxtral" ) ]]; then want_voxtral=1; fi
+if [[ $voxtral == 1 || ( $voxtral == auto && "$stt" == "voxtral" ) ]]; then want_voxtral=1; fi
 if [[ $speech == 0 ]]; then
   say skipped "speech models (--no-speech)"
   want_voxtral=0
@@ -261,8 +265,8 @@ fi
 if [[ $want_voxtral == 1 ]]; then
   # Never change the user's speech setting for them: say how.
   now="$(setting models.stt)"
-  if [[ -n "$now" && "$now" != "voxtral" ]]; then
-    say note "Wingsuit is set to $now speech. To use Voxtral: wingsuit config set models.stt voxtral"
+  if [[ "$now" != "voxtral" ]]; then
+    say note "Wingsuit is set to ${now:-apple} speech. To use Voxtral: wingsuit config set models.stt voxtral"
   fi
 fi
 

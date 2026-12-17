@@ -231,14 +231,14 @@ fn a_bare_mac_gets_ollama_the_models_kev_and_the_speech_models() {
     assert!(calls.contains("scripts/fetch-models.sh"), "{calls}");
     assert!(
         !calls.contains("fetch-voxtral"),
-        "Voxtral is for 32 GB Macs:\n{calls}"
+        "Voxtral is opt-in (--voxtral):\n{calls}"
     );
     assert!(!calls.contains("docker"), "Docker is not needed:\n{calls}");
     assert!(all.contains("local install done"), "{all}");
 }
 
 #[test]
-fn a_big_mac_gets_the_big_models_and_voxtral() {
+fn a_big_mac_gets_the_big_models_but_not_voxtral() {
     let rig = Rig::new();
     rig.server_running();
     let out = rig.run(48, &[]);
@@ -251,13 +251,37 @@ fn a_big_mac_gets_the_big_models_and_voxtral() {
         calls.contains("models/kev.sh jaredpalmer/kev-4b"),
         "{calls}"
     );
-    assert!(calls.contains("scripts/fetch-voxtral.sh"), "{calls}");
+    assert!(
+        !calls.contains("fetch-voxtral"),
+        "Voxtral is opt-in on every Mac, however much memory it has:\n{calls}"
+    );
 }
 
 #[test]
-fn no_voxtral_keeps_the_9_gb_download_off_a_big_mac() {
+fn the_voxtral_flag_fetches_it_on_any_mac_and_says_how_to_switch() {
     let rig = Rig::new();
     rig.server_running();
+    let out = rig.run(16, &["--no-kev", "--voxtral"]);
+    let all = text(&out);
+    assert!(out.status.success(), "{all}");
+    let calls = rig.calls();
+    assert!(calls.contains("scripts/fetch-voxtral.sh"), "{calls}");
+    // Fetching it changes nothing by itself: the user switches when they want to.
+    assert!(
+        all.contains("wingsuit config set models.stt voxtral"),
+        "{all}"
+    );
+    assert!(
+        !calls.contains("config set models.stt"),
+        "the speech setting is the user's to change:\n{calls}"
+    );
+}
+
+#[test]
+fn no_voxtral_keeps_the_9_gb_download_off_even_when_the_config_names_it() {
+    let rig = Rig::new();
+    rig.server_running();
+    rig.config(&[("models.stt", "voxtral")]);
     let out = rig.run(48, &["--no-kev", "--no-voxtral"]);
     let all = text(&out);
     assert!(out.status.success(), "{all}");
@@ -443,11 +467,11 @@ fn the_cli_that_called_it_is_the_one_asked() {
 }
 
 #[test]
-fn a_big_mac_set_to_apple_speech_is_told_how_to_switch() {
+fn voxtral_fetched_for_a_mac_set_to_apple_speech_says_how_to_switch() {
     let rig = Rig::new();
     rig.server_running();
     rig.config(&[("models.stt", "apple")]);
-    let out = rig.run(48, &["--no-kev"]);
+    let out = rig.run(48, &["--no-kev", "--voxtral"]);
     let all = text(&out);
     assert!(out.status.success(), "{all}");
     let calls = rig.calls();
@@ -463,7 +487,7 @@ fn a_big_mac_set_to_apple_speech_is_told_how_to_switch() {
 }
 
 #[test]
-fn voxtral_named_in_config_is_fetched_on_a_small_mac_too() {
+fn voxtral_named_in_config_is_fetched_without_the_flag() {
     let rig = Rig::new();
     rig.server_running();
     rig.config(&[("models.stt", "voxtral")]);
