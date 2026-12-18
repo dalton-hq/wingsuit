@@ -118,6 +118,9 @@ const MAX_OCR_LINES: usize = 60;
 const MAX_LINE_CHARS: usize = 120;
 /// How long a `wait` waits.
 pub const WAIT: Duration = Duration::from_millis(800);
+/// The longest a wait for words to show or go lasts, and how often it reads the window.
+const WORDS_WAIT: Duration = Duration::from_secs(30);
+const WORDS_POLL: Duration = Duration::from_millis(500);
 /// How long an opened app gets to show its first window.
 const OPEN_WAIT: Duration = Duration::from_secs(5);
 const OPEN_POLL: Duration = Duration::from_millis(250);
@@ -383,6 +386,9 @@ pub struct Act {
     /// nothing, so typing with no number or a key acts exactly there.
     #[serde(default)]
     pub caret: Option<String>,
+    /// For `wait`: words to wait to go from the window (`text` waits for words to show).
+    #[serde(default)]
+    pub gone: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -527,6 +533,8 @@ pub fn drive_schema() -> Value {
                     kind(&["open"], json!({"app": string})),
                     kind(&["go"], json!({"url": string})),
                     kind(&["leave"], json!({"text": string})),
+                    kind(&["wait"], json!({"text": string})),
+                    kind(&["wait"], json!({"gone": string})),
                     kind(&["wait", "look", "think", "close"], json!({})),
                 ]}
             },
@@ -1396,6 +1404,72 @@ async fn observe(
         carets,
         text,
     })
+}
+
+/// Text folded for a loose match: lower case, one space between words, "…" as "...".
+fn fold_words(text: &str) -> String {
+    text.replace('…', "...")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Waits until `words` show in the window (`show`), or are gone from it, reading it every
+/// moment, up to `WORDS_WAIT`. Secure fields are never read. The next turn looks either way.
+async fn wait_for_words(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    words: &str,
+    show: bool,
+    page: bool,
+) -> Did {
+    let started = Instant::now();
+    let want = fold_words(words);
+    let quoted = clip(words, 60);
+    loop {
+        let snap = match read_window(ctx, win, page).await {
+            Ok(snap) => snap,
+            Err(e) => return Did::failed(e.to_string()),
+        };
+        let shows = snap.elements.iter().filter(|e| !e.secure).any(|e| {
+            fold_words(&e.label).contains(&want)
+                || e.value
+                    .as_deref()
+                    .is_some_and(|v| fold_words(v).contains(&want))
+        });
+        if shows == show {
+            return Did {
+                ok: true,
+                said: format!(
+                    "done: \"{quoted}\" {} after {:.1} s",
+                    if show { "showed" } else { "went" },
+                    started.elapsed().as_secs_f32()
+                ),
+                flow: Flow::Look,
+                guided: false,
+            };
+        }
+        if started.elapsed() >= WORDS_WAIT {
+            return Did {
+                ok: false,
+                said: format!(
+                    "failed: \"{quoted}\" {} within {} s",
+                    if show { "didn't show" } else { "didn't go" },
+                    WORDS_WAIT.as_secs()
+                ),
+                flow: Flow::Look,
+                guided: false,
+            };
+        }
+        tokio::select! {
+            biased;
+            () = ctx.cancel.cancelled() => {
+                return Did::end(false, "stopped", DriveEnd::Cancelled);
+            }
+            () = sleep(WORDS_POLL) => {}
+        }
+    }
 }
 
 /// The window's tree: as a page (its document) when `page`, else as an app window.
@@ -3347,6 +3421,14 @@ async fn act_one(
             (ActionKind::Click, Aim::Dismiss(target), intent(label))
         }
         Verb::Wait => {
+            let words =
+                |w: Option<&String>| w.map(|w| w.trim().to_owned()).filter(|w| !w.is_empty());
+            if let Some(w) = words(act.text.as_ref()) {
+                return wait_for_words(ctx, win, &w, true, page.is_some()).await;
+            }
+            if let Some(w) = words(act.gone.as_ref()) {
+                return wait_for_words(ctx, win, &w, false, page.is_some()).await;
+            }
             tokio::select! {
                 biased;
                 () = ctx.cancel.cancelled() => {

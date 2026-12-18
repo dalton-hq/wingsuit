@@ -9401,6 +9401,123 @@ async fn a_click_into_text_stops_the_batch_before_keys_that_act_at_the_caret() {
     );
 }
 
+// ---------------------------------------------------------------- waiting for words
+
+/// After `after`, the Notes window shows a status line saying `words` (or, empty, none).
+fn status_after(fake: &Arc<FakeDriver>, after: Duration, words: &'static str) {
+    let fake = fake.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(after).await;
+        let mut snap = fake.snapshot_of(NOTES).unwrap();
+        snap.elements.retain(|e| e.role != "AXStaticText");
+        if !words.is_empty() {
+            snap.elements
+                .push(el(2, "AXStaticText", words, r(200.0, 520.0)));
+        }
+        fake.add_window(snap);
+    });
+}
+
+/// A wait for words (an export finishing, a page loading) returns as soon as they show, not a
+/// fixed moment later: the next turn sees the window that has them.
+#[tokio::test(start_paused = true)]
+async fn a_wait_for_words_returns_as_soon_as_they_show() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Waiting",
+            vec![act(json!({"do": "wait", "text": "export complete"}))],
+            false,
+        )),
+        says(turn("Done", vec![], true)),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let h = cloud_harness(llm.clone());
+    let fake = h.menus.fake.clone();
+    status_after(&fake, Duration::from_secs(7), "Export Complete");
+    let started = tokio::time::Instant::now();
+    let _ = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("wait for the export"),
+        h.host.as_ref(),
+    )
+    .await;
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_secs(7) && took < Duration::from_secs(9),
+        "{took:?}"
+    );
+    assert!(
+        llm.seen(1).contains("\"export complete\" showed"),
+        "{}",
+        llm.seen(1)
+    );
+}
+
+/// Words that never show end the wait at its limit, and the next turn hears they didn't.
+#[tokio::test(start_paused = true)]
+async fn a_wait_for_words_that_never_show_ends_at_its_limit() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Waiting",
+            vec![act(json!({"do": "wait", "text": "export complete"}))],
+            false,
+        )),
+        says(turn("Done", vec![], true)),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let h = cloud_harness(llm.clone());
+    let started = tokio::time::Instant::now();
+    let _ = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("wait for the export"),
+        h.host.as_ref(),
+    )
+    .await;
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_secs(30) && took < Duration::from_secs(45),
+        "{took:?}"
+    );
+    assert!(llm.seen(1).contains("didn't show"), "{}", llm.seen(1));
+}
+
+/// A wait for words to go (a "Loading…" line, a progress note) returns once they are gone.
+#[tokio::test(start_paused = true)]
+async fn a_wait_for_words_to_go_returns_once_they_are_gone() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Waiting",
+            vec![act(json!({"do": "wait", "gone": "loading"}))],
+            false,
+        )),
+        says(turn("Done", vec![], true)),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let h = cloud_harness(llm.clone());
+    let fake = h.menus.fake.clone();
+    let mut snap = fake.snapshot_of(NOTES).unwrap();
+    snap.elements
+        .push(el(2, "AXStaticText", "Loading…", r(200.0, 520.0)));
+    fake.add_window(snap);
+    status_after(&fake, Duration::from_secs(4), "");
+    let started = tokio::time::Instant::now();
+    let _ = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("wait for it"),
+        h.host.as_ref(),
+    )
+    .await;
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_secs(4) && took < Duration::from_secs(6),
+        "{took:?}"
+    );
+    assert!(llm.seen(1).contains("\"loading\" went"), "{}", llm.seen(1));
+}
+
 // ---------------------------------------------------------------- windows the app opens or closes
 
 /// A second window of the Notes-like app, titled.
