@@ -2286,6 +2286,9 @@ fn blocked_end(ctx: &AgentCtx, text: impl Into<String>) -> DriveEnd {
     DriveEnd::Ended(StepOutcome::Blocked(text))
 }
 
+/// A menu action that names no command.
+const MENU_NEEDS_PATH: &str = "it needs the path: the command's menu and name exactly as listed under menus, like [\"Edit\", \"Copy\"]. A shortcut is pressed with key";
+
 /// A batch as what it does: each numbered action by the element it targets, since a number
 /// names a different element on another screen.
 fn batch_key(obs: &Observed, actions: &[Act]) -> String {
@@ -3067,6 +3070,9 @@ async fn act_one(
         }
         Verb::Menu => {
             let asked = act.path.clone().unwrap_or_default();
+            if asked.iter().all(|p| p.trim().is_empty()) {
+                return Did::guided(MENU_NEEDS_PATH);
+            }
             let same = |m: &MenuCommand| {
                 m.path.len() == asked.len()
                     && m.path
@@ -4480,6 +4486,7 @@ async fn run(
         unheard.words.clear();
         span.attr("actions", json!(plan.actions.len()))
             .attr("done", json!(plan.done))
+            .attr("note", json!(plan.note))
             .end();
         match ticket.current(ctx) {
             Ok(true) => {}
@@ -4827,7 +4834,11 @@ async fn run(
             // modifier could be typed characters, so they are left out.
             let chord = act.keys.as_deref().filter(|k| k.contains('+'));
             let span = match (&act.path, act.verb, chord) {
-                (Some(path), Verb::Menu, _) => span.attr("path", json!(path)),
+                (Some(path), Verb::Menu, _) if !path.is_empty() => span.attr("path", json!(path)),
+                // A menu action without its path: what it carried instead, menu words.
+                (_, Verb::Menu, _) => span
+                    .attr("keys", json!(act.keys))
+                    .attr("text", json!(act.text)),
                 (_, Verb::Key, Some(keys)) => span.attr("keys", json!(keys)),
                 _ => span,
             };

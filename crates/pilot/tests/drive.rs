@@ -623,6 +623,53 @@ async fn a_failure_that_says_the_way_on_keeps_the_next_turn_quick() {
     assert_eq!(turns[1].attrs["image"], false, "{turns:?}");
 }
 
+/// A menu action without its path is told so, and the next turn stays quick: the model knows
+/// what to write. Its trace names what it carried instead, and each turn's trace keeps the note
+/// the person saw. Live 2026-12-18: flash-lite wrote a menu action with no path, heard "not in
+/// the list", and the next turn went to the reasoning model with a picture, 5 s.
+#[tokio::test(start_paused = true)]
+async fn a_menu_action_without_its_path_is_told_so_and_the_next_turn_stays_quick() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Bolding",
+            vec![act(
+                json!({"do": "menu", "path": null, "keys": "cmd+b", "text": "Bold"}),
+            )],
+            false,
+        )),
+        says(turn(
+            "Bold by key",
+            vec![act(json!({"do": "key", "keys": "cmd+b"}))],
+            false,
+        )),
+        says(turn("Done", vec![], true)),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let fake = mail_driver();
+    fake.add_window(notes());
+    let m = Menus::new(
+        fake.clone(),
+        vec![menu(&["Format", "Font", "Bold"], Some("⌘B"))],
+        new_note,
+    );
+    let router = llm_router(llm.clone(), ScriptLlm::new(vec![]), true);
+    let s = llm_step_harness_with_driver(fake, m, PilotConfig::default(), router);
+    let host = RecHost::default();
+    drive(&s.ctx, &notes_win(), &goal("make the note bold"), &host).await;
+    let second = llm.seen(1);
+    assert!(
+        second.contains("menu → failed: it needs the path"),
+        "{second}"
+    );
+    let turns = marks_named(&s.sink, "drive.turn");
+    assert_eq!(turns[1].attrs["mind"], "quick", "{turns:?}");
+    assert_eq!(turns[1].attrs["image"], false, "{turns:?}");
+    assert_eq!(turns[0].attrs["note"], "Bolding", "{turns:?}");
+    let actions = marks_named(&s.sink, "drive.action");
+    assert_eq!(actions[0].attrs["keys"], "cmd+b", "{actions:?}");
+    assert_eq!(actions[0].attrs["text"], "Bold", "{actions:?}");
+}
+
 /// A chord shows in the trace; keys with no modifier could be typed characters, and never do.
 #[tokio::test(start_paused = true)]
 async fn the_trace_names_a_chord_but_never_bare_keys() {
