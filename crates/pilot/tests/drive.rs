@@ -9146,6 +9146,22 @@ async fn a_select_with_a_space_the_field_lacks_says_how_the_field_holds_it() {
     }
 }
 
+/// Lines are reordered with one set of the whole text, not cut and paste. Live 2026-12-18:
+/// "sort the list" was one set and right in 7 s; "swap the second and third lines" was a blind
+/// batch of select, cut, caret, key and paste, and left an empty line after the title.
+#[test]
+fn both_prompts_reorder_lines_with_one_set() {
+    use wingsuit_pilot::drive::{DRIVE_PROMPT, LOCAL_DRIVE_PROMPT};
+    assert!(
+        DRIVE_PROMPT.contains("To reorder, swap or rewrite lines"),
+        "{DRIVE_PROMPT}"
+    );
+    assert!(
+        LOCAL_DRIVE_PROMPT.contains("To reorder lines, set the whole text"),
+        "{LOCAL_DRIVE_PROMPT}"
+    );
+}
+
 /// Typing into a numbered field adds to its text: the caret goes to the end first, so a
 /// selection left in the field is never typed over. With no number it types at the caret.
 /// Live 2026-12-18: "eggs" was still selected from an earlier run, and "add milk at the end"
