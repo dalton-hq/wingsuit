@@ -120,6 +120,34 @@ fn typed_text_must_be_in_the_value() {
     assert_eq!(verify::typed(Some("Hi "), None, "there", false), None);
 }
 
+/// A text view reads its value back without the line breaks and spaces at its ends (TextEdit's
+/// "Shopping\n\n" reads "Shopping"). Text that ends in them is checked without them, and a
+/// line break or space alone is something the value cannot show: the check cannot tell.
+#[test]
+fn whitespace_at_the_ends_of_typed_text_is_not_looked_for() {
+    assert_eq!(
+        verify::typed(Some(""), Some("Shopping"), "Shopping\n", false),
+        Some(true)
+    );
+    assert_eq!(
+        verify::typed(Some("Shopping"), Some("Shopping\neggs"), "\neggs\n", false),
+        Some(true)
+    );
+    assert_eq!(
+        verify::typed(Some("Shopping"), Some("Shopping"), "\n", false),
+        None
+    );
+    assert_eq!(
+        verify::typed(Some("Shopping"), Some("Shopping"), " \n\t", false),
+        None
+    );
+    // Words still have to arrive.
+    assert_eq!(
+        verify::typed(Some("Shopping"), Some("Shopping"), "eggs\n", false),
+        Some(false)
+    );
+}
+
 /// Minor 7: the text must have arrived, not merely be there already.
 #[test]
 fn typed_text_compares_against_the_value_before() {

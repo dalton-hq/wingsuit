@@ -56,16 +56,22 @@ pub fn check(
 /// Whether typing `text` landed, compared with the value before: the text now appears in the
 /// value more often than it did (so a field that already held it proves nothing). A secure
 /// field reads back bullets, never the text, so there the value must have grown by the typed
-/// length. `None` when the value cannot be read before or after: the check cannot tell.
+/// length. A value reads back without the line breaks and spaces at its ends (a text view's
+/// "Shopping\n\n" reads "Shopping"), so the text is looked for without its own. `None` when the
+/// value cannot be read before or after, or the text is only line breaks and spaces: the check
+/// cannot tell.
 pub fn typed(before: Option<&str>, after: Option<&str>, text: &str, secure: bool) -> Option<bool> {
     let (before, after) = (before?, after?);
+    let shown = text.trim();
     Some(if secure {
         let len = |s: &str| s.chars().count();
         len(after) == len(before) + len(text)
     } else if text.is_empty() {
         after != before
+    } else if shown.is_empty() {
+        return None;
     } else {
-        after.matches(text).count() > before.matches(text).count()
+        after.matches(shown).count() > before.matches(shown).count()
     })
 }
 
