@@ -90,8 +90,8 @@ The goal is a compact, modern surface that sits quietly over any app and feels n
   - 360 pt wide (from 560), with a 16 pt corner radius and 12 pt padding;
   - a 38 pt input field with an 11 pt radius;
   - a 28 pt mic button with an 8 pt radius, filled with the accent gradient;
-  - a header 26 pt tall: the mark, "Wingsuit" (13 pt semibold), and a status line ("· ready", 11.5 pt, secondary);
-  - two 26 pt icon buttons on the right: Activity (list) and Settings (gear);
+  - a header 26 pt tall: the mark, "Wingsuit" (13 pt semibold), and a status line ("· ready", 11 pt, secondary);
+  - two 24 pt circular icon buttons on the right: Activity (list) and Settings (gear);
   - a hint row (11 pt): `⌥ Space` talk, `Esc Esc` stop all.
 
   The panel's other contents (agents, choices, history) keep their order and use the new tokens and these sizes.
@@ -102,9 +102,9 @@ The goal is a compact, modern surface that sits quietly over any app and feels n
 ### Motion
 
 - **Panel open:**
-  - from scale 0.92, y + 14 pt, opacity 0 and blur 4;
-  - to 1, 0, 1 and 0;
-  - a spring with response 0.42 s and damping 0.78 (the mockup's `cubic-bezier(.2,.9,.25,1.12)`);
+  - from scale 0.97, y + 6 pt and opacity 0, with no blur;
+  - to 1, 0 and 1;
+  - a spring with response 0.42 s and damping 0.9: it settles calmly, with no bounce (the mockup's springier `cubic-bezier(.2,.9,.25,1.12)` read as a toy);
   - anchored at the bottom center, where the panel grows out of the dock.
 - **Panel close:** the reverse in 0.22 s, ease-in.
 - **Bar state changes:** cross-fade over 0.18 s. Its width animates with a spring (response 0.35).

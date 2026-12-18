@@ -200,7 +200,7 @@ A slower loop never blocks a faster one. Each runs as its own tokio task and com
 
 ### 7.6 Checking, loops and rollback (M4)
 - **After each action:** re-snapshot the window and look for the expected change (focus moved, value changed, title changed, new window). If Accessibility shows no change, compare downscaled window pixels. Neither check calls a model.
-- **Loop detection:** if the same (window state digest, action) pair repeats 3 times, or the state cycles, stop. Show the "Stuck" card ("I tried twice and can't find Save. Point at it, or tell me where it is. · Show me · Skip"). "Show me" waits for your click and records it as the answer.
+- **Loop detection:** if the same (window state digest, action) pair repeats 3 times, or the state cycles, stop. Show the "Stuck" card ("I tried twice and can't find Save. Point at it, or tell me where it is. · I'll point · Skip"). "I'll point" waits for your click and records it as the answer (its wire value stays `show_me`).
 - **Rollback, best effort:** undo reversible steps (typed text, field edits) with background ⌘Z in reverse order, back to the last state that passed its check. Anything not undoable is reported, never hidden.
 - **Skills replay:** store each successful sequence with the app, the normalized intent, step selectors (role, label, path) and a fingerprint of the starting state. When a new request matches and the fingerprint matches, replay with no model calls and check every step. On any mismatch, fall back to the normal loop.
 
@@ -254,7 +254,7 @@ Build to the PDF. Sample colors and sizes from it. Wingsuit has its own look and
   - numbered steps (File › Export › PDF)
   - ask with badges plus a "Which one?" card
   - soft confirm toast with a countdown
-  - the Stuck card with Show me and Skip
+  - the Stuck card with I'll point and Skip
 
   Marks fade after a few seconds. Badges, confirm and Stuck are the only marks that take clicks. Everything else passes clicks through.
 - **Agents panel:**

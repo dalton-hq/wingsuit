@@ -85,7 +85,7 @@ That file is outside the repo, so the address is never committed. `config.local.
 
 ## 5. Grant Wingsuit.app four permissions (the only clicking)
 
-Build and open the app (`make app && open shell/build/Wingsuit.app`). On first launch, its Setup window lists the four grants with a **Grant** button each. Each button raises the system prompt or opens the right pane. Work down the list in this order: it puts both of the grants that need a relaunch at the end, so you relaunch once instead of twice.
+Build and open the app (`make app && open shell/build/Wingsuit.app`). On first launch, its Setup window lists the four grants with an **Allow…** button each. Each button raises the system prompt or opens the right pane. Work down the list in this order: it puts both of the grants that need a relaunch at the end, so you relaunch once instead of twice.
 
 | Order | Permission | Why Wingsuit needs it | How macOS asks | Pane |
 |---|---|---|---|---|
@@ -109,7 +109,7 @@ These anchors were checked against this Mac's System Settings (macOS 26.5).
 
 **Not needed by Wingsuit.app: Full Disk Access, Automation for any app, or an admin password.** The only Automation prompts are for developers running `make eval`: see [Only for `make eval`](#only-for-make-eval).
 
-Only these **Grant** buttons ask macOS. Pressing ⌥Space (or the panel's mic) before the Microphone is granted never raises a prompt: the bar says "Microphone is off" and points to **Setup…**.
+Only these **Allow…** buttons ask macOS. Pressing ⌥Space (or the panel's mic) before the Microphone is granted never raises a prompt: the bar says "Microphone is off" and points to **Setup…**.
 
 Relaunch once at the end, even if macOS didn't offer to, because the embedded cua-driver reads its grants only at start. The Setup window offers **Relaunch Wingsuit** when Input Monitoring or Screen Recording is still off after you asked, and when Accessibility turned on while the window was open. The new copy starts only after the old one has quit. If the old core is still shutting down, the new copy's core waits up to 3 seconds for it to finish, and the app uses whichever core answers. After the relaunch, every row in the Setup window is green, and the window doesn't open on its own again. It stays available as **Setup…** in the menu-bar menu.
 
