@@ -791,7 +791,17 @@ async fn observe(
         .start(names::DRIVER_SNAPSHOT)
         .utterance(goal.utterance)
         .agent(&ctx.name);
-    let snap = match read_window(ctx, win, page).await {
+    // An app with no window open shows nothing but its menu bar.
+    let read = if windowless(win) {
+        Ok(WindowSnapshot {
+            info: win.clone(),
+            elements: Vec::new(),
+            t_ns: wingsuit_proto::clock::now_ns(),
+        })
+    } else {
+        read_window(ctx, win, page).await
+    };
+    let snap = match read {
         Ok(s) => {
             span.attr("elements", json!(s.elements.len())).end();
             s
@@ -807,7 +817,7 @@ async fn observe(
     // Verify identity before building a prompt, including the first turn.
     if snap.info.win != win.win
         || snap.info.bundle_id != win.bundle_id
-        || !snap.info.on_screen
+        || (!snap.info.on_screen && !windowless(win))
         || sysprompt::is_chrome(&snap.info)
         || !ctx.cfg.blackout_list().allows(&snap.info.bundle_id)
         || web::private_browser_window(&snap.info)
@@ -891,6 +901,11 @@ async fn observe(
     let mut text = if hidden {
         format!(
             "<window>App: {} — a browser tab whose page cannot be verified; it is hidden",
+            info.app_name
+        )
+    } else if windowless(win) {
+        format!(
+            "<window>App: {} — running with no window open. Only its menu bar is here: a command that makes a window (a new document, a new window, Open…) takes you into it",
             info.app_name
         )
     } else {
@@ -2243,6 +2258,71 @@ async fn app_window(ctx: &AgentCtx, app: &str, opened: Option<WindowInfo>) -> Op
     }
 }
 
+/// An app that runs with no window open: the stand-in `open_app` returns for it (window 0).
+fn windowless(win: &WindowInfo) -> bool {
+    win.win.window_id == 0 && win.win.pid > 0
+}
+
+/// A menu command of an app with no window open, pressed in the background by its process,
+/// then the window it made: the loop goes on in that window.
+async fn windowless_menu(
+    ctx: &AgentCtx,
+    win: &mut WindowInfo,
+    path: &[String],
+    host: &dyn DriveHost,
+) -> Did {
+    if let Err(e) = ctx.driver.press_menu(&ctx.session, win.win, path).await {
+        return Did::failed(e.to_string());
+    }
+    let pid = win.win.pid;
+    let until = Instant::now() + OPEN_WAIT;
+    let next = loop {
+        let ws = ctx.driver.visible_windows().await.unwrap_or_default();
+        let mine: Vec<&WindowInfo> = ws
+            .iter()
+            .filter(|w| w.on_screen && w.win.pid == pid)
+            .collect();
+        if let Some(w) = mine.iter().find(|w| w.focused).or(mine.first()) {
+            break (*w).clone();
+        }
+        if Instant::now() >= until || ctx.cancel.is_cancelled() {
+            return Did::failed(format!(
+                "pressed {}, but {} still shows no window",
+                path.join(" > "),
+                win.app_name
+            ));
+        }
+        sleep(OPEN_POLL).await;
+    };
+    if !ctx.cfg.blackout_list().allows(&next.bundle_id) {
+        return Did::end(
+            false,
+            "stopped: that app is private",
+            blocked_end(ctx, copy::drive_blackout(&next.app_name)),
+        );
+    }
+    if web::private_browser_window(&next) {
+        return Did::end(
+            false,
+            "stopped: that window is private",
+            blocked_end(ctx, copy::PRIVATE_WINDOW),
+        );
+    }
+    if !host.enter(&next).await {
+        return Did::end(false, "stopped", DriveEnd::Cancelled);
+    }
+    *win = next;
+    Did {
+        ok: true,
+        said: format!(
+            "done: {} opened a window, \"{}\"; the next turn shows it",
+            win.app_name,
+            clip(&win.title, 60)
+        ),
+        flow: Flow::Look,
+    }
+}
+
 /// The apps of the built-in blackout list by name, for an app that is not running yet.
 const PRIVATE_APPS: [(&str, &str); 6] = [
     ("1password", "com.1password.1password"),
@@ -2674,6 +2754,9 @@ async fn act_one(
             if menu_kind(m).is_some_and(|k| !k.asked(goal)) {
                 return Did::failed(copy::DRIVE_NOT_ASKED);
             }
+            if windowless(win) {
+                return windowless_menu(ctx, win, &m.path, host).await;
+            }
             (
                 ActionKind::Click,
                 Aim::Menu(m.path.clone()),
@@ -2855,7 +2938,12 @@ async fn act_one(
         StepOutcome::Done { changed, .. } => {
             if act.verb == Verb::Open {
                 let app = act.app.clone().unwrap_or_default();
-                let Some(next) = app_window(ctx, &app, acted.stepped.opened).await else {
+                let opened = acted.stepped.opened.clone();
+                // Running with no window open: its menu bar is the way in.
+                let Some(next) = app_window(ctx, &app, opened.clone())
+                    .await
+                    .or_else(|| opened.filter(windowless))
+                else {
                     return Did::failed(copy::opened_no_window(&app));
                 };
                 if !ctx.cfg.blackout_list().allows(&next.bundle_id) {
@@ -2876,6 +2964,17 @@ async fn act_one(
                     return Did::end(false, "stopped", DriveEnd::Cancelled);
                 }
                 *win = next;
+                if windowless(win) {
+                    // The rest of the batch was planned on the old window: look first.
+                    return Did {
+                        ok: true,
+                        said: format!(
+                            "done: {} is open with no window; the next turn lists its menu bar",
+                            win.app_name
+                        ),
+                        flow: Flow::Look,
+                    };
+                }
                 return Did::ok(format!("done: now in {}", win.app_name));
             }
             // A checkbox or radio button the page's read shows no state for: its press can't show

@@ -729,3 +729,128 @@ async fn a_step_that_hands_off_gives_the_loop_the_rest_of_the_request() {
     );
     assert_eq!(status(&p).outcomes.len(), 1, "{:?}", status(&p));
 }
+
+/// A writing app that runs with no window open, as TextEdit does once its last document closes.
+fn scribe_without_a_window() -> Arc<FakeDriver> {
+    use wingsuit_hands::fake::OnOpen;
+    use wingsuit_proto::screen::MenuCommand;
+    let d = desk();
+    d.set_apps(vec!["Scribe".into()]);
+    d.on_open("Scribe", OnOpen::Never);
+    let menu = |path: &[&str], shortcut: &str| MenuCommand {
+        path: path.iter().map(|s| s.to_string()).collect(),
+        enabled: true,
+        shortcut: Some(shortcut.into()),
+    };
+    // The first app the fake opens gets pid 10 001.
+    d.set_menus(
+        10_001,
+        vec![
+            menu(&["File", "New"], "cmd+n"),
+            menu(&["File", "Open…"], "cmd+o"),
+        ],
+    );
+    let shown = d.clone();
+    d.on_menu_press(&["File", "New"], move |_, _| {
+        let mut page = el(1, "AXTextArea", "", r(10., 60.));
+        page.focused = true;
+        shown.add_window(WindowSnapshot {
+            info: info(
+                WindowRef {
+                    pid: 10_001,
+                    window_id: 77,
+                },
+                "Scribe",
+                "test.scribe",
+                "Untitled",
+                false,
+            ),
+            elements: vec![page],
+            t_ns: 1,
+        });
+    });
+    d
+}
+
+const OPEN_SCRIBE: &str =
+    r#"{"note":"Opening Scribe","actions":[{"do":"open","app":"Scribe"}],"done":false}"#;
+const NEW_DOCUMENT: &str =
+    r#"{"note":"A new document","actions":[{"do":"menu","path":["File","New"]}],"done":false}"#;
+const WRITE_OCEAN: &str =
+    r#"{"note":"Writing","actions":[{"do":"type","n":1,"text":"ocean"}],"done":false}"#;
+
+/// An app that runs with no window open is still a place to work: its menu bar is the way in,
+/// and the command that makes a window takes the loop into it.
+#[tokio::test(start_paused = true)]
+async fn an_app_with_no_window_is_entered_by_its_menu_bar() {
+    let (p, brain) = harness(
+        scribe_without_a_window(),
+        &[OPEN_SCRIBE, NEW_DOCUMENT, WRITE_OCEAN, DONE],
+    );
+    panel(&p, "jot ocean down in Scribe").await;
+    assert_eq!(
+        typed(&p.fake),
+        [("m:1".to_string(), "ocean".to_string())],
+        "{:?}",
+        status(&p)
+    );
+    let menus = input(&brain, 1);
+    assert!(
+        menus.contains("File > New") || menus.contains("File › New"),
+        "{menus}"
+    );
+    assert!(
+        matches!(
+            status(&p).outcomes.as_slice(),
+            [(_, StepOutcome::Done { .. })]
+        ),
+        "{:?}",
+        status(&p)
+    );
+}
+
+/// The window a menu command makes in an app with no window is checked like any other: a
+/// private browsing window is never worked in.
+#[tokio::test(start_paused = true)]
+async fn a_private_window_made_from_the_menu_bar_is_never_worked_in() {
+    let d = scribe_without_a_window();
+    let shown = d.clone();
+    d.on_menu_press(&["File", "New"], move |_, _| {
+        shown.add_window(WindowSnapshot {
+            info: info(
+                WindowRef {
+                    pid: 10_001,
+                    window_id: 78,
+                },
+                "Scribe",
+                // A browser's private window: Scribe stands in for a browser here.
+                "com.apple.Safari",
+                "Untitled — Private Browsing",
+                false,
+            ),
+            elements: vec![el(1, "AXTextArea", "", r(10., 60.))],
+            t_ns: 1,
+        });
+    });
+    let (p, _) = harness(d, &[OPEN_SCRIBE, NEW_DOCUMENT, WRITE_OCEAN, DONE]);
+    panel(&p, "jot ocean down in Scribe").await;
+    assert!(typed(&p.fake).is_empty(), "{:?}", status(&p));
+    assert_eq!(
+        snapshots_of(
+            &p.fake,
+            WindowRef {
+                pid: 10_001,
+                window_id: 78
+            }
+        ),
+        0
+    );
+    assert!(
+        matches!(
+            status(&p).outcomes.as_slice(),
+            [(_, StepOutcome::Blocked(_))]
+        ),
+        "{:?}",
+        status(&p)
+    );
+}
