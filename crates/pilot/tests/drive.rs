@@ -8159,6 +8159,44 @@ async fn a_select_with_text_selects_that_text_in_the_field() {
     assert!(llm.seen(1).contains("selected"), "{}", llm.seen(1));
 }
 
+/// A landed selection says its font when the app tells it, so a format change can be checked
+/// with no picture. Live 2026-12-18: the agent pressed ⌘B over five turns, unable to see bold
+/// in the field's text.
+#[tokio::test(start_paused = true)]
+async fn a_select_says_the_font_of_the_selected_text() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            turn(
+                "Selecting the title",
+                vec![act(
+                    json!({"do": "select", "n": n_of(seen, "Note"), "text": "Old"}),
+                )],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Selected", vec![], true)),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let h = cloud_harness(llm.clone());
+    h.menus
+        .fake
+        .set_selection_font(notes_win().win, "Helvetica-Bold 12 pt");
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("select the word Old in the note"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(matches!(out.end, DriveEnd::Done { .. }), "{:?}", out.end);
+    assert!(
+        llm.seen(1).contains("its font is Helvetica-Bold 12 pt"),
+        "{}",
+        llm.seen(1)
+    );
+}
+
 /// Text the field does not hold is never "selected": the action fails with why, and the next
 /// turn chooses again.
 #[tokio::test(start_paused = true)]

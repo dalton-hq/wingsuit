@@ -181,6 +181,8 @@ struct State {
     selected_all: HashSet<WindowRef>,
     /// The text selected in a field, by window: the field's token and the text.
     selections: HashMap<WindowRef, (String, String)>,
+    /// The font a selection in a window says it has ([`FakeDriver::set_selection_font`]).
+    selection_fonts: HashMap<WindowRef, String>,
     font_sizes: HashMap<WindowRef, Vec<f64>>,
     /// The sizes Bigger and Smaller step through, as the system font panel does.
     font_ladders: HashMap<WindowRef, Vec<f64>>,
@@ -538,6 +540,11 @@ impl FakeDriver {
         self.lock().selections.get(&win).cloned()
     }
 
+    /// The font a text selection in `win` reports from now on ("Helvetica-Bold 12 pt").
+    pub fn set_selection_font(&self, win: WindowRef, font: &str) {
+        self.lock().selection_fonts.insert(win, font.to_string());
+    }
+
     pub fn calls(&self) -> Vec<DriverCall> {
         self.lock().calls.clone()
     }
@@ -841,7 +848,9 @@ impl Driver for FakeDriver {
         }
         s.selections
             .insert(win.win, (el.token.clone(), text.to_string()));
-        Ok(outcome(Effect::Confirmed, "selected text"))
+        let detail =
+            crate::driver::selected_detail(s.selection_fonts.get(&win.win).map(String::as_str));
+        Ok(outcome(Effect::Confirmed, &detail))
     }
 
     async fn set_font_size(

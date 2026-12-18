@@ -18,6 +18,8 @@ const WRITE: Duration = Duration::from_millis(600);
 const MAX_NODES: usize = 3000;
 /// How deep under its window the field may sit.
 const MAX_DEPTH: usize = 48;
+/// Font runs read for a selection's note: enough to tell a mix.
+const MAX_RUNS: usize = 8;
 /// The roles that hold editable text a selection can be set in.
 const TEXT_ROLES: [&str; 3] = ["AXTextArea", "AXTextField", "AXComboBox"];
 
@@ -110,7 +112,81 @@ pub(crate) fn select(
     };
     // Read back within the write's window too: an app slow to set it is slow to tell.
     let selected = write().and_then(|()| string_attr(&field, "AXSelectedText"));
-    settled(set, selected.as_deref(), text)
+    let mut out = settled(set, selected.as_deref(), text)?;
+    if out.ok {
+        let font = write().and_then(|()| font_runs(&field, location, length));
+        out.detail = crate::driver::selected_detail(font.as_deref().and_then(font_note).as_deref());
+    }
+    Ok(out)
+}
+
+/// The font runs of `length` UTF-16 units from `location` in `field`: (name, points) each, or
+/// None when the app does not tell them.
+fn font_runs(field: &Cf, location: CFIndex, length: CFIndex) -> Option<Vec<(String, f64)>> {
+    let range = CFRange { location, length };
+    // SAFETY: a live CFRange of the matching kind; AXValueCreate copies it (+1 result).
+    let range = Cf::owned(unsafe { AXValueCreate(AX_VALUE_CF_RANGE, (&raw const range).cast()) })?;
+    let key = Cf::string("AXAttributedStringForRange");
+    let mut out = std::ptr::null();
+    // SAFETY: all argument handles are live. Copy returns a +1 reference.
+    if unsafe { AXUIElementCopyParameterizedAttributeValue(field.0, key.0, range.0, &mut out) }
+        != AX_SUCCESS
+    {
+        return None;
+    }
+    let styled = Cf::owned(out)?;
+    let name_key = Cf::string("AXFontName");
+    let mut runs = Vec::new();
+    // SAFETY: each borrowed object is type-checked and owned by the live attributed string.
+    unsafe {
+        if CFGetTypeID(styled.0) != CFAttributedStringGetTypeID() {
+            return None;
+        }
+        let count = CFStringGetLength(CFAttributedStringGetString(styled.0));
+        let mut i = 0;
+        while i < count && runs.len() < MAX_RUNS {
+            let mut run = CFRange::default();
+            let dict = CFAttributedStringGetAttribute(styled.0, i, kAXFontTextAttribute, &mut run);
+            let end = run.location.checked_add(run.length)?;
+            if dict.is_null() || CFGetTypeID(dict) != CFDictionaryGetTypeID() || end <= i {
+                return None;
+            }
+            let name = borrowed_string(CFDictionaryGetValue(dict, name_key.0))?;
+            let size = CFDictionaryGetValue(dict, kAXFontSizeKey);
+            let mut points = 0.0_f64;
+            if size.is_null()
+                || CFGetTypeID(size) != CFNumberGetTypeID()
+                || !CFNumberGetValue(size, NUMBER_DOUBLE, (&raw mut points).cast())
+                || !points.is_finite()
+                || points <= 0.0
+            {
+                return None;
+            }
+            runs.push((name, points));
+            i = end;
+        }
+    }
+    Some(runs)
+}
+
+/// The fonts of a selection, said once: "Helvetica-Bold 12 pt", or each of a mix in order
+/// ("mixed: Helvetica 12 pt, Helvetica-Bold 12 pt"). None with no run or an unnamed font.
+fn font_note(runs: &[(String, f64)]) -> Option<String> {
+    let mut fonts: Vec<String> = Vec::new();
+    for (name, points) in runs {
+        if name.is_empty() {
+            return None;
+        }
+        let font = format!("{name} {points} pt");
+        if !fonts.contains(&font) {
+            fonts.push(font);
+        }
+    }
+    match fonts.as_slice() {
+        [] => None,
+        [one] => Some(one.clone()),
+        many => Some(format!("mixed: {}", many.join(", "))),
+    }
 }
 
 /// What setting the selection came to: what the field reads back decides. A write the app
@@ -208,6 +284,25 @@ mod tests {
         assert!(!same_frame(f, Rect { y: 25.0, ..f }));
         assert!(!same_frame(Rect { w: 0.0, ..f }, Rect { w: 0.0, ..f }));
         assert!(!same_frame(f, Rect { x: f64::NAN, ..f }));
+    }
+
+    #[test]
+    fn a_font_is_named_once_with_its_size_and_a_mix_lists_each() {
+        let run = |name: &str, size: f64| (name.to_string(), size);
+        assert_eq!(
+            font_note(&[run("Helvetica-Bold", 12.0)]).as_deref(),
+            Some("Helvetica-Bold 12 pt")
+        );
+        assert_eq!(
+            font_note(&[run("Helvetica", 12.0), run("Helvetica", 12.0)]).as_deref(),
+            Some("Helvetica 12 pt")
+        );
+        assert_eq!(
+            font_note(&[run("Helvetica", 12.0), run("Helvetica-Bold", 13.5)]).as_deref(),
+            Some("mixed: Helvetica 12 pt, Helvetica-Bold 13.5 pt")
+        );
+        assert_eq!(font_note(&[]), None);
+        assert_eq!(font_note(&[run("", 12.0)]), None);
     }
 
     /// Live 2026-12-18: the first selection a fresh Wingsuit made in TextEdit failed "driver

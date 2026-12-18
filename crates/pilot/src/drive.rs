@@ -2607,7 +2607,15 @@ async fn select_text(
                 n: 0,
                 changed: true,
             });
-            Did::ok("done: the text is selected, so a menu command or key now acts on it alone")
+            // The driver's word for it, with the selection's font when the app tells it.
+            let said = if out.detail.starts_with("the text is selected") {
+                out.detail.clone()
+            } else {
+                wingsuit_hands::driver::selected_detail(None)
+            };
+            Did::ok(format!(
+                "done: {said}, so a menu command or key now acts on it alone"
+            ))
         }
         Ok(_) => Did::failed("the selection did not hold"),
         // The driver names what it could not find: the text, or the field itself.

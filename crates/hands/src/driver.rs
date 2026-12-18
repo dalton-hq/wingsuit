@@ -422,7 +422,8 @@ pub trait Driver: Send + Sync {
     /// Selects the first `text` inside the text field or text area `el` of `win` (as the last
     /// snapshot showed it), through Accessibility: the app is never activated, and neither the
     /// focus nor the pointer moves. `ok` only when the selection reads back as exactly `text`.
-    /// Never in a password field. A menu command or key then acts on that text alone.
+    /// Never in a password field. A menu command or key then acts on that text alone. The
+    /// outcome's `detail` is [`selected_detail`]: the selection's font, when the app tells it.
     async fn select_text(
         &self,
         _win: &WindowInfo,
@@ -562,5 +563,14 @@ pub trait Driver: Send + Sync {
     async fn menu_title_frame(&self, win: WindowRef, title: &str) -> Option<Rect> {
         let _ = (win, title);
         None
+    }
+}
+
+/// What a landed text selection says: its font when the app tells it ("Helvetica-Bold 12 pt"),
+/// so a format change can be checked with no picture.
+pub fn selected_detail(font: Option<&str>) -> String {
+    match font {
+        Some(font) if !font.is_empty() => format!("the text is selected; its font is {font}"),
+        _ => "the text is selected".into(),
     }
 }
