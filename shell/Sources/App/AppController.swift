@@ -586,6 +586,10 @@ final class AppController: NSObject {
             if let corner = state.settings["bar.corner"]?.stringValue.flatMap(BarCorner.init(rawValue:)) {
                 pill.startingCorner(corner)
             }
+            // bar.orientation lays the pill across or stands it up, on the edges it rests on.
+            if state.settings["bar.orientation"] != nil {
+                pill.orientationChanged(PillOrientation(setting: state.settings["bar.orientation"]))
+            }
             let mode = ListenMode(setting: state.settings["general.listen_mode"])
             // Always on from a snapshot opens the mic only if it is already granted: no prompt here.
             if mode != session.mode { apply(session.setMode(mode), tNs: now, userInitiated: false) }

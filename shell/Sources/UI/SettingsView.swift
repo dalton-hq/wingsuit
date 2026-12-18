@@ -16,7 +16,7 @@ enum SettingsControl: String, CaseIterable {
     case safeThreshold, stateThreshold, askThreshold, riskyScore, countdown
     case confirmSend, confirmDelete, confirmPay, confirmPost, captureOnlyLeased, blackout
     case localOnly, cloudConsent
-    case barCorner, cursorSpeed, markTtl, maxAgents, loopLimit
+    case barCorner, barOrientation, cursorSpeed, markTtl, maxAgents, loopLimit
     case mailTestAddress, customInstructions
 }
 
@@ -70,6 +70,7 @@ func settingsKey(for control: SettingsControl) -> String {
     case .localOnly: return "privacy.local_only"
     case .cloudConsent: return "privacy.cloud_consent"
     case .barCorner: return "bar.corner"
+    case .barOrientation: return "bar.orientation"
     case .cursorSpeed: return "bar.cursor_speed_ms"
     case .markTtl: return "bar.mark_ttl_ms"
     case .maxAgents: return "agents.max_agents"
@@ -148,6 +149,8 @@ extension SettingsControl {
             return .choice(options([("Bottom center", "bottom_center"), ("Bottom left", "bottom_left"),
                                     ("Bottom right", "bottom_right"), ("Top left", "top_left"),
                                     ("Top right", "top_right")]))
+        case .barOrientation:
+            return .segments(options([("Horizontal", "horizontal"), ("Vertical", "vertical")]))
         case .countdown:
             return .segments(intOptions([("2 s", 2000), ("3 s", 3000), ("5 s", 5000)]))
         case .riskyScore:
@@ -335,6 +338,7 @@ enum SettingsSection: String, CaseIterable {
             return [
                 SettingsGroup(heading: "Bar and overlay", rows: [
                     row("Starting corner", "Where the pill starts. Drag it anywhere", .barCorner),
+                    row("Pill layout", "Vertical fits along a side", .barOrientation),
                     row("Cursor speed", "How fast ghost cursors glide", .cursorSpeed),
                     row("Marks fade after", "Badges, confirm and stuck stay until answered", .markTtl),
                 ]),

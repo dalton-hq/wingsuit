@@ -29,6 +29,14 @@ enum PillMetrics {
         let host = NSHostingView(rootView: BarContent(state: state).environment(\.motion, false))
         return ceil(host.fittingSize.width)
     }
+
+    /// The pill's size for `state`: idle is the three buttons lying across or standing; a state's
+    /// words always lie across, one pill tall.
+    @MainActor
+    static func size(for state: BarState, orientation: PillOrientation) -> CGSize {
+        guard !state.isDock else { return DockLayout.size(orientation) }
+        return CGSize(width: width(for: state), height: height)
+    }
 }
 
 extension BarState {
@@ -46,18 +54,33 @@ extension PillAnchor {
         case .trailing: return .trailing
         }
     }
+
+    /// With `v`: the pill's corner (or edge, or centre) that stays put.
+    func alignment(_ v: PillVAnchor) -> Alignment {
+        let vertical: VerticalAlignment
+        switch v {
+        case .bottom: vertical = .bottom
+        case .center: vertical = .center
+        case .top: vertical = .top
+        }
+        return Alignment(horizontal: alignment.horizontal, vertical: vertical)
+    }
 }
 
-/// The pill in one state: the glass capsule `width` wide (its content's own width when nil), the
-/// content anchored at `anchor` so a width change grows from that edge.
+/// The pill in one state: the glass capsule `width` wide (its content's own width when nil) and
+/// `height` tall (its shape's when nil), the content anchored at `anchor` and `vAnchor` so a size
+/// change grows from those edges. Idle, it lies across or stands (`orientation`).
 struct PillView: View {
     var state: BarState
     /// The confirm ring's countdown (`barCountdown`).
     var countdown: Countdown? = nil
     var micOpen = false
     var tone: PillTone = .normal
+    var orientation: PillOrientation = .horizontal
     var width: CGFloat? = nil
+    var height: CGFloat? = nil
     var anchor: PillAnchor = .center
+    var vAnchor: PillVAnchor = .center
     var onDock: (DockButton) -> Void = { _ in }
     var onBar: (BarButton, BarState) -> Void = { _, _ in }
     /// A click on a state's body (not a button): the panel, as the bar did.
@@ -66,10 +89,10 @@ struct PillView: View {
 
     var body: some View {
         let fade = BarMotion.change(reduceMotion: SystemMotion.reduce).fadeAnimation
-        ZStack(alignment: anchor.alignment) {
+        ZStack(alignment: anchor.alignment(vAnchor)) {
             Group {
                 if state.isDock {
-                    DockRow(micOpen: micOpen, onButton: onDock)
+                    DockRow(micOpen: micOpen, orientation: orientation, onButton: onDock)
                 } else if BarTrailing.of(kind: state.kind, button: state.button) == nil {
                     // The status is the button. Expose the same action to
                     // VoiceOver that a pointer click on the text performs.
@@ -94,7 +117,9 @@ struct PillView: View {
             .id(state.faceKey)
             .transition(.opacity.animation(motion ? fade : nil))
         }
-        .frame(width: width, height: PillMetrics.height, alignment: anchor.alignment)
+        .frame(width: width,
+               height: height ?? (state.isDock ? DockLayout.size(orientation).height : PillMetrics.height),
+               alignment: anchor.alignment(vAnchor))
         .clipShape(Capsule())  // the incoming content never shows past the glass while it widens
         .glass(Capsule(), border: BarContent.border(for: state.kind))
         // .contain, not .combine: the buttons, Stop and Resume stay their own VoiceOver elements.
@@ -110,8 +135,13 @@ final class PillModel: ObservableObject {
     @Published var countdown: Countdown?
     @Published var micOpen = false
     @Published var tone: PillTone = .normal
+    @Published var orientation: PillOrientation = .horizontal
     @Published var width: CGFloat = DockLayout.size.width
+    @Published var height: CGFloat = DockLayout.size.height
     @Published var anchor: PillAnchor = .center
+    @Published var vAnchor: PillVAnchor = .center
+
+    var size: CGSize { CGSize(width: width, height: height) }
 }
 
 private struct PillRoot: View {
@@ -122,11 +152,11 @@ private struct PillRoot: View {
 
     var body: some View {
         PillView(state: model.state, countdown: model.countdown, micOpen: model.micOpen, tone: model.tone,
-                 width: model.width,
-                 anchor: model.anchor, onDock: onDock, onBar: onBar, onTap: onTap)
+                 orientation: model.orientation, width: model.width, height: model.height,
+                 anchor: model.anchor, vAnchor: model.vAnchor, onDock: onDock, onBar: onBar, onTap: onTap)
             .environment(\.micMeter, model.micMeter)
             .environment(\.glassShadow, false)  // the window's own shadow: it never takes clicks
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: model.anchor.alignment)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: model.anchor.alignment(model.vAnchor))
             .padding(PillMetrics.margin)
     }
 }
@@ -440,7 +470,8 @@ final class PillWindow: NSPanel {
 
     init(positions: PillPositions = PillPositions()) {
         self.positions = positions
-        super.init(contentRect: NSRect(origin: .zero, size: DockLayout.size),
+        let idle = DockLayout.size(positions.orientation)
+        super.init(contentRect: NSRect(origin: .zero, size: idle),
                    styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         isFloatingPanel = true
         level = .statusBar
@@ -451,6 +482,9 @@ final class PillWindow: NSPanel {
         hasShadow = true  // the system shadow follows the glass's shape
         isMovable = false  // we move it ourselves, so clicks still reach the buttons
         isReleasedWhenClosed = false
+        model.orientation = positions.orientation
+        model.width = idle.width
+        model.height = idle.height
         host = FirstClickHostingView(rootView: PillRoot(
             model: model,
             onDock: { [weak self] in self?.onDock($0) },
@@ -479,15 +513,24 @@ final class PillWindow: NSPanel {
     /// coordinates. Attached cards open from it.
     var pillFrame: CGRect {
         let inner = frame.insetBy(dx: PillMetrics.margin, dy: PillMetrics.margin)
-        let w = model.width
+        let w = model.width, h = model.height
         let x: CGFloat
         switch model.anchor {
         case .leading: x = inner.minX
         case .center: x = inner.midX - w / 2
         case .trailing: x = inner.maxX - w
         }
-        return CGRect(x: x, y: inner.minY, width: w, height: inner.height)
+        let y: CGFloat
+        switch model.vAnchor {
+        case .bottom: y = inner.minY
+        case .center: y = inner.midY - h / 2
+        case .top: y = inner.maxY - h
+        }
+        return CGRect(x: x, y: y, width: w, height: h)
     }
+
+    /// The idle pill's size: the three buttons lying across or standing.
+    private var idleSize: CGSize { DockLayout.size(model.orientation) }
 
     /// The visible frame of the screen holding `rect`, else the main screen's.
     static func visibleFrame(for rect: CGRect) -> CGRect {
@@ -498,19 +541,36 @@ final class PillWindow: NSPanel {
 
     // MARK: Showing a state
 
-    /// Shows `state`: the pill morphs to its measured width, growing from its anchor.
+    /// Shows `state`: the pill morphs to its measured size, growing from its anchors.
     func show(_ state: BarState, countdown: Countdown?, micOpen: Bool, tone: PillTone = .normal) {
         if model.micOpen != micOpen { model.micOpen = micOpen }
         if model.tone != tone { model.tone = tone }
         if model.countdown != countdown { model.countdown = countdown }
         guard model.state != state else { return }
         if dragging {  // the pill lives where the user holds it
-            home = PillMorph.home(shown: pillFrame, idleWidth: DockLayout.size.width,
-                                  visible: Self.visibleFrame(for: pillFrame))
+            home = PillMorph.home(shown: pillFrame, idle: idleSize, visible: Self.visibleFrame(for: pillFrame))
         }
-        let width = PillMetrics.width(for: state)
+        morph(to: state, orientation: model.orientation)
+    }
+
+    /// The core's `bar.orientation` arrived: a new one turns the idle pill on the edges it rests on,
+    /// its buttons gliding into their new row.
+    func orientationChanged(_ orientation: PillOrientation) {
+        guard orientation != model.orientation, !dragging else { return }
+        let frames = NSScreen.screens.map(\.frame)
         let visible = Self.visibleFrame(for: home)
-        let target = PillMorph.frame(home: home, width: width, visible: visible)
+        home = positions.turn(to: orientation, home: home, frames: frames, visible: visible)
+            ?? PillMorph.turn(home, to: DockLayout.size(orientation), visible: visible)
+        setAnchorKeepingPlace(PillMorph.anchor(home: home, visible: visible),
+                              PillMorph.vAnchor(home: home, visible: visible))
+        morph(to: model.state, orientation: orientation)
+    }
+
+    /// The pill springs to `state`'s size in `orientation`, from `home` at its anchors.
+    private func morph(to state: BarState, orientation: PillOrientation) {
+        let size = PillMetrics.size(for: state, orientation: orientation)
+        let visible = Self.visibleFrame(for: home)
+        let target = PillMorph.frame(home: home, size: size, visible: visible)
         let current = pillFrame
         let change = BarMotion.change(reduceMotion: SystemMotion.reduce)
         morphGeneration += 1
@@ -526,7 +586,9 @@ final class PillWindow: NSPanel {
         }
         withAnimation(change.widthAnimation) {
             model.state = state
-            model.width = width
+            model.orientation = orientation
+            model.width = size.width
+            model.height = size.height
         }
         onMove(target, false)
         let settle = change.widthSpring.map { $0 * 1.5 } ?? 0
@@ -594,9 +656,9 @@ final class PillWindow: NSPanel {
             ?? NSScreen.main.flatMap { screens.firstIndex(of: $0) } ?? 0
         let sameScreen = PillDrag.screenIndex(for: home, frames: frames) == main
         let next = positions.home(frames: frames, visibles: screens.map(\.visibleFrame), main: main,
-                                  size: DockLayout.size)
+                                  size: idleSize)
         let visible = screens.indices.contains(main) ? screens[main].visibleFrame : Self.visibleFrame(for: next)
-        let target = PillMorph.frame(home: next, width: model.width, visible: visible)
+        let target = PillMorph.frame(home: next, size: model.size, visible: visible)
         // An explicit placement or a disconnected display must always leave the pill reachable.
         if following, !sameScreen, frames.contains(where: { $0.contains(home) }) {
             let context = followContext()
@@ -606,11 +668,13 @@ final class PillWindow: NSPanel {
         home = next
         morphGeneration += 1  // a pending width animation must never return us to the old display
         if animated && sameScreen {
-            setAnchorKeepingPlace(PillMorph.anchor(home: home, visible: visible))
+            setAnchorKeepingPlace(PillMorph.anchor(home: home, visible: visible),
+                                  PillMorph.vAnchor(home: home, visible: visible))
             mover.move(to: windowFrame(for: target), spring: PillMotion.snap(reduceMotion: SystemMotion.reduce))
         } else {
             mover.stop()
             model.anchor = PillMorph.anchor(home: home, visible: visible)
+            model.vAnchor = PillMorph.vAnchor(home: home, visible: visible)
             setPillWindow(target)
             onMove(target, true)
         }
@@ -629,12 +693,13 @@ final class PillWindow: NSPanel {
         invalidateShadow()
     }
 
-    /// Changes the anchor with the window fitted to the pill, so the change moves nothing.
-    private func setAnchorKeepingPlace(_ anchor: PillAnchor) {
-        guard anchor != model.anchor else { return }
+    /// Changes the anchors with the window fitted to the pill, so the change moves nothing.
+    private func setAnchorKeepingPlace(_ anchor: PillAnchor, _ vAnchor: PillVAnchor) {
+        guard anchor != model.anchor || vAnchor != model.vAnchor else { return }
         let pill = pillFrame
         setPillWindow(pill)
         model.anchor = anchor
+        model.vAnchor = vAnchor
     }
 
     // MARK: Drag, momentum and snap
@@ -701,10 +766,11 @@ final class PillWindow: NSPanel {
         let visible = PillDrag.screenIndex(for: dropped, frames: frames).map { screens[$0].visibleFrame }
             ?? Self.visibleFrame(for: dropped)
         let settled = PillDrag.settle(dropped: dropped, velocity: releaseVelocity(), visible: visible)
-        home = PillMorph.home(shown: settled, idleWidth: DockLayout.size.width, visible: visible)
+        home = PillMorph.home(shown: settled, idle: idleSize, visible: visible)
         positions.save(home.origin, for: frames)
-        setAnchorKeepingPlace(PillMorph.anchor(home: home, visible: visible))
-        let target = PillMorph.frame(home: home, width: model.width, visible: visible)
+        setAnchorKeepingPlace(PillMorph.anchor(home: home, visible: visible),
+                              PillMorph.vAnchor(home: home, visible: visible))
+        let target = PillMorph.frame(home: home, size: model.size, visible: visible)
         mover.move(to: windowFrame(for: target), spring: PillMotion.snap(reduceMotion: SystemMotion.reduce))
     }
 }

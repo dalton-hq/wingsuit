@@ -93,6 +93,7 @@ enum SettingsSamples {
         "privacy.local_only": .bool(true),
         "privacy.cloud_consent": .bool(false),
         "bar.corner": .string("bottom_center"),
+        "bar.orientation": .string("horizontal"),
         "bar.cursor_speed_ms": .int(180),
         "bar.mark_ttl_ms": .int(4000),
         "agents.max_agents": .int(4),

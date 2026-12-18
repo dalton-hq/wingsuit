@@ -41,6 +41,7 @@ private let coreConfigKeys = [
     "privacy.cloud_consent",
     "privacy.cloud_consent_asked",
     "bar.corner",
+    "bar.orientation",
     "bar.cursor_speed_ms",
     "bar.mark_ttl_ms",
     "agents.max_agents",

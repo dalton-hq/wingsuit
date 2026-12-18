@@ -826,6 +826,11 @@ enum PillSamples {
         [
             ("pill-mic-open", AnyView(PillView(state: BarState(kind: .idle, text: ""), micOpen: true)
                 .padding(40).background(SnapshotCanvas()))),
+            // Standing: the three buttons stacked, idle and with the mic open.
+            ("pill-vertical", AnyView(HStack(alignment: .top, spacing: 28) {
+                PillView(state: BarState(kind: .idle, text: ""), orientation: .vertical)
+                PillView(state: BarState(kind: .idle, text: ""), micOpen: true, orientation: .vertical)
+            }.padding(40).background(SnapshotCanvas()))),
             ("toast", AnyView(ToastView(toast: toast).padding(40).background(SnapshotCanvas()))),
             // The panel and the toast open above a pill at the bottom...
             ("attached-bottom-center", AnyView(AttachedScene(
@@ -843,6 +848,18 @@ enum PillSamples {
                              width: DockLayout.size.width, height: DockLayout.size.height),
                 state: SnapshotSamples.bars.first { $0.state.kind == .acting }!.state,
                 panel: PanelSamples.panel, toast: false, stuck: false))),
+            // A standing pill resting in the middle of the left edge opens the panel beside it...
+            ("attached-vertical", AnyView(AttachedScene(
+                pill: CGRect(x: screen.minX + PillSnap.side, y: screen.midY - DockLayout.size(.vertical).height / 2,
+                             width: DockLayout.size(.vertical).width, height: DockLayout.size(.vertical).height),
+                state: BarState(kind: .idle, text: ""), orientation: .vertical,
+                panel: PanelSamples.panel, toast: false, stuck: false))),
+            // ...and shows its words sideways from where it stands.
+            ("attached-vertical-acting", AnyView(AttachedScene(
+                pill: CGRect(x: screen.minX + PillSnap.side, y: screen.midY - DockLayout.size(.vertical).height / 2,
+                             width: DockLayout.size(.vertical).width, height: DockLayout.size(.vertical).height),
+                state: SnapshotSamples.bars.first { $0.state.kind == .acting }!.state, orientation: .vertical,
+                panel: nil, toast: true, stuck: false))),
         ]
     }
 }
@@ -852,15 +869,17 @@ enum PillSamples {
 struct AttachedScene: View {
     var pill: CGRect
     var state: BarState
+    var orientation: PillOrientation = .horizontal
     var panel: PanelState?
     var toast: Bool
     var stuck: Bool
 
     var body: some View {
         let screen = PillSamples.screen
-        let shown = PillMorph.frame(home: pill, width: MainActor.assumeIsolated { PillMetrics.width(for: state) },
-                                    visible: screen)
+        let size = MainActor.assumeIsolated { PillMetrics.size(for: state, orientation: orientation) }
+        let shown = PillMorph.frame(home: pill, size: size, visible: screen)
         let anchor = PillMorph.anchor(home: pill, visible: screen)
+        let vAnchor = PillMorph.vAnchor(home: pill, visible: screen)
         var sizes: [CGSize] = []
         if toast { sizes.append(measure(ToastView(toast: PillSamples.toast))) }
         sizes.append(measure(PanelView(panel: panel)))
@@ -875,7 +894,8 @@ struct AttachedScene: View {
             if toast { ToastView(toast: PillSamples.toast).placed(in: tl(placed[0].frame)) }
             PanelView(panel: panel).placed(in: tl(placed[placed.count - 1].frame))
             if stuck { StuckCard(title: stuckTitle, subtitle: stuckSubtitle).placed(in: tl(stuckFrame)) }
-            PillView(state: state, width: shown.width, anchor: anchor).placed(in: tl(shown))
+            PillView(state: state, orientation: orientation, width: shown.width, height: shown.height,
+                     anchor: anchor, vAnchor: vAnchor).placed(in: tl(shown))
         }
         .frame(width: screen.width, height: screen.height, alignment: .topLeading)
     }

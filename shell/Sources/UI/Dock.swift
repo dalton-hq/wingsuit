@@ -19,6 +19,11 @@ enum DockLayout {
         let items = 3 * button.width + separator.width + 2 * separatorMargin
         return CGSize(width: 2 * padding + items + 3 * gap, height: height)
     }
+
+    /// The idle pill lying across, or standing: the same pill turned on its side, its buttons upright.
+    static func size(_ orientation: PillOrientation) -> CGSize {
+        orientation == .vertical ? CGSize(width: size.height, height: size.width) : size
+    }
 }
 
 enum DockButton: CaseIterable, Equatable {
@@ -46,17 +51,25 @@ enum DockActions {
 
 // MARK: - Views
 
-/// The three buttons, without glass: the pill draws it.
+/// The three buttons, without glass: the pill draws it. Standing (`vertical`), they stack top to bottom
+/// in the same order, each upright; a change of orientation inside an animation glides them there.
 struct DockRow: View {
     var micOpen = false
+    var orientation: PillOrientation = .horizontal
     var onButton: (DockButton) -> Void = { _ in }
 
+    private var standing: Bool { orientation == .vertical }
+
     var body: some View {
-        HStack(spacing: DockLayout.gap) {
+        let layout = standing ? AnyLayout(VStackLayout(spacing: DockLayout.gap))
+            : AnyLayout(HStackLayout(spacing: DockLayout.gap))
+        let size = DockLayout.size(orientation)
+        layout {
             button(.panel) { GlideMark().frame(width: 15, height: 15) }
             Rectangle().fill(Theme.separator)
-                .frame(width: DockLayout.separator.width, height: DockLayout.separator.height)
-                .padding(.horizontal, DockLayout.separatorMargin)
+                .frame(width: standing ? DockLayout.separator.height : DockLayout.separator.width,
+                       height: standing ? DockLayout.separator.width : DockLayout.separator.height)
+                .padding(standing ? .vertical : .horizontal, DockLayout.separatorMargin)
             button(.mic) {
                 Image(systemName: micOpen ? "mic.fill" : "mic")
                     .font(.system(size: 13, weight: .medium))
@@ -66,14 +79,14 @@ struct DockRow: View {
                 Image(systemName: "gearshape").font(.system(size: 13, weight: .medium)).foregroundStyle(Theme.text)
             }
         }
-        .padding(.horizontal, DockLayout.padding)
-        .frame(height: DockLayout.height)
+        .frame(width: size.width, height: size.height)
         .fixedSize()
     }
 
     private func button<L: View>(_ which: DockButton, @ViewBuilder label: () -> L) -> some View {
         Button { onButton(which) } label: {
-            label().frame(width: DockLayout.button.width, height: DockLayout.button.height)
+            label().frame(width: standing ? DockLayout.button.height : DockLayout.button.width,
+                          height: standing ? DockLayout.button.width : DockLayout.button.height)
         }
         .buttonStyle(HoverButtonStyle(radius: DockLayout.buttonRadius))
         .accessibilityLabel(which.label)

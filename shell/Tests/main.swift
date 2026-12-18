@@ -21,6 +21,7 @@ let suites: [() -> Void] = [
     glassTests,
     pillTests,
     pillFixTests,
+    pillOrientationTests,
     panelCapTests,
     linkStatusTests,
     polishTests,

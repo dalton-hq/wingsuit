@@ -55,7 +55,7 @@ enum PillDrag {
 /// Near an edge or a corner the pill snaps to that edge's resting spot: 16 pt in from the sides and
 /// the top, 28 pt above the Dock at the bottom, the same spots as the starting corners (`barOrigin`).
 /// "Near" is within `zone` of the resting spot, or past it. Along the top or bottom edge it also
-/// snaps to the centre line.
+/// snaps to the centre line, and along a side edge to the middle (where a standing pill rests).
 enum PillSnap {
     static let zone: CGFloat = 24
     static let side: CGFloat = 16
@@ -76,6 +76,10 @@ enum PillSnap {
             f.origin.x = visible.maxX - side - f.width
         } else if onTopOrBottom, abs(f.midX - visible.midX) <= zone {
             f.origin.x = visible.midX - f.width / 2
+        }
+        let onSide = f.minX == visible.minX + side || f.maxX == visible.maxX - side
+        if onSide, !onTopOrBottom, abs(f.midY - visible.midY) <= zone {
+            f.origin.y = visible.midY - f.height / 2
         }
         return f
     }
@@ -126,6 +130,8 @@ final class PillPositions {
     static let key = "pill.positions"
     /// The starting corner, the core's `bar.corner` value mirrored here.
     static let cornerKey = "bar.corner"
+    /// The core's `bar.orientation`, mirrored so the pill starts in its shape before the core says.
+    static let orientationKey = "bar.orientation"
 
     let defaults: PillDefaults
 
@@ -162,6 +168,21 @@ final class PillPositions {
 
     var corner: BarCorner {
         (defaults.object(forKey: Self.cornerKey) as? String).flatMap(BarCorner.init(rawValue:)) ?? .bottomCenter
+    }
+
+    var orientation: PillOrientation {
+        PillOrientation(setting: (defaults.object(forKey: Self.orientationKey) as? String).map(JSONValue.string))
+    }
+
+    /// The core's `bar.orientation` arrived. When it is new, the idle pill at `home` turns on the
+    /// edges it rests on (`PillMorph.turn`) and that is returned; a spot the user dragged it to in this
+    /// arrangement turns with it. nil when nothing changes.
+    func turn(to new: PillOrientation, home: CGRect, frames: [CGRect], visible: CGRect) -> CGRect? {
+        guard new != orientation else { return nil }
+        defaults.set(new.rawValue, forKey: Self.orientationKey)
+        let next = PillMorph.turn(home, to: DockLayout.size(new), visible: visible)
+        if saved(for: frames) != nil { save(next.origin, for: frames) }
+        return next
     }
 
     /// The starting corner before the core has said which: the default `bar.corner`.
@@ -220,7 +241,8 @@ enum AttachSide: CaseIterable, Equatable {
 }
 
 /// Cards not tied to an on-screen target (the panel, toasts, the options card, the stuck card,
-/// questions) open from the pill on the first side with room, in the order above, below, left, right.
+/// questions) open from the pill on the first side with room, in the order above, below, left, right;
+/// beside a standing pill (taller than wide) first, right then left, then above and below.
 /// They are centred on the pill along that side and kept on screen.
 enum PillAttach {
     /// Between the pill and a card, and between stacked cards.
@@ -246,9 +268,10 @@ enum PillAttach {
             case .right: return inner.maxX - (pill.maxX + gap) - size.width
             }
         }
+        let order: [AttachSide] = pill.height > pill.width ? [.right, .left, .above, .below] : AttachSide.allCases
         let side = preferred.flatMap { room($0) >= 0 ? $0 : nil }
-            ?? AttachSide.allCases.first { room($0) >= 0 }
-            ?? AttachSide.allCases.max { room($0) < room($1) }!
+            ?? order.first { room($0) >= 0 }
+            ?? order.max { room($0) < room($1) }!
         func clampX(_ x: CGFloat) -> CGFloat { min(max(x, inner.minX), inner.maxX - size.width) }
         func clampY(_ y: CGFloat) -> CGFloat { min(max(y, inner.minY), inner.maxY - size.height) }
         let origin: CGPoint
@@ -318,6 +341,12 @@ enum PillAnchor: Equatable {
     case leading, center, trailing
 }
 
+/// Which edge stays put while the pill grows or shrinks in height: a standing pill shows its words
+/// from its bottom, middle or top.
+enum PillVAnchor: Equatable {
+    case bottom, center, top
+}
+
 enum PillMorph {
     /// By the third of the screen the idle pill is in.
     static func anchor(home: CGRect, visible: CGRect) -> PillAnchor {
@@ -327,32 +356,66 @@ enum PillMorph {
         return .center
     }
 
-    /// The pill `width` wide, grown from `home` (the idle pill) at its anchor, kept on screen.
+    /// By the third of the screen's height the idle pill is in.
+    static func vAnchor(home: CGRect, visible: CGRect) -> PillVAnchor {
+        let third = visible.height / 3
+        if home.midY < visible.minY + third { return .bottom }
+        if home.midY > visible.maxY - third { return .top }
+        return .center
+    }
+
+    /// The pill `width` wide, grown from `home` (the idle pill lying across) at its anchor, kept on
+    /// screen.
     static func frame(home: CGRect, width: CGFloat, visible: CGRect) -> CGRect {
-        let x: CGFloat
-        switch anchor(home: home, visible: visible) {
-        case .leading: x = home.minX
-        case .center: x = home.midX - width / 2
-        case .trailing: x = home.maxX - width
-        }
-        return PillDrag.clamp(CGRect(x: x, y: home.minY, width: width, height: home.height), into: visible)
+        frame(home: home, size: CGSize(width: width, height: home.height), visible: visible)
+    }
+
+    /// The pill at `size`, grown from `home` (the idle pill, lying or standing) at its anchors, kept
+    /// on screen.
+    static func frame(home: CGRect, size: CGSize, visible: CGRect) -> CGRect {
+        let x = place(home, anchor(home: home, visible: visible), size.width)
+        let y = place(home, vAnchor(home: home, visible: visible), size.height)
+        return PillDrag.clamp(CGRect(x: x, y: y, width: size.width, height: size.height), into: visible)
     }
 
     /// The idle pill a shown frame grew from: the inverse of `frame`.
     static func home(shown: CGRect, idleWidth: CGFloat, visible: CGRect) -> CGRect {
-        func candidate(_ a: PillAnchor) -> CGRect {
-            let x: CGFloat
-            switch a {
-            case .leading: x = shown.minX
-            case .center: x = shown.midX - idleWidth / 2
-            case .trailing: x = shown.maxX - idleWidth
-            }
-            return CGRect(x: x, y: shown.minY, width: idleWidth, height: shown.height)
+        home(shown: shown, idle: CGSize(width: idleWidth, height: shown.height), visible: visible)
+    }
+
+    /// The idle pill (`idle` big) a shown frame grew from: the inverse of `frame`.
+    static func home(shown: CGRect, idle: CGSize, visible: CGRect) -> CGRect {
+        func probe(x: CGFloat = 0, y: CGFloat = 0) -> CGRect { CGRect(x: x, y: y, width: idle.width, height: idle.height) }
+        let xs = [PillAnchor.leading, .center, .trailing]
+        let x = xs.first { anchor(home: probe(x: place(shown, $0, idle.width)), visible: visible) == $0 }
+            .map { place(shown, $0, idle.width) } ?? place(shown, PillAnchor.center, idle.width)
+        let ys = [PillVAnchor.bottom, .center, .top]
+        let y = ys.first { vAnchor(home: probe(y: place(shown, $0, idle.height)), visible: visible) == $0 }
+            .map { place(shown, $0, idle.height) } ?? place(shown, PillVAnchor.center, idle.height)
+        return CGRect(x: x, y: y, width: idle.width, height: idle.height)
+    }
+
+    /// The idle pill turned to `size` (lying across or standing) on the edges it rests on: a pill at a
+    /// side keeps that side, one at the bottom or top keeps it, one in the middle keeps its middle.
+    static func turn(_ home: CGRect, to size: CGSize, visible: CGRect) -> CGRect {
+        frame(home: home, size: size, visible: visible)
+    }
+
+    /// Where a span `length` long starts when it keeps `rect`'s edge (or centre) at `anchor`.
+    private static func place(_ rect: CGRect, _ anchor: PillAnchor, _ length: CGFloat) -> CGFloat {
+        switch anchor {
+        case .leading: return rect.minX
+        case .center: return rect.midX - length / 2
+        case .trailing: return rect.maxX - length
         }
-        for a in [PillAnchor.leading, .center, .trailing] where anchor(home: candidate(a), visible: visible) == a {
-            return candidate(a)
+    }
+
+    private static func place(_ rect: CGRect, _ anchor: PillVAnchor, _ length: CGFloat) -> CGFloat {
+        switch anchor {
+        case .bottom: return rect.minY
+        case .center: return rect.midY - length / 2
+        case .top: return rect.maxY - length
         }
-        return candidate(.center)
     }
 }
 

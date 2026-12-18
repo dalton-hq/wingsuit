@@ -13,6 +13,18 @@ enum BarCorner: String, Codable, CaseIterable {
     case topRight = "top_right"
 }
 
+/// Which way the pill lies (`bar.orientation`): its buttons side by side, or stacked to rest along a
+/// side of the screen. Raw values are the core config's strings.
+enum PillOrientation: String, CaseIterable, Equatable {
+    case horizontal
+    case vertical
+
+    /// The setting's value; anything else lies across.
+    init(setting: JSONValue?) {
+        self = setting?.stringValue.flatMap(PillOrientation.init(rawValue:)) ?? .horizontal
+    }
+}
+
 /// Gap between the pill and the top of the Dock (the bottom of the visible frame).
 let barDockGap: CGFloat = 28
 
