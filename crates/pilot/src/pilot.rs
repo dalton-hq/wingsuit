@@ -2897,6 +2897,7 @@ impl Turn {
         // With an LLM, a step that would ask (or put up the Stuck card) hands its words to the
         // task loop instead.
         self.ctx.hand_off = self.ctx.llm.is_some();
+        self.ctx.written = self.panel_task.is_some() || self.task.is_some();
         if let Some(task) = &self.task {
             self.shared.task_running(task);
             // No shell to show it: an agent's risky step is refused, never counted down unseen.
@@ -5430,6 +5431,7 @@ impl Turn {
         ctx.llm = self.ctx.llm.clone();
         ctx.capture = self.ctx.capture.clone();
         ctx.hand_off = ctx.llm.is_some();
+        ctx.written = self.ctx.written;
         ctx.undo.lock().await.begin_task();
         ui.join(group.clone());
         Some(Turn {

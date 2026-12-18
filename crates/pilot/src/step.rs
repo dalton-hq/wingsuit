@@ -537,8 +537,9 @@ async fn run(
             }
             None => false,
         };
-        // Would ask, or put up the Stuck card: the task loop takes the words instead.
-        if (landed.hand_off || stuck_now) && hands_off(ctx, intent, skill) {
+        // Would ask, or put up the Stuck card: the task loop takes the words instead. An
+        // attempt that handed off already checked that the words may go.
+        if landed.hand_off || (stuck_now && hands_off(ctx, intent, skill)) {
             log_row(ctx, intent, row, &out).await;
             return Stepped {
                 fingerprint: first_fp,
@@ -831,8 +832,13 @@ async fn attempt(
         return no_match(ctx, intent);
     }
     // A phrase the parser took for bare dictation can be an unrecognised command.
-    // If the window has nowhere to type, no picker needs to see any part of it.
+    // If the window has nowhere to type, no picker needs to see any part of it. A written
+    // request is a request: the task loop takes it whole.
     if fresh && intent.bare_dictation() && seen.list().is_some_and(|list| list.items.is_empty()) {
+        if ctx.written && hands_off_words(ctx, intent, skill) {
+            landed.hand_off = true;
+            return StepOutcome::Deferred;
+        }
         return no_match(ctx, intent);
     }
     // A menu command the words name by its title is pressed with no model call, and no look
@@ -1973,13 +1979,17 @@ async fn attempt(
 /// replay), and its words may go to a model (never a secret, never words that are only
 /// dictation).
 fn hands_off(ctx: &AgentCtx, intent: &Intent, skill: Option<&SkillStep>) -> bool {
+    hands_off_words(ctx, intent, skill) && intent.for_models() == intent.text
+}
+
+/// [`hands_off`], for words that may be only dictation: the caller knows they are a request.
+fn hands_off_words(ctx: &AgentCtx, intent: &Intent, skill: Option<&SkillStep>) -> bool {
     ctx.hand_off
         && ctx.llm.is_some()
         && intent.phase == Phase::EndOfTurn
         && skill.is_none()
         && !intent.secret()
         && !plan::names_secret(&intent.text)
-        && intent.for_models() == intent.text
 }
 
 /// What one of the task loop's actions did.

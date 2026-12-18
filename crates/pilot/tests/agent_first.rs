@@ -597,3 +597,105 @@ async fn a_think_with_the_reasoning_model_down_is_told_to_decide_now() {
         "{after_second_think}"
     );
 }
+
+const ABACUS: WindowRef = WindowRef {
+    pid: 31,
+    window_id: 12,
+};
+
+/// A calculator in front: keys and a display row, no text field.
+fn abacus() -> Arc<FakeDriver> {
+    let d = Arc::new(FakeDriver::default());
+    let mut behind = studio();
+    behind.info.focused = false;
+    d.add_window(behind);
+    let mut keys: Vec<_> = [
+        "All Clear",
+        "9",
+        "8",
+        "7",
+        "6",
+        "5",
+        "Multiply",
+        "Subtract",
+        "Equals",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, k)| el(i as u32, "AXButton", k, r(10. + 40. * i as f64, 200.)))
+    .collect();
+    let mut display = el(9, "AXStaticText", "", r(10., 40.));
+    display.token = String::new();
+    display.value = Some("0".into());
+    keys.push(display);
+    d.add_window(WindowSnapshot {
+        info: info(ABACUS, "Abacus", "test.abacus", "Abacus", true),
+        elements: keys,
+        t_ns: 1,
+    });
+    for i in 0..9u32 {
+        d.on_click(&format!("m:{i}"), |s| {
+            let shown = s.elements[9].value.get_or_insert_default();
+            shown.push('·');
+        });
+    }
+    d
+}
+
+const SUM: &str = r#"{"note":"Working it out","actions":[{"do":"click","n":1},{"do":"click","n":2}],"done":false}"#;
+const RESULT: &str = r#"{"note":"Read the display","actions":[],"done":true,"answer":"62,955"}"#;
+
+const SUM_REQUEST: &str = "in Abacus, clear it and work out 987 times 65 minus 1200";
+
+/// A written task the parser takes for words to type, in a window with nowhere to type them,
+/// is a request: from `wingsuit do` or the MCP server the planner takes it, as from the panel,
+/// instead of asking which app to use.
+#[tokio::test(start_paused = true)]
+async fn a_sum_in_a_named_calculator_goes_to_the_planner_from_the_command_line() {
+    let (p, brain) = harness(abacus(), &[SUM, RESULT]);
+    type_task(&p, "t1", SUM_REQUEST, None).await;
+    idle(&p).await;
+    assert!(!brain.requests().is_empty(), "{:?}", status(&p));
+    assert!(
+        brain.requests()[0]
+            .1
+            .system
+            .starts_with("You are the hands of Wingsuit"),
+        "{:?}",
+        status(&p)
+    );
+    assert!(
+        matches!(
+            status(&p).outcomes.as_slice(),
+            [(_, StepOutcome::Done { .. } | StepOutcome::Answered { .. })]
+        ),
+        "{:?}",
+        status(&p)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sum_in_a_named_calculator_goes_to_the_planner_from_the_panel() {
+    let (p, brain) = harness(abacus(), &[SUM, RESULT]);
+    panel(&p, SUM_REQUEST).await;
+    assert!(!brain.requests().is_empty(), "{:?}", status(&p));
+    assert!(
+        matches!(
+            status(&p).outcomes.as_slice(),
+            [(_, StepOutcome::Done { .. } | StepOutcome::Answered { .. })]
+        ),
+        "{:?}",
+        status(&p)
+    );
+}
+
+/// Spoken, the same words may be dictation, even a password for a field not yet in view: with
+/// nowhere to type them, no model hears them and the user is asked.
+#[tokio::test(start_paused = true)]
+async fn a_spoken_sum_with_nowhere_to_type_reaches_no_model() {
+    let (p, brain) = harness(abacus(), &[SUM, RESULT]);
+    say(&p, 40, SUM_REQUEST).await;
+    idle(&p).await;
+    assert!(brain.requests().is_empty(), "{:?}", status(&p));
+    assert!(clicks(&p.fake).is_empty(), "{:?}", status(&p));
+}

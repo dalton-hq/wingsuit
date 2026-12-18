@@ -203,6 +203,11 @@ pub struct AgentCtx {
     /// A step that would ask (or put up the Stuck card) hands its words to the task loop
     /// instead (`drive.rs`), when this agent has an LLM. Off unless the controller sets it.
     pub hand_off: bool,
+    /// The request was written to Wingsuit (the Ask panel, `wingsuit do`, the MCP server), not
+    /// spoken. Words the parser took for dictation are then a request too: when the window has
+    /// nowhere to type them, the task loop takes them. Spoken dictation never reaches a model,
+    /// since it may be a password for a field not yet known.
+    pub written: bool,
     /// The secrets this context typed (a value taken out of a command, or words typed into a
     /// password field), so no later line, screen text or log shows them. In memory only, for
     /// this context's run: never persisted, logged or traced.
@@ -249,6 +254,7 @@ impl AgentCtx {
             shell: None,
             asks: Arc::default(),
             hand_off: false,
+            written: false,
             typed: std::sync::Mutex::default(),
         };
         (ctx, tx)
