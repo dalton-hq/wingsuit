@@ -854,3 +854,40 @@ async fn a_private_window_made_from_the_menu_bar_is_never_worked_in() {
         status(&p)
     );
 }
+
+/// A written request for an app that runs with no window open never acts in the app in front,
+/// even when its words name the app only in passing: the task loop takes the whole request,
+/// opens the app by its menu bar and does it there.
+#[tokio::test(start_paused = true)]
+async fn a_task_for_an_app_with_no_window_never_types_in_another_app() {
+    let (p, brain) = harness(
+        scribe_without_a_window(),
+        &[OPEN_SCRIBE, NEW_DOCUMENT, WRITE_OCEAN, DONE],
+    );
+    let request = "in Scribe, make a new document with the title Shopping in bold on the first line, then eggs, milk and bread on their own lines below it";
+    type_task(&p, "t1", request, None).await;
+    idle(&p).await;
+    let typed_in: Vec<_> = p
+        .fake
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            wingsuit_hands::fake::DriverCall::TypeText { target, .. } => Some(target.win),
+            _ => None,
+        })
+        .collect();
+    let scribe = WindowRef {
+        pid: 10_001,
+        window_id: 77,
+    };
+    assert_eq!(typed_in, [scribe], "{:?}", status(&p));
+    assert_eq!(goal_of(&brain, 0), request);
+    assert!(
+        matches!(
+            status(&p).outcomes.as_slice(),
+            [(_, StepOutcome::Done { .. })]
+        ),
+        "{:?}",
+        status(&p)
+    );
+}

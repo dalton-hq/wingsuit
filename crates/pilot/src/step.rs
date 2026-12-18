@@ -1983,7 +1983,7 @@ fn hands_off(ctx: &AgentCtx, intent: &Intent, skill: Option<&SkillStep>) -> bool
 }
 
 /// [`hands_off`], for words that may be only dictation: the caller knows they are a request.
-fn hands_off_words(ctx: &AgentCtx, intent: &Intent, skill: Option<&SkillStep>) -> bool {
+pub(crate) fn hands_off_words(ctx: &AgentCtx, intent: &Intent, skill: Option<&SkillStep>) -> bool {
     ctx.hand_off
         && ctx.llm.is_some()
         && intent.phase == Phase::EndOfTurn

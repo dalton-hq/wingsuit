@@ -4602,7 +4602,19 @@ impl Turn {
             keys: shortcut_for(&spec.text).map(str::to_string),
             phase: Phase::EndOfTurn,
         };
+        // A written step whose words name another app than this window's (one with no window
+        // open, say) never acts here: the task loop takes it, and can open that app.
+        let elsewhere = pinned.is_none()
+            && context_app.is_none()
+            && self.ctx.written
+            && step::hands_off_words(&self.ctx, &intent, skill)
+            && named_elsewhere(&self.shared, spec, &win).await.is_some();
         let mut stepped = match skill {
+            _ if elsewhere => {
+                let mut stepped = Stepped::from(StepOutcome::Deferred);
+                stepped.hand_off = true;
+                stepped
+            }
             Some(skill) => replay_step(&self.ctx, &win, &intent, skill).await,
             None => run_step_detailed(&self.ctx, &win, &intent).await,
         };
@@ -7510,6 +7522,25 @@ async fn not_open(
     let apps = shared.driver.list_apps().await.ok()?;
     apps.into_iter()
         .find(|app| step::names_an_app(std::slice::from_ref(app), hint))
+}
+
+/// The app a step's words name when it is not `win`'s: the app its hint names, else the one
+/// its words name anywhere ([`step::app_named_in`]), among the driver's apps (running or not,
+/// with a window open or none). `None` when they name no app or `win`'s own, for "open X" (it
+/// needs no window of X), and when the app list cannot be read.
+async fn named_elsewhere(shared: &Shared, spec: &TaskSpec, win: &WindowInfo) -> Option<String> {
+    let apps = shared.driver.list_apps().await.ok()?;
+    let named = spec
+        .app_hint
+        .as_deref()
+        .and_then(|hint| {
+            apps.iter()
+                .find(|app| step::names_an_app(std::slice::from_ref(app), hint))
+                .cloned()
+        })
+        .or_else(|| step::app_named_in(&apps, &crate::text::unfilled(&spec.text)))?;
+    (!named.eq_ignore_ascii_case(&win.app_name) && !opens_the_app(&spec.text, &named))
+        .then_some(named)
 }
 
 /// Where a task runs:
