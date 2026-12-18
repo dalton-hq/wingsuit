@@ -72,9 +72,12 @@ fn check_answers(what: &str, req: &SystemOneRequest, resp: &SystemOneResponse) {
                 assert!((0.0..=1.0).contains(yes), "{what}/{id}: yes = {yes}");
             }
             (Question::Choice { criteria, .. }, Answer::Choice { best, probs }) => {
+                // The same options, in any order (the request keeps its own).
+                let mut options = criteria.keys().collect::<Vec<_>>();
+                options.sort_unstable();
                 assert_eq!(
                     probs.keys().collect::<Vec<_>>(),
-                    criteria.keys().collect::<Vec<_>>(),
+                    options,
                     "{what}/{id}: a probability per option"
                 );
                 let max = probs.values().cloned().fold(f32::MIN, f32::max);
