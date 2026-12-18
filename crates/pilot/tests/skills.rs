@@ -9,7 +9,7 @@ use wingsuit_pilot::commit::ActionClass;
 use wingsuit_pilot::config::PilotConfig;
 use wingsuit_pilot::skills::{SKILLS_ERROR, SkillStep, SkillStore, fingerprint, intent_key};
 use wingsuit_pilot::step::StepOutcome;
-use wingsuit_proto::screen::{ActionKind, Rect};
+use wingsuit_proto::screen::{ActionKind, Rect, WindowSnapshot};
 
 /// A step as an older row stored it: no commit class, no confirm.
 fn step(action: ActionKind, label: &str, text: bool) -> SkillStep {
@@ -768,4 +768,53 @@ fn pending_forgets_are_retried_without_waiting() {
         .query_row("SELECT COUNT(*) FROM skills", [], |r| r.get(0))
         .unwrap();
     assert_eq!(rows, 0);
+}
+
+// ---------------------------------------------------------------- finding an element again
+
+/// A text area with no name of its own is labelled with what it holds, so typing into it
+/// renames it (TextEdit's "First Text View" reads "Shopping" once typed into). It is still the
+/// same text area: the next action of a batch finds it again where it was.
+#[test]
+fn a_text_area_named_by_what_it_holds_is_found_again_after_typing() {
+    use wingsuit_pilot::skills::Selector;
+    let empty = el(1, "AXTextArea", "First Text View", r(10., 60.));
+    let sel = Selector::of(&empty);
+    let mut typed = el(1, "AXTextArea", "Shopping", r(10., 60.));
+    typed.value = Some("Shopping".into());
+    assert!(sel.matches(&typed));
+    let page = WindowSnapshot {
+        elements: vec![typed.clone()],
+        ..mail()
+    };
+    assert_eq!(sel.find_unique(&page).map(|e| e.idx), Some(1));
+    // Named by what it holds again after more typing.
+    let sel = Selector::of(&typed);
+    let mut more = typed.clone();
+    more.label = "Shopping\neggs".into();
+    more.value = Some("Shopping\neggs".into());
+    assert!(sel.matches(&more));
+}
+
+/// Only a field named by its own text is found again under a new name: a field with a name of
+/// its own, another kind of element, a password field or one somewhere else never is.
+#[test]
+fn a_renamed_element_is_otherwise_never_taken_for_the_one_before() {
+    use wingsuit_pilot::skills::Selector;
+    let sel = Selector::of(&el(1, "AXTextField", "Email", r(10., 60.)));
+    let mut titled = el(1, "AXTextField", "Name", r(10., 60.));
+    titled.value = Some("Ada".into());
+    assert!(!sel.matches(&titled));
+    let mut button = el(1, "AXButton", "Send", r(10., 60.));
+    button.value = Some("Send".into());
+    assert!(!Selector::of(&el(1, "AXButton", "Cancel", r(10., 60.))).matches(&button));
+    let mut secure = el(1, "AXTextField", "•••", r(10., 60.));
+    secure.value = Some("•••".into());
+    secure.secure = true;
+    assert!(!Selector::of(&el(1, "AXTextField", "Password", r(10., 60.))).matches(&secure));
+    let mut elsewhere = el(2, "AXTextArea", "Shopping", r(10., 60.));
+    elsewhere.value = Some("Shopping".into());
+    assert!(
+        !Selector::of(&el(1, "AXTextArea", "First Text View", r(10., 60.))).matches(&elsewhere)
+    );
 }

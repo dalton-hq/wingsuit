@@ -59,6 +59,14 @@ pub struct Twin {
     pub at: [i64; 4],
 }
 
+/// A text field or area (never a password field) whose label is only the text it holds.
+fn named_by_its_text(el: &Element) -> bool {
+    !el.secure
+        && crate::commit::is_text_role(&el.role)
+        && !el.label.is_empty()
+        && el.value.as_deref() == Some(el.label.as_str())
+}
+
 fn whole(el: &Element) -> [i64; 4] {
     let f = &el.frame;
     // Rounded to whole points: a frame read twice may differ in a fraction.
@@ -92,8 +100,13 @@ impl Selector {
         sel
     }
 
+    /// `el` has this role, label and place in the tree. A text field or area with no name of
+    /// its own is labelled with what it holds, so typing renames it: one named by its own text
+    /// is still the one at this place ("First Text View" reads "Shopping" once typed into).
     pub fn matches(&self, el: &Element) -> bool {
-        el.role == self.role && el.label == self.label && el.path == self.path
+        el.role == self.role
+            && el.path == self.path
+            && (el.label == self.label || named_by_its_text(el))
     }
 
     /// The one element of `snap` this selects. `None` when none or more than one match: a
