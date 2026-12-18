@@ -1136,14 +1136,79 @@ async fn a_checkbox_whose_state_the_page_hides_is_pressed_once() {
         r#"{{"note":"Ticking","actions":[{{"do":"click","n":{}}},{{"do":"click","n":{}}}],"answer":null,"ask":null,"done":false}}"#,
         bacon[0], onion[0]
     );
-    let (p, _, llm) = page_pilot_on(order_form(), &[&tick, SOLVED]);
+    // The text-only plan goes again with the picture, and that plan runs.
+    let (p, _, llm) = page_pilot_on(order_form(), &[&tick, &tick, SOLVED]);
     panel(&p, "tick bacon and onion").await;
     assert_eq!(clicks(&p.fake), ["m:40", "m:41"], "{:?}", outcomes(&p));
     assert!(point_clicks(&p).is_empty(), "{:?}", point_clicks(&p));
     assert!(pointer_asks(&p).is_empty());
     // The next turn hears what to check.
-    let next = observation(&llm, 1);
+    let next = observation(&llm, 2);
     assert!(next.contains("picture"), "{next}");
+}
+
+fn pictured(request: &wingsuit_llm::LlmRequest) -> bool {
+    request.messages.iter().any(|m| {
+        m.parts
+            .iter()
+            .any(|part| matches!(part, wingsuit_llm::Part::ImagePng(_)))
+    })
+}
+
+/// A turn that reads only text can't tell a ticked box from an empty one on a page that hides
+/// their state, and a press flips it: its plan to press one is planned again by a turn that sees
+/// the window, and only that plan runs. Breaks if the blind plan runs: on httpbin's form in Dia
+/// the planner pressed Bacon and Onion on a form that had them ticked, and unticked both
+/// (2026-12-18).
+#[tokio::test(start_paused = true)]
+async fn a_blind_press_of_a_box_whose_state_is_hidden_is_planned_again_seeing() {
+    let (probe, _, probe_llm) = page_pilot_on(order_form(), &[SOLVED]);
+    panel(&probe, "make sure bacon is ticked").await;
+    let bacon = numbers(&observation(&probe_llm, 0), "Bacon");
+    assert_eq!(bacon.len(), 1);
+    let blind = format!(
+        r#"{{"note":"Ticking","actions":[{{"do":"click","n":{}}}],"answer":null,"ask":null,"done":false}}"#,
+        bacon[0]
+    );
+    // The turn that sees finds Bacon ticked already.
+    let page = order_form();
+    let win = page.info.win;
+    let (p, _, llm) = page_pilot_on(page, &[&blind, SOLVED]);
+    p.fake.set_capture(win, drawn_board().1);
+    panel(&p, "make sure bacon is ticked").await;
+    let asked = llm.requests();
+    assert_eq!(asked.len(), 2);
+    assert!(!pictured(&asked[0].1), "the quick turn reads text");
+    assert!(pictured(&asked[1].1), "the press is planned again seeing");
+    let again = shown(&asked[1].1);
+    assert!(again.contains("Bacon"), "{again}");
+    assert!(clicks(&p.fake).is_empty(), "{:?}", outcomes(&p));
+}
+
+/// Choosing an option that is already chosen changes nothing, so a text-only turn's press of a
+/// radio button whose state the page hides runs at once: no turn is spent to see it first.
+#[tokio::test(start_paused = true)]
+async fn a_blind_choice_of_an_option_runs_at_once() {
+    let form = || {
+        let mut page = order_form();
+        for e in page.elements.iter_mut().filter(|e| e.role == "AXCheckBox") {
+            e.role = "AXRadioButton".into();
+            e.path = "AXWindow/AXWebArea/AXGroup/AXRadioButton".into();
+        }
+        page
+    };
+    let (probe, _, probe_llm) = page_pilot_on(form(), &[SOLVED]);
+    panel(&probe, "choose bacon").await;
+    let bacon = numbers(&observation(&probe_llm, 0), "Bacon");
+    assert_eq!(bacon.len(), 1);
+    let choose = format!(
+        r#"{{"note":"Choosing","actions":[{{"do":"click","n":{}}}],"answer":null,"ask":null,"done":false}}"#,
+        bacon[0]
+    );
+    let (p, _, llm) = page_pilot_on(form(), &[&choose, SOLVED]);
+    panel(&p, "choose bacon").await;
+    assert_eq!(clicks(&p.fake), ["m:40"], "{:?}", outcomes(&p));
+    assert!(!pictured(&llm.requests()[0].1));
 }
 
 /// httpbin's pizza form in Dia: its Submit button takes no press in the background (the driver

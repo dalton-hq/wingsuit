@@ -2962,6 +2962,24 @@ fn stateless_toggle(el: &Element) -> bool {
     ) && el.value.as_deref().is_none_or(|v| v.trim().is_empty())
 }
 
+/// The first press in `actions` of a box or switch whose state the read doesn't carry, named
+/// as the model knows it. A radio button isn't one: choosing an option already chosen changes
+/// nothing.
+fn blind_flip(actions: &[Act], obs: &Observed) -> Option<String> {
+    actions
+        .iter()
+        .filter(|a| a.verb == Verb::Click)
+        .filter_map(|a| a.n.and_then(|n| element(obs, n)))
+        .find(|el| stateless_toggle(el) && el.role != "AXRadioButton")
+        .map(|el| {
+            format!(
+                "{} \"{}\"",
+                el.role.trim_start_matches("AX"),
+                clip(&el.label, 60)
+            )
+        })
+}
+
 /// A frame in whole points, as a look-alike control is bound (`skills::Twin`).
 #[allow(clippy::cast_possible_truncation)]
 fn whole(f: &Rect) -> [i64; 4] {
@@ -3816,7 +3834,10 @@ async fn run(
                 Progress::Plan
             });
         }
-        let image = if deep || scratch.pictures {
+        // Whether this turn was meant to see the window, so a turn that asked for a picture and
+        // got none is never asked again for it.
+        let seeing = deep || scratch.pictures;
+        let image = if seeing {
             turn_image(ctx, win, &obs, page.is_some()).await
         } else {
             None
@@ -4101,6 +4122,18 @@ async fn run(
             // Accepted: the marks point at the result the user is told about.
             show_turn(ctx, &obs, win, plan.show.as_ref(), goal.utterance).await;
             return done;
+        }
+        // A press flips a box, and on a page that hides whether its boxes are ticked a turn that
+        // reads only text can't tell an empty one from one already on: its plan would untick
+        // what is done. That plan is made again by a turn that sees the window, before anything
+        // runs.
+        if !seeing && let Some(blind) = blind_flip(&plan.actions, &obs) {
+            scratch.pictures = true;
+            retry_plan = true;
+            history.push(format!(
+                "Your plan pressed {blind}, but the page's text doesn't say whether it is on, and a press flips it. Nothing ran. The image shows the window: plan again, pressing a box only where the picture shows it in the wrong state"
+            ));
+            continue;
         }
         // A done with actions left is checked next turn; only a working turn marks now, on the
         // screen the model saw, before its batch runs.
