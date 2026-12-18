@@ -48,6 +48,10 @@ pub struct Selector {
     /// skill: it holds only for the screen it was read from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub twin: Option<Twin>,
+    /// It was a text field or area named by the text it held ([`named_by_its_text`]): emptied
+    /// or typed into, the one at its place is still it. Never stored with a skill.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_text: bool,
 }
 
 /// One of several elements with the same role, label and path, seen at `at` (whole points). It
@@ -81,6 +85,7 @@ impl Selector {
             label: el.label.clone(),
             path: el.path.clone(),
             twin: None,
+            by_text: named_by_its_text(el),
         }
     }
 
@@ -102,11 +107,14 @@ impl Selector {
 
     /// `el` has this role, label and place in the tree. A text field or area with no name of
     /// its own is labelled with what it holds, so typing renames it: one named by its own text
-    /// is still the one at this place ("First Text View" reads "Shopping" once typed into).
+    /// is still the one at this place ("First Text View" reads "Shopping" once typed into), and
+    /// so is the one this selector read named by its text, once emptied.
     pub fn matches(&self, el: &Element) -> bool {
         el.role == self.role
             && el.path == self.path
-            && (el.label == self.label || named_by_its_text(el))
+            && (el.label == self.label
+                || named_by_its_text(el)
+                || (self.by_text && !el.secure && crate::commit::is_text_role(&el.role)))
     }
 
     /// The one element of `snap` this selects. `None` when none or more than one match: a
@@ -165,6 +173,7 @@ impl SkillStep {
             label: self.label.clone(),
             path: self.path.clone(),
             twin: None,
+            by_text: false,
         }
     }
 }

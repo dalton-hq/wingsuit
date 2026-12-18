@@ -796,6 +796,26 @@ fn a_text_area_named_by_what_it_holds_is_found_again_after_typing() {
     assert!(sel.matches(&more));
 }
 
+/// Emptied, a text area named by its text takes back its own name: it is still the one there.
+#[test]
+fn a_text_area_named_by_its_text_is_found_again_once_emptied() {
+    use wingsuit_pilot::skills::Selector;
+    let mut full = el(1, "AXTextArea", "Shopping", r(10., 60.));
+    full.value = Some("Shopping".into());
+    let page = WindowSnapshot {
+        elements: vec![full.clone()],
+        ..mail()
+    };
+    let sel = Selector::within(&page, &full);
+    let mut empty = el(1, "AXTextArea", "First Text View", r(10., 60.));
+    empty.value = Some(String::new());
+    assert!(sel.matches(&empty));
+    // A titled field is never taken for it.
+    let mut titled = el(1, "AXTextArea", "Notes", r(10., 60.));
+    titled.value = Some("Shopping".into());
+    assert!(!Selector::of(&el(1, "AXTextArea", "Body", r(10., 60.))).matches(&titled));
+}
+
 /// Only a field named by its own text is found again under a new name: a field with a name of
 /// its own, another kind of element, a password field or one somewhere else never is.
 #[test]

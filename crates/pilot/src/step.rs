@@ -1659,6 +1659,7 @@ async fn attempt(
                     label: target.label.clone(),
                     path: String::new(),
                     twin: None,
+                    by_text: false,
                 }),
                 frame: target.frame.unwrap_or_default(),
                 target: el,
@@ -2228,6 +2229,7 @@ impl Target {
             label: self.label.clone(),
             path: path.clone(),
             twin: None,
+            by_text: false,
         })
     }
 }
