@@ -608,6 +608,17 @@ Launch-time knobs (*documented*; set them in the daemon's env, no tool can chang
 
 Prefer `post_action_wait:"none"` per call over shortening the global watch, so the focus guard stays.
 
+### Pixel clicks without `capture_id` (measured 2026-12-18, embedded driver, Dia window 1800×1072 pt on a 2× display)
+
+- `get_window_state` with a screenshot: 0.15 s capped at `max_image_dimension:1000`, 0.12 s full size (3600 px).
+- A background pixel `click` with `post_action_wait:"none"`: 0.31–0.36 s, with or without `capture_id`.
+- `run_steps` with 6 pixel clicks: 1.96 s, so 0.33 s a click. A batch saves nothing per click.
+- A `click` with `x,y` and no `capture_id` is mapped against **this session's last screenshot of the window**, in that screenshot's own pixels: after a capped 1000 px capture, `x,y` read off the capped image hit the right control.
+- That still holds after a click consumed that capture's id: the next click without an id, in the same pixels, landed.
+- It is per session. Session A took a full-size capture, session B then took a capped one, and A's click in full-size pixels with no id landed where A meant.
+- With no screenshot of the window in the session, the driver refuses with `screenshot_context_missing` and sends nothing (its guide). Other refusals before dispatch: `px_frame_mismatch` and `px_capture_unavailable`.
+- Wingsuit's `click_point` relies on this: the next click within 2 s of a capture of the window goes with no capture and no window list.
+
 ---
 
 ## 13. Known limits and gotchas

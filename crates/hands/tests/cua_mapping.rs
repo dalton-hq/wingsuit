@@ -1065,12 +1065,16 @@ async fn click_point_scale_is_per_window() {
     }
 }
 
-/// The next click of a batch, straight after another capture of the same window, is measured
-/// against that capture's bounds: no window list is read for it. Each spot click on a drawn
-/// board paid for one (Binairo in Dia, 2026-12-18: 39 clicks at about 0.5 s each). A window that
-/// moved in between still refuses the click.
-#[tokio::test]
-async fn the_next_click_of_a_batch_reads_no_window_list() {
+/// The next click of a batch, straight after a capture of the same window, takes no capture and
+/// reads no window list. cua-driver maps a click's `x,y` without `capture_id` against this
+/// session's last screenshot of the window, while the window keeps its size (its guide; seen live
+/// on Dia, 2026-12-18, also after a click used that capture's id, and unmoved by another
+/// session's capture). So the click goes in that screenshot's own scale. Each spot click on a
+/// drawn board paid for a capture (Binairo in Dia: 40 clicks at about 0.5 s each, 0.15 s of it the
+/// capture). Once that screenshot is a few seconds old, a click captures again, and a window
+/// that moved since refuses it.
+#[tokio::test(start_paused = true)]
+async fn the_next_click_of_a_batch_takes_no_capture() {
     let fake = FakeCua::new(&[]);
     fake.set(
         "get_window_state",
@@ -1078,61 +1082,69 @@ async fn the_next_click_of_a_batch_reads_no_window_list() {
     );
     let d = fake.driver();
     d.click_point("A", TEXTEDIT, 205.0, 134.0).await.unwrap();
-    let listed = fake.count("list_windows");
-    fake.set(
-        "get_window_state",
-        capture_reply(1312.0, TEXTEDIT_BOUNDS, "cap-2"),
-    );
+    assert_eq!(fake.last_args("click")["capture_id"], "cap-1");
+    let (listed, captured) = (fake.count("list_windows"), fake.count("get_window_state"));
+
     d.click_point("A", TEXTEDIT, 215.0, 144.0).await.unwrap();
     assert_eq!(
         fake.count("list_windows"),
         listed,
         "no list for the next click"
     );
-    assert_eq!(fake.last_args("click")["capture_id"], "cap-2");
-    assert_close(&fake.last_args("click")["x"], 40.0);
+    assert_eq!(
+        fake.count("get_window_state"),
+        captured,
+        "no capture for the next click"
+    );
+    let click = fake.last_args("click");
+    assert!(click.get("capture_id").is_none(), "{click}");
+    assert_close(&click["x"], 40.0);
+    assert_close(&click["y"], 104.0);
 
-    // The window moved between two clicks: the point is refused, nothing is clicked.
+    // Another session has its own screenshots: it captures for its first click.
+    d.click_point("B", TEXTEDIT, 205.0, 134.0).await.unwrap();
+    assert_eq!(fake.count("get_window_state"), captured + 1);
+
+    // A few seconds on, the next click reads the window list and captures again; a window that
+    // moved in between is refused.
+    tokio::time::advance(std::time::Duration::from_secs(3)).await;
     fake.set(
         "get_window_state",
         capture_reply(1312., (300., 92., 656., 422.), "moved"),
     );
+    let clicks = fake.count("click");
     assert!(matches!(
         d.click_point("A", TEXTEDIT, 225.0, 154.0).await,
         Err(DriverError::StaleElement(_))
     ));
-    assert_eq!(fake.count("click"), 2);
+    assert_eq!(fake.count("click"), clicks);
 }
 
-#[tokio::test]
-async fn click_point_consumes_the_capture() {
-    // A click consumes its capture_id atomically (the click schema), so a
-    // capture serves exactly one click and the next click captures again.
+/// A click without a capture goes in the scale of the session's last screenshot of the window,
+/// whatever kind it was: after a full-size picture, the full size.
+#[tokio::test(start_paused = true)]
+async fn a_click_without_a_capture_goes_in_the_last_screenshots_scale() {
     let fake = FakeCua::new(&[]);
     fake.set(
         "get_window_state",
         capture_reply(1312.0, TEXTEDIT_BOUNDS, "cap-1"),
     );
     let d = fake.driver();
-
     d.click_point("A", TEXTEDIT, 205.0, 134.0).await.unwrap();
-    assert_eq!(fake.count("get_window_state"), 1);
+    // A full-size picture of the window: 4 pixels a point.
     fake.set(
         "get_window_state",
-        capture_reply(1312.0, TEXTEDIT_BOUNDS, "cap-1b"),
+        capture_reply(2624.0, TEXTEDIT_BOUNDS, "full"),
     );
+    d.capture_png("A", TEXTEDIT).await.unwrap();
+    // Its id goes with the next click, then the click after goes in its scale.
     d.click_point("A", TEXTEDIT, 215.0, 144.0).await.unwrap();
-    assert_eq!(
-        fake.count("get_window_state"),
-        2,
-        "the first click used up its capture"
-    );
-    assert_eq!(fake.last_args("click")["capture_id"], "cap-1b");
-    assert_close(&fake.last_args("click")["x"], 40.0);
-
-    // Another session has its own captures.
-    d.click_point("B", TEXTEDIT, 205.0, 134.0).await.unwrap();
-    assert_eq!(fake.count("get_window_state"), 3);
+    assert_eq!(fake.last_args("click")["capture_id"], "full");
+    d.click_point("A", TEXTEDIT, 205.0, 134.0).await.unwrap();
+    let click = fake.last_args("click");
+    assert!(click.get("capture_id").is_none(), "{click}");
+    assert_close(&click["x"], 40.0);
+    assert_eq!(fake.count("get_window_state"), 2);
 }
 
 /// A capture the driver has let go of while the model was thinking (`capture_expired`, or
@@ -1173,10 +1185,10 @@ async fn click_point_recaptures_an_expired_capture() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn click_point_consumes_a_cached_capture_png() {
-    // capture_png caches the capture; the first click uses it, and the second
-    // click must not reuse its (now consumed) capture_id.
+    // capture_png caches the capture; the first click uses it, and no later
+    // click reuses its (now consumed) capture_id.
     let fake = FakeCua::new(&[]);
     fake.set(
         "get_window_state",
@@ -1188,6 +1200,10 @@ async fn click_point_consumes_a_cached_capture_png() {
     assert_eq!(fake.count("get_window_state"), 1);
     assert_eq!(fake.last_args("click")["capture_id"], "cap-png");
 
+    d.click_point("A", TEXTEDIT, 205.0, 134.0).await.unwrap();
+    assert!(fake.last_args("click").get("capture_id").is_none());
+
+    tokio::time::advance(std::time::Duration::from_secs(3)).await;
     fake.set(
         "get_window_state",
         capture_reply(1312.0, TEXTEDIT_BOUNDS, "cap-next"),
@@ -1199,6 +1215,49 @@ async fn click_point_consumes_a_cached_capture_png() {
         "the cached capture was consumed"
     );
     assert_eq!(fake.last_args("click")["capture_id"], "cap-next");
+}
+
+/// A click without a capture that the driver refuses (its screenshot of the window gone) takes a
+/// capture and goes once more with its id, at the same point.
+#[tokio::test(start_paused = true)]
+async fn a_refused_click_without_a_capture_goes_again_with_one() {
+    let fake = FakeCua::new(&[]);
+    fake.set(
+        "get_window_state",
+        capture_reply(1312.0, TEXTEDIT_BOUNDS, "cap-1"),
+    );
+    let d = fake.driver();
+    d.click_point("A", TEXTEDIT, 205.0, 134.0).await.unwrap();
+    fake.set(
+        "get_window_state",
+        capture_reply(1312.0, TEXTEDIT_BOUNDS, "cap-2"),
+    );
+    fake.reply_once(
+        "click",
+        json!({"isError": true, "content": [{"type": "text", "text": "no screenshot"}],
+               "structuredContent": {"code": "screenshot_context_missing"}}),
+    );
+    d.click_point("A", TEXTEDIT, 215.0, 144.0).await.unwrap();
+    let clicks: Vec<Value> = fake
+        .tool_calls()
+        .into_iter()
+        .filter(|(_, t, _)| t == "click")
+        .map(|(_, _, a)| a)
+        .collect();
+    assert_eq!(clicks.len(), 3);
+    assert!(clicks[1].get("capture_id").is_none());
+    assert_eq!(clicks[2]["capture_id"], "cap-2");
+    assert_eq!(clicks[2]["x"], clicks[1]["x"]);
+    assert_eq!(clicks[2]["y"], clicks[1]["y"]);
+
+    // Any other failure of a click may have sent it: it isn't sent again.
+    fake.reply_once(
+        "click",
+        json!({"isError": true, "content": [{"type": "text", "text": "failed"}],
+               "structuredContent": {"code": "internal_error"}}),
+    );
+    assert!(d.click_point("A", TEXTEDIT, 215.0, 144.0).await.is_err());
+    assert_eq!(fake.count("click"), 4);
 }
 
 #[tokio::test]

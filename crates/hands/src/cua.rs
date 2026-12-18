@@ -700,9 +700,28 @@ enum Shot {
 /// pixels, the error is still under a point on a window up to 1800 points wide.
 const CLICK_CAPTURE_MAX: u32 = 1000;
 
-/// How long a capture's window bounds stand for the next click without a window list: the
-/// spots of one batch go out about half a second apart.
+/// How long the session's last screenshot of a window stands for the next click, with no capture
+/// and no window list: the spots of one batch go out about a third of a second apart.
 const RECENT_FRAME: Duration = Duration::from_secs(2);
+
+/// What cua-driver answers, sending nothing, to a click that names no capture when it has no
+/// screenshot of the window for this session, or none it can still map onto the window.
+const PIXELS_REFUSED: [&str; 3] = [
+    "screenshot_context_missing",
+    "px_frame_mismatch",
+    "px_capture_unavailable",
+];
+
+/// The session's last screenshot of a window: cua-driver maps a click's `x,y` that names no
+/// `capture_id` against its pixels, while the window keeps its size.
+#[derive(Clone, Copy)]
+struct Frame {
+    /// The window's bounds (screen points) when it was captured.
+    bounds: Rect,
+    /// Pixels per point of that screenshot.
+    scale: f64,
+    at: tokio::time::Instant,
+}
 
 fn parse_capture(structured: &Value) -> Option<Capture> {
     let id = structured
@@ -751,7 +770,7 @@ struct Transport {
     client: Option<McpClient>,
     captures: HashMap<WindowRef, Capture>,
     /// Each window's bounds as its latest capture saw them, and when.
-    frames: HashMap<WindowRef, (Rect, tokio::time::Instant)>,
+    frames: HashMap<WindowRef, Frame>,
     foreground: bool,
 }
 
@@ -1718,8 +1737,14 @@ impl CuaMcpDriver {
             .map_err(|_| DriverError::Timeout)??;
         if let Some(capture) = parse_capture(result.get("structuredContent").unwrap_or(&result)) {
             let t = slot.as_mut().expect("successful capture");
-            t.frames
-                .insert(win, (capture.bounds, tokio::time::Instant::now()));
+            t.frames.insert(
+                win,
+                Frame {
+                    bounds: capture.bounds,
+                    scale: capture.scale,
+                    at: tokio::time::Instant::now(),
+                },
+            );
             t.captures.insert(win, capture);
         }
         Ok(result)
@@ -2103,30 +2128,39 @@ impl Driver for CuaMcpDriver {
         // take a fresh one, and name it in the click so the driver maps the
         // point against the same image. A click consumes its capture_id
         // atomically (click schema), so the capture is taken out of the cache:
-        // it serves exactly one click.
+        // its id serves exactly one click. Its pixels serve the clicks right
+        // after it, which name no id.
         let channel = self.session(session);
         let mut slot = channel.lock().await;
-        // The window bounds the point was measured against. A capture taken earlier is checked
-        // against the window list, read now. The next click of a batch, straight after another
-        // capture of this window, is measured against that capture's bounds: no list is read.
+        // A capture taken earlier is checked against the window list, read now, and its id goes
+        // with the click. The next click of a batch, straight after a capture of this window, goes
+        // in that screenshot's pixels with no id: the driver maps it against the session's last
+        // screenshot of the window. No capture, no list.
         let cached = slot.as_mut().and_then(|t| t.captures.remove(&win));
         let recent = slot
             .as_ref()
             .and_then(|t| t.frames.get(&win))
-            .filter(|(_, seen)| seen.elapsed() < RECENT_FRAME)
-            .map(|(frame, _)| *frame);
-        let expected = match (&cached, recent) {
-            (None, Some(frame)) => frame,
-            _ => self.window_on(&mut slot, win).await?.frame,
+            .filter(|frame| frame.at.elapsed() < RECENT_FRAME)
+            .copied();
+        let capture = match (cached, recent) {
+            (None, Some(frame)) => Capture {
+                id: String::new(),
+                bounds: frame.bounds,
+                scale: frame.scale,
+            },
+            (cached, _) => {
+                let expected = self.window_on(&mut slot, win).await?.frame;
+                let capture = match cached {
+                    Some(c) if c.bounds == expected => c,
+                    _ => self.click_capture(&mut slot, win).await?,
+                };
+                // A window that moved since would put the point on something else.
+                if capture.bounds != expected {
+                    return Err(DriverError::StaleElement("capture_bounds".into()));
+                }
+                capture
+            }
         };
-        let capture = match cached {
-            Some(c) if c.bounds == expected => c,
-            _ => self.click_capture(&mut slot, win).await?,
-        };
-        // A window that moved since would put the point on something else.
-        if capture.bounds != expected {
-            return Err(DriverError::StaleElement("capture_bounds".into()));
-        }
         let bounds = capture.bounds;
         // A click in front moves the user's real pointer (lent on their yes): it goes back.
         #[cfg(target_os = "macos")]
@@ -2136,19 +2170,26 @@ impl Driver for CuaMcpDriver {
             .then(crate::ax::pointer)
             .flatten();
         let args = |c: &Capture| {
-            json!({
+            let mut args = json!({
                 "pid": win.pid,
                 "window_id": win.window_id,
                 "x": (x - c.bounds.x) * c.scale,
                 "y": (y - c.bounds.y) * c.scale,
-                "capture_id": c.id,
-            })
+            });
+            if !c.id.is_empty() {
+                args["capture_id"] = json!(c.id);
+            }
+            args
         };
         let mut done = self.act_on(&mut slot, win, "click", args(&capture)).await;
-        // The driver let the capture go while the model thought (it keeps them a short while):
-        // take a fresh one of the same window and click the same point once more.
-        if matches!(&done, Err(DriverError::Protocol(code)) if code == "capture_expired" || code == "capture_stale")
-        {
+        // The driver let the capture go while the model thought (it keeps them a short while), or
+        // refused a click without one: take a fresh capture of the same window and click the same
+        // point once more, with its id. A refusal sent nothing.
+        let refused = |code: &str| {
+            matches!(code, "capture_expired" | "capture_stale")
+                || (capture.id.is_empty() && PIXELS_REFUSED.contains(&code))
+        };
+        if matches!(&done, Err(DriverError::Protocol(code)) if refused(code)) {
             let fresh = self.click_capture(&mut slot, win).await?;
             // The point was measured against the first capture's window: one that moved since
             // would put it on something else.
