@@ -1842,6 +1842,48 @@ async fn driver_maps_tool_errors() {
     ));
 }
 
+/// cua-driver's `set_value` on a pop-up that has no such item lists the ones it has ("An unknown
+/// value lists the options"; its message reads `No option matching '…' in AXPopUpButton […].
+/// Available: […]`). The error carries that list, and only that list, so the next turn can pick a
+/// real option. Whatever the code: a thrown call (`tool_invocation_failed`) or `option_not_found`.
+#[tokio::test]
+async fn set_value_on_an_unknown_option_lists_the_choices() {
+    let fake = FakeCua::new(&[]);
+    let d = fake.driver();
+    for code in ["tool_invocation_failed", "option_not_found"] {
+        fake.reply_once(
+            "set_value",
+            json!({
+                "isError": true,
+                "content": [{"type": "text", "text": "No option matching 'Huge' in AXPopUpButton [4] \"Size\". Available: [Small, Medium, Large]\nTry the foreground."}],
+                "structuredContent": {"code": code}
+            }),
+        );
+        let err = d.set_value("A", &text_area(), "Huge").await.unwrap_err();
+        let DriverError::NotFound(text) = &err else {
+            panic!("{code}: {err:?}");
+        };
+        assert!(text.contains("Small, Medium, Large"), "{code}: {text}");
+        assert!(!text.contains("foreground"), "{code}: {text}");
+        assert!(!text.contains("AXPopUpButton"), "{code}: {text}");
+    }
+    // A refusal for another reason keeps its own code: a covered pop-up still needs the screen.
+    fake.reply_once(
+        "set_value",
+        json!({
+            "isError": true,
+            "content": [{"type": "text", "text": "popup would raise its window"}],
+            "structuredContent": {"code": "background_unavailable"}
+        }),
+    );
+    assert_eq!(
+        d.set_value("A", &text_area(), "Huge").await,
+        Err(DriverError::BackgroundUnsupported(
+            "background_unavailable".into()
+        ))
+    );
+}
+
 #[tokio::test]
 async fn doctor_calls_are_read_only() {
     let fake = FakeCua::new(&[]);
