@@ -546,3 +546,60 @@ async fn a_refused_list_is_an_error_and_local_only_lists_nothing() {
 fn base(server: &MockServer) -> Url {
     Url::parse(&format!("{}/v1", server.uri())).unwrap()
 }
+
+/// Gemini's thinking models take the request's own effort when the id names none. Unsaid,
+/// Gemini 3 thinks at its highest level: live 2026-12-18 a Tango turn spent 30 s and its whole
+/// 4096-token answer thinking, and an audit's 800 tokens ran out before its verdict.
+#[tokio::test]
+async fn a_gemini_thinking_model_takes_the_requests_effort() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]
+        })))
+        .mount(&server)
+        .await;
+    let medium = LlmRequest {
+        effort: Some(Effort::Medium),
+        ..req(None)
+    };
+    for model in [
+        "gemini-3-flash-preview",
+        "gemini-3.1-flash-lite",
+        "gemini-2.5-pro",
+    ] {
+        client(&server, "gemini")
+            .complete(model, &medium)
+            .await
+            .unwrap();
+        let body = sent(&server).await;
+        assert_eq!(body["reasoning_effort"], "medium", "{model}");
+    }
+    // The id's own effort wins.
+    client(&server, "gemini")
+        .complete("gemini-3-flash-preview@high", &medium)
+        .await
+        .unwrap();
+    assert_eq!(sent(&server).await["reasoning_effort"], "high");
+    // A model that does not think, and a request that names no effort, send none.
+    client(&server, "gemini")
+        .complete("gemini-2.0-flash", &medium)
+        .await
+        .unwrap();
+    assert!(sent(&server).await.get("reasoning_effort").is_none());
+    let unsaid = LlmRequest {
+        effort: None,
+        ..req(None)
+    };
+    client(&server, "gemini")
+        .complete("gemini-3-flash-preview", &unsaid)
+        .await
+        .unwrap();
+    assert!(sent(&server).await.get("reasoning_effort").is_none());
+    // Elsewhere only the id's suffix sends it: not every model takes it.
+    client(&server, "cerebras")
+        .complete("gpt-oss-120b", &medium)
+        .await
+        .unwrap();
+    assert!(sent(&server).await.get("reasoning_effort").is_none());
+}

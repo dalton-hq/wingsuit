@@ -1,7 +1,8 @@
 //! OpenAI-compatible Chat Completions over raw HTTPS: one client for every provider that speaks
 //! it (OpenRouter, xAI, Gemini, OpenAI, Groq, Cerebras, Mistral, DeepSeek and more: [`PROVIDERS`]). A cloud model id names its provider as
 //! a prefix, `openrouter:google/gemini-3.5-flash`, and may end in `@low`, `@medium` or `@high`
-//! to set the model's reasoning effort (sent only then: not every model takes it).
+//! to set the model's reasoning effort (sent only then: not every model takes it). A thinking
+//! model known to take it (Gemini 2.5 and 3) gets the request's own effort when its id names none.
 
 use crate::http::{
     Chunks, Timeouts, build_http, clamp_u32, endpoint_url, map_reqwest, open_stream,
@@ -160,6 +161,12 @@ fn effort_suffix(model: &str) -> (&str, Option<&str>) {
     }
 }
 
+/// Whether `provider`'s `model` thinks and takes `reasoning_effort` (Gemini 2.5 and 3: left
+/// unsaid, Gemini 3 thinks at its highest level), so a request's own effort goes with it.
+fn takes_effort(provider: &str, model: &str) -> bool {
+    provider == "gemini" && (model.starts_with("gemini-2.5") || model.starts_with("gemini-3"))
+}
+
 pub struct CompatClient {
     provider: &'static CompatProvider,
     http: reqwest::Client,
@@ -262,6 +269,11 @@ fn build_body(
         return Err(LlmError::Parse("last message must be a user turn".into()));
     }
     let (model, effort) = effort_suffix(model);
+    let effort = effort.or_else(|| {
+        req.effort
+            .filter(|_| takes_effort(p.name, model))
+            .map(crate::Effort::as_str)
+    });
     let mut messages = vec![json!({"role": "system", "content": req.system})];
     for m in &req.messages {
         let content: Vec<Value> = m
