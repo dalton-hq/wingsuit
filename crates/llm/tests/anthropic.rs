@@ -947,6 +947,82 @@ async fn premium_speed_is_explicit_and_is_never_part_of_the_api_model_id() {
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }
 
+/// Fast mode has a rate limit of its own and isn't on for every account: a fast request turned
+/// away before it started goes once more to the same model at standard speed, never to a
+/// lesser model.
+#[tokio::test]
+async fn a_fast_request_turned_away_goes_again_at_standard_speed() {
+    let turned_away = [
+        (
+            429,
+            json!({"type":"error","error":{"type":"rate_limit_error","message":"Fast mode rate limit exceeded"}}),
+        ),
+        (
+            529,
+            json!({"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}),
+        ),
+        (
+            400,
+            json!({"type":"error","error":{"type":"invalid_request_error","message":"speed: fast mode is not available for this organization"}}),
+        ),
+    ];
+    for (status, error) in turned_away {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .and(wiremock::matchers::body_partial_json(
+                json!({"speed": "fast"}),
+            ))
+            .respond_with(ResponseTemplate::new(status).set_body_json(error.clone()))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        mount_json(&server, json_fixture("msg-opus-plan-structured.json")).await;
+        let api = client(&server);
+        api.complete("claude-opus-5-5:fast", &req()).await.unwrap();
+        let sent = server.received_requests().await.unwrap();
+        assert_eq!(sent.len(), 2, "{status}");
+        let again = body_of(&sent[1]);
+        assert_eq!(again["model"], OPUS, "{status}");
+        assert!(again.get("speed").is_none(), "{status}");
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .and(wiremock::matchers::body_partial_json(
+                json!({"speed": "fast"}),
+            ))
+            .respond_with(ResponseTemplate::new(status).set_body_json(error))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        mount_sse(&server, "sse-opus-plan-structured-output.sse").await;
+        let (tx, rx) = mpsc::channel(64);
+        client(&server)
+            .stream("claude-opus-5-5:fast", &req(), tx)
+            .await
+            .unwrap();
+        drop(rx);
+        let sent = server.received_requests().await.unwrap();
+        assert_eq!(sent.len(), 2, "stream {status}");
+        assert!(body_of(&sent[1]).get("speed").is_none(), "stream {status}");
+    }
+}
+
+/// Any other failure of a fast request is its own: it isn't sent again.
+#[tokio::test]
+async fn a_fast_request_that_failed_otherwise_is_not_sent_again() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({"type":"error","error":{"type":"invalid_request_error","message":"messages: at least one message is required"}})))
+        .mount(&server)
+        .await;
+    let api = client(&server);
+    assert!(api.complete("claude-opus-5-5:fast", &req()).await.is_err());
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
 /// The next text delta, past the signs that the server is working.
 async fn next_text(rx: &mut mpsc::Receiver<LlmEvent>) -> Option<LlmEvent> {
     loop {

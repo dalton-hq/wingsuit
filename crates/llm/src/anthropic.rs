@@ -152,13 +152,55 @@ impl AnthropicClient {
     }
 }
 
-#[async_trait]
-impl LlmClient for AnthropicClient {
-    async fn complete(&self, model: &str, req: &LlmRequest) -> Result<LlmResponse, LlmError> {
+/// Fast mode has a rate limit of its own and isn't on for every account. A fast request turned
+/// away before it started (rate limited, overloaded, or refused for its speed) goes once more to
+/// the same model at standard speed: the plain model ID. Any other failure is the request's own.
+fn standard_speed<'m>(model: &'m str, e: &LlmError) -> Option<&'m str> {
+    let standard = model.strip_suffix(":fast")?;
+    let turned_away = match e {
+        LlmError::Status(429 | 529, _) => true,
+        LlmError::Status(400 | 403, msg) => {
+            let msg = msg.to_ascii_lowercase();
+            msg.contains("speed") || msg.contains("fast mode")
+        }
+        _ => false,
+    };
+    turned_away.then_some(standard)
+}
+
+impl AnthropicClient {
+    async fn complete_once(&self, model: &str, req: &LlmRequest) -> Result<LlmResponse, LlmError> {
         let cred = self.credential();
         match self.complete_as(model, req, &cred).await {
             Err(e) => match self.retry_credential(&cred, &e).await {
                 Some(fresh) => self.complete_as(model, req, &fresh).await,
+                None => Err(e),
+            },
+            ok => ok,
+        }
+    }
+
+    async fn open(&self, model: &str, req: &LlmRequest) -> Result<reqwest::Response, LlmError> {
+        let cred = self.credential();
+        match self.open_as(model, req, &cred).await {
+            Err(e) => match self.retry_credential(&cred, &e).await {
+                Some(fresh) => self.open_as(model, req, &fresh).await,
+                None => Err(e),
+            },
+            ok => ok,
+        }
+    }
+}
+
+#[async_trait]
+impl LlmClient for AnthropicClient {
+    async fn complete(&self, model: &str, req: &LlmRequest) -> Result<LlmResponse, LlmError> {
+        match self.complete_once(model, req).await {
+            Err(e) => match standard_speed(model, &e) {
+                Some(standard) => {
+                    tracing::warn!(error = %e, "fast mode turned the request away; asking at standard speed");
+                    self.complete_once(standard, req).await
+                }
                 None => Err(e),
             },
             ok => ok,
@@ -172,10 +214,12 @@ impl LlmClient for AnthropicClient {
         tx: Sender<LlmEvent>,
     ) -> Result<LlmResponse, LlmError> {
         // Only the opening is ever retried: once the body is being read, deltas may be out.
-        let cred = self.credential();
-        let resp = match self.open_as(model, req, &cred).await {
-            Err(e) => match self.retry_credential(&cred, &e).await {
-                Some(fresh) => self.open_as(model, req, &fresh).await?,
+        let resp = match self.open(model, req).await {
+            Err(e) => match standard_speed(model, &e) {
+                Some(standard) => {
+                    tracing::warn!(error = %e, "fast mode turned the request away; asking at standard speed");
+                    self.open(standard, req).await?
+                }
                 None => return Err(e),
             },
             Ok(resp) => resp,
