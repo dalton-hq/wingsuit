@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use wingsuit_proto::clock::now_ns;
-use wingsuit_proto::screen::{MenuCommand, Rect, WindowInfo, WindowRef, WindowSnapshot};
+use wingsuit_proto::screen::{Element, MenuCommand, Rect, WindowInfo, WindowRef, WindowSnapshot};
 
 use crate::driver::{ActionOutcome, Driver, Effect, ElementRef, ScrollPosition};
 use crate::error::DriverError;
@@ -79,6 +79,11 @@ pub enum DriverCall {
         win: WindowRef,
         points: u32,
     },
+    SelectText {
+        win: WindowRef,
+        token: String,
+        text: String,
+    },
 }
 
 /// What setting a document's font size through the app's scripting interface does.
@@ -112,6 +117,7 @@ impl DriverCall {
             Self::MenuCommands { .. } => "menu_commands",
             Self::PressMenu { .. } => "press_menu",
             Self::SetFontSize { .. } => "set_font_size",
+            Self::SelectText { .. } => "select_text",
         }
     }
 
@@ -121,7 +127,8 @@ impl DriverCall {
             Self::ListWindows
             | Self::ListApps
             | Self::MenuCommands { .. }
-            | Self::SetFontSize { .. } => None,
+            | Self::SetFontSize { .. }
+            | Self::SelectText { .. } => None,
             Self::Snapshot { session, .. }
             | Self::Click { session, .. }
             | Self::ClickPoint { session, .. }
@@ -172,6 +179,8 @@ struct State {
     on_keys: HashMap<(WindowRef, String), ClickEffect>,
     key_effects: HashMap<(WindowRef, String), Effect>,
     selected_all: HashSet<WindowRef>,
+    /// The text selected in a field, by window: the field's token and the text.
+    selections: HashMap<WindowRef, (String, String)>,
     font_sizes: HashMap<WindowRef, Vec<f64>>,
     /// The sizes Bigger and Smaller step through, as the system font panel does.
     font_ladders: HashMap<WindowRef, Vec<f64>>,
@@ -523,6 +532,12 @@ impl FakeDriver {
         self.lock().latency_for.insert(method, latency);
     }
 
+    /// The text last selected in `win` by [`Driver::select_text`]: the field's token and the
+    /// text.
+    pub fn selection(&self, win: WindowRef) -> Option<(String, String)> {
+        self.lock().selections.get(&win).cloned()
+    }
+
     pub fn calls(&self) -> Vec<DriverCall> {
         self.lock().calls.clone()
     }
@@ -789,6 +804,44 @@ impl Driver for FakeDriver {
 
     async fn scripted_font_size(&self, win: &WindowInfo) -> bool {
         crate::driver::format_supported(win, true) && self.lock().scripting.contains_key(&win.win)
+    }
+
+    async fn select_text(
+        &self,
+        win: &WindowInfo,
+        el: &Element,
+        text: &str,
+    ) -> Result<ActionOutcome, DriverError> {
+        if !self
+            .enter(DriverCall::SelectText {
+                win: win.win,
+                token: el.token.clone(),
+                text: text.into(),
+            })
+            .await?
+        {
+            return Ok(refused());
+        }
+        let mut s = self.lock();
+        let snap = s.windows.get(&win.win).ok_or_else(|| not_found(win.win))?;
+        let field = snap
+            .elements
+            .iter()
+            .find(|e| e.token == el.token && e.role == el.role)
+            .ok_or_else(|| DriverError::StaleElement(el.token.clone()))?;
+        if field.secure
+            || !matches!(
+                field.role.as_str(),
+                "AXTextArea" | "AXTextField" | "AXComboBox"
+            )
+            || text.is_empty()
+            || !field.value.as_deref().unwrap_or_default().contains(text)
+        {
+            return Err(DriverError::NotFound("that text".into()));
+        }
+        s.selections
+            .insert(win.win, (el.token.clone(), text.to_string()));
+        Ok(outcome(Effect::Confirmed, "selected text"))
     }
 
     async fn set_font_size(
@@ -1351,4 +1404,59 @@ async fn a_scripted_font_size_reaches_only_a_set_up_rich_text_document() {
     let mut plain = win.clone();
     plain.title = "note.txt".into();
     assert!(!driver.scripted_font_size(&plain).await);
+}
+
+#[tokio::test]
+async fn a_text_selection_lands_only_on_text_the_field_holds() {
+    let driver = FakeDriver::default();
+    let win = driver.open_app("a", "TextEdit").await.unwrap();
+    let mut snap = driver.snapshot_of(win.win).unwrap();
+    let field = |idx: u32, token: &str, value: &str, secure: bool| Element {
+        idx,
+        token: token.into(),
+        role: if secure { "AXTextField" } else { "AXTextArea" }.into(),
+        label: String::new(),
+        value: Some(value.into()),
+        frame: Rect {
+            x: 10.0,
+            y: 10.0 + f64::from(idx) * 50.0,
+            w: 300.0,
+            h: 40.0,
+        },
+        enabled: true,
+        focused: false,
+        path: String::new(),
+        secure,
+    };
+    snap.elements = vec![
+        field(1, "t1", "Shopping\neggs\nmilk", false),
+        field(2, "t2", "hunter2", true),
+    ];
+    driver.add_window(snap.clone());
+    let out = driver
+        .select_text(&win, &snap.elements[0], "Shopping")
+        .await
+        .unwrap();
+    assert!(out.ok);
+    assert_eq!(out.effect, Effect::Confirmed);
+    assert_eq!(
+        driver.selection(win.win),
+        Some(("t1".to_string(), "Shopping".to_string()))
+    );
+    assert!(
+        driver
+            .select_text(&win, &snap.elements[0], "bread")
+            .await
+            .is_err()
+    );
+    assert!(
+        driver
+            .select_text(&win, &snap.elements[1], "hunter")
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        driver.calls().last().map(DriverCall::method),
+        Some("select_text")
+    );
 }

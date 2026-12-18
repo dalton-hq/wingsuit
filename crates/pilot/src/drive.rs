@@ -36,7 +36,7 @@ use wingsuit_eyes::candidates::{self, CandidateList};
 use wingsuit_eyes::sparse;
 use wingsuit_llm::router::{LlmRole, LlmRouter};
 use wingsuit_llm::{Effort, LlmEvent, LlmMessage, LlmRequest, Part, Role, StopReason};
-use wingsuit_proto::messages::CoreMsg;
+use wingsuit_proto::messages::{AgentState, CoreMsg, Mark};
 use wingsuit_proto::screen::{ActionKind, Element, MenuCommand, Rect, WindowInfo, WindowSnapshot};
 use wingsuit_trace::names;
 
@@ -507,6 +507,7 @@ pub fn drive_schema() -> Value {
                 "type": "array",
                 "items": {"anyOf": [
                     kind(&["click", "select", "size"], json!({"n": n})),
+                    kind(&["select"], json!({"n": n, "text": string})),
                     kind(&["click"], json!({"at": {"type": "array", "items": {"type": "number"}}})),
                     kind(&["type"], json!({"n": int_or_null, "text": string})),
                     kind(&["key"], json!({"keys": string})),
@@ -2538,6 +2539,82 @@ async fn go(
     }
 }
 
+/// `select` with text: selects that text inside a text field or text area through the driver's
+/// native route (the app is never activated; neither focus nor the pointer moves), so a menu
+/// command or a key then acts on it alone. The ghost cursor shows where first, as for every
+/// action. Never in a password field, never a password, never in another agent's window.
+async fn select_text(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    el: &Element,
+    text: &str,
+    scratch: &mut Scratch,
+) -> Did {
+    if el.secure || !commit::is_text_role(&el.role) {
+        return Did::failed("select with text works only inside a text field or text area");
+    }
+    if ctx
+        .typed_secrets()
+        .iter()
+        .any(|secret| !secret.is_empty() && text.contains(secret.as_str()))
+    {
+        return Did::failed(copy::DRIVE_NO_PASSWORDS);
+    }
+    let holder = ctx
+        .leases
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .holder(win.win);
+    if holder.is_some_and(|agent| agent != ctx.name) {
+        return Did::failed("another agent is working in that window");
+    }
+    tokio::select! {
+        biased;
+        () = ctx.cancel.cancelled() => return Did::end(false, "stopped", DriveEnd::Cancelled),
+        () = ctx.gate.wait() => {}
+    }
+    let (x, y) = el.frame.center();
+    ctx.ui.send(CoreMsg::OverlayDraw {
+        id: ctx.ids.next(),
+        mark: Mark::GhostCursor {
+            agent: ctx.name.clone(),
+            x,
+            y,
+            label: format!(
+                "{} · {}",
+                ctx.name,
+                copy::step_text(ActionKind::Select, &clip(text, 40))
+            ),
+            state: AgentState::Working,
+        },
+        ttl_ms: Some(ctx.cfg.mark_ttl_ms),
+    });
+    tokio::select! {
+        biased;
+        () = ctx.cancel.cancelled() => return Did::end(false, "stopped", DriveEnd::Cancelled),
+        () = sleep(Duration::from_millis(step::glide_ms(ctx.cfg.cursor_speed_ms))) => {}
+    }
+    match ctx.driver.select_text(win, el, text).await {
+        Ok(out) if out.ok => {
+            scratch.delivered = Some(StepOutcome::Done {
+                action: ActionKind::Select,
+                label: el.label.clone(),
+                n: 0,
+                changed: true,
+            });
+            Did::ok("done: the text is selected, so a menu command or key now acts on it alone")
+        }
+        Ok(_) => Did::failed("the selection did not hold"),
+        Err(
+            wingsuit_hands::DriverError::NotFound(_) | wingsuit_hands::DriverError::StaleElement(_),
+        ) => Did::failed("that text is not in that field"),
+        Err(wingsuit_hands::DriverError::BackgroundUnsupported(_)) => {
+            Did::failed("that field takes no selection from Wingsuit; try another way")
+        }
+        Err(e) => Did::failed(format!("the selection did not land ({e})")),
+    }
+}
+
 /// Runs one action through the step's pipeline. `win` moves when the action opened (or
 /// switched to) another app.
 #[allow(clippy::too_many_arguments)]
@@ -2640,6 +2717,14 @@ async fn act_one(
         Verb::Click if act.n.is_none() && act.at.is_some() => {
             let at = act.at.unwrap_or_default();
             return click_at(ctx, win, obs, at, host, scratch, ticket, goal).await;
+        }
+        Verb::Select if act.text.as_deref().is_some_and(|t| !t.is_empty()) => {
+            let el = match by_n(act.n) {
+                Ok(el) => el,
+                Err(did) => return did,
+            };
+            let text = act.text.as_deref().unwrap_or_default();
+            return select_text(ctx, win, el, text, scratch).await;
         }
         Verb::Click | Verb::Select => {
             let el = match by_n(act.n) {

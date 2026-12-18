@@ -419,6 +419,19 @@ pub trait Driver: Send + Sync {
         None
     }
 
+    /// Selects the first `text` inside the text field or text area `el` of `win` (as the last
+    /// snapshot showed it), through Accessibility: the app is never activated, and neither the
+    /// focus nor the pointer moves. `ok` only when the selection reads back as exactly `text`.
+    /// Never in a password field. A menu command or key then acts on that text alone.
+    async fn select_text(
+        &self,
+        _win: &WindowInfo,
+        _el: &Element,
+        _text: &str,
+    ) -> Result<ActionOutcome, DriverError> {
+        Err(DriverError::BackgroundUnsupported("text selection".into()))
+    }
+
     async fn click(&self, session: &str, target: &ElementRef)
     -> Result<ActionOutcome, DriverError>;
 

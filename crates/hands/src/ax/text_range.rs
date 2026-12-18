@@ -1,0 +1,183 @@
+//! Selects a run of text inside a text field or text area through Accessibility: the app is
+//! never activated, and neither the keyboard focus nor the pointer moves. A menu command or a
+//! key then acts on that run alone ("make the title bold").
+
+use std::collections::VecDeque;
+
+use super::viewport::Read;
+use super::*;
+
+/// An unresponsive app must not hold the step or the AX worker long.
+const BUDGET: Duration = Duration::from_millis(800);
+/// One AX message.
+const MESSAGE: Duration = Duration::from_millis(80);
+/// Elements read while looking for the field, so a large page cannot hold the worker.
+const MAX_NODES: usize = 3000;
+/// How deep under its window the field may sit.
+const MAX_DEPTH: usize = 48;
+/// The roles that hold editable text a selection can be set in.
+const TEXT_ROLES: [&str; 3] = ["AXTextArea", "AXTextField", "AXComboBox"];
+
+/// Where `text` first occurs in `value`, in UTF-16 units (AppKit's text ranges count them), as
+/// (location, length). None for empty text, or text that is not there.
+pub(crate) fn utf16_span(value: &str, text: &str) -> Option<(CFIndex, CFIndex)> {
+    if text.is_empty() {
+        return None;
+    }
+    let at = value.find(text)?;
+    let location = value[..at].encode_utf16().count();
+    let length = text.encode_utf16().count();
+    Some((
+        CFIndex::try_from(location).ok()?,
+        CFIndex::try_from(length).ok()?,
+    ))
+}
+
+/// The snapshot's frame and an AX frame are the same element, to within rounding.
+fn same_frame(snap: Rect, ax: Rect) -> bool {
+    snap.w > 0.0
+        && snap.h > 0.0
+        && [snap.x - ax.x, snap.y - ax.y, snap.w - ax.w, snap.h - ax.h]
+            .iter()
+            .all(|d| d.is_finite() && d.abs() <= 2.0)
+}
+
+/// Selects the first `text` in the one `role` element of `win` at `frame` (as the snapshot
+/// showed it), then reads the selection back: `Ok` only when exactly `text` is selected. A
+/// password field is never touched.
+pub(crate) fn select(
+    win: &WindowInfo,
+    role: &str,
+    frame: Rect,
+    text: &str,
+) -> Result<ActionOutcome, DriverError> {
+    let deadline = Instant::now() + BUDGET;
+    let read = Read(deadline);
+    let missing = |what: &str| DriverError::NotFound(what.into());
+    if !TEXT_ROLES.contains(&role) || win.win.pid <= 0 || win.win.window_id == 0 {
+        return Err(missing("text field"));
+    }
+    let app = AxMenus::new(win.win.pid, MESSAGE)?;
+    let windows = array_items(
+        read.get(&app.app, "AXWindows")
+            .ok_or_else(|| missing("window"))?
+            .0,
+    );
+    let window = unique_window(&windows, win.win.window_id, |w| {
+        read.prepare(w)?;
+        window_id(w)
+    })
+    .ok_or_else(|| missing("window"))?;
+    let field = find(&read, window, role, frame)?;
+    if read.text(&field, "AXSubrole").as_deref() == Some("AXSecureTextField") {
+        return Err(missing("text field"));
+    }
+    let value = read
+        .text(&field, "AXValue")
+        .ok_or_else(|| missing("text"))?;
+    let (location, length) = utf16_span(&value, text).ok_or_else(|| missing("that text"))?;
+    let key = Cf::string("AXSelectedTextRange");
+    let mut settable = 0;
+    read.prepare(&field).ok_or(DriverError::Timeout)?;
+    // SAFETY: both handles are live and the output is a macOS Boolean (UInt8).
+    let code = unsafe { AXUIElementIsAttributeSettable(field.0, key.0, &mut settable) };
+    if code == AX_ERROR_ATTRIBUTE_UNSUPPORTED || (code == AX_SUCCESS && settable == 0) {
+        return Err(DriverError::BackgroundUnsupported("text selection".into()));
+    }
+    if code != AX_SUCCESS {
+        return Err(ax_error(code, "text selection"));
+    }
+    let range = CFRange { location, length };
+    // SAFETY: a live CFRange of the matching kind; AXValueCreate copies it (+1 result).
+    let range = Cf::owned(unsafe { AXValueCreate(AX_VALUE_CF_RANGE, (&raw const range).cast()) })
+        .ok_or_else(|| missing("text range"))?;
+    // SAFETY: the field, attribute name and range are owned through the call.
+    let code = unsafe { AXUIElementSetAttributeValue(field.0, key.0, range.0) };
+    if code != AX_SUCCESS {
+        return Err(ax_error(code, "text selection"));
+    }
+    let selected = read.text(&field, "AXSelectedText");
+    Ok(ActionOutcome {
+        ok: selected.as_deref() == Some(text),
+        background: true,
+        effect: if selected.as_deref() == Some(text) {
+            Effect::Confirmed
+        } else {
+            Effect::Unconfirmed
+        },
+        detail: "selected text".into(),
+    })
+}
+
+/// The one `role` element under `window` at `frame`, breadth first and bounded. Two at the
+/// same place are refused: the selection would be a guess.
+fn find(read: &Read, window: &Cf, role: &str, frame: Rect) -> Result<Cf, DriverError> {
+    let root = Cf::retained(window.0).ok_or_else(|| DriverError::NotFound("window".into()))?;
+    let mut queue = VecDeque::from([(root, 0_usize)]);
+    let mut visited = 0;
+    let mut found: Option<Cf> = None;
+    while let Some((el, depth)) = queue.pop_front() {
+        visited += 1;
+        if visited > MAX_NODES || Instant::now() >= read.0 {
+            break;
+        }
+        if read.text(&el, "AXRole").as_deref() == Some(role)
+            && read.frame(&el).is_some_and(|ax| same_frame(frame, ax))
+        {
+            if found.replace(el).is_some() {
+                return Err(DriverError::NotFound("one text field there".into()));
+            }
+            continue;
+        }
+        if depth >= MAX_DEPTH {
+            continue;
+        }
+        if let Some(children) = read.get(&el, "AXChildren") {
+            for child in array_items(children.0) {
+                if queue.len() + visited >= MAX_NODES {
+                    break;
+                }
+                queue.push_back((child, depth + 1));
+            }
+        }
+    }
+    found.ok_or_else(|| DriverError::NotFound("text field".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_span_counts_utf16_units_from_the_first_occurrence() {
+        assert_eq!(utf16_span("Shopping\neggs\nmilk", "Shopping"), Some((0, 8)));
+        assert_eq!(utf16_span("Shopping\neggs\nmilk", "milk"), Some((14, 4)));
+        // An emoji is two UTF-16 units; é is one.
+        assert_eq!(utf16_span("🥚 café list", "list"), Some((8, 4)));
+        assert_eq!(utf16_span("tea, tea", "tea"), Some((0, 3)));
+        assert_eq!(utf16_span("eggs", "bread"), None);
+        assert_eq!(utf16_span("eggs", ""), None);
+    }
+
+    #[test]
+    fn a_frame_matches_only_to_within_rounding() {
+        let f = Rect {
+            x: 10.0,
+            y: 20.0,
+            w: 300.0,
+            h: 40.0,
+        };
+        assert!(same_frame(f, f));
+        assert!(same_frame(
+            f,
+            Rect {
+                x: 11.5,
+                h: 41.0,
+                ..f
+            }
+        ));
+        assert!(!same_frame(f, Rect { y: 25.0, ..f }));
+        assert!(!same_frame(Rect { w: 0.0, ..f }, Rect { w: 0.0, ..f }));
+        assert!(!same_frame(f, Rect { x: f64::NAN, ..f }));
+    }
+}

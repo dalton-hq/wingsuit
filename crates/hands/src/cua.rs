@@ -2084,6 +2084,24 @@ impl Driver for CuaMcpDriver {
     }
 
     #[cfg(target_os = "macos")]
+    async fn select_text(
+        &self,
+        win: &WindowInfo,
+        el: &Element,
+        text: &str,
+    ) -> Result<ActionOutcome, DriverError> {
+        if el.secure {
+            return Err(DriverError::NotFound("text field".into()));
+        }
+        let (win, role, frame, text) = (win.clone(), el.role.clone(), el.frame, text.to_string());
+        tokio::task::spawn_blocking(move || {
+            crate::ax::text_range::select(&win, &role, frame, &text)
+        })
+        .await
+        .map_err(|e| DriverError::Io(e.to_string()))?
+    }
+
+    #[cfg(target_os = "macos")]
     async fn scripted_font_size(&self, win: &WindowInfo) -> bool {
         let win = win.clone();
         tokio::task::spawn_blocking(move || crate::script::may_set_font_size(&win))

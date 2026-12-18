@@ -27,7 +27,7 @@ use wingsuit_pilot::step::StepOutcome;
 use wingsuit_pilot::web::WebRequest;
 use wingsuit_proto::clock::now_ns;
 use wingsuit_proto::messages::{AgentState, BarFeedback, BarKind, CoreMsg};
-use wingsuit_proto::screen::{MenuCommand, Rect, WindowInfo, WindowRef, WindowSnapshot};
+use wingsuit_proto::screen::{Element, MenuCommand, Rect, WindowInfo, WindowRef, WindowSnapshot};
 
 // ---------------------------------------------------------------- a scripted LLM
 
@@ -370,6 +370,14 @@ impl Driver for Menus {
         value: &str,
     ) -> Result<ActionOutcome, DriverError> {
         self.fake.set_value(session, target, value).await
+    }
+    async fn select_text(
+        &self,
+        win: &WindowInfo,
+        el: &Element,
+        text: &str,
+    ) -> Result<ActionOutcome, DriverError> {
+        self.fake.select_text(win, el, text).await
     }
     async fn open_app(&self, session: &str, app: &str) -> Result<WindowInfo, DriverError> {
         self.fake.open_app(session, app).await
@@ -8086,4 +8094,131 @@ fn an_action_reads_compact_or_with_nulls() {
     assert_eq!(t.actions[0].n, None);
     assert_eq!(t.actions[1].n, Some(7));
     assert_eq!(t.actions[2].text.as_deref(), Some("hi"));
+}
+
+// ---------------------------------------------------------------- selecting text
+
+/// "Make the title bold": the agent selects the title inside the note, so a menu command acts on
+/// it alone. The selection lands in that field and the next turn hears it did.
+#[tokio::test(start_paused = true)]
+async fn a_select_with_text_selects_that_text_in_the_field() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            turn(
+                "Selecting the title",
+                vec![act(
+                    json!({"do": "select", "n": n_of(seen, "Note"), "text": "Old"}),
+                )],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Selected", vec![], true)),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let h = cloud_harness(llm.clone());
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("select the word Old in the note"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(matches!(out.end, DriveEnd::Done { .. }), "{:?}", out.end);
+    let (_, text) = h
+        .menus
+        .fake
+        .selection(notes_win().win)
+        .expect("a selection");
+    assert_eq!(text, "Old");
+    assert!(llm.seen(1).contains("selected"), "{}", llm.seen(1));
+}
+
+/// Text the field does not hold is never "selected": the action fails with why, and the next
+/// turn chooses again.
+#[tokio::test(start_paused = true)]
+async fn a_select_with_text_the_field_lacks_fails_with_why() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            turn(
+                "Selecting the title",
+                vec![act(
+                    json!({"do": "select", "n": n_of(seen, "Note"), "text": "Groceries"}),
+                )],
+                false,
+            )
+            .to_string()
+        }),
+        says(answer_turn("It has no such text")),
+    ]);
+    let h = cloud_harness(llm.clone());
+    let _ = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("select the word Groceries in the note"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(h.menus.fake.selection(notes_win().win), None);
+    assert!(
+        llm.seen(1)
+            .contains("failed: that text is not in that field"),
+        "{}",
+        llm.seen(1)
+    );
+}
+
+/// A password field is never selected in, and a typed password is never selected: neither
+/// reaches the driver.
+#[tokio::test(start_paused = true)]
+async fn a_select_never_touches_a_password_field_or_a_password() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            turn(
+                "Selecting",
+                vec![act(
+                    json!({"do": "select", "n": n_of(seen, "Password"), "text": "let"}),
+                )],
+                false,
+            )
+            .to_string()
+        }),
+        Box::new(|seen: &str| {
+            turn(
+                "Selecting",
+                vec![act(
+                    json!({"do": "select", "n": n_of(seen, "Body"), "text": "hunter2"}),
+                )],
+                false,
+            )
+            .to_string()
+        }),
+        says(answer_turn("I can't")),
+    ]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    let mut snap = mail();
+    snap.elements[4].value = Some("my hunter2 note".into());
+    let mut pw = el(8, "AXTextField", "Password", r(20.0, 120.0));
+    pw.secure = true;
+    pw.value = Some("letmein".into());
+    snap.elements.push(pw);
+    h.s.fake.add_window(snap);
+    h.s.ctx.typed_secret("hunter2");
+    let _ = drive(&h.s.ctx, &mail_win(), &goal("select it"), h.host.as_ref()).await;
+    assert!(
+        !h.s.fake
+            .calls()
+            .iter()
+            .any(|c| matches!(c, DriverCall::SelectText { .. }))
+    );
+    assert!(
+        llm.seen(1).contains("only inside a text field"),
+        "{}",
+        llm.seen(1)
+    );
+    assert!(
+        llm.seen(2).contains(copy::DRIVE_NO_PASSWORDS),
+        "{}",
+        llm.seen(2)
+    );
 }
