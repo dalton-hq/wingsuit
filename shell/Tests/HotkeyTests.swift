@@ -226,6 +226,21 @@ func hotkeyTests() {
                     "a window from a different process cannot receive the click")
     }
 
+    test("a key-down for an app in the background is a program's, never the person typing") {
+        // Live 2026-12-18: the agent's own cmd+i to TextEdit in the background read as a
+        // takeover, and the run waited 49 s for the person to finish.
+        let own: Int32 = 42
+        expect(ActivityFilter.personTyped(targetPid: 7, frontPid: 7, ownPid: own), "typing in the front app")
+        expect(!ActivityFilter.personTyped(targetPid: 7, frontPid: 9, ownPid: own),
+               "a key posted to a background app")
+        expect(ActivityFilter.personTyped(targetPid: own, frontPid: 9, ownPid: own),
+               "typing in Wingsuit's own panel, which never takes the front, counts for Esc Esc")
+        expect(ActivityFilter.personTyped(targetPid: 7, frontPid: nil, ownPid: own),
+               "with no front app known, a key still counts")
+        expect(ActivityFilter.personTyped(targetPid: 0, frontPid: 9, ownPid: own),
+               "a key with no known target still counts")
+    }
+
     test("activity for a scroll wheel, including momentum, is separate from takeover gestures") {
         expectEqual(ActivityFilter.kind(for: .scrollWheel), .scroll)
         for type: CGEventType in [.leftMouseDown, .rightMouseDown, .otherMouseDown] {

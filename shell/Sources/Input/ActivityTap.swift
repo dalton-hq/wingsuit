@@ -80,6 +80,14 @@ enum ActivityFilter {
         sourcePid > 1 && sourcePid == driverPid
     }
 
+    /// The person's keys go to the front app. A key-down aimed at an app in the background was
+    /// posted there by a program (the agent's own driver among them), so it is never a takeover
+    /// or half of Esc Esc. Keys to Wingsuit's own panel count (it takes the keyboard without
+    /// taking the front), and so does a key with no known target or no known front app.
+    static func personTyped(targetPid: Int32, frontPid: Int32?, ownPid: Int32) -> Bool {
+        targetPid <= 0 || targetPid == ownPid || (frontPid.map { $0 == targetPid } ?? true)
+    }
+
     /// The first click into another app reaches the tap before Ask or Settings resigns key.
     /// Only keyboard activity depends on which window has focus.
     static func shouldReport(targetPid: Int32, ownPid: Int32, ownPanelIsKey: Bool, kind: ActivityKind) -> Bool {
@@ -133,6 +141,8 @@ final class InputTap {
     var onActivity: (ShellMsg) -> Void = { _ in }
     /// Whether one of Wingsuit's own windows has the keyboard (panel, settings).
     var ownPanelIsKey: () -> Bool = { false }
+    /// The front app's pid: where the person's keys go.
+    var frontPid: () -> Int32? = { NSWorkspace.shared.frontmostApplication?.processIdentifier }
 
     // Updated off the event tap, once the core has started its embedded driver.
     var driverPid: Int32?
@@ -207,6 +217,10 @@ final class InputTap {
         // event.timestamp is ns on the CLOCK_UPTIME_RAW base (reference §5.11).
         let t = event.timestamp > 0 ? UInt64(event.timestamp) : nowNs()
         guard let kind = ActivityFilter.kind(for: type) else { return }
+        if kind == .keyDown {
+            let target = Int32(truncatingIfNeeded: event.getIntegerValueField(.eventTargetUnixProcessID))
+            guard ActivityFilter.personTyped(targetPid: target, frontPid: frontPid(), ownPid: ownPid) else { return }
+        }
         if kind != .scroll { scrollTarget = ScrollTarget() }
         if kind == .keyDown {
             onKeyDown(event.getIntegerValueField(.keyboardEventKeycode),
