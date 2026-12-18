@@ -610,7 +610,7 @@ pub(crate) async fn decide<T: DeserializeOwned>(
                 .into(),
         )
     } else {
-        deadline(ctx, llm, phase == "destination", super::Mind::Quick)
+        deadline(ctx, llm, phase == "destination", LlmRole::Plan)
     };
     // A malformed or incomplete transcript is never evidence. One fresh
     // attempt can repair a missing reader without rerunning its successful

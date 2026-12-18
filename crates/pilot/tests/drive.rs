@@ -1643,21 +1643,30 @@ async fn a_later_slow_turn_still_hits_the_deadline() {
     assert_eq!(out.end, DriveEnd::Stopped(copy::DRIVE_SLOW.into()));
 }
 
-/// The cloud gets no such room: its models are always loaded.
+/// The cloud gets no such room: its models are always loaded. A planner that says nothing in
+/// its time hands the turn to the reasoning model, as one that can't be reached does, rather
+/// than end the goal.
 #[tokio::test(start_paused = true)]
 async fn the_first_cloud_turn_has_no_load_allowance() {
-    let cloud = ScriptLlm::slow(vec![(
-        Duration::from_secs(30),
-        says(turn("Done", vec![], true)),
-    )]);
+    let cloud = ScriptLlm::slow(vec![
+        (Duration::from_secs(30), says(turn("Done", vec![], true))),
+        (Duration::ZERO, says(answer_turn("Nothing to do."))),
+    ]);
     let fake = mail_driver();
     fake.add_window(notes());
     let m = Menus::new(fake.clone(), vec![], new_note);
-    let router = llm_router(cloud, ScriptLlm::new(vec![]), true);
+    let router = llm_router(cloud.clone(), ScriptLlm::new(vec![]), true);
     let s = llm_step_harness_with_driver(fake, m, PilotConfig::default(), router);
     let host = RecHost::default();
+    let started = tokio::time::Instant::now();
     let out = drive(&s.ctx, &notes_win(), &goal("anything"), &host).await;
-    assert_eq!(out.end, DriveEnd::Stopped(copy::DRIVE_SLOW.into()));
+    assert!(matches!(out.end, DriveEnd::Done { .. }), "{:?}", out.end);
+    let models: Vec<String> = cloud.requests().into_iter().map(|(m, _)| m).collect();
+    assert_eq!(models, [PLAN_MODEL, REASON_MODEL]);
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "no load allowance"
+    );
 }
 
 /// `text` streamed in pieces of `size` characters, `gap` apart.
@@ -1742,7 +1751,8 @@ async fn a_cloud_turn_that_stops_writing_hits_the_deadline() {
     let started = tokio::time::Instant::now();
     let out = drive(&s.ctx, &notes_win(), &goal("anything"), &host).await;
     assert_eq!(out.end, DriveEnd::Stopped(copy::DRIVE_SLOW.into()));
-    assert!(started.elapsed() < Duration::from_secs(25));
+    // The planner's ten seconds, then the reasoning model's own, and no third wait.
+    assert!(started.elapsed() < Duration::from_secs(25 + 60));
 }
 
 /// A server error, at once, for the planner's model; every other model gets `then`.
@@ -1872,8 +1882,9 @@ async fn a_cloud_turn_whose_server_goes_silent_while_thinking_still_ends() {
     let started = tokio::time::Instant::now();
     let out = drive(&s.ctx, &notes_win(), &goal("anything"), &RecHost::default()).await;
     assert_eq!(out.end, DriveEnd::Stopped(copy::DRIVE_SLOW.into()));
+    // The planner's silence, then the reasoning model's, and no third wait on the planner.
     assert!(
-        started.elapsed() < Duration::from_secs(45),
+        started.elapsed() < Duration::from_secs(45 + 60),
         "{:?}",
         started.elapsed()
     );
@@ -2385,6 +2396,54 @@ fn images_in(req: &LlmRequest) -> Vec<(u32, u32)> {
             Part::Text(_) => None,
         })
         .collect()
+}
+
+/// A quick turn with a picture goes to the model that sees, and gets that model's room to think:
+/// live, gemini-3.5-flash timed out at exactly ten seconds, the planner's deadline, on every
+/// picture turn.
+#[tokio::test(start_paused = true)]
+async fn a_picture_turn_gets_the_seeing_models_time() {
+    let llm = ScriptLlm::slow(vec![
+        (
+            Duration::ZERO,
+            says(turn(
+                "Looking at the board",
+                vec![act(json!({"do": "look"}))],
+                false,
+            )),
+        ),
+        (
+            Duration::from_secs(15),
+            Box::new(|_: &str| answer_turn("The first row reads CAT.").to_string()),
+        ),
+    ]);
+    let mut h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    {
+        let ctx = Arc::get_mut(&mut h.s.ctx).unwrap();
+        ctx.ocr = Some(Arc::new(RecordingOcr::default()));
+        ctx.llm = Some(llm_router(llm.clone(), llm.clone(), true));
+    }
+    *h.menus.screen.lock().unwrap() = Some(grey_png(1600, 1200));
+    let mut page = word_game();
+    page.elements[1].frame = DOCUMENT;
+    h.s.fake.add_window(page.clone());
+    h.s.ctx
+        .leases
+        .lock()
+        .unwrap()
+        .acquire(&h.s.ctx.name, MAIL)
+        .unwrap();
+    let out = drive(
+        &h.s.ctx,
+        &page.info,
+        &goal("what does the first row of this word game say"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(matches!(out.end, DriveEnd::Done { .. }), "{out:?}");
+    let reqs = llm.requests();
+    assert_eq!(reqs.len(), 2, "no turn was cut off");
+    assert_eq!(reqs[1].0, SEE_MODEL);
 }
 
 /// A look hands the next turn the picture itself, not a second model's account of it: no

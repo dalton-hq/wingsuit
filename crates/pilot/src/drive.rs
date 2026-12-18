@@ -1679,14 +1679,14 @@ fn can_escalate(llm: &LlmRouter) -> bool {
     plan != reason && (llm.uses_cloud_for(LlmRole::Plan) || !llm.uses_cloud_for(LlmRole::Reason))
 }
 
-/// How long one model call may take. A goal's first local call has room to load the model, and
-/// the reasoning model has room to think.
-fn deadline(ctx: &AgentCtx, llm: &LlmRouter, first: bool, mind: Mind) -> Duration {
+/// How long one call to `role`'s model may take. A goal's first local call has room to load the
+/// model; the reasoning model, and the model that sees a picture, have room to think.
+fn deadline(ctx: &AgentCtx, llm: &LlmRouter, first: bool, role: LlmRole) -> Duration {
     let limits = &ctx.cfg.drive;
-    let ms = if llm.uses_cloud_for(mind.role()) {
-        match mind {
-            Mind::Quick => limits.cloud_ms,
-            Mind::Deep => limits.reason_ms.max(limits.cloud_ms),
+    let ms = if llm.uses_cloud_for(role) {
+        match role {
+            LlmRole::Reason | LlmRole::Deep => limits.reason_ms.max(limits.cloud_ms),
+            _ => limits.cloud_ms,
         }
     } else if first {
         limits.local_first_ms.max(limits.local_ms)
@@ -1859,7 +1859,7 @@ async fn audit_done(
         json_schema: Some(verdict_schema()),
     };
     let until =
-        tokio::time::Instant::now() + deadline(ctx, llm, false, Mind::Quick).min(AUDIT_LIMIT);
+        tokio::time::Instant::now() + deadline(ctx, llm, false, LlmRole::Plan).min(AUDIT_LIMIT);
     let ask = || {
         let (client, model, req) = (std::sync::Arc::clone(&client), model.clone(), req.clone());
         async move {
@@ -1961,7 +1961,7 @@ async fn decide(
         json_schema: Some(schema),
     };
     // The deadline is for the first words; a turn that keeps writing may go on.
-    let gap = deadline(ctx, llm, first, mind);
+    let gap = deadline(ctx, llm, first, role);
     let expires = started + gap;
     let cap = started + TURN_CAP.max(gap);
     // A first answer that did not work: a retry that then runs out of time is a planner that
@@ -4582,6 +4582,8 @@ async fn run(
     let mut last_mind: Option<Mind> = None;
     // The reasoning model failed once (slow or unreachable): the planner carries the goal.
     let mut reason_down = false;
+    // The planner said nothing in its time once and handed its turn to the reasoning model.
+    let mut planner_slow = false;
     // A question a quick turn drafted, held while the reasoning model tries to resolve it.
     let mut drafted: Option<String> = None;
     // Whether this goal already held a question back from the person once.
@@ -4949,16 +4951,20 @@ async fn run(
                     return DriveEnd::Asked(q);
                 }
                 match (mind, &no) {
-                    // Slow or unreachable: the planner carries on without it.
-                    (Mind::Deep, NoPlan::Slow | NoPlan::Unreachable(_)) => {
+                    // Slow or unreachable: the planner carries on without it, unless the
+                    // planner was too slow already.
+                    (Mind::Deep, NoPlan::Slow | NoPlan::Unreachable(_)) if !planner_slow => {
                         mind = Mind::Quick;
                         reason_down = true;
                         retry_plan = true;
                         continue;
                     }
                     // And the other way: the reasoning model takes the turn of a planner that
-                    // can't be reached.
-                    (Mind::Quick, NoPlan::Unreachable(_)) if !reason_down && can_escalate(llm) => {
+                    // can't be reached, or said nothing in its time.
+                    (Mind::Quick, NoPlan::Unreachable(_) | NoPlan::Slow)
+                        if !reason_down && can_escalate(llm) =>
+                    {
+                        planner_slow |= matches!(no, NoPlan::Slow);
                         mind = Mind::Deep;
                         retry_plan = true;
                         continue;
