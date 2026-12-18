@@ -1904,14 +1904,17 @@ async fn audit_claim(
             None => None,
         };
     }
-    let span = span.attr("pictured", json!(pictured)).attr(
-        "verdict",
-        json!(match &verdict {
-            Some(Verdict::Achieved) => "achieved",
-            Some(Verdict::NotAchieved(_)) => "not_achieved",
-            Some(Verdict::NeedsPicture) | None => "no_answer",
-        }),
-    );
+    let span = span
+        .attr("pictured", json!(pictured))
+        .attr("model", json!(llm.pick(audit_role(llm, pictured)).1))
+        .attr(
+            "verdict",
+            json!(match &verdict {
+                Some(Verdict::Achieved) => "achieved",
+                Some(Verdict::NotAchieved(_)) => "not_achieved",
+                Some(Verdict::NeedsPicture) | None => "no_answer",
+            }),
+        );
     // A rejection says why, so a too-strict audit can be told from a right one.
     match &verdict {
         Some(Verdict::NotAchieved(reason)) => span.attr("reason", json!(reason)),
@@ -1919,6 +1922,17 @@ async fn audit_claim(
     }
     .end();
     verdict
+}
+
+/// The model that audits a "done". Judging a window is the screen model's job, from its text
+/// too: the planner's quick model misread finished work. A screen model on this Mac leaves text
+/// to the planner.
+fn audit_role(llm: &LlmRouter, pictured: bool) -> LlmRole {
+    if pictured || llm.uses_cloud_for(LlmRole::Deep) {
+        LlmRole::Deep
+    } else {
+        LlmRole::Plan
+    }
 }
 
 /// Asks the planning model whether `text` (the goal, the history and the screen) shows the goal
@@ -1930,14 +1944,7 @@ async fn audit_done(
     text: String,
     picture: Option<Vec<u8>>,
 ) -> Option<Verdict> {
-    // Judging a window is the screen model's job, from its text too: the planner's quick model
-    // misread finished work. A screen model on this Mac leaves text to the planner.
-    let role = if picture.is_some() || llm.uses_cloud_for(LlmRole::Deep) {
-        LlmRole::Deep
-    } else {
-        LlmRole::Plan
-    };
-    let (client, model) = llm.pick(role);
+    let (client, model) = llm.pick(audit_role(llm, picture.is_some()));
     let parts = match picture {
         Some(png) => vec![Part::ImagePng(png), Part::Text(text)],
         None => vec![Part::Text(text)],

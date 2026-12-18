@@ -6792,6 +6792,11 @@ async fn the_audit_trace_records_why_a_done_was_rejected() {
     // A pass has nothing to explain.
     assert_eq!(audits[1].attrs["verdict"], "achieved");
     assert!(audits[1].attrs.get("reason").is_none());
+    // Which model judged, so a slow audit can be told from a slow model.
+    for a in &audits {
+        let model = a.attrs["model"].as_str().unwrap_or_default();
+        assert!(!model.is_empty(), "{audits:?}");
+    }
 }
 
 #[tokio::test(start_paused = true)]
