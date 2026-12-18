@@ -1221,6 +1221,43 @@ async fn once_a_point_click_lands_the_batch_plays_by_point_and_a_cell_can_be_cli
     assert_eq!(point_clicks(&p).len(), 3, "{:?}", point_clicks(&p));
 }
 
+/// Real work landed, then one step failed, then "done" on a board that shows the goal reached.
+/// The failed step casts doubt once: the next turn is told it failed and looks again, and a
+/// second "done" stands. Breaks if a failed step vetoes "done" for good: a solved 6x6 Binairo
+/// in Dia ("Congratulations! You have solved the puzzle") then ended "I couldn't verify the last
+/// step" (2026-12-18).
+#[tokio::test(start_paused = true)]
+async fn a_failed_step_after_real_work_is_doubted_once_not_a_veto() {
+    let (probe, _, probe_llm) = page_pilot_on(board(), &[SOLVED]);
+    panel(&probe, "play the tango game that's open").await;
+    let cells = numbers(&observation(&probe_llm, 0), "Empty");
+    // A sun that lands, then a number that names nothing: that click fails.
+    let play = format!(
+        r#"{{"note":"A sun","actions":[{{"do":"click","n":{a}}},{{"do":"click","n":9999}}],"answer":null,"ask":null,"done":false}}"#,
+        a = cells[0],
+    );
+    let page = board();
+    let win = page.info.win;
+    let (p, _, llm) = page_pilot_on(page, &[&play, SOLVED, SOLVED]);
+    p.fake.on_click("m:40", |s| {
+        if let Some(cell) = s.elements.iter_mut().find(|e| e.idx == 40) {
+            cell.label = "Sun".into();
+        }
+    });
+    panel(&p, "play the tango game that's open").await;
+    assert_eq!(label_now(&p, win, 40), "Sun", "{:?}", outcomes(&p));
+    assert!(
+        matches!(outcomes(&p).as_slice(), [StepOutcome::Answered { text }] if text == "Solved in one guess"),
+        "{:?}",
+        outcomes(&p)
+    );
+    let asked = llm.requests();
+    assert_eq!(asked.len(), 3, "one more look, then done stands");
+    let doubt = format!("{:?}", asked[2].1.messages);
+    assert!(doubt.contains("failed"), "{doubt}");
+    assert_eq!(clicks(&p.fake), ["m:40"], "nothing is repeated on its own");
+}
+
 /// A click that failed, then a point click that landed: the point click is a real result, so
 /// it settles the failure, and "done" stands. Breaks if point clicks leave no receipt: the
 /// solved board then ends "I couldn't verify the last step" (Tango in Dia, 2026-12-18).

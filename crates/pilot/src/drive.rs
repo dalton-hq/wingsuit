@@ -3494,6 +3494,8 @@ async fn run(
     // setback already, with its own "check the result".)
     let mut quiet_press: Option<String> = None;
     let mut doubted = false;
+    // Whether a "done" after a failed step was already sent back for a check.
+    let mut failure_doubted = false;
     // Whether a browser tab that could not be verified was already hidden once.
     let mut hid_tab = false;
     // The whole goal's time, turns and actions together. Checked between actions, never in
@@ -3843,10 +3845,28 @@ async fn run(
             Err(end) => return end,
         }
         if plan.done && plan.actions.is_empty() && plan.ask.is_none() {
-            if actions.unresolved.is_some() {
-                return DriveEnd::Stopped(
-                    "I couldn't verify the last step. I stopped without repeating it.".into(),
-                );
+            if let Some(verb) = actions.unresolved {
+                // A write that failed may have landed in part, and a run with no real result
+                // has nothing to stand on: either ends here.
+                if verb == Verb::Type || actions.last.is_none() {
+                    return DriveEnd::Stopped(
+                        "I couldn't verify the last step. I stopped without repeating it.".into(),
+                    );
+                }
+                // After real work, a failed step is evidence against "done", not a veto: the
+                // agent checks the window once more, on an escalated turn; a second "done"
+                // stands.
+                if !failure_doubted {
+                    failure_doubted = true;
+                    retry_plan = true;
+                    harder = true;
+                    scratch.widen = true;
+                    history.push(format!(
+                        "{} failed, so the goal may not be reached. Check the window against every part of the goal; finish only if it shows the goal reached, otherwise reach it another way",
+                        verb.as_str()
+                    ));
+                    continue;
+                }
             }
             let missing = if required.write && !actions.wrote {
                 Some(
