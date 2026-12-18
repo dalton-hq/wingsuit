@@ -999,3 +999,24 @@ async fn a_typed_request_the_rules_cannot_read_is_never_typed_as_text() {
         assert_eq!(goal_of(&brain, 0), request, "{in_front}");
     }
 }
+
+/// Strict structured output takes at most 16 variants in one union: a schema with more is
+/// refused by the provider, and every cloud turn would fail.
+#[test]
+fn every_union_in_the_cloud_schema_has_at_most_sixteen_variants() {
+    fn walk(v: &serde_json::Value, widest: &mut usize) {
+        match v {
+            serde_json::Value::Object(map) => {
+                if let Some(serde_json::Value::Array(any)) = map.get("anyOf") {
+                    *widest = (*widest).max(any.len());
+                }
+                map.values().for_each(|v| walk(v, widest));
+            }
+            serde_json::Value::Array(items) => items.iter().for_each(|v| walk(v, widest)),
+            _ => {}
+        }
+    }
+    let mut widest = 0;
+    walk(&wingsuit_pilot::drive::drive_schema(), &mut widest);
+    assert!((2..=16).contains(&widest), "{widest}");
+}

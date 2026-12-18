@@ -532,8 +532,8 @@ pub fn drive_schema() -> Value {
                     kind(&["scroll"], json!({"n": int_or_null, "dir": {"type": "string", "enum": ["up", "down"]}})),
                     kind(&["open"], json!({"app": string})),
                     kind(&["go"], json!({"url": string})),
-                    kind(&["leave"], json!({"text": string})),
-                    kind(&["wait"], json!({"text": string})),
+                    // A union holds at most 16 variants: kinds with the same fields share one.
+                    kind(&["leave", "wait"], json!({"text": string})),
                     kind(&["wait"], json!({"gone": string})),
                     kind(&["wait", "look", "think", "close"], json!({})),
                 ]}
