@@ -837,8 +837,9 @@ async fn a_secret_inside_a_command_never_reaches_the_quick_gate() {
     assert_eq!(typed(&s.p.fake), vec![("m:9".to_string(), PIN.to_string())]);
 }
 
-/// A value for a secret field that no rule can take out: the request never runs, no model
-/// sees it, the step ends `Failed`, and the bar says to say the password alone.
+/// A value for a secret field that no rule can take out, written (`wingsuit do`): the request
+/// never runs, no model sees it, and it ends `Blocked` as a private request, as in the Ask
+/// panel. Spoken, the bar says to say the password alone (below).
 #[tokio::test(start_paused = true)]
 async fn a_secret_no_rule_takes_out_fails_closed() {
     let said = "use hunter2 as the password, hmm, the other one";
@@ -849,19 +850,15 @@ async fn a_secret_no_rule_takes_out_fails_closed() {
     assert!(s.p.decider.requests().is_empty(), "the picker was asked");
     assert!(typed(&s.p.fake).is_empty() && clicks(&s.p.fake).is_empty());
     let outcomes = task_outcomes(&s.p, "t1");
+    const PRIVATE: &str = "Please ask without including private values.";
     assert_eq!(
         outcomes.last().map(|(_, o)| o.clone()),
-        Some(StepOutcome::Failed(
-            wingsuit_pilot::copy::SAY_SECRET_ALONE.to_string()
-        )),
+        Some(StepOutcome::Blocked(PRIVATE.to_string())),
         "{outcomes:?}"
     );
     assert!(!format!("{outcomes:?}").contains(SECRET), "{outcomes:?}");
     let bars = format!("{:?}", bars(&s.p.ui));
-    assert!(
-        bars.contains(wingsuit_pilot::copy::SAY_SECRET_ALONE),
-        "{bars}"
-    );
+    assert!(bars.contains(PRIVATE), "{bars}");
     assert_eq!(
         wingsuit_pilot::copy::SAY_SECRET_ALONE,
         "Click the password field first, then say just the password."

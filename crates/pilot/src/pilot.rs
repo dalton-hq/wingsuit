@@ -2981,9 +2981,11 @@ impl Turn {
         });
         // Words that seem to name a document the rules cannot place ("the march
         // invoice" can be a file or a row in the app in front) are not fully
-        // understood either. In the Ask panel the agent looks for it before anyone
-        // is asked; speech keeps the question, since its unknown words are dictation.
-        let unresolved = self.panel_task.is_some()
+        // understood either. A written request (the Ask panel, `wingsuit do`, MCP) is
+        // a request: the agent takes words the rules cannot read, never a field as
+        // text (live: "in TextEdit, make eggs bold" was typed into the note). Speech
+        // keeps the question, since its unknown words are dictation.
+        let unresolved = self.ctx.written
             && (unresolved || crate::sources::unresolved_reference(&self.text).is_some());
         let mut work = plan_work(&spans);
         let private_file_request = || {

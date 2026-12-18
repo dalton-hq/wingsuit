@@ -895,12 +895,32 @@ async fn a_task_for_an_app_with_no_window_never_types_in_another_app() {
 const SELECT_SWATCHES: &str =
     r#"{"note":"Finding it","actions":[{"do":"select","n":1,"text":"Swatches"}],"done":false}"#;
 
-/// A change typed for a named app behind the window in front (`wingsuit do`): the app's name is
-/// never typed as text, and the agent gets the whole request. Live 2026-12-18: "in TextEdit,
-/// change milk to oat milk in the list" typed "in TextEdit" into the document over its title
-/// (the segmenter's side is pinned in `spans.rs`).
-#[tokio::test(start_paused = true)]
-async fn a_typed_task_goes_to_the_agent_whole_and_no_clause_is_typed_as_text() {
+/// A typed request (`wingsuit do`) for a named app, in front or behind another window: what was
+/// typed into any field, and the models that heard it.
+async fn typed_task_in_fresco(request: &str, in_front: bool) -> (Vec<String>, Arc<FakeLlm>) {
+    typed_task_in(request, in_front, studio(), "Caption").await
+}
+
+/// The list in a TextEdit document, as live: one text area in focus, holding the list.
+const LIST: &str = "Groceries\neggs\nalmond milk\nbread";
+
+fn note() -> WindowSnapshot {
+    let mut body = el(1, "AXTextArea", LIST, r(10., 60.));
+    body.value = Some(LIST.into());
+    body.focused = true;
+    WindowSnapshot {
+        info: info(STUDIO, "TextEdit", "com.apple.TextEdit", "Untitled", true),
+        elements: vec![body],
+        t_ns: 1,
+    }
+}
+
+async fn typed_task_in(
+    request: &str,
+    in_front: bool,
+    window: WindowSnapshot,
+    field: &'static str,
+) -> (Vec<String>, Arc<FakeLlm>) {
     let brain = Arc::new(FakeLlm::new(
         [SELECT_SWATCHES, DONE, ACHIEVED]
             .iter()
@@ -908,25 +928,27 @@ async fn a_typed_task_goes_to_the_agent_whole_and_no_clause_is_typed_as_text() {
             .collect(),
     ));
     let router = llm_router(brain.clone(), brain.clone(), true);
-    // The small models, as live: a fragment with a field in focus reads as words to type there.
-    // As live: the app the request names sits behind the window in front.
     let d = Arc::new(FakeDriver::default());
-    d.add_window(mail());
-    let mut behind = studio();
-    behind.info.focused = false;
-    d.add_window(behind);
+    if in_front {
+        d.add_window(window);
+    } else {
+        d.add_window(mail());
+        let mut behind = window;
+        behind.info.focused = false;
+        d.add_window(behind);
+    }
     let p = llm_pilot_harness(
         d,
-        picker(&[rule("in Fresco", "Caption", "type")]),
+        // As live: the picker is sure the words go in the field in focus.
+        picker(&[rule("", field, "type")]),
         PilotConfig::default(),
         tokio::sync::watch::channel(router).1,
     );
     // As live: the app is open, so its shell shows the task.
     send(&p, PilotEvent::Shell { attached: true }).await;
-    let request = "in Fresco, change Swatches to Sunset in the caption";
     type_task(&p, "t1", request, None).await;
     idle(&p).await;
-    let typed: Vec<String> = p
+    let typed = p
         .fake
         .calls()
         .into_iter()
@@ -935,10 +957,45 @@ async fn a_typed_task_goes_to_the_agent_whole_and_no_clause_is_typed_as_text() {
             _ => None,
         })
         .collect();
-    assert!(
-        typed.iter().all(|t| !t.contains("Fresco")),
-        "{typed:?} {:?}",
-        status(&p)
-    );
+    (typed, brain)
+}
+
+/// A change typed for a named app behind the window in front (`wingsuit do`): the app's name is
+/// never typed as text, and the agent gets the whole request. Live 2026-12-18: "in TextEdit,
+/// change milk to oat milk in the list" typed "in TextEdit" into the document over its title
+/// (the segmenter's side is pinned in `spans.rs`).
+#[tokio::test(start_paused = true)]
+async fn a_typed_task_goes_to_the_agent_whole_and_no_clause_is_typed_as_text() {
+    let request = "in Fresco, change Swatches to Sunset in the caption";
+    let (typed, brain) = typed_task_in_fresco(request, false).await;
+    assert!(typed.iter().all(|t| !t.contains("Fresco")), "{typed:?}");
     assert_eq!(goal_of(&brain, 0), request);
+}
+
+/// A typed request the rules cannot read is a request, not words to type: the agent takes it
+/// whole. Live 2026-12-18: `wingsuit do "in TextEdit, make eggs bold"` typed the whole sentence
+/// into the document.
+#[tokio::test(start_paused = true)]
+async fn a_typed_request_the_rules_cannot_read_is_never_typed_as_text() {
+    for (request, in_front) in [
+        ("make the caption bold", true),
+        ("in Fresco, make Swatches bold", true),
+        ("in Fresco, make Swatches bold", false),
+    ] {
+        let (typed, brain) = typed_task_in_fresco(request, in_front).await;
+        assert!(
+            typed.iter().all(|t| !t.contains("bold")),
+            "{request}: {typed:?}"
+        );
+        assert_eq!(goal_of(&brain, 0), request, "{request}");
+    }
+    for in_front in [true, false] {
+        let request = "in TextEdit, make eggs bold";
+        let (typed, brain) = typed_task_in(request, in_front, note(), LIST).await;
+        assert!(
+            typed.iter().all(|t| !t.contains("bold")),
+            "{in_front}: {typed:?}"
+        );
+        assert_eq!(goal_of(&brain, 0), request, "{in_front}");
+    }
 }

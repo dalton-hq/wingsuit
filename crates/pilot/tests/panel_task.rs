@@ -292,7 +292,7 @@ async fn explicit_text_and_legacy_inputs_still_dictate() {
             "quoted" => panel(&p, &format!("type \"{payload}\"")).await,
             "legacy" => type_in(&p, payload).await,
             "speech" => say(&p, 33, payload).await,
-            "cli" => type_task(&p, "legacy", payload, None).await,
+            "cli" => type_task(&p, "t1", &format!("type {payload}"), None).await,
             _ => unreachable!(),
         }
         idle(&p).await;
@@ -303,6 +303,18 @@ async fn explicit_text_and_legacy_inputs_still_dictate() {
         );
         assert!(brain.requests().is_empty(), "{source}");
     }
+}
+
+/// Bare words written to `wingsuit do` are a request, as in the Ask panel: the agent takes
+/// them, and nothing is typed on the rules' guess. Live 2026-12-18: "in TextEdit, make eggs
+/// bold" was typed into the note.
+#[tokio::test(start_paused = true)]
+async fn bare_words_written_to_a_task_go_to_the_agent_not_into_a_field() {
+    let (p, brain) = harness(mail_driver(), &[ASK]);
+    type_task(&p, "t1", "morning sunshine", None).await;
+    idle(&p).await;
+    assert!(typed(&p.fake).is_empty(), "{:?}", typed(&p.fake));
+    assert!(input(&brain, 0).contains("morning sunshine"));
 }
 
 #[tokio::test(start_paused = true)]
