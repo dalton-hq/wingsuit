@@ -136,6 +136,8 @@ const COVER_NOTE: &str = "<cover>Something covers this page (an ad, a dialog or 
 /// Why the close tool pressed nothing on a cover it could not bind.
 const COVER_UNVERIFIED: &str = "something covers the page, but its close control can't be verified. Wait for it, or leave the page";
 /// A press refused because something covers the page.
+/// The first loop of a run, as the next turn reads it.
+const LOOPED_ONCE: &str = "failed: the same action on an unchanged screen, a third time in a row. What it does may not show in the window's text (a selection, the caret): the picture shows the window. Do it another way, or check it worked before going on";
 const COVERED: &str = "something covers the page, so nothing under it can be pressed. Close it first ({\"do\":\"close\"}), wait for it, or leave the page";
 /// The last words of every turn: small models follow what they read last.
 const TURN_TAIL: &str = "If what you see shows the goal reached, or answers the question, finish now: done true, no actions. Otherwise the next actions, using only numbers and menus listed above.";
@@ -1829,6 +1831,9 @@ struct Scratch {
     /// The page controls this batch clicked (window, whole-point frame, batch): the batch has
     /// changed the page it planned on, so a control is found again where it was.
     touched: Vec<(wingsuit_proto::screen::WindowRef, [i64; 4], usize)>,
+    /// The same action already met the same screen once too often in this run: the next time
+    /// ends it.
+    looped: bool,
 }
 
 /// A request to make a separate note or list gives no permission to append to the
@@ -2862,12 +2867,25 @@ async fn act_one(
         (_, aim) => aim,
     };
     let mut acted = step::drive_planned_action(ctx, win, &intent, action, aim, risk, ticket).await;
+    // The same action met the same screen once too often. Keys that move a selection or the
+    // caret change nothing the window's text shows, so the first time is a failed action: the
+    // reasoning model takes the next turn, with a picture of the window. The second time ends
+    // the run.
     if acted.looped {
-        return Did::end(
-            false,
-            "stopped: the same action on the same screen again",
-            DriveEnd::Stopped(copy::DRIVE_LOOPED.into()),
-        );
+        if scratch.looped {
+            return Did::end(
+                false,
+                "stopped: the same action on the same screen again",
+                DriveEnd::Stopped(copy::DRIVE_LOOPED.into()),
+            );
+        }
+        scratch.looped = true;
+        scratch.pictures = true;
+        return Did {
+            ok: false,
+            said: LOOPED_ONCE.into(),
+            flow: Flow::Look,
+        };
     }
     if acted.lost {
         return Did::failed(if obs.cover == dismiss::Cover::Shown {

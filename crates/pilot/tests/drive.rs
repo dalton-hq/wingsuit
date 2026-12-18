@@ -852,6 +852,57 @@ async fn the_loop_detector_stops_the_same_click_on_the_same_screen() {
     assert_eq!(clicks(&h.s.fake), vec![token_of("Flag")]);
 }
 
+/// Keys that move a selection change nothing the window's text shows, so three of them look
+/// like the same press on the same screen. The first time that happens the run is not over:
+/// the reasoning model takes the next turn, told what happened, and can still finish.
+#[tokio::test(start_paused = true)]
+async fn a_first_loop_hands_the_next_turn_to_the_reasoning_model() {
+    let up = || act(json!({"do": "key", "keys": "shift+up"}));
+    let llm = ScriptLlm::new(vec![
+        says(turn("Selecting the lines", vec![up(), up(), up()], false)),
+        says(answer_turn("Selected.")),
+        // A done after a failed action is doubted once: the same answer again.
+        says(answer_turn("Selected.")),
+    ]);
+    let h = cloud_harness(llm.clone());
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("select the last three lines"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(matches!(out.end, DriveEnd::Done { .. }), "{:?}", out.end);
+    let requests = llm.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[1].0, REASON_MODEL);
+    let second = llm.seen(1);
+    assert!(
+        second.contains("the same action on an unchanged screen"),
+        "{second}"
+    );
+}
+
+/// A second loop after that ends the run.
+#[tokio::test(start_paused = true)]
+async fn a_second_loop_still_stops_the_run() {
+    let up = || act(json!({"do": "key", "keys": "shift+up"}));
+    let llm = ScriptLlm::new(vec![
+        says(turn("Selecting the lines", vec![up(), up(), up()], false)),
+        says(turn("Selecting again", vec![up(), up(), up()], false)),
+        says(answer_turn("Selected.")),
+    ]);
+    let h = cloud_harness(llm.clone());
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("select the last three lines"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(out.end, DriveEnd::Stopped(copy::DRIVE_LOOPED.into()));
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_no_effect_click_allows_replanning_but_not_an_accidental_second_press() {
     let again = || -> Turn {
