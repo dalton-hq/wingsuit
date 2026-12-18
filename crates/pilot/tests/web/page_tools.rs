@@ -1309,6 +1309,42 @@ async fn a_submit_whose_page_comes_late_is_read_as_landed() {
     assert_eq!(point_clicks(&p).len(), 1, "clicked once");
 }
 
+/// httpbin's form with its E-mail field already focused, as after typing into it.
+fn focused_email_form() -> WindowSnapshot {
+    let mut page = guide_page();
+    page.info.title = "httpbin.org/forms/post".into();
+    page.info.focused = true;
+    page.elements.truncate(2);
+    let mut field = el(40, "AXTextField", "E-mail address:", r(20., 150.));
+    field.path = "AXWindow/AXWebArea/AXTextField".into();
+    field.value = Some("jane@example.com".into());
+    field.focused = true;
+    page.elements.push(field);
+    page
+}
+
+/// A click into the field that has the focus changes nothing a read shows, but its check
+/// passes: it is done, with no click at the point and no ask for the user's mouse. Breaks if a
+/// press whose check passed still goes down the pointer ladder: on httpbin's form in Dia a click
+/// into the focused E-mail field asked for the mouse, and the run waited out its 7 minutes
+/// (2026-12-18).
+#[tokio::test(start_paused = true)]
+async fn a_click_into_the_focused_field_is_done_without_the_mouse() {
+    let (probe, _, probe_llm) = page_pilot_on(focused_email_form(), &[SOLVED]);
+    panel(&probe, "click the email field").await;
+    let email = numbers(&observation(&probe_llm, 0), "E-mail address:");
+    assert_eq!(email.len(), 1);
+    let click = format!(
+        r#"{{"note":"Into the field","actions":[{{"do":"click","n":{}}}],"answer":null,"ask":null,"done":false}}"#,
+        email[0]
+    );
+    let (p, _, _) = page_pilot_on(focused_email_form(), &[&click, SOLVED]);
+    panel(&p, "click the email field").await;
+    assert_eq!(clicks(&p.fake), ["m:40"], "{:?}", outcomes(&p));
+    assert!(point_clicks(&p).is_empty(), "{:?}", point_clicks(&p));
+    assert!(pointer_asks(&p).is_empty());
+}
+
 /// A press the driver reports as delivered but unverified (`Unverifiable`) may have landed: a
 /// risky one is never sent again by the pointer.
 #[tokio::test(start_paused = true)]

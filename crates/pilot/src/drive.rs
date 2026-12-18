@@ -2884,7 +2884,19 @@ async fn act_one(
                     "pressed once. The page's text doesn't say whether it is on: check the next picture, and press it again only if the picture shows it off",
                 );
             }
+            // A click into a text field moves only the keyboard, which a page's read doesn't
+            // show: no change there says nothing, and a click at its point would show no more.
+            // One whose check passed is done; it never goes again by the pointer.
+            let into_field = matches!(act.verb, Verb::Click)
+                && act
+                    .n
+                    .and_then(|n| element(obs, n))
+                    .is_some_and(|el| commit::is_text_role(&el.role));
+            if !changed && into_field && acted.stepped.verified {
+                return Did::ok("done: what you type with no number goes into it now");
+            }
             if !changed
+                && !into_field
                 && let Some(request) = &again
                 && acted.stepped.class != Some(commit::ActionClass::Risky)
                 && !acted.stepped.confirmed
