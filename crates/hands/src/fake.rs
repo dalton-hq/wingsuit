@@ -56,6 +56,13 @@ pub enum DriverCall {
         target: ElementRef,
         press: Press,
     },
+    /// A press at `from`, a move and a release at `to`, in global screen points.
+    Drag {
+        session: String,
+        win: WindowRef,
+        from: (f64, f64),
+        to: (f64, f64),
+    },
     OpenApp {
         session: String,
         app: String,
@@ -126,6 +133,7 @@ impl DriverCall {
             Self::Scroll { .. } => "scroll",
             Self::SetValue { .. } => "set_value",
             Self::PressAs { .. } => "press_as",
+            Self::Drag { .. } => "drag",
             Self::OpenApp { .. } => "open_app",
             Self::CapturePng { .. } => "capture_png",
             Self::EndSession { .. } => "end_session",
@@ -157,6 +165,7 @@ impl DriverCall {
             | Self::Scroll { session, .. }
             | Self::SetValue { session, .. }
             | Self::PressAs { session, .. }
+            | Self::Drag { session, .. }
             | Self::OpenApp { session, .. }
             | Self::CapturePng { session, .. }
             | Self::EndSession { session }
@@ -198,6 +207,7 @@ struct State {
     browser_addresses: HashMap<WindowRef, Option<String>>,
     on_click: HashMap<String, ClickEffect>,
     on_press_as: HashMap<(String, Press), ClickEffect>,
+    on_drag: HashMap<WindowRef, ClickEffect>,
     on_keys: HashMap<(WindowRef, String), ClickEffect>,
     key_effects: HashMap<(WindowRef, String), Effect>,
     selected_all: HashSet<WindowRef>,
@@ -401,6 +411,16 @@ impl FakeDriver {
         self.lock()
             .on_press_as
             .insert((token.to_string(), press), Arc::new(effect));
+    }
+
+    /// Run `effect` on window `win` whenever something is dragged in it ([`Driver::drag`]), as
+    /// [`Self::on_click`] does for a click.
+    pub fn on_drag(
+        &self,
+        win: WindowRef,
+        effect: impl Fn(&mut WindowSnapshot) + Send + Sync + 'static,
+    ) {
+        self.lock().on_drag.insert(win, Arc::new(effect));
     }
 
     /// Run `effect` on window `win` whenever `keys` are pressed there, as [`Self::on_click`]
@@ -649,7 +669,7 @@ impl FakeDriver {
                 | DriverCall::SetValue { target, .. } => {
                     s.selected_all.remove(&target.win);
                 }
-                DriverCall::ClickPoint { win, .. } => {
+                DriverCall::ClickPoint { win, .. } | DriverCall::Drag { win, .. } => {
                     s.selected_all.remove(win);
                 }
                 DriverCall::PressKeys { win, keys, .. }
@@ -1114,6 +1134,40 @@ impl Driver for FakeDriver {
                 Press::Right => "showed its menu",
             },
         ))
+    }
+
+    async fn drag(
+        &self,
+        session: &str,
+        win: WindowRef,
+        from: (f64, f64),
+        to: (f64, f64),
+    ) -> Result<ActionOutcome, DriverError> {
+        if !self
+            .enter(DriverCall::Drag {
+                session: session.into(),
+                win,
+                from,
+                to,
+            })
+            .await?
+        {
+            return Ok(refused());
+        }
+        // As for a click: the effect runs on a copy, outside the lock.
+        let (mut snap, effect) = {
+            let s = self.lock();
+            let snap = s.windows.get(&win).ok_or_else(|| not_found(win))?;
+            (snap.clone(), s.on_drag.get(&win).cloned())
+        };
+        if let Some(effect) = effect {
+            effect(&mut snap);
+            if let Some(slot) = self.lock().windows.get_mut(&win) {
+                *slot = snap;
+            }
+        }
+        // cua-driver never verifies a drag.
+        Ok(outcome(Effect::Unverifiable, "dragged"))
     }
 
     async fn click_point(

@@ -591,6 +591,22 @@ pub trait Driver: Send + Sync {
         ))
     }
 
+    /// Presses at `from`, moves to `to` and releases there, in window `win`, in the background:
+    /// both ends in global screen points. The user's pointer never moves and the window is never
+    /// raised. A drag is never verified by the driver: what moved shows in the next read. A
+    /// driver without a background route refuses, and so does an app whose drop needs the real
+    /// pointer (a drag-and-drop session that does not land in the background).
+    async fn drag(
+        &self,
+        session: &str,
+        win: WindowRef,
+        from: (f64, f64),
+        to: (f64, f64),
+    ) -> Result<ActionOutcome, DriverError> {
+        let _ = (session, win, from, to);
+        Err(DriverError::BackgroundUnsupported("drag".into()))
+    }
+
     /// Launch (or resolve, if running) an app without activating it, and
     /// return its main window.
     async fn open_app(&self, session: &str, app: &str) -> Result<WindowInfo, DriverError>;
