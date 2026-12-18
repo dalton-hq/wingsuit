@@ -7637,3 +7637,23 @@ fn both_planners_can_open_a_web_address() {
     );
     assert!(item["required"].as_array().unwrap().contains(&json!("url")));
 }
+
+/// Every action field is required, null where unused. With the fields optional, Opus under
+/// structured outputs stopped writing "at": a hard Binairo run clicked "Start Over" 76 times,
+/// and a probe got {"do":"click","n":1,"text":"","url":"https://binairo.example/placeholder"}
+/// for three spot clicks (2026-12-18).
+#[test]
+fn every_action_field_is_required() {
+    let schema = wingsuit_pilot::drive::drive_schema();
+    let item = &schema["properties"]["actions"]["items"];
+    let mut fields: Vec<&String> = item["properties"].as_object().unwrap().keys().collect();
+    let mut required: Vec<&str> = item["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    fields.sort_unstable();
+    required.sort_unstable();
+    assert_eq!(fields, required, "{item}");
+}
