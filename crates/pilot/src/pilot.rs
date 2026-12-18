@@ -4816,10 +4816,15 @@ impl Turn {
             if !self.checkpoint().await {
                 return Err(StepOutcome::Cancelled);
             }
+            // A prompt that came up while the page opened may be the open's own: the user
+            // answers it first. One already up before (another app's consent) is not this
+            // page's.
             if (opened || fresh)
-                && windows
-                    .iter()
-                    .any(|win| win.on_screen && sysprompt::is_prompt(win))
+                && windows.iter().any(|win| {
+                    win.on_screen
+                        && sysprompt::is_prompt(win)
+                        && !before.iter().any(|b| b.win == win.win && b.on_screen)
+                })
             {
                 return Err(StepOutcome::Waiting(copy::MACOS_PROMPT.into()));
             }

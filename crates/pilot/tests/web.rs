@@ -20,7 +20,7 @@ use wingsuit_pilot::ui::UiOut;
 use wingsuit_pilot::web::{Browser, OpenMode, Opener};
 use wingsuit_proto::clock::now_ns;
 use wingsuit_proto::messages::BarButton;
-use wingsuit_proto::screen::{ActionKind, WindowInfo};
+use wingsuit_proto::screen::{ActionKind, WindowInfo, WindowRef};
 use wingsuit_trace::{MemorySink, Tracer, names};
 
 /// Records what it was asked to open.
@@ -516,6 +516,62 @@ fn link_page(url: &str, title: &str, label: &str) -> wingsuit_proto::screen::Win
     link.path = "AXWindow/AXWebArea/AXGroup/AXLink".into();
     link.label = label.into();
     page
+}
+
+/// A macOS prompt, focused in front of everything.
+fn prompt_window() -> wingsuit_proto::screen::WindowSnapshot {
+    wingsuit_proto::screen::WindowSnapshot {
+        info: info(
+            WindowRef {
+                pid: 900,
+                window_id: 90,
+            },
+            "UserNotificationCenter",
+            "com.apple.UserNotificationCenter",
+            "",
+            true,
+        ),
+        elements: vec![],
+        t_ns: 1,
+    }
+}
+
+/// A macOS prompt that was already up before the request (another app's consent, say) is the
+/// user's to answer and has nothing to do with the page: the page still opens and is worked.
+#[tokio::test(start_paused = true)]
+async fn a_prompt_already_up_before_the_page_opens_does_not_stop_it() {
+    let opener = Arc::new(FakeOpener::default());
+    let p = web_pilot(&opener);
+    p.fake.add_window(prompt_window());
+    type_in(&p, "open example.com and click Pricing").await;
+    until(|| !opener.opened().is_empty()).await;
+    p.fake
+        .add_window(link_page("https://example.com", "Example", "Pricing"));
+    idle(&p).await;
+    assert!(
+        !outcomes(&p)
+            .iter()
+            .any(|o| *o == StepOutcome::Waiting(copy::MACOS_PROMPT.into())),
+        "{:?}",
+        outcomes(&p)
+    );
+    assert!(!cursors(&p.ui).is_empty(), "{:?}", outcomes(&p));
+}
+
+/// A prompt that comes up while the page opens may be the open's own: the user answers it
+/// first.
+#[tokio::test(start_paused = true)]
+async fn a_prompt_that_comes_up_while_the_page_opens_is_left_to_the_user() {
+    let opener = Arc::new(FakeOpener::default());
+    let p = web_pilot(&opener);
+    type_in(&p, "open example.com and click Pricing").await;
+    until(|| !opener.opened().is_empty()).await;
+    p.fake.add_window(prompt_window());
+    idle(&p).await;
+    assert_eq!(
+        outcomes(&p),
+        [StepOutcome::Waiting(copy::MACOS_PROMPT.into())]
+    );
 }
 
 #[tokio::test(start_paused = true)]
