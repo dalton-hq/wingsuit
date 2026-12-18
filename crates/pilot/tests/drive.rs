@@ -9401,6 +9401,185 @@ async fn a_click_into_text_stops_the_batch_before_keys_that_act_at_the_caret() {
     );
 }
 
+// ---------------------------------------------------------------- windows the app opens or closes
+
+/// A second window of the Notes-like app, titled.
+const SECOND: WindowRef = WindowRef {
+    pid: 3,
+    window_id: 31,
+};
+
+fn second_note(title: &str) -> WindowSnapshot {
+    let mut snap = notes();
+    snap.info.win = SECOND;
+    snap.info.title = title.into();
+    snap.elements[1].value = Some(String::new());
+    snap
+}
+
+fn typed_into(fake: &FakeDriver) -> Vec<WindowRef> {
+    fake.calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::TypeText { target, .. } => Some(target.win),
+            _ => None,
+        })
+        .collect()
+}
+
+/// ⌘N, a menu command or a button can open a new window of the same app (a compose window, a
+/// new document, Settings, an Open panel): the loop goes on in it, as a person would. The rest
+/// of a batch planned on the old window waits, and the next turn shows the new one.
+#[tokio::test(start_paused = true)]
+async fn a_titled_window_the_app_opens_is_where_the_loop_goes_on() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "New note",
+            vec![
+                act(json!({"do": "key", "keys": "cmd+n"})),
+                act(json!({"do": "type", "n": null, "text": "eggs"})),
+            ],
+            false,
+        )),
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Note");
+            turn(
+                "Writing",
+                vec![act(json!({"do": "type", "n": n, "text": "eggs"}))],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Done", vec![], true)),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let h = cloud_harness(llm.clone());
+    let fake = h.menus.fake.clone();
+    let opens = fake.clone();
+    fake.on_keys(NOTES, "cmd+n", move |_| {
+        opens.add_window(second_note("New Note"))
+    });
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("start a new note that says eggs"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(matches!(out.end, DriveEnd::Done { .. }), "{:?}", out.end);
+    assert_eq!(out.win.win, SECOND);
+    assert_eq!(
+        typed_into(&fake),
+        [SECOND],
+        "nothing typed into the old window"
+    );
+    assert!(
+        llm.seen(1).contains("opened a window, \"New Note\""),
+        "{}",
+        llm.seen(1)
+    );
+}
+
+/// A window the turn's last action opened is found when the next turn looks: that turn is
+/// planned on the new window, not the old one.
+#[tokio::test(start_paused = true)]
+async fn a_window_the_last_action_opened_is_where_the_next_turn_works() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "New note",
+            vec![act(json!({"do": "key", "keys": "cmd+n"}))],
+            false,
+        )),
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Note");
+            turn(
+                "Writing",
+                vec![act(json!({"do": "type", "n": n, "text": "eggs"}))],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Done", vec![], true)),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let h = cloud_harness(llm.clone());
+    let fake = h.menus.fake.clone();
+    let opens = fake.clone();
+    fake.on_keys(NOTES, "cmd+n", move |_| {
+        opens.add_window(second_note("New Note"))
+    });
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("start a new note that says eggs"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(matches!(out.end, DriveEnd::Done { .. }), "{:?}", out.end);
+    assert_eq!(typed_into(&fake), [SECOND]);
+    assert!(llm.seen(1).contains("\"New Note\""), "{}", llm.seen(1));
+}
+
+/// An untitled window the app shows (a suggestion list, a pop-up) is no place to go on: the loop
+/// stays in its window.
+#[tokio::test(start_paused = true)]
+async fn an_untitled_window_the_app_opens_is_not_followed() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Typing",
+            vec![act(json!({"do": "key", "keys": "cmd+n"}))],
+            false,
+        )),
+        says(turn("Done", vec![], true)),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let h = cloud_harness(llm.clone());
+    let fake = h.menus.fake.clone();
+    let opens = fake.clone();
+    fake.on_keys(NOTES, "cmd+n", move |_| opens.add_window(second_note("")));
+    let out = drive(&h.s.ctx, &notes_win(), &goal("new note"), h.host.as_ref()).await;
+    assert_eq!(out.win.win, NOTES);
+}
+
+/// A window that closes under the loop (a compose window sent, a panel dismissed) ends nothing
+/// when its app has another window: the loop goes on there, and the next turn hears why.
+#[tokio::test(start_paused = true)]
+async fn when_its_window_closes_the_loop_goes_on_in_the_apps_other_window() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Share");
+            turn("Sharing", vec![act(json!({"do": "click", "n": n}))], false).to_string()
+        }),
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Note");
+            turn(
+                "Adding",
+                vec![act(json!({"do": "type", "n": n, "text": "eggs"}))],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Done", vec![], true)),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let h = cloud_harness(llm.clone());
+    let fake = h.menus.fake.clone();
+    fake.add_window(second_note("Shopping"));
+    let closes = fake.clone();
+    fake.on_click("m:0", move |_| closes.close_window(NOTES));
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("share this note, then add eggs to the shopping note"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(matches!(out.end, DriveEnd::Done { .. }), "{:?}", out.end);
+    assert_eq!(out.win.win, SECOND);
+    assert_eq!(typed_into(&fake), [SECOND]);
+    assert!(llm.seen(1).contains("closed"), "{}", llm.seen(1));
+}
+
 /// Live 2026-12-17: a planned click whose element went stale raised the numbered "which one?"
 /// picker in the middle of a run, and the run waited 212 s for a person. The loop's own
 /// action never asks: it is lost, and the next turn plans again from a fresh look.

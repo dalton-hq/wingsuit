@@ -330,6 +330,12 @@ impl FakeDriver {
         s.windows.insert(snapshot.info.win, snapshot);
     }
 
+    /// Closes `win`, as the app or the user would: it is listed and read no more. Safe inside
+    /// an effect, which never brings it back.
+    pub fn close_window(&self, win: WindowRef) {
+        self.lock().windows.remove(&win);
+    }
+
     /// The pixels a capture of `win` returns from now on.
     pub fn set_capture(&self, win: WindowRef, png: Vec<u8>) {
         self.lock().captures.insert(win, png);

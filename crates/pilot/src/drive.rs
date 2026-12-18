@@ -25,6 +25,7 @@
 //! Local-only mode reaches only Ollama: the router's `pick` never returns the cloud client
 //! without consent.
 
+use std::collections::HashSet;
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -37,7 +38,9 @@ use wingsuit_eyes::sparse;
 use wingsuit_llm::router::{LlmRole, LlmRouter};
 use wingsuit_llm::{Effort, LlmEvent, LlmMessage, LlmRequest, Part, Role, StopReason};
 use wingsuit_proto::messages::{AgentState, CoreMsg, Mark};
-use wingsuit_proto::screen::{ActionKind, Element, MenuCommand, Rect, WindowInfo, WindowSnapshot};
+use wingsuit_proto::screen::{
+    ActionKind, Element, MenuCommand, Rect, WindowInfo, WindowRef, WindowSnapshot,
+};
 use wingsuit_trace::names;
 
 use crate::agent::AgentCtx;
@@ -2903,6 +2906,67 @@ fn windowless(win: &WindowInfo) -> bool {
     win.win.window_id == 0 && win.win.pid > 0
 }
 
+/// A titled window the app of `win` opened since `known` was taken, front-most first. `known`
+/// then holds every window listed now. Untitled ones are pop-ups and suggestion lists, never
+/// followed; another app's windows are not this app's doing.
+async fn opened_window(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    known: &mut HashSet<WindowRef>,
+) -> Option<WindowInfo> {
+    if windowless(win) {
+        return None;
+    }
+    let ws = ctx.driver.visible_windows().await.ok()?;
+    let opened = ws
+        .iter()
+        .find(|w| {
+            w.on_screen
+                && w.win.pid == win.win.pid
+                && w.win != win.win
+                && !w.title.trim().is_empty()
+                && !known.contains(&w.win)
+        })
+        .cloned();
+    known.extend(ws.iter().map(|w| w.win));
+    opened
+}
+
+/// When `win` is no longer listed (closed by an action, the app or the user): the app's
+/// front-most other titled window on screen, where the loop goes on.
+async fn after_close(ctx: &AgentCtx, win: &WindowInfo) -> Option<WindowInfo> {
+    if windowless(win) {
+        return None;
+    }
+    let ws = ctx.driver.list_windows().await.ok()?;
+    if ws.iter().any(|w| w.win == win.win) {
+        return None;
+    }
+    ws.into_iter()
+        .find(|w| w.on_screen && w.win.pid == win.win.pid && !w.title.trim().is_empty())
+}
+
+/// The loop moves into `next`, a window of the app it drives, with the checks any window gets:
+/// a private app or a private browser window ends the run.
+async fn move_into(
+    ctx: &AgentCtx,
+    win: &mut WindowInfo,
+    next: WindowInfo,
+    host: &dyn DriveHost,
+) -> Result<(), DriveEnd> {
+    if !ctx.cfg.blackout_list().allows(&next.bundle_id) {
+        return Err(blocked_end(ctx, copy::drive_blackout(&next.app_name)));
+    }
+    if web::private_browser_window(&next) {
+        return Err(blocked_end(ctx, copy::PRIVATE_WINDOW));
+    }
+    if !host.enter(&next).await {
+        return Err(DriveEnd::Cancelled);
+    }
+    *win = next;
+    Ok(())
+}
+
 /// A menu command of an app with no window open, pressed in the background by its process,
 /// then the window it made: the loop goes on in that window.
 async fn windowless_menu(
@@ -4537,6 +4601,17 @@ async fn run(
         Ok(ticket) => ticket,
         Err(end) => return end,
     };
+    // The windows on screen when the run began: a titled one of the driven app that is not
+    // among them was opened by the loop, and the loop goes on in it.
+    let mut known: HashSet<WindowRef> = ctx
+        .driver
+        .visible_windows()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .map(|w| w.win)
+        .chain([win.win])
+        .collect();
     let mut history: Vec<String> = seed;
     let mut scratch = Scratch::default();
     let launch = launch_follow_up(&goal.text);
@@ -4752,10 +4827,51 @@ async fn run(
         );
         let mut obs = match ticket.read_only(ctx, read).await {
             Ok(Some(Ok(o))) => o,
-            Ok(Some(Err(e))) => return DriveEnd::Ended(StepOutcome::Failed(e.to_string())),
+            Ok(Some(Err(e))) => {
+                // The window closed under the loop: its app's other window is where it goes on.
+                let Some(next) = after_close(ctx, win).await else {
+                    return DriveEnd::Ended(StepOutcome::Failed(e.to_string()));
+                };
+                let closed = clip(&win.title, 60);
+                if let Err(end) = move_into(ctx, win, next, host).await {
+                    return end;
+                }
+                history.push(format!(
+                    "the window \"{closed}\" closed; the loop goes on in {}'s window \"{}\"",
+                    win.app_name,
+                    clip(&win.title, 60)
+                ));
+                *page = None;
+                ticket = match observation::Ticket::new(ctx, win, leased) {
+                    Ok(ticket) => ticket,
+                    Err(end) => return end,
+                };
+                *turns -= 1;
+                continue;
+            }
             Ok(None) => continue,
             Err(end) => return end,
         };
+        // A window the last batch opened late, after its own check: this turn works in it.
+        if turn > 1
+            && let Some(next) = opened_window(ctx, win, &mut known).await
+        {
+            if let Err(end) = move_into(ctx, win, next, host).await {
+                return end;
+            }
+            history.push(format!(
+                "{} opened a window, \"{}\": the loop goes on in it",
+                win.app_name,
+                clip(&win.title, 60)
+            ));
+            *page = None;
+            ticket = match observation::Ticket::new(ctx, win, leased) {
+                Ok(ticket) => ticket,
+                Err(end) => return end,
+            };
+            *turns -= 1;
+            continue;
+        }
         scratch.widen = false;
         // A window that asks to Allow access is a macOS prompt, whatever app shows it: never
         // listed to the model, never clicked.
@@ -5355,6 +5471,34 @@ async fn run(
                     &ticket,
                 )
                 .await
+            };
+            // A shortcut, a menu command or a button can open a window of the same app (a new
+            // document, a compose window, Settings): the loop goes on in it, as a person would.
+            // The last action's window is caught when the next turn looks.
+            let did = if did.ok
+                && win.win == was
+                && i + 1 < plan.actions.len()
+                && matches!(
+                    act.verb,
+                    Verb::Key | Verb::Menu | Verb::Click | Verb::Select
+                )
+                && !matches!(did.flow, Flow::End(_))
+                && let Some(next) = opened_window(ctx, win, &mut known).await
+            {
+                match move_into(ctx, win, next, host).await {
+                    Ok(()) => Did {
+                        said: format!(
+                            "{}; {} opened a window, \"{}\": the next turn works in it",
+                            did.said,
+                            win.app_name,
+                            clip(&win.title, 60)
+                        ),
+                        ..did
+                    },
+                    Err(end) => return end,
+                }
+            } else {
+                did
             };
             // Another window now: the rest of the batch was planned on the old one's
             // observation. The next turn looks at the new one first.
