@@ -567,6 +567,11 @@ pub trait Driver: Send + Sync {
         value: &str,
     ) -> Result<ActionOutcome, DriverError>;
 
+    /// Whether the Mac's screen is locked, so nothing reaches any app. Asked before each turn.
+    async fn screen_locked(&self) -> bool {
+        false
+    }
+
     /// Presses the element `press`-wise, by its token, in the background: a double-click opens
     /// it, a right-click shows its context menu. A driver without such a route refuses, and a
     /// context menu over a covered window is refused too (it would raise the window).

@@ -2334,6 +2334,18 @@ impl Driver for CuaMcpDriver {
         .await
     }
 
+    /// macOS's own word for this login session, read in microseconds with no permission.
+    async fn screen_locked(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            crate::ax::screen_locked()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
     /// `double_click` performs AXOpen and `right_click` AXShowMenu, by the element's token, so
     /// neither moves the pointer. A context menu over a covered window is refused
     /// (`context_menu_would_raise_window`), never retried in the foreground.

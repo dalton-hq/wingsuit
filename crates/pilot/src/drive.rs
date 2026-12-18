@@ -4319,12 +4319,16 @@ async fn click_at(
     let clicked = if front {
         host.click_in_front(&ctx.session, win.win, x, y).await
     } else {
-        Some(
-            ctx.driver
-                .click_point(&ctx.session, win.win, x, y)
-                .await
-                .map_err(|e| e.to_string()),
-        )
+        match ctx.driver.click_point(&ctx.session, win.win, x, y).await {
+            Err(wingsuit_hands::DriverError::ScreenLocked) => {
+                return Did::end(
+                    false,
+                    "stopped: the screen is locked",
+                    blocked_end(ctx, copy::SCREEN_LOCKED),
+                );
+            }
+            done => Some(done.map_err(|e| e.to_string())),
+        }
     };
     ctx.tracer.mark(
         names::DRIVE_POINTER,
@@ -5003,6 +5007,10 @@ async fn run(
             } else {
                 Progress::CheckResult
             });
+        }
+        // Locked, every window reads empty and no action lands: no turn can do anything.
+        if ctx.driver.screen_locked().await {
+            return blocked_end(ctx, copy::SCREEN_LOCKED);
         }
         let existing_page = web::Browser::from_bundle_id(&win.bundle_id)
             .filter(|_| page.is_none() && !browser_controls);

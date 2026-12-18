@@ -390,6 +390,9 @@ impl Driver for Menus {
     ) -> Result<ActionOutcome, DriverError> {
         self.fake.press_as(session, target, press).await
     }
+    async fn screen_locked(&self) -> bool {
+        self.fake.screen_locked().await
+    }
     async fn select_text(
         &self,
         win: &WindowInfo,
@@ -9433,6 +9436,23 @@ async fn a_locked_screen_stops_the_run_before_any_turn() {
         0,
         "no model turn is spent on a locked screen"
     );
+}
+
+/// Live, a locked Mac's windows read as empty, with no error at all: the loop asks macOS
+/// whether the screen is locked before each turn, so it stops before any model turn.
+#[tokio::test(start_paused = true)]
+async fn a_locked_screen_whose_windows_read_empty_stops_before_any_turn() {
+    let llm = ScriptLlm::new(vec![says(turn("Done", vec![], true))]);
+    let h = cloud_harness(llm.clone());
+    h.menus.fake.set_screen_locked(true);
+    let out = drive(&h.s.ctx, &notes_win(), &goal("add eggs"), h.host.as_ref()).await;
+    match &out.end {
+        DriveEnd::Ended(StepOutcome::Blocked(text)) => {
+            assert!(text.contains("locked"), "{text}")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(llm.requests().len(), 0);
 }
 
 /// An action the locked screen refuses ends the run too: no second try, no other way.

@@ -155,10 +155,25 @@ unsafe extern "C" {
     static kCGWindowOwnerPID: CFTypeRef;
     static kCGWindowNumber: CFTypeRef;
     fn CGWindowListCopyWindowInfo(options: u32, relative_to: u32) -> CFTypeRef;
+    fn CGSessionCopyCurrentDictionary() -> CFTypeRef;
     fn CGEventCreate(source: CFTypeRef) -> CFTypeRef;
     fn CGEventGetLocation(event: CFTypeRef) -> CGPoint;
     fn CGWarpMouseCursorPosition(point: CGPoint) -> i32;
     fn CGAssociateMouseAndMouseCursorPosition(connected: u8) -> i32;
+}
+
+/// Whether this login session's screen is locked: nothing reaches any app until the person
+/// unlocks it. Needs no permission. False when the session can't be read.
+pub fn screen_locked() -> bool {
+    // SAFETY: a Copy result (+1) owned by `Cf`; the value is borrowed from it and type-checked.
+    unsafe {
+        let Some(session) = Cf::owned(CGSessionCopyCurrentDictionary()) else {
+            return false;
+        };
+        let key = Cf::string("CGSSessionScreenIsLocked");
+        let value = CFDictionaryGetValue(session.0, key.0);
+        !value.is_null() && CFGetTypeID(value) == CFBooleanGetTypeID() && CFBooleanGetValue(value)
+    }
 }
 
 /// Where the pointer is now, in global points (top-left origin).

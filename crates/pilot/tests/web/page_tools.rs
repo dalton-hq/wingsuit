@@ -674,6 +674,21 @@ async fn a_spot_in_the_picture_is_clicked_where_it_shows() {
     }
 }
 
+/// A spot click a locked screen refuses ends the run like any other action: no turn after it.
+#[tokio::test(start_paused = true)]
+async fn a_spot_click_a_locked_screen_refuses_ends_the_run() {
+    let look = r#"{"note":"Reading the board","actions":[{"do":"look"}],"answer":null,"ask":null,"done":false}"#;
+    let spot = r#"{"note":"Placing a circle","actions":[{"do":"click","at":[325,245]}],"answer":null,"ask":null,"done":false}"#;
+    let (page, png) = drawn_board();
+    let win = page.info.win;
+    let (p, _, llm) = page_pilot_on(page, &[look, spot, SOLVED]);
+    p.fake.set_capture(win, png);
+    p.fake
+        .fail_on("click_point", wingsuit_hands::DriverError::ScreenLocked);
+    panel(&p, "nyt wordle is open in safari, finish the game").await;
+    assert_eq!(llm.requests().len(), 2, "no turn after the locked screen");
+}
+
 /// A think hands the next turn to the reasoning model with the window's picture: a board drawn
 /// without labels is worked out from its pixels at once. Breaks if the reasoning turn goes in
 /// blind: a hard Binairo run in Dia spent a 7 s Opus turn, and a 1.4 s look, only to ask for

@@ -224,6 +224,7 @@ struct State {
     apps: Vec<String>,
     fail_next: Option<DriverError>,
     fail_on: HashMap<&'static str, VecDeque<DriverError>>,
+    screen_locked: bool,
     latency: Duration,
     /// Per method, a latency that replaces `latency`.
     latency_for: HashMap<&'static str, Duration>,
@@ -342,6 +343,11 @@ impl FakeDriver {
     /// an effect, which never brings it back.
     pub fn close_window(&self, win: WindowRef) {
         self.lock().windows.remove(&win);
+    }
+
+    /// Locks or unlocks the screen, as `screen_locked` reports it.
+    pub fn set_screen_locked(&self, locked: bool) {
+        self.lock().screen_locked = locked;
     }
 
     /// The pixels a capture of `win` returns from now on.
@@ -1060,6 +1066,10 @@ impl Driver for FakeDriver {
             }
         }
         Ok(outcome(Effect::Confirmed, "clicked"))
+    }
+
+    async fn screen_locked(&self) -> bool {
+        self.lock().screen_locked
     }
 
     async fn press_as(
