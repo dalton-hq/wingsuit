@@ -553,6 +553,9 @@ struct Observed {
     reading_file: bool,
     list: CandidateList,
     menus: Vec<MenuCommand>,
+    /// The app's other menu commands, not offered: greyed out, or past the list's room. One the
+    /// model names exactly is pressed when enabled, and said to be greyed out when not.
+    unlisted: Vec<MenuCommand>,
     /// The `<text>` lines `show` can mark, by t-number, with their frames. t-numbers go on
     /// from the last element number, so a t-number used as an element names none.
     text_frames: Vec<(u32, Rect)>,
@@ -868,18 +871,24 @@ async fn observe(
         &snap
     };
     let list = candidates::build_hiding(visible, &goal.text, None, max_elements, &typed);
-    let (menus, others) = if page || reading_file {
-        (Vec::new(), Vec::new())
+    let (menus, unlisted, others) = if page || reading_file {
+        (Vec::new(), Vec::new(), Vec::new())
     } else {
         // These reads are independent. Re-read both after every batch.
         let (commands, windows) = tokio::join!(
             ctx.driver.menu_commands(win.win),
             ctx.driver.visible_windows()
         );
-        let menus = if hidden {
-            Vec::new()
+        let (menus, unlisted) = if hidden {
+            (Vec::new(), Vec::new())
         } else {
-            offered_menus(commands.unwrap_or_default(), &goal.text, max_menus)
+            let all = commands.unwrap_or_default();
+            let menus = offered_menus(all.clone(), &goal.text, max_menus);
+            let unlisted = all
+                .into_iter()
+                .filter(|m| !menus.iter().any(|o| o.path == m.path))
+                .collect();
+            (menus, unlisted)
         };
         // Titles help only when the window is the pilot's guess: a request that names this
         // window's app keeps the user's other windows to their app names.
@@ -897,7 +906,7 @@ async fn observe(
                 }
             }
         }
-        (menus, others)
+        (menus, unlisted, others)
     };
 
     let info = &snap.info;
@@ -1008,6 +1017,7 @@ async fn observe(
         reading_file,
         list,
         menus,
+        unlisted,
         text_frames,
         page,
         cover,
@@ -2944,8 +2954,23 @@ async fn act_one(
                         .zip(&asked)
                         .all(|(a, b)| a.trim().eq_ignore_ascii_case(b.trim()))
             };
-            let Some(m) = obs.menus.iter().find(|m| same(m)) else {
-                return Did::failed("that menu command is not in the list");
+            // A command past the list's room is still the app's own: pressed when enabled.
+            let Some(m) = obs
+                .menus
+                .iter()
+                .chain(obs.unlisted.iter().filter(|m| m.enabled))
+                .find(|m| same(m))
+            else {
+                return Did::failed(match obs.unlisted.iter().find(|m| same(m)) {
+                    Some(MenuCommand {
+                        shortcut: Some(k), ..
+                    }) if !k.trim().is_empty() => format!(
+                        "that menu command is greyed out now; its shortcut {} can still work: press it, then check",
+                        k.trim()
+                    ),
+                    Some(_) => "that menu command is greyed out now: try another way".into(),
+                    None => "that menu command is not in the list".into(),
+                });
             };
             if closes_menu(&m.path) && !says_close(goal) {
                 return Did::failed(copy::DRIVE_NO_CLOSE);
@@ -4617,6 +4642,14 @@ async fn run(
                 (Some(n), _) => span.attr("n", json!(n)),
                 (None, Some(at)) => span.attr("at", json!(at)),
                 (None, None) => span,
+            };
+            // A menu command or a chord is the app's own, never the person's text: keys with no
+            // modifier could be typed characters, so they are left out.
+            let chord = act.keys.as_deref().filter(|k| k.contains('+'));
+            let span = match (&act.path, act.verb, chord) {
+                (Some(path), Verb::Menu, _) => span.attr("path", json!(path)),
+                (_, Verb::Key, Some(keys)) => span.attr("keys", json!(keys)),
+                _ => span,
             };
             let was = win.win;
             let did = if act.verb == Verb::Size {

@@ -547,6 +547,105 @@ fn bars_of(h: &Harness) -> Vec<wingsuit_proto::messages::BarState> {
 
 // ---------------------------------------------------------------- the tests
 
+/// A menu command the app shows greyed out is never "not in the list": the agent hears it is
+/// greyed out, and its shortcut. Live 2026-12-18: TextEdit, in the background, greys out
+/// Format > Font > Bold, while ⌘B still bolds the selection.
+#[tokio::test(start_paused = true)]
+async fn a_greyed_out_menu_command_says_so_with_its_shortcut() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Bolding",
+            vec![act(
+                json!({"do": "menu", "path": ["Format", "Font", "Bold"]}),
+            )],
+            false,
+        )),
+        says(turn("Done", vec![], true)),
+    ]);
+    let mut bold = menu(&["Format", "Font", "Bold"], Some("⌘B"));
+    bold.enabled = false;
+    let h = harness(
+        PilotConfig::default(),
+        llm.clone(),
+        vec![menu(&["Edit", "Undo"], Some("cmd+z")), bold],
+    );
+    drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("make the note bold"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(h.menus.pressed.lock().unwrap().is_empty());
+    let second = llm.seen(1);
+    assert!(second.contains("greyed out"), "{second}");
+    assert!(second.contains("⌘B"), "{second}");
+    // The trace says which command was asked for, so a run can be read back.
+    let acts = marks_named(&h.s.sink, "drive.action");
+    assert_eq!(acts[0].attrs["path"], json!(["Format", "Font", "Bold"]));
+}
+
+/// A chord shows in the trace; keys with no modifier could be typed characters, and never do.
+#[tokio::test(start_paused = true)]
+async fn the_trace_names_a_chord_but_never_bare_keys() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Bolding",
+            vec![
+                act(json!({"do": "key", "keys": "cmd+b"})),
+                act(json!({"do": "key", "keys": "x"})),
+            ],
+            false,
+        )),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("make the note bold"),
+        h.host.as_ref(),
+    )
+    .await;
+    let acts = marks_named(&h.s.sink, "drive.action");
+    assert_eq!(acts[0].attrs["keys"], "cmd+b");
+    assert!(
+        acts.iter().skip(1).all(|a| a.attrs.get("keys").is_none()),
+        "{acts:?}"
+    );
+}
+
+/// A command the list had no room for is still the app's own, enabled command: named exactly,
+/// it is pressed.
+#[tokio::test(start_paused = true)]
+async fn an_enabled_menu_command_past_the_list_is_still_pressed() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Tidying",
+            vec![act(json!({"do": "menu", "path": ["Edit", "Tidy Up"]}))],
+            false,
+        )),
+        says(turn("Done", vec![], true)),
+    ]);
+    let mut menus: Vec<MenuCommand> = (0..120)
+        .map(|i| menu(&["Window", &format!("Pane {i}")], None))
+        .collect();
+    menus.push(menu(&["Edit", "Tidy Up"], None));
+    let h = harness(PilotConfig::default(), llm.clone(), menus);
+    drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("make it neat"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(!llm.seen(0).contains("Tidy Up"), "past the list");
+    assert_eq!(
+        *h.menus.pressed.lock().unwrap(),
+        vec![vec!["Edit".to_string(), "Tidy Up".to_string()]]
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_three_turn_goal_uses_a_menu_types_and_reports_done() {
     let llm = ScriptLlm::new(vec![
