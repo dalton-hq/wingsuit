@@ -1146,6 +1146,77 @@ async fn a_checkbox_whose_state_the_page_hides_is_pressed_once() {
     assert!(next.contains("picture"), "{next}");
 }
 
+/// httpbin's pizza form in Dia: its Submit button takes no press in the background (the driver
+/// says the press probably did nothing, and the page doesn't change) but takes a click. After its
+/// countdown, the press that did nothing goes once by the pointer, in the background, and the
+/// order goes through. It never stopped at "I can't tell if Submit order went through".
+fn submit_form() -> WindowSnapshot {
+    let mut page = guide_page();
+    page.info.title = "httpbin.org/forms/post".into();
+    page.info.focused = true;
+    page.elements.truncate(2);
+    let mut submit = el(40, "AXButton", "Submit order", r(20., 150.));
+    submit.path = "AXWindow/AXWebArea/AXButton".into();
+    page.elements.push(submit);
+    page
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_submit_the_page_ignored_goes_once_more_by_the_pointer() {
+    let (probe, _, probe_llm) = page_pilot_on(submit_form(), &[SOLVED]);
+    panel(&probe, "submit the order").await;
+    let submit = numbers(&observation(&probe_llm, 0), "Submit order");
+    assert_eq!(submit.len(), 1);
+    let press = format!(
+        r#"{{"note":"Submitting","actions":[{{"do":"click","n":{}}}],"answer":null,"ask":null,"done":false}}"#,
+        submit[0]
+    );
+    let page = submit_form();
+    let win = page.info.win;
+    let (p, _, _) = page_pilot_on(page, &[&press, SOLVED]);
+    p.fake.pointer_only(win);
+    p.fake.points_land(win);
+    p.fake.presses_noop(win);
+    p.fake.on_click("m:40", |s| {
+        if let Some(button) = s.elements.iter_mut().find(|e| e.idx == 40) {
+            button.label = "Order received".into();
+        }
+    });
+    panel(&p, "submit the order").await;
+    assert_eq!(
+        label_now(&p, win, 40),
+        "Order received",
+        "{:?}",
+        outcomes(&p)
+    );
+    assert_eq!(clicks(&p.fake), ["m:40"], "pressed once");
+    let points = point_clicks(&p);
+    assert_eq!(points.len(), 1, "{points:?}");
+    assert!(!points[0].2, "in the background");
+    assert!(pointer_asks(&p).is_empty());
+}
+
+/// A press the driver reports as delivered but unverified (`Unverifiable`) may have landed: a
+/// risky one is never sent again by the pointer.
+#[tokio::test(start_paused = true)]
+async fn a_submit_that_may_have_landed_is_never_sent_again() {
+    let (probe, _, probe_llm) = page_pilot_on(submit_form(), &[SOLVED]);
+    panel(&probe, "submit the order").await;
+    let submit = numbers(&observation(&probe_llm, 0), "Submit order");
+    let press = format!(
+        r#"{{"note":"Submitting","actions":[{{"do":"click","n":{}}}],"answer":null,"ask":null,"done":false}}"#,
+        submit[0]
+    );
+    let page = submit_form();
+    let win = page.info.win;
+    let (p, _, _) = page_pilot_on(page, &[&press, SOLVED]);
+    p.fake.pointer_only(win);
+    p.fake.points_land(win);
+    panel(&p, "submit the order").await;
+    assert_eq!(clicks(&p.fake), ["m:40"]);
+    assert!(point_clicks(&p).is_empty(), "{:?}", point_clicks(&p));
+}
+
 /// Breaks if a background click that errors ends the goal: in Dia the driver once refused it
 /// outright, and the loop stopped before it could ask for the mouse. The error is traced, and
 /// the ask still comes.

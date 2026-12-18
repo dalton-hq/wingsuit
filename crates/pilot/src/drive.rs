@@ -2763,6 +2763,28 @@ async fn act_one(
         });
     }
     if let Some(t) = acted.stepped.cant_tell.clone() {
+        // The driver says the press did nothing, and the page showed no change: it did not go
+        // through. A page control that takes no press in the background (Dia's buttons) takes a
+        // click: the same press goes once by the pointer, in the background, after the countdown
+        // it already had. A page that changed meanwhile was the press landing late: it is not
+        // clicked.
+        if acted.noop
+            && let Some(request) = &again
+            && let Some(after) = &acted.page_after
+        {
+            let baseline = Some(steady(&document_only(after)));
+            match by_pointer(ctx, win, request, baseline, host, ticket, false, goal).await {
+                Ok(Pointed::Moved | Pointed::Late) => {
+                    return Did {
+                        ok: true,
+                        said: "done: the page changed".into(),
+                        flow: Flow::Look,
+                    };
+                }
+                Ok(Pointed::Still) => {}
+                Err(did) => return did,
+            }
+        }
         scratch.cant_tell = Some(t.clone());
         return Did::end(false, "stopped: uncertain delivery", DriveEnd::Stopped(t));
     }

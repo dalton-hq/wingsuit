@@ -474,6 +474,8 @@ struct Landed {
     secret: bool,
     /// The attempt would have asked and handed off to the task loop instead.
     hand_off: bool,
+    /// What the driver said of the action that landed.
+    effect: Option<Effect>,
 }
 
 /// The step: attempts, the one retry after a failed check, loops and the Stuck card.
@@ -1761,6 +1763,7 @@ async fn attempt(
         match acted {
             Ok((opened, effect)) => {
                 landed.opened = opened;
+                landed.effect = Some(effect);
                 landed.role = current.element.is_some().then(|| current.role.clone());
                 landed.sel = current.selector();
                 landed.aimed = Some((current.label.clone(), current.frame));
@@ -1987,6 +1990,9 @@ pub(crate) struct DriveActed {
     pub looped: bool,
     /// What the action was aimed at is not in the window any more: nothing landed.
     pub lost: bool,
+    /// The driver says the click it sent probably did nothing (the control doesn't take a press,
+    /// as Dia's page buttons often don't), and the window showed no change.
+    pub noop: bool,
 }
 
 /// One action the task loop chose, through the step's own pipeline from the blackout check
@@ -2061,6 +2067,14 @@ async fn drive_action_inner(
         _ => None,
     };
     let verified = matches!(out, StepOutcome::Done { .. }) && landed.passed == Some(true);
+    let noop = matches!(
+        out,
+        StepOutcome::Done {
+            action: ActionKind::Click,
+            changed: false,
+            ..
+        }
+    ) && landed.effect == Some(Effect::Unconfirmed);
     DriveActed {
         page_after: landed.page_after,
         stepped: Stepped {
@@ -2080,6 +2094,7 @@ async fn drive_action_inner(
         },
         looped,
         lost,
+        noop,
     }
 }
 

@@ -209,6 +209,8 @@ struct State {
     pointer_only: HashSet<WindowRef>,
     /// Pointer-only windows that also take a background point click (LinkedIn Tango in Dia).
     points_land: HashSet<WindowRef>,
+    /// Pointer-only windows whose presses the driver says probably did nothing.
+    presses_noop: HashSet<WindowRef>,
     /// What changes in a window on its own each time it is read (a game's clock).
     on_read: HashMap<WindowRef, ClickEffect>,
     /// Each app's menu-bar commands, by pid.
@@ -489,6 +491,12 @@ impl FakeDriver {
     /// Accessibility press still takes a synthetic mouse event at the point.
     pub fn points_land(&self, win: WindowRef) {
         self.lock().points_land.insert(win);
+    }
+
+    /// A press in pointer-only `win` comes back as the driver's `suspected_noop`
+    /// (`Effect::Unconfirmed`): its controls don't advertise AXPress, as Dia's page buttons don't.
+    pub fn presses_noop(&self, win: WindowRef) {
+        self.lock().presses_noop.insert(win);
     }
 
     /// `win` changes on its own: `tick` runs on it before every read, like a page's ticking clock.
@@ -840,6 +848,12 @@ impl Driver for FakeDriver {
                 return Err(DriverError::StaleElement(target.token.clone()));
             }
             if s.pointer_only.contains(&target.win) {
+                if s.presses_noop.contains(&target.win) {
+                    return Ok(outcome(
+                        Effect::Unconfirmed,
+                        "pressed, probably to no effect",
+                    ));
+                }
                 return Ok(outcome(Effect::Unverifiable, "pressed"));
             }
             (snap.clone(), s.on_click.get(&target.token).cloned())
