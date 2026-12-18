@@ -89,12 +89,27 @@ fn chord(keys: &str) -> Vec<String> {
     parts
 }
 
+/// Modifiers a chord may add to ⌘Delete and still be a delete.
+const MODIFIERS: &[&str] = &["alt", "cmd", "ctrl", "fn", "shift"];
+
+/// True when `keys` is one of `list`, or, if `deletes`, ⌘Delete with any more modifiers
+/// (⌥⇧⌘Delete empties Finder's Trash with no dialog).
+fn chord_in(keys: Option<&str>, list: &[&str], deletes: bool) -> bool {
+    let Some(k) = keys.map(chord).filter(|k| !k.is_empty()) else {
+        return false;
+    };
+    let any_delete = || {
+        k.iter().any(|p| p == "cmd")
+            && k.iter().any(|p| p == "delete")
+            && k.iter()
+                .all(|p| p == "delete" || MODIFIERS.contains(&p.as_str()))
+    };
+    list.iter().any(|r| chord(r) == k) || (deletes && any_delete())
+}
+
 /// True when `label` contains a risky word or phrase as whole words, or `keys` is a risky shortcut.
 pub fn rule_floor(label: &str, keys: Option<&str>) -> bool {
-    if keys.is_some_and(|k| {
-        let k = chord(k);
-        !k.is_empty() && RISKY_KEYS.iter().any(|r| chord(r) == k)
-    }) {
+    if chord_in(keys, RISKY_KEYS, true) {
         return true;
     }
     let label_words = words(label);
@@ -176,22 +191,16 @@ pub fn category(label: &str, keys: Option<&str>) -> Option<RiskCategory> {
     if !rule_floor(label, keys) {
         return None;
     }
-    let chord_in = |list: &[&str]| {
-        keys.is_some_and(|k| {
-            let k = chord(k);
-            !k.is_empty() && list.iter().any(|r| chord(r) == k)
-        })
-    };
     let label_words = words(label);
     let words_in = |list: &[&str]| list.iter().any(|p| has_phrase(&label_words, p));
     let found: Vec<RiskCategory> = [
         (
             RiskCategory::Send,
-            words_in(SEND_WORDS) || chord_in(SEND_KEYS),
+            words_in(SEND_WORDS) || chord_in(keys, SEND_KEYS, false),
         ),
         (
             RiskCategory::Delete,
-            words_in(DELETE_WORDS) || chord_in(DELETE_KEYS),
+            words_in(DELETE_WORDS) || chord_in(keys, DELETE_KEYS, true),
         ),
         (RiskCategory::Pay, words_in(PAY_WORDS)),
         (RiskCategory::Post, words_in(POST_WORDS)),

@@ -73,13 +73,42 @@ fn risky_keys_ignore_order_and_aliases() {
     }
 }
 
+/// ⌘Delete with more modifiers is still a delete: in Finder ⌥⇧⌘Delete empties the Trash with
+/// no dialog and ⌥⌘Delete deletes immediately. Any chord of ⌘, Delete and only modifiers counts.
+#[test]
+fn cmd_delete_with_more_modifiers_is_a_risky_delete() {
+    for k in [
+        "cmd+alt+shift+delete",
+        "cmd+alt+delete",
+        "cmd+alt+backspace",
+        "fn+cmd+delete",
+        "ctrl+cmd+delete",
+        "⌘⌥⇧DELETE",
+    ] {
+        assert!(rule_floor("Finder", Some(k)), "{k}");
+        assert_eq!(
+            category("Finder", Some(k)),
+            Some(RiskCategory::Delete),
+            "{k}"
+        );
+    }
+    // A delete without ⌘, or ⌘ with another key as well, stays off the floor.
+    for k in [
+        "alt+delete",
+        "shift+delete",
+        "cmd+alt+delete+x",
+        "cmd+alt+d",
+    ] {
+        assert!(!rule_floor("Finder", Some(k)), "{k}");
+    }
+}
+
 #[test]
 fn harmless_chords_are_not_risky() {
     for k in [
         "cmd+c",
         "cmd+shift+4",
         "alt+delete",
-        "ctrl+cmd+delete",
         "delete",
         "cmd+shift+d+x",
         "",
