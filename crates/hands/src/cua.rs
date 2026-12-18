@@ -1680,6 +1680,20 @@ impl CuaMcpDriver {
         (cache.by_pid.get(&pid).cloned(), fresh)
     }
 
+    /// An app this driver just launched is known at once, though the apps were listed moments
+    /// before it started (the cache is not read again within [`APPS_REFRESH_MIN`]). It opened in
+    /// the background, so it is not the active app.
+    fn remember_launched(&self, pid: i32, bundle_id: &str) {
+        if pid <= 0 || bundle_id.is_empty() {
+            return;
+        }
+        let mut cache = self.apps.lock().unwrap_or_else(|e| e.into_inner());
+        cache.by_pid.entry(pid).or_insert_with(|| AppEntry {
+            bundle_id: bundle_id.to_string(),
+            active: false,
+        });
+    }
+
     /// Fills `bundle_id` and `focused` (app active) from the app cache,
     /// refreshing it once when the pid is unknown.
     async fn fill_app(&self, info: &mut WindowInfo) {
@@ -2365,12 +2379,17 @@ impl Driver for CuaMcpDriver {
             w.bundle_id = bundle_id.clone();
             w
         };
+        let launched_pid = int(launched.get("pid"));
+        if let Some(pid) = launched_pid.and_then(|p| i32::try_from(p).ok()) {
+            self.remember_launched(pid, &bundle_id);
+        }
         if let Some(w) = launched.get("windows").and_then(pick_main_window) {
+            self.remember_launched(w.win.pid, &bundle_id);
             return Ok(with_bundle(w));
         }
         // Launched, but no window yet: poll this pid's windows.
-        let pid = int(launched.get("pid"))
-            .ok_or_else(|| DriverError::Protocol("launch_app without pid".into()))?;
+        let pid =
+            launched_pid.ok_or_else(|| DriverError::Protocol("launch_app without pid".into()))?;
         for _ in 0..OPEN_POLLS {
             tokio::time::sleep(OPEN_POLL_EVERY).await;
             let listed = self

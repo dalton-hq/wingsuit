@@ -1734,6 +1734,27 @@ async fn open_app_running_without_a_window_is_opened() {
     assert!(!tools.iter().any(|t| t == "bring_to_front"), "{tools:?}");
 }
 
+/// Live 2026-12-18: TextEdit was not running, so "in TextEdit, …" opened it. The apps had been
+/// listed under 2 s before, so the new pid was not looked up again: the window's first
+/// snapshot came back with no bundle id, and the task loop failed "I can no longer verify the
+/// requested window". An app `open_app` launched is known at once.
+#[tokio::test]
+async fn a_window_of_an_app_just_opened_carries_its_bundle_id() {
+    let fake = FakeCua::new(&[]);
+    // The launched window's own state (the fixture's is TextEdit's window).
+    let state = result("get_window_state_elements.json").to_string();
+    let state = state.replace("58107", "59129").replace("94013", "94084");
+    fake.set("get_window_state", serde_json::from_str(&state).unwrap());
+    let d = fake.driver();
+    // The apps were just listed: Calculator was not running then.
+    d.list_apps().await.unwrap();
+    let w = d.open_app("A", "Calculator").await.unwrap();
+    assert_eq!(w.win.pid, 59129);
+    let snap = d.snapshot("A", w.win).await.unwrap();
+    assert_eq!(snap.info.win, w.win);
+    assert_eq!(snap.info.bundle_id, "com.apple.calculator");
+}
+
 /// Only an app that never started fails, and it says so plainly.
 #[tokio::test(start_paused = true)]
 async fn open_app_that_never_started_fails() {
