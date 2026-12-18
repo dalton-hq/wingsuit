@@ -9361,6 +9361,56 @@ async fn a_click_into_text_stops_the_batch_before_keys_that_act_at_the_caret() {
     );
 }
 
+/// A caret the fields never drew (an app that says NSNotFound, or a value hidden because it holds
+/// a typed secret) was never seen: a click that leaves it there still stops keys planned after it.
+#[tokio::test(start_paused = true)]
+async fn a_caret_the_model_was_never_shown_does_not_let_keys_run_blind() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Note");
+            turn(
+                "Removing the empty line",
+                vec![
+                    act(json!({"do": "click", "n": n})),
+                    act(json!({"do": "key", "keys": "down"})),
+                    act(json!({"do": "key", "keys": "backspace"})),
+                ],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Stopping", vec![], true)),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let fake = mail_driver();
+    // NSNotFound, before the click and after it.
+    notes_with(
+        &fake,
+        "Groceries\n\neggs\nbread",
+        Some((usize::MAX >> 1, 0)),
+    );
+    let router = llm_router(llm.clone(), ScriptLlm::new(vec![]), true);
+    let s = llm_step_harness_with_driver(
+        fake.clone(),
+        Menus::new(fake.clone(), vec![], new_note),
+        PilotConfig::default(),
+        router,
+    );
+    drive(
+        &s.ctx,
+        &notes_win(),
+        &goal("remove the empty line under Groceries"),
+        &RecHost::default(),
+    )
+    .await;
+    let keys: Vec<_> = fake
+        .calls()
+        .into_iter()
+        .filter(|c| matches!(c, DriverCall::PressKeys { .. }))
+        .collect();
+    assert!(keys.is_empty(), "no key ran blind: {keys:?}");
+}
+
 /// Typing with no number after a click also lands wherever the click put the caret, inside a
 /// word maybe: the batch stops there too. Typing with a number goes to the field's end, so it
 /// goes on.

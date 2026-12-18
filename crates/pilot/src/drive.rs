@@ -1310,9 +1310,17 @@ async fn observe(
     if !fields.is_empty() {
         text.push_str(&fields_block(&fields, &typed));
     }
+    // Only carets the fields drew: one past the text, or in a value hidden for a secret, was
+    // never seen.
     let carets = fields
         .iter()
-        .filter_map(|f| Some((f.n, f.caret?)))
+        .filter(|f| candidates::hide(&f.value, &typed) == f.value)
+        .filter_map(|f| {
+            let (at, len) = f.caret?;
+            let drawn = byte_at_utf16(&f.value, at).is_some()
+                && byte_at_utf16(&f.value, at.saturating_add(len)).is_some();
+            drawn.then_some((f.n, (at, len)))
+        })
         .collect();
     let styles = if styles.is_empty() {
         String::new()
