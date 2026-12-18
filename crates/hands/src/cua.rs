@@ -538,8 +538,20 @@ pub fn parse_window_state(structured: &Value) -> Result<WindowSnapshot, DriverEr
         roles.join("/")
     };
 
+    // Text a native window only displays (Calculator's result) comes as `observations`: rows
+    // with no token, read after the controls. Nothing acts on them; they are read and compared.
+    // A web page keeps to its controls, as its address checks read them.
+    let native = !raw
+        .iter()
+        .any(|e| e.get("role").and_then(Value::as_str) == Some("AXWebArea"));
+    let shown = structured
+        .get("observations")
+        .and_then(Value::as_array)
+        .filter(|_| native)
+        .unwrap_or(&empty);
     let elements = raw
         .iter()
+        .chain(shown)
         .enumerate()
         .map(|(i, e)| Element {
             idx: i as u32,

@@ -59,7 +59,13 @@ fn window_state_fixture_to_snapshot() {
             h: 422.0
         }
     );
-    assert_eq!(snap.elements.len(), 15);
+    // 15 controls, then the 2 rows the window only displays (its title's icon and text).
+    assert_eq!(snap.elements.len(), 17);
+    assert!(snap.elements[15..].iter().all(|e| e.token.is_empty()));
+    assert_eq!(
+        snap.elements[16].value.as_deref(),
+        Some("wingsuit-probe.txt")
+    );
     for (i, e) in snap.elements.iter().enumerate() {
         assert_eq!(e.idx, i as u32, "idx follows document order");
     }
@@ -91,6 +97,52 @@ fn window_state_fixture_to_snapshot() {
     let snap = cua::parse_window_state(&no_label).unwrap();
     assert_eq!(snap.elements[7].label, "Apple");
     assert_eq!(snap.elements[7].path, "AXMenuBar/AXMenuBarItem");
+}
+
+/// Text a window only displays comes as `observations`, rows with no token: Calculator's
+/// display is one. They are read as elements after the controls, with no token, so a model
+/// reads the result and a press that changes only the display shows a change. Breaks if they
+/// are dropped: Calculator worked out 1234 × 56 and every digit after the first read as a press
+/// that changed nothing, and the answer came from a picture (2026-12-18).
+#[test]
+fn display_rows_are_read_after_the_controls_with_no_token() {
+    let sc = json!({
+        "pid": 7, "window_id": 9, "app_name": "Calculator", "window_title": "Calculator",
+        "elements": [
+            {"element_index": 0, "element_token": "s00000001:0", "role": "AXWindow", "depth": 0,
+             "frame": {"x": 400.0, "y": 200.0, "w": 230.0, "h": 400.0}},
+            {"element_index": 1, "element_token": "s00000001:1", "role": "AXScrollArea",
+             "label": "Edit field", "depth": 1, "parent_index": 0,
+             "frame": {"x": 404.0, "y": 260.0, "w": 220.0, "h": 40.0}},
+            {"element_index": 2, "element_token": "s00000001:2", "role": "AXButton",
+             "label": "7", "depth": 1, "parent_index": 0,
+             "frame": {"x": 404.0, "y": 320.0, "w": 48.0, "h": 48.0}}
+        ],
+        "observations": [
+            {"role": "AXStaticText", "depth": 2, "parent_index": 1, "label": "\u{200e}69,104",
+             "value": "\u{200e}69,104", "frame": {"x": 504.5, "y": 263.0, "w": 95.5, "h": 36.0}}
+        ]
+    });
+    let snap = cua::parse_window_state(&sc).unwrap();
+    assert_eq!(snap.elements.len(), 4);
+    let shown = &snap.elements[3];
+    assert_eq!(shown.idx, 3);
+    assert_eq!(shown.token, "", "a display row can't be acted on");
+    assert_eq!(shown.role, "AXStaticText");
+    assert_eq!(shown.value.as_deref(), Some("\u{200e}69,104"));
+    assert_eq!(shown.path, "AXWindow/AXScrollArea/AXStaticText");
+    assert_eq!(
+        shown.frame,
+        Rect {
+            x: 504.5,
+            y: 263.0,
+            w: 95.5,
+            h: 36.0
+        }
+    );
+    let mut before = snap.clone();
+    before.elements[3].value = Some("\u{200e}1,234".into());
+    assert_ne!(before.digest(), snap.digest(), "the display's change shows");
 }
 
 /// The traffic lights carry no name of their own, only a subrole: they get one, so no model
@@ -171,7 +223,7 @@ fn text_rows_named_for_a_secret_are_marked_secure() {
     assert_eq!(
         secure,
         [
-            false, true, true, true, true, true, true, true, false, false, true
+            false, true, true, true, true, true, true, true, false, false, true, false, false
         ],
         "{:?}",
         snap.elements
@@ -363,7 +415,7 @@ fn unknown_fields_tolerated() {
     sc["elements"][1]["future_thing"] = json!(true);
     sc["elements"][1]["frame"]["z"] = json!(0);
     sc["window_bounds"]["display"] = json!("main");
-    assert_eq!(cua::parse_window_state(&sc).unwrap().elements.len(), 15);
+    assert_eq!(cua::parse_window_state(&sc).unwrap().elements.len(), 17);
 
     let mut lw = structured("list_windows_pid.json");
     lw["windows"][0]["something_new"] = json!("x");
@@ -1435,7 +1487,7 @@ async fn snapshot_reads_elements_without_screenshot() {
     let fake = FakeCua::new(&[]);
     let d = fake.driver();
     let snap = d.snapshot("A", TEXTEDIT).await.unwrap();
-    assert_eq!(snap.elements.len(), 15);
+    assert_eq!(snap.elements.len(), 17);
     assert!(snap.t_ns > 0);
     let args = fake.last_args("get_window_state");
     assert_eq!(args["pid"], 58107);

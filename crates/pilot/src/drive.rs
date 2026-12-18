@@ -3136,7 +3136,13 @@ async fn click_at(
             scratch.pictures = true;
             // The keyboard followed the click: text with no number goes to the spot.
             scratch.field = None;
-            scratch.spot = under.map(|e| e.idx);
+            scratch.spot = obs
+                .snap
+                .elements
+                .iter()
+                .rev()
+                .find(|e| !e.token.is_empty() && e.frame.contains(x, y))
+                .map(|e| e.idx);
             scratch.delivered = Some(StepOutcome::Done {
                 action: ActionKind::Click,
                 label: label.unwrap_or("a spot").to_owned(),
