@@ -5831,8 +5831,9 @@ impl Turn {
     /// Asks with `text` to borrow the screen (a bar with Allow) once the agent is not paused,
     /// and waits for the user's yes (said, typed, or Allow tapped on that ask). A new request,
     /// Skip or Stop is a no, nothing times out into a yes, and nothing sent before the ask
-    /// answers it. With nobody to say yes (headless, or the shell gone before or during the
-    /// ask) it never waits.
+    /// answers it. An ask nobody answers within `LEND_ASK_LIMIT` is withdrawn as a no, so a goal
+    /// never waits on it for good. With nobody to say yes (headless, or the shell gone before or
+    /// during the ask) it never waits.
     async fn ask_to_lend(&self, text: &str) -> Lending {
         let name = self.name().to_string();
         if self.cfg.headless || !self.shared.shell_attached() {
@@ -5857,6 +5858,8 @@ impl Turn {
             ask.borrow_id = Some(borrow_id);
             lock(&self.shared.borrowing).push((name.clone(), borrow_id));
             self.ui.send(CoreMsg::Bar(ask));
+            let unanswered = tokio::time::sleep(LEND_ASK_LIMIT);
+            tokio::pin!(unanswered);
             let reply = loop {
                 // A detach first: when it also stops an agent's task, the outcome still says
                 // the user was needed.
@@ -5864,6 +5867,7 @@ impl Turn {
                     biased;
                     () = step::detached(&mut shell) => break Lending::Nobody,
                     () = self.cancel().cancelled() => break Lending::No,
+                    () = &mut unanswered => break Lending::No,
                     input = inbox.recv() => match input {
                         Some(AgentInput::AllowForeground(id)) if id == borrow_id => break Lending::Yes,
                         Some(AgentInput::Skip) | None => break Lending::No,
@@ -7152,6 +7156,10 @@ impl AgentEnd {
 }
 
 /// The user's answer to an ask to borrow the screen.
+/// How long an ask to borrow the screen or the mouse stays up unanswered before it is a no. Live,
+/// one unanswered ask held a click for 412 s.
+const LEND_ASK_LIMIT: Duration = Duration::from_secs(60);
+
 enum Lending {
     Yes,
     No,

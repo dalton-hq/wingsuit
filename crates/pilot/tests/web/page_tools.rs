@@ -1160,6 +1160,42 @@ async fn a_board_that_ignores_background_clicks_is_played_with_the_mouse_after_a
     assert_eq!(clicks(&p.fake), ["m:42"]);
 }
 
+/// Live 2026-12-17: an ask to use the mouse nobody answered held one click for 412 s. An ask left
+/// unanswered for a minute is a no: it is withdrawn, the mouse is never taken, and the goal goes
+/// on without it.
+#[tokio::test(start_paused = true)]
+async fn an_ask_for_the_mouse_nobody_answers_is_a_no_after_a_minute() {
+    let (probe, _, probe_llm) = page_pilot_on(board(), &[SOLVED]);
+    panel(&probe, "play the tango game that's open").await;
+    let first = observation(&probe_llm, 0);
+    let cells = numbers(&first, "Empty");
+    let play = format!(
+        r#"{{"note":"Placing suns","actions":[{{"do":"click","n":{}}}],"answer":null,"ask":null,"done":false}}"#,
+        cells[2]
+    );
+    let page = board();
+    let win = page.info.win;
+    let (p, _, _) = page_pilot_on(page, &[&play, SOLVED]);
+    p.fake.pointer_only(win);
+    send(
+        &p,
+        PilotEvent::UserTask {
+            text: "play the tango game that's open".into(),
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    until(|| !pointer_asks(&p).is_empty()).await;
+    let started = tokio::time::Instant::now();
+    assert!(
+        p.pilot.idle(std::time::Duration::from_secs(600)).await,
+        "the goal waited on the ask for good"
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(120));
+    assert!(foreground_calls(&p).is_empty(), "the mouse was never taken");
+    assert_eq!(pointer_asks(&p).len(), 1);
+}
+
 /// A form whose checkboxes the page's read shows no state for (Dia: no value, `selected` false
 /// even when ticked). Its press can't show in the text, so no change there says nothing: a
 /// click at its centre would untick it, and the user's mouse would be asked for to untick it
