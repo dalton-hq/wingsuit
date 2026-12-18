@@ -1971,6 +1971,146 @@ async fn drag_goes_in_window_pixels_in_the_background() {
     assert_close(&args["to_y"], 84.0);
 }
 
+/// A ⌘-click adds an item to a selection and a ⇧-click extends one. cua 0.76.3 refuses a
+/// modified click in the background on macOS, by token or by point: its guide says apps "can
+/// discard PID-routed modifier state", so it "refuses that background combination", and an AX
+/// press carries no modifier at all. So the driver refuses it itself and sends nothing. On a
+/// session the user lent the screen it goes by the element's token with the modifier, in front,
+/// where cua holds the real modifier keys and puts the pointer back.
+#[tokio::test]
+async fn cmd_and_shift_clicks_go_by_token_and_only_in_front() {
+    let fake = FakeCua::new(&[]);
+    let d = fake.driver();
+    for press in [Press::Cmd, Press::Shift] {
+        assert_eq!(
+            d.press_as("A", &text_area(), press).await,
+            Err(DriverError::BackgroundUnsupported("modified_click".into()))
+        );
+    }
+    assert!(
+        fake.tool_calls().is_empty(),
+        "nothing is sent: {:?}",
+        fake.tool_calls()
+    );
+
+    d.set_foreground_allowed("A", true).await.unwrap();
+    for (press, key) in [(Press::Cmd, "cmd"), (Press::Shift, "shift")] {
+        d.press_as("A", &text_area(), press).await.unwrap();
+        let args = fake.last_args("click");
+        assert_eq!(args["element_token"], "s00000003:1", "{args}");
+        assert_eq!(args["modifier"], json!([key]), "{args}");
+        assert_eq!(args["delivery_mode"], "foreground", "{args}");
+        assert_eq!(args["window_id"], 94013, "{args}");
+        assert_eq!(args["post_action_wait"], "none", "{args}");
+        for absent in ["x", "y", "count", "button", "foreground_fallback"] {
+            assert!(args.get(absent).is_none(), "{absent}: {args}");
+        }
+    }
+    assert_eq!(fake.count("click"), 2);
+    // Another agent's session stays in the background: refused there.
+    assert_eq!(
+        d.press_as("B", &text_area(), Press::Cmd).await,
+        Err(DriverError::BackgroundUnsupported("modified_click".into()))
+    );
+    assert_eq!(fake.count("click"), 2);
+}
+
+/// A driver with no route for a ⌘- or ⇧-click refuses it, as it does a double or right click.
+#[tokio::test]
+async fn presses_without_a_route_are_refused_by_name() {
+    struct Bare;
+    #[async_trait::async_trait]
+    impl Driver for Bare {
+        async fn list_windows(
+            &self,
+        ) -> Result<Vec<wingsuit_proto::screen::WindowInfo>, DriverError> {
+            Ok(Vec::new())
+        }
+        async fn list_apps(&self) -> Result<Vec<String>, DriverError> {
+            Ok(Vec::new())
+        }
+        async fn snapshot(
+            &self,
+            _: &str,
+            _: WindowRef,
+        ) -> Result<wingsuit_proto::screen::WindowSnapshot, DriverError> {
+            Err(DriverError::NotFound("none".into()))
+        }
+        async fn click(
+            &self,
+            _: &str,
+            _: &ElementRef,
+        ) -> Result<wingsuit_hands::ActionOutcome, DriverError> {
+            Err(DriverError::NotFound("none".into()))
+        }
+        async fn click_point(
+            &self,
+            _: &str,
+            _: WindowRef,
+            _: f64,
+            _: f64,
+        ) -> Result<wingsuit_hands::ActionOutcome, DriverError> {
+            Err(DriverError::NotFound("none".into()))
+        }
+        async fn type_text(
+            &self,
+            _: &str,
+            _: &ElementRef,
+            _: &str,
+        ) -> Result<wingsuit_hands::ActionOutcome, DriverError> {
+            Err(DriverError::NotFound("none".into()))
+        }
+        async fn press_keys(
+            &self,
+            _: &str,
+            _: WindowRef,
+            _: &str,
+        ) -> Result<wingsuit_hands::ActionOutcome, DriverError> {
+            Err(DriverError::NotFound("none".into()))
+        }
+        async fn scroll(
+            &self,
+            _: &str,
+            _: &ElementRef,
+            _: i32,
+        ) -> Result<wingsuit_hands::ActionOutcome, DriverError> {
+            Err(DriverError::NotFound("none".into()))
+        }
+        async fn set_value(
+            &self,
+            _: &str,
+            _: &ElementRef,
+            _: &str,
+        ) -> Result<wingsuit_hands::ActionOutcome, DriverError> {
+            Err(DriverError::NotFound("none".into()))
+        }
+        async fn open_app(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<wingsuit_proto::screen::WindowInfo, DriverError> {
+            Err(DriverError::NotFound("none".into()))
+        }
+        async fn capture_png(&self, _: &str, _: WindowRef) -> Result<Vec<u8>, DriverError> {
+            Err(DriverError::NotFound("none".into()))
+        }
+        async fn end_session(&self, _: &str) -> Result<(), DriverError> {
+            Ok(())
+        }
+    }
+    for (press, name) in [
+        (Press::Double, "double_click"),
+        (Press::Right, "right_click"),
+        (Press::Cmd, "modified_click"),
+        (Press::Shift, "modified_click"),
+    ] {
+        assert_eq!(
+            Bare.press_as("A", &text_area(), press).await,
+            Err(DriverError::BackgroundUnsupported(name.into()))
+        );
+    }
+}
+
 /// cua makes the window key for a background drag (its guide), as it does for a key: the app is
 /// told afterwards it is not active, so it never draws as the front app behind the user's.
 #[tokio::test(start_paused = true)]

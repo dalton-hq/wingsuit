@@ -1132,6 +1132,8 @@ impl Driver for FakeDriver {
             match press {
                 Press::Double => "opened",
                 Press::Right => "showed its menu",
+                Press::Cmd => "cmd-clicked",
+                Press::Shift => "shift-clicked",
             },
         ))
     }

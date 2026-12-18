@@ -2390,23 +2390,35 @@ impl Driver for CuaMcpDriver {
     /// `double_click` performs AXOpen and `right_click` AXShowMenu, by the element's token, so
     /// neither moves the pointer. A context menu over a covered window is refused
     /// (`context_menu_would_raise_window`), never retried in the foreground.
+    ///
+    /// A ⌘- or ⇧-click has no background route in cua-driver 0.76.3 on macOS: an AX press
+    /// carries no modifier, and cua refuses a modified click in the background, by token or by
+    /// point, because apps can drop modifier state posted to their process (its guide). So it is
+    /// refused here, with nothing sent. Only on a session the user lent the screen does it go,
+    /// by the element's token with `modifier`, in front: cua holds the real modifier keys and
+    /// puts the pointer back.
     async fn press_as(
         &self,
         session: &str,
         target: &ElementRef,
         press: Press,
     ) -> Result<ActionOutcome, DriverError> {
+        let mut args = json!({"element_token": target.token});
         let tool = match press {
             Press::Double => "double_click",
             Press::Right => "right_click",
+            Press::Cmd | Press::Shift => {
+                args["modifier"] = json!([press.modifier()]);
+                "click"
+            }
         };
-        self.act(
-            session,
-            target.win,
-            tool,
-            json!({"element_token": target.token}),
-        )
-        .await
+        let channel = self.session(session);
+        let mut slot = channel.lock().await;
+        let lent = slot.as_ref().is_some_and(|t| t.foreground);
+        if press.modifier().is_some() && !lent {
+            return Err(DriverError::BackgroundUnsupported("modified_click".into()));
+        }
+        self.act_on(&mut slot, target.win, tool, args).await
     }
 
     async fn click_point(
