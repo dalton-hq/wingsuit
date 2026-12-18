@@ -1102,6 +1102,50 @@ async fn a_board_that_ignores_background_clicks_is_played_with_the_mouse_after_a
     assert_eq!(clicks(&p.fake), ["m:42"]);
 }
 
+/// A form whose checkboxes the page's read shows no state for (Dia: no value, `selected` false
+/// even when ticked). Its press can't show in the text, so no change there says nothing: a
+/// click at its centre would untick it, and the user's mouse would be asked for to untick it
+/// again. Each box is pressed once, and the next turn checks the picture.
+fn order_form() -> WindowSnapshot {
+    let mut page = guide_page();
+    page.info.title = "httpbin.org/forms/post".into();
+    page.info.focused = true;
+    page.elements.truncate(2);
+    for (i, label) in ["Bacon", "Onion"].into_iter().enumerate() {
+        let i = u32::try_from(i).unwrap();
+        let mut boxed = el(
+            40 + i,
+            "AXCheckBox",
+            label,
+            r(20., 150. + 40. * f64::from(i)),
+        );
+        boxed.path = "AXWindow/AXWebArea/AXGroup/AXCheckBox".into();
+        page.elements.push(boxed);
+    }
+    page
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_checkbox_whose_state_the_page_hides_is_pressed_once() {
+    let (probe, _, probe_llm) = page_pilot_on(order_form(), &[SOLVED]);
+    panel(&probe, "tick bacon and onion").await;
+    let first = observation(&probe_llm, 0);
+    let (bacon, onion) = (numbers(&first, "Bacon"), numbers(&first, "Onion"));
+    assert_eq!((bacon.len(), onion.len()), (1, 1), "{first}");
+    let tick = format!(
+        r#"{{"note":"Ticking","actions":[{{"do":"click","n":{}}},{{"do":"click","n":{}}}],"answer":null,"ask":null,"done":false}}"#,
+        bacon[0], onion[0]
+    );
+    let (p, _, llm) = page_pilot_on(order_form(), &[&tick, SOLVED]);
+    panel(&p, "tick bacon and onion").await;
+    assert_eq!(clicks(&p.fake), ["m:40", "m:41"], "{:?}", outcomes(&p));
+    assert!(point_clicks(&p).is_empty(), "{:?}", point_clicks(&p));
+    assert!(pointer_asks(&p).is_empty());
+    // The next turn hears what to check.
+    let next = observation(&llm, 1);
+    assert!(next.contains("picture"), "{next}");
+}
+
 /// Breaks if a background click that errors ends the goal: in Dia the driver once refused it
 /// outright, and the loop stopped before it could ask for the mouse. The error is traced, and
 /// the ask still comes.

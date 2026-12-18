@@ -2839,6 +2839,21 @@ async fn act_one(
                 *win = next;
                 return Did::ok(format!("done: now in {}", win.app_name));
             }
+            // A checkbox or radio button the page's read shows no state for: its press can't show
+            // in the text, so no change there says nothing, and a second click would undo it.
+            // The next turn checks the picture.
+            if !changed
+                && matches!(act.verb, Verb::Click)
+                && act
+                    .n
+                    .and_then(|n| element(obs, n))
+                    .is_some_and(stateless_toggle)
+            {
+                scratch.pictures = true;
+                return Did::ok(
+                    "pressed once. The page's text doesn't say whether it is on: check the next picture, and press it again only if the picture shows it off",
+                );
+            }
             if !changed
                 && let Some(request) = &again
                 && acted.stepped.class != Some(commit::ActionClass::Risky)
@@ -2914,6 +2929,15 @@ async fn act_one(
         StepOutcome::Failed(why) => Did::failed(why),
         other => Did::failed(other.kind()),
     }
+}
+
+/// A checkbox, radio button or switch whose read carries no state (Chromium pages in Dia give
+/// neither a value nor a true `selected`): whether a press took shows only in pixels.
+fn stateless_toggle(el: &Element) -> bool {
+    matches!(
+        el.role.as_str(),
+        "AXCheckBox" | "AXRadioButton" | "AXSwitch" | "AXToggle"
+    ) && el.value.as_deref().is_none_or(|v| v.trim().is_empty())
 }
 
 /// A frame in whole points, as a look-alike control is bound (`skills::Twin`).
