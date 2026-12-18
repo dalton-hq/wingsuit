@@ -5064,6 +5064,31 @@ async fn a_done_judged_from_a_picture_is_audited_with_the_picture() {
     assert_eq!(llm.audit_models()[0], SEE_MODEL);
 }
 
+/// A look (or a wait) changes nothing: after one, the window still decides.
+#[tokio::test(start_paused = true)]
+async fn a_follow_up_already_done_after_a_look_is_still_audited() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Looking at the list",
+            vec![act(json!({"do": "look"}))],
+            false,
+        )),
+        says(turn("It is already finished", vec![], true)),
+        says(turn("It is already finished", vec![], true)),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let h = cloud_harness(llm.clone());
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("open Notes and finish the list"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(matches!(out.end, DriveEnd::Done { .. }), "{:?}", out.end);
+    assert_eq!(llm.audits().len(), 1);
+}
+
 /// The audit doesn't see it done: nothing was done, so the run stops as before.
 #[tokio::test(start_paused = true)]
 async fn a_follow_up_the_audit_does_not_see_done_still_stops() {

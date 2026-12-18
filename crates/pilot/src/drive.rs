@@ -4204,6 +4204,8 @@ async fn run(
             Ok(false) => continue,
             Err(end) => return end,
         }
+        // A "done" the audit already accepted, so it is not audited again.
+        let mut settled = false;
         if plan.done && plan.actions.is_empty() && plan.ask.is_none() {
             if let Some(verb) = actions.unresolved {
                 // A write that failed may have landed in part, and a run with no real result
@@ -4249,9 +4251,8 @@ async fn run(
                 None
             };
             // "Open X and finish Y" with Y found done already (a puzzle solved earlier): with
-            // nothing done and a second "done", the window decides. The audit sees it reached,
-            // or the run stops.
-            let mut settled = false;
+            // nothing changed (a look changes nothing) and a second "done", the window decides.
+            // The audit sees it reached, or the run stops.
             if let Some(message) = missing {
                 if !reminded {
                     reminded = true;
@@ -4262,7 +4263,6 @@ async fn run(
                     continue;
                 }
                 settled = message == FOLLOW_UP_UNVERIFIED
-                    && actions.attempts == 0
                     && !ctx.cfg.dry_run
                     && llm.uses_cloud_for(LlmRole::Plan)
                     && audit_claim(
@@ -4358,6 +4358,7 @@ async fn run(
             // A summary of what it did is a claim too: only a goal that asked a question is
             // answered rather than checked.
             if actions.attempts > 0
+                && !settled
                 && !required.answer
                 && !ctx.cfg.dry_run
                 && llm.uses_cloud_for(LlmRole::Plan)
