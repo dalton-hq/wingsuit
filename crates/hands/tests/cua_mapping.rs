@@ -13,7 +13,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use wingsuit_hands::cua::{self, CuaMcpDriver};
-use wingsuit_hands::driver::{Driver, Effect, ElementRef};
+use wingsuit_hands::driver::{Driver, Effect, ElementRef, Press};
 use wingsuit_hands::error::DriverError;
 use wingsuit_hands::mcp::{McpClient, rpc_result};
 use wingsuit_proto::screen::{Rect, WindowRef};
@@ -1840,6 +1840,83 @@ async fn driver_maps_tool_errors() {
         d.snapshot("A", TEXTEDIT).await,
         Err(DriverError::NotFound(_))
     ));
+}
+
+/// cua-driver's `set_value` on a pop-up that has no such item lists the ones it has ("An unknown
+/// value lists the options"; its message reads `No option matching '…' in AXPopUpButton […].
+/// Available: […]`). The error carries that list, and only that list, so the next turn can pick a
+/// real option. Whatever the code: a thrown call (`tool_invocation_failed`) or `option_not_found`.
+#[tokio::test]
+async fn set_value_on_an_unknown_option_lists_the_choices() {
+    let fake = FakeCua::new(&[]);
+    let d = fake.driver();
+    for code in ["tool_invocation_failed", "option_not_found"] {
+        fake.reply_once(
+            "set_value",
+            json!({
+                "isError": true,
+                "content": [{"type": "text", "text": "No option matching 'Huge' in AXPopUpButton [4] \"Size\". Available: [Small, Medium, Large]\nTry the foreground."}],
+                "structuredContent": {"code": code}
+            }),
+        );
+        let err = d.set_value("A", &text_area(), "Huge").await.unwrap_err();
+        let DriverError::NotFound(text) = &err else {
+            panic!("{code}: {err:?}");
+        };
+        assert!(text.contains("Small, Medium, Large"), "{code}: {text}");
+        assert!(!text.contains("foreground"), "{code}: {text}");
+        assert!(!text.contains("AXPopUpButton"), "{code}: {text}");
+    }
+    // A refusal for another reason keeps its own code: a covered pop-up still needs the screen.
+    fake.reply_once(
+        "set_value",
+        json!({
+            "isError": true,
+            "content": [{"type": "text", "text": "popup would raise its window"}],
+            "structuredContent": {"code": "background_unavailable"}
+        }),
+    );
+    assert_eq!(
+        d.set_value("A", &text_area(), "Huge").await,
+        Err(DriverError::BackgroundUnsupported(
+            "background_unavailable".into()
+        ))
+    );
+}
+
+/// A double-click opens an item and a right-click shows its menu: both go by the element's
+/// token, in the background, without the new-window wait, never as a plain click. A context
+/// menu over a covered window is refused, because it would raise the window.
+#[tokio::test]
+async fn double_and_right_click_go_by_token_in_the_background() {
+    let fake = FakeCua::new(&[]);
+    let d = fake.driver();
+    for (press, tool) in [
+        (Press::Double, "double_click"),
+        (Press::Right, "right_click"),
+    ] {
+        d.press_as("A", &text_area(), press).await.unwrap();
+        let args = fake.last_args(tool);
+        assert_background_no_wait(&args, tool);
+        assert_eq!(args["element_token"], "s00000003:1", "{tool}: {args}");
+        assert!(args.get("x").is_none(), "{tool}: {args}");
+        assert!(args.get("modifier").is_none(), "{tool}: {args}");
+    }
+    assert_eq!(fake.count("click"), 0);
+    for code in ["context_menu_would_raise_window", "background_unavailable"] {
+        fake.reply_once(
+            "right_click",
+            json!({
+                "isError": true,
+                "content": [{"type": "text", "text": "a context menu would raise the window"}],
+                "structuredContent": {"code": code}
+            }),
+        );
+        assert_eq!(
+            d.press_as("A", &text_area(), Press::Right).await,
+            Err(DriverError::BackgroundUnsupported(code.into()))
+        );
+    }
 }
 
 #[tokio::test]

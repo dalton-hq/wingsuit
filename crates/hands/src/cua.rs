@@ -28,7 +28,9 @@ use wingsuit_proto::screen::{Element, MenuCommand, Rect, WindowInfo, WindowRef, 
 use wingsuit_proto::secret::names_secret;
 
 use crate::daemon::{self, ProcessTable, SystemProcesses};
-use crate::driver::{ActionOutcome, Driver, Effect, ElementRef, WebButtonLayer, web_contains};
+use crate::driver::{
+    ActionOutcome, Driver, Effect, ElementRef, Press, WebButtonLayer, web_contains,
+};
 use crate::error::DriverError;
 use crate::mcp::McpClient;
 use crate::menu::{MenuCache, MenuRead};
@@ -204,6 +206,15 @@ fn check_refusal(result: &Value) -> Result<(), DriverError> {
     });
     if is_error || refused {
         let code = structured.and_then(error_code);
+        // A value the control does not offer: the options it does, and nothing else the driver
+        // said, so the next try can name a real one.
+        if matches!(code, None | Some(GENERIC_FAILURE | OPTION_NOT_FOUND))
+            && let Some(choices) = offered_choices(result)
+        {
+            return Err(DriverError::NotFound(format!(
+                "no such option; the choices are: {choices}"
+            )));
+        }
         // A generic failure keeps the driver's own first sentence: the code alone says nothing.
         if code == Some(GENERIC_FAILURE)
             && let Some(text) = result
@@ -223,6 +234,32 @@ fn check_refusal(result: &Value) -> Result<(), DriverError> {
 
 /// cua-driver's code for a call that threw: its text is the only account of why.
 const GENERIC_FAILURE: &str = "tool_invocation_failed";
+
+/// cua-driver's code for a value a pop-up or menu does not offer.
+const OPTION_NOT_FOUND: &str = "option_not_found";
+
+/// The options a refused `set_value` lists: cua-driver ends its message for an unknown pop-up
+/// value with `Available: [A, B, C]`. Only the list is kept (at most 400 characters): the rest
+/// of the message is driver prose.
+fn offered_choices(result: &Value) -> Option<String> {
+    fn strings<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
+        match v {
+            Value::String(s) => out.push(s),
+            Value::Array(items) => items.iter().for_each(|i| strings(i, out)),
+            Value::Object(map) => map.values().for_each(|i| strings(i, out)),
+            _ => {}
+        }
+    }
+    let mut texts = Vec::new();
+    strings(result, &mut texts);
+    texts.into_iter().find_map(|text| {
+        let start = ["Available: [", "Available options: ["]
+            .iter()
+            .find_map(|m| text.find(m).map(|at| at + m.len()))?;
+        let list = text[start..].split(']').next()?.trim();
+        (!list.is_empty() && text[start..].contains(']')).then(|| list.chars().take(400).collect())
+    })
+}
 
 /// The action's own sentence. Only the first paragraph of the summary is kept
 /// (the text before the first blank line): everything the driver appends about
@@ -2292,6 +2329,28 @@ impl Driver for CuaMcpDriver {
             session,
             target.win,
             "click",
+            json!({"element_token": target.token}),
+        )
+        .await
+    }
+
+    /// `double_click` performs AXOpen and `right_click` AXShowMenu, by the element's token, so
+    /// neither moves the pointer. A context menu over a covered window is refused
+    /// (`context_menu_would_raise_window`), never retried in the foreground.
+    async fn press_as(
+        &self,
+        session: &str,
+        target: &ElementRef,
+        press: Press,
+    ) -> Result<ActionOutcome, DriverError> {
+        let tool = match press {
+            Press::Double => "double_click",
+            Press::Right => "right_click",
+        };
+        self.act(
+            session,
+            target.win,
+            tool,
             json!({"element_token": target.token}),
         )
         .await

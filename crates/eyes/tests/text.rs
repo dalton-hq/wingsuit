@@ -27,3 +27,18 @@ fn roles() {
     assert!(ACTIONABLE_ROLES.contains(&"AXButton"));
     assert!(!ACTIONABLE_ROLES.contains(&"AXStaticText"));
 }
+
+/// Steppers, date fields and time fields take a value (`set`), so the loop is offered them,
+/// under short names a model reads at a glance.
+#[test]
+fn value_controls_are_offered() {
+    for (role, short) in [
+        ("AXSlider", "slider"),
+        ("AXIncrementor", "stepper"),
+        ("AXDateField", "date"),
+        ("AXTimeField", "time"),
+    ] {
+        assert!(ACTIONABLE_ROLES.contains(&role), "{role}");
+        assert_eq!(short_role(role), short);
+    }
+}

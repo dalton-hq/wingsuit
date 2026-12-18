@@ -60,7 +60,8 @@
             "properties": {
               "do": {
                 "enum": [
-                  "select"
+                  "select",
+                  "set"
                 ],
                 "type": "string"
               },
@@ -97,6 +98,33 @@
             "required": [
               "at",
               "do"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "do": {
+                "enum": [
+                  "click"
+                ],
+                "type": "string"
+              },
+              "how": {
+                "enum": [
+                  "double",
+                  "right"
+                ],
+                "type": "string"
+              },
+              "n": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "do",
+              "how",
+              "n"
             ],
             "type": "object"
           },

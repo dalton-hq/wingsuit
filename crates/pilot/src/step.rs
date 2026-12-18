@@ -74,6 +74,7 @@ use wingsuit_eyes::ocr::{self, elements_from_ocr};
 use wingsuit_eyes::roles::short_role;
 use wingsuit_eyes::sparse;
 use wingsuit_eyes::text::words;
+use wingsuit_hands::driver::Press;
 use wingsuit_hands::{DriverError, Effect, ElementRef, ScrollPosition};
 use wingsuit_llm::router::LlmRole;
 use wingsuit_proto::clock::now_ns;
@@ -439,6 +440,24 @@ pub(crate) enum Aim {
     Menu(Vec<String>),
     /// An app, by name: opened (or found running) without activating it.
     App(String),
+    /// The whole value of what the inner aim finds (an [`Aim::Element`], or an [`Aim::Link`] on
+    /// a page), written with `set_value`: a field's text, a pop-up's option, a slider's,
+    /// stepper's or date field's value. The intent's dictation is the value.
+    Value(Box<Aim>),
+    /// What the inner aim finds, pressed with [`Driver::press_as`](wingsuit_hands::Driver::press_as)
+    /// instead of a click: a double-click opens it, a right-click shows its menu.
+    As(Press, Box<Aim>),
+}
+
+impl Aim {
+    /// What the action is aimed at: a wrapper's inner aim ([`Aim::Value`], [`Aim::As`]), else
+    /// the aim itself.
+    fn target(&self) -> &Aim {
+        match self {
+            Aim::Value(inner) | Aim::As(_, inner) => inner,
+            aim => aim,
+        }
+    }
 }
 
 /// What an attempt did, filled in as it goes.
@@ -734,7 +753,9 @@ async fn attempt(
         _ => None,
     });
     let dismiss = forced.is_some_and(|f| matches!(f.aim, Aim::Dismiss(_)));
-    let page_link = dismiss || forced.is_some_and(|f| matches!(f.aim, Aim::Link(_)));
+    let page_link = dismiss || forced.is_some_and(|f| matches!(f.aim.target(), Aim::Link(_)));
+    // A value written whole (`set`), not typed in.
+    let value = forced.is_some_and(|f| matches!(f.aim, Aim::Value(_)));
     let changed = if dismiss {
         "I couldn't verify the dialog again, so I didn't click."
     } else if page_link {
@@ -758,7 +779,7 @@ async fn attempt(
         return no_match(ctx, intent);
     }
     let mut revision = viewport::revision(ctx, win);
-    let observed = match forced.map(|f| &f.aim) {
+    let observed = match forced.map(|f| f.aim.target()) {
         _ if browser_dictation => {
             read_snapshot(ctx, win.win, intent, true)
                 .await
@@ -1188,8 +1209,9 @@ async fn attempt(
             return StepOutcome::Failed("the answer matches no candidate".into());
         };
         // Typing is kept only with words to type and a target that takes them; otherwise it
-        // is a click (a menu command is pressed).
-        let action = if action == ActionKind::Type && !compose && !takes_typing(&target) {
+        // is a click (a menu command is pressed). A value written whole goes to the element
+        // whatever it is: a pop-up takes its option that way, a slider its value.
+        let action = if action == ActionKind::Type && !compose && !value && !takes_typing(&target) {
             ActionKind::Click
         } else {
             action
@@ -1822,6 +1844,7 @@ async fn attempt(
                     Acted {
                         action,
                         document,
+                        value,
                         save_url,
                         page: page_link,
                         formatting,
@@ -1856,9 +1879,11 @@ async fn attempt(
                     };
                     span.attr("outcome", json!(outcome)).end();
                 }
+                // A whole value written again replaces it again: never a doubled write.
                 let uncertain_write = action == ActionKind::Type
                     && intent.dictation.is_some()
                     && !document
+                    && !value
                     && current.menu.is_none()
                     && passed != Some(true)
                     && (changed
@@ -3911,6 +3936,13 @@ async fn act(
                 Some(keys) => d.press_keys(s, win.win, keys).await.map(Some),
                 None => Err(DriverError::NotFound(copy::NO_SHORTCUT.to_string())),
             },
+            // A double or right click: the driver's own press by the element, never a point.
+            (ActionKind::Click, Some(el)) if let Some(Aim::As(press, _)) = aim => {
+                d.press_as(s, el, *press).await.map(Some)
+            }
+            (ActionKind::Click, None) if matches!(aim, Some(Aim::As(..))) => Err(
+                DriverError::NotFound("no element to double or right click".into()),
+            ),
             (ActionKind::Click | ActionKind::Select, Some(el)) => d.click(s, el).await.map(Some),
             // Only pixels located it: click the point the ghost cursor showed.
             (ActionKind::Click | ActionKind::Select, None) if target.point.is_some() => {
@@ -3919,7 +3951,7 @@ async fn act(
             }
             // With no words to type, typing means "put the caret there": the user dictates next.
             (ActionKind::Type, Some(el)) => match intent.dictation.as_deref() {
-                Some(text) if matches!(aim, Some(Aim::Document(_))) => {
+                Some(text) if matches!(aim, Some(Aim::Document(_) | Aim::Value(_))) => {
                     d.set_value(s, el, text).await.map(Some)
                 }
                 Some(text) => d.type_text(s, el, text).await.map(Some),
@@ -3976,6 +4008,8 @@ enum Check<'a> {
 struct Acted<'a> {
     action: ActionKind,
     document: bool,
+    /// A whole value written with `set_value` (`set`): the check reads the value back.
+    value: bool,
     save_url: Option<String>,
     page: bool,
     formatting: Option<FormatCommand>,
@@ -4244,6 +4278,24 @@ async fn check_action(
             (changed, Some(ok))
         }
         Check::Window(before)
+            if acted.value
+                && let Some(text) = intent.dictation.as_deref() =>
+        {
+            // The value read back: what was asked for, or (a date the app writes its own way)
+            // any new value, which the next look shows. The same value as before is no change,
+            // unless the driver read the new one back itself.
+            seen_after = read_snapshot(ctx, win.win, intent, acted.page).await.ok();
+            let (was, now) = field_values(before, seen_after.as_ref(), acted.target);
+            let changed = was.zip(now).is_some_and(|(a, b)| a != b);
+            let passed = match now {
+                Some(now) if same_value(now, text) => Some(true),
+                _ if acted.effect == Effect::Confirmed => Some(true),
+                Some(_) => Some(changed),
+                None => None,
+            };
+            (changed || passed == Some(true), passed)
+        }
+        Check::Window(before)
             if acted.action == ActionKind::Type
                 && acted.menu.is_none()
                 && let Some(text) = intent.dictation.as_deref() =>
@@ -4309,6 +4361,18 @@ async fn check_action(
         .attr("passed", json!(passed))
         .end();
     (changed, passed, seen_after)
+}
+
+/// Whether a value read back is the one written: the same words in any case (a pop-up matches
+/// its option's title that way), or the same number ("70" and "70.0").
+fn same_value(read: &str, written: &str) -> bool {
+    let (read, written) = (read.trim(), written.trim());
+    read.eq_ignore_ascii_case(written)
+        || read
+            .parse::<f64>()
+            .ok()
+            .zip(written.parse::<f64>().ok())
+            .is_some_and(|(a, b)| a == b)
 }
 
 /// The value `target` held before the action and holds after it, each when it can be read.
@@ -5143,7 +5207,7 @@ fn compose_context(win: &WindowInfo, snap: Option<&WindowSnapshot>, target: &Tar
 
 /// The target deep think named, in the window as it is now.
 fn forced_target(seen: &Seen, win: &WindowInfo, intent: &Intent, f: &Forced) -> Option<Target> {
-    match &f.aim {
+    match f.aim.target() {
         Aim::Dismiss(dialog) => {
             if f.action != ActionKind::Click {
                 return None;
@@ -5226,6 +5290,8 @@ fn forced_target(seen: &Seen, win: &WindowInfo, intent: &Intent, f: &Forced) -> 
             menu: Some(path.clone()),
         }),
         Aim::App(_) => seen.target(1),
+        // `target` never returns a wrapper.
+        Aim::Value(_) | Aim::As(..) => None,
     }
 }
 
