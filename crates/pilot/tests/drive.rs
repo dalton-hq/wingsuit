@@ -1101,8 +1101,33 @@ async fn a_parse_retry_shares_the_first_turn_deadline() {
         h.host.as_ref(),
     )
     .await;
-    assert_eq!(out.end, DriveEnd::Stopped(copy::DRIVE_SLOW.into()));
+    // A garbled answer and then no time left: the planner could not answer, which reads as
+    // confused (with nothing stronger to hand the turn to).
+    assert_eq!(out.end, DriveEnd::Stopped(copy::DRIVE_CONFUSED.into()));
     assert!(started.elapsed() < Duration::from_secs(46));
+}
+
+/// Live 2026-12-18: flash-lite's first answer ran to its token limit, the retry ran out the
+/// turn's time, and the run stopped at "took too long" with the reasoning model idle. A garbled
+/// answer and a retry out of time is two answers that did not work: the reasoning model takes
+/// the turn.
+#[tokio::test(start_paused = true)]
+async fn a_garbled_answer_then_a_slow_retry_goes_to_the_reasoning_model() {
+    let llm = ScriptLlm::slow(vec![
+        (Duration::ZERO, raw("{\"note\": \"Writing")),
+        (Duration::from_secs(60), says(turn("Done", vec![], true))),
+        (Duration::ZERO, says(answer_turn("Nothing to do."))),
+    ]);
+    let h = cloud_harness(llm.clone());
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("read the note"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(matches!(out.end, DriveEnd::Done { .. }), "{:?}", out.end);
+    assert_eq!(llm.requests().last().unwrap().0, REASON_MODEL);
 }
 
 #[tokio::test(start_paused = true)]

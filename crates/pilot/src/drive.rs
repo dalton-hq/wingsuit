@@ -1559,6 +1559,9 @@ async fn decide(
     let gap = deadline(ctx, llm, first, mind);
     let expires = started + gap;
     let cap = started + TURN_CAP.max(gap);
+    // A first answer that did not work: a retry that then runs out of time is a planner that
+    // could not answer, not merely a slow one.
+    let mut garbled = false;
     for attempt in 0..2 {
         cost.attempts += 1;
         let res = match ticket
@@ -1573,7 +1576,8 @@ async fn decide(
             Err(end) => return (Err(NoPlan::End(end)), model, ms_since(started)),
         };
         let res = match res {
-            Err(_) => return (Err(NoPlan::Slow), model, ms_since(started)),
+            Err(()) if garbled => return (Err(NoPlan::Confused), model, ms_since(started)),
+            Err(()) => return (Err(NoPlan::Slow), model, ms_since(started)),
             Ok(Err(e)) => {
                 return (
                     Err(NoPlan::Unreachable(e.to_string())),
@@ -1593,6 +1597,7 @@ async fn decide(
         match parsed {
             Ok(turn) => return (Ok(turn), model, ms_since(started)),
             Err(why) if attempt == 0 => {
+                garbled = true;
                 host.progress(Progress::RetryPlan);
                 req.messages.push(LlmMessage {
                     role: Role::Assistant,
