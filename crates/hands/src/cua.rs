@@ -700,6 +700,10 @@ enum Shot {
 /// pixels, the error is still under a point on a window up to 1800 points wide.
 const CLICK_CAPTURE_MAX: u32 = 1000;
 
+/// How long a capture's window bounds stand for the next click without a window list: the
+/// spots of one batch go out about half a second apart.
+const RECENT_FRAME: Duration = Duration::from_secs(2);
+
 fn parse_capture(structured: &Value) -> Option<Capture> {
     let id = structured
         .get("capture_id")
@@ -746,6 +750,8 @@ struct Transport {
     token_prefix: String,
     client: Option<McpClient>,
     captures: HashMap<WindowRef, Capture>,
+    /// Each window's bounds as its latest capture saw them, and when.
+    frames: HashMap<WindowRef, (Rect, tokio::time::Instant)>,
     foreground: bool,
 }
 
@@ -758,6 +764,7 @@ impl Transport {
             token_prefix: String::new(),
             client: None,
             captures: HashMap::new(),
+            frames: HashMap::new(),
             foreground: false,
         }
     }
@@ -1656,6 +1663,29 @@ impl CuaMcpDriver {
     }
 
     /// Captures are scoped to the same transport as their eventual click.
+    /// A capture of its own for one click: taken now, and out of the cache, because the click
+    /// consumes its id.
+    async fn click_capture(
+        &self,
+        slot: &mut Option<Transport>,
+        win: WindowRef,
+    ) -> Result<Capture, DriverError> {
+        self.take_capture(
+            slot,
+            win,
+            tokio::time::Instant::now() + CAPTURE_TIMEOUT,
+            Shot::ForClick,
+        )
+        .await?;
+        slot.as_mut()
+            .and_then(|t| t.captures.remove(&win))
+            .ok_or_else(|| {
+                DriverError::Protocol(
+                    "capture without capture_id, screenshot_width or window_bounds".into(),
+                )
+            })
+    }
+
     async fn take_capture(
         &self,
         slot: &mut Option<Transport>,
@@ -1687,10 +1717,10 @@ impl CuaMcpDriver {
             .await
             .map_err(|_| DriverError::Timeout)??;
         if let Some(capture) = parse_capture(result.get("structuredContent").unwrap_or(&result)) {
-            slot.as_mut()
-                .expect("successful capture")
-                .captures
-                .insert(win, capture);
+            let t = slot.as_mut().expect("successful capture");
+            t.frames
+                .insert(win, (capture.bounds, tokio::time::Instant::now()));
+            t.captures.insert(win, capture);
         }
         Ok(result)
     }
@@ -2076,33 +2106,28 @@ impl Driver for CuaMcpDriver {
         // it serves exactly one click.
         let channel = self.session(session);
         let mut slot = channel.lock().await;
-        let window = self.window_on(&mut slot, win).await?;
-        let known = slot
-            .as_mut()
-            .and_then(|t| t.captures.remove(&win))
-            .filter(|c| c.bounds == window.frame);
-        let capture = match known {
-            Some(c) => c,
-            None => {
-                self.take_capture(
-                    &mut slot,
-                    win,
-                    tokio::time::Instant::now() + CAPTURE_TIMEOUT,
-                    Shot::ForClick,
-                )
-                .await?;
-                slot.as_mut()
-                    .and_then(|t| t.captures.remove(&win))
-                    .ok_or_else(|| {
-                        DriverError::Protocol(
-                            "capture without capture_id, screenshot_width or window_bounds".into(),
-                        )
-                    })?
-            }
+        // The window bounds the point was measured against. A capture taken earlier is checked
+        // against the window list, read now. The next click of a batch, straight after another
+        // capture of this window, is measured against that capture's bounds: no list is read.
+        let cached = slot.as_mut().and_then(|t| t.captures.remove(&win));
+        let recent = slot
+            .as_ref()
+            .and_then(|t| t.frames.get(&win))
+            .filter(|(_, seen)| seen.elapsed() < RECENT_FRAME)
+            .map(|(frame, _)| *frame);
+        let expected = match (&cached, recent) {
+            (None, Some(frame)) => frame,
+            _ => self.window_on(&mut slot, win).await?.frame,
         };
-        if capture.bounds != window.frame {
+        let capture = match cached {
+            Some(c) if c.bounds == expected => c,
+            _ => self.click_capture(&mut slot, win).await?,
+        };
+        // A window that moved since would put the point on something else.
+        if capture.bounds != expected {
             return Err(DriverError::StaleElement("capture_bounds".into()));
         }
+        let bounds = capture.bounds;
         // A click in front moves the user's real pointer (lent on their yes): it goes back.
         #[cfg(target_os = "macos")]
         let lent = slot
@@ -2124,18 +2149,10 @@ impl Driver for CuaMcpDriver {
         // take a fresh one of the same window and click the same point once more.
         if matches!(&done, Err(DriverError::Protocol(code)) if code == "capture_expired" || code == "capture_stale")
         {
-            self.take_capture(
-                &mut slot,
-                win,
-                tokio::time::Instant::now() + CAPTURE_TIMEOUT,
-                Shot::ForClick,
-            )
-            .await?;
-            let fresh = slot
-                .as_mut()
-                .and_then(|t| t.captures.remove(&win))
-                .ok_or_else(|| DriverError::Protocol("capture without capture_id".into()))?;
-            if fresh.bounds != window.frame {
+            let fresh = self.click_capture(&mut slot, win).await?;
+            // The point was measured against the first capture's window: one that moved since
+            // would put it on something else.
+            if fresh.bounds != bounds {
                 return Err(DriverError::StaleElement("capture_bounds".into()));
             }
             done = self.act_on(&mut slot, win, "click", args(&fresh)).await;

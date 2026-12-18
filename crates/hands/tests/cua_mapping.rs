@@ -1065,6 +1065,45 @@ async fn click_point_scale_is_per_window() {
     }
 }
 
+/// The next click of a batch, straight after another capture of the same window, is measured
+/// against that capture's bounds: no window list is read for it. Each spot click on a drawn
+/// board paid for one (Binairo in Dia, 2026-12-18: 39 clicks at about 0.5 s each). A window that
+/// moved in between still refuses the click.
+#[tokio::test]
+async fn the_next_click_of_a_batch_reads_no_window_list() {
+    let fake = FakeCua::new(&[]);
+    fake.set(
+        "get_window_state",
+        capture_reply(1312.0, TEXTEDIT_BOUNDS, "cap-1"),
+    );
+    let d = fake.driver();
+    d.click_point("A", TEXTEDIT, 205.0, 134.0).await.unwrap();
+    let listed = fake.count("list_windows");
+    fake.set(
+        "get_window_state",
+        capture_reply(1312.0, TEXTEDIT_BOUNDS, "cap-2"),
+    );
+    d.click_point("A", TEXTEDIT, 215.0, 144.0).await.unwrap();
+    assert_eq!(
+        fake.count("list_windows"),
+        listed,
+        "no list for the next click"
+    );
+    assert_eq!(fake.last_args("click")["capture_id"], "cap-2");
+    assert_close(&fake.last_args("click")["x"], 40.0);
+
+    // The window moved between two clicks: the point is refused, nothing is clicked.
+    fake.set(
+        "get_window_state",
+        capture_reply(1312., (300., 92., 656., 422.), "moved"),
+    );
+    assert!(matches!(
+        d.click_point("A", TEXTEDIT, 225.0, 154.0).await,
+        Err(DriverError::StaleElement(_))
+    ));
+    assert_eq!(fake.count("click"), 2);
+}
+
 #[tokio::test]
 async fn click_point_consumes_the_capture() {
     // A click consumes its capture_id atomically (the click schema), so a
