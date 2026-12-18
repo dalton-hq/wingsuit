@@ -4068,10 +4068,14 @@ async fn run(
                 return DriveEnd::Stopped(copy::DRIVE_INCOMPLETE.into());
             }
         }
-        // With the tab hidden, the one way on is another app: anything else stays in a page
-        // that cannot be verified.
+        // With the tab hidden, the one way on is another app or a page opened in the
+        // background (`go` opens it beside the tab, never in it): anything else stays in a
+        // page that cannot be verified.
         if hidden
-            && (plan.actions.iter().any(|a| a.verb != Verb::Open)
+            && (plan
+                .actions
+                .iter()
+                .any(|a| !matches!(a.verb, Verb::Open | Verb::Go))
                 || (plan.actions.is_empty() && plan.ask.is_none()))
         {
             return DriveEnd::Stopped(copy::DRIVE_PAGE_CHANGED.into());

@@ -402,7 +402,7 @@ pub const DRIVE_PAGE_CHANGED: &str = "I couldn't verify the requested page, so I
 /// The task loop left a page that cannot do the request, without saying why.
 pub const DRIVE_UNSUITABLE: &str = "This page can't do that, so I left it alone.";
 /// History for the agent when the focused browser tab could not be verified and is hidden.
-pub const DRIVE_TAB_HIDDEN: &str = "The focused browser tab's page could not be verified, so it is hidden and nothing in it can be used. If the request is about another window, open that app. Otherwise ask.";
+pub const DRIVE_TAB_HIDDEN: &str = "The focused browser tab's page could not be verified, so it is hidden and nothing in it can be used. If the request needs a web page, go to its address; if it is about another window, open that app. Otherwise ask.";
 /// The model did not answer within the loop's deadline.
 pub const DRIVE_SLOW: &str = "The model took too long, so I stopped.";
 /// The task loop ran past its time for one goal.

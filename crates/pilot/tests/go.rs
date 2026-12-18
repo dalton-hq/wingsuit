@@ -159,3 +159,72 @@ async fn the_agent_opens_a_page_through_the_web_rule_in_the_background() {
         status(&p)
     );
 }
+
+/// Safari in front showing a page on this Mac: its address is no web address, so the loop
+/// never reads or acts in it.
+fn local_page() -> WindowSnapshot {
+    let mut bar = el(0, "AXTextField", "Address bar", r(50., 30.));
+    bar.value = Some("file:///Users/me/plans.html".into());
+    bar.path = "AXWindow/AXToolbar/AXTextField".into();
+    let mut root = el(1, "AXWebArea", "plans", r(0., 60.));
+    root.path = "AXWindow/AXWebArea".into();
+    root.value = Some("file:///Users/me/plans.html".into());
+    let mut text = el(2, "AXStaticText", "Surprise party on Friday", r(35., 190.));
+    text.path = "AXWindow/AXWebArea/AXStaticText".into();
+    WindowSnapshot {
+        info: info(
+            WindowRef {
+                pid: 40,
+                window_id: 401,
+            },
+            "Safari",
+            "com.apple.Safari",
+            "plans",
+            true,
+        ),
+        elements: vec![bar, root, text],
+        t_ns: 1,
+    }
+}
+
+/// A tab whose page can't be verified stays hidden, but it is no dead end: the agent may still
+/// open the page the request names, in the background, and work there.
+#[tokio::test(start_paused = true)]
+async fn from_a_tab_that_cannot_be_verified_the_agent_still_opens_the_page_it_needs() {
+    const WIKI: &str = "https://en.wikipedia.org/wiki/Eiffel_Tower";
+    let go = format!(
+        r#"{{"note":"Opening the article","actions":[{{"do":"go","url":"{WIKI}"}}],"done":false,"answer":null,"ask":null}}"#
+    );
+    let answer = r#"{"note":"Found it","actions":[],"done":true,"answer":"It was completed in 1889.","ask":null}"#;
+    let (p, browser, brain) = go_pilot(&[&go, answer]);
+    p.fake.add_window(local_page());
+    type_task(
+        &p,
+        "t1",
+        "in Safari, find out on Wikipedia when the Eiffel Tower was completed",
+        None,
+    )
+    .await;
+    idle(&p).await;
+    assert_eq!(
+        *browser.opened.lock().unwrap(),
+        [(WIKI.to_string(), OpenMode::Background)],
+        "{:?}",
+        status(&p)
+    );
+    assert_eq!(*browser.shown.lock().unwrap(), 0);
+    for (_, request) in brain.requests() {
+        assert!(
+            !format!("{:?}", request.messages).contains("Surprise party"),
+            "the hidden page was shown"
+        );
+    }
+    assert!(
+        matches!(
+            status(&p).outcomes.as_slice(),
+            [(_, StepOutcome::Answered { text })] if text.contains("1889")
+        ),
+        "{:?}",
+        status(&p)
+    );
+}
