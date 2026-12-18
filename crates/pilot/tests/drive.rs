@@ -8381,6 +8381,89 @@ async fn a_text_area_shows_its_styles_run_by_run() {
     assert!(audit.contains("\"Old\" Helvetica-Oblique 12 pt"), "{audit}");
 }
 
+/// A batch planned again on a screen it already ran on has brought the window back where it
+/// was: it does not reach the goal. It never runs twice; the next turn thinks harder with a
+/// picture, and the same cycle again ends the run. Live 2026-12-18: the quick model ran
+/// "select Groceries, cmd+b, select almond milk, cmd+i" 24 turns running, bold flipping on and
+/// off, and no check fired because no one action came twice in a row.
+#[tokio::test(start_paused = true)]
+async fn a_batch_planned_again_on_a_screen_it_came_back_to_never_runs_again() {
+    let cycle = || -> Turn {
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Note");
+            turn(
+                "Bold the title, italic the rest",
+                vec![
+                    act(json!({"do": "select", "n": n, "text": "Old"})),
+                    act(json!({"do": "key", "keys": "cmd+b"})),
+                    act(json!({"do": "select", "n": n, "text": "note"})),
+                    act(json!({"do": "key", "keys": "cmd+i"})),
+                ],
+                true,
+            )
+            .to_string()
+        })
+    };
+    let llm = ScriptLlm::new(vec![cycle(), cycle(), cycle(), cycle()]);
+    let fake = mail_driver();
+    fake.add_window(notes());
+    let plain = vec![StyledRun::new("Old note", "Helvetica 12 pt")];
+    fake.set_text_styles(NOTES, plain.clone());
+    // cmd+b flips "Old" bold and back; cmd+i (on "note") changes nothing.
+    let bold = std::sync::atomic::AtomicBool::new(false);
+    let m = Menus::new(
+        fake.clone(),
+        vec![menu(&["Format", "Bold"], Some("cmd+b"))],
+        move |fake: &FakeDriver, _path: &[String]| {
+            let now = !bold.fetch_xor(true, std::sync::atomic::Ordering::SeqCst);
+            fake.set_text_styles(
+                NOTES,
+                if now {
+                    vec![
+                        StyledRun::new("Old", "Helvetica-Bold 12 pt"),
+                        StyledRun::new("note", "Helvetica 12 pt"),
+                    ]
+                } else {
+                    vec![StyledRun::new("Old note", "Helvetica 12 pt")]
+                },
+            );
+        },
+    );
+    *m.screen.lock().unwrap() = Some(grey_png(1600, 1200));
+    let router = llm_router(llm.clone(), ScriptLlm::new(vec![]), true);
+    let s = llm_step_harness_with_driver(fake.clone(), m, PilotConfig::default(), router);
+    // A picture is taken only of a window the agent holds.
+    s.ctx
+        .leases
+        .lock()
+        .unwrap()
+        .acquire(&s.ctx.name, NOTES)
+        .unwrap();
+    let host = RecHost::default();
+    let out = drive(
+        &s.ctx,
+        &notes_win(),
+        &goal("make Old bold and note italic"),
+        &host,
+    )
+    .await;
+    let bolds = fake
+        .calls()
+        .iter()
+        .filter(|c| matches!(c, DriverCall::PressKeys { keys, .. } if keys == "cmd+b"))
+        .count();
+    // Turns 1 and 2 ran it (plain, then bold); turn 3 came back to plain and ran nothing.
+    assert_eq!(bolds, 2, "{:?}", fake.calls());
+    let turns = marks_named(&s.sink, "drive.turn");
+    assert_eq!(turns[3].attrs["mind"], "deep", "{turns:?}");
+    assert_eq!(turns[3].attrs["image"], true, "{turns:?}");
+    assert!(llm.seen(3).contains("came back"), "{}", llm.seen(3));
+    assert_eq!(
+        out.end,
+        DriveEnd::Stopped(wingsuit_pilot::copy::DRIVE_LOOPED.into())
+    );
+}
+
 /// Text all in one font says so once; a password field's styles are never read.
 #[tokio::test(start_paused = true)]
 async fn one_font_is_said_once_and_a_password_field_is_never_read() {

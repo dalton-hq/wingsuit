@@ -137,6 +137,9 @@ const COVER_NOTE: &str = "<cover>Something covers this page (an ad, a dialog or 
 const COVER_UNVERIFIED: &str = "something covers the page, but its close control can't be verified. Wait for it, or leave the page";
 /// A press refused because something covers the page.
 /// The first loop of a run, as the next turn reads it.
+/// A batch planned again on a screen it already ran on.
+const CAME_BACK: &str = "Nothing ran: you planned these same actions on this same screen before, and the window came back to it, so they do not reach the goal. A key like cmd+b or cmd+i turns a style on and off, and a step that changed nothing will change nothing again. Look at the picture and styles, work out what each step really did, and reach the goal another way";
+
 const LOOPED_ONCE: &str = "failed: the same action on an unchanged screen, a third time in a row. What it does may not show in the window's text (a selection, the caret): the picture shows the window. Do it another way, or check it worked before going on";
 const COVERED: &str = "something covers the page, so nothing under it can be pressed. Close it first ({\"do\":\"close\"}), wait for it, or leave the page";
 /// The last words of every turn: small models follow what they read last.
@@ -563,6 +566,8 @@ struct Observed {
     page: bool,
     /// Whether a cover the page's tree reports is on screen.
     cover: dismiss::Cover,
+    /// The `<styles>` block, empty when no text area told its fonts.
+    styles: String,
     /// The observation as the model reads it.
     text: String,
 }
@@ -1020,9 +1025,12 @@ async fn observe(
         text.push('\n');
     }
     text.push_str("</elements>\n");
-    if !styles.is_empty() {
-        text.push_str(&styles_block(&styles, &typed));
-    }
+    let styles = if styles.is_empty() {
+        String::new()
+    } else {
+        styles_block(&styles, &typed)
+    };
+    text.push_str(&styles);
     if !menus.is_empty() {
         let lines: Vec<String> = menus.iter().map(menu_line).collect();
         text.push_str(&format!("<menus>\n{}\n</menus>\n", lines.join("\n")));
@@ -1084,6 +1092,7 @@ async fn observe(
         text_frames,
         page,
         cover,
+        styles,
         text,
     })
 }
@@ -2263,6 +2272,25 @@ fn blocked_end(ctx: &AgentCtx, text: impl Into<String>) -> DriveEnd {
     let text = text.into();
     ctx.ui.send(CoreMsg::Bar(bar_problem(&ctx.name, &text)));
     DriveEnd::Ended(StepOutcome::Blocked(text))
+}
+
+/// A batch as what it does: each numbered action by the element it targets, since a number
+/// names a different element on another screen.
+fn batch_key(obs: &Observed, actions: &[Act]) -> String {
+    actions
+        .iter()
+        .map(|a| match a.n.and_then(|n| element(obs, n)) {
+            Some(e) => {
+                let act = Act {
+                    n: None,
+                    ..a.clone()
+                };
+                format!("{act:?} on {} {:?} {}", e.role, e.label, e.path)
+            }
+            None => format!("{a:?}"),
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// The element candidate `n` stands for.
@@ -4038,6 +4066,15 @@ async fn run(
     let mut navigated = false;
     let mut rejected = None;
     let mut repeats = 0;
+    // Each batch that ran, with the screen it ran on (its state and styles), and the last one.
+    // The batch that just ran, planned again on a screen it ran on before, goes round in a
+    // cycle (a toggle pressed on and off). Other steps in between are another round, and the
+    // same batch on a screen it left unchanged is the in-a-row checks' to judge (a key that
+    // moves the caret, a wait for a page).
+    let mut ran: std::collections::HashSet<(u64, String, String)> =
+        std::collections::HashSet::new();
+    let mut last_ran: Option<(u64, String, String)> = None;
+    let mut cycled = false;
     let mut reminded = false;
     let mut rejections = 0;
     let mut retry_plan = false;
@@ -4639,6 +4676,33 @@ async fn run(
             ));
             continue;
         }
+        // The batch that just ran, again, on a screen it ran on before: the window came back
+        // where it was, so the batch does not reach the goal (a toggle pressed on and off). It
+        // never runs again: the next turn thinks harder with a picture, and the same cycle
+        // again ends the run.
+        let tried = (
+            obs.state,
+            obs.styles.clone(),
+            batch_key(&obs, &plan.actions),
+        );
+        let came_back = ran.contains(&tried)
+            && last_ran
+                .as_ref()
+                .is_some_and(|last| last.2 == tried.2 && last != &tried);
+        if came_back {
+            if cycled {
+                return DriveEnd::Stopped(copy::DRIVE_LOOPED.into());
+            }
+            cycled = true;
+            retry_plan = true;
+            harder = true;
+            scratch.widen = true;
+            scratch.pictures = true;
+            history.push(CAME_BACK.into());
+            continue;
+        }
+        ran.insert(tried.clone());
+        last_ran = Some(tried);
         // A done with actions left is checked next turn; only a working turn marks now, on the
         // screen the model saw, before its batch runs.
         if !plan.done {
