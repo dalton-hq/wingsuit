@@ -603,3 +603,44 @@ async fn a_gemini_thinking_model_takes_the_requests_effort() {
         .unwrap();
     assert!(sent(&server).await.get("reasoning_effort").is_none());
 }
+
+/// A Flash-Lite model thinks least when its effort is left unsaid (3.1 at `minimal`, 2.5 not
+/// at all), so a request's low effort leaves it there: "low" would make the fast planner think
+/// longer on every turn. More than low is still asked for, and Gemini 3 Flash, whose own default
+/// is high, still gets low.
+#[tokio::test]
+async fn a_low_effort_leaves_a_flash_lite_model_at_its_least_thinking() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]
+        })))
+        .mount(&server)
+        .await;
+    let low = LlmRequest {
+        effort: Some(Effort::Low),
+        ..req(None)
+    };
+    for model in ["gemini-3.1-flash-lite", "gemini-2.5-flash-lite"] {
+        client(&server, "gemini")
+            .complete(model, &low)
+            .await
+            .unwrap();
+        let body = sent(&server).await;
+        assert!(body.get("reasoning_effort").is_none(), "{model}: {body}");
+    }
+    let medium = LlmRequest {
+        effort: Some(Effort::Medium),
+        ..req(None)
+    };
+    client(&server, "gemini")
+        .complete("gemini-2.5-flash-lite", &medium)
+        .await
+        .unwrap();
+    assert_eq!(sent(&server).await["reasoning_effort"], "medium");
+    client(&server, "gemini")
+        .complete("gemini-3-flash-preview", &low)
+        .await
+        .unwrap();
+    assert_eq!(sent(&server).await["reasoning_effort"], "low");
+}

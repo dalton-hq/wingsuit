@@ -167,6 +167,12 @@ fn takes_effort(provider: &str, model: &str) -> bool {
     provider == "gemini" && (model.starts_with("gemini-2.5") || model.starts_with("gemini-3"))
 }
 
+/// A Gemini model that thinks least with its effort unsaid (Flash-Lite: 3.1 at `minimal`, 2.5
+/// not at all), where "low" would make it think more.
+fn least_unsaid(model: &str) -> bool {
+    model.contains("flash-lite")
+}
+
 pub struct CompatClient {
     provider: &'static CompatProvider,
     http: reqwest::Client,
@@ -272,6 +278,7 @@ fn build_body(
     let effort = effort.or_else(|| {
         req.effort
             .filter(|_| takes_effort(p.name, model))
+            .filter(|e| !(*e == crate::Effort::Low && least_unsaid(model)))
             .map(crate::Effort::as_str)
     });
     let mut messages = vec![json!({"role": "system", "content": req.system})];
