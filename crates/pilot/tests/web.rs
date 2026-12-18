@@ -180,6 +180,14 @@ fn untouched(p: &P) {
 // ---------------------------------------------------------------- the task loop on a page
 
 /// What request `i` showed the model: its first text part.
+/// The task loop's own turns: every request but the audits of a "done".
+fn turns(llm: &FakeLlm) -> Vec<(String, wingsuit_llm::LlmRequest)> {
+    llm.requests()
+        .into_iter()
+        .filter(|(_, req)| !req.system.starts_with(wingsuit_pilot::drive::VERIFY_PROMPT))
+        .collect()
+}
+
 fn observation(llm: &FakeLlm, i: usize) -> String {
     shown(&llm.requests()[i].1)
 }

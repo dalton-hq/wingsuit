@@ -99,7 +99,7 @@ async fn an_open_page_named_by_its_title_or_this_tab_gets_the_planner_in_place()
             outcomes(&p)
         );
         assert_eq!(snapshots_of(&p.fake, MAIL), 0, "{text}");
-        assert_eq!(llm.requests().len(), 2, "{text}");
+        assert_eq!(turns(&llm).len(), 2, "{text}");
         let system = &llm.requests()[0].1.system;
         assert!(
             system.starts_with("You are the hands of Wingsuit"),
@@ -147,7 +147,7 @@ async fn a_game_already_in_front_is_played_where_it_is() {
             outcomes(&p)
         );
         assert_eq!(snapshots_of(&p.fake, MAIL), 0, "{text}");
-        let requests = llm.requests();
+        let requests = turns(&llm);
         assert_eq!(requests.len(), 3, "{text}");
         assert!(
             matches!(requests[0].1.messages[0].parts.as_slice(),

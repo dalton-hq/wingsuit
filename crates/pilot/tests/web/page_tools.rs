@@ -134,7 +134,7 @@ async fn a_whole_guess_runs_as_one_batch_of_page_clicks() {
         "{:?}",
         outcomes(&p)
     );
-    assert_eq!(llm.requests().len(), 2, "{:?}", outcomes(&p));
+    assert_eq!(turns(&llm).len(), 2, "{:?}", outcomes(&p));
     let after = observation(&llm, 1);
     assert!(after.contains("1st letter, C, correct"), "{after}");
     assert!(!first.contains("one action per observation"), "{first}");
@@ -151,7 +151,7 @@ async fn keys_reach_an_open_page() {
     let (p, _, llm) = page_pilot(&[typed, SOLVED]);
     panel(&p, "nyt wordle is open in safari, finish the game").await;
     assert_eq!(pressed(&p.fake), ["c r a n e return"], "{:?}", outcomes(&p));
-    assert_eq!(llm.requests().len(), 2);
+    assert_eq!(turns(&llm).len(), 2);
     let after = observation(&llm, 1);
     assert!(
         !after.contains("not available") && !after.contains("numbered control within"),
@@ -396,7 +396,7 @@ async fn a_page_wingsuit_opens_is_worked_by_the_task_loop() {
         "{:?}",
         outcomes(&p)
     );
-    assert_eq!(llm.requests().len(), 3, "{:?}", outcomes(&p));
+    assert_eq!(turns(&llm).len(), 3, "{:?}", outcomes(&p));
     let after = observation(&llm, 2);
     assert!(after.contains("1st letter, C, correct"), "{after}");
     assert!(
@@ -933,7 +933,7 @@ async fn a_frame_nobody_sees_leaves_the_page_pressable() {
     let (p, llm) = seeing_pilot(shows(), &[&press_enter(&first), SOLVED]);
     panel(&p, "nyt wordle is open in safari, finish the game").await;
     assert_eq!(clicks(&p.fake), ["m:60"], "{:?}", outcomes(&p));
-    assert_eq!(llm.requests().len(), 2, "{:?}", outcomes(&p));
+    assert_eq!(turns(&llm).len(), 2, "{:?}", outcomes(&p));
 }
 
 /// A frame whose own content shows keeps the page covered, and a refused
@@ -1603,7 +1603,7 @@ async fn a_failed_step_after_real_work_is_doubted_once_not_a_veto() {
         "{:?}",
         outcomes(&p)
     );
-    let asked = llm.requests();
+    let asked = turns(&llm);
     assert_eq!(asked.len(), 3, "one more look, then done stands");
     let doubt = format!("{:?}", asked[2].1.messages);
     assert!(doubt.contains("failed"), "{doubt}");

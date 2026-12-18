@@ -43,6 +43,8 @@ struct ScriptLlm {
     /// The audit calls (a model asked whether "done" is true), answered in order, then `{}`.
     verdicts: Mutex<VecDeque<String>>,
     audits: Mutex<Vec<LlmRequest>>,
+    /// The model each audit call went to.
+    audit_models: Mutex<Vec<String>>,
 }
 
 impl ScriptLlm {
@@ -57,6 +59,7 @@ impl ScriptLlm {
             others: Mutex::new(Vec::new()),
             verdicts: Mutex::new(VecDeque::new()),
             audits: Mutex::new(Vec::new()),
+            audit_models: Mutex::new(Vec::new()),
         })
     }
 
@@ -70,6 +73,10 @@ impl ScriptLlm {
 
     fn audits(&self) -> Vec<LlmRequest> {
         self.audits.lock().unwrap().clone()
+    }
+
+    fn audit_models(&self) -> Vec<String> {
+        self.audit_models.lock().unwrap().clone()
     }
 
     fn requests(&self) -> Vec<(String, LlmRequest)> {
@@ -98,6 +105,7 @@ impl LlmClient for ScriptLlm {
     async fn complete(&self, model: &str, req: &LlmRequest) -> Result<LlmResponse, LlmError> {
         if req.system.starts_with(wingsuit_pilot::drive::VERIFY_PROMPT) {
             self.audits.lock().unwrap().push(req.clone());
+            self.audit_models.lock().unwrap().push(model.to_string());
             let text = self
                 .verdicts
                 .lock()
@@ -6292,6 +6300,127 @@ async fn an_answer_is_not_audited() {
         out.end
     );
     assert!(llm.audits().is_empty());
+}
+
+/// A "done" that sums up what it did is still a claim that the goal is reached: when the goal
+/// asked no question, the screen is checked all the same.
+#[tokio::test(start_paused = true)]
+async fn a_done_that_sums_up_its_changes_is_audited() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            turn(
+                "Typing",
+                vec![act(
+                    json!({"do": "type", "n": n_of(seen, "Note"), "text": "hello"}),
+                )],
+                false,
+            )
+            .to_string()
+        }),
+        says(answer_turn("Put hello in the note in bold.")),
+        says(answer_turn("Put hello in the note.")),
+    ]);
+    llm.script_verdicts(&[
+        r#"{"verdict":"not_achieved","reason":"hello is not bold"}"#,
+        r#"{"verdict":"achieved","reason":""}"#,
+    ]);
+    let h = cloud_harness(llm.clone());
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("put hello in the note"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(llm.audits().len(), 2);
+    assert!(
+        llm.seen(2).contains("Not done yet: hello is not bold"),
+        "{}",
+        llm.seen(2)
+    );
+    assert!(
+        matches!(out.end, DriveEnd::Done { answer: Some(_) }),
+        "{:?}",
+        out.end
+    );
+}
+
+/// What the goal asks for can show only in how the window looks (bold, a colour): the text of
+/// the screen can't show it. The audit says so, and is asked again with a picture of the
+/// window, by the model that sees the screen.
+#[tokio::test(start_paused = true)]
+async fn an_audit_that_needs_the_picture_is_shown_the_window() {
+    let llm = type_then_done(2);
+    llm.script_verdicts(&[
+        r#"{"verdict":"needs_picture","reason":"bold shows only in the picture"}"#,
+        r#"{"verdict":"not_achieved","reason":"hello is not bold"}"#,
+        r#"{"verdict":"achieved","reason":""}"#,
+    ]);
+    let h = cloud_harness(llm.clone());
+    // The window may be pictured: this agent works in it, and the screen shows.
+    *h.menus.screen.lock().unwrap() = Some(grey_png(800, 600));
+    h.s.ctx
+        .leases
+        .lock()
+        .unwrap()
+        .acquire(&h.s.ctx.name, notes_win().win)
+        .unwrap();
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("put hello in the note"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    let audits = llm.audits();
+    assert_eq!(audits.len(), 3);
+    let pictured = |req: &LlmRequest| {
+        req.messages
+            .iter()
+            .flat_map(|m| &m.parts)
+            .any(|p| matches!(p, Part::ImagePng(_)))
+    };
+    assert!(!pictured(&audits[0]));
+    assert!(pictured(&audits[1]));
+    assert_eq!(llm.audit_models()[1], SEE_MODEL);
+    assert!(
+        llm.seen(2).contains("Not done yet: hello is not bold"),
+        "{}",
+        llm.seen(2)
+    );
+    let system = &audits[0].system;
+    assert!(system.contains("needs_picture"), "{system}");
+}
+
+/// A "needs_picture" with no picture to be had (capture refused) lets the done stand, as any
+/// audit that cannot answer does.
+#[tokio::test(start_paused = true)]
+async fn an_audit_that_cannot_have_its_picture_lets_done_stand() {
+    let llm = type_then_done(1);
+    llm.script_verdicts(&[
+        r#"{"verdict":"needs_picture","reason":"bold shows only in the picture"}"#,
+    ]);
+    let h = cloud_harness(llm.clone());
+    h.s.ctx
+        .leases
+        .lock()
+        .unwrap()
+        .acquire(&h.s.ctx.name, notes_win().win)
+        .unwrap();
+    h.s.fake.fail_on(
+        "capture_png",
+        wingsuit_hands::DriverError::NotFound("window".into()),
+    );
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("put hello in the note"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    assert_eq!(llm.audits().len(), 1);
 }
 
 // ---------------------------------------------------------------- words said while it works

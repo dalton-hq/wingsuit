@@ -74,7 +74,7 @@ pub const DRIVE_PROMPT: &str = include_str!("prompts/drive.md");
 pub const LOCAL_DRIVE_PROMPT: &str = include_str!("prompts/drive-local.md");
 /// The audit after a "done": a second look at the same screen, asked only whether the goal is
 /// really reached. Never starts with a loop prompt, so every other role's scripts ignore it.
-pub const VERIFY_PROMPT: &str = "You audit a computer-use agent that says it has finished. You get the user's goal, what the agent did, and what the screen shows now. Lines of the goal that start \"They added:\" are words the user said while the agent worked: where they disagree with earlier words, the newest words win. Decide only whether the goal is fully reached, judging by the screen and nothing else. Selecting text, typing text that was already there, pressing Save or Return, or a click that changed nothing do not change a font, size, colour, position, name or any other property. Say achieved only when the screen shows the change the user asked for, or the screen cannot show it and the actions plainly did it (a menu command or shortcut that does exactly that), or an action's own result line shows a tool that read the value back from the document and it matches the goal (\"The text is now 14 pt.\"). Otherwise say not_achieved and give one short reason naming what is still missing and one control that could do it. Answer with JSON: {\"verdict\": \"achieved\" | \"not_achieved\", \"reason\": \"...\"}.";
+pub const VERIFY_PROMPT: &str = "You audit a computer-use agent that says it has finished. You get the user's goal, what the agent did, and what the screen shows now. Lines of the goal that start \"They added:\" are words the user said while the agent worked: where they disagree with earlier words, the newest words win. Decide only whether the goal is fully reached, judging by the screen and nothing else. Selecting text, typing text that was already there, pressing Save or Return, or a click that changed nothing do not change a font, size, colour, position, name or any other property. Say achieved only when the screen shows the change the user asked for, or the screen cannot show it and the actions plainly did it (a menu command or shortcut that does exactly that), or an action's own result line shows a tool that read the value back from the document and it matches the goal (\"The text is now 14 pt.\"). Otherwise say not_achieved and give one short reason naming what is still missing and one control that could do it. With no picture of the window, when the goal asks for something that shows only in how the window looks (bold or italic text, a colour, a font, alignment, where things sit) and the text here cannot show it, say needs_picture: a picture of the window comes next. With a picture, judge that by the picture. Answer with JSON: {\"verdict\": \"achieved\" | \"not_achieved\" | \"needs_picture\", \"reason\": \"...\"}.";
 /// How many times one goal's "done" may be sent back before it stops and says why.
 const MAX_REJECTIONS: u32 = 2;
 static LOCAL_SCHEMA: LazyLock<Value> = LazyLock::new(|| {
@@ -1341,6 +1341,8 @@ fn turn_text(goal: &Goal, history: &[String], obs: &Observed, turn: usize, max: 
 enum Verdict {
     Achieved,
     NotAchieved(String),
+    /// The text of the screen can't show what the goal asks for: a picture of the window can.
+    NeedsPicture,
 }
 
 fn parse_verdict(text: &str) -> Option<Verdict> {
@@ -1352,6 +1354,7 @@ fn parse_verdict(text: &str) -> Option<Verdict> {
     let v: Value = serde_json::from_str(text).ok()?;
     match v.get("verdict")?.as_str()? {
         "achieved" => Some(Verdict::Achieved),
+        "needs_picture" => Some(Verdict::NeedsPicture),
         "not_achieved" => {
             let reason = v.get("reason").and_then(Value::as_str).unwrap_or("").trim();
             Some(Verdict::NotAchieved(if reason.is_empty() {
@@ -1369,7 +1372,7 @@ fn verdict_schema() -> Value {
         "type": "object",
         "additionalProperties": false,
         "properties": {
-            "verdict": {"type": "string", "enum": ["achieved", "not_achieved"]},
+            "verdict": {"type": "string", "enum": ["achieved", "not_achieved", "needs_picture"]},
             "reason": {"type": "string"}
         },
         "required": ["verdict", "reason"]
@@ -1377,14 +1380,29 @@ fn verdict_schema() -> Value {
 }
 
 /// Asks the planning model whether `text` (the goal, the history and the screen) shows the goal
-/// reached. Short timeout; any failure is `None`.
-async fn audit_done(ctx: &AgentCtx, llm: &LlmRouter, text: String) -> Option<Verdict> {
-    let (client, model) = llm.pick(LlmRole::Plan);
+/// reached; with `picture` (a PNG of the window), the model that sees the screen. Short
+/// timeout; any failure is `None`.
+async fn audit_done(
+    ctx: &AgentCtx,
+    llm: &LlmRouter,
+    text: String,
+    picture: Option<Vec<u8>>,
+) -> Option<Verdict> {
+    let role = if picture.is_some() {
+        LlmRole::Deep
+    } else {
+        LlmRole::Plan
+    };
+    let (client, model) = llm.pick(role);
+    let parts = match picture {
+        Some(png) => vec![Part::ImagePng(png), Part::Text(text)],
+        None => vec![Part::Text(text)],
+    };
     let req = LlmRequest {
         system: VERIFY_PROMPT.to_string(),
         messages: vec![LlmMessage {
             role: Role::User,
-            parts: vec![Part::Text(text)],
+            parts,
         }],
         // Room for the model's own thinking before the short verdict.
         max_tokens: 800,
@@ -4223,8 +4241,9 @@ async fn run(
             // A "done" after changes has to be true: a second look at the same screen. Local
             // models skip it (a second call would cost more than the turn), and it never blocks
             // an answer or a goal it cannot judge.
+            // A summary of what it did is a claim too: only a goal that asked a question is
+            // answered rather than checked.
             if actions.attempts > 0
-                && plan.answer.is_none()
                 && !required.answer
                 && !ctx.cfg.dry_run
                 && llm.uses_cloud_for(LlmRole::Plan)
@@ -4238,13 +4257,37 @@ async fn run(
                     "{}\nThe agent says the goal is reached. Audit it.",
                     turn_text(goal, recent, &obs, turn, limits.max_turns)
                 );
-                let verdict = audit_done(ctx, llm, audit).await;
-                let span = span.attr(
+                let mut verdict = audit_done(ctx, llm, audit.clone(), None).await;
+                let mut pictured = false;
+                // What the text can't show, a picture of the window may: the model that sees
+                // the screen looks, where the window may be captured and that model is in the
+                // cloud. No picture: the audit could not answer.
+                if verdict == Some(Verdict::NeedsPicture) {
+                    let picture =
+                        if verify::may_capture(ctx, win) && llm.uses_cloud_for(LlmRole::Deep) {
+                            turn_image(ctx, win, &obs, page.is_some()).await
+                        } else {
+                            None
+                        };
+                    verdict = match picture {
+                        Some((png, _)) => {
+                            pictured = true;
+                            let audit = format!(
+                                "{audit}\nThe image is the window as it is now: judge by it."
+                            );
+                            audit_done(ctx, llm, audit, Some(png))
+                                .await
+                                .filter(|v| *v != Verdict::NeedsPicture)
+                        }
+                        None => None,
+                    };
+                }
+                let span = span.attr("pictured", json!(pictured)).attr(
                     "verdict",
                     json!(match &verdict {
                         Some(Verdict::Achieved) => "achieved",
                         Some(Verdict::NotAchieved(_)) => "not_achieved",
-                        None => "no_answer",
+                        Some(Verdict::NeedsPicture) | None => "no_answer",
                     }),
                 );
                 // A rejection says why, so a too-strict audit can be told from a right one.
