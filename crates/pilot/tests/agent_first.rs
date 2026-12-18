@@ -1000,10 +1000,12 @@ async fn a_typed_request_the_rules_cannot_read_is_never_typed_as_text() {
     }
 }
 
-/// Strict structured output takes at most 16 variants in one union: a schema with more is
-/// refused by the provider, and every cloud turn would fail.
+/// Strict structured output takes at most 16 variants in one union, and the grammar the
+/// provider compiles has a size limit of its own: live 2026-12-18, the action union at 16 was
+/// refused by Opus and Haiku ("the compiled grammar is too large") while 15 compiled. The live
+/// check is `schema_live`; this keeps the union where it last compiled.
 #[test]
-fn every_union_in_the_cloud_schema_has_at_most_sixteen_variants() {
+fn every_union_in_the_cloud_schema_has_at_most_fifteen_variants() {
     fn walk(v: &serde_json::Value, widest: &mut usize) {
         match v {
             serde_json::Value::Object(map) => {
@@ -1018,5 +1020,5 @@ fn every_union_in_the_cloud_schema_has_at_most_sixteen_variants() {
     }
     let mut widest = 0;
     walk(&wingsuit_pilot::drive::drive_schema(), &mut widest);
-    assert!((2..=16).contains(&widest), "{widest}");
+    assert!((2..=15).contains(&widest), "{widest}");
 }

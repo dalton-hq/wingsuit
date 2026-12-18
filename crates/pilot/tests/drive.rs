@@ -11484,7 +11484,9 @@ fn both_planners_can_drag() {
         r.sort_unstable();
         r
     };
-    for schema in [drive_schema(), local] {
+    // The cloud schema drags by numbers only: a spot drag took the union to 16 kinds, a grammar
+    // too large for the Claude models to compile (`schema_live`). Local models keep both.
+    for (schema, kinds_of_drag) in [(drive_schema(), 1), (local, 2)] {
         let kinds = schema["properties"]["actions"]["items"]["anyOf"]
             .as_array()
             .unwrap();
@@ -11492,7 +11494,7 @@ fn both_planners_can_drag() {
             .iter()
             .filter(|k| k["properties"]["do"]["enum"] == json!(["drag"]))
             .collect();
-        assert_eq!(drags.len(), 2, "{schema}");
+        assert_eq!(drags.len(), kinds_of_drag, "{schema}");
         let by_n = drags
             .iter()
             .find(|k| k["properties"].get("to").is_some())
@@ -11500,14 +11502,15 @@ fn both_planners_can_drag() {
         assert_eq!(required(by_n), ["do", "n", "to"], "{by_n}");
         assert_eq!(by_n["properties"]["n"]["type"], "integer");
         assert_eq!(by_n["properties"]["to"]["type"], "integer");
-        let by_spot = drags
+        let spot = json!({"type": "array", "items": {"type": "number"}});
+        if let Some(by_spot) = drags
             .iter()
             .find(|k| k["properties"].get("to_at").is_some())
-            .unwrap();
-        assert_eq!(required(by_spot), ["at", "do", "to_at"], "{by_spot}");
-        let spot = json!({"type": "array", "items": {"type": "number"}});
-        assert_eq!(by_spot["properties"]["at"], spot);
-        assert_eq!(by_spot["properties"]["to_at"], spot);
+        {
+            assert_eq!(required(by_spot), ["at", "do", "to_at"], "{by_spot}");
+            assert_eq!(by_spot["properties"]["at"], spot);
+            assert_eq!(by_spot["properties"]["to_at"], spot);
+        }
         for kind in kinds {
             if kind["properties"]["do"]["enum"] != json!(["drag"]) {
                 assert!(kind["properties"].get("to").is_none(), "{kind}");
@@ -11522,7 +11525,7 @@ fn both_planners_can_drag() {
         DRIVE_PROMPT.contains(r#"{"do": "drag", "n": 4, "to": 9}"#),
         "{DRIVE_PROMPT}"
     );
-    assert!(DRIVE_PROMPT.contains(r#""to_at""#), "{DRIVE_PROMPT}");
+    assert!(!DRIVE_PROMPT.contains(r#""to_at""#), "{DRIVE_PROMPT}");
     assert!(
         LOCAL_DRIVE_PROMPT.contains(r#"{"do":"drag","n":4,"to":9}"#),
         "{LOCAL_DRIVE_PROMPT}"
@@ -11641,5 +11644,9 @@ async fn a_drag_without_both_ends_is_guided() {
     .await;
     assert!(drags(&h.s.fake).is_empty(), "{:?}", h.s.fake.calls());
     let second = llm.seen(1);
-    assert!(second.contains("to_at"), "{second}");
+    assert!(second.contains("a drag takes n and to"), "{second}");
+    assert!(
+        !second.contains("to_at"),
+        "the cloud schema has no spot drag: {second}"
+    );
 }

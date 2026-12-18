@@ -579,8 +579,10 @@ pub fn drive_schema() -> Value {
                     // cmd and shift are not offered while a background press refuses them: a
                     // model given one flat object fills every enum, and would ⌘-click by rote.
                     kind(&["click"], json!({"n": n, "how": {"type": "string", "enum": ["double", "right"]}})),
+                    // By numbers only: a spot drag ("at", "to_at") took the union to 16 kinds,
+                    // a grammar the Claude models refuse as too large (tests/schema_live.rs).
+                    // Local models still have it.
                     kind(&["drag"], json!({"n": n, "to": n})),
-                    kind(&["drag"], json!({"at": spot, "to_at": spot})),
                     kind(&["type"], json!({"n": int_or_null, "text": string})),
                     kind(&["key"], json!({"keys": string})),
                     kind(&["menu"], json!({"path": {"type": "array", "items": {"type": "string"}}})),
@@ -3350,7 +3352,7 @@ fn press_of(act: &Act) -> Option<Press> {
 
 /// A drag with neither pair of ends.
 const DRAG_ENDS: &str =
-    "a drag takes n and to (element numbers), or at and to_at (spots in this turn's picture)";
+    "a drag takes n and to: the numbers of what to move and of where to drop it";
 /// A drag from or onto a password field.
 const NO_SECURE_DRAG: &str = "a password field is never dragged, nor anything dropped on one";
 /// A drag the app takes only in front: the loop never borrows the screen for it.
