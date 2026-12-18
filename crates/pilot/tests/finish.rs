@@ -185,6 +185,33 @@ async fn an_unsure_pick_in_a_sparse_window_goes_to_vision_not_an_ask() {
     assert_eq!(vision[0].attrs["n"], 2);
 }
 
+/// With a model, an unsure pick is the task loop's: it sees the window too, can take more than
+/// one action, and checks the outcome. Live 2026-12-18: "in TextEdit, change oat milk to almond
+/// milk in the list" spent 3 s on a look at the pixels, clicked the words "oat milk", and only
+/// then went to the loop.
+#[tokio::test(start_paused = true)]
+async fn an_unsure_pick_goes_to_the_task_loop_before_any_look_or_click() {
+    let text = "play my liked songs";
+    let (_, frame) = candidate(&spotify(), text, 2);
+    let local = Arc::new(FakeLlm::new(vec![end_turn(&holo_at(frame))]));
+    let mut s = llm_step_harness_with(
+        spotify_driver(),
+        true,
+        unsure_picker(&[rule("liked", "Home", "click")], 0.3),
+        PilotConfig::default(),
+        Some(local_router(local.clone())),
+        None,
+    );
+    Arc::get_mut(&mut s.ctx).unwrap().hand_off = true;
+    leased(&s, SPOTIFY);
+    let out = run_step(&s.ctx, &spotify_win(), &intent(text)).await;
+    assert_eq!(out, StepOutcome::Deferred);
+    assert!(clicks(&s.fake).is_empty());
+    assert!(badges(&s).is_empty(), "no ask");
+    assert!(local.requests().is_empty(), "no look at the pixels");
+    assert!(marks_named(&s.sink, names::DECIDE_VISION).is_empty());
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_vision_miss_then_guesses_then_the_ask() {
     // Vision finds nothing; the guesses do nothing visible (a real AXPress): only then the ask.

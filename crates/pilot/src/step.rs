@@ -1029,6 +1029,19 @@ async fn attempt(
 
     landed.action = Some(action);
 
+    // With a model, a pick too unsure to fire on its own is the task loop's (agent first): it
+    // sees the window too, can take more than one action, and checks the outcome against the
+    // words. A look at the pixels and a guessed click here cost seconds, and the one action they
+    // can take may be the wrong kind ("change oat milk to almond milk" is no click).
+    if fresh
+        && !browser_dictation
+        && conf < fire_threshold(ctx, intent, compose)
+        && hands_off(ctx, intent, skill)
+    {
+        landed.hand_off = true;
+        return StepOutcome::Deferred;
+    }
+
     let t = ctx.cfg.thresholds;
     let mut asked = false;
     let mut must_ask = false;
