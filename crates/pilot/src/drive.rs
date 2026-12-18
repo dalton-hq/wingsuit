@@ -383,8 +383,9 @@ pub struct Act {
     /// number (a cell of a drawn board, a point on a canvas).
     #[serde(default)]
     pub at: Option<[f64; 2]>,
-    /// For `select` with text: put the caret right "before" or "after" those words and select
-    /// nothing, so typing with no number or a key acts exactly there.
+    /// Written as its own verb, `caret`, and read as a `select` with text: put the caret right
+    /// "before" or "after" those words and select nothing, so typing with no number or a key
+    /// acts exactly there. A `select` never carries one ([`one_caret_verb`]).
     #[serde(default)]
     pub caret: Option<String>,
     /// For `wait`: words to wait to go from the window (`text` waits for words to show).
@@ -472,7 +473,8 @@ pub fn parse_turn(text: &str) -> Result<TurnAnswer, String> {
         .strip_prefix("```json")
         .or_else(|| t.strip_prefix("```"))
         .map_or(t, |rest| rest.trim_end().trim_end_matches("```"));
-    let v = parse_json(t).ok_or_else(|| "it is not one JSON object".to_string())?;
+    let mut v = parse_json(t).ok_or_else(|| "it is not one JSON object".to_string())?;
+    one_caret_verb(&mut v);
     let mut turn: TurnAnswer = serde_json::from_value(v).map_err(|e| e.to_string())?;
     let blank = |s: &Option<String>| s.as_deref().is_none_or(|s| s.trim().is_empty());
     if blank(&turn.answer) {
@@ -505,6 +507,30 @@ pub fn parse_turn(text: &str) -> Result<TurnAnswer, String> {
     Ok(turn)
 }
 
+/// The verb says what a select means: "caret" puts the caret beside the words, "select"
+/// selects them. A model given the actions as one flat object fills every field, so a caret on
+/// a select is noise and is dropped (flash-lite wrote "after" on every one). A caret with no
+/// side is never taken for a selection, which typing would replace: it is guided.
+fn one_caret_verb(turn: &mut Value) {
+    let Some(actions) = turn.get_mut("actions").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for a in actions.iter_mut().filter_map(Value::as_object_mut) {
+        match a.get("do").and_then(Value::as_str) {
+            Some("caret") => {
+                a.insert("do".into(), json!("select"));
+                if a.get("caret").is_none_or(Value::is_null) {
+                    a.insert("caret".into(), json!("unsaid"));
+                }
+            }
+            Some("select") => {
+                a.remove("caret");
+            }
+            _ => {}
+        }
+    }
+}
+
 /// The turn's JSON schema: every field present, `null` where unused.
 pub fn drive_schema() -> Value {
     let str_or_null = json!({"anyOf": [{"type": "string"}, {"type": "null"}]});
@@ -533,7 +559,7 @@ pub fn drive_schema() -> Value {
                 "items": {"anyOf": [
                     kind(&["click", "select", "size"], json!({"n": n})),
                     kind(&["select", "set"], json!({"n": n, "text": string})),
-                    kind(&["select"], json!({"n": n, "text": string, "caret": {"type": "string", "enum": ["before", "after"]}})),
+                    kind(&["caret"], json!({"n": n, "text": string, "caret": {"type": "string", "enum": ["before", "after"]}})),
                     kind(&["click"], json!({"at": {"type": "array", "items": {"type": "number"}}})),
                     kind(&["click"], json!({"n": n, "how": {"type": "string", "enum": ["double", "right"]}})),
                     kind(&["type"], json!({"n": int_or_null, "text": string})),

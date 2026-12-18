@@ -8520,8 +8520,8 @@ fn each_kind_of_action_carries_only_its_fields() {
     assert_eq!(
         verbs,
         [
-            "click", "close", "go", "key", "leave", "look", "menu", "open", "scroll", "select",
-            "set", "size", "think", "type", "wait"
+            "caret", "click", "close", "go", "key", "leave", "look", "menu", "open", "scroll",
+            "select", "set", "size", "think", "type", "wait"
         ]
     );
     let spot = kinds
@@ -8543,10 +8543,10 @@ fn each_kind_of_action_carries_only_its_fields() {
     assert!(unions(&schema) <= 16, "{} unions", unions(&schema));
 }
 
-/// The caret option reaches the model: the schema is closed, so a field it does not list can
-/// never be written.
+/// The caret option reaches the model as its own verb: the schema is closed, so a field it does
+/// not list can never be written, and no select carries a caret.
 #[test]
-fn select_can_put_the_caret_before_or_after_words() {
+fn caret_puts_the_caret_before_or_after_words() {
     let schema = wingsuit_pilot::drive::drive_schema();
     let kinds = schema["properties"]["actions"]["items"]["anyOf"]
         .as_array()
@@ -8555,14 +8555,15 @@ fn select_can_put_the_caret_before_or_after_words() {
         .iter()
         .find(|k| k["properties"].get("caret").is_some())
         .unwrap_or_else(|| panic!("{schema}"));
-    assert_eq!(caret["properties"]["do"]["enum"], json!(["select"]));
+    assert_eq!(caret["properties"]["do"]["enum"], json!(["caret"]));
     assert_eq!(
         caret["properties"]["caret"]["enum"],
         json!(["before", "after"])
     );
     assert_eq!(caret["required"], json!(["do", "n", "text", "caret"]));
     assert!(
-        wingsuit_pilot::drive::DRIVE_PROMPT.contains(r#""caret": "after""#),
+        wingsuit_pilot::drive::DRIVE_PROMPT
+            .contains(r#"{"do": "caret", "n": 5, "text": "runs", "caret": "after"}"#),
         "the prompt shows it"
     );
 }
@@ -10100,7 +10101,7 @@ async fn select_with_a_caret_puts_it_beside_the_words_and_typing_lands_there() {
             turn(
                 "Adding quickly after runs",
                 vec![
-                    act(json!({"do": "select", "n": n, "text": "runs", "caret": "after"})),
+                    act(json!({"do": "caret", "n": n, "text": "runs", "caret": "after"})),
                     act(json!({"do": "type", "text": " quickly"})),
                 ],
                 false,
@@ -10176,7 +10177,7 @@ async fn local_mode_puts_the_caret_beside_the_words_too() {
             turn(
                 "Adding quickly after runs",
                 vec![
-                    act(json!({"caret": "after", "do": "select", "n": n, "text": "runs"})),
+                    act(json!({"caret": "after", "do": "caret", "n": n, "text": "runs"})),
                     act(json!({"do": "type", "n": null, "text": " quickly"})),
                 ],
                 false,
@@ -10213,7 +10214,7 @@ async fn local_mode_puts_the_caret_beside_the_words_too() {
     );
     assert!(
         wingsuit_pilot::drive::LOCAL_DRIVE_PROMPT
-            .contains(r#"{"caret":"after","do":"select","n":5,"text":"runs"}"#),
+            .contains(r#"{"caret":"after","do":"caret","n":5,"text":"runs"}"#),
         "the local prompt shows the form"
     );
     let schema = req.json_schema.clone().expect("a local schema");
@@ -10224,7 +10225,7 @@ async fn local_mode_puts_the_caret_beside_the_words_too() {
         .find(|k| k["properties"].get("caret").is_some())
         .cloned()
         .unwrap_or_else(|| panic!("{schema}"));
-    assert_eq!(caret["properties"]["do"]["enum"], json!(["select"]));
+    assert_eq!(caret["properties"]["do"]["enum"], json!(["caret"]));
     assert_eq!(
         caret["properties"]["caret"]["enum"],
         json!(["before", "after"])
@@ -10350,6 +10351,111 @@ async fn local_mode_selects_words_too() {
     assert!(selected.is_some() && selected < pressed, "{calls:?}");
 }
 
+/// A select selects, whatever else its object carries. Live 2026-12-18: given the actions as
+/// one flat object with every field, flash-lite filled "caret": "after" on every select with
+/// text, five in five, when it meant the word: "make milk upper case" put the caret after
+/// "milk", pressed delete and typed, and the line read "milMIlk". The verb says what it means:
+/// a caret is placed only by "caret".
+#[tokio::test(start_paused = true)]
+async fn a_select_with_a_caret_filled_in_still_selects_the_words() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Note");
+            turn(
+                "Removing runs",
+                vec![
+                    act(json!({"do": "select", "n": n, "text": "runs", "caret": "after"})),
+                    act(json!({"do": "key", "keys": "delete"})),
+                ],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Done", vec![], true)),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let fake = mail_driver();
+    notes_with(&fake, "Shopping\nThe dog runs in the park", Some((0, 0)));
+    let router = llm_router(llm.clone(), ScriptLlm::new(vec![]), true);
+    let s = llm_step_harness_with_driver(
+        fake.clone(),
+        Menus::new(fake.clone(), vec![], new_note),
+        PilotConfig::default(),
+        router,
+    );
+    drive(
+        &s.ctx,
+        &notes_win(),
+        &goal("delete the word runs"),
+        &RecHost::default(),
+    )
+    .await;
+    let calls = fake.calls();
+    let selected = calls
+        .iter()
+        .position(|c| matches!(c, DriverCall::SelectText { text, .. } if text == "runs"));
+    let pressed = calls
+        .iter()
+        .position(|c| matches!(c, DriverCall::PressKeys { .. }));
+    assert!(selected.is_some() && selected < pressed, "{calls:?}");
+    assert!(
+        !calls
+            .iter()
+            .any(|c| matches!(c, DriverCall::CaretAt { .. })),
+        "no caret was placed: {calls:?}"
+    );
+}
+
+/// A caret with no side says which it needs, and touches nothing: it is never taken for a
+/// selection, which typing would then replace.
+#[tokio::test(start_paused = true)]
+async fn a_caret_with_no_side_is_guided() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Note");
+            turn(
+                "Placing the caret",
+                vec![act(
+                    json!({"do": "caret", "n": n, "text": "runs", "caret": null}),
+                )],
+                false,
+            )
+            .to_string()
+        }),
+        says(answer_turn("Couldn't")),
+    ]);
+    let fake = mail_driver();
+    notes_with(&fake, "Shopping\nThe dog runs in the park", Some((0, 0)));
+    let router = llm_router(llm.clone(), ScriptLlm::new(vec![]), true);
+    let s = llm_step_harness_with_driver(
+        fake.clone(),
+        Menus::new(fake.clone(), vec![], new_note),
+        PilotConfig::default(),
+        router,
+    );
+    drive(
+        &s.ctx,
+        &notes_win(),
+        &goal("put the caret after runs"),
+        &RecHost::default(),
+    )
+    .await;
+    assert!(
+        !fake.calls().iter().any(|c| matches!(
+            c,
+            DriverCall::CaretAt { .. } | DriverCall::SelectText { .. }
+        )),
+        "{:?}",
+        fake.calls()
+    );
+    assert!(
+        llm.seen(1)
+            .contains("caret is \"before\" or \"after\" the words"),
+        "{}",
+        llm.seen(1)
+    );
+}
+
 /// A caret goes only "before" or "after" the words; anything else is guided, and touches
 /// nothing.
 #[tokio::test(start_paused = true)]
@@ -10360,7 +10466,7 @@ async fn a_caret_that_is_not_before_or_after_is_guided() {
             turn(
                 "Placing the caret",
                 vec![act(
-                    json!({"do": "select", "n": n, "text": "runs", "caret": "inside"}),
+                    json!({"do": "caret", "n": n, "text": "runs", "caret": "inside"}),
                 )],
                 false,
             )
