@@ -72,6 +72,7 @@ pub const KEYS: &[&str] = &[
     "privacy.cloud_consent",
     "privacy.cloud_consent_asked",
     "bar.corner",
+    "bar.orientation",
     "bar.cursor_speed_ms",
     "bar.mark_ttl_ms",
     "agents.max_agents",
@@ -144,6 +145,15 @@ pub enum Corner {
     BottomRight,
     TopLeft,
     TopRight,
+}
+
+/// Which way the pill lies: its buttons side by side, or stacked to sit along a side of the
+/// screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Orientation {
+    Horizontal,
+    Vertical,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -284,6 +294,7 @@ impl Default for Privacy {
 #[serde(default)]
 pub struct Bar {
     pub corner: Corner,
+    pub orientation: Orientation,
     pub cursor_speed_ms: u32,
     pub mark_ttl_ms: u32,
 }
@@ -292,6 +303,7 @@ impl Default for Bar {
     fn default() -> Self {
         Self {
             corner: Corner::BottomCenter,
+            orientation: Orientation::Horizontal,
             cursor_speed_ms: 180,
             mark_ttl_ms: 4000,
         }

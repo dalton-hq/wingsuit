@@ -67,6 +67,7 @@ fn expected_json(picker_model: &str, writer: &str, stt: &str) -> Value {
         },
         "bar": {
             "corner": "bottom_center",
+            "orientation": "horizontal",
             "cursor_speed_ms": 180,
             "mark_ttl_ms": 4000,
         },
@@ -185,6 +186,7 @@ fn save_load_roundtrip() {
     c.set_key("safety.blackout", json!(["com.example.vault"]))
         .unwrap();
     c.set_key("bar.corner", json!("top_right")).unwrap();
+    c.set_key("bar.orientation", json!("vertical")).unwrap();
     c.set_key("evals.mail_test_address", json!("someone@example.com"))
         .unwrap();
     c.set_key("instructions.custom", json!("Be brief.\nNo emoji."))
@@ -306,6 +308,10 @@ fn set_key_updates_and_validates() {
         Err(ConfigError::Invalid { .. })
     ));
     assert!(matches!(
+        c.set_key("bar.orientation", json!("diagonal")),
+        Err(ConfigError::Invalid { .. })
+    ));
+    assert!(matches!(
         c.set_key("safety.countdown_ms", json!(3000.5)),
         Err(ConfigError::Invalid { .. })
     ));
@@ -383,6 +389,7 @@ fn keys_cover_every_leaf() {
         "privacy.cloud_consent",
         "privacy.cloud_consent_asked",
         "bar.corner",
+        "bar.orientation",
         "bar.cursor_speed_ms",
         "bar.mark_ttl_ms",
         "agents.max_agents",
