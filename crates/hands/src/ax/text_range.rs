@@ -54,15 +54,51 @@ fn same_frame(snap: Rect, ax: Rect) -> bool {
             .all(|d| d.is_finite() && d.abs() <= 2.0)
 }
 
-/// Selects the first `text` in the one `role` element of `win` at `frame` (as the snapshot
-/// showed it), then reads the selection back: `Ok` only when exactly `text` is selected. A
-/// password field is never touched.
-pub(crate) fn select(
+/// Where a write puts the selection: over the words, or a caret right before or after them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Spot {
+    Over,
+    Before,
+    After,
+}
+
+/// The range a write of `spot` sets, for words at `location` of `length` (UTF-16 units).
+pub(crate) fn range_for(location: CFIndex, length: CFIndex, spot: Spot) -> (CFIndex, CFIndex) {
+    match spot {
+        Spot::Over => (location, length),
+        Spot::Before => (location, 0),
+        Spot::After => (location + length, 0),
+    }
+}
+
+/// A selection written to a field: the field, where the words are, how the write went, and
+/// the deadline its read-back shares.
+struct Written {
+    field: Cf,
+    location: CFIndex,
+    length: CFIndex,
+    set: Result<(), DriverError>,
+    deadline: Instant,
+}
+
+impl Written {
+    /// Gives the field the rest of the write's time for one more message; None when none is
+    /// left.
+    fn again(&self) -> Option<()> {
+        let left = self.deadline.checked_duration_since(Instant::now())?;
+        (left >= Duration::from_millis(1)).then(|| set_timeout(&self.field, WRITE.min(left)))
+    }
+}
+
+/// Writes the selection of the one `role` element of `win` at `frame` (as the snapshot showed
+/// it) to `spot` of the first `text` there. A password field is never touched.
+fn write_range(
     win: &WindowInfo,
     role: &str,
     frame: Rect,
     text: &str,
-) -> Result<ActionOutcome, DriverError> {
+    spot: Spot,
+) -> Result<Written, DriverError> {
     let deadline = Instant::now() + BUDGET;
     let read = Read(deadline);
     let missing = |what: &str| DriverError::NotFound(what.into());
@@ -88,15 +124,18 @@ pub(crate) fn select(
         .text(&field, "AXValue")
         .ok_or_else(|| missing("text"))?;
     let (location, length) = utf16_span(&value, text).ok_or_else(|| missing("that text"))?;
+    let mut written = Written {
+        field,
+        location,
+        length,
+        set: Ok(()),
+        deadline,
+    };
     let key = Cf::string("AXSelectedTextRange");
     let mut settable = 0;
-    let write = || {
-        let left = deadline.checked_duration_since(Instant::now())?;
-        (left >= Duration::from_millis(1)).then(|| set_timeout(&field, WRITE.min(left)))
-    };
-    write().ok_or(DriverError::Timeout)?;
+    written.again().ok_or(DriverError::Timeout)?;
     // SAFETY: both handles are live and the output is a macOS Boolean (UInt8).
-    let code = unsafe { AXUIElementIsAttributeSettable(field.0, key.0, &mut settable) };
+    let code = unsafe { AXUIElementIsAttributeSettable(written.field.0, key.0, &mut settable) };
     if code == AX_ERROR_ATTRIBUTE_UNSUPPORTED || (code == AX_SUCCESS && settable == 0) {
         return Err(DriverError::BackgroundUnsupported("text selection".into()));
     }
@@ -105,29 +144,84 @@ pub(crate) fn select(
     if code != AX_SUCCESS && code != AX_ERROR_CANNOT_COMPLETE {
         return Err(ax_error(code, "text selection"));
     }
+    let (location, length) = range_for(location, length, spot);
     let range = CFRange { location, length };
     // SAFETY: a live CFRange of the matching kind; AXValueCreate copies it (+1 result).
     let range = Cf::owned(unsafe { AXValueCreate(AX_VALUE_CF_RANGE, (&raw const range).cast()) })
         .ok_or_else(|| missing("text range"))?;
-    write().ok_or(DriverError::Timeout)?;
+    written.again().ok_or(DriverError::Timeout)?;
     // SAFETY: the field, attribute name and range are owned through the call.
-    let code = unsafe { AXUIElementSetAttributeValue(field.0, key.0, range.0) };
-    let set = if code == AX_SUCCESS {
-        Ok(())
-    } else {
-        Err(ax_error(code, "text selection"))
-    };
+    let code = unsafe { AXUIElementSetAttributeValue(written.field.0, key.0, range.0) };
+    if code != AX_SUCCESS {
+        written.set = Err(ax_error(code, "text selection"));
+    }
+    Ok(written)
+}
+
+/// Selects the first `text` in the one `role` element of `win` at `frame` (as the snapshot
+/// showed it), then reads the selection back: `Ok` only when exactly `text` is selected. A
+/// password field is never touched.
+pub(crate) fn select(
+    win: &WindowInfo,
+    role: &str,
+    frame: Rect,
+    text: &str,
+) -> Result<ActionOutcome, DriverError> {
+    let written = write_range(win, role, frame, text, Spot::Over)?;
     // Read back within the write's window too: an app slow to set it is slow to tell.
-    let selected = write().and_then(|()| string_attr(&field, "AXSelectedText"));
-    let mut out = settled(set, selected.as_deref(), text)?;
+    let selected = written
+        .again()
+        .and_then(|()| string_attr(&written.field, "AXSelectedText"));
+    let font = (selected.as_deref() == Some(text))
+        .then(|| {
+            written.again().and_then(|()| {
+                font_runs(&written.field, written.location, written.length, MAX_RUNS)
+            })
+        })
+        .flatten();
+    let mut out = settled(written.set, selected.as_deref(), text)?;
     if out.ok {
-        let font = write().and_then(|()| font_runs(&field, location, length, MAX_RUNS));
         let fonts: Option<Vec<(String, f64)>> =
             font.map(|runs| runs.into_iter().map(|r| (r.2, r.3)).collect());
         out.detail =
             crate::driver::selected_detail(fonts.as_deref().and_then(font_note).as_deref());
     }
     Ok(out)
+}
+
+/// Puts the caret right before (`after` false) or right after the first `text` in the one
+/// `role` element of `win` at `frame` (as the snapshot showed it), selecting nothing, then reads
+/// it back: `ok` only when the caret is there. A password field is never touched.
+pub(crate) fn caret_at(
+    win: &WindowInfo,
+    role: &str,
+    frame: Rect,
+    text: &str,
+    after: bool,
+) -> Result<ActionOutcome, DriverError> {
+    let spot = if after { Spot::After } else { Spot::Before };
+    let written = write_range(win, role, frame, text, spot)?;
+    let want = range_for(written.location, written.length, spot);
+    let now = written.again().and_then(|()| {
+        let value = Read(written.deadline).get(&written.field, "AXSelectedTextRange")?;
+        borrowed_ax_value::<CFRange>(value.0, AX_VALUE_CF_RANGE)
+    });
+    let landed = now.is_some_and(|r| (r.location, r.length) == want);
+    match written.set {
+        Err(DriverError::Timeout) if landed => {}
+        Err(e) => return Err(e),
+        Ok(()) => {}
+    }
+    Ok(ActionOutcome {
+        ok: landed,
+        background: true,
+        effect: if landed {
+            Effect::Confirmed
+        } else {
+            Effect::Unconfirmed
+        },
+        detail: "the caret is there".into(),
+    })
 }
 
 /// Putting the caret at a field's end: it comes before typing into a field that holds text.
@@ -410,6 +504,13 @@ mod tests {
         assert_eq!(utf16_span("tea, tea", "tea"), Some((0, 3)));
         assert_eq!(utf16_span("eggs", "bread"), None);
         assert_eq!(utf16_span("eggs", ""), None);
+    }
+
+    #[test]
+    fn a_caret_goes_right_before_or_right_after_the_words_and_selects_nothing() {
+        assert_eq!(range_for(14, 4, Spot::Over), (14, 4));
+        assert_eq!(range_for(14, 4, Spot::Before), (14, 0));
+        assert_eq!(range_for(14, 4, Spot::After), (18, 0));
     }
 
     #[test]

@@ -433,6 +433,21 @@ pub trait Driver: Send + Sync {
         Err(DriverError::BackgroundUnsupported("text selection".into()))
     }
 
+    /// Puts the caret right before (`after` false) or right after the first `text` in text
+    /// field `el` of `win` (as the last snapshot showed it), through Accessibility, selecting
+    /// nothing: a key or typing then acts there. The app is never activated, and neither the
+    /// focus nor the pointer moves. `ok` only when the caret reads back there. Never in a
+    /// password field.
+    async fn caret_at(
+        &self,
+        _win: &WindowInfo,
+        _el: &Element,
+        _text: &str,
+        _after: bool,
+    ) -> Result<ActionOutcome, DriverError> {
+        Err(DriverError::BackgroundUnsupported("text selection".into()))
+    }
+
     /// Puts the caret at the end of text field `el` of `win` (as the last snapshot showed it),
     /// through Accessibility, so text typed into it next adds to its text and types over no
     /// selection. The app is never activated, and neither the focus nor the pointer moves.

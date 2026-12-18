@@ -2193,6 +2193,25 @@ impl Driver for CuaMcpDriver {
     }
 
     #[cfg(target_os = "macos")]
+    async fn caret_at(
+        &self,
+        win: &WindowInfo,
+        el: &Element,
+        text: &str,
+        after: bool,
+    ) -> Result<ActionOutcome, DriverError> {
+        if el.secure {
+            return Err(DriverError::NotFound("text field".into()));
+        }
+        let (win, role, frame, text) = (win.clone(), el.role.clone(), el.frame, text.to_string());
+        tokio::task::spawn_blocking(move || {
+            crate::ax::text_range::caret_at(&win, &role, frame, &text, after)
+        })
+        .await
+        .map_err(|e| DriverError::Io(e.to_string()))?
+    }
+
+    #[cfg(target_os = "macos")]
     async fn caret_to_end(&self, win: &WindowInfo, el: &Element) -> Result<bool, DriverError> {
         if el.secure {
             return Ok(false);

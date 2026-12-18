@@ -753,3 +753,45 @@ async fn a_pointer_only_window_answers_only_a_foreground_point_click() {
         "Groceries (done)"
     );
 }
+
+/// The caret goes right before or right after the first occurrence of the words, selecting
+/// nothing, counted in UTF-16 units as AppKit counts them; words the field does not hold, or a
+/// password field, put no caret.
+#[tokio::test]
+async fn the_caret_goes_before_or_after_the_words_and_selects_nothing() {
+    let (fake, mut snap) = fake_with_notes();
+    snap.elements[0].value = Some("Café list\nThe dog runs".into());
+    fake.add_window(snap.clone());
+    let field = snap.elements[0].clone();
+
+    let out = fake
+        .caret_at(&snap.info, &field, "runs", true)
+        .await
+        .unwrap();
+    assert!(out.ok);
+    assert_eq!(fake.text_caret(&snap.info, &field).await, Some((22, 0)));
+    fake.caret_at(&snap.info, &field, "dog", false)
+        .await
+        .unwrap();
+    assert_eq!(fake.text_caret(&snap.info, &field).await, Some((14, 0)));
+    assert!(fake.calls().contains(&DriverCall::CaretAt {
+        win: WIN,
+        token: "s1:0".into(),
+        text: "dog".into(),
+        after: false,
+    }));
+
+    assert_eq!(
+        fake.caret_at(&snap.info, &field, "cat", true).await,
+        Err(DriverError::NotFound("that text".into()))
+    );
+    let mut secret = field.clone();
+    snap.elements[0].secure = true;
+    secret.secure = true;
+    fake.add_window(snap.clone());
+    assert!(
+        fake.caret_at(&snap.info, &secret, "dog", true)
+            .await
+            .is_err()
+    );
+}

@@ -88,6 +88,12 @@ pub enum DriverCall {
         win: WindowRef,
         token: String,
     },
+    CaretAt {
+        win: WindowRef,
+        token: String,
+        text: String,
+        after: bool,
+    },
 }
 
 /// What setting a document's font size through the app's scripting interface does.
@@ -123,6 +129,7 @@ impl DriverCall {
             Self::SetFontSize { .. } => "set_font_size",
             Self::SelectText { .. } => "select_text",
             Self::CaretToEnd { .. } => "caret_to_end",
+            Self::CaretAt { .. } => "caret_at",
         }
     }
 
@@ -134,7 +141,8 @@ impl DriverCall {
             | Self::MenuCommands { .. }
             | Self::SetFontSize { .. }
             | Self::SelectText { .. }
-            | Self::CaretToEnd { .. } => None,
+            | Self::CaretToEnd { .. }
+            | Self::CaretAt { .. } => None,
             Self::Snapshot { session, .. }
             | Self::Click { session, .. }
             | Self::ClickPoint { session, .. }
@@ -877,6 +885,48 @@ impl Driver for FakeDriver {
         let detail =
             crate::driver::selected_detail(s.selection_fonts.get(&win.win).map(String::as_str));
         Ok(outcome(Effect::Confirmed, &detail))
+    }
+
+    async fn caret_at(
+        &self,
+        win: &WindowInfo,
+        el: &Element,
+        text: &str,
+        after: bool,
+    ) -> Result<ActionOutcome, DriverError> {
+        if !self
+            .enter(DriverCall::CaretAt {
+                win: win.win,
+                token: el.token.clone(),
+                text: text.into(),
+                after,
+            })
+            .await?
+        {
+            return Ok(refused());
+        }
+        let mut s = self.lock();
+        let snap = s.windows.get(&win.win).ok_or_else(|| not_found(win.win))?;
+        let field = snap
+            .elements
+            .iter()
+            .find(|e| e.token == el.token && e.role == el.role)
+            .ok_or_else(|| DriverError::StaleElement(el.token.clone()))?;
+        let value = field.value.as_deref().unwrap_or_default();
+        let at = (!field.secure && !text.is_empty())
+            .then(|| value.find(text))
+            .flatten()
+            .filter(|_| {
+                matches!(
+                    field.role.as_str(),
+                    "AXTextArea" | "AXTextField" | "AXComboBox"
+                )
+            })
+            .ok_or_else(|| DriverError::NotFound("that text".into()))?;
+        let end = if after { at + text.len() } else { at };
+        let units = value[..end].encode_utf16().count();
+        s.text_caret.insert(win.win, (units, 0));
+        Ok(outcome(Effect::Confirmed, "the caret is there"))
     }
 
     /// Typing here appends anyway: the call is recorded.
