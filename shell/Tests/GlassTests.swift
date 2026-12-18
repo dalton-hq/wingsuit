@@ -99,7 +99,6 @@ func glassTests() {
         expectEqual(PanelMetrics.micSize, 28)
         expectEqual(PanelMetrics.micRadius, 8)
         expectEqual(PanelMetrics.headerHeight, 26)
-        expectEqual(PanelMetrics.iconButton, 26)
         expectEqual(ToastMetrics.height, 30)
     }
 

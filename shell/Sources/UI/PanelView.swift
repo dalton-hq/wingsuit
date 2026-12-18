@@ -186,6 +186,40 @@ struct PanelReadout: Equatable {
     }
 }
 
+/// What the panel's readout is, shown as one symbol on its first line (no coloured side bar).
+enum Callout: Equatable {
+    case result, question, warning, working, note
+
+    static let size: CGFloat = 13
+    static let gap: CGFloat = 7
+
+    static func of(_ r: PanelReadout) -> Callout {
+        if r.problem || r.confirmingAgent != nil { return .warning }
+        if r.asksForReply { return .question }
+        if r.isReceipt { return .result }
+        return r.canStop ? .working : .note
+    }
+
+    /// nil: a spinner, while an agent works.
+    var symbol: String? {
+        switch self {
+        case .result: return "checkmark.circle.fill"
+        case .question: return "questionmark.circle.fill"
+        case .warning: return "exclamationmark.triangle.fill"
+        case .working: return nil
+        case .note: return "info.circle.fill"
+        }
+    }
+
+    func ink(agent: String?) -> Color {
+        switch self {
+        case .warning: return Theme.amberInk
+        case .question, .working: return agent.map { AgentColor.forAgent($0).ink } ?? Theme.accentInk
+        case .result, .note: return Theme.accentInk
+        }
+    }
+}
+
 enum PanelActions {
     static func stop(agent: String, tNs: UInt64) -> ShellMsg { .uiStop(agent: agent, tNs: tNs) }
     static func stopAll(tNs: UInt64) -> ShellMsg { .uiStop(agent: nil, tNs: tNs) }
@@ -261,8 +295,17 @@ enum PanelMetrics {
     static let micSize: CGFloat = 28
     static let micRadius: CGFloat = 8
     static let headerHeight: CGFloat = 26
-    static let iconButton: CGFloat = 26
-    static let iconRadius: CGFloat = 8
+    /// Header icon buttons: circles as tall as `SmallButton`, so one row holds one button shape.
+    static let iconButton: CGFloat = 24
+    static let iconRadius: CGFloat = iconButton / 2
+    /// An agent card's hanging indent. The initial and every step glyph sit in a column as wide as
+    /// the initial; the app name, title, steps and options all start at `textIndent`.
+    static let textIndent: CGFloat = 24
+    static let glyphColumn: CGFloat = 16
+    static let glyphGap: CGFloat = textIndent - glyphColumn
+    /// The app name is a hover button: its inset plus this gap put its words on the indent.
+    static let nameInset: CGFloat = 5
+    static let nameGap: CGFloat = textIndent - glyphColumn - nameInset
     /// Everything but the activity: padding, header, input row, hints and a footer line. The
     /// activity scrolls in what is left under a cap.
     static let chrome: CGFloat = 150
@@ -349,27 +392,29 @@ struct PanelView: View {
 
     @ViewBuilder private var activity: some View {
         if let readout = visibleReadout {
-            let warning = readout.problem || readout.confirmingAgent != nil
-            let ink = warning ? Theme.amberInk : readout.agent.map { AgentColor.forAgent($0).ink } ?? Theme.accentInk
+            let kind = Callout.of(readout)
             VStack(alignment: .leading, spacing: 4) {
                 if let agent = readout.agent, (panel?.agents.count ?? 0) > 1 {
                     Text(PanelText.agentName(agent)).font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(AgentColor.forAgent(agent).ink)
+                        .padding(.leading, Callout.size + Callout.gap)
                 }
-                ConfirmationLine(title: readout.text, countdown: readout.confirmingAgent.flatMap { countdowns[$0] })
-                    .font(.system(size: 13, weight: .medium)).foregroundStyle(Theme.text)
-                if let detail = readout.detail {
-                    Text(detail).font(.system(size: 12)).foregroundStyle(Theme.secondary)
+                HStack(alignment: .firstTextBaseline, spacing: Callout.gap) {
+                    calloutGlyph(kind, ink: kind.ink(agent: readout.agent))
+                    VStack(alignment: .leading, spacing: 4) {
+                        ConfirmationLine(title: readout.text,
+                                         countdown: readout.confirmingAgent.flatMap { countdowns[$0] })
+                            .font(.system(size: 13, weight: .medium)).foregroundStyle(Theme.text)
+                        if let detail = readout.detail {
+                            Text(detail).font(.system(size: 12)).foregroundStyle(Theme.secondary)
+                        }
+                    }
                 }
             }
             .textSelection(.enabled)
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.leading, 11).padding(.trailing, 3).padding(.vertical, 2)
-            .overlay(alignment: .leading) {
-                Capsule().fill(ink).frame(width: 3)
-            }
-            .padding(.horizontal, 4).padding(.bottom, 12)
+            .padding(.horizontal, 4).padding(.top, 2).padding(.bottom, 12)
         }
         if showActivity { cards }
     }
@@ -394,6 +439,20 @@ struct PanelView: View {
             }
             .padding(.bottom, 10)
         }
+    }
+
+    /// The readout's symbol, centred on the first line's capitals.
+    private func calloutGlyph(_ kind: Callout, ink: Color) -> some View {
+        Group {
+            if let symbol = kind.symbol {
+                Image(systemName: symbol).font(.system(size: Callout.size, weight: .medium)).foregroundStyle(ink)
+            } else {
+                Spinner(ink: ink).frame(width: 10, height: 10)
+            }
+        }
+        .frame(width: Callout.size, height: Callout.size)
+        .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 4.5 }
+        .accessibilityHidden(true)
     }
 
     private var header: some View {
@@ -430,10 +489,13 @@ struct PanelView: View {
 
     private func iconButton(_ symbol: String, label: String, on: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: symbol).font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.secondary)
+            // On reads as an accent glyph, the way a toolbar toggle does, not a stuck hover.
+            Image(systemName: symbol).font(.system(size: 12, weight: .medium))
+                .foregroundStyle(on ? Theme.accentInk : Theme.secondary)
                 .frame(width: PanelMetrics.iconButton, height: PanelMetrics.iconButton)
         }
-        .buttonStyle(HoverButtonStyle(radius: PanelMetrics.iconRadius, forceHover: on))
+        .buttonStyle(HoverButtonStyle(radius: PanelMetrics.iconRadius))
+        .accessibilityAddTraits(on ? .isSelected : [])
         .accessibilityLabel(label)
         .help(label)
     }
@@ -502,7 +564,7 @@ struct Kbd: View {
 /// A small word button on the glass: field fill, hover fill on top.
 struct SmallButton: View {
     var title: String
-    var height: CGFloat = 22
+    var height: CGFloat = 24
     var action: () -> Void
 
     var body: some View {
@@ -531,7 +593,7 @@ struct AgentCardView: View {
         let question = card.state == .waiting ? card.question : nil
         let hasBody = !card.title.isEmpty || !lines.steps.isEmpty || lines.state != nil || jumpFailed || lines.question != nil
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 7) {
+            HStack(spacing: PanelMetrics.nameGap) {
                 AgentInitial(dot: AgentDot(agent: card.agent, state: card.state))
                 if let win = card.win {
                     Button { jump(win) } label: {
@@ -540,7 +602,7 @@ struct AgentCardView: View {
                             Image(systemName: "arrow.up.right")
                                 .font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.secondary)
                         }
-                        .padding(.horizontal, 5).frame(height: 24).contentShape(Rectangle())
+                        .padding(.horizontal, PanelMetrics.nameInset).frame(height: 24).contentShape(Rectangle())
                     }
                     .buttonStyle(HoverButtonStyle(radius: 6))
                     .accessibilityLabel([PanelText.jump, PanelText.agentName(card.agent), card.app]
@@ -548,7 +610,8 @@ struct AgentCardView: View {
                     .help(card.app.isEmpty ? PanelText.jump : "Show \(card.app)")
                 } else {
                     // AgentInitial already announces the name and current state.
-                    appName.frame(height: 24).accessibilityHidden(card.app.isEmpty)
+                    appName.padding(.horizontal, PanelMetrics.nameInset).frame(height: 24)
+                        .accessibilityHidden(card.app.isEmpty)
                 }
                 Spacer(minLength: 4)
                 if lines.compactFailure {
@@ -567,7 +630,7 @@ struct AgentCardView: View {
             .padding(.bottom, hasBody ? 8 : 0)
             if !card.title.isEmpty {
                 Text(card.title).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Theme.text)
-                    .padding(.bottom, 6)
+                    .padding(.leading, PanelMetrics.textIndent).padding(.bottom, 6)
             }
             VStack(alignment: .leading, spacing: 6) {
                 let history = lines.steps
@@ -576,9 +639,9 @@ struct AgentCardView: View {
                     Button {
                         expanded.toggle()
                     } label: {
-                        HStack(spacing: 7) {
+                        HStack(spacing: PanelMetrics.glyphGap) {
                             Image(systemName: expanded ? "chevron.up" : "chevron.down")
-                                .font(.system(size: 9, weight: .semibold)).frame(width: 12)
+                                .font(.system(size: 9, weight: .semibold)).frame(width: PanelMetrics.glyphColumn)
                             Text(expanded ? "Hide earlier steps" : "\(earlier) earlier \(earlier == 1 ? "step" : "steps")")
                                 .font(.system(size: 11.5, weight: .medium))
                         }.foregroundStyle(Theme.secondary).frame(minHeight: 18)
@@ -590,17 +653,19 @@ struct AgentCardView: View {
                 }
                 if let line = lines.state {
                     if card.state == .paused {
-                        HStack(spacing: 8) {
-                            PauseBars().frame(width: 7, height: 9).frame(width: 12)
+                        HStack(spacing: PanelMetrics.glyphGap) {
+                            PauseBars().frame(width: 7, height: 9).frame(width: PanelMetrics.glyphColumn)
                             Text(line).font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.secondary)
                         }
                     } else {
                         Text(line).font(.system(size: 12, weight: .medium))
                             .foregroundStyle(card.state == .failed ? Theme.errorInk : Theme.secondary)
+                            .padding(.leading, PanelMetrics.textIndent)
                     }
                 }
                 if jumpFailed {
                     Text(WindowJump.unavailable).font(.system(size: 12)).foregroundStyle(Theme.errorInk)
+                        .padding(.leading, PanelMetrics.textIndent)
                 }
                 if let text = lines.question {
                     StepRow(step: StepLine(text: text, status: .question), ink: AgentColor.forAgent(card.agent).ink)
@@ -611,7 +676,7 @@ struct AgentCardView: View {
                     HStack(spacing: 6) { options(q) }.fixedSize()
                     VStack(alignment: .leading, spacing: 6) { options(q) }
                 }
-                .padding(.top, 8)
+                .padding(.leading, PanelMetrics.textIndent).padding(.top, 8)
             }
         }
         .padding(10)
@@ -636,7 +701,8 @@ struct AgentCardView: View {
                 if let msg = PanelActions.answer(card, option: i) { send(msg) }
             } label: {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text("\(i + 1)").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.accentInk)
+                    Text("\(i + 1)").font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(AgentColor.forAgent(card.agent).ink)
                     Text(option).font(.system(size: 12)).foregroundStyle(Theme.text)
                         .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
                 }
@@ -656,8 +722,9 @@ struct StepRow: View {
     var ink = Theme.accentInk
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            glyph.frame(width: 12, height: 12).alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 4 }
+        HStack(alignment: .firstTextBaseline, spacing: PanelMetrics.glyphGap) {
+            glyph.frame(width: PanelMetrics.glyphColumn, height: 12)
+                .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 4 }
             HStack(spacing: 6) {
                 ConfirmationLine(title: step.text, countdown: step.status == .countdown ? countdown : nil)
                     .font(.system(size: 12, weight: step.status == .question ? .semibold : .regular))

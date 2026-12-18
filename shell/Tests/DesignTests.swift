@@ -274,4 +274,38 @@ func designTests() {
         expectEqual(ConfirmCard.cornerRadius, 12)
         expectEqual(StuckCard.cornerRadius, 12)
     }
+
+    // MARK: 11. The panel
+
+    test("an agent card hangs its words at 24 pt: app name, title, steps and options share one edge") {
+        expectEqual(PanelMetrics.textIndent, 24)
+        expectEqual(PanelMetrics.glyphColumn, 16)
+        expectEqual(PanelMetrics.glyphColumn + PanelMetrics.glyphGap, PanelMetrics.textIndent, "a step's words")
+        // The initial is as wide as the glyph column, so the app name's hover inset lands it on the same edge.
+        expectEqual(PanelMetrics.glyphColumn + PanelMetrics.nameGap + PanelMetrics.nameInset, PanelMetrics.textIndent)
+    }
+
+    test("header icon buttons are 24 pt circles, as tall as the panel's word buttons") {
+        expectEqual(PanelMetrics.iconButton, 24)
+        expectEqual(PanelMetrics.iconRadius, PanelMetrics.iconButton / 2)
+        expectEqual(SmallButton(title: "Stop", action: {}).height, 24)
+    }
+
+    test("the readout leads with a symbol that says what kind of message it is") {
+        let result = PanelReadout(BarState(kind: .waiting, text: "I saved the revised schedule."))!
+        let working = PanelReadout(BarState(kind: .acting, text: "Opening Safari"))!
+        let confirm = PanelReadout(BarState(kind: .confirm, text: "Sending in 3 s",
+                                            agents: [AgentDot(agent: "A", state: .confirm)], countdownMs: 3000))!
+        expectEqual(Callout.of(result), .result)
+        expectEqual(Callout.of(PanelSamples.idleReply!), .question)
+        expectEqual(Callout.of(PanelSamples.issue!), .warning)
+        expectEqual(Callout.of(confirm), .warning)
+        expectEqual(Callout.of(working), .working)
+        expectEqual(Callout.result.symbol, "checkmark.circle.fill")
+        expectEqual(Callout.question.symbol, "questionmark.circle.fill")
+        expectEqual(Callout.warning.symbol, "exclamationmark.triangle.fill")
+        expect(Callout.working.symbol == nil, "a spinner, not a symbol")
+        expectEqual(Callout.size, 13)
+        expectEqual(Callout.size + Callout.gap, 20, "the words indent 20")
+    }
 }
