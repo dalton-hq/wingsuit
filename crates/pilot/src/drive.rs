@@ -1381,6 +1381,63 @@ fn verdict_schema() -> Value {
     })
 }
 
+/// The reminder for an "open X and …" whose action after opening is not yet done.
+const FOLLOW_UP_UNVERIFIED: &str = "The action requested after opening is still unverified. Continue from this window. Never repeat an action that may have landed.";
+
+/// Audits a "done" against the window: its text first and, where the text can't show it (a
+/// font, a colour, where things sit), a picture of the window for the model that sees the screen,
+/// where the window may be captured and that model is in the cloud. No answer is `None`.
+async fn audit_claim(
+    ctx: &AgentCtx,
+    llm: &LlmRouter,
+    win: &WindowInfo,
+    obs: &Observed,
+    page: bool,
+    goal: &Goal,
+    state: String,
+) -> Option<Verdict> {
+    let span = ctx
+        .tracer
+        .start(names::DRIVE_VERIFY)
+        .utterance(goal.utterance)
+        .agent(&ctx.name);
+    let audit = format!("{state}\nThe agent says the goal is reached. Audit it.");
+    let mut verdict = audit_done(ctx, llm, audit.clone(), None).await;
+    let mut pictured = false;
+    if verdict == Some(Verdict::NeedsPicture) {
+        let picture = if verify::may_capture(ctx, win) && llm.uses_cloud_for(LlmRole::Deep) {
+            turn_image(ctx, win, obs, page).await
+        } else {
+            None
+        };
+        verdict = match picture {
+            Some((png, _)) => {
+                pictured = true;
+                let audit = format!("{audit}\nThe image is the window as it is now: judge by it.");
+                audit_done(ctx, llm, audit, Some(png))
+                    .await
+                    .filter(|v| *v != Verdict::NeedsPicture)
+            }
+            None => None,
+        };
+    }
+    let span = span.attr("pictured", json!(pictured)).attr(
+        "verdict",
+        json!(match &verdict {
+            Some(Verdict::Achieved) => "achieved",
+            Some(Verdict::NotAchieved(_)) => "not_achieved",
+            Some(Verdict::NeedsPicture) | None => "no_answer",
+        }),
+    );
+    // A rejection says why, so a too-strict audit can be told from a right one.
+    match &verdict {
+        Some(Verdict::NotAchieved(reason)) => span.attr("reason", json!(reason)),
+        _ => span,
+    }
+    .end();
+    verdict
+}
+
 /// Asks the planning model whether `text` (the goal, the history and the screen) shows the goal
 /// reached; with `picture` (a PNG of the window), the model that sees the screen. Short
 /// timeout; any failure is `None`.
@@ -4170,22 +4227,41 @@ async fn run(
                     "The question is still unanswered. Read the window and supply the requested answer, or ask for clarification.",
                 )
             } else if matches!(pending, Some(FollowUp::Act | FollowUp::Scroll)) {
-                Some(
-                    "The action requested after opening is still unverified. Continue from this window. Never repeat an action that may have landed.",
-                )
+                Some(FOLLOW_UP_UNVERIFIED)
             } else {
                 None
             };
+            // "Open X and finish Y" with Y found done already (a puzzle solved earlier): with
+            // nothing done and a second "done", the window decides. The audit sees it reached,
+            // or the run stops.
+            let mut settled = false;
             if let Some(message) = missing {
-                if reminded {
+                if !reminded {
+                    reminded = true;
+                    retry_plan = true;
+                    harder = true;
+                    scratch.widen = true;
+                    history.push(message.into());
+                    continue;
+                }
+                settled = message == FOLLOW_UP_UNVERIFIED
+                    && actions.attempts == 0
+                    && !ctx.cfg.dry_run
+                    && llm.uses_cloud_for(LlmRole::Plan)
+                    && audit_claim(
+                        ctx,
+                        llm,
+                        win,
+                        &obs,
+                        page.is_some(),
+                        goal,
+                        turn_text(goal, recent, &obs, turn, limits.max_turns),
+                    )
+                    .await
+                        == Some(Verdict::Achieved);
+                if !settled {
                     return DriveEnd::Stopped(copy::DRIVE_INCOMPLETE.into());
                 }
-                reminded = true;
-                retry_plan = true;
-                harder = true;
-                scratch.widen = true;
-                history.push(message.into());
-                continue;
             }
             // A menu command that changed nothing is evidence against "done". The agent checks
             // the window once more, on an escalated turn; a second "done" stands.
@@ -4199,7 +4275,7 @@ async fn run(
                 ));
                 continue;
             }
-            if actions.last.is_none() && plan.answer.is_none() {
+            if actions.last.is_none() && plan.answer.is_none() && !settled {
                 return DriveEnd::Stopped(copy::DRIVE_INCOMPLETE.into());
             }
         }
@@ -4266,54 +4342,16 @@ async fn run(
                 && !ctx.cfg.dry_run
                 && llm.uses_cloud_for(LlmRole::Plan)
             {
-                let span = ctx
-                    .tracer
-                    .start(names::DRIVE_VERIFY)
-                    .utterance(goal.utterance)
-                    .agent(&ctx.name);
-                let audit = format!(
-                    "{}\nThe agent says the goal is reached. Audit it.",
-                    turn_text(goal, recent, &obs, turn, limits.max_turns)
-                );
-                let mut verdict = audit_done(ctx, llm, audit.clone(), None).await;
-                let mut pictured = false;
-                // What the text can't show, a picture of the window may: the model that sees
-                // the screen looks, where the window may be captured and that model is in the
-                // cloud. No picture: the audit could not answer.
-                if verdict == Some(Verdict::NeedsPicture) {
-                    let picture =
-                        if verify::may_capture(ctx, win) && llm.uses_cloud_for(LlmRole::Deep) {
-                            turn_image(ctx, win, &obs, page.is_some()).await
-                        } else {
-                            None
-                        };
-                    verdict = match picture {
-                        Some((png, _)) => {
-                            pictured = true;
-                            let audit = format!(
-                                "{audit}\nThe image is the window as it is now: judge by it."
-                            );
-                            audit_done(ctx, llm, audit, Some(png))
-                                .await
-                                .filter(|v| *v != Verdict::NeedsPicture)
-                        }
-                        None => None,
-                    };
-                }
-                let span = span.attr("pictured", json!(pictured)).attr(
-                    "verdict",
-                    json!(match &verdict {
-                        Some(Verdict::Achieved) => "achieved",
-                        Some(Verdict::NotAchieved(_)) => "not_achieved",
-                        Some(Verdict::NeedsPicture) | None => "no_answer",
-                    }),
-                );
-                // A rejection says why, so a too-strict audit can be told from a right one.
-                match &verdict {
-                    Some(Verdict::NotAchieved(reason)) => span.attr("reason", json!(reason)),
-                    _ => span,
-                }
-                .end();
+                let verdict = audit_claim(
+                    ctx,
+                    llm,
+                    win,
+                    &obs,
+                    page.is_some(),
+                    goal,
+                    turn_text(goal, recent, &obs, turn, limits.max_turns),
+                )
+                .await;
                 if let Some(Verdict::NotAchieved(reason)) = verdict {
                     if rejections >= MAX_REJECTIONS {
                         return DriveEnd::Stopped(format!(

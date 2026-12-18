@@ -5002,6 +5002,51 @@ async fn a_return_after_the_batch_moved_to_a_chat_field_counts_down() {
     }
 }
 
+// ---------------------------------------------------------------- already done
+
+/// "Open X and finish Y" where Y was done before (today's puzzle solved earlier): the agent says
+/// done twice with nothing to do. The screen decides: when the audit sees the goal reached, the
+/// done stands.
+#[tokio::test(start_paused = true)]
+async fn a_follow_up_already_done_on_screen_is_done_once_the_audit_agrees() {
+    let llm = ScriptLlm::new(vec![
+        says(turn("It is already finished", vec![], true)),
+        says(turn("It is already finished", vec![], true)),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let h = cloud_harness(llm.clone());
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("open Notes and finish the list"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(matches!(out.end, DriveEnd::Done { .. }), "{:?}", out.end);
+    assert_eq!(llm.audits().len(), 1);
+    assert!(llm.seen(1).contains("still unverified"), "{}", llm.seen(1));
+}
+
+/// The audit doesn't see it done: nothing was done, so the run stops as before.
+#[tokio::test(start_paused = true)]
+async fn a_follow_up_the_audit_does_not_see_done_still_stops() {
+    let llm = ScriptLlm::new(vec![
+        says(turn("It is already finished", vec![], true)),
+        says(turn("It is already finished", vec![], true)),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"not_achieved","reason":"the list is unfinished"}"#]);
+    let h = cloud_harness(llm.clone());
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("open Notes and finish the list"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(out.end, DriveEnd::Stopped(copy::DRIVE_INCOMPLETE.into()));
+    assert_eq!(llm.audits().len(), 1);
+}
+
 // ---------------------------------------------------------------- a new window ends the batch
 
 #[tokio::test(start_paused = true)]
