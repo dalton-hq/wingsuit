@@ -2783,16 +2783,20 @@ fn field_holding<'a>(obs: &'a Observed, asked: &Element, text: &str) -> Option<H
     });
     let fields: Vec<(u32, &Element)> = fields.collect();
     let value = |e: &Element| e.value.clone().unwrap_or_default();
-    // The words in this field, ignoring case: as the field spells them.
+    // The words in this field, ignoring case and any space or line end around them that the
+    // field lacks ("cherry " where the word ends its line): as the field spells them.
     let cased = |v: &str| -> Option<String> {
-        let (v, t) = (v.as_bytes(), text.as_bytes());
-        if t.is_empty() || t.len() > v.len() {
-            return None;
-        }
-        let at = v.windows(t.len()).position(|w| w.eq_ignore_ascii_case(t))?;
-        std::str::from_utf8(&v[at..at + t.len()])
-            .ok()
-            .map(str::to_string)
+        let find = |t: &str| {
+            let (v, t) = (v.as_bytes(), t.as_bytes());
+            if t.is_empty() || t.len() > v.len() {
+                return None;
+            }
+            let at = v.windows(t.len()).position(|w| w.eq_ignore_ascii_case(t))?;
+            std::str::from_utf8(&v[at..at + t.len()])
+                .ok()
+                .map(str::to_string)
+        };
+        find(text).or_else(|| (text.trim() != text).then(|| find(text.trim())).flatten())
     };
     if let Some((n, e)) = fields.iter().find(|(_, e)| e.idx == asked.idx)
         && let Some(spelled) = cased(&value(e))

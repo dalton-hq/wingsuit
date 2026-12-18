@@ -9107,6 +9107,45 @@ async fn a_select_in_another_case_says_how_the_field_spells_it() {
     );
 }
 
+/// Words asked with a space or line end the field doesn't have beside them: it says how the
+/// field holds them, and the next turn stays with the quick model. Live 2026-12-18: "delete the
+/// word cherry" failed its select three runs in three ("that text is not in that field"), the
+/// word ending its line, and each time a reasoning turn took over.
+#[tokio::test(start_paused = true)]
+async fn a_select_with_a_space_the_field_lacks_says_how_the_field_holds_it() {
+    for asked in ["note ", "note\n", " note "] {
+        let llm = ScriptLlm::new(vec![
+            Box::new(move |seen: &str| {
+                turn(
+                    "Selecting",
+                    vec![act(
+                        json!({"do": "select", "n": n_of(seen, "Note"), "text": asked}),
+                    )],
+                    false,
+                )
+                .to_string()
+            }),
+            says(turn("Done", vec![], true)),
+        ]);
+        llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+        let h = cloud_harness(llm.clone());
+        drive(
+            &h.s.ctx,
+            &notes_win(),
+            &goal("select note"),
+            h.host.as_ref(),
+        )
+        .await;
+        let second = llm.seen(1);
+        assert!(
+            second.contains("failed: that field holds it as \"note\": select that"),
+            "{asked:?}: {second}"
+        );
+        let turns = marks_named(&h.s.sink, "drive.turn");
+        assert_eq!(turns[1].attrs["mind"], "quick", "{asked:?}: {turns:?}");
+    }
+}
+
 /// Typing into a numbered field adds to its text: the caret goes to the end first, so a
 /// selection left in the field is never typed over. With no number it types at the caret.
 /// Live 2026-12-18: "eggs" was still selected from an earlier run, and "add milk at the end"
