@@ -5244,6 +5244,46 @@ async fn a_loop_return_in_a_document_is_a_new_line_with_no_countdown() {
     assert_eq!(typed(&h.s.fake).len(), 1);
 }
 
+/// A text area that fills much of its window is a document's body in any app, listed or not
+/// (Mail's compose body, a new editor): Return there is a new line. A small one is a composer,
+/// where Return sends: it counts down.
+#[tokio::test(start_paused = true)]
+async fn return_in_a_text_area_is_judged_by_its_shape_not_by_the_app() {
+    for (h_area, counts_down) in [(500.0, false), (60.0, true)] {
+        let llm = ScriptLlm::new(vec![
+            Box::new(|seen: &str| {
+                let n = n_of(seen, "Body");
+                turn(
+                    "Writing",
+                    vec![
+                        act(json!({"do": "type", "n": n, "text": "Hi"})),
+                        act(json!({"do": "key", "keys": "return"})),
+                    ],
+                    false,
+                )
+                .to_string()
+            }),
+            says(turn("Done", vec![], true)),
+        ]);
+        let h = harness(PilotConfig::default(), llm, vec![]);
+        let mut win = doc();
+        win.info.bundle_id = "com.example.Writer".into();
+        win.info.app_name = "Writer".into();
+        win.elements[1].frame.h = h_area;
+        h.s.fake.add_window(win.clone());
+        let ctx = h.s.ctx.clone();
+        let host = h.host.clone();
+        let info = win.info.clone();
+        let run = tokio::spawn(async move {
+            drive(&ctx, &info, &goal("write hi and a new line"), host.as_ref()).await
+        });
+        until(|| confirms(&h.s.ui) == 1 || run.is_finished()).await;
+        assert_eq!(confirms(&h.s.ui) == 1, counts_down, "height {h_area}");
+        h.s.ctx.cancel.cancel();
+        run.await.unwrap();
+    }
+}
+
 /// Live 2026-12-18: audits answer in 2 s at the median, but one in ten took over 5.6 s, and two
 /// in a day ran out the 8 s limit with no answer. An audit that has not answered soon is asked
 /// again alongside, and the first answer counts.

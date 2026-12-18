@@ -2441,24 +2441,22 @@ fn says_close(goal: &Goal) -> bool {
         || CLOSE_PHRASES.iter().any(|p| holds(&words, p))
 }
 
-/// Apps where Return in a multi-line text area starts a new line and never sends: documents,
-/// notes and code.
-const DOCUMENT_APPS: [&str; 14] = [
-    "com.apple.TextEdit",
-    "com.apple.iWork.Pages",
-    "com.apple.Notes",
-    "com.apple.Stickies",
-    "com.microsoft.Word",
-    "com.barebones.bbedit",
-    "com.apple.dt.Xcode",
-    "com.microsoft.VSCode",
-    "com.sublimetext.4",
-    "md.obsidian",
-    "net.shinyfrog.bear",
-    "com.ulyssesapp.mac",
-    "pro.writer.mac",
-    "com.apple.ScriptEditor2",
-];
+/// Whether `e` is a multi-line text area.
+fn is_text_area(e: &Element) -> bool {
+    let role: String = e
+        .role
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect::<String>()
+        .to_lowercase();
+    role == "axtextarea" || role == "textarea"
+}
+
+/// Whether `e` is a document's body: a text area that fills much of `win` (TextEdit, a code
+/// editor, Mail's compose body), in any app. A small text area is a composer, as in a chat.
+fn is_document_body(win: &WindowInfo, e: &Element) -> bool {
+    is_text_area(e) && win.frame.h > 0.0 && e.frame.h >= win.frame.h * 0.4
+}
 
 /// Whether `keys` is a Return or Enter with no modifier.
 fn is_bare_return(keys: &str) -> bool {
@@ -2469,19 +2467,10 @@ fn is_bare_return(keys: &str) -> bool {
 }
 
 /// Whether a Return the loop chose (a key, or a new line in typed text) may send what is in
-/// `field`: anywhere but a multi-line text area of a document app. In a chat or compose field
-/// Return sends, so it counts down like a Send.
+/// `field`: anywhere but a document's body. In a chat or compose field Return sends, so it
+/// counts down like a Send.
 fn return_may_send(win: &WindowInfo, field: Option<&Element>) -> bool {
-    let multi_line = field.is_some_and(|e| {
-        let role: String = e
-            .role
-            .chars()
-            .filter(|c| c.is_alphanumeric())
-            .collect::<String>()
-            .to_lowercase();
-        role == "axtextarea" || role == "textarea"
-    });
-    !(multi_line && DOCUMENT_APPS.contains(&win.bundle_id.as_str()))
+    !field.is_some_and(|e| is_document_body(win, e))
 }
 
 /// Apps the loop never acts in, or opens, unless the words name them (pinned).
@@ -2784,7 +2773,7 @@ fn progress_action(
             _ => {}
         }
     }
-    let document = DOCUMENT_APPS.contains(&win.bundle_id.as_str());
+    let document = obs.snap.elements.iter().any(|e| is_document_body(win, e));
     let browser = web::Browser::from_bundle_id(&win.bundle_id).is_some();
     let close = || {
         if browser {
