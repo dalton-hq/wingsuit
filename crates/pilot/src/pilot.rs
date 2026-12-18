@@ -5233,7 +5233,9 @@ impl Turn {
                 if opened && !saw_candidate && self.checkpoint().await {
                     return Ok(None);
                 }
-                if fresh && launch_issue == "offscreen" {
+                // Opened, and only a window on another desktop (or minimized) shows it: say
+                // where it is, however it was opened.
+                if launch_issue == "offscreen" {
                     let browser = page.browser.map_or("browser", web::Browser::name);
                     return Err(StepOutcome::Failed(format!(
                         "I can’t see the {browser} window on this desktop. Bring it into view and try again."

@@ -1356,6 +1356,30 @@ async fn an_existing_page_stays_in_the_background_for_cli_quiet_and_dry_requests
     }
 }
 
+/// A page opened in the background into a browser window on another desktop: the person hears
+/// where it is, not that the page could not be checked. Live 2026-12-18: Dia's only windows
+/// were on another desktop, and "open Tango and solve today's puzzle" ended "I couldn't verify
+/// the requested page".
+#[tokio::test(start_paused = true)]
+async fn a_page_opened_in_the_background_on_another_desktop_says_where_it_is() {
+    let opener = Arc::new(FakeOpener::default());
+    let p = web_pilot(&opener);
+    type_task(&p, "job", "Open example.com and click Pricing", None).await;
+    until(|| !opener.opened().is_empty()).await;
+    let mut page = link_page("https://example.com/", "Example", "Pricing");
+    page.info.on_screen = false;
+    p.fake.add_window(page);
+    idle(&p).await;
+    let out = task_outcomes(&p, "job");
+    assert!(
+        out.iter()
+            .any(|(_, o)| matches!(o, StepOutcome::Failed(msg) if msg.contains("desktop"))),
+        "{out:?}"
+    );
+    assert!(clicks(&p.fake).is_empty());
+    assert!(opener.shown_windows.lock().unwrap().is_empty());
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_button_or_url_that_changes_during_preview_is_not_pressed() {
     for changed in ["frame", "url", "path"] {
