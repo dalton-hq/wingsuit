@@ -6723,6 +6723,33 @@ async fn a_done_that_sums_up_its_changes_is_audited() {
     );
 }
 
+/// Every audit is the screen model's, with a picture or without: judging a window is its job.
+/// Live 2026-12-18: the planner's model, auditing from text, twice refused a run that had
+/// finished (it read the note's lines wrong), and each refusal cost the reasoning model 15 s.
+#[tokio::test(start_paused = true)]
+async fn an_audit_from_text_is_made_by_the_model_that_sees_the_screen() {
+    let llm = type_then_done(2);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let h = cloud_harness(llm.clone());
+    drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("put hello in the note"),
+        h.host.as_ref(),
+    )
+    .await;
+    let audits = llm.audits();
+    assert_eq!(audits.len(), 1);
+    assert!(
+        !audits[0]
+            .messages
+            .iter()
+            .flat_map(|m| &m.parts)
+            .any(|p| matches!(p, Part::ImagePng(_)))
+    );
+    assert_eq!(llm.audit_models(), [SEE_MODEL]);
+}
+
 /// What the goal asks for can show only in how the window looks (bold, a colour): the text of
 /// the screen can't show it. The audit says so, and is asked again with a picture of the
 /// window, by the model that sees the screen.

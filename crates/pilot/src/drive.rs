@@ -1557,7 +1557,9 @@ async fn audit_done(
     text: String,
     picture: Option<Vec<u8>>,
 ) -> Option<Verdict> {
-    let role = if picture.is_some() {
+    // Judging a window is the screen model's job, from its text too: the planner's quick model
+    // misread finished work. A screen model on this Mac leaves text to the planner.
+    let role = if picture.is_some() || llm.uses_cloud_for(LlmRole::Deep) {
         LlmRole::Deep
     } else {
         LlmRole::Plan
