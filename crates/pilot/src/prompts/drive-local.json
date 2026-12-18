@@ -27,6 +27,37 @@
           {
             "additionalProperties": false,
             "properties": {
+              "caret": {
+                "enum": [
+                  "before",
+                  "after"
+                ],
+                "type": "string"
+              },
+              "do": {
+                "enum": [
+                  "select"
+                ],
+                "type": "string"
+              },
+              "n": {
+                "type": "integer"
+              },
+              "text": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "caret",
+              "do",
+              "n",
+              "text"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
               "do": {
                 "enum": [
                   "type"

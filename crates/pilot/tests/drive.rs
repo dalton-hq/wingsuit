@@ -9428,6 +9428,85 @@ async fn select_with_a_caret_puts_it_beside_the_words_and_typing_lands_there() {
     );
 }
 
+/// Local-only mode places the caret the same way: its shorter prompt shows the form and its
+/// schema offers it, so a small model never counts arrow presses to reach a spot either.
+#[tokio::test(start_paused = true)]
+async fn local_mode_puts_the_caret_beside_the_words_too() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Note");
+            turn(
+                "Adding quickly after runs",
+                vec![
+                    act(json!({"caret": "after", "do": "select", "n": n, "text": "runs"})),
+                    act(json!({"do": "type", "n": null, "text": " quickly"})),
+                ],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Done", vec![], true)),
+    ]);
+    let fake = mail_driver();
+    notes_with(&fake, "Shopping\nThe dog runs in the park", Some((0, 0)));
+    let router = llm_router(
+        Arc::new(wingsuit_llm::fake::FakeLlm::new(vec![])),
+        llm.clone(),
+        false,
+    );
+    let s = llm_step_harness_with_driver(
+        fake.clone(),
+        Menus::new(fake.clone(), vec![], new_note),
+        PilotConfig::default(),
+        router,
+    );
+    drive(
+        &s.ctx,
+        &notes_win(),
+        &goal("add the word quickly right after runs"),
+        &RecHost::default(),
+    )
+    .await;
+    let req = &llm.requests()[0].1;
+    assert!(
+        req.system
+            .starts_with(wingsuit_pilot::drive::LOCAL_DRIVE_PROMPT),
+        "a local turn"
+    );
+    assert!(
+        wingsuit_pilot::drive::LOCAL_DRIVE_PROMPT
+            .contains(r#"{"caret":"after","do":"select","n":5,"text":"runs"}"#),
+        "the local prompt shows the form"
+    );
+    let schema = req.json_schema.clone().expect("a local schema");
+    let caret = schema["properties"]["actions"]["items"]["anyOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["properties"].get("caret").is_some())
+        .cloned()
+        .unwrap_or_else(|| panic!("{schema}"));
+    assert_eq!(caret["properties"]["do"]["enum"], json!(["select"]));
+    assert_eq!(
+        caret["properties"]["caret"]["enum"],
+        json!(["before", "after"])
+    );
+    let calls = fake.calls();
+    let placed = calls
+        .iter()
+        .position(|c| matches!(c, DriverCall::CaretAt { text, after: true, .. } if text == "runs"));
+    let typed = calls
+        .iter()
+        .position(|c| matches!(c, DriverCall::TypeText { .. }));
+    assert!(placed.is_some() && placed < typed, "{calls:?}");
+    assert!(
+        llm.seen(1)
+            .contains("the caret is now on L2 after \"The dog runs\", before \" in the park\""),
+        "{}",
+        llm.seen(1)
+    );
+}
+
 /// A caret goes only "before" or "after" the words; anything else is guided, and touches
 /// nothing.
 #[tokio::test(start_paused = true)]
