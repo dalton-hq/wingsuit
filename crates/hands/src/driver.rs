@@ -441,6 +441,14 @@ pub trait Driver: Send + Sync {
         Ok(false)
     }
 
+    /// Where the caret is in text field `el` of `win`, or what it selects: the selection's
+    /// location and length in UTF-16 units of the field's value (a caret has length 0). Read
+    /// through Accessibility without moving the focus, the selection or the pointer. None when
+    /// the app does not tell, or for a password field.
+    async fn text_caret(&self, _win: &WindowInfo, _el: &Element) -> Option<(usize, usize)> {
+        None
+    }
+
     /// The fonts of text area `el`'s text, run by run in order, read through Accessibility
     /// without moving the focus, the selection or the pointer. None when the app does not tell
     /// them, or for a password field.

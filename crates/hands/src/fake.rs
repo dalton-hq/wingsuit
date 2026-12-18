@@ -191,6 +191,8 @@ struct State {
     selection_fonts: HashMap<WindowRef, String>,
     /// The font runs a text area in a window reports ([`FakeDriver::set_text_styles`]).
     text_styles: HashMap<WindowRef, Vec<crate::driver::StyledRun>>,
+    /// Where the caret is in a window's text fields ([`FakeDriver::set_text_caret`]).
+    text_caret: HashMap<WindowRef, (usize, usize)>,
     font_sizes: HashMap<WindowRef, Vec<f64>>,
     /// The sizes Bigger and Smaller step through, as the system font panel does.
     font_ladders: HashMap<WindowRef, Vec<f64>>,
@@ -559,6 +561,16 @@ impl FakeDriver {
         self.lock().text_styles.insert(win, runs);
     }
 
+    /// Where the caret (location, length in UTF-16 units) is in `win`'s text fields from now
+    /// on; None: the app does not tell.
+    pub fn set_text_caret(&self, win: WindowRef, caret: Option<(usize, usize)>) {
+        let mut state = self.lock();
+        match caret {
+            Some(c) => state.text_caret.insert(win, c),
+            None => state.text_caret.remove(&win),
+        };
+    }
+
     pub fn calls(&self) -> Vec<DriverCall> {
         self.lock().calls.clone()
     }
@@ -887,6 +899,13 @@ impl Driver for FakeDriver {
         _el: &Element,
     ) -> Option<Vec<crate::driver::StyledRun>> {
         self.lock().text_styles.get(&win.win).cloned()
+    }
+
+    async fn text_caret(&self, win: &WindowInfo, el: &Element) -> Option<(usize, usize)> {
+        if el.secure {
+            return None;
+        }
+        self.lock().text_caret.get(&win.win).copied()
     }
 
     async fn set_font_size(

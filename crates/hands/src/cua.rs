@@ -2219,6 +2219,17 @@ impl Driver for CuaMcpDriver {
     }
 
     #[cfg(target_os = "macos")]
+    async fn text_caret(&self, win: &WindowInfo, el: &Element) -> Option<(usize, usize)> {
+        if el.secure {
+            return None;
+        }
+        let (win, role, frame) = (win.clone(), el.role.clone(), el.frame);
+        tokio::task::spawn_blocking(move || crate::ax::text_range::caret(&win, &role, frame))
+            .await
+            .ok()?
+    }
+
+    #[cfg(target_os = "macos")]
     async fn scripted_font_size(&self, win: &WindowInfo) -> bool {
         let win = win.clone();
         tokio::task::spawn_blocking(move || crate::script::may_set_font_size(&win))

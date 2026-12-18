@@ -183,6 +183,34 @@ pub(crate) fn caret_to_end(win: &WindowInfo, role: &str, frame: Rect) -> Result<
     Ok(true)
 }
 
+/// Where the caret is, or what is selected, in the one `role` element of `win` at `frame` (as
+/// the snapshot showed it): location and length in UTF-16 units of its value. Read in one quick
+/// look; nothing is selected, focused or pressed. None for a password field or when the app does
+/// not tell.
+pub(crate) fn caret(win: &WindowInfo, role: &str, frame: Rect) -> Option<(usize, usize)> {
+    let deadline = Instant::now() + STYLE_BUDGET;
+    let read = Read(deadline);
+    if !TEXT_ROLES.contains(&role) || win.win.pid <= 0 || win.win.window_id == 0 {
+        return None;
+    }
+    let app = AxMenus::new(win.win.pid, MESSAGE).ok()?;
+    let windows = array_items(read.get(&app.app, "AXWindows")?.0);
+    let window = unique_window(&windows, win.win.window_id, |w| {
+        read.prepare(w)?;
+        window_id(w)
+    })?;
+    let field = find(&read, window, role, frame).ok()?;
+    if read.text(&field, "AXSubrole").as_deref() == Some("AXSecureTextField") {
+        return None;
+    }
+    let value = read.get(&field, "AXSelectedTextRange")?;
+    let range = borrowed_ax_value::<CFRange>(value.0, AX_VALUE_CF_RANGE)?;
+    Some((
+        usize::try_from(range.location).ok()?,
+        usize::try_from(range.length).ok()?,
+    ))
+}
+
 /// The fonts of the text area of `win` at `frame` (as the snapshot showed it), run by run,
 /// read in one look: nothing is selected, focused or pressed. None when the app does not tell
 /// them, the look runs out of time, or the field is a password field.

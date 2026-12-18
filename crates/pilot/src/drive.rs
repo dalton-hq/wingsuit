@@ -74,7 +74,7 @@ pub const DRIVE_PROMPT: &str = include_str!("prompts/drive.md");
 pub const LOCAL_DRIVE_PROMPT: &str = include_str!("prompts/drive-local.md");
 /// The audit after a "done": a second look at the same screen, asked only whether the goal is
 /// really reached. Never starts with a loop prompt, so every other role's scripts ignore it.
-pub const VERIFY_PROMPT: &str = "You audit a computer-use agent that says it has finished. You get the user's goal, what the agent did, and what the screen shows now. Lines of the goal that start \"They added:\" are words the user said while the agent worked: where they disagree with earlier words, the newest words win. Decide only whether the goal is fully reached, judging by the screen and nothing else. Selecting text, typing text that was already there, pressing Save or Return, or a click that changed nothing do not change a font, size, colour, position, name or any other property. Say achieved only when the screen shows the change the user asked for, or the screen cannot show it and the actions plainly did it (a menu command or shortcut that does exactly that), or an action's own result line shows a tool that read the value back from the document and it matches the goal (\"The text is now 14 pt.\"). Otherwise say not_achieved and give one short reason naming what is still missing and one control that could do it. A text area's fonts, when the screen has them, are under styles: bold and italic show in the font's name there (Helvetica-Bold, Helvetica-Oblique), so judge those by styles, and a style key (cmd+b, cmd+i, cmd+u) pressed twice on the same text undoes itself. styles_at_start, when there, holds the fonts from before the agent began: text the goal does not ask to change keeps its font from there, and a change to it is not_achieved. With no picture of the window, when the goal asks for something that shows only in how the window looks (bold or italic text, a colour, a font, alignment, where things sit) and the text here cannot show it, say needs_picture: a picture of the window comes next. With a picture, judge that by the picture. Answer with JSON: {\"verdict\": \"achieved\" | \"not_achieved\" | \"needs_picture\", \"reason\": \"...\"}.";
+pub const VERIFY_PROMPT: &str = "You audit a computer-use agent that says it has finished. You get the user's goal, what the agent did, and what the screen shows now. Lines of the goal that start \"They added:\" are words the user said while the agent worked: where they disagree with earlier words, the newest words win. Decide only whether the goal is fully reached, judging by the screen and nothing else. Selecting text, typing text that was already there, pressing Save or Return, or a click that changed nothing do not change a font, size, colour, position, name or any other property. Say achieved only when the screen shows the change the user asked for, or the screen cannot show it and the actions plainly did it (a menu command or shortcut that does exactly that), or an action's own result line shows a tool that read the value back from the document and it matches the goal (\"The text is now 14 pt.\"). Otherwise say not_achieved and give one short reason naming what is still missing and one control that could do it. A text area's fonts, when the screen has them, are under styles: bold and italic show in the font's name there (Helvetica-Bold, Helvetica-Oblique), so judge those by styles, and a style key (cmd+b, cmd+i, cmd+u) pressed twice on the same text undoes itself. styles_at_start, when there, holds the fonts from before the agent began: text the goal does not ask to change keeps its font from there, and a change to it is not_achieved. fields, when there, shows a text area's words line by line (L1:, L2:, …, an empty line as a bare L3:, ‸ the caret): judge lines, empty lines and line order there. With no picture of the window, when the goal asks for something that shows only in how the window looks (bold or italic text, a colour, a font, alignment, where things sit) and the text here cannot show it, say needs_picture: a picture of the window comes next. With a picture, judge that by the picture. Answer with JSON: {\"verdict\": \"achieved\" | \"not_achieved\" | \"needs_picture\", \"reason\": \"...\"}.";
 /// How many times one goal's "done" may be sent back before it stops and says why.
 const MAX_REJECTIONS: u32 = 2;
 static LOCAL_SCHEMA: LazyLock<Value> = LazyLock::new(|| {
@@ -604,6 +604,218 @@ fn styles_block(areas: &[(u32, Vec<wingsuit_hands::StyledRun>)], typed: &[String
     format!("<styles>\n{}\n</styles>\n", lines.join("\n"))
 }
 
+/// Text fields an observation shows line by line.
+const MAX_FIELDS: usize = 2;
+/// Lines of one field shown, and the characters of each.
+const MAX_FIELD_LINES: usize = 40;
+const MAX_FIELD_LINE_CHARS: usize = 160;
+/// The caret, and the marks around a selection, as the `<fields>` block draws them.
+const CARET: &str = "‸";
+const SELECTION: (&str, &str) = ("«", "»");
+
+/// One text field's words and where its caret is (UTF-16 location and length of a selection).
+struct FieldText {
+    n: u32,
+    label: String,
+    value: String,
+    caret: Option<(usize, usize)>,
+}
+
+/// The byte index in `s` of UTF-16 offset `units`, or None past its end.
+fn byte_at_utf16(s: &str, units: usize) -> Option<usize> {
+    let mut count = 0;
+    for (i, ch) in s.char_indices() {
+        if count >= units {
+            return Some(i);
+        }
+        count += ch.len_utf16();
+    }
+    (count >= units).then_some(s.len())
+}
+
+/// `value` with the caret drawn in it, or the selection marked, when `caret` lands in it.
+fn with_caret(value: &str, caret: Option<(usize, usize)>) -> String {
+    let Some((at, len)) = caret else {
+        return value.to_string();
+    };
+    let (Some(start), Some(end)) = (byte_at_utf16(value, at), byte_at_utf16(value, at + len))
+    else {
+        return value.to_string();
+    };
+    if len == 0 {
+        format!("{}{CARET}{}", &value[..start], &value[start..])
+    } else {
+        format!(
+            "{}{}{}{}{}",
+            &value[..start],
+            SELECTION.0,
+            &value[start..end],
+            SELECTION.1,
+            &value[end..]
+        )
+    }
+}
+
+/// The lines of `text`: a line break is \n, \r\n, \r or a Unicode line or paragraph break.
+fn text_lines(text: &str) -> Vec<&str> {
+    let mut lines = Vec::new();
+    let mut rest = text;
+    while let Some(i) = rest.find(['\n', '\r', '\u{2028}', '\u{2029}']) {
+        lines.push(&rest[..i]);
+        let ch = rest[i..].chars().next().unwrap_or('\n');
+        let mut next = i + ch.len_utf8();
+        if ch == '\r' && rest[next..].starts_with('\n') {
+            next += 1;
+        }
+        rest = &rest[next..];
+    }
+    lines.push(rest);
+    lines
+}
+
+/// One line cut to [`MAX_FIELD_LINE_CHARS`], around its caret or selection when it has one.
+fn field_line(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    if chars.len() <= MAX_FIELD_LINE_CHARS {
+        return line.to_string();
+    }
+    let mark = line
+        .find([CARET.chars().next().unwrap_or('‸'), '«'])
+        .map_or(0, |b| line[..b].chars().count());
+    let from = mark.saturating_sub(MAX_FIELD_LINE_CHARS / 2);
+    let to = (from + MAX_FIELD_LINE_CHARS).min(chars.len());
+    let from = to.saturating_sub(MAX_FIELD_LINE_CHARS);
+    let mut out = String::new();
+    if from > 0 {
+        out.push('…');
+    }
+    out.extend(&chars[from..to]);
+    if to < chars.len() {
+        out.push('…');
+    }
+    out
+}
+
+/// The `<fields>` block: each text area's words (and the focused field's) under its element
+/// number, line by line from `L1:`, with ‸ where the caret is and «…» around a selection. A long
+/// text shows the lines around its caret. Secrets typed earlier show hidden, without a caret.
+fn fields_block(fields: &[FieldText], typed: &[String]) -> String {
+    let mut out = String::from("<fields>\n");
+    for f in fields {
+        let hidden = candidates::hide(&f.value, typed);
+        let drawn = if hidden == f.value {
+            with_caret(&f.value, f.caret)
+        } else {
+            hidden
+        };
+        let lines = text_lines(&drawn);
+        let at = lines
+            .iter()
+            .position(|l| l.contains(CARET) || l.contains(SELECTION.0))
+            .unwrap_or(0);
+        let from = if lines.len() <= MAX_FIELD_LINES {
+            0
+        } else {
+            at.saturating_sub(MAX_FIELD_LINES / 3)
+                .min(lines.len() - MAX_FIELD_LINES)
+        };
+        let to = (from + MAX_FIELD_LINES).min(lines.len());
+        out.push_str(&format!(
+            "{}. \"{}\"\n",
+            f.n,
+            candidates::hide(&clip(&f.label, 60), typed)
+        ));
+        if from > 0 {
+            out.push_str(&format!("… {from} lines above\n"));
+        }
+        for (i, line) in lines[from..to].iter().enumerate() {
+            let line = field_line(line);
+            if line.is_empty() {
+                out.push_str(&format!("L{}:\n", from + i + 1));
+            } else {
+                out.push_str(&format!("L{}: {line}\n", from + i + 1));
+            }
+        }
+        if to < lines.len() {
+            out.push_str(&format!("… {} lines below\n", lines.len() - to));
+        }
+    }
+    out.push_str("</fields>\n");
+    out
+}
+
+/// Whether `act` is a key that moves the caret or edits where it is (an arrow, delete, return,
+/// a typed character, cmd+v). A command chord (cmd+s, cmd+b) acts on the document or the
+/// selection instead.
+fn acts_at_caret(act: &Act) -> bool {
+    if act.verb != Verb::Key {
+        return false;
+    }
+    let keys = act.keys.as_deref().unwrap_or("").to_ascii_lowercase();
+    let mut parts: Vec<&str> = keys.split('+').map(str::trim).collect();
+    let key = parts.pop().unwrap_or("");
+    let command = parts
+        .iter()
+        .any(|m| matches!(*m, "cmd" | "command" | "ctrl" | "control"));
+    let letter = key.chars().count() == 1 && key.chars().all(|c| c.is_ascii_alphanumeric());
+    !(command && letter && key != "v")
+}
+
+/// Whether the actions after a click in text press a caret key before anything puts the caret
+/// somewhere known: typing leaves it after the typed words, a select marks the words it names.
+fn blind_after_click(rest: &[Act]) -> bool {
+    for a in rest {
+        match a.verb {
+            Verb::Key if acts_at_caret(a) => return true,
+            Verb::Key => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Where a caret is, for the history: "the caret is now on L4 after \"bre\"".
+fn caret_said(value: &str, caret: Option<(usize, usize)>, typed: &[String]) -> String {
+    let Some((at, len)) = caret else {
+        return "where the caret landed is not known".into();
+    };
+    let Some(start) = byte_at_utf16(value, at) else {
+        return "where the caret landed is not known".into();
+    };
+    let line = text_lines(&value[..start]).len();
+    let before = text_lines(&value[..start]).last().copied().unwrap_or("");
+    let before: String = before
+        .chars()
+        .rev()
+        .take(24)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let shown = |s: &str| candidates::hide(s, typed);
+    if len > 0 {
+        let end = byte_at_utf16(value, at + len).unwrap_or(value.len());
+        return format!(
+            "it selected \"{}\" on L{line}",
+            shown(&clip(&value[start..end], 40))
+        );
+    }
+    if before.is_empty() {
+        let after = text_lines(&value[start..]).first().copied().unwrap_or("");
+        let after: String = after.chars().take(24).collect();
+        if after.is_empty() {
+            format!("the caret is now on L{line}, an empty line")
+        } else {
+            format!(
+                "the caret is now at the start of L{line}, before \"{}\"",
+                shown(&after)
+            )
+        }
+    } else {
+        format!("the caret is now on L{line} after \"{}\"", shown(&before))
+    }
+}
+
 /// The `<styles_at_start>` block: the fonts as the run found them (`start`, a `<styles>` block),
 /// once the window shows other fonts `now`. Nothing while they match, or with no fonts to show.
 fn styles_at_start(start: &str, now: &str) -> Option<String> {
@@ -934,6 +1146,21 @@ async fn observe(
             .take(MAX_STYLED_AREAS)
             .collect()
     };
+    // The words of each text area, and of the field being typed in, line by line with the
+    // caret: the elements list squashes a field to one clipped line.
+    let typed_in: Vec<(u32, &wingsuit_proto::screen::Element)> = if page || hidden {
+        Vec::new()
+    } else {
+        list.items
+            .iter()
+            .filter_map(|c| {
+                let e = visible.elements.iter().find(|e| e.idx == c.element_idx)?;
+                let text = e.role == "AXTextArea" || (e.focused && commit::is_text_role(&e.role));
+                (text && !e.secure).then_some((c.n, e))
+            })
+            .take(MAX_FIELDS)
+            .collect()
+    };
     let read_styles = async {
         let mut read = Vec::new();
         for (n, e) in &areas {
@@ -943,7 +1170,20 @@ async fn observe(
                 read.push((*n, runs));
             }
         }
-        read
+        let mut fields = Vec::new();
+        for (n, e) in &typed_in {
+            let caret = ctx.driver.text_caret(win, e).await;
+            let value = e.value.clone().unwrap_or_default();
+            if !value.is_empty() || caret.is_some() {
+                fields.push(FieldText {
+                    n: *n,
+                    label: e.label.clone(),
+                    value,
+                    caret,
+                });
+            }
+        }
+        (read, fields)
     };
     let read_rest = async {
         if page || reading_file {
@@ -984,7 +1224,7 @@ async fn observe(
             (menus, unlisted, others)
         }
     };
-    let (styles, (menus, unlisted, others)) = tokio::join!(read_styles, read_rest);
+    let ((styles, fields), (menus, unlisted, others)) = tokio::join!(read_styles, read_rest);
 
     let info = &snap.info;
     let mut text = if hidden {
@@ -1037,6 +1277,9 @@ async fn observe(
         text.push('\n');
     }
     text.push_str("</elements>\n");
+    if !fields.is_empty() {
+        text.push_str(&fields_block(&fields, &typed));
+    }
     let styles = if styles.is_empty() {
         String::new()
     } else {
@@ -4867,7 +5110,7 @@ async fn run(
         scratch.batch += 1;
         quiet_press = None;
         let mut ran_steps = 0;
-        for act in &plan.actions {
+        for (i, act) in plan.actions.iter().enumerate() {
             // The page cannot do the goal: the run ends with why, before the rest of the batch.
             if act.verb == Verb::Leave {
                 // The activity names the gap: the page lacks the controls the goal needs.
@@ -4993,6 +5236,36 @@ async fn run(
                 } else {
                     did
                 };
+            // A click in text puts the caret wherever it landed: keys planned after it would
+            // act blind. The batch stops, and the history says where the caret is.
+            let did = match act.n.and_then(|n| element(&obs, n)) {
+                Some(el)
+                    if act.verb == Verb::Click
+                        && did.ok
+                        && matches!(did.flow, Flow::Next)
+                        && win.win == was
+                        && commit::is_text_role(&el.role)
+                        && !el.secure
+                        && el.value.as_deref().is_some_and(|v| !v.is_empty())
+                        && blind_after_click(&plan.actions[i + 1..]) =>
+                {
+                    let caret = ctx.driver.text_caret(win, el).await;
+                    let at = caret_said(
+                        el.value.as_deref().unwrap_or(""),
+                        caret,
+                        &ctx.typed_secrets(),
+                    );
+                    Did {
+                        said: format!(
+                            "{}; {at}. The rest of the batch waits: plan keys from where the caret is",
+                            did.said
+                        ),
+                        flow: Flow::Look,
+                        ..did
+                    }
+                }
+                _ => did,
+            };
             if let Some(t) = scratch.cant_tell.take() {
                 *cant_tell = Some(t);
             }

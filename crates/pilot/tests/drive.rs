@@ -385,6 +385,9 @@ impl Driver for Menus {
     async fn caret_to_end(&self, win: &WindowInfo, el: &Element) -> Result<bool, DriverError> {
         self.fake.caret_to_end(win, el).await
     }
+    async fn text_caret(&self, win: &WindowInfo, el: &Element) -> Option<(usize, usize)> {
+        self.fake.text_caret(win, el).await
+    }
     async fn open_app(&self, session: &str, app: &str) -> Result<WindowInfo, DriverError> {
         self.fake.open_app(session, app).await
     }
@@ -9026,5 +9029,170 @@ async fn a_select_whose_field_is_gone_says_so() {
             .contains("failed: that field was not found again"),
         "{}",
         llm.seen(1)
+    );
+}
+
+/// A Notes-like window whose note holds `body`, with the caret or selection at `caret` (UTF-16
+/// location and length).
+fn notes_with(fake: &FakeDriver, body: &str, caret: Option<(usize, usize)>) {
+    let mut snap = notes();
+    snap.elements[1].value = Some(body.into());
+    fake.add_window(snap);
+    fake.set_text_caret(NOTES, caret);
+}
+
+/// A text area's words, line by line, with the caret and the selection: the elements list
+/// squashes a field to one clipped line, so a model never saw an empty line or where the caret
+/// was. Live 2026-12-18: asked to remove the empty line under Groceries, flash-lite clicked the
+/// text area, pressed down and backspace, and deleted the "r" of butter.
+#[tokio::test(start_paused = true)]
+async fn a_text_area_shows_its_lines_with_the_caret_and_the_selection() {
+    let llm = ScriptLlm::new(vec![says(turn("Looking", vec![], true))]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let fake = mail_driver();
+    notes_with(&fake, "Groceries\n\neggs\nbread", Some((10, 0)));
+    let router = llm_router(llm.clone(), ScriptLlm::new(vec![]), true);
+    let s = llm_step_harness_with_driver(
+        fake.clone(),
+        Menus::new(fake.clone(), vec![], new_note),
+        PilotConfig::default(),
+        router,
+    );
+    drive(
+        &s.ctx,
+        &notes_win(),
+        &goal("remove the empty line"),
+        &RecHost::default(),
+    )
+    .await;
+    let seen = llm.seen(0);
+    let n = n_of(&seen, "Note");
+    let field =
+        format!("<fields>\n{n}. \"Note\"\nL1: Groceries\nL2: ‸\nL3: eggs\nL4: bread\n</fields>");
+    assert!(seen.contains(&field), "{seen}");
+
+    // A selection shows between « and ».
+    let llm = ScriptLlm::new(vec![says(turn("Looking", vec![], true))]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let fake = mail_driver();
+    notes_with(&fake, "Groceries\n\neggs\nbread", Some((11, 4)));
+    let router = llm_router(llm.clone(), ScriptLlm::new(vec![]), true);
+    let s = llm_step_harness_with_driver(
+        fake.clone(),
+        Menus::new(fake.clone(), vec![], new_note),
+        PilotConfig::default(),
+        router,
+    );
+    drive(
+        &s.ctx,
+        &notes_win(),
+        &goal("make eggs bold"),
+        &RecHost::default(),
+    )
+    .await;
+    let seen = llm.seen(0);
+    assert!(seen.contains("L3: «eggs»\n"), "{seen}");
+    assert!(
+        wingsuit_pilot::drive::DRIVE_PROMPT.contains("fields:"),
+        "the model is told what the block means"
+    );
+}
+
+/// A click in text puts the caret wherever it lands, so keys planned after it in the same batch
+/// would act blind: the batch stops after the click and says where the caret is.
+#[tokio::test(start_paused = true)]
+async fn a_click_into_text_stops_the_batch_before_keys_that_act_at_the_caret() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Note");
+            turn(
+                "Removing the empty line",
+                vec![
+                    act(json!({"do": "click", "n": n})),
+                    act(json!({"do": "key", "keys": "down"})),
+                    act(json!({"do": "key", "keys": "backspace"})),
+                ],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Stopping", vec![], true)),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let fake = mail_driver();
+    // Where the click lands: inside "bread".
+    notes_with(&fake, "Groceries\n\neggs\nbread", Some((19, 0)));
+    let router = llm_router(llm.clone(), ScriptLlm::new(vec![]), true);
+    let s = llm_step_harness_with_driver(
+        fake.clone(),
+        Menus::new(fake.clone(), vec![], new_note),
+        PilotConfig::default(),
+        router,
+    );
+    drive(
+        &s.ctx,
+        &notes_win(),
+        &goal("remove the empty line under Groceries"),
+        &RecHost::default(),
+    )
+    .await;
+    let keys: Vec<_> = fake
+        .calls()
+        .into_iter()
+        .filter(|c| matches!(c, DriverCall::PressKeys { .. }))
+        .collect();
+    assert!(
+        keys.is_empty(),
+        "no key ran blind after the click: {keys:?}"
+    );
+    let second = llm.seen(1);
+    assert!(
+        second.contains("the caret is now on L4 after \"bre\""),
+        "the history says where the click put the caret: {second}"
+    );
+}
+
+/// Typing into a field by its number goes at its end wherever the caret is, and a click on a
+/// control that holds no text moves no caret: neither stops the batch.
+#[tokio::test(start_paused = true)]
+async fn a_click_into_text_lets_typing_at_the_end_go_on() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Note");
+            turn(
+                "Adding milk",
+                vec![
+                    act(json!({"do": "click", "n": n})),
+                    act(json!({"do": "type", "n": n, "text": "\nmilk"})),
+                ],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Done", vec![], true)),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let fake = mail_driver();
+    notes_with(&fake, "Groceries\neggs", Some((3, 0)));
+    let router = llm_router(llm.clone(), ScriptLlm::new(vec![]), true);
+    let s = llm_step_harness_with_driver(
+        fake.clone(),
+        Menus::new(fake.clone(), vec![], new_note),
+        PilotConfig::default(),
+        router,
+    );
+    drive(
+        &s.ctx,
+        &notes_win(),
+        &goal("add milk at the end"),
+        &RecHost::default(),
+    )
+    .await;
+    assert!(
+        fake.calls()
+            .iter()
+            .any(|c| matches!(c, DriverCall::TypeText { .. })),
+        "the typing ran in the same batch: {:?}",
+        fake.calls()
     );
 }
