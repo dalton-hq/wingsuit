@@ -151,13 +151,13 @@ struct BarContent: View {
             case .idle:
                 // A note for a moment (`PillNote`): Done, or the core's own words (Stopped).
                 if state.text == PillNote.done {
-                    DoneCheck().frame(width: 13, height: 13)
+                    glyph { DoneCheck().frame(width: 13, height: 13) }
                 } else {
-                    GlideMark(style: .mono(Theme.secondary)).frame(width: 13, height: 13)
+                    glyph { GlideMark(style: .mono(Theme.secondary)).frame(width: 13, height: 13) }
                 }
                 label(state.text)
             case .listening:
-                GlideMark(style: .mono(Theme.secondary)).frame(width: 13, height: 13)
+                glyph { GlideMark(style: .mono(Theme.secondary)).frame(width: 13, height: 13) }
                 Waveform().frame(width: 17, height: 12)
                 if state.text.isEmpty, let note = state.detail {
                     label(note, color: Theme.secondary)
@@ -169,17 +169,20 @@ struct BarContent: View {
                 }
                 trailingButton
             case .thinking:
-                Spinner().frame(width: 13, height: 13)
-                label(state.text, color: Theme.secondary)
+                glyph { Spinner().frame(width: 13, height: 13) }
+                // Words in the text ink: grey would read as disabled.
+                label(state.text)
                 trailingButton
             case .acting:
-                ActingMark(agent: state.agents.count == 1 ? state.agents.first?.agent : nil)
-                    .frame(width: 13, height: 13)
+                glyph {
+                    ActingMark(agent: state.agents.count == 1 ? state.agents.first?.agent : nil)
+                        .frame(width: 13, height: 13)
+                }
                 label(state.text)
                 if let detail = state.detail { label(detail, color: Theme.secondary).layoutPriority(1) }
                 trailingButton
             case .agents:
-                ActingMark().frame(width: 13, height: 13)
+                glyph { ActingMark().frame(width: 13, height: 13) }
                 if let steps = BarText.agentSteps(state.text, state.agents), steps.count <= 4 {
                     HStack(spacing: 12) {
                         ForEach(Array(state.agents.enumerated()), id: \.offset) { index, dot in
@@ -202,7 +205,7 @@ struct BarContent: View {
                 }
                 trailingButton
             case .waiting:
-                WaitingDot(tone: tone).frame(width: 8, height: 8)
+                glyph { WaitingDot(tone: tone).frame(width: 8, height: 8) }
                 let line = BarText.waitingLine(state)
                 HStack(spacing: 6) {
                     label(line.question, weight: .semibold, maxWidth: line.hint.isEmpty ? 380 : 250)
@@ -215,12 +218,13 @@ struct BarContent: View {
                 trailingButton
             case .confirm:
                 // The ring restarts on each show of the confirm mark (`barCountdown`), not on new text.
-                CountdownRing(totalMs: countdown?.totalMs ?? state.countdownMs ?? 3000,
-                              startNs: countdown?.startNs, agent: state.confirmingAgent)
-                    .frame(width: 15, height: 15)
+                glyph {
+                    CountdownRing(totalMs: countdown?.totalMs ?? state.countdownMs ?? 3000,
+                                  startNs: countdown?.startNs, agent: state.confirmingAgent)
+                }
                 let title = ConfirmationText(state.text, totalMs: state.countdownMs ?? countdown?.totalMs)
                 HStack(spacing: 4) {
-                    label(title.action, truncation: .middle, maxWidth: title.seconds == nil ? 380 : 340)
+                    label(title.action, maxWidth: title.seconds == nil ? 380 : 340)
                         .accessibilityLabel(title.action)
                         .help(title.action)
                     if let initial = title.seconds {
@@ -234,11 +238,18 @@ struct BarContent: View {
                 }
                 trailingButton
             case .paused:
-                PauseBars().frame(width: 7, height: 9)
+                glyph { PauseBars().frame(width: 7, height: 9) }
                 label(state.text)
                 trailingButton
             }
         }
+    }
+
+    /// The box every leading glyph sits in, whatever its own size, so the words start at one place.
+    static let glyph: CGFloat = 15
+
+    private func glyph<G: View>(@ViewBuilder _ content: () -> G) -> some View {
+        content().frame(width: BarContent.glyph, height: BarContent.glyph)
     }
 
     private func label(_ text: String, color: Color = Theme.text, weight: Font.Weight = .regular,

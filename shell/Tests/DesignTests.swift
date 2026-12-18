@@ -150,6 +150,38 @@ func designTests() {
         expectEqual(ConsentView.buttonWidth, max(PillButton.width(ConsentCopy.stayLocal), PillButton.width(ConsentCopy.useClaude)))
     }
 
+    // MARK: 12. The pill, precise
+
+    test("every leading glyph on the pill sits in one 15 pt box, so the words never jump") {
+        expectEqual(BarContent.glyph, 15)
+    }
+
+    test("a card by a pill at a screen edge lines up with the pill's outer edge, not its centre") {
+        let visible = CGRect(x: 0, y: 80, width: 1440, height: 795)
+        let lying = CGSize(width: 400, height: 34), toast = CGSize(width: 180, height: 30)
+        let topRight = CGRect(x: visible.maxX - PillSnap.side - lying.width, y: visible.maxY - PillSnap.top - lying.height,
+                              width: lying.width, height: lying.height)
+        let below = PillAttach.place(size: toast, pill: topRight, visible: visible)
+        expectEqual(below.side, .below)
+        expectEqual(below.frame.maxX, topRight.maxX, "right edges line up")
+        let bottomLeft = CGRect(x: visible.minX + PillSnap.side, y: visible.minY + PillSnap.bottom,
+                                width: lying.width, height: lying.height)
+        expectEqual(PillAttach.place(size: toast, pill: bottomLeft, visible: visible).frame.minX, bottomLeft.minX,
+                    "left edges line up")
+        let middle = CGRect(x: 500, y: 400, width: lying.width, height: lying.height)
+        expectEqual(PillAttach.place(size: toast, pill: middle, visible: visible).frame.midX, middle.midX,
+                    "away from the edges it centres")
+        // A standing pill at the top of the left edge: the card beside it lines up with its top.
+        let standing = CGSize(width: 34, height: 300), card = CGSize(width: 300, height: 200)
+        let upper = CGRect(x: visible.minX + PillSnap.side, y: visible.maxY - PillSnap.top - standing.height,
+                           width: standing.width, height: standing.height)
+        let beside = PillAttach.place(size: card, pill: upper, visible: visible)
+        expectEqual(beside.side, .right)
+        expectEqual(beside.frame.maxY, upper.maxY, "top edges line up")
+        let mid = CGRect(x: visible.minX + PillSnap.side, y: visible.midY - 150, width: 34, height: 300)
+        expectEqual(PillAttach.place(size: card, pill: mid, visible: visible).frame.midY, mid.midY)
+    }
+
     // MARK: 4. Badges on the target
 
     test("a badge sits on the target's rounded corner, not its empty bounding-box corner") {

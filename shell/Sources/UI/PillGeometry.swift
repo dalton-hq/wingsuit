@@ -243,7 +243,8 @@ enum AttachSide: CaseIterable, Equatable {
 /// Cards not tied to an on-screen target (the panel, toasts, the options card, the stuck card,
 /// questions) open from the pill on the first side with room, in the order above, below, left, right;
 /// beside a standing pill (taller than wide) first, right then left, then above and below.
-/// They are centred on the pill along that side and kept on screen.
+/// They are centred on the pill along that side, or lined up with its outer edge when the pill sits
+/// at a screen edge, and kept on screen.
 enum PillAttach {
     /// Between the pill and a card, and between stacked cards.
     static let gap: CGFloat = 8
@@ -274,12 +275,23 @@ enum PillAttach {
             ?? order.max { room($0) < room($1) }!
         func clampX(_ x: CGFloat) -> CGFloat { min(max(x, inner.minX), inner.maxX - size.width) }
         func clampY(_ y: CGFloat) -> CGFloat { min(max(y, inner.minY), inner.maxY - size.height) }
+        // Along the pill: lined up with its outer edge when it sits at a screen edge, else centred.
+        var alongX: CGFloat {
+            if visible.maxX - pill.maxX <= PillSnap.side { return pill.maxX - size.width }
+            if pill.minX - visible.minX <= PillSnap.side { return pill.minX }
+            return pill.midX - size.width / 2
+        }
+        var alongY: CGFloat {
+            if visible.maxY - pill.maxY <= PillSnap.top { return pill.maxY - size.height }
+            if pill.minY - visible.minY <= PillSnap.bottom { return pill.minY }
+            return pill.midY - size.height / 2
+        }
         let origin: CGPoint
         switch side {
-        case .above: origin = CGPoint(x: clampX(pill.midX - size.width / 2), y: clampY(pill.maxY + gap))
-        case .below: origin = CGPoint(x: clampX(pill.midX - size.width / 2), y: clampY(pill.minY - gap - size.height))
-        case .left: origin = CGPoint(x: clampX(pill.minX - gap - size.width), y: clampY(pill.midY - size.height / 2))
-        case .right: origin = CGPoint(x: clampX(pill.maxX + gap), y: clampY(pill.midY - size.height / 2))
+        case .above: origin = CGPoint(x: clampX(alongX), y: clampY(pill.maxY + gap))
+        case .below: origin = CGPoint(x: clampX(alongX), y: clampY(pill.minY - gap - size.height))
+        case .left: origin = CGPoint(x: clampX(pill.minX - gap - size.width), y: clampY(alongY))
+        case .right: origin = CGPoint(x: clampX(pill.maxX + gap), y: clampY(alongY))
         }
         return (CGRect(origin: origin, size: size), side)
     }
