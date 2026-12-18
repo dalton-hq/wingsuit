@@ -211,6 +211,32 @@ func designTests() {
         expectEqual(ThresholdSlider.label(0.05), "5%")
     }
 
+    // MARK: 8. Setup reads as a checklist, not a debug list
+
+    test("each setup row shows its state as a symbol") {
+        var s = SetupState()
+        func status(_ item: SetupItem) -> SetupStatus { SetupStatus.of(rows(s).first { $0.item == item }!) }
+        expectEqual(status(.microphone), .pending)
+        expectEqual(status(.cuaDriver), .checking, "no report yet")
+        expectEqual(SetupStatus.pending.symbol, "circle")
+        expectEqual(SetupStatus.done.symbol, "checkmark.circle.fill")
+        expectEqual(SetupStatus.fix.symbol, "exclamationmark.circle.fill")
+        _ = reduce(&s, .grantTapped(.inputMonitoring))
+        expectEqual(status(.inputMonitoring), .waiting)
+        s.perms = PermissionSnapshot(mic: .authorized, accessibility: true, inputMonitoring: true, screenRecording: true)
+        expectEqual(status(.microphone), .done)
+        _ = reduce(&s, .link(up: false, nowNs: 1))
+        expectEqual(status(.cuaDriver), .fix)
+    }
+
+    test("setup speaks plainly: Allow, Background control, no ticking note") {
+        // The permission rows' why lines stay docs/onboarding.md's, word for word (SetupTests).
+        expectEqual(SetupCopy.grant, "Allow…")
+        expectEqual(SetupCopy.title(.cuaDriver), "Background control")
+        expect(!SetupCopy.cuaFallback.contains("cua-driver"), SetupCopy.cuaFallback)
+        expectEqual(SetupCopy.footer(SetupState()), nil, "no ticking note while there is nothing to say")
+    }
+
     // MARK: 4. Badges on the target
 
     test("a badge sits on the target's rounded corner, not its empty bounding-box corner") {

@@ -114,7 +114,7 @@ enum SetupCopy {
     static let windowTitle = "Set up Wingsuit"
     static let heading = "Wingsuit needs a few things once."
     static let intro = "Work down the list. Each button asks macOS or opens the right pane in System Settings."
-    static let grant = "Grant"
+    static let grant = "Allow…"
     static let openSettings = "Open Settings"
     static let checkAgain = "Check again"
     static let relaunchHint = "Turned it on? Relaunch to finish."
@@ -124,8 +124,8 @@ enum SetupCopy {
     static let stayingLocal = "Staying local"
     static let relaunch = "Relaunch Wingsuit"
     static let coreDown = "Wingsuit's core isn't running."
-    /// A red cua-driver row whose check gave no fix.
-    static let cuaFallback = "cua-driver didn't pass its check. Run wingsuit doctor in Terminal to see why."
+    /// A red background-control row whose check gave no fix.
+    static let cuaFallback = "Background control didn't pass its check. Run wingsuit doctor in Terminal to see why."
 
     /// A notice under the intro, when something outside the list stops Wingsuit from hearing you.
     static func notice(_ s: SetupState) -> String? {
@@ -133,13 +133,20 @@ enum SetupCopy {
     }
     static let done = "Done"
 
+    /// The footer's note: what to do last, or that it's all set. Nothing while there is nothing to say.
+    static func footer(_ s: SetupState) -> String? {
+        if relaunchOffered(s) { return "Relaunch once, after the last grant." }
+        if allRequiredGreen(s) { return "All set. Setup stays in the menu as Setup…" }
+        return nil
+    }
+
     static func title(_ item: SetupItem) -> String {
         switch item {
         case .microphone: return "Microphone"
         case .accessibility: return "Accessibility"
         case .inputMonitoring: return "Input Monitoring"
         case .screenRecording: return "Screen & System Audio Recording"
-        case .cuaDriver: return "cua-driver"
+        case .cuaDriver: return "Background control"
         case .claude: return "Claude (optional)"
         }
     }

@@ -1,7 +1,7 @@
 import SwiftUI
 
-// The setup window's content (Task 43): one card per row with a status dot, why it is needed and its
-// button, and a footer with Relaunch and Done. It draws a SetupState and reports button presses as
+// The setup window's content (Task 43): one card per row with a status symbol, why it is needed and
+// its button, and a footer with Relaunch and Done. It draws a SetupState and reports button presses as
 // SetupEvents; it checks and asks nothing itself. The look follows the panel and settings (PDF pages
 // 4–5), in the glass tokens: glass behind, field-filled cards, the accent for done, amber for waiting.
 
@@ -49,13 +49,35 @@ enum SetupActions {
     }
 }
 
-extension SetupDot {
-    var color: Color {
+/// A row's state as a symbol on its title's line: to do, waiting on you, done, to fix, or being checked.
+enum SetupStatus: Equatable {
+    case pending, waiting, done, fix, checking
+
+    static func of(_ row: SetupRow) -> SetupStatus {
+        switch row.dot {
+        case .green: return .done
+        case .amber: return .waiting
+        case .red: return .fix
+        case .gray: return row.detail == SetupCopy.checking ? .checking : .pending
+        }
+    }
+
+    /// The SF Symbol; checking draws a spinner instead.
+    var symbol: String {
         switch self {
-        case .green: return Accent.solid.color
-        case .amber: return Theme.amber
-        case .red: return SetupView.red
-        case .gray: return Theme.secondary.opacity(0.55)
+        case .pending, .checking: return "circle"
+        case .waiting: return "ellipsis.circle.fill"
+        case .done: return "checkmark.circle.fill"
+        case .fix: return "exclamationmark.circle.fill"
+        }
+    }
+
+    var ink: Color {
+        switch self {
+        case .pending, .checking: return Theme.secondary
+        case .waiting: return Theme.amberInk
+        case .done: return Theme.accentInk
+        case .fix: return Theme.errorInk
         }
     }
 }
@@ -70,6 +92,16 @@ struct SetupView: View {
 
     @Environment(\.snapshot) private var snapshot
 
+    static func statusLabel(_ status: SetupStatus) -> String {
+        switch status {
+        case .pending: return "To do"
+        case .waiting: return "Waiting for you"
+        case .done: return "Done"
+        case .fix: return "Needs a fix"
+        case .checking: return "Checking"
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             // ImageRenderer can't draw a ScrollView: snapshots lay the list out flat.
@@ -78,8 +110,10 @@ struct SetupView: View {
             } else {
                 ScrollView { list }
             }
-            Rectangle().fill(Theme.fieldBorder).frame(height: 1)
-            footer
+            if SetupCopy.footer(state) != nil {
+                Rectangle().fill(Theme.fieldBorder).frame(height: 1)
+                footer
+            }
         }
         .frame(width: SetupView.size.width, height: snapshot ? nil : SetupView.size.height)
     }
@@ -110,7 +144,7 @@ struct SetupView: View {
 
     private var footer: some View {
         HStack(spacing: 8) {
-            Text(footerNote).font(.system(size: 12.5)).foregroundStyle(Theme.secondary)
+            Text(SetupCopy.footer(state) ?? "").font(.system(size: 12)).foregroundStyle(Theme.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 8)
             if relaunchOffered(state) {
@@ -123,12 +157,6 @@ struct SetupView: View {
         .padding(.horizontal, 20)
         .frame(height: 56)
     }
-
-    private var footerNote: String {
-        if relaunchOffered(state) { return "Relaunch once, after the last grant." }
-        if allRequiredGreen(state) { return "All set. Setup stays in the menu as Setup…" }
-        return "Checks again every second."
-    }
 }
 
 private struct SetupRowView: View {
@@ -138,10 +166,20 @@ private struct SetupRowView: View {
     var onEvent: (SetupEvent) -> Void
 
     var body: some View {
-        HStack(alignment: .top, spacing: 11) {
-            Circle().fill(row.dot.color).frame(width: 9, height: 9).padding(.top, 4)
+        let status = SetupStatus.of(row)
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Group {
+                if status == .checking {
+                    Spinner().frame(width: 10, height: 10).frame(width: 14, height: 14)
+                } else {
+                    Image(systemName: status.symbol).font(.system(size: 14)).foregroundStyle(status.ink)
+                        .frame(width: 14, height: 14)
+                }
+            }
+            .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 4.5 }
+            .accessibilityLabel(Text(SetupView.statusLabel(status)))
             VStack(alignment: .leading, spacing: 2) {
-                Text(row.title).font(.system(size: 13.5, weight: .semibold)).foregroundStyle(Theme.text)
+                Text(row.title).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.text)
                 Text(sentence(row.why)).font(.system(size: 12)).foregroundStyle(Theme.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 if let detail = row.detail {
@@ -178,7 +216,7 @@ private struct SetupRowView: View {
     private var detailInk: Color {
         switch row.dot {
         case .red: return SetupView.red
-        case .amber: return Theme.amber
+        case .amber: return Theme.amberInk
         case .green: return Theme.accentInk
         case .gray: return Theme.secondary
         }

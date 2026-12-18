@@ -57,7 +57,7 @@ func setupTests() {
         let r = rows(SetupState())
         expectEqual(r.map(\.item), [.microphone, .accessibility, .inputMonitoring, .screenRecording, .cuaDriver, .claude])
         expectEqual(r.map(\.title), ["Microphone", "Accessibility", "Input Monitoring",
-                                     "Screen & System Audio Recording", "cua-driver", "Claude (optional)"])
+                                     "Screen & System Audio Recording", "Background control", "Claude (optional)"])
         expectEqual(SetupItem.allCases, r.map(\.item))
         for row in r {
             expect(!row.title.localizedCaseInsensitiveContains("speech"), "speech row: \(row.title)")
@@ -98,7 +98,7 @@ func setupTests() {
         for (item, request, pane) in cases {
             var s = SetupState()
             expectEqual(row(s, item).dot, .gray)
-            expectEqual(row(s, item).button, "Grant")
+            expectEqual(row(s, item).button, "Allow…")
             expectEqual(reduce(&s, .grantTapped(item)), [request])
             expectEqual(row(s, item).dot, .amber)
             expectEqual(row(s, item).button, "Open Settings")
