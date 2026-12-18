@@ -4069,6 +4069,10 @@ async fn run(
                 }
                 harder = true;
                 retry_plan = true;
+                // The turn that works it out sees more, like a turn after a setback: in the
+                // cloud, the window's picture (within the goal's few). A reasoning turn spent
+                // only asking to look would cost a reasoning call.
+                scratch.widen = true;
                 history.push("think → the next turn takes the time to work it out".into());
                 break;
             }

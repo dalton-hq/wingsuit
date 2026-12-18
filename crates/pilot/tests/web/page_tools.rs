@@ -616,6 +616,36 @@ async fn a_spot_in_the_picture_is_clicked_where_it_shows() {
     }
 }
 
+/// A think hands the next turn to the reasoning model with the window's picture: a board drawn
+/// without labels is worked out from its pixels at once. Breaks if the reasoning turn goes in
+/// blind: a hard Binairo run in Dia spent a 7 s Opus turn, and a 1.4 s look, only to ask for
+/// the picture (2026-12-18).
+#[tokio::test(start_paused = true)]
+async fn a_think_turn_sees_the_window() {
+    let think = r#"{"note":"Working it out","actions":[{"do":"think"}],"answer":null,"ask":null,"done":false}"#;
+    let (page, png) = drawn_board();
+    let win = page.info.win;
+    let (p, _, llm) = page_pilot_on(page, &[think, SOLVED]);
+    p.fake.set_capture(win, png);
+    panel(&p, "nyt wordle is open in safari, finish the game").await;
+    let asked = llm.requests();
+    assert_eq!(asked.len(), 2);
+    let pictured = |r: &wingsuit_llm::LlmRequest| {
+        r.messages.iter().any(|m| {
+            m.parts
+                .iter()
+                .any(|part| matches!(part, wingsuit_llm::Part::ImagePng(_)))
+        })
+    };
+    assert!(!pictured(&asked[0].1), "the quick turn reads text");
+    assert!(pictured(&asked[1].1), "the reasoning turn sees");
+    assert!(
+        shown(&asked[1].1).contains("800×520"),
+        "{}",
+        shown(&asked[1].1)
+    );
+}
+
 /// A look at a page also reads the page's own rows: each cell where it is, with the color
 /// behind it, measured on this Mac. A game's key colors reach even a planner that cannot see
 /// the pixels.
