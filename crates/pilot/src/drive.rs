@@ -74,7 +74,7 @@ pub const DRIVE_PROMPT: &str = include_str!("prompts/drive.md");
 pub const LOCAL_DRIVE_PROMPT: &str = include_str!("prompts/drive-local.md");
 /// The audit after a "done": a second look at the same screen, asked only whether the goal is
 /// really reached. Never starts with a loop prompt, so every other role's scripts ignore it.
-pub const VERIFY_PROMPT: &str = "You audit a computer-use agent that says it has finished. You get the user's goal, what the agent did, and what the screen shows now. Lines of the goal that start \"They added:\" are words the user said while the agent worked: where they disagree with earlier words, the newest words win. Decide only whether the goal is fully reached, judging by the screen and nothing else. Selecting text, typing text that was already there, pressing Save or Return, or a click that changed nothing do not change a font, size, colour, position, name or any other property. Say achieved only when the screen shows the change the user asked for, or the screen cannot show it and the actions plainly did it (a menu command or shortcut that does exactly that), or an action's own result line shows a tool that read the value back from the document and it matches the goal (\"The text is now 14 pt.\"). Otherwise say not_achieved and give one short reason naming what is still missing and one control that could do it. With no picture of the window, when the goal asks for something that shows only in how the window looks (bold or italic text, a colour, a font, alignment, where things sit) and the text here cannot show it, say needs_picture: a picture of the window comes next. With a picture, judge that by the picture. Answer with JSON: {\"verdict\": \"achieved\" | \"not_achieved\" | \"needs_picture\", \"reason\": \"...\"}.";
+pub const VERIFY_PROMPT: &str = "You audit a computer-use agent that says it has finished. You get the user's goal, what the agent did, and what the screen shows now. Lines of the goal that start \"They added:\" are words the user said while the agent worked: where they disagree with earlier words, the newest words win. Decide only whether the goal is fully reached, judging by the screen and nothing else. Selecting text, typing text that was already there, pressing Save or Return, or a click that changed nothing do not change a font, size, colour, position, name or any other property. Say achieved only when the screen shows the change the user asked for, or the screen cannot show it and the actions plainly did it (a menu command or shortcut that does exactly that), or an action's own result line shows a tool that read the value back from the document and it matches the goal (\"The text is now 14 pt.\"). Otherwise say not_achieved and give one short reason naming what is still missing and one control that could do it. A text area's fonts, when the screen has them, are under styles: bold and italic show in the font's name there (Helvetica-Bold, Helvetica-Oblique), so judge those by styles, and a style key (cmd+b, cmd+i, cmd+u) pressed twice on the same text undoes itself. With no picture of the window, when the goal asks for something that shows only in how the window looks (bold or italic text, a colour, a font, alignment, where things sit) and the text here cannot show it, say needs_picture: a picture of the window comes next. With a picture, judge that by the picture. Answer with JSON: {\"verdict\": \"achieved\" | \"not_achieved\" | \"needs_picture\", \"reason\": \"...\"}.";
 /// How many times one goal's "done" may be sent back before it stops and says why.
 const MAX_REJECTIONS: u32 = 2;
 static LOCAL_SCHEMA: LazyLock<Value> = LazyLock::new(|| {
@@ -567,6 +567,38 @@ struct Observed {
     text: String,
 }
 
+/// Text areas whose fonts an observation reads.
+const MAX_STYLED_AREAS: usize = 2;
+/// Runs shown per text area, and the words of each.
+const MAX_STYLE_RUNS: usize = 24;
+const MAX_STYLE_CHARS: usize = 40;
+
+/// The `<styles>` block: each text area's fonts under its element number, run by run
+/// (`"eggs" Helvetica-Bold 12 pt`), or `all …` when one font holds throughout.
+fn styles_block(areas: &[(u32, Vec<wingsuit_hands::StyledRun>)], typed: &[String]) -> String {
+    let lines: Vec<String> = areas
+        .iter()
+        .map(|(n, runs)| {
+            if runs.iter().all(|r| r.font == runs[0].font) {
+                return format!("{n}. all {}", runs[0].font);
+            }
+            let mut parts: Vec<String> = runs
+                .iter()
+                .take(MAX_STYLE_RUNS)
+                .map(|r| {
+                    let words = candidates::hide(&clip(&r.text, MAX_STYLE_CHARS), typed);
+                    format!("\"{words}\" {}", r.font)
+                })
+                .collect();
+            if runs.len() > MAX_STYLE_RUNS {
+                parts.push("…".into());
+            }
+            format!("{n}. {}", parts.join(" · "))
+        })
+        .collect();
+    format!("<styles>\n{}\n</styles>\n", lines.join("\n"))
+}
+
 fn clip(s: &str, max: usize) -> String {
     let one: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
     if one.chars().count() > max {
@@ -871,43 +903,71 @@ async fn observe(
         &snap
     };
     let list = candidates::build_hiding(visible, &goal.text, None, max_elements, &typed);
-    let (menus, unlisted, others) = if page || reading_file {
-        (Vec::new(), Vec::new(), Vec::new())
+    // A text area's fonts, run by run: bold and italic show nowhere else in the tree. Read in
+    // one quick look, alongside the menus.
+    let areas: Vec<(u32, &wingsuit_proto::screen::Element)> = if page || hidden {
+        Vec::new()
     } else {
-        // These reads are independent. Re-read both after every batch.
-        let (commands, windows) = tokio::join!(
-            ctx.driver.menu_commands(win.win),
-            ctx.driver.visible_windows()
-        );
-        let (menus, unlisted) = if hidden {
-            (Vec::new(), Vec::new())
+        list.items
+            .iter()
+            .filter_map(|c| {
+                let e = visible.elements.iter().find(|e| e.idx == c.element_idx)?;
+                (e.role == "AXTextArea" && !e.secure).then_some((c.n, e))
+            })
+            .take(MAX_STYLED_AREAS)
+            .collect()
+    };
+    let read_styles = async {
+        let mut read = Vec::new();
+        for (n, e) in &areas {
+            if let Some(runs) = ctx.driver.text_styles(win, e).await
+                && !runs.is_empty()
+            {
+                read.push((*n, runs));
+            }
+        }
+        read
+    };
+    let read_rest = async {
+        if page || reading_file {
+            (Vec::new(), Vec::new(), Vec::new())
         } else {
-            let all = commands.unwrap_or_default();
-            let menus = offered_menus(all.clone(), &goal.text, max_menus);
-            let unlisted = all
-                .into_iter()
-                .filter(|m| !menus.iter().any(|o| o.path == m.path))
-                .collect();
-            (menus, unlisted)
-        };
-        // Titles help only when the window is the pilot's guess: a request that names this
-        // window's app keeps the user's other windows to their app names.
-        let titled = !names(goal, &win.app_name);
-        let blackout = ctx.cfg.blackout_list();
-        let mut others = Vec::new();
-        for w in windows.unwrap_or_default() {
-            if w.on_screen && w.win != win.win && blackout.allows(&w.bundle_id) {
-                let line = other_window(&w, &typed, titled);
-                if !others.contains(&line) {
-                    others.push(line);
-                    if others.len() == MAX_WINDOWS {
-                        break;
+            // These reads are independent. Re-read both after every batch.
+            let (commands, windows) = tokio::join!(
+                ctx.driver.menu_commands(win.win),
+                ctx.driver.visible_windows()
+            );
+            let (menus, unlisted) = if hidden {
+                (Vec::new(), Vec::new())
+            } else {
+                let all = commands.unwrap_or_default();
+                let menus = offered_menus(all.clone(), &goal.text, max_menus);
+                let unlisted = all
+                    .into_iter()
+                    .filter(|m| !menus.iter().any(|o| o.path == m.path))
+                    .collect();
+                (menus, unlisted)
+            };
+            // Titles help only when the window is the pilot's guess: a request that names this
+            // window's app keeps the user's other windows to their app names.
+            let titled = !names(goal, &win.app_name);
+            let blackout = ctx.cfg.blackout_list();
+            let mut others = Vec::new();
+            for w in windows.unwrap_or_default() {
+                if w.on_screen && w.win != win.win && blackout.allows(&w.bundle_id) {
+                    let line = other_window(&w, &typed, titled);
+                    if !others.contains(&line) {
+                        others.push(line);
+                        if others.len() == MAX_WINDOWS {
+                            break;
+                        }
                     }
                 }
             }
+            (menus, unlisted, others)
         }
-        (menus, unlisted, others)
     };
+    let (styles, (menus, unlisted, others)) = tokio::join!(read_styles, read_rest);
 
     let info = &snap.info;
     let mut text = if hidden {
@@ -960,6 +1020,9 @@ async fn observe(
         text.push('\n');
     }
     text.push_str("</elements>\n");
+    if !styles.is_empty() {
+        text.push_str(&styles_block(&styles, &typed));
+    }
     if !menus.is_empty() {
         let lines: Vec<String> = menus.iter().map(menu_line).collect();
         text.push_str(&format!("<menus>\n{}\n</menus>\n", lines.join("\n")));

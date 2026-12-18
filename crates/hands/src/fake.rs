@@ -183,6 +183,8 @@ struct State {
     selections: HashMap<WindowRef, (String, String)>,
     /// The font a selection in a window says it has ([`FakeDriver::set_selection_font`]).
     selection_fonts: HashMap<WindowRef, String>,
+    /// The font runs a text area in a window reports ([`FakeDriver::set_text_styles`]).
+    text_styles: HashMap<WindowRef, Vec<crate::driver::StyledRun>>,
     font_sizes: HashMap<WindowRef, Vec<f64>>,
     /// The sizes Bigger and Smaller step through, as the system font panel does.
     font_ladders: HashMap<WindowRef, Vec<f64>>,
@@ -545,6 +547,12 @@ impl FakeDriver {
         self.lock().selection_fonts.insert(win, font.to_string());
     }
 
+    /// The font runs a text area in `win` reports from now on. Answered for any field, so a
+    /// test sees what the caller itself asks for.
+    pub fn set_text_styles(&self, win: WindowRef, runs: Vec<crate::driver::StyledRun>) {
+        self.lock().text_styles.insert(win, runs);
+    }
+
     pub fn calls(&self) -> Vec<DriverCall> {
         self.lock().calls.clone()
     }
@@ -851,6 +859,14 @@ impl Driver for FakeDriver {
         let detail =
             crate::driver::selected_detail(s.selection_fonts.get(&win.win).map(String::as_str));
         Ok(outcome(Effect::Confirmed, &detail))
+    }
+
+    async fn text_styles(
+        &self,
+        win: &WindowInfo,
+        _el: &Element,
+    ) -> Option<Vec<crate::driver::StyledRun>> {
+        self.lock().text_styles.get(&win.win).cloned()
     }
 
     async fn set_font_size(

@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 
 use super::viewport::Read;
 use super::*;
+use crate::driver::StyledRun;
 
 /// An unresponsive app must not hold the step or the AX worker long.
 const BUDGET: Duration = Duration::from_millis(1500);
@@ -20,6 +21,12 @@ const MAX_NODES: usize = 3000;
 const MAX_DEPTH: usize = 48;
 /// Font runs read for a selection's note: enough to tell a mix.
 const MAX_RUNS: usize = 8;
+/// Reading a text area's styles for an observation: one look, so it must be quick.
+const STYLE_BUDGET: Duration = Duration::from_millis(300);
+/// The text whose styles are read: a page or two, in UTF-16 units.
+const MAX_STYLE_UNITS: usize = 4000;
+/// Font runs read for an observation.
+const MAX_STYLE_RUNS: usize = 64;
 /// The roles that hold editable text a selection can be set in.
 const TEXT_ROLES: [&str; 3] = ["AXTextArea", "AXTextField", "AXComboBox"];
 
@@ -114,15 +121,75 @@ pub(crate) fn select(
     let selected = write().and_then(|()| string_attr(&field, "AXSelectedText"));
     let mut out = settled(set, selected.as_deref(), text)?;
     if out.ok {
-        let font = write().and_then(|()| font_runs(&field, location, length));
-        out.detail = crate::driver::selected_detail(font.as_deref().and_then(font_note).as_deref());
+        let font = write().and_then(|()| font_runs(&field, location, length, MAX_RUNS));
+        let fonts: Option<Vec<(String, f64)>> =
+            font.map(|runs| runs.into_iter().map(|r| (r.2, r.3)).collect());
+        out.detail =
+            crate::driver::selected_detail(fonts.as_deref().and_then(font_note).as_deref());
     }
     Ok(out)
 }
 
-/// The font runs of `length` UTF-16 units from `location` in `field`: (name, points) each, or
-/// None when the app does not tell them.
-fn font_runs(field: &Cf, location: CFIndex, length: CFIndex) -> Option<Vec<(String, f64)>> {
+/// The fonts of the text area of `win` at `frame` (as the snapshot showed it), run by run,
+/// read in one look: nothing is selected, focused or pressed. None when the app does not tell
+/// them, the look runs out of time, or the field is a password field.
+pub(crate) fn styles(win: &WindowInfo, role: &str, frame: Rect) -> Option<Vec<StyledRun>> {
+    let deadline = Instant::now() + STYLE_BUDGET;
+    let read = Read(deadline);
+    if role != "AXTextArea" || win.win.pid <= 0 || win.win.window_id == 0 {
+        return None;
+    }
+    let app = AxMenus::new(win.win.pid, MESSAGE).ok()?;
+    let windows = array_items(read.get(&app.app, "AXWindows")?.0);
+    let window = unique_window(&windows, win.win.window_id, |w| {
+        read.prepare(w)?;
+        window_id(w)
+    })?;
+    let field = find(&read, window, role, frame).ok()?;
+    if read.text(&field, "AXSubrole").as_deref() == Some("AXSecureTextField") {
+        return None;
+    }
+    let value = read.text(&field, "AXValue")?;
+    let units: Vec<u16> = value.encode_utf16().take(MAX_STYLE_UNITS).collect();
+    let length = CFIndex::try_from(units.len()).ok().filter(|&n| n > 0)?;
+    let left = deadline.checked_duration_since(Instant::now())?;
+    set_timeout(&field, left);
+    let runs = font_runs(&field, 0, length, MAX_STYLE_RUNS)?;
+    Some(styled(&units, &runs))
+}
+
+/// One font run: where it starts and ends (UTF-16 units from the read's start), the font's
+/// name and its size in points.
+type FontRun = (CFIndex, CFIndex, String, f64);
+
+/// The text's stretches by font, as the model reads them: a run of only spaces or line breaks
+/// joins the one before it, neighbours in one font join, and each is trimmed.
+fn styled(units: &[u16], runs: &[FontRun]) -> Vec<StyledRun> {
+    let mut out: Vec<StyledRun> = Vec::new();
+    for (start, end, name, points) in runs {
+        let (Ok(start), Ok(end)) = (usize::try_from(*start), usize::try_from(*end)) else {
+            continue;
+        };
+        let Some(part) = units.get(start..end.min(units.len())) else {
+            continue;
+        };
+        let text = String::from_utf16_lossy(part);
+        let font = format!("{name} {points} pt");
+        match out.last_mut() {
+            Some(last) if text.trim().is_empty() || last.font == font => last.text.push_str(&text),
+            _ if text.trim().is_empty() => {}
+            _ => out.push(StyledRun { text, font }),
+        }
+    }
+    for run in &mut out {
+        run.text = run.text.trim().to_string();
+    }
+    out
+}
+
+/// The font runs of `length` UTF-16 units from `location` in `field`, at most `max`, or None
+/// when the app does not tell them.
+fn font_runs(field: &Cf, location: CFIndex, length: CFIndex, max: usize) -> Option<Vec<FontRun>> {
     let range = CFRange { location, length };
     // SAFETY: a live CFRange of the matching kind; AXValueCreate copies it (+1 result).
     let range = Cf::owned(unsafe { AXValueCreate(AX_VALUE_CF_RANGE, (&raw const range).cast()) })?;
@@ -144,7 +211,7 @@ fn font_runs(field: &Cf, location: CFIndex, length: CFIndex) -> Option<Vec<(Stri
         }
         let count = CFStringGetLength(CFAttributedStringGetString(styled.0));
         let mut i = 0;
-        while i < count && runs.len() < MAX_RUNS {
+        while i < count && runs.len() < max {
             let mut run = CFRange::default();
             let dict = CFAttributedStringGetAttribute(styled.0, i, kAXFontTextAttribute, &mut run);
             let end = run.location.checked_add(run.length)?;
@@ -162,7 +229,7 @@ fn font_runs(field: &Cf, location: CFIndex, length: CFIndex) -> Option<Vec<(Stri
             {
                 return None;
             }
-            runs.push((name, points));
+            runs.push((i, end.min(count), name, points));
             i = end;
         }
     }
@@ -303,6 +370,47 @@ mod tests {
         );
         assert_eq!(font_note(&[]), None);
         assert_eq!(font_note(&[run("", 12.0)]), None);
+    }
+
+    #[test]
+    fn styles_join_by_font_and_blank_runs_join_the_one_before() {
+        let text = "Groceries\neggs\nalmond milk\nbread";
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let run = |start: CFIndex, end: CFIndex, name: &str| (start, end, name.to_string(), 12.0);
+        // Groceries⏎ | eggs | ⏎ (bold) | almond milk | ⏎ | bread
+        let runs = [
+            run(0, 10, "Helvetica"),
+            run(10, 14, "Helvetica-Bold"),
+            run(14, 15, "Helvetica"),
+            run(15, 26, "Helvetica-Oblique"),
+            run(26, 27, "Helvetica"),
+            run(27, 32, "Helvetica-Bold"),
+        ];
+        assert_eq!(
+            styled(&units, &runs),
+            vec![
+                StyledRun::new("Groceries", "Helvetica 12 pt"),
+                StyledRun::new("eggs", "Helvetica-Bold 12 pt"),
+                StyledRun::new("almond milk", "Helvetica-Oblique 12 pt"),
+                StyledRun::new("bread", "Helvetica-Bold 12 pt"),
+            ]
+        );
+        // One font throughout is one stretch; a blank start is dropped.
+        let one = [run(0, 10, "Helvetica"), run(10, 32, "Helvetica")];
+        assert_eq!(
+            styled(&units, &one),
+            vec![StyledRun::new(text, "Helvetica 12 pt")]
+        );
+        let blank: Vec<u16> = " x".encode_utf16().collect();
+        assert_eq!(
+            styled(&blank, &[run(0, 1, "Menlo"), run(1, 2, "Helvetica")]),
+            vec![StyledRun::new("x", "Helvetica 12 pt")]
+        );
+        // A run past the text is cut to it.
+        assert_eq!(
+            styled(&units[..4], &[run(0, 10, "Helvetica")]),
+            vec![StyledRun::new("Groc", "Helvetica 12 pt")]
+        );
     }
 
     /// Live 2026-12-18: the first selection a fresh Wingsuit made in TextEdit failed "driver

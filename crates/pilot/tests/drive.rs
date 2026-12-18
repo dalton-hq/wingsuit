@@ -14,7 +14,7 @@ use common::*;
 use serde_json::json;
 use tokio::sync::mpsc::Sender;
 use wingsuit_hands::fake::{DriverCall, FakeDriver};
-use wingsuit_hands::{ActionOutcome, Driver, DriverError, Effect, ElementRef};
+use wingsuit_hands::{ActionOutcome, Driver, DriverError, Effect, ElementRef, StyledRun};
 use wingsuit_llm::{
     LlmClient, LlmError, LlmEvent, LlmRequest, LlmResponse, Part, Role, StopReason,
 };
@@ -378,6 +378,9 @@ impl Driver for Menus {
         text: &str,
     ) -> Result<ActionOutcome, DriverError> {
         self.fake.select_text(win, el, text).await
+    }
+    async fn text_styles(&self, win: &WindowInfo, el: &Element) -> Option<Vec<StyledRun>> {
+        self.fake.text_styles(win, el).await
     }
     async fn open_app(&self, session: &str, app: &str) -> Result<WindowInfo, DriverError> {
         self.fake.open_app(session, app).await
@@ -8329,6 +8332,101 @@ async fn a_select_says_the_font_of_the_selected_text() {
         "{}",
         llm.seen(1)
     );
+}
+
+/// A text area's styles are in view before any step, run by run: bold and italic show in the
+/// fonts' names, so a format change is planned on what the text is now, and the audit checks
+/// it with no picture. Live 2026-12-18: the agent pressed ⌘I again on text it had just made
+/// italic, and the audit, reading the words alone, passed the upright result.
+#[tokio::test(start_paused = true)]
+async fn a_text_area_shows_its_styles_run_by_run() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            turn(
+                "Selecting it",
+                vec![act(
+                    json!({"do": "select", "n": n_of(seen, "Note"), "text": "Old"}),
+                )],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Already italic", vec![], true)),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let h = cloud_harness(llm.clone());
+    h.menus.fake.set_text_styles(
+        notes_win().win,
+        vec![
+            StyledRun::new("Old", "Helvetica-Oblique 12 pt"),
+            StyledRun::new("note", "Helvetica 12 pt"),
+        ],
+    );
+    drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("make Old italic in the note"),
+        h.host.as_ref(),
+    )
+    .await;
+    let first = llm.seen(0);
+    let n = n_of(&first, "Note");
+    assert!(
+        first.contains(&format!(
+            "<styles>\n{n}. \"Old\" Helvetica-Oblique 12 pt · \"note\" Helvetica 12 pt\n</styles>"
+        )),
+        "{first}"
+    );
+    let audit = text_of(&llm.audits()[0], 0);
+    assert!(audit.contains("\"Old\" Helvetica-Oblique 12 pt"), "{audit}");
+}
+
+/// Text all in one font says so once; a password field's styles are never read.
+#[tokio::test(start_paused = true)]
+async fn one_font_is_said_once_and_a_password_field_is_never_read() {
+    let llm = ScriptLlm::new(vec![
+        says(turn("Look", vec![], true)),
+        says(turn("Look", vec![], true)),
+    ]);
+    llm.script_verdicts(&[
+        r#"{"verdict":"achieved","reason":""}"#,
+        r#"{"verdict":"achieved","reason":""}"#,
+    ]);
+    let h = cloud_harness(llm.clone());
+    let fake = &h.menus.fake;
+    fake.set_text_styles(
+        notes_win().win,
+        vec![
+            StyledRun::new("Old", "Helvetica 12 pt"),
+            StyledRun::new("note", "Helvetica 12 pt"),
+        ],
+    );
+    drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("read the note"),
+        h.host.as_ref(),
+    )
+    .await;
+    let first = llm.seen(0);
+    let n = n_of(&first, "Note");
+    assert!(
+        first.contains(&format!("<styles>\n{n}. all Helvetica 12 pt\n</styles>")),
+        "{first}"
+    );
+    let mut secret = notes();
+    secret.elements[1].secure = true;
+    fake.add_window(secret);
+    drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("read the note"),
+        h.host.as_ref(),
+    )
+    .await;
+    // The fake answers for any field: the pilot itself never asks for a password field's.
+    let second = llm.seen(1);
+    assert!(!second.contains("<styles>"), "{second}");
 }
 
 /// Text the field does not hold is never "selected": the action fails with why, and the next

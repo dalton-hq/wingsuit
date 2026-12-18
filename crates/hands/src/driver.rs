@@ -433,6 +433,13 @@ pub trait Driver: Send + Sync {
         Err(DriverError::BackgroundUnsupported("text selection".into()))
     }
 
+    /// The fonts of text area `el`'s text, run by run in order, read through Accessibility
+    /// without moving the focus, the selection or the pointer. None when the app does not tell
+    /// them, or for a password field.
+    async fn text_styles(&self, _win: &WindowInfo, _el: &Element) -> Option<Vec<StyledRun>> {
+        None
+    }
+
     async fn click(&self, session: &str, target: &ElementRef)
     -> Result<ActionOutcome, DriverError>;
 
@@ -563,6 +570,22 @@ pub trait Driver: Send + Sync {
     async fn menu_title_frame(&self, win: WindowRef, title: &str) -> Option<Rect> {
         let _ = (win, title);
         None
+    }
+}
+
+/// One stretch of a text area in one font: its words and the font ("Helvetica-Bold 12 pt").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StyledRun {
+    pub text: String,
+    pub font: String,
+}
+
+impl StyledRun {
+    pub fn new(text: &str, font: &str) -> Self {
+        Self {
+            text: text.into(),
+            font: font.into(),
+        }
     }
 }
 

@@ -2116,6 +2116,21 @@ impl Driver for CuaMcpDriver {
     }
 
     #[cfg(target_os = "macos")]
+    async fn text_styles(
+        &self,
+        win: &WindowInfo,
+        el: &Element,
+    ) -> Option<Vec<crate::driver::StyledRun>> {
+        if el.secure || el.role != "AXTextArea" {
+            return None;
+        }
+        let (win, role, frame) = (win.clone(), el.role.clone(), el.frame);
+        tokio::task::spawn_blocking(move || crate::ax::text_range::styles(&win, &role, frame))
+            .await
+            .ok()?
+    }
+
+    #[cfg(target_os = "macos")]
     async fn scripted_font_size(&self, win: &WindowInfo) -> bool {
         let win = win.clone();
         tokio::task::spawn_blocking(move || crate::script::may_set_font_size(&win))
