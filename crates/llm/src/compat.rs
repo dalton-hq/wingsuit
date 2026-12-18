@@ -303,7 +303,7 @@ fn build_body(
     if let Some(schema) = &req.json_schema {
         body.insert(
             "response_format".into(),
-            json!({"type": "json_schema", "json_schema": {"name": "answer", "strict": true, "schema": schema}}),
+            json!({"type": "json_schema", "json_schema": {"name": "answer", "strict": true, "schema": strict_schema(schema)}}),
         );
     }
     if p.name == "openrouter" {
@@ -316,6 +316,55 @@ fn build_body(
         body.insert("reasoning_effort".into(), json!(e));
     }
     Ok(Value::Object(body))
+}
+
+/// Strict mode wants every property of a closed object required. A field the schema leaves
+/// out of `required` (one Claude may skip) is sent required and nullable instead, at every depth.
+fn strict_schema(schema: &Value) -> Value {
+    match schema {
+        Value::Object(map) => {
+            let mut out: Map<String, Value> = map
+                .iter()
+                .map(|(k, v)| (k.clone(), strict_schema(v)))
+                .collect();
+            let closed = map.get("additionalProperties") == Some(&Value::Bool(false));
+            if let (true, Some(Value::Object(props))) = (closed, out.get_mut("properties")) {
+                let mut required: Vec<Value> = map
+                    .get("required")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                for (name, prop) in props.iter_mut() {
+                    let key = Value::String(name.clone());
+                    if required.contains(&key) {
+                        continue;
+                    }
+                    required.push(key);
+                    if !nullable(prop) {
+                        *prop = json!({"anyOf": [prop.clone(), {"type": "null"}]});
+                    }
+                }
+                out.insert("required".into(), Value::Array(required));
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(strict_schema).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Whether a property schema already takes null.
+fn nullable(prop: &Value) -> bool {
+    let null = Value::String("null".into());
+    prop.get("type") == Some(&null)
+        || prop
+            .get("type")
+            .and_then(Value::as_array)
+            .is_some_and(|t| t.contains(&null))
+        || prop
+            .get("anyOf")
+            .and_then(Value::as_array)
+            .is_some_and(|branches| branches.iter().any(nullable))
 }
 
 fn stop_of(finish: &str, refusal: Option<String>) -> StopReason {
