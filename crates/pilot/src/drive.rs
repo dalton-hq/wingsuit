@@ -481,6 +481,8 @@ pub fn parse_turn(text: &str) -> Result<TurnAnswer, String> {
 /// The turn's JSON schema: every field present, `null` where unused.
 pub fn drive_schema() -> Value {
     let str_or_null = json!({"anyOf": [{"type": "string"}, {"type": "null"}]});
+    let int_or_null = json!({"anyOf": [{"type": "integer"}, {"type": "null"}]});
+    let path = json!({"anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}]});
     json!({
         "type": "object",
         "properties": {
@@ -489,24 +491,21 @@ pub fn drive_schema() -> Value {
                 "type": "array",
                 "items": {
                     "type": "object",
-                    // Only "do" is required: Claude writes just the fields an action uses. The
-                    // compatible providers' strict mode gets the rest back as required and
-                    // nullable (`compat::strict_schema`).
                     "properties": {
                         "do": {"type": "string", "enum": [
                             "click", "type", "key", "menu", "scroll", "open", "select", "wait", "look",
                             "think", "size", "leave", "close", "go"
                         ]},
-                        "n": {"type": "integer"},
-                        "text": {"type": "string"},
-                        "keys": {"type": "string"},
-                        "path": {"type": "array", "items": {"type": "string"}},
-                        "app": {"type": "string"},
-                        "dir": {"type": "string", "enum": ["up", "down"]},
-                        "url": {"type": "string"},
-                        "at": {"type": "array", "items": {"type": "number"}}
+                        "n": int_or_null,
+                        "text": str_or_null,
+                        "keys": str_or_null,
+                        "path": path,
+                        "app": str_or_null,
+                        "dir": {"anyOf": [{"type": "string", "enum": ["up", "down"]}, {"type": "null"}]},
+                        "url": str_or_null,
+                        "at": {"anyOf": [{"type": "array", "items": {"type": "number"}}, {"type": "null"}]}
                     },
-                    "required": ["do"],
+                    "required": ["do", "n", "text", "keys", "path", "app", "dir", "url", "at"],
                     "additionalProperties": false
                 }
             },
