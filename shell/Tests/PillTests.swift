@@ -563,11 +563,11 @@ func pillTests() {
         expectEqual(PanelMotion.anchor(for: .left), .trailing)
         expectEqual(PanelMotion.anchor(for: .right), .leading)
         let open = PanelMotion.open(reduceMotion: false)
-        expectEqual(open.hidden(toward: .above).offsetY, 14)
-        expectEqual(open.hidden(toward: .below).offsetY, -14)
-        expectEqual(open.hidden(toward: .left).offsetX, 14)
+        expectEqual(open.hidden(toward: .above).offsetY, 6)
+        expectEqual(open.hidden(toward: .below).offsetY, -6)
+        expectEqual(open.hidden(toward: .left).offsetX, 6)
         expectEqual(open.hidden(toward: .left).offsetY, 0)
-        expectEqual(open.hidden(toward: .right).offsetX, -14)
+        expectEqual(open.hidden(toward: .right).offsetX, -6)
         // Reduce Motion: a fade from wherever it is.
         let fade = PanelMotion.open(reduceMotion: true)
         for side in AttachSide.allCases {

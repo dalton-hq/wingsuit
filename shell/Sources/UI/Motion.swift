@@ -70,12 +70,13 @@ struct PanelMotion: Equatable {
         }
         return p
     }
-    private static let away = Pose(scale: 0.92, offsetY: 14, opacity: 0, blur: 4)
+    /// A small, calm entrance: native popovers grow a little and fade, they don't blur or bounce.
+    private static let away = Pose(scale: 0.97, offsetY: 6, opacity: 0, blur: 0)
     private static let faded = Pose(scale: 1, offsetY: 0, opacity: 0, blur: 0)
 
     static func open(reduceMotion: Bool) -> PanelMotion {
         reduceMotion ? PanelMotion(curve: .fade(0.15), hidden: faded)
-            : PanelMotion(curve: .spring(response: 0.42, damping: 0.78), hidden: away)
+            : PanelMotion(curve: .spring(response: 0.42, damping: 0.9), hidden: away)
     }
 
     static func close(reduceMotion: Bool) -> PanelMotion {
@@ -95,9 +96,14 @@ struct BarMotion: Equatable {
         reduceMotion ? BarMotion(fade: 0.15, widthSpring: nil) : BarMotion(fade: 0.18, widthSpring: 0.35)
     }
 
+    /// Enough damping that the width settles without a wobble.
+    static let widthDamping = 0.88
+
     var fadeAnimation: Animation { .easeInOut(duration: fade) }
     /// nil under Reduce Motion: the width changes at once, only the content fades.
-    var widthAnimation: Animation? { widthSpring.map { .spring(response: $0, dampingFraction: 0.78) } }
+    var widthAnimation: Animation? {
+        widthSpring.map { .spring(response: $0, dampingFraction: BarMotion.widthDamping) }
+    }
 }
 
 /// The pill's own moves: the snap after a drop and the cards following it. None under Reduce Motion.

@@ -142,10 +142,10 @@ func glassTests() {
 
     // MARK: Motion
 
-    test("the panel opens with the doc's spring, from the pill") {
+    test("the panel opens from the pill with a calm spring: a small scale, no bounce, no blur") {
         let open = PanelMotion.open(reduceMotion: false)
-        expectEqual(open.curve, .spring(response: 0.42, damping: 0.78))
-        expectEqual(open.hidden, PanelMotion.Pose(scale: 0.92, offsetY: 14, opacity: 0, blur: 4))
+        expectEqual(open.curve, .spring(response: 0.42, damping: 0.9))
+        expectEqual(open.hidden, PanelMotion.Pose(scale: 0.97, offsetY: 6, opacity: 0, blur: 0))
         expectEqual(PanelMotion.shown, PanelMotion.Pose(scale: 1, offsetY: 0, opacity: 1, blur: 0))
         expectEqual(PanelMotion.anchor(for: .above), .bottom)
         let close = PanelMotion.close(reduceMotion: false)
@@ -162,6 +162,7 @@ func glassTests() {
         }
         expectEqual(BarMotion.change(reduceMotion: false), BarMotion(fade: 0.18, widthSpring: 0.35))
         expectEqual(BarMotion.change(reduceMotion: true), BarMotion(fade: 0.15, widthSpring: nil))
+        expectEqual(BarMotion.widthDamping, 0.88, "the pill's width settles without a wobble")
         expectEqual(DockMotion.of(reduceMotion: false), DockMotion(hoverFade: 0.12, pressScale: 0.94))
         expectEqual(DockMotion.of(reduceMotion: true), DockMotion(hoverFade: 0.15, pressScale: 1))
     }
