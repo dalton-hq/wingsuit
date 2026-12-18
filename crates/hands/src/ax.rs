@@ -16,6 +16,7 @@ use crate::driver::{ActionOutcome, Effect, FormatRoute};
 use crate::error::DriverError;
 use crate::menu::{self, ItemInfo, MenuRead, MenuSource};
 
+pub(crate) mod activation;
 pub(crate) mod finder;
 mod location;
 mod reveal;

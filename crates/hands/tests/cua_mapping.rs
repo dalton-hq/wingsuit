@@ -1051,6 +1051,44 @@ fn assert_background_no_wait_for(args: &Value, session: &str) {
     assert_eq!(args["session"], session, "{args}");
 }
 
+/// Live 2026-12-18: after a shortcut sent to TextEdit in the background, TextEdit drew itself as
+/// the front app behind the user's. To make a background window key, cua tells its app it is
+/// active, for any key it sends (a chord, a key, typing, a written value), and only its menu
+/// route tells the app otherwise afterwards. Every key action in the background ends with its
+/// app released; a click (which cua hands back itself) and a key sent in the foreground do not.
+#[tokio::test]
+async fn every_key_action_in_the_background_releases_its_app() {
+    let fake = FakeCua::new(&[]);
+    let released = Arc::new(Mutex::new(Vec::new()));
+    let seen = released.clone();
+    let d = fake
+        .driver()
+        .with_release(move |win| seen.lock().unwrap().push(win));
+    d.click("A", &text_area()).await.unwrap();
+    assert!(released.lock().unwrap().is_empty(), "a click is not");
+
+    d.press_keys("A", TEXTEDIT, "cmd+b").await.unwrap();
+    d.press_keys("A", TEXTEDIT, "return").await.unwrap();
+    d.type_text("A", &text_area(), "hi").await.unwrap();
+    d.set_value("A", &text_area(), "x").await.unwrap();
+    assert_eq!(*released.lock().unwrap(), vec![TEXTEDIT; 4]);
+
+    d.set_foreground_allowed("A", true).await.unwrap();
+    d.press_keys("A", TEXTEDIT, "cmd+b").await.unwrap();
+    d.type_text("A", &text_area(), "hi").await.unwrap();
+    assert_eq!(
+        released.lock().unwrap().len(),
+        4,
+        "an app brought to the front is the front app"
+    );
+
+    // A refused key may have told the app before cua refused it.
+    d.set_foreground_allowed("A", false).await.unwrap();
+    fake.refuse_once("press_key");
+    let _ = d.press_keys("A", TEXTEDIT, "return").await;
+    assert_eq!(released.lock().unwrap().len(), 5);
+}
+
 /// TextEdit's fixture window: (x, y, width, height) in screen points.
 const TEXTEDIT_BOUNDS: (f64, f64, f64, f64) = (195.0, 92.0, 656.0, 422.0);
 

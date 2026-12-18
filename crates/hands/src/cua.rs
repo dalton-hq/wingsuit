@@ -850,12 +850,33 @@ pub struct CuaMcpDriver {
     primed: Mutex<crate::menu::PrimedMenus>,
     /// The windows on screen that nobody can see ([`Unseen`]).
     unseen: Unseen,
+    /// Tells a background app it is not active after a key action ([`Release`]).
+    release: Release,
 }
 
 /// Which on-screen windows nobody can see: fully transparent, or with no area. Apps keep such
 /// helpers in front of their real window, and cua calls them on screen. `None` when it cannot
 /// tell. WindowServer in the app; nothing unless a test says so.
 type Unseen = Arc<dyn Fn() -> Option<HashSet<WindowRef>> + Send + Sync>;
+
+/// Tells the app of a window in the background that it is not active. To make a background
+/// window key, cua tells its app it is active, for any key it sends, and only its menu route
+/// takes that back: the app would draw and route input as the front app behind the user's own.
+/// Nothing when the app is in front. WindowServer in the app; nothing unless a test says so.
+type Release = Arc<dyn Fn(WindowRef) + Send + Sync>;
+
+/// [`Release`] through WindowServer.
+fn window_server_release(win: WindowRef) {
+    #[cfg(target_os = "macos")]
+    crate::ax::activation::release(win);
+    #[cfg(not(target_os = "macos"))]
+    let _ = win;
+}
+
+/// The cua tools that may tell a background app it is active: each makes the window key first.
+fn makes_window_key(tool: &str) -> bool {
+    matches!(tool, "type_text" | "press_key" | "hotkey" | "set_value")
+}
 
 /// [`Unseen`] as WindowServer reports it.
 fn window_server_unseen() -> Option<HashSet<WindowRef>> {
@@ -1408,7 +1429,8 @@ impl CuaMcpDriver {
             let args = proxy_args(&proxy_socket);
             Box::pin(async move { McpClient::spawn(&binary, args, &EMBEDDED_ENV).await })
         })
-        .with_unseen(window_server_unseen);
+        .with_unseen(window_server_unseen)
+        .with_release(window_server_release);
         driver.daemon = Some(Daemon {
             child,
             binary,
@@ -1427,6 +1449,7 @@ impl CuaMcpDriver {
             )
         })
         .with_unseen(window_server_unseen)
+        .with_release(window_server_release)
     }
 
     /// Use `connector` to open every MCP connection (tests pass in-memory ones).
@@ -1440,7 +1463,14 @@ impl CuaMcpDriver {
             menus: Mutex::new(MenuCache::new(MENU_TTL)),
             primed: Mutex::new(crate::menu::PrimedMenus::default()),
             unseen: Arc::new(|| None),
+            release: Arc::new(|_| {}),
         }
+    }
+
+    /// Use `release` to tell a background app it is not active after a key action ([`Release`]).
+    pub fn with_release(mut self, release: impl Fn(WindowRef) + Send + Sync + 'static) -> Self {
+        self.release = Arc::new(release);
+        self
     }
 
     /// Use `unseen` to tell which on-screen windows nobody can see ([`Unseen`]).
@@ -1610,7 +1640,14 @@ impl CuaMcpDriver {
         self.forget_menus(win.pid);
         // set_value has a closed schema and never takes delivery_mode.
         let mode = (tool != "set_value").then_some(win);
-        let result = self.request(slot, tool, args, mode).await?;
+        let foreground = mode.is_some() && slot.as_ref().is_some_and(|t| t.foreground);
+        let result = self.request(slot, tool, args, mode).await;
+        // Also after a refusal: cua may have told the app before it refused.
+        if makes_window_key(tool) && !foreground {
+            let release = self.release.clone();
+            let _ = tokio::task::spawn_blocking(move || release(win)).await;
+        }
+        let result = result?;
         Ok(parse_action(
             result.get("structuredContent").unwrap_or(&result),
         ))
