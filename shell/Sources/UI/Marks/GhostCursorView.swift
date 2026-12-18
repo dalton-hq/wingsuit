@@ -44,9 +44,9 @@ struct CursorArrow: Shape {
 /// pointer. The arrow turns around only when the arrow itself would be clipped.
 struct GhostCursorLayout {
     static let arrowSize = CGSize(width: 15, height: 23)
-    static let tagHeight: CGFloat = 22
-    /// Where the tag's near corner sits, from the tip: just past the tail and under the wing.
-    static let tuck = CGVector(dx: 13, dy: 17)
+    static let tagHeight: CGFloat = 20
+    /// Where the tag's near corner sits, from the tip: past the tail and under the wing, 2 pt clear of both.
+    static let tuck = CGVector(dx: 14, dy: 21)
 
     let tip: CGPoint
     let arrow: CGRect
@@ -109,11 +109,13 @@ struct GhostCursorView: View {
         return label.hasPrefix(prefix) ? label : prefix + label
     }
 
-    /// What the tag says after its agent disc: the label without the "A · " it starts with.
+    /// What the tag says after its agent disc: the label without the "A · " it starts with, in
+    /// sentence case.
     static func tagLabel(agent: String, text: String) -> String {
         let prefix = "\(agent) · "
         if text == agent { return "" }
-        return text.hasPrefix(prefix) ? String(text.dropFirst(prefix.count)) : text
+        let label = text.hasPrefix(prefix) ? String(text.dropFirst(prefix.count)) : text
+        return label.prefix(1).uppercased() + label.dropFirst()
     }
 
     private var tint: AgentColor { AgentColor.forAgent(agent) }
@@ -122,13 +124,14 @@ struct GhostCursorView: View {
         let pointer = layout.pointer
         let label = GhostCursorView.tagLabel(agent: agent, text: text)
         ZStack(alignment: .topLeading) {
-            // The pointer: the agent's color, a white edge and a soft lift off whatever is under it.
+            // The pointer, built like the system's: a dark hairline outside a white edge, so the
+            // agent's color holds on white pages as well as dark ones, and a soft lift.
             ZStack {
-                pointer.fill(LinearGradient(colors: [tint.dark.color, tint.dark.mixed(with: .black, 0.18).color],
-                                            startPoint: UnitPoint(x: 0, y: 0), endPoint: UnitPoint(x: 1, y: 1)))
+                pointer.stroke(Color.black.opacity(0.4), style: StrokeStyle(lineWidth: 3.5, lineJoin: .round))
+                pointer.fill(tint.dark.color)
                 pointer.stroke(Color.white, style: StrokeStyle(lineWidth: 1.5, lineJoin: .round))
             }
-            .shadow(color: .black.opacity(0.35), radius: 2.5, x: 0, y: 1.5)
+            .shadow(color: .black.opacity(0.25), radius: 1.5, x: 0, y: 1)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             CursorTag(agent: agent, label: label, state: state, tint: tint)
                 .frame(width: layout.tag.width, height: layout.tag.height)
@@ -147,18 +150,21 @@ struct CursorTag: View {
     var tint: AgentColor
 
     static let font = Font.system(size: 12, weight: .semibold)
+    /// The agent's disc, 3 pt in from the tag's edge.
+    static let disc: CGFloat = 14
+    static let inset: CGFloat = 3
     /// The disc, the gap after it and the side padding: the tag's width beyond its words.
-    static let chrome: CGFloat = 16 + 6 + 4 + 10
+    static let chrome: CGFloat = inset + disc + 6 + 10
 
     static func width(label: String) -> CGFloat {
-        label.isEmpty ? 16 + 8 : TextMetrics.width(label, size: 12, weight: .semibold) + chrome + 2
+        label.isEmpty ? disc + 2 * inset : TextMetrics.width(label, size: 12, weight: .semibold) + chrome + 2
     }
 
     var body: some View {
         let ink = Accent.onAccent.color
         HStack(spacing: 6) {
             StateDisc(agent: agent, state: state, tint: tint)
-                .frame(width: 16, height: 16)
+                .frame(width: CursorTag.disc, height: CursorTag.disc)
             if !label.isEmpty {
                 Text(verbatim: label)
                     .font(CursorTag.font)
@@ -167,15 +173,12 @@ struct CursorTag: View {
                     .truncationMode(.middle)
             }
         }
-        .padding(.leading, 3)
-        .padding(.trailing, label.isEmpty ? 3 : 10)
+        .padding(.leading, CursorTag.inset)
+        .padding(.trailing, label.isEmpty ? CursorTag.inset : 10)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        .background(
-            Capsule().fill(LinearGradient(colors: [tint.dark.mixed(with: .white, 0.12).color, tint.dark.color],
-                                          startPoint: .top, endPoint: .bottom))
-        )
-        .overlay(Capsule().strokeBorder(Color.white.opacity(0.9), lineWidth: 1))
-        .shadow(color: .black.opacity(0.28), radius: 3, x: 0, y: 1.5)
+        .background(Capsule().fill(tint.dark.color))
+        .overlay(Capsule().strokeBorder(Color.black.opacity(0.12), lineWidth: 0.5))
+        .shadow(color: .black.opacity(0.18), radius: 2, x: 0, y: 1)
     }
 }
 
@@ -187,25 +190,25 @@ struct StateDisc: View {
 
     var body: some View {
         let ink = Accent.onAccent.color
-        let glyph = Font.system(size: 9, weight: .heavy)
+        let glyph = Font.system(size: 8, weight: .heavy)
         ZStack {
             switch state {
             case .working:
                 Circle().fill(ink)
-                Text(verbatim: agent).font(.system(size: 9.5, weight: .bold, design: .rounded))
+                Text(verbatim: agent).font(.system(size: 9, weight: .bold, design: .rounded))
                     .foregroundStyle(tint.dark.color)
             case .waiting:
                 Circle().strokeBorder(ink, lineWidth: 1.5)
-                Text(verbatim: agent).font(.system(size: 9.5, weight: .bold, design: .rounded)).foregroundStyle(ink)
+                Text(verbatim: agent).font(.system(size: 9, weight: .bold, design: .rounded)).foregroundStyle(ink)
             case .done:
                 Circle().fill(ink)
                 Image(systemName: "checkmark").font(glyph).foregroundStyle(tint.dark.color)
             case .paused:
                 Circle().fill(ink)
-                Image(systemName: "pause.fill").font(.system(size: 7, weight: .heavy)).foregroundStyle(tint.dark.color)
+                Image(systemName: "pause.fill").font(.system(size: 6.5, weight: .heavy)).foregroundStyle(tint.dark.color)
             case .confirm:
                 Circle().fill(Theme.amber)
-                Text(verbatim: agent).font(.system(size: 9.5, weight: .bold, design: .rounded)).foregroundStyle(ink)
+                Text(verbatim: agent).font(.system(size: 9, weight: .bold, design: .rounded)).foregroundStyle(ink)
             case .failed:
                 Circle().fill(Theme.error)
                 Image(systemName: "exclamationmark").font(glyph).foregroundStyle(ink)

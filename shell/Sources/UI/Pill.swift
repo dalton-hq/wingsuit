@@ -121,7 +121,7 @@ struct PillView: View {
                height: height ?? (state.isDock ? DockLayout.size(orientation).height : PillMetrics.height),
                alignment: anchor.alignment(vAnchor))
         .clipShape(Capsule())  // the incoming content never shows past the glass while it widens
-        .glass(Capsule(), border: BarContent.border(for: state.kind))
+        .glass(Capsule(), border: BarContent.border(for: state.kind), elevation: .card)
         // .contain, not .combine: the buttons, Stop and Resume stay their own VoiceOver elements.
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Wingsuit")

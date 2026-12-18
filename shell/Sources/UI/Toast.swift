@@ -62,7 +62,6 @@ struct ToastView: View {
         HStack(spacing: 8) {
             let dot = toast.level == .warning ? Theme.amber : Theme.error
             Circle().fill(dot).frame(width: ToastMetrics.dot, height: ToastMetrics.dot)
-                .shadow(color: dot, radius: 4)
             Text(toast.message).font(.system(size: 12)).foregroundStyle(Theme.text).lineLimit(1).fixedSize()
             if let action = toast.action {
                 Text("·").font(.system(size: 12)).foregroundStyle(Theme.secondary)
@@ -76,7 +75,7 @@ struct ToastView: View {
         .padding(.leading, 10)
         .padding(.trailing, 12)
         .frame(height: ToastMetrics.height)
-        .glass(Capsule())
+        .glass(Capsule(), elevation: .card)
         .accessibilityElement(children: .contain)
     }
 }

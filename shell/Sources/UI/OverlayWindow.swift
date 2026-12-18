@@ -67,9 +67,12 @@ enum OverlayLayout {
     static let gap: CGFloat = 12
     static let screenMargin: CGFloat = 8
 
-    /// A number badge sits centred on the target's top-left corner (PDF page 3, "Ask with badges").
+    /// A number badge sits on the target's top-left corner (PDF page 3, "Ask with badges"), 2 pt in:
+    /// a rounded control leaves its bounding box's corner empty.
+    static let badgeInset: CGFloat = 2
     static func badgeFrame(for target: CGRect) -> CGRect {
-        CGRect(x: target.minX - badgeSize / 2, y: target.minY - badgeSize / 2, width: badgeSize, height: badgeSize)
+        CGRect(x: target.minX + badgeInset - badgeSize / 2, y: target.minY + badgeInset - badgeSize / 2,
+               width: badgeSize, height: badgeSize)
     }
 
     /// A card beside its target: to the right with a 12 pt gap, vertically centred; to the left when
@@ -314,7 +317,7 @@ struct CardShadow: View {
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        let shadow = Palette.of(Appearance(scheme)).shadow
+        let shadow = Palette.of(Appearance(scheme)).cardShadow
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         shape.fill(Color.black)
             .shadow(color: shadow.color.color, radius: shadow.radius, y: shadow.y)
@@ -380,6 +383,8 @@ struct MarkSpace {
     var primaryHeight: CGFloat
     /// The pill (and its attached cards) in this screen's top-left space; nil while it is hidden.
     var pill: CGRect? = nil
+    /// Targets a ring is drawn around (global top-left): a note on one stands off the ring.
+    var rings: Set<Rect> = []
     var size: CGSize { screenFrame.size }
     var bounds: CGRect { CGRect(origin: .zero, size: screenFrame.size) }
 
@@ -391,6 +396,18 @@ struct MarkSpace {
         s.pill = global.map { local(Rect(x: $0.minX, y: $0.minY, w: $0.width, h: $0.height)) }
         return s
     }
+
+    /// `space` knowing which targets `marks` circle.
+    func with(marks: [Mark]) -> MarkSpace {
+        var s = self
+        s.rings = Set(marks.compactMap { mark -> Rect? in
+            if case let .circle(rect) = mark { return rect }
+            return nil
+        })
+        return s
+    }
+
+    func isRinged(_ target: Rect) -> Bool { rings.contains(target) }
 
     /// Whether this screen draws cards with no target: the one holding the pill (every screen when
     /// there is no pill, as before).
@@ -412,7 +429,8 @@ struct OverlayRootView: View {
         ZStack(alignment: .topLeading) {
             Color.clear
             ForEach(model.drawings) { drawing in
-                MarkView(mark: drawing.mark, glide: drawing.glide, space: space.with(pill: model.pill),
+                MarkView(mark: drawing.mark, glide: drawing.glide,
+                         space: space.with(pill: model.pill).with(marks: model.drawings.map(\.mark)),
                          interactiveInPanels: true, settleTick: model.settleTick, shownAtNs: drawing.shownAtNs)
                     .transition(OverlayMotion.transition(for: drawing.mark))
             }
@@ -483,7 +501,7 @@ struct MarkView: View {
                     .placed(in: frame)
             }
         case let .note(anchor, text):
-            NoteMark(anchor: space.local(anchor), text: text, screen: space.bounds)
+            NoteMark(anchor: space.local(anchor), text: text, screen: space.bounds, ringed: space.isRinged(anchor))
         }
     }
 }

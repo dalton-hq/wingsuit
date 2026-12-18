@@ -1,0 +1,142 @@
+import AppKit
+import CoreGraphics
+import Foundation
+import SwiftUI
+
+// The design pass (a reviewer's critique, 2026-12-18): marks drawn like native macOS, not stickers;
+// one shadow per elevation; a visible primary; a type ramp. The parts a test can hold.
+
+private let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+
+/// Whether any point of `rect` (on a half-point grid) lies inside `shape`.
+private func touches(_ rect: CGRect, _ shape: Path) -> Bool {
+    var y = rect.minY
+    while y <= rect.maxY {
+        var x = rect.minX
+        while x <= rect.maxX {
+            if shape.contains(CGPoint(x: x, y: y)) { return true }
+            x += 0.5
+        }
+        y += 0.5
+    }
+    return false
+}
+
+func designTests() {
+    // MARK: 1. The ring
+
+    test("the ring's corner is a native control's corner plus its standoff, not a pill") {
+        expectEqual(RingGeometry.maxRadius, 12)
+        let ring = RingGeometry(ring: CircleMark.ringFrame(for: OverlaySamples.layerMask.cgRect))
+        expectEqual(ring.radius, 12, "6 pt standoff + 6 pt control corner")
+    }
+
+    test("the ring's dot rides the stroke while it draws, then fades: the ring rests as a clean loop") {
+        expectEqual(RingHead.opacity(at: 0), 1)
+        expectEqual(RingHead.opacity(at: 0.5), 1)
+        expectEqual(RingHead.opacity(at: 0.85), 1)
+        expectEqual(RingHead.opacity(at: 1), 0)
+        let fading = stride(from: 0.85, through: 1.0, by: 0.01).map { RingHead.opacity(at: CGFloat($0)) }
+        expect(zip(fading, fading.dropFirst()).allSatisfy { $0 >= $1 }, "it only fades: \(fading)")
+        expectEqual(CircleMark.drawSeconds, 0.62, "the draw keeps its timing")
+    }
+
+    test("a note sits 10 pt off its target, or off the ring when the target is circled") {
+        expectEqual(NoteMark.gap, 10)
+        let target = CGRect(x: 400, y: 300, width: 100, height: 30)
+        let plain = NoteMark.frame(anchor: target, text: "Add a mask here", screen: screen, ringed: false)
+        expectEqual(plain.minX, target.maxX + 10)
+        let ringed = NoteMark.frame(anchor: target, text: "Add a mask here", screen: screen, ringed: true)
+        expectEqual(ringed.minX, CircleMark.ringFrame(for: target).maxX + 10)
+    }
+
+    test("a mark space knows which targets are circled") {
+        let space = MarkSpace(screenFrame: screen, primaryHeight: 900)
+        let target = Rect(x: 10, y: 20, w: 30, h: 40)
+        expect(!space.isRinged(target), "no rings yet")
+        let ringed = space.with(marks: [.circle(rect: target), .note(anchor: target, text: "Here")])
+        expect(ringed.isRinged(target), "the circle's target")
+        expect(!ringed.isRinged(Rect(x: 0, y: 0, w: 5, h: 5)), "another target")
+    }
+
+    test("the sample note points at the circled control and says it plainly") {
+        let notes = OverlaySamples.marks(in: "mark-circle").compactMap { mark -> (Rect, String)? in
+            if case let .note(anchor, text) = mark { return (anchor, text) }
+            return nil
+        }
+        expectEqual(notes.map(\.0), [OverlaySamples.layerMask])
+        expectEqual(notes.map(\.1), ["Add a mask here"])
+    }
+
+    // MARK: 2. Ghost cursors
+
+    test("the cursor's tag is 20 pt tall and tucks in clear of the wing and the tail") {
+        expectEqual(GhostCursorLayout.tagHeight, 20)
+        expectEqual(GhostCursorLayout.tuck, CGVector(dx: 14, dy: 21))
+        guard let layout = GhostCursorLayout(tip: CGPoint(x: 400, y: 200), in: screen, tagWidth: 90) else {
+            return expect(false, "an on-screen cursor")
+        }
+        expectEqual(layout.tag, CGRect(x: 414, y: 221, width: 90, height: 20))
+        expect(!touches(layout.tag.insetBy(dx: -2, dy: -2), layout.pointer), "2 pt clear of the pointer")
+    }
+
+    test("the cursor's tag reads in sentence case, after a 14 pt disc") {
+        expectEqual(GhostCursorView.tagLabel(agent: "A", text: "A · replying"), "Replying")
+        expectEqual(GhostCursorView.tagLabel(agent: "B", text: "waiting for you"), "Waiting for you")
+        expectEqual(GhostCursorView.tagLabel(agent: "C", text: "C · Clicking Save"), "Clicking Save")
+        expectEqual(GhostCursorView.tagLabel(agent: "C", text: "C"), "")
+        expectEqual(CursorTag.disc, 14)
+        expectEqual(CursorTag.width(label: ""), 20, "a lone disc in a 20 pt circle")
+    }
+
+    // MARK: 3. Elevation
+
+    test("small floating cards get a card shadow; only windows get the deep one") {
+        expectEqual(Palette.of(.dark).cardShadow, GlassShadow(color: RGBA(0, 0, 0, 0.32), y: 4, blur: 14))
+        expectEqual(Palette.of(.light).cardShadow, GlassShadow(color: RGBA(30, 35, 45, 0.14), y: 4, blur: 12))
+        for appearance in [Appearance.dark, .light] {
+            let p = Palette.of(appearance)
+            expectEqual(GlassElevation.window.shadow(p), p.shadow)
+            expectEqual(GlassElevation.card.shadow(p), p.cardShadow)
+            expect(p.cardShadow.blur < p.shadow.blur && p.cardShadow.y < p.shadow.y, "a card sits lower than a window")
+        }
+    }
+
+    // MARK: 4. Badges on the target
+
+    test("a badge sits on the target's rounded corner, not its empty bounding-box corner") {
+        let target = CGRect(x: 420, y: 180, width: 120, height: 28)
+        let badge = OverlayLayout.badgeFrame(for: target)
+        expectEqual(CGPoint(x: badge.midX, y: badge.midY), CGPoint(x: 422, y: 182))
+    }
+
+    // MARK: 5. The arrow
+
+    test("the arrow leaves the note's edge and stops 6 pt short of the field") {
+        let field = CGRect(x: 26, y: 56, width: 207, height: 44)
+        let canvas = CGRect(x: 0, y: 0, width: 540, height: 142)
+        let l = ArrowNoteMark.layout(target: field, text: "Paste the invoice number from the email here", screen: canvas)
+        expectEqual(ArrowNoteMark.arrowGap, 6)
+        expectEqual(l.from, CGPoint(x: l.card.minX, y: field.midY), "no gap at the card")
+        expectEqual(l.to, CGPoint(x: field.maxX + 6, y: field.midY))
+    }
+
+    test("the arrow bows gently, at most 14 pt, with a small head") {
+        let short = Leader(from: CGPoint(x: 0, y: 0), to: CGPoint(x: 56, y: 0))
+        expectEqual(Double(hypot(short.control.x - 28, short.control.y)), 56 * 0.2, accuracy: 0.001)
+        let long = Leader(from: CGPoint(x: 0, y: 0), to: CGPoint(x: 300, y: 0))
+        expectEqual(Double(hypot(long.control.x - 150, long.control.y)), 14, accuracy: 0.001)
+        let head = LeaderHead(leader: short, progress: 1)
+        expectEqual(head.length, 9)
+        expectEqual(head.width, 8)
+    }
+
+    test("the note card is padded 8 by 12 with a 12 pt corner, like every overlay card") {
+        expectEqual(NoteCard.padding, EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
+        expectEqual(NoteCard.cornerRadius, 12)
+        expectEqual(QuestionCard.cornerRadius, 12)
+        expectEqual(OptionsCard.cornerRadius, 12)
+        expectEqual(ConfirmCard.cornerRadius, 12)
+        expectEqual(StuckCard.cornerRadius, 12)
+    }
+}

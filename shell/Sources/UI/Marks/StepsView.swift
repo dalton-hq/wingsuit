@@ -3,7 +3,8 @@ import SwiftUI
 // Numbered steps (PDF page 3): the path before it is taken, "① File › ② Export › ③ PDF".
 // Steps with a rect also get their number on the target itself.
 
-/// An accent number disc: steps and badges share it.
+/// A number disc: steps and badges share it. It wears the ring's colors and edge (the mark gradient
+/// on a white rim with a tight shadow), so every mark over an app reads as one family.
 struct NumberDisc: View {
     var n: UInt32
     var size: CGFloat = 22
@@ -11,10 +12,13 @@ struct NumberDisc: View {
     var body: some View {
         Text("\(n)")
             .font(.system(size: size * 0.55, weight: .bold))
+            .monospacedDigit()
             .foregroundStyle(Theme.onAccent)
             .frame(width: size, height: size)
-            .background(Circle().fill(Accent.gradient))
-            .overlay(Circle().strokeBorder(Color.white.opacity(0.35), lineWidth: 1))
+            .background(Circle().fill(LinearGradient(colors: [Accent.markStart.color, Accent.markEnd.color],
+                                                     startPoint: .topLeading, endPoint: .bottomTrailing)))
+            .overlay(Circle().strokeBorder(Color.white, lineWidth: 1.5))
+            .shadow(color: .black.opacity(0.22), radius: 1.5, x: 0, y: 0.5)
     }
 }
 
@@ -49,7 +53,7 @@ struct StepsStrip: View {
         }
         .padding(.horizontal, 14)
         .frame(height: 40)
-        .glass(Capsule())
+        .glass(Capsule(), elevation: .card)
     }
 }
 

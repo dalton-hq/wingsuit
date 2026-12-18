@@ -97,7 +97,10 @@ struct Palette: Equatable {
     var border: RGBA
     /// The 1 px inner top highlight.
     var highlight: RGBA
+    /// Under windows (the panel, Settings, consent): deep and wide.
     var shadow: GlassShadow
+    /// Under small floating cards (the pill, the toast, overlay cards): close and soft.
+    var cardShadow: GlassShadow
     var text: RGBA
     /// Secondary text, placeholders, hints, quiet glyphs. Darker than the doc's (0.55 white, #6b7079)
     /// so it holds 4.5:1 on the glass over any wallpaper.
@@ -128,6 +131,7 @@ struct Palette: Equatable {
         border: RGBA(255, 255, 255, 0.14),
         highlight: RGBA(255, 255, 255, 0.12),
         shadow: GlassShadow(color: RGBA(0, 0, 0, 0.35), y: 18, blur: 50),
+        cardShadow: GlassShadow(color: RGBA(0, 0, 0, 0.32), y: 4, blur: 14),
         text: RGBA(255, 255, 255, 0.92),
         secondary: RGBA(255, 255, 255, 0.68),
         amberInk: RGBA(hex: 0xFCD34D),
@@ -149,6 +153,7 @@ struct Palette: Equatable {
         border: RGBA(0, 0, 0, 0.08),
         highlight: RGBA(255, 255, 255, 0.7),
         shadow: GlassShadow(color: RGBA(30, 35, 45, 0.18), y: 16, blur: 40),
+        cardShadow: GlassShadow(color: RGBA(30, 35, 45, 0.14), y: 4, blur: 12),
         text: RGBA(hex: 0x1F2328),
         secondary: RGBA(hex: 0x575B63),
         amberInk: RGBA(hex: 0x92400E),
@@ -363,17 +368,31 @@ extension EnvironmentValues {
     }
 }
 
+/// How high a glass surface floats, which picks its shadow.
+enum GlassElevation: Equatable {
+    /// Small floating cards: the pill, the toast, the overlay's cards.
+    case card
+    /// Windows: the panel, Settings, consent.
+    case window
+
+    func shadow(_ p: Palette) -> GlassShadow {
+        self == .card ? p.cardShadow : p.shadow
+    }
+}
+
 /// The glass behind a surface: material, tint, 1 px border, 1 px inner top highlight, shadow.
 struct Glass<S: InsettableShape>: ViewModifier {
     var shape: S
     /// A tinted border in place of the plain one (acting, confirm).
     var border: Color?
+    var elevation: GlassElevation = .window
     @Environment(\.colorScheme) private var scheme
     @Environment(\.snapshot) private var snapshot
     @Environment(\.glassShadow) private var drawsShadow
 
     func body(content: Content) -> some View {
         let p = Palette.of(Appearance(scheme))
+        let shadow = elevation.shadow(p)
         content
             .background {
                 ZStack {
@@ -395,7 +414,7 @@ struct Glass<S: InsettableShape>: ViewModifier {
                     shape.strokeBorder(border ?? p.border.color, lineWidth: 1)
                 }
                 .compositingGroup()
-                .shadow(color: drawsShadow ? p.shadow.color.color : .clear, radius: p.shadow.radius, y: p.shadow.y)
+                .shadow(color: drawsShadow ? shadow.color.color : .clear, radius: shadow.radius, y: shadow.y)
                 .ignoresSafeArea()  // under a transparent title bar too
             }
     }
@@ -410,12 +429,12 @@ struct Glass<S: InsettableShape>: ViewModifier {
 
 extension View {
     /// Glass in `shape`.
-    func glass<S: InsettableShape>(_ shape: S, border: Color? = nil) -> some View {
-        modifier(Glass(shape: shape, border: border))
+    func glass<S: InsettableShape>(_ shape: S, border: Color? = nil, elevation: GlassElevation = .window) -> some View {
+        modifier(Glass(shape: shape, border: border, elevation: elevation))
     }
 
-    func glass(cornerRadius: CGFloat, border: Color? = nil) -> some View {
-        glass(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous), border: border)
+    func glass(cornerRadius: CGFloat, border: Color? = nil, elevation: GlassElevation = .window) -> some View {
+        glass(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous), border: border, elevation: elevation)
     }
 }
 

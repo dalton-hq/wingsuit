@@ -1,13 +1,14 @@
 import SwiftUI
 
-// Arrow and note (PDF page 3): a short sage arrow pointing at a field, from a note card saying what
-// goes in it.
+// Arrow and note (PDF page 3): a short arrow pointing at a field, from a note card saying what
+// goes in it. The arrow leaves the card's edge and stops just short of the field.
 
 /// A quiet card with one or two lines of text. Also the Note mark and the arrow's note.
 struct NoteCard: View {
     var text: String
     static let maxTextWidth: CGFloat = 180
-    static let padding = EdgeInsets(top: 9, leading: 13, bottom: 9, trailing: 13)
+    static let padding = EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12)
+    static let cornerRadius: CGFloat = 12
 
     static func size(_ text: String) -> CGSize {
         let t = TextMetrics.size(text, maxWidth: maxTextWidth)
@@ -22,7 +23,7 @@ struct NoteCard: View {
             .frame(maxWidth: NoteCard.maxTextWidth, alignment: .leading)
             .fixedSize(horizontal: false, vertical: true)
             .padding(NoteCard.padding)
-            .glass(cornerRadius: 10)
+            .glass(cornerRadius: NoteCard.cornerRadius, elevation: .card)
     }
 }
 
@@ -32,23 +33,24 @@ struct ArrowNoteMark: View {
     var screen: CGRect
 
     static let arrowLength: CGFloat = 56
-    static let arrowGap: CGFloat = 12
+    /// How far short of the target the head stops. The arrow leaves the card's edge itself.
+    static let arrowGap: CGFloat = 6
 
-    /// The note card's frame and the arrow's start and end (the end touches near the target).
+    /// The note card's frame and the arrow's start (on the card's edge) and end (just short of the target).
     static func layout(target: CGRect, text: String, screen: CGRect) -> (card: CGRect, from: CGPoint, to: CGPoint) {
         let size = NoteCard.size(text)
         let card = OverlayLayout.sideCardFrame(target: target, size: size, screen: screen,
-                                               gap: arrowLength + 2 * arrowGap)
+                                               gap: arrowLength + arrowGap)
         if card.minX >= target.maxX {
-            return (card, CGPoint(x: card.minX - arrowGap, y: target.midY), CGPoint(x: target.maxX + arrowGap, y: target.midY))
+            return (card, CGPoint(x: card.minX, y: target.midY), CGPoint(x: target.maxX + arrowGap, y: target.midY))
         }
         if card.maxX <= target.minX {
-            return (card, CGPoint(x: card.maxX + arrowGap, y: target.midY), CGPoint(x: target.minX - arrowGap, y: target.midY))
+            return (card, CGPoint(x: card.maxX, y: target.midY), CGPoint(x: target.minX - arrowGap, y: target.midY))
         }
         if card.minY >= target.maxY {
-            return (card, CGPoint(x: target.midX, y: card.minY - arrowGap), CGPoint(x: target.midX, y: target.maxY + 4))
+            return (card, CGPoint(x: target.midX, y: card.minY), CGPoint(x: target.midX, y: target.maxY + arrowGap))
         }
-        return (card, CGPoint(x: target.midX, y: card.maxY + arrowGap), CGPoint(x: target.midX, y: target.minY - 4))
+        return (card, CGPoint(x: target.midX, y: card.maxY), CGPoint(x: target.midX, y: target.minY - arrowGap))
     }
 
     @Environment(\.motion) private var motion
@@ -64,22 +66,18 @@ struct ArrowNoteMark: View {
         let fade = LinearGradient(colors: [Accent.markStart.color, Accent.markEnd.color],
                                   startPoint: UnitPoint(x: (l.from.x - screen.minX) / w, y: (l.from.y - screen.minY) / h),
                                   endPoint: UnitPoint(x: (l.to.x - screen.minX) / w, y: (l.to.y - screen.minY) / h))
-        let anchor = CGRect(x: l.from.x - 3.5, y: l.from.y - 3.5, width: 7, height: 7)
         ZStack(alignment: .topLeading) {
-            // The white rim and its shadow, under the line, its start dot and its head.
+            // The white rim and its tight shadow, under the line and its head: the ring's edge.
             ZStack(alignment: .topLeading) {
                 LeaderLine(leader: leader, progress: p)
-                    .stroke(Color.white, style: StrokeStyle(lineWidth: 5.5, lineCap: .round))
-                Path(ellipseIn: anchor.insetBy(dx: -1.5, dy: -1.5)).fill(Color.white)
+                    .stroke(Color.white, style: StrokeStyle(lineWidth: 5, lineCap: .round))
                 LeaderHead(leader: leader, progress: p)
-                    .stroke(Color.white, style: StrokeStyle(lineWidth: 3.5, lineJoin: .round))
+                    .stroke(Color.white, style: StrokeStyle(lineWidth: 3, lineJoin: .round))
             }
-            .shadow(color: .black.opacity(0.28), radius: 2.5, x: 0, y: 1.2)
+            .shadow(color: .black.opacity(0.22), radius: 1.5, x: 0, y: 0.5)
             LeaderLine(leader: leader, progress: p)
                 .stroke(fade, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
-            // Where it leaves the note: the mark's dot, small.
-            Path(ellipseIn: anchor).fill(Accent.markStart.color)
-            // The head rides the line out and lands on the field.
+            // The head rides the line out and lands by the field.
             LeaderHead(leader: leader, progress: p)
                 .fill(Accent.markEnd.color)
                 .overlay(LeaderHead(leader: leader, progress: p)
@@ -94,8 +92,8 @@ struct ArrowNoteMark: View {
     }
 }
 
-/// A gentle curve from `from` to `to`: it rises off the note and comes down into the target, like
-/// a hand pointing, not a ruler.
+/// A gentle curve from `from` to `to`: it bows a little off the straight line, like a hand pointing,
+/// not a ruler, and never hooks.
 struct Leader: Equatable {
     var from: CGPoint
     var to: CGPoint
@@ -106,7 +104,7 @@ struct Leader: Equatable {
         guard length > 0 else { return from }
         var nx = dy / length, ny = -dx / length
         if ny > 0 || (ny == 0 && nx < 0) { (nx, ny) = (-nx, -ny) }  // bow up, or right when vertical
-        let bend = min(length * 0.42, 40)
+        let bend = min(length * 0.2, 14)
         return CGPoint(x: (from.x + to.x) / 2 + nx * bend, y: (from.y + to.y) / 2 + ny * bend)
     }
 
@@ -153,8 +151,8 @@ struct LeaderLine: Shape {
 struct LeaderHead: Shape {
     var leader: Leader
     var progress: CGFloat
-    var length: CGFloat = 12.5
-    var width: CGFloat = 11.5
+    var length: CGFloat = 9
+    var width: CGFloat = 8
     var animatableData: CGFloat {
         get { progress }
         set { progress = newValue }

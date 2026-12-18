@@ -1,7 +1,7 @@
 import SwiftUI
 
 // Soft confirm (PDF page 3): send, delete, pay, post. A toast next to the target counts down:
-// "Deleting old drafts in 3 s", "Say stop to cancel", and a sand Stop button.
+// "Deleting old drafts in 3 s", "Say stop to cancel", and an amber Stop button.
 
 struct ConfirmCard: View {
     var agent: String? = nil
@@ -15,7 +15,7 @@ struct ConfirmCard: View {
     var onStop: () -> Void = {}
 
     static let height: CGFloat = 52
-    static let cornerRadius: CGFloat = 14
+    static let cornerRadius: CGFloat = 12
 
     /// The core always sends the subtitle; an empty one falls back to the PDF's copy.
     static func shown(_ subtitle: String) -> String {
@@ -42,7 +42,7 @@ struct ConfirmCard: View {
         .padding(.leading, 12)
         .padding(.trailing, 9)
         .frame(height: ConfirmCard.height)
-        .glass(cornerRadius: ConfirmCard.cornerRadius, border: Theme.amberLine)
+        .glass(cornerRadius: ConfirmCard.cornerRadius, border: Theme.amberLine, elevation: .card)
         .environment(\.glassShadow, shadow)
     }
 }

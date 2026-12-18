@@ -149,10 +149,10 @@ enum OverlaySamples {
 
     // Stand-in targets, in each card's top-left space.
     static let brush = Rect(x: 26, y: 49, w: 69, h: 44)
-    static let layerMask = Rect(x: 113, y: 49, w: 105, h: 44)
-    static let fill = Rect(x: 236, y: 49, w: 48, h: 44)
+    static let fill = Rect(x: 107, y: 49, w: 48, h: 44)
+    static let layerMask = Rect(x: 167, y: 49, w: 105, h: 44)
     static let invoiceField = Rect(x: 26, y: 56, w: 207, h: 44)
-    static let amount = Rect(x: 104, y: 60, w: 74, h: 20)
+    static let amount = Rect(x: 104, y: 60, w: 88, h: 20)
     static let save = Rect(x: 26, y: 49, w: 76, h: 44)
     static let saveAs = Rect(x: 117, y: 49, w: 97, h: 44)
     static let deleteDrafts = Rect(x: 26, y: 51, w: 112, h: 40)
@@ -165,7 +165,7 @@ enum OverlaySamples {
         OverlaySample(name: "mark-ghost-cursors",
                       mark: .ghostCursor(agent: "C", x: 404, y: 42, label: "done", state: .done)),
         OverlaySample(name: "mark-circle", mark: .circle(rect: layerMask)),
-        OverlaySample(name: "mark-circle", mark: .note(anchor: fill, text: "Click here to add a mask")),
+        OverlaySample(name: "mark-circle", mark: .note(anchor: layerMask, text: "Add a mask here")),
         OverlaySample(name: "mark-arrow-note",
                       mark: .arrowNote(target: invoiceField, text: "Paste the invoice number from the email here")),
         OverlaySample(name: "mark-highlight", mark: .highlight(rect: amount, caption: "Copied to the Q4 sheet")),
@@ -265,7 +265,7 @@ struct OverlaySceneView: View {
         }.first
         let layoutHeight = unanchoredHeight.map { 96 + Theme.barHeight + size.height / 2 + $0 / 2 } ?? size.height
         let space = MarkSpace(screenFrame: CGRect(x: 0, y: 0, width: size.width, height: layoutHeight),
-                              primaryHeight: layoutHeight)
+                              primaryHeight: layoutHeight).with(marks: marks)
         return ZStack(alignment: .topLeading) {
             Theme.appSurface
             SceneBackdrop(scene: scene)
@@ -300,7 +300,7 @@ private struct SceneBackdrop: View {
             case "mark-highlight":
                 Text("Invoice 4411 · due Jan 10").font(.system(size: 15)).foregroundStyle(Theme.secondary).offset(x: 26, y: 33)
                 Text("Total due").font(.system(size: 15)).foregroundStyle(Theme.text).offset(x: 26, y: 60)
-                Text("[AMOUNT]").font(.system(size: 15, weight: .semibold)).foregroundStyle(Theme.accent)
+                Text("$12,480.00").font(.system(size: 15, weight: .semibold)).foregroundStyle(Theme.text)
                     .offset(x: OverlaySamples.amount.x + 3, y: 60)
             case "mark-badges":
                 FakeButton(title: "Save").placed(in: OverlaySamples.save.cgRect)
@@ -322,7 +322,7 @@ private struct FakeButton: View {
             .font(.system(size: 15))
             .foregroundStyle(Theme.text)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(RoundedRectangle(cornerRadius: 8).fill(Theme.hoverFill))
-            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.fieldBorder, lineWidth: 1))
+            .background(RoundedRectangle(cornerRadius: 6).fill(Theme.hoverFill))
+            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.fieldBorder, lineWidth: 1))
     }
 }

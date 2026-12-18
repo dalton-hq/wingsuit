@@ -1,13 +1,14 @@
 import SwiftUI
 
 // Circle (teach mode, and the agent's "look here"): a ring around where to click. It draws itself once,
-// clockwise from the top-right corner, with the glide mark's dot riding the head of the stroke and
-// coming to rest there: the logo's stroke-and-dot, around the target. A gradient stroke over a dark
-// keyline and a soft glow keep it crisp over any app, light or dark, without covering the target.
+// clockwise from the top-right corner, with the glide mark's dot riding the head of the stroke; the
+// dot fades as the stroke closes, so the ring rests as a clean loop. A gradient stroke on a thin
+// white rim with a tight shadow keeps it crisp over any app, light or dark, without covering the target.
 
 /// A ring's shape: a rounded rectangle whose path starts and ends at its top-right corner.
 struct RingGeometry {
-    static let maxRadius: CGFloat = 22
+    /// The ring stands 6 pt off its target, so a 12 pt corner follows a native control's 6 pt one.
+    static let maxRadius: CGFloat = 12
     let ring: CGRect
     let radius: CGFloat
 
@@ -66,9 +67,28 @@ struct RingHead: Shape {
         set { progress = newValue }
     }
 
+    /// The dot is there while the stroke draws and fades over its last 15%.
+    static func opacity(at progress: CGFloat) -> Double {
+        let t = min(max((progress - 0.85) / 0.15, 0), 1)
+        return Double(1 - t * t * (3 - 2 * t))
+    }
+
     func path(in rect: CGRect) -> Path {
         let c = RingGeometry(ring: rect).head(at: progress)
         return Path(ellipseIn: CGRect(x: c.x - radius, y: c.y - radius, width: 2 * radius, height: 2 * radius))
+    }
+}
+
+/// The dot's fade, read off the animated progress (not the target value), so it goes only at the end.
+struct RingHeadFade: ViewModifier, Animatable {
+    var progress: CGFloat
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        content.opacity(RingHead.opacity(at: progress))
     }
 }
 
@@ -95,20 +115,17 @@ struct CircleMark: View {
         let stroke = AngularGradient(colors: [Accent.markStart.color, Accent.markEnd.color, Accent.markStart.color],
                                      center: .center, startAngle: .degrees(-45), endAngle: .degrees(315))
         ZStack {
-            // A faint glow, so the ring lifts off busy content.
-            RingStroke(progress: p)
-                .stroke(Accent.markStart.alpha(0.45).color, style: StrokeStyle(lineWidth: 6, lineCap: .round))
-                .blur(radius: 6)
-            // The white rim and its shadow: the sticker edge every mark shares.
+            // The white rim and its tight shadow: the edge every mark shares, so it holds on any content.
             ZStack {
                 RingStroke(progress: p)
-                    .stroke(Color.white, style: StrokeStyle(lineWidth: 6, lineCap: .round))
-                RingHead(progress: p, radius: 6).fill(Color.white)
+                    .stroke(Color.white, style: StrokeStyle(lineWidth: 5, lineCap: .round))
+                RingHead(progress: p, radius: 5.5).fill(Color.white).modifier(RingHeadFade(progress: p))
             }
-            .shadow(color: .black.opacity(0.28), radius: 2.5, x: 0, y: 1.2)
+            .shadow(color: .black.opacity(0.22), radius: 1.5, x: 0, y: 0.5)
             RingStroke(progress: p)
                 .stroke(stroke, style: StrokeStyle(lineWidth: 3, lineCap: .round))
-            RingHead(progress: p, radius: 4.4).fill(Accent.markEnd.color)
+            // The logo's dot rides the head while it draws, then fades out.
+            RingHead(progress: p, radius: 4).fill(Accent.markEnd.color).modifier(RingHeadFade(progress: p))
         }
         .placed(in: ring)
         .allowsHitTesting(false)

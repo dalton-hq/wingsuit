@@ -23,6 +23,8 @@ struct QuestionCard: View {
     var question: String
     var hint: String
 
+    static let cornerRadius: CGFloat = 12
+
     static func size(question: String, hint: String) -> CGSize {
         let w = max(TextMetrics.width(question, weight: .semibold), TextMetrics.width(hint))
         return CGSize(width: max(w + 30, 248), height: 52)
@@ -35,7 +37,7 @@ struct QuestionCard: View {
         }
         .padding(.horizontal, 15)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        .glass(cornerRadius: 10)
+        .glass(cornerRadius: QuestionCard.cornerRadius, elevation: .card)
     }
 }
 
@@ -76,6 +78,7 @@ enum OptionsCard {
     static let hintHeight: CGFloat = 18
     static let gap: CGFloat = 6
     static let discSize: CGFloat = 20
+    static let cornerRadius: CGFloat = 12
 
     static func size(question: String, hint: String, options: [String]) -> CGSize {
         let line = options.map { discSize + 8 + TextMetrics.width($0) }.max() ?? 0
@@ -149,7 +152,7 @@ struct OptionsMark: View {
             }
             .padding(OptionsCard.padding)
             .frame(width: card.width, height: card.height, alignment: .leading)
-            .glass(cornerRadius: 10)
+            .glass(cornerRadius: OptionsCard.cornerRadius, elevation: .card)
             .placed(in: card)
             .allowsHitTesting(false)
             if drawRows {

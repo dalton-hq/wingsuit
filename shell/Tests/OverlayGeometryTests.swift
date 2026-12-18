@@ -68,7 +68,7 @@ func overlayGeometryTests() {
         let target = CGRect(x: 420, y: 180, width: 120, height: 28)
         let badge = OverlayLayout.badgeFrame(for: target)
         expectEqual(badge.size, CGSize(width: OverlayLayout.badgeSize, height: OverlayLayout.badgeSize))
-        expectEqual(CGPoint(x: badge.midX, y: badge.midY), CGPoint(x: 420, y: 180))
+        expectEqual(CGPoint(x: badge.midX, y: badge.midY), CGPoint(x: 420 + OverlayLayout.badgeInset, y: 180 + OverlayLayout.badgeInset))
     }
 
     test("confirm toast sits right of target with 12pt gap, flips left near screen edge") {
@@ -230,7 +230,7 @@ func overlayGeometryTests() {
         }
         // In open space the tag tucks in at the pointer's tail, Figma-close, not floating away.
         let middle = GhostCursorLayout(tip: CGPoint(x: 400, y: 200), in: screenTL, tagWidth: 90)
-        expectEqual(middle?.tag, CGRect(x: 413, y: 217, width: 90, height: 22))
+        expectEqual(middle?.tag, CGRect(x: 414, y: 221, width: 90, height: 20))
         expectEqual(GhostCursorLayout(tip: CGPoint(x: 1440, y: 20), in: screenTL, tagWidth: 90)?.tag, nil)
     }
 
@@ -413,7 +413,7 @@ func overlayGeometryTests() {
         let quarter = r.head(at: 0.2)
         expect(quarter.y > start.y + 5, "and runs clockwise, down the right side first: \(quarter)")
         // A small square target still gets a round ring, never a pinched one.
-        let dot = RingGeometry(ring: CircleMark.ringFrame(for: CGRect(x: 0, y: 0, width: 16, height: 16)))
+        let dot = RingGeometry(ring: CircleMark.ringFrame(for: CGRect(x: 0, y: 0, width: 10, height: 10)))
         expectEqual(dot.radius, dot.ring.width / 2)
     }
 
@@ -434,9 +434,9 @@ func overlayGeometryTests() {
         let field = CGRect(x: 26, y: 56, width: 207, height: 44)
         let canvas = CGRect(x: 0, y: 0, width: 540, height: 142)
         let l = ArrowNoteMark.layout(target: field, text: "Paste the invoice number from the email here", screen: canvas)
-        expectEqual(l.card.minX, field.maxX + ArrowNoteMark.arrowLength + 2 * ArrowNoteMark.arrowGap)
+        expectEqual(l.card.minX, field.maxX + ArrowNoteMark.arrowLength + ArrowNoteMark.arrowGap)
         expectEqual(l.to, CGPoint(x: field.maxX + ArrowNoteMark.arrowGap, y: field.midY))
-        expectEqual(l.from, CGPoint(x: l.card.minX - ArrowNoteMark.arrowGap, y: field.midY))
+        expectEqual(l.from, CGPoint(x: l.card.minX, y: field.midY))
         expect(l.card.width <= NoteCard.maxTextWidth + 26, "the note wraps: \(l.card)")
     }
 

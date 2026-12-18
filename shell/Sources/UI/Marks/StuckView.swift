@@ -44,7 +44,7 @@ struct StuckCard: View {
         .padding(.leading, 16)
         .padding(.trailing, 11)
         .frame(height: StuckCard.height)
-        .glass(cornerRadius: StuckCard.cornerRadius)
+        .glass(cornerRadius: StuckCard.cornerRadius, elevation: .card)
         .environment(\.glassShadow, shadow)
     }
 }
