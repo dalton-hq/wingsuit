@@ -552,7 +552,7 @@ struct AgentCardView: View {
                 }
                 Spacer(minLength: 4)
                 if lines.compactFailure {
-                    Text("Failed").font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.error)
+                    Text("Failed").font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.errorInk)
                         .accessibilityHidden(true)
                 }
                 if let resume = PanelActions.resume(card, readout: readout) {
@@ -596,11 +596,11 @@ struct AgentCardView: View {
                         }
                     } else {
                         Text(line).font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(card.state == .failed ? Theme.error : Theme.secondary)
+                            .foregroundStyle(card.state == .failed ? Theme.errorInk : Theme.secondary)
                     }
                 }
                 if jumpFailed {
-                    Text(WindowJump.unavailable).font(.system(size: 12)).foregroundStyle(Theme.error)
+                    Text(WindowJump.unavailable).font(.system(size: 12)).foregroundStyle(Theme.errorInk)
                 }
                 if let text = lines.question {
                     StepRow(step: StepLine(text: text, status: .question), ink: AgentColor.forAgent(card.agent).ink)
@@ -684,7 +684,7 @@ struct StepRow: View {
         case .hollow:
             Circle().strokeBorder(ink, lineWidth: 1.4).frame(width: 10, height: 10)
         case .cross:
-            Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).foregroundStyle(Theme.error)
+            Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).foregroundStyle(Theme.errorInk)
         }
     }
 }

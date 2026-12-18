@@ -37,6 +37,12 @@ enum SetupActions {
         return offNote(item)
     }
 
+    /// The one row whose button is primary: the first permission still to allow. Check again and the
+    /// cloud question never are.
+    static func primaryItem(_ rows: [SetupRow]) -> SetupItem? {
+        rows.first { $0.button == SetupCopy.grant || $0.button == SetupCopy.openSettings }?.item
+    }
+
     /// "<Permission> is off / Open Setup… in the Wingsuit menu", for the bar.
     static func offNote(_ item: SetupItem) -> BarState {
         BarState(kind: .waiting, text: "\(SetupCopy.title(item)) is off", detail: "Open Setup… in the Wingsuit menu")
@@ -59,8 +65,8 @@ struct SetupView: View {
     var onEvent: (SetupEvent) -> Void = { _ in }
 
     static let size = CGSize(width: 520, height: 600)
-    /// A row that needs fixing: the glass error red.
-    static let red = Theme.error
+    /// A row that needs fixing: red words that hold 4.5:1 on the glass.
+    static let red = Theme.errorInk
 
     @Environment(\.snapshot) private var snapshot
 
@@ -92,7 +98,8 @@ struct SetupView: View {
             }
             VStack(spacing: 6) {
                 ForEach(rows(state), id: \.item) { row in
-                    SetupRowView(row: row, onEvent: onEvent)
+                    SetupRowView(row: row, primary: row.item == SetupActions.primaryItem(rows(state)),
+                                 onEvent: onEvent)
                 }
             }
         }
@@ -107,14 +114,10 @@ struct SetupView: View {
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 8)
             if relaunchOffered(state) {
-                PillButton(title: SetupCopy.relaunch, fill: Theme.fieldFill, ink: Theme.text, height: 30) {
-                    onEvent(.relaunchTapped)
-                }
+                PillButton.secondary(SetupCopy.relaunch) { onEvent(.relaunchTapped) }
             }
             if allRequiredGreen(state) {
-                PillButton(title: SetupCopy.done, fill: Theme.accentWash, ink: Theme.text, height: 30) {
-                    onEvent(.doneTapped)
-                }
+                PillButton.primary(SetupCopy.done) { onEvent(.doneTapped) }
             }
         }
         .padding(.horizontal, 20)
@@ -130,6 +133,8 @@ struct SetupView: View {
 
 private struct SetupRowView: View {
     var row: SetupRow
+    /// The window's one primary: the first permission still to allow.
+    var primary = false
     var onEvent: (SetupEvent) -> Void
 
     var body: some View {
@@ -162,10 +167,10 @@ private struct SetupRowView: View {
     @ViewBuilder
     private func button(alt: Bool) -> some View {
         if let title = alt ? row.altButton : row.button, let event = SetupActions.event(row, alt: alt) {
-            let primary = title == SetupCopy.grant || title == ConsentCopy.useClaude
-            PillButton(title: title, fill: primary ? Theme.accentWash : Theme.fieldFill,
-                       ink: Theme.text, height: 26) {
-                onEvent(event)
+            if primary && !alt {
+                PillButton.primary(title) { onEvent(event) }
+            } else {
+                PillButton.secondary(title) { onEvent(event) }
             }
         }
     }

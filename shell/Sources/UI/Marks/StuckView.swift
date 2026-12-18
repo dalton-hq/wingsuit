@@ -36,9 +36,8 @@ struct StuckCard: View {
             }
             Spacer(minLength: 32)
             HStack(spacing: 8) {
-                PillButton(title: OverlayCopy.showMe, fill: Theme.accentWash, ink: Theme.text, height: 34,
-                           action: onShowMe)
-                PillButton(title: OverlayCopy.skip, fill: Theme.fieldFill, ink: Theme.text, height: 34, action: onSkip)
+                PillButton.primary(OverlayCopy.showMe, action: onShowMe)
+                PillButton.secondary(OverlayCopy.skip, action: onSkip)
             }
         }
         .padding(.leading, 16)

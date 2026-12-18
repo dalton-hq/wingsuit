@@ -26,6 +26,11 @@ struct ConsentView: View {
     var onAnswer: (Bool) -> Void = { _ in }
 
     static let width: CGFloat = 420
+    /// Both answers are as wide as the wider one, and neither is primary: a privacy question must not
+    /// push one answer.
+    static var buttonWidth: CGFloat {
+        max(PillButton.width(ConsentCopy.stayLocal), PillButton.width(ConsentCopy.useClaude))
+    }
 
     var body: some View {
         let parts = BarText.waitingParts(ConsentCopy.shown(text))  // the question, then the details
@@ -43,12 +48,8 @@ struct ConsentView: View {
             }
             HStack(spacing: 8) {
                 Spacer()
-                PillButton(title: ConsentCopy.stayLocal, fill: Theme.fieldFill, ink: Theme.text, height: 30) {
-                    onAnswer(false)
-                }
-                PillButton(title: ConsentCopy.useClaude, fill: Theme.accentWash, ink: Theme.text, height: 30) {
-                    onAnswer(true)
-                }
+                PillButton.secondary(ConsentCopy.stayLocal, minWidth: ConsentView.buttonWidth) { onAnswer(false) }
+                PillButton.secondary(ConsentCopy.useClaude, minWidth: ConsentView.buttonWidth) { onAnswer(true) }
             }
             .padding(.top, 16)
         }

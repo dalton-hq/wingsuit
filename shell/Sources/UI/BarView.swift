@@ -259,8 +259,7 @@ struct BarContent: View {
                 onButton(.stop)
             }
         case .resume?:
-            PillButton(title: BarText.resumeTitle(state), fill: Theme.accentWash, ink: Theme.text,
-                       height: 26, font: Theme.barFontStrong) {
+            PillButton.primary(BarText.resumeTitle(state), height: 26, font: Theme.barFontStrong) {
                 onButton(.resume)
             }
             .id(state.borrowId)
@@ -583,7 +582,7 @@ struct DoneCheck: View {
     }
 }
 
-/// A filled capsule button with a word: the amber Stop, the accent Resume.
+/// A filled capsule button with a word: the amber Stop, a solid primary (Resume, Done), a quiet secondary.
 struct PillButton: View {
     var title: String
     var fill: Color
@@ -591,7 +590,23 @@ struct PillButton: View {
     var height: CGFloat = 28
     /// The overlay cards' 13 pt by default: their sizes are computed from it (`width`).
     var font: Font = Theme.fontStrong
+    /// At least this wide (two answers side by side, equal).
+    var minWidth: CGFloat? = nil
     var action: () -> Void
+
+    /// The one thing to do next: a solid accent.
+    static func primary(_ title: String, height: CGFloat = 28, font: Font = Theme.fontStrong,
+                        minWidth: CGFloat? = nil, action: @escaping () -> Void) -> PillButton {
+        PillButton(title: title, fill: Theme.accentInk, ink: Theme.onPrimary, height: height, font: font,
+                   minWidth: minWidth, action: action)
+    }
+
+    /// Everything else: a field-filled capsule.
+    static func secondary(_ title: String, height: CGFloat = 28, font: Font = Theme.fontStrong,
+                          minWidth: CGFloat? = nil, action: @escaping () -> Void) -> PillButton {
+        PillButton(title: title, fill: Theme.fieldFill, ink: Theme.text, height: height, font: font,
+                   minWidth: minWidth, action: action)
+    }
 
     static let hPadding: CGFloat = 13
 
@@ -608,11 +623,32 @@ struct PillButton: View {
                 .lineLimit(1)
                 .fixedSize()
                 .padding(.horizontal, PillButton.hPadding)
-                .frame(minWidth: height)
+                .frame(minWidth: minWidth ?? height)
                 .frame(height: height)
                 .background(Capsule().fill(fill))
                 .contentShape(Capsule())
         }
         .buttonStyle(HoverButtonStyle(radius: height / 2))
+    }
+}
+
+/// A text-only button in the secondary ink, for an action that should not draw the eye (Remove).
+struct QuietButton: View {
+    var title: String
+    var height: CGFloat = 28
+    var action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(Theme.secondary)
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.horizontal, 8)
+                .frame(height: height)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(HoverButtonStyle(radius: 6))
     }
 }

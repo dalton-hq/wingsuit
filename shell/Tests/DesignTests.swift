@@ -102,6 +102,54 @@ func designTests() {
         }
     }
 
+    // MARK: 10. Red words
+
+    test("red words hold 4.5:1 on the glass over white and black: a deep red in light") {
+        expectEqual(Palette.of(.light).errorInk, RGBA(hex: 0xB42318))
+        for appearance in [Appearance.dark, .light] {
+            let p = Palette.of(appearance)
+            for wall in [RGBA.white, .black] {
+                let glass = Contrast.over(p.tint, wall)
+                let r = Contrast.ratio(Contrast.over(p.errorInk, glass), glass)
+                expect(r >= 4.5, "\(appearance) over \(wall): \(String(format: "%.2f", r))")
+            }
+        }
+        // The doc's bright red, kept for dots and fills, fails as words on light glass.
+        let light = Contrast.over(Palette.of(.light).tint, .white)
+        expect(Contrast.ratio(Accent.error, light) < 3, "why errorInk exists")
+    }
+
+    // MARK: 6. A visible primary
+
+    test("the primary button is a solid accent with its own ink at 4.5:1") {
+        expectEqual(Palette.of(.light).onPrimary, RGBA.white)
+        expectEqual(Palette.of(.dark).onPrimary, RGBA(hex: 0x10131C))
+        for appearance in [Appearance.dark, .light] {
+            let p = Palette.of(appearance)
+            let r = Contrast.ratio(p.onPrimary, p.accentInk)
+            expect(r >= 4.5, "\(appearance): \(String(format: "%.2f", r))")
+        }
+        let primary = PillButton.primary("Done") {}
+        expectEqual(primary.fill, Theme.accentInk)
+        expectEqual(primary.ink, Theme.onPrimary)
+        let secondary = PillButton.secondary("Skip") {}
+        expectEqual(secondary.fill, Theme.fieldFill)
+        expectEqual(secondary.ink, Theme.text)
+    }
+
+    test("setup has one primary: the first row still to allow") {
+        var s = SetupState()
+        expectEqual(SetupActions.primaryItem(rows(s)), .microphone)
+        s.perms = PermissionSnapshot(mic: .authorized, accessibility: true, inputMonitoring: false, screenRecording: false)
+        expectEqual(SetupActions.primaryItem(rows(s)), .inputMonitoring)
+        s.perms = PermissionSnapshot(mic: .authorized, accessibility: true, inputMonitoring: true, screenRecording: true)
+        expectEqual(SetupActions.primaryItem(rows(s)), nil, "check again and the consent are never primary")
+    }
+
+    test("the cloud question pushes neither answer") {
+        expectEqual(ConsentView.buttonWidth, max(PillButton.width(ConsentCopy.stayLocal), PillButton.width(ConsentCopy.useClaude)))
+    }
+
     // MARK: 4. Badges on the target
 
     test("a badge sits on the target's rounded corner, not its empty bounding-box corner") {

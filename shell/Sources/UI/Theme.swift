@@ -107,12 +107,18 @@ struct Palette: Equatable {
     var secondary: RGBA
     /// Amber words (the confirm's Stop): the arc's bright amber fails 4.5:1 on light glass.
     var amberInk: RGBA
+    /// Red words (Failed, can't jump, a row to fix): the doc's bright red fails 4.5:1 on light glass,
+    /// and on dark glass over a white wallpaper, so both are moved until they hold it.
+    var errorInk: RGBA
     /// The mark on glass: the doc's pastel stroke and dot in dark; deeper in light, where the
     /// pastels sink into the glass (they hold 3:1 there, as a glyph must).
     var markStroke: RGBA
     var markDot: RGBA
-    /// Thin accent strokes on glass: the spinner's arc, the caret, the Done check.
+    /// Thin accent strokes on glass: the spinner's arc, the caret, the Done check. Also the primary
+    /// button's fill.
     var accentInk: RGBA
+    /// Words on the primary button.
+    var onPrimary: RGBA
     var fieldFill: RGBA
     var fieldBorder: RGBA
     var hoverFill: RGBA
@@ -135,9 +141,11 @@ struct Palette: Equatable {
         text: RGBA(255, 255, 255, 0.92),
         secondary: RGBA(255, 255, 255, 0.68),
         amberInk: RGBA(hex: 0xFCD34D),
+        errorInk: RGBA(hex: 0xFCA5A5),
         markStroke: RGBA(hex: 0x7DD3FC),
         markDot: RGBA(hex: 0xA5B4FC),
         accentInk: RGBA(hex: 0x93C5FD),
+        onPrimary: RGBA(hex: 0x10131C),
         fieldFill: RGBA(255, 255, 255, 0.07),
         fieldBorder: RGBA(255, 255, 255, 0.08),
         hoverFill: RGBA(255, 255, 255, 0.10),
@@ -157,9 +165,11 @@ struct Palette: Equatable {
         text: RGBA(hex: 0x1F2328),
         secondary: RGBA(hex: 0x575B63),
         amberInk: RGBA(hex: 0x92400E),
+        errorInk: RGBA(hex: 0xB42318),
         markStroke: RGBA(hex: 0x0279BD),
         markDot: RGBA(hex: 0x6366F1),
         accentInk: RGBA(hex: 0x0279BD),
+        onPrimary: RGBA(255, 255, 255),
         fieldFill: RGBA(255, 255, 255, 0.6),
         fieldBorder: RGBA(0, 0, 0, 0.06),
         hoverFill: RGBA(0, 0, 0, 0.05),
@@ -273,10 +283,13 @@ enum Theme {
     static let text = dynamic(\.text)
     static let secondary = dynamic(\.secondary)
     static let amberInk = dynamic(\.amberInk)
+    static let errorInk = dynamic(\.errorInk)
     static let markStroke = dynamic(\.markStroke)
     static let markDot = dynamic(\.markDot)
     /// Thin accent strokes on glass (`Palette.accentInk`); `accent` stays for fills and dark-only places.
     static let accentInk = dynamic(\.accentInk)
+    /// Words on a primary button, whose fill is `accentInk`.
+    static let onPrimary = dynamic(\.onPrimary)
     /// The accent gradient for thin strokes on glass: the mark's two colors, per appearance.
     static var accentInkGradient: LinearGradient {
         LinearGradient(colors: [markStroke, markDot], startPoint: .topLeading, endPoint: .bottomTrailing)

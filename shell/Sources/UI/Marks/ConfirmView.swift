@@ -37,7 +37,7 @@ struct ConfirmCard: View {
             }
             .padding(.leading, 12)
             Spacer(minLength: 16)
-            PillButton(title: OverlayCopy.stop, fill: Theme.amberWash, ink: Theme.amberInk, height: 34, action: onStop)
+            PillButton(title: OverlayCopy.stop, fill: Theme.amberWash, ink: Theme.amberInk, height: 28, action: onStop)
         }
         .padding(.leading, 12)
         .padding(.trailing, 9)

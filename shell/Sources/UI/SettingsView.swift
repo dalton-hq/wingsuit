@@ -1059,8 +1059,8 @@ struct ConsentPromptView: View {
             if !prompt.buttons.isEmpty {
                 HStack(spacing: 8) {
                     ForEach(prompt.buttons, id: \.self) { b in
-                        PillButton(title: b.title, fill: b == .stayLocal ? Theme.fieldFill : Theme.accentWash,
-                                   ink: Theme.text, height: 28) { press(b) }
+                        // Neither answer to the privacy question is pushed: all secondary.
+                        PillButton.secondary(b.title) { press(b) }
                     }
                 }
                 .padding(.top, 12)
@@ -1116,9 +1116,7 @@ struct ModelGroupView: View {
                 ForEach(ModelSlot.allCases, id: \.self) { slot in slotRow(slot) }
                 LabeledRow(title: "") {
                     HStack(spacing: 10) {
-                        PillButton(title: "Pick for me", fill: Theme.accentWash, ink: Theme.text, height: 30) {
-                            model.pickForMe()
-                        }
+                        PillButton.secondary("Pick for me") { model.pickForMe() }
                         Text("The best of each from the models your providers list")
                             .font(.system(size: 12)).foregroundStyle(Theme.secondary)
                     }
@@ -1349,16 +1347,10 @@ struct ProvidersView: View {
                 LabeledRow(title: p.label, mark: (p.name, p.label), status: ProviderKeys.status(p), checkAgain: { model.press(.checkAgain) }) {
                     HStack(spacing: 8) {
                         if p.state == .unchecked, !cloudOn {
-                            PillButton(title: "Turn on Cloud", fill: Theme.accentWash, ink: Theme.text, height: 28) {
-                                model.choose(.claude)
-                            }
+                            PillButton.secondary("Turn on Cloud") { model.choose(.claude) }
                         }
-                        PillButton(title: "Replace key", fill: Theme.fieldFill, ink: Theme.text, height: 28) {
-                            model.chooseToAdd(p.name)
-                        }
-                        PillButton(title: "Remove", fill: Theme.fieldFill, ink: Theme.text, height: 28) {
-                            model.removeKey(p.name)
-                        }
+                        PillButton.secondary("Replace key") { model.chooseToAdd(p.name) }
+                        QuietButton(title: "Remove") { model.removeKey(p.name) }
                     }
                 }
                 if model.adding == .key(p.name) { KeyCard(provider: p, model: model) }
@@ -1465,9 +1457,7 @@ struct KeyCard: View {
                 .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
                 .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.fieldFill))
                 .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.fieldBorder, lineWidth: 1))
-                PillButton(title: "Connect", fill: Theme.accentWash, ink: Theme.text, height: 32) {
-                    model.connect(provider.name, key)
-                }
+                PillButton.primary("Connect", height: 32) { model.connect(provider.name, key) }
             }
             HStack(spacing: 4) {
                 if let url = URL(string: provider.keysURL) {
@@ -1881,7 +1871,7 @@ struct LongTextField: View {
             .frame(maxWidth: 420, minHeight: 180)
             .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.fieldFill))
             .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.fieldBorder, lineWidth: 1))
-            PillButton(title: "Save", fill: Theme.accentWash, ink: Theme.text, height: 30) {
+            PillButton.primary("Save") {
                 if let draft, draft != text { onSave(draft) }
                 draft = nil
             }
@@ -1893,7 +1883,7 @@ struct LongTextField: View {
 /// Settings › Latency: the core's p50/p95 per metric. A p95 over its target is red.
 struct LatencyTable: View {
     var rows: [LatencyRow]
-    static let over = Theme.error
+    static let over = Theme.errorInk
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
