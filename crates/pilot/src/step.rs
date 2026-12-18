@@ -1938,6 +1938,13 @@ async fn attempt(
                     changed,
                 };
             }
+            // The loop's own action never asks a person which one: it is lost, and the loop
+            // plans again from a fresh look.
+            Err(DriverError::StaleElement(_)) if stale <= 2 && forced.is_some_and(|f| f.drive) => {
+                clear(ctx, &[cursor]);
+                landed.halt = Some(Halt::Lost);
+                return StepOutcome::Deferred;
+            }
             Err(DriverError::StaleElement(_)) if stale <= 2 => {
                 // Two stale tries: never a third automatic one. Ask on the fresh list.
                 clear(ctx, &[cursor]);

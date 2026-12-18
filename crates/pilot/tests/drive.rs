@@ -9401,6 +9401,43 @@ async fn a_click_into_text_stops_the_batch_before_keys_that_act_at_the_caret() {
     );
 }
 
+/// Live 2026-12-17: a planned click whose element went stale raised the numbered "which one?"
+/// picker in the middle of a run, and the run waited 212 s for a person. The loop's own
+/// action never asks: it is lost, and the next turn plans again from a fresh look.
+#[tokio::test(start_paused = true)]
+async fn a_planned_click_gone_stale_is_lost_not_asked() {
+    let flag = || -> Turn {
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Flag");
+            turn("Flagging", vec![act(json!({"do": "click", "n": n}))], false).to_string()
+        })
+    };
+    let llm = ScriptLlm::new(vec![flag(), flag(), says(turn("Done", vec![], true))]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let h = cloud_harness(llm.clone());
+    h.menus
+        .fake
+        .fail_on("click", DriverError::StaleElement("m:1".into()));
+    let out = tokio::time::timeout(
+        Duration::from_secs(120),
+        drive(&h.s.ctx, &mail_win(), &goal("flag it"), h.host.as_ref()),
+    )
+    .await
+    .expect("the run never waited on a person");
+    let asked = h.s.ui.rec.msgs().into_iter().any(|m| {
+        matches!(
+            m,
+            CoreMsg::OverlayDraw {
+                mark: wingsuit_proto::messages::Mark::Badges { .. },
+                ..
+            }
+        )
+    });
+    assert!(!asked, "no picker in a run");
+    assert!(matches!(out.end, DriveEnd::Done { .. }), "{:?}", out.end);
+    assert!(llm.seen(1).contains("isn't on screen"), "{}", llm.seen(1));
+}
+
 /// A caret the fields never drew (an app that says NSNotFound, or a value hidden because it holds
 /// a typed secret) was never seen: a click that leaves it there still stops keys planned after it.
 #[tokio::test(start_paused = true)]
