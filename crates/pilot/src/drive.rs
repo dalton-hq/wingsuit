@@ -4114,6 +4114,12 @@ async fn run(
                 .utterance(goal.utterance)
                 .agent(&ctx.name)
                 .attr("do", json!(act.verb.as_str()));
+            // What it aimed at, so a run can be read back; never the text it typed.
+            let span = match (act.n, act.at) {
+                (Some(n), _) => span.attr("n", json!(n)),
+                (None, Some(at)) => span.attr("at", json!(at)),
+                (None, None) => span,
+            };
             let was = win.win;
             let did = if act.verb == Verb::Size {
                 size_one(ctx, win, goal, host, actions, &ends, act).await

@@ -5768,6 +5768,43 @@ async fn an_answer_never_continues_in_a_replaced_or_closed_window() {
     }
 }
 
+/// The trace names what each action aimed at, its number or its spot, so a run that went wrong
+/// can be read back. It never holds the typed text.
+#[tokio::test(start_paused = true)]
+async fn an_action_trace_names_its_target_but_never_its_text() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Trying",
+            vec![act(json!({"do":"click","n":999}))],
+            false,
+        )),
+        Box::new(|seen| {
+            turn(
+                "Writing",
+                vec![act(
+                    json!({"do":"type","n":n_of(seen,"Note"),"text":"secret words"}),
+                )],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = harness(PilotConfig::default(), llm, vec![]);
+    let g = goal("write secret words in the note");
+    drive(&h.s.ctx, &notes_win(), &g, h.host.as_ref()).await;
+    let acts = marks_named(&h.s.sink, "drive.action");
+    assert_eq!(acts[0].attrs["n"], json!(999), "{:?}", acts[0].attrs);
+    assert!(acts[1].attrs.get("n").is_some(), "{:?}", acts[1].attrs);
+    for a in &acts {
+        assert!(
+            !format!("{:?}", a.attrs).contains("secret"),
+            "{:?}",
+            a.attrs
+        );
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_look_or_wait_cannot_erase_an_unresolved_failure() {
     for next in ["wait", "look"] {
