@@ -9127,8 +9127,10 @@ async fn a_click_into_text_stops_the_batch_before_keys_that_act_at_the_caret() {
     ]);
     llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
     let fake = mail_driver();
-    // Where the click lands: inside "bread".
-    notes_with(&fake, "Groceries\n\neggs\nbread", Some((19, 0)));
+    // The model sees the caret at the start; the click lands inside "bread".
+    notes_with(&fake, "Groceries\n\neggs\nbread", Some((0, 0)));
+    let moved = fake.clone();
+    fake.on_click("m:1", move |_| moved.set_text_caret(NOTES, Some((19, 0))));
     let router = llm_router(llm.clone(), ScriptLlm::new(vec![]), true);
     let s = llm_step_harness_with_driver(
         fake.clone(),
@@ -9156,6 +9158,61 @@ async fn a_click_into_text_stops_the_batch_before_keys_that_act_at_the_caret() {
     assert!(
         second.contains("the caret is now on L4 after \"bre\""),
         "the history says where the click put the caret: {second}"
+    );
+}
+
+/// Live 2026-12-18: flash-lite planned "click the text area, then keys" three turns running. Each
+/// click left the caret at the start of L1, where the fields already showed it, and each batch
+/// stopped there, until the same click was refused a third time. A click that leaves the caret
+/// where the model saw it changes nothing the keys were planned from: they go on.
+#[tokio::test(start_paused = true)]
+async fn a_click_that_leaves_the_caret_where_it_was_seen_lets_the_keys_go_on() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Note");
+            turn(
+                "Removing the empty line",
+                vec![
+                    act(json!({"do": "click", "n": n})),
+                    act(json!({"do": "key", "keys": "down"})),
+                    act(json!({"do": "key", "keys": "backspace"})),
+                ],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Done", vec![], true)),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let fake = mail_driver();
+    notes_with(&fake, "Groceries\n\neggs\nbread", Some((10, 0)));
+    let router = llm_router(llm.clone(), ScriptLlm::new(vec![]), true);
+    let s = llm_step_harness_with_driver(
+        fake.clone(),
+        Menus::new(fake.clone(), vec![], new_note),
+        PilotConfig::default(),
+        router,
+    );
+    drive(
+        &s.ctx,
+        &notes_win(),
+        &goal("remove the empty line under Groceries"),
+        &RecHost::default(),
+    )
+    .await;
+    let keys: Vec<_> = fake
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::PressKeys { keys, .. } => Some(keys),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(keys, vec!["down", "backspace"]);
+    assert!(
+        !llm.seen(1).contains("The rest of the batch waits"),
+        "{}",
+        llm.seen(1)
     );
 }
 

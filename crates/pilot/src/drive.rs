@@ -568,6 +568,8 @@ struct Observed {
     cover: dismiss::Cover,
     /// The `<styles>` block, empty when no text area told its fonts.
     styles: String,
+    /// Where `<fields>` showed the caret (or selection) in each field, by element number.
+    carets: Vec<(u32, (usize, usize))>,
     /// The observation as the model reads it.
     text: String,
 }
@@ -1280,6 +1282,10 @@ async fn observe(
     if !fields.is_empty() {
         text.push_str(&fields_block(&fields, &typed));
     }
+    let carets = fields
+        .iter()
+        .filter_map(|f| Some((f.n, f.caret?)))
+        .collect();
     let styles = if styles.is_empty() {
         String::new()
     } else {
@@ -1348,6 +1354,7 @@ async fn observe(
         page,
         cover,
         styles,
+        carets,
         text,
     })
 }
@@ -5247,9 +5254,10 @@ async fn run(
                     did
                 };
             // A click in text puts the caret wherever it landed: keys planned after it would
-            // act blind. The batch stops, and the history says where the caret is.
-            let did = match act.n.and_then(|n| element(&obs, n)) {
-                Some(el)
+            // act blind, unless it landed where the model saw it. Else the batch stops, and the
+            // history says where the caret is.
+            let did = match act.n.zip(act.n.and_then(|n| element(&obs, n))) {
+                Some((n, el))
                     if act.verb == Verb::Click
                         && did.ok
                         && matches!(did.flow, Flow::Next)
@@ -5260,18 +5268,23 @@ async fn run(
                         && blind_after_click(&plan.actions[i + 1..]) =>
                 {
                     let caret = ctx.driver.text_caret(win, el).await;
-                    let at = caret_said(
-                        el.value.as_deref().unwrap_or(""),
-                        caret,
-                        &ctx.typed_secrets(),
-                    );
-                    Did {
-                        said: format!(
-                            "{}; {at}. The rest of the batch waits: plan keys from where the caret is",
-                            did.said
-                        ),
-                        flow: Flow::Look,
-                        ..did
+                    let seen = obs.carets.iter().find(|(m, _)| *m == n).map(|(_, c)| *c);
+                    if caret.is_some() && caret == seen {
+                        did
+                    } else {
+                        let at = caret_said(
+                            el.value.as_deref().unwrap_or(""),
+                            caret,
+                            &ctx.typed_secrets(),
+                        );
+                        Did {
+                            said: format!(
+                                "{}; {at}. The rest of the batch waits: plan keys from where the caret is",
+                                did.said
+                            ),
+                            flow: Flow::Look,
+                            ..did
+                        }
                     }
                 }
                 _ => did,
