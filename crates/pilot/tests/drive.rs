@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use common::*;
 use serde_json::json;
 use tokio::sync::mpsc::Sender;
+use wingsuit_hands::driver::Press;
 use wingsuit_hands::fake::{DriverCall, FakeDriver};
 use wingsuit_hands::{ActionOutcome, Driver, DriverError, Effect, ElementRef, StyledRun};
 use wingsuit_llm::{
@@ -380,6 +381,14 @@ impl Driver for Menus {
         value: &str,
     ) -> Result<ActionOutcome, DriverError> {
         self.fake.set_value(session, target, value).await
+    }
+    async fn press_as(
+        &self,
+        session: &str,
+        target: &ElementRef,
+        press: Press,
+    ) -> Result<ActionOutcome, DriverError> {
+        self.fake.press_as(session, target, press).await
     }
     async fn select_text(
         &self,
@@ -10280,4 +10289,262 @@ async fn set_picks_a_page_select_option() {
         lines,
         vec![("Set Sort results to \"Date\"".to_string(), Some(true))]
     );
+}
+
+// ---------------------------------------------------------------- double-click and right-click
+
+const FILES: WindowRef = WindowRef {
+    pid: 42,
+    window_id: 420,
+};
+
+/// A list of files: two rows.
+fn files() -> WindowSnapshot {
+    WindowSnapshot {
+        info: info(FILES, "Files", "com.example.files", "Documents", true),
+        elements: vec![
+            el(0, "AXRow", "Report.pdf", r(20.0, 20.0)),
+            el(1, "AXRow", "Budget.xlsx", r(20.0, 50.0)),
+        ],
+        t_ns: 1,
+    }
+}
+
+/// Each `press_as` call: the element's token and how it was pressed.
+fn presses(fake: &FakeDriver) -> Vec<(String, Press)> {
+    fake.calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::PressAs { target, press, .. } => Some((target.token, press)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A turn that presses the element labelled `label` `how` ("double" or "right"), then, in the
+/// same batch, presses each of `then` keys.
+fn press_turn_then(label: &'static str, how: &'static str, then: &'static [&'static str]) -> Turn {
+    Box::new(move |seen: &str| {
+        let mut actions = vec![act(
+            json!({"do": "click", "how": how, "n": n_of(seen, label)}),
+        )];
+        actions.extend(
+            then.iter()
+                .map(|keys| act(json!({"do": "key", "keys": keys}))),
+        );
+        turn("Pressing it", actions, false).to_string()
+    })
+}
+
+/// A turn that presses the element labelled `label` `how` ("double" or "right").
+fn press_turn(label: &'static str, how: &'static str) -> Turn {
+    press_turn_then(label, how, &[])
+}
+
+/// "Open the report": a double-click opens the item, by the driver's own double-click on the
+/// element (AXOpen in the background), never two clicks and never the pointer.
+#[tokio::test(start_paused = true)]
+async fn double_click_calls_press_as_double() {
+    let llm = ScriptLlm::new(vec![
+        press_turn("Report.pdf", "double"),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    h.s.fake.add_window(files());
+    h.s.fake.on_press_as("m:0", Press::Double, |snap| {
+        snap.info.title = "Report.pdf".into();
+    });
+    let out = drive(
+        &h.s.ctx,
+        &files().info,
+        &goal("open the report"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    assert_eq!(presses(&h.s.fake), vec![("m:0".into(), Press::Double)]);
+    assert!(clicks(&h.s.fake).is_empty(), "{:?}", h.s.fake.calls());
+    assert!(
+        !h.s.fake
+            .calls()
+            .iter()
+            .any(|c| matches!(c, DriverCall::ClickPoint { .. })),
+        "{:?}",
+        h.s.fake.calls()
+    );
+    let second = llm.seen(1);
+    assert!(second.contains("double-click 1 \"Report.pdf\""), "{second}");
+    assert!(!second.contains("failed"), "{second}");
+}
+
+/// "Rename the report": a right-click shows the item's menu, and the batch ends there, so the
+/// next turn lists the menu's items (the rest of the batch was planned without them).
+#[tokio::test(start_paused = true)]
+async fn right_click_ends_batch_and_lists_menu_items() {
+    let llm = ScriptLlm::new(vec![
+        press_turn_then("Report.pdf", "right", &["down"]),
+        says(turn("Done", vec![], true)),
+    ]);
+    // The harness's driver is the `Menus` wrapper, which forwards `press_as` to the fake.
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    let fake = h.s.fake.clone();
+    fake.add_window(files());
+    fake.on_press_as("m:0", Press::Right, |snap| {
+        let at = u32::try_from(snap.elements.len()).unwrap();
+        snap.elements
+            .push(el(at, "AXMenuItem", "Rename", r(30.0, 30.0)));
+        snap.elements
+            .push(el(at + 1, "AXMenuItem", "Move to Trash", r(30.0, 50.0)));
+    });
+    drive(
+        &h.s.ctx,
+        &files().info,
+        &goal("rename the report"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(presses(&fake), vec![("m:0".into(), Press::Right)]);
+    assert!(
+        !fake
+            .calls()
+            .iter()
+            .any(|c| matches!(c, DriverCall::PressKeys { .. })),
+        "the rest of the batch never ran: {:?}",
+        fake.calls()
+    );
+    let second = llm.seen(1);
+    assert!(second.contains("Rename"), "{second}");
+    assert!(second.contains("Move to Trash"), "{second}");
+    assert!(second.contains("right-click 1 \"Report.pdf\""), "{second}");
+}
+
+/// A context menu over a covered window would raise it, so the driver refuses it. The action
+/// fails and the model hears why; the screen is never borrowed and nothing is clicked instead.
+#[tokio::test(start_paused = true)]
+async fn covered_context_menu_fails_without_foreground() {
+    let llm = ScriptLlm::new(vec![
+        press_turn("Report.pdf", "right"),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    h.s.fake.add_window(files());
+    h.s.fake.needs_foreground("press_as");
+    drive(
+        &h.s.ctx,
+        &files().info,
+        &goal("rename the report"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(presses(&h.s.fake).len(), 1, "{:?}", h.s.fake.calls());
+    assert!(clicks(&h.s.fake).is_empty(), "{:?}", h.s.fake.calls());
+    assert!(
+        !h.s.fake.calls().iter().any(|c| matches!(
+            c,
+            DriverCall::SetForegroundAllowed { allowed: true, .. } | DriverCall::ClickPoint { .. }
+        )),
+        "{:?}",
+        h.s.fake.calls()
+    );
+    assert!(!h.s.fake.foreground_allowed(&h.s.ctx.session));
+    let second = llm.seen(1);
+    assert!(second.contains("in the background"), "{second}");
+    assert!(second.contains("failed"), "{second}");
+}
+
+/// `how` is "double" or "right"; anything else is guided, and presses nothing.
+#[tokio::test(start_paused = true)]
+async fn a_click_how_that_is_not_double_or_right_is_guided() {
+    let llm = ScriptLlm::new(vec![
+        press_turn("Report.pdf", "triple"),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    h.s.fake.add_window(files());
+    drive(
+        &h.s.ctx,
+        &files().info,
+        &goal("open the report"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(presses(&h.s.fake).is_empty(), "{:?}", h.s.fake.calls());
+    assert!(clicks(&h.s.fake).is_empty(), "{:?}", h.s.fake.calls());
+    let second = llm.seen(1);
+    assert!(second.contains("\"double\""), "{second}");
+    assert!(second.contains("\"right\""), "{second}");
+}
+
+/// The cloud planner double-clicks the same way.
+#[tokio::test(start_paused = true)]
+async fn the_cloud_planner_double_clicks() {
+    let llm = ScriptLlm::new(vec![
+        press_turn("Report.pdf", "double"),
+        says(turn("Done", vec![], true)),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let h = cloud_harness(llm.clone());
+    h.s.fake.add_window(files());
+    h.s.fake.on_press_as("m:0", Press::Double, |snap| {
+        snap.info.title = "Report.pdf".into();
+    });
+    let out = drive(
+        &h.s.ctx,
+        &files().info,
+        &goal("open the report"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    assert_eq!(presses(&h.s.fake), vec![("m:0".into(), Press::Double)]);
+    assert!(clicks(&h.s.fake).is_empty(), "{:?}", h.s.fake.calls());
+}
+
+/// Both planners are offered a click with `how`, with exactly the fields it takes, and both
+/// prompts show it and say what each press is for.
+#[test]
+fn both_planners_can_double_and_right_click() {
+    use wingsuit_pilot::drive::{DRIVE_PROMPT, LOCAL_DRIVE_PROMPT, drive_schema};
+    let local: serde_json::Value =
+        serde_json::from_str(include_str!("../src/prompts/drive-local.json")).unwrap();
+    for schema in [drive_schema(), local] {
+        let press = schema["properties"]["actions"]["items"]["anyOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|k| k["properties"].get("how").is_some())
+            .cloned()
+            .unwrap_or_else(|| panic!("{schema}"));
+        assert_eq!(
+            press["properties"]["do"]["enum"],
+            json!(["click"]),
+            "{press}"
+        );
+        assert_eq!(
+            press["properties"]["how"]["enum"],
+            json!(["double", "right"]),
+            "{press}"
+        );
+        let mut required: Vec<&str> = press["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        required.sort_unstable();
+        assert_eq!(required, ["do", "how", "n"], "{press}");
+        assert_eq!(press["properties"]["n"]["type"], "integer", "{press}");
+    }
+    assert!(
+        DRIVE_PROMPT.contains(r#"{"do": "click", "n": 4, "how": "double"}"#),
+        "{DRIVE_PROMPT}"
+    );
+    assert!(
+        LOCAL_DRIVE_PROMPT.contains(r#"{"do":"click","how":"double","n":4}"#),
+        "{LOCAL_DRIVE_PROMPT}"
+    );
+    for prompt in [DRIVE_PROMPT, LOCAL_DRIVE_PROMPT] {
+        assert!(prompt.contains("double opens"), "{prompt}");
+        assert!(prompt.contains("right shows its menu"), "{prompt}");
+    }
 }

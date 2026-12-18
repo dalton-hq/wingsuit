@@ -316,7 +316,7 @@ pub(crate) fn progress_label(line: &str, status: StepStatus) -> &'static str {
             "write" | "writing" | "edit" | "replace" | "update" | "append" => {
                 "Couldn’t verify the edit"
             }
-            "click" | "clicking" => "Couldn’t verify the click",
+            "click" | "clicking" | "double-click" | "right-click" => "Couldn’t verify the click",
             "type" | "typing" => "Couldn’t verify the text",
             "set" | "setting" => "Couldn’t verify the value",
             "find" | "finding" | "search" | "searching" => "Couldn’t find a match",
@@ -368,7 +368,7 @@ pub(crate) fn progress_label(line: &str, status: StepStatus) -> &'static str {
             "save" | "saving" => "Saving",
             "update" | "correct" | "edit" | "replace" | "append" => "Editing the document",
             "wait" | "waiting" => "Waiting",
-            "click" | "clicking" => "Clicking",
+            "click" | "clicking" | "double-click" | "right-click" => "Clicking",
             "type" | "typing" => "Typing",
             "set" | "setting" => "Setting a value",
             "scroll" | "scrolling" => "Scrolling",
@@ -525,6 +525,17 @@ mod tests {
             progress_label(line, StepStatus::Failed),
             "Couldn’t verify the value"
         );
+    }
+
+    #[test]
+    fn double_and_right_clicks_are_clicks() {
+        for line in ["Double-click private-label", "Right-click private-label"] {
+            assert_eq!(progress_label(line, StepStatus::Active), "Clicking");
+            assert_eq!(
+                progress_label(line, StepStatus::Failed),
+                "Couldn’t verify the click"
+            );
+        }
     }
 
     #[test]

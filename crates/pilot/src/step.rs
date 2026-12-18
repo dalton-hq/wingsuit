@@ -74,6 +74,7 @@ use wingsuit_eyes::ocr::{self, elements_from_ocr};
 use wingsuit_eyes::roles::short_role;
 use wingsuit_eyes::sparse;
 use wingsuit_eyes::text::words;
+use wingsuit_hands::driver::Press;
 use wingsuit_hands::{DriverError, Effect, ElementRef, ScrollPosition};
 use wingsuit_llm::router::LlmRole;
 use wingsuit_proto::clock::now_ns;
@@ -443,13 +444,17 @@ pub(crate) enum Aim {
     /// a page), written with `set_value`: a field's text, a pop-up's option, a slider's,
     /// stepper's or date field's value. The intent's dictation is the value.
     Value(Box<Aim>),
+    /// What the inner aim finds, pressed with [`Driver::press_as`](wingsuit_hands::Driver::press_as)
+    /// instead of a click: a double-click opens it, a right-click shows its menu.
+    As(Press, Box<Aim>),
 }
 
 impl Aim {
-    /// What the action is aimed at: a [`Aim::Value`]'s inner aim, else the aim itself.
+    /// What the action is aimed at: a wrapper's inner aim ([`Aim::Value`], [`Aim::As`]), else
+    /// the aim itself.
     fn target(&self) -> &Aim {
         match self {
-            Aim::Value(inner) => inner,
+            Aim::Value(inner) | Aim::As(_, inner) => inner,
             aim => aim,
         }
     }
@@ -3922,6 +3927,13 @@ async fn act(
                 Some(keys) => d.press_keys(s, win.win, keys).await.map(Some),
                 None => Err(DriverError::NotFound(copy::NO_SHORTCUT.to_string())),
             },
+            // A double or right click: the driver's own press by the element, never a point.
+            (ActionKind::Click, Some(el)) if let Some(Aim::As(press, _)) = aim => {
+                d.press_as(s, el, *press).await.map(Some)
+            }
+            (ActionKind::Click, None) if matches!(aim, Some(Aim::As(..))) => Err(
+                DriverError::NotFound("no element to double or right click".into()),
+            ),
             (ActionKind::Click | ActionKind::Select, Some(el)) => d.click(s, el).await.map(Some),
             // Only pixels located it: click the point the ghost cursor showed.
             (ActionKind::Click | ActionKind::Select, None) if target.point.is_some() => {
@@ -5270,7 +5282,7 @@ fn forced_target(seen: &Seen, win: &WindowInfo, intent: &Intent, f: &Forced) -> 
         }),
         Aim::App(_) => seen.target(1),
         // `target` never returns a wrapper.
-        Aim::Value(_) => None,
+        Aim::Value(_) | Aim::As(..) => None,
     }
 }
 

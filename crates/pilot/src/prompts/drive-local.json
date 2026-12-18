@@ -106,6 +106,33 @@
             "properties": {
               "do": {
                 "enum": [
+                  "click"
+                ],
+                "type": "string"
+              },
+              "how": {
+                "enum": [
+                  "double",
+                  "right"
+                ],
+                "type": "string"
+              },
+              "n": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "do",
+              "how",
+              "n"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "do": {
+                "enum": [
                   "type"
                 ],
                 "type": "string"

@@ -34,6 +34,7 @@ use serde_json::{Value, json};
 use tokio::time::{Instant, sleep, timeout};
 use wingsuit_eyes::candidates::{self, CandidateList};
 use wingsuit_eyes::sparse;
+use wingsuit_hands::driver::Press;
 use wingsuit_llm::router::{LlmRole, LlmRouter};
 use wingsuit_llm::{Effort, LlmEvent, LlmMessage, LlmRequest, Part, Role, StopReason};
 use wingsuit_proto::messages::{AgentState, CoreMsg, Mark};
@@ -380,6 +381,10 @@ pub struct Act {
     /// nothing, so typing with no number or a key acts exactly there.
     #[serde(default)]
     pub caret: Option<String>,
+    /// For `click`: "double" opens the element (a double-click), "right" shows its context menu
+    /// (a right-click). Either is the driver's own press by the element, in the background.
+    #[serde(default)]
+    pub how: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -521,6 +526,7 @@ pub fn drive_schema() -> Value {
                     kind(&["select", "set"], json!({"n": n, "text": string})),
                     kind(&["select"], json!({"n": n, "text": string, "caret": {"type": "string", "enum": ["before", "after"]}})),
                     kind(&["click"], json!({"at": {"type": "array", "items": {"type": "number"}}})),
+                    kind(&["click"], json!({"n": n, "how": {"type": "string", "enum": ["double", "right"]}})),
                     kind(&["type"], json!({"n": int_or_null, "text": string})),
                     kind(&["key"], json!({"keys": string})),
                     kind(&["menu"], json!({"path": {"type": "array", "items": {"type": "string"}}})),
@@ -2205,7 +2211,7 @@ fn saves(act: &Act, label: &str) -> bool {
             .as_ref()
             .and_then(|p| p.last())
             .is_some_and(|label| label.eq_ignore_ascii_case("save")),
-        Verb::Click => label.eq_ignore_ascii_case("save"),
+        Verb::Click => press_of(act).is_none() && label.eq_ignore_ascii_case("save"),
         _ => false,
     }
 }
@@ -2846,14 +2852,19 @@ fn describe(act: &Act, obs: &Observed) -> (String, String) {
             .map(|page| page.host().to_owned())
             .unwrap_or_default(),
     };
-    let verb = match act.verb {
+    // A click with `how` is named for its press, in the panel and in the history alike.
+    let pressed = press_of(act).map(|press| match press {
+        Press::Double => "double-click",
+        Press::Right => "right-click",
+    });
+    let verb = pressed.unwrap_or(match act.verb {
         Verb::Key => "press",
         Verb::Menu => "choose",
         Verb::Go => "open",
         v => v.as_str(),
-    };
+    });
     let line = copy::drive_line(verb, &what);
-    let mut hist = act.verb.as_str().to_string();
+    let mut hist = pressed.unwrap_or(act.verb.as_str()).to_string();
     // The words a select chose in a field, or it reads like the whole field.
     if act.verb == Verb::Select
         && let Some(words) = act.text.as_deref().filter(|t| !t.trim().is_empty())
@@ -3102,6 +3113,22 @@ async fn go(
 /// What a `caret` other than "before" or "after" is told.
 const CARET_SPOTS: &str = "caret is \"before\" or \"after\" the words: say which";
 
+const HOW_PRESSES: &str =
+    "how is \"double\" (to open it) or \"right\" (to show its menu): say which, or leave how out";
+
+/// The press a `click` with `how` asks for: "double" opens the element, "right" shows its menu.
+/// `None` for anything else, or for a plain click.
+fn press_of(act: &Act) -> Option<Press> {
+    if act.verb != Verb::Click {
+        return None;
+    }
+    match act.how.as_deref().map(str::trim)? {
+        how if how.eq_ignore_ascii_case("double") => Some(Press::Double),
+        how if how.eq_ignore_ascii_case("right") => Some(Press::Right),
+        _ => None,
+    }
+}
+
 /// `select` with text: selects that text inside a text field or text area through the driver's
 /// native route (the app is never activated; neither focus nor the pointer moves), so a menu
 /// command or a key then acts on it alone. With `caret` (after: true, before: false) it puts the
@@ -3338,6 +3365,22 @@ async fn act_one(
         Verb::Click if act.n.is_none() && act.at.is_some() => {
             let at = act.at.unwrap_or_default();
             return click_at(ctx, win, obs, at, host, scratch, ticket, goal).await;
+        }
+        // A double-click opens the element and a right-click shows its menu: the driver's own
+        // press by the element (below, an `As` aim), never two clicks and never the pointer.
+        Verb::Click if act.how.as_deref().is_some_and(|how| !how.trim().is_empty()) => {
+            if press_of(act).is_none() {
+                return Did::guided(HOW_PRESSES);
+            }
+            let el = match by_n(act.n) {
+                Ok(el) => el,
+                Err(did) => return did,
+            };
+            (
+                ActionKind::Click,
+                Aim::Element(Selector::within(&obs.snap, el)),
+                intent(el.label.clone()),
+            )
         }
         Verb::Select if act.text.as_deref().is_some_and(|t| !t.is_empty()) => {
             let el = match by_n(act.n) {
@@ -3685,7 +3728,9 @@ async fn act_one(
     // A press on a page that may need the real pointer: the same control again, by its centre.
     let again = match (page, &aim) {
         (Some(page), Aim::Element(selector))
-            if matches!(act.verb, Verb::Click | Verb::Select) && risk.is_none() =>
+            if matches!(act.verb, Verb::Click | Verb::Select)
+                && press_of(act).is_none()
+                && risk.is_none() =>
         {
             Some(link::Request::OnPage {
                 page: page.clone(),
@@ -3703,11 +3748,12 @@ async fn act_one(
         }),
         (_, aim) => aim,
     };
-    // A set writes the element's value: on a page, still the verified page element.
-    let aim = if act.verb == Verb::Set {
-        Aim::Value(Box::new(aim))
-    } else {
-        aim
+    // A set writes the element's value, and a double or right click presses it that way: on a
+    // page, still the verified page element.
+    let aim = match press_of(act) {
+        _ if act.verb == Verb::Set => Aim::Value(Box::new(aim)),
+        Some(press) => Aim::As(press, Box::new(aim)),
+        None => aim,
     };
     let mut acted = step::drive_planned_action(ctx, win, &intent, action, aim, risk, ticket).await;
     // The same action met the same screen once too often. Keys that move a selection or the
@@ -3858,6 +3904,33 @@ async fn act_one(
                     };
                 }
                 return Did::ok(format!("done: now in {}", win.app_name));
+            }
+            // A right-click's menu is new: the rest of the batch was planned without its items,
+            // so the next turn lists them first. A double-click that opened something reads like
+            // any click, but never goes again by the pointer, as a plain click.
+            if let Some(press) = press_of(act) {
+                return match press {
+                    Press::Right => Did {
+                        ok: true,
+                        said: if changed {
+                            "done: its menu is open; the next turn lists its items".into()
+                        } else {
+                            "pressed, but no menu showed in the window yet: check the next turn before pressing it again".into()
+                        },
+                        flow: Flow::Look,
+                        guided: false,
+                    },
+                    Press::Double if left_page => Did {
+                        ok: true,
+                        said: "done: the page changed".into(),
+                        flow: Flow::Look,
+                        guided: false,
+                    },
+                    Press::Double if changed => Did::ok("done"),
+                    Press::Double => Did::ok(
+                        "opened once without a visible change, do not repeat it. Check the result or try a different control",
+                    ),
+                };
             }
             // A checkbox or radio button the page's read shows no state for: its press can't show
             // in the text, so no change there says nothing, and a second click would undo it.
