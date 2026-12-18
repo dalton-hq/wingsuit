@@ -376,6 +376,10 @@ pub struct Act {
     /// number (a cell of a drawn board, a point on a canvas).
     #[serde(default)]
     pub at: Option<[f64; 2]>,
+    /// For `select` with text: put the caret right "before" or "after" those words and select
+    /// nothing, so typing with no number or a key acts exactly there.
+    #[serde(default)]
+    pub caret: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -511,6 +515,7 @@ pub fn drive_schema() -> Value {
                 "items": {"anyOf": [
                     kind(&["click", "select", "size"], json!({"n": n})),
                     kind(&["select"], json!({"n": n, "text": string})),
+                    kind(&["select"], json!({"n": n, "text": string, "caret": {"type": "string", "enum": ["before", "after"]}})),
                     kind(&["click"], json!({"at": {"type": "array", "items": {"type": "number"}}})),
                     kind(&["type"], json!({"n": int_or_null, "text": string})),
                     kind(&["key"], json!({"keys": string})),
@@ -814,7 +819,20 @@ fn caret_said(value: &str, caret: Option<(usize, usize)>, typed: &[String]) -> S
             )
         }
     } else {
-        format!("the caret is now on L{line} after \"{}\"", shown(&before))
+        let after = text_lines(&value[start..]).first().copied().unwrap_or("");
+        let after: String = after.chars().take(24).collect();
+        if after.is_empty() {
+            format!(
+                "the caret is now on L{line} after \"{}\", at the line's end",
+                shown(&before)
+            )
+        } else {
+            format!(
+                "the caret is now on L{line} after \"{}\", before \"{}\"",
+                shown(&before),
+                shown(&after)
+            )
+        }
     }
 }
 
@@ -2825,6 +2843,14 @@ fn describe(act: &Act, obs: &Observed) -> (String, String) {
     if act.verb == Verb::Select
         && let Some(words) = act.text.as_deref().filter(|t| !t.trim().is_empty())
     {
+        if let Some(spot) = act
+            .caret
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+        {
+            hist.push_str(&format!(" caret {spot}"));
+        }
         hist.push_str(&format!(" \"{}\" in", clip(words, 40)));
     }
     if let Some(n) = act.n {
@@ -3052,16 +3078,22 @@ async fn go(
     }
 }
 
+/// What a `caret` other than "before" or "after" is told.
+const CARET_SPOTS: &str = "caret is \"before\" or \"after\" the words: say which";
+
 /// `select` with text: selects that text inside a text field or text area through the driver's
 /// native route (the app is never activated; neither focus nor the pointer moves), so a menu
-/// command or a key then acts on it alone. The ghost cursor shows where first, as for every
-/// action. Never in a password field, never a password, never in another agent's window.
+/// command or a key then acts on it alone. With `caret` (after: true, before: false) it puts the
+/// caret right beside the words instead and selects nothing, so typing with no number lands
+/// there. The ghost cursor shows where first, as for every action. Never in a password field,
+/// never a password, never in another agent's window.
 async fn select_text(
     ctx: &AgentCtx,
     win: &WindowInfo,
     obs: &Observed,
     el: &Element,
     text: &str,
+    caret: Option<bool>,
     scratch: &mut Scratch,
 ) -> Did {
     if el.secure || !commit::is_text_role(&el.role) {
@@ -3097,7 +3129,11 @@ async fn select_text(
             label: format!(
                 "{} · {}",
                 ctx.name,
-                copy::step_text(ActionKind::Select, &clip(text, 40))
+                match caret {
+                    Some(true) => format!("Putting the caret after {}", clip(text, 40)),
+                    Some(false) => format!("Putting the caret before {}", clip(text, 40)),
+                    None => copy::step_text(ActionKind::Select, &clip(text, 40)),
+                }
             ),
             state: AgentState::Working,
         },
@@ -3108,7 +3144,36 @@ async fn select_text(
         () = ctx.cancel.cancelled() => return Did::end(false, "stopped", DriveEnd::Cancelled),
         () = sleep(Duration::from_millis(step::glide_ms(ctx.cfg.cursor_speed_ms))) => {}
     }
-    match ctx.driver.select_text(win, el, text).await {
+    let done = match caret {
+        Some(after) => ctx.driver.caret_at(win, el, text, after).await,
+        None => ctx.driver.select_text(win, el, text).await,
+    };
+    match done {
+        Ok(out) if out.ok && caret.is_some() => {
+            scratch.delivered = Some(StepOutcome::Done {
+                action: ActionKind::Select,
+                label: el.label.clone(),
+                n: 0,
+                changed: false,
+            });
+            // Typing with no number goes to this field, at the caret.
+            scratch.field = obs
+                .list
+                .items
+                .iter()
+                .find(|c| c.element_idx == el.idx)
+                .map(|c| c.n);
+            scratch.spot = scratch.field.is_none().then_some(el.idx);
+            let at = caret_said(
+                el.value.as_deref().unwrap_or(""),
+                ctx.driver.text_caret(win, el).await,
+                &ctx.typed_secrets(),
+            );
+            Did::ok(format!(
+                "done: {at}; a key or typing with n null acts there"
+            ))
+        }
+        Ok(_) if caret.is_some() => Did::failed("the caret did not land there"),
         Ok(out) if out.ok => {
             scratch.delivered = Some(StepOutcome::Done {
                 action: ActionKind::Select,
@@ -3259,7 +3324,13 @@ async fn act_one(
                 Err(did) => return did,
             };
             let text = act.text.as_deref().unwrap_or_default();
-            return select_text(ctx, win, obs, el, text, scratch).await;
+            let caret = match act.caret.as_deref().map(str::trim) {
+                None | Some("") => None,
+                Some(c) if c.eq_ignore_ascii_case("before") => Some(false),
+                Some(c) if c.eq_ignore_ascii_case("after") => Some(true),
+                Some(_) => return Did::guided(CARET_SPOTS),
+            };
+            return select_text(ctx, win, obs, el, text, caret, scratch).await;
         }
         Verb::Click | Verb::Select => {
             let el = match by_n(act.n) {

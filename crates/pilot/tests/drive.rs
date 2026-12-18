@@ -395,6 +395,15 @@ impl Driver for Menus {
     async fn caret_to_end(&self, win: &WindowInfo, el: &Element) -> Result<bool, DriverError> {
         self.fake.caret_to_end(win, el).await
     }
+    async fn caret_at(
+        &self,
+        win: &WindowInfo,
+        el: &Element,
+        text: &str,
+        after: bool,
+    ) -> Result<ActionOutcome, DriverError> {
+        self.fake.caret_at(win, el, text, after).await
+    }
     async fn text_caret(&self, win: &WindowInfo, el: &Element) -> Option<(usize, usize)> {
         self.fake.text_caret(win, el).await
     }
@@ -8413,6 +8422,30 @@ fn each_kind_of_action_carries_only_its_fields() {
     assert!(unions(&schema) <= 16, "{} unions", unions(&schema));
 }
 
+/// The caret option reaches the model: the schema is closed, so a field it does not list can
+/// never be written.
+#[test]
+fn select_can_put_the_caret_before_or_after_words() {
+    let schema = wingsuit_pilot::drive::drive_schema();
+    let kinds = schema["properties"]["actions"]["items"]["anyOf"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{schema}"));
+    let caret = kinds
+        .iter()
+        .find(|k| k["properties"].get("caret").is_some())
+        .unwrap_or_else(|| panic!("{schema}"));
+    assert_eq!(caret["properties"]["do"]["enum"], json!(["select"]));
+    assert_eq!(
+        caret["properties"]["caret"]["enum"],
+        json!(["before", "after"])
+    );
+    assert_eq!(caret["required"], json!(["do", "n", "text", "caret"]));
+    assert!(
+        wingsuit_pilot::drive::DRIVE_PROMPT.contains(r#""caret": "after""#),
+        "the prompt shows it"
+    );
+}
+
 /// Structured outputs write an object's fields in the schema's order, so every kind names "do"
 /// first, as sent. Sorted keys put "at" before "do" in the spot click (and "app", "dir" in open
 /// and scroll): once Opus began an action with "do", those kinds were out of reach, and a probe
@@ -9260,7 +9293,7 @@ async fn a_click_into_text_stops_the_batch_before_keys_that_act_at_the_caret() {
     );
     let second = llm.seen(1);
     assert!(
-        second.contains("the caret is now on L4 after \"bre\""),
+        second.contains("the caret is now on L4 after \"bre\", before \"ad\""),
         "the history says where the click put the caret: {second}"
     );
 }
@@ -9315,6 +9348,131 @@ async fn a_click_that_leaves_the_caret_where_it_was_seen_lets_the_keys_go_on() {
     assert_eq!(keys, vec!["down", "backspace"]);
     assert!(
         !llm.seen(1).contains("The rest of the batch waits"),
+        "{}",
+        llm.seen(1)
+    );
+}
+
+/// Live 2026-12-18: asked to add "quickly" right after "runs", flash-lite clicked the text,
+/// pressed right from the end of that line and typed on the next one. `select` with a caret
+/// puts the caret right before or after words and selects nothing; typing with no number lands
+/// there, and the history says where the caret is, with what follows it on its line.
+#[tokio::test(start_paused = true)]
+async fn select_with_a_caret_puts_it_beside_the_words_and_typing_lands_there() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Note");
+            turn(
+                "Adding quickly after runs",
+                vec![
+                    act(json!({"do": "select", "n": n, "text": "runs", "caret": "after"})),
+                    act(json!({"do": "type", "text": " quickly"})),
+                ],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Done", vec![], true)),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let fake = mail_driver();
+    notes_with(&fake, "Shopping\nThe dog runs in the park", Some((0, 0)));
+    let router = llm_router(llm.clone(), ScriptLlm::new(vec![]), true);
+    let s = llm_step_harness_with_driver(
+        fake.clone(),
+        Menus::new(fake.clone(), vec![], new_note),
+        PilotConfig::default(),
+        router,
+    );
+    drive(
+        &s.ctx,
+        &notes_win(),
+        &goal("add the word quickly right after runs"),
+        &RecHost::default(),
+    )
+    .await;
+    let calls = fake.calls();
+    let caret = calls.iter().position(|c| {
+        matches!(c, DriverCall::CaretAt { win, token, text, after: true }
+            if *win == NOTES && token == "m:1" && text == "runs")
+    });
+    let typed = calls
+        .iter()
+        .position(|c| matches!(c, DriverCall::TypeText { .. }));
+    assert!(
+        caret.is_some(),
+        "the caret went after runs: {calls:?} {}",
+        llm.seen(1)
+    );
+    assert!(caret < typed, "then the words were typed there: {calls:?}");
+    assert!(
+        !calls
+            .iter()
+            .any(|c| matches!(c, DriverCall::CaretToEnd { .. })),
+        "typing with no number stays at the caret: {calls:?}"
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|c| matches!(c, DriverCall::SelectText { .. })),
+        "nothing is selected: {calls:?}"
+    );
+    let second = llm.seen(1);
+    assert!(
+        second.contains("the caret is now on L2 after \"The dog runs\", before \" in the park\""),
+        "the history says where the caret is: {second}"
+    );
+    assert!(
+        second.contains("select caret after \"runs\" in "),
+        "the history names the caret, not a selection: {second}"
+    );
+}
+
+/// A caret goes only "before" or "after" the words; anything else is guided, and touches
+/// nothing.
+#[tokio::test(start_paused = true)]
+async fn a_caret_that_is_not_before_or_after_is_guided() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Note");
+            turn(
+                "Placing the caret",
+                vec![act(
+                    json!({"do": "select", "n": n, "text": "runs", "caret": "inside"}),
+                )],
+                false,
+            )
+            .to_string()
+        }),
+        says(answer_turn("Couldn't")),
+    ]);
+    let fake = mail_driver();
+    notes_with(&fake, "Shopping\nThe dog runs in the park", Some((0, 0)));
+    let router = llm_router(llm.clone(), ScriptLlm::new(vec![]), true);
+    let s = llm_step_harness_with_driver(
+        fake.clone(),
+        Menus::new(fake.clone(), vec![], new_note),
+        PilotConfig::default(),
+        router,
+    );
+    drive(
+        &s.ctx,
+        &notes_win(),
+        &goal("put the caret after runs"),
+        &RecHost::default(),
+    )
+    .await;
+    assert!(
+        !fake.calls().iter().any(|c| matches!(
+            c,
+            DriverCall::CaretAt { .. } | DriverCall::SelectText { .. }
+        )),
+        "{:?}",
+        fake.calls()
+    );
+    assert!(
+        llm.seen(1)
+            .contains("caret is \"before\" or \"after\" the words"),
         "{}",
         llm.seen(1)
     );
