@@ -8868,6 +8868,19 @@ async fn the_fonts_from_before_the_run_stay_in_view_once_they_change() {
     );
 }
 
+/// The audit judges what the window shows, not how the agent got there. Live 2026-12-18: "make
+/// the word banana upper case" read BANANA after one quick turn, and the audit said
+/// not_achieved because the word was retyped "not converted by a case command": a reasoning
+/// turn and a second audit later the run ended as it stood, 24 s instead of 3.
+#[test]
+fn the_audit_judges_the_result_not_the_way_it_was_reached() {
+    let prompt = wingsuit_pilot::drive::VERIFY_PROMPT;
+    assert!(
+        prompt.contains("How the agent got there does not matter"),
+        "{prompt}"
+    );
+}
+
 /// A batch the model said finishes the goal, run in full, is checked by the audit on the next
 /// look, not by another model turn. Live 2026-12-18: flash-lite said done with "select bread,
 /// cmd+b, select Groceries, cmd+i"; the turn after, it planned the same again by the menus, and
