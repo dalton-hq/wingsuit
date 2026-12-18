@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use wingsuit_proto::clock::now_ns;
 use wingsuit_proto::screen::{Element, MenuCommand, Rect, WindowInfo, WindowRef, WindowSnapshot};
 
-use crate::driver::{ActionOutcome, Driver, Effect, ElementRef, ScrollPosition};
+use crate::driver::{ActionOutcome, Driver, Effect, ElementRef, Press, ScrollPosition};
 use crate::error::DriverError;
 
 /// One recorded call, with its arguments.
@@ -50,6 +50,11 @@ pub enum DriverCall {
         session: String,
         target: ElementRef,
         value: String,
+    },
+    PressAs {
+        session: String,
+        target: ElementRef,
+        press: Press,
     },
     OpenApp {
         session: String,
@@ -120,6 +125,7 @@ impl DriverCall {
             Self::PressKeys { .. } => "press_keys",
             Self::Scroll { .. } => "scroll",
             Self::SetValue { .. } => "set_value",
+            Self::PressAs { .. } => "press_as",
             Self::OpenApp { .. } => "open_app",
             Self::CapturePng { .. } => "capture_png",
             Self::EndSession { .. } => "end_session",
@@ -150,6 +156,7 @@ impl DriverCall {
             | Self::PressKeys { session, .. }
             | Self::Scroll { session, .. }
             | Self::SetValue { session, .. }
+            | Self::PressAs { session, .. }
             | Self::OpenApp { session, .. }
             | Self::CapturePng { session, .. }
             | Self::EndSession { session }
@@ -190,6 +197,7 @@ struct State {
     stale_rows: HashMap<WindowRef, WindowInfo>,
     browser_addresses: HashMap<WindowRef, Option<String>>,
     on_click: HashMap<String, ClickEffect>,
+    on_press_as: HashMap<(String, Press), ClickEffect>,
     on_keys: HashMap<(WindowRef, String), ClickEffect>,
     key_effects: HashMap<(WindowRef, String), Effect>,
     selected_all: HashSet<WindowRef>,
@@ -368,6 +376,19 @@ impl FakeDriver {
         self.lock()
             .on_click
             .insert(token.to_string(), Arc::new(effect));
+    }
+
+    /// Run `effect` on the element's window whenever `token` is pressed `press`-wise
+    /// ([`Driver::press_as`]), as [`Self::on_click`] does for a click.
+    pub fn on_press_as(
+        &self,
+        token: &str,
+        press: Press,
+        effect: impl Fn(&mut WindowSnapshot) + Send + Sync + 'static,
+    ) {
+        self.lock()
+            .on_press_as
+            .insert((token.to_string(), press), Arc::new(effect));
     }
 
     /// Run `effect` on window `win` whenever `keys` are pressed there, as [`Self::on_click`]
@@ -611,6 +632,7 @@ impl FakeDriver {
             let mut s = self.lock();
             match &call {
                 DriverCall::Click { target, .. }
+                | DriverCall::PressAs { target, .. }
                 | DriverCall::TypeText { target, .. }
                 | DriverCall::SetValue { target, .. } => {
                     s.selected_all.remove(&target.win);
@@ -1032,6 +1054,50 @@ impl Driver for FakeDriver {
             }
         }
         Ok(outcome(Effect::Confirmed, "clicked"))
+    }
+
+    async fn press_as(
+        &self,
+        session: &str,
+        target: &ElementRef,
+        press: Press,
+    ) -> Result<ActionOutcome, DriverError> {
+        if !self
+            .enter(DriverCall::PressAs {
+                session: session.into(),
+                target: target.clone(),
+                press,
+            })
+            .await?
+        {
+            return Ok(refused());
+        }
+        // As for a click: the effect runs on a copy, outside the lock.
+        let (mut snap, effect) = {
+            let s = self.lock();
+            let snap = s
+                .windows
+                .get(&target.win)
+                .ok_or_else(|| not_found(target.win))?;
+            if !snap.elements.iter().any(|e| e.token == target.token) {
+                return Err(DriverError::StaleElement(target.token.clone()));
+            }
+            let key = (target.token.clone(), press);
+            (snap.clone(), s.on_press_as.get(&key).cloned())
+        };
+        if let Some(effect) = effect {
+            effect(&mut snap);
+            if let Some(slot) = self.lock().windows.get_mut(&target.win) {
+                *slot = snap;
+            }
+        }
+        Ok(outcome(
+            Effect::Confirmed,
+            match press {
+                Press::Double => "opened",
+                Press::Right => "showed its menu",
+            },
+        ))
     }
 
     async fn click_point(

@@ -273,6 +273,16 @@ pub(crate) fn browser_url(value: &str) -> bool {
         })
 }
 
+/// A press other than a plain click, for [`Driver::press_as`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Press {
+    /// Opens the item (AXOpen), as a double-click does.
+    Double,
+    /// Shows the item's context menu (AXShowMenu), as a right-click does.
+    Right,
+}
+
 /// Background GUI automation. Every action is delivered without activating or
 /// raising the target app and without moving the user's cursor.
 ///
@@ -556,6 +566,25 @@ pub trait Driver: Send + Sync {
         target: &ElementRef,
         value: &str,
     ) -> Result<ActionOutcome, DriverError>;
+
+    /// Presses the element `press`-wise, by its token, in the background: a double-click opens
+    /// it, a right-click shows its context menu. A driver without such a route refuses, and a
+    /// context menu over a covered window is refused too (it would raise the window).
+    async fn press_as(
+        &self,
+        session: &str,
+        target: &ElementRef,
+        press: Press,
+    ) -> Result<ActionOutcome, DriverError> {
+        let _ = (session, target);
+        Err(DriverError::BackgroundUnsupported(
+            match press {
+                Press::Double => "double_click",
+                Press::Right => "right_click",
+            }
+            .into(),
+        ))
+    }
 
     /// Launch (or resolve, if running) an app without activating it, and
     /// return its main window.

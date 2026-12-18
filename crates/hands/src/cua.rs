@@ -28,7 +28,9 @@ use wingsuit_proto::screen::{Element, MenuCommand, Rect, WindowInfo, WindowRef, 
 use wingsuit_proto::secret::names_secret;
 
 use crate::daemon::{self, ProcessTable, SystemProcesses};
-use crate::driver::{ActionOutcome, Driver, Effect, ElementRef, WebButtonLayer, web_contains};
+use crate::driver::{
+    ActionOutcome, Driver, Effect, ElementRef, Press, WebButtonLayer, web_contains,
+};
 use crate::error::DriverError;
 use crate::mcp::McpClient;
 use crate::menu::{MenuCache, MenuRead};
@@ -2321,6 +2323,28 @@ impl Driver for CuaMcpDriver {
             session,
             target.win,
             "click",
+            json!({"element_token": target.token}),
+        )
+        .await
+    }
+
+    /// `double_click` performs AXOpen and `right_click` AXShowMenu, by the element's token, so
+    /// neither moves the pointer. A context menu over a covered window is refused
+    /// (`context_menu_would_raise_window`), never retried in the foreground.
+    async fn press_as(
+        &self,
+        session: &str,
+        target: &ElementRef,
+        press: Press,
+    ) -> Result<ActionOutcome, DriverError> {
+        let tool = match press {
+            Press::Double => "double_click",
+            Press::Right => "right_click",
+        };
+        self.act(
+            session,
+            target.win,
+            tool,
             json!({"element_token": target.token}),
         )
         .await

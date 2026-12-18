@@ -13,7 +13,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use wingsuit_hands::cua::{self, CuaMcpDriver};
-use wingsuit_hands::driver::{Driver, Effect, ElementRef};
+use wingsuit_hands::driver::{Driver, Effect, ElementRef, Press};
 use wingsuit_hands::error::DriverError;
 use wingsuit_hands::mcp::{McpClient, rpc_result};
 use wingsuit_proto::screen::{Rect, WindowRef};
@@ -1882,6 +1882,41 @@ async fn set_value_on_an_unknown_option_lists_the_choices() {
             "background_unavailable".into()
         ))
     );
+}
+
+/// A double-click opens an item and a right-click shows its menu: both go by the element's
+/// token, in the background, without the new-window wait, never as a plain click. A context
+/// menu over a covered window is refused, because it would raise the window.
+#[tokio::test]
+async fn double_and_right_click_go_by_token_in_the_background() {
+    let fake = FakeCua::new(&[]);
+    let d = fake.driver();
+    for (press, tool) in [
+        (Press::Double, "double_click"),
+        (Press::Right, "right_click"),
+    ] {
+        d.press_as("A", &text_area(), press).await.unwrap();
+        let args = fake.last_args(tool);
+        assert_background_no_wait(&args, tool);
+        assert_eq!(args["element_token"], "s00000003:1", "{tool}: {args}");
+        assert!(args.get("x").is_none(), "{tool}: {args}");
+        assert!(args.get("modifier").is_none(), "{tool}: {args}");
+    }
+    assert_eq!(fake.count("click"), 0);
+    for code in ["context_menu_would_raise_window", "background_unavailable"] {
+        fake.reply_once(
+            "right_click",
+            json!({
+                "isError": true,
+                "content": [{"type": "text", "text": "a context menu would raise the window"}],
+                "structuredContent": {"code": code}
+            }),
+        );
+        assert_eq!(
+            d.press_as("A", &text_area(), Press::Right).await,
+            Err(DriverError::BackgroundUnsupported(code.into()))
+        );
+    }
 }
 
 #[tokio::test]
