@@ -122,6 +122,8 @@ struct Palette: Equatable {
     var fieldFill: RGBA
     var fieldBorder: RGBA
     var hoverFill: RGBA
+    /// The selected segment's raised thumb.
+    var thumbFill: RGBA
     var kbdFill: RGBA
     var kbdText: RGBA
     /// The dock's 1×14 separator.
@@ -149,6 +151,7 @@ struct Palette: Equatable {
         fieldFill: RGBA(255, 255, 255, 0.07),
         fieldBorder: RGBA(255, 255, 255, 0.08),
         hoverFill: RGBA(255, 255, 255, 0.10),
+        thumbFill: RGBA(255, 255, 255, 0.14),
         kbdFill: RGBA(255, 255, 255, 0.10),
         kbdText: RGBA(255, 255, 255, 0.75),
         separator: RGBA(255, 255, 255, 0.15),
@@ -173,6 +176,7 @@ struct Palette: Equatable {
         fieldFill: RGBA(255, 255, 255, 0.6),
         fieldBorder: RGBA(0, 0, 0, 0.06),
         hoverFill: RGBA(0, 0, 0, 0.05),
+        thumbFill: RGBA(255, 255, 255),
         kbdFill: RGBA(0, 0, 0, 0.06),
         kbdText: RGBA(hex: 0x4B5058),
         separator: RGBA(0, 0, 0, 0.10),
@@ -297,6 +301,7 @@ enum Theme {
     static let fieldFill = dynamic(\.fieldFill)
     static let fieldBorder = dynamic(\.fieldBorder)
     static let hoverFill = dynamic(\.hoverFill)
+    static let thumbFill = dynamic(\.thumbFill)
     static let kbdFill = dynamic(\.kbdFill)
     static let kbdText = dynamic(\.kbdText)
     static let separator = dynamic(\.separator)

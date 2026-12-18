@@ -91,8 +91,10 @@ struct SettingsOption: Equatable {
 
 /// How a control is drawn.
 enum ControlKind: Equatable {
-    /// A sage check with a word ("Send", "On").
+    /// A check with a word, one of several choices ("Send", "Delete").
     case checkbox(label: String)
+    /// A switch, for a setting that is simply on or off.
+    case toggle
     /// A dropdown. A value that matches no option shows as itself.
     case choice([SettingsOption])
     case segments([SettingsOption])
@@ -125,7 +127,7 @@ extension SettingsControl {
         case .listenMode:
             return .segments(options([("Hold", "hold"), ("Tap", "tap"), ("Always", "always")]))
         case .speakConfirms, .trainingLog, .captureOnlyLeased, .cloudConsent:
-            return .checkbox(label: "On")
+            return .toggle
         case .localOnly:
             return .provider
         case .confirmSend: return .checkbox(label: "Send")
@@ -287,7 +289,7 @@ enum SettingsSection: String, CaseIterable {
                 ]),
                 SettingsGroup(heading: "Privacy", rows: [
                     // Local only is the provider switch on Models; consent is withdrawn here.
-                    row(ConsentCopy.question, ConsentCopy.details, .cloudConsent),
+                    row("Cloud help for hard steps", ConsentCopy.details, .cloudConsent),
                 ]),
                 SettingsGroup(heading: "Evals", rows: [
                     row("Mail test address", "Where the live mail evals send. Stays in your config", .mailTestAddress),
@@ -325,7 +327,7 @@ enum SettingsSection: String, CaseIterable {
                     row("Confirm before", "Shows a countdown first", .confirmSend, .confirmDelete, .confirmPay, .confirmPost),
                     row("Countdown", "Time to say stop", .countdown),
                     row("Ask when unsure", "Numbered badges below this confidence", .askThreshold),
-                    row("Capture only leased windows", "Never the whole desktop", .captureOnlyLeased),
+                    row("Only look at the window an agent is using", "Never the whole desktop", .captureOnlyLeased),
                     row("Never look at", "Blacked out on this Mac, before anything leaves it", .blackout),
                 ]),
                 SettingsGroup(heading: "Confidence", rows: [
@@ -899,7 +901,7 @@ struct SettingsRowView: View {
             .frame(width: SettingsView.titleColumn, alignment: .leading)
             HStack(spacing: shown.count > 1 ? 24 : 10) {
                 ForEach(shown, id: \.self) { control in
-                    SettingsControlView(control: control, model: model, pickApp: pickApp)
+                    SettingsControlView(control: control, model: model, pickApp: pickApp, title: row.title)
                 }
                 if let note = row.note(model.values) {
                     Text(note).font(.system(size: 13)).foregroundStyle(Theme.secondary)
@@ -926,12 +928,18 @@ struct SettingsControlView: View {
     var control: SettingsControl
     @ObservedObject var model: SettingsModel
     var pickApp: () -> String?
+    /// The row's title: what a switch is called to VoiceOver.
+    var title = ""
 
     var body: some View {
         let value = model.value(control)
         switch control.kind(with: model.values) {
         case let .checkbox(label):
             CheckBox(label: label, isOn: value?.boolValue ?? false) {
+                model.set(control, .bool(!(value?.boolValue ?? false)))
+            }
+        case .toggle:
+            SwitchToggle(label: title, isOn: value?.boolValue ?? false) {
                 model.set(control, .bool(!(value?.boolValue ?? false)))
             }
         case let .choice(options):
@@ -1364,9 +1372,7 @@ struct ProvidersView: View {
                 }
             case nil:
                 if !addable.isEmpty {
-                    PillButton(title: "+ Add a provider", fill: Theme.accentWash, ink: Theme.text, height: 30) {
-                        model.startAdding()
-                    }
+                    AddButton(title: "Add a provider") { model.startAdding() }
                 } else if model.report == nil {
                     Text("Checking which providers are connected…").font(.system(size: 13)).foregroundStyle(Theme.secondary)
                 }
@@ -1524,6 +1530,71 @@ struct ModelPicker: View {
 
 // MARK: - Drawn controls
 
+/// A switch like the system's: a 32 x 18 track, the accent when on, a white knob that slides.
+/// VoiceOver reads it as a toggle with its row's title; Space and a click flip it.
+struct SwitchToggle: View {
+    var label: String
+    var isOn: Bool
+    var enabled = true
+    var toggle: () -> Void
+
+    static let track = CGSize(width: 32, height: 18)
+    static let knob: CGFloat = 14
+    static let inset: CGFloat = 2
+
+    /// The knob's left edge inside the track.
+    static func knobX(isOn: Bool) -> CGFloat {
+        isOn ? track.width - knob - inset : inset
+    }
+
+    static func accessibilityValue(isOn: Bool) -> String { isOn ? "On" : "Off" }
+
+    var body: some View {
+        Button(action: toggle) {
+            ZStack(alignment: .topLeading) {
+                Capsule().fill(isOn ? Theme.accentInk : Theme.secondary.opacity(0.28))
+                Circle().fill(Color.white)
+                    .shadow(color: .black.opacity(0.2), radius: 1, y: 0.5)
+                    .frame(width: SwitchToggle.knob, height: SwitchToggle.knob)
+                    .offset(x: SwitchToggle.knobX(isOn: isOn), y: SwitchToggle.inset)
+            }
+            .frame(width: SwitchToggle.track.width, height: SwitchToggle.track.height)
+            .animation(.easeOut(duration: 0.15), value: isOn)
+            .frame(minHeight: 28)  // the row's control height, so it lines up with the title
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.6)
+        .accessibilityLabel(label)
+        .accessibilityValue(SwitchToggle.accessibilityValue(isOn: isOn))
+        .accessibilityAddTraits(.isToggle)
+    }
+}
+
+/// Add something to a list: a 28 pt field-filled capsule with a plus.
+struct AddButton: View {
+    var title: String
+    var action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: "plus").font(.system(size: 10, weight: .semibold))
+                Text(title).font(.system(size: 13, weight: .medium)).fixedSize()
+            }
+            .foregroundStyle(Theme.text)
+            .padding(.leading, 11)
+            .padding(.trailing, 13)
+            .frame(height: 28)
+            .background(Capsule().fill(Theme.fieldFill))
+            .overlay(Capsule().strokeBorder(Theme.fieldBorder, lineWidth: 1))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(HoverButtonStyle(radius: 14))
+    }
+}
+
 struct CheckBox: View {
     var label: String
     var isOn: Bool
@@ -1533,12 +1604,12 @@ struct CheckBox: View {
     var body: some View {
         Button(action: toggle) {
             HStack(spacing: 10) {
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .fill(isOn ? AnyShapeStyle(Accent.gradient) : AnyShapeStyle(Theme.fieldFill))
-                    .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous)
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(isOn ? Theme.accentInk : Theme.fieldFill)
+                    .overlay(RoundedRectangle(cornerRadius: 4, style: .continuous)
                         .strokeBorder(isOn ? Color.clear : Theme.secondary.opacity(0.6), lineWidth: 1))
                     .overlay(Image(systemName: "checkmark").font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(Theme.onAccent).opacity(isOn ? 1 : 0))
+                        .foregroundStyle(Theme.onPrimary).opacity(isOn ? 1 : 0))
                     .frame(width: 17, height: 17)
                 Text(label).font(.system(size: 13)).foregroundStyle(Theme.text).fixedSize()
             }
@@ -1559,25 +1630,31 @@ struct Segmented: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            ForEach(Array(options.enumerated()), id: \.offset) { i, option in
-                if i > 0 { Rectangle().fill(Theme.fieldBorder).frame(width: 1) }
+            ForEach(Array(options.enumerated()), id: \.offset) { _, option in
                 let on = option.value == selected
                 Button { onSelect(option.value) } label: {
+                    // One weight for every segment, so a selection never shifts the widths.
                     Text(option.label)
-                        .font(.system(size: 13, weight: on ? .semibold : .regular))
+                        .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(on ? Theme.text : Theme.secondary)
                         .fixedSize()
-                        .padding(.horizontal, 14)
-                        .frame(minWidth: 54, maxHeight: .infinity)
-                        .background(on ? Theme.accentWash : Color.clear)
+                        .padding(.horizontal, 12)
+                        .frame(minWidth: 52, maxHeight: .infinity)
+                        .background {
+                            if on {
+                                RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Theme.thumbFill)
+                                    .shadow(color: .black.opacity(0.10), radius: 1, y: 0.5)
+                            }
+                        }
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityAddTraits(on ? .isSelected : [])
             }
         }
+        .padding(2)
         .frame(height: 32)
-        .background(Theme.fieldFill)
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.fieldFill))
         .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.fieldBorder, lineWidth: 1))
         .fixedSize()
     }
@@ -1777,15 +1854,20 @@ struct ThresholdSlider: View {
 
     static let width: CGFloat = 230
 
+    /// The value as people read a confidence: "45%".
+    static func label(_ value: Double) -> String {
+        "\(Int((value * 100).rounded()))%"
+    }
+
     var body: some View {
         let shown = dragging ?? value
-        HStack(spacing: 22) {
+        HStack(spacing: 14) {
             ZStack(alignment: .leading) {
-                Capsule().fill(Theme.secondary.opacity(0.35)).frame(height: 6)
-                Capsule().fill(Accent.gradient).frame(width: ThresholdSlider.width * shown, height: 6)
+                Capsule().fill(Theme.secondary.opacity(0.28)).frame(height: 4)
+                Capsule().fill(Theme.accentInk).frame(width: ThresholdSlider.width * shown, height: 4)
                 Circle().fill(Color.white)
-                    .overlay(Circle().strokeBorder(Accent.solid.color, lineWidth: 2))
-                    .shadow(color: .black.opacity(0.25), radius: 2, y: 1)
+                    .overlay(Circle().strokeBorder(Color.black.opacity(0.08), lineWidth: 0.5))
+                    .shadow(color: .black.opacity(0.25), radius: 1.5, y: 0.5)
                     .frame(width: 18, height: 18)
                     .offset(x: ThresholdSlider.width * shown - 9)
             }
@@ -1798,18 +1880,19 @@ struct ThresholdSlider: View {
                     dragging = nil
                     onChange(v)
                 })
-            Text(String(format: "%.2f", shown))
-                .font(.system(size: 15, weight: .semibold)).foregroundStyle(Theme.text).monospacedDigit()
+            Text(ThresholdSlider.label(shown))
+                .font(.system(size: 13)).foregroundStyle(Theme.secondary).monospacedDigit()
+                .frame(minWidth: 36, alignment: .leading)
         }
         .accessibilityElement()
-        .accessibilityValue(String(format: "%.2f", shown))
+        .accessibilityValue(ThresholdSlider.label(shown))
         .accessibilityAdjustableAction { dir in
             onChange(SettingsOptions.snapThreshold(value + (dir == .increment ? 0.05 : -0.05)))
         }
     }
 }
 
-/// Never-look-at chips, each removable, and "+ Add app".
+/// Never-look-at chips, each removable, and Add app.
 struct AppChips: View {
     var ids: [String]
     var onAdd: () -> Void
@@ -1827,20 +1910,14 @@ struct AppChips: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel("Remove \(id)")
                 }
-                .padding(.horizontal, 14)
-                .frame(height: 30)
+                .padding(.leading, 12)
+                .padding(.trailing, 10)
+                .frame(height: 28)
                 .background(Capsule().fill(Theme.fieldFill))
                 .overlay(Capsule().strokeBorder(Theme.fieldBorder, lineWidth: 1))
                 .help(id)
             }
-            Button(action: onAdd) {
-                Text("+ Add app").font(.system(size: 13)).foregroundStyle(Theme.secondary).fixedSize()
-                    .padding(.horizontal, 14)
-                    .frame(height: 30)
-                    .overlay(Capsule().strokeBorder(Theme.secondary.opacity(0.6), style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
-                    .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
+            AddButton(title: "Add app", action: onAdd)
         }
         .frame(maxWidth: 440, alignment: .leading)
     }

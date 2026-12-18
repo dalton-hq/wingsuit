@@ -182,6 +182,35 @@ func designTests() {
         expectEqual(PillAttach.place(size: card, pill: mid, visible: visible).frame.midY, mid.midY)
     }
 
+    // MARK: 7. Native settings controls
+
+    test("an on/off setting is a switch, with no word beside it; choices keep their checkboxes") {
+        for control in [SettingsControl.speakConfirms, .trainingLog, .captureOnlyLeased, .cloudConsent] {
+            expectEqual(control.kind, .toggle, "\(control)")
+        }
+        expectEqual(SettingsControl.confirmSend.kind, .checkbox(label: "Send"))
+    }
+
+    test("the switch is a 32 x 18 track with a 14 pt knob 2 pt in") {
+        expectEqual(SwitchToggle.track, CGSize(width: 32, height: 18))
+        expectEqual(SwitchToggle.knob, 14)
+        expectEqual(SwitchToggle.knobX(isOn: false), 2)
+        expectEqual(SwitchToggle.knobX(isOn: true), 16)
+        expectEqual(SwitchToggle.accessibilityValue(isOn: true), "On")
+        expectEqual(SwitchToggle.accessibilityValue(isOn: false), "Off")
+    }
+
+    test("the selected segment is a raised thumb, white in light and a light glass in dark") {
+        expectEqual(Palette.of(.light).thumbFill, RGBA.white)
+        expectEqual(Palette.of(.dark).thumbFill, RGBA(255, 255, 255, 0.14))
+    }
+
+    test("the threshold shows as a percent") {
+        expectEqual(ThresholdSlider.label(0.45), "45%")
+        expectEqual(ThresholdSlider.label(1), "100%")
+        expectEqual(ThresholdSlider.label(0.05), "5%")
+    }
+
     // MARK: 4. Badges on the target
 
     test("a badge sits on the target's rounded corner, not its empty bounding-box corner") {

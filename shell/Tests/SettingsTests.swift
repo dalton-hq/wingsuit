@@ -290,9 +290,9 @@ func settingsTests() {
         expectEqual(defaults.map(\.value), [.string(SettingsOptions.layaEndpoint), .string(SettingsOptions.kevEndpoint)])
     }
 
-    test("the General consent row uses the consent card's words") {
+    test("the General consent row is a plain name, with the consent card's details under it") {
         let rowForConsent = SettingsSection.general.rows.first { $0.controls == [.cloudConsent] }
-        expectEqual(rowForConsent?.title, "Use cloud models for hard steps?")
+        expectEqual(rowForConsent?.title, "Cloud help for hard steps")
         expectEqual(rowForConsent?.subtitle,
                     "Text and, for deep think, screenshots of the window an agent is working in will be sent to Claude or the provider you pick.")
         expectEqual(ConsentCopy.question + " " + ConsentCopy.details, ConsentCopy.text)

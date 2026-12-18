@@ -276,7 +276,8 @@ func modelChoiceTests() {
         let safety = SettingsSection.safety.groups
         expectEqual(safety.map(\.heading), ["Confirm and privacy", "Confidence"])
         expectEqual(safety[0].rows.map(\.title),
-                    ["Confirm before", "Countdown", "Ask when unsure", "Capture only leased windows", "Never look at"])
+                    ["Confirm before", "Countdown", "Ask when unsure", "Only look at the window an agent is using",
+                     "Never look at"])
         expectEqual(safety[1].rows.map(\.title), ["Act without asking", "Act on changes", "Risky from score"])
     }
 
