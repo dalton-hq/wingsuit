@@ -4093,6 +4093,9 @@ async fn run(
         std::collections::HashSet::new();
     let mut last_ran: Option<(u64, String, String)> = None;
     let mut cycled = false;
+    // A batch the model said finishes the goal, run in full: the next look goes to the audit as
+    // its "done", without a model turn.
+    let mut claimed: Option<TurnAnswer> = None;
     // Each window's `<styles>` block as the run first saw it.
     let mut styles_from: Vec<(wingsuit_proto::screen::WindowRef, String)> = Vec::new();
     let mut reminded = false;
@@ -4391,7 +4394,8 @@ async fn run(
         }
         // Whether this turn was meant to see the window, so a turn that asked for a picture and
         // got none is never asked again for it.
-        let seeing = deep || scratch.pictures;
+        let claim = claimed.take();
+        let seeing = claim.is_none() && (deep || scratch.pictures);
         let image = if seeing {
             turn_image(ctx, win, &obs, page.is_some()).await
         } else {
@@ -4413,13 +4417,17 @@ async fn run(
         if escalate {
             escalations += 1;
         }
-        let (plan, model, ms) = tokio::select! {
-            biased;
-            d = decide(ctx, host, llm, text, turn == 1, mind, &mut cost, &ticket, image) => d,
-            () = ends.wait() => {
-                span.attr("outcome", json!("too long")).end();
-                return too_long();
-            }
+        let span = span.attr("claim", json!(claim.is_some()));
+        let (plan, model, ms) = match claim {
+            Some(plan) => (Ok(plan), String::new(), 0),
+            None => tokio::select! {
+                biased;
+                d = decide(ctx, host, llm, text, turn == 1, mind, &mut cost, &ticket, image) => d,
+                () = ends.wait() => {
+                    span.attr("outcome", json!("too long")).end();
+                    return too_long();
+                }
+            },
         };
         let span = span
             .attr("model", json!(model))
@@ -4746,6 +4754,7 @@ async fn run(
         scratch.spot = None;
         scratch.batch += 1;
         quiet_press = None;
+        let mut ran_steps = 0;
         for act in &plan.actions {
             // The page cannot do the goal: the run ends with why, before the rest of the batch.
             if act.verb == Verb::Leave {
@@ -4953,7 +4962,7 @@ async fn run(
                 };
             }
             match did.flow {
-                Flow::Next if did.ok => {}
+                Flow::Next if did.ok => ran_steps += 1,
                 // A failed action: the rest of the batch was planned on it.
                 Flow::Next | Flow::Look => break,
                 Flow::End(end) => return end,
@@ -4965,6 +4974,20 @@ async fn run(
             return DriveEnd::Done {
                 answer: plan.answer.map(|a| clip(&a, 300)),
             };
+        }
+        // Every step of a batch said to finish the goal ran: the next look is its "done", for
+        // the audit to judge, where there is one in the cloud. A question's answer is read
+        // from the screen by a turn; marks were for the screen before the batch.
+        if plan.done
+            && ran_steps == plan.actions.len()
+            && !required.answer
+            && llm.uses_cloud_for(LlmRole::Plan)
+        {
+            claimed = Some(TurnAnswer {
+                actions: Vec::new(),
+                show: None,
+                ..plan
+            });
         }
     }
 }

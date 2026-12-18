@@ -8446,7 +8446,7 @@ async fn a_batch_planned_again_on_a_screen_it_came_back_to_never_runs_again() {
                     act(json!({"do": "select", "n": n, "text": "note"})),
                     act(json!({"do": "key", "keys": "cmd+i"})),
                 ],
-                true,
+                false,
             )
             .to_string()
         })
@@ -8573,6 +8573,102 @@ async fn the_fonts_from_before_the_run_stay_in_view_once_they_change() {
         wingsuit_pilot::drive::VERIFY_PROMPT.contains("styles_at_start"),
         "the audit is told what the block means"
     );
+}
+
+/// A batch the model said finishes the goal, run in full, is checked by the audit on the next
+/// look, not by another model turn. Live 2026-12-18: flash-lite said done with "select bread,
+/// cmd+b, select Groceries, cmd+i"; the turn after, it planned the same again by the menus, and
+/// only a greyed-out Bold kept it from undoing its own work. Then two reasoning turns: 23 s.
+#[tokio::test(start_paused = true)]
+async fn a_batch_said_to_finish_the_goal_is_audited_on_the_next_look_without_a_turn() {
+    let llm = ScriptLlm::new(vec![Box::new(|seen: &str| {
+        let n = n_of(seen, "Note");
+        json!({
+            "note": "Italic note",
+            "actions": [
+                act(json!({"do": "select", "n": n, "text": "note"})),
+                act(json!({"do": "key", "keys": "cmd+i"})),
+            ],
+            "done": true,
+            "answer": "Done: note is italic.",
+            "ask": null,
+        })
+        .to_string()
+    })]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let fake = mail_driver();
+    fake.add_window(notes());
+    fake.set_text_styles(NOTES, vec![StyledRun::new("Old note", "Helvetica 12 pt")]);
+    let m = Menus::new(
+        fake.clone(),
+        vec![menu(&["Format", "Italic"], Some("cmd+i"))],
+        move |fake: &FakeDriver, _path: &[String]| {
+            fake.set_text_styles(
+                NOTES,
+                vec![
+                    StyledRun::new("Old", "Helvetica 12 pt"),
+                    StyledRun::new("note", "Helvetica-Oblique 12 pt"),
+                ],
+            );
+        },
+    );
+    let router = llm_router(llm.clone(), ScriptLlm::new(vec![]), true);
+    let s = llm_step_harness_with_driver(fake.clone(), m, PilotConfig::default(), router);
+    let host = RecHost::default();
+    let out = drive(&s.ctx, &notes_win(), &goal("make note italic"), &host).await;
+    assert_eq!(llm.requests().len(), 1, "one model turn");
+    assert_eq!(llm.audits().len(), 1);
+    let audit = text_of(&llm.audits()[0], 0);
+    assert!(
+        audit.contains("\"note\" Helvetica-Oblique 12 pt"),
+        "{audit}"
+    );
+    assert_eq!(
+        out.end,
+        DriveEnd::Done {
+            answer: Some("Done: note is italic.".into())
+        }
+    );
+}
+
+/// The audit of such a batch says what is missing, and the model goes on from there.
+#[tokio::test(start_paused = true)]
+async fn a_batch_said_to_finish_the_goal_and_found_short_goes_on_with_the_reason() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Note");
+            turn(
+                "Italic note",
+                vec![act(json!({"do": "select", "n": n, "text": "note"}))],
+                true,
+            )
+            .to_string()
+        }),
+        says(turn(
+            "Italic",
+            vec![act(json!({"do": "key", "keys": "cmd+i"}))],
+            false,
+        )),
+        says(turn("Done", vec![], true)),
+    ]);
+    llm.script_verdicts(&[
+        r#"{"verdict":"not_achieved","reason":"note is still plain; press cmd+i"}"#,
+        r#"{"verdict":"achieved","reason":""}"#,
+    ]);
+    let h = cloud_harness(llm.clone());
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("make note italic"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(
+        llm.seen(1).contains("Not done yet: note is still plain"),
+        "{}",
+        llm.seen(1)
+    );
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
 }
 
 /// Text all in one font says so once; a password field's styles are never read.
