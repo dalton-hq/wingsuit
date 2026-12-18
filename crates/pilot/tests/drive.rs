@@ -390,6 +390,15 @@ impl Driver for Menus {
     ) -> Result<ActionOutcome, DriverError> {
         self.fake.press_as(session, target, press).await
     }
+    async fn drag(
+        &self,
+        session: &str,
+        win: WindowRef,
+        from: (f64, f64),
+        to: (f64, f64),
+    ) -> Result<ActionOutcome, DriverError> {
+        self.fake.drag(session, win, from, to).await
+    }
     async fn screen_locked(&self) -> bool {
         self.fake.screen_locked().await
     }
@@ -8520,8 +8529,8 @@ fn each_kind_of_action_carries_only_its_fields() {
     assert_eq!(
         verbs,
         [
-            "caret", "click", "close", "go", "key", "leave", "look", "menu", "open", "scroll",
-            "select", "set", "size", "think", "type", "wait"
+            "caret", "click", "close", "drag", "go", "key", "leave", "look", "menu", "open",
+            "scroll", "select", "set", "size", "think", "type", "wait"
         ]
     );
     let spot = kinds
@@ -11144,7 +11153,9 @@ async fn the_cloud_planner_double_clicks() {
 }
 
 /// Both planners are offered a click with `how`, with exactly the fields it takes, and both
-/// prompts show it and say what each press is for.
+/// prompts show it and say what each press is for. A cmd- or shift-click is not offered while
+/// every one is refused in the background: a model given one flat object fills every enum it
+/// sees (flash-lite wrote a caret on every select), and would modify clicks by rote.
 #[test]
 fn both_planners_can_double_and_right_click() {
     use wingsuit_pilot::drive::{DRIVE_PROMPT, LOCAL_DRIVE_PROMPT, drive_schema};
@@ -11189,5 +11200,446 @@ fn both_planners_can_double_and_right_click() {
     for prompt in [DRIVE_PROMPT, LOCAL_DRIVE_PROMPT] {
         assert!(prompt.contains("double opens"), "{prompt}");
         assert!(prompt.contains("right shows its menu"), "{prompt}");
+        assert!(!prompt.contains("cmd adds"), "{prompt}");
+        assert!(!prompt.contains("shift extends"), "{prompt}");
     }
+}
+
+// ---------------------------------------------------------------- drag and modifier clicks
+
+/// A desk of files: two rows, a folder to drop them in, the Trash, and a password field.
+fn desk() -> WindowSnapshot {
+    let mut password = el(4, "AXTextField", "Password", r(20.0, 140.0));
+    password.secure = true;
+    WindowSnapshot {
+        info: info(FILES, "Files", "com.example.files", "Documents", true),
+        elements: vec![
+            el(0, "AXRow", "Report.pdf", r(20.0, 20.0)),
+            el(1, "AXRow", "Budget.xlsx", r(20.0, 50.0)),
+            el(2, "AXRow", "Archive", r(20.0, 80.0)),
+            el(3, "AXButton", "Trash", r(20.0, 110.0)),
+            password,
+        ],
+        t_ns: 1,
+    }
+}
+
+/// Each `drag` call: from where to where, in screen points.
+fn drags(fake: &FakeDriver) -> Vec<((f64, f64), (f64, f64))> {
+    fake.calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::Drag { from, to, .. } => Some((from, to)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A turn that drags the element labelled `from` onto the one labelled `to`, then, in the same
+/// batch, presses each of `then` keys.
+fn drag_turn(from: &'static str, to: &'static str, then: &'static [&'static str]) -> Turn {
+    Box::new(move |seen: &str| {
+        let mut actions = vec![act(
+            json!({"do": "drag", "n": n_of(seen, from), "to": n_of(seen, to)}),
+        )];
+        actions.extend(
+            then.iter()
+                .map(|keys| act(json!({"do": "key", "keys": keys}))),
+        );
+        turn("Moving it", actions, false).to_string()
+    })
+}
+
+/// "Put the report in the archive": the driver drags from the report's centre to the folder's,
+/// in the background. A drag changes what the next turn sees, so it ends the batch.
+#[tokio::test(start_paused = true)]
+async fn a_drag_goes_from_one_element_to_another_and_ends_the_batch() {
+    let llm = ScriptLlm::new(vec![
+        drag_turn("Report.pdf", "Archive", &["down"]),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    h.s.fake.add_window(desk());
+    h.s.fake.on_drag(FILES, |snap| {
+        snap.elements.retain(|e| e.label != "Report.pdf");
+    });
+    let out = drive(
+        &h.s.ctx,
+        &desk().info,
+        &goal("put the report in the archive"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(out.end, DriveEnd::Done { answer: None }, "{out:?}");
+    assert_eq!(drags(&h.s.fake), vec![((60.0, 32.0), (60.0, 92.0))]);
+    assert!(
+        !h.s.fake
+            .calls()
+            .iter()
+            .any(|c| matches!(c, DriverCall::PressKeys { .. })),
+        "the rest of the batch never ran: {:?}",
+        h.s.fake.calls()
+    );
+    assert!(clicks(&h.s.fake).is_empty(), "{:?}", h.s.fake.calls());
+    assert_eq!(confirms(&h.s.ui), 0);
+    let (first, second) = (llm.seen(0), llm.seen(1));
+    let said = format!(
+        "drag {} \"Report.pdf\" onto {} \"Archive\"",
+        n_of(&first, "Report.pdf"),
+        n_of(&first, "Archive")
+    );
+    assert!(second.contains(&said), "{second}");
+    assert!(second.contains("where it landed"), "{second}");
+    // The trace names both ends, so a run that went wrong can be read back.
+    let acts = marks_named(&h.s.sink, "drive.action");
+    assert_eq!(acts[0].attrs["do"], json!("drag"), "{:?}", acts[0].attrs);
+    assert_eq!(acts[0].attrs["n"], json!(n_of(&first, "Report.pdf")));
+    assert_eq!(acts[0].attrs["to"], json!(n_of(&first, "Archive")));
+    assert!(!second.contains("failed"), "{second}");
+    let lines = h.host.lines.lock().unwrap().clone();
+    assert_eq!(lines[0].0, "Drag Report.pdf onto Archive", "{lines:?}");
+}
+
+/// A drop onto the Trash deletes: the drag counts down as a delete first, and Stop cancels it.
+#[tokio::test(start_paused = true)]
+async fn a_drag_onto_the_trash_counts_down_as_a_delete() {
+    let llm = ScriptLlm::new(vec![drag_turn("Report.pdf", "Trash", &[])]);
+    let h = harness(PilotConfig::default(), llm, vec![]);
+    h.s.fake.add_window(desk());
+    let ctx = h.s.ctx.clone();
+    let host = h.host.clone();
+    let run = tokio::spawn(async move {
+        drive(
+            &ctx,
+            &desk().info,
+            &goal("throw the report away"),
+            host.as_ref(),
+        )
+        .await
+    });
+    until(|| confirms(&h.s.ui) == 1).await;
+    let title =
+        h.s.ui
+            .rec
+            .marks()
+            .into_iter()
+            .find_map(|m| match m {
+                wingsuit_proto::messages::Mark::Confirm { title, .. } => Some(title),
+                _ => None,
+            })
+            .unwrap();
+    assert!(title.starts_with("Deleting"), "{title}");
+    assert!(drags(&h.s.fake).is_empty());
+    h.s.ctx.cancel.cancel();
+    let out = run.await.unwrap();
+    assert_eq!(out.end, DriveEnd::Cancelled);
+    assert!(drags(&h.s.fake).is_empty(), "{:?}", h.s.fake.calls());
+}
+
+/// A password field is never dragged, nor anything dropped on one.
+#[tokio::test(start_paused = true)]
+async fn a_password_field_is_never_dragged() {
+    let llm = ScriptLlm::new(vec![
+        drag_turn("Password", "Archive", &[]),
+        drag_turn("Report.pdf", "Password", &[]),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    h.s.fake.add_window(desk());
+    drive(
+        &h.s.ctx,
+        &desk().info,
+        &goal("move the password"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(drags(&h.s.fake).is_empty(), "{:?}", h.s.fake.calls());
+    for turn in [1, 2] {
+        let seen = llm.seen(turn);
+        assert!(seen.contains("failed"), "{seen}");
+        assert!(seen.contains("password"), "{seen}");
+    }
+}
+
+/// An app that takes no drag in the background refuses it: the action fails and the model hears
+/// why. The screen is never borrowed, and nothing is clicked or dragged instead.
+#[tokio::test(start_paused = true)]
+async fn a_drag_refused_in_the_background_fails_without_foreground() {
+    let llm = ScriptLlm::new(vec![
+        drag_turn("Report.pdf", "Archive", &[]),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    h.s.fake.add_window(desk());
+    h.s.fake.needs_foreground("drag");
+    drive(
+        &h.s.ctx,
+        &desk().info,
+        &goal("put the report in the archive"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(drags(&h.s.fake).len(), 1, "{:?}", h.s.fake.calls());
+    assert!(clicks(&h.s.fake).is_empty(), "{:?}", h.s.fake.calls());
+    assert!(
+        !h.s.fake.calls().iter().any(|c| matches!(
+            c,
+            DriverCall::SetForegroundAllowed { allowed: true, .. } | DriverCall::ClickPoint { .. }
+        )),
+        "{:?}",
+        h.s.fake.calls()
+    );
+    assert!(!h.s.fake.foreground_allowed(&h.s.ctx.session));
+    let second = llm.seen(1);
+    assert!(second.contains("in the background"), "{second}");
+    assert!(second.contains("failed"), "{second}");
+}
+
+/// A drag the locked screen refuses ends the run, like any action.
+#[tokio::test(start_paused = true)]
+async fn a_drag_a_locked_screen_refuses_ends_the_run() {
+    let llm = ScriptLlm::new(vec![
+        drag_turn("Report.pdf", "Archive", &[]),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    h.s.fake.add_window(desk());
+    h.s.fake.fail_on("drag", DriverError::ScreenLocked);
+    let out = drive(
+        &h.s.ctx,
+        &desk().info,
+        &goal("put the report in the archive"),
+        h.host.as_ref(),
+    )
+    .await;
+    match &out.end {
+        DriveEnd::Ended(StepOutcome::Blocked(text)) => assert!(text.contains("locked"), "{text}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(llm.requests().len(), 1);
+}
+
+/// What has no number is dragged by its spots in the turn's picture: from one point on screen to
+/// another, through the same step as a drag by numbers.
+#[tokio::test(start_paused = true)]
+async fn a_drag_by_spots_goes_between_the_points_the_picture_shows() {
+    let llm = ScriptLlm::new(vec![
+        says(turn("Looking", vec![act(json!({"do": "look"}))], false)),
+        says(turn(
+            "Moving it",
+            vec![act(
+                json!({"do": "drag", "at": [60, 32], "to_at": [60, 92]}),
+            )],
+            false,
+        )),
+        says(turn("Done", vec![], true)),
+    ]);
+    let mut h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    {
+        let ctx = Arc::get_mut(&mut h.s.ctx).unwrap();
+        ctx.llm = Some(llm_router(llm.clone(), llm.clone(), true));
+    }
+    *h.menus.screen.lock().unwrap() = Some(grey_png(800, 600));
+    h.s.fake.add_window(desk());
+    h.s.ctx
+        .leases
+        .lock()
+        .unwrap()
+        .acquire(&h.s.ctx.name, FILES)
+        .unwrap();
+    drive(
+        &h.s.ctx,
+        &desk().info,
+        &goal("put the report in the archive"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(drags(&h.s.fake), vec![((60.0, 32.0), (60.0, 92.0))]);
+    let third = llm.seen(2);
+    assert!(!third.contains("failed"), "{third}");
+    let acts = marks_named(&h.s.sink, "drive.action");
+    let drag = acts
+        .iter()
+        .find(|a| a.attrs["do"] == json!("drag"))
+        .unwrap();
+    assert_eq!(drag.attrs["at"], json!([60.0, 32.0]), "{:?}", drag.attrs);
+    assert_eq!(drag.attrs["to_at"], json!([60.0, 92.0]), "{:?}", drag.attrs);
+}
+
+/// Both planners are offered a drag by numbers and a drag by spots, each with exactly the fields
+/// it takes, and both prompts show it. Its fields are its own, so the flat object the compatible
+/// providers get keeps their types.
+#[test]
+fn both_planners_can_drag() {
+    use wingsuit_pilot::drive::{DRIVE_PROMPT, LOCAL_DRIVE_PROMPT, drive_schema};
+    let local: serde_json::Value =
+        serde_json::from_str(include_str!("../src/prompts/drive-local.json")).unwrap();
+    let required = |kind: &serde_json::Value| {
+        let mut r: Vec<String> = kind["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        r.sort_unstable();
+        r
+    };
+    for schema in [drive_schema(), local] {
+        let kinds = schema["properties"]["actions"]["items"]["anyOf"]
+            .as_array()
+            .unwrap();
+        let drags: Vec<&serde_json::Value> = kinds
+            .iter()
+            .filter(|k| k["properties"]["do"]["enum"] == json!(["drag"]))
+            .collect();
+        assert_eq!(drags.len(), 2, "{schema}");
+        let by_n = drags
+            .iter()
+            .find(|k| k["properties"].get("to").is_some())
+            .unwrap();
+        assert_eq!(required(by_n), ["do", "n", "to"], "{by_n}");
+        assert_eq!(by_n["properties"]["n"]["type"], "integer");
+        assert_eq!(by_n["properties"]["to"]["type"], "integer");
+        let by_spot = drags
+            .iter()
+            .find(|k| k["properties"].get("to_at").is_some())
+            .unwrap();
+        assert_eq!(required(by_spot), ["at", "do", "to_at"], "{by_spot}");
+        let spot = json!({"type": "array", "items": {"type": "number"}});
+        assert_eq!(by_spot["properties"]["at"], spot);
+        assert_eq!(by_spot["properties"]["to_at"], spot);
+        for kind in kinds {
+            if kind["properties"]["do"]["enum"] != json!(["drag"]) {
+                assert!(kind["properties"].get("to").is_none(), "{kind}");
+                assert!(kind["properties"].get("to_at").is_none(), "{kind}");
+            }
+            if let Some(at) = kind["properties"].get("at") {
+                assert_eq!(*at, spot, "{kind}");
+            }
+        }
+    }
+    assert!(
+        DRIVE_PROMPT.contains(r#"{"do": "drag", "n": 4, "to": 9}"#),
+        "{DRIVE_PROMPT}"
+    );
+    assert!(DRIVE_PROMPT.contains(r#""to_at""#), "{DRIVE_PROMPT}");
+    assert!(
+        LOCAL_DRIVE_PROMPT.contains(r#"{"do":"drag","n":4,"to":9}"#),
+        "{LOCAL_DRIVE_PROMPT}"
+    );
+}
+
+/// "Choose the report and the budget": a cmd-click adds an item to the selection and a
+/// shift-click extends it, each the driver's own press with the key held. Neither ends the batch.
+#[tokio::test(start_paused = true)]
+async fn cmd_and_shift_clicks_reach_the_driver_with_their_key() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            turn(
+                "Choosing both",
+                vec![
+                    act(json!({"do": "click", "how": "cmd", "n": n_of(seen, "Report.pdf")})),
+                    act(json!({"do": "click", "how": "shift", "n": n_of(seen, "Budget.xlsx")})),
+                ],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    h.s.fake.add_window(desk());
+    drive(
+        &h.s.ctx,
+        &desk().info,
+        &goal("choose the report and the budget"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(
+        presses(&h.s.fake),
+        vec![("m:0".into(), Press::Cmd), ("m:1".into(), Press::Shift)]
+    );
+    assert!(clicks(&h.s.fake).is_empty(), "{:?}", h.s.fake.calls());
+    let (first, second) = (llm.seen(0), llm.seen(1));
+    for said in [
+        format!("cmd-click {} \"Report.pdf\"", n_of(&first, "Report.pdf")),
+        format!(
+            "shift-click {} \"Budget.xlsx\"",
+            n_of(&first, "Budget.xlsx")
+        ),
+    ] {
+        assert!(second.contains(&said), "{said}: {second}");
+    }
+    assert!(!second.contains("failed"), "{second}");
+}
+
+/// A cmd- or shift-click macOS can't take in the background is a failed action the model hears
+/// about, never a retry in front and never a plain click instead.
+#[tokio::test(start_paused = true)]
+async fn a_modifier_click_refused_in_the_background_fails_without_foreground() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            turn(
+                "Adding the budget",
+                vec![act(
+                    json!({"do": "click", "how": "cmd", "n": n_of(seen, "Budget.xlsx")}),
+                )],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    h.s.fake.add_window(desk());
+    h.s.fake.needs_foreground("press_as");
+    drive(
+        &h.s.ctx,
+        &desk().info,
+        &goal("add the budget to the selection"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(presses(&h.s.fake).len(), 1, "{:?}", h.s.fake.calls());
+    assert!(clicks(&h.s.fake).is_empty(), "{:?}", h.s.fake.calls());
+    assert!(
+        !h.s.fake.calls().iter().any(|c| matches!(
+            c,
+            DriverCall::SetForegroundAllowed { allowed: true, .. } | DriverCall::ClickPoint { .. }
+        )),
+        "{:?}",
+        h.s.fake.calls()
+    );
+    let second = llm.seen(1);
+    assert!(second.contains("in the background"), "{second}");
+    assert!(second.contains("failed"), "{second}");
+}
+
+/// A drag with neither pair of ends is guided to the forms it takes, and drags nothing.
+#[tokio::test(start_paused = true)]
+async fn a_drag_without_both_ends_is_guided() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            turn(
+                "Moving it",
+                vec![act(json!({"do": "drag", "n": n_of(seen, "Report.pdf")}))],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    h.s.fake.add_window(desk());
+    drive(
+        &h.s.ctx,
+        &desk().info,
+        &goal("put the report in the archive"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(drags(&h.s.fake).is_empty(), "{:?}", h.s.fake.calls());
+    let second = llm.seen(1);
+    assert!(second.contains("to_at"), "{second}");
 }

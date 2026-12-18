@@ -392,9 +392,16 @@ pub struct Act {
     #[serde(default)]
     pub gone: Option<String>,
     /// For `click`: "double" opens the element (a double-click), "right" shows its context menu
-    /// (a right-click). Either is the driver's own press by the element, in the background.
+    /// (a right-click), "cmd" adds it to a selection and "shift" extends a selection to it. Each
+    /// is the driver's own press by the element.
     #[serde(default)]
     pub how: Option<String>,
+    /// For `drag` with `n`: the number of the element to drop it on.
+    #[serde(default)]
+    pub to: Option<u32>,
+    /// For `drag` with `at`: the spot to drop it at, in the picture's pixels.
+    #[serde(default)]
+    pub to_at: Option<[f64; 2]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -423,6 +430,9 @@ pub enum Verb {
     Close,
     /// Open a web address in the background and work on that page.
     Go,
+    /// Press element `n` (or the spot `at`), move it onto element `to` (or the spot `to_at`) and
+    /// let go: one drag in the background. A drop on the Trash is a delete, and counts down.
+    Drag,
 }
 
 impl Verb {
@@ -443,6 +453,7 @@ impl Verb {
             Verb::Leave => "leave",
             Verb::Close => "close",
             Verb::Go => "go",
+            Verb::Drag => "drag",
         }
     }
 }
@@ -503,6 +514,9 @@ pub fn parse_turn(text: &str) -> Result<TurnAnswer, String> {
         if a.n == Some(0) {
             a.n = None;
         }
+        if a.to == Some(0) {
+            a.to = None;
+        }
     }
     Ok(turn)
 }
@@ -550,6 +564,7 @@ pub fn drive_schema() -> Value {
     };
     let n = json!({"type": "integer"});
     let string = json!({"type": "string"});
+    let spot = json!({"type": "array", "items": {"type": "number"}});
     json!({
         "type": "object",
         "properties": {
@@ -560,8 +575,12 @@ pub fn drive_schema() -> Value {
                     kind(&["click", "select", "size"], json!({"n": n})),
                     kind(&["select", "set"], json!({"n": n, "text": string})),
                     kind(&["caret"], json!({"n": n, "text": string, "caret": {"type": "string", "enum": ["before", "after"]}})),
-                    kind(&["click"], json!({"at": {"type": "array", "items": {"type": "number"}}})),
+                    kind(&["click"], json!({"at": spot})),
+                    // cmd and shift are not offered while a background press refuses them: a
+                    // model given one flat object fills every enum, and would ⌘-click by rote.
                     kind(&["click"], json!({"n": n, "how": {"type": "string", "enum": ["double", "right"]}})),
+                    kind(&["drag"], json!({"n": n, "to": n})),
+                    kind(&["drag"], json!({"at": spot, "to_at": spot})),
                     kind(&["type"], json!({"n": int_or_null, "text": string})),
                     kind(&["key"], json!({"keys": string})),
                     kind(&["menu"], json!({"path": {"type": "array", "items": {"type": "string"}}})),
@@ -2953,6 +2972,10 @@ fn describe(act: &Act, obs: &Observed) -> (String, String) {
         Verb::Scroll => act.dir.clone().unwrap_or_else(|| "down".into()),
         Verb::Open => act.app.clone().unwrap_or_default(),
         Verb::Size => act.n.map(|n| format!("{n} pt")).unwrap_or_default(),
+        Verb::Drag => match (label(act.n), label(act.to)) {
+            (Some(from), Some(to)) => format!("{from} onto {to}"),
+            (from, _) => from.unwrap_or_default(),
+        },
         Verb::Wait | Verb::Look | Verb::Think | Verb::Leave | Verb::Close => String::new(),
         // The site, not the whole address: the line is shown, and paths can be private.
         Verb::Go => act
@@ -2966,6 +2989,8 @@ fn describe(act: &Act, obs: &Observed) -> (String, String) {
     let pressed = press_of(act).map(|press| match press {
         Press::Double => "double-click",
         Press::Right => "right-click",
+        Press::Cmd => "cmd-click",
+        Press::Shift => "shift-click",
     });
     let verb = pressed.unwrap_or(match act.verb {
         Verb::Key => "press",
@@ -3003,6 +3028,20 @@ fn describe(act: &Act, obs: &Observed) -> (String, String) {
                 hist.push_str(&format!(" \"{l}\""));
             }
             hist.push_str(&format!(" to {typed}"));
+        }
+        Verb::Drag => {
+            if let Some(l) = label(act.n) {
+                hist.push_str(&format!(" \"{l}\""));
+            }
+            if let Some(to) = act.to {
+                hist.push_str(&format!(" onto {to}"));
+                if let Some(l) = label(act.to) {
+                    hist.push_str(&format!(" \"{l}\""));
+                }
+            }
+            if let (Some([x, y]), Some([tx, ty])) = (act.at, act.to_at) {
+                hist.push_str(&format!(" from [{x}, {y}] to [{tx}, {ty}]"));
+            }
         }
         _ if !what.is_empty() => hist.push_str(&format!(" {what}")),
         _ => {}
@@ -3287,13 +3326,15 @@ const CARET_SPOTS: &str = "caret is \"before\" or \"after\" the words: say which
 const HOW_PRESSES: &str =
     "how is \"double\" (to open it) or \"right\" (to show its menu): say which, or leave how out";
 
-/// The press a `click` with `how` asks for: "double" opens the element, "right" shows its menu.
-/// `None` for anything else, or for a plain click.
 /// A right-click menu the app won't open in the background, and what works there instead.
 const RIGHT_CLICK_REFUSED: &str = "this right-click menu won't open in the background. Its commands are almost always in the app's menu bar too (Edit, Format, File…), which works in the background: select the item or text, then use the menu by its path";
 /// A double-click the app won't take in the background, and what does the same job there.
 const DOUBLE_CLICK_REFUSED: &str = "the app doesn't take a double-click in the background. To pick a word or text, use select with its text; to open an item, select it, then use the app's menu bar (File > Open) or its key";
 
+/// The press a `click` with `how` asks for: "double" opens the element, "right" shows its menu,
+/// "cmd" adds it to the selection, "shift" extends the selection to it (the last two are not
+/// offered to the model while a background press refuses them). `None` for anything else, or
+/// for a plain click.
 fn press_of(act: &Act) -> Option<Press> {
     if act.verb != Verb::Click {
         return None;
@@ -3301,7 +3342,91 @@ fn press_of(act: &Act) -> Option<Press> {
     match act.how.as_deref().map(str::trim)? {
         how if how.eq_ignore_ascii_case("double") => Some(Press::Double),
         how if how.eq_ignore_ascii_case("right") => Some(Press::Right),
+        how if how.eq_ignore_ascii_case("cmd") => Some(Press::Cmd),
+        how if how.eq_ignore_ascii_case("shift") => Some(Press::Shift),
         _ => None,
+    }
+}
+
+/// A drag with neither pair of ends.
+const DRAG_ENDS: &str =
+    "a drag takes n and to (element numbers), or at and to_at (spots in this turn's picture)";
+/// A drag from or onto a password field.
+const NO_SECURE_DRAG: &str = "a password field is never dragged, nor anything dropped on one";
+/// A drag the app takes only in front: the loop never borrows the screen for it.
+const NO_BACKGROUND_DRAG: &str = "the app doesn't take a drag in the background. Try another way: a menu command, a shortcut, or cut and paste";
+/// macOS holds a modifier key only for a click in front: the loop never borrows the screen for it.
+const NO_BACKGROUND_MODIFIER: &str = "a cmd- or shift-click can't be done in the background. Choose the items another way: a menu command, keys, or one at a time";
+
+/// Where a drag starts and where it lets go.
+struct DragEnds {
+    /// What is pressed: an element, or a spot with the label under it.
+    from: Aim,
+    label: String,
+    /// The drop, in screen points.
+    to: (f64, f64),
+    /// The label of what it lands on, empty when nothing named is there.
+    onto: String,
+}
+
+/// A drag's two ends: element `n` onto element `to`, from centre to centre, or spot `at` to spot
+/// `to_at` in this turn's picture. Never from or onto a password field.
+fn drag_ends(obs: &Observed, act: &Act, picture: Option<Picture>) -> Result<DragEnds, Did> {
+    let secure = |el: &Element| verify::is_secure(el) || crate::plan::names_secret(&el.label);
+    let by_n =
+        |n: u32| element(obs, n).ok_or_else(|| Did::failed(format!("{n} is not in the list")));
+    match (act.n, act.to, act.at, act.to_at) {
+        (Some(n), Some(to), ..) => {
+            let (el, onto) = (by_n(n)?, by_n(to)?);
+            if secure(el) || secure(onto) {
+                return Err(Did::failed(NO_SECURE_DRAG));
+            }
+            Ok(DragEnds {
+                from: Aim::Element(Selector::within(&obs.snap, el)),
+                label: el.label.clone(),
+                to: onto.frame.center(),
+                onto: onto.label.clone(),
+            })
+        }
+        (None, None, Some(at), Some(to_at)) => {
+            let Some(picture) = picture else {
+                return Err(Did::failed(
+                    "there is no picture this turn to drag in. Look first",
+                ));
+            };
+            let point = |spot: [f64; 2]| {
+                picture.point(spot).ok_or_else(|| {
+                    Did::failed(format!(
+                        "that spot is outside the picture, which is {}×{} pixels",
+                        picture.size.0, picture.size.1
+                    ))
+                })
+            };
+            let (from, to) = (point(at)?, point(to_at)?);
+            // What each spot is on, innermost first.
+            let under = |(x, y): (f64, f64)| {
+                obs.snap
+                    .elements
+                    .iter()
+                    .rev()
+                    .find(|e| e.frame.contains(x, y))
+            };
+            if [under(from), under(to)].into_iter().flatten().any(secure) {
+                return Err(Did::failed(NO_SECURE_DRAG));
+            }
+            let label = |e: Option<&Element>| {
+                e.map(|e| e.label.trim().to_owned())
+                    .filter(|label| !label.is_empty())
+            };
+            let from_label = label(under(from)).unwrap_or_else(|| "a spot".into());
+            Ok(DragEnds {
+                from: Aim::Point(from.0, from.1, Some(from_label.clone())),
+                label: from_label,
+                to,
+                onto: label(under(to)).unwrap_or_default(),
+            })
+        }
+        _ => Err(Did::guided(DRAG_ENDS)),
     }
 }
 
@@ -3472,6 +3597,8 @@ async fn act_one(
     };
     // A Return the loop chose that may send: it counts down like a Send.
     let mut risk = None;
+    // Where a drag lets go, in screen points.
+    let mut drop = None;
     let (action, aim, intent) = match act.verb {
         // The loop takes a think before it reaches the app.
         Verb::Think => {
@@ -3546,6 +3673,18 @@ async fn act_one(
             };
         }
         Verb::Go => return go(ctx, llm, win, goal, act, host, scratch).await,
+        // A drag goes through the step like a click: the blackout check, the commit rules, the
+        // ghost cursor, the check and the undo log. A drop on a risky control is that control's
+        // risk: a drop on the Trash is a delete, and counts down.
+        Verb::Drag => {
+            let ends = match drag_ends(obs, act, scratch.picture) {
+                Ok(ends) => ends,
+                Err(did) => return did,
+            };
+            risk = crate::risk::category(&ends.onto, None);
+            drop = Some(ends.to);
+            (ActionKind::Drag, ends.from, intent(ends.label))
+        }
         Verb::Click if act.n.is_none() && act.at.is_some() => {
             let at = act.at.unwrap_or_default();
             return click_at(ctx, win, obs, at, host, scratch, ticket, goal).await;
@@ -3929,12 +4068,13 @@ async fn act_one(
         }),
         (_, aim) => aim,
     };
-    // A set writes the element's value, and a double or right click presses it that way: on a
-    // page, still the verified page element.
-    let aim = match press_of(act) {
+    // A set writes the element's value, a click with `how` presses it that way, and a drag
+    // carries it to the drop: on a page, still the verified page element.
+    let aim = match (press_of(act), drop) {
         _ if act.verb == Verb::Set => Aim::Value(Box::new(aim)),
-        Some(press) => Aim::As(press, Box::new(aim)),
-        None => aim,
+        (_, Some(to)) => Aim::Drag(Box::new(aim), to),
+        (Some(press), None) => Aim::As(press, Box::new(aim)),
+        (None, None) => aim,
     };
     let mut acted = step::drive_planned_action(ctx, win, &intent, action, aim, risk, ticket).await;
     // The same action met the same screen once too often. Keys that move a selection or the
@@ -4086,6 +4226,21 @@ async fn act_one(
                 }
                 return Did::ok(format!("done: now in {}", win.app_name));
             }
+            // A drag moved something: the rest of the batch was planned on where it was. A drag
+            // by spots shows its result in the next picture.
+            if act.verb == Verb::Drag {
+                scratch.pictures |= act.at.is_some();
+                return Did {
+                    ok: true,
+                    said: if changed {
+                        "done: the next turn shows where it landed".into()
+                    } else {
+                        "dragged once without a visible change, do not repeat it. Check the next turn, then try another way".into()
+                    },
+                    flow: Flow::Look,
+                    guided: false,
+                };
+            }
             // A right-click's menu is new: the rest of the batch was planned without its items,
             // so the next turn lists them first. A double-click that opened something reads like
             // any click, but never goes again by the pointer, as a plain click.
@@ -4110,6 +4265,12 @@ async fn act_one(
                     Press::Double if changed => Did::ok("done"),
                     Press::Double => Did::ok(
                         "opened once without a visible change, do not repeat it. Check the result or try a different control",
+                    ),
+                    // A cmd- or shift-click changes the selection, like a click, and the batch
+                    // goes on: choosing several items is several presses.
+                    Press::Cmd | Press::Shift if changed => Did::ok("done"),
+                    Press::Cmd | Press::Shift => Did::ok(
+                        "pressed once without a visible change, do not repeat it. Check the result or try a different control",
                     ),
                 };
             }
@@ -4210,10 +4371,12 @@ async fn act_one(
             format!("stopped: {text}"),
             DriveEnd::Ended(StepOutcome::Blocked(text)),
         ),
-        StepOutcome::NeedsForeground(_) => Did::failed(match press_of(act) {
-            _ if act.verb == Verb::Menu => copy::DRIVE_NO_MENUS,
-            Some(Press::Right) => RIGHT_CLICK_REFUSED,
-            Some(Press::Double) => DOUBLE_CLICK_REFUSED,
+        StepOutcome::NeedsForeground(_) => Did::failed(match (act.verb, press_of(act)) {
+            (Verb::Menu, _) => copy::DRIVE_NO_MENUS,
+            (Verb::Drag, _) => NO_BACKGROUND_DRAG,
+            (_, Some(Press::Right)) => RIGHT_CLICK_REFUSED,
+            (_, Some(Press::Double)) => DOUBLE_CLICK_REFUSED,
+            (_, Some(Press::Cmd | Press::Shift)) => NO_BACKGROUND_MODIFIER,
             _ => "the app doesn't take that in the background",
         }),
         StepOutcome::Failed(why) => Did::failed(why),
@@ -5700,6 +5863,12 @@ async fn run(
             let span = match act.caret.as_deref().map(str::trim) {
                 Some(caret) if !caret.is_empty() => span.attr("caret", json!(caret)),
                 _ => span,
+            };
+            // And where a drag lets go.
+            let span = match (act.to, act.to_at) {
+                (Some(to), _) => span.attr("to", json!(to)),
+                (None, Some(to_at)) => span.attr("to_at", json!(to_at)),
+                (None, None) => span,
             };
             // A menu command or a chord is the app's own, never the person's text: keys with no
             // modifier could be typed characters, so they are left out.

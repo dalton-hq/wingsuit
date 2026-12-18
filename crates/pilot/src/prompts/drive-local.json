@@ -133,6 +133,58 @@
             "properties": {
               "do": {
                 "enum": [
+                  "drag"
+                ],
+                "type": "string"
+              },
+              "n": {
+                "type": "integer"
+              },
+              "to": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "do",
+              "n",
+              "to"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "at": {
+                "items": {
+                  "type": "number"
+                },
+                "type": "array"
+              },
+              "do": {
+                "enum": [
+                  "drag"
+                ],
+                "type": "string"
+              },
+              "to_at": {
+                "items": {
+                  "type": "number"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "at",
+              "do",
+              "to_at"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "do": {
+                "enum": [
                   "type"
                 ],
                 "type": "string"

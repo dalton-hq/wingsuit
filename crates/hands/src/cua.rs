@@ -916,9 +916,13 @@ fn window_server_release(win: WindowRef) {
     let _ = win;
 }
 
-/// The cua tools that may tell a background app it is active: each makes the window key first.
+/// The cua tools that may tell a background app it is active: each makes the window key first
+/// (a drag too, by cua's guide).
 fn makes_window_key(tool: &str) -> bool {
-    matches!(tool, "type_text" | "press_key" | "hotkey" | "set_value")
+    matches!(
+        tool,
+        "type_text" | "press_key" | "hotkey" | "set_value" | "drag"
+    )
 }
 
 /// [`Unseen`] as WindowServer reports it.
@@ -1830,6 +1834,43 @@ impl CuaMcpDriver {
     /// Captures are scoped to the same transport as their eventual click.
     /// A capture of its own for one click: taken now, and out of the cache, because the click
     /// consumes its id.
+    /// The capture a point in `win` is mapped against, in its pixels. A capture taken earlier
+    /// is checked against the window list, read now, and its id can go with a click. The next
+    /// point of a batch, straight after a capture of this window, goes in that screenshot's
+    /// pixels with no id: the driver maps it against the session's last screenshot of the
+    /// window. No capture, no list. A window that moved since its capture is refused.
+    async fn point_capture(
+        &self,
+        slot: &mut Option<Transport>,
+        win: WindowRef,
+    ) -> Result<Capture, DriverError> {
+        let cached = slot.as_mut().and_then(|t| t.captures.remove(&win));
+        let recent = slot
+            .as_ref()
+            .and_then(|t| t.frames.get(&win))
+            .filter(|frame| frame.at.elapsed() < RECENT_FRAME)
+            .copied();
+        match (cached, recent) {
+            (None, Some(frame)) => Ok(Capture {
+                id: String::new(),
+                bounds: frame.bounds,
+                scale: frame.scale,
+            }),
+            (cached, _) => {
+                let expected = self.window_on(slot, win).await?.frame;
+                let capture = match cached {
+                    Some(c) if c.bounds == expected => c,
+                    _ => self.click_capture(slot, win).await?,
+                };
+                // A window that moved since would put the point on something else.
+                if capture.bounds != expected {
+                    return Err(DriverError::StaleElement("capture_bounds".into()));
+                }
+                Ok(capture)
+            }
+        }
+    }
+
     async fn click_capture(
         &self,
         slot: &mut Option<Transport>,
@@ -2349,23 +2390,35 @@ impl Driver for CuaMcpDriver {
     /// `double_click` performs AXOpen and `right_click` AXShowMenu, by the element's token, so
     /// neither moves the pointer. A context menu over a covered window is refused
     /// (`context_menu_would_raise_window`), never retried in the foreground.
+    ///
+    /// A ⌘- or ⇧-click has no background route in cua-driver 0.76.3 on macOS: an AX press
+    /// carries no modifier, and cua refuses a modified click in the background, by token or by
+    /// point, because apps can drop modifier state posted to their process (its guide). So it is
+    /// refused here, with nothing sent. Only on a session the user lent the screen does it go,
+    /// by the element's token with `modifier`, in front: cua holds the real modifier keys and
+    /// puts the pointer back.
     async fn press_as(
         &self,
         session: &str,
         target: &ElementRef,
         press: Press,
     ) -> Result<ActionOutcome, DriverError> {
+        let mut args = json!({"element_token": target.token});
         let tool = match press {
             Press::Double => "double_click",
             Press::Right => "right_click",
+            Press::Cmd | Press::Shift => {
+                args["modifier"] = json!([press.modifier()]);
+                "click"
+            }
         };
-        self.act(
-            session,
-            target.win,
-            tool,
-            json!({"element_token": target.token}),
-        )
-        .await
+        let channel = self.session(session);
+        let mut slot = channel.lock().await;
+        let lent = slot.as_ref().is_some_and(|t| t.foreground);
+        if press.modifier().is_some() && !lent {
+            return Err(DriverError::BackgroundUnsupported("modified_click".into()));
+        }
+        self.act_on(&mut slot, target.win, tool, args).await
     }
 
     async fn click_point(
@@ -2386,35 +2439,7 @@ impl Driver for CuaMcpDriver {
         // after it, which name no id.
         let channel = self.session(session);
         let mut slot = channel.lock().await;
-        // A capture taken earlier is checked against the window list, read now, and its id goes
-        // with the click. The next click of a batch, straight after a capture of this window, goes
-        // in that screenshot's pixels with no id: the driver maps it against the session's last
-        // screenshot of the window. No capture, no list.
-        let cached = slot.as_mut().and_then(|t| t.captures.remove(&win));
-        let recent = slot
-            .as_ref()
-            .and_then(|t| t.frames.get(&win))
-            .filter(|frame| frame.at.elapsed() < RECENT_FRAME)
-            .copied();
-        let capture = match (cached, recent) {
-            (None, Some(frame)) => Capture {
-                id: String::new(),
-                bounds: frame.bounds,
-                scale: frame.scale,
-            },
-            (cached, _) => {
-                let expected = self.window_on(&mut slot, win).await?.frame;
-                let capture = match cached {
-                    Some(c) if c.bounds == expected => c,
-                    _ => self.click_capture(&mut slot, win).await?,
-                };
-                // A window that moved since would put the point on something else.
-                if capture.bounds != expected {
-                    return Err(DriverError::StaleElement("capture_bounds".into()));
-                }
-                capture
-            }
-        };
+        let capture = self.point_capture(&mut slot, win).await?;
         let bounds = capture.bounds;
         // A click in front moves the user's real pointer (lent on their yes): it goes back.
         #[cfg(target_os = "macos")]
@@ -2455,6 +2480,58 @@ impl Driver for CuaMcpDriver {
         #[cfg(target_os = "macos")]
         if let Some(home) = lent {
             crate::ax::give_pointer_back(home, (x, y));
+        }
+        done
+    }
+
+    /// cua's `drag` takes window-capture pixels, as a click's point does, but no capture id: it
+    /// maps them against the session's last screenshot of the window, which the capture used
+    /// here is. Background only, as every action: a drop that needs the real pointer is refused
+    /// (`background_unavailable`, reason `drag_and_drop_session`), never retried in front. A
+    /// refusal for want of a screenshot sent nothing: the window is captured again and the drag
+    /// goes once more.
+    async fn drag(
+        &self,
+        session: &str,
+        win: WindowRef,
+        from: (f64, f64),
+        to: (f64, f64),
+    ) -> Result<ActionOutcome, DriverError> {
+        let channel = self.session(session);
+        let mut slot = channel.lock().await;
+        let capture = self.point_capture(&mut slot, win).await?;
+        let bounds = capture.bounds;
+        // A drag in front moves the user's real pointer (lent on their yes): it goes back.
+        #[cfg(target_os = "macos")]
+        let lent = slot
+            .as_ref()
+            .is_some_and(|t| t.foreground)
+            .then(crate::ax::pointer)
+            .flatten();
+        let args = |c: &Capture| {
+            let px = |(x, y): (f64, f64)| ((x - c.bounds.x) * c.scale, (y - c.bounds.y) * c.scale);
+            let ((from_x, from_y), (to_x, to_y)) = (px(from), px(to));
+            json!({
+                "pid": win.pid,
+                "window_id": win.window_id,
+                "from_x": from_x,
+                "from_y": from_y,
+                "to_x": to_x,
+                "to_y": to_y,
+            })
+        };
+        let mut done = self.act_on(&mut slot, win, "drag", args(&capture)).await;
+        if matches!(&done, Err(DriverError::Protocol(code)) if PIXELS_REFUSED.contains(&code.as_str()))
+        {
+            let fresh = self.click_capture(&mut slot, win).await?;
+            if fresh.bounds != bounds {
+                return Err(DriverError::StaleElement("capture_bounds".into()));
+            }
+            done = self.act_on(&mut slot, win, "drag", args(&fresh)).await;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(home) = lent {
+            crate::ax::give_pointer_back(home, to);
         }
         done
     }

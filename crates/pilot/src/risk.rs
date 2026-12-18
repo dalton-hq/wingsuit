@@ -13,6 +13,9 @@ pub const RISKY_WORDS: &[&str] = &[
     "move to trash",
     "trash",
     "empty trash",
+    // The Trash, on a Mac set to British English.
+    "move to bin",
+    "bin",
     "erase",
     "pay",
     "pay now",
@@ -165,6 +168,8 @@ const DELETE_WORDS: &[&str] = &[
     "move to trash",
     "trash",
     "empty trash",
+    "move to bin",
+    "bin",
     "erase",
     "discard",
     "overwrite",

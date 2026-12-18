@@ -445,16 +445,20 @@ pub(crate) enum Aim {
     /// stepper's or date field's value. The intent's dictation is the value.
     Value(Box<Aim>),
     /// What the inner aim finds, pressed with [`Driver::press_as`](wingsuit_hands::Driver::press_as)
-    /// instead of a click: a double-click opens it, a right-click shows its menu.
+    /// instead of a click: a double-click opens it, a right-click shows its menu, a cmd- or
+    /// shift-click adds it to a selection.
     As(Press, Box<Aim>),
+    /// What the inner aim finds (an element, or a point), dragged with
+    /// [`Driver::drag`](wingsuit_hands::Driver::drag) to this point in global screen points.
+    Drag(Box<Aim>, (f64, f64)),
 }
 
 impl Aim {
-    /// What the action is aimed at: a wrapper's inner aim ([`Aim::Value`], [`Aim::As`]), else
-    /// the aim itself.
+    /// What the action is aimed at: a wrapper's inner aim ([`Aim::Value`], [`Aim::As`],
+    /// [`Aim::Drag`]), else the aim itself.
     fn target(&self) -> &Aim {
         match self {
-            Aim::Value(inner) | Aim::As(_, inner) => inner,
+            Aim::Value(inner) | Aim::As(_, inner) | Aim::Drag(inner, _) => inner,
             aim => aim,
         }
     }
@@ -1293,7 +1297,9 @@ async fn attempt(
             }
             Verdict::Fire | Verdict::FireAfterConfirm => {}
         }
-        if matches!(action, ActionKind::Drag | ActionKind::Focus) {
+        // A drag needs somewhere to let go: only the task loop's own drag names one.
+        let dropped = forced.is_some_and(|f| matches!(f.aim, Aim::Drag(..)));
+        if action == ActionKind::Focus || (action == ActionKind::Drag && !dropped) {
             return StepOutcome::Failed(format!("{} is not supported", action_verb(action)));
         }
         // An exact size has no key: the driver sets it through the app's scripting.
@@ -1382,7 +1388,7 @@ async fn attempt(
                         (None, None, None)
                     }
                     _ if target.menu.is_some() => (None, app_windows(ctx, win.win.pid).await, None),
-                    ActionKind::Click | ActionKind::Select if !dismiss
+                    ActionKind::Click | ActionKind::Select | ActionKind::Drag if !dismiss
                         && seen.snapshot().is_some() =>
                         (None, None, verify::capture(ctx, win).await),
                     _ => (None, None, None),
@@ -3940,9 +3946,24 @@ async fn act(
             (ActionKind::Click, Some(el)) if let Some(Aim::As(press, _)) = aim => {
                 d.press_as(s, el, *press).await.map(Some)
             }
-            (ActionKind::Click, None) if matches!(aim, Some(Aim::As(..))) => Err(
-                DriverError::NotFound("no element to double or right click".into()),
-            ),
+            (ActionKind::Click, None) if matches!(aim, Some(Aim::As(..))) => {
+                Err(DriverError::NotFound("no element to press that way".into()))
+            }
+            // A drag: pressed at the element's centre (or the point the ghost cursor showed),
+            // let go at the drop. Never from a password field.
+            (ActionKind::Drag, el)
+                if let Some(Aim::Drag(_, to)) = aim
+                    && !target.secure =>
+            {
+                let from = match (el, target.point) {
+                    (Some(_), _) => target.frame.map(|f| f.center()),
+                    (None, point) => point,
+                };
+                match from {
+                    Some(from) => d.drag(s, win.win, from, *to).await.map(Some),
+                    None => Err(DriverError::NotFound("nothing to drag".into())),
+                }
+            }
             (ActionKind::Click | ActionKind::Select, Some(el)) => d.click(s, el).await.map(Some),
             // Only pixels located it: click the point the ghost cursor showed.
             (ActionKind::Click | ActionKind::Select, None) if target.point.is_some() => {
@@ -5291,7 +5312,7 @@ fn forced_target(seen: &Seen, win: &WindowInfo, intent: &Intent, f: &Forced) -> 
         }),
         Aim::App(_) => seen.target(1),
         // `target` never returns a wrapper.
-        Aim::Value(_) | Aim::As(..) => None,
+        Aim::Value(_) | Aim::As(..) | Aim::Drag(..) => None,
     }
 }
 

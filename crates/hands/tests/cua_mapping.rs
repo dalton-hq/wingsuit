@@ -1919,6 +1919,292 @@ async fn double_and_right_click_go_by_token_in_the_background() {
     }
 }
 
+/// A drag goes press, move and release in the window's own capture pixels, in the background,
+/// with no new-window wait. It names no capture (cua's drag takes none: it maps the points
+/// against the session's last screenshot of the window, which is the drag's own capture), holds
+/// no modifier, and never borrows the desktop scope. The next drag of a batch takes no capture.
+#[tokio::test(start_paused = true)]
+async fn drag_goes_in_window_pixels_in_the_background() {
+    let fake = FakeCua::new(&[]);
+    fake.set(
+        "get_window_state",
+        capture_reply(1312.0, TEXTEDIT_BOUNDS, "cap-1"),
+    );
+    let d = fake.driver();
+    d.drag("A", TEXTEDIT, (205.0, 134.0), (305.0, 234.0))
+        .await
+        .unwrap();
+    let args = fake.last_args("drag");
+    assert_background_no_wait(&args, "drag");
+    assert_eq!(args["pid"], 58107, "{args}");
+    assert_eq!(args["window_id"], 94013, "{args}");
+    assert_close(&args["from_x"], 20.0);
+    assert_close(&args["from_y"], 84.0);
+    assert_close(&args["to_x"], 220.0);
+    assert_close(&args["to_y"], 284.0);
+    for absent in [
+        "capture_id",
+        "modifier",
+        "scope",
+        "target",
+        "element_token",
+        "x",
+        "y",
+    ] {
+        assert!(args.get(absent).is_none(), "{absent}: {args}");
+    }
+    let capture = fake.last_args("get_window_state");
+    assert_eq!(capture["include_accessibility_tree"], false, "{capture}");
+    assert_eq!(fake.count("click"), 0);
+
+    let captured = fake.count("get_window_state");
+    d.drag("A", TEXTEDIT, (215.0, 144.0), (205.0, 134.0))
+        .await
+        .unwrap();
+    assert_eq!(
+        fake.count("get_window_state"),
+        captured,
+        "no capture for the next drag"
+    );
+    let args = fake.last_args("drag");
+    assert_close(&args["from_x"], 40.0);
+    assert_close(&args["to_y"], 84.0);
+}
+
+/// A ⌘-click adds an item to a selection and a ⇧-click extends one. cua 0.76.3 refuses a
+/// modified click in the background on macOS, by token or by point: its guide says apps "can
+/// discard PID-routed modifier state", so it "refuses that background combination", and an AX
+/// press carries no modifier at all. So the driver refuses it itself and sends nothing. On a
+/// session the user lent the screen it goes by the element's token with the modifier, in front,
+/// where cua holds the real modifier keys and puts the pointer back.
+#[tokio::test]
+async fn cmd_and_shift_clicks_go_by_token_and_only_in_front() {
+    let fake = FakeCua::new(&[]);
+    let d = fake.driver();
+    for press in [Press::Cmd, Press::Shift] {
+        assert_eq!(
+            d.press_as("A", &text_area(), press).await,
+            Err(DriverError::BackgroundUnsupported("modified_click".into()))
+        );
+    }
+    assert!(
+        fake.tool_calls().is_empty(),
+        "nothing is sent: {:?}",
+        fake.tool_calls()
+    );
+
+    d.set_foreground_allowed("A", true).await.unwrap();
+    for (press, key) in [(Press::Cmd, "cmd"), (Press::Shift, "shift")] {
+        d.press_as("A", &text_area(), press).await.unwrap();
+        let args = fake.last_args("click");
+        assert_eq!(args["element_token"], "s00000003:1", "{args}");
+        assert_eq!(args["modifier"], json!([key]), "{args}");
+        assert_eq!(args["delivery_mode"], "foreground", "{args}");
+        assert_eq!(args["window_id"], 94013, "{args}");
+        assert_eq!(args["post_action_wait"], "none", "{args}");
+        for absent in ["x", "y", "count", "button", "foreground_fallback"] {
+            assert!(args.get(absent).is_none(), "{absent}: {args}");
+        }
+    }
+    assert_eq!(fake.count("click"), 2);
+    // Another agent's session stays in the background: refused there.
+    assert_eq!(
+        d.press_as("B", &text_area(), Press::Cmd).await,
+        Err(DriverError::BackgroundUnsupported("modified_click".into()))
+    );
+    assert_eq!(fake.count("click"), 2);
+}
+
+/// A driver with no route for a ⌘- or ⇧-click refuses it, as it does a double or right click.
+#[tokio::test]
+async fn presses_without_a_route_are_refused_by_name() {
+    struct Bare;
+    #[async_trait::async_trait]
+    impl Driver for Bare {
+        async fn list_windows(
+            &self,
+        ) -> Result<Vec<wingsuit_proto::screen::WindowInfo>, DriverError> {
+            Ok(Vec::new())
+        }
+        async fn list_apps(&self) -> Result<Vec<String>, DriverError> {
+            Ok(Vec::new())
+        }
+        async fn snapshot(
+            &self,
+            _: &str,
+            _: WindowRef,
+        ) -> Result<wingsuit_proto::screen::WindowSnapshot, DriverError> {
+            Err(DriverError::NotFound("none".into()))
+        }
+        async fn click(
+            &self,
+            _: &str,
+            _: &ElementRef,
+        ) -> Result<wingsuit_hands::ActionOutcome, DriverError> {
+            Err(DriverError::NotFound("none".into()))
+        }
+        async fn click_point(
+            &self,
+            _: &str,
+            _: WindowRef,
+            _: f64,
+            _: f64,
+        ) -> Result<wingsuit_hands::ActionOutcome, DriverError> {
+            Err(DriverError::NotFound("none".into()))
+        }
+        async fn type_text(
+            &self,
+            _: &str,
+            _: &ElementRef,
+            _: &str,
+        ) -> Result<wingsuit_hands::ActionOutcome, DriverError> {
+            Err(DriverError::NotFound("none".into()))
+        }
+        async fn press_keys(
+            &self,
+            _: &str,
+            _: WindowRef,
+            _: &str,
+        ) -> Result<wingsuit_hands::ActionOutcome, DriverError> {
+            Err(DriverError::NotFound("none".into()))
+        }
+        async fn scroll(
+            &self,
+            _: &str,
+            _: &ElementRef,
+            _: i32,
+        ) -> Result<wingsuit_hands::ActionOutcome, DriverError> {
+            Err(DriverError::NotFound("none".into()))
+        }
+        async fn set_value(
+            &self,
+            _: &str,
+            _: &ElementRef,
+            _: &str,
+        ) -> Result<wingsuit_hands::ActionOutcome, DriverError> {
+            Err(DriverError::NotFound("none".into()))
+        }
+        async fn open_app(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<wingsuit_proto::screen::WindowInfo, DriverError> {
+            Err(DriverError::NotFound("none".into()))
+        }
+        async fn capture_png(&self, _: &str, _: WindowRef) -> Result<Vec<u8>, DriverError> {
+            Err(DriverError::NotFound("none".into()))
+        }
+        async fn end_session(&self, _: &str) -> Result<(), DriverError> {
+            Ok(())
+        }
+    }
+    for (press, name) in [
+        (Press::Double, "double_click"),
+        (Press::Right, "right_click"),
+        (Press::Cmd, "modified_click"),
+        (Press::Shift, "modified_click"),
+    ] {
+        assert_eq!(
+            Bare.press_as("A", &text_area(), press).await,
+            Err(DriverError::BackgroundUnsupported(name.into()))
+        );
+    }
+}
+
+/// cua makes the window key for a background drag (its guide), as it does for a key: the app is
+/// told afterwards it is not active, so it never draws as the front app behind the user's.
+#[tokio::test(start_paused = true)]
+async fn a_background_drag_releases_its_app() {
+    let fake = FakeCua::new(&[]);
+    fake.set(
+        "get_window_state",
+        capture_reply(1312.0, TEXTEDIT_BOUNDS, "cap-1"),
+    );
+    let released = Arc::new(Mutex::new(Vec::new()));
+    let seen = released.clone();
+    let d = fake
+        .driver()
+        .with_release(move |win| seen.lock().unwrap().push(win));
+    d.drag("A", TEXTEDIT, (205.0, 134.0), (305.0, 234.0))
+        .await
+        .unwrap();
+    assert_eq!(*released.lock().unwrap(), vec![TEXTEDIT]);
+}
+
+/// A drag that starts a drag-and-drop session the app does not drop in the background
+/// (`drag_and_drop_session`), or a toolkit that reads the hardware pointer, is refused, never
+/// tried again in the foreground. A window that moved since its capture is not dragged at all.
+#[tokio::test(start_paused = true)]
+async fn a_drag_refused_in_the_background_stays_refused() {
+    let fake = FakeCua::new(&[]);
+    fake.set(
+        "get_window_state",
+        capture_reply(1312.0, TEXTEDIT_BOUNDS, "cap-1"),
+    );
+    let d = fake.driver();
+    fake.reply_once(
+        "drag",
+        json!({
+            "isError": true,
+            "content": [{"type": "text", "text": "the drop did not land"}],
+            "structuredContent": {"code": "background_unavailable", "effect": "refused",
+                                  "reason": "drag_and_drop_session",
+                                  "escalation": {"recommended": "foreground"}}
+        }),
+    );
+    assert_eq!(
+        d.drag("A", TEXTEDIT, (205.0, 134.0), (305.0, 234.0)).await,
+        Err(DriverError::BackgroundUnsupported(
+            "background_unavailable".into()
+        ))
+    );
+    assert_eq!(fake.count("drag"), 1, "never sent again");
+    for (_, tool, args) in fake.tool_calls() {
+        assert_ne!(args["delivery_mode"], "foreground", "{tool}: {args}");
+    }
+
+    tokio::time::advance(Duration::from_secs(3)).await;
+    fake.set(
+        "get_window_state",
+        capture_reply(1312., (300., 92., 656., 422.), "moved"),
+    );
+    assert!(matches!(
+        d.drag("A", TEXTEDIT, (205.0, 134.0), (305.0, 234.0)).await,
+        Err(DriverError::StaleElement(_))
+    ));
+    assert_eq!(fake.count("drag"), 1);
+}
+
+/// cua refuses a drag it has no screenshot of the window for, sending nothing: the window is
+/// captured again and the same drag sent once more, in the new capture's pixels.
+#[tokio::test(start_paused = true)]
+async fn a_drag_without_a_screenshot_captures_and_goes_once_more() {
+    let fake = FakeCua::new(&[]);
+    // The first capture is 2 pixels a point, the one after it 1.
+    fake.reply_once(
+        "get_window_state",
+        capture_reply(1312.0, TEXTEDIT_BOUNDS, "cap-1"),
+    );
+    fake.set(
+        "get_window_state",
+        capture_reply(656.0, TEXTEDIT_BOUNDS, "cap-2"),
+    );
+    fake.reply_once(
+        "drag",
+        json!({"isError": true, "content": [{"type": "text", "text": "no screenshot"}],
+               "structuredContent": {"code": "screenshot_context_missing"}}),
+    );
+    let d = fake.driver();
+    d.drag("A", TEXTEDIT, (205.0, 134.0), (305.0, 234.0))
+        .await
+        .unwrap();
+    assert_eq!(fake.count("drag"), 2);
+    assert_eq!(fake.count("get_window_state"), 2);
+    let args = fake.last_args("drag");
+    assert_close(&args["from_x"], 10.0);
+    assert_close(&args["to_y"], 142.0);
+}
+
 #[tokio::test]
 async fn doctor_calls_are_read_only() {
     let fake = FakeCua::new(&[]);

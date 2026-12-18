@@ -596,6 +596,133 @@ async fn an_app_that_refuses_background_input_takes_it_only_in_the_foreground() 
     assert!(d.type_text("B", &eref(&snap, 0), " eggs").await.is_ok());
 }
 
+/// A drag is recorded with its window and both ends in screen points, runs the window's drag
+/// effect, and is refused like any other call of an app that takes input only in front.
+#[tokio::test]
+async fn a_drag_is_recorded_with_both_ends_and_runs_its_effect() {
+    let (d, _) = fake_with_notes();
+    d.on_drag(WIN, |snap| snap.elements.retain(|e| e.label != "Done"));
+    let out = d
+        .drag("A", WIN, (60.0, 40.0), (200.0, 250.0))
+        .await
+        .unwrap();
+    assert!(out.ok);
+    assert_eq!(out.effect, Effect::Unverifiable, "a drag is never verified");
+    assert_eq!(
+        d.calls(),
+        vec![DriverCall::Drag {
+            session: "A".into(),
+            win: WIN,
+            from: (60.0, 40.0),
+            to: (200.0, 250.0),
+        }]
+    );
+    assert_eq!(d.calls()[0].method(), "drag");
+    assert!(
+        d.snapshot_of(WIN)
+            .unwrap()
+            .elements
+            .iter()
+            .all(|e| e.label != "Done")
+    );
+    // A window that is not there is not dragged in.
+    let gone = WindowRef {
+        pid: 1,
+        window_id: 1,
+    };
+    assert!(matches!(
+        d.drag("A", gone, (1.0, 1.0), (2.0, 2.0)).await,
+        Err(DriverError::NotFound(_))
+    ));
+    d.needs_foreground("drag");
+    assert!(matches!(
+        d.drag("A", WIN, (60.0, 40.0), (200.0, 250.0)).await,
+        Err(DriverError::BackgroundUnsupported(_))
+    ));
+}
+
+/// A driver with no route for a drag refuses it, as it does any background action it cannot do.
+#[tokio::test]
+async fn a_driver_without_a_drag_route_refuses_it() {
+    struct NoDrag(FakeDriver);
+    #[async_trait::async_trait]
+    impl Driver for NoDrag {
+        async fn list_windows(&self) -> Result<Vec<WindowInfo>, DriverError> {
+            self.0.list_windows().await
+        }
+        async fn list_apps(&self) -> Result<Vec<String>, DriverError> {
+            self.0.list_apps().await
+        }
+        async fn snapshot(&self, s: &str, w: WindowRef) -> Result<WindowSnapshot, DriverError> {
+            self.0.snapshot(s, w).await
+        }
+        async fn click(
+            &self,
+            s: &str,
+            t: &ElementRef,
+        ) -> Result<wingsuit_hands::ActionOutcome, DriverError> {
+            self.0.click(s, t).await
+        }
+        async fn click_point(
+            &self,
+            s: &str,
+            w: WindowRef,
+            x: f64,
+            y: f64,
+        ) -> Result<wingsuit_hands::ActionOutcome, DriverError> {
+            self.0.click_point(s, w, x, y).await
+        }
+        async fn type_text(
+            &self,
+            s: &str,
+            t: &ElementRef,
+            text: &str,
+        ) -> Result<wingsuit_hands::ActionOutcome, DriverError> {
+            self.0.type_text(s, t, text).await
+        }
+        async fn press_keys(
+            &self,
+            s: &str,
+            w: WindowRef,
+            keys: &str,
+        ) -> Result<wingsuit_hands::ActionOutcome, DriverError> {
+            self.0.press_keys(s, w, keys).await
+        }
+        async fn scroll(
+            &self,
+            s: &str,
+            t: &ElementRef,
+            dy: i32,
+        ) -> Result<wingsuit_hands::ActionOutcome, DriverError> {
+            self.0.scroll(s, t, dy).await
+        }
+        async fn set_value(
+            &self,
+            s: &str,
+            t: &ElementRef,
+            v: &str,
+        ) -> Result<wingsuit_hands::ActionOutcome, DriverError> {
+            self.0.set_value(s, t, v).await
+        }
+        async fn open_app(&self, s: &str, app: &str) -> Result<WindowInfo, DriverError> {
+            self.0.open_app(s, app).await
+        }
+        async fn capture_png(&self, s: &str, w: WindowRef) -> Result<Vec<u8>, DriverError> {
+            self.0.capture_png(s, w).await
+        }
+        async fn end_session(&self, s: &str) -> Result<(), DriverError> {
+            self.0.end_session(s).await
+        }
+    }
+    let (fake, _) = fake_with_notes();
+    let d = NoDrag(fake);
+    assert_eq!(
+        d.drag("A", WIN, (60.0, 40.0), (200.0, 250.0)).await,
+        Err(DriverError::BackgroundUnsupported("drag".into()))
+    );
+    assert!(d.0.calls().is_empty());
+}
+
 // ---------------------------------------------------------------- menus
 
 fn menu(path: &[&str], enabled: bool) -> wingsuit_proto::screen::MenuCommand {

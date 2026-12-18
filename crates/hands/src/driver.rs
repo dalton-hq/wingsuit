@@ -281,6 +281,22 @@ pub enum Press {
     Double,
     /// Shows the item's context menu (AXShowMenu), as a right-click does.
     Right,
+    /// A click with ⌘ held: adds the item to a selection, or takes it out (a link opens in a new
+    /// tab).
+    Cmd,
+    /// A click with ⇧ held: extends a selection to the item.
+    Shift,
+}
+
+impl Press {
+    /// The modifier key a modified click holds: `None` for a double or right click.
+    pub fn modifier(self) -> Option<&'static str> {
+        match self {
+            Press::Double | Press::Right => None,
+            Press::Cmd => Some("cmd"),
+            Press::Shift => Some("shift"),
+        }
+    }
 }
 
 /// Background GUI automation. Every action is delivered without activating or
@@ -573,8 +589,9 @@ pub trait Driver: Send + Sync {
     }
 
     /// Presses the element `press`-wise, by its token, in the background: a double-click opens
-    /// it, a right-click shows its context menu. A driver without such a route refuses, and a
-    /// context menu over a covered window is refused too (it would raise the window).
+    /// it, a right-click shows its context menu, a ⌘- or ⇧-click adds it to a selection or
+    /// extends one. A driver without such a route refuses, and a context menu over a covered
+    /// window is refused too (it would raise the window).
     async fn press_as(
         &self,
         session: &str,
@@ -586,9 +603,26 @@ pub trait Driver: Send + Sync {
             match press {
                 Press::Double => "double_click",
                 Press::Right => "right_click",
+                Press::Cmd | Press::Shift => "modified_click",
             }
             .into(),
         ))
+    }
+
+    /// Presses at `from`, moves to `to` and releases there, in window `win`, in the background:
+    /// both ends in global screen points. The user's pointer never moves and the window is never
+    /// raised. A drag is never verified by the driver: what moved shows in the next read. A
+    /// driver without a background route refuses, and so does an app whose drop needs the real
+    /// pointer (a drag-and-drop session that does not land in the background).
+    async fn drag(
+        &self,
+        session: &str,
+        win: WindowRef,
+        from: (f64, f64),
+        to: (f64, f64),
+    ) -> Result<ActionOutcome, DriverError> {
+        let _ = (session, win, from, to);
+        Err(DriverError::BackgroundUnsupported("drag".into()))
     }
 
     /// Launch (or resolve, if running) an app without activating it, and

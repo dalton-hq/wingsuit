@@ -40,6 +40,18 @@ fn move_to_trash_phrase() {
     assert!(!rule_floor("Move to folder", None));
 }
 
+/// A Mac set to British English calls the Trash the Bin: a drop on it, or Move to Bin, deletes
+/// just the same.
+#[test]
+fn the_bin_is_the_trash() {
+    for label in ["Bin", "Move to Bin", "Empty Bin…"] {
+        assert!(rule_floor(label, None), "{label}");
+        assert_eq!(category(label, None), Some(RiskCategory::Delete), "{label}");
+    }
+    assert!(!rule_floor("Binder", None));
+    assert!(!rule_floor("Cabinet", None));
+}
+
 #[test]
 fn punctuation_separates_words() {
     assert!(rule_floor("Delete, forever", None));
@@ -48,7 +60,7 @@ fn punctuation_separates_words() {
 
 #[test]
 fn pinned_lists_are_complete() {
-    assert_eq!(RISKY_WORDS.len(), 41);
+    assert_eq!(RISKY_WORDS.len(), 43);
     assert_eq!(RISKY_KEYS.len(), 6);
     for w in ["reply all", "log out", "replace all", "place order"] {
         assert!(RISKY_WORDS.contains(&w), "{w}");
