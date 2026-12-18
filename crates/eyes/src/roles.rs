@@ -2,7 +2,8 @@
 
 /// Roles worth offering to the picker. `AXButton`, `AXTextArea` and
 /// `AXMenuButton` are seen in captured fixtures; the rest are the standard
-/// macOS role strings the same driver passes through unchanged.
+/// macOS role strings the same driver passes through unchanged. Sliders,
+/// steppers (`AXIncrementor`) and date and time fields take a value (`set`).
 pub const ACTIONABLE_ROLES: &[&str] = &[
     "AXButton",
     "AXMenuItem",
@@ -18,6 +19,9 @@ pub const ACTIONABLE_ROLES: &[&str] = &[
     "AXCell",
     "AXRow",
     "AXSlider",
+    "AXIncrementor",
+    "AXDateField",
+    "AXTimeField",
     "AXDisclosureTriangle",
     "AXMenuButton",
 ];
@@ -39,6 +43,9 @@ pub fn short_role(role: &str) -> &str {
         "AXCell" => "cell",
         "AXRow" => "row",
         "AXSlider" => "slider",
+        "AXIncrementor" => "stepper",
+        "AXDateField" => "date",
+        "AXTimeField" => "time",
         "AXDisclosureTriangle" => "disclosure",
         "AXMenuButton" => "menu",
         "AXScrollArea" => "scroll",
