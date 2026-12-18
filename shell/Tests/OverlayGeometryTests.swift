@@ -12,6 +12,20 @@ private let main1440 = FakeScreen(frame: CGRect(x: 0, y: 0, width: 1440, height:
 /// Top-left global coordinates of the main screen, as Accessibility and cua-driver use.
 private let screenTL = CGRect(x: 0, y: 0, width: 1440, height: 900)
 
+/// Whether any point of `rect` (on a half-point grid) lies inside `shape`.
+private func covers(_ rect: CGRect, _ shape: Path) -> Bool {
+    var y = rect.minY
+    while y <= rect.maxY {
+        var x = rect.minX
+        while x <= rect.maxX {
+            if shape.contains(CGPoint(x: x, y: y)) { return true }
+            x += 0.5
+        }
+        y += 0.5
+    }
+    return false
+}
+
 func overlayGeometryTests() {
     test("overlay windows and clickable marks never scale into place") {
         MainActor.assumeIsolated {
@@ -100,12 +114,46 @@ func overlayGeometryTests() {
         expectEqual(same, next)  // the same target does not restart the glide
     }
 
-    test("the overlay redraws once when the last glide settles, so idle cursors stop animating") {
+    test("the overlay redraws once when the last landing pulse ends, so idle cursors stop animating") {
         let a = Glide(from: .zero, to: CGPoint(x: 10, y: 0), startNs: 0, durationMs: 180)
         let b = Glide(from: .zero, to: CGPoint(x: 10, y: 0), startNs: 100 * ms, durationMs: 180)
-        expectEqual(Glide.settleDelayMs([a, b], nowNs: 50 * ms), 230)
-        expectEqual(Glide.settleDelayMs([a, b], nowNs: 300 * ms), nil)  // all settled
+        expectEqual(Glide.settleDelayMs([a, b], nowNs: 50 * ms), 230 + Glide.landingMs)
+        expectEqual(Glide.settleDelayMs([a, b], nowNs: (280 + UInt64(Glide.landingMs)) * ms), nil)  // all settled
         expectEqual(Glide.settleDelayMs([], nowNs: 0), nil)
+    }
+
+    test("a ghost cursor flies a gentle arc that bows up, and lands exactly") {
+        let glide = Glide(from: CGPoint(x: 0, y: 200), to: CGPoint(x: 300, y: 200), startNs: 0, durationMs: 180)
+        let mid = glide.position(at: 60 * ms)
+        expect(mid.y < 200 - 5, "the path rises off the straight line: \(mid)")
+        expect(mid.y > 200 - 0.25 * 300, "but only gently: \(mid)")
+        expectEqual(glide.position(at: 180 * ms), CGPoint(x: 300, y: 200))
+        // A long trip arcs no higher than a short one would look silly at: the bow is capped.
+        let far = Glide(from: CGPoint(x: 0, y: 500), to: CGPoint(x: 2000, y: 500), startNs: 0, durationMs: 180)
+        expect(far.position(at: 60 * ms).y > 500 - Glide.maxBow - 1, "capped bow")
+        // Straight up and down it still bows, sideways.
+        let down = Glide(from: CGPoint(x: 100, y: 0), to: CGPoint(x: 100, y: 300), startNs: 0, durationMs: 180)
+        expect(abs(down.position(at: 60 * ms).x - 100) > 5, "a vertical trip bows too")
+    }
+
+    test("the trail follows the cursor along its arc, from behind it to the tip") {
+        let glide = Glide(from: CGPoint(x: 0, y: 200), to: CGPoint(x: 300, y: 200), startNs: 0, durationMs: 180)
+        let trail = glide.trail(at: 60 * ms)
+        expect(trail.count >= 4, "a smooth trail: \(trail.count) points")
+        expectEqual(trail.last, glide.position(at: 60 * ms))
+        expect(trail.first!.x < trail.last!.x, "it starts behind the cursor")
+        expect(glide.trail(at: 0).isEmpty, "no trail before it moves")
+        expect(glide.trail(at: 180 * ms).isEmpty, "no trail once it lands")
+    }
+
+    test("the landing pulse grows and fades out after arrival") {
+        let glide = Glide(from: .zero, to: CGPoint(x: 10, y: 10), startNs: 0, durationMs: 180)
+        expectEqual(glide.landing(at: 90 * ms), nil)
+        let early = glide.landing(at: 200 * ms)!, late = glide.landing(at: (180 + UInt64(Glide.landingMs) - 20) * ms)!
+        expect(late > early, "it grows: \(early) → \(late)")
+        expectEqual(glide.landing(at: (180 + UInt64(Glide.landingMs)) * ms), nil)
+        let still = Glide(from: CGPoint(x: 10, y: 10), to: CGPoint(x: 10, y: 10), startNs: 0, durationMs: 180)
+        expectEqual(still.landing(at: 200 * ms), nil, "no pulse for a cursor that did not move")
     }
 
     test("the fastest cursor setting jumps instead of gliding") {
@@ -113,12 +161,14 @@ func overlayGeometryTests() {
         expectEqual(glide.position(at: 0), CGPoint(x: 10, y: 10))
     }
 
-    test("cursor animation ends on arrival and respects Reduce Motion") {
+    test("cursor animation ends after its landing pulse and respects Reduce Motion") {
         let glide = Glide(from: .zero, to: CGPoint(x: 10, y: 10), startNs: 0, durationMs: 180)
         expect(glide.animates(at: 90 * ms, motion: true, reduceMotion: false), "travel")
+        expect(glide.animates(at: 200 * ms, motion: true, reduceMotion: false), "the landing pulse")
         expect(!glide.animates(at: 90 * ms, motion: true, reduceMotion: true), "Reduce Motion")
         expect(!glide.animates(at: 90 * ms, motion: false, reduceMotion: false), "still snapshots")
-        for now in [180, 480, 531, 950, 3_950] as [UInt64] {
+        let end = 180 + UInt64(Glide.landingMs)
+        for now in [end, end + 300, 950, 3_950] as [UInt64] {
             expect(!glide.animates(at: now * ms, motion: true, reduceMotion: false), "no idle timeline")
             expectEqual(glide.position(at: now * ms), glide.to)
         }
@@ -136,7 +186,7 @@ func overlayGeometryTests() {
         let first = model.drawings
         expectEqual(draw(2, 0, 500), nil)
         expectEqual(model.drawings, first)
-        expectEqual(draw(3, 100, 600), 180)
+        expectEqual(draw(3, 100, 600), 180 + Glide.landingMs)  // the glide, then its landing pulse
         guard let moving = model.drawings.first?.glide else { return expect(false, "missing glide") }
         expectEqual(moving.from, CGPoint(x: 0, y: 42))
         expectEqual(moving.to, CGPoint(x: 100, y: 42))
@@ -173,13 +223,14 @@ func overlayGeometryTests() {
                         expect(bounds.insetBy(dx: 8, dy: 8).contains(layout.tag), "whole tag on screen")
                         expectEqual(layout.tag.width, min(width, 300, bounds.width - 16))
                         expect(bounds.contains(layout.arrow), "arrow reaches the edge without clipping")
-                        expect(!layout.tag.intersects(layout.arrow), "the action never hides the tip")
+                        expect(!covers(layout.tag, layout.pointer), "the tag never hides the pointer at \(tip)")
                     }
                 }
             }
         }
+        // In open space the tag tucks in at the pointer's tail, Figma-close, not floating away.
         let middle = GhostCursorLayout(tip: CGPoint(x: 400, y: 200), in: screenTL, tagWidth: 90)
-        expectEqual(middle?.tag, CGRect(x: 418, y: 226, width: 90, height: 25))
+        expectEqual(middle?.tag, CGRect(x: 413, y: 217, width: 90, height: 22))
         expectEqual(GhostCursorLayout(tip: CGPoint(x: 1440, y: 20), in: screenTL, tagWidth: 90)?.tag, nil)
     }
 
@@ -348,6 +399,35 @@ func overlayGeometryTests() {
                                               countdownMs: 3000), expiresAtNs: nil)
         let pieces = OverlayLayout.interactivePieces([2: confirm], screens: [main1440])
         expectEqual(pieces["2.confirm"]?.frame.size, ConfirmCard.size(title: "Sending in 3 s"))
+    }
+
+    test("the ring hugs its target and draws itself from the top-right corner, its dot riding the head") {
+        let target = CGRect(x: 113, y: 49, width: 105, height: 44)
+        let ring = CircleMark.ringFrame(for: target)
+        expectEqual(ring, target.insetBy(dx: -CircleMark.pad, dy: -CircleMark.pad))
+        let r = RingGeometry(ring: ring)
+        expect(r.radius <= ring.height / 2 && r.radius <= RingGeometry.maxRadius, "a soft corner: \(r.radius)")
+        let start = r.head(at: 0), end = r.head(at: 1)
+        expect(hypot(start.x - end.x, start.y - end.y) < 0.5, "a closed ring: \(start) \(end)")
+        expect(start.x > ring.midX && start.y < ring.midY, "it starts at the top-right corner: \(start)")
+        let quarter = r.head(at: 0.2)
+        expect(quarter.y > start.y + 5, "and runs clockwise, down the right side first: \(quarter)")
+        // A small square target still gets a round ring, never a pinched one.
+        let dot = RingGeometry(ring: CircleMark.ringFrame(for: CGRect(x: 0, y: 0, width: 16, height: 16)))
+        expectEqual(dot.radius, dot.ring.width / 2)
+    }
+
+    test("the arrow is a curve from the note to the field, its head on the end and pointing in") {
+        let field = CGRect(x: 26, y: 56, width: 207, height: 44)
+        let canvas = CGRect(x: 0, y: 0, width: 540, height: 142)
+        let l = ArrowNoteMark.layout(target: field, text: "Paste the invoice number from the email here", screen: canvas)
+        let leader = Leader(from: l.from, to: l.to)
+        let mid = leader.point(at: 0.5)
+        let straight = CGPoint(x: (l.from.x + l.to.x) / 2, y: (l.from.y + l.to.y) / 2)
+        expect(hypot(mid.x - straight.x, mid.y - straight.y) > 3, "it curves: \(mid)")
+        expectEqual(leader.point(at: 1), l.to)
+        let d = leader.direction(at: 1)
+        expect(d.dx < 0, "the head points left, into the field: \(d)")
     }
 
     test("the arrow runs from its note card to the field, right of it when there is room") {

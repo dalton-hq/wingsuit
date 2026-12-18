@@ -200,6 +200,7 @@ enum OverlaySamples {
         var out = scenes.map { scene in
             (scene.name, AnyView(OverlaySceneView(scene: scene.name).padding(16).background(SnapshotCanvas())))
         }
+        out.append(("mark-cursor-flight", AnyView(CursorFlightScene().padding(16).background(SnapshotCanvas()))))
         out.append(("overlay", AnyView(sheet)))
         return out
     }
@@ -220,6 +221,28 @@ enum OverlaySamples {
         }
         .padding(32)
         .background(SnapshotCanvas())
+    }
+}
+
+/// A ghost cursor caught mid-glide (its trail) and one just landed (its pulse), frozen for review.
+struct CursorFlightScene: View {
+    var body: some View {
+        let size = OverlaySamples.card
+        let space = MarkSpace(screenFrame: CGRect(origin: .zero, size: size), primaryHeight: size.height)
+        let ms: UInt64 = 1_000_000
+        let flying = Glide(from: CGPoint(x: 30, y: 110), to: CGPoint(x: 250, y: 70), startNs: 0, durationMs: 180)
+        let landed = Glide(from: CGPoint(x: 260, y: 120), to: CGPoint(x: 400, y: 60), startNs: 0, durationMs: 180)
+        return ZStack(alignment: .topLeading) {
+            Theme.appSurface
+            SceneBackdrop(scene: "mark-ghost-cursors")
+            GhostCursorMark(agent: "A", label: "Clicking Layer mask", state: .working, glide: flying, space: space,
+                            frozenNs: 70 * ms)
+            GhostCursorMark(agent: "B", label: "Typing", state: .working, glide: landed, space: space,
+                            frozenNs: 180 * ms + 110 * ms)
+        }
+        .frame(width: size.width, height: size.height, alignment: .topLeading)
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Theme.glassBorder, lineWidth: 1))
     }
 }
 

@@ -21,15 +21,17 @@ enum TextMetrics {
     }
 }
 
-/// The classic pointer: tip at the top-left of its frame.
+/// The pointer: tip at the top-left of its frame. A slimmer, modern take on the classic arrow; drawn
+/// with round joins so its corners read soft at overlay size.
 struct CursorArrow: Shape {
+    /// The outline in a 12 × 19 box, tip at the origin.
+    static let points: [(CGFloat, CGFloat)] = [(0, 0), (0, 16.4), (4.1, 12.9), (6.7, 18.9), (9.3, 17.8),
+                                               (6.8, 11.9), (12, 11.9)]
+
     func path(in r: CGRect) -> Path {
-        // A 12×19 pointer, scaled to the frame.
-        let pts: [(CGFloat, CGFloat)] = [(0, 0), (0, 16.2), (3.9, 12.6), (6.6, 18.8), (9.2, 17.7),
-                                         (6.5, 11.6), (11.6, 11.6)]
         var p = Path()
-        for (i, pt) in pts.enumerated() {
-            let point = CGPoint(x: r.minX + pt.0 / 11.6 * r.width, y: r.minY + pt.1 / 18.8 * r.height)
+        for (i, pt) in CursorArrow.points.enumerated() {
+            let point = CGPoint(x: r.minX + pt.0 / 12 * r.width, y: r.minY + pt.1 / 18.9 * r.height)
             if i == 0 { p.move(to: point) } else { p.addLine(to: point) }
         }
         p.closeSubpath()
@@ -37,26 +39,60 @@ struct CursorArrow: Shape {
     }
 }
 
-/// Local to the display containing the tip. Pin the label to the right margin as it
-/// approaches the edge. Only reverse the arrow when the arrow itself would be clipped.
+/// Local to the display containing the tip. The tag tucks in at the pointer's tail, like a
+/// collaborator's cursor, and moves only as far as it must to stay on screen without covering the
+/// pointer. The arrow turns around only when the arrow itself would be clipped.
 struct GhostCursorLayout {
+    static let arrowSize = CGSize(width: 15, height: 23)
+    static let tagHeight: CGFloat = 22
+    /// Where the tag's near corner sits, from the tip: just past the tail and under the wing.
+    static let tuck = CGVector(dx: 13, dy: 17)
+
     let tip: CGPoint
     let arrow: CGRect
     let tag: CGRect
+    /// The arrow turned left or up, near the right or bottom edge.
+    let flipX: Bool
+    let flipY: Bool
 
     init?(tip: CGPoint, in screen: CGRect, tagWidth: CGFloat) {
         guard screen.contains(tip) else { return nil }
         self.tip = tip
-        let w: CGFloat = 14, h: CGFloat = 22
-        arrow = CGRect(x: tip.x + w <= screen.maxX ? tip.x : tip.x - w,
-                       y: tip.y + h <= screen.maxY ? tip.y : tip.y - h, width: w, height: h)
+        let w = GhostCursorLayout.arrowSize.width, h = GhostCursorLayout.arrowSize.height
+        flipX = tip.x + w > screen.maxX
+        flipY = tip.y + h > screen.maxY
+        arrow = CGRect(x: flipX ? tip.x - w : tip.x, y: flipY ? tip.y - h : tip.y, width: w, height: h)
         let safe = screen.insetBy(dx: OverlayLayout.screenMargin, dy: OverlayLayout.screenMargin)
         let width = min(tagWidth, 300, safe.width)
-        let height: CGFloat = 25
-        let x = min(tip.x + w + 4, safe.maxX - width)
-        let below = tip.y + h + 4
-        let y = below + height <= safe.maxY ? below : max(safe.minY, tip.y - h - 4 - height)
+        let height = GhostCursorLayout.tagHeight
+        let sx: CGFloat = flipX ? -1 : 1
+        let sy: CGFloat = flipY ? -1 : 1
+        // Tucked in at the tail, growing away from the tip.
+        let near = CGPoint(x: tip.x + sx * GhostCursorLayout.tuck.dx, y: tip.y + sy * GhostCursorLayout.tuck.dy)
+        var x = flipX ? near.x - width : near.x
+        var y = flipY ? near.y - height : near.y
+        // Tag width on screen beats the tuck: slide it along x.
+        x = min(max(x, safe.minX), safe.maxX - width)
+        let slid = flipX ? x + width > near.x : x < near.x
+        if slid {
+            // Slid back over the pointer's column: drop it clear of the whole arrow instead.
+            y = flipY ? arrow.minY - 3 - height : arrow.maxY + 3
+        }
+        if y + height > safe.maxY || y < safe.minY {
+            // No room on the tail's side: the other side of the arrow.
+            y = flipY ? arrow.maxY + 3 : arrow.minY - 3 - height
+        }
+        y = min(max(y, safe.minY), safe.maxY - height)
         tag = CGRect(x: x, y: y, width: width, height: height)
+    }
+
+    /// The pointer as drawn, in the same space as `tip`.
+    var pointer: Path {
+        let base = CursorArrow().path(in: CGRect(origin: .zero, size: arrow.size))
+        let t = CGAffineTransform(translationX: arrow.minX + (flipX ? arrow.width : 0),
+                                  y: arrow.minY + (flipY ? arrow.height : 0))
+            .scaledBy(x: flipX ? -1 : 1, y: flipY ? -1 : 1)
+        return base.applying(t)
     }
 }
 
@@ -73,35 +109,143 @@ struct GhostCursorView: View {
         return label.hasPrefix(prefix) ? label : prefix + label
     }
 
+    /// What the tag says after its agent disc: the label without the "A · " it starts with.
+    static func tagLabel(agent: String, text: String) -> String {
+        let prefix = "\(agent) · "
+        if text == agent { return "" }
+        return text.hasPrefix(prefix) ? String(text.dropFirst(prefix.count)) : text
+    }
+
     private var tint: AgentColor { AgentColor.forAgent(agent) }
 
     var body: some View {
+        let pointer = layout.pointer
+        let label = GhostCursorView.tagLabel(agent: agent, text: text)
         ZStack(alignment: .topLeading) {
-            CursorArrow()
-                .fill(tint.dark.color)
-                .overlay(CursorArrow().stroke(Accent.onAccent.color,
-                                              style: StrokeStyle(lineWidth: 1.2, lineJoin: .round)))
-                .scaleEffect(x: layout.arrow.minX < layout.tip.x ? -1 : 1,
-                             y: layout.arrow.minY < layout.tip.y ? -1 : 1)
-                .placed(in: layout.arrow)
-            tag.placed(in: layout.tag)
+            // The pointer: the agent's color, a white edge and a soft lift off whatever is under it.
+            ZStack {
+                pointer.fill(LinearGradient(colors: [tint.dark.color, tint.dark.mixed(with: .black, 0.18).color],
+                                            startPoint: UnitPoint(x: 0, y: 0), endPoint: UnitPoint(x: 1, y: 1)))
+                pointer.stroke(Color.white, style: StrokeStyle(lineWidth: 1.5, lineJoin: .round))
+            }
+            .shadow(color: .black.opacity(0.35), radius: 2.5, x: 0, y: 1.5)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            CursorTag(agent: agent, label: label, state: state, tint: tint)
+                .frame(width: layout.tag.width, height: layout.tag.height)
+                .offset(x: layout.tag.minX, y: layout.tag.minY)
         }
         .accessibilityLabel("Agent \(text)")
     }
+}
 
-    private var tag: some View {
+/// The name tag: a solid capsule in the agent's color, the agent's letter in a small ink disc that
+/// also shows its state, then what it is doing.
+struct CursorTag: View {
+    var agent: String
+    var label: String
+    var state: AgentState
+    var tint: AgentColor
+
+    static let font = Font.system(size: 12, weight: .semibold)
+    /// The disc, the gap after it and the side padding: the tag's width beyond its words.
+    static let chrome: CGFloat = 16 + 6 + 4 + 10
+
+    static func width(label: String) -> CGFloat {
+        label.isEmpty ? 16 + 8 : TextMetrics.width(label, size: 12, weight: .semibold) + chrome + 2
+    }
+
+    var body: some View {
+        let ink = Accent.onAccent.color
         HStack(spacing: 6) {
-            AgentDotView(agent: agent, state: state)
-                .frame(width: 8, height: 8).frame(width: 10, height: 10)
-            Text("\(Text(verbatim: agent).foregroundStyle(tint.ink))\(Text(verbatim: String(text.dropFirst(agent.count))))")
-                .font(.system(size: Theme.fontSize, weight: .medium))
-                .foregroundStyle(Theme.text)
-                .lineLimit(1)
-                .truncationMode(.middle)
+            StateDisc(agent: agent, state: state, tint: tint)
+                .frame(width: 16, height: 16)
+            if !label.isEmpty {
+                Text(verbatim: label)
+                    .font(CursorTag.font)
+                    .foregroundStyle(ink)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
         }
-        .padding(.horizontal, 10)
-        .frame(width: layout.tag.width, height: layout.tag.height)
-        .glass(Capsule(), border: tint.ink.opacity(0.48))
+        .padding(.leading, 3)
+        .padding(.trailing, label.isEmpty ? 3 : 10)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .background(
+            Capsule().fill(LinearGradient(colors: [tint.dark.mixed(with: .white, 0.12).color, tint.dark.color],
+                                          startPoint: .top, endPoint: .bottom))
+        )
+        .overlay(Capsule().strokeBorder(Color.white.opacity(0.9), lineWidth: 1))
+        .shadow(color: .black.opacity(0.28), radius: 3, x: 0, y: 1.5)
+    }
+}
+
+/// The agent's letter on an ink disc, swapped for its state when it is not simply working.
+struct StateDisc: View {
+    var agent: String
+    var state: AgentState
+    var tint: AgentColor
+
+    var body: some View {
+        let ink = Accent.onAccent.color
+        let glyph = Font.system(size: 9, weight: .heavy)
+        ZStack {
+            switch state {
+            case .working:
+                Circle().fill(ink)
+                Text(verbatim: agent).font(.system(size: 9.5, weight: .bold, design: .rounded))
+                    .foregroundStyle(tint.dark.color)
+            case .waiting:
+                Circle().strokeBorder(ink, lineWidth: 1.5)
+                Text(verbatim: agent).font(.system(size: 9.5, weight: .bold, design: .rounded)).foregroundStyle(ink)
+            case .done:
+                Circle().fill(ink)
+                Image(systemName: "checkmark").font(glyph).foregroundStyle(tint.dark.color)
+            case .paused:
+                Circle().fill(ink)
+                Image(systemName: "pause.fill").font(.system(size: 7, weight: .heavy)).foregroundStyle(tint.dark.color)
+            case .confirm:
+                Circle().fill(Theme.amber)
+                Text(verbatim: agent).font(.system(size: 9.5, weight: .bold, design: .rounded)).foregroundStyle(ink)
+            case .failed:
+                Circle().fill(Theme.error)
+                Image(systemName: "exclamationmark").font(glyph).foregroundStyle(ink)
+            }
+        }
+    }
+}
+
+/// The trail behind a gliding cursor: a contrail that fades out toward where it came from.
+struct CursorTrail: View {
+    var points: [CGPoint]
+    var tint: AgentColor
+    var bounds: CGSize
+
+    var body: some View {
+        if let first = points.first, let last = points.last, points.count > 1, bounds.width > 0, bounds.height > 0 {
+            let path = Path { p in p.addLines(points) }
+            let gradient = LinearGradient(
+                colors: [tint.dark.alpha(0).color, tint.dark.mixed(with: .black, 0.12).alpha(0.8).color],
+                startPoint: UnitPoint(x: first.x / bounds.width, y: first.y / bounds.height),
+                endPoint: UnitPoint(x: last.x / bounds.width, y: last.y / bounds.height))
+            path.stroke(gradient, style: StrokeStyle(lineWidth: 3.5, lineCap: .round, lineJoin: .round))
+        }
+    }
+}
+
+/// Where the action lands: one ring that grows out of the tip and fades.
+struct LandingPulse: View {
+    var at: CGPoint
+    var progress: Double
+    var tint: AgentColor
+
+    var body: some View {
+        let t = CGFloat(easeOut(progress))
+        let r = 4 + 16 * t
+        Circle()
+            .stroke(tint.dark.color, lineWidth: 2.5 * (1 - t) + 0.5)
+            .frame(width: 2 * r, height: 2 * r)
+            .opacity(0.85 * (1 - progress))
+            .offset(x: at.x - r, y: at.y - r)
     }
 }
 
@@ -115,19 +259,35 @@ struct GhostCursorMark: View {
     var space: MarkSpace
     /// Changes when glides settle so even a busy agent stops its timeline.
     var settleTick = 0
+    /// A fixed moment to draw (snapshots of a glide in flight); nil draws now.
+    var frozenNs: UInt64? = nil
     @Environment(\.motion) private var motion
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let text = GhostCursorView.tagText(agent: agent, label: label)
-        // Measure outside the animation loop. Glyph, gap, padding and rounding allowance.
-        let width = TextMetrics.width(text, weight: .medium) + 10 + 6 + 20 + 2
-        if glide.animates(at: nowNs(), motion: motion, reduceMotion: reduceMotion) {
+        // Measure outside the animation loop.
+        let width = CursorTag.width(label: GhostCursorView.tagLabel(agent: agent, text: text))
+        if let frozenNs {
+            frame(at: frozenNs, text: text, width: width)
+        } else if glide.animates(at: nowNs(), motion: motion, reduceMotion: reduceMotion) {
             TimelineView(.animation(minimumInterval: 1.0 / 60)) { _ in
-                cursor(at: glide.position(at: nowNs()), text: text, width: width)
+                frame(at: nowNs(), text: text, width: width)
             }
         } else {
             cursor(at: glide.to, text: text, width: width)
+        }
+    }
+
+    @ViewBuilder private func frame(at now: UInt64, text: String, width: CGFloat) -> some View {
+        let tint = AgentColor.forAgent(agent)
+        ZStack(alignment: .topLeading) {
+            CursorTrail(points: glide.trail(at: now).map { space.local(x: $0.x, y: $0.y) }, tint: tint,
+                        bounds: space.bounds.size)
+            if let landing = glide.landing(at: now) {
+                LandingPulse(at: space.local(x: glide.to.x, y: glide.to.y), progress: landing, tint: tint)
+            }
+            cursor(at: glide.position(at: now), text: text, width: width)
         }
     }
 

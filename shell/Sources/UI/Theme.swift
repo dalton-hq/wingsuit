@@ -38,6 +38,14 @@ struct RGBA: Equatable, CustomStringConvertible {
     /// The same color at another alpha.
     func alpha(_ a: Double) -> RGBA { RGBA(r, g, b, a) }
 
+    /// This color moved `t` (0…1) of the way toward `other`, keeping its own alpha.
+    func mixed(with other: RGBA, _ t: Double) -> RGBA {
+        RGBA(r + (other.r - r) * t, g + (other.g - g) * t, b + (other.b - b) * t, a)
+    }
+
+    static let white = RGBA(255, 255, 255)
+    static let black = RGBA(0, 0, 0)
+
     /// The channels alone, for comparing colors whose alpha is tuned.
     var rgb: [Double] { [r, g, b] }
 
@@ -183,6 +191,11 @@ enum Accent {
     static var gradient: LinearGradient {
         LinearGradient(colors: [start.color, end.color], startPoint: .topLeading, endPoint: .bottomTrailing)
     }
+
+    /// Marks drawn over other apps: the sky gradient one step deeper, so it holds on white pages as
+    /// well as dark ones. Every mark wears it over a white rim with a soft shadow, like the cursor.
+    static let markStart = RGBA(hex: 0x38BDF8)
+    static let markEnd = RGBA(hex: 0x8B5CF6)
 }
 
 /// Agent identity is independent of task state, row order and display. The eight

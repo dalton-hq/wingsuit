@@ -185,29 +185,83 @@ func easeOut(_ t: Double) -> Double {
     return 1 - pow(1 - c, 3)
 }
 
-/// One glide of a ghost cursor from `from` to `to`, over `durationMs`, with an ease-out curve.
+/// One glide of a ghost cursor from `from` to `to`, over `durationMs`, with an ease-out curve. It flies
+/// a gentle arc, like a glide, not a ruler line; a short trail follows it, and a pulse marks where it
+/// lands, where the action happens.
 struct Glide: Equatable {
     var from: CGPoint
     var to: CGPoint
     var startNs: UInt64
     var durationMs: Double
 
+    /// How long the landing pulse lasts after arrival.
+    static let landingMs: Double = 420
+    /// The arc's rise, as a share of the trip, and its cap in points.
+    static let bow: CGFloat = 0.16
+    static let maxBow: CGFloat = 56
+    /// How far behind the cursor the trail starts, as a share of the trip's progress.
+    static let trailLag: Double = 0.32
+
     var settledNs: UInt64 { startNs &+ UInt64(max(durationMs, 0) * 1_000_000) }
+    /// Whether it travels at all: a jump or a stay has no arc, trail or pulse.
+    var travels: Bool { durationMs > 0 && from != to }
+    /// When the last of its motion (the landing pulse) ends.
+    var endNs: UInt64 { travels ? settledNs &+ UInt64(Glide.landingMs * 1_000_000) : settledNs }
 
     func animates(at nowNs: UInt64, motion: Bool, reduceMotion: Bool) -> Bool {
-        motion && !reduceMotion && from != to && nowNs < settledNs
+        motion && !reduceMotion && from != to && nowNs < endNs
+    }
+
+    /// The arc's control point: off the middle of the trip, up for a sideways trip, sideways for a
+    /// vertical one.
+    private var control: CGPoint {
+        let dx = to.x - from.x, dy = to.y - from.y
+        let length = hypot(dx, dy)
+        guard length > 0 else { return from }
+        var nx = dy / length, ny = -dx / length  // a unit normal
+        if ny > 0 || (ny == 0 && nx < 0) { (nx, ny) = (-nx, -ny) }  // the one pointing up (or right)
+        let rise = min(length * Glide.bow, Glide.maxBow) * 2  // a quadratic peaks at half its control's offset
+        return CGPoint(x: (from.x + to.x) / 2 + nx * rise, y: (from.y + to.y) / 2 + ny * rise)
+    }
+
+    /// The point `u` (0…1) of the way along the arc.
+    private func point(_ u: Double) -> CGPoint {
+        let t = CGFloat(min(max(u, 0), 1)), c = control
+        let a = (1 - t) * (1 - t), b = 2 * (1 - t) * t, d = t * t
+        return CGPoint(x: a * from.x + b * c.x + d * to.x, y: a * from.y + b * c.y + d * to.y)
+    }
+
+    private func progress(at nowNs: UInt64) -> Double {
+        guard durationMs > 0 else { return 1 }
+        return Double(nowNs &- startNs) / (durationMs * 1_000_000)
     }
 
     func position(at nowNs: UInt64) -> CGPoint {
-        guard durationMs > 0, nowNs < settledNs else { return to }
-        let t = easeOut(Double(nowNs &- startNs) / (durationMs * 1_000_000))
-        return CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)
+        guard durationMs > 0, nowNs < settledNs, nowNs >= startNs else { return nowNs < startNs ? from : to }
+        return point(easeOut(progress(at: nowNs)))
     }
 
-    /// Milliseconds until the last of `glides` settles, or nil when all have. The overlay redraws then,
-    /// so every cursor stops its animation timeline.
+    /// The trail's points, from behind the cursor up to it, while it travels; empty otherwise.
+    func trail(at nowNs: UInt64, samples: Int = 10) -> [CGPoint] {
+        guard travels, nowNs > startNs, nowNs < settledNs else { return [] }
+        let head = easeOut(progress(at: nowNs))
+        let tail = max(0, head - Glide.trailLag)
+        guard head > tail else { return [] }
+        var points = (0..<samples).map { i in point(tail + (head - tail) * Double(i) / Double(samples)) }
+        points.append(position(at: nowNs))
+        return points
+    }
+
+    /// The landing pulse's progress (0…1) after arrival, or nil outside it.
+    func landing(at nowNs: UInt64) -> Double? {
+        guard travels, nowNs >= settledNs, nowNs < endNs else { return nil }
+        return Double(nowNs - settledNs) / (Glide.landingMs * 1_000_000)
+    }
+
+    /// Milliseconds until the last of `glides` ends its motion, or nil when all have. The overlay
+    /// redraws then, so every cursor stops its animation timeline.
     static func settleDelayMs(_ glides: [Glide], nowNs: UInt64) -> Double? {
-        guard let last = glides.map(\.settledNs).max(), last > nowNs else { return nil }
+        guard let last = glides.map(\.endNs).max(), last > nowNs else { return nil }
         return Double(last - nowNs) / 1_000_000
     }
 
