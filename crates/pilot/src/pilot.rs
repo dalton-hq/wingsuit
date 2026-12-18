@@ -2575,6 +2575,7 @@ impl Controller {
             cant_tell: Mutex::new(None),
             ran_in: Mutex::new(None),
             seat: seat_id,
+            rest: Mutex::new(None),
         };
         self.launch(
             Kind::Turn,
@@ -2823,6 +2824,17 @@ struct Turn {
     ran_in: Mutex<Option<String>>,
     /// This agent context's registration with the agent manager.
     seat: u64,
+    /// The rest of a request of several steps, for the step running now: if it hands off to
+    /// the task loop, the loop takes the request from there ([`Rest`]).
+    rest: Mutex<Option<Rest>>,
+}
+
+/// What a step that hands off gives the task loop, when it is one of several: the whole
+/// request, since a later step can lean on an earlier one ("…, then eggs below it"), and the
+/// steps already done. Nothing after it then runs as a step of its own.
+struct Rest {
+    request: String,
+    done: Vec<String>,
 }
 
 /// One item of a request, in the order said.
@@ -3664,6 +3676,10 @@ impl Turn {
         let n = work.len();
         let mut last = None;
         let mut held = Held::default();
+        // What of the request is done, for a later step that hands off ([`Rest`]). Words that
+        // hold a secret or a private value never go to the loop whole.
+        let offer_rest = n > 1 && !secret && !private;
+        let mut done: Vec<String> = Vec::new();
         for (i, item) in work.into_iter().enumerate() {
             if self.cancel().is_cancelled() {
                 break;
@@ -3681,6 +3697,7 @@ impl Turn {
                     let go_on = matches!(out, StepOutcome::Done { .. });
                     last = Some(out);
                     if go_on {
+                        done.push(format!("type \"{words}\" into {label}"));
                         continue;
                     }
                     break;
@@ -3690,6 +3707,7 @@ impl Turn {
                         let go_on = matches!(out, StepOutcome::Done { .. });
                         last = Some(out);
                         if go_on {
+                            done.push(text);
                             continue;
                         }
                         break;
@@ -3711,6 +3729,12 @@ impl Turn {
                 .as_ref()
                 .filter(|_| replaying)
                 .and_then(|s| s.steps.get(i));
+            if offer_rest {
+                *lock(&self.rest) = Some(Rest {
+                    request: self.text.clone(),
+                    done: done.clone(),
+                });
+            }
             let (out, learn) = self
                 .task(
                     &spec,
@@ -3723,13 +3747,23 @@ impl Turn {
                     skill,
                 )
                 .await;
+            // The step handed off and the task loop took the rest of the request.
+            let took_rest = offer_rest && lock(&self.rest).take().is_none();
             // Any mismatch: the normal loop from this step on.
             replaying &= learn.as_ref().is_some_and(|l| l.replayed);
             learned.push(learn);
             let ran_in = lock(&self.ran_in).take();
             let go_on = held.after(&out, &spec, &windows, ran_in.as_deref());
+            if matches!(
+                out,
+                StepOutcome::Done { .. }
+                    | StepOutcome::Answered { .. }
+                    | StepOutcome::WouldDo { .. }
+            ) {
+                done.push(spec.text.clone());
+            }
             last = Some(out);
-            if !go_on {
+            if took_rest || !go_on {
                 break;
             }
         }
@@ -4578,13 +4612,22 @@ impl Turn {
         {
             stepped = again;
         }
-        // The step would have asked: the task loop takes its words, in its window.
+        // The step would have asked: the task loop takes its words, in its window, or the rest
+        // of the request when this step is one of several.
         if stepped.hand_off {
+            let rest = lock(&self.rest).take();
             let goal = drive::Goal {
                 utterance: self.utterance,
-                text: handoff_goal(spec),
+                text: rest
+                    .as_ref()
+                    .map_or_else(|| handoff_goal(spec), |r| r.request.clone()),
             };
-            let seed = stepped.tried.take().into_iter().collect();
+            let seed = rest
+                .iter()
+                .flat_map(|r| &r.done)
+                .map(|step| format!("{step} → done already, before your first turn"))
+                .chain(stepped.tried.take())
+                .collect();
             let out = self.drive_in_seeded(&goal, &win, seed).await;
             let status = match &out {
                 StepOutcome::Done { .. }
@@ -5451,6 +5494,7 @@ impl Turn {
             cant_tell: Mutex::new(None),
             ran_in: Mutex::new(None),
             seat: seat_id,
+            rest: Mutex::new(None),
         })
     }
 

@@ -699,3 +699,33 @@ async fn a_spoken_sum_with_nowhere_to_type_reaches_no_model() {
     assert!(brain.requests().is_empty(), "{:?}", status(&p));
     assert!(clicks(&p.fake).is_empty(), "{:?}", status(&p));
 }
+
+/// <goal> of model request `i`.
+fn goal_of(brain: &FakeLlm, i: usize) -> String {
+    let words = input(brain, i);
+    let start = words.find("<goal>").map_or(0, |s| s + "<goal>".len());
+    let end = words.find("</goal>").unwrap_or(words.len());
+    words[start..end].to_string()
+}
+
+/// A step the rules can't do hands the task loop the rest of the request, not its own clause:
+/// a later clause leans on the earlier one ("… below it"), and never runs as a goal of its own.
+#[tokio::test(start_paused = true)]
+async fn a_step_that_hands_off_gives_the_loop_the_rest_of_the_request() {
+    let (p, brain) = harness(abacus(), &[SUM, RESULT]);
+    type_task(
+        &p,
+        "t1",
+        "in Abacus, clear it, then work out 987 times 65 minus 1200 below it",
+        None,
+    )
+    .await;
+    idle(&p).await;
+    assert!(!brain.requests().is_empty(), "{:?}", status(&p));
+    let goal = goal_of(&brain, 0);
+    assert!(
+        goal.contains("clear it") && goal.contains("987 times 65"),
+        "{goal}"
+    );
+    assert_eq!(status(&p).outcomes.len(), 1, "{:?}", status(&p));
+}
