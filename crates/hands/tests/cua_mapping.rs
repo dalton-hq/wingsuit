@@ -2701,3 +2701,21 @@ fn a_selected_row_is_read_as_selected() {
     assert!(snap.elements[2].selected);
     assert!(!snap.elements[3].selected);
 }
+
+/// A locked screen is its own error: nothing reaches any app until it is unlocked, so no retry
+/// or other way can help. A read that comes back degraded by it says so too, not "no elements".
+#[test]
+fn a_locked_screen_is_its_own_error() {
+    assert_eq!(
+        cua::map_error_code("screen_locked"),
+        wingsuit_hands::DriverError::ScreenLocked
+    );
+    let mut sc = structured("get_window_state_elements.json");
+    sc["elements"] = json!([]);
+    sc["degraded"] = json!(true);
+    sc["degraded_reason"] = json!("screen_locked");
+    assert_eq!(
+        cua::parse_window_state(&sc),
+        Err(wingsuit_hands::DriverError::ScreenLocked)
+    );
+}

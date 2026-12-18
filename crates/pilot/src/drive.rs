@@ -4909,6 +4909,9 @@ async fn run(
         );
         let mut obs = match ticket.read_only(ctx, read).await {
             Ok(Some(Ok(o))) => o,
+            Ok(Some(Err(wingsuit_hands::DriverError::ScreenLocked))) => {
+                return blocked_end(ctx, copy::SCREEN_LOCKED);
+            }
             Ok(Some(Err(e))) => {
                 // The window closed under the loop: its app's other window is where it goes on.
                 let Some(next) = after_close(ctx, win).await else {

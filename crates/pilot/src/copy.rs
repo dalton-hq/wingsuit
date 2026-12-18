@@ -14,6 +14,9 @@ pub const WHICH_WINDOW: &str = "Which window?";
 pub const NO_MATCH: &str = "I couldn't find that here. Which app or website should I use?";
 /// A macOS prompt (a permission alert, a password sheet) is the user's to answer: never acted in.
 pub const MACOS_PROMPT: &str = "That's a macOS prompt. It's yours to answer.";
+/// The Mac is locked: nothing reaches any app until the person unlocks it.
+pub const SCREEN_LOCKED: &str =
+    "Your Mac's screen is locked, so nothing reaches your apps. Unlock it and ask again.";
 /// The bar while vision looks at the window's pixels.
 pub const LOOKING_AT_SCREEN: &str = "Looking at the screen\u{2026}";
 

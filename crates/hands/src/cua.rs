@@ -179,6 +179,7 @@ pub fn map_error_code(code: &str) -> DriverError {
         "window_id_not_found" | "window_target_not_found" | "menu_path_unavailable" => {
             DriverError::NotFound(c)
         }
+        "screen_locked" => DriverError::ScreenLocked,
         _ => DriverError::Protocol(c),
     }
 }
@@ -504,6 +505,10 @@ fn named_secret(e: &Value) -> bool {
 /// elements and are left out. Unknown fields are ignored.
 pub fn parse_window_state(structured: &Value) -> Result<WindowSnapshot, DriverError> {
     let win = ids(structured, "pid", "window_id")?;
+    // A locked screen reads as an empty window: it is the lock, not the window.
+    if structured.get("degraded_reason").and_then(Value::as_str) == Some("screen_locked") {
+        return Err(DriverError::ScreenLocked);
+    }
     let empty = Vec::new();
     let raw = structured
         .get("elements")

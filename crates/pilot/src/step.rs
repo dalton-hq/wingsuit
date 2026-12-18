@@ -805,6 +805,10 @@ async fn attempt(
             };
             return StepOutcome::Failed(note.into());
         }
+        Err(DriverError::ScreenLocked) => {
+            show_problem(ctx, copy::SCREEN_LOCKED);
+            return StepOutcome::Blocked(copy::SCREEN_LOCKED.into());
+        }
         Err(e) => return StepOutcome::Failed(e.to_string()),
     };
     // A window that asks to Allow access is a macOS prompt too, whatever app shows it.
@@ -1951,6 +1955,11 @@ async fn attempt(
                 stale = 3;
                 n = None;
                 must_ask = true;
+            }
+            Err(DriverError::ScreenLocked) => {
+                clear(ctx, &[cursor]);
+                show_problem(ctx, copy::SCREEN_LOCKED);
+                return StepOutcome::Blocked(copy::SCREEN_LOCKED.into());
             }
             Err(DriverError::BackgroundUnsupported(_)) => {
                 clear(ctx, &[cursor]);

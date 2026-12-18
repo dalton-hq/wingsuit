@@ -35,6 +35,9 @@ pub enum DriverError {
     /// The driver did not answer in time.
     #[error("driver timed out")]
     Timeout,
+    /// The Mac's screen is locked: nothing reaches any app until the person unlocks it.
+    #[error("the screen is locked")]
+    ScreenLocked,
     /// There is no working driver at all. The payload is Wingsuit's own sentence for the user
     /// (why, and what to run), so it is shown as it is.
     #[error("{0}")]

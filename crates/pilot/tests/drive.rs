@@ -9401,6 +9401,52 @@ async fn a_click_into_text_stops_the_batch_before_keys_that_act_at_the_caret() {
     );
 }
 
+// ---------------------------------------------------------------- a locked screen
+
+/// Live 2026-12-18: with the Mac locked every read came back empty and every action
+/// `screen_locked`, and the loop spent four model turns and 41 s before it asked. Nothing
+/// reaches any app until the person unlocks: the run stops at once and says so.
+#[tokio::test(start_paused = true)]
+async fn a_locked_screen_stops_the_run_before_any_turn() {
+    let llm = ScriptLlm::new(vec![says(turn("Done", vec![], true))]);
+    let h = cloud_harness(llm.clone());
+    h.menus.fake.fail_on("snapshot", DriverError::ScreenLocked);
+    let out = drive(&h.s.ctx, &notes_win(), &goal("add eggs"), h.host.as_ref()).await;
+    match &out.end {
+        DriveEnd::Ended(StepOutcome::Blocked(text)) => {
+            assert!(text.contains("locked"), "{text}")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        llm.requests().len(),
+        0,
+        "no model turn is spent on a locked screen"
+    );
+}
+
+/// An action the locked screen refuses ends the run too: no second try, no other way.
+#[tokio::test(start_paused = true)]
+async fn an_action_a_locked_screen_refuses_ends_the_run() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Share");
+            turn("Sharing", vec![act(json!({"do": "click", "n": n}))], false).to_string()
+        }),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = cloud_harness(llm.clone());
+    h.menus.fake.fail_on("click", DriverError::ScreenLocked);
+    let out = drive(&h.s.ctx, &notes_win(), &goal("share it"), h.host.as_ref()).await;
+    match &out.end {
+        DriveEnd::Ended(StepOutcome::Blocked(text)) => {
+            assert!(text.contains("locked"), "{text}")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(llm.requests().len(), 1);
+}
+
 // ---------------------------------------------------------------- waiting for words
 
 /// After `after`, the Notes window shows a status line saying `words` (or, empty, none).
