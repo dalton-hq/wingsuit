@@ -45,6 +45,8 @@ struct ScriptLlm {
     audits: Mutex<Vec<LlmRequest>>,
     /// The model each audit call went to.
     audit_models: Mutex<Vec<String>>,
+    /// How long each audit call takes to answer, in order, then no time.
+    verdict_delays: Mutex<VecDeque<Duration>>,
 }
 
 impl ScriptLlm {
@@ -60,7 +62,13 @@ impl ScriptLlm {
             verdicts: Mutex::new(VecDeque::new()),
             audits: Mutex::new(Vec::new()),
             audit_models: Mutex::new(Vec::new()),
+            verdict_delays: Mutex::new(VecDeque::new()),
         })
+    }
+
+    /// How long the next audit calls take to answer.
+    fn slow_verdicts(&self, delays: &[Duration]) {
+        self.verdict_delays.lock().unwrap().extend(delays);
     }
 
     /// The answers the next audit calls get.
@@ -112,6 +120,8 @@ impl LlmClient for ScriptLlm {
                 .unwrap()
                 .pop_front()
                 .unwrap_or_else(|| "{}".into());
+            let delay = self.verdict_delays.lock().unwrap().pop_front();
+            tokio::time::sleep(delay.unwrap_or_default()).await;
             return Ok(LlmResponse {
                 text,
                 stop: StopReason::EndTurn,
@@ -5160,6 +5170,51 @@ async fn a_loop_return_in_a_document_is_a_new_line_with_no_countdown() {
     assert_eq!(confirms(&h.s.ui), 0);
     assert_eq!(pressed(&h.s.fake), vec!["return".to_string()]);
     assert_eq!(typed(&h.s.fake).len(), 1);
+}
+
+/// Live 2026-12-18: audits answer in 2 s at the median, but one in ten took over 5.6 s, and two
+/// in a day ran out the 8 s limit with no answer. An audit that has not answered soon is asked
+/// again alongside, and the first answer counts.
+#[tokio::test(start_paused = true)]
+async fn a_slow_audit_is_asked_again_and_the_first_answer_counts() {
+    let llm = ScriptLlm::new(vec![Box::new(|seen: &str| {
+        let n = n_of(seen, "Note");
+        turn(
+            "Signing",
+            vec![act(json!({"do": "type", "n": n, "text": "Sam"}))],
+            true,
+        )
+        .to_string()
+    })]);
+    llm.script_verdicts(&[
+        r#"{"verdict":"achieved","reason":""}"#,
+        r#"{"verdict":"achieved","reason":""}"#,
+    ]);
+    llm.slow_verdicts(&[Duration::from_secs(30)]);
+    let fake = mail_driver();
+    notes_with(&fake, "Dear Ann,", None);
+    let router = llm_router(llm.clone(), ScriptLlm::new(vec![]), true);
+    let s = llm_step_harness_with_driver(
+        fake.clone(),
+        Menus::new(fake.clone(), vec![], new_note),
+        PilotConfig::default(),
+        router,
+    );
+    let started = tokio::time::Instant::now();
+    let out = drive(
+        &s.ctx,
+        &notes_win(),
+        &goal("sign the note Sam"),
+        &RecHost::default(),
+    )
+    .await;
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    assert_eq!(llm.audits().len(), 2, "asked again");
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 /// Live 2026-12-18: each forward delete in a TextEdit document waited out the 3 s countdown,

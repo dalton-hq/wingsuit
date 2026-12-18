@@ -1830,16 +1830,46 @@ async fn audit_done(
         effort: Some(Effort::Low),
         json_schema: Some(verdict_schema()),
     };
-    let limit = deadline(ctx, llm, false, Mind::Quick).min(Duration::from_secs(8));
-    let res = tokio::time::timeout(limit, client.complete(&model, &req))
-        .await
-        .ok()?
-        .ok()?;
-    if res.stop != StopReason::EndTurn {
-        return None;
+    let until =
+        tokio::time::Instant::now() + deadline(ctx, llm, false, Mind::Quick).min(AUDIT_LIMIT);
+    let ask = || {
+        let (client, model, req) = (std::sync::Arc::clone(&client), model.clone(), req.clone());
+        async move {
+            let res = tokio::time::timeout_at(until, client.complete(&model, &req))
+                .await
+                .ok()?
+                .ok()?;
+            (res.stop == StopReason::EndTurn)
+                .then(|| parse_verdict(&res.text))
+                .flatten()
+        }
+    };
+    let first = ask();
+    tokio::pin!(first);
+    tokio::select! {
+        verdict = &mut first => return verdict,
+        () = tokio::time::sleep(AUDIT_HEDGE) => {}
     }
-    parse_verdict(&res.text)
+    // Not answered yet: asked again alongside, and the first answer counts.
+    let second = ask();
+    tokio::pin!(second);
+    tokio::select! {
+        verdict = &mut first => match verdict {
+            Some(v) => Some(v),
+            None => second.await,
+        },
+        verdict = &mut second => match verdict {
+            Some(v) => Some(v),
+            None => first.await,
+        },
+    }
 }
+
+/// The longest an audit may take.
+const AUDIT_LIMIT: Duration = Duration::from_secs(8);
+/// When an audit that has not answered is asked again alongside. Live, audits answered in 2 s
+/// at the median, but one in ten took over 5.6 s, and some ran out the limit.
+const AUDIT_HEDGE: Duration = Duration::from_millis(2500);
 
 /// Only counts are traced. A malformed first response costs tokens too.
 #[derive(Default)]
