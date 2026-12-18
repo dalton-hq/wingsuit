@@ -2450,6 +2450,12 @@ fn describe(act: &Act, obs: &Observed) -> (String, String) {
     };
     let line = copy::drive_line(verb, &what);
     let mut hist = act.verb.as_str().to_string();
+    // The words a select chose in a field, or it reads like the whole field.
+    if act.verb == Verb::Select
+        && let Some(words) = act.text.as_deref().filter(|t| !t.trim().is_empty())
+    {
+        hist.push_str(&format!(" \"{}\" in", clip(words, 40)));
+    }
     if let Some(n) = act.n {
         hist.push_str(&format!(" {n}"));
     }

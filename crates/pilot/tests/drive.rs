@@ -8671,6 +8671,40 @@ async fn a_batch_said_to_finish_the_goal_and_found_short_goes_on_with_the_reason
     assert_eq!(out.end, DriveEnd::Done { answer: None });
 }
 
+/// The history says which words a select chose, not only the field: "select 3 \"Note\"" read
+/// like the whole note. Live 2026-12-18: the audit judged two word-by-word style changes as the
+/// whole document's, and sent a finished run to the reasoning model.
+#[tokio::test(start_paused = true)]
+async fn the_history_names_the_words_a_select_chose() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Note");
+            turn(
+                "Selecting",
+                vec![act(json!({"do": "select", "n": n, "text": "note"}))],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Done", vec![], true)),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let h = cloud_harness(llm.clone());
+    drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("select the word note"),
+        h.host.as_ref(),
+    )
+    .await;
+    let second = llm.seen(1);
+    let n = n_of(&llm.seen(0), "Note");
+    assert!(
+        second.contains(&format!("select \"note\" in {n} \"Note\" → done")),
+        "{second}"
+    );
+}
+
 /// Text all in one font says so once; a password field's styles are never read.
 #[tokio::test(start_paused = true)]
 async fn one_font_is_said_once_and_a_password_field_is_never_read() {
