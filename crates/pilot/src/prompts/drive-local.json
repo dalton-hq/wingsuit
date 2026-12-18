@@ -81,6 +81,28 @@
           {
             "additionalProperties": false,
             "properties": {
+              "at": {
+                "items": {
+                  "type": "number"
+                },
+                "type": "array"
+              },
+              "do": {
+                "enum": [
+                  "click"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "at",
+              "do"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
               "do": {
                 "enum": [
                   "type"

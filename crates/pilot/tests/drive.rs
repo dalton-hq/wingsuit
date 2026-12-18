@@ -9622,6 +9622,41 @@ async fn local_mode_puts_the_caret_beside_the_words_too() {
     );
 }
 
+/// A local turn that carries a picture is told to click a spot with "at", so the local schema
+/// takes it, as the cloud's does: a grounding model on this Mac can click where it sees.
+#[tokio::test(start_paused = true)]
+async fn the_local_schema_takes_a_click_at_a_spot() {
+    let llm = ScriptLlm::new(vec![says(turn("Done", vec![], true))]);
+    let fake = mail_driver();
+    notes_with(&fake, "Shopping", None);
+    let router = llm_router(
+        Arc::new(wingsuit_llm::fake::FakeLlm::new(vec![])),
+        llm.clone(),
+        false,
+    );
+    let s = llm_step_harness_with_driver(
+        fake.clone(),
+        Menus::new(fake.clone(), vec![], new_note),
+        PilotConfig::default(),
+        router,
+    );
+    drive(&s.ctx, &notes_win(), &goal("anything"), &RecHost::default()).await;
+    let schema = llm.requests()[0]
+        .1
+        .json_schema
+        .clone()
+        .expect("a local schema");
+    let at = schema["properties"]["actions"]["items"]["anyOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["properties"].get("at").is_some())
+        .cloned()
+        .unwrap_or_else(|| panic!("{schema}"));
+    assert_eq!(at["properties"]["do"]["enum"], json!(["click"]));
+    assert_eq!(at["required"], json!(["at", "do"]));
+}
+
 /// Local-only mode selects words too, so a key or menu command acts on them alone ("bold the
 /// word runs"), instead of selecting the whole field.
 #[tokio::test(start_paused = true)]
