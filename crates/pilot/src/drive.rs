@@ -5671,6 +5671,10 @@ async fn run(
                 Some(how) if !how.is_empty() => span.attr("how", json!(how)),
                 _ => span,
             };
+            let span = match act.caret.as_deref().map(str::trim) {
+                Some(caret) if !caret.is_empty() => span.attr("caret", json!(caret)),
+                _ => span,
+            };
             // A menu command or a chord is the app's own, never the person's text: keys with no
             // modifier could be typed characters, so they are left out.
             let chord = act.keys.as_deref().filter(|k| k.contains('+'));

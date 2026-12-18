@@ -10161,6 +10161,9 @@ async fn select_with_a_caret_puts_it_beside_the_words_and_typing_lands_there() {
         second.contains("select caret after \"runs\" in "),
         "the history names the caret, not a selection: {second}"
     );
+    // The trace says it was a caret, not a selection, so a run can be read back.
+    let acts = marks_named(&s.sink, "drive.action");
+    assert_eq!(acts[0].attrs["caret"], "after", "{acts:?}");
 }
 
 /// Local-only mode places the caret the same way: its shorter prompt shows the form and its
