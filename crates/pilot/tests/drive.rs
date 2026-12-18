@@ -1444,6 +1444,66 @@ async fn a_cloud_turn_that_stops_writing_hits_the_deadline() {
     assert!(started.elapsed() < Duration::from_secs(25));
 }
 
+/// A server error, at once, for the planner's model; every other model gets `then`.
+struct PlannerDown {
+    then: Arc<dyn LlmClient>,
+}
+
+#[async_trait]
+impl LlmClient for PlannerDown {
+    async fn complete(&self, model: &str, req: &LlmRequest) -> Result<LlmResponse, LlmError> {
+        if model == PLAN_MODEL {
+            return Err(LlmError::Status(503, "The model is overloaded".into()));
+        }
+        self.then.complete(model, req).await
+    }
+
+    async fn stream(
+        &self,
+        model: &str,
+        req: &LlmRequest,
+        tx: Sender<LlmEvent>,
+    ) -> Result<LlmResponse, LlmError> {
+        if model == PLAN_MODEL {
+            return Err(LlmError::Status(503, "The model is overloaded".into()));
+        }
+        self.then.stream(model, req, tx).await
+    }
+
+    fn provider(&self) -> &'static str {
+        "anthropic"
+    }
+}
+
+/// A planner that can't be reached hands the turn to the reasoning model, as the reasoning
+/// model hands its turns to the planner: one model down never ends the goal while another is
+/// up. The turn it failed says why, in the trace.
+#[tokio::test(start_paused = true)]
+async fn a_planner_that_cannot_be_reached_hands_the_turn_to_the_reasoning_model() {
+    let fake = mail_driver();
+    fake.add_window(notes());
+    let m = Menus::new(fake.clone(), vec![], new_note);
+    let reason = ScriptLlm::new(vec![says(answer_turn("Checked the window."))]);
+    let cloud = Arc::new(PlannerDown {
+        then: reason.clone(),
+    });
+    let router = llm_router(cloud, ScriptLlm::new(vec![]), true);
+    let s = llm_step_harness_with_driver(fake, m, PilotConfig::default(), router);
+    let host = RecHost::default();
+    let out = drive(&s.ctx, &notes_win(), &goal("anything"), &host).await;
+    assert_eq!(
+        out.end,
+        DriveEnd::Done {
+            answer: Some("Checked the window.".into())
+        }
+    );
+    let models: Vec<String> = reason.requests().into_iter().map(|(m, _)| m).collect();
+    assert_eq!(models, [REASON_MODEL]);
+    let turns = marks_named(&s.sink, wingsuit_trace::names::DRIVE_TURN);
+    let failed = format!("{:?}", turns[0].attrs);
+    assert!(failed.contains("overloaded"), "{failed}");
+}
+
 /// Tells the turn the server is working (as a thinking model does before its first words), stays
 /// silent for `silent`, then answers through `then`.
 struct Thinks {

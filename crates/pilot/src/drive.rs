@@ -1244,8 +1244,8 @@ async fn page_rows(ctx: &AgentCtx, win: &WindowInfo, png: Option<Vec<u8>>) -> Op
 enum NoPlan {
     /// The model took longer than its deadline.
     Slow,
-    /// The model could not be reached.
-    Unreachable,
+    /// The model could not be reached: what its client said.
+    Unreachable(String),
     /// Two answers in a row did not parse.
     Confused,
     End(DriveEnd),
@@ -1257,7 +1257,7 @@ impl NoPlan {
     fn stopped(&self) -> &'static str {
         match self {
             NoPlan::Slow => copy::DRIVE_SLOW,
-            NoPlan::Unreachable => copy::DRIVE_NO_MODEL,
+            NoPlan::Unreachable(_) => copy::DRIVE_NO_MODEL,
             _ => copy::DRIVE_CONFUSED,
         }
     }
@@ -1466,7 +1466,13 @@ async fn decide(
         };
         let res = match res {
             Err(_) => return (Err(NoPlan::Slow), model, ms_since(started)),
-            Ok(Err(_)) => return (Err(NoPlan::Unreachable), model, ms_since(started)),
+            Ok(Err(e)) => {
+                return (
+                    Err(NoPlan::Unreachable(e.to_string())),
+                    model,
+                    ms_since(started),
+                );
+            }
             Ok(Ok(res)) => res,
         };
         cost.input_tokens += u64::from(res.input_tokens);
@@ -3816,7 +3822,11 @@ async fn run(
                 continue;
             }
             Err(no) => {
-                span.attr("outcome", json!("stopped")).end();
+                let span = span.attr("outcome", json!("stopped"));
+                match &no {
+                    NoPlan::Unreachable(why) => span.attr("error", json!(clip(why, 200))).end(),
+                    _ => span.end(),
+                }
                 // The reasoning model could not resolve a drafted question: the person gets it.
                 if let Some(q) = drafted.take() {
                     // Its reply goes on with the goal as the user corrected it.
@@ -3825,9 +3835,16 @@ async fn run(
                 }
                 match (mind, &no) {
                     // Slow or unreachable: the planner carries on without it.
-                    (Mind::Deep, NoPlan::Slow | NoPlan::Unreachable) => {
+                    (Mind::Deep, NoPlan::Slow | NoPlan::Unreachable(_)) => {
                         mind = Mind::Quick;
                         reason_down = true;
+                        retry_plan = true;
+                        continue;
+                    }
+                    // And the other way: the reasoning model takes the turn of a planner that
+                    // can't be reached.
+                    (Mind::Quick, NoPlan::Unreachable(_)) if !reason_down && can_escalate(llm) => {
+                        mind = Mind::Deep;
                         retry_plan = true;
                         continue;
                     }
