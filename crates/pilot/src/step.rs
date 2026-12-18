@@ -1372,7 +1372,7 @@ async fn attempt(
         // user's attention was elsewhere.
         let confirm = (verdict == Verdict::FireAfterConfirm)
             .then(|| {
-                risk::category(&target.label, keys)
+                risk::category(risk_words(&target), keys)
                     .or(forced.and_then(|f| f.risk))
                     .unwrap_or(RiskCategory::Other)
             })
@@ -4612,12 +4612,22 @@ fn classify(
         .menu
         .as_ref()
         .and_then(|p| p.last())
-        .map_or(target.label.as_str(), String::as_str);
+        .map_or(risk_words(target), String::as_str);
     let ends = (target.menu.is_some() || target.label == CLOSE_WINDOW) && menu_risky(title);
     if ends {
         return ActionClass::Risky;
     }
     commit::classify(action, &target.role, title, keys, risk_score, dictation, t)
+}
+
+/// The words the risk rules read for `target`: none for a key press, whose label is only the
+/// keys' own name ("FORWARD-DELETE" is no Forward or Delete button); its chord is judged.
+fn risk_words(target: &Target) -> &str {
+    if target.role == KEYS_ROLE && target.menu.is_none() {
+        ""
+    } else {
+        &target.label
+    }
 }
 
 /// Whether `target` takes typed text: anything but a control that is only ever pressed or

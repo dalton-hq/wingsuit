@@ -5162,6 +5162,55 @@ async fn a_loop_return_in_a_document_is_a_new_line_with_no_countdown() {
     assert_eq!(typed(&h.s.fake).len(), 1);
 }
 
+/// Live 2026-12-18: each forward delete in a TextEdit document waited out the 3 s countdown,
+/// one that cannot be turned off. A key's label is its own name, and the risk rules read
+/// "FORWARD-DELETE" as the words of a Forward button and a Delete button. A key press is
+/// judged by its chord alone: editing keys run at once, and cmd+delete still waits.
+#[tokio::test(start_paused = true)]
+async fn editing_keys_run_with_no_countdown_and_a_risky_chord_still_waits() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Editing",
+            vec![
+                act(json!({"do": "key", "keys": "forwarddelete"})),
+                act(json!({"do": "key", "keys": "delete"})),
+                act(json!({"do": "key", "keys": "backspace"})),
+                act(json!({"do": "key", "keys": "fn+delete"})),
+            ],
+            false,
+        )),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = harness(PilotConfig::default(), llm, vec![]);
+    h.s.fake.add_window(doc());
+    let out = drive(
+        &h.s.ctx,
+        &doc().info,
+        &goal("delete the stray letters"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    assert_eq!(confirms(&h.s.ui), 0);
+    assert_eq!(pressed(&h.s.fake).len(), 4);
+
+    let llm = ScriptLlm::new(vec![says(turn(
+        "Deleting the line",
+        vec![act(json!({"do": "key", "keys": "cmd+backspace"}))],
+        false,
+    ))]);
+    let h = harness(PilotConfig::default(), llm, vec![]);
+    h.s.fake.add_window(doc());
+    let ctx = h.s.ctx.clone();
+    let host = h.host.clone();
+    let run = tokio::spawn(async move {
+        drive(&ctx, &doc().info, &goal("delete the line"), host.as_ref()).await
+    });
+    until(|| confirms(&h.s.ui) == 1).await;
+    h.s.ctx.cancel.cancel();
+    run.await.unwrap();
+}
+
 /// Xcode as observed: the editor (a document text area) has the focus, and the assistant's
 /// single-line field is beside it.
 fn editor_with_assistant() -> WindowSnapshot {
