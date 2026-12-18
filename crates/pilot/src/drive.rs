@@ -768,17 +768,27 @@ fn acts_at_caret(act: &Act) -> bool {
     !(command && letter && key != "v")
 }
 
-/// Whether the actions after a click in text press a caret key before anything puts the caret
-/// somewhere known: typing leaves it after the typed words, a select marks the words it names.
-fn blind_after_click(rest: &[Act]) -> bool {
+/// What acts at the caret after a click in text, before anything puts it somewhere known.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AfterClick {
+    /// Nothing: typing with a number goes to the field's end, a select marks its words.
+    Known,
+    /// A key that moves the caret or edits where it is.
+    Keys,
+    /// Typing with no number, which lands at the caret: blind unless that is the text's end.
+    Typing,
+}
+
+fn blind_after_click(rest: &[Act]) -> AfterClick {
     for a in rest {
         match a.verb {
-            Verb::Key if acts_at_caret(a) => return true,
+            Verb::Key if acts_at_caret(a) => return AfterClick::Keys,
             Verb::Key => {}
-            _ => return false,
+            Verb::Type if a.n.is_none() => return AfterClick::Typing,
+            _ => return AfterClick::Known,
         }
     }
-    false
+    AfterClick::Known
 }
 
 /// Where a caret is, for the history: "the caret is now on L4 after \"bre\"".
@@ -5366,11 +5376,14 @@ async fn run(
                         && commit::is_text_role(&el.role)
                         && !el.secure
                         && el.value.as_deref().is_some_and(|v| !v.is_empty())
-                        && blind_after_click(&plan.actions[i + 1..]) =>
+                        && blind_after_click(&plan.actions[i + 1..]) != AfterClick::Known =>
                 {
                     let caret = ctx.driver.text_caret(win, el).await;
                     let seen = obs.carets.iter().find(|(m, _)| *m == n).map(|(_, c)| *c);
-                    if caret.is_some() && caret == seen {
+                    let end = el.value.as_deref().unwrap_or("").encode_utf16().count();
+                    let appends = blind_after_click(&plan.actions[i + 1..]) == AfterClick::Typing
+                        && caret == Some((end, 0));
+                    if (caret.is_some() && caret == seen) || appends {
                         did
                     } else {
                         let at = caret_said(

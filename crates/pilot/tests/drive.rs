@@ -4196,7 +4196,8 @@ fn parse_turn_reads_n_zero_as_no_number() {
 }
 
 /// "Click the field, then type" in one batch: the type goes where the click went, even though
-/// the observation was taken before the click focused it.
+/// the observation was taken before the click focused it. The click left the caret at the text's
+/// end, so typing there appends.
 #[tokio::test(start_paused = true)]
 async fn type_with_no_number_goes_into_the_field_just_clicked() {
     let llm = ScriptLlm::new(vec![
@@ -4215,6 +4216,9 @@ async fn type_with_no_number_goes_into_the_field_just_clicked() {
         says(turn("Done", vec![], true)),
     ]);
     let h = harness(PilotConfig::default(), llm, vec![]);
+    let at_end = h.s.fake.clone();
+    h.s.fake
+        .on_click("m:1", move |_| at_end.set_text_caret(NOTES, Some((8, 0))));
     let out = drive(&h.s.ctx, &notes_win(), &goal("jot eggs"), h.host.as_ref()).await;
     assert_eq!(out.end, DriveEnd::Done { answer: None });
     let note = h.s.fake.snapshot_of(NOTES).unwrap().elements[1]
@@ -9295,6 +9299,58 @@ async fn a_click_into_text_stops_the_batch_before_keys_that_act_at_the_caret() {
     assert!(
         second.contains("the caret is now on L4 after \"bre\", before \"ad\""),
         "the history says where the click put the caret: {second}"
+    );
+}
+
+/// Typing with no number after a click also lands wherever the click put the caret, inside a
+/// word maybe: the batch stops there too. Typing with a number goes to the field's end, so it
+/// goes on.
+#[tokio::test(start_paused = true)]
+async fn typing_with_no_number_after_a_click_into_text_waits_like_a_key() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Note");
+            turn(
+                "Adding milk",
+                vec![
+                    act(json!({"do": "click", "n": n})),
+                    act(json!({"do": "type", "n": null, "text": " milk"})),
+                ],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Stopping", vec![], true)),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let fake = mail_driver();
+    notes_with(&fake, "Groceries\neggs", Some((0, 0)));
+    let moved = fake.clone();
+    fake.on_click("m:1", move |_| moved.set_text_caret(NOTES, Some((4, 0))));
+    let router = llm_router(llm.clone(), ScriptLlm::new(vec![]), true);
+    let s = llm_step_harness_with_driver(
+        fake.clone(),
+        Menus::new(fake.clone(), vec![], new_note),
+        PilotConfig::default(),
+        router,
+    );
+    drive(
+        &s.ctx,
+        &notes_win(),
+        &goal("add milk to the list"),
+        &RecHost::default(),
+    )
+    .await;
+    let typed: Vec<_> = fake
+        .calls()
+        .into_iter()
+        .filter(|c| matches!(c, DriverCall::TypeText { .. }))
+        .collect();
+    assert!(typed.is_empty(), "nothing typed blind: {typed:?}");
+    assert!(
+        llm.seen(1).contains("The rest of the batch waits"),
+        "{}",
+        llm.seen(1)
     );
 }
 
