@@ -321,4 +321,11 @@ func designTests() {
     test("the panel's label reads You said, in sentence case") {
         expectEqual(PanelText.youSaid, "You said")
     }
+
+    // MARK: Copy
+
+    test("the stuck card's button says who points: I'll point, still sent as show_me") {
+        expectEqual(OverlayCopy.showMe, "I'll point")
+        expectEqual(OverlayActions.stuck(agent: "A", reply: .showMe), .uiStuck(agent: "A", reply: .showMe))
+    }
 }

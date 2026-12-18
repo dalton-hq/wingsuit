@@ -347,7 +347,7 @@ func overlayGeometryTests() {
 
     test("overlay copy is the PDF's") {
         expectEqual(OverlayCopy.stop, "Stop")
-        expectEqual(OverlayCopy.showMe, "Show me")
+        expectEqual(OverlayCopy.showMe, "I'll point", "the PDF's Show me, said from the user's side")
         expectEqual(OverlayCopy.skip, "Skip")
         expectEqual(OverlayCopy.confirmSubtitle, "Say stop to cancel")
     }

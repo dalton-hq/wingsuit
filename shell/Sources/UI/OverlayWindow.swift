@@ -332,10 +332,11 @@ struct CardShadow: View {
     }
 }
 
-/// Fixed overlay copy, exactly as on PDF page 3.
+/// Fixed overlay copy (PDF page 3). The stuck card's "Show me" reads "I'll point": the user points,
+/// and the reply on the wire is still `show_me`.
 enum OverlayCopy {
     static let stop = "Stop"
-    static let showMe = "Show me"
+    static let showMe = "I'll point"
     static let skip = "Skip"
     static let confirmSubtitle = "Say stop to cancel"
 }

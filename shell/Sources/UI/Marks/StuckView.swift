@@ -1,7 +1,7 @@
 import SwiftUI
 
 // Stuck (PDF page 3): after a loop Wingsuit stops, says so, and asks for a pointer.
-// "I tried twice and can't find Save." / "Point at it, or tell me where it is." · Show me · Skip
+// "I tried twice and can't find Save." / "Point at it, or tell me where it is." · I'll point · Skip
 
 struct StuckCard: View {
     var title: String
