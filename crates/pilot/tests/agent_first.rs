@@ -891,3 +891,54 @@ async fn a_task_for_an_app_with_no_window_never_types_in_another_app() {
         status(&p)
     );
 }
+
+const SELECT_SWATCHES: &str =
+    r#"{"note":"Finding it","actions":[{"do":"select","n":1,"text":"Swatches"}],"done":false}"#;
+
+/// A change typed for a named app behind the window in front (`wingsuit do`): the app's name is
+/// never typed as text, and the agent gets the whole request. Live 2026-12-18: "in TextEdit,
+/// change milk to oat milk in the list" typed "in TextEdit" into the document over its title
+/// (the segmenter's side is pinned in `spans.rs`).
+#[tokio::test(start_paused = true)]
+async fn a_typed_task_goes_to_the_agent_whole_and_no_clause_is_typed_as_text() {
+    let brain = Arc::new(FakeLlm::new(
+        [SELECT_SWATCHES, DONE, ACHIEVED]
+            .iter()
+            .map(|s| end_turn(s))
+            .collect(),
+    ));
+    let router = llm_router(brain.clone(), brain.clone(), true);
+    // The small models, as live: a fragment with a field in focus reads as words to type there.
+    // As live: the app the request names sits behind the window in front.
+    let d = Arc::new(FakeDriver::default());
+    d.add_window(mail());
+    let mut behind = studio();
+    behind.info.focused = false;
+    d.add_window(behind);
+    let p = llm_pilot_harness(
+        d,
+        picker(&[rule("in Fresco", "Caption", "type")]),
+        PilotConfig::default(),
+        tokio::sync::watch::channel(router).1,
+    );
+    // As live: the app is open, so its shell shows the task.
+    send(&p, PilotEvent::Shell { attached: true }).await;
+    let request = "in Fresco, change Swatches to Sunset in the caption";
+    type_task(&p, "t1", request, None).await;
+    idle(&p).await;
+    let typed: Vec<String> = p
+        .fake
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            wingsuit_hands::fake::DriverCall::TypeText { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        typed.iter().all(|t| !t.contains("Fresco")),
+        "{typed:?} {:?}",
+        status(&p)
+    );
+    assert_eq!(goal_of(&brain, 0), request);
+}

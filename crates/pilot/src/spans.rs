@@ -155,8 +155,12 @@ fn context_end(clause: &str, names_app: &dyn Fn(&str) -> bool) -> Option<usize> 
             && !said.split(' ').any(is_command_verb)
             && !starts_with_verb(reason)
             && !wingsuit_proto::secret::names_secret(reason);
-        (plain && starts_with_verb(&command) && parse_edit(&command).is_none() && names_app(reason))
-            .then_some(at + 1)
+        // A change said for a named app ("in TextEdit, change milk to oat milk") is a command in
+        // that app, not an edit of the last dictation: the app's name is never typed.
+        (plain
+            && (starts_with_verb(&command) || parse_edit(&command).is_some())
+            && names_app(reason))
+        .then_some(at + 1)
     })
 }
 

@@ -388,6 +388,24 @@ fn a_reason_naming_an_app_joins_the_command_after_it() {
     );
 }
 
+/// Live 2026-12-18: "in TextEdit, change milk to oat milk in the list" left "in TextEdit" as
+/// dictation, typed into the document over its title. A change said for a named, running app is
+/// a command in that app, never an edit of the last dictation with the app's name typed first.
+#[test]
+fn a_change_said_for_a_named_app_is_one_command_in_it() {
+    for said in [
+        "in slack, change hi to hello in the message",
+        "in spotify, change jazz to rock in the search",
+    ] {
+        assert_eq!(segment_in(said, running), vec![cmd(said)], "{said}");
+    }
+    // With no app named, a change is still an edit of what was said.
+    assert_eq!(
+        segment_in("change hi to hello", running),
+        vec![edit("change hi to hello")]
+    );
+}
+
 /// The rule is narrow: no app named, a verb in the clause, no command after it, or a long
 /// sentence, and the words are split as before.
 #[test]
