@@ -585,6 +585,41 @@ async fn a_greyed_out_menu_command_says_so_with_its_shortcut() {
     assert_eq!(acts[0].attrs["path"], json!(["Format", "Font", "Bold"]));
 }
 
+/// A failure that says the way on is no setback to look harder at: the next turn stays quick,
+/// with no picture. Live 2026-12-18: "greyed out; press ⌘I" sent the next turn to the
+/// reasoning model with a picture, 7 s, to press the shortcut it had just been given.
+#[tokio::test(start_paused = true)]
+async fn a_failure_that_says_the_way_on_keeps_the_next_turn_quick() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Italic",
+            vec![act(
+                json!({"do": "menu", "path": ["Format", "Font", "Italic"]}),
+            )],
+            false,
+        )),
+        says(turn(
+            "Italic by key",
+            vec![act(json!({"do": "key", "keys": "cmd+i"}))],
+            false,
+        )),
+        says(turn("Done", vec![], true)),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let fake = mail_driver();
+    fake.add_window(notes());
+    let mut italic = menu(&["Format", "Font", "Italic"], Some("⌘I"));
+    italic.enabled = false;
+    let m = Menus::new(fake.clone(), vec![italic], new_note);
+    let router = llm_router(llm.clone(), ScriptLlm::new(vec![]), true);
+    let s = llm_step_harness_with_driver(fake, m, PilotConfig::default(), router);
+    let host = RecHost::default();
+    drive(&s.ctx, &notes_win(), &goal("make the note italic"), &host).await;
+    let turns = marks_named(&s.sink, "drive.turn");
+    assert_eq!(turns[1].attrs["mind"], "quick", "{turns:?}");
+    assert_eq!(turns[1].attrs["image"], false, "{turns:?}");
+}
+
 /// A chord shows in the trace; keys with no modifier could be typed characters, and never do.
 #[tokio::test(start_paused = true)]
 async fn the_trace_names_a_chord_but_never_bare_keys() {

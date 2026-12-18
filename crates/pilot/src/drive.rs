@@ -1686,6 +1686,9 @@ struct Did {
     /// "done", "failed: …".
     said: String,
     flow: Flow,
+    /// A failure that says the way on ("greyed out; press its shortcut"): no setback, so the
+    /// next turn is not widened, pictured or escalated for it.
+    guided: bool,
 }
 
 impl Did {
@@ -1694,6 +1697,7 @@ impl Did {
             ok: true,
             said: said.into(),
             flow: Flow::Next,
+            guided: false,
         }
     }
     fn failed(why: impl AsRef<str>) -> Self {
@@ -1701,6 +1705,14 @@ impl Did {
             ok: false,
             said: format!("failed: {}", why.as_ref()),
             flow: Flow::Next,
+            guided: false,
+        }
+    }
+    /// A failure that names the way on: the next turn takes it as it is.
+    fn guided(why: impl AsRef<str>) -> Self {
+        Self {
+            guided: true,
+            ..Self::failed(why)
         }
     }
     fn end(ok: bool, said: impl Into<String>, end: DriveEnd) -> Self {
@@ -1708,6 +1720,7 @@ impl Did {
             ok,
             said: said.into(),
             flow: Flow::End(end),
+            guided: false,
         }
     }
 }
@@ -2431,6 +2444,7 @@ async fn windowless_menu(
             clip(&win.title, 60)
         ),
         flow: Flow::Look,
+        guided: false,
     }
 }
 
@@ -2551,6 +2565,7 @@ async fn go(
         ok: true,
         said,
         flow: Flow::Look,
+        guided: false,
     }
 }
 
@@ -2686,6 +2701,7 @@ async fn act_one(
                 ok: true,
                 said: "the next turn thinks it through".into(),
                 flow: Flow::Look,
+                guided: false,
             };
         }
         // Run by the batch loop, which holds the action log and the deadline it needs.
@@ -2740,6 +2756,7 @@ async fn act_one(
                 ok: true,
                 said: "done: the next turn shows what the pixels say".into(),
                 flow: Flow::Look,
+                guided: false,
             };
         }
         Verb::Go => return go(ctx, llm, win, goal, act, host, scratch).await,
@@ -2961,16 +2978,16 @@ async fn act_one(
                 .chain(obs.unlisted.iter().filter(|m| m.enabled))
                 .find(|m| same(m))
             else {
-                return Did::failed(match obs.unlisted.iter().find(|m| same(m)) {
+                return match obs.unlisted.iter().find(|m| same(m)) {
                     Some(MenuCommand {
                         shortcut: Some(k), ..
-                    }) if !k.trim().is_empty() => format!(
+                    }) if !k.trim().is_empty() => Did::guided(format!(
                         "that menu command is greyed out now; its shortcut {} can still work: press it, then check",
                         k.trim()
-                    ),
-                    Some(_) => "that menu command is greyed out now: try another way".into(),
-                    None => "that menu command is not in the list".into(),
-                });
+                    )),
+                    Some(_) => Did::failed("that menu command is greyed out now: try another way"),
+                    None => Did::failed("that menu command is not in the list"),
+                };
             };
             if closes_menu(&m.path) && !says_close(goal) {
                 return Did::failed(copy::DRIVE_NO_CLOSE);
@@ -3086,6 +3103,7 @@ async fn act_one(
             ok: false,
             said: LOOPED_ONCE.into(),
             flow: Flow::Look,
+            guided: false,
         };
     }
     if acted.lost {
@@ -3116,6 +3134,7 @@ async fn act_one(
                         ok: true,
                         said: "done: the page changed".into(),
                         flow: Flow::Look,
+                        guided: false,
                     };
                 }
                 Ok(Pointed::Still) => {}
@@ -3210,6 +3229,7 @@ async fn act_one(
                             win.app_name
                         ),
                         flow: Flow::Look,
+                        guided: false,
                     };
                 }
                 return Did::ok(format!("done: now in {}", win.app_name));
@@ -3271,6 +3291,7 @@ async fn act_one(
                         ok: true,
                         said: "pressed, but no change showed right away. The page may still be updating: check it now, and never press this again unless the page shows it did not land".into(),
                         flow: Flow::Look,
+                        guided: false,
                     };
                 }
                 if page.is_some() {
@@ -3287,6 +3308,7 @@ async fn act_one(
                     ok: true,
                     said: "done: the page changed".into(),
                     flow: Flow::Look,
+                    guided: false,
                 }
             } else if act.verb == Verb::Close {
                 // The rest of the batch was planned on the covered page.
@@ -3294,6 +3316,7 @@ async fn act_one(
                     ok: true,
                     said: "done".into(),
                     flow: Flow::Look,
+                    guided: false,
                 }
             } else if changed {
                 Did::ok("done")
@@ -3443,6 +3466,7 @@ async fn click_at(
                 said: "failed: the window moved or scrolled since the picture. Read it again"
                     .into(),
                 flow: Flow::Look,
+                guided: false,
             };
         }
         Err(end) => return Did::end(false, "stopped", end),
@@ -3580,6 +3604,7 @@ async fn by_pointer(
         ok: false,
         said: "failed: the page changed. Read it again".into(),
         flow: Flow::Look,
+        guided: false,
     };
     let read = || async {
         match ticket
@@ -3687,6 +3712,7 @@ async fn cover(
         ok: false,
         said: "failed: the page changed. Read it again".into(),
         flow: Flow::Look,
+        guided: false,
     };
     let started = Instant::now();
     let mut prior: Option<dismiss::Timer> = None;
@@ -4695,7 +4721,7 @@ async fn run(
                 quiet_press = Some(hist.clone());
             }
             actions.observe(act, did.ok, scratch.delivered.take());
-            scratch.widen |= !did.ok;
+            scratch.widen |= !did.ok && !did.guided;
             if did.ok
                 && act.verb == Verb::Open
                 && actions.saved
@@ -4705,7 +4731,7 @@ async fn run(
             }
             span.attr("outcome", json!(did.said)).end();
             host.line_end(line, did.ok);
-            harder |= !did.ok;
+            harder |= !did.ok && !did.guided;
             // Grounding errors can fail before the driver gets a chance to run
             // its loop detector. Count consecutive identical rejections too.
             if !did.ok && matches!(did.flow, Flow::Next) {
