@@ -8247,3 +8247,39 @@ async fn a_select_never_touches_a_password_field_or_a_password() {
         llm.seen(2)
     );
 }
+
+/// A field that cannot be found again (it moved, or the window changed) is told apart from
+/// text the field lacks, so the next turn knows to look again rather than rewrite the text.
+#[tokio::test(start_paused = true)]
+async fn a_select_whose_field_is_gone_says_so() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            turn(
+                "Selecting the title",
+                vec![act(
+                    json!({"do": "select", "n": n_of(seen, "Note"), "text": "Old"}),
+                )],
+                false,
+            )
+            .to_string()
+        }),
+        says(answer_turn("Couldn't")),
+    ]);
+    let h = cloud_harness(llm.clone());
+    h.menus
+        .fake
+        .fail_on("select_text", DriverError::NotFound("text field".into()));
+    let _ = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("select the word Old in the note"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(
+        llm.seen(1)
+            .contains("failed: that field was not found again"),
+        "{}",
+        llm.seen(1)
+    );
+}

@@ -2610,9 +2610,15 @@ async fn select_text(
             Did::ok("done: the text is selected, so a menu command or key now acts on it alone")
         }
         Ok(_) => Did::failed("the selection did not hold"),
+        // The driver names what it could not find: the text, or the field itself.
+        Err(wingsuit_hands::DriverError::NotFound(what)) if what == "that text" => {
+            Did::failed("that text is not in that field: write it exactly as the field holds it")
+        }
         Err(
             wingsuit_hands::DriverError::NotFound(_) | wingsuit_hands::DriverError::StaleElement(_),
-        ) => Did::failed("that text is not in that field"),
+        ) => Did::failed(
+            "that field was not found again (it may have moved or changed): look at the window again",
+        ),
         Err(wingsuit_hands::DriverError::BackgroundUnsupported(_)) => {
             Did::failed("that field takes no selection from Wingsuit; try another way")
         }
