@@ -60,6 +60,29 @@
             "properties": {
               "do": {
                 "enum": [
+                  "select"
+                ],
+                "type": "string"
+              },
+              "n": {
+                "type": "integer"
+              },
+              "text": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "do",
+              "n",
+              "text"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "do": {
+                "enum": [
                   "type"
                 ],
                 "type": "string"

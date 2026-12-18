@@ -9507,6 +9507,74 @@ async fn local_mode_puts_the_caret_beside_the_words_too() {
     );
 }
 
+/// Local-only mode selects words too, so a key or menu command acts on them alone ("bold the
+/// word runs"), instead of selecting the whole field.
+#[tokio::test(start_paused = true)]
+async fn local_mode_selects_words_too() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Note");
+            turn(
+                "Bolding runs",
+                vec![
+                    act(json!({"do": "select", "n": n, "text": "runs"})),
+                    act(json!({"do": "key", "keys": "cmd+b"})),
+                ],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Done", vec![], true)),
+    ]);
+    let fake = mail_driver();
+    notes_with(&fake, "Shopping\nThe dog runs in the park", Some((0, 0)));
+    let router = llm_router(
+        Arc::new(wingsuit_llm::fake::FakeLlm::new(vec![])),
+        llm.clone(),
+        false,
+    );
+    let s = llm_step_harness_with_driver(
+        fake.clone(),
+        Menus::new(fake.clone(), vec![], new_note),
+        PilotConfig::default(),
+        router,
+    );
+    drive(
+        &s.ctx,
+        &notes_win(),
+        &goal("make the word runs bold"),
+        &RecHost::default(),
+    )
+    .await;
+    let req = &llm.requests()[0].1;
+    assert!(
+        wingsuit_pilot::drive::LOCAL_DRIVE_PROMPT
+            .contains(r#"{"do":"select","n":5,"text":"runs"} selects only those words"#),
+        "the local prompt shows the form"
+    );
+    let schema = req.json_schema.clone().expect("a local schema");
+    let words = schema["properties"]["actions"]["items"]["anyOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| {
+            k["properties"].get("text").is_some()
+                && k["properties"].get("caret").is_none()
+                && k["properties"]["do"]["enum"] == json!(["select"])
+        })
+        .cloned()
+        .unwrap_or_else(|| panic!("{schema}"));
+    assert_eq!(words["required"], json!(["do", "n", "text"]));
+    let calls = fake.calls();
+    let selected = calls
+        .iter()
+        .position(|c| matches!(c, DriverCall::SelectText { text, .. } if text == "runs"));
+    let pressed = calls
+        .iter()
+        .position(|c| matches!(c, DriverCall::PressKeys { .. }));
+    assert!(selected.is_some() && selected < pressed, "{calls:?}");
+}
+
 /// A caret goes only "before" or "after" the words; anything else is guided, and touches
 /// nothing.
 #[tokio::test(start_paused = true)]
