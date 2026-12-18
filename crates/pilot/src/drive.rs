@@ -1850,7 +1850,7 @@ async fn decide(
     llm: &LlmRouter,
     text: String,
     first: bool,
-    mind: Mind,
+    (mind, careful): (Mind, bool),
     cost: &mut TurnCost,
     ticket: &observation::Ticket,
     image: Option<(Vec<u8>, Picture)>,
@@ -1871,7 +1871,8 @@ async fn decide(
     };
     let (effort, max_tokens) = match mind {
         Mind::Quick => (Effort::Low, TURN_MAX_TOKENS),
-        Mind::Deep => (Effort::Medium, REASON_MAX_TOKENS),
+        Mind::Deep if careful => (Effort::Medium, REASON_MAX_TOKENS),
+        Mind::Deep => (Effort::Low, REASON_MAX_TOKENS),
     };
     // After a setback in the cloud, the window as it is now (cut to the page on a page).
     let parts = match image {
@@ -4459,6 +4460,8 @@ async fn run(
     // How hard the next turn thinks; `harder` asks the next turn to escalate.
     let mut mind = Mind::Quick;
     let mut harder = false;
+    // The mind of the last turn a model planned.
+    let mut last_mind: Option<Mind> = None;
     // The reasoning model failed once (slow or unreachable): the planner carries the goal.
     let mut reason_down = false;
     // A question a quick turn drafted, held while the reasoning model tries to resolve it.
@@ -4578,9 +4581,13 @@ async fn run(
         let Some(llm) = ctx.llm.as_ref() else {
             return DriveEnd::Stopped(copy::DRIVE_NO_MODEL.into());
         };
-        if std::mem::take(&mut harder) && mind == Mind::Quick && !reason_down && can_escalate(llm) {
+        let setback = std::mem::take(&mut harder);
+        if setback && mind == Mind::Quick && !reason_down && can_escalate(llm) {
             mind = Mind::Deep;
         }
+        // The reasoning model thinks hard where something must be worked out: its first turn,
+        // and a turn after a setback. Carrying on after a step that worked, it thinks less.
+        let careful = setback || last_mind != Some(Mind::Deep);
         if page.is_some() && web::Browser::from_bundle_id(&win.bundle_id).is_none() {
             return DriveEnd::Stopped(copy::DRIVE_PAGE_CHANGED.into());
         }
@@ -4773,11 +4780,14 @@ async fn run(
             escalations += 1;
         }
         let span = span.attr("claim", json!(claim.is_some()));
+        if claim.is_none() {
+            last_mind = Some(mind);
+        }
         let (plan, model, ms) = match claim {
             Some(plan) => (Ok(plan), String::new(), 0),
             None => tokio::select! {
                 biased;
-                d = decide(ctx, host, llm, text, turn == 1, mind, &mut cost, &ticket, image) => d,
+                d = decide(ctx, host, llm, text, turn == 1, (mind, careful), &mut cost, &ticket, image) => d,
                 () = ends.wait() => {
                     span.attr("outcome", json!("too long")).end();
                     return too_long();

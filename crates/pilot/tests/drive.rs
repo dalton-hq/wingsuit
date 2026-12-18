@@ -2774,6 +2774,13 @@ async fn after_a_setback_the_reasoning_model_plans_the_next_turn_with_the_window
         );
         assert_eq!(reqs[0].1.effort, Some(wingsuit_llm::Effort::Low));
         assert_eq!(reqs[1].1.effort, Some(wingsuit_llm::Effort::Medium));
+        // A reasoning turn that carries on after a step that worked thinks less: it is not
+        // working out what went wrong. Live 2026-12-18 such turns took 3–8 s at medium.
+        assert_eq!(
+            reqs[2].1.effort,
+            Some(wingsuit_llm::Effort::Low),
+            "leased {leased}"
+        );
         let pictures: Vec<_> = reqs.iter().map(|(_, r)| images(r)).collect();
         let shot = if leased { vec![(1600, 1200)] } else { vec![] };
         assert_eq!(pictures, [vec![], shot, vec![]], "leased {leased}");
