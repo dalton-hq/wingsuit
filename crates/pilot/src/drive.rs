@@ -78,7 +78,7 @@ pub const DRIVE_PROMPT: &str = include_str!("prompts/drive.md");
 pub const LOCAL_DRIVE_PROMPT: &str = include_str!("prompts/drive-local.md");
 /// The audit after a "done": a second look at the same screen, asked only whether the goal is
 /// really reached. Never starts with a loop prompt, so every other role's scripts ignore it.
-pub const VERIFY_PROMPT: &str = "You audit a computer-use agent that says it has finished. You get the user's goal, what the agent did, and what the screen shows now. Lines of the goal that start \"They added:\" are words the user said while the agent worked: where they disagree with earlier words, the newest words win. Decide only whether the goal is fully reached, judging by the screen and nothing else. How the agent got there does not matter: words retyped to read as asked count as much as a command that changed them, and a way the goal did not ask for is never a reason for not_achieved. Selecting text, typing text that was already there, pressing Save or Return, or a click that changed nothing do not change a font, size, colour, position, name or any other property. Say achieved only when the screen shows the change the user asked for, or the screen cannot show it and the actions plainly did it (a menu command or shortcut that does exactly that), or an action's own result line shows a tool that read the value back from the document and it matches the goal (\"The text is now 14 pt.\"). Otherwise say not_achieved and give one short reason naming what is still missing and one control that could do it. A text area's fonts, when the screen has them, are under styles: bold and italic show in the font's name there (Helvetica-Bold, Helvetica-Oblique), so judge those by styles, and a style key (cmd+b, cmd+i, cmd+u) pressed twice on the same text undoes itself. styles_at_start, when there, holds the fonts from before the agent began: text the goal does not ask to change keeps its font from there, and a change to it is not_achieved. fields, when there, shows a text area's words line by line (L1:, L2:, …, an empty line as a bare L3:, ‸ the caret): judge lines, empty lines and line order there. With no picture of the window, when the goal asks for something that shows only in how the window looks (bold or italic text, a colour, a font, alignment, where things sit) and the text here cannot show it, say needs_picture: a picture of the window comes next. With a picture, judge that by the picture. Answer with JSON: {\"verdict\": \"achieved\" | \"not_achieved\" | \"needs_picture\", \"reason\": \"...\"}.";
+pub const VERIFY_PROMPT: &str = "You audit a computer-use agent that says it has finished. You get the user's goal, what the agent did, and what the screen shows now. Lines of the goal that start \"They added:\" are words the user said while the agent worked: where they disagree with earlier words, the newest words win. Decide only whether the goal is fully reached, judging by the screen and nothing else. How the agent got there does not matter: words retyped to read as asked count as much as a command that changed them, and a way the goal did not ask for is never a reason for not_achieved. A goal that asks for a state (a puzzle solved, a setting on, a file saved, a page open) is reached when the screen shows that state, even when it held before the agent began: never say not_achieved only because the agent's own actions did not bring it about. A goal that asks for something new to happen (a message sent, a row added) needs this new one on the screen. Selecting text, typing text that was already there, pressing Save or Return, or a click that changed nothing do not change a font, size, colour, position, name or any other property. Say achieved only when the screen shows the change the user asked for, or the screen cannot show it and the actions plainly did it (a menu command or shortcut that does exactly that), or an action's own result line shows a tool that read the value back from the document and it matches the goal (\"The text is now 14 pt.\"). Otherwise say not_achieved and give one short reason naming what is still missing and one control that could do it. A text area's fonts, when the screen has them, are under styles: bold and italic show in the font's name there (Helvetica-Bold, Helvetica-Oblique), so judge those by styles, and a style key (cmd+b, cmd+i, cmd+u) pressed twice on the same text undoes itself. styles_at_start, when there, holds the fonts from before the agent began: text the goal does not ask to change keeps its font from there, and a change to it is not_achieved. fields, when there, shows a text area's words line by line (L1:, L2:, …, an empty line as a bare L3:, ‸ the caret): judge lines, empty lines and line order there. With no picture of the window, when the goal asks for something that shows only in how the window looks (bold or italic text, a colour, a font, alignment, where things sit) and the text here cannot show it, say needs_picture: a picture of the window comes next. With a picture, judge that by the picture. Answer with JSON: {\"verdict\": \"achieved\" | \"not_achieved\" | \"needs_picture\", \"reason\": \"...\"}.";
 /// How many times one goal's "done" may be sent back before it stops and says why.
 const MAX_REJECTIONS: u32 = 2;
 static LOCAL_SCHEMA: LazyLock<Value> = LazyLock::new(|| {
@@ -1909,6 +1909,7 @@ struct Claim {
 /// Audits a "done" against the window: its text first and, where the text can't show it (a
 /// font, a colour, where things sit), a picture of the window for the model that sees the screen,
 /// where the window may be captured and that model is in the cloud. No answer is `None`.
+#[allow(clippy::too_many_arguments)]
 async fn audit_claim(
     ctx: &AgentCtx,
     llm: &LlmRouter,
@@ -1916,6 +1917,7 @@ async fn audit_claim(
     obs: &Observed,
     page: bool,
     goal: &Goal,
+    by: Mind,
     Claim { state, seen }: Claim,
 ) -> Option<Verdict> {
     let span = ctx
@@ -1924,16 +1926,29 @@ async fn audit_claim(
         .utterance(goal.utterance)
         .agent(&ctx.name);
     let audit = format!("{state}\nThe agent says the goal is reached. Audit it.");
-    let pictured_audit = format!("{audit}\nThe image is the window as it is now: judge by it.");
+    let pictured_audit = format!("{audit}\n{JUDGE_THE_IMAGE}");
     let sees = llm.uses_cloud_for(LlmRole::Deep);
+    // The reasoning model made the claim: a turn of its own, reading text or seeing the picture.
+    let by_reason = by == Mind::Deep && (seen.is_none() || llm.reason_sees());
     // A "done" judged from a picture of the window is audited from that picture: the text alone
     // may not show what the agent saw (pieces on a board, a colour).
-    let (mut verdict, mut pictured) = match seen.filter(|_| sees) {
+    let mut shown = seen.filter(|_| sees);
+    let (mut verdict, mut pictured) = match &shown {
         Some(png) => (
-            audit_done(ctx, llm, pictured_audit.clone(), Some(png)).await,
+            audit_done(
+                ctx,
+                llm,
+                audit_role(llm, true),
+                pictured_audit.clone(),
+                Some(png.clone()),
+            )
+            .await,
             true,
         ),
-        None => (audit_done(ctx, llm, audit, None).await, false),
+        None => (
+            audit_done(ctx, llm, audit_role(llm, false), audit, None).await,
+            false,
+        ),
     };
     if verdict == Some(Verdict::NeedsPicture) {
         let picture = if !pictured && verify::may_capture(ctx, win) && sees {
@@ -1944,31 +1959,70 @@ async fn audit_claim(
         verdict = match picture {
             Some((png, _)) => {
                 pictured = true;
-                audit_done(ctx, llm, pictured_audit, Some(png))
+                shown = Some(png.clone());
+                audit_done(ctx, llm, audit_role(llm, true), pictured_audit, Some(png))
                     .await
                     .filter(|v| *v != Verdict::NeedsPicture)
             }
             None => None,
         };
     }
-    let span = span
+    let mut span = span
         .attr("pictured", json!(pictured))
         .attr("model", json!(llm.pick(audit_role(llm, pictured)).1))
-        .attr(
-            "verdict",
-            json!(match &verdict {
-                Some(Verdict::Achieved) => "achieved",
-                Some(Verdict::NotAchieved(_)) => "not_achieved",
-                Some(Verdict::NeedsPicture) | None => "no_answer",
-            }),
-        );
+        .attr("verdict", json!(verdict_name(verdict.as_ref())));
     // A rejection says why, so a too-strict audit can be told from a right one.
-    match &verdict {
-        Some(Verdict::NotAchieved(reason)) => span.attr("reason", json!(reason)),
-        _ => span,
+    if let Some(Verdict::NotAchieved(reason)) = &verdict {
+        span = span.attr("reason", json!(reason));
     }
-    .end();
+    // The audit's model is often quicker than the reasoning model and sees less: a rejection of
+    // the reasoning model's own "done" is checked again by it, afresh, with the objection to
+    // weigh. Its answer stands; with none, the rejection does.
+    if let Some(Verdict::NotAchieved(reason)) = &verdict
+        && by_reason
+        && rechecks(llm, pictured)
+    {
+        let text = format!(
+            "{state}\nThe agent says the goal is reached. A first audit said it is not: {reason}. That audit may be wrong: judge the screen yourself. Audit it."
+        );
+        let text = if pictured {
+            format!("{text}\n{JUDGE_THE_IMAGE}")
+        } else {
+            text
+        };
+        let second = audit_done(ctx, llm, LlmRole::Reason, text, shown)
+            .await
+            .filter(|v| *v != Verdict::NeedsPicture);
+        span = span
+            .attr("recheck_model", json!(llm.pick(LlmRole::Reason).1))
+            .attr("recheck_verdict", json!(verdict_name(second.as_ref())));
+        if let Some(Verdict::NotAchieved(why)) = &second {
+            span = span.attr("recheck_reason", json!(why));
+        }
+        if second.is_some() {
+            verdict = second;
+        }
+    }
+    span.end();
     verdict
+}
+
+const JUDGE_THE_IMAGE: &str = "The image is the window as it is now: judge by it.";
+
+fn verdict_name(verdict: Option<&Verdict>) -> &'static str {
+    match verdict {
+        Some(Verdict::Achieved) => "achieved",
+        Some(Verdict::NotAchieved(_)) => "not_achieved",
+        Some(Verdict::NeedsPicture) | None => "no_answer",
+    }
+}
+
+/// Whether the reasoning model can check an audit again: a cloud model other than the audit's,
+/// that may see the picture the audit judged.
+fn rechecks(llm: &LlmRouter, pictured: bool) -> bool {
+    llm.uses_cloud_for(LlmRole::Reason)
+        && (!pictured || llm.reason_sees())
+        && llm.pick(LlmRole::Reason).1 != llm.pick(audit_role(llm, pictured)).1
 }
 
 /// The model that audits a "done". Judging a window is the screen model's job, from its text
@@ -1988,10 +2042,16 @@ fn audit_role(llm: &LlmRouter, pictured: bool) -> LlmRole {
 async fn audit_done(
     ctx: &AgentCtx,
     llm: &LlmRouter,
+    role: LlmRole,
     text: String,
     picture: Option<Vec<u8>>,
 ) -> Option<Verdict> {
-    let (client, model) = llm.pick(audit_role(llm, picture.is_some()));
+    let (client, model) = llm.pick(role);
+    let (limit, hedge) = if role == LlmRole::Reason {
+        (RECHECK_LIMIT, RECHECK_HEDGE)
+    } else {
+        (AUDIT_LIMIT, AUDIT_HEDGE)
+    };
     let parts = match picture {
         Some(png) => vec![Part::ImagePng(png), Part::Text(text)],
         None => vec![Part::Text(text)],
@@ -2007,8 +2067,7 @@ async fn audit_done(
         effort: Some(Effort::Low),
         json_schema: Some(verdict_schema()),
     };
-    let until =
-        tokio::time::Instant::now() + deadline(ctx, llm, false, LlmRole::Plan).min(AUDIT_LIMIT);
+    let until = tokio::time::Instant::now() + deadline(ctx, llm, false, role).min(limit);
     let ask = || {
         let (client, model, req) = (std::sync::Arc::clone(&client), model.clone(), req.clone());
         async move {
@@ -2025,7 +2084,7 @@ async fn audit_done(
     tokio::pin!(first);
     tokio::select! {
         verdict = &mut first => return verdict,
-        () = tokio::time::sleep(AUDIT_HEDGE) => {}
+        () = tokio::time::sleep(hedge) => {}
     }
     // Not answered yet: asked again alongside, and the first answer counts.
     let second = ask();
@@ -2047,6 +2106,10 @@ const AUDIT_LIMIT: Duration = Duration::from_secs(8);
 /// When an audit that has not answered is asked again alongside. Live, audits answered in 2 s
 /// at the median, but one in ten took over 5.6 s, and some ran out the limit.
 const AUDIT_HEDGE: Duration = Duration::from_millis(2500);
+/// The longest the reasoning model's second check may take, and when it is asked again
+/// alongside. Live, Opus audited a window in 2.3 to 5.2 s.
+const RECHECK_LIMIT: Duration = Duration::from_secs(12);
+const RECHECK_HEDGE: Duration = Duration::from_secs(6);
 
 /// Only counts are traced. A malformed first response costs tokens too.
 #[derive(Default)]
@@ -5592,6 +5655,7 @@ async fn run(
                         &obs,
                         page.is_some(),
                         goal,
+                        mind,
                         Claim {
                             state: turn_text(goal, recent, &obs, turn, limits.max_turns),
                             seen: seen.clone(),
@@ -5690,6 +5754,7 @@ async fn run(
                     &obs,
                     page.is_some(),
                     goal,
+                    mind,
                     Claim {
                         state: turn_text(goal, recent, &obs, turn, limits.max_turns),
                         seen,

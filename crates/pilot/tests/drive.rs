@@ -5556,14 +5556,18 @@ async fn a_follow_up_already_done_after_a_look_is_still_audited() {
     assert_eq!(llm.audits().len(), 1);
 }
 
-/// The audit doesn't see it done: nothing was done, so the run stops as before.
+/// The audit doesn't see it done, and neither does the reasoning model that said it: nothing
+/// was done, so the run stops as before.
 #[tokio::test(start_paused = true)]
 async fn a_follow_up_the_audit_does_not_see_done_still_stops() {
     let llm = ScriptLlm::new(vec![
         says(turn("It is already finished", vec![], true)),
         says(turn("It is already finished", vec![], true)),
     ]);
-    llm.script_verdicts(&[r#"{"verdict":"not_achieved","reason":"the list is unfinished"}"#]);
+    llm.script_verdicts(&[
+        r#"{"verdict":"not_achieved","reason":"the list is unfinished"}"#,
+        r#"{"verdict":"not_achieved","reason":"two items are still unticked"}"#,
+    ]);
     let h = cloud_harness(llm.clone());
     let out = drive(
         &h.s.ctx,
@@ -5573,7 +5577,72 @@ async fn a_follow_up_the_audit_does_not_see_done_still_stops() {
     )
     .await;
     assert_eq!(out.end, DriveEnd::Stopped(copy::DRIVE_INCOMPLETE.into()));
-    assert_eq!(llm.audits().len(), 1);
+    assert_eq!(llm.audits().len(), 2);
+}
+
+/// Live 2026-12-19: today's Tango was solved before the run began. The reasoning model saw the
+/// results card twice and said so; the quicker audit model imagined an unfinished grid, and its
+/// one "not_achieved" ended the run as failed. A rejection of the reasoning model's "done" is
+/// checked again by the reasoning model, afresh and told the objection; its verdict stands.
+#[tokio::test(start_paused = true)]
+async fn the_reasoning_model_checks_again_an_audit_that_rejects_its_done() {
+    let llm = ScriptLlm::new(vec![
+        says(turn("It is already finished", vec![], true)),
+        says(turn("It is already finished", vec![], true)),
+    ]);
+    llm.script_verdicts(&[
+        r#"{"verdict":"not_achieved","reason":"several cells of the grid are blank"}"#,
+        r#"{"verdict":"achieved","reason":"the results card shows the puzzle solved"}"#,
+    ]);
+    let h = cloud_harness(llm.clone());
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("open Notes and finish the list"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(matches!(out.end, DriveEnd::Done { .. }), "{:?}", out.end);
+    // The second "done" came from the reasoning model.
+    assert_eq!(llm.requests()[1].0, REASON_MODEL);
+    assert_eq!(llm.audit_models(), [SEE_MODEL, REASON_MODEL]);
+    // Its check starts fresh: the audit prompt, the same screen, and the objection to weigh.
+    let recheck = text_of(&llm.audits()[1], 0);
+    assert!(
+        recheck.contains("open Notes and finish the list"),
+        "{recheck}"
+    );
+    assert!(
+        recheck.contains("several cells of the grid are blank"),
+        "{recheck}"
+    );
+    // The trace says who overruled whom.
+    let audit = &marks_named(&h.s.sink, "drive.verify")[0];
+    assert_eq!(audit.attrs["verdict"], "not_achieved");
+    assert_eq!(audit.attrs["recheck_model"], REASON_MODEL);
+    assert_eq!(audit.attrs["recheck_verdict"], "achieved");
+}
+
+/// A "done" of the quick planner that the audit rejects goes back to the agent, as before: the
+/// reasoning model's second look is for its own claims.
+#[tokio::test(start_paused = true)]
+async fn a_rejected_done_of_the_quick_planner_is_not_checked_again() {
+    let llm = type_then_done(2);
+    llm.script_verdicts(&[
+        r#"{"verdict":"not_achieved","reason":"the note is empty"}"#,
+        r#"{"verdict":"achieved","reason":"the note says hello"}"#,
+    ]);
+    let h = cloud_harness(llm.clone());
+    drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("put hello in the note"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(llm.audit_models()[0], SEE_MODEL);
+    let first = &marks_named(&h.s.sink, "drive.verify")[0];
+    assert!(first.attrs.get("recheck_model").is_none(), "{first:?}");
 }
 
 // ---------------------------------------------------------------- a new window ends the batch
@@ -6862,11 +6931,8 @@ async fn the_audit_counts_a_tools_read_back_as_proof_but_not_a_save() {
 #[tokio::test(start_paused = true)]
 async fn a_done_that_keeps_failing_the_audit_stops_and_says_why() {
     let llm = type_then_done(3);
-    llm.script_verdicts(&[
-        r#"{"verdict":"not_achieved","reason":"the font size is still 12"}"#,
-        r#"{"verdict":"not_achieved","reason":"the font size is still 12"}"#,
-        r#"{"verdict":"not_achieved","reason":"the font size is still 12"}"#,
-    ]);
+    // Every check says no: the audit's, and the reasoning model's second look at its own dones.
+    llm.script_verdicts(&[r#"{"verdict":"not_achieved","reason":"the font size is still 12"}"#; 5]);
     let h = cloud_harness(llm.clone());
     let out = drive(
         &h.s.ctx,
@@ -8894,6 +8960,20 @@ fn the_audit_judges_the_result_not_the_way_it_was_reached() {
         prompt.contains("How the agent got there does not matter"),
         "{prompt}"
     );
+}
+
+/// Live 2026-12-19: "solve today's puzzle", solved before the run began. Audits said
+/// not_achieved because the agent's own actions had not solved it (Opus 3 times in 12 replays,
+/// Haiku every time). A state the goal asks for counts when the screen shows it; something new
+/// the goal asks to happen still has to be this run's.
+#[test]
+fn the_audit_counts_a_state_that_held_before_the_agent_began() {
+    let prompt = wingsuit_pilot::drive::VERIFY_PROMPT;
+    assert!(
+        prompt.contains("even when it held before the agent began"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("something new to happen"), "{prompt}");
 }
 
 /// A batch the model said finishes the goal, run in full, is checked by the audit on the next
