@@ -9414,6 +9414,109 @@ async fn a_click_into_text_stops_the_batch_before_keys_that_act_at_the_caret() {
     );
 }
 
+// ---------------------------------------------------------------- pressing one control again
+
+/// A control whose name shows its state (a puzzle cell "Empty" → "Sun" → "Moon", a toggle
+/// "Mute" → "Unmute") is pressed twice in one batch, as the prompt says to do for repeated
+/// presses: the second press finds the same control at the same place under its new name.
+#[tokio::test(start_paused = true)]
+async fn a_control_pressed_twice_in_a_batch_is_found_under_its_new_name() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Empty");
+            turn(
+                "Placing a moon",
+                vec![
+                    act(json!({"do": "click", "n": n})),
+                    act(json!({"do": "click", "n": n})),
+                ],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Done", vec![], true)),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let h = cloud_harness(llm.clone());
+    let fake = h.menus.fake.clone();
+    let mut snap = fake.snapshot_of(NOTES).unwrap();
+    snap.elements
+        .push(el(2, "AXButton", "Empty", r(100.0, 300.0)));
+    fake.add_window(snap);
+    fake.on_click("m:2", |w| {
+        let cell = &mut w.elements[2];
+        cell.label = match cell.label.as_str() {
+            "Empty" => "Sun",
+            "Sun" => "Moon",
+            _ => "Empty",
+        }
+        .into();
+    });
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("put a moon in the cell"),
+        h.host.as_ref(),
+    )
+    .await;
+    let clicks = fake
+        .calls()
+        .into_iter()
+        .filter(|c| matches!(c, DriverCall::Click { target, .. } if target.token == "m:2"))
+        .count();
+    assert_eq!(clicks, 2, "{:?} {}", out.end, llm.seen(1));
+    assert_eq!(fake.snapshot_of(NOTES).unwrap().elements[2].label, "Moon");
+}
+
+/// Only a control the batch already pressed is found again by its place. Another control
+/// whose name changed meanwhile is not pressed on the strength of where it sits: the batch
+/// planned it from a screen that is gone, so the model looks again.
+#[tokio::test(start_paused = true)]
+async fn a_control_renamed_by_an_earlier_press_is_not_pressed_by_its_place() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            let (a, b) = (n_of(seen, "Draft"), n_of(seen, "Keep"));
+            turn(
+                "Both",
+                vec![
+                    act(json!({"do": "click", "n": a})),
+                    act(json!({"do": "click", "n": b})),
+                ],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Done", vec![], true)),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let h = cloud_harness(llm.clone());
+    let fake = h.menus.fake.clone();
+    let mut snap = fake.snapshot_of(NOTES).unwrap();
+    snap.elements
+        .push(el(2, "AXButton", "Draft", r(100.0, 300.0)));
+    snap.elements
+        .push(el(3, "AXButton", "Keep", r(100.0, 340.0)));
+    fake.add_window(snap);
+    fake.on_click("m:2", |w| w.elements[3].label = "Discard".into());
+    let _ = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("tidy the drafts"),
+        h.host.as_ref(),
+    )
+    .await;
+    let pressed: Vec<String> = fake
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::Click { target, .. } => Some(target.token.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(pressed, vec!["m:2".to_string()], "{}", llm.seen(1));
+    assert!(llm.seen(1).contains("isn't on screen"), "{}", llm.seen(1));
+}
+
 // ---------------------------------------------------------------- a locked screen
 
 /// Live 2026-12-18: with the Mac locked every read came back empty and every action

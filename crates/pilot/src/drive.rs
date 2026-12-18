@@ -3558,16 +3558,17 @@ async fn act_one(
                 );
             }
             // A batch that already changed this page finds the control again where it was: a
-            // cell this batch made a sun is no longer "Empty", and is still the one meant.
+            // cell this batch made a sun is no longer "Empty", and is still the one meant. In an
+            // app's own window only a control this batch already pressed, at the same place, is
+            // found that way: pressing it again as asked ("Play" now reads "Pause").
             let mut selector = Selector::within(&obs.snap, el);
             let mut label = el.label.clone();
-            if page.is_some()
-                && scratch
-                    .touched
-                    .iter()
-                    .any(|(w, _, batch)| *w == win.win && *batch == scratch.batch)
-            {
-                match found_again(ctx, win, ticket, el, &selector).await {
+            let at = whole(&el.frame);
+            let again = scratch.touched.iter().any(|(w, spot, batch)| {
+                *w == win.win && *batch == scratch.batch && (page.is_some() || *spot == at)
+            });
+            if again {
+                match found_again(ctx, win, ticket, el, &selector, page.is_some()).await {
                     Ok(Some((again, now))) => {
                         selector = again;
                         label = now;
@@ -3576,11 +3577,7 @@ async fn act_one(
                     Err(did) => return did,
                 }
             }
-            if page.is_some() {
-                scratch
-                    .touched
-                    .push((win.win, whole(&el.frame), scratch.batch));
-            }
+            scratch.touched.push((win.win, at, scratch.batch));
             // The page takes clicks only at the point: the user's mouse after their yes, or a
             // background click where that already landed. No press first, which could land late
             // and toggle twice. A risky control still goes through the commit rules.
@@ -4218,20 +4215,25 @@ fn whole(f: &Rect) -> [i64; 4] {
     [f.x, f.y, f.w, f.h].map(|v| v.round() as i64)
 }
 
-/// `el` on the page as it is now, after this batch changed it: by `selector` when that still
-/// finds it, else the one control of its role and place at exactly its frame. `None` when
-/// neither finds it (the click then reports it gone).
+/// `el` on the page, or in the app's window, as it is now, after this batch changed it: by
+/// `selector` when that still finds it, else the one control of its role and place at exactly
+/// its frame. `None` when neither finds it (the click then reports it gone).
 async fn found_again(
     ctx: &AgentCtx,
     win: &WindowInfo,
     ticket: &observation::Ticket,
     el: &Element,
     selector: &Selector,
+    page: bool,
 ) -> Result<Option<(Selector, String)>, Did> {
-    let now = match ticket
-        .read_only(ctx, ctx.driver.page_snapshot(&ctx.session, win.win))
-        .await
-    {
+    let read = async {
+        if page {
+            ctx.driver.page_snapshot(&ctx.session, win.win).await
+        } else {
+            ctx.driver.snapshot(&ctx.session, win.win).await
+        }
+    };
+    let now = match ticket.read_only(ctx, read).await {
         Ok(Some(Ok(snap))) => snap,
         Ok(Some(Err(_)) | None) => return Ok(None),
         Err(end) => return Err(Did::end(false, "stopped", end)),
