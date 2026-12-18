@@ -392,6 +392,9 @@ pub enum Verb {
     Scroll,
     Open,
     Select,
+    /// Replace element `n`'s whole value with `text`: a field's text, a pop-up's option, or a
+    /// slider's, stepper's or date field's value. One write, never a click that opens a menu.
+    Set,
     Wait,
     Look,
     /// Hand the next turn to the reasoning model, with time to think. Touches nothing.
@@ -417,6 +420,7 @@ impl Verb {
             Verb::Scroll => "scroll",
             Verb::Open => "open",
             Verb::Select => "select",
+            Verb::Set => "set",
             Verb::Wait => "wait",
             Verb::Look => "look",
             Verb::Think => "think",
@@ -514,7 +518,7 @@ pub fn drive_schema() -> Value {
                 "type": "array",
                 "items": {"anyOf": [
                     kind(&["click", "select", "size"], json!({"n": n})),
-                    kind(&["select"], json!({"n": n, "text": string})),
+                    kind(&["select", "set"], json!({"n": n, "text": string})),
                     kind(&["select"], json!({"n": n, "text": string, "caret": {"type": "string", "enum": ["before", "after"]}})),
                     kind(&["click"], json!({"at": {"type": "array", "items": {"type": "number"}}})),
                     kind(&["type"], json!({"n": int_or_null, "text": string})),
@@ -2166,7 +2170,7 @@ impl ActionLog {
         let StepOutcome::Done { label, .. } = &out else {
             return;
         };
-        if act.verb == Verb::Type {
+        if matches!(act.verb, Verb::Type | Verb::Set) {
             self.wrote = true;
             self.saved = false;
         }
@@ -2816,6 +2820,10 @@ fn describe(act: &Act, obs: &Observed) -> (String, String) {
     let what = match act.verb {
         Verb::Click | Verb::Select => label(act.n).unwrap_or_default(),
         Verb::Type => typed.clone(),
+        Verb::Set => match label(act.n) {
+            Some(l) => format!("{l} to {typed}"),
+            None => typed.clone(),
+        },
         Verb::Key => act
             .keys
             .as_deref()
@@ -2868,6 +2876,12 @@ fn describe(act: &Act, obs: &Observed) -> (String, String) {
             if let Some(l) = label(act.n) {
                 hist.push_str(&format!(" \"{l}\""));
             }
+        }
+        Verb::Set => {
+            if let Some(l) = label(act.n) {
+                hist.push_str(&format!(" \"{l}\""));
+            }
+            hist.push_str(&format!(" to {typed}"));
         }
         _ if !what.is_empty() => hist.push_str(&format!(" {what}")),
         _ => {}
@@ -3425,6 +3439,31 @@ async fn act_one(
             }
             (kind, Aim::Element(selector), intent(label))
         }
+        // The whole value in one write: the step routes a `Value` aim to `set_value`, through
+        // the same commit rules, countdown, check and undo log as typed text.
+        Verb::Set => {
+            let el = match by_n(act.n) {
+                Ok(el) => el,
+                Err(did) => return did,
+            };
+            let Some(text) = act.text.clone().filter(|t| !t.trim().is_empty()) else {
+                return Did::failed("it needs the value to set");
+            };
+            if verify::is_secure(el) || crate::plan::names_secret(&el.label) {
+                return Did::failed(copy::DRIVE_NO_PASSWORDS);
+            }
+            if commit::is_text_role(&el.role) {
+                scratch.field = act.n;
+                scratch.spot = None;
+            }
+            let mut i = intent(el.label.clone());
+            i.dictation = Some(text);
+            (
+                ActionKind::Type,
+                Aim::Element(Selector::within(&obs.snap, el)),
+                i,
+            )
+        }
         Verb::Type => {
             let Some(text) = act.text.clone().filter(|t| !t.is_empty()) else {
                 return Did::failed("it needs the text to type");
@@ -3663,6 +3702,12 @@ async fn act_one(
             unseen: obs.cover.unseen(),
         }),
         (_, aim) => aim,
+    };
+    // A set writes the element's value: on a page, still the verified page element.
+    let aim = if act.verb == Verb::Set {
+        Aim::Value(Box::new(aim))
+    } else {
+        aim
     };
     let mut acted = step::drive_planned_action(ctx, win, &intent, action, aim, risk, ticket).await;
     // The same action met the same screen once too often. Keys that move a selection or the
