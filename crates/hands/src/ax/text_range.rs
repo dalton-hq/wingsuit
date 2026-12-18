@@ -8,9 +8,12 @@ use super::viewport::Read;
 use super::*;
 
 /// An unresponsive app must not hold the step or the AX worker long.
-const BUDGET: Duration = Duration::from_millis(800);
+const BUDGET: Duration = Duration::from_millis(1500);
 /// One AX message.
 const MESSAGE: Duration = Duration::from_millis(80);
+/// The write that sets the selection, and the check before it: an app can answer its first
+/// write from a fresh process slowly (live, TextEdit's took longer than a read's 40 ms).
+const WRITE: Duration = Duration::from_millis(600);
 /// Elements read while looking for the field, so a large page cannot hold the worker.
 const MAX_NODES: usize = 3000;
 /// How deep under its window the field may sit.
@@ -78,29 +81,55 @@ pub(crate) fn select(
     let (location, length) = utf16_span(&value, text).ok_or_else(|| missing("that text"))?;
     let key = Cf::string("AXSelectedTextRange");
     let mut settable = 0;
-    read.prepare(&field).ok_or(DriverError::Timeout)?;
+    let write = || {
+        let left = deadline.checked_duration_since(Instant::now())?;
+        (left >= Duration::from_millis(1)).then(|| set_timeout(&field, WRITE.min(left)))
+    };
+    write().ok_or(DriverError::Timeout)?;
     // SAFETY: both handles are live and the output is a macOS Boolean (UInt8).
     let code = unsafe { AXUIElementIsAttributeSettable(field.0, key.0, &mut settable) };
     if code == AX_ERROR_ATTRIBUTE_UNSUPPORTED || (code == AX_SUCCESS && settable == 0) {
         return Err(DriverError::BackgroundUnsupported("text selection".into()));
     }
-    if code != AX_SUCCESS {
+    // An app too slow to say whether it is settable is asked to set it all the same: the
+    // read-back decides.
+    if code != AX_SUCCESS && code != AX_ERROR_CANNOT_COMPLETE {
         return Err(ax_error(code, "text selection"));
     }
     let range = CFRange { location, length };
     // SAFETY: a live CFRange of the matching kind; AXValueCreate copies it (+1 result).
     let range = Cf::owned(unsafe { AXValueCreate(AX_VALUE_CF_RANGE, (&raw const range).cast()) })
         .ok_or_else(|| missing("text range"))?;
+    write().ok_or(DriverError::Timeout)?;
     // SAFETY: the field, attribute name and range are owned through the call.
     let code = unsafe { AXUIElementSetAttributeValue(field.0, key.0, range.0) };
-    if code != AX_SUCCESS {
-        return Err(ax_error(code, "text selection"));
+    let set = if code == AX_SUCCESS {
+        Ok(())
+    } else {
+        Err(ax_error(code, "text selection"))
+    };
+    // Read back within the write's window too: an app slow to set it is slow to tell.
+    let selected = write().and_then(|()| string_attr(&field, "AXSelectedText"));
+    settled(set, selected.as_deref(), text)
+}
+
+/// What setting the selection came to: what the field reads back decides. A write the app
+/// answered late ([`DriverError::Timeout`]) may still have landed; any other failure stands.
+fn settled(
+    set: Result<(), DriverError>,
+    selected: Option<&str>,
+    text: &str,
+) -> Result<ActionOutcome, DriverError> {
+    let landed = selected == Some(text);
+    match set {
+        Err(DriverError::Timeout) if landed => {}
+        Err(e) => return Err(e),
+        Ok(()) => {}
     }
-    let selected = read.text(&field, "AXSelectedText");
     Ok(ActionOutcome {
-        ok: selected.as_deref() == Some(text),
+        ok: landed,
         background: true,
-        effect: if selected.as_deref() == Some(text) {
+        effect: if landed {
             Effect::Confirmed
         } else {
             Effect::Unconfirmed
@@ -179,5 +208,36 @@ mod tests {
         assert!(!same_frame(f, Rect { y: 25.0, ..f }));
         assert!(!same_frame(Rect { w: 0.0, ..f }, Rect { w: 0.0, ..f }));
         assert!(!same_frame(f, Rect { x: f64::NAN, ..f }));
+    }
+
+    /// Live 2026-12-18: the first selection a fresh Wingsuit made in TextEdit failed "driver
+    /// timed out", and the next, a turn later, landed. A write the app answers late may still
+    /// land: what the field reads back decides.
+    #[test]
+    fn a_late_answer_to_the_selection_is_judged_by_what_reads_back() {
+        let landed = settled(Err(DriverError::Timeout), Some("eggs"), "eggs").unwrap();
+        assert!(landed.ok);
+        assert_eq!(landed.effect, Effect::Confirmed);
+        assert!(matches!(
+            settled(Err(DriverError::Timeout), None, "eggs"),
+            Err(DriverError::Timeout)
+        ));
+        assert!(matches!(
+            settled(Err(DriverError::Timeout), Some("milk"), "eggs"),
+            Err(DriverError::Timeout)
+        ));
+        let other = settled(Ok(()), Some("milk"), "eggs").unwrap();
+        assert!(!other.ok);
+        assert_eq!(other.effect, Effect::Unconfirmed);
+        assert!(settled(Ok(()), Some("eggs"), "eggs").unwrap().ok);
+        // Another failure is never taken for a landed selection.
+        assert!(matches!(
+            settled(
+                Err(DriverError::NotFound("text selection".into())),
+                Some("eggs"),
+                "eggs"
+            ),
+            Err(DriverError::NotFound(_))
+        ));
     }
 }
