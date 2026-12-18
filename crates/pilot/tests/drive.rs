@@ -5027,6 +5027,43 @@ async fn a_follow_up_already_done_on_screen_is_done_once_the_audit_agrees() {
     assert!(llm.seen(1).contains("still unverified"), "{}", llm.seen(1));
 }
 
+/// The agent judged the window done from its picture (a board whose pieces show only in the
+/// picture): the audit sees that picture too, not the text alone.
+#[tokio::test(start_paused = true)]
+async fn a_done_judged_from_a_picture_is_audited_with_the_picture() {
+    let llm = ScriptLlm::new(vec![
+        says(turn("It is already finished", vec![], true)),
+        says(turn("It is already finished", vec![], true)),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let h = cloud_harness(llm.clone());
+    *h.menus.screen.lock().unwrap() = Some(grey_png(800, 600));
+    h.s.ctx
+        .leases
+        .lock()
+        .unwrap()
+        .acquire(&h.s.ctx.name, notes_win().win)
+        .unwrap();
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("open Notes and finish the list"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(matches!(out.end, DriveEnd::Done { .. }), "{:?}", out.end);
+    let audits = llm.audits();
+    assert_eq!(audits.len(), 1);
+    assert!(
+        audits[0]
+            .messages
+            .iter()
+            .flat_map(|m| &m.parts)
+            .any(|p| matches!(p, Part::ImagePng(_)))
+    );
+    assert_eq!(llm.audit_models()[0], SEE_MODEL);
+}
+
 /// The audit doesn't see it done: nothing was done, so the run stops as before.
 #[tokio::test(start_paused = true)]
 async fn a_follow_up_the_audit_does_not_see_done_still_stops() {

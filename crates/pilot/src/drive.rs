@@ -1384,6 +1384,13 @@ fn verdict_schema() -> Value {
 /// The reminder for an "open X and …" whose action after opening is not yet done.
 const FOLLOW_UP_UNVERIFIED: &str = "The action requested after opening is still unverified. Continue from this window. Never repeat an action that may have landed.";
 
+/// A "done" to audit: the goal, the history and the window as text, and the picture of the
+/// window the agent judged it from, if any.
+struct Claim {
+    state: String,
+    seen: Option<Vec<u8>>,
+}
+
 /// Audits a "done" against the window: its text first and, where the text can't show it (a
 /// font, a colour, where things sit), a picture of the window for the model that sees the screen,
 /// where the window may be captured and that model is in the cloud. No answer is `None`.
@@ -1394,7 +1401,7 @@ async fn audit_claim(
     obs: &Observed,
     page: bool,
     goal: &Goal,
-    state: String,
+    Claim { state, seen }: Claim,
 ) -> Option<Verdict> {
     let span = ctx
         .tracer
@@ -1402,10 +1409,19 @@ async fn audit_claim(
         .utterance(goal.utterance)
         .agent(&ctx.name);
     let audit = format!("{state}\nThe agent says the goal is reached. Audit it.");
-    let mut verdict = audit_done(ctx, llm, audit.clone(), None).await;
-    let mut pictured = false;
+    let pictured_audit = format!("{audit}\nThe image is the window as it is now: judge by it.");
+    let sees = llm.uses_cloud_for(LlmRole::Deep);
+    // A "done" judged from a picture of the window is audited from that picture: the text alone
+    // may not show what the agent saw (pieces on a board, a colour).
+    let (mut verdict, mut pictured) = match seen.filter(|_| sees) {
+        Some(png) => (
+            audit_done(ctx, llm, pictured_audit.clone(), Some(png)).await,
+            true,
+        ),
+        None => (audit_done(ctx, llm, audit, None).await, false),
+    };
     if verdict == Some(Verdict::NeedsPicture) {
-        let picture = if verify::may_capture(ctx, win) && llm.uses_cloud_for(LlmRole::Deep) {
+        let picture = if !pictured && verify::may_capture(ctx, win) && sees {
             turn_image(ctx, win, obs, page).await
         } else {
             None
@@ -1413,8 +1429,7 @@ async fn audit_claim(
         verdict = match picture {
             Some((png, _)) => {
                 pictured = true;
-                let audit = format!("{audit}\nThe image is the window as it is now: judge by it.");
-                audit_done(ctx, llm, audit, Some(png))
+                audit_done(ctx, llm, pictured_audit, Some(png))
                     .await
                     .filter(|v| *v != Verdict::NeedsPicture)
             }
@@ -4095,6 +4110,8 @@ async fn run(
             None
         };
         scratch.picture = image.as_ref().map(|(_, picture)| *picture);
+        // What this turn saw, for the audit of a "done" judged from it.
+        let seen = image.as_ref().map(|(png, _)| png.clone());
         let mut span = span.attr("image", json!(image.is_some()));
         if page.is_some() {
             span = span.attr(
@@ -4255,7 +4272,10 @@ async fn run(
                         &obs,
                         page.is_some(),
                         goal,
-                        turn_text(goal, recent, &obs, turn, limits.max_turns),
+                        Claim {
+                            state: turn_text(goal, recent, &obs, turn, limits.max_turns),
+                            seen: seen.clone(),
+                        },
                     )
                     .await
                         == Some(Verdict::Achieved);
@@ -4349,7 +4369,10 @@ async fn run(
                     &obs,
                     page.is_some(),
                     goal,
-                    turn_text(goal, recent, &obs, turn, limits.max_turns),
+                    Claim {
+                        state: turn_text(goal, recent, &obs, turn, limits.max_turns),
+                        seen,
+                    },
                 )
                 .await;
                 if let Some(Verdict::NotAchieved(reason)) = verdict {
