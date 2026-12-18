@@ -554,6 +554,64 @@ fn drawn_board() -> (WindowSnapshot, Vec<u8>) {
     (page, png)
 }
 
+/// Text typed with no number after a click at a spot goes where the spot is, never into the
+/// field typed in before it. Breaks if it goes to the batch's last field: on httpbin's form in
+/// Dia the delivery time, a field with no number, was clicked at its spot and "1930" went into
+/// the E-mail field (2026-12-18).
+#[tokio::test(start_paused = true)]
+async fn text_after_a_spot_goes_where_the_spot_is() {
+    use wingsuit_proto::screen::Rect;
+    let (mut page, png) = drawn_board();
+    let mut hours = el(
+        72,
+        "AXIncrementor",
+        "Hours Preferred delivery time:",
+        Rect {
+            x: 315.,
+            y: 315.,
+            w: 20.,
+            h: 20.,
+        },
+    );
+    hours.path = "AXWindow/AXWebArea/AXGroup/AXGroup/AXIncrementor".into();
+    let mut email = el(73, "AXTextField", "E-mail address:", r(40., 400.));
+    email.path = "AXWindow/AXWebArea/AXGroup/AXTextField".into();
+    page.elements.extend([hours, email]);
+    let win = page.info.win;
+    let look = r#"{"note":"Reading the form","actions":[{"do":"look"}],"answer":null,"ask":null,"done":false}"#;
+    let (probe, _, probe_llm) = page_pilot_on(page.clone(), &[look, SOLVED]);
+    probe.fake.set_capture(win, png.clone());
+    panel(&probe, "fill in the email and a delivery time of 19:30").await;
+    let field = numbers(&observation(&probe_llm, 1), "E-mail address:");
+    assert_eq!(field.len(), 1);
+    // The picture is the page's area: picture (325, 245) is (325, 325) on screen.
+    let fill = format!(
+        r#"{{"note":"Filling","actions":[{{"do":"type","n":{},"text":"jane@example.com"}},{{"do":"click","at":[325,245]}},{{"do":"type","n":null,"text":"1930"}}],"answer":null,"ask":null,"done":false}}"#,
+        field[0]
+    );
+    let (p, _, _) = page_pilot_on(page, &[look, &fill, SOLVED]);
+    p.fake.set_capture(win, png);
+    panel(&p, "fill in the email and a delivery time of 19:30").await;
+    let typed: Vec<(String, String)> = p
+        .fake
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::TypeText { target, text, .. } => Some((target.token, text)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        typed,
+        [
+            ("m:73".to_string(), "jane@example.com".to_string()),
+            ("m:72".to_string(), "1930".to_string())
+        ],
+        "{:?}",
+        outcomes(&p)
+    );
+}
+
 /// A board drawn without controls has nothing to number. The turn that sees the page's picture
 /// clicks a spot in it, in the picture's own pixels, and Wingsuit clicks that point on screen
 /// in the background. The turn is told the picture's size. A spot outside the picture, one over

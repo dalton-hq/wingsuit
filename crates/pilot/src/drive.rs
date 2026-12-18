@@ -1777,6 +1777,9 @@ struct Scratch {
     cant_tell: Option<String>,
     /// The text field this batch last clicked or typed into: where a `type` with no number goes.
     field: Option<u32>,
+    /// The element (snapshot index) under the spot this batch last clicked, when that click came
+    /// after any numbered field: the keyboard went there, so a `type` with no number goes there.
+    spot: Option<u32>,
     /// A rejected write must not be followed by "done" until the new note was filled.
     note_write_blocked: bool,
     /// Only used in memory to compare the next observation with our own write.
@@ -2545,6 +2548,7 @@ async fn act_one(
             };
             if commit::is_text_role(&el.role) {
                 scratch.field = act.n;
+                scratch.spot = None;
             }
             (kind, Aim::Element(selector), intent(label))
         }
@@ -2570,6 +2574,10 @@ async fn act_one(
                     let found = scratch
                         .field
                         .and_then(|n| element(obs, n))
+                        .or_else(|| {
+                            let idx = scratch.spot?;
+                            obs.snap.elements.iter().find(|e| e.idx == idx)
+                        })
                         .or_else(|| fields.iter().copied().find(|e| e.focused))
                         .or_else(|| (fields.len() == 1).then(|| fields[0]));
                     match found {
@@ -2604,6 +2612,7 @@ async fn act_one(
                 .iter()
                 .find(|c| c.element_idx == el.idx)
                 .map(|c| c.n);
+            scratch.spot = scratch.field.is_none().then_some(el.idx);
             // A new line is a Return: in a chat it sends.
             if text.contains(['\n', '\r']) && return_may_send(win, Some(el)) {
                 risk = Some(RiskCategory::Send);
@@ -3073,12 +3082,13 @@ async fn click_at(
         ));
     };
     // What the spot is on, innermost first.
-    let label = obs
+    let under = obs
         .snap
         .elements
         .iter()
         .rev()
-        .find(|e| e.frame.contains(x, y))
+        .find(|e| e.frame.contains(x, y));
+    let label = under
         .map(|e| e.label.trim())
         .filter(|label| !label.is_empty());
     if let Some(label) = label
@@ -3124,6 +3134,9 @@ async fn click_at(
         Some(Ok(_)) => {
             // The next turn sees what the click did.
             scratch.pictures = true;
+            // The keyboard followed the click: text with no number goes to the spot.
+            scratch.field = None;
+            scratch.spot = under.map(|e| e.idx);
             scratch.delivered = Some(StepOutcome::Done {
                 action: ActionKind::Click,
                 label: label.unwrap_or("a spot").to_owned(),
@@ -4182,6 +4195,7 @@ async fn run(
             show_turn(ctx, &obs, win, plan.show.as_ref(), goal.utterance).await;
         }
         scratch.field = None;
+        scratch.spot = None;
         scratch.batch += 1;
         quiet_press = None;
         for act in &plan.actions {
