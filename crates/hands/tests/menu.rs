@@ -465,3 +465,86 @@ fn the_cache_keeps_an_apps_commands_for_a_few_seconds_and_drops_them_on_any_acti
     cache.forget(42);
     assert!(cache.get(42, t0).is_none());
 }
+
+// ---------------------------------------------------------------- after a primed press
+
+/// Live 2026-12-18: cua made TextEdit, in the background, believe it was active to press
+/// Format > Font > Bold (1.2 s), then told it otherwise. AppKit kept the font items reading
+/// enabled for a few seconds, so cua's next press, Italic, skipped that step and landed nowhere
+/// in 55 ms. A menu shortcut soon after a primed one waits for its item to read disabled again.
+fn format_bar() -> Tree {
+    Tree::new(vec![top(
+        "Format",
+        0.0,
+        vec![sub(
+            item("Font"),
+            vec![key(item("Bold"), "b", 0), key(item("Italic"), "i", 0)],
+        )],
+    )])
+}
+
+#[test]
+fn a_menu_item_is_waited_on_until_it_reads_disabled() {
+    let italic = path(&["Format", "Font", "Italic"]);
+    let mut tree = format_bar();
+    let mut ticks = 0;
+    let settled = menu::wait_disabled(&mut tree, &italic, |t: &mut Tree| {
+        ticks += 1;
+        if ticks == 2 {
+            t.bar[0].kids.as_mut().unwrap()[0].kids.as_mut().unwrap()[1].enabled = false;
+        }
+        true
+    });
+    assert!(settled);
+    assert_eq!(ticks, 2);
+    // Already disabled: no wait at all.
+    let mut ticks = 0;
+    assert!(menu::wait_disabled(&mut tree, &italic, |_: &mut Tree| {
+        ticks += 1;
+        true
+    }));
+    assert_eq!(ticks, 0);
+    // Out of time while it still reads enabled, or no such item: not settled.
+    let mut tree = format_bar();
+    let mut ticks = 0;
+    assert!(!menu::wait_disabled(&mut tree, &italic, |_: &mut Tree| {
+        ticks += 1;
+        ticks < 3
+    }));
+    assert_eq!(ticks, 3);
+    assert!(!menu::wait_disabled(
+        &mut tree,
+        &path(&["Format", "Font", "Outline"]),
+        |_: &mut Tree| true
+    ));
+}
+
+#[test]
+fn a_chord_is_the_same_whatever_the_order_or_names_of_its_modifiers() {
+    assert!(menu::same_chord("cmd+b", "cmd+b"));
+    assert!(menu::same_chord("cmd+shift+n", "shift+cmd+n"));
+    assert!(menu::same_chord("Command+B", "cmd+b"));
+    assert!(menu::same_chord("option+cmd+t", "alt+cmd+t"));
+    assert!(menu::same_chord("control+a", "ctrl+a"));
+    assert!(menu::same_chord("cmd++", "cmd++"));
+    assert!(!menu::same_chord("cmd+b", "cmd+i"));
+    assert!(!menu::same_chord("cmd+b", "b"));
+    assert!(!menu::same_chord("cmd+shift+b", "cmd+b"));
+}
+
+#[test]
+fn only_a_slow_shortcut_to_an_app_in_the_background_holds_the_next_one() {
+    let t0 = Instant::now();
+    let mut primed = menu::PrimedMenus::default();
+    // Fast (a plain press), or to the front app: nothing to wait for.
+    primed.note(7, Duration::from_millis(60), true, t0);
+    primed.note(8, Duration::from_millis(1200), false, t0);
+    assert_eq!(primed.settle_until(7, t0), None);
+    assert_eq!(primed.settle_until(8, t0), None);
+    // Primed in the background: the next shortcut to that app waits, for a while only.
+    primed.note(7, Duration::from_millis(1200), true, t0);
+    let until = primed.settle_until(7, t0 + Duration::from_millis(500));
+    assert_eq!(until, Some(t0 + menu::STALE_MENUS));
+    assert_eq!(primed.settle_until(7, t0 + menu::STALE_MENUS), None);
+    assert_eq!(primed.settle_until(9, t0), None);
+}

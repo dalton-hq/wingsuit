@@ -846,6 +846,8 @@ pub struct CuaMcpDriver {
     apps: Mutex<Apps>,
     /// Each app's last menu read (`menu_commands`).
     menus: Mutex<MenuCache>,
+    /// When each app last took a menu shortcut through cua's priming.
+    primed: Mutex<crate::menu::PrimedMenus>,
     /// The windows on screen that nobody can see ([`Unseen`]).
     unseen: Unseen,
 }
@@ -1436,6 +1438,7 @@ impl CuaMcpDriver {
             sessions: Mutex::new(HashMap::new()),
             apps: Mutex::new(Apps::default()),
             menus: Mutex::new(MenuCache::new(MENU_TTL)),
+            primed: Mutex::new(crate::menu::PrimedMenus::default()),
             unseen: Arc::new(|| None),
         }
     }
@@ -1611,6 +1614,43 @@ impl CuaMcpDriver {
         Ok(parse_action(
             result.get("structuredContent").unwrap_or(&result),
         ))
+    }
+
+    /// Soon after cua primed a menu shortcut to `pid` in the background, the menu item of `keys`
+    /// may still read enabled, and cua would press it as it is, to no effect: wait until it
+    /// reads disabled again, so cua primes the app once more.
+    async fn settle_menus(&self, pid: i32, keys: &str) {
+        let until = self
+            .primed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .settle_until(pid, Instant::now());
+        let Some(until) = until else {
+            return;
+        };
+        let Ok(read) = self.menu_read(pid).await else {
+            return;
+        };
+        let Some(item) = read.commands.iter().find(|c| {
+            c.shortcut
+                .as_deref()
+                .is_some_and(|k| crate::menu::same_chord(k, keys))
+        }) else {
+            return;
+        };
+        // The read may be from before the priming: only its path is used, and the item is read
+        // live.
+        #[cfg(target_os = "macos")]
+        {
+            let path = item.path.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::ax::wait_menu_disabled(pid, &path, MENU_AX_TIMEOUT, until)
+            })
+            .await;
+            self.forget_menus(pid);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = until;
     }
 
     fn forget_menus(&self, pid: i32) {
@@ -2288,7 +2328,22 @@ impl Driver for CuaMcpDriver {
         let (tool, mut args) = key_call(keys)?;
         args["pid"] = json!(win.pid);
         args["window_id"] = json!(win.window_id);
-        self.act(session, win, tool, args).await
+        let chord = tool == "hotkey";
+        if chord {
+            self.settle_menus(win.pid, keys).await;
+        }
+        let started = Instant::now();
+        let out = self.act(session, win, tool, args).await;
+        if chord && out.is_ok() {
+            let background = self.cached_app(win.pid).0.is_some_and(|app| !app.active);
+            self.primed.lock().unwrap_or_else(|e| e.into_inner()).note(
+                win.pid,
+                started.elapsed(),
+                background,
+                Instant::now(),
+            );
+        }
+        out
     }
 
     #[cfg(target_os = "macos")]

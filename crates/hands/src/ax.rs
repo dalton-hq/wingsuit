@@ -1153,6 +1153,26 @@ pub fn read_menus(pid: i32, timeout: Duration, budget: Duration) -> Result<MenuR
     menu::read(&mut src, &mut || Instant::now() >= deadline)
 }
 
+/// How often an item is read while waiting for it to read disabled.
+const SETTLE_POLL: Duration = Duration::from_millis(100);
+
+/// Waits until the menu item at `path` of app `pid` reads disabled, reading it every
+/// [`SETTLE_POLL`] until `deadline`. See [`crate::menu::STALE_MENUS`].
+pub fn wait_menu_disabled(pid: i32, path: &[String], timeout: Duration, deadline: Instant) -> bool {
+    let Ok(src) = AxMenus::new(pid, timeout) else {
+        return false;
+    };
+    let mut src = src.until(deadline);
+    crate::menu::wait_disabled(&mut src, path, |_| {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        std::thread::sleep(SETTLE_POLL.min(left));
+        true
+    })
+}
+
 /// Presses the enabled item at `path` in app `pid`'s menu bar, found live.
 pub fn press_menu(
     pid: i32,

@@ -251,6 +251,111 @@ pub fn resolve_format<S: MenuSource>(
     Ok(item)
 }
 
+/// A menu shortcut that took this long to an app in the background went through cua's
+/// priming: the app was made to believe it was active, then told otherwise. A plain press of an
+/// item that already reads enabled takes about 50 ms.
+pub const PRIMED_MIN: Duration = Duration::from_millis(400);
+/// For how long after a primed press AppKit may keep the app's menu items reading enabled
+/// while it is in the background (live, TextEdit: under 4 s). cua presses an item that reads
+/// enabled as it is, and in the background that press lands nowhere.
+pub const STALE_MENUS: Duration = Duration::from_secs(4);
+
+/// When each app last took a menu shortcut through cua's priming.
+#[derive(Debug, Default)]
+pub struct PrimedMenus {
+    at: HashMap<i32, Instant>,
+}
+
+impl PrimedMenus {
+    /// A menu shortcut to `pid` took `took`. Only a slow one to an app in the background was
+    /// primed.
+    pub fn note(&mut self, pid: i32, took: Duration, background: bool, now: Instant) {
+        if background && took >= PRIMED_MIN {
+            self.at.insert(pid, now);
+        }
+    }
+
+    /// Until when the next menu shortcut to `pid` waits for its item to read disabled again:
+    /// `None` when nothing primed it lately.
+    pub fn settle_until(&self, pid: i32, now: Instant) -> Option<Instant> {
+        self.at
+            .get(&pid)
+            .map(|at| *at + STALE_MENUS)
+            .filter(|until| *until > now)
+    }
+}
+
+/// Waits until the item at `path` reads disabled: `tick` waits a moment between reads and
+/// says false once time is up. True when it reads disabled; false when time ran out first or
+/// there is no such item.
+pub fn wait_disabled<S: MenuSource>(
+    src: &mut S,
+    path: &[String],
+    mut tick: impl FnMut(&mut S) -> bool,
+) -> bool {
+    let Some(item) = find_item(src, path) else {
+        return false;
+    };
+    loop {
+        match src.info(&item) {
+            Ok(info) if !info.enabled => return true,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+        if !tick(src) {
+            return false;
+        }
+    }
+}
+
+/// The item at `path`, enabled or not (only to read it; [`resolve`] finds one to press).
+fn find_item<S: MenuSource>(src: &mut S, path: &[String]) -> Option<S::Item> {
+    if path.len() < 2 || path.len() > MAX_DEPTH {
+        return None;
+    }
+    let mut level = src.bar().ok()?;
+    for (depth, want) in path.iter().enumerate() {
+        let item = level
+            .into_iter()
+            .find(|item| src.info(item).is_ok_and(|info| info.title == *want))?;
+        if depth + 1 == path.len() {
+            return Some(item);
+        }
+        level = src.submenu(&item).ok()?;
+    }
+    None
+}
+
+/// Whether two chords are the same keys: modifiers in any order, by any of their names.
+pub fn same_chord(a: &str, b: &str) -> bool {
+    fn parts(keys: &str) -> Option<(Vec<String>, String)> {
+        let keys = keys.trim().to_lowercase();
+        let (mods, key) = match keys.strip_suffix("++") {
+            Some(mods) => (mods.to_string(), "+".to_string()),
+            None => {
+                let (mods, key) = keys.rsplit_once('+')?;
+                (mods.to_string(), key.to_string())
+            }
+        };
+        let mut mods: Vec<String> = mods
+            .split('+')
+            .map(|m| {
+                match m.trim() {
+                    "command" | "⌘" => "cmd",
+                    "option" | "opt" | "⌥" => "alt",
+                    "control" | "⌃" => "ctrl",
+                    "⇧" => "shift",
+                    other => other,
+                }
+                .to_string()
+            })
+            .collect();
+        mods.sort();
+        Some((mods, key))
+    }
+    matches!((parts(a), parts(b)), (Some(x), Some(y)) if x == y)
+}
+
 /// A key equivalent as a chord: `cmd+shift+n`, `cmd+right`, `space`. The key comes from the
 /// character, else the glyph; with neither there is no shortcut. No modifier mask means ⌘.
 pub fn chord(cmd_char: Option<&str>, glyph: Option<i64>, modifiers: Option<i64>) -> Option<String> {
