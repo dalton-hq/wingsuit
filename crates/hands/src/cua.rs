@@ -2156,6 +2156,17 @@ impl Driver for CuaMcpDriver {
     }
 
     #[cfg(target_os = "macos")]
+    async fn caret_to_end(&self, win: &WindowInfo, el: &Element) -> Result<bool, DriverError> {
+        if el.secure {
+            return Ok(false);
+        }
+        let (win, role, frame) = (win.clone(), el.role.clone(), el.frame);
+        tokio::task::spawn_blocking(move || crate::ax::text_range::caret_to_end(&win, &role, frame))
+            .await
+            .map_err(|e| DriverError::Io(e.to_string()))?
+    }
+
+    #[cfg(target_os = "macos")]
     async fn text_styles(
         &self,
         win: &WindowInfo,

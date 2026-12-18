@@ -3118,6 +3118,16 @@ async fn act_one(
                 scratch.note_write_blocked = true;
                 return Did::failed(FRESH_NOTE);
             }
+            // A numbered field takes the words at the end of its text: a selection left in it
+            // (an earlier run's, or the person's) is never typed over. With no number, they go
+            // where the caret is.
+            if act.n.is_some()
+                && !obs.page
+                && commit::is_text_role(&el.role)
+                && el.value.as_deref().is_some_and(|v| !v.is_empty())
+            {
+                let _ = ctx.driver.caret_to_end(win, el).await;
+            }
             scratch.field = obs
                 .list
                 .items

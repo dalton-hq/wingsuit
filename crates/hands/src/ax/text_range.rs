@@ -130,6 +130,59 @@ pub(crate) fn select(
     Ok(out)
 }
 
+/// Putting the caret at a field's end: it comes before typing into a field that holds text.
+const CARET_BUDGET: Duration = Duration::from_millis(500);
+
+/// Puts the caret at the end of the one `role` element of `win` at `frame` (as the snapshot
+/// showed it), so text typed next adds to its text and types over no selection. A password
+/// field is never touched.
+pub(crate) fn caret_to_end(win: &WindowInfo, role: &str, frame: Rect) -> Result<bool, DriverError> {
+    let deadline = Instant::now() + CARET_BUDGET;
+    let read = Read(deadline);
+    let missing = |what: &str| DriverError::NotFound(what.into());
+    if !TEXT_ROLES.contains(&role) || win.win.pid <= 0 || win.win.window_id == 0 {
+        return Err(missing("text field"));
+    }
+    let app = AxMenus::new(win.win.pid, MESSAGE)?;
+    let windows = array_items(
+        read.get(&app.app, "AXWindows")
+            .ok_or_else(|| missing("window"))?
+            .0,
+    );
+    let window = unique_window(&windows, win.win.window_id, |w| {
+        read.prepare(w)?;
+        window_id(w)
+    })
+    .ok_or_else(|| missing("window"))?;
+    let field = find(&read, window, role, frame)?;
+    if read.text(&field, "AXSubrole").as_deref() == Some("AXSecureTextField") {
+        return Err(missing("text field"));
+    }
+    let value = read
+        .text(&field, "AXValue")
+        .ok_or_else(|| missing("text"))?;
+    let end = CFIndex::try_from(value.encode_utf16().count()).map_err(|_| missing("text"))?;
+    let left = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|left| *left >= Duration::from_millis(1))
+        .ok_or(DriverError::Timeout)?;
+    set_timeout(&field, WRITE.min(left));
+    let range = CFRange {
+        location: end,
+        length: 0,
+    };
+    // SAFETY: a live CFRange of the matching kind; AXValueCreate copies it (+1 result).
+    let range = Cf::owned(unsafe { AXValueCreate(AX_VALUE_CF_RANGE, (&raw const range).cast()) })
+        .ok_or_else(|| missing("text range"))?;
+    let key = Cf::string("AXSelectedTextRange");
+    // SAFETY: the field, attribute name and range are owned through the call.
+    let code = unsafe { AXUIElementSetAttributeValue(field.0, key.0, range.0) };
+    if code != AX_SUCCESS {
+        return Err(ax_error(code, "text selection"));
+    }
+    Ok(true)
+}
+
 /// The fonts of the text area of `win` at `frame` (as the snapshot showed it), run by run,
 /// read in one look: nothing is selected, focused or pressed. None when the app does not tell
 /// them, the look runs out of time, or the field is a password field.

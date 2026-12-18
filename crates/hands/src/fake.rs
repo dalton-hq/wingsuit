@@ -84,6 +84,10 @@ pub enum DriverCall {
         token: String,
         text: String,
     },
+    CaretToEnd {
+        win: WindowRef,
+        token: String,
+    },
 }
 
 /// What setting a document's font size through the app's scripting interface does.
@@ -118,6 +122,7 @@ impl DriverCall {
             Self::PressMenu { .. } => "press_menu",
             Self::SetFontSize { .. } => "set_font_size",
             Self::SelectText { .. } => "select_text",
+            Self::CaretToEnd { .. } => "caret_to_end",
         }
     }
 
@@ -128,7 +133,8 @@ impl DriverCall {
             | Self::ListApps
             | Self::MenuCommands { .. }
             | Self::SetFontSize { .. }
-            | Self::SelectText { .. } => None,
+            | Self::SelectText { .. }
+            | Self::CaretToEnd { .. } => None,
             Self::Snapshot { session, .. }
             | Self::Click { session, .. }
             | Self::ClickPoint { session, .. }
@@ -859,6 +865,20 @@ impl Driver for FakeDriver {
         let detail =
             crate::driver::selected_detail(s.selection_fonts.get(&win.win).map(String::as_str));
         Ok(outcome(Effect::Confirmed, &detail))
+    }
+
+    /// Typing here appends anyway: the call is recorded.
+    async fn caret_to_end(&self, win: &WindowInfo, el: &Element) -> Result<bool, DriverError> {
+        if !self
+            .enter(DriverCall::CaretToEnd {
+                win: win.win,
+                token: el.token.clone(),
+            })
+            .await?
+        {
+            return Ok(false);
+        }
+        Ok(!el.secure)
     }
 
     async fn text_styles(

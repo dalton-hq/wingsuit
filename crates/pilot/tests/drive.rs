@@ -382,6 +382,9 @@ impl Driver for Menus {
     async fn text_styles(&self, win: &WindowInfo, el: &Element) -> Option<Vec<StyledRun>> {
         self.fake.text_styles(win, el).await
     }
+    async fn caret_to_end(&self, win: &WindowInfo, el: &Element) -> Result<bool, DriverError> {
+        self.fake.caret_to_end(win, el).await
+    }
     async fn open_app(&self, session: &str, app: &str) -> Result<WindowInfo, DriverError> {
         self.fake.open_app(session, app).await
     }
@@ -8784,6 +8787,46 @@ async fn a_select_in_another_case_says_how_the_field_spells_it() {
         second.contains("failed: that field holds it as \"Old\": select that"),
         "{second}"
     );
+}
+
+/// Typing into a numbered field adds to its text: the caret goes to the end first, so a
+/// selection left in the field is never typed over. With no number it types at the caret.
+/// Live 2026-12-18: "eggs" was still selected from an earlier run, and "add milk at the end"
+/// typed milk over it.
+#[tokio::test(start_paused = true)]
+async fn typing_into_a_numbered_field_adds_at_its_end_and_never_types_over_a_selection() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            turn(
+                "Adding",
+                vec![
+                    act(json!({"do": "type", "n": n_of(seen, "Note"), "text": " milk"})),
+                    act(json!({"do": "type", "n": null, "text": "!"})),
+                ],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Done", vec![], true)),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let h = cloud_harness(llm.clone());
+    drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("add milk to the note"),
+        h.host.as_ref(),
+    )
+    .await;
+    let calls: Vec<&str> = h
+        .menus
+        .fake
+        .calls()
+        .iter()
+        .map(DriverCall::method)
+        .filter(|n| matches!(*n, "caret_to_end" | "type_text"))
+        .collect();
+    assert_eq!(calls, ["caret_to_end", "type_text", "type_text"]);
 }
 
 /// Text all in one font says so once; a password field's styles are never read.

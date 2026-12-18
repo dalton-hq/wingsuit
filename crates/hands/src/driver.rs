@@ -433,6 +433,14 @@ pub trait Driver: Send + Sync {
         Err(DriverError::BackgroundUnsupported("text selection".into()))
     }
 
+    /// Puts the caret at the end of text field `el` of `win` (as the last snapshot showed it),
+    /// through Accessibility, so text typed into it next adds to its text and types over no
+    /// selection. The app is never activated, and neither the focus nor the pointer moves.
+    /// `Ok(false)` when this driver puts no caret. Never in a password field.
+    async fn caret_to_end(&self, _win: &WindowInfo, _el: &Element) -> Result<bool, DriverError> {
+        Ok(false)
+    }
+
     /// The fonts of text area `el`'s text, run by run in order, read through Accessibility
     /// without moving the focus, the selection or the pointer. None when the app does not tell
     /// them, or for a password field.

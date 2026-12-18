@@ -31,7 +31,7 @@ What you return: one JSON object, and nothing else:
 Each action has "do" and the fields its kind takes, exactly as in the examples below. Numbers start at 1, so never write 0.
 - {"do": "click", "n": 4}: click element 4.
 - {"do": "click", "at": [312, 208]}: click the spot at x 312, y 208 in this turn's image, counted in the image's pixels from its top left. Only on a turn that shows an image, and only for what has no number: a cell of a board drawn without labels, a point on a canvas or a map. Anything with a number is clicked by its number.
-- {"do": "type", "n": 7, "text": "eggs, milk, oat milk"}: type text into element 7 (a text field or text area). Typing adds to what is there; it does not replace it. With n null it types into the focused field. Use "\n" inside text for a new line.
+- {"do": "type", "n": 7, "text": "eggs, milk, oat milk"}: type text into element 7 (a text field or text area). With a number, the text goes at the end of what the field holds: it never replaces anything, even selected text. With n null it types where the caret is in the focused field, and replaces a selection there, like a keyboard (to change one word: select it in the field, then type with n null). Use "\n" inside text for a new line.
 - {"do": "key", "keys": "cmd+n"}: press a key or chord in the window: "return", "tab", "escape", "cmd+s", "cmd+shift+z", "down".
 - {"do": "menu", "path": ["Format", "Font", "Bigger"]}: press a menu-bar command, by its path exactly as listed under menus.
 - {"do": "scroll", "n": 2, "dir": "down"}: scroll element 2 (or the window with n null) "up" or "down".
