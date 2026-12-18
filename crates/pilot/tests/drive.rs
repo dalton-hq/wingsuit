@@ -10930,6 +10930,57 @@ async fn covered_context_menu_fails_without_foreground() {
     assert!(second.contains("failed"), "{second}");
 }
 
+/// A right-click menu the app won't open in the background is no dead end: the same commands
+/// are almost always in the app's own menu bar, which works in the background. Live
+/// 2026-12-18: told only "the app doesn't take that in the background", the reasoning model
+/// spent a turn trying to bring TextEdit forward before it found Edit > Transformations.
+#[tokio::test(start_paused = true)]
+async fn a_right_click_refused_in_the_background_points_to_the_menu_bar() {
+    let llm = ScriptLlm::new(vec![
+        press_turn("Report.pdf", "right"),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    h.s.fake.add_window(files());
+    h.s.fake.needs_foreground("press_as");
+    drive(
+        &h.s.ctx,
+        &files().info,
+        &goal("rename the report"),
+        h.host.as_ref(),
+    )
+    .await;
+    let second = llm.seen(1);
+    assert!(second.contains("right-click menu"), "{second}");
+    assert!(second.contains("menu bar"), "{second}");
+    // The trace says which press it was, so a run can be read back.
+    let acts = marks_named(&h.s.sink, "drive.action");
+    assert_eq!(acts[0].attrs["how"], "right", "{acts:?}");
+}
+
+/// A double-click the app won't take in the background says what does the same job there.
+#[tokio::test(start_paused = true)]
+async fn a_double_click_refused_in_the_background_says_what_else_works() {
+    let llm = ScriptLlm::new(vec![
+        press_turn("Report.pdf", "double"),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    h.s.fake.add_window(files());
+    h.s.fake.needs_foreground("press_as");
+    drive(
+        &h.s.ctx,
+        &files().info,
+        &goal("open the report"),
+        h.host.as_ref(),
+    )
+    .await;
+    let second = llm.seen(1);
+    assert!(second.contains("double-click"), "{second}");
+    assert!(second.contains("select"), "{second}");
+    assert!(second.contains("menu bar"), "{second}");
+}
+
 /// `how` is "double" or "right"; anything else is guided, and presses nothing.
 #[tokio::test(start_paused = true)]
 async fn a_click_how_that_is_not_double_or_right_is_guided() {

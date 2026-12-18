@@ -3256,6 +3256,11 @@ const HOW_PRESSES: &str =
 
 /// The press a `click` with `how` asks for: "double" opens the element, "right" shows its menu.
 /// `None` for anything else, or for a plain click.
+/// A right-click menu the app won't open in the background, and what works there instead.
+const RIGHT_CLICK_REFUSED: &str = "this right-click menu won't open in the background. Its commands are almost always in the app's menu bar too (Edit, Format, File…), which works in the background: select the item or text, then use the menu by its path";
+/// A double-click the app won't take in the background, and what does the same job there.
+const DOUBLE_CLICK_REFUSED: &str = "the app doesn't take a double-click in the background. To pick a word or text, use select with its text; to open an item, select it, then use the app's menu bar (File > Open) or its key";
+
 fn press_of(act: &Act) -> Option<Press> {
     if act.verb != Verb::Click {
         return None;
@@ -4172,10 +4177,11 @@ async fn act_one(
             format!("stopped: {text}"),
             DriveEnd::Ended(StepOutcome::Blocked(text)),
         ),
-        StepOutcome::NeedsForeground(_) => Did::failed(if act.verb == Verb::Menu {
-            copy::DRIVE_NO_MENUS
-        } else {
-            "the app doesn't take that in the background"
+        StepOutcome::NeedsForeground(_) => Did::failed(match press_of(act) {
+            _ if act.verb == Verb::Menu => copy::DRIVE_NO_MENUS,
+            Some(Press::Right) => RIGHT_CLICK_REFUSED,
+            Some(Press::Double) => DOUBLE_CLICK_REFUSED,
+            _ => "the app doesn't take that in the background",
         }),
         StepOutcome::Failed(why) => Did::failed(why),
         other => Did::failed(other.kind()),
@@ -5653,6 +5659,10 @@ async fn run(
                 (Some(n), _) => span.attr("n", json!(n)),
                 (None, Some(at)) => span.attr("at", json!(at)),
                 (None, None) => span,
+            };
+            let span = match act.how.as_deref().map(str::trim) {
+                Some(how) if !how.is_empty() => span.attr("how", json!(how)),
+                _ => span,
             };
             // A menu command or a chord is the app's own, never the person's text: keys with no
             // modifier could be typed characters, so they are left out.
