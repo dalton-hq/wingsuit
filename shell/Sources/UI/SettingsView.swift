@@ -827,7 +827,7 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 9) {
                 GlideMark().frame(width: 18, height: 18)
-                Text("Wingsuit").font(.system(size: 16, weight: .semibold)).foregroundStyle(Theme.text)
+                Text("Wingsuit").font(.system(size: Ramp.body, weight: .semibold)).foregroundStyle(Theme.text)
             }
             .padding(.leading, 14)
             .padding(.bottom, 18)
@@ -860,7 +860,7 @@ struct SettingsView: View {
             } else {
                 ForEach(Array(section.groups.enumerated()), id: \.offset) { i, group in
                     if i > 0 { Rectangle().fill(Theme.fieldBorder).frame(height: 1).padding(.vertical, 24) }
-                    Text(group.heading).font(.system(size: 17, weight: .bold)).foregroundStyle(Theme.text)
+                    Text(group.heading).font(.system(size: Ramp.title, weight: .semibold)).foregroundStyle(Theme.text)
                         .padding(.bottom, 16)
                     switch group.kind {
                     case .model:
@@ -910,7 +910,7 @@ struct SettingsRowView: View {
                 if row.controls == [.pickerEndpoint],
                    let chip = SettingsOptions.modelChip(model.value(.pickerModel)?.stringValue ?? "") {
                     Text(chip)
-                        .font(.system(size: 12.5, weight: .semibold))
+                        .font(.system(size: Ramp.footnote, weight: .semibold))
                         .foregroundStyle(Theme.text)
                         .fixedSize()
                         .padding(.horizontal, 11)
@@ -1060,7 +1060,7 @@ struct ConsentPromptView: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, 4)
             } else {
-                Text(prompt.text).font(.system(size: 12.5))
+                Text(prompt.text).font(.system(size: Ramp.footnote))
                     .foregroundStyle(prompt == .failed || prompt == .away ? Theme.amberInk : Theme.text)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -1258,7 +1258,7 @@ struct ModelBrowserView: View {
             if more > 0 {
                 Rectangle().fill(Theme.fieldBorder).frame(height: 1)
                 Text("More models: connect \(more == 1 ? "another provider" : "one of \(more) more providers") under Providers")
-                    .font(.system(size: 11.5)).foregroundStyle(Theme.secondary)
+                    .font(.system(size: Ramp.footnote)).foregroundStyle(Theme.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 14).padding(.vertical, 9)
             }
@@ -1300,7 +1300,7 @@ struct ModelBrowserView: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(title).font(.system(size: 13, weight: selected ? .semibold : .regular))
                         .foregroundStyle(Theme.text).lineLimit(1)
-                    Text(detail).font(.system(size: 11.5)).foregroundStyle(Theme.secondary).lineLimit(1)
+                    Text(detail).font(.system(size: Ramp.caption)).foregroundStyle(Theme.secondary).lineLimit(1)
                 }
                 Spacer(minLength: 0)
                 if selected {
@@ -1392,7 +1392,7 @@ struct ProviderChooser: View {
                 Text("Add a provider").font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.text)
                 Spacer()
                 Button("Cancel") { model.cancelAdding() }.buttonStyle(.plain)
-                    .font(.system(size: 12.5)).foregroundStyle(Theme.accentInk)
+                    .font(.system(size: Ramp.body)).foregroundStyle(Theme.accentInk)
             }
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8, alignment: .top), count: 3),
                       alignment: .leading, spacing: 8) {
@@ -1403,7 +1403,7 @@ struct ProviderChooser: View {
                                 ProviderMark(name: p.name, label: p.label, size: 18)
                                 Text(p.label).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.text)
                             }
-                            Text(ProviderDirectory.blurb(p.name)).font(.system(size: 11.5)).foregroundStyle(Theme.secondary)
+                            Text(ProviderDirectory.blurb(p.name)).font(.system(size: Ramp.caption)).foregroundStyle(Theme.secondary)
                                 .lineLimit(2).fixedSize(horizontal: false, vertical: true)
                         }
                         .padding(.horizontal, 11).padding(.vertical, 9)
@@ -1443,7 +1443,7 @@ struct KeyCard: View {
                 }
                 Spacer()
                 Button("Cancel") { model.cancelAdding() }.buttonStyle(.plain)
-                    .font(.system(size: 12.5)).foregroundStyle(Theme.accentInk)
+                    .font(.system(size: Ramp.body)).foregroundStyle(Theme.accentInk)
             }
             HStack(spacing: 8) {
                 Group {
@@ -1762,7 +1762,7 @@ struct CommitField: View {
     @FocusState private var focused: Bool
     @Environment(\.snapshot) private var snapshot
 
-    private var font: Font { monospaced ? .system(size: 13, design: .monospaced) : .system(size: 14) }
+    private var font: Font { .system(size: Ramp.body, design: monospaced ? .monospaced : .default) }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -1826,7 +1826,7 @@ struct NumberStepper: View {
         HStack(spacing: 0) {
             stepButton("minus", to: value - step)
             Text(unit.isEmpty ? "\(value)" : "\(value) \(unit)")
-                .font(.system(size: 14, weight: .medium)).foregroundStyle(Theme.text).monospacedDigit()
+                .font(.system(size: Ramp.body, weight: .medium)).foregroundStyle(Theme.text).monospacedDigit()
                 .frame(minWidth: 72)
             stepButton("plus", to: value + step)
         }
@@ -1964,7 +1964,7 @@ struct LatencyTable: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text("Latency").font(.system(size: 17, weight: .bold)).foregroundStyle(Theme.text).padding(.bottom, 6)
+            Text("Latency").font(.system(size: Ramp.title, weight: .semibold)).foregroundStyle(Theme.text).padding(.bottom, 6)
             Text("Timings from this Mac, updated as you use Wingsuit.")
                 .font(.system(size: 13)).foregroundStyle(Theme.secondary).padding(.bottom, 20)
             if rows.isEmpty {

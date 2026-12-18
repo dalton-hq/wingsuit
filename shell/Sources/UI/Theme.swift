@@ -339,6 +339,15 @@ enum Theme {
     static let fontStrong = Font.system(size: 13, weight: .semibold)
 }
 
+/// The type ramp for the panel, setup, consent and Settings: every word there is one of these
+/// sizes. The pill keeps its own 12 pt, and the overlay marks their 13 pt.
+enum Ramp {
+    static let caption: CGFloat = 11
+    static let footnote: CGFloat = 12
+    static let body: CGFloat = 13
+    static let title: CGFloat = 17
+}
+
 // MARK: - Glass
 
 /// Snapshot rendering can't capture a behind-window blur, so it draws only the tint (over the

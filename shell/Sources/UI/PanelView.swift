@@ -7,7 +7,7 @@ import SwiftUI
 // MARK: - Pure pieces
 
 enum PanelText {
-    static let youSaid = "YOU SAID"
+    static let youSaid = "You said"
     static let stopAll = "Stop all"
     static let jump = "Jump to window"
     static let stop = "Stop"
@@ -422,7 +422,7 @@ struct PanelView: View {
     @ViewBuilder private var cards: some View {
         if let panel, !panel.youSaid.isEmpty {
             Text(PanelText.youSaid)
-                .font(.system(size: 10, weight: .semibold)).tracking(0.6).foregroundStyle(Theme.secondary)
+                .font(.system(size: Ramp.caption, weight: .semibold)).foregroundStyle(Theme.secondary)
                 .padding(.horizontal, 4).padding(.bottom, 3)
             Text(panel.youSaid).font(.system(size: 13)).foregroundStyle(Theme.text)
                 .fixedSize(horizontal: false, vertical: true)
@@ -461,7 +461,7 @@ struct PanelView: View {
             GlideMark().frame(width: 16, height: 16)
             Text("Wingsuit").font(.system(size: 13, weight: .semibold)).tracking(0.1).foregroundStyle(Theme.text)
             Text(PanelText.headerStatus(status, agents: n, readout: readout))
-                .font(.system(size: 11.5)).foregroundStyle(readout?.problem == true ? Theme.amberInk : Theme.secondary)
+                .font(.system(size: Ramp.caption)).foregroundStyle(readout?.problem == true ? Theme.amberInk : Theme.secondary)
                 .lineLimit(1)
                 .padding(.leading, -2)
             Spacer(minLength: 6)
@@ -555,7 +555,7 @@ struct Kbd: View {
     var text: String
 
     var body: some View {
-        Text(text).font(.system(size: 10.5)).foregroundStyle(Theme.kbdText)
+        Text(text).font(.system(size: Ramp.caption)).foregroundStyle(Theme.kbdText)
             .padding(.horizontal, 5).padding(.vertical, 1)
             .background(RoundedRectangle(cornerRadius: 4).fill(Theme.kbdFill))
     }
@@ -569,7 +569,7 @@ struct SmallButton: View {
 
     var body: some View {
         Button(action: action) {
-            Text(title).font(.system(size: 11.5, weight: .medium)).foregroundStyle(Theme.text).fixedSize()
+            Text(title).font(.system(size: Ramp.footnote, weight: .medium)).foregroundStyle(Theme.text).fixedSize()
                 .padding(.horizontal, 9).frame(height: height)
                 .background(Capsule().fill(Theme.fieldFill))
                 .overlay(Capsule().strokeBorder(Theme.fieldBorder, lineWidth: 1))
@@ -629,7 +629,7 @@ struct AgentCardView: View {
             }
             .padding(.bottom, hasBody ? 8 : 0)
             if !card.title.isEmpty {
-                Text(card.title).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Theme.text)
+                Text(card.title).font(.system(size: Ramp.body, weight: .semibold)).foregroundStyle(Theme.text)
                     .padding(.leading, PanelMetrics.textIndent).padding(.bottom, 6)
             }
             VStack(alignment: .leading, spacing: 6) {
@@ -643,7 +643,7 @@ struct AgentCardView: View {
                             Image(systemName: expanded ? "chevron.up" : "chevron.down")
                                 .font(.system(size: 9, weight: .semibold)).frame(width: PanelMetrics.glyphColumn)
                             Text(expanded ? "Hide earlier steps" : "\(earlier) earlier \(earlier == 1 ? "step" : "steps")")
-                                .font(.system(size: 11.5, weight: .medium))
+                                .font(.system(size: Ramp.footnote, weight: .medium))
                         }.foregroundStyle(Theme.secondary).frame(minHeight: 18)
                     }
                     .buttonStyle(HoverButtonStyle(radius: 4))
@@ -690,7 +690,7 @@ struct AgentCardView: View {
 
     private var appName: some View {
         Text(card.app.isEmpty ? PanelText.agentName(card.agent) : card.app)
-            .font(.system(size: 12.5, weight: .semibold))
+            .font(.system(size: Ramp.body, weight: .semibold))
             .foregroundStyle(AgentColor.forAgent(card.agent).ink)
             .lineLimit(1).truncationMode(.tail)
     }

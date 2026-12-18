@@ -308,4 +308,17 @@ func designTests() {
         expectEqual(Callout.size, 13)
         expectEqual(Callout.size + Callout.gap, 20, "the words indent 20")
     }
+
+    // MARK: 9. One type ramp
+
+    test("the app's words come from one ramp: caption 11, footnote 12, body 13, title 17") {
+        expectEqual(Ramp.caption, 11)
+        expectEqual(Ramp.footnote, 12)
+        expectEqual(Ramp.body, 13)
+        expectEqual(Ramp.title, 17)
+    }
+
+    test("the panel's label reads You said, in sentence case") {
+        expectEqual(PanelText.youSaid, "You said")
+    }
 }

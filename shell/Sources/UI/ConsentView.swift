@@ -37,11 +37,11 @@ struct ConsentView: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
                 GlideMark().frame(width: 15, height: 15)
-                Text(parts.question).font(.system(size: 14, weight: .semibold)).foregroundStyle(Theme.text)
+                Text(parts.question).font(.system(size: Ramp.body, weight: .semibold)).foregroundStyle(Theme.text)
                     .fixedSize(horizontal: false, vertical: true)
             }
             if !parts.choices.isEmpty {
-                Text(parts.choices).font(.system(size: 12.5)).foregroundStyle(Theme.secondary)
+                Text(parts.choices).font(.system(size: Ramp.footnote)).foregroundStyle(Theme.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, 6)
                     .padding(.leading, 25)
