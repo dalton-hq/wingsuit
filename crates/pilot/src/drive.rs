@@ -2515,7 +2515,11 @@ async fn act_one(
                     selector,
                     unseen: obs.cover.unseen(),
                 };
-                return match by_pointer(ctx, win, &request, None, host, ticket, front, goal).await {
+                let how = Pointing {
+                    front,
+                    wait: POINTER_SETTLE,
+                };
+                return match by_pointer(ctx, win, &request, None, host, ticket, how, goal).await {
                     Ok(Pointed::Still) => Did::failed(POINTER_NO_CHANGE),
                     Ok(_) => {
                         // A click that landed is a real result, like a press's receipt.
@@ -2773,7 +2777,11 @@ async fn act_one(
             && let Some(after) = &acted.page_after
         {
             let baseline = Some(steady(&document_only(after)));
-            match by_pointer(ctx, win, request, baseline, host, ticket, false, goal).await {
+            let commit = Pointing {
+                front: false,
+                wait: COMMIT_SETTLE,
+            };
+            match by_pointer(ctx, win, request, baseline, host, ticket, commit, goal).await {
                 Ok(Pointed::Moved | Pointed::Late) => {
                     return Did {
                         ok: true,
@@ -3022,6 +3030,9 @@ async fn found_again(
 const POINTER_NO_CHANGE: &str = "clicked it with the mouse and the page did not change, do not repeat it. Try a different control or ask for help";
 /// How long a page gets to show a click.
 const POINTER_SETTLE: Duration = Duration::from_millis(400);
+/// How long a page gets to show the click of a commit: a form's POST loads a new page, which
+/// takes longer than a toggle takes to redraw.
+const COMMIT_SETTLE: Duration = Duration::from_secs(3);
 /// How often the page is read again while it may still be showing a click.
 const POINTER_POLL: Duration = Duration::from_millis(100);
 
@@ -3128,7 +3139,11 @@ async fn pointer_ladder(
     scratch: &mut Scratch,
     goal: &Goal,
 ) -> Result<bool, Did> {
-    match by_pointer(ctx, win, request, baseline, host, ticket, false, goal).await? {
+    let background = Pointing {
+        front: false,
+        wait: POINTER_SETTLE,
+    };
+    match by_pointer(ctx, win, request, baseline, host, ticket, background, goal).await? {
         Pointed::Late => return Ok(true),
         Pointed::Moved => {
             scratch.point_lands = Some(win.win);
@@ -3148,7 +3163,11 @@ async fn pointer_ladder(
         return Ok(false);
     }
     scratch.pointer = Some(win.win);
-    if by_pointer(ctx, win, request, None, host, ticket, true, goal).await? == Pointed::Still {
+    let mouse = Pointing {
+        front: true,
+        wait: POINTER_SETTLE,
+    };
+    if by_pointer(ctx, win, request, None, host, ticket, mouse, goal).await? == Pointed::Still {
         Err(Did::failed(POINTER_NO_CHANGE))
     } else {
         Ok(true)
@@ -3166,9 +3185,18 @@ enum Pointed {
     Still,
 }
 
-/// One click at the centre of `request`'s control, read on the page as it is now: in the
-/// background, or `front` with the user's mouse through the host. A page that already differs
-/// from `baseline` (an earlier press that landed late) is not clicked again.
+/// How a control is clicked at its centre.
+#[derive(Debug, Clone, Copy)]
+struct Pointing {
+    /// With the user's mouse through the host, after their yes; otherwise in the background.
+    front: bool,
+    /// How long the page gets to show the click.
+    wait: Duration,
+}
+
+/// One click at the centre of `request`'s control, read on the page as it is now, as `how`
+/// says. A page that already differs from `baseline` (an earlier press that landed late) is not
+/// clicked again.
 #[allow(clippy::too_many_arguments)]
 async fn by_pointer(
     ctx: &AgentCtx,
@@ -3177,9 +3205,10 @@ async fn by_pointer(
     baseline: Option<u64>,
     host: &dyn DriveHost,
     ticket: &observation::Ticket,
-    front: bool,
+    how: Pointing,
     goal: &Goal,
 ) -> Result<Pointed, Did> {
+    let front = how.front;
     let changed = || Did {
         ok: false,
         said: "failed: the page changed. Read it again".into(),
@@ -3247,7 +3276,7 @@ async fn by_pointer(
         }
         Some(Ok(_)) => {}
     }
-    // Read again every POINTER_POLL until the page shows the click, for at most POINTER_SETTLE:
+    // Read again every POINTER_POLL until the page shows the click, for at most `how.wait`:
     // most pages answer in the first poll.
     let started = Instant::now();
     let moved = loop {
@@ -3260,7 +3289,7 @@ async fn by_pointer(
         if steady(&document_only(&after)) != before_state {
             break true;
         }
-        if started.elapsed() >= POINTER_SETTLE {
+        if started.elapsed() >= how.wait {
             break false;
         }
     };

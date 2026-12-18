@@ -1261,6 +1261,54 @@ async fn a_submit_the_page_ignored_goes_once_more_by_the_pointer() {
     assert!(pointer_asks(&p).is_empty());
 }
 
+/// The order goes through by the pointer, but the page that says so comes 1.5 s after the click,
+/// as a form's POST does: the click is read as landed, not as "I can't tell". Breaks if the
+/// click of a commit waits for the page only as long as a toggle's (400 ms): on httpbin's form
+/// in Dia the order went through and the run said it couldn't tell (2026-12-18).
+#[tokio::test(start_paused = true)]
+async fn a_submit_whose_page_comes_late_is_read_as_landed() {
+    use std::time::Duration;
+    use tokio::time::Instant;
+    let (probe, _, probe_llm) = page_pilot_on(submit_form(), &[SOLVED]);
+    panel(&probe, "submit the order").await;
+    let submit = numbers(&observation(&probe_llm, 0), "Submit order");
+    assert_eq!(submit.len(), 1);
+    let press = format!(
+        r#"{{"note":"Submitting","actions":[{{"do":"click","n":{}}}],"answer":null,"ask":null,"done":false}}"#,
+        submit[0]
+    );
+    let page = submit_form();
+    let win = page.info.win;
+    let (p, _, _) = page_pilot_on(page, &[&press, SOLVED]);
+    p.fake.pointer_only(win);
+    p.fake.points_land(win);
+    p.fake.presses_noop(win);
+    let clicked: Arc<Mutex<Option<Instant>>> = Arc::default();
+    let at = clicked.clone();
+    p.fake.on_click("m:40", move |_| {
+        at.lock().unwrap().get_or_insert_with(Instant::now);
+    });
+    let at = clicked.clone();
+    p.fake.on_read(win, move |s| {
+        let landed = at
+            .lock()
+            .unwrap()
+            .is_some_and(|t| t.elapsed() >= Duration::from_millis(1500));
+        if landed && let Some(button) = s.elements.iter_mut().find(|e| e.idx == 40) {
+            button.label = "Order received".into();
+        }
+    });
+    panel(&p, "submit the order").await;
+    let done = outcomes(&p);
+    assert!(
+        matches!(done.last(), Some(StepOutcome::Answered { .. })),
+        "{done:?}"
+    );
+    assert_eq!(label_now(&p, win, 40), "Order received");
+    assert_eq!(clicks(&p.fake), ["m:40"], "pressed once");
+    assert_eq!(point_clicks(&p).len(), 1, "clicked once");
+}
+
 /// A press the driver reports as delivered but unverified (`Unverifiable`) may have landed: a
 /// risky one is never sent again by the pointer.
 #[tokio::test(start_paused = true)]
