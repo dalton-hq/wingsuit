@@ -2286,6 +2286,94 @@ fn blocked_end(ctx: &AgentCtx, text: impl Into<String>) -> DriveEnd {
     DriveEnd::Ended(StepOutcome::Blocked(text))
 }
 
+/// A listed text field that holds the words a select asked for in another field, or holds them
+/// written another way: its number, and the words as it spells them.
+struct Holder<'a> {
+    n: u32,
+    field: &'a Element,
+    spelled: String,
+    /// Spelled otherwise than asked (another case).
+    cased: bool,
+}
+
+impl Holder<'_> {
+    /// The way on, for a select that found nothing in `asked`.
+    fn said(&self, obs: &Observed, asked: &Element) -> String {
+        let label = clip(&self.field.label, 40);
+        let named = if label.is_empty() {
+            format!("{}", self.n)
+        } else {
+            format!("{} \"{label}\"", self.n)
+        };
+        let spelled = clip(&self.spelled, 40);
+        if self.field.idx == asked.idx {
+            return format!("that field holds it as \"{spelled}\": select that");
+        }
+        let asked_n = obs
+            .list
+            .items
+            .iter()
+            .find(|c| c.element_idx == asked.idx)
+            .map_or_else(|| "that field".to_string(), |c| c.n.to_string());
+        if !self.cased {
+            format!("that text is not in {asked_n}; {named} holds it: select it there")
+        } else {
+            format!(
+                "that text is not in {asked_n}; {named} holds it as \"{spelled}\": select that there"
+            )
+        }
+    }
+}
+
+/// The field a select's words are in: the field asked for when only their case differs, else
+/// the first other listed text field that holds them (exactly first). Never a password field.
+fn field_holding<'a>(obs: &'a Observed, asked: &Element, text: &str) -> Option<Holder<'a>> {
+    let fields = obs.list.items.iter().filter_map(|c| {
+        let e = obs.snap.elements.iter().find(|e| e.idx == c.element_idx)?;
+        (!e.secure && commit::is_text_role(&e.role)).then_some((c.n, e))
+    });
+    let fields: Vec<(u32, &Element)> = fields.collect();
+    let value = |e: &Element| e.value.clone().unwrap_or_default();
+    // The words in this field, ignoring case: as the field spells them.
+    let cased = |v: &str| -> Option<String> {
+        let (v, t) = (v.as_bytes(), text.as_bytes());
+        if t.is_empty() || t.len() > v.len() {
+            return None;
+        }
+        let at = v.windows(t.len()).position(|w| w.eq_ignore_ascii_case(t))?;
+        std::str::from_utf8(&v[at..at + t.len()])
+            .ok()
+            .map(str::to_string)
+    };
+    if let Some((n, e)) = fields.iter().find(|(_, e)| e.idx == asked.idx)
+        && let Some(spelled) = cased(&value(e))
+    {
+        return Some(Holder {
+            n: *n,
+            field: e,
+            spelled,
+            cased: true,
+        });
+    }
+    let others = || fields.iter().filter(|(_, e)| e.idx != asked.idx);
+    if let Some((n, e)) = others().find(|(_, e)| value(e).contains(text)) {
+        return Some(Holder {
+            n: *n,
+            field: e,
+            spelled: text.to_string(),
+            cased: false,
+        });
+    }
+    others().find_map(|(n, e)| {
+        cased(&value(e)).map(|spelled| Holder {
+            n: *n,
+            field: e,
+            spelled,
+            cased: true,
+        })
+    })
+}
+
 /// A menu action that names no command.
 const MENU_NEEDS_PATH: &str = "it needs the path: the command's menu and name exactly as listed under menus, like [\"Edit\", \"Copy\"]. A shortcut is pressed with key";
 
@@ -2688,6 +2776,7 @@ async fn go(
 async fn select_text(
     ctx: &AgentCtx,
     win: &WindowInfo,
+    obs: &Observed,
     el: &Element,
     text: &str,
     scratch: &mut Scratch,
@@ -2757,7 +2846,12 @@ async fn select_text(
         Ok(_) => Did::failed("the selection did not hold"),
         // The driver names what it could not find: the text, or the field itself.
         Err(wingsuit_hands::DriverError::NotFound(what)) if what == "that text" => {
-            Did::failed("that text is not in that field: write it exactly as the field holds it")
+            match field_holding(obs, el, text) {
+                Some(found) => Did::guided(found.said(obs, el)),
+                None => Did::failed(
+                    "that text is not in that field: write it exactly as the field holds it",
+                ),
+            }
         }
         Err(
             wingsuit_hands::DriverError::NotFound(_) | wingsuit_hands::DriverError::StaleElement(_),
@@ -2882,7 +2976,7 @@ async fn act_one(
                 Err(did) => return did,
             };
             let text = act.text.as_deref().unwrap_or_default();
-            return select_text(ctx, win, el, text, scratch).await;
+            return select_text(ctx, win, obs, el, text, scratch).await;
         }
         Verb::Click | Verb::Select => {
             let el = match by_n(act.n) {

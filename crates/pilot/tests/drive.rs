@@ -8705,6 +8705,87 @@ async fn the_history_names_the_words_a_select_chose() {
     );
 }
 
+/// A select aimed at a field that does not hold the words names the field that does, and the
+/// next turn stays quick. Live 2026-12-18: flash-lite selected "bread" in another field of
+/// TextEdit, heard only "not in that field", and the reasoning model took over with a
+/// picture, 8 s.
+#[tokio::test(start_paused = true)]
+async fn a_select_in_the_wrong_field_names_the_field_that_holds_the_words() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            turn(
+                "Selecting",
+                vec![act(
+                    json!({"do": "select", "n": n_of(seen, "Size"), "text": "note"}),
+                )],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Done", vec![], true)),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let fake = mail_driver();
+    let mut snap = notes();
+    let mut size = el(
+        2,
+        "AXTextField",
+        "Size",
+        Rect {
+            x: 600.0,
+            y: 40.0,
+            w: 40.0,
+            h: 20.0,
+        },
+    );
+    size.value = Some("12".into());
+    snap.elements.push(size);
+    fake.add_window(snap);
+    let router = llm_router(llm.clone(), ScriptLlm::new(vec![]), true);
+    let m = Menus::new(fake.clone(), vec![], new_note);
+    let s = llm_step_harness_with_driver(fake, m, PilotConfig::default(), router);
+    let host = RecHost::default();
+    drive(&s.ctx, &notes_win(), &goal("select note"), &host).await;
+    let first = llm.seen(0);
+    let (size_n, note_n) = (n_of(&first, "Size"), n_of(&first, "Note"));
+    let second = llm.seen(1);
+    assert!(
+        second.contains(&format!(
+            "failed: that text is not in {size_n}; {note_n} \"Note\" holds it: select it there"
+        )),
+        "{second}"
+    );
+    let turns = marks_named(&s.sink, "drive.turn");
+    assert_eq!(turns[1].attrs["mind"], "quick", "{turns:?}");
+    assert_eq!(turns[1].attrs["image"], false, "{turns:?}");
+}
+
+/// Words the field holds in another case: it says how the field spells them.
+#[tokio::test(start_paused = true)]
+async fn a_select_in_another_case_says_how_the_field_spells_it() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            turn(
+                "Selecting",
+                vec![act(
+                    json!({"do": "select", "n": n_of(seen, "Note"), "text": "OLD"}),
+                )],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Done", vec![], true)),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let h = cloud_harness(llm.clone());
+    drive(&h.s.ctx, &notes_win(), &goal("select old"), h.host.as_ref()).await;
+    let second = llm.seen(1);
+    assert!(
+        second.contains("failed: that field holds it as \"Old\": select that"),
+        "{second}"
+    );
+}
+
 /// Text all in one font says so once; a password field's styles are never read.
 #[tokio::test(start_paused = true)]
 async fn one_font_is_said_once_and_a_password_field_is_never_read() {
