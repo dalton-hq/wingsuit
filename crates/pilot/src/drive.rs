@@ -482,32 +482,39 @@ pub fn parse_turn(text: &str) -> Result<TurnAnswer, String> {
 pub fn drive_schema() -> Value {
     let str_or_null = json!({"anyOf": [{"type": "string"}, {"type": "null"}]});
     let int_or_null = json!({"anyOf": [{"type": "integer"}, {"type": "null"}]});
-    let path = json!({"anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}]});
+    // One variant per kind of action, every field of it required: the model writes only what
+    // that kind takes. (Optional fields made Opus stop writing "at"; nine fields of nulls cost
+    // half a 40-click turn.) The compatible providers get one flat object with nulls instead
+    // (`compat::flat_kinds`).
+    let kind = |verbs: &[&str], fields: Value| {
+        let mut properties = json!({"do": {"type": "string", "enum": verbs}});
+        let mut required = vec![json!("do")];
+        for (name, field) in fields.as_object().into_iter().flatten() {
+            properties[name] = field.clone();
+            required.push(json!(name));
+        }
+        json!({"type": "object", "properties": properties, "required": required, "additionalProperties": false})
+    };
+    let n = json!({"type": "integer"});
+    let string = json!({"type": "string"});
     json!({
         "type": "object",
         "properties": {
             "note": {"type": "string"},
             "actions": {
                 "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "do": {"type": "string", "enum": [
-                            "click", "type", "key", "menu", "scroll", "open", "select", "wait", "look",
-                            "think", "size", "leave", "close", "go"
-                        ]},
-                        "n": int_or_null,
-                        "text": str_or_null,
-                        "keys": str_or_null,
-                        "path": path,
-                        "app": str_or_null,
-                        "dir": {"anyOf": [{"type": "string", "enum": ["up", "down"]}, {"type": "null"}]},
-                        "url": str_or_null,
-                        "at": {"anyOf": [{"type": "array", "items": {"type": "number"}}, {"type": "null"}]}
-                    },
-                    "required": ["do", "n", "text", "keys", "path", "app", "dir", "url", "at"],
-                    "additionalProperties": false
-                }
+                "items": {"anyOf": [
+                    kind(&["click", "select", "size"], json!({"n": n})),
+                    kind(&["click"], json!({"at": {"type": "array", "items": {"type": "number"}}})),
+                    kind(&["type"], json!({"n": int_or_null, "text": string})),
+                    kind(&["key"], json!({"keys": string})),
+                    kind(&["menu"], json!({"path": {"type": "array", "items": {"type": "string"}}})),
+                    kind(&["scroll"], json!({"n": int_or_null, "dir": {"type": "string", "enum": ["up", "down"]}})),
+                    kind(&["open"], json!({"app": string})),
+                    kind(&["go"], json!({"url": string})),
+                    kind(&["leave"], json!({"text": string})),
+                    kind(&["wait", "look", "think", "close"], json!({})),
+                ]}
             },
             "done": {"type": "boolean"},
             "answer": str_or_null,

@@ -7628,32 +7628,115 @@ fn both_planners_can_open_a_web_address() {
         );
     }
     let schema = drive_schema();
-    let item = &schema["properties"]["actions"]["items"];
-    assert!(
-        item["properties"]["do"]["enum"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("go"))
-    );
-    assert!(item["required"].as_array().unwrap().contains(&json!("url")));
-}
-
-/// Every action field is required, null where unused. With the fields optional, Opus under
-/// structured outputs stopped writing "at": a hard Binairo run clicked "Start Over" 76 times,
-/// and a probe got {"do":"click","n":1,"text":"","url":"https://binairo.example/placeholder"}
-/// for three spot clicks (2026-12-18).
-#[test]
-fn every_action_field_is_required() {
-    let schema = wingsuit_pilot::drive::drive_schema();
-    let item = &schema["properties"]["actions"]["items"];
-    let mut fields: Vec<&String> = item["properties"].as_object().unwrap().keys().collect();
-    let mut required: Vec<&str> = item["required"]
+    let go = schema["properties"]["actions"]["items"]["anyOf"]
         .as_array()
         .unwrap()
         .iter()
-        .filter_map(|v| v.as_str())
-        .collect();
-    fields.sort_unstable();
-    required.sort_unstable();
-    assert_eq!(fields, required, "{item}");
+        .find(|k| k["properties"]["do"]["enum"] == json!(["go"]))
+        .cloned()
+        .unwrap_or_else(|| panic!("{schema}"));
+    assert!(go["required"].as_array().unwrap().contains(&json!("url")));
+}
+
+/// Each kind of action is its own variant, every field of it required: Claude writes only what
+/// that kind takes (a spot click is {"do":"click","at":[x,y]}) and never a field it may skip.
+/// Nine fields of nulls per action cost half of a 40-click turn's output; optional fields
+/// instead made Opus stop writing "at" (a hard Binairo run clicked "Start Over" 76 times, and a
+/// probe got {"do":"click","n":1,"text":"","url":"https://binairo.example/placeholder"},
+/// 2026-12-18). The schema stays inside Anthropic's structured-output limits.
+#[test]
+fn each_kind_of_action_carries_only_its_fields() {
+    let schema = wingsuit_pilot::drive::drive_schema();
+    let kinds = schema["properties"]["actions"]["items"]["anyOf"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{schema}"));
+    let mut verbs = vec![];
+    for kind in kinds {
+        assert_eq!(kind["type"], "object", "{kind}");
+        assert_eq!(kind["additionalProperties"], false, "{kind}");
+        let mut fields: Vec<&str> = kind["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let mut required: Vec<&str> = kind["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        fields.sort_unstable();
+        required.sort_unstable();
+        assert_eq!(fields, required, "no optional field: {kind}");
+        verbs.extend(
+            kind["properties"]["do"]["enum"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|v| v.as_str()),
+        );
+    }
+    verbs.sort_unstable();
+    verbs.dedup();
+    assert_eq!(
+        verbs,
+        [
+            "click", "close", "go", "key", "leave", "look", "menu", "open", "scroll", "select",
+            "size", "think", "type", "wait"
+        ]
+    );
+    let spot = kinds
+        .iter()
+        .find(|k| k["properties"].get("at").is_some())
+        .unwrap();
+    assert_eq!(spot["properties"]["do"]["enum"], json!(["click"]));
+    assert_eq!(spot["required"].as_array().unwrap().len(), 2, "{spot}");
+    // Inside Anthropic's limits: 24 optional and 16 union-typed parameters per request.
+    fn unions(v: &serde_json::Value) -> usize {
+        match v {
+            serde_json::Value::Object(map) => {
+                usize::from(map.contains_key("anyOf")) + map.values().map(unions).sum::<usize>()
+            }
+            serde_json::Value::Array(items) => items.iter().map(unions).sum(),
+            _ => 0,
+        }
+    }
+    assert!(unions(&schema) <= 16, "{} unions", unions(&schema));
+}
+
+/// Structured outputs write an object's fields in the schema's order, so every kind names "do"
+/// first, as sent. Sorted keys put "at" before "do" in the spot click (and "app", "dir" in open
+/// and scroll): once Opus began an action with "do", those kinds were out of reach, and a probe
+/// for three spot clicks got {"do":"click","n":0} (2026-12-18).
+#[test]
+fn every_kind_of_action_is_sent_do_first() {
+    let sent = wingsuit_pilot::drive::drive_schema().to_string();
+    let schema: serde_json::Value = serde_json::from_str(&sent).unwrap();
+    for kind in schema["properties"]["actions"]["items"]["anyOf"]
+        .as_array()
+        .unwrap()
+    {
+        let first = kind["properties"].as_object().unwrap().keys().next();
+        assert_eq!(first.map(String::as_str), Some("do"), "{kind}");
+        assert_eq!(kind["required"][0], "do", "{kind}");
+    }
+    assert!(
+        sent.starts_with(r#"{"type":"object","properties":{"note":"#),
+        "{sent}"
+    );
+}
+
+/// An action reads the same written compactly (Claude) or with every field null where unused
+/// (the compatible providers, whose strict mode gets one flat object).
+#[test]
+fn an_action_reads_compact_or_with_nulls() {
+    let t = wingsuit_pilot::drive::parse_turn(
+        r#"{"note":"x","actions":[{"do":"click","at":[3,4]},{"do":"click","n":7},{"app":null,"at":null,"dir":null,"do":"type","keys":null,"n":null,"path":null,"text":"hi","url":null}],"done":false,"answer":null,"ask":null,"show":null}"#,
+    )
+    .unwrap();
+    assert_eq!(t.actions[0].at, Some([3., 4.]));
+    assert_eq!(t.actions[0].n, None);
+    assert_eq!(t.actions[1].n, Some(7));
+    assert_eq!(t.actions[2].text.as_deref(), Some("hi"));
 }
