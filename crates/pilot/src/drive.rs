@@ -74,7 +74,7 @@ pub const DRIVE_PROMPT: &str = include_str!("prompts/drive.md");
 pub const LOCAL_DRIVE_PROMPT: &str = include_str!("prompts/drive-local.md");
 /// The audit after a "done": a second look at the same screen, asked only whether the goal is
 /// really reached. Never starts with a loop prompt, so every other role's scripts ignore it.
-pub const VERIFY_PROMPT: &str = "You audit a computer-use agent that says it has finished. You get the user's goal, what the agent did, and what the screen shows now. Lines of the goal that start \"They added:\" are words the user said while the agent worked: where they disagree with earlier words, the newest words win. Decide only whether the goal is fully reached, judging by the screen and nothing else. Selecting text, typing text that was already there, pressing Save or Return, or a click that changed nothing do not change a font, size, colour, position, name or any other property. Say achieved only when the screen shows the change the user asked for, or the screen cannot show it and the actions plainly did it (a menu command or shortcut that does exactly that), or an action's own result line shows a tool that read the value back from the document and it matches the goal (\"The text is now 14 pt.\"). Otherwise say not_achieved and give one short reason naming what is still missing and one control that could do it. A text area's fonts, when the screen has them, are under styles: bold and italic show in the font's name there (Helvetica-Bold, Helvetica-Oblique), so judge those by styles, and a style key (cmd+b, cmd+i, cmd+u) pressed twice on the same text undoes itself. With no picture of the window, when the goal asks for something that shows only in how the window looks (bold or italic text, a colour, a font, alignment, where things sit) and the text here cannot show it, say needs_picture: a picture of the window comes next. With a picture, judge that by the picture. Answer with JSON: {\"verdict\": \"achieved\" | \"not_achieved\" | \"needs_picture\", \"reason\": \"...\"}.";
+pub const VERIFY_PROMPT: &str = "You audit a computer-use agent that says it has finished. You get the user's goal, what the agent did, and what the screen shows now. Lines of the goal that start \"They added:\" are words the user said while the agent worked: where they disagree with earlier words, the newest words win. Decide only whether the goal is fully reached, judging by the screen and nothing else. Selecting text, typing text that was already there, pressing Save or Return, or a click that changed nothing do not change a font, size, colour, position, name or any other property. Say achieved only when the screen shows the change the user asked for, or the screen cannot show it and the actions plainly did it (a menu command or shortcut that does exactly that), or an action's own result line shows a tool that read the value back from the document and it matches the goal (\"The text is now 14 pt.\"). Otherwise say not_achieved and give one short reason naming what is still missing and one control that could do it. A text area's fonts, when the screen has them, are under styles: bold and italic show in the font's name there (Helvetica-Bold, Helvetica-Oblique), so judge those by styles, and a style key (cmd+b, cmd+i, cmd+u) pressed twice on the same text undoes itself. styles_at_start, when there, holds the fonts from before the agent began: text the goal does not ask to change keeps its font from there, and a change to it is not_achieved. With no picture of the window, when the goal asks for something that shows only in how the window looks (bold or italic text, a colour, a font, alignment, where things sit) and the text here cannot show it, say needs_picture: a picture of the window comes next. With a picture, judge that by the picture. Answer with JSON: {\"verdict\": \"achieved\" | \"not_achieved\" | \"needs_picture\", \"reason\": \"...\"}.";
 /// How many times one goal's "done" may be sent back before it stops and says why.
 const MAX_REJECTIONS: u32 = 2;
 static LOCAL_SCHEMA: LazyLock<Value> = LazyLock::new(|| {
@@ -602,6 +602,18 @@ fn styles_block(areas: &[(u32, Vec<wingsuit_hands::StyledRun>)], typed: &[String
         })
         .collect();
     format!("<styles>\n{}\n</styles>\n", lines.join("\n"))
+}
+
+/// The `<styles_at_start>` block: the fonts as the run found them (`start`, a `<styles>` block),
+/// once the window shows other fonts `now`. Nothing while they match, or with no fonts to show.
+fn styles_at_start(start: &str, now: &str) -> Option<String> {
+    if start.is_empty() || now.is_empty() || start == now {
+        return None;
+    }
+    let body = start
+        .strip_prefix("<styles>\n")?
+        .strip_suffix("</styles>\n")?;
+    Some(format!("<styles_at_start>\n{body}</styles_at_start>\n"))
 }
 
 fn clip(s: &str, max: usize) -> String {
@@ -4075,6 +4087,8 @@ async fn run(
         std::collections::HashSet::new();
     let mut last_ran: Option<(u64, String, String)> = None;
     let mut cycled = false;
+    // Each window's `<styles>` block as the run first saw it.
+    let mut styles_from: Vec<(wingsuit_proto::screen::WindowRef, String)> = Vec::new();
     let mut reminded = false;
     let mut rejections = 0;
     let mut retry_plan = false;
@@ -4331,6 +4345,19 @@ async fn run(
                 obs.text.push_str(FRESH_NOTE);
                 obs.text.push('\n');
             }
+        }
+        // The fonts as the run found them, once they changed: what was there before is not the
+        // agent's to undo.
+        match styles_from.iter().find(|(w, _)| *w == win.win) {
+            Some((_, start)) => {
+                if let Some(block) = styles_at_start(start, &obs.styles)
+                    && let Some(at) = obs.text.find(&obs.styles)
+                {
+                    obs.text.insert_str(at + obs.styles.len(), &block);
+                }
+            }
+            None if !obs.styles.is_empty() => styles_from.push((win.win, obs.styles.clone())),
+            None => {}
         }
         let keep = limits.history.max(1);
         let recent = &history[history.len().saturating_sub(keep)..];

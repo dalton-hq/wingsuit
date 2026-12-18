@@ -8464,6 +8464,70 @@ async fn a_batch_planned_again_on_a_screen_it_came_back_to_never_runs_again() {
     );
 }
 
+/// The fonts from before the run stay in view once they change, for the agent and its audit: a
+/// style that was there before is not the agent's to undo. Live 2026-12-18: asked to make eggs
+/// bold and almond milk italic, Opus did both, then stripped the bold italic Groceries and the
+/// bold bread already had, and told the person the rest was unchanged.
+#[tokio::test(start_paused = true)]
+async fn the_fonts_from_before_the_run_stay_in_view_once_they_change() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Note");
+            turn(
+                "Italic note",
+                vec![
+                    act(json!({"do": "select", "n": n, "text": "note"})),
+                    act(json!({"do": "key", "keys": "cmd+i"})),
+                ],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Note is italic", vec![], true)),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let fake = mail_driver();
+    fake.add_window(notes());
+    fake.set_text_styles(
+        NOTES,
+        vec![
+            StyledRun::new("Old", "Helvetica-Bold 12 pt"),
+            StyledRun::new("note", "Helvetica 12 pt"),
+        ],
+    );
+    let m = Menus::new(
+        fake.clone(),
+        vec![menu(&["Format", "Italic"], Some("cmd+i"))],
+        move |fake: &FakeDriver, _path: &[String]| {
+            fake.set_text_styles(
+                NOTES,
+                vec![
+                    StyledRun::new("Old", "Helvetica-Bold 12 pt"),
+                    StyledRun::new("note", "Helvetica-Oblique 12 pt"),
+                ],
+            );
+        },
+    );
+    let router = llm_router(llm.clone(), ScriptLlm::new(vec![]), true);
+    let s = llm_step_harness_with_driver(fake.clone(), m, PilotConfig::default(), router);
+    let host = RecHost::default();
+    drive(&s.ctx, &notes_win(), &goal("make note italic"), &host).await;
+    let first = llm.seen(0);
+    assert!(!first.contains("<styles_at_start>"), "{first}");
+    let second = llm.seen(1);
+    let n = n_of(&second, "Note");
+    let before = format!(
+        "<styles_at_start>\n{n}. \"Old\" Helvetica-Bold 12 pt · \"note\" Helvetica 12 pt\n</styles_at_start>"
+    );
+    assert!(second.contains(&before), "{second}");
+    let audit = text_of(&llm.audits()[0], 0);
+    assert!(audit.contains(&before), "{audit}");
+    assert!(
+        wingsuit_pilot::drive::VERIFY_PROMPT.contains("styles_at_start"),
+        "the audit is told what the block means"
+    );
+}
+
 /// Text all in one font says so once; a password field's styles are never read.
 #[tokio::test(start_paused = true)]
 async fn one_font_is_said_once_and_a_password_field_is_never_read() {
