@@ -303,7 +303,7 @@ fn build_body(
     if let Some(schema) = &req.json_schema {
         body.insert(
             "response_format".into(),
-            json!({"type": "json_schema", "json_schema": {"name": "answer", "strict": true, "schema": schema}}),
+            json!({"type": "json_schema", "json_schema": {"name": "answer", "strict": true, "schema": flat_kinds(schema)}}),
         );
     }
     if p.name == "openrouter" {
@@ -316,6 +316,93 @@ fn build_body(
         body.insert("reasoning_effort".into(), json!(e));
     }
     Ok(Value::Object(body))
+}
+
+/// Claude gets one closed object per kind of thing (an `anyOf` of them), so it writes only
+/// the fields that kind takes. Not every compatible provider takes such a union in strict mode,
+/// so they get it as one closed object: the kinds' string enums merged, every other field
+/// required and nullable.
+fn flat_kinds(schema: &Value) -> Value {
+    match schema {
+        Value::Object(map) => {
+            let map: Map<String, Value> = map
+                .iter()
+                .map(|(k, v)| (k.clone(), flat_kinds(v)))
+                .collect();
+            match map.get("anyOf").and_then(Value::as_array) {
+                Some(kinds) if map.len() == 1 && kinds.len() > 1 && kinds.iter().all(closed) => {
+                    one_object(kinds)
+                }
+                _ => Value::Object(map),
+            }
+        }
+        Value::Array(items) => Value::Array(items.iter().map(flat_kinds).collect()),
+        other => other.clone(),
+    }
+}
+
+/// A closed object with properties: what one kind looks like.
+fn closed(v: &Value) -> bool {
+    v.get("type") == Some(&json!("object"))
+        && v.get("additionalProperties") == Some(&Value::Bool(false))
+        && v.get("properties").is_some_and(Value::is_object)
+}
+
+fn one_object(kinds: &[Value]) -> Value {
+    let mut fields: Map<String, Value> = Map::new();
+    // A field every kind has as a string enum (the kind's name) stays a non-null enum.
+    let mut every: Map<String, Value> = Map::new();
+    for (i, kind) in kinds.iter().enumerate() {
+        for (name, field) in kind["properties"].as_object().into_iter().flatten() {
+            if !fields.contains_key(name) {
+                fields.insert(name.clone(), field.clone());
+            }
+            let enum_of = |f: &Value| {
+                (f.get("type") == Some(&json!("string")))
+                    .then(|| f.get("enum").and_then(Value::as_array).cloned())
+                    .flatten()
+            };
+            match (i, every.get_mut(name), enum_of(field)) {
+                (0, _, Some(values)) => {
+                    every.insert(name.clone(), Value::Array(values));
+                }
+                (_, Some(Value::Array(merged)), Some(values)) => {
+                    for v in values {
+                        if !merged.contains(&v) {
+                            merged.push(v);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    every.retain(|name, _| kinds.iter().all(|k| k["properties"].get(name).is_some()));
+    let mut props = Map::new();
+    for (name, field) in fields {
+        let field = match every.remove(&name) {
+            Some(values) => json!({"type": "string", "enum": values}),
+            None if nullable(&field) => field,
+            None => json!({"anyOf": [field, {"type": "null"}]}),
+        };
+        props.insert(name, field);
+    }
+    let required: Vec<Value> = props.keys().map(|k| json!(k)).collect();
+    json!({"type": "object", "properties": props, "required": required, "additionalProperties": false})
+}
+
+/// Whether a field's schema already takes null.
+fn nullable(field: &Value) -> bool {
+    let null = json!("null");
+    field.get("type") == Some(&null)
+        || field
+            .get("type")
+            .and_then(Value::as_array)
+            .is_some_and(|t| t.contains(&null))
+        || field
+            .get("anyOf")
+            .and_then(Value::as_array)
+            .is_some_and(|branches| branches.iter().any(nullable))
 }
 
 fn stop_of(finish: &str, refusal: Option<String>) -> StopReason {

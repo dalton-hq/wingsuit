@@ -104,6 +104,78 @@ async fn complete_sends_a_chat_completion_with_the_key_image_and_schema() {
     assert!(body.get("reasoning_effort").is_none());
 }
 
+/// Claude gets one variant per kind of action, so it writes only the fields that kind takes.
+/// Not every compatible provider takes such a union: they get it as one object with every field
+/// required, null where a kind does not use it (the contract they always had).
+#[tokio::test]
+async fn strict_mode_gets_kinds_of_an_object_as_one_flat_object() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"content": "{}"}, "finish_reason": "stop"}]
+        })))
+        .mount(&server)
+        .await;
+    let kind = |verbs: Value, fields: Value| {
+        let mut props = json!({"do": {"type": "string", "enum": verbs}});
+        let mut required = vec![json!("do")];
+        for (k, v) in fields.as_object().unwrap() {
+            props[k] = v.clone();
+            required.push(json!(k));
+        }
+        json!({"type": "object", "properties": props, "required": required, "additionalProperties": false})
+    };
+    let nullable_int = json!({"anyOf": [{"type": "integer"}, {"type": "null"}]});
+    let schema = json!({
+        "type": "object",
+        "properties": {"actions": {"type": "array", "items": {"anyOf": [
+            kind(json!(["click", "select"]), json!({"n": {"type": "integer"}})),
+            kind(json!(["click"]), json!({"at": {"type": "array", "items": {"type": "number"}}})),
+            kind(json!(["type"]), json!({"n": nullable_int, "text": {"type": "string"}})),
+            kind(json!(["wait", "look"]), json!({})),
+        ]}}},
+        "required": ["actions"],
+        "additionalProperties": false
+    });
+    client(&server, "gemini")
+        .complete("gemini-fast", &req(Some(schema)))
+        .await
+        .unwrap();
+    let body = sent(&server).await;
+    let item = &body["response_format"]["json_schema"]["schema"]["properties"]["actions"]["items"];
+    assert_eq!(item["type"], "object", "{item}");
+    assert_eq!(item["additionalProperties"], false);
+    let mut required: Vec<&str> = item["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    required.sort_unstable();
+    assert_eq!(required, ["at", "do", "n", "text"]);
+    let mut verbs: Vec<&str> = item["properties"]["do"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    verbs.sort_unstable();
+    assert_eq!(verbs, ["click", "look", "select", "type", "wait"]);
+    assert_eq!(item["properties"]["do"]["type"], "string");
+    assert_eq!(
+        item["properties"]["n"],
+        json!({"anyOf": [{"type": "integer"}, {"type": "null"}]})
+    );
+    assert_eq!(
+        item["properties"]["at"],
+        json!({"anyOf": [{"type": "array", "items": {"type": "number"}}, {"type": "null"}]})
+    );
+    assert_eq!(
+        item["properties"]["text"],
+        json!({"anyOf": [{"type": "string"}, {"type": "null"}]})
+    );
+}
+
 #[tokio::test]
 async fn an_effort_suffix_is_sent_as_reasoning_effort() {
     let server = MockServer::start().await;
