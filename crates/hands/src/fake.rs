@@ -1532,6 +1532,7 @@ async fn a_text_selection_lands_only_on_text_the_field_holds() {
     let win = driver.open_app("a", "TextEdit").await.unwrap();
     let mut snap = driver.snapshot_of(win.win).unwrap();
     let field = |idx: u32, token: &str, value: &str, secure: bool| Element {
+        selected: false,
         idx,
         token: token.into(),
         role: if secure { "AXTextField" } else { "AXTextArea" }.into(),

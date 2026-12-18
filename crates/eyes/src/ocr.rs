@@ -19,6 +19,7 @@ pub fn elements_from_ocr(boxes: &[TextBox]) -> Vec<Element> {
         .iter()
         .enumerate()
         .map(|(i, b)| Element {
+            selected: false,
             idx: i as u32,
             token: format!("ocr:{i}"),
             role: OCR_ROLE.into(),

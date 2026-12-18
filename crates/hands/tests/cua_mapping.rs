@@ -2691,3 +2691,13 @@ async fn a_fresh_capture_against_new_geometry_cannot_consume_an_old_point() {
     recovered_wire(&fake, "A");
     assert_eq!(fake.count("click"), 0);
 }
+
+/// cua-driver says which rows, items and tabs are selected: the snapshot keeps it.
+#[test]
+fn a_selected_row_is_read_as_selected() {
+    let mut sc = structured("get_window_state_elements.json");
+    sc["elements"][2]["selected"] = json!(true);
+    let snap = cua::parse_window_state(&sc).unwrap();
+    assert!(snap.elements[2].selected);
+    assert!(!snap.elements[3].selected);
+}

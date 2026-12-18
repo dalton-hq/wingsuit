@@ -222,6 +222,7 @@ mod tests {
                 format!("AXWindow/AXWebArea/{path}")
             };
             snap.elements.push(Element {
+                selected: false,
                 idx: i as u32,
                 token: String::new(),
                 role: path.rsplit('/').next().unwrap().into(),

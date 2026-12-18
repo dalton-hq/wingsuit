@@ -1480,6 +1480,7 @@ mod tests {
 
     fn node(role: &str, path: &str, frame: Rect) -> Element {
         Element {
+            selected: false,
             idx: 0,
             token: String::new(),
             role: role.into(),
@@ -2085,6 +2086,7 @@ mod tests {
 
     fn dia_node(role: &str, label: &str, path: &str, value: Option<&str>) -> Element {
         Element {
+            selected: false,
             idx: 0,
             token: String::new(),
             role: role.into(),

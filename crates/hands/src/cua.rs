@@ -564,6 +564,7 @@ pub fn parse_window_state(structured: &Value) -> Result<WindowSnapshot, DriverEr
             focused: e.get("focused").and_then(Value::as_bool).unwrap_or(false),
             path: path_of(e),
             secure: is_password(e) || named_secret(e),
+            selected: e.get("selected").and_then(Value::as_bool) == Some(true),
         })
         .collect();
 

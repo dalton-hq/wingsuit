@@ -43,6 +43,7 @@ const MAIL: WindowRef = WindowRef {
 
 fn el(idx: u32, label: &str, x: f64) -> Element {
     Element {
+        selected: false,
         idx,
         token: format!("s1:{idx}"),
         role: "AXButton".into(),

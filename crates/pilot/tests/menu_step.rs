@@ -559,6 +559,7 @@ async fn closing_a_window_is_never_guessed() {
 
 fn notes() -> WindowSnapshot {
     let el = |idx: u32, role: &str, label: &str, x: f64| Element {
+        selected: false,
         idx,
         token: format!("n:{idx}"),
         role: role.into(),

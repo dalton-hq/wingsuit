@@ -718,6 +718,7 @@ fn bench_window() -> WindowSnapshot {
             .iter()
             .enumerate()
             .map(|(i, label)| Element {
+                selected: false,
                 idx: i as u32,
                 token: format!("b1:{i}"),
                 role: "AXButton".into(),

@@ -131,6 +131,7 @@ mod tests {
 
     fn el(role: &str, label: &str) -> Element {
         Element {
+            selected: false,
             idx: 0,
             token: label.into(),
             role: role.into(),

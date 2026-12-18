@@ -40,6 +40,7 @@ pub fn ms(n: u64) -> Duration {
 
 pub fn el(idx: u32, role: &str, label: &str, frame: Rect) -> Element {
     Element {
+        selected: false,
         idx,
         token: format!("m:{idx}"),
         role: role.into(),

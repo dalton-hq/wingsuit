@@ -3,6 +3,7 @@ use wingsuit_proto::screen::{Element, Rect, WindowInfo, WindowRef, WindowSnapsho
 
 pub fn el(idx: u32, role: &str, label: &str, value: Option<&str>) -> Element {
     Element {
+        selected: false,
         idx,
         token: format!("s1:{idx}"),
         role: role.into(),

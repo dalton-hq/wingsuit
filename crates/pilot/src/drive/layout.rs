@@ -265,6 +265,7 @@ mod tests {
         };
         for (x, y, label) in [(20., 34., "a\"b\nc"), (60., 9., "Ok"), (20., 11., "Ok")] {
             snap.elements.push(Element {
+                selected: false,
                 idx: snap.elements.len() as u32,
                 token: String::new(),
                 role: "AXStaticText".into(),

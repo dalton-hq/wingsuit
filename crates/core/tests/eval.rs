@@ -413,6 +413,7 @@ static ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn el(idx: u32, role: &str, label: &str) -> Element {
     Element {
+        selected: false,
         idx,
         token: format!("m1:{idx}"),
         role: role.into(),

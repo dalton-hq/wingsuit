@@ -58,6 +58,7 @@ impl LlmClient for Model {
 
 fn element(idx: u32, role: &str, label: &str) -> Element {
     Element {
+        selected: false,
         idx,
         role: role.into(),
         label: label.into(),

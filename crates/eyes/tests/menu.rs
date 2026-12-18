@@ -31,6 +31,7 @@ fn spotify_menus() -> Vec<MenuCommand> {
 
 fn el(idx: u32, role: &str, label: &str, x: f64) -> Element {
     Element {
+        selected: false,
         idx,
         token: format!("s1:{idx}"),
         role: role.into(),

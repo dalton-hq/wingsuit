@@ -739,6 +739,7 @@ mod tests {
 
     fn row(path: &str, frame: Rect) -> Element {
         Element {
+            selected: false,
             idx: 0,
             token: String::new(),
             role: path.rsplit('/').next().unwrap().into(),

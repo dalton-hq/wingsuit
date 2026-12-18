@@ -5,6 +5,7 @@ use wingsuit_proto::screen::{ActionKind, Element, Rect, WindowInfo, WindowRef, W
 
 fn el(idx: u32, role: &str, label: &str, value: Option<&str>, frame: Rect) -> Element {
     Element {
+        selected: false,
         idx,
         token: format!("s1:{idx}"),
         role: role.to_string(),
@@ -323,4 +324,18 @@ fn hide_masks_every_secret_typed_earlier() {
         format!("Focused: field \"{HIDDEN}\" and {HIDDEN}")
     );
     assert_eq!(hide("nothing here", &typed), "nothing here");
+}
+
+/// A selected row, item or tab says so, so a model sees which mailbox, file or sidebar entry
+/// is current without clicking it again.
+#[test]
+fn a_selected_element_says_so() {
+    let mut row = el(0, "AXRow", "Inbox", None, r(0.0, 0.0));
+    assert!(!line(4, &row).contains("selected"));
+    row.selected = true;
+    assert!(
+        line(4, &row).ends_with("\"Inbox\" · selected"),
+        "{}",
+        line(4, &row)
+    );
 }

@@ -310,7 +310,7 @@ pub fn hide(text: &str, typed: &[String]) -> String {
     out
 }
 
-/// `{n}. {role} "{label}"`, then ` = "{value}"` and ` · focused` when they apply. The line goes
+/// `{n}. {role} "{label}"`, then ` = "{value}"`, ` · focused` and ` · selected` when they apply. The line goes
 /// to the picker, to models and to the training log, so:
 /// - a secure (password) field never shows its value;
 /// - a field whose name names a secret ([`names_secret`]: a plain CVC or PIN box) shows its
@@ -338,6 +338,9 @@ pub fn line_hiding(n: u32, el: &Element, typed: &[String]) -> String {
     }
     if el.focused {
         s.push_str(" · focused");
+    }
+    if el.selected {
+        s.push_str(" · selected");
     }
     s
 }

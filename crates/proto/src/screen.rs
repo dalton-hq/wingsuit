@@ -70,6 +70,10 @@ pub struct Element {
     /// Left out of the JSON when false, so older peers parse it unchanged.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub secure: bool,
+    /// The selected row, item, cell or tab (the driver's `selected`). Left out of the JSON when
+    /// false, so older peers parse it unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub selected: bool,
 }
 
 /// One command in an app's menu bar, read without opening a menu or activating the app.
@@ -135,6 +139,11 @@ impl WindowSnapshot {
             h.byte(u8::from(e.enabled));
             h.byte(FIELD_SEP);
             h.byte(u8::from(e.focused));
+            // Hashed only when set, so a digest of a window with nothing selected never changes.
+            if e.selected {
+                h.byte(FIELD_SEP);
+                h.byte(2);
+            }
         }
         h.0
     }

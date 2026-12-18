@@ -36,6 +36,7 @@ fn ms(n: u64) -> Duration {
 
 fn el(prefix: &str, idx: u32, role: &str, label: &str, frame: Rect) -> Element {
     Element {
+        selected: false,
         idx,
         token: format!("{prefix}:{idx}"),
         role: role.into(),

@@ -22,6 +22,7 @@ fn snapshot() -> WindowSnapshot {
         },
         elements: vec![
             Element {
+                selected: false,
                 idx: 0,
                 token: "t0".into(),
                 role: "AXButton".into(),
@@ -39,6 +40,7 @@ fn snapshot() -> WindowSnapshot {
                 secure: false,
             },
             Element {
+                selected: false,
                 idx: 1,
                 token: "t1".into(),
                 role: "AXTextArea".into(),
@@ -150,4 +152,14 @@ fn secure_flag_is_optional_on_the_wire() {
     let json = serde_json::to_value(&pw).unwrap();
     assert_eq!(json["secure"], serde_json::json!(true));
     assert_eq!(serde_json::from_value::<Element>(json).unwrap(), pw);
+}
+
+/// A row or item that becomes selected is a change on screen. Only a selection is hashed, so
+/// the golden digest of a window with nothing selected holds.
+#[test]
+fn digest_sees_a_selection() {
+    let a = snapshot();
+    let mut b = snapshot();
+    b.elements[0].selected = true;
+    assert_ne!(a.digest(), b.digest());
 }

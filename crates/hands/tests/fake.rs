@@ -13,6 +13,7 @@ const WIN: WindowRef = WindowRef {
 
 fn element(idx: u32, token: &str, role: &str, label: &str, value: Option<&str>) -> Element {
     Element {
+        selected: false,
         idx,
         token: token.into(),
         role: role.into(),

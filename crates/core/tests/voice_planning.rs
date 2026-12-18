@@ -56,6 +56,7 @@ fn unrelated_window() -> WindowSnapshot {
             .into_iter()
             .enumerate()
             .map(|(idx, label)| Element {
+                selected: false,
                 idx: idx as u32,
                 token: format!("test:{idx}"),
                 role: "AXButton".into(),

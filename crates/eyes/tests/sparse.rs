@@ -8,6 +8,7 @@ use wingsuit_proto::screen::{Element, Rect, WindowInfo, WindowRef, WindowSnapsho
 
 fn button(idx: u32, label: &str) -> Element {
     Element {
+        selected: false,
         idx,
         token: format!("s1:{idx}"),
         role: "AXButton".into(),
