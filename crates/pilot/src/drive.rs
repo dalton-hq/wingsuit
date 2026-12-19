@@ -4065,6 +4065,7 @@ async fn go(
         return Did::end(false, "stopped", DriveEnd::Cancelled);
     }
     *win = next;
+    page_filled(ctx, win).await;
     scratch.delivered = Some(StepOutcome::Done {
         action: ActionKind::Open,
         label: asked.host().to_owned(),
@@ -4084,6 +4085,28 @@ async fn go(
         said,
         flow: Flow::Look,
         guided: false,
+    }
+}
+
+/// How long a page a go opened is given to show its controls, and how often it is read meanwhile.
+const PAGE_FILL: Duration = Duration::from_secs(4);
+const PAGE_FILL_POLL: Duration = Duration::from_millis(200);
+
+/// Waits, a bounded time, until the page a go opened in `win` shows a control in its document:
+/// its address is checked before its content has loaded, and a turn that reads it then sees
+/// none and makes numbers up. A page that never shows one is read as it is.
+async fn page_filled(ctx: &AgentCtx, win: &WindowInfo) {
+    let started = Instant::now();
+    loop {
+        if let Ok(snap) = ctx.driver.snapshot(&ctx.session, win.win).await
+            && sparse::actionable_count(&document_only(&snap)) > 0
+        {
+            return;
+        }
+        if started.elapsed() >= PAGE_FILL || ctx.cancel.is_cancelled() {
+            return;
+        }
+        sleep(PAGE_FILL_POLL).await;
     }
 }
 

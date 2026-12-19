@@ -13804,6 +13804,45 @@ async fn a_page_with_no_browser_opens_in_the_browser_the_goal_names() {
     );
 }
 
+/// A page a go opened is given a moment to show its controls before the next turn reads it.
+/// Live 2026-12-19: right after a go opened a form, the page was still loading; the quick model
+/// saw no fields, typed into a number it made up ("1 is not in the list"), and the next turn
+/// was spent waiting for the form.
+#[tokio::test(start_paused = true)]
+async fn a_page_a_go_opened_is_read_once_it_shows_its_controls() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Opening the pricing page",
+            vec![act(json!({"do": "go", "url": PRICING}))],
+            false,
+        )),
+        Box::new(|seen: &str| {
+            assert!(seen.contains("Pro plan"), "{seen}");
+            answer_turn("Open.").to_string()
+        }),
+    ]);
+    let mut loading = pricing();
+    loading.elements.retain(|e| e.label != "Pro plan");
+    let h = go_harness(&llm, true, &loading);
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    h.s.fake.on_read(loading.info.win, move |s| {
+        let n = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if n >= 3 && !s.elements.iter().any(|e| e.label == "Pro plan") {
+            let mut pro = el(2, "AXLink", "Pro plan", r(35., 190.));
+            pro.path = "AXWindow/AXWebArea/AXLink".into();
+            s.elements.push(pro);
+        }
+    });
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("open the pricing page"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(matches!(out.end, DriveEnd::Done { .. }), "{out:?}");
+}
+
 /// A note with field lines, for filling in at the caret.
 fn form_note(text: &str) -> WindowSnapshot {
     let mut snap = notes();
