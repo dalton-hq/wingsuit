@@ -12742,6 +12742,32 @@ async fn a_mouse_lent_before_the_goal_is_used_without_asking() {
     assert_eq!(label_in_mail(&h.s.fake, 3), "Unflag");
 }
 
+/// A press that changed nothing in its own window but changed another app's (live 2026-12-19:
+/// seven links in a chat app each opened a tab in the browser) did something: the next turn reads
+/// that it went elsewhere, and pressed again it never goes by the person's mouse.
+#[tokio::test(start_paused = true)]
+async fn a_press_that_opened_something_in_another_app_is_not_taken_for_one_that_did_nothing() {
+    let llm = ScriptLlm::new(vec![
+        click_flag(None),
+        click_flag(None),
+        says(turn("Opened", vec![], true)),
+    ]);
+    let h = mouse_harness_on(llm.clone());
+    let fake = h.s.fake.clone();
+    h.s.fake.on_click(&token_of("Flag"), move |_| {
+        let mut notes = fake.snapshot_of(NOTES).unwrap().info;
+        notes.title = format!("{} and one more", notes.title);
+        fake.stale_window_row(notes);
+    });
+    let out = drive(&h.s.ctx, &mail_win(), &goal("open it"), h.host.as_ref()).await;
+    assert!(matches!(out.end, DriveEnd::Done { .. }), "{out:?}");
+    let next = llm.seen(1);
+    assert!(next.contains("another app's window changed"), "{next}");
+    assert!(!next.contains("without a visible change"), "{next}");
+    assert_eq!(mouse_asks(&h), 0);
+    assert!(mouse_clicks(&h.s.fake).is_empty());
+}
+
 /// A batch of presses that each changed nothing, pressed again on a later turn (live: seven
 /// links in a row, three times over): the first one again asks for the mouse, and after the yes
 /// every one goes by it.

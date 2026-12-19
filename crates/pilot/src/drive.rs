@@ -697,6 +697,9 @@ struct Observed {
     carets: Vec<(u32, (usize, usize))>,
     /// The observation as the model reads it.
     text: String,
+    /// Other apps' windows on screen as this turn read them ([`elsewhere`]), for an app's own
+    /// window; `None` for a page or a document question.
+    elsewhere: Option<u64>,
 }
 
 /// Text areas whose fonts an observation reads.
@@ -1343,7 +1346,7 @@ async fn observe(
     };
     let read_rest = async {
         if page || reading_file {
-            (Vec::new(), Vec::new(), Vec::new())
+            (Vec::new(), Vec::new(), Vec::new(), None)
         } else {
             // These reads are independent. Re-read both after every batch.
             let (commands, windows) = tokio::join!(
@@ -1365,8 +1368,10 @@ async fn observe(
             // window's app keeps the user's other windows to their app names.
             let titled = !names(goal, &win.app_name);
             let blackout = ctx.cfg.blackout_list();
+            let windows = windows.unwrap_or_default();
+            let seen_elsewhere = elsewhere(ctx, win, &windows);
             let mut others = Vec::new();
-            for w in windows.unwrap_or_default() {
+            for w in windows {
                 if w.on_screen && w.win != win.win && blackout.allows(&w.bundle_id) {
                     let line = other_window(&w, &typed, titled);
                     if !others.contains(&line) {
@@ -1377,10 +1382,11 @@ async fn observe(
                     }
                 }
             }
-            (menus, unlisted, others)
+            (menus, unlisted, others, Some(seen_elsewhere))
         }
     };
-    let ((styles, fields), (menus, unlisted, others)) = tokio::join!(read_styles, read_rest);
+    let ((styles, fields), (menus, unlisted, others, seen_elsewhere)) =
+        tokio::join!(read_styles, read_rest);
 
     let info = &snap.info;
     let mut text = if hidden {
@@ -1518,7 +1524,29 @@ async fn observe(
         styles,
         carets,
         text,
+        elsewhere: seen_elsewhere,
     })
+}
+
+/// Other apps' windows on screen, as one number: which windows and their titles. A press that
+/// changes nothing in its own window but changes this (a link that opened a tab in the browser)
+/// did something. Private apps are left out; the titles stay here.
+fn elsewhere(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    windows: &[wingsuit_proto::screen::WindowInfo],
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let blackout = ctx.cfg.blackout_list();
+    let mut rows: Vec<(i32, u32, &str)> = windows
+        .iter()
+        .filter(|w| w.on_screen && w.win.pid != win.win.pid && blackout.allows(&w.bundle_id))
+        .map(|w| (w.win.pid, w.win.window_id, w.title.as_str()))
+        .collect();
+    rows.sort_unstable();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    rows.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Text folded for a loose match: lower case, one space between words, "…" as "...".
@@ -2726,6 +2754,9 @@ struct Scratch {
     unchanged_click: Vec<(wingsuit_proto::screen::WindowRef, u64, Selector, usize)>,
     /// Counts the batches, so a press's guard binds only the turns after it.
     batch: usize,
+    /// Other apps' windows as last read ([`elsewhere`]): the turn's, then after each press
+    /// checked against it.
+    elsewhere: Option<u64>,
     /// Receipt for just this attempt, consumed before the next step begins.
     delivered: Option<StepOutcome>,
     /// This attempt was refused before anything reached the app, so it changed nothing and
@@ -4848,6 +4879,13 @@ async fn act_one(
             }
             if !changed
                 && matches!(act.verb, Verb::Click | Verb::Select)
+                && page.is_none()
+                && changed_elsewhere(ctx, win, scratch).await
+            {
+                return Did::ok(OPENED_ELSEWHERE);
+            }
+            if !changed
+                && matches!(act.verb, Verb::Click | Verb::Select)
                 && let Some(el) = act.n.and_then(|n| element(obs, n))
             {
                 remember_unchanged(scratch, win, obs, el);
@@ -5196,6 +5234,23 @@ const NOT_PRESSED: &str = "failed: that control changed or moved before the clic
 
 /// A press that went out, after which the page moved before the press could be checked.
 const PRESSED_THEN_MOVED: &str = "pressed once, then the page moved before it could be checked. Check the next picture before pressing it again";
+
+/// A press that changed nothing in its window but changed another app's.
+const OPENED_ELSEWHERE: &str = "done: nothing changed in this window, but another app's window changed (it may have opened there, like a link in the browser). Do not press it again: the windows list shows it, and open goes there";
+
+/// Whether other apps' windows changed since `scratch` last read them; it then holds the new
+/// read.
+async fn changed_elsewhere(ctx: &AgentCtx, win: &WindowInfo, scratch: &mut Scratch) -> bool {
+    let Some(before) = scratch.elsewhere else {
+        return false;
+    };
+    let Ok(windows) = ctx.driver.visible_windows().await else {
+        return false;
+    };
+    let now = elsewhere(ctx, win, &windows);
+    scratch.elsewhere = Some(now);
+    now != before
+}
 
 /// A spot clicked in the background, and what to do when the picture shows it did nothing.
 const SPOT_IN_BACKGROUND: &str = "done in the background: the next picture shows what it did. If it shows nothing changed, click the spot again with \"how\": \"mouse\"";
@@ -6757,6 +6812,7 @@ async fn run(
         scratch.field = None;
         scratch.spot = None;
         scratch.batch += 1;
+        scratch.elsewhere = obs.elsewhere;
         quiet_press = None;
         let mut ran_steps = 0;
         // Whether a step of this batch acted on the page, so it may have moved within its site.
