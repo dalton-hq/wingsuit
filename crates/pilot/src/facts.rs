@@ -34,6 +34,8 @@ pub struct Facts {
     pub zone: Option<String>,
     /// `None` when this Mac has no battery.
     pub battery: Option<Battery>,
+    /// The person's default web browser, "Dia": where they are signed in to their sites.
+    pub default_browser: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,6 +129,11 @@ impl Facts {
                 "Battery: {}%{}",
                 b.percent,
                 if b.charging { ", charging" } else { "" }
+            ));
+        }
+        if let Some(browser) = &self.default_browser {
+            lines.push(format!(
+                "Default browser: {browser} (the person's own: they are signed in to their sites there)"
             ));
         }
         if lines.is_empty() {
@@ -256,7 +263,18 @@ impl SystemFacts {
     async fn slow_facts(&self) -> Facts {
         let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
         let df_args = ["-k", home.as_str()];
-        let (name, version, computer, hw, chip, mem, df) = tokio::join!(
+        let handlers = format!(
+            "{home}/Library/Preferences/com.apple.LaunchServices/com.apple.launchservices.secure.plist"
+        );
+        let plutil_args = [
+            "-extract",
+            "LSHandlers",
+            "json",
+            "-o",
+            "-",
+            handlers.as_str(),
+        ];
+        let (name, version, computer, hw, chip, mem, df, browser) = tokio::join!(
             self.output("/usr/bin/sw_vers", &["-productName"]),
             self.output("/usr/bin/sw_vers", &["-productVersion"]),
             self.output("/usr/sbin/scutil", &["--get", "ComputerName"]),
@@ -264,6 +282,7 @@ impl SystemFacts {
             self.output("/usr/sbin/sysctl", &["-n", "machdep.cpu.brand_string"]),
             self.output("/usr/sbin/sysctl", &["-n", "hw.memsize"]),
             self.output("/bin/df", &df_args),
+            self.output("/usr/bin/plutil", &plutil_args),
         );
         let model = match (hw, chip) {
             (Some(hw), Some(chip)) => Some(format!("{hw} ({chip})")),
@@ -276,6 +295,10 @@ impl SystemFacts {
             model,
             memory_bytes: mem.and_then(|m| m.parse().ok()),
             free_bytes: df.as_deref().and_then(parse_df),
+            default_browser: browser
+                .as_deref()
+                .and_then(crate::web::default_from_handlers)
+                .map(|b| b.name().to_string()),
             ..Facts::default()
         }
     }
@@ -647,6 +670,7 @@ mod tests {
                 percent: 85,
                 charging: true,
             }),
+            default_browser: None,
         }
     }
 
@@ -848,6 +872,9 @@ mod tests {
                 "/usr/bin/defaults" => self.style.lock().unwrap().clone(),
                 "/usr/bin/pmset" => said(&self.battery.lock().unwrap()),
                 "/usr/sbin/scutil" => said(&self.computer.lock().unwrap()),
+                "/usr/bin/plutil" => said(
+                    r#"[{"LSHandlerURLScheme":"https","LSHandlerRoleAll":"company.thebrowser.dia"}]"#,
+                ),
                 "/usr/bin/sw_vers" if args == ["-productVersion"] => said("26.5"),
                 _ => None,
             }
@@ -936,6 +963,16 @@ mod tests {
             assert!(!block.contains("Test Mac"), "{goal}: {block}");
             assert!(block.contains("Memory: 16 GB\n"), "{goal}: {block}");
         }
+    }
+
+    /// The person's own browser is where their sign-ins are: the loop's model reads its name.
+    #[tokio::test]
+    async fn the_default_browser_is_read_and_listed() {
+        let commands = std::sync::Arc::new(Scripted::default());
+        let f = SystemFacts::with_commands(commands).read().await;
+        assert_eq!(f.default_browser.as_deref(), Some("Dia"));
+        let block = f.block("apply to the job");
+        assert!(block.contains("Default browser: Dia"), "{block}");
     }
 
     #[test]

@@ -142,7 +142,9 @@ const _: () = assert!(TURN_MAX_TOKENS as usize >= MAX_BATCH * 60);
 /// Output budget of an escalated turn: the reasoning model's thinking counts against it.
 const REASON_MAX_TOKENS: u32 = 16_000;
 /// What an escalated turn reads after a quick turn drafted a question for the person.
-const BEFORE_ASKING: &str = "You were about to ask the person this. Look again and resolve it yourself: read the window, try the likely way, and check the result. Ask only for a decision that is theirs to make, information that is nowhere on screen, or permission for a consequential step. The drafted question:";
+const BEFORE_ASKING: &str = "You were about to ask the person this. Look again and resolve it yourself: read the window, try the likely way, and check the result. Information is yours to find: in the other windows, the person's own browser (signed in to their accounts), their mail, notes, contacts and files, or the web. Ask only for a decision that is theirs to make, information you looked for and found nowhere, or permission for a consequential step. The drafted question:";
+/// A "done" that hands parts of the goal to the person, from an agent that never left its window.
+const LOOK_BEFORE_HANDING_BACK: &str = "Before you hand parts to the person, find what they need yourself: it is most often on this Mac. Look in the other windows, the person's own browser (this_mac's default browser: they are signed in there, so their profiles, accounts and mail open), their mail, notes, contacts and files, and the web. Read it there, write what you found into the checklist, go back with open, and finish those parts. Hand back only what only the person can do or decide, and say where you looked.";
 /// Output budget of a `look` description.
 const LOOK_MAX_TOKENS: u32 = 1024;
 /// The longest the close tool waits out a pop-up's countdown, from its first look.
@@ -2632,7 +2634,7 @@ impl Did {
 /// What the model hears when its first question is held.
 fn held(question: &str) -> String {
     format!(
-        "You were about to ask the person: \"{}\". It was not sent. Ask only for what only they can give: a fact or preference shown nowhere on screen, a choice where a wrong guess could be risky or hard to undo (who to message, which file to overwrite, a payment), or permission. How the app works, where things are and which control does what are yours to find out: read the elements and text, look, scroll, open the menus or try a safe step. If only they can answer, ask again.",
+        "You were about to ask the person: \"{}\". It was not sent. Ask only for what only they can give: a preference, a fact you looked for and found nowhere, a choice where a wrong guess could be risky or hard to undo (who to message, which file to overwrite, a payment), or permission. Facts are yours to find: in the other windows, the person's own browser (signed in to their accounts), their mail, notes, contacts and files, or the web. How the app works, where things are and which control does what are yours to find out too: read the elements and text, look, scroll, open the menus or try a safe step. If only they can answer, ask again.",
         clip(question, 200)
     )
 }
@@ -3844,15 +3846,15 @@ async fn go(
     let Some(mut asked) = act.url.as_deref().and_then(web::agent_address) else {
         return Did::failed("it needs one https web address, with no password or code in it");
     };
-    // The page opens in the browser the model named, else the one the agent is working in,
-    // never the person's default in its place.
+    // The page opens in the browser the model named, else the person's own (the default),
+    // where they are signed in: never in another browser only because the agent was in it.
     let named = act.app.as_deref().map(str::trim).filter(|a| !a.is_empty());
     asked.browser = match named {
         Some(app) => match web::Browser::named(app) {
             Some(browser) => Some(browser),
             None => return Did::failed(copy::GO_UNKNOWN_BROWSER),
         },
-        None => web::Browser::from_bundle_id(&win.bundle_id),
+        None => None,
     };
     // On this Mac alone, an address of the agent's own choosing could carry what it read on
     // screen to a site the person never named.
@@ -6077,6 +6079,10 @@ async fn run(
     let mut settled_idle = 0;
     // Whether a "done" with parts of its checklist unfinished was already sent back once.
     let mut unfinished_sent_back = false;
+    // Whether the agent went past its window (an app opened, a page gone to), and whether a
+    // hand-back from one that never did was already sent to look first.
+    let mut looked_elsewhere = false;
+    let mut sent_to_look = false;
     let mut retry_plan = false;
     // How hard the next turn thinks; `harder` asks the next turn to escalate.
     let mut mind = Mind::Quick;
@@ -6662,6 +6668,16 @@ async fn run(
                 if tally.waiting == 0
                     && let Some(found) = plan.answer.as_deref().filter(|a| !a.trim().is_empty())
                 {
+                    // What a part needs is most often on this Mac already: an agent that never
+                    // left its window looks once before the person is handed the rest.
+                    if !looked_elsewhere && !sent_to_look {
+                        sent_to_look = true;
+                        retry_plan = true;
+                        harder = true;
+                        scratch.widen = true;
+                        history.push(LOOK_BEFORE_HANDING_BACK.into());
+                        continue;
+                    }
                     return DriveEnd::Asked(clip(found, MAX_ASK));
                 }
                 if !unfinished_sent_back {
@@ -6945,6 +6961,7 @@ async fn run(
         // Whether a step of this batch acted on the page, so it may have moved within its site.
         navigated = false;
         for (i, act) in plan.actions.iter().enumerate() {
+            looked_elsewhere |= matches!(act.verb, Verb::Open | Verb::Go);
             // The page cannot do the goal: the run ends with why, before the rest of the batch.
             // Wingsuit's own file tools take the request from here, when one takes it at all.
             if act.verb == Verb::Files {

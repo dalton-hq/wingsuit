@@ -4570,6 +4570,7 @@ fn test_mac() -> Arc<dyn MacFacts> {
             percent: 85,
             charging: false,
         }),
+        default_browser: Some("Dia".into()),
     }))
 }
 
@@ -8999,12 +9000,14 @@ async fn the_agent_opens_a_web_address_itself_and_works_on_that_page() {
     assert_eq!(out.win.win, SAFARI);
 }
 
-/// A page goes to the browser the model names, else the one the agent is working in, not the
-/// person's default: a goal that asked for Safari stays in Safari. From a window that is no
-/// browser, with none named, the default takes it.
-/// Live 2026-12-19: asked to open links in Safari, every go landed in Dia, the default.
+/// A page goes to the browser the model names, else the person's own (the default), where they
+/// are signed in, even from a page in another browser.
+/// Live 2026-12-19: asked to open links in Safari, a go with no browser landed in Dia, the
+/// default; the model can now name Safari. Then the user asked for their LinkedIn details from a
+/// form: the agent, in a Safari tab, opened LinkedIn in Safari, where they are not signed in, and
+/// stopped on the sign-in.
 #[tokio::test(start_paused = true)]
-async fn a_page_goes_to_the_browser_the_agent_is_working_in() {
+async fn a_page_goes_to_the_browser_the_model_names_else_the_persons_own() {
     let llm = ScriptLlm::new(vec![
         says(turn(
             "Opening the pricing page",
@@ -9033,11 +9036,11 @@ async fn a_page_goes_to_the_browser_the_agent_is_working_in() {
         h.host.as_ref(),
     )
     .await;
-    // The model can name the browser; with none named, the one it is in.
+    // The model can name the browser; with none named, the person's own.
     use wingsuit_pilot::web::Browser;
     assert_eq!(
         *h.host.went_in.lock().unwrap(),
-        [None, Some(Browser::Dia), Some(Browser::Safari)]
+        [None, Some(Browser::Dia), None]
     );
 }
 
@@ -12915,17 +12918,17 @@ fn done_with(list: &str, answer: &str) -> Turn {
 /// Live 2026-12-19: the agent did every Google Analytics task it could, marked the rest blocked
 /// on the person, and said done. The audit rightly saw open tasks, rejected it three times, and
 /// the run ended as failed. A done whose own checklist has parts blocked on the person is the job
-/// handed back: it ends as a question to them, saying what it found, with no audit.
+/// handed back: it ends as a question to them, saying what it found, with no audit. (An agent
+/// that never left its window looks elsewhere first, once.)
 #[tokio::test(start_paused = true)]
 async fn a_done_with_parts_blocked_on_the_person_hands_the_job_back() {
     let summary = "The web stream collects data and the accounts are connected. Audiences and the \
         ads link need you: an Ads account, and more data first.";
+    let blocked = "[x] check data collection\n[!] audiences and ads: need the person";
     let llm = ScriptLlm::new(vec![
         listing(1, 2, "wait"),
-        done_with(
-            "[x] check data collection\n[!] audiences and ads: need the person",
-            summary,
-        ),
+        done_with(blocked, summary),
+        done_with(blocked, summary),
     ]);
     let h = cloud_harness(llm.clone());
     let out = drive(
@@ -12938,6 +12941,41 @@ async fn a_done_with_parts_blocked_on_the_person_hands_the_job_back() {
     let one: String = summary.split_whitespace().collect::<Vec<_>>().join(" ");
     assert_eq!(out.end, DriveEnd::Asked(one));
     assert!(llm.audits().is_empty(), "{:?}", llm.audits().len());
+}
+
+/// A done that hands parts to the person, from an agent that never left its window, is sent back
+/// once to find what those parts need itself: other windows, the person's own browser (signed
+/// in), their mail, notes and files, the web. A second hand-back stands.
+/// Live 2026-12-19: asked to apply to something, the agent filled the fields it could read and
+/// handed back the rest ("rest is yours"), never looking past the form for what they needed.
+#[tokio::test(start_paused = true)]
+async fn a_hand_back_from_an_agent_that_never_looked_elsewhere_is_sent_to_look_first() {
+    let llm = ScriptLlm::new(vec![
+        listing(1, 2, "wait"),
+        done_with(
+            "[x] fill the name\n[!] work history: needs the person",
+            "Your name is in. The work history is yours to add.",
+        ),
+        done_with(
+            "[x] fill the name\n[!] work history: found nowhere on this Mac",
+            "Your name is in. I found no work history on this Mac to copy.",
+        ),
+    ]);
+    let h = cloud_harness(llm.clone());
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("apply to the job with my details"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(
+        out.end,
+        DriveEnd::Asked("Your name is in. I found no work history on this Mac to copy.".into())
+    );
+    let told = llm.seen(2);
+    assert!(told.contains("Before you hand"), "{told}");
+    assert!(told.contains("own browser"), "{told}");
 }
 
 /// A done with parts still left on its own checklist is sent back once to do them; a second done

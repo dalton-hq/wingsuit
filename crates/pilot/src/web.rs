@@ -1115,7 +1115,7 @@ fn open_args(url: &str, browser: Option<Browser>, mode: OpenMode) -> Option<Vec<
 
 /// The browser LaunchServices' handler list (as JSON) gives web pages to. With no entry for
 /// `https` it is Safari; `None` for a browser not in [`Browser`], or a list that won't read.
-fn default_from_handlers(json: &str) -> Option<Browser> {
+pub(crate) fn default_from_handlers(json: &str) -> Option<Browser> {
     let handlers: Vec<serde_json::Value> = serde_json::from_str(json).ok()?;
     let https = handlers
         .iter()
