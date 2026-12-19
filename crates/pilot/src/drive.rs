@@ -3980,15 +3980,16 @@ async fn go(
     let Some(mut asked) = act.url.as_deref().and_then(web::agent_address) else {
         return Did::failed("it needs one https web address, with no password or code in it");
     };
-    // The page opens in the browser the model named, else the person's own (the default),
-    // where they are signed in: never in another browser only because the agent was in it.
+    // The page opens in the browser the model named, else the one the person's words name,
+    // else the person's own (the default), where they are signed in: never in another browser
+    // only because the agent was in it.
     let named = act.app.as_deref().map(str::trim).filter(|a| !a.is_empty());
     asked.browser = match named {
         Some(app) => match web::Browser::named(app) {
             Some(browser) => Some(browser),
             None => return Did::failed(copy::GO_UNKNOWN_BROWSER),
         },
-        None => None,
+        None => goal_browser(&goal.text),
     };
     // On this Mac alone, an address of the agent's own choosing could carry what it read on
     // screen to a site the person never named.
@@ -4160,6 +4161,25 @@ fn drag_ends(obs: &Observed, act: &Act, picture: Option<Picture>) -> Result<Drag
         }
         _ => Err(Did::guided(DRAG_ENDS)),
     }
+}
+
+/// The one browser the person's words name ("look it up in Safari"), if they name exactly one:
+/// by its name written as a name (Edge, not "the edge of"), or its full application name.
+fn goal_browser(said: &str) -> Option<web::Browser> {
+    let words: Vec<&str> = said
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let lower: Vec<String> = words.iter().map(|w| w.to_lowercase()).collect();
+    let full = |app: &str| {
+        let app: Vec<String> = app.split(' ').map(str::to_lowercase).collect();
+        lower.windows(app.len()).any(|w| w == app.as_slice())
+    };
+    let mut named = web::Browser::ALL
+        .into_iter()
+        .filter(|b| words.contains(&b.name()) || (b.app() != b.name() && full(b.app())));
+    let one = named.next()?;
+    named.next().is_none().then_some(one)
 }
 
 /// `select` with text: selects that text inside a text field or text area through the driver's
@@ -8293,6 +8313,25 @@ mod destination_handoff_tests {
         );
         let page = web_target("open https://example.org/Docs?x=1&y=2 and click Help").unwrap();
         assert_eq!(page.url, "https://example.org/Docs?x=1&y=2");
+    }
+}
+
+#[cfg(test)]
+mod goal_browser_tests {
+    use super::*;
+
+    #[test]
+    fn a_browser_counts_when_the_words_name_exactly_one() {
+        use web::Browser;
+        assert_eq!(goal_browser("look it up in Safari"), Some(Browser::Safari));
+        assert_eq!(
+            goal_browser("open it in google chrome"),
+            Some(Browser::Chrome)
+        );
+        assert_eq!(goal_browser("check the price on Edge"), Some(Browser::Edge));
+        assert_eq!(goal_browser("measure the edge of the arc"), None);
+        assert_eq!(goal_browser("compare it in Safari and Firefox"), None);
+        assert_eq!(goal_browser("fill in the form for the customer"), None);
     }
 }
 

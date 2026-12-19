@@ -13446,3 +13446,29 @@ fn typed_text_goes_in_exactly_as_written() {
     assert!(prompt.contains("exactly as written"), "{prompt}");
     assert!(prompt.contains("never at its end"), "{prompt}");
 }
+
+/// A go with no browser opens the page in the browser the goal names, when it names one: the
+/// person chose it. Live 2026-12-19: "fill in the research notes … look it up in Safari" opened
+/// the page in Dia (the default) because the quick model left the browser out; the audit
+/// rejected it and the run took 77 s instead of 20.
+#[tokio::test(start_paused = true)]
+async fn a_page_with_no_browser_opens_in_the_browser_the_goal_names() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Looking it up",
+            vec![act(json!({"do": "go", "url": PRICING, "app": null}))],
+            false,
+        )),
+        says(answer_turn("Open.")),
+    ]);
+    let h = go_harness(&llm, true, &pricing());
+    let _ = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("note their pricing in Notes, look it up in Safari"),
+        h.host.as_ref(),
+    )
+    .await;
+    use wingsuit_pilot::web::Browser;
+    assert_eq!(*h.host.went_in.lock().unwrap(), [Some(Browser::Safari)]);
+}
