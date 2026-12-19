@@ -95,6 +95,9 @@ fn the_settings_window_defaults_list_every_built_in_blackout_app() {
         .find(|l| l.contains("\"safety.blackout\""))
         .expect("the Settings defaults have a safety.blackout entry");
     for id in Blackout::default_ids() {
-        assert!(line.contains(&format!("\"{id}\"")), "{id} is missing from: {line}");
+        assert!(
+            line.contains(&format!("\"{id}\"")),
+            "{id} is missing from: {line}"
+        );
     }
 }
