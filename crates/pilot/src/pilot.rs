@@ -5786,18 +5786,34 @@ impl Turn {
         }
     }
 
-    /// The task loop for one share, from the app it names or the window in front.
+    /// The task loop for one share, from the document its words name, else the app it names,
+    /// else the window its words point to or the one in front.
     async fn drive_share(&self, share: &crew::Share, windows: &[WindowInfo]) -> StepOutcome {
+        let words = TaskSpec {
+            text: share.goal.clone(),
+            dictation: None,
+            app_hint: None,
+            secret: Secret::None,
+        };
+        let start = start_window(windows, std::slice::from_ref(&words), &self.cfg);
         let Some(app) = share
             .app
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         else {
-            return self
-                .drive_goal(share.goal.clone(), start_window(windows, &[], &self.cfg))
-                .await;
+            return self.drive_goal(share.goal.clone(), start).await;
         };
+        // "In the bot-chat document in TextEdit, open its links in Safari": the planner names
+        // the app the work goes on to, and the work starts in the document.
+        if let Some(doc) = start.filter(|w| {
+            !w.app_name.eq_ignore_ascii_case(app)
+                && windows
+                    .iter()
+                    .any(|o| o.win == w.win && names_document(&o.title, &share.goal))
+        }) {
+            return self.drive_goal(share.goal.clone(), Some(doc)).await;
+        }
         if let Some(text) = native_launch::blocked(app, windows, &self.cfg) {
             return self.drive_blocked(text);
         }
@@ -7220,11 +7236,22 @@ fn start_window(
     };
     // A short reference like “the packing doc” can mean packing-list.txt.
     // Never guess between two such files or fall back to the unrelated front app.
-    let mut files = windows.iter().filter(in_app).filter(|w| {
-        tasks
-            .iter()
-            .any(|task| names_document(&w.title, &task.text))
-    });
+    // A document named in an app the words name too ("the bot-chat document in TextEdit") is
+    // where the work starts, whichever app the work goes on to.
+    let mut files = windows
+        .iter()
+        .filter(|w| {
+            in_app(w)
+                || (usable(w)
+                    && tasks
+                        .iter()
+                        .any(|task| step::mentions_app(&w.app_name, &task.text)))
+        })
+        .filter(|w| {
+            tasks
+                .iter()
+                .any(|task| names_document(&w.title, &task.text))
+        });
     if let Some(first) = files.next() {
         return files.next().is_none().then(|| first.clone());
     }
@@ -8281,6 +8308,44 @@ mod tests {
         );
         windows[3].on_screen = false;
         assert_eq!(pick(&windows, goal), Some(2));
+    }
+
+    /// A goal that names a document and its app, and then another app for the work that
+    /// follows, starts in the document. Live 2026-12-19: "in the bot-chat document in TextEdit,
+    /// open each link the bot sent in Safari and tell me the title of each page" started in
+    /// Safari's front tab, an unrelated page, and the agent answered with that page's title.
+    #[test]
+    fn a_named_document_in_its_named_app_wins_over_the_app_the_work_goes_to() {
+        let cfg = PilotConfig::default();
+        let windows = vec![
+            titled("Safari", 1, "Sign in", true),
+            titled("TextEdit", 2, "bot-chat.txt", false),
+        ];
+        let said = "in the bot-chat document in TextEdit, open each link the bot sent in Safari and tell me the title of each page";
+        let tasks = plan::split(&segment(said));
+        assert_eq!(
+            start_window(&windows, &tasks, &cfg).map(|w| w.win.window_id),
+            Some(2)
+        );
+        // The agent's goal, whole (`agent_goal`): the app it means, then its window.
+        let mut whole = TaskSpec {
+            text: said.into(),
+            dictation: None,
+            app_hint: None,
+            secret: plan::Secret::None,
+        };
+        whole.app_hint = meant_app(&windows, &whole);
+        assert_eq!(
+            start_window(&windows, std::slice::from_ref(&whole), &cfg).map(|w| w.win.window_id),
+            Some(2)
+        );
+        // Its app unnamed, a document in another app than the one named is not the start.
+        let said = "open the bot-chat doc links in Safari";
+        let tasks = plan::split(&segment(said));
+        assert_eq!(
+            start_window(&windows, &tasks, &cfg).map(|w| w.win.window_id),
+            Some(1)
+        );
     }
 
     /// A system prompt, Wingsuit or the Dock alone: nothing to act in, so the step asks.

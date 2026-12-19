@@ -515,6 +515,66 @@ async fn a_share_with_no_app_and_one_in_the_app_in_front_go_to_one_agent() {
     assert_eq!(status(&p).agents.len(), 1, "{:?}", cards(&p));
 }
 
+/// A request that names a document open in its app starts in that document, whichever app the
+/// work goes on to, and whichever road it takes (one loop, or the planner's share in Safari).
+/// Live 2026-12-19: "in the bot-chat document in TextEdit, open each link the bot sent in Safari
+/// and tell me the title of each page" started in Safari's front tab (an unrelated page), and
+/// the agent answered with that page's title.
+#[tokio::test(start_paused = true)]
+async fn a_share_that_names_an_open_document_starts_in_it() {
+    const BOT_CHAT: WindowRef = WindowRef {
+        pid: 35,
+        window_id: 350,
+    };
+    const LINKS: &str = "in the bot-chat document in TextEdit, open each link the bot sent in Safari and tell me the title of each page";
+    let d = desk();
+    let mut doc = window(BOT_CHAT, "TextEdit", "com.apple.TextEdit", false);
+    doc.info.title = "bot-chat.txt".into();
+    d.add_window(doc);
+    let brain = Arc::new(
+        Brain::new()
+            .shares(&[(Some("Safari"), LINKS)])
+            .word(LINKS, "links"),
+    );
+    let p = harness_with(d, brain.clone(), PilotConfig::default());
+    ask(&p, LINKS).await;
+    assert_eq!(typed_in(&p.fake), vec![(BOT_CHAT, "links".to_string())]);
+}
+
+/// A share the planner names an app for, whose own words name a document open in another app,
+/// starts in the document: the app is where its work goes on to.
+#[tokio::test(start_paused = true)]
+async fn a_share_in_one_app_that_names_a_document_in_another_starts_in_the_document() {
+    const BOT_CHAT: WindowRef = WindowRef {
+        pid: 35,
+        window_id: 350,
+    };
+    const LINKS: &str = "in the bot-chat document in TextEdit, open each link in Safari";
+    let d = desk();
+    let mut doc = window(BOT_CHAT, "TextEdit", "com.apple.TextEdit", false);
+    doc.info.title = "bot-chat.txt".into();
+    d.add_window(doc);
+    let brain = Arc::new(
+        Brain::new()
+            .shares(&[(Some("Notes"), GROCERIES), (Some("Safari"), LINKS)])
+            .word(GROCERIES, "milk")
+            .word(LINKS, "links"),
+    );
+    let p = harness_with(d, brain.clone(), PilotConfig::default());
+    ask(
+        &p,
+        "write a grocery list in Notes and look up flights to Denver in Safari",
+    )
+    .await;
+    assert_eq!(brain.of("crew").len(), 1);
+    let mut typed = typed_in(&p.fake);
+    typed.sort();
+    assert_eq!(
+        typed,
+        vec![(NOTES, "milk".to_string()), (BOT_CHAT, "links".to_string())]
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn more_tasks_than_agents_queue_on_the_last_agent_in_order() {
     let brain = Arc::new(
