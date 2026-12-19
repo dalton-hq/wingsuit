@@ -440,6 +440,8 @@ pub const DRIVE_SAY_WHY: &str = "Say in your note why the goal needs that app, o
 /// On this Mac alone, the agent opens only sites the request named.
 pub const GO_NAMED_SITES: &str =
     "Working on this Mac only, I open just the sites the request names.";
+/// `go` named an app that is not a browser it can open a page in.
+pub const GO_UNKNOWN_BROWSER: &str = "go opens pages in Safari, Chrome, Firefox, Arc, Brave, Edge or Dia. For another app, open it and type the address into its address bar.";
 /// The model named an element or menu that is not on screen.
 pub const DRIVE_NOT_THERE: &str = "That isn't on screen any more.";
 /// The goal is done and nothing more needs saying.

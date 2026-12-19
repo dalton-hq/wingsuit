@@ -8999,8 +8999,9 @@ async fn the_agent_opens_a_web_address_itself_and_works_on_that_page() {
     assert_eq!(out.win.win, SAFARI);
 }
 
-/// A page goes to the browser the agent is working in, not the person's default: a goal that
-/// asked for Safari stays in Safari. From a window that is no browser, the default takes it.
+/// A page goes to the browser the model names, else the one the agent is working in, not the
+/// person's default: a goal that asked for Safari stays in Safari. From a window that is no
+/// browser, with none named, the default takes it.
 /// Live 2026-12-19: asked to open links in Safari, every go landed in Dia, the default.
 #[tokio::test(start_paused = true)]
 async fn a_page_goes_to_the_browser_the_agent_is_working_in() {
@@ -9008,6 +9009,13 @@ async fn a_page_goes_to_the_browser_the_agent_is_working_in() {
         says(turn(
             "Opening the pricing page",
             vec![act(json!({"do": "go", "url": PRICING}))],
+            false,
+        )),
+        says(turn(
+            "Opening the docs in Dia",
+            vec![act(
+                json!({"do": "go", "url": "https://example.com/docs", "app": "dia"}),
+            )],
             false,
         )),
         says(turn(
@@ -9025,10 +9033,40 @@ async fn a_page_goes_to_the_browser_the_agent_is_working_in() {
         h.host.as_ref(),
     )
     .await;
+    // The model can name the browser; with none named, the one it is in.
+    use wingsuit_pilot::web::Browser;
     assert_eq!(
         *h.host.went_in.lock().unwrap(),
-        [None, Some(wingsuit_pilot::web::Browser::Safari)]
+        [None, Some(Browser::Dia), Some(Browser::Safari)]
     );
+}
+
+/// A go that names an app that is no browser opens nothing, and the agent hears which browsers
+/// it can name.
+#[tokio::test(start_paused = true)]
+async fn a_page_named_for_an_app_that_is_no_browser_is_not_opened() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Opening the docs in TextEdit",
+            vec![act(
+                json!({"do": "go", "url": "https://example.com/docs", "app": "TextEdit"}),
+            )],
+            false,
+        )),
+        Box::new(|seen: &str| {
+            assert!(seen.contains(copy::GO_UNKNOWN_BROWSER), "{seen}");
+            answer_turn("I can't open a page in TextEdit.").to_string()
+        }),
+    ]);
+    let h = go_harness(&llm, true, &pricing());
+    let _ = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("open their docs"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(h.host.went.lock().unwrap().is_empty());
 }
 
 /// A page whose title changes while the agent waits or reads (it finished loading, a count in

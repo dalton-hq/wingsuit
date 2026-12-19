@@ -628,7 +628,7 @@ pub fn drive_schema() -> Value {
                     kind(&["menu"], json!({"path": {"type": "array", "items": {"type": "string"}}})),
                     kind(&["scroll"], json!({"n": int_or_null, "dir": {"type": "string", "enum": ["up", "down"]}})),
                     kind(&["open"], json!({"app": string})),
-                    kind(&["go"], json!({"url": string})),
+                    kind(&["go"], json!({"url": string, "app": str_or_null})),
                     // A union holds at most 16 variants: kinds with the same fields share one.
                     kind(&["leave", "wait"], json!({"text": string})),
                     kind(&["wait"], json!({"gone": string})),
@@ -3844,9 +3844,16 @@ async fn go(
     let Some(mut asked) = act.url.as_deref().and_then(web::agent_address) else {
         return Did::failed("it needs one https web address, with no password or code in it");
     };
-    // The page opens in the browser the agent is working in (one it opened, or the one the
-    // goal named), never the person's default in its place.
-    asked.browser = web::Browser::from_bundle_id(&win.bundle_id);
+    // The page opens in the browser the model named, else the one the agent is working in,
+    // never the person's default in its place.
+    let named = act.app.as_deref().map(str::trim).filter(|a| !a.is_empty());
+    asked.browser = match named {
+        Some(app) => match web::Browser::named(app) {
+            Some(browser) => Some(browser),
+            None => return Did::failed(copy::GO_UNKNOWN_BROWSER),
+        },
+        None => web::Browser::from_bundle_id(&win.bundle_id),
+    };
     // On this Mac alone, an address of the agent's own choosing could carry what it read on
     // screen to a site the person never named.
     if !llm.uses_cloud() && !web::names_site(&goal.text, &asked.url) {

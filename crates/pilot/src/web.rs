@@ -535,6 +535,17 @@ impl Browser {
         }
     }
 
+    /// The browser a model named: by what the user reads ("Chrome"), its application name
+    /// ("Google Chrome") or its bundle id, in any case.
+    pub fn named(name: &str) -> Option<Browser> {
+        let name = name.trim();
+        Self::ALL.into_iter().find(|b| {
+            [b.name(), b.app(), b.bundle_id()]
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(name))
+        })
+    }
+
     pub(crate) fn from_bundle_id(id: &str) -> Option<Browser> {
         Self::ALL
             .into_iter()
@@ -1535,6 +1546,18 @@ mod tests {
     use super::*;
 
     const WIKI: &str = "https://en.wikipedia.org/wiki/Special:Search?search=";
+
+    #[test]
+    fn a_browser_is_named_by_its_name_its_app_or_its_bundle_id() {
+        assert_eq!(Browser::named("safari"), Some(Safari));
+        assert_eq!(Browser::named(" Google Chrome "), Some(Chrome));
+        assert_eq!(Browser::named("chrome"), Some(Chrome));
+        assert_eq!(Browser::named("Brave Browser"), Some(Brave));
+        assert_eq!(Browser::named("company.thebrowser.Browser"), Some(Arc));
+        assert_eq!(Browser::named("DIA"), Some(Dia));
+        assert_eq!(Browser::named("TextEdit"), None);
+        assert_eq!(Browser::named(""), None);
+    }
 
     #[test]
     fn the_same_site_is_its_host_with_or_without_www() {
