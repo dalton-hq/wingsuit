@@ -521,6 +521,13 @@ struct RecHost {
     phases: Mutex<Vec<wingsuit_pilot::status::Progress>>,
     /// Whether Wingsuit's file tools take this request.
     file_tools: std::sync::atomic::AtomicBool,
+    /// The person's mouse: when set, every ask for it is a yes, and a click with it goes to this
+    /// driver with the foreground allowed for that one click.
+    mouse: Mutex<Option<Arc<FakeDriver>>>,
+    /// How many times the loop asked for the mouse.
+    mouse_asks: std::sync::atomic::AtomicUsize,
+    /// A mouse lent before this goal began (by an earlier goal, or another agent's ask).
+    lent_before: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait]
@@ -551,6 +558,31 @@ impl DriveHost for RecHost {
     }
     fn file_tools(&self) -> bool {
         self.file_tools.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn pointer_lent(&self, _win: &WindowInfo) -> bool {
+        self.lent_before.load(std::sync::atomic::Ordering::SeqCst)
+            && self.mouse.lock().unwrap().is_some()
+    }
+    async fn ask_pointer(&self, _win: &WindowInfo) -> bool {
+        self.mouse_asks
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.mouse.lock().unwrap().is_some()
+    }
+    async fn click_in_front(
+        &self,
+        session: &str,
+        win: WindowRef,
+        x: f64,
+        y: f64,
+    ) -> Option<Result<ActionOutcome, String>> {
+        let fake = self.mouse.lock().unwrap().clone()?;
+        fake.set_foreground_allowed(session, true).await.ok()?;
+        let done = fake
+            .click_point(session, win, x, y)
+            .await
+            .map_err(|e| e.to_string());
+        let _ = fake.set_foreground_allowed(session, false).await;
+        Some(done)
     }
 }
 
@@ -9078,7 +9110,11 @@ fn each_kind_of_action_carries_only_its_fields() {
         .find(|k| k["properties"].get("at").is_some())
         .unwrap();
     assert_eq!(spot["properties"]["do"]["enum"], json!(["click"]));
-    assert_eq!(spot["required"].as_array().unwrap().len(), 2, "{spot}");
+    assert_eq!(spot["required"].as_array().unwrap().len(), 3, "{spot}");
+    assert_eq!(
+        spot["properties"]["how"],
+        json!({"anyOf":[{"type":"string","enum":["mouse"]},{"type":"null"}]})
+    );
     // Inside Anthropic's limits: 24 optional and 16 union-typed parameters per request.
     fn unions(v: &serde_json::Value) -> usize {
         match v {
@@ -11796,7 +11832,7 @@ fn both_planners_can_double_and_right_click() {
         );
         assert_eq!(
             press["properties"]["how"]["enum"],
-            json!(["double", "right"]),
+            json!(["double", "right", "mouse"]),
             "{press}"
         );
         let mut required: Vec<&str> = press["required"]
@@ -11812,6 +11848,26 @@ fn both_planners_can_double_and_right_click() {
     assert!(
         DRIVE_PROMPT.contains(r#"{"do": "click", "n": 4, "how": "double"}"#),
         "{DRIVE_PROMPT}"
+    );
+    // A spot in the picture can go by the person's mouse too, and both prompts say when.
+    let spot = drive_schema()["properties"]["actions"]["items"]["anyOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| {
+            k["properties"].get("at").is_some() && k["properties"]["do"]["enum"] == json!(["click"])
+        })
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        spot["properties"]["how"],
+        json!({"anyOf": [{"type": "string", "enum": ["mouse"]}, {"type": "null"}]}),
+        "{spot}"
+    );
+    assert!(DRIVE_PROMPT.contains(r#""how": "mouse""#), "{DRIVE_PROMPT}");
+    assert!(
+        LOCAL_DRIVE_PROMPT.contains(r#""how":"mouse""#),
+        "{LOCAL_DRIVE_PROMPT}"
     );
     assert!(
         LOCAL_DRIVE_PROMPT.contains(r#"{"do":"click","how":"double","n":4}"#),
@@ -12490,4 +12546,230 @@ async fn a_done_with_parts_left_on_its_checklist_is_sent_back_once() {
         }
     );
     assert!(llm.seen(2).contains("1 part(s) left"), "{}", llm.seen(2));
+}
+
+// ---------------------------------------------------------------- the person's mouse
+
+/// A harness whose host lends the person's mouse on every ask, in Mail, where presses by token
+/// land but change nothing (an app that answers only the real pointer, like an Electron sidebar).
+fn mouse_harness(llm: Arc<ScriptLlm>) -> Harness {
+    let h = mouse_harness_on(llm);
+    h.s.fake.pointer_only(MAIL);
+    h
+}
+
+/// [`mouse_harness`] in a Mail whose presses land.
+fn mouse_harness_on(llm: Arc<ScriptLlm>) -> Harness {
+    let mut h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    Arc::get_mut(&mut h.s.ctx).unwrap().llm = Some(llm_router(llm.clone(), llm, true));
+    *h.menus.screen.lock().unwrap() = Some(grey_png(800, 600));
+    // The loop holds Mail, so it may look at it.
+    h.s.ctx
+        .leases
+        .lock()
+        .unwrap()
+        .acquire(&h.s.ctx.name, MAIL)
+        .unwrap();
+    h.s.fake.on_click(&token_of("Flag"), |s| {
+        if let Some(flag) = s.elements.iter_mut().find(|e| e.label == "Flag") {
+            flag.label = "Unflag".into();
+        }
+    });
+    h.s.fake.on_click(&token_of("Reply"), |s| {
+        s.info.title = "Writing a reply".into()
+    });
+    *h.host.mouse.lock().unwrap() = Some(h.s.fake.clone());
+    h
+}
+
+/// The point clicks the loop made, and whether each went with the foreground allowed.
+fn mouse_clicks(fake: &FakeDriver) -> Vec<(f64, f64, bool)> {
+    let mut front = false;
+    fake.calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::SetForegroundAllowed { allowed, .. } => {
+                front = allowed;
+                None
+            }
+            DriverCall::ClickPoint { x, y, .. } => Some((x, y, front)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn mouse_asks(h: &Harness) -> usize {
+    h.host.mouse_asks.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+fn label_in_mail(fake: &FakeDriver, idx: u32) -> String {
+    fake.snapshot_of(MAIL)
+        .unwrap()
+        .elements
+        .into_iter()
+        .find(|e| e.idx == idx)
+        .map(|e| e.label)
+        .unwrap_or_default()
+}
+
+fn click_flag(how: Option<&'static str>) -> Turn {
+    Box::new(move |seen| {
+        let n = n_of(seen, "Flag");
+        let click = match how {
+            Some(how) => act(json!({"do": "click", "n": n, "how": how})),
+            None => act(json!({"do": "click", "n": n})),
+        };
+        turn("Flagging", vec![click], false).to_string()
+    })
+}
+
+fn look() -> Turn {
+    says(turn("Looking", vec![act(json!({"do": "look"}))], false))
+}
+
+/// Live 2026-12-19: in a chat app's sidebar, every press of a bot's row "changed nothing", and
+/// the run went on as if each had opened; on Reddit an Upvote was pressed three times and the run
+/// stopped as a loop. The person's mouse was never asked for. A press that changed nothing,
+/// pressed again on a later turn, is the evidence that the background can't reach it: the loop
+/// asks once for the mouse and, on the yes, clicks the control's centre with it.
+#[tokio::test(start_paused = true)]
+async fn a_press_that_changed_nothing_pressed_again_goes_by_the_persons_mouse() {
+    let llm = ScriptLlm::new(vec![
+        click_flag(None),
+        click_flag(None),
+        says(turn("Flagged", vec![], true)),
+    ]);
+    let h = mouse_harness(llm.clone());
+    let out = drive(&h.s.ctx, &mail_win(), &goal("flag it"), h.host.as_ref()).await;
+    assert!(matches!(out.end, DriveEnd::Done { .. }), "{out:?}");
+    assert_eq!(mouse_asks(&h), 1);
+    // Pressed once by token; the second time by the mouse, at the control's centre.
+    assert_eq!(clicks(&h.s.fake), [token_of("Flag")]);
+    let flag = frame_of("Flag");
+    assert_eq!(
+        mouse_clicks(&h.s.fake),
+        [(flag.x + flag.w / 2., flag.y + flag.h / 2., true)]
+    );
+    assert_eq!(label_in_mail(&h.s.fake, 3), "Unflag");
+}
+
+/// The model sees in the picture that its click did nothing and asks for the mouse itself
+/// ("how": "mouse"): asked once, clicked at the control's centre, never pressed by token first.
+/// After the yes, the next plain click in that window goes by the mouse too, with no second ask.
+#[tokio::test(start_paused = true)]
+async fn a_click_the_model_sends_by_the_mouse_asks_once_and_the_window_keeps_it() {
+    let llm = ScriptLlm::new(vec![
+        look(),
+        click_flag(Some("mouse")),
+        click_reply(),
+        says(turn("Replying", vec![], true)),
+    ]);
+    let h = mouse_harness(llm.clone());
+    let out = drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("flag it and reply"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(matches!(out.end, DriveEnd::Done { .. }), "{out:?}");
+    assert_eq!(mouse_asks(&h), 1);
+    assert!(clicks(&h.s.fake).is_empty(), "{:?}", clicks(&h.s.fake));
+    let fronts: Vec<_> = mouse_clicks(&h.s.fake);
+    assert_eq!(fronts.len(), 2, "{fronts:?}");
+    assert!(fronts.iter().all(|c| c.2), "{fronts:?}");
+    assert_eq!(label_in_mail(&h.s.fake, 3), "Unflag");
+    assert_eq!(
+        h.s.fake.snapshot_of(MAIL).unwrap().info.title,
+        "Writing a reply"
+    );
+}
+
+/// A model reading text alone can't know a click did nothing: its "mouse" is a plain press, and
+/// nobody is asked.
+#[tokio::test(start_paused = true)]
+async fn a_mouse_click_planned_without_a_picture_is_a_plain_press() {
+    let llm = ScriptLlm::new(vec![
+        click_flag(Some("mouse")),
+        says(turn("Flagged", vec![], true)),
+    ]);
+    let h = mouse_harness_on(llm.clone());
+    let out = drive(&h.s.ctx, &mail_win(), &goal("flag it"), h.host.as_ref()).await;
+    assert!(matches!(out.end, DriveEnd::Done { .. }), "{out:?}");
+    assert_eq!(mouse_asks(&h), 0);
+    assert_eq!(clicks(&h.s.fake), [token_of("Flag")]);
+    assert!(mouse_clicks(&h.s.fake).is_empty());
+}
+
+/// Nobody lends the mouse (a no, or nobody to ask): the click fails saying so, and a second ask
+/// in the same window is never made in that goal.
+#[tokio::test(start_paused = true)]
+async fn a_mouse_the_person_keeps_is_asked_for_once() {
+    let llm = ScriptLlm::new(vec![
+        look(),
+        click_flag(Some("mouse")),
+        click_flag(Some("mouse")),
+        says(turn("Stopping", vec![], true)),
+    ]);
+    let h = mouse_harness(llm.clone());
+    *h.host.mouse.lock().unwrap() = None;
+    drive(&h.s.ctx, &mail_win(), &goal("flag it"), h.host.as_ref()).await;
+    assert_eq!(mouse_asks(&h), 1);
+    assert!(mouse_clicks(&h.s.fake).is_empty());
+    let next = llm.seen(2);
+    assert!(next.contains("kept their mouse"), "{next}");
+}
+
+/// A mouse lent earlier for this window (another goal, another agent) is used without asking.
+#[tokio::test(start_paused = true)]
+async fn a_mouse_lent_before_the_goal_is_used_without_asking() {
+    let llm = ScriptLlm::new(vec![click_flag(None), says(turn("Flagged", vec![], true))]);
+    let h = mouse_harness(llm.clone());
+    h.host
+        .lent_before
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let out = drive(&h.s.ctx, &mail_win(), &goal("flag it"), h.host.as_ref()).await;
+    assert!(matches!(out.end, DriveEnd::Done { .. }), "{out:?}");
+    assert_eq!(mouse_asks(&h), 0);
+    assert!(clicks(&h.s.fake).is_empty());
+    assert_eq!(label_in_mail(&h.s.fake, 3), "Unflag");
+}
+
+/// A batch of presses that each changed nothing, pressed again on a later turn (live: seven
+/// links in a row, three times over): the first one again asks for the mouse, and after the yes
+/// every one goes by it.
+#[tokio::test(start_paused = true)]
+async fn a_batch_pressed_again_goes_by_the_mouse_after_one_ask() {
+    let both = || -> Turn {
+        Box::new(|seen| {
+            let (flag, reply) = (n_of(seen, "Flag"), n_of(seen, "Reply"));
+            turn(
+                "Flagging and replying",
+                vec![
+                    act(json!({"do": "click", "n": flag})),
+                    act(json!({"do": "click", "n": reply})),
+                ],
+                false,
+            )
+            .to_string()
+        })
+    };
+    let llm = ScriptLlm::new(vec![both(), both(), says(turn("Done", vec![], true))]);
+    let h = mouse_harness(llm.clone());
+    let out = drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("flag it and reply"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(matches!(out.end, DriveEnd::Done { .. }), "{out:?}");
+    assert_eq!(mouse_asks(&h), 1);
+    assert_eq!(clicks(&h.s.fake), [token_of("Flag"), token_of("Reply")]);
+    assert_eq!(mouse_clicks(&h.s.fake).len(), 2);
+    assert_eq!(label_in_mail(&h.s.fake, 3), "Unflag");
+    assert_eq!(
+        h.s.fake.snapshot_of(MAIL).unwrap().info.title,
+        "Writing a reply"
+    );
 }

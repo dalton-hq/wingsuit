@@ -20,6 +20,7 @@ pub mod gate;
 pub mod lease;
 pub mod loopdet;
 pub mod menu;
+pub mod mouse;
 pub mod notice;
 pub mod pilot;
 pub mod plan;

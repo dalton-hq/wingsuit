@@ -280,6 +280,11 @@ pub trait DriveHost: Send + Sync {
     async fn ask_pointer(&self, _win: &WindowInfo) -> bool {
         false
     }
+    /// Whether the person already lent their mouse for `win` (to an earlier goal, or to another
+    /// agent working there), so a click there may use it without asking again.
+    fn pointer_lent(&self, _win: &WindowInfo) -> bool {
+        false
+    }
     /// One click at `x`, `y` (global points) with the user's mouse, after their yes: the screen
     /// is lent to this loop alone for the click and given back after it. `None` when it was
     /// never lent (stopped while another agent held the screen).
@@ -602,10 +607,13 @@ pub fn drive_schema() -> Value {
                     kind(&["click", "select", "size"], json!({"n": n})),
                     kind(&["select", "set"], json!({"n": n, "text": string})),
                     kind(&["caret"], json!({"n": n, "text": string, "caret": {"type": "string", "enum": ["before", "after"]}})),
-                    kind(&["click"], json!({"at": spot})),
                     // cmd and shift are not offered while a background press refuses them: a
                     // model given one flat object fills every enum, and would ⌘-click by rote.
-                    kind(&["click"], json!({"n": n, "how": {"type": "string", "enum": ["double", "right"]}})),
+                    // "mouse" clicks with the person's own mouse, on their yes. Ahead of the
+                    // spot's kind: a flat object takes the first "how" it meets, and keeps all
+                    // three.
+                    kind(&["click"], json!({"n": n, "how": {"type": "string", "enum": ["double", "right", "mouse"]}})),
+                    kind(&["click"], json!({"at": spot, "how": {"anyOf": [{"type": "string", "enum": ["mouse"]}, {"type": "null"}]}})),
                     // By numbers only: a spot drag ("at", "to_at") took the union to 16 kinds,
                     // a grammar the Claude models refuse as too large (tests/schema_live.rs).
                     // Local models still have it.
@@ -2710,11 +2718,12 @@ impl Required {
 /// What a batch carries from one action to the next.
 #[derive(Default)]
 struct Scratch {
-    /// A press that changed nothing, and the batch that planned it. A driver receipt is not
-    /// evidence that pressing the same control again is useful: a later turn that picks it on
-    /// the same screen would undo or redo it blindly. A repeat planned in the same batch is
-    /// meant. Bind this to observed state, not model numbers.
-    unchanged_click: Option<(wingsuit_proto::screen::WindowRef, u64, Selector, usize)>,
+    /// The presses that changed nothing, each with the batch that planned it (the latest
+    /// [`MAX_UNCHANGED`]). A driver receipt is not evidence that pressing the same control
+    /// again is useful: a later turn that picks it on the same screen would undo or redo it
+    /// blindly, so it goes by the person's mouse instead, on their yes. A repeat planned in the
+    /// same batch is meant. Bind this to observed state, not model numbers.
+    unchanged_click: Vec<(wingsuit_proto::screen::WindowRef, u64, Selector, usize)>,
     /// Counts the batches, so a press's guard binds only the turns after it.
     batch: usize,
     /// Receipt for just this attempt, consumed before the next step begins.
@@ -4152,11 +4161,22 @@ async fn act_one(
         }
         Verb::Click if act.n.is_none() && act.at.is_some() => {
             let at = act.at.unwrap_or_default();
+            // Asked for with the picture in view: the person's mouse, on their yes.
+            if wants_mouse(act) && scratch.picture.is_some() {
+                match borrow_mouse(ctx, win, host, scratch, goal, MouseCause::Asked).await {
+                    Ok(true) => {}
+                    Ok(false) => return Did::failed(MOUSE_KEPT),
+                    Err(did) => return did,
+                }
+            }
             return click_at(ctx, win, obs, at, host, scratch, ticket, goal).await;
         }
         // A double-click opens the element and a right-click shows its menu: the driver's own
         // press by the element (below, an `As` aim), never two clicks and never the pointer.
-        Verb::Click if act.how.as_deref().is_some_and(|how| !how.trim().is_empty()) => {
+        Verb::Click
+            if act.how.as_deref().is_some_and(|how| !how.trim().is_empty())
+                && !wants_mouse(act) =>
+        {
             if press_of(act).is_none() {
                 return Did::guided(HOW_PRESSES);
             }
@@ -4189,16 +4209,22 @@ async fn act_one(
                 Ok(el) => el,
                 Err(did) => return did,
             };
-            if let Some((window, state, selector, batch)) = &scratch.unchanged_click
-                && *batch != scratch.batch
-                && *window == win.win
-                && selector.matches(el)
-                && *state == obs.state
-                && !seen_not_landing(scratch, win)
-            {
-                return Did::failed(
-                    "that control showed no change, do not repeat it. Choose a different approach or ask for help",
-                );
+            let risky = crate::risk::rule_floor(&el.label, None);
+            // Pressed on an earlier turn without a change, and pressed again on the same screen:
+            // the background can't reach it. It goes by the person's mouse, on their yes; a
+            // risky control never does, and a kept mouse leaves it as it was.
+            let repeat = scratch
+                .unchanged_click
+                .iter()
+                .any(|(window, state, selector, batch)| {
+                    *batch != scratch.batch
+                        && *window == win.win
+                        && selector.matches(el)
+                        && *state == obs.state
+                })
+                && !seen_not_landing(scratch, win);
+            if repeat && risky {
+                return Did::failed(NO_CHANGE_AGAIN);
             }
             // A batch that already changed this page finds the control again where it was: a
             // cell this batch made a sun is no longer "Empty", and is still the one meant. In an
@@ -4221,13 +4247,41 @@ async fn act_one(
                 }
             }
             scratch.touched.push((win.win, at, scratch.batch));
-            // The page takes clicks only at the point: the user's mouse after their yes, or a
-            // background click where that already landed. No press first, which could land late
-            // and toggle twice. A risky control still goes through the commit rules.
-            let front = scratch.pointer == Some(win.win);
+            // The person's mouse: for a press the background could not land (pressed again), for
+            // a click the model asked to make with it after seeing the window, and for every
+            // click in a window they lent it for (a text field in an app's own window still
+            // takes the press, which puts the caret where typing goes). No press first, which
+            // could land late and toggle twice. A risky control still goes through the commit
+            // rules.
+            let lent = mouse_lent(scratch, host, win);
+            let risky = risky || crate::risk::rule_floor(&label, None);
+            let asked =
+                act.verb == Verb::Click && wants_mouse(act) && (lent || scratch.picture.is_some());
+            let in_lent = lent && (page.is_some() || !commit::is_text_role(&el.role));
+            if !risky && (repeat || asked || in_lent) {
+                let cause = if repeat {
+                    MouseCause::Repeat
+                } else if asked {
+                    MouseCause::Asked
+                } else {
+                    MouseCause::Lent
+                };
+                let target = MouseTarget {
+                    selector,
+                    label,
+                    toggle: stateless_toggle(el),
+                    select: act.verb == Verb::Select,
+                };
+                return mouse_click(
+                    ctx, win, obs, target, page, host, scratch, ticket, goal, cause,
+                )
+                .await;
+            }
+            // The page takes clicks only at the point: a background click where that already
+            // landed. No press first, which could land late and toggle twice.
             if let Some(page) = page
-                && (front || scratch.point_lands == Some(win.win))
-                && !crate::risk::rule_floor(&label, None)
+                && scratch.point_lands == Some(win.win)
+                && !risky
             {
                 let request = link::Request::OnPage {
                     page: page.clone(),
@@ -4235,7 +4289,7 @@ async fn act_one(
                     unseen: obs.cover.unseen(),
                 };
                 let how = Pointing {
-                    front,
+                    front: false,
                     wait: POINTER_SETTLE,
                 };
                 return match by_pointer(ctx, win, &request, None, host, ticket, how, goal).await {
@@ -4745,15 +4799,16 @@ async fn act_one(
             // The next turn checks the picture.
             if !changed
                 && matches!(act.verb, Verb::Click)
-                && act
+                && let Some(el) = act
                     .n
                     .and_then(|n| element(obs, n))
-                    .is_some_and(stateless_toggle)
+                    .filter(|el| stateless_toggle(el))
             {
+                // Pressed again, it goes by the person's mouse: the picture showed this press
+                // did not land.
+                remember_unchanged(scratch, win, obs, el);
                 scratch.pictures = true;
-                return Did::ok(
-                    "pressed once. The page's text doesn't say whether it is on: check the next picture, and press it again only if the picture shows it off",
-                );
+                return Did::ok(TOGGLE_PRESSED);
             }
             // A click into a text field moves only the keyboard, which a page's read doesn't
             // show: no change there says nothing, and a click at its point would show no more.
@@ -4783,7 +4838,7 @@ async fn act_one(
                 {
                     Ok(true) => {
                         // It landed: an earlier press found to change nothing is old news.
-                        scratch.unchanged_click = None;
+                        scratch.unchanged_click.retain(|(w, ..)| *w != win.win);
                         return Did::ok("done");
                     }
                     Ok(false) => {}
@@ -4795,8 +4850,7 @@ async fn act_one(
                 && matches!(act.verb, Verb::Click | Verb::Select)
                 && let Some(el) = act.n.and_then(|n| element(obs, n))
             {
-                scratch.unchanged_click =
-                    Some((win.win, obs.state, Selector::of(el), scratch.batch));
+                remember_unchanged(scratch, win, obs, el);
                 // A press that changed nothing: the next turn shows more, to find another way.
                 scratch.widen = true;
                 // The rest of the batch was planned on a page this press was meant to change.
@@ -5006,7 +5060,7 @@ async fn click_at(
         Err(end) => return Did::end(false, "stopped", end),
     }
     scratch.refused = false;
-    let front = scratch.pointer == Some(win.win);
+    let front = mouse_lent(scratch, host, win);
     let clicked = if front {
         host.click_in_front(&ctx.session, win.win, x, y).await
     } else {
@@ -5048,7 +5102,11 @@ async fn click_at(
                 n: 0,
                 changed: true,
             });
-            Did::ok("done: the next picture shows what it did")
+            Did::ok(if front {
+                "done with the person's mouse: the next picture shows what it did"
+            } else {
+                SPOT_IN_BACKGROUND
+            })
         }
     }
 }
@@ -5092,15 +5150,10 @@ async fn pointer_ladder(
         scratch.pictures = true;
         return Ok(false);
     }
-    scratch.pointer_asked = Some(win.win);
     // A no (or nobody to ask) leaves the press as it was: changed nothing.
-    if !host.ask_pointer(win).await {
-        if ctx.cancel.is_cancelled() {
-            return Err(Did::end(false, "stopped", DriveEnd::Cancelled));
-        }
+    if !borrow_mouse(ctx, win, host, scratch, goal, MouseCause::Ladder).await? {
         return Ok(false);
     }
-    scratch.pointer = Some(win.win);
     let mouse = Pointing {
         front: true,
         wait: POINTER_SETTLE,
@@ -5110,6 +5163,272 @@ async fn pointer_ladder(
     } else {
         Ok(true)
     }
+}
+
+/// Why the loop clicks with the person's mouse, as the trace names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MouseCause {
+    /// The model asked for it ("how": "mouse"), seeing the window.
+    Asked,
+    /// A press that changed nothing was pressed again on the same screen.
+    Repeat,
+    /// The window is lent already: every click there goes with it.
+    Lent,
+    /// A page press and a background click at its point both changed nothing.
+    Ladder,
+}
+
+impl MouseCause {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Asked => "asked",
+            Self::Repeat => "repeat",
+            Self::Lent => "lent",
+            Self::Ladder => "ladder",
+        }
+    }
+}
+
+/// A spot clicked in the background, and what to do when the picture shows it did nothing.
+const SPOT_IN_BACKGROUND: &str = "done in the background: the next picture shows what it did. If it shows nothing changed, click the spot again with \"how\": \"mouse\"";
+
+/// The presses that changed nothing a batch remembers.
+const MAX_UNCHANGED: usize = 16;
+
+/// A later turn pressing this again on the same screen, with the background unable to reach it.
+const NO_CHANGE_AGAIN: &str =
+    "that control showed no change, do not repeat it. Choose a different approach or ask for help";
+/// The same, after the person kept their mouse.
+const NO_CHANGE_KEPT: &str = "that control showed no change, and the person kept their mouse for this window, so it can't be clicked another way. Do not repeat it: choose a different approach, or end by asking them to click it";
+/// A click the model asked to make with the mouse, which the person kept.
+const MOUSE_KEPT: &str = "the person kept their mouse for this window, so that click can't go with it. Go another way, or end by asking them to click it";
+/// A box or switch pressed in the background whose state the page's text doesn't carry.
+const TOGGLE_PRESSED: &str = "pressed once. The page's text doesn't say whether it is on: check the next picture, and press it again only if the picture shows it off (pressed again, it goes by the person's own mouse)";
+/// The same box clicked with the person's mouse.
+const TOGGLE_BY_MOUSE: &str = "clicked with the person's mouse. The page's text doesn't say whether it is on: check the next picture before pressing it again";
+
+/// A press that changed nothing: a later turn pressing it again on the same screen goes by the
+/// person's mouse.
+fn remember_unchanged(scratch: &mut Scratch, win: &WindowInfo, obs: &Observed, el: &Element) {
+    let selector = Selector::of(el);
+    scratch
+        .unchanged_click
+        .retain(|(w, _, s, _)| !(*w == win.win && *s == selector));
+    scratch
+        .unchanged_click
+        .push((win.win, obs.state, selector, scratch.batch));
+    let over = scratch.unchanged_click.len().saturating_sub(MAX_UNCHANGED);
+    scratch.unchanged_click.drain(..over);
+}
+
+/// A click the model wants made with the person's own mouse.
+fn wants_mouse(act: &Act) -> bool {
+    act.verb == Verb::Click
+        && act
+            .how
+            .as_deref()
+            .is_some_and(|how| how.trim().eq_ignore_ascii_case("mouse"))
+}
+
+/// Whether the person's mouse is lent for `win`: to this goal, or already before it (an earlier
+/// goal, another agent), which this goal then takes up.
+fn mouse_lent(scratch: &mut Scratch, host: &dyn DriveHost, win: &WindowInfo) -> bool {
+    if scratch.pointer != Some(win.win) && host.pointer_lent(win) {
+        scratch.pointer = Some(win.win);
+    }
+    scratch.pointer == Some(win.win)
+}
+
+/// The person's mouse for `win`: already lent, or asked for once in this goal. `Ok(false)` when
+/// they kept it (a no, nobody to ask, or a no earlier in this goal). Never taken without a yes.
+async fn borrow_mouse(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    host: &dyn DriveHost,
+    scratch: &mut Scratch,
+    goal: &Goal,
+    cause: MouseCause,
+) -> Result<bool, Did> {
+    if mouse_lent(scratch, host, win) {
+        return Ok(true);
+    }
+    if scratch.pointer_asked == Some(win.win) {
+        return Ok(false);
+    }
+    scratch.pointer_asked = Some(win.win);
+    let yes = host.ask_pointer(win).await;
+    ctx.tracer.mark(
+        names::DRIVE_MOUSE_ASK,
+        Some(goal.utterance),
+        Some(&ctx.name),
+        json!({"cause": cause.name(), "yes": yes}),
+    );
+    if !yes {
+        if ctx.cancel.is_cancelled() {
+            return Err(Did::end(false, "stopped", DriveEnd::Cancelled));
+        }
+        return Ok(false);
+    }
+    scratch.pointer = Some(win.win);
+    Ok(true)
+}
+
+/// The control a click with the person's mouse is for.
+struct MouseTarget {
+    selector: Selector,
+    label: String,
+    /// A box or switch whose state the read doesn't carry: no change in the text says nothing.
+    toggle: bool,
+    /// A `select` (a row, a tab) rather than a click.
+    select: bool,
+}
+
+/// One click at the centre of `target`'s control with the person's mouse, asked for once when it
+/// is not lent yet. On a page the page is checked as by any click at the point; in an app's own
+/// window the control is found again in a fresh read. The next turn sees the window.
+#[allow(clippy::too_many_arguments)]
+async fn mouse_click(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    obs: &Observed,
+    target: MouseTarget,
+    page: Option<&WebRequest>,
+    host: &dyn DriveHost,
+    scratch: &mut Scratch,
+    ticket: &observation::Ticket,
+    goal: &Goal,
+    cause: MouseCause,
+) -> Did {
+    match borrow_mouse(ctx, win, host, scratch, goal, cause).await {
+        Ok(true) => {}
+        Ok(false) if cause == MouseCause::Repeat => return Did::failed(NO_CHANGE_KEPT),
+        Ok(false) => return Did::failed(MOUSE_KEPT),
+        Err(did) => return did,
+    }
+    let how = Pointing {
+        front: true,
+        wait: POINTER_SETTLE,
+    };
+    let pointed = match page {
+        Some(page) => {
+            let request = link::Request::OnPage {
+                page: page.clone(),
+                selector: target.selector.clone(),
+                unseen: obs.cover.unseen(),
+            };
+            by_pointer(ctx, win, &request, None, host, ticket, how, goal).await
+        }
+        None => in_window_by_mouse(ctx, win, &target.selector, host, ticket, goal).await,
+    };
+    // Whatever it did, the next turn sees the window.
+    scratch.pictures = true;
+    match pointed {
+        Err(did) => did,
+        Ok(Pointed::Still) if target.toggle => Did::ok(TOGGLE_BY_MOUSE),
+        Ok(Pointed::Still) => Did::failed(POINTER_NO_CHANGE),
+        Ok(Pointed::Moved | Pointed::Late) => {
+            scratch.unchanged_click.retain(|(w, _, s, _)| {
+                !(*w == win.win
+                    && s.role == target.selector.role
+                    && s.label == target.selector.label
+                    && s.path == target.selector.path)
+            });
+            scratch.delivered = Some(StepOutcome::Done {
+                action: if target.select {
+                    ActionKind::Select
+                } else {
+                    ActionKind::Click
+                },
+                label: target.label,
+                n: 0,
+                changed: true,
+            });
+            Did::ok("done")
+        }
+    }
+}
+
+/// One click at the centre of `selector`'s control in an app's own window, with the person's
+/// mouse (lent): read again first, so the point is where the control is now.
+async fn in_window_by_mouse(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    selector: &Selector,
+    host: &dyn DriveHost,
+    ticket: &observation::Ticket,
+    goal: &Goal,
+) -> Result<Pointed, Did> {
+    let changed = || Did {
+        ok: false,
+        said: "failed: the window changed. Read it again".into(),
+        flow: Flow::Look,
+        guided: false,
+    };
+    let read = || async {
+        match ticket
+            .read_only(ctx, ctx.driver.snapshot(&ctx.session, win.win))
+            .await
+        {
+            Ok(Some(Ok(snap))) => Ok(snap),
+            Ok(Some(Err(_))) => Err(Did::failed(copy::DRIVE_NOT_THERE)),
+            Ok(None) => Err(changed()),
+            Err(end) => Err(Did::end(false, "stopped", end)),
+        }
+    };
+    let before = read().await?;
+    let before_state = steady(&before);
+    let Some((x, y)) = selector
+        .find_unique(&before)
+        .filter(|el| el.enabled && !el.secure && el.frame.w > 0. && el.frame.h > 0.)
+        .map(|el| el.frame.center())
+        .filter(|&(x, y)| win.frame.contains(x, y))
+    else {
+        return Err(Did::failed(copy::DRIVE_NOT_THERE));
+    };
+    match ticket.current(ctx) {
+        Ok(true) => {}
+        Ok(false) => return Err(changed()),
+        Err(end) => return Err(Did::end(false, "stopped", end)),
+    }
+    match host.click_in_front(&ctx.session, win.win, x, y).await {
+        None => return Err(Did::end(false, "stopped", DriveEnd::Cancelled)),
+        Some(Err(why)) => {
+            ctx.tracer.mark(
+                names::DRIVE_POINTER,
+                Some(goal.utterance),
+                Some(&ctx.name),
+                json!({"front": true, "error": why}),
+            );
+            return Err(Did::failed(why));
+        }
+        Some(Ok(_)) => {}
+    }
+    let started = Instant::now();
+    let moved = loop {
+        tokio::select! {
+            biased;
+            () = ctx.cancel.cancelled() => return Err(Did::end(false, "stopped", DriveEnd::Cancelled)),
+            () = sleep(POINTER_POLL) => {}
+        }
+        let after = read().await?;
+        if steady(&after) != before_state {
+            break true;
+        }
+        if started.elapsed() >= POINTER_SETTLE {
+            break false;
+        }
+    };
+    ctx.tracer.mark(
+        names::DRIVE_POINTER,
+        Some(goal.utterance),
+        Some(&ctx.name),
+        json!({"front": true, "changed": moved}),
+    );
+    Ok(if moved {
+        Pointed::Moved
+    } else {
+        Pointed::Still
+    })
 }
 
 /// A press the page did not take was looked at, and pressed again by a turn that sees the window:

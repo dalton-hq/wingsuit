@@ -113,7 +113,8 @@
               "how": {
                 "enum": [
                   "double",
-                  "right"
+                  "right",
+                  "mouse"
                 ],
                 "type": "string"
               },

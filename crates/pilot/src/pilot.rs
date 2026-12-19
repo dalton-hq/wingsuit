@@ -285,6 +285,8 @@ impl Pilot {
             missing_source_until: Mutex::new(None),
             steering: Mutex::default(),
             internal: internal_tx.clone(),
+            mouse: Mutex::default(),
+            mouse_ask: tokio::sync::Mutex::new(()),
         });
         let agents = shared.agents.clone();
         let controller = Controller {
@@ -446,6 +448,11 @@ struct Shared {
     steering: Mutex<HashMap<u64, Steer>>,
     /// To the controller: words a loop took but never read go back as a request.
     internal: mpsc::UnboundedSender<Internal>,
+    /// The windows the person lent their mouse for, and the ones they kept it for a moment ago.
+    mouse: Mutex<crate::mouse::Lends>,
+    /// Held while one agent asks for the mouse: another agent's ask waits, and takes that answer
+    /// when it is about the same window.
+    mouse_ask: tokio::sync::Mutex<()>,
 }
 
 struct FileAsk {
@@ -2208,6 +2215,8 @@ impl Controller {
         self.shared.steering_changed();
         self.barged = false;
         lock(&self.shared.borrowing).clear();
+        // The mouse is the person's again: the next need asks afresh.
+        lock(&self.shared.mouse).clear();
         *lock(&self.shared.undo_ask) = None;
         *lock(&self.shared.drive_ask) = None;
         self.dismiss_panel_question();
@@ -6965,12 +6974,35 @@ impl drive::DriveHost for PanelHost<'_> {
     }
 
     async fn ask_pointer(&self, win: &WindowInfo) -> bool {
-        matches!(
+        let shared = &self.turn.shared;
+        // One ask at a time. An agent that asked while another's ask about the same window was
+        // up takes that answer: the person is never asked twice for one window at once.
+        let _asking = shared.mouse_ask.lock().await;
+        {
+            let now = tokio::time::Instant::now();
+            let mut lends = lock(&shared.mouse);
+            if lends.lent(win.win, now) {
+                return true;
+            }
+            if lends.kept_lately(win.win, now) {
+                return false;
+            }
+        }
+        let yes = matches!(
             self.turn
                 .ask_to_lend(&copy::borrow_pointer(&win.app_name))
                 .await,
             Lending::Yes
-        )
+        );
+        // A Stop while it was up is a no that clears every lend: nothing to remember.
+        if !self.turn.cancel().is_cancelled() {
+            lock(&shared.mouse).answer(win.win, yes, tokio::time::Instant::now());
+        }
+        yes
+    }
+
+    fn pointer_lent(&self, win: &WindowInfo) -> bool {
+        lock(&self.turn.shared.mouse).lent(win.win, tokio::time::Instant::now())
     }
 
     async fn click_in_front(

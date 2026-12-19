@@ -812,6 +812,28 @@ async fn a_spot_click_a_locked_screen_refuses_ends_the_run() {
     assert_eq!(llm.requests().len(), 2, "no turn after the locked screen");
 }
 
+/// A spot clicked in the background tells the next turn how to click it again when its
+/// picture shows nothing changed: with the person's mouse. Live 2026-12-19: spot clicks on a
+/// Reddit vote said only "the next picture shows what it did", the vote stayed off, and the
+/// run repeated the same click until it stopped itself.
+#[tokio::test(start_paused = true)]
+async fn a_spot_clicked_in_the_background_says_how_to_click_it_again() {
+    let look = r#"{"note":"Reading the board","actions":[{"do":"look"}],"answer":null,"ask":null,"done":false}"#;
+    let spot = r#"{"note":"Placing a circle","actions":[{"do":"click","at":[325,245]}],"answer":null,"ask":null,"done":false}"#;
+    let (page, png) = drawn_board();
+    let win = page.info.win;
+    let (p, _, llm) = page_pilot_on(page, &[look, spot, SOLVED, VERDICT]);
+    p.fake.set_capture(win, png);
+    panel(&p, "nyt wordle is open in safari, finish the game").await;
+    let asked = llm.requests();
+    assert!(asked.len() >= 3, "{}", asked.len());
+    let after = shown(&asked[2].1);
+    assert!(
+        after.contains(r#"click the spot again with "how": "mouse""#),
+        "{after}"
+    );
+}
+
 /// A think hands the next turn to the reasoning model with the window's picture: a board drawn
 /// without labels is worked out from its pixels at once. Breaks if the reasoning turn goes in
 /// blind: a hard Binairo run in Dia spent a 7 s Opus turn, and a 1.4 s look, only to ask for
@@ -1910,5 +1932,146 @@ async fn a_point_click_that_lands_settles_an_earlier_failed_click() {
         matches!(outcomes(&p).as_slice(), [StepOutcome::Answered { text }] if text == "Solved in one guess"),
         "{:?}",
         outcomes(&p)
+    );
+}
+
+// ---------------------------------------------------------------- the person's mouse
+
+const VERDICT: &str = r#"{"verdict":"achieved","reason":"done"}"#;
+
+/// Live 2026-12-19, Reddit in Dia: an Upvote the page's read shows no state for was pressed, the
+/// picture showed it still off, and it was pressed again and again in the background until the
+/// run stopped as a loop. Pressed again after the picture, a box like that goes by the person's
+/// mouse, on their yes: never a second background press.
+#[tokio::test(start_paused = true)]
+async fn a_box_pressed_again_after_its_picture_goes_by_the_persons_mouse() {
+    let (probe, _, probe_llm) = page_pilot_on(order_form(), &[SOLVED]);
+    panel(&probe, "tick bacon").await;
+    let bacon = numbers(&observation(&probe_llm, 0), "Bacon");
+    assert_eq!(bacon.len(), 1);
+    let tick = format!(
+        r#"{{"note":"Ticking","actions":[{{"do":"click","n":{}}}],"answer":null,"ask":null,"done":false}}"#,
+        bacon[0]
+    );
+    let page = order_form();
+    let win = page.info.win;
+    // Planned blind, planned again seeing, pressed; pressed again after the picture.
+    let (p, _, _) = page_pilot_on(page, &[&tick, &tick, &tick, SOLVED, VERDICT]);
+    p.fake.pointer_only(win);
+    p.fake.set_capture(win, drawn_board().1);
+    send(
+        &p,
+        PilotEvent::UserTask {
+            text: "tick bacon".into(),
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    until(|| !pointer_asks(&p).is_empty()).await;
+    assert!(
+        foreground_calls(&p).is_empty(),
+        "the mouse was taken before a yes"
+    );
+    let ask = pointer_asks(&p).pop().unwrap();
+    send(
+        &p,
+        PilotEvent::AllowForeground {
+            agent: "A".into(),
+            borrow_id: ask.borrow_id.expect("an Allow the user can tap"),
+        },
+    )
+    .await;
+    idle(&p).await;
+    // One press in the background; the second time, the person's mouse at the box's centre.
+    assert_eq!(clicks(&p.fake), ["m:40"], "{:?}", outcomes(&p));
+    let front: Vec<_> = point_clicks(&p).into_iter().filter(|c| c.2).collect();
+    assert_eq!(front, [(60., 162., true)], "{:?}", point_clicks(&p));
+    assert_eq!(pointer_asks(&p).len(), 1);
+}
+
+/// One yes lends the mouse for that window beyond the goal it was asked for: the next request's
+/// click there goes with it, unasked. A Stop takes it back.
+#[tokio::test(start_paused = true)]
+async fn the_mouse_lent_for_a_window_serves_the_next_request_until_a_stop() {
+    let (probe, _, probe_llm) = page_pilot_on(board(), &[SOLVED]);
+    panel(&probe, "play the tango game that's open").await;
+    let cells = numbers(&observation(&probe_llm, 0), "Empty");
+    let look =
+        r#"{"note":"Looking","actions":[{"do":"look"}],"answer":null,"ask":null,"done":false}"#;
+    let by_mouse = format!(
+        r#"{{"note":"Placing a sun","actions":[{{"do":"click","n":{},"how":"mouse"}}],"answer":null,"ask":null,"done":false}}"#,
+        cells[0]
+    );
+    let plain = |i: usize| {
+        format!(
+            r#"{{"note":"Placing a sun","actions":[{{"do":"click","n":{}}}],"answer":null,"ask":null,"done":false}}"#,
+            cells[i]
+        )
+    };
+    let (second, third) = (plain(1), plain(2));
+    let page = board();
+    let win = page.info.win;
+    let (p, _, _) = page_pilot_on(
+        page,
+        &[
+            look, &by_mouse, SOLVED, VERDICT, &second, SOLVED, VERDICT, &third, SOLVED, VERDICT,
+        ],
+    );
+    p.fake.pointer_only(win);
+    p.fake.set_capture(win, drawn_board().1);
+    for idx in [40, 41, 42] {
+        p.fake.on_click(&format!("m:{idx}"), move |s| {
+            if let Some(cell) = s.elements.iter_mut().find(|e| e.idx == idx) {
+                cell.label = "Sun".into();
+            }
+        });
+    }
+    let ask_and_allow = async {
+        until(|| !pointer_asks(&p).is_empty()).await;
+        let ask = pointer_asks(&p).pop().unwrap();
+        send(
+            &p,
+            PilotEvent::AllowForeground {
+                agent: "A".into(),
+                borrow_id: ask.borrow_id.expect("an Allow the user can tap"),
+            },
+        )
+        .await;
+    };
+    send(
+        &p,
+        PilotEvent::UserTask {
+            text: "place a sun in the first cell".into(),
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    ask_and_allow.await;
+    idle(&p).await;
+    assert_eq!(label_now(&p, win, 40), "Sun", "{:?}", outcomes(&p));
+
+    // The next request: no ask, the click goes with the mouse.
+    panel(&p, "place a sun in the second cell").await;
+    assert_eq!(label_now(&p, win, 41), "Sun", "{:?}", outcomes(&p));
+    assert_eq!(pointer_asks(&p).len(), 1, "asked again");
+    assert!(clicks(&p.fake).is_empty(), "{:?}", clicks(&p.fake));
+
+    // After a Stop the mouse is the person's again: a plain click is a press.
+    send(
+        &p,
+        PilotEvent::Stop {
+            agent: None,
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    idle(&p).await;
+    let fronts = point_clicks(&p).iter().filter(|c| c.2).count();
+    panel(&p, "place a sun in the third cell").await;
+    assert_eq!(clicks(&p.fake), ["m:42"], "{:?}", outcomes(&p));
+    assert_eq!(
+        point_clicks(&p).iter().filter(|c| c.2).count(),
+        fronts,
+        "the mouse was used after the Stop"
     );
 }
