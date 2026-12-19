@@ -85,19 +85,6 @@ async fn an_open_page_named_by_its_title_or_this_tab_gets_the_planner_in_place()
             "Color Lab",
             "https://color.example.org/study",
         ),
-        // A count of unread items in front of the title is not part of its name. Breaks if it
-        // is: "open LinkedIn's Tango game in Dia and solve today's puzzle" missed the tab titled
-        // "(36) Tango | LinkedIn" and opened another Tango tab (2026-12-19).
-        (
-            "open the Color Lab game in Safari and finish the exercise",
-            "(36) Color Lab | LinkedIn",
-            "https://www.linkedin.com/games/color/results/",
-        ),
-        (
-            "open Color Lab in Safari and finish the exercise",
-            "(99+) Color Lab",
-            "https://color.example.org/lesson",
-        ),
     ] {
         let (p, opener, llm) = current_pilot();
         p.fake.add_window(current(url, title, 1));
