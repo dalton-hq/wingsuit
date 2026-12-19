@@ -58,8 +58,9 @@ func glassTests() {
         expectEqual(Accent.amber, RGBA(hex: 0xFBBF24))
         expectEqual(Accent.error, RGBA(hex: 0xF87171))
         expectEqual(Accent.washOpacity, 0.15)
-        expectEqual(Accent.markStroke, RGBA(hex: 0x7DD3FC))
-        expectEqual(Accent.markDot, RGBA(hex: 0xA5B4FC))
+        expectEqual(Accent.markStroke, RGBA(hex: 0x7EE0FF))
+        expectEqual(Accent.markMid, RGBA(hex: 0x8EC0FF))
+        expectEqual(Accent.markDot, RGBA(hex: 0xA6AEFF))
     }
 
     test("primary text holds 4.5:1 on the glass over pure white and pure black") {
@@ -104,20 +105,58 @@ func glassTests() {
 
     // MARK: Mark
 
-    test("the glide mark is mark.html's path in a 32 viewBox") {
-        expectEqual(GlideMarkGeometry.viewBox, 32)
-        expectEqual(GlideMarkGeometry.strokeWidth, 4.2)
-        expectEqual(GlideMarkGeometry.dotCenter, CGPoint(x: 25, y: 7.5))
-        expectEqual(GlideMarkGeometry.dotRadius, 3.6)
-        let b = GlideMarkGeometry.filled(in: CGRect(x: 0, y: 0, width: 32, height: 32)).boundingRect
-        // The stroke's round caps reach 2.1 past its ends; the dot spans 21.4…28.6 × 3.9…11.1.
-        expectEqual(Double(b.minX), 2.4, accuracy: 0.05)
-        expectEqual(Double(b.maxX), 28.6, accuracy: 0.05)
-        expectEqual(Double(b.minY), 3.9, accuracy: 0.05)
-        expectEqual(Double(b.maxY), 27.6, accuracy: 0.05)
-        // Scaled into a 16 pt box it halves.
+    test("the mark is the flyer from docs/design/logo/wingsuit-mark.svg") {
+        expectEqual(GlideMarkGeometry.viewBox, CGRect(x: 303, y: 303, width: 470, height: 470))
+        expectEqual(GlideMarkGeometry.corners, [
+            CGPoint(x: 412, y: 412), CGPoint(x: 785, y: 295), CGPoint(x: 595, y: 515), CGPoint(x: 685, y: 585),
+            CGPoint(x: 612, y: 612), CGPoint(x: 585, y: 685), CGPoint(x: 515, y: 595), CGPoint(x: 295, y: 785),
+        ])
+        expectEqual(GlideMarkGeometry.cornerRadius, 12)
+        expectEqual(GlideMarkGeometry.headCenter, CGPoint(x: 364, y: 364))
+        expectEqual(GlideMarkGeometry.headRadius, 45)
+        // In the 470-unit box: the head reaches 319 - 303 = 16; the rounded body spans 307.07…760.35.
+        let b = GlideMarkGeometry.filled(in: CGRect(x: 0, y: 0, width: 470, height: 470)).boundingRect
+        expectEqual(Double(b.minX), 4.07, accuracy: 0.1)
+        expectEqual(Double(b.maxX), 457.35, accuracy: 0.1)
+        expectEqual(Double(b.minY), 4.07, accuracy: 0.1)
+        expectEqual(Double(b.maxY), 457.35, accuracy: 0.1)
+        // Scaled into a 16 pt box it shrinks with it.
         let s = GlideMarkGeometry.filled(in: CGRect(x: 0, y: 0, width: 16, height: 16)).boundingRect
-        expectEqual(Double(s.maxX), 14.3, accuracy: 0.05)
+        expectEqual(Double(s.maxX), 457.35 * 16 / 470, accuracy: 0.02)
+    }
+
+    test("the head never touches the body, and the menu-bar glyph gives it a wider gap") {
+        // The gap along the diagonal, from the head's edge to the body's nearest point, in svg units.
+        func gap(template: Bool) -> Double {
+            let box = template ? GlideMarkGeometry.templateViewBox : GlideMarkGeometry.viewBox
+            let rect = CGRect(origin: .zero, size: box.size)
+            let head = GlideMarkGeometry.head(in: rect, viewBox: box,
+                                              center: template ? GlideMarkGeometry.templateHeadCenter
+                                                               : GlideMarkGeometry.headCenter)
+            let body = GlideMarkGeometry.body(in: rect, viewBox: box)
+            var lastHead = 0.0, firstBody = 0.0, t = 0.0
+            while t < 200 {
+                let p = CGPoint(x: t, y: t)
+                if head.contains(p) { lastHead = t }
+                if firstBody == 0, body.contains(p) { firstBody = t }
+                t += 0.25
+            }
+            return (firstBody - lastHead) * 2.0.squareRoot()
+        }
+        expect(gap(template: false) > 20, "the mark's head stands clear of its body: \(gap(template: false))")
+        expectEqual(GlideMarkGeometry.templateViewBox, CGRect(x: 300, y: 300, width: 464, height: 464))
+        expectEqual(GlideMarkGeometry.templateHeadCenter, CGPoint(x: 348, y: 348))
+        // The head moves 16 units out on each axis: 16√2 along the diagonal.
+        expectEqual(gap(template: true) - gap(template: false), 16 * 2.0.squareRoot(), accuracy: 0.8)
+        let t = GlideMarkGeometry.filled(in: CGRect(x: 0, y: 0, width: 464, height: 464), template: true).boundingRect
+        expectEqual(Double(t.minX), 3, accuracy: 0.1)
+        expectEqual(Double(t.maxX), 460.35, accuracy: 0.1)
+    }
+
+    test("the app icon is the flyer on a flat #17191F tile, set off-centre as in the svg") {
+        expectEqual(AppIcon.tileColor, RGBA(hex: 0x17191F))
+        expectEqual(Double(AppIcon.markFraction), 470 / 804.7, accuracy: 0.0005)
+        expectEqual(Double(AppIcon.markOffset), 14 / 804.7, accuracy: 0.0005)
     }
 
     test("the menu-bar icon is a 16 pt template of the mark") {
@@ -137,7 +176,6 @@ func glassTests() {
         let image = MainActor.assumeIsolated { AppIcon.render(pixels: 64) }
         expectEqual(image?.width, 64)
         expectEqual(image?.height, 64)
-        expectEqual(Double(AppIcon.markFraction), 40.0 / 72.0, accuracy: 0.0001)
     }
 
     // MARK: Motion

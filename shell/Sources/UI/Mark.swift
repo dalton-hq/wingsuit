@@ -1,44 +1,72 @@
 import AppKit
 import SwiftUI
 
-// The glide mark (docs/design/2026-12-16-glass/mark.html, symbol #mark): one rising stroke, the flyer a
-// dot at its head. Everything that shows the logo draws it from this one geometry: the panel header,
-// the dock, the bar, Settings, the menu-bar template image and the app icon.
+// The flyer (docs/design/logo/wingsuit-mark.svg): a wingsuit flyer shaped like a cursor, diving up and to
+// the right, with its head, a dot, just ahead of it. Everything that shows the logo draws it from this
+// one geometry: the panel header, the dock, the bar, Settings, the menu-bar template image and the app icon.
 
 enum GlideMarkGeometry {
-    static let viewBox: CGFloat = 32
-    static let strokeWidth: CGFloat = 4.2
-    static let dotCenter = CGPoint(x: 25, y: 7.5)
-    static let dotRadius: CGFloat = 3.6
+    /// The mark's box, in the svg's units.
+    static let viewBox = CGRect(x: 303, y: 303, width: 470, height: 470)
+    /// The body's corners before rounding; it is symmetric about the diagonal.
+    static let corners: [CGPoint] = [
+        CGPoint(x: 412, y: 412), CGPoint(x: 785, y: 295), CGPoint(x: 595, y: 515), CGPoint(x: 685, y: 585),
+        CGPoint(x: 612, y: 612), CGPoint(x: 585, y: 685), CGPoint(x: 515, y: 595), CGPoint(x: 295, y: 785),
+    ]
+    static let cornerRadius: CGFloat = 12
+    static let headCenter = CGPoint(x: 364, y: 364)
+    static let headRadius: CGFloat = 45
+    /// The menu-bar glyph (docs/design/logo/wingsuit-menubar-template.svg) moves the head 16 units further
+    /// out, so the gap between head and body survives at 16 pt.
+    static let templateViewBox = CGRect(x: 300, y: 300, width: 464, height: 464)
+    static let templateHeadCenter = CGPoint(x: 348, y: 348)
+    /// The body's gradient runs from (360, 360) to (720, 720) in the svg's units.
+    static let gradientStart = CGPoint(x: 360, y: 360)
+    static let gradientEnd = CGPoint(x: 720, y: 720)
+    /// Where the gradient's middle stop sits.
+    static let gradientMid: CGFloat = 0.48
 
-    /// `M4.5 25.5 C 12 25.5, 17.5 21, 21.5 13.5` in viewBox units (top-left origin).
-    static func centerline(in rect: CGRect) -> Path {
-        let s = rect.width / viewBox
-        func p(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: rect.minX + x * s, y: rect.minY + y * s) }
+    private static func map(_ p: CGPoint, _ rect: CGRect, _ box: CGRect) -> CGPoint {
+        let s = rect.width / box.width
+        return CGPoint(x: rect.minX + (p.x - box.minX) * s, y: rect.minY + (p.y - box.minY) * s)
+    }
+
+    /// The body: the corners, each rounded with `cornerRadius`.
+    static func body(in rect: CGRect, viewBox box: CGRect) -> Path {
+        let pts = corners.map { map($0, rect, box) }
+        let r = cornerRadius * rect.width / box.width
         var path = Path()
-        path.move(to: p(4.5, 25.5))
-        path.addCurve(to: p(21.5, 13.5), control1: p(12, 25.5), control2: p(17.5, 21))
+        let first = pts[0], last = pts[pts.count - 1]
+        path.move(to: CGPoint(x: (first.x + last.x) / 2, y: (first.y + last.y) / 2))
+        for i in pts.indices {
+            path.addArc(tangent1End: pts[i], tangent2End: pts[(i + 1) % pts.count], radius: r)
+        }
+        path.closeSubpath()
         return path
     }
 
-    /// The stroke as a filled outline, round caps.
-    static func stroke(in rect: CGRect) -> Path {
-        let s = rect.width / viewBox
-        return centerline(in: rect).strokedPath(StrokeStyle(lineWidth: strokeWidth * s, lineCap: .round))
-    }
-
-    static func dot(in rect: CGRect) -> Path {
-        let s = rect.width / viewBox
-        let c = CGPoint(x: rect.minX + dotCenter.x * s, y: rect.minY + dotCenter.y * s)
-        let r = dotRadius * s
+    static func head(in rect: CGRect, viewBox box: CGRect, center: CGPoint) -> Path {
+        let c = map(center, rect, box)
+        let r = headRadius * rect.width / box.width
         return Path(ellipseIn: CGRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r))
     }
 
-    /// The whole mark as one fillable shape (the stroke and the dot do not overlap).
-    static func filled(in rect: CGRect) -> Path {
-        var path = stroke(in: rect)
-        path.addPath(dot(in: rect))
+    /// The whole mark as one fillable shape (the head and the body do not overlap). `template` is the
+    /// menu-bar glyph, with the wider gap.
+    static func filled(in rect: CGRect, template: Bool = false) -> Path {
+        let box = template ? templateViewBox : viewBox
+        var path = body(in: rect, viewBox: box)
+        path.addPath(head(in: rect, viewBox: box, center: template ? templateHeadCenter : headCenter))
         return path
+    }
+
+    /// The gradient's ends as unit points of the mark's box.
+    static func gradientPoints(template: Bool = false) -> (start: UnitPoint, end: UnitPoint) {
+        let box = template ? templateViewBox : viewBox
+        func unit(_ p: CGPoint) -> UnitPoint {
+            UnitPoint(x: (p.x - box.minX) / box.width, y: (p.y - box.minY) / box.height)
+        }
+        return (unit(gradientStart), unit(gradientEnd))
     }
 
     /// A square of `rect`'s shorter side, centred in it.
@@ -49,20 +77,28 @@ enum GlideMarkGeometry {
 }
 
 struct GlideMarkShape: Shape {
-    func path(in rect: CGRect) -> Path { GlideMarkGeometry.filled(in: GlideMarkGeometry.square(in: rect)) }
+    var template = false
+    func path(in rect: CGRect) -> Path {
+        GlideMarkGeometry.filled(in: GlideMarkGeometry.square(in: rect), template: template)
+    }
 }
 
-struct GlideStrokeShape: Shape {
-    func path(in rect: CGRect) -> Path { GlideMarkGeometry.stroke(in: GlideMarkGeometry.square(in: rect)) }
+struct GlideBodyShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        GlideMarkGeometry.body(in: GlideMarkGeometry.square(in: rect), viewBox: GlideMarkGeometry.viewBox)
+    }
 }
 
-struct GlideDotShape: Shape {
-    func path(in rect: CGRect) -> Path { GlideMarkGeometry.dot(in: GlideMarkGeometry.square(in: rect)) }
+struct GlideHeadShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        GlideMarkGeometry.head(in: GlideMarkGeometry.square(in: rect), viewBox: GlideMarkGeometry.viewBox,
+                               center: GlideMarkGeometry.headCenter)
+    }
 }
 
 /// The mark in the accent, or in one flat color. On glass (`.accent`) it takes the appearance's mark
-/// colors (the doc's pastels in dark, deeper in light); on the always-dark app icon (`.bright`) it
-/// is the doc's stroke #7dd3fc and dot #a5b4fc.
+/// colors (the svg's lavender-to-cyan in dark, deeper in light); on the always-dark app icon (`.bright`)
+/// it is the svg's own colors. `.mono` is one color with the menu-bar glyph's wider gap, for small sizes.
 struct GlideMark: View {
     enum Style {
         case accent
@@ -75,17 +111,22 @@ struct GlideMark: View {
     var body: some View {
         switch style {
         case .accent:
-            ZStack {
-                GlideStrokeShape().fill(Theme.markStroke)
-                GlideDotShape().fill(Theme.markDot)
-            }
+            colored(dot: Theme.markDot, mid: Theme.markMid, end: Theme.markStroke)
         case .bright:
-            ZStack {
-                GlideStrokeShape().fill(Accent.markStroke.color)
-                GlideDotShape().fill(Accent.markDot.color)
-            }
+            colored(dot: Accent.markDot.color, mid: Accent.markMid.color, end: Accent.markStroke.color)
         case let .mono(color):
-            GlideMarkShape().fill(color)
+            GlideMarkShape(template: true).fill(color)
+        }
+    }
+
+    private func colored(dot: Color, mid: Color, end: Color) -> some View {
+        let g = GlideMarkGeometry.gradientPoints()
+        return ZStack {
+            GlideBodyShape().fill(LinearGradient(stops: [.init(color: dot, location: 0),
+                                                         .init(color: mid, location: GlideMarkGeometry.gradientMid),
+                                                         .init(color: end, location: 1)],
+                                                 startPoint: g.start, endPoint: g.end))
+            GlideHeadShape().fill(dot)
         }
     }
 }
@@ -95,7 +136,7 @@ enum MenuBarIcon {
     static func image(size: CGFloat = 16) -> NSImage {
         let image = NSImage(size: NSSize(width: size, height: size), flipped: true) { rect in
             NSColor.black.setFill()
-            let path = GlideMarkGeometry.filled(in: rect).cgPath
+            let path = GlideMarkGeometry.filled(in: rect, template: true).cgPath
             guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
             ctx.addPath(path)
             ctx.fillPath()
@@ -107,18 +148,22 @@ enum MenuBarIcon {
     }
 }
 
-/// The app icon: the accent mark, 40/72 of the tile, on a rounded-square tile with a #2b2f3a → #14161b
-/// gradient and an inner top highlight. `Wingsuit --app-icon <dir>` writes the iconset from this view;
-/// `make -C shell icon` turns it into AppIcon.icns.
+/// The app icon (docs/design/logo/wingsuit-app-icon.svg): the bright mark on a flat #17191F rounded
+/// square. `Wingsuit --app-icon <dir>` writes the iconset from this view; `make -C shell icon` turns it
+/// into AppIcon.icns.
 enum AppIcon {
     struct Entry: Equatable {
         var name: String
         var pixels: Int
     }
 
-    static let markFraction: CGFloat = 40.0 / 72.0
-    /// The tile's corner, as mark.html's 18 / 72.
-    static let cornerFraction: CGFloat = 18.0 / 72.0
+    static let tileColor = RGBA(hex: 0x17191F)
+    /// The mark's box, 470 units on the svg's 804.7-unit tile.
+    static let markFraction: CGFloat = 470.0 / 804.7
+    /// The mark's box sits 14 units right of and below the tile's centre, which centres it by eye.
+    static let markOffset: CGFloat = 14.0 / 804.7
+    /// The tile's corner: the svg's rx 181 on 804.7.
+    static let cornerFraction: CGFloat = 181.0 / 804.7
     /// The tile inside the canvas, as macOS icons leave room around the tile (824 / 1024).
     static let tileFraction: CGFloat = 824.0 / 1024.0
 
@@ -134,14 +179,10 @@ enum AppIcon {
             let tile = side * AppIcon.tileFraction
             let shape = RoundedRectangle(cornerRadius: tile * AppIcon.cornerFraction, style: .continuous)
             ZStack {
-                shape.fill(LinearGradient(colors: [Color(hex: 0x2B2F3A), Color(hex: 0x14161B)],
-                                          startPoint: UnitPoint(x: 0.3, y: 0), endPoint: UnitPoint(x: 0.7, y: 1)))
-                shape.inset(by: max(0.5, tile / 144)).strokeBorder(
-                    LinearGradient(stops: [.init(color: Color.white.opacity(0.12), location: 0),
-                                           .init(color: .clear, location: 0.08)],
-                                   startPoint: .top, endPoint: .bottom),
-                    lineWidth: max(0.5, tile / 72))
-                GlideMark(style: .bright).frame(width: tile * AppIcon.markFraction, height: tile * AppIcon.markFraction)
+                shape.fill(AppIcon.tileColor.color)
+                GlideMark(style: .bright)
+                    .frame(width: tile * AppIcon.markFraction, height: tile * AppIcon.markFraction)
+                    .offset(x: tile * AppIcon.markOffset, y: tile * AppIcon.markOffset)
             }
             .frame(width: tile, height: tile)
             .frame(width: side, height: side)

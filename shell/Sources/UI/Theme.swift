@@ -113,6 +113,7 @@ struct Palette: Equatable {
     /// The mark on glass: the doc's pastel stroke and dot in dark; deeper in light, where the
     /// pastels sink into the glass (they hold 3:1 there, as a glyph must).
     var markStroke: RGBA
+    var markMid: RGBA
     var markDot: RGBA
     /// Thin accent strokes on glass: the spinner's arc, the caret, the Done check. Also the primary
     /// button's fill.
@@ -144,8 +145,9 @@ struct Palette: Equatable {
         secondary: RGBA(255, 255, 255, 0.68),
         amberInk: RGBA(hex: 0xFCD34D),
         errorInk: RGBA(hex: 0xFCA5A5),
-        markStroke: RGBA(hex: 0x7DD3FC),
-        markDot: RGBA(hex: 0xA5B4FC),
+        markStroke: RGBA(hex: 0x7EE0FF),
+        markMid: RGBA(hex: 0x8EC0FF),
+        markDot: RGBA(hex: 0xA6AEFF),
         accentInk: RGBA(hex: 0x93C5FD),
         onPrimary: RGBA(hex: 0x10131C),
         fieldFill: RGBA(255, 255, 255, 0.07),
@@ -170,6 +172,7 @@ struct Palette: Equatable {
         amberInk: RGBA(hex: 0x92400E),
         errorInk: RGBA(hex: 0xB42318),
         markStroke: RGBA(hex: 0x0279BD),
+        markMid: RGBA(hex: 0x326FD7),
         markDot: RGBA(hex: 0x6366F1),
         accentInk: RGBA(hex: 0x0279BD),
         onPrimary: RGBA(255, 255, 255),
@@ -203,9 +206,10 @@ enum Accent {
     static let error = RGBA(hex: 0xF87171)
     /// Selected rows, the Stop wash: the accent (or amber) at 15%.
     static let washOpacity = 0.15
-    /// The mark: the stroke and the dot.
-    static let markStroke = RGBA(hex: 0x7DD3FC)
-    static let markDot = RGBA(hex: 0xA5B4FC)
+    /// The mark (docs/design/logo): the body's gradient runs dot → mid → stroke; the head is the dot.
+    static let markStroke = RGBA(hex: 0x7EE0FF)
+    static let markMid = RGBA(hex: 0x8EC0FF)
+    static let markDot = RGBA(hex: 0xA6AEFF)
 
     static var gradient: LinearGradient {
         LinearGradient(colors: [start.color, end.color], startPoint: .topLeading, endPoint: .bottomTrailing)
@@ -289,6 +293,7 @@ enum Theme {
     static let amberInk = dynamic(\.amberInk)
     static let errorInk = dynamic(\.errorInk)
     static let markStroke = dynamic(\.markStroke)
+    static let markMid = dynamic(\.markMid)
     static let markDot = dynamic(\.markDot)
     /// Thin accent strokes on glass (`Palette.accentInk`); `accent` stays for fills and dark-only places.
     static let accentInk = dynamic(\.accentInk)
