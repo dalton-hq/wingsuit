@@ -965,6 +965,19 @@ pub(crate) fn agent_address(url: &str) -> Option<WebRequest> {
         return None;
     }
     let url = url_of(url, true)?;
+    // A plain-http address is asked for over https, the only way a go opens a page; one on this
+    // Mac or its network (localhost, a numeric host) stays out.
+    let url = match url.strip_prefix("http://") {
+        Some(rest) => {
+            let host = rest.split(['/', '?', '#', ':']).next().unwrap_or_default();
+            let numeric = host.split('.').all(|l| l.parse::<u8>().is_ok());
+            if host == "localhost" || numeric {
+                return None;
+            }
+            format!("https://{rest}")
+        }
+        None => url,
+    };
     url.starts_with("https://")
         .then_some(WebRequest { url, browser: None })
 }
@@ -2291,6 +2304,12 @@ mod tests {
             ),
             ("example.com", "https://example.com"),
             ("www.example.com/a?b=1#c", "https://www.example.com/a?b=1#c"),
+            // A plain-http address is asked for over https: the only way a go opens a page.
+            (
+                "http://httpbin.org/forms/post",
+                "https://httpbin.org/forms/post",
+            ),
+            ("HTTP://Example.com", "https://example.com"),
         ] {
             assert_eq!(
                 agent_address(asked),
@@ -2303,7 +2322,8 @@ mod tests {
         }
         for asked in [
             "",
-            "http://example.com",
+            "http://localhost:3000",
+            "http://192.168.1.4/admin",
             "localhost:3000",
             "https://me:hunter2@example.com",
             "https://example.com/a b",
