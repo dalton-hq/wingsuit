@@ -50,6 +50,11 @@ pub const DRIVE_TURN: &str = "drive.turn";
 /// A page press that changed nothing, tried again at the element's centre. Attrs: `front` (the
 /// user's own mouse, lent on their yes), `changed`.
 pub const DRIVE_POINTER: &str = "drive.pointer";
+/// The loop asked the person to lend their mouse for a window: `cause` (`asked`: the model
+/// wanted it, seeing the window; `repeat`: a press that changed nothing was pressed again;
+/// `ladder`: a page press and a background click at its point both changed nothing; `lent`) and
+/// whether they said `yes`. Never the words of the window.
+pub const DRIVE_MOUSE_ASK: &str = "drive.mouse_ask";
 /// A pinned page not in front after a step, looked at again. Attrs: `cause` (`blank`: a crashed
 /// tab, reloaded; `new_tab`: another site opened in a new tab, closed), `attempt` (0 only waits,
 /// later ones press the key first), `back` (the same site shows again).
