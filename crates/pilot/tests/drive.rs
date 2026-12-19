@@ -5623,6 +5623,36 @@ async fn the_reasoning_model_checks_again_an_audit_that_rejects_its_done() {
     assert_eq!(audit.attrs["recheck_verdict"], "achieved");
 }
 
+/// A click at a spot that was refused before it reached the app (no picture to click in, a
+/// spot outside the picture, a risky control, a window that moved) changed nothing, so it
+/// leaves no step unverified: a "done" after it goes to the audit like any other. Live
+/// 2026-12-19: on today's Tango, already solved, the quick planner clicked at a spot with no
+/// picture, the reasoning model looked and said it was solved, and the run ended "I couldn't
+/// verify the last step" without an audit.
+#[tokio::test(start_paused = true)]
+async fn a_click_refused_before_it_was_sent_leaves_no_step_unverified() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Opening the puzzle",
+            vec![act(json!({"do": "click", "at": [450, 250]}))],
+            false,
+        )),
+        says(answer_turn("Today's puzzle is already solved")),
+        says(answer_turn("Today's puzzle is already solved")),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":"the results card shows it solved"}"#]);
+    let h = cloud_harness(llm.clone());
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("open Notes and finish the list"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(matches!(out.end, DriveEnd::Done { .. }), "{:?}", out.end);
+    assert_eq!(llm.audits().len(), 1);
+}
+
 /// A "done" of the quick planner that the audit rejects goes back to the agent, as before: the
 /// reasoning model's second look is for its own claims.
 #[tokio::test(start_paused = true)]

@@ -2358,9 +2358,9 @@ impl ActionLog {
         }
     }
 
-    fn observe(&mut self, act: &Act, ok: bool, delivered: Option<StepOutcome>) {
+    fn observe(&mut self, act: &Act, ok: bool, delivered: Option<StepOutcome>, refused: bool) {
         if !ok {
-            if self.unresolved != Some(Verb::Type) {
+            if !refused && self.unresolved != Some(Verb::Type) {
                 self.unresolved = Some(act.verb);
             }
             return;
@@ -2507,6 +2507,9 @@ struct Scratch {
     batch: usize,
     /// Receipt for just this attempt, consumed before the next step begins.
     delivered: Option<StepOutcome>,
+    /// This attempt was refused before anything reached the app, so it changed nothing and
+    /// leaves no step unverified. Consumed with `delivered`.
+    refused: bool,
     /// What a `look` saw, for the next observation.
     looked: Option<String>,
     /// The model looked at this window's pixels: from then on every turn shows it a fresh
@@ -4570,6 +4573,8 @@ async fn click_at(
     ticket: &observation::Ticket,
     goal: &Goal,
 ) -> Did {
+    // Until the click is sent, a refusal changes nothing in the app.
+    scratch.refused = true;
     let Some(picture) = scratch.picture else {
         return Did::failed("there is no picture this turn to click in. Look first");
     };
@@ -4610,6 +4615,7 @@ async fn click_at(
         }
         Err(end) => return Did::end(false, "stopped", end),
     }
+    scratch.refused = false;
     let front = scratch.pointer == Some(win.win);
     let clicked = if front {
         host.click_in_front(&ctx.session, win.win, x, y).await
@@ -6104,7 +6110,12 @@ async fn run(
             {
                 quiet_press = Some(hist.clone());
             }
-            actions.observe(act, did.ok, scratch.delivered.take());
+            actions.observe(
+                act,
+                did.ok,
+                scratch.delivered.take(),
+                std::mem::take(&mut scratch.refused),
+            );
             scratch.widen |= !did.ok && !did.guided;
             if did.ok
                 && act.verb == Verb::Open
