@@ -3308,82 +3308,163 @@ fn lost_document(snap: &wingsuit_proto::screen::WindowSnapshot, win: &WindowInfo
     web::checked_address(snap, &seen) == Err("document_missing")
 }
 
-/// What became of a pinned page that showed no document.
+/// The browser's own tab buttons in a window: radio buttons outside any page. A step that adds
+/// one opened a tab.
+fn tab_buttons(snap: &wingsuit_proto::screen::WindowSnapshot) -> usize {
+    snap.elements
+        .iter()
+        .filter(|e| e.role == "AXRadioButton" && !e.path.split('/').any(|p| p == "AXWebArea"))
+        .count()
+}
+
+/// Why the pinned page is not in front after a step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PageGone {
+    /// The window shows its bars but no document: the tab crashed (or is still loading).
+    Blank,
+    /// The step opened a new tab, in front, on another site. `before` is how many tabs the
+    /// window had when the step ran.
+    NewTab { before: usize },
+}
+
+/// What became of a pinned page that was not in front after a step.
 enum LostPage {
-    /// It shows again, on its own site; `reloaded` when a reload brought it back.
-    Back { obs: Box<Observed>, reloaded: bool },
-    /// It stayed blank through its reloads, or came back on another site: why the run ends.
+    /// It shows again, on its own site; `note` tells the agent what was done to bring it back.
+    Back {
+        obs: Box<Observed>,
+        note: Option<&'static str>,
+    },
+    /// It never came back: why the run ends.
     Gone(&'static str),
     /// The user took the window back while it was looked at: the loop reads it again.
     Paused,
 }
 
-/// A step can crash the tab it acted in: the window keeps its bars and title but shows no
-/// document at all (Dia's "This tab needs to reload" after a page changed its route in the
-/// background). Nothing on such a page can be lost. The tab gets a moment, then the browser's own
-/// reload chord, in the background, a bounded number of times; a page on the same site is pinned
-/// again, as a move within the site is.
+/// The pinned page as one more look finds it.
+struct Looked {
+    obs: Observed,
+    /// The requested site is in front again.
+    back: bool,
+}
+
+/// A step can leave the pinned page out of view without the agent moving it anywhere it meant
+/// to go. A tab crashed under it: the window keeps its bars and title but shows no document
+/// (Dia's "This tab needs to reload" after a page changed its route in the background); nothing
+/// on such a page can be lost, so it gets a moment, then the browser's reload chord. A link
+/// opened another site in a new tab: it gets a moment (a new tab on the same site is followed),
+/// then the tab the step opened is closed, which brings back the tab that opened it. Every key
+/// goes to the window in the background, a bounded number of times, and a page on the same site
+/// is pinned again, as a move within the site is.
 #[allow(clippy::too_many_arguments)]
-async fn recover_lost_page(
+async fn recover_page(
     ctx: &AgentCtx,
     ticket: &observation::Ticket,
     win: &mut WindowInfo,
     goal: &Goal,
     target: &mut WebRequest,
-    scope: Scope,
-    wide: bool,
-    read_screen: bool,
+    (scope, wide, read_screen): (Scope, bool, bool),
+    gone: PageGone,
 ) -> Result<LostPage, DriveEnd> {
-    for attempt in 0..PAGE_LOOKS {
+    let (looks, keys, cause) = match gone {
+        PageGone::Blank => (PAGE_LOOKS, "cmd+r", "blank"),
+        PageGone::NewTab { .. } => (2, "cmd+w", "new_tab"),
+    };
+    let mut seen: Option<Observed> = None;
+    for attempt in 0..looks {
         if attempt > 0 {
             if !ticket.current(ctx)? {
                 return Ok(LostPage::Paused);
             }
-            // A reload that failed shows as a page still blank on the next look.
-            let _ = ctx.driver.press_keys(&ctx.session, win.win, "cmd+r").await;
+            // Only the tab the step opened is closed: it must still be in front, on another
+            // site, with the window's tab count still above what it was.
+            if let PageGone::NewTab { before } = gone
+                && !seen.as_ref().is_some_and(|obs| {
+                    obs.snap.info.win == win.win && tab_buttons(&obs.snap) > before
+                })
+            {
+                break;
+            }
+            // A key that failed shows on the next look as a page still gone.
+            let _ = ctx.driver.press_keys(&ctx.session, win.win, keys).await;
         }
-        tokio::time::sleep(if attempt == 0 {
+        let wait = if attempt == 0 || gone != PageGone::Blank {
             PAGE_SETTLE
         } else {
             PAGE_RELOAD_WAIT
-        })
-        .await;
-        let read = observe(ctx, win, goal, None, scope, wide, read_screen);
-        let obs = match ticket.read_only(ctx, read).await? {
-            Some(Ok(obs)) => obs,
-            Some(Err(_)) => return Ok(LostPage::Gone(copy::DRIVE_PAGE_LOST)),
-            None => return Ok(LostPage::Paused),
         };
-        // The same window, showing a page again: its title is the page's.
-        if obs.snap.info.win == win.win && obs.snap.info.bundle_id == win.bundle_id {
-            win.title.clone_from(&obs.snap.info.title);
-        }
-        if let Some(address) = web::https_address(&obs.snap, win)
-            && let Some((host, _)) = web::https_parts(&target.url)
-            && let Some((actual, _)) = web::https_parts(address)
-            && host.eq_ignore_ascii_case(actual)
+        let looked = match look_again(
+            ctx,
+            ticket,
+            win,
+            goal,
+            target,
+            (scope, wide, read_screen),
+            wait,
+        )
+        .await?
         {
-            target.url = address.to_owned();
-        }
-        let back = target.loaded_address(&obs.snap, win).is_some();
+            Ok(looked) => looked,
+            Err(lost) => return Ok(lost),
+        };
         ctx.tracer.mark(
-            names::DRIVE_PAGE_RELOAD,
+            names::DRIVE_PAGE_RECOVER,
             Some(goal.utterance),
             Some(&ctx.name),
-            json!({"attempt": attempt, "back": back}),
+            json!({"cause": cause, "attempt": attempt, "back": looked.back}),
         );
-        if back {
+        if looked.back {
+            let note = match gone {
+                _ if attempt == 0 => None,
+                PageGone::Blank => Some(copy::DRIVE_PAGE_RELOADED),
+                PageGone::NewTab { .. } => Some(copy::DRIVE_TAB_CLOSED),
+            };
             return Ok(LostPage::Back {
-                obs: Box::new(obs),
-                reloaded: attempt > 0,
+                obs: Box::new(looked.obs),
+                note,
             });
         }
-        // A page that shows something else (another site, a prompt) is no lost page.
-        if !lost_document(&obs.snap, win) {
+        // A blank page that shows something else now (another site, a prompt) is no lost page.
+        if gone == PageGone::Blank && !lost_document(&looked.obs.snap, win) {
             return Ok(LostPage::Gone(copy::DRIVE_PAGE_CHANGED));
         }
+        seen = Some(looked.obs);
     }
-    Ok(LostPage::Gone(copy::DRIVE_PAGE_LOST))
+    Ok(LostPage::Gone(match gone {
+        PageGone::Blank => copy::DRIVE_PAGE_LOST,
+        PageGone::NewTab { .. } => copy::DRIVE_PAGE_CHANGED,
+    }))
+}
+
+/// One more look at the pinned page's window after `wait`. The window's title follows the page
+/// it shows, and a page on the same site is pinned again.
+async fn look_again(
+    ctx: &AgentCtx,
+    ticket: &observation::Ticket,
+    win: &mut WindowInfo,
+    goal: &Goal,
+    target: &mut WebRequest,
+    (scope, wide, read_screen): (Scope, bool, bool),
+    wait: Duration,
+) -> Result<Result<Looked, LostPage>, DriveEnd> {
+    tokio::time::sleep(wait).await;
+    let read = observe(ctx, win, goal, None, scope, wide, read_screen);
+    let obs = match ticket.read_only(ctx, read).await? {
+        Some(Ok(obs)) => obs,
+        Some(Err(_)) => return Ok(Err(LostPage::Gone(copy::DRIVE_PAGE_CHANGED))),
+        None => return Ok(Err(LostPage::Paused)),
+    };
+    if obs.snap.info.win == win.win && obs.snap.info.bundle_id == win.bundle_id {
+        win.title.clone_from(&obs.snap.info.title);
+    }
+    if let Some(address) = web::https_address(&obs.snap, win)
+        && let Some((host, _)) = web::https_parts(&target.url)
+        && let Some((actual, _)) = web::https_parts(address)
+        && host.eq_ignore_ascii_case(actual)
+    {
+        target.url = address.to_owned();
+    }
+    let back = target.loaded_address(&obs.snap, win).is_some();
+    Ok(Ok(Looked { obs, back }))
 }
 
 /// When `win` is no longer listed (closed by an action, the app or the user): the app's
@@ -5365,6 +5446,9 @@ async fn run(
     }
     let browser_controls = browser_navigation(goal);
     let mut navigated = false;
+    // How many tabs the pinned page's window had when the last batch ran: one more after a step
+    // means the step opened a tab.
+    let mut tabs_before: Option<usize> = None;
     let mut rejected = None;
     let mut repeats = 0;
     // Each batch that ran, with the screen it ran on (its state and styles), and the last one.
@@ -5672,20 +5756,28 @@ async fn run(
                     target.url = address.to_owned();
                 }
             }
-            // A tab that shows no page at all after a step crashed under it: it is given a
-            // moment, then reloaded, and the run goes on when the same site shows again.
-            if target.loaded_address(&obs.snap, win).is_none() && lost_document(&obs.snap, win) {
-                match recover_lost_page(ctx, &ticket, win, goal, target, scope, wide, read_screen)
-                    .await
-                {
-                    Ok(LostPage::Back {
-                        obs: fresh,
-                        reloaded,
-                    }) => {
+            // A tab that crashed under a step shows no page at all: it gets a moment, then a
+            // reload. A step that opened another site in a new tab, in front of the page: that
+            // tab is closed. Either way the run goes on when the same site shows again.
+            let gone = if target.loaded_address(&obs.snap, win).is_some() {
+                None
+            } else if navigated
+                && obs.snap.info.win == win.win
+                && let Some(before) = tabs_before
+                && tab_buttons(&obs.snap) > before
+            {
+                Some(PageGone::NewTab { before })
+            } else if lost_document(&obs.snap, win) {
+                Some(PageGone::Blank)
+            } else {
+                None
+            };
+            if let Some(gone) = gone {
+                let looking = (scope, wide, read_screen);
+                match recover_page(ctx, &ticket, win, goal, target, looking, gone).await {
+                    Ok(LostPage::Back { obs: fresh, note }) => {
                         obs = *fresh;
-                        if reloaded {
-                            history.push(copy::DRIVE_PAGE_RELOADED.into());
-                        }
+                        history.extend(note.map(String::from));
                     }
                     Ok(LostPage::Gone(why)) => return DriveEnd::Stopped(why.into()),
                     Ok(LostPage::Paused) => continue,
@@ -5698,6 +5790,7 @@ async fn run(
             // A known redirect can change the origin or article path on load.
             // Pin the plan and its commit check to the actual document.
             target.url = address.to_owned();
+            tabs_before = Some(tab_buttons(&obs.snap));
             if turn == 1 {
                 history.push("The requested page is open and verified.".into());
             }

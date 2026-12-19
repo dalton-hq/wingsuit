@@ -1183,6 +1183,98 @@ async fn a_tab_that_crashes_a_turn_later_is_reloaded_too() {
     assert!(shown(&turns[2].1).contains("reloaded"));
 }
 
+/// One of the browser's own tab buttons, outside the page.
+fn tab_button(idx: u32, title: &str) -> wingsuit_proto::screen::Element {
+    let mut tab = el(idx, "AXRadioButton", title, r(20., 60. + f64::from(idx)));
+    tab.path = "AXWindow/AXGroup/AXTabGroup/AXRadioButton".into();
+    tab
+}
+
+/// The page with its tab button, and a click on its link that opens `address` in a new tab
+/// (`new_tab`) or in the same one.
+fn opening_run(address: &'static str, new_tab: bool) -> (P, Arc<FakeLlm>, WindowRef) {
+    let (p, llm, win) = crash_run(vec![CLICK_SUPPORT, READY]);
+    let mut page = link_page("https://www.apple.com/", "Apple", "Support");
+    page.elements.push(tab_button(50, "Apple"));
+    p.fake.add_window(page);
+    p.fake.on_click("m:32", move |s| {
+        s.info.title = "Video".into();
+        s.elements[0].value = Some(address.into());
+        s.elements[1].value = Some(address.into());
+        s.elements[2].label = "Play".into();
+        if new_tab {
+            s.elements.push(tab_button(51, "Video"));
+        }
+    });
+    (p, llm, win)
+}
+
+/// A link that opens another site in a new tab (a task card's "Watch video" opening YouTube,
+/// live 2026-12-19) ended the run with "I couldn't verify the requested page". The tab the step
+/// opened is closed, which brings back the tab that opened it, and the run goes on there; the
+/// agent is told to stay on the site, or `go` to another one.
+#[tokio::test(start_paused = true)]
+async fn a_link_that_opens_another_site_in_a_new_tab_is_closed_and_the_run_goes_on() {
+    let (p, llm, win) = opening_run("https://www.youtube.com/watch?v=1", true);
+    p.fake.on_keys(win, "cmd+w", |s| {
+        let mut page = link_page("https://www.apple.com/", "Apple", "Support");
+        page.elements.push(tab_button(50, "Apple"));
+        s.info.title = page.info.title.clone();
+        s.elements = page.elements;
+    });
+    type_in(&p, "Open apple.com and find the support section").await;
+    idle(&p).await;
+    assert_eq!(pressed(&p.fake), ["cmd+w"], "{:?}", outcomes(&p));
+    let turns = turns(&llm);
+    assert_eq!(turns.len(), 2, "{:?}", outcomes(&p));
+    let second = shown(&turns[1].1);
+    assert!(second.contains("new tab"), "{second}");
+    assert!(!second.contains("youtube"), "{second}");
+}
+
+/// A new tab that stays in front after it was closed once ends the run: one key, never a second.
+#[tokio::test(start_paused = true)]
+async fn a_new_tab_that_will_not_close_is_closed_once_and_the_run_stops() {
+    let (p, llm, _) = opening_run("https://www.youtube.com/watch?v=1", true);
+    type_in(&p, "Open apple.com and find the support section").await;
+    idle(&p).await;
+    assert_eq!(pressed(&p.fake), ["cmd+w"]);
+    assert_eq!(turns(&llm).len(), 1);
+    assert!(
+        outcomes(&p)
+            .iter()
+            .any(|o| matches!(o, StepOutcome::Failed(m) if m == copy::DRIVE_PAGE_CHANGED)),
+        "{:?}",
+        outcomes(&p)
+    );
+}
+
+/// Without a new tab, a step that took the tab itself to another site still ends the run: no
+/// key is pressed, nothing on the other site is shown. A new tab on the same site is followed,
+/// and kept.
+#[tokio::test(start_paused = true)]
+async fn only_a_new_tab_on_another_site_is_closed() {
+    for (address, new_tab, turns_left) in [
+        ("https://www.youtube.com/watch?v=1", false, 1),
+        ("https://www.apple.com/help", true, 2),
+    ] {
+        let (p, llm, _) = opening_run(address, new_tab);
+        type_in(&p, "Open apple.com and find the support section").await;
+        idle(&p).await;
+        assert!(
+            pressed(&p.fake).is_empty(),
+            "{address} {:?}",
+            pressed(&p.fake)
+        );
+        assert_eq!(
+            turns(&llm).len(),
+            turns_left,
+            "{address} {:?}",
+            outcomes(&p)
+        );
+    }
+}
+
 /// A tab that stays blank after its reloads, or that a reload takes to another site, ends the
 /// run as before: a bounded number of reloads, and no model turn on a page it cannot verify.
 #[tokio::test(start_paused = true)]

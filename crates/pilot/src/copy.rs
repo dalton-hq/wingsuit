@@ -405,6 +405,8 @@ pub const DRIVE_PAGE_CHANGED: &str = "I couldn't verify the requested page, so I
 /// A tab that showed no page after a step and stayed blank through its reloads.
 pub const DRIVE_PAGE_LOST: &str =
     "The page went blank and reloading it didn't bring it back, so I stopped.";
+/// What the agent is told after the loop closed a tab its own step opened on another site.
+pub const DRIVE_TAB_CLOSED: &str = "The last step opened another site in a new tab. That tab was closed, and the requested page below is in front again. Stay on the requested site; to use another site, go to its address.";
 /// What the agent is told after the loop reloaded a tab that lost its page.
 pub const DRIVE_PAGE_RELOADED: &str = "After the last step the tab showed no page at all (as when a tab crashes), so it was reloaded. The page below is the reloaded one: check whether the last step took effect before going on.";
 /// The task loop left a page that cannot do the request, without saying why.
