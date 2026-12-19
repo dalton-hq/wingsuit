@@ -587,6 +587,27 @@ impl DriveHost for RecHost {
         let _ = fake.set_foreground_allowed(session, false).await;
         Some(done)
     }
+    async fn keys_in_front(
+        &self,
+        session: &str,
+        win: WindowRef,
+        keys: &[String],
+    ) -> Option<Result<ActionOutcome, String>> {
+        let fake = self.mouse.lock().unwrap().clone()?;
+        fake.set_foreground_allowed(session, true).await.ok()?;
+        let mut done = None;
+        for key in keys {
+            match fake.press_keys(session, win, key).await {
+                Ok(out) => done = Some(Ok(out)),
+                Err(e) => {
+                    done = Some(Err(e.to_string()));
+                    break;
+                }
+            }
+        }
+        let _ = fake.set_foreground_allowed(session, false).await;
+        done
+    }
 }
 
 fn harness(cfg: PilotConfig, llm: Arc<ScriptLlm>, menus: Vec<MenuCommand>) -> Harness {
@@ -13285,6 +13306,262 @@ async fn a_spot_clicked_after_the_person_kept_their_mouse_is_not_sent_to_the_mou
     assert!(!after.contains(r#"with \"how\": \"mouse\""#), "{after}");
     assert!(!after.contains(r#"with "how": "mouse""#), "{after}");
     assert!(after.contains("kept their mouse"), "{after}");
+}
+
+/// The keys the loop pressed, and whether each went with the foreground allowed.
+fn keys_pressed(fake: &FakeDriver) -> Vec<(String, bool)> {
+    let mut front = false;
+    fake.calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::SetForegroundAllowed { allowed, .. } => {
+                front = allowed;
+                None
+            }
+            DriverCall::PressKeys { keys, .. } => Some((keys, front)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn spot_then(next: serde_json::Value) -> Turn {
+    says(turn(
+        "Setting the time",
+        vec![
+            act(json!({"do": "click", "at": [20, 20], "how": "mouse"})),
+            act(next),
+        ],
+        false,
+    ))
+}
+
+/// Live 2026-12-19: with the person's mouse lent, a page's time field was clicked with it, and
+/// the digits pressed after it went in the background and were lost: the field takes only real
+/// keys. Text typed with no number right after a click with the person's mouse goes to the
+/// window in front, key by key, under the same lend.
+#[tokio::test(start_paused = true)]
+async fn text_typed_after_a_click_with_the_persons_mouse_goes_in_front() {
+    let llm = ScriptLlm::new(vec![
+        look(),
+        spot_then(json!({"do": "type", "text": "0730p"})),
+        says(turn("Set", vec![], true)),
+    ]);
+    let h = mouse_harness(llm.clone());
+    drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("set the time to 7:30 PM"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(mouse_asks(&h), 1);
+    let front: Vec<(String, bool)> = ["0", "7", "3", "0", "p"]
+        .iter()
+        .map(|k| (k.to_string(), true))
+        .collect();
+    assert_eq!(keys_pressed(&h.s.fake), front);
+    assert!(
+        typed_texts(&h.s.fake).is_empty(),
+        "{:?}",
+        typed_texts(&h.s.fake)
+    );
+    let after = llm.seen(2);
+    assert!(after.contains("in front"), "{after}");
+}
+
+/// A key pressed right after a click with the person's mouse goes in front too.
+#[tokio::test(start_paused = true)]
+async fn a_key_pressed_after_a_click_with_the_persons_mouse_goes_in_front() {
+    let llm = ScriptLlm::new(vec![
+        look(),
+        spot_then(json!({"do": "key", "keys": "1"})),
+        says(turn("Set", vec![], true)),
+    ]);
+    let h = mouse_harness(llm.clone());
+    drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("set the hour to 1"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(keys_pressed(&h.s.fake), [("1".to_string(), true)]);
+}
+
+/// A part of a field clicked by its number with the person's mouse takes text in front the same
+/// way, named or not.
+#[tokio::test(start_paused = true)]
+async fn text_for_a_control_clicked_by_number_with_the_mouse_goes_in_front() {
+    let llm = ScriptLlm::new(vec![
+        look(),
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Flag");
+            turn(
+                "Setting the time",
+                vec![
+                    act(json!({"do": "click", "n": n, "how": "mouse"})),
+                    act(json!({"do": "type", "n": n, "text": "1930"})),
+                ],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Set", vec![], true)),
+    ]);
+    let h = mouse_harness(llm.clone());
+    drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("set the time"),
+        h.host.as_ref(),
+    )
+    .await;
+    let front: Vec<(String, bool)> = ["1", "9", "3", "0"]
+        .iter()
+        .map(|k| (k.to_string(), true))
+        .collect();
+    assert_eq!(keys_pressed(&h.s.fake), front);
+}
+
+/// A text field clicked with the person's mouse still takes typing the usual way: it works in
+/// the background, and what it took is read back.
+#[tokio::test(start_paused = true)]
+async fn a_text_field_clicked_with_the_mouse_still_takes_typing_the_usual_way() {
+    let llm = ScriptLlm::new(vec![
+        look(),
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Subject");
+            let (x, y) = frame_of("Subject").center();
+            turn(
+                "Writing the subject",
+                vec![
+                    act(json!({"do": "click", "at": [x, y], "how": "mouse"})),
+                    act(json!({"do": "type", "n": n, "text": "lunch"})),
+                ],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Written", vec![], true)),
+    ]);
+    let h = mouse_harness(llm.clone());
+    drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("set the subject"),
+        h.host.as_ref(),
+    )
+    .await;
+    let after = llm.seen(2);
+    assert!(
+        keys_pressed(&h.s.fake).is_empty(),
+        "{:?}",
+        keys_pressed(&h.s.fake)
+    );
+    assert!(!typed_texts(&h.s.fake).is_empty(), "{after}");
+    assert_eq!(typed_texts(&h.s.fake), ["lunch"]);
+}
+
+/// The click with the person's mouse showed no change (focusing a part of a field often shows
+/// none) and ended its batch: a later turn's text for that control still goes in front, after a
+/// look in between too.
+#[tokio::test(start_paused = true)]
+async fn text_on_the_turn_after_a_click_with_the_mouse_goes_in_front() {
+    let llm = ScriptLlm::new(vec![
+        look(),
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Save");
+            turn(
+                "Focusing",
+                vec![act(json!({"do": "click", "n": n, "how": "mouse"}))],
+                false,
+            )
+            .to_string()
+        }),
+        look(),
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Save");
+            turn(
+                "Typing",
+                vec![act(json!({"do": "type", "n": n, "text": "1930"}))],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Set", vec![], true)),
+    ]);
+    let h = mouse_harness(llm.clone());
+    drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("set the time"),
+        h.host.as_ref(),
+    )
+    .await;
+    let front: Vec<(String, bool)> = ["1", "9", "3", "0"]
+        .iter()
+        .map(|k| (k.to_string(), true))
+        .collect();
+    assert_eq!(keys_pressed(&h.s.fake), front);
+}
+
+/// Text the keys can't name exactly (capitals, punctuation) is never changed to fit: it goes
+/// the usual way.
+#[tokio::test(start_paused = true)]
+async fn text_with_capitals_after_a_click_with_the_mouse_goes_the_usual_way() {
+    let llm = ScriptLlm::new(vec![
+        look(),
+        spot_then(json!({"do": "type", "text": "Dana Ruiz"})),
+        says(turn("Set", vec![], true)),
+    ]);
+    let h = mouse_harness(llm.clone());
+    drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("write the name"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(
+        keys_pressed(&h.s.fake).iter().all(|(_, front)| !front),
+        "{:?}",
+        keys_pressed(&h.s.fake)
+    );
+}
+
+/// Return, Escape and chords never go in front: they keep the commit rules of the background.
+#[tokio::test(start_paused = true)]
+async fn a_return_after_a_click_with_the_persons_mouse_stays_in_the_background() {
+    let llm = ScriptLlm::new(vec![
+        look(),
+        spot_then(json!({"do": "key", "keys": "return"})),
+        says(turn("Set", vec![], true)),
+    ]);
+    let h = mouse_harness(llm.clone());
+    drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("press return"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(
+        keys_pressed(&h.s.fake).iter().all(|(_, front)| !front),
+        "{:?}",
+        keys_pressed(&h.s.fake)
+    );
+}
+
+/// The ask for the mouse says the keyboard goes with it, and so does the agent's prompt.
+#[test]
+fn the_mouse_ask_names_the_keyboard_too() {
+    let ask = wingsuit_pilot::copy::borrow_pointer("Safari");
+    assert!(ask.contains("mouse and keyboard"), "{ask}");
+    let prompt = wingsuit_pilot::drive::DRIVE_PROMPT;
+    assert!(
+        prompt.contains("right after such a click go to what it focused, in front"),
+        "{prompt}"
+    );
 }
 
 /// A mouse lent earlier for this window (another goal, another agent) is used without asking.

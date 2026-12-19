@@ -7055,6 +7055,33 @@ impl drive::DriveHost for PanelHost<'_> {
         }
     }
 
+    async fn keys_in_front(
+        &self,
+        session: &str,
+        win: wingsuit_proto::screen::WindowRef,
+        keys: &[String],
+    ) -> Option<Result<wingsuit_hands::driver::ActionOutcome, String>> {
+        let driver = self.turn.shared.driver.clone();
+        let cancel = self.turn.cancel();
+        let typed = async move {
+            let mut done = Err("no keys to press".to_string());
+            for key in keys {
+                if cancel.is_cancelled() {
+                    return Err("stopped".to_string());
+                }
+                match driver.press_keys(session, win, key).await {
+                    Ok(out) => done = Ok(out),
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+            done
+        };
+        match self.turn.in_front(copy::DRIVE_KEYS, typed).await? {
+            Ok(done) => Some(done),
+            Err(why) => Some(Err(why)),
+        }
+    }
+
     fn line(&self, text: &str) -> usize {
         let line = self
             .turn

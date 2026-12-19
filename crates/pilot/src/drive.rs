@@ -304,6 +304,17 @@ pub trait DriveHost: Send + Sync {
     ) -> Option<Result<wingsuit_hands::driver::ActionOutcome, String>> {
         None
     }
+    /// Keys for what has focus in `win`, one after another, after a click there with the
+    /// person's mouse: each goes to the window in front, under the same lend as the click, and
+    /// the screen is given back after them. `None` when it was never lent.
+    async fn keys_in_front(
+        &self,
+        _session: &str,
+        _win: wingsuit_proto::screen::WindowRef,
+        _keys: &[String],
+    ) -> Option<Result<wingsuit_hands::driver::ActionOutcome, String>> {
+        None
+    }
     /// A new line for one action, shown as working. Returns its index for [`Self::line_end`].
     fn line(&self, text: &str) -> usize;
     /// The action of line `i` is over.
@@ -3016,6 +3027,9 @@ struct Scratch {
     pointer: Option<wingsuit_proto::screen::WindowRef>,
     /// The window the loop already asked about the mouse: it asks once per goal.
     pointer_asked: Option<wingsuit_proto::screen::WindowRef>,
+    /// The window whose last action was a click with the person's mouse, or keys after one,
+    /// and the click's point (screen points): text and keys go to what it focused, in front.
+    front_keys: Option<(wingsuit_proto::screen::WindowRef, (f64, f64))>,
     /// The window where a press planned without a picture changed nothing, even clicked at its
     /// point: the next turn looked before anyone was asked for the mouse.
     pointer_looked: Option<wingsuit_proto::screen::WindowRef>,
@@ -4375,6 +4389,17 @@ async fn act_one(
     if let Some(no) = unasked(goal, win, act, note) {
         return Did::failed(no);
     }
+    // Only the action right after a click with the person's mouse (or keys after one) types in
+    // front; anything else ends it.
+    let front = scratch.front_keys.take();
+    // Looking, waiting and thinking move no focus.
+    if matches!(act.verb, Verb::Look | Verb::Wait | Verb::Think) {
+        scratch.front_keys = front;
+    }
+    let after_mouse = front
+        .filter(|(w, _)| *w == win.win)
+        .map(|(_, at)| at)
+        .filter(|_| mouse_lent(scratch, host, win));
     let intent = |text: String| Intent {
         utterance: goal.utterance,
         text,
@@ -4593,6 +4618,7 @@ async fn act_one(
                     label,
                     toggle: stateless_toggle(el),
                     select: act.verb == Verb::Select,
+                    at: el.frame.center(),
                 };
                 return mouse_click(
                     ctx, win, obs, target, page, host, scratch, ticket, goal, cause,
@@ -4676,6 +4702,15 @@ async fn act_one(
             let Some(text) = act.text.clone().filter(|t| !t.is_empty()) else {
                 return Did::failed("it needs the text to type");
             };
+            // After a click with the person's mouse, text for what it focused goes in front,
+            // unless that is a text field, which takes typing in the background and is read back.
+            if let Some(at) = after_mouse
+                && let Some(keys) = front_text_keys(&text)
+                && let Some(target) = clicked_target(obs, at, act.n)
+                && target.is_none_or(|e| !commit::is_text_role(&e.role))
+            {
+                return keys_in_front(ctx, win, host, scratch, goal, at, target, keys).await;
+            }
             let el = match act.n {
                 Some(_) => match by_n(act.n) {
                     Ok(el) => el,
@@ -4777,6 +4812,12 @@ async fn act_one(
             let Some(keys) = act.keys.clone().filter(|k| !k.trim().is_empty()) else {
                 return Did::failed("it needs the keys to press");
             };
+            if let Some(at) = after_mouse
+                && let Some(key) = front_key(&keys)
+            {
+                let target = clicked_target(obs, at, None).flatten();
+                return keys_in_front(ctx, win, host, scratch, goal, at, target, vec![key]).await;
+            }
             if closes_keys(&keys) && !says_close(goal) {
                 return Did::failed(copy::DRIVE_NO_CLOSE);
             }
@@ -5486,8 +5527,9 @@ async fn click_at(
                 n: 0,
                 changed: true,
             });
+            scratch.front_keys = front.then_some((win.win, (x, y)));
             Did::ok(if front {
-                "done with the person's mouse: the next picture shows what it did"
+                MOUSE_SPOT
             } else if scratch.pointer_asked == Some(win.win) {
                 SPOT_KEPT
             } else {
@@ -5624,6 +5666,101 @@ fn mouse_kept(scratch: &Scratch) -> bool {
         .is_some_and(|asked| scratch.pointer != Some(asked))
 }
 
+/// A spot clicked with the person's mouse.
+const MOUSE_SPOT: &str = "done with the person's mouse: the next picture shows what it did. Text or keys with no number now go to what it focused, in front";
+/// Keys that went to the window in front after a click with the person's mouse.
+const KEYS_IN_FRONT: &str = "typed in front, key by key, into what the mouse click focused: the next picture shows what it took";
+
+/// The keys that type `text` in front, one each: only lowercase letters, digits and spaces,
+/// which the keys name exactly ("0730p" into a time field). Other text is never changed to fit:
+/// it goes the usual way.
+fn front_text_keys(text: &str) -> Option<Vec<String>> {
+    const MAX_FRONT_TEXT: usize = 40;
+    if text.chars().count() > MAX_FRONT_TEXT {
+        return None;
+    }
+    text.chars()
+        .map(|c| match c {
+            ' ' => Some("space".to_owned()),
+            'a'..='z' | '0'..='9' => Some(c.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A key that may go in front: one key with no modifier that moves or edits within a field.
+/// Return, Escape and chords never do: they keep the commit rules of the background.
+fn front_key(keys: &str) -> Option<String> {
+    let key = keys.trim().to_ascii_lowercase();
+    let single = key.chars().count() == 1 && key.chars().all(|c| c.is_ascii_alphanumeric());
+    let moves = matches!(
+        key.as_str(),
+        "space" | "tab" | "delete" | "up" | "down" | "left" | "right" | "home" | "end"
+    );
+    (single || moves).then_some(key)
+}
+
+/// What a click with the person's mouse at `at` (screen points) focused, for keys with element
+/// `n` (or none): `None` when `n` names something else, `Some(None)` when nothing is known under
+/// the click (a spot on a canvas).
+fn clicked_target(obs: &Observed, at: (f64, f64), n: Option<u32>) -> Option<Option<&Element>> {
+    let (x, y) = at;
+    let clicked = obs
+        .snap
+        .elements
+        .iter()
+        .rev()
+        .find(|e| !e.token.is_empty() && e.frame.contains(x, y));
+    let Some(n) = n else {
+        return Some(clicked);
+    };
+    let named = element(obs, n)?;
+    named.frame.contains(x, y).then_some(Some(named))
+}
+
+/// `keys` to what a click with the person's mouse focused in `win`, in front, under the same
+/// lend. A password field is never typed into this way either.
+#[allow(clippy::too_many_arguments)]
+async fn keys_in_front(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    host: &dyn DriveHost,
+    scratch: &mut Scratch,
+    goal: &Goal,
+    at: (f64, f64),
+    spot: Option<&Element>,
+    keys: Vec<String>,
+) -> Did {
+    if spot.is_some_and(|e| verify::is_secure(e) || crate::plan::names_secret(&e.label)) {
+        return Did::failed(copy::DRIVE_NO_PASSWORDS);
+    }
+    scratch.refused = false;
+    scratch.wrote = true;
+    scratch.break_after = None;
+    let done = host.keys_in_front(&ctx.session, win.win, &keys).await;
+    ctx.tracer.mark(
+        names::DRIVE_POINTER,
+        Some(goal.utterance),
+        Some(&ctx.name),
+        json!({"front": true, "keys": keys.len(), "ok": matches!(done, Some(Ok(_)))}),
+    );
+    match done {
+        None => Did::end(false, "stopped", DriveEnd::Cancelled),
+        Some(Err(why)) => Did::failed(why),
+        Some(Ok(_)) => {
+            scratch.front_keys = Some((win.win, at));
+            scratch.pictures = true;
+            scratch.delivered = Some(StepOutcome::Done {
+                action: ActionKind::Type,
+                label: spot.map_or("a spot", |e| e.label.as_str()).to_owned(),
+                n: 0,
+                changed: true,
+            });
+            Did::ok(KEYS_IN_FRONT)
+        }
+    }
+}
+
 /// The presses that changed nothing a batch remembers.
 const MAX_UNCHANGED: usize = 16;
 
@@ -5713,6 +5850,8 @@ struct MouseTarget {
     toggle: bool,
     /// A `select` (a row, a tab) rather than a click.
     select: bool,
+    /// Its centre when read, in screen points: keys after the click go to what is there.
+    at: (f64, f64),
 }
 
 /// One click at the centre of `target`'s control with the person's mouse, asked for once when it
@@ -5754,6 +5893,9 @@ async fn mouse_click(
     };
     // Whatever it did, the next turn sees the window.
     scratch.pictures = true;
+    if pointed.is_ok() {
+        scratch.front_keys = Some((win.win, target.at));
+    }
     match pointed {
         Err(did) => did,
         Ok(Pointed::Still) if target.toggle => Did::ok(TOGGLE_BY_MOUSE),
