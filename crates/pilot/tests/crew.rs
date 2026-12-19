@@ -462,6 +462,59 @@ async fn a_planner_that_fails_leaves_the_request_to_one_agent() {
     }
 }
 
+/// Two shares in one app are one agent's work, in the order said: one app's window can't be
+/// worked by two agents at once, and a second agent there only stands in the first one's way.
+#[tokio::test(start_paused = true)]
+async fn shares_in_the_same_app_go_to_one_agent_in_order() {
+    const EGGS: &str = "add eggs to the list in notes";
+    let (p, brain) = harness(
+        Brain::new()
+            .shares(&[(Some("Notes"), GROCERIES), (Some("notes"), EGGS)])
+            .word(GROCERIES, "milk")
+            .word(EGGS, "eggs"),
+    );
+    ask(
+        &p,
+        "write a grocery list in Notes and also add eggs to the list in notes",
+    )
+    .await;
+    assert_eq!(brain.of("crew").len(), 1);
+    assert_eq!(
+        typed_in(&p.fake),
+        vec![(NOTES, "milk".to_string()), (NOTES, "eggs".to_string())]
+    );
+    assert_eq!(brain.goals(), vec![GROCERIES.to_string(), EGGS.to_string()]);
+    assert_eq!(status(&p).agents.len(), 1, "{:?}", cards(&p));
+}
+
+/// A share with no app works in the window in front: a share named for that window's app is
+/// the same window's work, and goes to the same agent.
+#[tokio::test(start_paused = true)]
+async fn a_share_with_no_app_and_one_in_the_app_in_front_go_to_one_agent() {
+    const REPLY: &str = "reply to Dana that I'm in";
+    const SIGN: &str = "sign the reply with my name in Mail";
+    let (p, brain) = harness(
+        Brain::new()
+            .shares(&[(None, REPLY), (Some("Mail"), SIGN)])
+            .word(REPLY, "I'm in")
+            .word(SIGN, "Sam"),
+    );
+    ask(
+        &p,
+        "reply to Dana that I'm in and also sign the reply with my name in Mail",
+    )
+    .await;
+    assert_eq!(
+        typed_in(&p.fake),
+        vec![
+            (MAILBOX, "I'm in".to_string()),
+            (MAILBOX, "Sam".to_string())
+        ]
+    );
+    assert_eq!(brain.goals(), vec![REPLY.to_string(), SIGN.to_string()]);
+    assert_eq!(status(&p).agents.len(), 1, "{:?}", cards(&p));
+}
+
 #[tokio::test(start_paused = true)]
 async fn more_tasks_than_agents_queue_on_the_last_agent_in_order() {
     let brain = Arc::new(

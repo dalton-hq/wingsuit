@@ -5674,9 +5674,27 @@ impl Turn {
     }
 
     /// Each share is one agent's whole goal, run with the task loop, at the same time as the
-    /// others. Shares past the agent cap queue on the last agent, in the order they were said.
+    /// others. Shares in one app (a share with no app works in the window in front) go to one
+    /// agent, in the order they were said: two agents can't work one window at once. Shares
+    /// past the agent cap queue on the last agent, in the order they were said.
     async fn dispatch_crew(&mut self, shares: Vec<crew::Share>, windows: &[WindowInfo]) {
-        let grouped = bucket(shares, self.shared.agents.max_agents());
+        let start = start_window(windows, &[], &self.cfg).map(|w| w.app_name);
+        let by_app = same_app(shares, |share| {
+            match share
+                .app
+                .as_deref()
+                .map(str::trim)
+                .filter(|a| !a.is_empty())
+            {
+                Some(app) => Some(agents::named_app(windows, app).unwrap_or_else(|| app.into())),
+                None => start.clone(),
+            }
+            .map(|app| app.to_lowercase())
+        });
+        let grouped: Vec<Vec<crew::Share>> = bucket(by_app, self.shared.agents.max_agents())
+            .into_iter()
+            .map(|groups| groups.into_iter().flatten().collect())
+            .collect();
         if grouped.len() <= 1 {
             let shares = grouped.into_iter().next().unwrap_or_default();
             let _end = self.run_shares(shares, windows).await;
@@ -7125,6 +7143,20 @@ fn open_apps(windows: &[WindowInfo], cfg: &PilotConfig) -> Vec<String> {
         }
     }
     names
+}
+
+/// `items` grouped by the app each works in, each group in the order said and the groups in
+/// the order their first item was said. An item with no app is a group of its own.
+fn same_app<T>(items: Vec<T>, app: impl Fn(&T) -> Option<String>) -> Vec<Vec<T>> {
+    let mut groups: Vec<(Option<String>, Vec<T>)> = Vec::new();
+    for item in items {
+        let key = app(&item);
+        match groups.iter_mut().find(|(k, _)| key.is_some() && *k == key) {
+            Some((_, group)) => group.push(item),
+            None => groups.push((key, vec![item])),
+        }
+    }
+    groups.into_iter().map(|(_, group)| group).collect()
 }
 
 /// Shares past `max` queue on the last agent, in the order they were said.
