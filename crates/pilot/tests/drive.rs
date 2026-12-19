@@ -13391,3 +13391,58 @@ async fn what_was_read_in_a_window_left_stays_with_the_agent_and_the_audit() {
     let prompt = wingsuit_pilot::drive::DRIVE_PROMPT;
     assert!(prompt.contains("- read_before:"), "{prompt}");
 }
+
+/// Clicking or typing into a document is never risky because of what the document says: a text
+/// area's label can be its whole text. Live 2026-12-19: each type into an order form in TextEdit
+/// counted down 3 s as "Paying", because "order" is a pay word.
+#[tokio::test(start_paused = true)]
+async fn typing_into_a_document_that_mentions_an_order_counts_nothing_down() {
+    let form = "Order form. Send to: Customer name: Quantity:";
+    let n_of_form = |seen: &str| {
+        seen.lines()
+            .find(|l| l.contains("Order form"))
+            .and_then(|l| l.split('.').next())
+            .and_then(|n| n.trim().parse::<u64>().ok())
+            .unwrap_or_else(|| panic!("no form in:\n{seen}"))
+    };
+    let llm = ScriptLlm::new(vec![
+        Box::new(move |seen: &str| {
+            let n = n_of_form(seen);
+            turn(
+                "Filling",
+                vec![
+                    act(json!({"do": "click", "n": n})),
+                    act(json!({"do": "type", "n": n, "text": "Quantity: 3"})),
+                ],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    let mut doc = notes();
+    doc.elements[1].label = form.into();
+    doc.elements[1].value = Some(form.into());
+    h.s.fake.add_window(doc);
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("fill in the quantity"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(matches!(out.end, DriveEnd::Done { .. }), "{:?}", out.end);
+    assert_eq!(typed_into(&h.s.fake), [NOTES], "{:?}", h.s.fake.calls());
+    assert_eq!(confirms(&h.s.ui), 0);
+}
+
+/// Typed text goes in exactly as written. Live 2026-12-19: filling "Customer name:" and the
+/// other lines of an order form, each type ended in a new line, and the form gained a blank
+/// line after every field.
+#[test]
+fn typed_text_goes_in_exactly_as_written() {
+    let prompt = wingsuit_pilot::drive::DRIVE_PROMPT;
+    assert!(prompt.contains("exactly as written"), "{prompt}");
+    assert!(prompt.contains("never at its end"), "{prompt}");
+}

@@ -4718,6 +4718,13 @@ fn classify(
     if ends {
         return ActionClass::Risky;
     }
+    // A text field's label is its name or the words it holds (a text area's can be the whole
+    // document): clicking or typing into it does none of what those words say.
+    let title = if target.menu.is_none() && commit::is_text_role(&target.role) {
+        ""
+    } else {
+        title
+    };
     commit::classify(action, &target.role, title, keys, risk_score, dictation, t)
 }
 
