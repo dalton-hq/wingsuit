@@ -497,6 +497,145 @@ async fn a_page_that_lands_under_the_title_it_already_had_is_the_one_opened() {
     }
 }
 
+/// The game's page asked for by its folder, as a destination planner can name it.
+const FOLDER: &str = "https://www.nytimes.com/games/wordle/";
+const ACHIEVED: &str = r#"{"verdict":"achieved","reason":""}"#;
+
+/// The game at `address`, in a window that is not in front, under a title the asks below
+/// never name (so only the page's address can tell it is the game).
+fn game_at(address: &str) -> WindowSnapshot {
+    let mut page = game();
+    page.info.focused = false;
+    page.info.title = "Daily game — The New York Times".into();
+    page.elements[0].value = Some(address.into());
+    page.elements[1].value = Some(address.into());
+    page
+}
+
+/// Asks for the game the way the Tango asks were made: a browser named, no address.
+const OPEN_GAME: &str = "open the New York Times wordle game in Safari and solve today's puzzle";
+
+/// A model that answers by what it is asked: the destination planner gets `found`, an audit
+/// says the goal is reached, and every task loop turn says the game is solved.
+struct ByAsk {
+    found: String,
+}
+
+#[async_trait]
+impl wingsuit_llm::LlmClient for ByAsk {
+    async fn complete(
+        &self,
+        _model: &str,
+        request: &wingsuit_llm::LlmRequest,
+    ) -> Result<wingsuit_llm::LlmResponse, wingsuit_llm::LlmError> {
+        if request.system.starts_with("Route a spoken request") {
+            end_turn(&self.found)
+        } else if request
+            .system
+            .starts_with(wingsuit_pilot::drive::VERIFY_PROMPT)
+        {
+            end_turn(ACHIEVED)
+        } else {
+            end_turn(SOLVED)
+        }
+    }
+
+    async fn stream(
+        &self,
+        model: &str,
+        req: &wingsuit_llm::LlmRequest,
+        _: tokio::sync::mpsc::Sender<wingsuit_llm::LlmEvent>,
+    ) -> Result<wingsuit_llm::LlmResponse, wingsuit_llm::LlmError> {
+        self.complete(model, req).await
+    }
+
+    fn provider(&self) -> &'static str {
+        "fake"
+    }
+}
+
+/// A pilot whose model is a [`ByAsk`] that finds the game at [`FOLDER`].
+fn by_ask_pilot() -> (P, Arc<FakeOpener>) {
+    let opener = Arc::new(FakeOpener::default());
+    let llm = Arc::new(ByAsk {
+        found: FOUND.replace(GAME, FOLDER),
+    });
+    let p = web_pilot_with(
+        opener.clone(),
+        picker(&[]),
+        PilotConfig::default(),
+        Some(llm_router(llm.clone(), llm, true)),
+    );
+    (p, opener)
+}
+
+/// Whether the latest ask ended with the game's answer.
+fn answered(p: &P) -> bool {
+    matches!(outcomes(p).as_slice(), [StepOutcome::Answered { text }] if text == "Solved in one guess")
+}
+
+/// Asks twice to play the game. Wingsuit opens its page for the first ask, then the site moves
+/// that tab to `moved_to`, and `wait` passes before the second ask. Returns how many times the
+/// browser was asked to open the page, and whether the second ask ended with the game's answer.
+async fn ask_twice(moved_to: &str, wait: std::time::Duration) -> (usize, bool) {
+    let (p, opener) = by_ask_pilot();
+    type_in(&p, OPEN_GAME).await;
+    until(|| !opener.opened().is_empty() || !outcomes(&p).is_empty()).await;
+    p.fake.add_window(game_at(FOLDER));
+    wire(&p);
+    idle(&p).await;
+    assert!(answered(&p), "{:?}", outcomes(&p));
+    p.fake.add_window(game_at(moved_to));
+    tokio::time::sleep(wait).await;
+    type_in(&p, OPEN_GAME).await;
+    idle(&p).await;
+    (opener.opened().len(), answered(&p))
+}
+
+/// Asked again for a page it opened, Wingsuit works the tab it opened, even after the site moved
+/// that tab on to a page within the one asked for (`/games/tango/` became
+/// `/games/tango/results/` once the puzzle was solved), and even when the tab's title never
+/// names the site. No second tab opens. Breaks if every ask opens another tab: three asks to
+/// solve LinkedIn's Tango in Dia left three Tango tabs (2026-12-19).
+#[tokio::test(start_paused = true)]
+async fn a_tab_wingsuit_opened_is_the_page_when_asked_again() {
+    for moved_to in [FOLDER, "https://www.nytimes.com/games/wordle/results/"] {
+        assert_eq!(
+            ask_twice(moved_to, std::time::Duration::ZERO).await,
+            (1, true),
+            "{moved_to}"
+        );
+    }
+}
+
+/// The tab Wingsuit opened is the page only while it still shows the page asked for (or a page
+/// within it), and only for a while: a tab moved elsewhere on the site, or one left long enough
+/// to show a stale page (yesterday's puzzle), gets a fresh tab instead.
+#[tokio::test(start_paused = true)]
+async fn a_tab_wingsuit_opened_that_moved_away_or_went_stale_is_not_the_page() {
+    for (moved_to, wait) in [
+        ("https://www.nytimes.com/section/world", 0),
+        ("https://www.nytimes.com/games/wordle-archive/", 0),
+        ("https://www.nytimes.com/games/wordle/results/", 20 * 60),
+    ] {
+        let (opens, _) = ask_twice(moved_to, std::time::Duration::from_secs(wait)).await;
+        assert_eq!(opens, 2, "{moved_to} after {wait} s");
+    }
+}
+
+/// A tab the person had open within the page asked for is theirs, not one Wingsuit opened: the
+/// exact-address rule still holds for it, and Wingsuit opens the page.
+#[tokio::test(start_paused = true)]
+async fn a_tab_the_person_had_within_the_page_is_not_taken_for_it() {
+    let (p, opener) = by_ask_pilot();
+    let mut theirs = game_at("https://www.nytimes.com/games/wordle/results/");
+    theirs.info.title = "Wordle results | nytimes".into();
+    p.fake.add_window(theirs);
+    type_in(&p, OPEN_GAME).await;
+    idle(&p).await;
+    assert_eq!(opener.opened().len(), 1, "{:?}", outcomes(&p));
+}
+
 /// The board of `a_spot_in_the_picture_is_clicked_where_it_shows`: the page's own area at
 /// 0,80 800×520 in an 800×600 window, a drawn cell with no label at 300,300, and a risky
 /// button at 40,200. The window's pixels are white.

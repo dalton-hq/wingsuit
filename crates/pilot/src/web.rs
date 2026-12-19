@@ -664,6 +664,88 @@ pub(crate) fn same_site(expected: &str, loaded: &str) -> bool {
     !host.contains('@') && !actual.contains('@') && !host.is_empty() && bare(host) == bare(actual)
 }
 
+/// Whether `loaded` is a page within the page `asked` names: the same https host (case aside)
+/// and port, and a path that goes on from the asked path at a `/`. The asked path must be more
+/// than the site's root, with no query or fragment: `/games/tango/` holds
+/// `/games/tango/results/`, never `/games/tango-archive/`, and `/` holds nothing.
+pub(crate) fn within(asked: &str, loaded: &str) -> bool {
+    let (Some((host, path)), Some((actual, tail))) = (https_parts(asked), https_parts(loaded))
+    else {
+        return false;
+    };
+    let base = path.trim_end_matches('/');
+    !host.contains('@')
+        && host.eq_ignore_ascii_case(actual)
+        && !base.is_empty()
+        && !path.contains(['?', '#'])
+        && tail
+            .strip_prefix(base)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// The tabs Wingsuit opened lately, by the page each was asked for: the window it is in and the
+/// address it was verified at. Asked for the same page again, Wingsuit works that tab rather
+/// than opening another one, while the tab still shows that address or a page within the one
+/// asked for ([`Worked::left_at`]). A tab the person had keeps the exact-address rule.
+#[derive(Default)]
+pub(crate) struct Worked(std::collections::VecDeque<WorkedTab>);
+
+struct WorkedTab {
+    asked: String,
+    win: wingsuit_proto::screen::WindowRef,
+    address: String,
+    at: tokio::time::Instant,
+}
+
+impl Worked {
+    /// How long a tab Wingsuit opened stays the page asked for. Left longer, it can show a
+    /// stale page (yesterday's puzzle), and a fresh tab loads the current one.
+    pub(crate) const FRESH: Duration = Duration::from_secs(15 * 60);
+    const KEEP: usize = 16;
+
+    /// Notes that the page asked as `asked` was verified at `address` in `win`, now.
+    pub(crate) fn remember(
+        &mut self,
+        asked: &str,
+        win: wingsuit_proto::screen::WindowRef,
+        address: &str,
+    ) {
+        self.0
+            .retain(|tab| !(tab.win == win && same_address(&tab.asked, asked)));
+        self.0.push_front(WorkedTab {
+            asked: asked.to_owned(),
+            win,
+            address: address.to_owned(),
+            at: tokio::time::Instant::now(),
+        });
+        self.0.truncate(Self::KEEP);
+    }
+
+    fn lately(&self, asked: &str) -> impl Iterator<Item = &WorkedTab> {
+        self.0
+            .iter()
+            .filter(move |tab| tab.at.elapsed() < Self::FRESH && same_address(&tab.asked, asked))
+    }
+
+    /// The windows where Wingsuit opened the page asked as `asked` lately.
+    pub(crate) fn windows(&self, asked: &str) -> Vec<wingsuit_proto::screen::WindowRef> {
+        self.lately(asked).map(|tab| tab.win).collect()
+    }
+
+    /// Whether `win`'s tab, now at `address`, is the one Wingsuit opened lately for `asked`:
+    /// still at the address it was verified at, or at a page within the one asked for.
+    pub(crate) fn left_at(
+        &self,
+        asked: &str,
+        win: wingsuit_proto::screen::WindowRef,
+        address: &str,
+    ) -> bool {
+        self.lately(asked).any(|tab| {
+            tab.win == win && (same_address(&tab.address, address) || within(asked, address))
+        })
+    }
+}
+
 /// A redirect is not blanket permission to act on another origin or path.
 /// Allow only known home-page redirects and a direct match for the exact
 /// Wikipedia article the user requested. An unknown alias or disambiguation

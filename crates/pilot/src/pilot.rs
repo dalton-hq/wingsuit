@@ -279,6 +279,7 @@ impl Pilot {
             drive_ask: Mutex::new(None),
             panel_questions: Mutex::default(),
             recent_web: Mutex::new(None),
+            worked: Mutex::default(),
             file_ask: Mutex::new(None),
             missing_source_until: Mutex::new(None),
             steering: Mutex::default(),
@@ -433,6 +434,8 @@ struct Shared {
     /// One short-lived conversation belonging to the pill. Programmatic
     /// tasks cannot read or overwrite it.
     recent_web: Mutex<Option<destinations::Recent>>,
+    /// The tabs Wingsuit opened lately, by the page asked for: asked again, it works that tab.
+    worked: Mutex<web::Worked>,
     /// One interactive file destination. Tagged tasks neither read nor set it.
     file_ask: Mutex<Option<FileAsk>>,
     /// After a failed lookup, an implicit follow-up has no safe window.
@@ -4809,6 +4812,13 @@ impl Turn {
         let mut touched: Vec<WindowRef> = Vec::new();
         let mut windows = before.to_owned();
         let site = page.host().split('.').next().unwrap_or("");
+        // Tabs Wingsuit opened lately for this very page: whatever their title says, each is
+        // checked, and is the page while it shows where it was verified or a page within it.
+        let ours = if lookup.is_none() {
+            lock(&self.shared.worked).windows(&page.url)
+        } else {
+            Vec::new()
+        };
         let deadline = drive::Deadline::new(&self.ctx.gate, Duration::from_secs(12));
         let mut waiting: Option<(WindowRef, drive::Deadline<'_>)> = None;
         // A warm tab can appear in tens of milliseconds. Back off while the
@@ -4898,6 +4908,7 @@ impl Turn {
                                             compact.starts_with(&site.to_ascii_lowercase())
                                         }))
                                     || landed(win)
+                                    || ours.contains(&win.win)
                             }
                         }
                 })
@@ -5032,6 +5043,15 @@ impl Turn {
                         None => page
                             .loaded_address(&snap, win)
                             .or_else(|| {
+                                // A tab Wingsuit opened for this page, which the site may have
+                                // moved on within it (`/games/tango/` → `…/results/`).
+                                let address = web::https_address(&snap, win)?;
+                                (ours.contains(&win.win)
+                                    && lock(&self.shared.worked)
+                                        .left_at(&page.url, win.win, address))
+                                .then_some(address)
+                            })
+                            .or_else(|| {
                                 // A page Wingsuit just opened can land elsewhere on its
                                 // own site (`/` → `/binairo-6x6-easy/`, `/en/`). Only a
                                 // window that appeared or changed since the open may
@@ -5165,6 +5185,9 @@ impl Turn {
                     } else {
                         address
                     };
+                    if lookup.is_none() && (opened || ours.contains(&win.win)) {
+                        lock(&self.shared.worked).remember(&page.url, win.win, &bound);
+                    }
                     return Ok(Some((win, bound)));
                 };
                 if waiting.is_none() {

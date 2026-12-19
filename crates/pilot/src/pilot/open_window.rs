@@ -150,11 +150,19 @@ fn names_other_app(text: &str, apps: &[String], win: &WindowInfo) -> bool {
         .any(|app| step::app_named_in(std::slice::from_ref(app), &request).is_some())
 }
 
-/// A window title without the site or app name after a separator.
+/// A window title without the site or app name after a separator, and without a count of
+/// unread items in front: "(36) Tango | LinkedIn" is "Tango".
 fn title_core(title: &str) -> &str {
-    [" — ", " – ", " - ", " · ", " | "]
+    let core = [" — ", " – ", " - ", " · ", " | "]
         .iter()
-        .fold(title, |t, sep| t.split(sep).next().unwrap_or(t))
+        .fold(title, |t, sep| t.split(sep).next().unwrap_or(t));
+    core.strip_prefix('(')
+        .and_then(|rest| rest.split_once(") "))
+        .filter(|(count, _)| {
+            let digits = count.strip_suffix('+').unwrap_or(count);
+            !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+        })
+        .map_or(core, |(_, name)| name)
 }
 
 /// Whether the request's words contain the core of a window title: the part
