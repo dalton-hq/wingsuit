@@ -2075,3 +2075,72 @@ async fn the_mouse_lent_for_a_window_serves_the_next_request_until_a_stop() {
         "the mouse was used after the Stop"
     );
 }
+
+/// A page whose tree reads like a video ad's break (an "Advertisement" caption over a "Loading"
+/// one, centred) though nothing covers it on screen, and a plain button to press.
+fn ad_captioned_page() -> (WindowSnapshot, Vec<u8>) {
+    use wingsuit_proto::screen::Rect;
+    let (mut page, png) = drawn_board();
+    let caption = |idx: u32, label: &str, y: f64| {
+        let mut e = el(
+            idx,
+            "AXStaticText",
+            label,
+            Rect {
+                x: 360.,
+                y,
+                w: 80.,
+                h: 20.,
+            },
+        );
+        e.path = "AXWindow/AXWebArea/AXGroup/AXStaticText".into();
+        e
+    };
+    let mut vote = el(76, "AXButton", "Upvote", r(40., 450.));
+    vote.path = "AXWindow/AXWebArea/AXGroup/AXButton".into();
+    page.elements.extend([
+        caption(74, "Advertisement", 200.),
+        caption(75, "Loading", 330.),
+        vote,
+    ]);
+    (page, png)
+}
+
+/// The page's tree says something covers it, nothing the pixels can clear, and it has no close
+/// control: the close fails, the next turn sees the window, and the reasoning model, seeing
+/// nothing over the page, presses its controls. Live 2026-12-19: on a LinkedIn conversation every
+/// scroll and press was refused as "something covers the page" and the run never got going.
+#[tokio::test(start_paused = true)]
+async fn a_cover_the_picture_does_not_show_lets_the_page_be_pressed() {
+    let close = r#"{"note":"Closing the cover","actions":[{"do":"close"}],"answer":null,"ask":null,"done":false}"#;
+    let (page, _) = ad_captioned_page();
+    let (probe, _, probe_llm) = page_pilot_on(page, &[SOLVED]);
+    panel(&probe, "upvote the post").await;
+    let first = observation(&probe_llm, 0);
+    assert!(first.contains("<cover>"), "{first}");
+    let vote = numbers(&first, "Upvote");
+    assert_eq!(vote.len(), 1, "{first}");
+    let press = format!(
+        r#"{{"note":"Nothing covers it","actions":[{{"do":"click","n":{}}}],"answer":null,"ask":null,"done":false}}"#,
+        vote[0]
+    );
+    let (page, png) = ad_captioned_page();
+    let win = page.info.win;
+    let (p, _, llm) = page_pilot_on(page, &[close, &press, SOLVED, VERDICT]);
+    p.fake.set_capture(win, png);
+    p.fake.on_click("m:76", |s| {
+        if let Some(vote) = s.elements.iter_mut().find(|e| e.idx == 76) {
+            vote.label = "Upvoted".into();
+        }
+    });
+    panel(&p, "upvote the post").await;
+    let asked = llm.requests();
+    assert!(asked.len() >= 3, "{}", asked.len());
+    let pictured = asked[1].1.messages.iter().any(|m| {
+        m.parts
+            .iter()
+            .any(|part| matches!(part, wingsuit_llm::Part::ImagePng(_)))
+    });
+    assert!(pictured, "the turn after a failed close sees the window");
+    assert_eq!(clicks(&p.fake), ["m:76"], "{}", shown(&asked[2].1));
+}

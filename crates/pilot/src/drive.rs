@@ -144,16 +144,16 @@ const LOOK_MAX_TOKENS: u32 = 1024;
 const COVER_WAIT: Duration = Duration::from_secs(34);
 /// What a page observation says when something covers the page: every control under it is
 /// refused until the cover is closed.
-const COVER_NOTE: &str = "<cover>Something covers this page (an ad, a dialog or a pop-up), so the controls under it can't be pressed. Close it first: {\"do\":\"close\"}.</cover>\n";
+const COVER_NOTE: &str = "<cover>The page's structure says something covers this page (an ad, a dialog or a pop-up), so the controls under it can't be pressed. Close it first: {\"do\":\"close\"}. If the picture shows nothing over the page, go on with its controls.</cover>\n";
 /// Why the close tool pressed nothing on a cover it could not bind.
-const COVER_UNVERIFIED: &str = "something covers the page, but its close control can't be verified. Wait for it, or leave the page";
+const COVER_UNVERIFIED: &str = "something covers the page, but its close control can't be verified. Wait for it, or leave the page. If the picture shows nothing over the page, go on with its controls";
 /// A press refused because something covers the page.
 /// The first loop of a run, as the next turn reads it.
 /// A batch planned again on a screen it already ran on.
 const CAME_BACK: &str = "Nothing ran: you planned these same actions on this same screen before, and the window came back to it, so they do not reach the goal. A key like cmd+b or cmd+i turns a style on and off, and a step that changed nothing will change nothing again. Look at the picture and styles, work out what each step really did, and reach the goal another way";
 
 const LOOPED_ONCE: &str = "failed: the same action on an unchanged screen, a third time in a row. What it does may not show in the window's text (a selection, the caret): the picture shows the window. Do it another way, or check it worked before going on";
-const COVERED: &str = "something covers the page, so nothing under it can be pressed. Close it first ({\"do\":\"close\"}), wait for it, or leave the page";
+const COVERED: &str = "something covers the page, so nothing under it can be pressed. Close it first ({\"do\":\"close\"}), wait for it, or leave the page. If the picture shows nothing over the page, press it again";
 /// The last words of every turn: small models follow what they read last.
 const TURN_TAIL: &str = "If what you see shows the goal reached, or answers the question, finish now: done true, no actions. Otherwise the next actions, using only numbers and menus listed above.";
 /// The Deep role's instructions for `look`: describe, never point.
@@ -4317,7 +4317,7 @@ async fn act_one(
                 let request = link::Request::OnPage {
                     page: page.clone(),
                     selector,
-                    unseen: obs.cover.unseen(),
+                    unseen: passable(obs, scratch),
                 };
                 let how = Pointing {
                     front: false,
@@ -4606,7 +4606,7 @@ async fn act_one(
             Some(link::Request::OnPage {
                 page: page.clone(),
                 selector: selector.clone(),
-                unseen: obs.cover.unseen(),
+                unseen: passable(obs, scratch),
             })
         }
         _ => None,
@@ -4615,7 +4615,7 @@ async fn act_one(
         (Some(page), Aim::Element(selector)) => Aim::Link(link::Request::OnPage {
             page: page.clone(),
             selector,
-            unseen: obs.cover.unseen(),
+            unseen: passable(obs, scratch),
         }),
         (_, aim) => aim,
     };
@@ -5235,6 +5235,17 @@ const NOT_PRESSED: &str = "that control changed or moved before the click, so no
 /// A press that went out, after which the page moved before the press could be checked.
 const PRESSED_THEN_MOVED: &str = "pressed once, then the page moved before it could be checked. Check the next picture before pressing it again";
 
+/// The cover a press on the page may pass: one the pixels showed is not there, or, on a turn whose
+/// model saw the window and chose to work the page anyway, the one the tree reports. The tree can
+/// read a cover no one sees (a caption like an ad break's, with no frame the pixels could clear),
+/// and only a picture can tell; the cover's own evidence still has to hold at the press.
+fn passable(obs: &Observed, scratch: &Scratch) -> Option<dismiss::Evidence> {
+    match obs.cover {
+        dismiss::Cover::Shown if scratch.picture.is_some() => dismiss::evidence(&obs.snap),
+        _ => obs.cover.unseen(),
+    }
+}
+
 /// A press that changed nothing in its window but changed another app's.
 const OPENED_ELSEWHERE: &str = "done: nothing changed in this window, but another app's window changed (it may have opened there, like a link in the browser). Do not press it again: the windows list shows it, and open goes there";
 
@@ -5377,7 +5388,7 @@ async fn mouse_click(
             let request = link::Request::OnPage {
                 page: page.clone(),
                 selector: target.selector.clone(),
-                unseen: obs.cover.unseen(),
+                unseen: passable(obs, scratch),
             };
             by_pointer(ctx, win, &request, None, host, ticket, how, goal).await
         }
