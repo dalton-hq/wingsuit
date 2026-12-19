@@ -1681,6 +1681,37 @@ async fn read_window(
 /// How another window on screen is listed: `App — "title"`, so the agent can find the
 /// document a request means. A browser's title is a page the user reads, a macOS prompt is
 /// the user's, and an untitled window has nothing to add: those by app name only.
+/// The one window on screen, other than `win`, that `said` names the way the windows block
+/// lists it: `App — "title"`, or its title alone where that is not just its app's name. Never a
+/// browser's (its tabs are not listed), a prompt, a private browser window or a blacked-out app.
+async fn listed_window(ctx: &AgentCtx, win: &WindowInfo, said: &str) -> Option<WindowInfo> {
+    let said = said.trim();
+    let bare = |t: &str| t.trim().trim_matches(['"', '“', '”']).trim().to_lowercase();
+    let (app, title) = match said.split_once(" — ").or_else(|| said.split_once(" - ")) {
+        Some((app, title)) => (Some(app.trim().to_lowercase()), bare(title)),
+        None => (None, bare(said)),
+    };
+    if title.is_empty() {
+        return None;
+    }
+    let blackout = ctx.cfg.blackout_list();
+    let windows = ctx.driver.visible_windows().await.ok()?;
+    let mut found = windows.into_iter().filter(|w| {
+        w.on_screen
+            && w.win != win.win
+            && blackout.allows(&w.bundle_id)
+            && !sysprompt::is_prompt(w)
+            && web::Browser::from_bundle_id(&w.bundle_id).is_none()
+            && bare(&w.title) == title
+            && match &app {
+                Some(app) => w.app_name.to_lowercase() == *app,
+                None => !w.app_name.eq_ignore_ascii_case(w.title.trim()),
+            }
+    });
+    let first = found.next()?;
+    found.next().is_none().then_some(first)
+}
+
 fn other_window(w: &WindowInfo, typed: &[String], titled: bool) -> String {
     let title = w.title.trim();
     if !titled
@@ -4677,6 +4708,19 @@ async fn act_one(
             let Some(app) = act.app.clone().filter(|a| !a.trim().is_empty()) else {
                 return Did::failed("it needs the app's name");
             };
+            // A window as the windows block lists it (another document of this app, say): the
+            // agent works in it from the next turn, with no menu and no focus taken.
+            if let Some(next) = listed_window(ctx, win, &app).await {
+                if !host.enter(&next).await {
+                    return Did::end(false, "stopped", DriveEnd::Cancelled);
+                }
+                *win = next;
+                return Did::ok(format!(
+                    "done: now in {} — \"{}\"",
+                    win.app_name,
+                    clip(win.title.trim(), 60)
+                ));
+            }
             // A private app is never launched on the model's say-so, let alone looked at.
             if private_app(ctx, &app).await {
                 return Did::end(

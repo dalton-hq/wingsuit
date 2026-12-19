@@ -10809,6 +10809,37 @@ async fn other_windows_are_listed_by_title_when_the_goal_names_the_app() {
     assert!(seen.contains(r#"Notes — "my-profile.txt""#), "{seen}");
 }
 
+/// "open" with a window as the windows block lists it works in that window: another document
+/// of the same app, with no menu, no File > Open and no focus taken. Live 2026-12-19: the agent
+/// saw "customer.txt" listed, could not reach it (Window > customer.txt was not among the
+/// menus), opened File > Open, and stalled in the panel until the run stopped.
+#[tokio::test(start_paused = true)]
+async fn open_with_a_listed_window_works_in_that_window() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Reading the customer document",
+            vec![act(
+                json!({"do": "open", "app": "Notes — \"customer.txt\""}),
+            )],
+            false,
+        )),
+        says(answer_turn("Read.")),
+    ]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    h.s.fake.add_window(second_note("customer.txt"));
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("fill in the form in Notes for the customer"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(out.win.win, SECOND, "{out:?}");
+    let seen = llm.seen(1);
+    assert!(seen.contains(r#"window "customer.txt""#), "{seen}");
+    assert!(seen.contains(r#"now in Notes — "customer.txt""#), "{seen}");
+}
+
 fn typed_into(fake: &FakeDriver) -> Vec<WindowRef> {
     fake.calls()
         .into_iter()

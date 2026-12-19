@@ -18,7 +18,7 @@ What you receive each turn:
 - styles: the fonts of a text area's text, under its element number, run by run ("eggs" Helvetica-Bold 12 pt), or "all" and one font. Bold and italic show only here, in the font's name (-Bold, -Oblique, -Italic). Read it before a format change and after one: a style key like cmd+b or cmd+i turns the style on and off, so never press it on text that already shows the style.
 - styles_at_start: the same fonts as they were before you began, shown once they changed. A style there was already in place: leave it unless the goal asks to change it.
 - menus: the app's menu-bar commands, as Menu > Item, with the shortcut in brackets when there is one.
-- windows: the other windows on screen: App — "title", or a browser's app name alone. Use "open" with an app name to work in another app; for another window of the app you are in, pick it from the app's Window menu (a document listed here is already open: never look for it with File > Open).
+- windows: the other windows on screen: App — "title", or a browser's app name alone. Use "open" with an app name to work in another app, or with a window's line as listed here to work in that window. A document listed here is already open: never look for it with File > Open.
 - screen_text or look: words read from the window's pixels, when its element list is thin or after you asked to look.
 - this_mac: facts about this Mac: its macOS version, computer name, model, memory, free space, light or dark mode, the date and time, the battery, and the person's default browser.
 
@@ -42,7 +42,7 @@ Each action has "do" and the fields its kind takes, exactly as in the examples b
 - {"do": "key", "keys": "cmd+n"}: press a key or chord in the window: "return", "tab", "escape", "cmd+s", "cmd+shift+z", "down".
 - {"do": "menu", "path": ["Format", "Font", "Bigger"]}: press a menu-bar command, by its path exactly as listed under menus.
 - {"do": "scroll", "n": 2, "dir": "down"}: scroll element 2 (or the window with n null) "up" or "down".
-- {"do": "open", "app": "Notes"}: open an app, or switch to it if it is running. You then work in its window, from the next turn.
+- {"do": "open", "app": "Notes"}: open an app, or switch to it if it is running. You then work in its window, from the next turn. {"do": "open", "app": "TextEdit — \"notes.txt\""}, a window written as listed under windows, switches you to that window, another document of the app you are in included.
 - {"do": "go", "url": "https://en.wikipedia.org/wiki/Octopus", "app": null}: open a web address (https) in the background, in the browser "app" names. A goal that names a browser ("open them in Safari") gets that browser as app ("Safari") on every go of that goal; so does a page that must stay in the browser you are in. null opens it in the person's own browser (this_mac's default browser), where they are signed in. You then work on that page, from the next turn, with its numbered controls. "open" takes you back to an app.
 - {"do": "select", "n": 3}: select a row, tab or item 3.
 - {"do": "select", "n": 5, "text": "Shopping list"}: select that text inside text field or text area 5, its first occurrence, written exactly as the field holds it. The person's cursor and focus stay put. A menu command or key then acts on that text alone, like Format > Font > Bold on just a title. Its result names the selected text's font when the app tells it ("Helvetica-Bold 12 pt"): the field's text shows no bold or size. Check a format change in styles, or, without styles, by selecting the text again, before you press anything twice.
