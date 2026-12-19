@@ -5684,18 +5684,90 @@ async fn a_part_no_step_did_is_judged_by_the_audit_not_vetoed_by_the_words() {
     assert_eq!(llm.audits().len(), 1);
 }
 
-/// The audit doesn't see it done, and neither does the reasoning model that said it: nothing
-/// was done, so the run stops as before.
+/// A part the words ask for that the audit doesn't see done is no reason to stop: the agent
+/// hears why and goes on. Live 2026-12-19: asked to get links from one bot's chat, every model
+/// said done on another chat's, the audit said which chat was open, and the run stopped there.
 #[tokio::test(start_paused = true)]
-async fn a_follow_up_the_audit_does_not_see_done_still_stops() {
+async fn a_finish_the_audit_rejects_hears_why_and_goes_on() {
     let llm = ScriptLlm::new(vec![
-        says(turn("It is already finished", vec![], true)),
-        says(turn("It is already finished", vec![], true)),
+        says(turn("It already says hello", vec![], true)),
+        says(turn("It already says hello", vec![], true)),
+        Box::new(|seen: &str| {
+            assert!(seen.contains("Not done yet: the note is empty"), "{seen}");
+            turn(
+                "Writing hello",
+                vec![act(
+                    json!({"do": "type", "n": n_of(seen, "Note"), "text": "hello"}),
+                )],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Done", vec![], true)),
     ]);
     llm.script_verdicts(&[
-        r#"{"verdict":"not_achieved","reason":"the list is unfinished"}"#,
-        r#"{"verdict":"not_achieved","reason":"two items are still unticked"}"#,
+        r#"{"verdict":"not_achieved","reason":"the note is empty"}"#,
+        r#"{"verdict":"not_achieved","reason":"the note is empty"}"#,
+        r#"{"verdict":"achieved","reason":"the note says hello"}"#,
     ]);
+    let h = cloud_harness(llm.clone());
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("check the note and then write hello if it's missing"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(matches!(out.end, DriveEnd::Done { .. }), "{:?}", out.end);
+    let words: Vec<String> = typed(&h.s.fake).into_iter().map(|(_, t)| t).collect();
+    assert_eq!(words, ["hello"]);
+}
+
+/// What the agent tells the person is part of its claim: the audit reads it, so a goal that
+/// asks to be told something is not rejected for an answer the audit was never shown.
+#[tokio::test(start_paused = true)]
+async fn the_audit_reads_what_the_agent_tells_the_person() {
+    let llm = ScriptLlm::new(vec![
+        says(answer_turn(
+            "It already says hello, and below it: eggs, bread",
+        )),
+        says(answer_turn(
+            "It already says hello, and below it: eggs, bread",
+        )),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":"the note says hello"}"#]);
+    let h = cloud_harness(llm.clone());
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("check the note and then write hello if it's missing"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(matches!(out.end, DriveEnd::Done { .. }), "{:?}", out.end);
+    let audit = text_of(&llm.audits()[0], 0);
+    assert!(
+        audit.contains("It already says hello, and below it: eggs, bread"),
+        "{audit}"
+    );
+}
+
+/// The audit doesn't see it done, and neither does the reasoning model that said it: the agent
+/// hears why each time, and when it still says done with nothing done, the run stops saying why.
+#[tokio::test(start_paused = true)]
+async fn a_follow_up_the_audit_never_sees_done_stops_saying_why() {
+    let llm = ScriptLlm::new(
+        (0..4)
+            .map(|_| says(turn("It is already finished", vec![], true)))
+            .collect(),
+    );
+    llm.script_verdicts(
+        &[
+            r#"{"verdict":"not_achieved","reason":"the list is unfinished"}"#,
+            r#"{"verdict":"not_achieved","reason":"two items are still unticked"}"#,
+        ]
+        .repeat(3),
+    );
     let h = cloud_harness(llm.clone());
     let out = drive(
         &h.s.ctx,
@@ -5704,8 +5776,15 @@ async fn a_follow_up_the_audit_does_not_see_done_still_stops() {
         h.host.as_ref(),
     )
     .await;
-    assert_eq!(out.end, DriveEnd::Stopped(copy::DRIVE_INCOMPLETE.into()));
-    assert_eq!(llm.audits().len(), 2);
+    assert_eq!(
+        out.end,
+        DriveEnd::Stopped("I couldn't confirm it all worked: two items are still unticked.".into())
+    );
+    assert_eq!(out.turns, 4);
+    assert!(
+        llm.seen(2)
+            .contains("Not done yet: two items are still unticked")
+    );
 }
 
 /// Live 2026-12-19: today's Tango was solved before the run began. The reasoning model saw the

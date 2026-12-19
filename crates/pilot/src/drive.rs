@@ -2149,11 +2149,22 @@ fn verdict_schema() -> Value {
 /// The reminder for an "open X and …" whose action after opening is not yet done.
 const FOLLOW_UP_UNVERIFIED: &str = "The action requested after opening is still unverified. Continue from this window. Never repeat an action that may have landed.";
 
-/// A "done" to audit: the goal, the history and the window as text, and the picture of the
-/// window the agent judged it from, if any.
+/// A run whose "done" the audit rejected once too often: what the agent found stays the
+/// person's to read, ahead of the objection.
+fn audit_refused(answer: Option<&str>, reason: &str) -> DriveEnd {
+    let found = answer.map_or_else(String::new, |a| format!("{} ", full_stop(&clip(a, 240))));
+    DriveEnd::Stopped(format!(
+        "{found}I couldn't confirm it all worked: {}.",
+        clip(reason, 160).trim_end_matches('.')
+    ))
+}
+
+/// A "done" to audit: the goal, the history and the window as text, the picture of the window
+/// the agent judged it from, if any, and what it tells the person.
 struct Claim {
     state: String,
     seen: Option<Vec<u8>>,
+    answer: Option<String>,
 }
 
 /// Audits a "done" against the window: its text first and, where the text can't show it (a
@@ -2168,13 +2179,26 @@ async fn audit_claim(
     page: bool,
     goal: &Goal,
     by: Mind,
-    Claim { state, seen }: Claim,
+    Claim {
+        state,
+        seen,
+        answer,
+    }: Claim,
 ) -> Option<Verdict> {
     let span = ctx
         .tracer
         .start(names::DRIVE_VERIFY)
         .utterance(goal.utterance)
         .agent(&ctx.name);
+    // What the agent tells the person is part of what it claims: a goal that asks to be told
+    // something is judged with the telling.
+    let state = match answer.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
+        Some(answer) => format!(
+            "{state}\n<answer>{}</answer>\nThe answer is what the agent tells the person.",
+            clip(answer, MAX_ANSWER)
+        ),
+        None => state,
+    };
     let audit = format!("{state}\nThe agent says the goal is reached. Audit it.");
     let pictured_audit = format!("{audit}\n{JUDGE_THE_IMAGE}");
     let sees = llm.uses_cloud_for(LlmRole::Deep);
@@ -6652,7 +6676,8 @@ async fn run(
             };
             // "Open X and finish Y" with Y found done already (a puzzle solved earlier): with
             // nothing changed (a look changes nothing) and a second "done", the window decides.
-            // The audit sees it reached, or the run stops.
+            // The audit sees it reached, or the agent hears why not and goes on, as often as a
+            // rejected "done" may be sent back.
             if let Some(message) = missing {
                 if !reminded {
                     reminded = true;
@@ -6668,10 +6693,8 @@ async fn run(
                 if judged {
                     host.progress(Progress::CheckResult);
                 }
-                settled = judged
-                    && !ctx.cfg.dry_run
-                    && llm.uses_cloud_for(LlmRole::Plan)
-                    && audit_claim(
+                let verdict = if judged && !ctx.cfg.dry_run && llm.uses_cloud_for(LlmRole::Plan) {
+                    audit_claim(
                         ctx,
                         llm,
                         win,
@@ -6689,12 +6712,27 @@ async fn run(
                                 limits.max_turns,
                             ),
                             seen: seen.clone(),
+                            answer: plan.answer.clone(),
                         },
                     )
                     .await
-                        == Some(Verdict::Achieved);
-                if !settled {
-                    return DriveEnd::Stopped(copy::DRIVE_INCOMPLETE.into());
+                } else {
+                    None
+                };
+                match verdict {
+                    Some(Verdict::Achieved) => settled = true,
+                    Some(Verdict::NotAchieved(reason)) => {
+                        if rejections >= MAX_REJECTIONS {
+                            return audit_refused(plan.answer.as_deref(), &reason);
+                        }
+                        rejections += 1;
+                        retry_plan = true;
+                        harder = true;
+                        scratch.widen = true;
+                        history.push(format!("Not done yet: {}", clip(&reason, 160)));
+                        continue;
+                    }
+                    _ => return DriveEnd::Stopped(copy::DRIVE_INCOMPLETE.into()),
                 }
             }
             // A menu command that changed nothing is evidence against "done". The agent checks
@@ -6798,20 +6836,13 @@ async fn run(
                             limits.max_turns,
                         ),
                         seen,
+                        answer: plan.answer.clone(),
                     },
                 )
                 .await;
                 if let Some(Verdict::NotAchieved(reason)) = verdict {
-                    // What the agent found stays the person's to read, ahead of the objection.
                     if rejections >= MAX_REJECTIONS {
-                        let found = plan
-                            .answer
-                            .as_deref()
-                            .map_or_else(String::new, |a| format!("{} ", full_stop(&clip(a, 240))));
-                        return DriveEnd::Stopped(format!(
-                            "{found}I couldn't confirm it all worked: {}.",
-                            clip(&reason, 160).trim_end_matches('.')
-                        ));
+                        return audit_refused(plan.answer.as_deref(), &reason);
                     }
                     rejections += 1;
                     retry_plan = true;
