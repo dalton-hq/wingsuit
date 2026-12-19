@@ -970,6 +970,11 @@ fn styles_at_start(start: &str, now: &str) -> Option<String> {
     Some(format!("<styles_at_start>\n{body}</styles_at_start>\n"))
 }
 
+/// The longest question or answer a run ends with. A long job ends saying what is done, what is
+/// left and what the person must decide: cut short, it loses the part they need.
+const MAX_ASK: usize = 800;
+const MAX_ANSWER: usize = 1200;
+
 fn clip(s: &str, max: usize) -> String {
     let one: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
     if one.chars().count() > max {
@@ -6124,7 +6129,7 @@ async fn run(
             ctx.ui.send(CoreMsg::Bar(bar_driving(&ctx.name, &note)));
         }
         if let Some(q) = plan.ask {
-            let q = clip(&q, 200);
+            let q = clip(&q, MAX_ASK);
             // Before the person is asked, the reasoning model gets one look to resolve it.
             if mind == Mind::Quick && !reason_down && can_escalate(llm) {
                 mind = Mind::Deep;
@@ -6209,7 +6214,7 @@ async fn run(
                 }
             }
             let done = DriveEnd::Done {
-                answer: plan.answer.map(|a| clip(&a, 300)),
+                answer: plan.answer.map(|a| clip(&a, MAX_ANSWER)),
             };
             // Words that came in while it planned or checked change the goal it judged done.
             if let Some(added) = added_before_done(&done, host) {
@@ -6598,7 +6603,7 @@ async fn run(
         // what the loop would do.
         if ctx.cfg.dry_run {
             return DriveEnd::Done {
-                answer: plan.answer.map(|a| clip(&a, 300)),
+                answer: plan.answer.map(|a| clip(&a, MAX_ANSWER)),
             };
         }
         // Every step of a batch said to finish the goal ran: the next look is its "done", for

@@ -12270,3 +12270,52 @@ async fn a_drag_without_both_ends_is_guided() {
         "the cloud schema has no spot drag: {second}"
     );
 }
+
+/// A long job ends saying what is done, what is left and what the person must decide. Live
+/// 2026-12-19: finishing Google Analytics' open tasks ended on a question cut at 200 characters,
+/// mid-sentence, before it said what it needed. The question reaches the person whole.
+#[tokio::test(start_paused = true)]
+async fn a_long_jobs_closing_question_reaches_the_person_whole() {
+    let question = "Done: data collection is set up (the web stream is receiving traffic) and the \
+        accounts are connected. Left: Create audiences and the ad-targeting task are locked until \
+        the property has more data; linking Google Ads needs an Ads account, and the first-party \
+        data tasks need consent settings only you can choose. Should I turn on Google signals and \
+        set the data retention to 14 months, or leave those as they are?";
+    assert!(question.chars().count() > 400);
+    let mut asks = turn("Need your decision", vec![], false);
+    asks["ask"] = json!(question);
+    let llm = ScriptLlm::new(vec![says(asks.clone()), says(asks)]);
+    let h = cloud_harness(llm.clone());
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("finish the open setup tasks"),
+        h.host.as_ref(),
+    )
+    .await;
+    let one: String = question.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(out.end, DriveEnd::Asked(one));
+}
+
+/// The same for a long job's closing answer: what it found, whole.
+#[tokio::test(start_paused = true)]
+async fn a_long_jobs_closing_answer_reaches_the_person_whole() {
+    let summary = "All six task groups are checked. Get started: data collection is set up, the \
+        web stream receives traffic. Connect your accounts: complete. Enhance your reporting: \
+        Create audiences is locked until the property has more data. Optimize your advertising: \
+        linking Google Ads needs an Ads account. Add first-party data: four tasks need consent \
+        choices only you can make. Fix data issues: none detected.";
+    assert!(summary.chars().count() > 300);
+    let llm = ScriptLlm::new(vec![says(answer_turn(summary))]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":"every group was read"}"#]);
+    let h = cloud_harness(llm.clone());
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("what's left in the open setup tasks?"),
+        h.host.as_ref(),
+    )
+    .await;
+    let one: String = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(out.end, DriveEnd::Done { answer: Some(one) });
+}
