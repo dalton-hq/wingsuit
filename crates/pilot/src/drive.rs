@@ -1934,6 +1934,26 @@ fn turn_text(
     )
 }
 
+/// How far a checklist got, for the trace: its parts done (`[x]`), left (`[ ]`, `[>]`) and
+/// blocked (`[!]`), in the marks the prompt asks for. Never its words. Null without one.
+fn checklist_counts(list: Option<&str>) -> Value {
+    let Some(list) = list else {
+        return Value::Null;
+    };
+    let (mut done, mut left, mut blocked) = (0, 0, 0);
+    for line in list.lines() {
+        let mark = line.trim_start().trim_start_matches(['-', '*', ' ']);
+        if mark.starts_with("[x]") || mark.starts_with("[X]") {
+            done += 1;
+        } else if mark.starts_with("[!]") {
+            blocked += 1;
+        } else if mark.starts_with("[ ]") || mark.starts_with("[>]") {
+            left += 1;
+        }
+    }
+    json!({"done": done, "left": left, "blocked": blocked})
+}
+
 /// The longest checklist a turn keeps: past it, the end is cut.
 const MAX_CHECKLIST: usize = 2000;
 
@@ -5975,6 +5995,7 @@ async fn run(
         span.attr("actions", json!(plan.actions.len()))
             .attr("done", json!(plan.done))
             .attr("note", json!(plan.note))
+            .attr("checklist", checklist_counts(checklist.as_deref()))
             .end();
         match ticket.current(ctx) {
             Ok(true) => {}

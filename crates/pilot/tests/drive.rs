@@ -12319,3 +12319,39 @@ async fn a_long_jobs_closing_answer_reaches_the_person_whole() {
     let one: String = summary.split_whitespace().collect::<Vec<_>>().join(" ");
     assert_eq!(out.end, DriveEnd::Done { answer: Some(one) });
 }
+
+/// The trace shows how far a long job's checklist got, turn by turn: how many parts are done,
+/// left and blocked. Never the checklist's words.
+#[tokio::test(start_paused = true)]
+async fn the_trace_counts_the_checklist_but_never_its_words() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|_: &str| {
+            let mut t = turn("Checking", vec![act(json!({"do": "wait"}))], false);
+            t["checklist"] = json!(
+                "[x] secret alpha\n[>] secret beta\n[ ] secret gamma\n[!] secret delta: needs you"
+            );
+            t.to_string()
+        }),
+        says(turn("Checking", vec![act(json!({"do": "wait"}))], false)),
+        says(answer_turn("Three of four are done.")),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":"read"}"#]);
+    let h = cloud_harness(llm.clone());
+    drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("finish the setup list"),
+        h.host.as_ref(),
+    )
+    .await;
+    let turns = marks_named(&h.s.sink, "drive.turn");
+    let first = &turns[0].attrs["checklist"];
+    assert_eq!(
+        *first,
+        json!({"done": 1, "left": 2, "blocked": 1}),
+        "{turns:?}"
+    );
+    // A turn that leaves the checklist as it was still shows where it stands.
+    assert_eq!(turns[1].attrs["checklist"], *first, "{turns:?}");
+    assert!(!format!("{turns:?}").contains("secret"), "{turns:?}");
+}
