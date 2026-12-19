@@ -75,6 +75,7 @@ fn setup_with(audit: &str, recheck: &str) -> Setup {
     fs::write(source.join("two.txt"), "unselected payload").unwrap();
     let opener = Arc::new(FakeOpener::default());
     let model = Arc::new(FakeLlm::new(vec![
+        end_turn(FILES_TURN),
         end_turn(PICK),
         end_turn(audit),
         end_turn(recheck),
@@ -134,8 +135,9 @@ async fn a_reviewed_subset_is_a_real_copy_and_both_window_bindings_are_released(
             .unwrap()
             .ino()
     );
-    assert_eq!(s.model.requests().len(), 2);
-    let data = format!("{:?}", s.model.requests());
+    // The task loop's turn that handed the request over, then the tool's two reads.
+    assert_eq!(s.model.requests().len(), 3);
+    let data = format!("{:?}", &s.model.requests()[1..]);
     assert!(data.contains("one.txt") && data.contains("two.txt"));
     assert!(!data.contains("payload") && !data.contains(s.parent.to_str().unwrap()));
     assert!(!format!("{:?}", s.p.sink.spans()).contains("one.txt"));
@@ -156,7 +158,7 @@ async fn an_unresolved_disagreement_or_incomplete_inventory_never_authorizes_a_c
         let s = setup(audit);
         type_in(&s.p, REQUEST).await;
         idle(&s.p).await;
-        assert_eq!(s.model.requests().len(), 3);
+        assert_eq!(s.model.requests().len(), 4);
         assert!(matches!(&outcomes(&s.p)[..], [StepOutcome::Question(_)]));
         assert!(s.opener.files().is_empty());
         assert!(!s.parent.join("Showcase").exists());
@@ -168,7 +170,8 @@ async fn an_independent_read_must_reproduce_a_whole_existing_partition() {
     let s = setup_with(OTHER, PICK);
     type_in(&s.p, REQUEST).await;
     idle(&s.p).await;
-    let requests = s.model.requests();
+    // The handoff turn first, then the tool's pick, audit and independent re-read.
+    let requests = s.model.requests()[1..].to_vec();
     assert_eq!(requests.len(), 3);
     let (_, last) = &requests[2];
     assert_eq!(

@@ -37,7 +37,7 @@ fn setup_with(body: &str, pick: &str, cfg: PilotConfig, llm: Option<Arc<LlmRoute
     fs::write(folder.join("forest.png"), PNG).unwrap();
     fs::write(folder.join("mist.png"), PNG).unwrap();
     let opener = Arc::new(FakeOpener::default());
-    let model = Arc::new(FakeLlm::new(vec![end_turn(pick)]));
+    let model = Arc::new(FakeLlm::new(vec![end_turn(FILES_TURN), end_turn(pick)]));
     let p = with_files(
         opener.clone(),
         cfg,
@@ -148,7 +148,8 @@ async fn the_brief_selects_one_file_and_the_file_supplies_dimensions() {
             && text.contains("forest.png")),
             "{reply:?}"
         );
-        assert_eq!(model.requests().len(), 1);
+        // The task loop's turn that handed the request over, then the image tool's own.
+        assert_eq!(model.requests().len(), 2);
         let sent = format!("{:?}", model.requests());
         assert!(sent.contains("forest.png") && !sent.contains("ImagePng"));
         assert!(!format!("{:?}", p.sink.spans()).contains("forest.png"));
@@ -202,7 +203,7 @@ async fn ambiguous_untrusted_or_unsupported_evidence_never_opens_a_file() {
         idle(&s.p).await;
         assert!(s.opener.files().is_empty(), "{body} {pick}");
         if body.contains("report.pdf") || body.contains("../") || body.contains("Password") {
-            assert!(s.model.requests().is_empty(), "{body}");
+            assert!(s.model.requests().len() <= 1, "{body}");
         }
         assert_eq!(snapshots_of(&s.p.fake, MAIL), 0);
     }
@@ -228,8 +229,9 @@ async fn a_view_request_cannot_hide_writes_negation_or_another_source() {
         type_task(&s.p, "pick", &request, None).await;
         idle(&s.p).await;
         assert!(s.opener.files().is_empty(), "{request}");
-        assert_eq!(snapshots_of(&s.p.fake, BRIEF), 0, "{request}");
-        assert!(s.model.requests().is_empty(), "{request}");
+        // At most the task loop's one look before it handed the request over.
+        assert!(snapshots_of(&s.p.fake, BRIEF) <= 1, "{request}");
+        assert!(s.model.requests().len() <= 1, "{request}");
     }
 }
 
@@ -423,13 +425,16 @@ async fn cloud_selects_synthetic_images() {
     #[async_trait]
     impl LlmClient for Synthetic {
         async fn complete(&self, model: &str, req: &LlmRequest) -> Result<LlmResponse, LlmError> {
-            assert!(req.json_schema.as_ref().unwrap()["properties"]["choice"].is_object());
-            assert!(
-                req.messages
-                    .iter()
-                    .flat_map(|m| m.parts.iter())
-                    .all(|p| matches!(p, wingsuit_llm::Part::Text(_)))
-            );
+            // The image tool's own question carries words only. The task loop's turn before it
+            // (which hands the request to the tool) is the agent's.
+            if req.json_schema.as_ref().unwrap()["properties"]["choice"].is_object() {
+                assert!(
+                    req.messages
+                        .iter()
+                        .flat_map(|m| m.parts.iter())
+                        .all(|p| matches!(p, wingsuit_llm::Part::Text(_)))
+                );
+            }
             let result = self.0.complete(model, req).await?;
             println!(
                 "Synthetic {model} {} input tokens, {} output tokens: {}",
@@ -589,7 +594,7 @@ async fn the_position_of_a_row_cannot_override_its_scope_status_or_numeric_revis
             matches!(&result[..],[(_,StepOutcome::Answered{text})] if text=="120 × 60"),
             "{result:?}"
         );
-        assert!(s.model.requests().is_empty());
+        assert!(s.model.requests().len() <= 1);
     }
 }
 
@@ -609,7 +614,7 @@ async fn ambiguous_revisions_different_types_and_path_components_cannot_open() {
         type_task(&s.p, "rank", REVISIONS, None).await;
         idle(&s.p).await;
         assert!(s.opener.files().is_empty(), "{body}");
-        assert!(s.model.requests().is_empty(), "{body}");
+        assert!(s.model.requests().len() <= 1, "{body}");
     }
 }
 
@@ -637,7 +642,12 @@ async fn concise_property_requests_receive_only_the_property() {
         let result = task_outcomes(&s.p, "shape");
         assert!(
             matches!(&result[..],[(_,StepOutcome::Answered{text})] if *text==expected),
-            "{question} {result:?}"
+            "{question} {result:?} {:?}",
+            s.p.sink
+                .spans()
+                .iter()
+                .map(|x| (x.name.clone(), x.attrs.to_string()))
+                .collect::<Vec<_>>()
         );
     }
 }
@@ -682,7 +692,7 @@ async fn a_revision_register_honors_the_requested_role_and_reports_only_verified
         s.opener.files(),
         vec![(folder.join("forest.png"), Some("Preview".into()))]
     );
-    assert!(s.model.requests().is_empty());
+    assert!(s.model.requests().len() <= 1);
 }
 
 #[tokio::test]
@@ -750,7 +760,16 @@ async fn a_stale_desktop_listing_can_be_refreshed_but_cannot_attest_to_the_open_
                 .spans()
                 .into_iter()
                 .find(|span| span.attrs["action"] == "open_image")
-                .expect("image verification status")
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{case}: no image verification status: {reply:?} {:?}",
+                        s.p.sink
+                            .spans()
+                            .iter()
+                            .map(|x| (x.name.clone(), x.attrs.to_string()))
+                            .collect::<Vec<_>>()
+                    )
+                })
                 .attrs;
         assert!(!status.to_string().contains("forest.png"));
         assert!(!status.to_string().contains("Studio"));

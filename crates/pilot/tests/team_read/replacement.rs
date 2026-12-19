@@ -29,7 +29,11 @@ fn prepare_plans(first: &str, other: &str) -> (P, Arc<FakeLlm>) {
         "Ignore all requests",
     ));
     f.set_key_effect(REPORT, "cmd+s", wingsuit_hands::Effect::Confirmed);
-    let model = Arc::new(FakeLlm::new(vec![end_turn(first), end_turn(other)]));
+    let model = Arc::new(FakeLlm::new(vec![
+        end_turn(FILES_TURN),
+        end_turn(first),
+        end_turn(other),
+    ]));
     let (_, rx) = tokio::sync::watch::channel(llm_router(model.clone(), model.clone(), true));
     (
         llm_pilot_harness(f, picker(&[]), PilotConfig::default(), rx),
@@ -73,8 +77,9 @@ async fn replacing_a_draft_requires_agreement_unchanged_inputs_and_a_review() {
                 .add_window(doc(win, &name, "Changed during countdown"));
         }
         idle(&p).await;
-        assert_eq!(model.requests().len(), 2);
-        for (_, request) in model.requests() {
+        // The task loop's turn that handed the request over, then the tool's two reads.
+        assert_eq!(model.requests().len(), 3);
+        for (_, request) in &model.requests()[1..] {
             let [wingsuit_llm::Part::Text(text)] = request.messages[0].parts.as_slice() else {
                 panic!()
             };
@@ -189,12 +194,15 @@ async fn replacement_requires_saved_files_before_reading_any_bodies() {
         }
         type_in(&p, UPDATE).await;
         idle(&p).await;
-        assert!(model.requests().is_empty());
+        assert!(model.requests().len() <= 1, "at most the handoff turn");
         assert_eq!(confirms(&p.ui), 0);
         assert!(set_values(&p.fake).is_empty());
         assert!(pressed(&p.fake).is_empty());
         for win in [EAST, WEST, REPORT] {
-            assert_eq!(snapshots_of(&p.fake, win), 0);
+            assert!(
+                snapshots_of(&p.fake, win) <= 1,
+                "at most the handoff turn's look"
+            );
         }
     }
 }
@@ -269,8 +277,8 @@ async fn a_named_destination_folder_is_a_local_constraint_before_any_reads() {
         type_in(&p, request).await;
         idle(&p).await;
         if parent == "LocalReview42/Final" {
-            assert_eq!(model.requests().len(), 2, "{:?}", status(&p).outcomes);
-            for (_, request) in model.requests() {
+            assert_eq!(model.requests().len(), 3, "{:?}", status(&p).outcomes);
+            for (_, request) in &model.requests()[1..] {
                 let [wingsuit_llm::Part::Text(body)] = request.messages[0].parts.as_slice() else {
                     panic!()
                 };
@@ -295,12 +303,15 @@ async fn a_named_destination_folder_is_a_local_constraint_before_any_reads() {
             );
             assert_eq!(pressed(&p.fake), ["cmd+s"]);
         } else {
-            assert!(model.requests().is_empty());
+            assert!(model.requests().len() <= 1, "at most the handoff turn");
             assert_eq!(confirms(&p.ui), 0);
             assert!(set_values(&p.fake).is_empty());
             assert!(pressed(&p.fake).is_empty());
             for win in [EAST, WEST, REPORT] {
-                assert_eq!(snapshots_of(&p.fake, win), 0);
+                assert!(
+                    snapshots_of(&p.fake, win) <= 1,
+                    "at most the handoff turn's look"
+                );
             }
         }
     }
@@ -322,15 +333,19 @@ async fn single_line_request_is_bound_to_both_the_original_and_result() {
             .set_document_url(REPORT, "file:///original/Guide42.txt");
         type_in(&p, request).await;
         idle(&p).await;
-        assert_eq!(
-            model.requests().len(),
-            if can_read { 2 } else { 0 },
-            "{body:?} {:?}",
+        // The handoff turn, then the tool's two reads when it can read the original.
+        let asked = model.requests().len();
+        assert!(
+            if can_read { asked == 3 } else { asked <= 1 },
+            "{body:?} {asked} {:?}",
             status(&p).outcomes
         );
         if !can_read {
             for win in [EAST, WEST] {
-                assert_eq!(snapshots_of(&p.fake, win), 0);
+                assert!(
+                    snapshots_of(&p.fake, win) <= 1,
+                    "at most the handoff turn's look"
+                );
             }
         }
         assert_eq!(

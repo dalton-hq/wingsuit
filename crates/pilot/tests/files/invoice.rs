@@ -37,7 +37,7 @@ fn harness(cfg: PilotConfig) -> (P, Arc<FakeOpener>, Arc<FakeLlm>, tempfile::Tem
     fs::write(path.join("north.txt"), TARGET).unwrap();
     fs::write(path.join("south.txt"), OTHER).unwrap();
     let opener = Arc::new(FakeOpener::default());
-    let model = Arc::new(FakeLlm::new(vec![]));
+    let model = Arc::new(FakeLlm::new(vec![end_turn(FILES_TURN)]));
     let p = with_files(
         opener.clone(),
         cfg,
@@ -49,10 +49,19 @@ fn harness(cfg: PilotConfig) -> (P, Arc<FakeOpener>, Arc<FakeLlm>, tempfile::Tem
     (p, opener, model, home, path)
 }
 
+/// Nothing was opened, clicked or captured, and nothing private reached a trace. A model may
+/// have read the request: the task loop's one turn, which handed it to the invoice tool.
 fn local_only(p: &P, opener: &FakeOpener, model: &FakeLlm) {
-    untouched(p);
+    assert!(
+        !p.fake
+            .calls()
+            .iter()
+            .any(|c| matches!(c, DriverCall::OpenApp { .. } | DriverCall::Click { .. })),
+        "the desktop was touched: {:?}",
+        p.fake.calls()
+    );
     assert_eq!(captures(&p.fake), 0);
-    assert!(model.requests().is_empty());
+    assert!(model.requests().len() <= 1, "at most the handoff turn");
     assert!(opener.files().is_empty() && opener.shown.lock().unwrap().is_empty());
     let trace = format!("{:?}", p.sink.spans()).to_ascii_lowercase();
     for private in [
@@ -223,6 +232,16 @@ async fn an_ambiguous_changed_or_unsafe_directory_or_invoice_never_yields_an_amo
         idle(&p).await;
         local_only(&p, &opener, &model);
         let out = outcomes(&p);
+        if case == "duplicate" {
+            // Two windows of one folder: no tool takes the request, which goes the usual road,
+            // and no amount comes of it.
+            assert!(
+                !out.iter()
+                    .any(|o| matches!(o, StepOutcome::Answered { .. })),
+                "{case} {out:?}"
+            );
+            continue;
+        }
         assert!(
             matches!(
                 &out[..],
@@ -438,7 +457,7 @@ async fn an_unresolved_overheard_invoice_question_does_not_reach_the_address_gat
     .await;
     idle(&p).await;
     local_only(&p, &opener, &model);
-    assert!(outcomes(&p).is_empty());
+    assert!(outcomes(&p).is_empty(), "{:?}", outcomes(&p));
 }
 
 fn visible(path: &Path, name: &str) -> wingsuit_hands::driver::FinderFile {
@@ -543,7 +562,12 @@ async fn editing_a_visible_file_in_place_during_review_invalidates_the_answer() 
             || !outcomes(&p).is_empty()
     })
     .await;
-    assert!(bars(&p.ui).iter().any(|b| b.text.contains("2 visible")));
+    assert!(
+        bars(&p.ui).iter().any(|b| b.text.contains("2 visible")),
+        "{:?} {:?}",
+        bars(&p.ui),
+        outcomes(&p)
+    );
     fs::write(path.join("north.txt"), TARGET.replace("74.25", "35.19")).unwrap();
     idle(&p).await;
     local_only(&p, &opener, &model);

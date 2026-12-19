@@ -251,6 +251,13 @@ pub trait DriveHost: Send + Sync {
         false
     }
 
+    /// Whether one of Wingsuit's own file tools takes this request as the person said it (a
+    /// folder of invoices to total, a brief's files to copy, a picture a brief describes, a
+    /// document to replace, text to save as a new file). The agent picks them with "files".
+    fn file_tools(&self) -> bool {
+        false
+    }
+
     /// Words the user said to this loop while it worked, oldest first, each given once. The
     /// loop adds them to its goal before it next looks and plans.
     fn steer(&self) -> Vec<String> {
@@ -320,6 +327,9 @@ pub enum DriveEnd {
     /// The model found the page cannot do the goal at all (the wrong variant, only a demo, an
     /// account needed); the text says why. A caller that chose the page can try another.
     Unsuitable(String),
+    /// The model handed the request to Wingsuit's own file tools ([`DriveHost::file_tools`]):
+    /// the caller runs the one that takes it.
+    Handoff,
     Cancelled,
     /// An action ended the loop with this outcome (a blackout window, a refused risky action).
     Ended(StepOutcome),
@@ -358,6 +368,8 @@ impl Driven {
             }
             DriveEnd::Cancelled => StepOutcome::Cancelled,
             DriveEnd::Ended(out) => out.clone(),
+            // The file tool the caller runs next says how it went.
+            DriveEnd::Handoff => StepOutcome::Deferred,
         }
     }
 }
@@ -438,6 +450,8 @@ pub enum Verb {
     /// Press element `n` (or the spot `at`), move it onto element `to` (or the spot `to_at`) and
     /// let go: one drag in the background. A drop on the Trash is a delete, and counts down.
     Drag,
+    /// Hand the request to Wingsuit's own file tools, which finish it: ends the run.
+    Files,
 }
 
 impl Verb {
@@ -459,6 +473,7 @@ impl Verb {
             Verb::Close => "close",
             Verb::Go => "go",
             Verb::Drag => "drag",
+            Verb::Files => "files",
         }
     }
 }
@@ -604,7 +619,7 @@ pub fn drive_schema() -> Value {
                     // A union holds at most 16 variants: kinds with the same fields share one.
                     kind(&["leave", "wait"], json!({"text": string})),
                     kind(&["wait"], json!({"gone": string})),
-                    kind(&["wait", "look", "think", "close"], json!({})),
+                    kind(&["wait", "look", "think", "close", "files"], json!({})),
                 ]}
             },
             "done": {"type": "boolean"},
@@ -1206,7 +1221,9 @@ async fn observe(
         }
     };
     let sources = crate::sources::references(&goal.text);
-    let reading_file = !page && !sources.is_empty() && crate::sources::read_only(&goal.text);
+    // The goal reads one named file: the window must show that file. Words that seem to name
+    // several (or a "file size") leave the agent to read the window like any other goal.
+    let reading_file = !page && sources.len() == 1 && crate::sources::read_only(&goal.text);
     // The same window ID can now show another tab or another document.
     // Verify identity before building a prompt, including the first turn.
     if snap.info.win != win.win
@@ -1217,7 +1234,6 @@ async fn observe(
         || web::private_browser_window(&snap.info)
         || (reading_file
             && (snap.info.title != win.title
-                || sources.len() != 1
                 || sources[0]
                     .window(std::slice::from_ref(&snap.info), &ctx.cfg)
                     .is_none()))
@@ -3148,7 +3164,9 @@ fn describe(act: &Act, obs: &Observed) -> (String, String) {
             (Some(from), Some(to)) => format!("{from} onto {to}"),
             (from, _) => from.unwrap_or_default(),
         },
-        Verb::Wait | Verb::Look | Verb::Think | Verb::Leave | Verb::Close => String::new(),
+        Verb::Wait | Verb::Look | Verb::Think | Verb::Leave | Verb::Close | Verb::Files => {
+            String::new()
+        }
         // The site, not the whole address: the line is shown, and paths can be private.
         Verb::Go => act
             .url
@@ -3785,6 +3803,8 @@ async fn act_one(
         Verb::Size => return Did::failed("the size tool runs from the batch"),
         // The batch loop ends the run on a leave before it reaches the app.
         Verb::Leave => return Did::failed("leaving ends the run from the batch"),
+        // The batch loop hands the request to the file tools before it reaches the app.
+        Verb::Files => return Did::failed("the file tools run from the batch"),
         Verb::Close => {
             let Some(page) = page else {
                 return Did::failed(
@@ -5156,7 +5176,10 @@ fn show_end(ctx: &AgentCtx, end: &DriveEnd) {
         DriveEnd::Stopped(text) | DriveEnd::Unsuitable(text) => {
             ctx.ui.send(CoreMsg::Bar(bar_problem(&ctx.name, text)));
         }
-        DriveEnd::Done { answer: None } | DriveEnd::Cancelled | DriveEnd::Ended(_) => {}
+        DriveEnd::Done { answer: None }
+        | DriveEnd::Cancelled
+        | DriveEnd::Ended(_)
+        | DriveEnd::Handoff => {}
     }
 }
 
@@ -5883,7 +5906,8 @@ async fn run(
         {
             return DriveEnd::Stopped(copy::DRIVE_PAGE_CHANGED.into());
         }
-        if obs.reading_file && !plan.actions.is_empty() {
+        // Reading a file changes nothing: only a hand-off to the file tools may follow.
+        if obs.reading_file && plan.actions.iter().any(|a| a.verb != Verb::Files) {
             return DriveEnd::Stopped(
                 "I couldn't answer from this document alone. I left it unchanged.".into(),
             );
@@ -6049,6 +6073,17 @@ async fn run(
         navigated = false;
         for (i, act) in plan.actions.iter().enumerate() {
             // The page cannot do the goal: the run ends with why, before the rest of the batch.
+            // Wingsuit's own file tools take the request from here, when one takes it at all.
+            if act.verb == Verb::Files {
+                if host.file_tools() {
+                    return DriveEnd::Handoff;
+                }
+                history.push(
+                    "files → failed: no file tool takes this request. Do it yourself in the apps"
+                        .into(),
+                );
+                break;
+            }
             if act.verb == Verb::Leave {
                 // The activity names the gap: the page lacks the controls the goal needs.
                 if page.is_some() {

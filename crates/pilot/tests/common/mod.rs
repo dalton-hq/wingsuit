@@ -1257,6 +1257,17 @@ pub fn llm_router(
     Arc::new(LlmRouter::new(config, Some(cloud), local, use_cloud))
 }
 
+/// The task loop's first turn on a request one of Wingsuit's own file tools takes: it hands
+/// the request to them, before it changes anything.
+pub const FILES_TURN: &str = r#"{"note":"Handing this to the file tools","actions":[{"do":"files"}],"answer":null,"ask":null,"done":false,"checklist":null}"#;
+
+/// The only thing a model was asked: the task loop's one turn, which handed the request to
+/// Wingsuit's own file tools ([`FILES_TURN`]).
+pub fn only_the_handoff(model: &wingsuit_llm::fake::FakeLlm) {
+    let asked = model.requests();
+    assert_eq!(asked.len(), 1, "only the handoff turn: {asked:?}");
+}
+
 pub fn end_turn(text: &str) -> Result<LlmResponse, LlmError> {
     Ok(LlmResponse {
         text: text.into(),

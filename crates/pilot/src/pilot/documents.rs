@@ -980,6 +980,7 @@ impl Output<'_> {
             turn: writer,
             lines: Mutex::new(Vec::new()),
             added: Mutex::new(Vec::new()),
+            files: false,
         };
         let goal = drive::Goal {
             utterance: writer.utterance,

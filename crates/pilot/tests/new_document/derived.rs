@@ -18,8 +18,12 @@ fn with_inputs(
     let home = tempfile::tempdir().unwrap();
     fs::create_dir(home.path().join("WingsuitTests")).unwrap();
     let opener = Arc::new(FakeOpener::default());
+    // The task loop's turn that hands the request to the file tools, then the tool's own.
     let m = Arc::new(FakeLlm::new(
-        replies.iter().copied().map(end_turn).collect(),
+        std::iter::once(FILES_TURN)
+            .chain(replies.iter().copied())
+            .map(end_turn)
+            .collect(),
     ));
     let p = with_file_ui(
         opener.clone(),
@@ -61,8 +65,10 @@ async fn a_separate_write_keeps_three_ordered_inputs_and_rechecks_each_after_rev
         }
         idle(&p).await;
         let sent = model.requests();
-        assert_eq!(sent.len(), 2);
-        for (_, req) in sent {
+        // The task loop's turn read the request and handed it over; the tool's own two never
+        // carry where the result goes.
+        assert_eq!(sent.len(), 3);
+        for (_, req) in sent.iter().skip(1) {
             let input = format!("{:?}", req.messages);
             assert!(!input.contains("Result.txt") && !input.contains("WingsuitTests"));
             assert!(input.contains("Y first") && input.contains("latest labels"));
@@ -94,7 +100,11 @@ async fn a_document_computation_is_reviewed_before_creating_a_file() {
         fs::read_to_string(&path).unwrap().trim(),
         "5 cartons, 430 g extra"
     );
-    assert_eq!(m.requests().len(), 2);
+    assert_eq!(
+        m.requests().len(),
+        3,
+        "the handoff turn, then the tool's two"
+    );
     assert_eq!(opener.files(), [(path, Some("TextEdit".into()))]);
     assert_eq!(snapshots_of(&p.fake, MAIL), 0);
 }
@@ -111,7 +121,10 @@ async fn ambiguous_or_unresolved_sources_and_side_effects_do_not_publish_or_call
         let (home, p, opener, m) = task(&[]);
         type_in(&p, &request).await;
         idle(&p).await;
-        assert!(m.requests().is_empty(), "{request}");
+        assert!(
+            m.requests().len() <= 1,
+            "at most the handoff turn: {request}"
+        );
         assert_eq!(
             fs::read_dir(home.path().join("WingsuitTests"))
                 .unwrap()

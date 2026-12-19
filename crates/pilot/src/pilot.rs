@@ -88,6 +88,7 @@ use crate::web::{self, OpenMode, Opener};
 mod destinations;
 mod documents;
 mod file_launch;
+mod file_tools;
 #[cfg(target_os = "macos")]
 mod image_export;
 #[cfg(target_os = "macos")]
@@ -690,6 +691,20 @@ impl Shared {
             }
             if let Some(state) = state {
                 a.state = state;
+            }
+        });
+    }
+
+    /// Takes a line of this request off the panel again: a goal line the task loop handed to a
+    /// file tool, which showed its own. Only once the tool is through: later lines move up.
+    fn drop_line(&self, line: &LineRef) {
+        self.board(|b| {
+            if b.generation != line.generation {
+                return;
+            }
+            let a = Self::agent(&mut b.status, &line.agent);
+            if line.idx < a.steps.len() {
+                a.steps.remove(line.idx);
             }
         });
     }
@@ -2579,6 +2594,7 @@ impl Controller {
             ran_in: Mutex::new(None),
             seat: seat_id,
             rest: Mutex::new(None),
+            files: Mutex::new(file_tools::FileTools::Off),
         };
         self.launch(
             Kind::Turn,
@@ -2830,6 +2846,8 @@ struct Turn {
     /// The rest of a request of several steps, for the step running now: if it hands off to
     /// the task loop, the loop takes the request from there ([`Rest`]).
     rest: Mutex<Option<Rest>>,
+    /// Wingsuit's own file tools, as the task loop this request runs may pick them.
+    files: Mutex<file_tools::FileTools>,
 }
 
 /// What a step that hands off gives the task loop, when it is one of several: the whole
@@ -2966,7 +2984,11 @@ impl Turn {
             self.undo(scope).await;
             return;
         }
-        if let Some(request) = invoice_folder::request(&self.text) {
+        // With a model the agent decides what words mean, and picks Wingsuit's own file tools
+        // when a request is one of theirs (`file_tools`). With none, the rules run them here,
+        // each matched on its phrasings. Either way a private value never reaches them.
+        let scripted = self.ctx.llm.is_none();
+        if scripted && let Some(request) = invoice_folder::request(&self.text) {
             if self.gated && request.is_none() {
                 self.ui.send(CoreMsg::Bar(rest_bar(&self.cfg)));
             } else if !self.gated || self.addressed_by_voice(&[]).await {
@@ -3017,7 +3039,9 @@ impl Turn {
         // Bind a multi-document copy as a single request, before either
         // folder mention can turn into an unrelated open or click.
         #[cfg(target_os = "macos")]
-        if let Some(request) = subset::request(&self.text) {
+        if let Some(request) = subset::request(&self.text)
+            && (scripted || private_file_request())
+        {
             if private_file_request() {
                 lock(&self.shared.fired).remove(&self.utterance);
                 self.shared.you_said("Copy selection");
@@ -3037,7 +3061,9 @@ impl Turn {
         // first. Resolve the whole request before a file or app launch can
         // consume the opening clause. Conflicting instructions only clarify.
         #[cfg(target_os = "macos")]
-        if let Some(request) = image_selection::request(&self.text) {
+        if let Some(request) = image_selection::request(&self.text)
+            && (scripted || private_file_request())
+        {
             if private_file_request() {
                 lock(&self.shared.fired).remove(&self.utterance);
                 self.shared.you_said("Image selection");
@@ -3055,7 +3081,9 @@ impl Turn {
             return;
         }
         #[cfg(target_os = "macos")]
-        if let Some(request) = image_export::parse(&self.text) {
+        if let Some(request) = image_export::parse(&self.text)
+            && (scripted || private_file_request())
+        {
             if private_file_request() {
                 lock(&self.shared.fired).remove(&self.utterance);
                 self.shared.you_said("Image export");
@@ -3073,7 +3101,8 @@ impl Turn {
         }
         // Bind the entire request before either a source or a trailing Save
         // can be interpreted as an independent, single-window instruction.
-        if crate::sources::replacement::possible(&self.text) {
+        if crate::sources::replacement::possible(&self.text) && (scripted || private_file_request())
+        {
             lock(&self.shared.fired).remove(&self.utterance);
             if private_file_request() {
                 self.shared.you_said("Document update");
@@ -3093,7 +3122,8 @@ impl Turn {
         // A file destination, even an incomplete one, owns its payload.
         // Do not give it to the active field, a previous question, or the
         // address picker when it contains a secret.
-        let file = crate::sources::new_document::parse(&self.text);
+        let file = crate::sources::new_document::parse(&self.text)
+            .filter(|_| scripted || private_file_request());
         if file.is_some() || file_ask.is_some() {
             use crate::sources::new_document::Intent;
             let private = work
@@ -3165,9 +3195,38 @@ impl Turn {
             _ => None,
         }) {
             lock(&self.shared.fired).remove(&self.utterance);
+            // Overheard (Always mode): words naming a password are never answered, and never
+            // go to the model that asks whether they were for us.
+            if self.gated {
+                self.ui.send(CoreMsg::Bar(rest_bar(&self.cfg)));
+                return;
+            }
             let out = StepOutcome::Failed(copy::SAY_SECRET_ALONE.to_string());
             self.shared.push_outcome(self.task.as_deref(), &held, &out);
             self.finish(Some(&out));
+            return;
+        }
+        // With a model, a request one of Wingsuit's own file tools may take goes to the agent
+        // whole, before any rule reads a launch, a window or a file into its words: the agent
+        // reads the window and picks the tool, or does the job in the apps itself.
+        if !scripted && !private && file_tools::takes(&self.text) {
+            if self.gated && !self.addressed_by_voice(&[]).await {
+                return;
+            }
+            lock(&self.shared.fired).remove(&self.utterance);
+            self.ctx.undo.lock().await.begin_task();
+            let windows = match list_windows(&self.shared, self.cancel()).await {
+                Ok(w) => w,
+                Err(None) => return,
+                Err(Some(e)) => {
+                    let out = StepOutcome::Failed(e.to_string());
+                    self.shared
+                        .push_outcome(self.task.as_deref(), &self.text, &out);
+                    self.finish(Some(&out));
+                    return;
+                }
+            };
+            self.agent_goal(&windows).await;
             return;
         }
         if !work
@@ -4383,7 +4442,8 @@ impl Turn {
     /// The bar and the card once the request is over. Alongside other agents, the bar is the
     /// group's until every agent is through (`side_by_side`).
     fn finish(&self, last: Option<&StepOutcome>) {
-        if self.cancel().is_cancelled() {
+        // A file tool the loop handed the request to already finished it.
+        if self.cancel().is_cancelled() || *lock(&self.files) == file_tools::FileTools::Ran {
             return;
         }
         if self.task.is_none() && self.ui.group().is_none() {
@@ -4646,6 +4706,11 @@ impl Turn {
                 .chain(stepped.tried.take())
                 .collect();
             let out = self.drive_in_seeded(&goal, &win, seed).await;
+            // A file tool took the request and showed its own line.
+            if self.tool_ran() {
+                self.shared.drop_line(&line);
+                return (out, None);
+            }
             let status = match &out {
                 StepOutcome::Done { .. }
                 | StepOutcome::WouldDo { .. }
@@ -5366,6 +5431,11 @@ impl Turn {
                 self.drive_in_on(&goal, &win, Vec::new(), page).await
             }
         };
+        // The loop handed the request to a file tool: the tool's own line stands for it.
+        if self.tool_ran() {
+            self.shared.drop_line(&line);
+            return out;
+        }
         let (status, state) = match &out {
             StepOutcome::Done { .. }
             | StepOutcome::WouldDo { .. }
@@ -5420,7 +5490,14 @@ impl Turn {
         seed: Vec<String>,
         page: Option<web::WebRequest>,
     ) -> StepOutcome {
+        self.offer_file_tools(&goal.text);
         let (driven, added) = self.run_loop(goal, win, seed, page).await;
+        if std::mem::take(&mut *lock(&self.files)) == file_tools::FileTools::Handed {
+            self.ui.set_line(None);
+            self.run_file_tool().await;
+            *lock(&self.files) = file_tools::FileTools::Ran;
+            return driven.outcome(goal);
+        }
         if let drive::DriveEnd::Asked(q) = &driven.end
             && self.task.is_none()
         {
@@ -5465,6 +5542,7 @@ impl Turn {
             turn: self,
             lines: Mutex::new(Vec::new()),
             added: Mutex::new(Vec::new()),
+            files: page.is_none() && *lock(&self.files) == file_tools::FileTools::Offered,
         };
         let steering = self
             .task
@@ -5475,6 +5553,9 @@ impl Turn {
             None => drive::drive_seeded(&self.ctx, win, goal, &host, seed).await,
         };
         drop(steering);
+        if driven.end == drive::DriveEnd::Handoff {
+            *lock(&self.files) = file_tools::FileTools::Handed;
+        }
         if let drive::DriveEnd::Done {
             answer: Some(answer),
         } = &driven.end
@@ -5539,6 +5620,7 @@ impl Turn {
             ran_in: Mutex::new(None),
             seat: seat_id,
             rest: Mutex::new(None),
+            files: Mutex::new(file_tools::FileTools::Off),
         })
     }
 
@@ -6800,12 +6882,18 @@ struct PanelHost<'a> {
     lines: Mutex<Vec<LineRef>>,
     /// What the user added to the goal while the loop worked, oldest first.
     added: Mutex<Vec<Said>>,
+    /// Whether one of Wingsuit's own file tools takes the request ([`file_tools`]).
+    files: bool,
 }
 
 #[async_trait::async_trait]
 impl drive::DriveHost for PanelHost<'_> {
     fn manages_leases(&self) -> bool {
         true
+    }
+
+    fn file_tools(&self) -> bool {
+        self.files
     }
 
     fn progress(&self, phase: Progress) -> bool {

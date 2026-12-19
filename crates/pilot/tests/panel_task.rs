@@ -56,7 +56,7 @@ async fn panel(p: &P, request: &str) {
 
 #[tokio::test(start_paused = true)]
 async fn dismiss_clears_an_idle_file_question_without_answering_it() {
-    let (p, brain) = harness(studio(), &[]);
+    let (p, brain) = harness(studio(), &[FILES_TURN]);
     panel(
         &p,
         "Make a new text file named Example.txt in my Projects folder",
@@ -71,7 +71,27 @@ async fn dismiss_clears_an_idle_file_question_without_answering_it() {
     send(&p, PilotEvent::UserDismiss).await;
     until(|| p.ui.rec.bars().len() > bars.len()).await;
     assert!(!p.ui.rec.bars().last().unwrap().text.contains('?'));
-    assert!(brain.requests().is_empty());
+    // Only the task loop's turn that handed the request to the new-file tool.
+    only_the_handoff(&brain);
+    no_effect(&p);
+}
+
+/// The agent decides: a request one of Wingsuit's file tools could take is still the agent's,
+/// and a tool runs only when the agent hands it over. Here it asks its own question instead.
+#[tokio::test(start_paused = true)]
+async fn a_file_request_the_agent_keeps_runs_no_file_tool() {
+    let (p, brain) = harness(studio(), &ASKS);
+    panel(
+        &p,
+        "Make a new text file named Example.txt in my Projects folder",
+    )
+    .await;
+    let bars = p.ui.rec.bars();
+    assert!(
+        bars.last().is_some_and(|bar| bar.text.contains("Which chart?")),
+        "{bars:?}"
+    );
+    assert_eq!(brain.requests().len(), ASKS.len());
     no_effect(&p);
 }
 

@@ -323,6 +323,8 @@ impl Handoff {
             DriveEnd::Cancelled => StepOutcome::Cancelled,
             DriveEnd::Ended(out) => out,
             DriveEnd::Asked(q) => StepOutcome::Question(q),
+            // The edit tool never offers the file tools.
+            DriveEnd::Handoff => StepOutcome::Failed(copy::DRIVE_INCOMPLETE.into()),
             DriveEnd::Stopped(_) if log.last.is_some() => StepOutcome::Failed(
                 "The text changed, but I couldn't verify Save. Please check the document.".into(),
             ),

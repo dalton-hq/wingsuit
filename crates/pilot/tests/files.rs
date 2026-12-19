@@ -215,6 +215,20 @@ fn opened(label: &str) -> StepOutcome {
     }
 }
 
+/// Nothing was done in a window: the task loop's one handoff turn may have read the window in
+/// front, nothing more ([`FILES_TURN`]).
+fn only_read(p: &P) {
+    assert!(p.decider.requests().is_empty(), "a model was asked");
+    assert!(
+        !p.fake
+            .calls()
+            .iter()
+            .any(|c| matches!(c, DriverCall::OpenApp { .. } | DriverCall::Click { .. })),
+        "the desktop was touched: {:?}",
+        p.fake.calls()
+    );
+}
+
 /// Nothing was asked of a model or done in a window.
 fn untouched(p: &P) {
     assert!(p.decider.requests().is_empty(), "a model was asked");
@@ -2051,7 +2065,7 @@ mod new_document {
             let root = tempfile::tempdir().unwrap();
             fs::create_dir(root.path().join("WingsuitTests")).unwrap();
             let opener = Arc::new(FakeOpener::default());
-            let model = Arc::new(FakeLlm::new(vec![]));
+            let model = Arc::new(FakeLlm::new(vec![end_turn(FILES_TURN)]));
             let p = with_files(
                 opener.clone(),
                 cfg(),
@@ -2077,9 +2091,9 @@ mod new_document {
                 opener.files().is_empty() && typed(&p.fake).is_empty(),
                 "{answer}"
             );
-            assert!(model.requests().is_empty(), "{answer}");
+            assert!(model.requests().len() <= 1, "{answer}");
             assert!(!bars(&p.ui).iter().any(|b| b.kind == BarKind::Confirm));
-            untouched(&p);
+            only_read(&p);
         }
     }
 
@@ -2248,7 +2262,7 @@ mod new_document {
             let root = tempfile::tempdir().unwrap();
             fs::create_dir(root.path().join("WingsuitTests")).unwrap();
             let opener = Arc::new(FakeOpener::default());
-            let model = Arc::new(FakeLlm::new(vec![]));
+            let model = Arc::new(FakeLlm::new(vec![end_turn(FILES_TURN)]));
             let p = with_files(
                 opener.clone(),
                 cfg(),
@@ -2264,7 +2278,7 @@ mod new_document {
                 "{req}: {:?}",
                 outcomes(&p)
             );
-            assert!(model.requests().is_empty(), "{req}");
+            assert!(model.requests().len() <= 1, "{req}");
             assert!(
                 opener.files().is_empty() && typed(&p.fake).is_empty(),
                 "{req}"
@@ -2275,7 +2289,7 @@ mod new_document {
                     .count(),
                 0
             );
-            untouched(&p);
+            only_read(&p);
         }
     }
 

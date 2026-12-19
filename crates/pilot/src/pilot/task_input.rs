@@ -364,7 +364,11 @@ impl Turn {
         } else if self.ctx.llm.is_none() {
             self.drive_blocked(copy::DRIVE_NO_MODEL.into())
         } else {
-            let start = start_window(windows, tasks, &self.cfg);
+            // A goal about named files starts in the first of their windows that is open.
+            let start = crate::sources::references(&self.text)
+                .iter()
+                .find_map(|source| source.window(windows, &self.cfg).cloned())
+                .or_else(|| start_window(windows, tasks, &self.cfg));
             self.drive_goal(self.text.clone(), start).await
         };
         self.finish(Some(&out));
