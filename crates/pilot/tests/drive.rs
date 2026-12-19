@@ -2467,6 +2467,67 @@ async fn a_picture_turn_gets_the_seeing_models_time() {
     assert_eq!(reqs[1].0, SEE_MODEL);
 }
 
+/// The action kinds of a turn's schema that click or drag at a spot.
+fn spot_kinds(req: &LlmRequest) -> Vec<serde_json::Value> {
+    let schema = req.json_schema.as_ref().expect("a schema");
+    schema["properties"]["actions"]["items"]["anyOf"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{schema}"))
+        .iter()
+        .filter(|k| k["properties"].get("at").is_some() || k["properties"].get("to_at").is_some())
+        .cloned()
+        .collect()
+}
+
+/// A spot is clicked only in this turn's picture, so a turn without one is not offered "at" at
+/// all. Live 2026-12-19: flash-lite, reading a page as text, planned a click at [450, 250] on
+/// two runs out of two; each was refused and cost the run a turn. The turn after a look sees
+/// the window and may click a spot again.
+#[tokio::test(start_paused = true)]
+async fn a_turn_without_a_picture_is_offered_no_spot_to_click() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Looking at the board",
+            vec![act(json!({"do": "look"}))],
+            false,
+        )),
+        Box::new(|_: &str| answer_turn("The first row reads CAT.").to_string()),
+    ]);
+    let mut h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    {
+        let ctx = Arc::get_mut(&mut h.s.ctx).unwrap();
+        ctx.ocr = Some(Arc::new(RecordingOcr::default()));
+        ctx.llm = Some(llm_router(llm.clone(), llm.clone(), true));
+    }
+    *h.menus.screen.lock().unwrap() = Some(grey_png(1600, 1200));
+    let mut page = word_game();
+    page.elements[1].frame = DOCUMENT;
+    h.s.fake.add_window(page.clone());
+    h.s.ctx
+        .leases
+        .lock()
+        .unwrap()
+        .acquire(&h.s.ctx.name, MAIL)
+        .unwrap();
+    drive(
+        &h.s.ctx,
+        &page.info,
+        &goal("what does the first row of this word game say"),
+        h.host.as_ref(),
+    )
+    .await;
+    let reqs = llm.requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(images_in(&reqs[0].1), []);
+    assert_eq!(spot_kinds(&reqs[0].1), Vec::<serde_json::Value>::new());
+    assert_eq!(images_in(&reqs[1].1), [(1600, 1000)]);
+    assert_eq!(
+        reqs[1].1.json_schema,
+        Some(wingsuit_pilot::drive::drive_schema()),
+        "the turn that sees the window may click a spot"
+    );
+}
+
 /// A look hands the next turn the picture itself, not a second model's account of it: no
 /// separate call describes it. From then on every turn sees the window as it is now, so the
 /// model never spends a turn only to look again.
@@ -6341,10 +6402,14 @@ async fn planner_speed_keeps_the_cloud_schema_and_instructions() {
     drive(&s.ctx, &mail_win(), &goal("anything"), &RecHost::default()).await;
     let request = &cloud.requests()[0].1;
     assert_eq!(request.system, wingsuit_pilot::drive::DRIVE_PROMPT);
-    assert_eq!(
-        request.json_schema,
-        Some(wingsuit_pilot::drive::drive_schema())
-    );
+    // The cloud's schema, less the spot this turn has no picture to click in.
+    let mut want = wingsuit_pilot::drive::drive_schema();
+    want["properties"]["actions"]["items"]["anyOf"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|k| k["properties"].get("at").is_none());
+    assert_eq!(images_in(request), []);
+    assert_eq!(request.json_schema, Some(want));
 }
 
 #[tokio::test(start_paused = true)]
@@ -8839,6 +8904,28 @@ async fn a_text_area_shows_its_styles_run_by_run() {
 /// off, and no check fired because no one action came twice in a row.
 #[tokio::test(start_paused = true)]
 async fn a_batch_planned_again_on_a_screen_it_came_back_to_never_runs_again() {
+    let (llm, fake, s, end) = bold_cycle(true).await;
+    let bolds = fake
+        .calls()
+        .iter()
+        .filter(|c| matches!(c, DriverCall::PressKeys { keys, .. } if keys == "cmd+b"))
+        .count();
+    // Turns 1 and 2 ran it (plain, then bold); turn 3 came back to plain and ran nothing.
+    assert_eq!(bolds, 2, "{:?}", fake.calls());
+    let turns = marks_named(&s.sink, "drive.turn");
+    assert_eq!(turns[3].attrs["mind"], "deep", "{turns:?}");
+    assert_eq!(turns[3].attrs["image"], true, "{turns:?}");
+    assert!(llm.seen(3).contains("came back"), "{}", llm.seen(3));
+    assert_eq!(
+        end,
+        DriveEnd::Stopped(wingsuit_pilot::copy::DRIVE_LOOPED.into())
+    );
+}
+
+/// "make Old bold and note italic", planned the same way every turn, in the cloud or on this
+/// Mac: cmd+b flips "Old" bold and back, so the third turn comes back to the first screen and
+/// the turn after it sees a picture.
+async fn bold_cycle(cloud: bool) -> (Arc<ScriptLlm>, Arc<FakeDriver>, S, DriveEnd) {
     let cycle = || -> Turn {
         Box::new(|seen: &str| {
             let n = n_of(seen, "Note");
@@ -8881,7 +8968,15 @@ async fn a_batch_planned_again_on_a_screen_it_came_back_to_never_runs_again() {
         },
     );
     *m.screen.lock().unwrap() = Some(grey_png(1600, 1200));
-    let router = llm_router(llm.clone(), ScriptLlm::new(vec![]), true);
+    let router = if cloud {
+        llm_router(llm.clone(), ScriptLlm::new(vec![]), true)
+    } else {
+        llm_router(
+            Arc::new(wingsuit_llm::fake::FakeLlm::new(vec![])),
+            llm.clone(),
+            false,
+        )
+    };
     let s = llm_step_harness_with_driver(fake.clone(), m, PilotConfig::default(), router);
     // A picture is taken only of a window the agent holds.
     s.ctx
@@ -8898,21 +8993,7 @@ async fn a_batch_planned_again_on_a_screen_it_came_back_to_never_runs_again() {
         &host,
     )
     .await;
-    let bolds = fake
-        .calls()
-        .iter()
-        .filter(|c| matches!(c, DriverCall::PressKeys { keys, .. } if keys == "cmd+b"))
-        .count();
-    // Turns 1 and 2 ran it (plain, then bold); turn 3 came back to plain and ran nothing.
-    assert_eq!(bolds, 2, "{:?}", fake.calls());
-    let turns = marks_named(&s.sink, "drive.turn");
-    assert_eq!(turns[3].attrs["mind"], "deep", "{turns:?}");
-    assert_eq!(turns[3].attrs["image"], true, "{turns:?}");
-    assert!(llm.seen(3).contains("came back"), "{}", llm.seen(3));
-    assert_eq!(
-        out.end,
-        DriveEnd::Stopped(wingsuit_pilot::copy::DRIVE_LOOPED.into())
-    );
+    (llm, fake, s, out.end)
 }
 
 /// The fonts from before the run stay in view once they change, for the agent and its audit: a
@@ -10421,37 +10502,32 @@ async fn local_mode_puts_the_caret_beside_the_words_too() {
 }
 
 /// A local turn that carries a picture is told to click a spot with "at", so the local schema
-/// takes it, as the cloud's does: a grounding model on this Mac can click where it sees.
+/// takes it, as the cloud's does: a grounding model on this Mac can click where it sees. A local
+/// turn that reads text alone is offered no spot.
 #[tokio::test(start_paused = true)]
 async fn the_local_schema_takes_a_click_at_a_spot() {
-    let llm = ScriptLlm::new(vec![says(turn("Done", vec![], true))]);
-    let fake = mail_driver();
-    notes_with(&fake, "Shopping", None);
-    let router = llm_router(
-        Arc::new(wingsuit_llm::fake::FakeLlm::new(vec![])),
-        llm.clone(),
-        false,
+    let (llm, _, s, _) = bold_cycle(false).await;
+    let reqs = llm.requests();
+    let turns = marks_named(&s.sink, "drive.turn");
+    assert!(
+        reqs[0]
+            .1
+            .system
+            .starts_with(wingsuit_pilot::drive::LOCAL_DRIVE_PROMPT),
+        "a local turn"
     );
-    let s = llm_step_harness_with_driver(
-        fake.clone(),
-        Menus::new(fake.clone(), vec![], new_note),
-        PilotConfig::default(),
-        router,
-    );
-    drive(&s.ctx, &notes_win(), &goal("anything"), &RecHost::default()).await;
-    let schema = llm.requests()[0]
-        .1
-        .json_schema
-        .clone()
-        .expect("a local schema");
-    let at = schema["properties"]["actions"]["items"]["anyOf"]
-        .as_array()
-        .unwrap()
+    assert_eq!(turns[0].attrs["image"], false, "{turns:?}");
+    assert_eq!(spot_kinds(&reqs[0].1), Vec::<serde_json::Value>::new());
+    let pictured = turns
         .iter()
-        .find(|k| k["properties"].get("at").is_some())
-        .cloned()
-        .unwrap_or_else(|| panic!("{schema}"));
-    assert_eq!(at["properties"]["do"]["enum"], json!(["click"]));
+        .position(|t| t.attrs["image"] == true)
+        .unwrap_or_else(|| panic!("no local turn saw the window: {turns:?}"));
+    assert!(images_in(&reqs[pictured].1).len() == 1, "{turns:?}");
+    let spots = spot_kinds(&reqs[pictured].1);
+    let at = spots
+        .iter()
+        .find(|k| k["properties"]["do"]["enum"] == json!(["click"]))
+        .unwrap_or_else(|| panic!("{spots:?}"));
     assert_eq!(at["required"], json!(["at", "do"]));
 }
 

@@ -617,6 +617,22 @@ pub fn drive_schema() -> Value {
     })
 }
 
+/// The schema of a turn with no picture: a spot is clicked or dragged only in this turn's
+/// picture, so the kinds that take one ("at", "to_at") are left out. Offered anyway, a model
+/// reading text alone guesses a spot, and the turn is lost to the refusal.
+fn without_spots(mut schema: Value) -> Value {
+    if let Some(kinds) = schema
+        .pointer_mut("/properties/actions/items/anyOf")
+        .and_then(Value::as_array_mut)
+    {
+        kinds.retain(|kind| {
+            let fields = &kind["properties"];
+            fields.get("at").is_none() && fields.get("to_at").is_none()
+        });
+    }
+    schema
+}
+
 // ---------------------------------------------------------------- observe
 
 /// What the loop saw this turn.
@@ -2145,6 +2161,11 @@ async fn decide(
         (DRIVE_PROMPT, drive_schema())
     } else {
         (LOCAL_DRIVE_PROMPT, LOCAL_SCHEMA.clone())
+    };
+    let schema = if image.is_some() {
+        schema
+    } else {
+        without_spots(schema)
     };
     let (effort, max_tokens) = match mind {
         Mind::Quick => (Effort::Low, TURN_MAX_TOKENS),
