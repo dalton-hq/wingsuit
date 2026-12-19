@@ -13645,3 +13645,15 @@ async fn a_type_turned_down_before_sending_never_blocks_a_later_done() {
     );
     assert!(matches!(out.end, DriveEnd::Done { .. }), "{:?}", out.end);
 }
+
+/// A time field in parts takes typed digits. Live 2026-12-19: filling a form's delivery time,
+/// the agent stepped the minutes with about thirty arrow presses over eight turns.
+#[test]
+fn a_time_field_in_parts_takes_typed_digits() {
+    let prompt = wingsuit_pilot::drive::DRIVE_PROMPT;
+    assert!(prompt.contains("takes typed digits"), "{prompt}");
+    assert!(
+        prompt.contains("Never step a part with arrow keys"),
+        "{prompt}"
+    );
+}
