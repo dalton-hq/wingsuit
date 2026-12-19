@@ -79,3 +79,22 @@ fn default_blackout_is_the_default_list_not_empty() {
     }
     assert!(b.allows("com.apple.mail"));
 }
+
+/// The Settings window's defaults (used for Reset and for a config without the key) list the
+/// same apps as the core's built-in list: a shorter Swift list would let Keychain Access or
+/// 1Password 7 be captured after a reset.
+#[test]
+fn the_settings_window_defaults_list_every_built_in_blackout_app() {
+    let swift = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../shell/Sources/UI/SettingsWindow.swift"
+    ))
+    .unwrap();
+    let line = swift
+        .lines()
+        .find(|l| l.contains("\"safety.blackout\""))
+        .expect("the Settings defaults have a safety.blackout entry");
+    for id in Blackout::default_ids() {
+        assert!(line.contains(&format!("\"{id}\"")), "{id} is missing from: {line}");
+    }
+}

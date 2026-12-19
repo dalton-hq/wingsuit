@@ -88,7 +88,7 @@ enum SettingsSamples {
         "safety.confirm_pay": .bool(true),
         "safety.confirm_post": .bool(true),
         "safety.capture_only_leased": .bool(true),
-        "safety.blackout": .array(["com.1password.1password", "com.bitwarden.desktop", "com.apple.Passwords"]
+        "safety.blackout": .array(["com.1password.1password", "com.agilebits.onepassword7", "com.bitwarden.desktop", "com.apple.keychainaccess", "com.apple.Passwords"]
             .map(JSONValue.string)),
         "privacy.local_only": .bool(true),
         "privacy.cloud_consent": .bool(false),
