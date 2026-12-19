@@ -13385,7 +13385,7 @@ async fn what_was_read_in_a_window_left_stays_with_the_agent_and_the_audit() {
     // Both prompts say what read_before is for.
     let verify = wingsuit_pilot::drive::VERIFY_PROMPT;
     assert!(
-        verify.contains("read_before") && verify.contains("match them exactly"),
+        verify.contains("read_before") && verify.contains("a different name, number or link"),
         "{verify}"
     );
     let prompt = wingsuit_pilot::drive::DRIVE_PROMPT;
@@ -13569,4 +13569,38 @@ async fn typing_before_a_line_break_never_adds_an_empty_line() {
         value.as_deref(),
         Some("Name: Dana Ruiz\nCity:\nQuantity: 3\n")
     );
+}
+
+/// A go's trace names the page it asked for, without its query or fragment (a token or a
+/// search can ride there), and the browser it named: a page that never verified can be read
+/// back. Live 2026-12-19: a go timed out after 12 s and nothing said which address it was.
+#[tokio::test(start_paused = true)]
+async fn the_trace_names_the_page_a_go_asked_for() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Looking it up",
+            vec![act(
+                json!({"do": "go", "url": "https://example.com/docs/start?q=secret#top", "app": "Safari"}),
+            )],
+            false,
+        )),
+        says(answer_turn("Open.")),
+    ]);
+    let h = go_harness(&llm, true, &pricing());
+    let _ = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("open their docs"),
+        h.host.as_ref(),
+    )
+    .await;
+    let acts = marks_named(&h.s.sink, "drive.action");
+    assert_eq!(acts[0].attrs["do"], json!("go"), "{:?}", acts[0].attrs);
+    assert_eq!(
+        acts[0].attrs["url"],
+        json!("https://example.com/docs/start"),
+        "{:?}",
+        acts[0].attrs
+    );
+    assert_eq!(acts[0].attrs["app"], json!("Safari"), "{:?}", acts[0].attrs);
 }

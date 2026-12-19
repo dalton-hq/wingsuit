@@ -78,7 +78,7 @@ pub const DRIVE_PROMPT: &str = include_str!("prompts/drive.md");
 pub const LOCAL_DRIVE_PROMPT: &str = include_str!("prompts/drive-local.md");
 /// The audit after a "done": a second look at the same screen, asked only whether the goal is
 /// really reached. Never starts with a loop prompt, so every other role's scripts ignore it.
-pub const VERIFY_PROMPT: &str = "You audit a computer-use agent that says it has finished. You get the user's goal, what the agent did, and what the screen shows now. Lines of the goal that start \"They added:\" are words the user said while the agent worked: where they disagree with earlier words, the newest words win. Decide only whether the goal is fully reached, judging by the screen and nothing else. A goal worked across other windows or pages can't all show on this one screen: judge the parts done in other windows by the result lines of the tools that did them (a page opened and checked, with its address and browser; text typed and read back), never by the agent's own words alone. read_before, when there, holds the words of windows the agent read earlier and left: facts the goal carries from there (a name, a number, a link) must match them exactly, and a copy that differs is not_achieved. How the agent got there does not matter: words retyped to read as asked count as much as a command that changed them, and a way the goal did not ask for is never a reason for not_achieved. A goal that asks for a state (a puzzle solved, a setting on, a file saved, a page open) is reached when the screen shows that state, even when it held before the agent began: never say not_achieved only because the agent's own actions did not bring it about. A goal that asks for something new to happen (a message sent, a row added) needs this new one on the screen. Selecting text, typing text that was already there, pressing Save or Return, or a click that changed nothing do not change a font, size, colour, position, name or any other property. Say achieved only when the screen shows the change the user asked for, or the screen cannot show it and the actions plainly did it (a menu command or shortcut that does exactly that), or an action's own result line shows a tool that read the value back from the document and it matches the goal (\"The text is now 14 pt.\"). Otherwise say not_achieved and give one short reason naming what is still missing and one control that could do it. A text area's fonts, when the screen has them, are under styles: bold and italic show in the font's name there (Helvetica-Bold, Helvetica-Oblique), so judge those by styles, and a style key (cmd+b, cmd+i, cmd+u) pressed twice on the same text undoes itself. styles_at_start, when there, holds the fonts from before the agent began: text the goal does not ask to change keeps its font from there, and a change to it is not_achieved. fields, when there, shows a text area's words line by line (L1:, L2:, …, an empty line as a bare L3:, ‸ the caret): judge lines, empty lines and line order there. With no picture of the window, when the goal asks for something that shows only in how the window looks (bold or italic text, a colour, a font, alignment, where things sit) and the text here cannot show it, say needs_picture: a picture of the window comes next. With a picture, judge that by the picture. Answer with JSON: {\"verdict\": \"achieved\" | \"not_achieved\" | \"needs_picture\", \"reason\": \"...\"}.";
+pub const VERIFY_PROMPT: &str = "You audit a computer-use agent that says it has finished. You get the user's goal, what the agent did, and what the screen shows now. Lines of the goal that start \"They added:\" are words the user said while the agent worked: where they disagree with earlier words, the newest words win. Decide only whether the goal is fully reached, judging by the screen and nothing else. A goal worked across other windows or pages can't all show on this one screen: judge the parts done in other windows by the result lines of the tools that did them (a page opened and checked, with its address and browser; text typed and read back), never by the agent's own words alone. read_before, when there, holds the words of windows the agent read earlier and left: facts the goal carries from there (a name, a number, a link) must match them: a different name, number or link there is not_achieved, while a letter misread from the screen is not. How the agent got there does not matter: words retyped to read as asked count as much as a command that changed them, and a way the goal did not ask for is never a reason for not_achieved. A goal that asks for a state (a puzzle solved, a setting on, a file saved, a page open) is reached when the screen shows that state, even when it held before the agent began: never say not_achieved only because the agent's own actions did not bring it about. A goal that asks for something new to happen (a message sent, a row added) needs this new one on the screen. Selecting text, typing text that was already there, pressing Save or Return, or a click that changed nothing do not change a font, size, colour, position, name or any other property. Say achieved only when the screen shows the change the user asked for, or the screen cannot show it and the actions plainly did it (a menu command or shortcut that does exactly that), or an action's own result line shows a tool that read the value back from the document and it matches the goal (\"The text is now 14 pt.\"). Otherwise say not_achieved and give one short reason naming what is still missing and one control that could do it. A text area's fonts, when the screen has them, are under styles: bold and italic show in the font's name there (Helvetica-Bold, Helvetica-Oblique), so judge those by styles, and a style key (cmd+b, cmd+i, cmd+u) pressed twice on the same text undoes itself. styles_at_start, when there, holds the fonts from before the agent began: text the goal does not ask to change keeps its font from there, and a change to it is not_achieved. fields, when there, shows a text area's words line by line (L1:, L2:, …, an empty line as a bare L3:, ‸ the caret): judge lines, empty lines and line order there. With no picture of the window, when the goal asks for something that shows only in how the window looks (bold or italic text, a colour, a font, alignment, where things sit) and the text here cannot show it, say needs_picture: a picture of the window comes next. With a picture, judge that by the picture. Answer with JSON: {\"verdict\": \"achieved\" | \"not_achieved\" | \"needs_picture\", \"reason\": \"...\"}.";
 /// How many times one goal's "done" may be sent back before it stops and says why.
 const MAX_REJECTIONS: u32 = 2;
 /// How many times a goal's "done" is planned again because the window changed while the model
@@ -943,7 +943,13 @@ fn read_words(text: &str) -> Option<String> {
         Some(&text[from..to])
     };
     let mut lines: Vec<String> = Vec::new();
+    // Words read from pixels can be misread by a letter: only a window with no text of its own
+    // keeps them.
+    let own = block("text").is_some() || block("fields").is_some();
     for tag in ["text", "screen_text", "look"] {
+        if own && tag == "screen_text" {
+            continue;
+        }
         for line in block(tag).into_iter().flat_map(str::lines) {
             lines.push(numbered(line, "t").unwrap_or(line).to_string());
         }
@@ -7300,6 +7306,18 @@ async fn run(
                 (_, Verb::Key, Some(keys)) => span.attr("keys", json!(keys)),
                 _ => span,
             };
+            // The page a go asked for, when it is one a go may open (never one with a password
+            // in it), without its query or fragment (a token or a search can ride there), and
+            // the browser it named.
+            let span = match (act.verb, act.url.as_deref().and_then(web::agent_address)) {
+                (Verb::Go, Some(asked)) => span
+                    .attr(
+                        "url",
+                        json!(asked.url.split(['?', '#']).next().unwrap_or_default()),
+                    )
+                    .attr("app", json!(act.app)),
+                _ => span,
+            };
             let was = win.win;
             let did = if act.verb == Verb::Size {
                 size_one(ctx, win, goal, host, actions, &ends, act).await
@@ -8402,6 +8420,20 @@ mod read_before_tests {
             ),
             None
         );
+    }
+
+    /// Words read from pixels can be misread by a letter: a window with text of its own keeps
+    /// that, and its screen text only when it has none.
+    #[test]
+    fn screen_text_is_kept_only_for_a_window_with_no_text_of_its_own() {
+        let page = "<window>App: Safari — window \"Example\"</window>\n<text>\nRun by Public Technical Identifiers\n</text>\n<screen_text>\nRun by Public lechnical Identifiers\n</screen_text>\n";
+        let words = read_words(page).unwrap();
+        assert!(
+            words.contains("Technical") && !words.contains("lechnical"),
+            "{words}"
+        );
+        let thin = "<window>App: Game — window \"Board\"</window>\n<screen_text>\nScore 12\n</screen_text>\n";
+        assert!(read_words(thin).unwrap().contains("Score 12"));
     }
 
     #[test]
