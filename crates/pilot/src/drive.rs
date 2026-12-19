@@ -127,6 +127,10 @@ pub const WAIT: Duration = Duration::from_millis(800);
 /// The longest a wait for words to show or go lasts, and how often it reads the window.
 const WORDS_WAIT: Duration = Duration::from_secs(30);
 const WORDS_POLL: Duration = Duration::from_millis(500);
+/// How long a window keeps still before words waited on to go count as part of it: what is
+/// going away (a loading line, a progress note) comes with change, and a still window keeps
+/// what it shows.
+const STILL_WAIT: Duration = Duration::from_secs(8);
 /// How long an opened app gets to show its first window.
 const OPEN_WAIT: Duration = Duration::from_secs(5);
 const OPEN_POLL: Duration = Duration::from_millis(250);
@@ -1559,7 +1563,9 @@ fn fold_words(text: &str) -> String {
 }
 
 /// Waits until `words` show in the window (`show`), or are gone from it, reading it every
-/// moment, up to `WORDS_WAIT`. Secure fields are never read. The next turn looks either way.
+/// moment, up to `WORDS_WAIT`. Words waited on to go that stay while the window keeps still for
+/// `STILL_WAIT` are part of it, and the wait ends. Secure fields are never read. The next turn
+/// looks either way.
 async fn wait_for_words(
     ctx: &AgentCtx,
     win: &WindowInfo,
@@ -1570,11 +1576,18 @@ async fn wait_for_words(
     let started = Instant::now();
     let want = fold_words(words);
     let quoted = clip(words, 60);
+    let mut still: Option<(u64, Instant)> = None;
     loop {
         let snap = match read_window(ctx, win, page).await {
             Ok(snap) => snap,
             Err(e) => return Did::failed(e.to_string()),
         };
+        let now = steady(&snap);
+        let since = match still {
+            Some((seen, since)) if seen == now => since,
+            _ => Instant::now(),
+        };
+        still = Some((now, since));
         let shows = snap.elements.iter().filter(|e| !e.secure).any(|e| {
             fold_words(&e.label).contains(&want)
                 || e.value
@@ -1588,6 +1601,17 @@ async fn wait_for_words(
                     "done: \"{quoted}\" {} after {:.1} s",
                     if show { "showed" } else { "went" },
                     started.elapsed().as_secs_f32()
+                ),
+                flow: Flow::Look,
+                guided: false,
+            };
+        }
+        if !show && since.elapsed() >= STILL_WAIT {
+            return Did {
+                ok: false,
+                said: format!(
+                    "failed: \"{quoted}\" is still there, and nothing in the window changed for {} s: it is part of what the window shows, not something going away. Go on with what is there",
+                    STILL_WAIT.as_secs()
                 ),
                 flow: Flow::Look,
                 guided: false,

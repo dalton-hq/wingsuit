@@ -10387,6 +10387,107 @@ async fn a_wait_for_words_to_go_returns_once_they_are_gone() {
     assert!(llm.seen(1).contains("\"loading\" went"), "{}", llm.seen(1));
 }
 
+/// A wait for words to go that are part of the window (a site's name on its own page) ends once
+/// nothing has changed for a while: what is going away moves, and a still window keeps them.
+/// The next turn hears they stayed in a window that stopped changing, not a 30 s timeout.
+#[tokio::test(start_paused = true)]
+async fn a_wait_for_words_to_go_from_a_still_window_ends_early() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Waiting",
+            vec![act(json!({"do": "wait", "gone": "linkedin"}))],
+            false,
+        )),
+        says(turn("Done", vec![], true)),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let h = cloud_harness(llm.clone());
+    let fake = h.menus.fake.clone();
+    let mut snap = fake.snapshot_of(NOTES).unwrap();
+    snap.elements.push(el(
+        2,
+        "AXStaticText",
+        "Messaging | LinkedIn",
+        r(200.0, 520.0),
+    ));
+    fake.add_window(snap);
+    let started = tokio::time::Instant::now();
+    let _ = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("open the links"),
+        h.host.as_ref(),
+    )
+    .await;
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_secs(8) && took < Duration::from_secs(11),
+        "{took:?}"
+    );
+    let next = llm.seen(1);
+    assert!(next.contains("\"linkedin\" is still there"), "{next}");
+    assert!(!next.contains("within 30 s"), "{next}");
+}
+
+/// Words that are going away while the window still changes (a progress line counting up)
+/// are waited for past the still-window limit.
+#[tokio::test(start_paused = true)]
+async fn a_wait_for_words_to_go_keeps_waiting_while_the_window_changes() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Waiting",
+            vec![act(json!({"do": "wait", "gone": "uploading"}))],
+            false,
+        )),
+        says(turn("Done", vec![], true)),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let h = cloud_harness(llm.clone());
+    let fake = h.menus.fake.clone();
+    let progress = |n: u32| {
+        let mut snap = fake.snapshot_of(NOTES).unwrap();
+        snap.elements.retain(|e| e.role != "AXStaticText");
+        snap.elements.push(el(
+            2,
+            "AXStaticText",
+            &format!("Uploading {n} of 12 files"),
+            r(200.0, 520.0),
+        ));
+        snap
+    };
+    fake.add_window(progress(1));
+    let moving = fake.clone();
+    let steps: Vec<WindowSnapshot> = (2..=12).map(progress).collect();
+    tokio::spawn(async move {
+        for snap in steps {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            moving.add_window(snap);
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let mut done = moving.snapshot_of(NOTES).unwrap();
+        done.elements.retain(|e| e.role != "AXStaticText");
+        moving.add_window(done);
+    });
+    let started = tokio::time::Instant::now();
+    let _ = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("wait for the upload"),
+        h.host.as_ref(),
+    )
+    .await;
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_secs(24) && took < Duration::from_secs(26),
+        "{took:?}"
+    );
+    assert!(
+        llm.seen(1).contains("\"uploading\" went"),
+        "{}",
+        llm.seen(1)
+    );
+}
+
 // ---------------------------------------------------------------- windows the app opens or closes
 
 /// A second window of the Notes-like app, titled.
