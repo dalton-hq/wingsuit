@@ -10203,7 +10203,8 @@ async fn a_control_renamed_by_an_earlier_press_is_not_pressed_by_its_place() {
         })
         .collect();
     assert_eq!(pressed, vec!["m:2".to_string()], "{}", llm.seen(1));
-    assert!(llm.seen(1).contains("isn't on screen"), "{}", llm.seen(1));
+    let seen = llm.seen(1);
+    assert!(seen.contains("nothing was pressed"), "{seen}");
 }
 
 // ---------------------------------------------------------------- a locked screen
@@ -10599,7 +10600,13 @@ async fn a_planned_click_gone_stale_is_lost_not_asked() {
     });
     assert!(!asked, "no picker in a run");
     assert!(matches!(out.end, DriveEnd::Done { .. }), "{:?}", out.end);
-    assert!(llm.seen(1).contains("isn't on screen"), "{}", llm.seen(1));
+    // Nothing was pressed, and the next turn is told how to reach the control again, not that it
+    // is gone. Live 2026-12-19: "That isn't on screen any more" for a chat row and an X like that
+    // were still there sent the models around them, or to ask the person which post.
+    let seen = llm.seen(1);
+    assert!(seen.contains("nothing was pressed"), "{seen}");
+    assert!(seen.contains("click its spot"), "{seen}");
+    assert!(!seen.contains("isn't on screen"), "{seen}");
 }
 
 /// A caret the fields never drew (an app that says NSNotFound, or a value hidden because it holds
