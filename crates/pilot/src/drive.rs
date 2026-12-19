@@ -1939,7 +1939,10 @@ fn turn_text(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Tally {
     done: usize,
+    /// Parts not done: not started (`[ ]`) and the one being done (`[>]`).
     left: usize,
+    /// Of those, the parts not started.
+    waiting: usize,
     blocked: usize,
 }
 
@@ -1948,6 +1951,7 @@ impl Tally {
         let mut tally = Tally {
             done: 0,
             left: 0,
+            waiting: 0,
             blocked: 0,
         };
         for line in list.lines() {
@@ -1956,7 +1960,10 @@ impl Tally {
                 tally.done += 1;
             } else if mark.starts_with("[!]") {
                 tally.blocked += 1;
-            } else if mark.starts_with("[ ]") || mark.starts_with("[>]") {
+            } else if mark.starts_with("[ ]") {
+                tally.left += 1;
+                tally.waiting += 1;
+            } else if mark.starts_with("[>]") {
                 tally.left += 1;
             }
         }
@@ -5566,6 +5573,8 @@ async fn run(
     // The most checklist parts settled so far, and the quick turns since that rose.
     let mut settled_best = 0;
     let mut settled_idle = 0;
+    // Whether a "done" with parts of its checklist unfinished was already sent back once.
+    let mut unfinished_sent_back = false;
     let mut retry_plan = false;
     // How hard the next turn thinks; `harder` asks the next turn to escalate.
     let mut mind = Mind::Quick;
@@ -6127,6 +6136,28 @@ async fn run(
                     history.push(format!(
                         "{} failed, so the goal may not be reached. Check the window against every part of the goal; finish only if it shows the goal reached, otherwise reach it another way",
                         verb.as_str()
+                    ));
+                    continue;
+                }
+            }
+            // The agent's own checklist judges its "done" first. Parts blocked on the person,
+            // with what it found, are the job handed back: a question to them, never "done", and
+            // never a failure for what only they can do. Parts not started are sent back once;
+            // the part it was doing (`[>]`) is the one this "done" finished.
+            if let Some(tally) = checklist.as_deref().map(Tally::of)
+                && tally.waiting + tally.blocked > 0
+            {
+                if tally.waiting == 0
+                    && let Some(found) = plan.answer.as_deref().filter(|a| !a.trim().is_empty())
+                {
+                    return DriveEnd::Asked(clip(found, MAX_ASK));
+                }
+                if !unfinished_sent_back {
+                    unfinished_sent_back = true;
+                    retry_plan = true;
+                    history.push(format!(
+                        "Not done: your checklist still has {} part(s) left and {} blocked. Do the parts left. For parts only the person can do, end by asking: say what is done, what is left and what you need from them.",
+                        tally.waiting, tally.blocked
                     ));
                     continue;
                 }

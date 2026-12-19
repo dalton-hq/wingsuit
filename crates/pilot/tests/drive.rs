@@ -12403,7 +12403,13 @@ async fn a_checklist_that_stops_moving_hands_the_job_to_the_reasoning_model() {
                 let done = if moving { i } else { 1 };
                 listing(done, 6, if i % 2 == 0 { "wait" } else { "look" })
             })
-            .chain([says(answer_turn("Every part is checked."))])
+            .chain([done_with(
+                &(0..6)
+                    .map(|i| format!("[x] part {i}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                "Every part is checked.",
+            )])
             .collect();
         let llm = ScriptLlm::new(turns);
         llm.script_verdicts(&[r#"{"verdict":"achieved","reason":"read"}"#]);
@@ -12422,4 +12428,66 @@ async fn a_checklist_that_stops_moving_hands_the_job_to_the_reasoning_model() {
             assert!(llm.seen(i).contains("no part"), "{}", llm.seen(i));
         }
     }
+}
+
+/// A turn that says done, with `list` as its checklist and `answer` as what it found.
+fn done_with(list: &str, answer: &str) -> Turn {
+    let mut t = answer_turn(answer);
+    t["checklist"] = json!(list);
+    says(t)
+}
+
+/// Live 2026-12-19: the agent did every Google Analytics task it could, marked the rest blocked
+/// on the person, and said done. The audit rightly saw open tasks, rejected it three times, and
+/// the run ended as failed. A done whose own checklist has parts blocked on the person is the job
+/// handed back: it ends as a question to them, saying what it found, with no audit.
+#[tokio::test(start_paused = true)]
+async fn a_done_with_parts_blocked_on_the_person_hands_the_job_back() {
+    let summary = "The web stream collects data and the accounts are connected. Audiences and the \
+        ads link need you: an Ads account, and more data first.";
+    let llm = ScriptLlm::new(vec![
+        listing(1, 2, "wait"),
+        done_with(
+            "[x] check data collection\n[!] audiences and ads: need the person",
+            summary,
+        ),
+    ]);
+    let h = cloud_harness(llm.clone());
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("finish the open setup tasks"),
+        h.host.as_ref(),
+    )
+    .await;
+    let one: String = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(out.end, DriveEnd::Asked(one));
+    assert!(llm.audits().is_empty(), "{:?}", llm.audits().len());
+}
+
+/// A done with parts still left on its own checklist is sent back once to do them; a second done
+/// goes to the audit as before.
+#[tokio::test(start_paused = true)]
+async fn a_done_with_parts_left_on_its_checklist_is_sent_back_once() {
+    let llm = ScriptLlm::new(vec![
+        listing(0, 2, "wait"),
+        done_with("[x] part one\n[ ] part two", "Part one is done."),
+        done_with("[x] part one\n[x] part two", "Both parts are done."),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":"both are done"}"#]);
+    let h = cloud_harness(llm.clone());
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("finish the open setup tasks"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(
+        out.end,
+        DriveEnd::Done {
+            answer: Some("Both parts are done.".into())
+        }
+    );
+    assert!(llm.seen(2).contains("1 part(s) left"), "{}", llm.seen(2));
 }
