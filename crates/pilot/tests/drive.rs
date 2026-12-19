@@ -9746,6 +9746,20 @@ async fn the_fonts_from_before_the_run_stay_in_view_once_they_change() {
     );
 }
 
+/// Work across windows can't all show on one screen: the audit judges the parts done in other
+/// windows by their tools' result lines, and the agent is told to name the browser the goal
+/// names on every go. Live 2026-12-19: links opened in Safari tabs, then the audit said "the
+/// screen shows only the last page" and rejected it; and the quick model left app null on a
+/// goal that said "in Safari", so the pages opened in the person's default browser.
+#[test]
+fn work_across_windows_is_audited_by_its_result_lines_and_go_names_the_goals_browser() {
+    let audit = wingsuit_pilot::drive::VERIFY_PROMPT;
+    assert!(audit.contains("other windows"), "{audit}");
+    assert!(audit.contains("result lines"), "{audit}");
+    let prompt = wingsuit_pilot::drive::DRIVE_PROMPT;
+    assert!(prompt.contains(r#"on every go of that goal"#), "{prompt}");
+}
+
 /// The audit judges what the window shows, not how the agent got there. Live 2026-12-18: "make
 /// the word banana upper case" read BANANA after one quick turn, and the audit said
 /// not_achieved because the word was retyped "not converted by a case command": a reasoning
