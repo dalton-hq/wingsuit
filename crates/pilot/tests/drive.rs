@@ -13472,3 +13472,101 @@ async fn a_page_with_no_browser_opens_in_the_browser_the_goal_names() {
     use wingsuit_pilot::web::Browser;
     assert_eq!(*h.host.went_in.lock().unwrap(), [Some(Browser::Safari)]);
 }
+
+/// A note with field lines, for filling in at the caret.
+fn form_note(text: &str) -> WindowSnapshot {
+    let mut snap = notes();
+    snap.elements[1].value = Some(text.into());
+    snap
+}
+
+/// The text a batch typed, in order.
+fn typed_texts(fake: &FakeDriver) -> Vec<String> {
+    fake.calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::TypeText { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Where a caret landed is told from the text as it is now, after what the batch typed before.
+/// Live 2026-12-19: after filling "Page title:", the next caret put after "What the page
+/// says…:" was told as "after "…runs the pag", before "e:"", read against the text the batch
+/// began with.
+#[tokio::test(start_paused = true)]
+async fn a_caret_placed_after_typing_is_told_from_the_text_as_it_is_now() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Note");
+            turn(
+                "Filling",
+                vec![
+                    act(json!({"do": "caret", "n": n, "text": "Name:", "caret": "after"})),
+                    act(json!({"do": "type", "n": null, "text": " Dana Ruiz"})),
+                    act(json!({"do": "caret", "n": n, "text": "City:", "caret": "after"})),
+                ],
+                false,
+            )
+            .to_string()
+        }),
+        says(answer_turn("Filled.")),
+    ]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    h.s.fake.add_window(form_note("Name:\nCity:\nQuantity:"));
+    let _ = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("fill in the form in Notes"),
+        h.host.as_ref(),
+    )
+    .await;
+    let seen = llm.seen(1);
+    assert!(
+        seen.contains(r#"the caret is now on L2 after "City:", at the line's end"#),
+        "{seen}"
+    );
+}
+
+/// Text typed at a caret that already sits before a line break never ends in a second one:
+/// that would leave an empty line under the one being filled in. Live 2026-12-19: each fill of
+/// an order form and of research notes ended in a new line, and every field gained a blank line.
+#[tokio::test(start_paused = true)]
+async fn typing_before_a_line_break_never_adds_an_empty_line() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Note");
+            turn(
+                "Filling",
+                vec![
+                    act(json!({"do": "caret", "n": n, "text": "Name:", "caret": "after"})),
+                    act(json!({"do": "type", "n": null, "text": " Dana Ruiz\n"})),
+                    act(json!({"do": "caret", "n": n, "text": "Quantity:", "caret": "after"})),
+                    act(json!({"do": "type", "n": null, "text": " 3\n"})),
+                ],
+                false,
+            )
+            .to_string()
+        }),
+        says(answer_turn("Filled.")),
+    ]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    h.s.fake.add_window(form_note("Name:\nCity:\nQuantity:"));
+    let _ = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("fill in the form in Notes"),
+        h.host.as_ref(),
+    )
+    .await;
+    // The last line has no break after it: there, a new line is the agent's to add.
+    assert_eq!(typed_texts(&h.s.fake), [" Dana Ruiz", " 3\n"]);
+    let value = h.s.fake.snapshot_of(NOTES).unwrap().elements[1]
+        .value
+        .clone();
+    assert_eq!(
+        value.as_deref(),
+        Some("Name: Dana Ruiz\nCity:\nQuantity: 3\n")
+    );
+}

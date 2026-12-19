@@ -219,6 +219,9 @@ struct State {
     text_styles: HashMap<WindowRef, Vec<crate::driver::StyledRun>>,
     /// Where the caret is in a window's text fields ([`FakeDriver::set_text_caret`]).
     text_caret: HashMap<WindowRef, (usize, usize)>,
+    /// Where [`Driver::caret_at`] put the caret, in UTF-16 units: typing then goes in there, as
+    /// it does in a real text area, and the caret moves on past it.
+    typing_at: HashMap<WindowRef, usize>,
     font_sizes: HashMap<WindowRef, Vec<f64>>,
     /// The sizes Bigger and Smaller step through, as the system font panel does.
     font_ladders: HashMap<WindowRef, Vec<f64>>,
@@ -980,6 +983,7 @@ impl Driver for FakeDriver {
         let end = if after { at + text.len() } else { at };
         let units = value[..end].encode_utf16().count();
         s.text_caret.insert(win.win, (units, 0));
+        s.typing_at.insert(win.win, units);
         Ok(outcome(Effect::Confirmed, "the caret is there"))
     }
 
@@ -1232,12 +1236,38 @@ impl Driver for FakeDriver {
         {
             return Ok(refused());
         }
-        self.with_element(target, |snap, i| {
-            snap.elements[i]
-                .value
-                .get_or_insert_with(String::new)
-                .push_str(text);
+        let at = self.lock().typing_at.get(&target.win).copied();
+        let moved = self.with_element(target, |snap, i| {
+            let value = snap.elements[i].value.get_or_insert_with(String::new);
+            let byte = at.and_then(|units| {
+                let mut seen = 0;
+                value
+                    .char_indices()
+                    .map(|(b, c)| {
+                        let here = (seen, b);
+                        seen += c.len_utf16();
+                        here
+                    })
+                    .chain(std::iter::once((value.encode_utf16().count(), value.len())))
+                    .find(|(u, _)| *u == units)
+                    .map(|(_, b)| b)
+            });
+            match byte {
+                Some(b) => {
+                    value.insert_str(b, text);
+                    at.map(|units| units + text.encode_utf16().count())
+                }
+                None => {
+                    value.push_str(text);
+                    None
+                }
+            }
         })?;
+        if let Some(units) = moved {
+            let mut s = self.lock();
+            s.typing_at.insert(target.win, units);
+            s.text_caret.insert(target.win, (units, 0));
+        }
         Ok(outcome(Effect::Confirmed, "typed"))
     }
 

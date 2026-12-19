@@ -3019,6 +3019,12 @@ struct Scratch {
     /// The same action already met the same screen once too often in this run: the next time
     /// ends it.
     looped: bool,
+    /// A step of this batch wrote text (type, set, a key): the turn's field values are out of
+    /// date.
+    wrote: bool,
+    /// The field (snapshot index) whose caret this batch put right before a line break: text
+    /// typed there needs no new line of its own at its end.
+    break_after: Option<u32>,
 }
 
 /// A request to make a separate note or list gives no permission to append to the
@@ -4163,6 +4169,20 @@ fn drag_ends(obs: &Observed, act: &Act, picture: Option<Picture>) -> Result<Drag
     }
 }
 
+/// The words `el` holds now, read again: after this batch typed, the turn's are out of date.
+async fn field_now(ctx: &AgentCtx, win: &WindowInfo, el: &Element) -> Option<String> {
+    let snap = ctx.driver.snapshot(&ctx.session, win.win).await.ok()?;
+    snap.elements
+        .iter()
+        .find(|e| e.role == el.role && e.path == el.path)
+        .or_else(|| {
+            snap.elements
+                .iter()
+                .find(|e| e.role == el.role && e.idx == el.idx)
+        })
+        .and_then(|e| e.value.clone())
+}
+
 /// The one browser the person's words name ("look it up in Safari"), if they name exactly one:
 /// by its name written as a name (Edge, not "the edge of"), or its full application name.
 fn goal_browser(said: &str) -> Option<web::Browser> {
@@ -4265,11 +4285,19 @@ async fn select_text(
                 .find(|c| c.element_idx == el.idx)
                 .map(|c| c.n);
             scratch.spot = scratch.field.is_none().then_some(el.idx);
-            let at = caret_said(
-                el.value.as_deref().unwrap_or(""),
-                ctx.driver.text_caret(win, el).await,
-                &ctx.typed_secrets(),
-            );
+            // Text this batch typed moved the lines: the caret is told from the text as it is.
+            let value = match scratch.wrote {
+                true => field_now(ctx, win, el).await,
+                false => None,
+            }
+            .unwrap_or_else(|| el.value.clone().unwrap_or_default());
+            let caret = ctx.driver.text_caret(win, el).await;
+            scratch.break_after = caret
+                .filter(|(_, len)| *len == 0)
+                .and_then(|(at, _)| byte_at_utf16(&value, at))
+                .filter(|&b| value[b..].starts_with(['\n', '\r']))
+                .map(|_| el.idx);
+            let at = caret_said(&value, caret, &ctx.typed_secrets());
             Did::ok(format!(
                 "done: {at}; a key or typing with n null acts there"
             ))
@@ -4605,6 +4633,9 @@ async fn act_one(
         // The whole value in one write: the step routes a `Value` aim to `set_value`, through
         // the same commit rules, countdown, check and undo log as typed text.
         Verb::Set => {
+            // It changes the text: what the turn read of it is out of date, and the caret moves.
+            scratch.wrote = true;
+            scratch.break_after = None;
             let el = match by_n(act.n) {
                 Ok(el) => el,
                 Err(did) => return did,
@@ -4698,6 +4729,17 @@ async fn act_one(
                 .find(|c| c.element_idx == el.idx)
                 .map(|c| c.n);
             scratch.spot = scratch.field.is_none().then_some(el.idx);
+            // At a caret already before a line break, a new line at the text's end would only
+            // leave an empty line under the one filled in.
+            let mut text = text;
+            if act.n.is_none() && scratch.break_after.take() == Some(el.idx) {
+                let line = text.trim_end_matches(['\n', '\r']);
+                if !line.is_empty() && line.len() < text.len() {
+                    text = line.to_owned();
+                }
+            }
+            scratch.break_after = None;
+            scratch.wrote = true;
             // A new line is a Return: in a chat it sends.
             if text.contains(['\n', '\r']) && return_may_send(win, Some(el)) {
                 risk = Some(RiskCategory::Send);
@@ -4715,6 +4757,9 @@ async fn act_one(
             )
         }
         Verb::Key => {
+            // It changes the text: what the turn read of it is out of date, and the caret moves.
+            scratch.wrote = true;
+            scratch.break_after = None;
             let Some(keys) = act.keys.clone().filter(|k| !k.trim().is_empty()) else {
                 return Did::failed("it needs the keys to press");
             };
@@ -7125,6 +7170,8 @@ async fn run(
         history.extend(lost);
         scratch.field = None;
         scratch.spot = None;
+        scratch.wrote = false;
+        scratch.break_after = None;
         scratch.batch += 1;
         scratch.elsewhere = obs.elsewhere;
         quiet_press = None;
