@@ -517,6 +517,8 @@ struct RecHost {
     went: Mutex<Vec<String>>,
     /// The browser window that then shows the page, and its verified address.
     loads: Mutex<Option<(WindowInfo, String)>>,
+    /// Every progress phase the loop reported, in order.
+    phases: Mutex<Vec<wingsuit_pilot::status::Progress>>,
 }
 
 #[async_trait]
@@ -540,6 +542,10 @@ impl DriveHost for RecHost {
     }
     fn line_end(&self, i: usize, ok: bool) {
         self.lines.lock().unwrap()[i].1 = Some(ok);
+    }
+    fn progress(&self, phase: wingsuit_pilot::status::Progress) -> bool {
+        self.phases.lock().unwrap().push(phase);
+        false
     }
 }
 
@@ -6945,6 +6951,203 @@ async fn a_done_the_screen_does_not_back_up_goes_back_to_work() {
     assert!(audit.contains("hello"), "{audit}");
 }
 
+/// A window that changed while the model planned (a page still filling in when it was read) is
+/// no ground for "done": that done is never audited from the old view, and the next turn plans
+/// from the window as it is now. Live 2026-12-19: a settings page read "0 / 0 tasks remaining"
+/// while it loaded, and the run took that for the goal reached.
+#[tokio::test(start_paused = true)]
+async fn a_done_from_a_window_that_changed_while_the_model_planned_is_planned_again() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let loaded = Arc::new(AtomicBool::new(false));
+    let fills = Arc::clone(&loaded);
+    let turns: Vec<Turn> = vec![
+        Box::new(|seen: &str| {
+            turn(
+                "Typing",
+                vec![act(
+                    json!({"do": "type", "n": n_of(seen, "Note"), "text": "hello"}),
+                )],
+                false,
+            )
+            .to_string()
+        }),
+        // The window fills in while the model thinks over what it read.
+        Box::new(move |_| {
+            fills.store(true, Ordering::SeqCst);
+            turn("Done", vec![], true).to_string()
+        }),
+        says(turn("Done", vec![], true)),
+    ];
+    let llm = ScriptLlm::new(turns);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":"the note says hello"}"#]);
+    let h = cloud_harness(llm.clone());
+    let win = notes_win();
+    h.s.fake.on_read(win.win, move |s| {
+        if loaded.load(Ordering::SeqCst) && !s.elements.iter().any(|e| e.idx == 9) {
+            s.elements
+                .push(el(9, "AXStaticText", "3 tasks left", r(200.0, 520.0)));
+        }
+    });
+    let out = drive(
+        &h.s.ctx,
+        &win,
+        &goal("put hello in the note"),
+        h.host.as_ref(),
+    )
+    .await;
+
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    assert_eq!(out.turns, 3);
+    assert_eq!(
+        llm.audits().len(),
+        1,
+        "the done read from the old view is never audited"
+    );
+    let third = llm.seen(2);
+    assert!(third.contains("3 tasks left"), "{third}");
+    assert!(third.contains("changed after you read it"), "{third}");
+}
+
+/// A window that never stops changing (a feed, an animation) can't hold "done" off for ever:
+/// after a bounded number of plans again, the done is audited from the window as it is.
+#[tokio::test(start_paused = true)]
+async fn a_window_that_keeps_changing_holds_off_done_only_a_few_times() {
+    let llm = type_then_done(6);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":"the note says hello"}"#]);
+    let h = cloud_harness(llm.clone());
+    let win = notes_win();
+    h.s.fake.on_read(win.win, |s| {
+        let n = s.elements.len();
+        s.elements
+            .push(el(100 + n as u32, "AXStaticText", "news", r(200.0, 520.0)));
+    });
+    let out = drive(
+        &h.s.ctx,
+        &win,
+        &goal("put hello in the note"),
+        h.host.as_ref(),
+    )
+    .await;
+
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    assert!(out.turns <= 5, "{}", out.turns);
+    assert_eq!(llm.audits().len(), 1);
+}
+
+/// A done the audit keeps rejecting ends the run with what the agent found, then the check's
+/// objection, and the last phase is the check that failed, not planning. Live 2026-12-19: three
+/// rejected dones on a settings page ended "Couldn't plan the next step", and the agent's word
+/// that the rest needed the site's own setup was lost.
+#[tokio::test(start_paused = true)]
+async fn a_done_the_audit_keeps_rejecting_ends_with_what_the_agent_found() {
+    let mut turns: Vec<Turn> = vec![Box::new(|seen: &str| {
+        turn(
+            "Typing",
+            vec![act(
+                json!({"do": "type", "n": n_of(seen, "Note"), "text": "hello"}),
+            )],
+            false,
+        )
+        .to_string()
+    })];
+    for _ in 0..3 {
+        turns.push(says(answer_turn(
+            "Two tasks need the site's own code first",
+        )));
+    }
+    let llm = ScriptLlm::new(turns);
+    llm.script_verdicts(&[r#"{"verdict":"not_achieved","reason":"8 tasks remain"}"#; 6]);
+    let h = cloud_harness(llm.clone());
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("put hello in the note"),
+        h.host.as_ref(),
+    )
+    .await;
+
+    let DriveEnd::Stopped(text) = &out.end else {
+        panic!("{:?}", out.end)
+    };
+    assert!(
+        text.contains("Two tasks need the site's own code first"),
+        "{text}"
+    );
+    assert!(text.contains("8 tasks remain"), "{text}");
+    assert_eq!(
+        h.host.phases.lock().unwrap().last(),
+        Some(&wingsuit_pilot::status::Progress::CheckResult)
+    );
+}
+
+/// A long job keeps its own checklist: what a turn writes there is shown on every later turn
+/// until a turn writes a new one, and the audit of a "done" reads it too.
+#[tokio::test(start_paused = true)]
+async fn the_checklist_a_turn_keeps_is_shown_on_later_turns_and_to_the_audit() {
+    let first = "[>] write hello\n[ ] check the note";
+    let second = "[x] write hello\n[>] check the note";
+    let llm = ScriptLlm::new(vec![
+        Box::new(move |seen: &str| {
+            let mut t = turn(
+                "Typing",
+                vec![act(
+                    json!({"do": "type", "n": n_of(seen, "Note"), "text": "hello"}),
+                )],
+                false,
+            );
+            t["checklist"] = json!(first);
+            t.to_string()
+        }),
+        Box::new(move |_| {
+            let mut t = turn("Checking", vec![act(json!({"do": "wait"}))], false);
+            t["checklist"] = json!(second);
+            t.to_string()
+        }),
+        says(turn("Done", vec![], true)),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":"the note says hello"}"#]);
+    let h = cloud_harness(llm.clone());
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("put hello in the note"),
+        h.host.as_ref(),
+    )
+    .await;
+
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    assert!(!llm.seen(0).contains("<checklist>"), "{}", llm.seen(0));
+    let two = llm.seen(1);
+    assert!(
+        two.contains("<checklist>\n[>] write hello\n[ ] check the note\n</checklist>"),
+        "{two}"
+    );
+    let three = llm.seen(2);
+    assert!(
+        three.contains("[x] write hello\n[>] check the note"),
+        "{three}"
+    );
+    assert!(!three.contains("[>] write hello"), "{three}");
+    let audit = text_of(&llm.audits()[0], 0);
+    assert!(audit.contains("[x] write hello"), "{audit}");
+}
+
+/// The cloud schema asks every turn for its checklist, null for a goal with one part.
+#[test]
+fn the_cloud_schema_asks_for_the_checklist() {
+    let schema = wingsuit_pilot::drive::drive_schema();
+    assert!(
+        schema["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("checklist"))
+    );
+    assert_eq!(
+        schema["properties"]["checklist"],
+        json!({"anyOf": [{"type": "string"}, {"type": "null"}]})
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_audit_trace_records_why_a_done_was_rejected() {
     let llm = type_then_done(2);
@@ -8397,26 +8600,30 @@ async fn a_t_number_not_in_this_turn_draws_nothing() {
 
 // ---------------------------------------------------------------- show: the screen at the mark
 
-/// The Subject answer, written while something new appears in Mail at `frame`: the fake is set
-/// once the harness exists.
+/// The Subject answer, written while something new appears in Mail at `frame`, on every turn:
+/// a window that keeps changing is planned again only a few times, then its answer stands. The
+/// fake is set once the harness exists.
 fn subject_answer_while(
     frame: Rect,
 ) -> (Arc<ScriptLlm>, Arc<std::sync::OnceLock<Arc<FakeDriver>>>) {
     let fake: Arc<std::sync::OnceLock<Arc<FakeDriver>>> = Arc::default();
-    let later = fake.clone();
-    let answer = subject_answer();
-    let llm = ScriptLlm::new(vec![Box::new(move |seen: &str| {
-        let mut changed = mail();
-        changed
-            .elements
-            .push(el(30, "AXGroup", "Congratulations", frame));
-        later
-            .get()
-            .expect("the harness set the fake")
-            .add_window(changed);
-        answer(seen)
-    })]);
-    (llm, fake)
+    let turns: Vec<Turn> = (0..3)
+        .map(|_| {
+            let later = fake.clone();
+            let answer = subject_answer();
+            Box::new(move |seen: &str| {
+                let fake = later.get().expect("the harness set the fake");
+                let mut changed = fake.snapshot_of(MAIL).unwrap_or_else(mail);
+                let n = u32::try_from(changed.elements.len()).unwrap();
+                changed
+                    .elements
+                    .push(el(30 + n, "AXGroup", "Congratulations", frame));
+                fake.add_window(changed);
+                answer(seen)
+            }) as Turn
+        })
+        .collect();
+    (ScriptLlm::new(turns), fake)
 }
 
 /// A dialog that opens over what the model read, while it writes the answer, would put the

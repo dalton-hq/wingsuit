@@ -81,6 +81,11 @@ pub const LOCAL_DRIVE_PROMPT: &str = include_str!("prompts/drive-local.md");
 pub const VERIFY_PROMPT: &str = "You audit a computer-use agent that says it has finished. You get the user's goal, what the agent did, and what the screen shows now. Lines of the goal that start \"They added:\" are words the user said while the agent worked: where they disagree with earlier words, the newest words win. Decide only whether the goal is fully reached, judging by the screen and nothing else. How the agent got there does not matter: words retyped to read as asked count as much as a command that changed them, and a way the goal did not ask for is never a reason for not_achieved. A goal that asks for a state (a puzzle solved, a setting on, a file saved, a page open) is reached when the screen shows that state, even when it held before the agent began: never say not_achieved only because the agent's own actions did not bring it about. A goal that asks for something new to happen (a message sent, a row added) needs this new one on the screen. Selecting text, typing text that was already there, pressing Save or Return, or a click that changed nothing do not change a font, size, colour, position, name or any other property. Say achieved only when the screen shows the change the user asked for, or the screen cannot show it and the actions plainly did it (a menu command or shortcut that does exactly that), or an action's own result line shows a tool that read the value back from the document and it matches the goal (\"The text is now 14 pt.\"). Otherwise say not_achieved and give one short reason naming what is still missing and one control that could do it. A text area's fonts, when the screen has them, are under styles: bold and italic show in the font's name there (Helvetica-Bold, Helvetica-Oblique), so judge those by styles, and a style key (cmd+b, cmd+i, cmd+u) pressed twice on the same text undoes itself. styles_at_start, when there, holds the fonts from before the agent began: text the goal does not ask to change keeps its font from there, and a change to it is not_achieved. fields, when there, shows a text area's words line by line (L1:, L2:, …, an empty line as a bare L3:, ‸ the caret): judge lines, empty lines and line order there. With no picture of the window, when the goal asks for something that shows only in how the window looks (bold or italic text, a colour, a font, alignment, where things sit) and the text here cannot show it, say needs_picture: a picture of the window comes next. With a picture, judge that by the picture. Answer with JSON: {\"verdict\": \"achieved\" | \"not_achieved\" | \"needs_picture\", \"reason\": \"...\"}.";
 /// How many times one goal's "done" may be sent back before it stops and says why.
 const MAX_REJECTIONS: u32 = 2;
+/// How many times a goal's "done" is planned again because the window changed while the model
+/// planned it. A window that never settles (a feed) is then judged as it is.
+const MAX_RESTALE: u32 = 2;
+/// The history line for a "done" planned on a window that changed after it was read.
+const CHANGED_SINCE_READ: &str = "The window changed after you read it (it may still have been loading), so your done was not checked. Read it again as it is now; finish only if it shows every part of the goal reached";
 static LOCAL_SCHEMA: LazyLock<Value> = LazyLock::new(|| {
     serde_json::from_str(include_str!("prompts/drive-local.json")).expect("built-in planner schema")
 });
@@ -471,6 +476,10 @@ pub struct TurnAnswer {
     pub answer: Option<String>,
     #[serde(default)]
     pub ask: Option<String>,
+    /// The model's own checklist for a goal with several parts, kept from turn to turn: each
+    /// part and how far it got. None for a goal with one part, or a turn that left it as it was.
+    #[serde(default)]
+    pub checklist: Option<String>,
     /// Elements to mark on screen, by this turn's numbers, with a short caption.
     #[serde(default, deserialize_with = "show::lenient")]
     pub show: Option<show::Show>,
@@ -493,6 +502,9 @@ pub fn parse_turn(text: &str) -> Result<TurnAnswer, String> {
     }
     if blank(&turn.ask) {
         turn.ask = None;
+    }
+    if blank(&turn.checklist) {
+        turn.checklist = None;
     }
     turn.show = turn.show.take().and_then(|mut s| {
         for numbers in [&mut s.n, &mut s.t] {
@@ -598,6 +610,7 @@ pub fn drive_schema() -> Value {
             "done": {"type": "boolean"},
             "answer": str_or_null,
             "ask": str_or_null,
+            "checklist": str_or_null,
             "show": {"anyOf": [
                 {"type": "null"},
                 {
@@ -612,7 +625,7 @@ pub fn drive_schema() -> Value {
                 }
             ]}
         },
-        "required": ["note", "actions", "done", "answer", "ask", "show"],
+        "required": ["note", "actions", "done", "answer", "ask", "checklist", "show"],
         "additionalProperties": false
     })
 }
@@ -1546,6 +1559,28 @@ async fn wait_for_words(
 }
 
 /// The window's tree: as a page (its document) when `page`, else as an app window.
+/// The digest an observation of `win` in `scope` would have now, from one snapshot: no
+/// observation is built and no pixels are read. `None` for an app with no window, which shows
+/// nothing to change.
+async fn view_state(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    scope: Scope,
+) -> Result<Option<u64>, wingsuit_hands::DriverError> {
+    if windowless(win) {
+        return Ok(None);
+    }
+    let snap = read_window(ctx, win, scope == Scope::Page).await?;
+    Ok(Some(match scope {
+        Scope::Page => steady(&document_only(&snap)),
+        Scope::Hidden => steady(&WindowSnapshot {
+            elements: Vec::new(),
+            ..snap
+        }),
+        Scope::Window => steady(&snap),
+    }))
+}
+
 async fn read_window(
     ctx: &AgentCtx,
     win: &WindowInfo,
@@ -1856,16 +1891,39 @@ fn deadline(ctx: &AgentCtx, llm: &LlmRouter, first: bool, role: LlmRole) -> Dura
 
 /// Put the observation before the changing history and budget. On an
 /// unchanged window the entire prefix can be reused by the model server.
-fn turn_text(goal: &Goal, history: &[String], obs: &Observed, turn: usize, max: usize) -> String {
+fn turn_text(
+    goal: &Goal,
+    checklist: Option<&str>,
+    history: &[String],
+    obs: &Observed,
+    turn: usize,
+    max: usize,
+) -> String {
     let history = if history.is_empty() {
         "(nothing yet)".to_string()
     } else {
         history.join("\n")
     };
+    let checklist = checklist.map_or_else(String::new, |c| {
+        format!("<checklist>\n{}\n</checklist>\n", c.trim())
+    });
     format!(
-        "<goal>{}</goal>\n{}<history>\n{history}\n</history>\nTurn {turn} of {max}. {TURN_TAIL}",
+        "<goal>{}</goal>\n{checklist}{}<history>\n{history}\n</history>\nTurn {turn} of {max}. {TURN_TAIL}",
         goal.text, obs.text
     )
+}
+
+/// The longest checklist a turn keeps: past it, the end is cut.
+const MAX_CHECKLIST: usize = 2000;
+
+/// `text` ending as a sentence does: with a full stop unless it has its own.
+fn full_stop(text: &str) -> String {
+    let text = text.trim_end();
+    if text.ends_with(['.', '!', '?', '…']) {
+        text.to_owned()
+    } else {
+        format!("{text}.")
+    }
 }
 
 /// The audit of a "done", or `None` when it could not answer (an unparsable or missing verdict
@@ -5209,6 +5267,10 @@ async fn run(
     let mut styles_from: Vec<(wingsuit_proto::screen::WindowRef, String)> = Vec::new();
     let mut reminded = false;
     let mut rejections = 0;
+    // How many times a "done" was planned again because the window changed under it.
+    let mut restaled = 0;
+    // The model's own checklist for a goal with several parts, as its latest turn wrote it.
+    let mut checklist: Option<String> = None;
     let mut retry_plan = false;
     // How hard the next turn thinks; `harder` asks the next turn to escalate.
     let mut mind = Mind::Quick;
@@ -5535,7 +5597,14 @@ async fn run(
         }
         let keep = limits.history.max(1);
         let recent = &history[history.len().saturating_sub(keep)..];
-        let text = turn_text(goal, recent, &obs, turn, limits.max_turns);
+        let text = turn_text(
+            goal,
+            checklist.as_deref(),
+            recent,
+            &obs,
+            turn,
+            limits.max_turns,
+        );
         let span = ctx
             .tracer
             .start(names::DRIVE_TURN)
@@ -5664,6 +5733,10 @@ async fn run(
         };
         drafted = None;
         unheard.words.clear();
+        if let Some(list) = &plan.checklist {
+            // Line by line, as the model wrote it: only its length is cut.
+            checklist = Some(list.trim().chars().take(MAX_CHECKLIST).collect());
+        }
         span.attr("actions", json!(plan.actions.len()))
             .attr("done", json!(plan.done))
             .attr("note", json!(plan.note))
@@ -5672,6 +5745,22 @@ async fn run(
             Ok(true) => {}
             Ok(false) => continue,
             Err(end) => return end,
+        }
+        // A "done" read from a window that changed while the model planned (a page still
+        // filling in when it was read) stands on a view that is gone: it is planned again from
+        // the window as it is now, a bounded number of times, never judged from the old view.
+        if plan.done && plan.actions.is_empty() && plan.ask.is_none() && restaled < MAX_RESTALE {
+            let scope = if hidden { Scope::Hidden } else { scope };
+            match ticket.read_only(ctx, view_state(ctx, win, scope)).await {
+                Ok(Some(Ok(Some(now)))) if now != obs.state => {
+                    restaled += 1;
+                    retry_plan = true;
+                    history.push(CHANGED_SINCE_READ.into());
+                    continue;
+                }
+                Err(end) => return end,
+                _ => {}
+            }
         }
         // A "done" the audit already accepted, so it is not audited again.
         let mut settled = false;
@@ -5731,6 +5820,9 @@ async fn run(
                     history.push(message.into());
                     continue;
                 }
+                if message == FOLLOW_UP_UNVERIFIED {
+                    host.progress(Progress::CheckResult);
+                }
                 settled = message == FOLLOW_UP_UNVERIFIED
                     && !ctx.cfg.dry_run
                     && llm.uses_cloud_for(LlmRole::Plan)
@@ -5743,7 +5835,14 @@ async fn run(
                         goal,
                         mind,
                         Claim {
-                            state: turn_text(goal, recent, &obs, turn, limits.max_turns),
+                            state: turn_text(
+                                goal,
+                                checklist.as_deref(),
+                                recent,
+                                &obs,
+                                turn,
+                                limits.max_turns,
+                            ),
                             seen: seen.clone(),
                         },
                     )
@@ -5833,6 +5932,8 @@ async fn run(
                 && !ctx.cfg.dry_run
                 && llm.uses_cloud_for(LlmRole::Plan)
             {
+                // A run the check stops ends on the check, not on planning.
+                host.progress(Progress::CheckResult);
                 let verdict = audit_claim(
                     ctx,
                     llm,
@@ -5842,16 +5943,28 @@ async fn run(
                     goal,
                     mind,
                     Claim {
-                        state: turn_text(goal, recent, &obs, turn, limits.max_turns),
+                        state: turn_text(
+                            goal,
+                            checklist.as_deref(),
+                            recent,
+                            &obs,
+                            turn,
+                            limits.max_turns,
+                        ),
                         seen,
                     },
                 )
                 .await;
                 if let Some(Verdict::NotAchieved(reason)) = verdict {
+                    // What the agent found stays the person's to read, ahead of the objection.
                     if rejections >= MAX_REJECTIONS {
+                        let found = plan
+                            .answer
+                            .as_deref()
+                            .map_or_else(String::new, |a| format!("{} ", full_stop(&clip(a, 240))));
                         return DriveEnd::Stopped(format!(
-                            "I couldn't confirm it worked: {}.",
-                            clip(&reason, 160)
+                            "{found}I couldn't confirm it all worked: {}.",
+                            clip(&reason, 160).trim_end_matches('.')
                         ));
                     }
                     rejections += 1;

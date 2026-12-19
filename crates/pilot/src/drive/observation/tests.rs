@@ -228,7 +228,8 @@ async fn stale_answers_asks_actions_and_parse_retries_require_a_new_read() {
                 }
             );
             assert_eq!(w.calls(), 2);
-            assert_eq!(w.snapshots(), 2);
+            // Two turns' reads, and the read that checks the answer's view still holds.
+            assert_eq!(w.snapshots(), 3);
             assert!(w.clicks().is_empty());
             assert_eq!(w.model.0.requests()[1].1.messages.len(), 1);
         }
