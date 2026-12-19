@@ -13666,3 +13666,63 @@ fn a_time_field_in_parts_takes_typed_digits() {
         "{prompt}"
     );
 }
+
+/// Text whose typing can't be read back stops its batch (nothing after it runs, never a second
+/// type), and a model that sees the screen checks the field in the next picture instead of the
+/// run ending. Live 2026-12-19: a form's time field took a background click and a type that
+/// could not be read back, and the whole run ended "I couldn't verify the text".
+#[tokio::test(start_paused = true)]
+async fn text_that_cant_be_read_back_is_checked_in_the_next_picture() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Note");
+            turn(
+                "Writing",
+                vec![
+                    act(json!({"do": "click", "n": n})),
+                    act(json!({"do": "type", "n": n, "text": "19:30"})),
+                    act(json!({"do": "key", "keys": "return"})),
+                ],
+                false,
+            )
+            .to_string()
+        }),
+        Box::new(|seen: &str| {
+            assert!(seen.contains("may have landed"), "{seen}");
+            turn("Done", vec![], true).to_string()
+        }),
+        // Asked once more after a failed step, it says done again.
+        says(turn("Done", vec![], true)),
+    ]);
+    llm.script_verdicts(&[
+        r#"{"verdict":"achieved","reason":""}"#,
+        r#"{"verdict":"achieved","reason":""}"#,
+    ]);
+    let mut h = cloud_harness(llm.clone());
+    // The window may be captured, as the window an agent works in is.
+    Arc::get_mut(&mut h.s.ctx).unwrap().cfg = Arc::new(PilotConfig {
+        capture_only_leased: false,
+        ..PilotConfig::default()
+    });
+    h.s.fake.fail_on("type_text", DriverError::Timeout);
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("put 19:30 in the note"),
+        h.host.as_ref(),
+    )
+    .await;
+    let calls = h.s.fake.calls();
+    let typed = calls
+        .iter()
+        .filter(|c| matches!(c, DriverCall::TypeText { .. }))
+        .count();
+    assert_eq!(typed, 1, "never typed twice: {calls:?}");
+    assert!(
+        !calls
+            .iter()
+            .any(|c| matches!(c, DriverCall::PressKeys { .. })),
+        "the rest of the batch never ran: {calls:?}"
+    );
+    assert!(matches!(out.end, DriveEnd::Done { .. }), "{:?}", out.end);
+}

@@ -924,6 +924,9 @@ impl ReadBefore {
     }
 }
 
+/// The result of a type that could not be read back.
+const TYPED_UNREAD: &str = "the text may have landed, in full or in part, but the field can't be read back. The next turn shows a picture: read the field there. Never type it again unless the picture shows it empty; to fix part of it, select that part and type over it.";
+
 const READ_BEFORE: &str = "What you read in windows you have left this run, as they were when you left them. They are not on screen now: their numbers don't apply here. Carry facts from them exactly as written; open the window again to check one.";
 
 /// The rest of `line` after a number led by `lead` ("t12. ", "3. ").
@@ -5263,6 +5266,24 @@ async fn act_one(
         }
         StepOutcome::WouldDo { .. } => Did::ok("done (dry run: nothing was really done)"),
         StepOutcome::Cancelled => Did::end(false, "stopped", DriveEnd::Cancelled),
+        // Text that could not be read back: the batch stops before anything after it (a Send),
+        // and a model that sees the screen checks the field in the next picture rather than the
+        // run ending. Its check is that picture, never a second type.
+        StepOutcome::Blocked(text)
+            if text == step::UNVERIFIED_TEXT
+                && act.verb == Verb::Type
+                && llm.uses_cloud_for(LlmRole::Deep)
+                && verify::may_capture(ctx, win) =>
+        {
+            scratch.pictures = true;
+            scratch.unsent = true;
+            Did {
+                ok: false,
+                said: TYPED_UNREAD.into(),
+                flow: Flow::Look,
+                guided: true,
+            }
+        }
         StepOutcome::Blocked(text) => Did::end(
             false,
             format!("stopped: {text}"),

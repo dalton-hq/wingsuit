@@ -265,6 +265,11 @@ pub(crate) const MODELS_UP: &str = "Run wingsuit models up.";
 pub const DECIDE_PATIENCE: u32 = 5;
 /// The window's own close button, as the driver names it.
 const CLOSE_WINDOW: &str = "close window";
+
+/// A typed text that could not be read back: it may have landed in part, so nothing after it
+/// runs and it is never typed again blindly.
+pub(crate) const UNVERIFIED_TEXT: &str =
+    "I couldn't verify the text. Check the field before trying again.";
 /// Roles that never take typed text: a Type aimed at one is a click (pinned).
 const PRESS_ONLY_ROLES: [&str; 11] = [
     "AXButton",
@@ -1918,7 +1923,7 @@ async fn attempt(
                     // Never continue to a later step (such as Send) or type a
                     // second time when a partial write may have landed.
                     clear(ctx, &[cursor]);
-                    let text = "I couldn't verify the text. Check the field before trying again.";
+                    let text = UNVERIFIED_TEXT;
                     show_problem(ctx, text);
                     return StepOutcome::Blocked(text.into());
                 }
@@ -2020,7 +2025,7 @@ async fn attempt(
                 // The app could have received this action before the connection
                 // dropped. Do not let a planner issue it or the next step again.
                 let text = if action == ActionKind::Type {
-                    "I couldn't verify the text. Check the field before trying again."
+                    UNVERIFIED_TEXT
                 } else {
                     "I lost confirmation from the app. Check the result before trying again."
                 };
