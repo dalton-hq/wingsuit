@@ -6356,6 +6356,14 @@ async fn run(
                 {
                     target.url = address.to_owned();
                 }
+            } else if obs.snap.info.win == win.win && obs.snap.info.title != win.title {
+                // A page's title changes as it loads, or with its own news ("(1) Inbox"): the
+                // same address in the same window is the same page. Another tab is not.
+                let mut retitled = win.clone();
+                retitled.title.clone_from(&obs.snap.info.title);
+                if target.matches_exactly(&obs.snap, &retitled) {
+                    *win = retitled;
+                }
             }
             // A tab that crashed under a step shows no page at all: it gets a moment, then a
             // reload. A step that opened another site in a new tab, in front of the page: that

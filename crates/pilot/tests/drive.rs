@@ -9031,6 +9031,54 @@ async fn a_page_goes_to_the_browser_the_agent_is_working_in() {
     );
 }
 
+/// A page whose title changes while the agent waits or reads (it finished loading, a count in
+/// the title went up) is the same page at the same address: the run goes on. Live 2026-12-19:
+/// example.com opened in Safari as "example.com", became "Example Domain" during a wait, and
+/// the run stopped with "I couldn't verify the requested page".
+#[tokio::test(start_paused = true)]
+async fn a_page_whose_title_changes_while_it_loads_is_the_same_page() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let loaded = Arc::new(AtomicBool::new(false));
+    let loads = Arc::clone(&loaded);
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Opening the pricing page",
+            vec![act(json!({"do": "go", "url": PRICING}))],
+            false,
+        )),
+        Box::new(move |_| {
+            loads.store(true, Ordering::SeqCst);
+            turn(
+                "Waiting for it to load",
+                vec![act(json!({"do": "wait", "text": "Pro plan"}))],
+                false,
+            )
+            .to_string()
+        }),
+        says(answer_turn("The page shows the Pro plan.")),
+    ]);
+    let h = go_harness(&llm, true, &pricing());
+    h.s.fake.on_read(SAFARI, move |s| {
+        if loaded.load(Ordering::SeqCst) {
+            s.info.title = "Pricing | Example".into();
+        }
+    });
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("what plans are on their pricing page"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(
+        out.end,
+        DriveEnd::Done {
+            answer: Some("The page shows the Pro plan.".into())
+        },
+        "{out:?}"
+    );
+}
+
 /// Safari's start page: a browser window that shows no web page, so no address to verify.
 fn safari_start() -> WindowSnapshot {
     let mut bar = el(0, "AXTextField", "Address bar", r(50., 30.));
