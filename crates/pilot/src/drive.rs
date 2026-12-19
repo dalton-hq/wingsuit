@@ -82,8 +82,9 @@ pub const VERIFY_PROMPT: &str = "You audit a computer-use agent that says it has
 /// How many times one goal's "done" may be sent back before it stops and says why.
 const MAX_REJECTIONS: u32 = 2;
 /// How many times a goal's "done" is planned again because the window changed while the model
-/// planned it. A window that never settles (a feed) is then judged as it is.
-const MAX_RESTALE: u32 = 2;
+/// planned it. A window that changed again after that re-read never settles (a feed, ads that
+/// rotate): another read would only cost a turn, so it is judged as it is.
+const MAX_RESTALE: u32 = 1;
 /// The history line for a "done" planned on a window that changed after it was read.
 const CHANGED_SINCE_READ: &str = "The window changed after you read it (it may still have been loading), so your done was not checked. Read it again as it is now; finish only if it shows every part of the goal reached";
 static LOCAL_SCHEMA: LazyLock<Value> = LazyLock::new(|| {
@@ -2619,8 +2620,33 @@ struct ActionLog {
     attempts: usize,
     last: Option<StepOutcome>,
     unresolved: Option<Verb>,
+    /// The unresolved step is a write that may have landed in part.
+    partial: bool,
     wrote: bool,
     saved: bool,
+}
+
+/// How far a failed attempt got.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sent {
+    /// It may have reached the app.
+    Maybe,
+    /// It failed before anything reached the app: a failed step, with nothing landed.
+    Nothing,
+    /// It was refused before it was tried: nothing to resolve.
+    Refused,
+}
+
+impl Sent {
+    fn of(refused: bool, unsent: bool) -> Self {
+        if refused {
+            Sent::Refused
+        } else if unsent {
+            Sent::Nothing
+        } else {
+            Sent::Maybe
+        }
+    }
 }
 
 impl ActionLog {
@@ -2630,10 +2656,12 @@ impl ActionLog {
         }
     }
 
-    fn observe(&mut self, act: &Act, ok: bool, delivered: Option<StepOutcome>, refused: bool) {
+    fn observe(&mut self, act: &Act, ok: bool, delivered: Option<StepOutcome>, sent: Sent) {
         if !ok {
-            if !refused && self.unresolved != Some(Verb::Type) {
+            // A write that may have landed in part stays the step to resolve.
+            if sent != Sent::Refused && !self.partial {
                 self.unresolved = Some(act.verb);
+                self.partial = act.verb == Verb::Type && sent == Sent::Maybe;
             }
             return;
         }
@@ -2650,11 +2678,13 @@ impl ActionLog {
         // Looking, waiting, navigating and scrolling cannot fix a rejected write.
         // A menu command can, for example, recover via its exact shortcut.
         let resolved = match self.unresolved {
-            Some(Verb::Type) => act.verb == Verb::Type,
+            Some(Verb::Type) if self.partial => act.verb == Verb::Type,
             Some(Verb::Open) => act.verb == Verb::Open,
             Some(Verb::Scroll) => act.verb == Verb::Scroll,
             // A page that did not open: any real step after it is another route.
             Some(Verb::Go) => !matches!(act.verb, Verb::Wait | Verb::Look | Verb::Scroll),
+            // A press that failed, then the page it led to opened by its address: another route.
+            Some(Verb::Click | Verb::Select) if act.verb == Verb::Go => true,
             _ => !matches!(
                 act.verb,
                 Verb::Wait | Verb::Look | Verb::Think | Verb::Scroll | Verb::Open | Verb::Go
@@ -2662,6 +2692,7 @@ impl ActionLog {
         };
         if resolved {
             self.unresolved = None;
+            self.partial = false;
         }
     }
 }
@@ -2786,6 +2817,10 @@ struct Scratch {
     /// This attempt was refused before anything reached the app, so it changed nothing and
     /// leaves no step unverified. Consumed with `delivered`.
     refused: bool,
+    /// This attempt failed before anything reached the app (its target changed, the loop
+    /// detector held it, the app took nothing in the background): a failed step, but no write
+    /// that may have landed in part. Consumed with `delivered`.
+    unsent: bool,
     /// What a `look` saw, for the next observation.
     looked: Option<String>,
     /// The model looked at this window's pixels: from then on every turn shows it a fresh
@@ -4656,6 +4691,8 @@ async fn act_one(
     // caret change nothing the window's text shows, so the first time is a failed action: the
     // reasoning model takes the next turn, with a picture of the window. The second time ends
     // the run.
+    // A step halted as looped or lost sent nothing: the app holds nothing of it.
+    scratch.unsent |= acted.looped || acted.lost;
     if acted.looped {
         if scratch.looped {
             return Did::end(
@@ -4971,14 +5008,18 @@ async fn act_one(
             format!("stopped: {text}"),
             DriveEnd::Ended(StepOutcome::Blocked(text)),
         ),
-        StepOutcome::NeedsForeground(_) => Did::failed(match (act.verb, press_of(act)) {
-            (Verb::Menu, _) => copy::DRIVE_NO_MENUS,
-            (Verb::Drag, _) => NO_BACKGROUND_DRAG,
-            (_, Some(Press::Right)) => RIGHT_CLICK_REFUSED,
-            (_, Some(Press::Double)) => DOUBLE_CLICK_REFUSED,
-            (_, Some(Press::Cmd | Press::Shift)) => NO_BACKGROUND_MODIFIER,
-            _ => "the app doesn't take that in the background",
-        }),
+        StepOutcome::NeedsForeground(_) => {
+            // The app took nothing in the background.
+            scratch.unsent = true;
+            Did::failed(match (act.verb, press_of(act)) {
+                (Verb::Menu, _) => copy::DRIVE_NO_MENUS,
+                (Verb::Drag, _) => NO_BACKGROUND_DRAG,
+                (_, Some(Press::Right)) => RIGHT_CLICK_REFUSED,
+                (_, Some(Press::Double)) => DOUBLE_CLICK_REFUSED,
+                (_, Some(Press::Cmd | Press::Shift)) => NO_BACKGROUND_MODIFIER,
+                _ => "the app doesn't take that in the background",
+            })
+        }
         StepOutcome::Failed(why) => Did::failed(why),
         other => Did::failed(other.kind()),
     }
@@ -6547,7 +6588,7 @@ async fn run(
             if let Some(verb) = actions.unresolved {
                 // A write that failed may have landed in part, and a run with no real result
                 // has nothing to stand on: either ends here.
-                if verb == Verb::Type || actions.last.is_none() {
+                if (verb == Verb::Type && actions.partial) || actions.last.is_none() {
                     return DriveEnd::Stopped(
                         "I couldn't verify the last step. I stopped without repeating it.".into(),
                     );
@@ -7087,7 +7128,10 @@ async fn run(
                 act,
                 did.ok,
                 scratch.delivered.take(),
-                std::mem::take(&mut scratch.refused),
+                Sent::of(
+                    std::mem::take(&mut scratch.refused),
+                    std::mem::take(&mut scratch.unsent),
+                ),
             );
             scratch.widen |= !did.ok && !did.guided;
             if did.ok
@@ -8025,5 +8069,122 @@ mod destination_handoff_tests {
         );
         let page = web_target("open https://example.org/Docs?x=1&y=2 and click Help").unwrap();
         assert_eq!(page.url, "https://example.org/Docs?x=1&y=2");
+    }
+}
+
+#[cfg(test)]
+mod action_log_tests {
+    use super::*;
+
+    fn act(json: serde_json::Value) -> Act {
+        serde_json::from_value(json).unwrap()
+    }
+
+    fn landed(kind: ActionKind) -> Option<StepOutcome> {
+        Some(StepOutcome::Done {
+            action: kind,
+            label: "it".into(),
+            n: 1,
+            changed: true,
+        })
+    }
+
+    #[test]
+    fn a_write_that_never_went_out_is_a_failed_step_not_a_partial_write() {
+        let mut log = ActionLog::default();
+        log.observe(
+            &act(json!({"do": "type", "n": 1, "text": "hi"})),
+            false,
+            None,
+            Sent::Nothing,
+        );
+        assert_eq!(log.unresolved, Some(Verb::Type));
+        assert!(!log.partial);
+    }
+
+    #[test]
+    fn a_write_that_may_have_landed_waits_for_a_write() {
+        let mut log = ActionLog::default();
+        log.observe(
+            &act(json!({"do": "type", "n": 1, "text": "hi"})),
+            false,
+            None,
+            Sent::Maybe,
+        );
+        assert!(log.partial);
+        log.observe(
+            &act(json!({"do": "click", "n": 2})),
+            true,
+            landed(ActionKind::Click),
+            Sent::Maybe,
+        );
+        log.observe(
+            &act(json!({"do": "go", "url": "https://example.org"})),
+            true,
+            landed(ActionKind::Click),
+            Sent::Maybe,
+        );
+        assert_eq!(log.unresolved, Some(Verb::Type));
+        log.observe(
+            &act(json!({"do": "type", "n": 1, "text": "hi"})),
+            true,
+            landed(ActionKind::Type),
+            Sent::Maybe,
+        );
+        assert_eq!(log.unresolved, None);
+        assert!(!log.partial);
+    }
+
+    /// A press that failed, then a page opened by its address: that is another way there.
+    #[test]
+    fn a_failed_press_is_resolved_by_going_to_the_page_another_way() {
+        let mut log = ActionLog::default();
+        log.observe(
+            &act(json!({"do": "click", "n": 5})),
+            false,
+            None,
+            Sent::Nothing,
+        );
+        assert_eq!(log.unresolved, Some(Verb::Click));
+        log.observe(
+            &act(json!({"do": "go", "url": "https://example.org/today"})),
+            true,
+            landed(ActionKind::Click),
+            Sent::Maybe,
+        );
+        assert_eq!(log.unresolved, None);
+    }
+
+    /// Looking, waiting and scrolling are no other way: the failed press still stands.
+    #[test]
+    fn looking_waiting_and_scrolling_do_not_resolve_a_failed_press() {
+        let mut log = ActionLog::default();
+        log.observe(
+            &act(json!({"do": "click", "n": 5})),
+            false,
+            None,
+            Sent::Maybe,
+        );
+        for verb in ["look", "wait", "scroll"] {
+            log.observe(
+                &act(json!({"do": verb})),
+                true,
+                landed(ActionKind::Scroll),
+                Sent::Maybe,
+            );
+        }
+        assert_eq!(log.unresolved, Some(Verb::Click));
+    }
+
+    #[test]
+    fn a_refused_attempt_leaves_nothing_to_resolve() {
+        let mut log = ActionLog::default();
+        log.observe(
+            &act(json!({"do": "click", "at": [1.0, 2.0]})),
+            false,
+            None,
+            Sent::Refused,
+        );
+        assert_eq!(log.unresolved, None);
     }
 }

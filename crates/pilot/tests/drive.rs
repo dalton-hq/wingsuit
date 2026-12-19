@@ -7066,8 +7066,10 @@ async fn a_done_from_a_window_that_changed_while_the_model_planned_is_planned_ag
     assert!(third.contains("changed after you read it"), "{third}");
 }
 
-/// A window that never stops changing (a feed, an animation) can't hold "done" off for ever:
-/// after a bounded number of plans again, the done is audited from the window as it is.
+/// A window that never stops changing (a feed, an animation, ads that rotate) can't hold "done"
+/// off for ever: after one plan from the window as it is, a second done is audited from the
+/// window as it is. Live 2026-12-19: weather.com's rotating ads cost two extra reasoning turns
+/// on a forecast already found.
 #[tokio::test(start_paused = true)]
 async fn a_window_that_keeps_changing_holds_off_done_only_a_few_times() {
     let llm = type_then_done(6);
@@ -7088,7 +7090,7 @@ async fn a_window_that_keeps_changing_holds_off_done_only_a_few_times() {
     .await;
 
     assert_eq!(out.end, DriveEnd::Done { answer: None });
-    assert!(out.turns <= 5, "{}", out.turns);
+    assert_eq!(out.turns, 3);
     assert_eq!(llm.audits().len(), 1);
 }
 
@@ -10709,6 +10711,48 @@ async fn a_planned_click_gone_stale_is_lost_not_asked() {
     assert!(seen.contains("click its spot"), "{seen}");
     assert!(!seen.contains("isn't on screen"), "{seen}");
     assert!(!seen.contains("failed: failed:"), "{seen}");
+}
+
+/// A write that never went out (its field changed before the keys were sent) can't have landed
+/// in part: it never holds back a "done" that real work after it earned. Live 2026-12-19: a
+/// search field weather.com re-drew during the countdown made a run that then found the
+/// forecast end "I couldn't verify the last step".
+#[tokio::test(start_paused = true)]
+async fn a_write_that_never_went_out_does_not_veto_the_finish() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Body");
+            turn(
+                "Writing",
+                vec![act(json!({"do": "type", "n": n, "text": "see you then"}))],
+                false,
+            )
+            .to_string()
+        }),
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Flag");
+            turn("Flagging", vec![act(json!({"do": "click", "n": n}))], false).to_string()
+        }),
+        says(turn("Done", vec![], true)),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let h = cloud_harness(llm.clone());
+    h.menus
+        .fake
+        .fail_on("type_text", DriverError::StaleElement("m:5".into()));
+    let out = tokio::time::timeout(
+        Duration::from_secs(120),
+        drive(&h.s.ctx, &mail_win(), &goal("flag it"), h.host.as_ref()),
+    )
+    .await
+    .expect("the run never waited on a person");
+    assert!(
+        llm.seen(1).contains("nothing was pressed"),
+        "{}",
+        llm.seen(1)
+    );
+    assert_eq!(clicks(&h.menus.fake), [token_of("Flag")]);
+    assert!(matches!(out.end, DriveEnd::Done { .. }), "{:?}", out.end);
 }
 
 /// A caret the fields never drew (an app that says NSNotFound, or a value hidden because it holds
