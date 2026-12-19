@@ -12355,3 +12355,71 @@ async fn the_trace_counts_the_checklist_but_never_its_words() {
     assert_eq!(turns[1].attrs["checklist"], *first, "{turns:?}");
     assert!(!format!("{turns:?}").contains("secret"), "{turns:?}");
 }
+
+/// A quick turn whose checklist checked off `done` parts out of `parts`, with one step that
+/// changes nothing on its own.
+fn listing(done: usize, parts: usize, step: &str) -> Turn {
+    let list: Vec<String> = (0..parts)
+        .map(|i| format!("{} part {i}", if i < done { "[x]" } else { "[ ]" }))
+        .collect();
+    let mut t = turn("Working", vec![act(json!({"do": step}))], false);
+    t["checklist"] = json!(list.join("\n"));
+    says(t)
+}
+
+/// Live 2026-12-19: the quick model wrote a five-part checklist, cut it to one part on its next
+/// turn, ticked that off, then clicked the same section open six turns running. Parts that
+/// vanish without being done or blocked mean it lost track: the reasoning model takes the next
+/// turn, told so, with a picture.
+#[tokio::test(start_paused = true)]
+async fn a_checklist_that_loses_parts_hands_the_job_to_the_reasoning_model() {
+    let llm = ScriptLlm::new(vec![
+        listing(0, 5, "wait"),
+        listing(0, 1, "look"),
+        says(answer_turn("All five parts are checked.")),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":"read"}"#]);
+    let h = cloud_harness(llm.clone());
+    drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("finish the setup list"),
+        h.host.as_ref(),
+    )
+    .await;
+    let models: Vec<String> = llm.requests().iter().map(|r| r.0.clone()).collect();
+    assert_eq!(models[..2], [PLAN_MODEL, PLAN_MODEL], "{models:?}");
+    assert_eq!(models[2], REASON_MODEL, "{models:?}");
+    assert!(llm.seen(2).contains("dropped"), "{}", llm.seen(2));
+}
+
+/// Three quick turns in a row that finish or rule out no part of the checklist hand the job to
+/// the reasoning model; a quick model that ticks a part off every turn keeps it.
+#[tokio::test(start_paused = true)]
+async fn a_checklist_that_stops_moving_hands_the_job_to_the_reasoning_model() {
+    for (moving, reasoned_from) in [(false, Some(4)), (true, None)] {
+        let turns: Vec<Turn> = (0..5)
+            .map(|i| {
+                let done = if moving { i } else { 1 };
+                listing(done, 6, if i % 2 == 0 { "wait" } else { "look" })
+            })
+            .chain([says(answer_turn("Every part is checked."))])
+            .collect();
+        let llm = ScriptLlm::new(turns);
+        llm.script_verdicts(&[r#"{"verdict":"achieved","reason":"read"}"#]);
+        let h = cloud_harness(llm.clone());
+        drive(
+            &h.s.ctx,
+            &notes_win(),
+            &goal("finish the setup list"),
+            h.host.as_ref(),
+        )
+        .await;
+        let models: Vec<String> = llm.requests().iter().map(|r| r.0.clone()).collect();
+        let first_reasoned = models.iter().position(|m| m == REASON_MODEL);
+        assert_eq!(first_reasoned, reasoned_from, "{moving} {models:?}");
+        if let Some(i) = first_reasoned {
+            assert!(llm.seen(i).contains("no part"), "{}", llm.seen(i));
+        }
+    }
+}

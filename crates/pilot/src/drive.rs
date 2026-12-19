@@ -1934,24 +1934,91 @@ fn turn_text(
     )
 }
 
-/// How far a checklist got, for the trace: its parts done (`[x]`), left (`[ ]`, `[>]`) and
-/// blocked (`[!]`), in the marks the prompt asks for. Never its words. Null without one.
-fn checklist_counts(list: Option<&str>) -> Value {
-    let Some(list) = list else {
-        return Value::Null;
-    };
-    let (mut done, mut left, mut blocked) = (0, 0, 0);
-    for line in list.lines() {
-        let mark = line.trim_start().trim_start_matches(['-', '*', ' ']);
-        if mark.starts_with("[x]") || mark.starts_with("[X]") {
-            done += 1;
-        } else if mark.starts_with("[!]") {
-            blocked += 1;
-        } else if mark.starts_with("[ ]") || mark.starts_with("[>]") {
-            left += 1;
+/// How far a checklist got: its parts done (`[x]`), left (`[ ]`, `[>]`) and blocked (`[!]`), in
+/// the marks the prompt asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Tally {
+    done: usize,
+    left: usize,
+    blocked: usize,
+}
+
+impl Tally {
+    fn of(list: &str) -> Self {
+        let mut tally = Tally {
+            done: 0,
+            left: 0,
+            blocked: 0,
+        };
+        for line in list.lines() {
+            let mark = line.trim_start().trim_start_matches(['-', '*', ' ']);
+            if mark.starts_with("[x]") || mark.starts_with("[X]") {
+                tally.done += 1;
+            } else if mark.starts_with("[!]") {
+                tally.blocked += 1;
+            } else if mark.starts_with("[ ]") || mark.starts_with("[>]") {
+                tally.left += 1;
+            }
         }
+        tally
     }
-    json!({"done": done, "left": left, "blocked": blocked})
+
+    fn parts(self) -> usize {
+        self.done + self.left + self.blocked
+    }
+
+    /// Parts settled either way: done, or ruled out with why.
+    fn settled(self) -> usize {
+        self.done + self.blocked
+    }
+}
+
+/// The checklist's counts for the trace, never its words. Null without one.
+fn checklist_counts(list: Option<&str>) -> Value {
+    list.map(Tally::of).map_or(
+        Value::Null,
+        |t| json!({"done": t.done, "left": t.left, "blocked": t.blocked}),
+    )
+}
+
+/// How many quick turns in a row may settle no part of a checklist before the reasoning model
+/// takes the job.
+const STALL_TURNS: u32 = 3;
+
+/// Whether a quick turn's checklist shows it lost track of the job: parts that vanished without
+/// being done or blocked, or `STALL_TURNS` turns in a row that settled none. `best` is the most
+/// parts settled so far, `idle` the turns since that rose.
+fn lost_track(
+    before: Option<Tally>,
+    after: Option<Tally>,
+    best: &mut usize,
+    idle: &mut u32,
+) -> Option<String> {
+    let after = after?;
+    let Some(before) = before else {
+        // The first checklist is where progress starts.
+        (*best, *idle) = (after.settled(), 0);
+        return None;
+    };
+    if after.parts() < before.parts() {
+        (*best, *idle) = (after.settled(), 0);
+        return Some(format!(
+            "The checklist dropped {} part(s) that were neither done nor blocked. Every part of the goal stays on it until it is done or blocked: read the whole window again and write the full checklist.",
+            before.parts() - after.parts()
+        ));
+    }
+    if after.settled() > *best {
+        (*best, *idle) = (after.settled(), 0);
+        return None;
+    }
+    *idle += 1;
+    if *idle < STALL_TURNS {
+        return None;
+    }
+    *idle = 0;
+    Some(format!(
+        "{STALL_TURNS} turns went by and no part of the checklist was finished or blocked. Step back: read the whole window, correct the checklist, then do the next part, or mark it [!] blocked with why and move on."
+    ))
 }
 
 /// The longest checklist a turn keeps: past it, the end is cut.
@@ -5496,6 +5563,9 @@ async fn run(
     let mut restaled = 0;
     // The model's own checklist for a goal with several parts, as its latest turn wrote it.
     let mut checklist: Option<String> = None;
+    // The most checklist parts settled so far, and the quick turns since that rose.
+    let mut settled_best = 0;
+    let mut settled_idle = 0;
     let mut retry_plan = false;
     // How hard the next turn thinks; `harder` asks the next turn to escalate.
     let mut mind = Mind::Quick;
@@ -5988,9 +6058,26 @@ async fn run(
         };
         drafted = None;
         unheard.words.clear();
+        let before = checklist.as_deref().map(Tally::of);
         if let Some(list) = &plan.checklist {
             // Line by line, as the model wrote it: only its length is cut.
             checklist = Some(list.trim().chars().take(MAX_CHECKLIST).collect());
+        }
+        // A quick model that lost track of a long job hands it to the reasoning model, which
+        // keeps it from the next turn on, with a picture.
+        let lost = (mind == Mind::Quick && !plan.done && plan.ask.is_none())
+            .then(|| {
+                lost_track(
+                    before,
+                    checklist.as_deref().map(Tally::of),
+                    &mut settled_best,
+                    &mut settled_idle,
+                )
+            })
+            .flatten();
+        if lost.is_some() {
+            harder = true;
+            scratch.widen = true;
         }
         span.attr("actions", json!(plan.actions.len()))
             .attr("done", json!(plan.done))
@@ -6297,6 +6384,8 @@ async fn run(
         if !plan.done {
             show_turn(ctx, &obs, win, plan.show.as_ref(), goal.utterance).await;
         }
+        // Told before this batch's steps, so the next turn reads it in order.
+        history.extend(lost);
         scratch.field = None;
         scratch.spot = None;
         scratch.batch += 1;
