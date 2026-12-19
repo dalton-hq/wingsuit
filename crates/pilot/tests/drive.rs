@@ -13242,6 +13242,51 @@ async fn a_mouse_the_person_keeps_is_asked_for_once() {
     assert!(next.contains("kept their mouse"), "{next}");
 }
 
+/// Live 2026-12-19: a page's time field took nothing in the background and the person kept
+/// their mouse. The agent then asked them to fill it, the question was held once more ("try a
+/// safe step"), and four more turns went to ways the background can't reach. Once the person
+/// has kept their mouse in a goal, the agent's question goes out as asked.
+#[tokio::test(start_paused = true)]
+async fn a_question_after_the_person_kept_their_mouse_goes_out_at_once() {
+    let q = "Could you click Flag for me?";
+    let llm = ScriptLlm::new(vec![look(), click_flag(Some("mouse")), asks(q)]);
+    let h = mouse_harness(llm.clone());
+    *h.host.mouse.lock().unwrap() = None;
+    let out = drive(&h.s.ctx, &mail_win(), &goal("flag it"), h.host.as_ref()).await;
+    assert_eq!(out.end, DriveEnd::Asked(q.into()), "{out:?}");
+    assert_eq!(mouse_asks(&h), 1);
+    assert_eq!(llm.requests().len(), 3);
+}
+
+/// Live 2026-12-19: after the person kept their mouse, each background click at a spot was
+/// answered "if nothing changed, click the spot again with the mouse", which can't go, and the
+/// same spot was clicked four times over. With the mouse kept, the answer says the background
+/// can't reach a spot that showed no change, and to go another way or ask.
+#[tokio::test(start_paused = true)]
+async fn a_spot_clicked_after_the_person_kept_their_mouse_is_not_sent_to_the_mouse() {
+    let spot: Turn = says(turn(
+        "Clicking the field",
+        vec![act(json!({"do": "click", "at": [20, 20]}))],
+        false,
+    ));
+    let llm = ScriptLlm::new(vec![
+        look(),
+        click_flag(Some("mouse")),
+        look(),
+        spot,
+        says(turn("Stopping", vec![], true)),
+    ]);
+    let h = mouse_harness(llm.clone());
+    *h.host.mouse.lock().unwrap() = None;
+    drive(&h.s.ctx, &mail_win(), &goal("flag it"), h.host.as_ref()).await;
+    assert_eq!(mouse_asks(&h), 1);
+    let after = llm.seen(4);
+    assert!(after.contains("done in the background"), "{after}");
+    assert!(!after.contains(r#"with \"how\": \"mouse\""#), "{after}");
+    assert!(!after.contains(r#"with "how": "mouse""#), "{after}");
+    assert!(after.contains("kept their mouse"), "{after}");
+}
+
 /// A mouse lent earlier for this window (another goal, another agent) is used without asking.
 #[tokio::test(start_paused = true)]
 async fn a_mouse_lent_before_the_goal_is_used_without_asking() {
@@ -13656,13 +13701,24 @@ async fn a_type_turned_down_before_sending_never_blocks_a_later_done() {
 }
 
 /// A time field in parts takes typed digits. Live 2026-12-19: filling a form's delivery time,
-/// the agent stepped the minutes with about thirty arrow presses over eight turns.
+/// the agent stepped the minutes with about thirty arrow presses over eight turns. A page's
+/// parts take no background click or typing (measured in Dia and Safari), so its first part is
+/// clicked with the person's mouse, and with the mouse kept the field is left to them: a later
+/// run spent twelve turns on background ways that can't reach it.
 #[test]
 fn a_time_field_in_parts_takes_typed_digits() {
     let prompt = wingsuit_pilot::drive::DRIVE_PROMPT;
     assert!(prompt.contains("takes typed digits"), "{prompt}");
     assert!(
         prompt.contains("Never step a part with arrow keys"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains(r#"click its first part with "how": "mouse""#),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("If the person keeps their mouse, leave that field"),
         "{prompt}"
     );
 }

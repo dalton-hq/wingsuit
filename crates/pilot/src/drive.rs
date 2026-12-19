@@ -5488,6 +5488,8 @@ async fn click_at(
             });
             Did::ok(if front {
                 "done with the person's mouse: the next picture shows what it did"
+            } else if scratch.pointer_asked == Some(win.win) {
+                SPOT_KEPT
             } else {
                 SPOT_IN_BACKGROUND
             })
@@ -5611,6 +5613,16 @@ async fn changed_elsewhere(ctx: &AgentCtx, win: &WindowInfo, scratch: &mut Scrat
 
 /// A spot clicked in the background, and what to do when the picture shows it did nothing.
 const SPOT_IN_BACKGROUND: &str = "done in the background: the next picture shows what it did. If it shows nothing changed, click the spot again with \"how\": \"mouse\"";
+/// The same, in a window where the person kept their mouse.
+const SPOT_KEPT: &str = "done in the background: the next picture shows what it did. The person kept their mouse for this window: if it shows nothing changed, the background can't reach that spot, so never click it again. Go another way, or finish the rest and end by asking them to do that part";
+
+/// Whether the person was asked for their mouse in this goal and kept it: the agent already
+/// asked them for help with a control the background can't reach.
+fn mouse_kept(scratch: &Scratch) -> bool {
+    scratch
+        .pointer_asked
+        .is_some_and(|asked| scratch.pointer != Some(asked))
+}
 
 /// The presses that changed nothing a batch remembers.
 const MAX_UNCHANGED: usize = 16;
@@ -7060,6 +7072,11 @@ async fn run(
         }
         if let Some(q) = plan.ask {
             let q = clip(&q, MAX_ASK);
+            // The person already kept their mouse in this goal: the agent hit a control the
+            // background can't reach, and asking them is the way on.
+            if mouse_kept(&scratch) {
+                return DriveEnd::Asked(q);
+            }
             // Before the person is asked, the reasoning model gets one look to resolve it.
             if mind == Mind::Quick && !reason_down && can_escalate(llm) {
                 mind = Mind::Deep;
