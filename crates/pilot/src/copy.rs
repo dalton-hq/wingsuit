@@ -402,6 +402,11 @@ pub const DRIVE_LOOPED: &str = "I kept doing the same thing, so I stopped.";
 pub const DRIVE_INCOMPLETE: &str = "I couldn't verify the rest of your request, so I stopped.";
 /// The browser no longer proves the requested page is open.
 pub const DRIVE_PAGE_CHANGED: &str = "I couldn't verify the requested page, so I stopped.";
+/// A tab that showed no page after a step and stayed blank through its reloads.
+pub const DRIVE_PAGE_LOST: &str =
+    "The page went blank and reloading it didn't bring it back, so I stopped.";
+/// What the agent is told after the loop reloaded a tab that lost its page.
+pub const DRIVE_PAGE_RELOADED: &str = "After the last step the tab showed no page at all (as when a tab crashes), so it was reloaded. The page below is the reloaded one: check whether the last step took effect before going on.";
 /// The task loop left a page that cannot do the request, without saying why.
 pub const DRIVE_UNSUITABLE: &str = "This page can't do that, so I left it alone.";
 /// History for the agent when the focused browser tab could not be verified and is hidden.

@@ -1084,6 +1084,135 @@ async fn a_key_that_moves_the_page_within_the_site_is_followed() {
     }
 }
 
+/// The page a crashed tab shows instead of its document: the browser's own words and a Reload
+/// button, no web area at all. The window, its address bar and its title stay.
+fn crash(s: &mut wingsuit_proto::screen::WindowSnapshot) {
+    s.elements.retain(|e| e.path.contains("AXToolbar"));
+    let mut words = el(
+        40,
+        "AXStaticText",
+        "This tab needs to reload",
+        r(300., 300.),
+    );
+    words.path = "AXWindow/AXGroup/AXStaticText".into();
+    let mut reload = el(41, "AXButton", "Reload", r(300., 340.));
+    reload.path = "AXWindow/AXGroup/AXButton".into();
+    s.elements.extend([words, reload]);
+}
+
+/// The tab, reloaded: the document is back, at `address`.
+fn reloaded(address: &'static str) -> impl Fn(&mut wingsuit_proto::screen::WindowSnapshot) {
+    move |s| {
+        let page = link_page(address, "Help", "Contact");
+        s.info.title = page.info.title.clone();
+        s.elements = page.elements;
+    }
+}
+
+fn crash_run(turns: Vec<&str>) -> (P, Arc<FakeLlm>, WindowRef) {
+    let llm = Arc::new(FakeLlm::new(turns.into_iter().map(end_turn).collect()));
+    let p = web_pilot_with(
+        Arc::new(FakeOpener::default()),
+        picker(&[]),
+        PilotConfig::default(),
+        Some(llm_router(llm.clone(), llm.clone(), false)),
+    );
+    let page = link_page("https://www.apple.com/", "Apple", "Support");
+    let win = page.info.win;
+    p.fake.add_window(page);
+    p.fake.on_click("m:32", crash);
+    (p, llm, win)
+}
+
+const CLICK_SUPPORT: &str = r#"{"actions":[{"do":"click","n":1}],"note":"Opening support","done":false,"ask":null,"answer":null}"#;
+const READY: &str = r#"{"actions":[],"note":"Ready","done":true,"ask":null,"answer":null}"#;
+
+/// A step that moves the page can crash its tab: the window keeps its address bar but shows no
+/// page at all. Live 2026-12-19: Dia showed "This tab needs to reload" each time Google
+/// Analytics changed its route in the background, and the run stopped with "I couldn't verify
+/// the requested page". The loop reloads the tab in the background, goes on on the page the
+/// reload shows when it is the same site, and tells the agent; the crash page is never shown.
+#[tokio::test(start_paused = true)]
+async fn a_tab_that_lost_its_page_after_a_step_is_reloaded_and_the_run_goes_on() {
+    let (p, llm, win) = crash_run(vec![CLICK_SUPPORT, READY]);
+    p.fake
+        .on_keys(win, "cmd+r", reloaded("https://www.apple.com/help"));
+    type_in(&p, "Open apple.com and find the support section").await;
+    idle(&p).await;
+    assert_eq!(pressed(&p.fake), ["cmd+r"], "{:?}", outcomes(&p));
+    let turns = turns(&llm);
+    assert_eq!(turns.len(), 2, "{:?}", outcomes(&p));
+    let second = shown(&turns[1].1);
+    assert!(second.contains("reloaded"), "{second}");
+    assert!(!second.contains("This tab needs to reload"), "{second}");
+    assert!(
+        !outcomes(&p)
+            .iter()
+            .any(|o| matches!(o, StepOutcome::Failed(m) if m == copy::DRIVE_PAGE_CHANGED)),
+        "{:?}",
+        outcomes(&p)
+    );
+}
+
+/// The crash can show a turn later, after a step that did not move the page (a wait), with the
+/// browser's own title for the blank tab: the same window with no page is still reloaded.
+#[tokio::test(start_paused = true)]
+async fn a_tab_that_crashes_a_turn_later_is_reloaded_too() {
+    const WAIT: &str = r#"{"actions":[{"do":"wait"}],"note":"Waiting for the page","done":false,"ask":null,"answer":null}"#;
+    let (p, llm, win) = crash_run(vec![CLICK_SUPPORT, WAIT, READY]);
+    p.fake.on_click("m:32", |s| {
+        s.info.title = "Help".into();
+        s.elements[0].value = Some("https://www.apple.com/help".into());
+        s.elements[1].value = Some("https://www.apple.com/help".into());
+    });
+    let once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let model = llm.clone();
+    p.fake.on_read(win, move |s| {
+        if model.requests().len() >= 2 && !once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            crash(s);
+            s.info.title = "Something went wrong".into();
+        }
+    });
+    p.fake
+        .on_keys(win, "cmd+r", reloaded("https://www.apple.com/help"));
+    type_in(&p, "Open apple.com and find the support section").await;
+    idle(&p).await;
+    assert_eq!(pressed(&p.fake), ["cmd+r"], "{:?}", outcomes(&p));
+    let turns = turns(&llm);
+    assert_eq!(turns.len(), 3, "{:?}", outcomes(&p));
+    assert!(shown(&turns[2].1).contains("reloaded"));
+}
+
+/// A tab that stays blank after its reloads, or that a reload takes to another site, ends the
+/// run as before: a bounded number of reloads, and no model turn on a page it cannot verify.
+#[tokio::test(start_paused = true)]
+async fn a_tab_that_stays_blank_or_reloads_elsewhere_still_stops() {
+    for elsewhere in [false, true] {
+        let (p, llm, win) = crash_run(vec![CLICK_SUPPORT, READY]);
+        if elsewhere {
+            p.fake
+                .on_keys(win, "cmd+r", reloaded("https://accounts.example.org/login"));
+        }
+        type_in(&p, "Open apple.com and find the support section").await;
+        idle(&p).await;
+        let presses = pressed(&p.fake);
+        assert!(
+            !presses.is_empty() && presses.len() <= 2,
+            "{elsewhere} {presses:?}"
+        );
+        assert!(presses.iter().all(|k| k == "cmd+r"), "{presses:?}");
+        assert_eq!(turns(&llm).len(), 1, "{elsewhere} {:?}", outcomes(&p));
+        assert_eq!(clicks(&p.fake), ["m:32"], "{elsewhere}");
+        assert!(
+            outcomes(&p)
+                .iter()
+                .any(|o| matches!(o, StepOutcome::Failed(_))),
+            "{elsewhere} {:?}",
+            outcomes(&p)
+        );
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_unverified_or_ambiguous_link_never_falls_back_to_a_model_or_other_window() {
     let base = link_page("https://example.com/Plan", "Example", "Pricing");

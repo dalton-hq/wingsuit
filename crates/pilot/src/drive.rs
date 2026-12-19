@@ -3293,6 +3293,99 @@ async fn opened_window(
     opened
 }
 
+/// How many times a pinned page that shows no document is looked at again: the first look only
+/// gives a page still loading a moment, each later one reloads the tab first.
+const PAGE_LOOKS: u32 = 3;
+/// How long a lost page is given before it is looked at again: after a plain wait, after a reload.
+const PAGE_SETTLE: Duration = Duration::from_millis(1500);
+const PAGE_RELOAD_WAIT: Duration = Duration::from_millis(3000);
+
+/// Whether `win` itself, on screen, shows no page at all: its bars but no document. The title is
+/// not asked: a crashed tab can take the browser's own.
+fn lost_document(snap: &wingsuit_proto::screen::WindowSnapshot, win: &WindowInfo) -> bool {
+    let mut seen = win.clone();
+    seen.title.clone_from(&snap.info.title);
+    web::checked_address(snap, &seen) == Err("document_missing")
+}
+
+/// What became of a pinned page that showed no document.
+enum LostPage {
+    /// It shows again, on its own site; `reloaded` when a reload brought it back.
+    Back { obs: Box<Observed>, reloaded: bool },
+    /// It stayed blank through its reloads, or came back on another site: why the run ends.
+    Gone(&'static str),
+    /// The user took the window back while it was looked at: the loop reads it again.
+    Paused,
+}
+
+/// A step can crash the tab it acted in: the window keeps its bars and title but shows no
+/// document at all (Dia's "This tab needs to reload" after a page changed its route in the
+/// background). Nothing on such a page can be lost. The tab gets a moment, then the browser's own
+/// reload chord, in the background, a bounded number of times; a page on the same site is pinned
+/// again, as a move within the site is.
+#[allow(clippy::too_many_arguments)]
+async fn recover_lost_page(
+    ctx: &AgentCtx,
+    ticket: &observation::Ticket,
+    win: &mut WindowInfo,
+    goal: &Goal,
+    target: &mut WebRequest,
+    scope: Scope,
+    wide: bool,
+    read_screen: bool,
+) -> Result<LostPage, DriveEnd> {
+    for attempt in 0..PAGE_LOOKS {
+        if attempt > 0 {
+            if !ticket.current(ctx)? {
+                return Ok(LostPage::Paused);
+            }
+            // A reload that failed shows as a page still blank on the next look.
+            let _ = ctx.driver.press_keys(&ctx.session, win.win, "cmd+r").await;
+        }
+        tokio::time::sleep(if attempt == 0 {
+            PAGE_SETTLE
+        } else {
+            PAGE_RELOAD_WAIT
+        })
+        .await;
+        let read = observe(ctx, win, goal, None, scope, wide, read_screen);
+        let obs = match ticket.read_only(ctx, read).await? {
+            Some(Ok(obs)) => obs,
+            Some(Err(_)) => return Ok(LostPage::Gone(copy::DRIVE_PAGE_LOST)),
+            None => return Ok(LostPage::Paused),
+        };
+        // The same window, showing a page again: its title is the page's.
+        if obs.snap.info.win == win.win && obs.snap.info.bundle_id == win.bundle_id {
+            win.title.clone_from(&obs.snap.info.title);
+        }
+        if let Some(address) = web::https_address(&obs.snap, win)
+            && let Some((host, _)) = web::https_parts(&target.url)
+            && let Some((actual, _)) = web::https_parts(address)
+            && host.eq_ignore_ascii_case(actual)
+        {
+            target.url = address.to_owned();
+        }
+        let back = target.loaded_address(&obs.snap, win).is_some();
+        ctx.tracer.mark(
+            names::DRIVE_PAGE_RELOAD,
+            Some(goal.utterance),
+            Some(&ctx.name),
+            json!({"attempt": attempt, "back": back}),
+        );
+        if back {
+            return Ok(LostPage::Back {
+                obs: Box::new(obs),
+                reloaded: attempt > 0,
+            });
+        }
+        // A page that shows something else (another site, a prompt) is no lost page.
+        if !lost_document(&obs.snap, win) {
+            return Ok(LostPage::Gone(copy::DRIVE_PAGE_CHANGED));
+        }
+    }
+    Ok(LostPage::Gone(copy::DRIVE_PAGE_LOST))
+}
+
 /// When `win` is no longer listed (closed by an action, the app or the user): the app's
 /// front-most other titled window on screen, where the loop goes on.
 async fn after_close(ctx: &AgentCtx, win: &WindowInfo) -> Option<WindowInfo> {
@@ -5468,14 +5561,15 @@ async fn run(
         } else {
             Scope::Window
         };
+        let (wide, read_screen) = (scratch.widen, escalate && !deep);
         let read = observe(
             ctx,
             win,
             goal,
             scratch.looked.take(),
             scope,
-            scratch.widen,
-            escalate && !deep,
+            wide,
+            read_screen,
         );
         let mut obs = match ticket.read_only(ctx, read).await {
             Ok(Some(Ok(o))) => o,
@@ -5576,6 +5670,26 @@ async fn run(
                     && host.eq_ignore_ascii_case(actual)
                 {
                     target.url = address.to_owned();
+                }
+            }
+            // A tab that shows no page at all after a step crashed under it: it is given a
+            // moment, then reloaded, and the run goes on when the same site shows again.
+            if target.loaded_address(&obs.snap, win).is_none() && lost_document(&obs.snap, win) {
+                match recover_lost_page(ctx, &ticket, win, goal, target, scope, wide, read_screen)
+                    .await
+                {
+                    Ok(LostPage::Back {
+                        obs: fresh,
+                        reloaded,
+                    }) => {
+                        obs = *fresh;
+                        if reloaded {
+                            history.push(copy::DRIVE_PAGE_RELOADED.into());
+                        }
+                    }
+                    Ok(LostPage::Gone(why)) => return DriveEnd::Stopped(why.into()),
+                    Ok(LostPage::Paused) => continue,
+                    Err(end) => return end,
                 }
             }
             let Some(address) = target.loaded_address(&obs.snap, win) else {

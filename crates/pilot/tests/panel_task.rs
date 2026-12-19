@@ -88,7 +88,8 @@ async fn a_file_request_the_agent_keeps_runs_no_file_tool() {
     .await;
     let bars = p.ui.rec.bars();
     assert!(
-        bars.last().is_some_and(|bar| bar.text.contains("Which chart?")),
+        bars.last()
+            .is_some_and(|bar| bar.text.contains("Which chart?")),
         "{bars:?}"
     );
     assert_eq!(brain.requests().len(), ASKS.len());
