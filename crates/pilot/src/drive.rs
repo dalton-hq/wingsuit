@@ -3996,17 +3996,18 @@ async fn go(
     let Some(mut asked) = act.url.as_deref().and_then(web::agent_address) else {
         return Did::failed("it needs one https web address, with no password or code in it");
     };
-    // The page opens in the browser the model named, else the one the person's words name,
+    // The page opens in the one browser the person's words name, else the one the model named,
     // else the person's own (the default), where they are signed in: never in another browser
     // only because the agent was in it.
     let named = act.app.as_deref().map(str::trim).filter(|a| !a.is_empty());
-    asked.browser = match named {
+    let model = match named {
         Some(app) => match web::Browser::named(app) {
             Some(browser) => Some(browser),
             None => return Did::failed(copy::GO_UNKNOWN_BROWSER),
         },
-        None => goal_browser(&goal.text),
+        None => None,
     };
+    asked.browser = goal_browser(&goal.text).or(model);
     // On this Mac alone, an address of the agent's own choosing could carry what it read on
     // screen to a site the person never named.
     if !llm.uses_cloud() && !web::names_site(&goal.text, &asked.url) {

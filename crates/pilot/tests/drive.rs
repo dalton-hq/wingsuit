@@ -13459,6 +13459,12 @@ async fn a_page_with_no_browser_opens_in_the_browser_the_goal_names() {
             vec![act(json!({"do": "go", "url": PRICING, "app": null}))],
             false,
         )),
+        // The person's words win over another browser the model names.
+        says(turn(
+            "Looking it up",
+            vec![act(json!({"do": "go", "url": PRICING, "app": "Dia"}))],
+            false,
+        )),
         says(answer_turn("Open.")),
     ]);
     let h = go_harness(&llm, true, &pricing());
@@ -13470,7 +13476,10 @@ async fn a_page_with_no_browser_opens_in_the_browser_the_goal_names() {
     )
     .await;
     use wingsuit_pilot::web::Browser;
-    assert_eq!(*h.host.went_in.lock().unwrap(), [Some(Browser::Safari)]);
+    assert_eq!(
+        *h.host.went_in.lock().unwrap(),
+        [Some(Browser::Safari), Some(Browser::Safari)]
+    );
 }
 
 /// A note with field lines, for filling in at the caret.
