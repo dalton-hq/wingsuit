@@ -2533,6 +2533,9 @@ struct Scratch {
     pointer: Option<wingsuit_proto::screen::WindowRef>,
     /// The window the loop already asked about the mouse: it asks once per goal.
     pointer_asked: Option<wingsuit_proto::screen::WindowRef>,
+    /// The window where a press planned without a picture changed nothing, even clicked at its
+    /// point: the next turn looked before anyone was asked for the mouse.
+    pointer_looked: Option<wingsuit_proto::screen::WindowRef>,
     /// The window whose page ignored a press and took a background click at the point: the rest
     /// of the goal clicks it there.
     point_lands: Option<wingsuit_proto::screen::WindowRef>,
@@ -3798,6 +3801,7 @@ async fn act_one(
                 && *window == win.win
                 && selector.matches(el)
                 && *state == obs.state
+                && !seen_not_landing(scratch, win)
             {
                 return Did::failed(
                     "that control showed no change, do not repeat it. Choose a different approach or ask for help",
@@ -4369,6 +4373,8 @@ async fn act_one(
             if !changed && into_field && acted.stepped.verified {
                 return Did::ok("done: what you type with no number goes into it now");
             }
+            // A press planned on text alone that the page did not take: the next turn looks.
+            let mut look_first = false;
             if !changed
                 && !into_field
                 && let Some(request) = &again
@@ -4379,12 +4385,18 @@ async fn act_one(
                     .page_after
                     .as_ref()
                     .map(|after| steady(&document_only(after)));
+                let looked = scratch.pointer_looked;
                 match pointer_ladder(ctx, win, request, baseline, host, ticket, scratch, goal).await
                 {
-                    Ok(true) => return Did::ok("done"),
+                    Ok(true) => {
+                        // It landed: an earlier press found to change nothing is old news.
+                        scratch.unchanged_click = None;
+                        return Did::ok("done");
+                    }
                     Ok(false) => {}
                     Err(did) => return did,
                 }
+                look_first = scratch.pointer_looked != looked;
             }
             if !changed
                 && matches!(act.verb, Verb::Click | Verb::Select)
@@ -4395,22 +4407,32 @@ async fn act_one(
                 // A press that changed nothing: the next turn shows more, to find another way.
                 scratch.widen = true;
                 // The rest of the batch was planned on a page this press was meant to change.
-                if unconfirmed {
-                    return Did {
+                let did = if unconfirmed {
+                    Did {
                         ok: true,
                         said: "pressed, but no change showed right away. The page may still be updating: check it now, and never press this again unless the page shows it did not land".into(),
                         flow: Flow::Look,
                         guided: false,
-                    };
-                }
-                if page.is_some() {
-                    return Did::failed(
+                    }
+                } else if page.is_some() {
+                    Did::failed(
                         "pressed once but the page has not changed, do not repeat it. Try a different control or ask for help",
-                    );
+                    )
+                } else {
+                    Did::ok(
+                        "pressed once without a visible change, do not repeat it. Check the result or try a different control",
+                    )
+                };
+                // Looked at before the mouse is asked for: the same outcome, and what to check.
+                if look_first {
+                    let said = if did.ok {
+                        LOOK_BEFORE_THE_MOUSE.to_string()
+                    } else {
+                        format!("failed: {LOOK_BEFORE_THE_MOUSE}")
+                    };
+                    return Did { said, ..did };
                 }
-                return Did::ok(
-                    "pressed once without a visible change, do not repeat it. Check the result or try a different control",
-                );
+                return did;
             }
             if left_page {
                 Did {
@@ -4666,6 +4688,14 @@ async fn pointer_ladder(
     if scratch.pointer_asked == Some(win.win) {
         return Ok(false);
     }
+    // Planned on text alone, the press may be one the page never takes (a finished board, a
+    // control that is off): the next turn sees the window before the user is asked for their
+    // mouse. A press that changes nothing after that look asks.
+    if scratch.picture.is_none() && scratch.pointer_looked != Some(win.win) {
+        scratch.pointer_looked = Some(win.win);
+        scratch.pictures = true;
+        return Ok(false);
+    }
     scratch.pointer_asked = Some(win.win);
     // A no (or nobody to ask) leaves the press as it was: changed nothing.
     if !host.ask_pointer(win).await {
@@ -4685,6 +4715,17 @@ async fn pointer_ladder(
         Ok(true)
     }
 }
+
+/// A press the page did not take was looked at, and pressed again by a turn that sees the window:
+/// the picture is the evidence it did not land, and this once it goes on to the ask for the mouse.
+fn seen_not_landing(scratch: &Scratch, win: &WindowInfo) -> bool {
+    scratch.pointer_looked == Some(win.win)
+        && scratch.pointer_asked != Some(win.win)
+        && scratch.picture.is_some()
+}
+
+/// A press planned without a picture that the page did not take, even clicked at its point.
+const LOOK_BEFORE_THE_MOUSE: &str = "pressed, and clicked at its point, but the page did not change. The next turn shows a picture of the window: never press this again unless the picture shows the press did not land; if the page can't take it there (finished, closed or off), go another way or finish";
 
 /// What a click at a control's centre did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

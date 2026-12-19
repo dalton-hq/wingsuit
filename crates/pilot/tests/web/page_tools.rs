@@ -197,33 +197,17 @@ async fn a_press_that_changes_nothing_on_a_page_ends_the_batch_whatever_the_requ
         );
         let (p, _, llm) = page_pilot(&[&batch, SOLVED]);
         p.fake.on_click("m:50", |_| {});
-        // Pressed, then clicked where it is: still nothing. The mouse is asked for; the user
-        // keeps it.
-        send(
-            &p,
-            PilotEvent::UserTask {
-                text: request.into(),
-                t_ns: now_ns(),
-            },
-        )
-        .await;
-        until(|| !pointer_asks(&p).is_empty()).await;
-        send(
-            &p,
-            PilotEvent::Stuck {
-                agent: "A".into(),
-                reply: wingsuit_proto::messages::StuckReply::Skip,
-            },
-        )
-        .await;
-        idle(&p).await;
+        // Pressed, then clicked where it is: still nothing. Planned on text alone, it is looked
+        // at before anyone is asked for the mouse.
+        panel(&p, request).await;
         assert_eq!(clicks(&p.fake), ["m:50"], "{request}: {:?}", outcomes(&p));
         assert!(
-            foreground_calls(&p).is_empty(),
-            "the mouse was taken on a no"
+            pointer_asks(&p).is_empty(),
+            "{request}: asked before a look"
         );
+        assert!(foreground_calls(&p).is_empty(), "the mouse was taken");
         let after = observation(&llm, 1);
-        assert!(after.contains("page has not changed"), "{request}: {after}");
+        assert!(after.contains("did not change"), "{request}: {after}");
     }
 }
 
@@ -1108,8 +1092,9 @@ fn label_now(p: &P, win: wingsuit_proto::screen::WindowRef, idx: u32) -> String 
 }
 
 /// LinkedIn Tango: the board listens for the real mouse. A press and a background click land and
-/// change nothing. The loop asks once to use the mouse, never takes it unasked, and after the
-/// user's yes plays the rest of that goal with it, the screen given back after every click.
+/// change nothing. Planned on text alone, the first press is looked at; pressed again after the
+/// look, the loop asks once to use the mouse, never takes it unasked, and after the user's yes
+/// plays the rest of that goal with it, the screen given back after every click.
 #[tokio::test(start_paused = true)]
 async fn a_board_that_ignores_background_clicks_is_played_with_the_mouse_after_a_yes() {
     let (probe, _, probe_llm) = page_pilot_on(board(), &[SOLVED]);
@@ -1123,8 +1108,10 @@ async fn a_board_that_ignores_background_clicks_is_played_with_the_mouse_after_a
 
     let page = board();
     let win = page.info.win;
-    let (p, _, _) = page_pilot_on(page, &[&play, SOLVED]);
+    let (p, _, _) = page_pilot_on(page, &[&play, &play, SOLVED]);
     p.fake.pointer_only(win);
+    // The turn after the look sees the window, as in the cloud.
+    p.fake.set_capture(win, drawn_board().1);
     for idx in [40, 42] {
         p.fake.on_click(&format!("m:{idx}"), move |s| {
             if let Some(cell) = s.elements.iter_mut().find(|e| e.idx == idx) {
@@ -1171,8 +1158,89 @@ async fn a_board_that_ignores_background_clicks_is_played_with_the_mouse_after_a
     // At the cells' centres: (20 + 70·2 + w/2, 150 + h/2) and (20 + w/2, ...).
     assert_eq!(front.len(), 2, "{front:?}");
     assert!(front[0].0 > front[1].0, "{front:?}");
-    // The second cell went straight to the mouse: no press that might land late.
-    assert_eq!(clicks(&p.fake), ["m:42"]);
+    // The first cell was pressed before the look and again after it; the second went straight
+    // to the mouse: no press that might land late.
+    assert_eq!(clicks(&p.fake), ["m:42", "m:42"]);
+}
+
+/// Live 2026-12-19: today's Tango was solved, and a fresh tab showed the finished board. The
+/// quick planner, reading text alone, pressed a cell; the board took neither the press nor a
+/// click at its point, and the loop asked for the user's mouse and waited a minute. A press
+/// planned without a picture that changes nothing is looked at first: the next turn sees the
+/// window, and seeing the board finished, the model stops there.
+#[tokio::test(start_paused = true)]
+async fn a_press_planned_without_a_picture_is_looked_at_before_the_mouse_is_asked_for() {
+    let (probe, _, probe_llm) = page_pilot_on(board(), &[SOLVED]);
+    panel(&probe, "play the tango game that's open").await;
+    let cells = numbers(&observation(&probe_llm, 0), "Empty");
+    let play = format!(
+        r#"{{"note":"Placing a sun","actions":[{{"do":"click","n":{}}}],"answer":null,"ask":null,"done":false}}"#,
+        cells[1]
+    );
+    let page = board();
+    let win = page.info.win;
+    let (p, _, llm) = page_pilot_on(page, &[&play, SOLVED]);
+    p.fake.pointer_only(win);
+    p.fake.set_capture(win, drawn_board().1);
+    panel(&p, "play the tango game that's open").await;
+    assert!(pointer_asks(&p).is_empty(), "{:?}", outcomes(&p));
+    assert!(foreground_calls(&p).is_empty(), "the mouse was taken");
+    // The planner's turns, not the audit of its "done".
+    let asked: Vec<_> = llm
+        .requests()
+        .into_iter()
+        .filter(|(_, r)| !r.system.starts_with(wingsuit_pilot::drive::VERIFY_PROMPT))
+        .collect();
+    assert_eq!(asked.len(), 2, "{:?}", outcomes(&p));
+    assert!(!pictured(&asked[0].1), "the press was planned on text");
+    assert!(pictured(&asked[1].1), "the next turn sees the window");
+    let next = shown(&asked[1].1);
+    assert!(next.contains("picture"), "{next}");
+}
+
+/// A press planned from a picture of the window that changes nothing, even by a click at its
+/// point, asks for the mouse at once: the model already saw the board it pressed.
+#[tokio::test(start_paused = true)]
+async fn a_press_planned_from_a_picture_asks_for_the_mouse_at_once() {
+    let (probe, _, probe_llm) = page_pilot_on(board(), &[SOLVED]);
+    panel(&probe, "play the tango game that's open").await;
+    let cells = numbers(&observation(&probe_llm, 0), "Empty");
+    let look =
+        r#"{"note":"Looking","actions":[{"do":"look"}],"answer":null,"ask":null,"done":false}"#;
+    let play = format!(
+        r#"{{"note":"Placing a sun","actions":[{{"do":"click","n":{}}}],"answer":null,"ask":null,"done":false}}"#,
+        cells[1]
+    );
+    let page = board();
+    let win = page.info.win;
+    let (p, _, llm) = page_pilot_on(page, &[look, &play, SOLVED]);
+    p.fake.pointer_only(win);
+    p.fake.set_capture(win, drawn_board().1);
+    send(
+        &p,
+        PilotEvent::UserTask {
+            text: "play the tango game that's open".into(),
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    until(|| !pointer_asks(&p).is_empty()).await;
+    let asked = llm.requests();
+    assert_eq!(asked.len(), 2, "asked on the turn that saw the board");
+    assert!(pictured(&asked[1].1));
+    send(
+        &p,
+        PilotEvent::Stuck {
+            agent: "A".into(),
+            reply: wingsuit_proto::messages::StuckReply::Skip,
+        },
+    )
+    .await;
+    idle(&p).await;
+    assert!(
+        foreground_calls(&p).is_empty(),
+        "the mouse was taken on a no"
+    );
 }
 
 /// Live 2026-12-17: an ask to use the mouse nobody answered held one click for 412 s. An ask left
@@ -1190,8 +1258,10 @@ async fn an_ask_for_the_mouse_nobody_answers_is_a_no_after_a_minute() {
     );
     let page = board();
     let win = page.info.win;
-    let (p, _, _) = page_pilot_on(page, &[&play, SOLVED]);
+    let (p, _, _) = page_pilot_on(page, &[&play, &play, SOLVED]);
     p.fake.pointer_only(win);
+    // The turn after the look sees the window, as in the cloud.
+    p.fake.set_capture(win, drawn_board().1);
     send(
         &p,
         PilotEvent::UserTask {
@@ -1489,8 +1559,10 @@ async fn a_background_click_that_errors_still_leads_to_the_mouse_ask() {
     );
     let page = board();
     let win = page.info.win;
-    let (p, _, _) = page_pilot_on(page, &[&play, SOLVED]);
+    let (p, _, _) = page_pilot_on(page, &[&play, &play, SOLVED]);
     p.fake.pointer_only(win);
+    // The turn after the look sees the window, as in the cloud.
+    p.fake.set_capture(win, drawn_board().1);
     p.fake.on_click("m:41", |s| {
         if let Some(cell) = s.elements.iter_mut().find(|e| e.idx == 41) {
             cell.label = "Sun".into();
@@ -1552,8 +1624,10 @@ async fn a_ticking_clock_is_not_a_click_that_landed() {
         cells[1]
     );
     let win = page.info.win;
-    let (p, _, _) = page_pilot_on(page, &[&play, SOLVED]);
+    let (p, _, _) = page_pilot_on(page, &[&play, &play, SOLVED]);
     p.fake.pointer_only(win);
+    // The turn after the look sees the window, as in the cloud.
+    p.fake.set_capture(win, drawn_board().1);
     p.fake.on_read(win, |s| {
         if let Some(clock) = s.elements.iter_mut().find(|e| e.idx == 39) {
             let next = format!("0:{:02}", clock.label[2..].parse::<u32>().unwrap_or(0) + 1);
