@@ -10607,6 +10607,7 @@ async fn a_planned_click_gone_stale_is_lost_not_asked() {
     assert!(seen.contains("nothing was pressed"), "{seen}");
     assert!(seen.contains("click its spot"), "{seen}");
     assert!(!seen.contains("isn't on screen"), "{seen}");
+    assert!(!seen.contains("failed: failed:"), "{seen}");
 }
 
 /// A caret the fields never drew (an app that says NSNotFound, or a value hidden because it holds

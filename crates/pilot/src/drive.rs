@@ -5230,7 +5230,7 @@ impl MouseCause {
 /// A planned control that could not be found again just before its press: the list or page
 /// moved it, or renamed it, so nothing was pressed. It is still there, so the model is told how
 /// to reach it again rather than that it is gone.
-const NOT_PRESSED: &str = "failed: that control changed or moved before the click, so nothing was pressed. Choose again from this turn's elements; if the same one fails this way again, click its spot in the picture";
+const NOT_PRESSED: &str = "that control changed or moved before the click, so nothing was pressed. Choose again from this turn's elements; if the same one fails this way again, click its spot in the picture";
 
 /// A press that went out, after which the page moved before the press could be checked.
 const PRESSED_THEN_MOVED: &str = "pressed once, then the page moved before it could be checked. Check the next picture before pressing it again";
