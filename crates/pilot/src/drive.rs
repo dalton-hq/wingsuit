@@ -3031,6 +3031,10 @@ struct Scratch {
     /// The field (snapshot index) whose caret this batch put right before a line break: text
     /// typed there needs no new line of its own at its end.
     break_after: Option<u32>,
+    /// This attempt reached the step that acts on the app. One turned down before it (no field
+    /// with the focus, a password, a number not in the list) sent nothing. Consumed with
+    /// `delivered`.
+    tried: bool,
 }
 
 /// A request to make a separate note or list gives no permission to append to the
@@ -4940,6 +4944,7 @@ async fn act_one(
         (Some(press), None) => Aim::As(press, Box::new(aim)),
         (None, None) => aim,
     };
+    scratch.tried = true;
     let mut acted = step::drive_planned_action(ctx, win, &intent, action, aim, risk, ticket).await;
     // The same action met the same screen once too often. Keys that move a selection or the
     // caret change nothing the window's text shows, so the first time is a failed action: the
@@ -7434,7 +7439,7 @@ async fn run(
                 scratch.delivered.take(),
                 Sent::of(
                     std::mem::take(&mut scratch.refused),
-                    std::mem::take(&mut scratch.unsent),
+                    std::mem::take(&mut scratch.unsent) | !std::mem::take(&mut scratch.tried),
                 ),
             );
             scratch.widen |= !did.ok && !did.guided;

@@ -13604,3 +13604,44 @@ async fn the_trace_names_the_page_a_go_asked_for() {
     );
     assert_eq!(acts[0].attrs["app"], json!("Safari"), "{:?}", acts[0].attrs);
 }
+
+/// A type the loop turned down before anything reached the app (no field had the focus) wrote
+/// nothing: it is a failed step, never a write that may have landed in part, and a later
+/// "done" after other work stands. Live 2026-12-19: a type with no number and no focused field
+/// failed on turn 6 of a form; the agent went on with keys and the mouse, said done on turn 13,
+/// and the run ended "I couldn't verify the last step" after 161 s.
+#[tokio::test(start_paused = true)]
+async fn a_type_turned_down_before_sending_never_blocks_a_later_done() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Typing",
+            vec![act(json!({"do": "type", "n": null, "text": "19:30"}))],
+            false,
+        )),
+        says(turn(
+            "Next field",
+            vec![act(json!({"do": "key", "keys": "tab"}))],
+            false,
+        )),
+        says(turn("Done", vec![], true)),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    let mut snap = notes();
+    snap.elements
+        .push(el(2, "AXTextField", "Subject", r(100.0, 10.0)));
+    h.s.fake.add_window(snap);
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("fill in the delivery time"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(
+        llm.seen(1).contains("no text field has focus"),
+        "{}",
+        llm.seen(1)
+    );
+    assert!(matches!(out.end, DriveEnd::Done { .. }), "{:?}", out.end);
+}
