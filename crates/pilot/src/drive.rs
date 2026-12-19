@@ -3841,9 +3841,12 @@ async fn go(
     host: &dyn DriveHost,
     scratch: &mut Scratch,
 ) -> Did {
-    let Some(asked) = act.url.as_deref().and_then(web::agent_address) else {
+    let Some(mut asked) = act.url.as_deref().and_then(web::agent_address) else {
         return Did::failed("it needs one https web address, with no password or code in it");
     };
+    // The page opens in the browser the agent is working in (one it opened, or the one the
+    // goal named), never the person's default in its place.
+    asked.browser = web::Browser::from_bundle_id(&win.bundle_id);
     // On this Mac alone, an address of the agent's own choosing could carry what it read on
     // screen to a site the person never named.
     if !llm.uses_cloud() && !web::names_site(&goal.text, &asked.url) {

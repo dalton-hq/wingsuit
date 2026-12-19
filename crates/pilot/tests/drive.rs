@@ -515,6 +515,8 @@ struct RecHost {
     entered: Mutex<Vec<WindowRef>>,
     /// Every address the loop asked the browser to open.
     went: Mutex<Vec<String>>,
+    /// The browser each of those was asked of: `None` is the person's default.
+    went_in: Mutex<Vec<Option<wingsuit_pilot::web::Browser>>>,
     /// The browser window that then shows the page, and its verified address.
     loads: Mutex<Option<(WindowInfo, String)>>,
     /// Every progress phase the loop reported, in order.
@@ -538,6 +540,7 @@ impl DriveHost for RecHost {
     }
     async fn go(&self, page: &WebRequest) -> Result<(WindowInfo, String), StepOutcome> {
         self.went.lock().unwrap().push(page.url.clone());
+        self.went_in.lock().unwrap().push(page.browser);
         self.loads
             .lock()
             .unwrap()
@@ -8994,6 +8997,38 @@ async fn the_agent_opens_a_web_address_itself_and_works_on_that_page() {
     assert!(h.host.entered.lock().unwrap().contains(&SAFARI));
     assert_eq!(clicks(&h.s.fake), ["m:2"]);
     assert_eq!(out.win.win, SAFARI);
+}
+
+/// A page goes to the browser the agent is working in, not the person's default: a goal that
+/// asked for Safari stays in Safari. From a window that is no browser, the default takes it.
+/// Live 2026-12-19: asked to open links in Safari, every go landed in Dia, the default.
+#[tokio::test(start_paused = true)]
+async fn a_page_goes_to_the_browser_the_agent_is_working_in() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Opening the pricing page",
+            vec![act(json!({"do": "go", "url": PRICING}))],
+            false,
+        )),
+        says(turn(
+            "Opening the docs",
+            vec![act(json!({"do": "go", "url": "https://example.com/docs"}))],
+            false,
+        )),
+        says(answer_turn("Both are open.")),
+    ]);
+    let h = go_harness(&llm, true, &pricing());
+    let _ = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("open their pricing page and then their docs"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(
+        *h.host.went_in.lock().unwrap(),
+        [None, Some(wingsuit_pilot::web::Browser::Safari)]
+    );
 }
 
 /// On this Mac alone (no cloud), the agent opens only a site the person's words named, so
