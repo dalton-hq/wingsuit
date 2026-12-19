@@ -10789,6 +10789,26 @@ fn second_note(title: &str) -> WindowSnapshot {
     snap
 }
 
+/// The agent sees the titles of the other windows of the app the goal names: what the goal
+/// needs may be in one of them (other apps' windows stay names only). Live 2026-12-19: "fill in the job
+/// application document in TextEdit with my details" listed the other TextEdit window as
+/// "TextEdit" alone, and the agent hunted for the open profile document through File > Open.
+#[tokio::test(start_paused = true)]
+async fn other_windows_are_listed_by_title_when_the_goal_names_the_app() {
+    let llm = ScriptLlm::new(vec![says(answer_turn("Read."))]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    h.s.fake.add_window(second_note("my-profile.txt"));
+    let _ = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("fill in the form in Notes with my details"),
+        h.host.as_ref(),
+    )
+    .await;
+    let seen = llm.seen(0);
+    assert!(seen.contains(r#"Notes — "my-profile.txt""#), "{seen}");
+}
+
 fn typed_into(fake: &FakeDriver) -> Vec<WindowRef> {
     fake.calls()
         .into_iter()

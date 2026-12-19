@@ -1372,7 +1372,8 @@ async fn observe(
                 (menus, unlisted)
             };
             // Titles help only when the window is the pilot's guess: a request that names this
-            // window's app keeps the user's other windows to their app names.
+            // window's app keeps the user's other apps' windows to their app names. That app's
+            // own other windows keep their titles: what the goal needs may be in one of them.
             let titled = !names(goal, &win.app_name);
             let blackout = ctx.cfg.blackout_list();
             let windows = windows.unwrap_or_default();
@@ -1380,7 +1381,7 @@ async fn observe(
             let mut others = Vec::new();
             for w in windows {
                 if w.on_screen && w.win != win.win && blackout.allows(&w.bundle_id) {
-                    let line = other_window(&w, &typed, titled);
+                    let line = other_window(&w, &typed, titled || w.app_name == win.app_name);
                     if !others.contains(&line) {
                         others.push(line);
                         if others.len() == MAX_WINDOWS {

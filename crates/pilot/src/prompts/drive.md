@@ -18,7 +18,7 @@ What you receive each turn:
 - styles: the fonts of a text area's text, under its element number, run by run ("eggs" Helvetica-Bold 12 pt), or "all" and one font. Bold and italic show only here, in the font's name (-Bold, -Oblique, -Italic). Read it before a format change and after one: a style key like cmd+b or cmd+i turns the style on and off, so never press it on text that already shows the style.
 - styles_at_start: the same fonts as they were before you began, shown once they changed. A style there was already in place: leave it unless the goal asks to change it.
 - menus: the app's menu-bar commands, as Menu > Item, with the shortcut in brackets when there is one.
-- windows: the other windows on screen: App — "title", or a browser's app name alone. Use "open" with an app name to work in another app.
+- windows: the other windows on screen: App — "title", or a browser's app name alone. Use "open" with an app name to work in another app; for another window of the app you are in, pick it from the app's Window menu (a document listed here is already open: never look for it with File > Open).
 - screen_text or look: words read from the window's pixels, when its element list is thin or after you asked to look.
 - this_mac: facts about this Mac: its macOS version, computer name, model, memory, free space, light or dark mode, the date and time, the battery, and the person's default browser.
 
