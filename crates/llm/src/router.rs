@@ -126,6 +126,8 @@ pub struct LlmRouter {
     compat: HashMap<&'static str, Arc<dyn LlmClient>>,
     ollama: Arc<dyn LlmClient>,
     use_cloud: bool,
+    /// The cloud models resting after a 429, shared by every turn's backup.
+    rests: crate::backup::Rests,
 }
 
 impl LlmRouter {
@@ -143,6 +145,7 @@ impl LlmRouter {
             compat: HashMap::new(),
             ollama,
             use_cloud,
+            rests: crate::backup::Rests::default(),
         }
     }
 
@@ -229,12 +232,15 @@ impl LlmRouter {
         {
             return match self.backup_for(role) {
                 Some((backup, backup_model)) => (
-                    Arc::new(crate::backup::WithBackup::new(
-                        client,
-                        backup,
-                        backup_model,
-                        crate::backup::OPEN_WITHIN,
-                    )),
+                    Arc::new(
+                        crate::backup::WithBackup::new(
+                            client,
+                            backup,
+                            backup_model,
+                            crate::backup::OPEN_WITHIN,
+                        )
+                        .sharing(self.rests.clone()),
+                    ),
                     model,
                 ),
                 None => (client, model),

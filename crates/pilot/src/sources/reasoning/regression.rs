@@ -298,6 +298,7 @@ fn script(replies: Vec<Value>) -> (AgentCtx, Arc<FakeLlm>) {
                     stop: StopReason::EndTurn,
                     input_tokens: 20,
                     output_tokens: 40,
+                    answered_by: None,
                 })
             })
             .collect(),

@@ -98,6 +98,7 @@ fn planner(questions: &[&str]) -> (Config, Arc<FakeLlm>, Arc<LlmRouter>) {
                 stop: StopReason::EndTurn,
                 input_tokens: 1,
                 output_tokens: 1,
+                answered_by: None,
             })
         })
         .collect();

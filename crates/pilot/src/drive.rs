@@ -1949,9 +1949,9 @@ async fn audit_claim(
     // A "done" judged from a picture of the window is audited from that picture: the text alone
     // may not show what the agent saw (pieces on a board, a colour).
     let mut shown = seen.filter(|_| sees);
-    let (mut verdict, mut pictured) = match &shown {
+    let (mut judged, mut pictured) = match &shown {
         Some(png) => (
-            audit_done(
+            audited(
                 ctx,
                 llm,
                 audit_role(llm, true),
@@ -1962,30 +1962,39 @@ async fn audit_claim(
             true,
         ),
         None => (
-            audit_done(ctx, llm, audit_role(llm, false), audit, None).await,
+            audited(ctx, llm, audit_role(llm, false), audit, None).await,
             false,
         ),
     };
-    if verdict == Some(Verdict::NeedsPicture) {
+    if judged
+        .as_ref()
+        .is_some_and(|(v, _)| *v == Verdict::NeedsPicture)
+    {
         let picture = if !pictured && verify::may_capture(ctx, win) && sees {
             turn_image(ctx, win, obs, page).await
         } else {
             None
         };
-        verdict = match picture {
+        judged = match picture {
             Some((png, _)) => {
                 pictured = true;
                 shown = Some(png.clone());
-                audit_done(ctx, llm, audit_role(llm, true), pictured_audit, Some(png))
+                audited(ctx, llm, audit_role(llm, true), pictured_audit, Some(png))
                     .await
-                    .filter(|v| *v != Verdict::NeedsPicture)
+                    .filter(|(v, _)| *v != Verdict::NeedsPicture)
             }
             None => None,
         };
     }
+    // The model that gave the verdict: a backup's, when it took the turn.
+    let model = judged.as_ref().map_or_else(
+        || llm.pick(audit_role(llm, pictured)).1,
+        |(_, by)| by.clone(),
+    );
+    let mut verdict = judged.map(|(v, _)| v);
     let mut span = span
         .attr("pictured", json!(pictured))
-        .attr("model", json!(llm.pick(audit_role(llm, pictured)).1))
+        .attr("model", json!(model))
         .attr("verdict", json!(verdict_name(verdict.as_ref())));
     // A rejection says why, so a too-strict audit can be told from a right one.
     if let Some(Verdict::NotAchieved(reason)) = &verdict {
@@ -2006,11 +2015,15 @@ async fn audit_claim(
         } else {
             text
         };
-        let second = audit_done(ctx, llm, LlmRole::Reason, text, shown)
+        let second = audited(ctx, llm, LlmRole::Reason, text, shown)
             .await
-            .filter(|v| *v != Verdict::NeedsPicture);
+            .filter(|(v, _)| *v != Verdict::NeedsPicture);
+        let by = second
+            .as_ref()
+            .map_or_else(|| llm.pick(LlmRole::Reason).1, |(_, by)| by.clone());
+        let second = second.map(|(v, _)| v);
         span = span
-            .attr("recheck_model", json!(llm.pick(LlmRole::Reason).1))
+            .attr("recheck_model", json!(by))
             .attr("recheck_verdict", json!(verdict_name(second.as_ref())));
         if let Some(Verdict::NotAchieved(why)) = &second {
             span = span.attr("recheck_reason", json!(why));
@@ -2053,15 +2066,16 @@ fn audit_role(llm: &LlmRouter, pictured: bool) -> LlmRole {
 }
 
 /// Asks the planning model whether `text` (the goal, the history and the screen) shows the goal
-/// reached; with `picture` (a PNG of the window), the model that sees the screen. Short
-/// timeout; any failure is `None`.
-async fn audit_done(
+/// reached; with `picture` (a PNG of the window), the model that sees the screen. The verdict,
+/// and the model that gave it: a backup's, when it took the turn. Short timeout; any failure is
+/// `None`.
+async fn audited(
     ctx: &AgentCtx,
     llm: &LlmRouter,
     role: LlmRole,
     text: String,
     picture: Option<Vec<u8>>,
-) -> Option<Verdict> {
+) -> Option<(Verdict, String)> {
     let (client, model) = llm.pick(role);
     let (limit, hedge) = if role == LlmRole::Reason {
         (RECHECK_LIMIT, RECHECK_HEDGE)
@@ -2091,9 +2105,11 @@ async fn audit_done(
                 .await
                 .ok()?
                 .ok()?;
+            let by = res.answered_by.unwrap_or(model);
             (res.stop == StopReason::EndTurn)
                 .then(|| parse_verdict(&res.text))
                 .flatten()
+                .map(|v| (v, by))
         }
     };
     let first = ask();
@@ -2227,6 +2243,8 @@ async fn decide(
         };
         cost.input_tokens += u64::from(res.input_tokens);
         cost.output_tokens += u64::from(res.output_tokens);
+        // A backup's answer is traced as its own.
+        let model = res.answered_by.clone().unwrap_or_else(|| model.clone());
         let parsed = match res.stop {
             StopReason::EndTurn => parse_turn(&res.text),
             StopReason::MaxTokens => Err("the answer was cut off: keep it shorter".into()),

@@ -131,6 +131,7 @@ fn ok(text: &str) -> Result<LlmResponse, LlmError> {
         stop: StopReason::EndTurn,
         input_tokens: 3,
         output_tokens: 4,
+        answered_by: None,
     })
 }
 
@@ -210,6 +211,7 @@ async fn fake_mimics_real_clients_on_refusal() {
             stop: StopReason::Refusal(Some("no".into())),
             input_tokens: 1,
             output_tokens: 1,
+            answered_by: None,
         })
     };
     let f = FakeLlm::new(vec![refusal(), refusal()]);

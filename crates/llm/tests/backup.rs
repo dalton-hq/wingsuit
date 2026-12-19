@@ -30,6 +30,7 @@ fn ok(text: &str) -> Result<LlmResponse, LlmError> {
         stop: StopReason::EndTurn,
         input_tokens: 1,
         output_tokens: 1,
+        answered_by: None,
     })
 }
 
@@ -215,10 +216,33 @@ async fn complete_falls_back_too() {
     );
     let backup = Arc::new(FakeLlm::new(vec![ok("backup")]));
     let c = WithBackup::new(main, backup.clone(), "backup-model".into(), OPEN);
-    assert_eq!(
-        c.complete("main-model", &req()).await.unwrap().text,
-        "backup"
-    );
+    let res = c.complete("main-model", &req()).await.unwrap();
+    assert_eq!(res.text, "backup");
+    assert_eq!(res.answered_by.as_deref(), Some("backup-model"));
+}
+
+/// An answer says which model wrote it when the backup took the turn, so a trace names the
+/// model that judged, not the one that was asked. Live 2026-12-19: an audit traced as
+/// gemini-3-flash-preview had been answered by the backup, Haiku.
+#[tokio::test(start_paused = true)]
+async fn an_answer_from_the_backup_names_it() {
+    let quota = || Err(LlmError::Status(429, "quota".into()));
+    let main = Arc::new(FakeLlm::new(vec![quota(), ok("main")]));
+    let backup = Arc::new(FakeLlm::new(vec![ok("b1"), ok("b2"), ok("b3"), ok("b4")]));
+    let c = WithBackup::new(main.clone(), backup.clone(), "backup-model".into(), OPEN);
+    // Turned away, then resting: the backup answers both, streamed and whole.
+    let (res, _) = stream(&c).await;
+    assert_eq!(res.unwrap().answered_by.as_deref(), Some("backup-model"));
+    let (res, _) = stream(&c).await;
+    assert_eq!(res.unwrap().answered_by.as_deref(), Some("backup-model"));
+    let res = c.complete("main-model", &req()).await.unwrap();
+    assert_eq!(res.answered_by.as_deref(), Some("backup-model"));
+    assert_eq!(main.requests().len(), 1);
+    // Rested: the main model answers for itself.
+    tokio::time::advance(wingsuit_llm::backup::FIRST_REST).await;
+    let (res, _) = stream(&c).await;
+    let res = res.unwrap();
+    assert_eq!((res.text.as_str(), res.answered_by), ("main", None));
 }
 
 // ------------------------------------------------------------------ router
@@ -249,6 +273,77 @@ async fn the_router_puts_the_backup_behind_every_cloud_role() {
     let res = client.complete(&model, &req()).await.unwrap();
     assert_eq!(res.text, "openrouter answered");
     assert_eq!(or.requests()[0].0, "google/gemini-3.5-flash");
+}
+
+/// One turn of `role` through the router, streamed as the loop does: the answer's text.
+async fn ask(r: &LlmRouter, role: LlmRole) -> String {
+    let (client, model) = r.pick(role);
+    let (tx, _rx) = mpsc::channel(256);
+    client.stream(&model, &req(), tx).await.unwrap().text
+}
+
+/// A model turned away for its rate or its quota (429) rests: its turns go straight to the
+/// backup, with no call sure to fail first. It is asked again after the rest, which doubles each
+/// time it is still turned away, and works as before once it answers. Live 2026-12-19: Gemini's
+/// free tier ran out of the day's 20 requests at 01:35, and every picture turn and audit until
+/// 10:00 first spent a call on it. Another model on the same provider is not resting.
+#[tokio::test(start_paused = true)]
+async fn a_model_turned_away_for_its_quota_rests_while_the_backup_answers() {
+    let quota = || {
+        Err(LlmError::Status(
+            429,
+            "You exceeded your current quota, please check your plan and billing details.".into(),
+        ))
+    };
+    let claude = Arc::new(FakeLlm::new(vec![
+        quota(),
+        ok("opus answered"),
+        quota(),
+        ok("main is back"),
+        ok("main again"),
+    ]));
+    let or = Arc::new(FakeLlm::new(vec![ok("b1"), ok("b2"), ok("b3"), ok("b4")]));
+    let r = LlmRouter::new(
+        cfg(Some("openrouter:google/gemini-3.5-flash")),
+        Some(claude.clone()),
+        Arc::new(FakeLlm::new(vec![])),
+        true,
+    )
+    .with_compat("openrouter", or.clone());
+    let called = || -> Vec<String> { claude.requests().into_iter().map(|(m, _)| m).collect() };
+    let rest = wingsuit_llm::backup::FIRST_REST;
+
+    assert_eq!(ask(&r, LlmRole::Plan).await, "b1");
+    assert_eq!(
+        ask(&r, LlmRole::Reason).await,
+        "opus answered",
+        "not resting"
+    );
+    assert_eq!(
+        ask(&r, LlmRole::Plan).await,
+        "b2",
+        "resting: straight to the backup"
+    );
+    assert_eq!(called(), ["claude-haiku-5-5", "claude-opus-5-5"]);
+
+    tokio::time::advance(rest + Duration::from_secs(1)).await;
+    assert_eq!(
+        ask(&r, LlmRole::Plan).await,
+        "b3",
+        "asked again, still turned away"
+    );
+    tokio::time::advance(rest + Duration::from_secs(1)).await;
+    assert_eq!(ask(&r, LlmRole::Plan).await, "b4", "the rest doubled");
+    assert_eq!(called().len(), 3);
+
+    tokio::time::advance(rest).await;
+    assert_eq!(ask(&r, LlmRole::Plan).await, "main is back");
+    assert_eq!(
+        ask(&r, LlmRole::Plan).await,
+        "main again",
+        "no rest once it answered"
+    );
+    assert_eq!(called().len(), 5);
 }
 
 #[test]

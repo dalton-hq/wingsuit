@@ -134,6 +134,7 @@ impl Window {
                         stop: StopReason::EndTurn,
                         input_tokens: 1,
                         output_tokens: 1,
+                        answered_by: None,
                     })
                 })
                 .collect(),

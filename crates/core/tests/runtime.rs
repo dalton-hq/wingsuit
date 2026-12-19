@@ -1726,6 +1726,7 @@ async fn llm_router_swaps_while_running() {
             stop: StopReason::EndTurn,
             input_tokens: 1,
             output_tokens: 1,
+            answered_by: None,
         })
     };
     let _env = env().await;

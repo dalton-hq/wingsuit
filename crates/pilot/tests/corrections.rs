@@ -104,6 +104,7 @@ fn answer(text: String) -> LlmResponse {
         stop: StopReason::EndTurn,
         input_tokens: 10,
         output_tokens: 5,
+        answered_by: None,
     }
 }
 

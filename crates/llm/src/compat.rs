@@ -454,6 +454,7 @@ fn parse_completion(v: &Value) -> Result<LlmResponse, LlmError> {
         stop: stop_of(choice["finish_reason"].as_str().unwrap_or("stop"), refusal),
         input_tokens: usage(v, "prompt_tokens"),
         output_tokens: usage(v, "completion_tokens"),
+        answered_by: None,
     })
 }
 
@@ -509,6 +510,7 @@ impl Assembler {
             stop: stop_of(&finish, refusal),
             input_tokens: self.input_tokens,
             output_tokens: self.output_tokens,
+            answered_by: None,
         })
     }
 }

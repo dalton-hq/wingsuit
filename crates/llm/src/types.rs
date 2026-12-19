@@ -71,6 +71,8 @@ pub struct LlmResponse {
     /// Whole prompt, including prompt-cache reads and writes.
     pub input_tokens: u32,
     pub output_tokens: u32,
+    /// The model that wrote the answer, when it was not the one asked: a backup took the turn.
+    pub answered_by: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

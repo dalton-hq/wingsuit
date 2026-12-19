@@ -461,5 +461,6 @@ fn parse_message(v: &Value) -> Result<LlmResponse, LlmError> {
         output_tokens: usage["output_tokens"]
             .as_u64()
             .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX)),
+        answered_by: None,
     })
 }

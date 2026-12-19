@@ -1263,6 +1263,7 @@ pub fn end_turn(text: &str) -> Result<LlmResponse, LlmError> {
         stop: StopReason::EndTurn,
         input_tokens: 10,
         output_tokens: 5,
+        answered_by: None,
     })
 }
 
@@ -1339,6 +1340,7 @@ impl LlmClient for DeltaLlm {
                 stop,
                 input_tokens: 10,
                 output_tokens: 5,
+                answered_by: None,
             }),
             Err(e) => Err(e),
         }

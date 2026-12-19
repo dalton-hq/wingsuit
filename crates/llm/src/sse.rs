@@ -142,6 +142,7 @@ impl MessageAssembler {
             stop,
             input_tokens: self.input_tokens,
             output_tokens: self.output_tokens,
+            answered_by: None,
         })
     }
 }

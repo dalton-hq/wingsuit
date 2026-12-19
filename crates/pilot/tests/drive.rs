@@ -128,6 +128,7 @@ impl LlmClient for ScriptLlm {
                 stop: StopReason::EndTurn,
                 input_tokens: 1,
                 output_tokens: 1,
+                answered_by: None,
             });
         }
         // Other roles' calls (an unsure pick, vision) find nothing.
@@ -142,6 +143,7 @@ impl LlmClient for ScriptLlm {
                 stop: StopReason::EndTurn,
                 input_tokens: 1,
                 output_tokens: 1,
+                answered_by: None,
             });
         }
         self.requests
@@ -159,6 +161,7 @@ impl LlmClient for ScriptLlm {
             stop: StopReason::EndTurn,
             input_tokens: 10,
             output_tokens: 5,
+            answered_by: None,
         })
     }
 
@@ -7162,6 +7165,75 @@ async fn an_audit_from_text_is_made_by_the_model_that_sees_the_screen() {
             .any(|p| matches!(p, Part::ImagePng(_)))
     );
     assert_eq!(llm.audit_models(), [SEE_MODEL]);
+}
+
+/// `inner`, as if a backup wrote every answer: each one names `by`.
+struct AnsweredBy {
+    inner: Arc<ScriptLlm>,
+    by: &'static str,
+}
+
+impl AnsweredBy {
+    fn stamp(&self, res: Result<LlmResponse, LlmError>) -> Result<LlmResponse, LlmError> {
+        res.map(|mut r| {
+            r.answered_by = Some(self.by.into());
+            r
+        })
+    }
+}
+
+#[async_trait]
+impl LlmClient for AnsweredBy {
+    async fn complete(&self, model: &str, req: &LlmRequest) -> Result<LlmResponse, LlmError> {
+        self.stamp(self.inner.complete(model, req).await)
+    }
+
+    async fn stream(
+        &self,
+        model: &str,
+        req: &LlmRequest,
+        tx: Sender<LlmEvent>,
+    ) -> Result<LlmResponse, LlmError> {
+        self.stamp(self.inner.stream(model, req, tx).await)
+    }
+
+    fn provider(&self) -> &'static str {
+        "script"
+    }
+}
+
+/// A turn or an audit a backup answered is traced with the backup's model, not the one asked:
+/// the trace says who judged. Live 2026-12-19: an audit traced as gemini-3-flash-preview, which
+/// had run out of its day's quota, was Haiku's.
+#[tokio::test(start_paused = true)]
+async fn a_turn_or_audit_a_backup_answered_is_traced_with_its_model() {
+    let llm = type_then_done(2);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let fake = mail_driver();
+    fake.add_window(notes());
+    let m = Menus::new(fake.clone(), vec![], new_note);
+    let backed = Arc::new(AnsweredBy {
+        inner: llm.clone(),
+        by: "backup-model",
+    });
+    let router = llm_router(backed, ScriptLlm::new(vec![]), true);
+    let s = llm_step_harness_with_driver(fake, m, PilotConfig::default(), router);
+    let out = drive(
+        &s.ctx,
+        &notes_win(),
+        &goal("put hello in the note"),
+        &RecHost::default(),
+    )
+    .await;
+    assert_eq!(out.end, DriveEnd::Done { answer: None }, "{out:?}");
+    let turns = marks_named(&s.sink, "drive.turn");
+    assert!(!turns.is_empty());
+    for t in &turns {
+        assert_eq!(t.attrs["model"], "backup-model", "{turns:?}");
+    }
+    let verify = marks_named(&s.sink, "drive.verify");
+    assert_eq!(verify.len(), 1);
+    assert_eq!(verify[0].attrs["model"], "backup-model", "{verify:?}");
 }
 
 /// What the goal asks for can show only in how the window looks (bold, a colour): the text of

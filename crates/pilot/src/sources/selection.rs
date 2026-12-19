@@ -351,6 +351,7 @@ mod tests {
                         stop: StopReason::EndTurn,
                         input_tokens: 55,
                         output_tokens: 40,
+                        answered_by: None,
                     })
                 })
                 .collect(),
