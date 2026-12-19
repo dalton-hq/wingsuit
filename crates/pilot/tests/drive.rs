@@ -9031,6 +9031,72 @@ async fn a_page_goes_to_the_browser_the_agent_is_working_in() {
     );
 }
 
+/// Safari's start page: a browser window that shows no web page, so no address to verify.
+fn safari_start() -> WindowSnapshot {
+    let mut bar = el(0, "AXTextField", "Address bar", r(50., 30.));
+    bar.value = Some(String::new());
+    bar.path = "AXWindow/AXToolbar/AXTextField".into();
+    let mut favorites = el(1, "AXStaticText", "Favorites", r(60., 120.));
+    favorites.path = "AXWindow/AXGroup/AXStaticText".into();
+    WindowSnapshot {
+        info: info(SAFARI, "Safari", "com.apple.Safari", "Start Page", true),
+        elements: vec![bar, favorites],
+        t_ns: 1,
+    }
+}
+
+/// A browser window with no page to verify is hidden from the agent, which may only go to an
+/// address or open another app from it: each time it comes to one, not once per goal. Live
+/// 2026-12-19: a run that began on Safari's start page came back to Safari to open a chat's
+/// links and stopped with "I couldn't verify the requested page".
+#[tokio::test(start_paused = true)]
+async fn a_browser_with_no_page_is_hidden_each_time_the_agent_comes_to_it() {
+    let open = |app: &'static str| -> Turn {
+        Box::new(move |_| {
+            turn(
+                "Switching",
+                vec![act(json!({"do": "open", "app": app}))],
+                false,
+            )
+            .to_string()
+        })
+    };
+    let llm = ScriptLlm::new(vec![
+        open("Notes"),
+        open("Safari"),
+        Box::new(|seen: &str| {
+            assert!(
+                seen.contains("could not be verified, so it is hidden"),
+                "{seen}"
+            );
+            turn(
+                "Back to the note",
+                vec![act(json!({"do": "open", "app": "Notes"}))],
+                false,
+            )
+            .to_string()
+        }),
+        says(answer_turn("The note says hello.")),
+    ]);
+    let h = cloud_harness(llm.clone());
+    h.s.fake.add_window(safari_start());
+    h.s.fake.add_window(notes());
+    let out = drive(
+        &h.s.ctx,
+        &safari_start().info,
+        &goal("what does my note say"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(
+        out.end,
+        DriveEnd::Done {
+            answer: Some("The note says hello.".into())
+        },
+        "{out:?}"
+    );
+}
+
 /// On this Mac alone (no cloud), the agent opens only a site the person's words named, so
 /// nothing it read on screen goes to a site of its own choosing. It hears why, and goes on.
 #[tokio::test(start_paused = true)]

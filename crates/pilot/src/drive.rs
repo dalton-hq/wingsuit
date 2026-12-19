@@ -6092,7 +6092,8 @@ async fn run(
     let mut doubted = false;
     // Whether a "done" after a failed step was already sent back for a check.
     let mut failure_doubted = false;
-    // Whether a browser tab that could not be verified was already hidden once.
+    // Whether the browser tab the agent is in, which could not be verified, was already hidden
+    // once since it came to that window.
     let mut hid_tab = false;
     // The whole goal's time, turns and actions together. Checked between actions, never in
     // the middle of one: an action is never cut off on its way to the app.
@@ -6313,8 +6314,9 @@ async fn run(
         // The user can start an activity in a page that was already open.
         // Pin it exactly as we do a page opened in this turn, before any
         // observation is sent or a model-provided action can be attempted.
-        // A tab whose address cannot be read is never shown or acted in. Once per goal the
-        // agent gets a turn with it hidden, to find the window the request is about.
+        // A tab whose address cannot be read is never shown or acted in. Each time the agent
+        // comes to it, it gets one turn with it hidden, to go to an address or open the window
+        // the request is about.
         let mut hidden = false;
         if let Some(browser) = existing_page {
             match web::https_address(&obs.snap, win) {
@@ -7232,6 +7234,11 @@ async fn run(
                 *page = Some(went);
             } else if win.win != was {
                 *page = None;
+            }
+            // A browser tab with no page to verify gets its hidden turn each time the agent comes
+            // to it, not once per goal.
+            if win.win != was {
+                hid_tab = false;
             }
             if win.win != was {
                 ticket = match observation::Ticket::new(ctx, win, leased) {
