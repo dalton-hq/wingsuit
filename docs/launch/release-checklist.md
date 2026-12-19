@@ -75,7 +75,7 @@ git log --all -p | grep -nIiE 'mail_test_address *= *"[^"]+@' | grep -v example.
 
 ## 5. Check the install from a fresh clone (with the user, in the Demo account)
 
-- [ ] `git clone <REPO_URL> && cd wingsuit && ./install.sh --dry-run`, then `./install.sh`, then `wingsuit doctor`: all green.
+- [ ] `git clone https://github.com/dalton-hq/wingsuit && cd wingsuit && ./install.sh --dry-run`, then `./install.sh`, then `wingsuit doctor`: all green.
 - [ ] The Setup window: four grants, one relaunch, all green.
 - [ ] The README's quick start works exactly as written.
 
@@ -104,8 +104,8 @@ Today's `./install.sh` builds from source and signs with a local self-signed "Wi
 - [ ] **DMG:** `hdiutil create -volname Wingsuit -srcfolder Wingsuit.app -ov -format UDZO Wingsuit-<version>.dmg`, plus a `SHA256SUMS` file.
 - [ ] **cua-driver is not bundled.** The app still needs `cua-driver` 0.76.3 from its own installer. Either the first-run Setup window offers the install command, or the release notes say to run it. Decide at the gate: bundling would need its license (MIT) in NOTICE and its own signing.
 - [ ] **Grants carry over:** a Developer ID build has a different designated requirement from the "Wingsuit Dev" build, so macOS asks for the four grants once more after switching. Put that in the release notes.
-- [ ] **Homebrew:** start with the user's own tap, `<OWNER>/homebrew-wingsuit`, with `Casks/wingsuit.rb` (`url` to the DMG on GitHub Releases, `sha256`, `depends_on macos: ">= :tahoe"`, `depends_on arch: :arm64`, `app "Wingsuit.app"`, a `zap` stanza for `~/Library/Application Support/Wingsuit` and `~/Library/Caches/Wingsuit`). Homebrew 5 audits casks for signing and notarization. The official `homebrew/cask` also needs notability, so submit there only later.
-- [ ] Install with `brew install --cask <OWNER>/wingsuit/wingsuit`, and test it in the Demo account.
+- [ ] **Homebrew:** start with the user's own tap, `dalton-hq/homebrew-wingsuit`, with `Casks/wingsuit.rb` (`url` to the DMG on GitHub Releases, `sha256`, `depends_on macos: ">= :tahoe"`, `depends_on arch: :arm64`, `app "Wingsuit.app"`, a `zap` stanza for `~/Library/Application Support/Wingsuit` and `~/Library/Caches/Wingsuit`). Homebrew 5 audits casks for signing and notarization. The official `homebrew/cask` also needs notability, so submit there only later.
+- [ ] Install with `brew install --cask dalton-hq/wingsuit/wingsuit`, and test it in the Demo account.
 
 ## 8. Final pre-public pass
 
@@ -124,7 +124,7 @@ Today's `./install.sh` builds from source and signs with a local self-signed "Wi
 | 3 | Turn on private vulnerability reporting, Dependabot alerts and secret scanning with push protection; add branch protection on `main` (CI required) | after the push, while still private |
 | 4 | Join the Apple Developer Program (US$99 a year) and create the "Developer ID Application" certificate | before §7 |
 | 5 | Create an App Store Connect API key for `notarytool`, and add the repo secrets: `DEVELOPER_ID_P12` (base64), `DEVELOPER_ID_P12_PASSWORD`, `NOTARY_KEY_P8`, `NOTARY_KEY_ID`, `NOTARY_ISSUER_ID` | before `release.yml` runs |
-| 6 | Create the Homebrew tap repo `<OWNER>/homebrew-wingsuit` | after the first release |
+| 6 | Create the Homebrew tap repo `dalton-hq/homebrew-wingsuit` | after the first release |
 | 7 | Fill in `<CONDUCT_CONTACT>`, `<REPO_URL>`, `@<HANDLE>` and `<OWNER>` | at the gate |
 | 8 | **Make the repository public** | the gate before L6 |
 | 9 | Publish the draft GitHub Release | after notarization passes |

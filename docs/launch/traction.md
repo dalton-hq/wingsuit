@@ -11,7 +11,7 @@ The times are in UTC. Launch week is in winter, so ET = UTC−5 and PT = UTC−8
 ### The day before (T−1)
 
 The user:
-- [ ] Opens `<REPO_URL>` logged out. The README loads, the demo GIF plays (`release-checklist.md` §4), and the quick start is correct.
+- [ ] Opens `https://github.com/dalton-hq/wingsuit` logged out. The README loads, the demo GIF plays (`release-checklist.md` §4), and the quick start is correct.
 - [ ] Sets the repo's About description, its topics (`macos`, `computer-use`, `voice-assistant`, `accessibility`, `local-llm`, `rust`, `mcp`) and its social preview image. The preview is a **real frame** from the video, not a generated image (`storyboard.md` §8).
 - [ ] Turns on GitHub Discussions, or decides that issues are the only channel, and says so in the first comments.
 - [ ] Sends the r/LocalLLaMA modmail (`reddit-post.md` §1), so there is an answer before Friday.
@@ -117,11 +117,11 @@ Use public counters only, recorded at T−1 (the baseline), T+1 h, T+6 h, T+24 h
 
 | Metric | Where it comes from | Command (read-only) |
 |---|---|---|
-| GitHub stars | The public counter on the repo page | `gh api repos/<OWNER>/wingsuit --jq .stargazers_count` |
-| Forks, watchers, open issues | Public counters | `gh api repos/<OWNER>/wingsuit --jq '[.forks_count,.subscribers_count,.open_issues_count]'` |
-| Release downloads | Each release asset's public `download_count` | `gh api repos/<OWNER>/wingsuit/releases --jq '.[] \| .tag_name as $t \| .assets[] \| [$t,.name,.download_count]'` |
-| Clones and unique cloners | GitHub's traffic data. It is **visible to the repo owner only** (Insights › Traffic) and kept for 14 days, so record it daily. | `gh api repos/<OWNER>/wingsuit/traffic/clones --jq '[.count,.uniques]'` |
-| Views and referrers | The same traffic data (owner only, 14 days). Shows which channel sent people. | `gh api repos/<OWNER>/wingsuit/traffic/popular/referrers` |
+| GitHub stars | The public counter on the repo page | `gh api repos/dalton-hq/wingsuit --jq .stargazers_count` |
+| Forks, watchers, open issues | Public counters | `gh api repos/dalton-hq/wingsuit --jq '[.forks_count,.subscribers_count,.open_issues_count]'` |
+| Release downloads | Each release asset's public `download_count` | `gh api repos/dalton-hq/wingsuit/releases --jq '.[] \| .tag_name as $t \| .assets[] \| [$t,.name,.download_count]'` |
+| Clones and unique cloners | GitHub's traffic data. It is **visible to the repo owner only** (Insights › Traffic) and kept for 14 days, so record it daily. | `gh api repos/dalton-hq/wingsuit/traffic/clones --jq '[.count,.uniques]'` |
+| Views and referrers | The same traffic data (owner only, 14 days). Shows which channel sent people. | `gh api repos/dalton-hq/wingsuit/traffic/popular/referrers` |
 | X | The view, like, repost and reply counts shown publicly on the post | read on the post |
 | Reddit | Score, upvote ratio and comment count shown on each post | read on the post |
 

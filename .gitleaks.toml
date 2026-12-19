@@ -1,0 +1,11 @@
+# gitleaks config: the default rules, plus the known false positives.
+# CI runs `gitleaks git` with this file (.github/workflows/secrets.yml).
+title = "Wingsuit"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Eval task ids in a Makefile comment (TASKS=\"a01-...\") look like a generic API key"
+regexTarget = "line"
+regexes = ['''TASKS="a01-tick-off-run''']

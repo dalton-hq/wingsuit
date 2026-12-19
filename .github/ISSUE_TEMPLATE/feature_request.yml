@@ -1,0 +1,26 @@
+name: Feature request
+description: Something you want Wingsuit to be able to do.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What you're trying to do
+      description: The task, in the words you'd use with a teammate. What gets in the way today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What Wingsuit should do
+    validations:
+      required: true
+  - type: textarea
+    id: safety
+    attributes:
+      label: Focus and privacy
+      description: Wingsuit never takes your cursor or focus without asking, and in local-only mode nothing leaves your Mac. How does this fit?
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else

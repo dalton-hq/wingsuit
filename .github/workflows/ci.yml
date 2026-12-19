@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain (pinned in rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: lint
+      - run: make lint
+
+  test:
+    # Hermetic only: no real apps, no mic, no network beyond fetching crates and models.
+    # make e2e and make eval drive real apps and never run here.
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain (pinned in rust-toolchain.toml)
+        run: rustup toolchain install
+      - name: ONNX Runtime
+        run: |
+          brew install onnxruntime
+          echo "ORT_DYLIB_PATH=$(brew --prefix onnxruntime)/lib/libonnxruntime.dylib" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test
+      - name: Cache the speech models
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/Wingsuit/models
+          key: models-${{ hashFiles('scripts/fetch-models.sh') }}
+      - name: Speech models (Silero VAD, Smart Turn)
+        run: scripts/fetch-models.sh
+      - run: make test
+
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain (pinned in rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - name: License gate (no GPL, LGPL or AGPL)
+        run: cargo deny check licenses
