@@ -5626,6 +5626,27 @@ async fn a_follow_up_already_done_after_a_look_is_still_audited() {
     assert_eq!(llm.audits().len(), 1);
 }
 
+/// A part the request's words seem to ask for (text written, a save) that no step did is the
+/// audit's to judge in the cloud, never a word rule's veto: here the note already says it.
+#[tokio::test(start_paused = true)]
+async fn a_part_no_step_did_is_judged_by_the_audit_not_vetoed_by_the_words() {
+    let llm = ScriptLlm::new(vec![
+        says(turn("It already says hello", vec![], true)),
+        says(turn("It already says hello", vec![], true)),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":"the note says hello"}"#]);
+    let h = cloud_harness(llm.clone());
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("check the note and then write hello if it's missing"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(matches!(out.end, DriveEnd::Done { .. }), "{:?}", out.end);
+    assert_eq!(llm.audits().len(), 1);
+}
+
 /// The audit doesn't see it done, and neither does the reasoning model that said it: nothing
 /// was done, so the run stops as before.
 #[tokio::test(start_paused = true)]

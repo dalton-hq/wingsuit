@@ -1016,6 +1016,74 @@ async fn the_planner_follows_the_verified_destination_after_a_known_redirect() {
     }
 }
 
+/// A page control that moves the page elsewhere on the same site is followed even when the batch
+/// goes on after the click (a wait for the new page): the next turn plans on the new address.
+/// Live 2026-12-19: a settings page's "Take action" opened its admin pages, the batch waited for
+/// them, and the run stopped with "I couldn't verify the requested page".
+#[tokio::test(start_paused = true)]
+async fn a_move_within_the_site_is_followed_when_the_batch_goes_on_after_the_click() {
+    let opener = Arc::new(FakeOpener::default());
+    let llm = Arc::new(FakeLlm::new(vec![
+        end_turn(
+            r#"{"actions":[{"do":"click","n":1},{"do":"wait"}],"note":"Opening support","done":false,"ask":null,"answer":null}"#,
+        ),
+        end_turn(r#"{"actions":[],"note":"Ready","done":true,"ask":null,"answer":null}"#),
+    ]));
+    let p = web_pilot_with(
+        opener,
+        picker(&[]),
+        PilotConfig::default(),
+        Some(llm_router(llm.clone(), llm.clone(), false)),
+    );
+    p.fake
+        .add_window(link_page("https://www.apple.com/", "Apple", "Support"));
+    p.fake.on_click("m:32", |s| {
+        s.info.title = "Help".into();
+        s.elements[0].value = Some("https://www.apple.com/help".into());
+        s.elements[1].value = Some("https://www.apple.com/help".into());
+    });
+    type_in(&p, "Open apple.com and find the support section").await;
+    idle(&p).await;
+    assert_eq!(clicks(&p.fake), ["m:32"], "{:?}", outcomes(&p));
+    assert_eq!(llm.requests().len(), 2, "{:?}", outcomes(&p));
+}
+
+/// Any step of a batch can move the page within its site, not only a click that ends it: a
+/// return in a search field, a spot clicked in the picture. The next turn plans on the new
+/// address of the same site; another site still stops the run.
+#[tokio::test(start_paused = true)]
+async fn a_key_that_moves_the_page_within_the_site_is_followed() {
+    for (after, calls) in [
+        ("https://www.apple.com/search?q=help", 2),
+        ("https://www.example.org/help", 1),
+    ] {
+        let opener = Arc::new(FakeOpener::default());
+        let llm = Arc::new(FakeLlm::new(vec![
+            end_turn(
+                r#"{"actions":[{"do":"key","keys":"return"},{"do":"wait"}],"note":"Searching","done":false,"ask":null,"answer":null}"#,
+            ),
+            end_turn(r#"{"actions":[],"note":"Ready","done":true,"ask":null,"answer":null}"#),
+        ]));
+        let p = web_pilot_with(
+            opener,
+            picker(&[]),
+            PilotConfig::default(),
+            Some(llm_router(llm.clone(), llm.clone(), false)),
+        );
+        let page = link_page("https://www.apple.com/", "Apple", "Support");
+        let win = page.info.win;
+        p.fake.add_window(page);
+        p.fake.on_keys(win, "return", move |s| {
+            s.info.title = "Results".into();
+            s.elements[0].value = Some(after.into());
+            s.elements[1].value = Some(after.into());
+        });
+        type_in(&p, "Open apple.com and search it for help").await;
+        idle(&p).await;
+        assert_eq!(llm.requests().len(), calls, "{after} {:?}", outcomes(&p));
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_unverified_or_ambiguous_link_never_falls_back_to_a_model_or_other_window() {
     let base = link_page("https://example.com/Plan", "Example", "Pricing");

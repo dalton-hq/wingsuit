@@ -5820,10 +5820,13 @@ async fn run(
                     history.push(message.into());
                     continue;
                 }
-                if message == FOLLOW_UP_UNVERIFIED {
+                // The words only suggest the part: in the cloud the window decides, by the
+                // audit. An answer the person asked for can't be read off the window.
+                let judged = !required.answer || plan.answer.is_some();
+                if judged {
                     host.progress(Progress::CheckResult);
                 }
-                settled = message == FOLLOW_UP_UNVERIFIED
+                settled = judged
                     && !ctx.cfg.dry_run
                     && llm.uses_cloud_for(LlmRole::Plan)
                     && audit_claim(
@@ -6042,6 +6045,8 @@ async fn run(
         scratch.batch += 1;
         quiet_press = None;
         let mut ran_steps = 0;
+        // Whether a step of this batch acted on the page, so it may have moved within its site.
+        navigated = false;
         for (i, act) in plan.actions.iter().enumerate() {
             // The page cannot do the goal: the run ends with why, before the rest of the batch.
             if act.verb == Verb::Leave {
@@ -6320,7 +6325,13 @@ async fn run(
                 pending = None;
             }
             history.push(format!("{hist} → {}", did.said));
-            navigated = did.ok && matches!(act.verb, Verb::Click | Verb::Select);
+            // Any step that acted can move the page within its site (a click, a return in a
+            // search field, a spot in the picture), not only the batch's last one.
+            navigated |= did.ok
+                && !matches!(
+                    act.verb,
+                    Verb::Wait | Verb::Look | Verb::Think | Verb::Scroll
+                );
             // The page goes with its window: a `go` pins the page it opened; another app's
             // window has none (a browser there is pinned afresh to what it shows).
             if let Some(went) = scratch.went.take() {
