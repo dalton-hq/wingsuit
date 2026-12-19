@@ -74,7 +74,7 @@ Say it or type it. Wingsuit works in any app that macOS Accessibility can read, 
 | "scroll down in TextEdit and open Calculator" | two agents: one scrolls and checks the document moved, one opens Calculator |
 | "bump the font up a bit" | finds Format › Font › Bigger |
 | "skip this song" | presses Playback › Next in your music app |
-| "how do I export a PDF?" | points at the steps on screen, without doing them |
+| "how do I export a PDF?" | answers, and points at the controls on screen |
 | "send it" | counts down first, so you can say "stop" |
 
 More examples, and how Wingsuit handles files, forms and pages, are in the [full guide](docs/guide.md#things-you-can-say).
@@ -139,7 +139,7 @@ More examples, and how Wingsuit handles files, forms and pages, are in the [full
 ```
 
 - **Look.** Each agent leases one window. It reads that window's accessibility tree as a numbered list of controls, and takes a picture of the window only when the list isn't enough.
-- **Decide.** The Fast model plans several steps at once, so a simple task is one round trip. After a failure, or before it would ask you, the turn goes to the Think model.
+- **Decide.** Every request, typed or said, goes to the agent: no word list or rule decides what it means first. The Fast model plans several steps at once, so a simple task is one round trip. After a failure, or before it would ask you, the turn goes to the Think model.
 - **Act.** [cua-driver](https://cua.ai/driver/) presses, types and picks inside the window without activating the app. If a control only answers a real mouse, the agent asks to borrow your mouse and keyboard for a moment.
 - **Check.** The next look shows what really changed. "Done" is checked against your goal, not against "something moved".
 

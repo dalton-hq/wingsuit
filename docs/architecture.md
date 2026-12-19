@@ -25,7 +25,7 @@ The app is native because the bar and overlay must be non-activating, click-thro
 | `wingsuit-decide` | The `/v1/systemone` client for Kev and Laya: question bundles, routing, cancelling stale requests. |
 | `wingsuit-llm` | The Anthropic Messages API (over HTTP) and Ollama, with the local-only allowlist. |
 | `wingsuit-hands` | The `Driver` trait. `CuaMcpDriver` talks to cua-driver; `FakeDriver` is for tests. |
-| `wingsuit-pilot` | Commit rules, spans, agents, window leases, loop detection, rollback, skills. |
+| `wingsuit-pilot` | The agent loop, commit rules, agents, window leases, loop detection, the file tools. |
 | `wingsuit-trace` | Spans on one clock, SQLite storage, p50/p95 reports. |
 | `wingsuit-core` | Config, the shell socket, sidecar control, doctor, bench and evals. |
 | `wingsuit` (`crates/cli`) | The command line. |
@@ -37,31 +37,29 @@ A faster loop never waits for a slower one. Each loop is its own task, and every
 | Loop | Budget | What runs |
 |---|---|---|
 | Reflex | under 100 ms | Capture, hotkeys, Esc Esc, takeover events and overlay motion in Swift; voice activity on each 32 ms frame in the core. |
-| Conversation | under 500 ms | The quick questions on every new word. The bar shows what Wingsuit understood within 300 ms. |
-| Action | about 1 s a step | The picker chooses from the numbered list, cua-driver acts in the background, and `eyes` checks the result from an accessibility diff. |
-| Deep think | seconds, rarely | An LLM, only when the picker is unsure, text must be composed, or a step needs recovery. |
+| Conversation | under 500 ms | Turn taking, Stop and the quick questions. The bar acknowledges a request within 300 ms. |
+| Action | a model call, then about 1 s a step | The agent's model plans a batch of actions from the numbered list, cua-driver acts in the background, and `eyes` checks the result from an accessibility diff. |
+| Deep think | seconds, rarely | The stronger model: after a failure, when stuck, before the agent asks you, and to audit a "done". |
 
 ## From a request to an action
 
 1. **Hear.** The app captures 16 kHz mono audio and streams it to the core in 512-sample (32 ms) frames. Apple's transcriber streams partial and final text. A local level meter drives the listening pill. Push-to-talk release closes the current utterance even if an automatic turn end arrives at the same time. Stale callbacks cannot finish a subsequent command.
 2. **Detect the turn.** `ears` runs Silero on each frame and Smart Turn on each pause. It gives incomplete short phrases more time and uses recent English partials as an additional cue. A visible listening indicator can respond before a reliable first word arrives.
-3. **Look.** `eyes` takes the target window's accessibility snapshot from cua-driver, keeps the visible, actionable elements, scores them against your words, and numbers the top ones. Apps on the blackout list are never captured.
-4. **Decide.** Speech classification asks only the quick questions. Selecting a control runs the risk check and the target and action choice in parallel. A newer partial cancels the stale request. Exact rules can skip both calls.
-5. **Commit or ask.** `pilot` applies the commit rules. Above 0.8 a safe, reversible step starts mid-sentence. A state change waits for the end of the turn at 0.7. A risky step (send, delete, pay, post) also waits for a soft confirm with a countdown. Below 0.45 Wingsuit shows numbered badges and asks "Which one?". Anything whose label matches a risky word is risky whatever the model says.
+3. **Commit the words.** Nothing is sent anywhere while you speak. At the turn's end the pilot waits for the final transcript; a turn whose final never comes is asked for again, never acted on from a guess. Only Stop, an answer to a question an agent asked, and words that hold a password are settled before the agent; everything else is its request.
+4. **Look.** `eyes` takes the window's accessibility snapshot from cua-driver, keeps the visible, actionable elements and numbers them. Apps on the blackout list are never captured: with one in front, the agent starts in the next usable window and is told it may not use that one.
+5. **Decide.** The agent's model reads the request, the numbered list and the app's menus, and answers with a batch of actions, a question, an answer, a hand-off to the file tools, or a split into several agents. No word list or rule decides first. Anything whose label matches a risky word (send, delete, pay, post) waits for a soft confirm with a countdown, whatever the model says.
 6. **Show, then act.** Launches get a cancellable pill preview. An action with a screen target gets an overlay before the driver call. Each agent has one cursor. It glides to a new target and stays still while the agent works or its label changes. Reduce Motion skips the glide.
-7. **Check.** `eyes` re-snapshots the window and looks for the expected change. If the same state-and-action repeats three times, the agent stops and shows the "Stuck" card. Reversible steps can be rolled back.
+7. **Check.** `eyes` re-snapshots the window and the next turn sees the change. A "done" is audited by a second look. If the same state-and-action repeats, the agent stops. Undo is the app's own Edit › Undo, which the agent presses like any menu command.
 
-Dictation is typed exactly as spoken. An utterance is split into command and dictation spans, and a low-confidence span goes to the LLM.
+Dictation is typed exactly as spoken: whether words are a command or text to type is the agent's call.
 
 ## Requests with follow-up steps
 
-An explicit open request from the pill or voice can show the named app, document or page after the utterance is complete. Saying “in the background” keeps the destination in the background. Early speech probes, helper apps chosen by the planner, parallel jobs and MCP tasks stay in the background. CLI tasks can request a visible destination with `--show`. A speculative launch can be revealed after the final request without opening the same URL twice.
+The agent opens apps (`open`) and pages (`go`) in the background. It brings one forward only when it says you asked to see it, on your own request from the pill or voice. Parallel agents and MCP tasks stay in the background. CLI tasks can request a visible destination with `--show`.
 
 The shell receives a progress snapshot on connection and subsequent state changes. The core groups changes over 25 ms and filters duplicate snapshots. The feed contains agent names, states, up to three action categories per agent and the number of pending CLI or MCP requests. Only interactive cards include the app and window ID used by Jump. The feed omits task text, window titles and typed values. Stop, confirmations and acknowledgments go directly to the pill.
 
-Simple directional scrolls have a local route. It measures the visible character range or scrollbar, issues one scroll, then checks for movement with a deadline. An inconclusive receipt or unchanged viewport cannot cause a second scroll. Only the direction is needed as the action label.
-
-When a request names a document, Wingsuit resolves it before asking the picker or planner about the active window. Missing or ambiguous sources prompt a question. A brief follow-up stays with that question. A read of multiple documents checks the window identities and source content again before applying an edit. A Finder invoice lookup holds a directory descriptor or a list of verified visible file URLs across review. It reads small text files locally and returns only a unique matching amount.
+File work the agent hands off (`{"do":"files"}`) runs through checked file tools: invoice totals, files picked by a brief, image export and text saved to a new file. Missing or ambiguous sources prompt a question. A brief follow-up stays with that question. A read of multiple documents checks the window identities and source content again before applying an edit. A Finder invoice lookup holds a directory descriptor or a list of verified visible file URLs across review. It reads small text files locally and returns only a unique matching amount.
 
 The core ties a countdown to one shell connection. A dropped frame, a new connection or a confirmation write taking 100 ms or more invalidates that review. An outstanding confirmation write also prevents approval. A completed socket write establishes delivery to the socket. AppKit can still be delayed before rendering the frame.
 

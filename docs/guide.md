@@ -4,7 +4,7 @@ The [README](../README.md) is the short version. This page has the details: what
 
 ## Things you can say
 
-Say it or type it. Each example has a test behind it, mostly against a fake desktop.
+Say it or type it. Every request goes to the agent, which reads it together with the window and decides what to do. The examples show what it does with them.
 
 **One step**
 
@@ -18,7 +18,7 @@ Say it or type it. Each example has a test behind it, mostly against a fake desk
 | "skip this song" | presses Playback › Next |
 | "zoom in" | presses View › Zoom In |
 | "send it" | counts down first, so you can say "stop" |
-| "how do I export a PDF?" | shows you the steps on screen |
+| "how do I export a PDF?" | answers, and points at the controls on screen |
 
 **Browser tasks**
 
@@ -28,7 +28,7 @@ On a page with an on-screen keypad, Wingsuit can use the arrangement and colors 
 
 Page overlays can leave the controls underneath exposed to Accessibility. When Wingsuit recognizes a cover, it withholds those controls. A named dismissal needs a fresh match between the visible button and its Accessibility identity. If the page shows a countdown, the pill can show the remaining wait. Stop stays available. An unidentified cover may require your help.
 
-For up to 150 seconds, a short reply in the pill can continue the previous browser task. Wingsuit keeps the goal and recent clarifications in memory and checks the original browser window and page again. Stop, a disconnected shell, or a new unrelated request clears this context. CLI clients do not inherit the pill’s conversation.
+When an agent asks you something, your next words in the pill or by voice go to that agent as the answer, for up to 45 seconds, whatever they say. Stop clears the question. CLI clients do not inherit the pill’s conversation.
 
 CLI tasks run in the background by default. With Wingsuit.app running, use `--show` to bring the requested destination into view.
 
@@ -38,22 +38,15 @@ wingsuit do --show "open example.com in Safari and click Learn more"
 
 **Working with documents**
 
-For a closed file, name the folder in your request, for example “Open budget.pdf from my Work folder in Preview.” If you type “Open budget.pdf in Preview” in the Ask field and Wingsuit asks which folder, reply “Work” or “my Work folder.” This answer applies to one open and expires after 30 seconds. Include the folder in the original request for multi-step tasks and filenames containing spaces.
-
-Wingsuit searches no folders by default. To set one search location for requests that omit the folder, start the app or headless core with `WINGSUIT_FILE_FOLDER=Work` in its environment. Use the exact name of an existing, visible, user-owned folder directly under Home. Links and protected locations such as Desktop, Documents and Downloads are excluded. The setting covers only files directly inside that folder. Unset it and restart the app to clear it. A CLI request sent to a running app uses the app’s setting.
-
-Open the source documents as separate plain-text windows in TextEdit. The names below refer to the window titles. If a source is missing, ambiguous or on another desktop, Wingsuit asks for it before proceeding.
+Some file work runs through checked file tools the agent hands a request to: totals from invoices, files picked by a brief, image export, and text saved to a new file. Open the source documents as separate plain-text windows in TextEdit. The names below refer to the window titles. If a source is missing, ambiguous or on another desktop, Wingsuit asks for it before proceeding.
 
 | You say | Wingsuit |
 |---|---|
 | "Add up the totals in the north doc and the south doc" | reads the two invoices separately and adds the labelled totals locally |
-| "How did the rehearsal day move between the original doc and the revised doc?" | gives the planner just the relevant documents, then checks that neither changed |
 | "Add up the totals in the east doc and the west doc, then append the result to the summary doc and save it" | shows the result for review, checks all three windows again and saves only the summary |
 | "Write “Lunch at four” in a new file" followed by "lunch.txt in Work" | checks the destination, gives you time to stop and shows the saved path |
 | "Pull the action items from the standup notes and save them in a new doc, save as todo.txt in Work" | copies explicitly marked tasks and leaves the rest out |
 | "What is the amount due for Acme in my invoices folder?" | checks the open Finder folder and returns the amount for one matching vendor |
-| "Read exhibit.txt and options.txt. What's the latest route I can take and how many minutes will I have left?" | reads the named notes, checks the alternatives and verifies the arithmetic |
-| "Use agenda.txt and locations.txt to make a new plain text file called events.txt in my Work folder. List each session and room, one per line." | checks the selections against the source text and shows a review before saving |
 | "Read routing.txt in TextEdit. In my Archive folder create a new folder named Sets alongside Drawings and copy the selected files into it. Show Sets in Finder." | matches the open brief to filenames, reviews the selection and verifies the folder shown in Finder |
 
 The Finder lookup shows what it will read and counts down before opening any invoice. It checks up to 12 plain-text files of at most 4 KiB each in one verified local folder. When Finder exposes only file URLs, Wingsuit checks only those listed files. Ambiguous matches stop the lookup.
@@ -83,10 +76,13 @@ Each agent keeps its letter and color on the pointer, label, pill and progress p
 
 ### How it decides
 
-1. **Rules first, no model.** Words that name an app to open, or one menu command, are done straight away.
-2. **Then the picker,** a small local model (Kev), for other one-step commands.
-3. **Goals get a loop:** look at the window, act a few steps, look again, until done. A local LLM runs it, or Claude if you allow it.
-4. **Vision only when the list isn't enough:** the window can't be read, or the models aren't sure.
+1. **Every request goes to the agent.** Typed in the pill, said aloud or sent with `wingsuit do`, no word list or rule decides what it means first. The agent reads the request with the window and plans its first actions in the same model call, so a one-step command ("open Safari", "zoom in") acts after one model request.
+2. **It works in a loop:** act a few steps, look again, until the window shows the goal reached, then a second look audits the result. A local LLM runs it, or Claude if you allow it.
+3. **It can share the work.** For parts that belong in different apps, the agent may hand each part to its own agent.
+4. **File work goes to file tools** the agent hands the request to (above).
+5. **Vision only when the list isn't enough:** the window can't be read, or the models aren't sure.
+
+Only a few things are settled before the agent: Stop (Esc Esc, or saying "stop"), your answer to a question an agent asked, words that hold a password (they never reach a model), and apps on the blackout list (never read). Speech is acted on only once its final transcript is in. With no model set up, nothing runs and the pill says so: "No model is set up. Open Settings › Models."
 
 Local-only is the default: **Runs on** in Settings › Models reads On this Mac. On a 16 GB Mac, install `qwen3.5:4b` with `ollama pull qwen3.5:4b`, then pick it for **Fast** on the same page. The first request can still take several seconds while Ollama loads the model. See the [planner timings and test plan](research/2026-12-16-speed-and-accuracy.md).
 
@@ -100,7 +96,7 @@ cd wingsuit
 ./install.sh
 ```
 
-**The picker.** Wingsuit needs a small local model, called the picker, to decide what to click for each request. It is [Kev](https://github.com/jaredpalmer/kev) (Apache-2.0), and it runs on your Mac. `./install.sh` asks once whether to set it up; press Enter for yes. It takes about 3 GB of disk, or about 11 GB on a Mac with 32 GB of memory or more, which gets the larger picker. Opening an explicit web address also works without the picker.
+**The picker.** Wingsuit uses a small local model, called the picker, for its quick questions, such as whether words heard in Always mode were meant for it. It is [Kev](https://github.com/jaredpalmer/kev) (Apache-2.0), and it runs on your Mac. Requests themselves go to the agent's model (see Models). `./install.sh` asks once whether to set it up; press Enter for yes. It takes about 3 GB of disk, or about 11 GB on a Mac with 32 GB of memory or more, which gets the larger picker.
 
 **Everything local, in one command.** To set up all the models a local-only Wingsuit uses, run `./install.sh --local` the first time, or `wingsuit models install` on a Mac that already has Wingsuit. It installs Ollama with Homebrew if it is missing, starts it in the background, pulls the language models, sets up Kev and downloads the speech models. It uses the models named in your config, picks smaller ones on a Mac with less than 32 GB of memory, skips a model too big for this Mac's memory and never replaces a model you chose. It needs no Docker, no `sudo` and no window; Laya, the only part that uses Docker, is opt-in with `--with-laya`. It downloads about 8 GB on a Mac with less than 32 GB of memory and about 19 GB on one with more: the 9B vision model comes only from 24 GB, and under 16 GB Kev is skipped. Every step is skipped when it is already done. To see the plan first: `scripts/install-local.sh --dry-run`. Speech-to-text is Apple's own on every Mac; `scripts/install-local.sh --voxtral` adds Voxtral, the 9 GB speech model, which Wingsuit uses once you choose it in Settings. `--with-kev` sets up Kev under 16 GB anyway, and `--any-size` pulls a model even when it is too big. Check the result any time with `wingsuit models status`.
 
@@ -201,7 +197,7 @@ Settings › Models has one switch and four model slots. **Runs on** chooses On 
 | Speech-to-text | Apple `DictationTranscriber` | on device, in the app | Voxtral Realtime is opt-in on any Mac (a 9 GB download) |
 | Voice activity | Silero VAD (ONNX) | the core | about 2 MB |
 | End of turn | Smart Turn v3 (ONNX) | the core | decides when you are done, on every pause |
-| Picker (which element, which action) | Kev 0.8B (4B at 32 GB or more) | MLX on your Mac, started with `uv` | `http://127.0.0.1:8080/v1/systemone` |
+| Picker | Kev 0.8B (4B at 32 GB or more) | MLX on your Mac, started with `uv` | `http://127.0.0.1:8080/v1/systemone` |
 | Quick questions ("is this for me?", "still talking?", "risky?") | the picker; Laya if it scores better on `make eval` | Laya through `docker compose` on `:8081`, when used | optional |
 
 Changing a model leaves the privacy settings alone. Acting goes through [cua-driver](https://cua.ai/driver/) (MIT), which Wingsuit runs embedded so that it uses Wingsuit.app's permissions.
@@ -216,7 +212,7 @@ Changing a model leaves the privacy settings alone. Acting goes through [cua-dri
                 │            Unix socket, framed JSON + PCM    │
 ┌───────────────┴──────────────── wingsuit core (Rust) ────────▼───────────┐
 │ ears    Silero VAD + Smart Turn, turn state machine, barge-in            │
-│ pilot   intent on every word, commit rules, agents, window leases        │
+│ pilot   the agent loop, commit rules, agents, window leases              │
 │ eyes    one window's accessibility tree → a numbered list                │
 │ decide  /v1/systemone client                                             │
 │ llm     Anthropic Messages API and Ollama                                │
@@ -249,7 +245,7 @@ wingsuit bench report --last    # print the last run again
 make dashboard                  # write the static HTML dashboard
 ```
 
-**Evals.** Labelled test sets in `evals/`: quick questions, command-versus-dictation spans, and 200 commands across ten built-in apps. `make eval` drives the real desktop, so it runs only when you start it, never in `make test`. Close your own documents first, and read [evals/README.md](../evals/README.md). A one-time `make setup-evals` raises the macOS Automation prompts it needs, in one sitting.
+**Evals.** Labelled test sets in `evals/`: quick questions, multi-step tasks in the built-in apps, and the agent's own evals (`make eval-agent`, `make eval-agent-real`). `make eval` runs the quick questions; `wingsuit eval tasks` drives the real desktop, so it runs only when you start it, never in `make test`. Close your own documents first, and read [evals/README.md](../evals/README.md). A one-time `make setup-evals` raises the macOS Automation prompts it needs, in one sitting.
 
 ```sh
 make eval
