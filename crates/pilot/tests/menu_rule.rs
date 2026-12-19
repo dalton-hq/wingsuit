@@ -154,7 +154,7 @@ fn menu_titles_that_end_or_lose_things_are_risky() {
         "Move to Trash",
         "Empty Trash…",
         "Log Out",
-        "Log Out Itamar…",
+        "Log Out Sam…",
         "Restart…",
         "Shut Down…",
         "Don't Save",

@@ -1,6 +1,6 @@
 # Wingsuit: research and build plan
 
-Dec 15, 2026 · Itamar Knafo
+Dec 15, 2026 · The Wingsuit authors
 
 > This is the source plan Wingsuit is built from, copied in as written by its author. Inline source links from the original were not carried over; the source list is at the end. Two diagrams ("widgets") in the original are described in words where they appeared. The build decisions layered on top of this plan live in `docs/superpowers/specs/2026-12-15-wingsuit-design.md`. The visual design lives in `docs/design/wingsuit-overlay-designs.pdf`.
 

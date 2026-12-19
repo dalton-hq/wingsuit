@@ -134,19 +134,16 @@ It checks cua-driver and its permissions as Wingsuit sees them, the model endpoi
 
 ## 8. Optional cleanup (you run these yourself)
 
-**An old identity in your login keychain.** An earlier attempt left a "Wingsuit Local Dev" identity in your login keychain, with the private key "wingsuit-dev". Using it from `codesign` is what caused the repeated "codesign wants to access key 'wingsuit-dev'" prompts. Nothing uses it any more. To delete it:
+**An old signing identity in your login keychain.** If you built a very early Wingsuit, it may have left a "Wingsuit Local Dev" identity in your login keychain, with the private key "wingsuit-dev". Using it from `codesign` caused repeated "codesign wants to access key 'wingsuit-dev'" prompts. Nothing uses it any more. Find its SHA-1, then delete it:
 
 ```sh
-security delete-identity -Z 88D5AFFA34718B66D6FC8383B621078FE325B40D ~/Library/Keychains/login.keychain-db
+security find-identity -v ~/Library/Keychains/login.keychain-db | grep "Wingsuit Local Dev"
+security delete-identity -Z <SHA-1 from the line above> ~/Library/Keychains/login.keychain-db
 ```
 
 macOS may ask for your login password once, because the identity is in your login keychain. That is the only reason. Wingsuit's own scripts never touch the login keychain.
 
-**Speech Recognition for T3 Code.** A probe granted the terminal host (T3 Code) Speech Recognition by accident. To take it back, turn **T3 Code** off in Privacy & Security › Speech Recognition, or run:
-
-```sh
-tccutil reset SpeechRecognition com.t3tools.t3code
-```
+**A grant your terminal got by accident.** A probe run from a terminal uses the terminal's grants, not Wingsuit.app's. If one gave your terminal app a permission it doesn't need (Speech Recognition, say), turn it off in Privacy & Security, or reset it with `tccutil reset <Service> <terminal bundle id>`.
 
 ## Why rebuilds stop asking
 

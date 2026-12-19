@@ -19,7 +19,7 @@ Before changing anything, read:
 - **Privacy.** Apps on the blackout list are never captured or sent anywhere. In local-only mode, nothing may leave loopback.
 - **Disk.** A Rust build folder is 6–19 GB. Delete any build folder you made yourself (a `CARGO_TARGET_DIR` in a scratchpad, a verify worktree) as soon as you have your result. `make prune` deletes the build folders of worktrees that are merged, clean, idle and not in use.
 
-## Toolchain quirks on this Mac
+## Known toolchain quirks
 - Rust: `~/.cargo/bin/cargo` (1.100.1, pinned in `rust-toolchain.toml`). Run `source ~/.cargo/env` if `cargo` is not on PATH.
 - ONNX Runtime is loaded at runtime (`ort` with `load-dynamic`). The Makefile exports `ORT_DYLIB_PATH=/opt/homebrew/opt/onnxruntime/lib/libonnxruntime.dylib`. Export it yourself when running `cargo test` for `wingsuit-ears` outside `make`.
 - Swift: Command Line Tools only, no Xcode. SwiftPM and XCTest are broken. A stale `module.modulemap` in CLT breaks `import Foundation` unless `swiftc` gets a VFS overlay. `shell/Makefile` handles this. Build Swift only through `make -C shell …`.
