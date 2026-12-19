@@ -10,28 +10,21 @@ use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use tokio::time::timeout;
-use wingsuit_eyes::blackout::Blackout;
-use wingsuit_hands::Driver;
 use wingsuit_proto::secret;
 
-use crate::{step, web};
+use crate::web;
 
-mod folder;
 pub(crate) mod invoice;
 pub use invoice::InvoiceFolder;
 mod new_text;
-mod open_reply;
 mod search;
 mod subset;
-pub use folder::HomeFolder;
-pub(crate) use folder::request as folder_request;
 #[cfg(target_os = "macos")]
 pub use new_text::image_export;
 pub use new_text::{PreparedText, TextFailure};
-pub(crate) use open_reply::PendingOpen;
 pub use search::SearchRoot;
 use search::Selection;
-pub use subset::{PreparedSubset, SavedSubset};
+pub use subset::PreparedSubset;
 
 /// The rule's name in `decide.rule`.
 pub const RULE: &str = "file";
@@ -285,7 +278,7 @@ fn take_places(words: &mut Vec<String>) -> (Option<String>, Option<String>) {
 /// and the name of one file, with an optional kind, folder and app. `None` for an app's name
 /// alone, an address, anything with more to it, and words that name a secret.
 pub fn parse(text: &str) -> Option<FileRequest> {
-    if secret::names_secret(text) || web::parse(text).is_some() {
+    if secret::names_secret(text) || web::names_address(text) {
         return None;
     }
     let mut words = said_words(text);
@@ -369,15 +362,6 @@ fn identified(req: &FileRequest) -> bool {
         || req.app.as_deref().and_then(known_app).is_some()
 }
 
-pub(crate) fn follow_up(text: &str) -> Option<FileRequest> {
-    let text = crate::text::unfilled(text);
-    let (head, tail) = crate::drive::joined_clauses(&text)?;
-    if tail.trim().is_empty() {
-        return None;
-    }
-    explicit(head)
-}
-
 // ---------------------------------------------------------------- finding
 
 /// One thing in a folder. A symlink is neither a file nor a folder: it is never followed.
@@ -431,11 +415,6 @@ pub trait Files: Send + Sync {
     /// A listing-only provider cannot grant filesystem access.
     async fn invoice_folder(&self, _path: &Path) -> Option<InvoiceFolder> {
         None
-    }
-
-    /// Resolve a single ordinary home directory without reading its contents.
-    async fn home_folder(&self, name: &str) -> Option<HomeFolder> {
-        HomeFolder::listed(self, name).await
     }
 
     /// Bind a proposed destination without creating anything. Existing file providers
@@ -662,34 +641,12 @@ async fn named_folder(files: &dyn Files, folder: &str) -> Result<PathBuf, Lookup
         .ok_or(LookupError::Missing)
 }
 
-pub(crate) const NEED_FOLDER: &str = "Which folder is the file in? Repeat the request with “from my Work folder” or another folder directly under Home.";
-pub(crate) const FILE_CHANGED: &str =
-    "The file or folder changed. Check the folder and repeat the request.";
-
 /// Return one unambiguous file. A named folder bounds the entire search.
 pub async fn find(files: &dyn Files, req: &FileRequest) -> Option<PathBuf> {
     locate(files, req, req.ext.is_some())
         .await
         .ok()
         .map(|s| s.path)
-}
-
-/// A follow-up can change the file. Require the whole stem and a unique
-/// match in the named folder or the provider's selected search scope.
-pub async fn find_unique(files: &dyn Files, req: &FileRequest) -> Option<PathBuf> {
-    follow_up_target(files, req).await.ok().map(|s| s.path)
-}
-
-pub(crate) async fn follow_up_target(
-    files: &dyn Files,
-    req: &FileRequest,
-) -> Result<Selection, &'static str> {
-    locate(files, req, true).await.map_err(|err| match err {
-        LookupError::NoScope => NEED_FOLDER,
-        LookupError::Missing | LookupError::Ambiguous => {
-            "Which file should I use? Open one copy or give me the full filename and folder."
-        }
-    })
 }
 
 async fn locate(
@@ -778,10 +735,6 @@ impl Files for MacFiles {
         SearchRoot::local(self.home(), name.to_owned()).await
     }
 
-    async fn home_folder(&self, name: &str) -> Option<HomeFolder> {
-        HomeFolder::local(self.home(), name).await
-    }
-
     async fn invoice_folder(&self, path: &Path) -> Option<InvoiceFolder> {
         InvoiceFolder::pin(self.home(), path.to_owned()).await
     }
@@ -856,124 +809,6 @@ fn read(dir: &Path) -> Vec<Entry> {
 }
 
 // ---------------------------------------------------------------- the rule
-
-/// A recognized file request owns the turn, even when it cannot be resolved.
-pub(crate) enum FilePlan {
-    Open {
-        selection: Selection,
-        name: String,
-        app: Option<String>,
-        folder: Option<folder::Target>,
-    },
-    FolderQuestion(PendingOpen),
-    Waiting(&'static str),
-    Blocked(&'static str),
-}
-
-/// Only unrelated words can fall through to the desktop picker. Resolve the
-/// file before looking up its viewer, so a miss needs no window information.
-pub(crate) async fn plan(
-    text: &str,
-    files: &dyn Files,
-    driver: &dyn Driver,
-    blackout: &Blackout,
-) -> Option<FilePlan> {
-    if let Some(request) = folder_request(text) {
-        return Some(request.plan(files, blackout).await);
-    }
-    let req = parse(text)?;
-    // "open Slack" is the app rule's, whatever files are called that.
-    if !identified(&req)
-        && req.app.is_none()
-        && step::names_an_app(&driver.list_apps().await.ok()?, &req.said)
-    {
-        return None;
-    }
-    let selection = match locate(files, &req, req.ext.is_some()).await {
-        Ok(selected) => selected,
-        Err(LookupError::Missing | LookupError::NoScope) if !identified(&req) => return None,
-        Err(LookupError::NoScope) => {
-            return Some(match PendingOpen::capture(text, req) {
-                Some(request) => FilePlan::FolderQuestion(request),
-                None => FilePlan::Waiting(NEED_FOLDER),
-            });
-        }
-        Err(LookupError::Missing) => {
-            return Some(FilePlan::Waiting(
-                "I couldn't find that file. Check the filename and folder.",
-            ));
-        }
-        Err(LookupError::Ambiguous) => {
-            return Some(FilePlan::Waiting(
-                "I found more than one match. Which filename and folder should I use?",
-            ));
-        }
-    };
-    plan_selected(&req, selection, driver, blackout).await
-}
-
-async fn plan_selected(
-    req: &FileRequest,
-    selection: Selection,
-    driver: &dyn Driver,
-    blackout: &Blackout,
-) -> Option<FilePlan> {
-    let app = match &req.app {
-        None => None,
-        Some(said) => {
-            let app = if let Some(app) = known_app(said) {
-                app.to_string()
-            } else {
-                // Never substitute a similar-sounding app for a file viewer.
-                let installed = driver.list_apps().await.unwrap_or_default();
-                let mut apps = installed
-                    .into_iter()
-                    .filter(|a| a.eq_ignore_ascii_case(said));
-                let (Some(app), None) = (apps.next(), apps.next()) else {
-                    return Some(FilePlan::Waiting(
-                        "Which installed app should open the file?",
-                    ));
-                };
-                app
-            };
-            let expected = bundle_id(&app);
-            let blocked = || {
-                Some(FilePlan::Blocked(
-                    "I can't open that file in a private app.",
-                ))
-            };
-            if expected.is_some_and(|id| !blackout.allows(id)) {
-                return blocked();
-            }
-            let Ok(windows) = driver.list_windows().await else {
-                return Some(FilePlan::Waiting(
-                    "I couldn't verify the app for that file.",
-                ));
-            };
-            for win in windows
-                .iter()
-                .filter(|w| w.app_name.eq_ignore_ascii_case(&app))
-            {
-                if !blackout.allows(&win.bundle_id) {
-                    return blocked();
-                }
-                if expected.is_some_and(|id| !id.eq_ignore_ascii_case(&win.bundle_id)) {
-                    return Some(FilePlan::Waiting(
-                        "I couldn't verify the app for that file.",
-                    ));
-                }
-            }
-            Some(app)
-        }
-    };
-    let name = selection.path.file_name()?.to_str()?.to_string();
-    Some(FilePlan::Open {
-        selection,
-        name,
-        app,
-        folder: None,
-    })
-}
 
 // ---------------------------------------------------------------- apps and opening
 
@@ -1251,66 +1086,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_short_folder_name_needs_a_whole_word_suffix() {
-        for (directory, spoken) in [
-            ("NorthReports", "reports"),
-            ("QAReports", "report"),
-            ("North-Weekly-Reports", "weekly reports"),
-            ("North Reports", "reports"),
-            ("North_Reports", "reports"),
-        ] {
-            let file = format!("{directory}/list.txt");
-            let t = tree(&[&format!("{directory}/"), &file]);
-            let request = format!("open list.txt from the {spoken} folder");
-            assert_eq!(found(&t, &request).await, Some(file), "{directory}");
-            assert!(t.home_folder(spoken).await.is_some(), "{directory}");
-        }
-        for (directory, spoken) in [
-            ("Interviews", "views"),
-            ("NorthReportsOld", "reports"),
-            ("SecretReports", "reports"),
-            ("PinReports", "reports"),
-            ("North Library", "library"),
-            (".OldReports", "reports"),
-        ] {
-            let t = tree(&[&format!("{directory}/")]);
-            assert!(
-                matches!(named_folder(&t, spoken).await, Err(LookupError::Missing)),
-                "{directory}"
-            );
-            assert!(t.home_folder(spoken).await.is_none(), "{directory}");
-        }
-    }
-
-    #[tokio::test]
-    async fn resolve_the_directory_before_looking_for_the_file() {
-        let request = "open sums.txt from the ledger folder";
-        let ambiguous = tree(&["WestLedger/", "WestLedger/sums.txt", "EastLedger/"]);
-        assert!(matches!(
-            named_folder(&ambiguous, "ledger").await,
-            Err(LookupError::Ambiguous)
-        ));
-        assert!(ambiguous.home_folder("ledger").await.is_none());
-        assert_eq!(found(&ambiguous, request).await, None);
-
-        for exact in ["Ledger", "Documents/Ledger"] {
-            let file = format!("{exact}/sums.txt");
-            let t = tree(&[
-                "WestLedger/",
-                "WestLedger/sums.txt",
-                "EastLedger/",
-                &format!("{exact}/"),
-                &file,
-            ]);
-            assert_eq!(found(&t, request).await, Some(file));
-        }
-        for exact in ["Ledger/", "Ledger@", "Ledger"] {
-            let t = tree(&[exact, "WestLedger/", "WestLedger/sums.txt"]);
-            assert_eq!(found(&t, request).await, None, "{exact}");
-        }
-    }
-
-    #[tokio::test]
     async fn one_match_is_found_whatever_the_separators() {
         let t = tree(&["WingsuitTests/blue-swatch.png", "WingsuitTests/red.png"]);
         for said in [
@@ -1322,31 +1097,6 @@ mod tests {
                 found(&t, said).await.as_deref(),
                 Some("WingsuitTests/blue-swatch.png"),
                 "{said:?}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn edit_targets_require_one_exact_match_in_the_requested_folder() {
-        let t = tree(&[
-            "Downloads/swatch.png",
-            "WingsuitTests/swatch.png",
-            "WingsuitTests/old-logo.png",
-        ]);
-        for (said, file) in [
-            ("open the swatch pic", None),
-            ("open a logo pic", None),
-            ("open swatch.png from the missing folder", None),
-            (
-                "open swatch.png from the tests folder",
-                Some("WingsuitTests/swatch.png"),
-            ),
-        ] {
-            let req = parse(said).unwrap();
-            assert_eq!(
-                find_unique(&t, &req).await,
-                file.map(|name| Path::new(HOME).join(name)),
-                "{said}"
             );
         }
     }

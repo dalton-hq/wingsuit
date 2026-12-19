@@ -20,12 +20,10 @@ use serde::{Deserialize, Deserializer, Serialize};
 use wingsuit_eyes::candidates::actionable;
 use wingsuit_eyes::text::words;
 use wingsuit_proto::clock::now_ns;
-use wingsuit_proto::screen::{ActionKind, Element, WindowInfo, WindowSnapshot};
+use wingsuit_proto::screen::{ActionKind, Element, WindowSnapshot};
 
 use crate::commit::ActionClass;
 
-/// Traced for every skills-database error the pilot meets (`{"op", "error"}`).
-pub const SKILLS_ERROR: &str = "skills.error";
 /// How long a call waits on another process's lock on the database (the app core and a
 /// headless `wingsuit mcp` core share it).
 const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -414,13 +412,4 @@ pub fn fingerprint(snap: &WindowSnapshot) -> u64 {
 /// The normalized intent: the meaningful words ([`words`]) joined by spaces.
 pub fn intent_key(text: &str) -> String {
     words(text).join(" ")
-}
-
-/// The app part of a skill's key: the bundle id, or the app's name when it has none.
-pub fn app_key(win: &WindowInfo) -> String {
-    if win.bundle_id.is_empty() {
-        win.app_name.clone()
-    } else {
-        win.bundle_id.clone()
-    }
 }

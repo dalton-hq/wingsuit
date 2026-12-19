@@ -1,8 +1,8 @@
 //! Many agents (spec §7): one agent per app, each with its own driver session, cancel token,
 //! pause gate, inbox and undo log, sharing one lease table.
 //!
-//! - [`assign`] splits a request's tasks into one group per app, in the order said. Groups past
-//!   `max_agents` queue on the last agent.
+//! - The agent's model decides whether a request is shared ([`crate::crew`]): each share is
+//!   one agent's whole goal, up to `max_agents`.
 //! - [`AgentManager`] is what the controller and the running agents share: who is live, the
 //!   window leases (an agent waits for a window another one holds, never in a cycle, and gives
 //!   its windows back as soon as its own share ends, or once it is stopped and its last driver
@@ -16,102 +16,18 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
-use wingsuit_eyes::candidates::app_candidates;
-use wingsuit_proto::screen::{WindowInfo, WindowRef};
+use wingsuit_proto::screen::WindowRef;
 
 use crate::agent::{AgentInput, Asks, Countdown};
-use crate::copy;
 use crate::gate::PauseGate;
 use crate::lease::LeaseTable;
-use crate::plan::TaskSpec;
 use crate::rollback::UndoLog;
-use crate::text::words;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 // ---------------------------------------------------------------- assign
-
-/// One group of tasks per app, named A, B, … in the order the apps first come up. A task's app
-/// is the running app its hint names (else the hint itself, for an app not running yet), else a
-/// running app its words name, else the app of the task before it, else the focused app. Groups
-/// past `max_agents` (at least 1) all go to the last agent, in order.
-///
-/// A task grouped by the app of the task before it carries that app as its `app_hint`, so it
-/// runs in that app's window like a task that named it, never in the focused window.
-pub fn assign(
-    tasks: Vec<TaskSpec>,
-    windows: &[WindowInfo],
-    max_agents: usize,
-) -> Vec<(String, Vec<TaskSpec>)> {
-    let max = max_agents.max(1);
-    let focused = windows
-        .iter()
-        .find(|w| w.on_screen && w.focused)
-        .map(|w| w.app_name.to_lowercase())
-        .unwrap_or_default();
-    let mut apps: Vec<String> = Vec::new();
-    let mut groups: Vec<(String, Vec<TaskSpec>)> = Vec::new();
-    // The previous task's app, as named.
-    let mut prev: Option<String> = None;
-    for mut task in tasks {
-        let app = match app_of(&task, windows) {
-            Some(app) => app,
-            None => match prev.clone() {
-                Some(app) => {
-                    task.app_hint = Some(app.clone());
-                    app
-                }
-                None => focused.clone(),
-            },
-        };
-        let key = app.to_lowercase();
-        if !app.is_empty() {
-            prev = Some(app);
-        }
-        let i = match apps.iter().position(|a| *a == key) {
-            Some(i) => i,
-            None => {
-                apps.push(key);
-                apps.len() - 1
-            }
-        };
-        let slot = i.min(max - 1);
-        while groups.len() <= slot {
-            groups.push((copy::agent_name(groups.len()), Vec::new()));
-        }
-        groups[slot].1.push(task);
-    }
-    groups
-}
-
-/// The app a task names, as named: through its hint, or a running app named in its words.
-fn app_of(task: &TaskSpec, windows: &[WindowInfo]) -> Option<String> {
-    if let Some(hint) = task.app_hint.as_deref().filter(|h| !h.trim().is_empty()) {
-        return Some(named_app(windows, hint).unwrap_or_else(|| hint.trim().to_string()));
-    }
-    let said = format!(" {} ", words(&task.text));
-    windows
-        .iter()
-        .filter(|w| w.on_screen && !w.app_name.is_empty())
-        .map(|w| &w.app_name)
-        .find(|app| said.contains(&format!(" {} ", words(app))))
-        .cloned()
-}
-
-/// The running app `hint` names, if any. An empty name leads the list, so an app only wins
-/// when some word of the hint matches it.
-pub(crate) fn named_app(windows: &[WindowInfo], hint: &str) -> Option<String> {
-    let mut apps = vec![String::new()];
-    for w in windows {
-        if !apps.contains(&w.app_name) {
-            apps.push(w.app_name.clone());
-        }
-    }
-    let (_, best) = app_candidates(&apps, hint, 1).into_iter().next()?;
-    (!best.is_empty()).then_some(best)
-}
 
 // ---------------------------------------------------------------- the manager
 

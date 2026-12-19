@@ -16,7 +16,6 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum WriteMode {
-    Append,
     Replace,
 }
 
@@ -323,8 +322,10 @@ impl Handoff {
             DriveEnd::Cancelled => StepOutcome::Cancelled,
             DriveEnd::Ended(out) => out,
             DriveEnd::Asked(q) => StepOutcome::Question(q),
-            // The edit tool never offers the file tools.
-            DriveEnd::Handoff => StepOutcome::Failed(copy::DRIVE_INCOMPLETE.into()),
+            // The edit tool never offers the file tools, nor shares the work.
+            DriveEnd::Handoff | DriveEnd::Split(_) => {
+                StepOutcome::Failed(copy::DRIVE_INCOMPLETE.into())
+            }
             DriveEnd::Stopped(_) if log.last.is_some() => StepOutcome::Failed(
                 "The text changed, but I couldn't verify Save. Please check the document.".into(),
             ),

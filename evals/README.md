@@ -17,26 +17,15 @@ to `$MAIL_TEST_ADDRESS`.
 
 ## Runner contract
 
-The runner (`wingsuit eval`) keeps these rules for every command row and every task:
+The tasks runner (`wingsuit eval tasks`) keeps these rules for every task:
 
-- A non-zero `setup` exit skips the row (or the task). The pilot never acts, nothing is scored,
-  and the runner prints the setup's message. A task's `setup` succeeds only when each of its
-  commands exits 0.
+- A non-zero `setup` exit skips the task. The pilot never acts, nothing is scored, and the runner
+  prints the setup's message. A task's `setup` succeeds only when each of its commands exits 0.
 - `check` runs only after a successful setup.
 - `restore` and `cleanup` run only when setup succeeded. They then always run: whether the check
   passed or failed, and when the row or task timed out. When setup failed, nothing runs after it.
 - Every teardown is fail-closed (next section). A teardown exits 0 and prints one
   `state.sh: skip: …` (or `make-site.sh: skip: …`) line for each item it left alone.
-- Before any setup, the commands runner skips a row, prints why and opens, captures and changes
-  nothing, when:
-  - its app is on the blackout list (`safety.blackout`, checked with the pilot's own blackout
-    check). The window it finds is checked again before it is captured;
-  - its setup or utterance uses `$MAIL_TEST_ADDRESS` (or it is a `send` row) and
-    `evals.mail_test_address` is empty;
-  - its `setup.open` is not under `~/WingsuitTests/`;
-  - with `--act`, a setting in its `restore.keys` cannot be read first, so it could not be put back.
-- Ctrl-C during `wingsuit eval commands` stops the row in progress, restores it (its settings and
-  its `restore`) and runs no row after it.
 
 ## Teardown, fail-closed
 
@@ -70,8 +59,7 @@ a `~/WingsuitTests/` page or is blank. Windows are never chosen by position or b
 |---|---|---|
 | `audio/specs.jsonl` | 60 | End-of-turn detection on synthetic speech (M0, `make bench`) |
 | `quick/quick.jsonl` | 150 | "Is this for me?" and quick-question classification |
-| `spans/spans.jsonl` | 80 | Splitting one utterance into command, dictation and edit spans |
-| `commands/commands.jsonl` | 200 | Picking the right element and action in 10 built-in macOS apps |
+| `commands/commands.jsonl` | 200 | Picking the right element and action in 10 built-in macOS apps (the picker's old eval: it has no runner now that every request goes to the agent) |
 | `tasks/*.toml` | 30 | Multi-step macOS tasks, with setup, a checker and a human step count |
 
 ## `audio/specs.jsonl`
@@ -111,18 +99,6 @@ silence). For filler turns it is the trailing silence, at least 1000 ms.
 - `kind`: `command`, `dictation`, `edit`, `question` or `chatter`. Chatter is exactly the `for_me: false` lines.
 - `still_talking`: the line is cut off mid-thought, so the right answer is to keep listening.
 - `risk`: 1-5. 4 and above is risky (send, delete, pay, quit without saving) and must ask first.
-
-## `spans/spans.jsonl`
-
-```json
-{"text": "Write to Dana that I'm late, and then send it",
- "spans": [{"label": "command", "text": "Write to Dana"},
-           {"label": "dictation", "text": "I'm late"},
-           {"label": "command", "text": "send it"}]}
-```
-
-Span texts are substrings of `text` (case-insensitive), in order. Connectives ("and then", "that",
-"saying") are dropped. The first two rows are the pinned examples from the segmenter's tests.
 
 ## `commands/commands.jsonl`
 

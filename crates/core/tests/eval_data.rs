@@ -200,73 +200,6 @@ fn quick_valid() {
     assert!(dictations >= 10, "dictations: {dictations}");
 }
 
-#[test]
-fn spans_valid() {
-    let rows = read_jsonl("spans/spans.jsonl");
-    assert_eq!(rows.len(), 80, "spans/spans.jsonl must have 80 lines");
-
-    let mut texts = HashSet::new();
-    let mut labels = HashSet::new();
-    for row in &rows {
-        let text = s(row, "text");
-        assert!(
-            texts.insert(text.to_string()),
-            "duplicate utterance: {text}"
-        );
-        let spans = row["spans"].as_array().expect("spans array");
-        assert!(!spans.is_empty(), "no spans for {text}");
-        let hay = text.to_lowercase();
-        let mut from = 0;
-        for span in spans {
-            let label = s(span, "label");
-            assert!(
-                ["command", "dictation", "edit"].contains(&label),
-                "bad label {label} in {text}"
-            );
-            labels.insert(label.to_string());
-            let span_text = s(span, "text");
-            assert!(!span_text.trim().is_empty(), "empty span in {text}");
-            let found = hay[from..].find(&span_text.to_lowercase());
-            let at = found
-                .unwrap_or_else(|| panic!("span `{span_text}` not found in order in `{text}`"));
-            from += at + span_text.len();
-        }
-    }
-    assert_eq!(labels.len(), 3, "all three labels must appear");
-
-    // The two examples pinned in Task 17.
-    let pinned = |text: &str, expect: &[(&str, &str)]| {
-        let row = rows
-            .iter()
-            .find(|r| s(r, "text") == text)
-            .unwrap_or_else(|| panic!("pinned utterance missing: {text}"));
-        let got: Vec<(&str, &str)> = row["spans"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|sp| (s(sp, "label"), s(sp, "text")))
-            .collect();
-        assert_eq!(got, expect, "pinned spans for `{text}`");
-    };
-    pinned(
-        "Write to Dana that I'm late, and then send it",
-        &[
-            ("command", "Write to Dana"),
-            ("dictation", "I'm late"),
-            ("command", "send it"),
-        ],
-    );
-    pinned(
-        "reply to Dana that I'm in and send it, then update the Q4 totals",
-        &[
-            ("command", "reply to Dana"),
-            ("dictation", "I'm in"),
-            ("command", "send it"),
-            ("command", "update the Q4 totals"),
-        ],
-    );
-}
-
 // ---------------------------------------------------------------- shell linting helpers
 
 fn repo_root() -> PathBuf {
@@ -1724,7 +1657,7 @@ fn eval_docs_state_the_contract() {
         "Wingsuit test",
         "whether the check passed or failed",
         // The runner contract the fail-closed teardown relies on.
-        "A non-zero `setup` exit skips the row",
+        "A non-zero `setup` exit skips the task",
         "`check` runs only after a successful setup",
         "`restore` and `cleanup` run only when setup succeeded",
         "Every teardown is fail-closed",

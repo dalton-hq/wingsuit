@@ -35,12 +35,6 @@ pub(crate) fn obstructed(snap: &WindowSnapshot) -> bool {
     document(snap).is_some_and(|r| timed::suspected(snap, r) || layer::suspected(snap, r))
 }
 
-/// A loading or partially exposed sheet may veto an action. Only a
-/// document-sized layer can justify inspecting a new URL fragment.
-pub(crate) fn has_layer(snap: &WindowSnapshot) -> bool {
-    document(snap).is_some_and(|r| layer::suspected(snap, r))
-}
-
 pub(crate) fn probe(
     snap: &WindowSnapshot,
     png: &[u8],

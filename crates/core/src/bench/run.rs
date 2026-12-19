@@ -14,9 +14,10 @@
 //! joins per utterance (or, for `typed_click`, between typed marks), so they never mix; a
 //! metric that joins by a time window would have to separate the two phases first.
 //!
-//! **Hermetic parts.** The driver is always a [`FakeDriver`] with no latency and the LLM
-//! router always refuses (the bench measures turn taking and decisions, not LLM calls). The
-//! decider is an instant fake unless `decide` asks for the live picker from the config.
+//! **Hermetic parts.** The driver is always a [`FakeDriver`] with no latency and the agent's
+//! model is [`InstantAgent`], which answers at once (the bench measures turn taking and
+//! Wingsuit's own work, not model calls). The decider is an instant fake unless `decide` asks
+//! for the live picker from the config.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -32,8 +33,8 @@ use wingsuit_decide::{
 };
 use wingsuit_ears::TurnConfig;
 use wingsuit_hands::fake::FakeDriver;
-use wingsuit_llm::fake::FakeLlm;
 use wingsuit_llm::router::LlmRouter;
+use wingsuit_llm::{LlmClient, LlmError, LlmEvent, LlmRequest, LlmResponse, Part, StopReason};
 use wingsuit_proto::clock::now_ns;
 use wingsuit_proto::frame::AudioChunk;
 use wingsuit_proto::messages::{HotkeyAction, ShellMsg};
@@ -213,7 +214,7 @@ pub async fn bench_run(opts: BenchOpts) -> Result<String> {
     let llm = Arc::new(LlmRouter::new(
         llm_config(&cfg),
         None,
-        Arc::new(FakeLlm::new(Vec::new())),
+        Arc::new(InstantAgent),
         false,
     ));
     let rt = Runtime::start(
@@ -692,6 +693,82 @@ pub fn latest_bench_run(runs: &[(String, i64)]) -> Option<String> {
 // ---------------------------------------------------------------- the fake desktop
 
 const BENCH_APP: &str = "Bench";
+
+/// The bench's stand-in for the agent's model. It answers at once: on a request's first turn
+/// it clicks the bench window's button whose label the typed text holds, on a later turn it
+/// says the goal is reached, and the audit agrees. `typed_click` then measures Wingsuit's own
+/// way from a request to its action, with no model time in it.
+struct InstantAgent;
+
+const INSTANT_DONE: &str =
+    r#"{"note":"Done","actions":[],"answer":null,"ask":null,"done":true,"show":null}"#;
+
+impl InstantAgent {
+    fn answer(req: &LlmRequest) -> String {
+        if req.system.starts_with("You audit") {
+            return r#"{"verdict":"achieved","reason":"the bench window shows it"}"#.into();
+        }
+        let text = |m: &wingsuit_llm::LlmMessage| -> String {
+            m.parts
+                .iter()
+                .filter_map(|p| match p {
+                    Part::Text(t) => Some(t.as_str()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let first = req.messages.first().map(text).unwrap_or_default();
+        if !first.contains("Turn 1 of ") {
+            return INSTANT_DONE.into();
+        }
+        let goal = first
+            .split_once("<goal>")
+            .and_then(|(_, rest)| rest.split_once("</goal>"))
+            .map_or(String::new(), |(goal, _)| goal.to_lowercase());
+        let seen = req.messages.last().map(text).unwrap_or_default();
+        // An element line reads `3. button "Reply"`.
+        let n = seen.lines().find_map(|line| {
+            let (n, rest) = line.split_once(". ")?;
+            let label = rest.split('"').nth(1)?;
+            let n: u64 = n.trim().parse().ok()?;
+            (!label.is_empty() && goal.contains(&label.to_lowercase())).then_some(n)
+        });
+        match n {
+            Some(n) => format!(
+                r#"{{"note":"Clicking","actions":[{{"do":"click","n":{n}}}],"answer":null,"ask":null,"done":false,"show":null}}"#
+            ),
+            None => INSTANT_DONE.into(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl LlmClient for InstantAgent {
+    async fn complete(&self, _model: &str, req: &LlmRequest) -> Result<LlmResponse, LlmError> {
+        Ok(LlmResponse {
+            text: Self::answer(req),
+            stop: StopReason::EndTurn,
+            input_tokens: 0,
+            output_tokens: 0,
+            answered_by: None,
+        })
+    }
+
+    async fn stream(
+        &self,
+        model: &str,
+        req: &LlmRequest,
+        tx: mpsc::Sender<LlmEvent>,
+    ) -> Result<LlmResponse, LlmError> {
+        let out = self.complete(model, req).await?;
+        let _ = tx.send(LlmEvent::TextDelta(out.text.clone())).await;
+        Ok(out)
+    }
+
+    fn provider(&self) -> &'static str {
+        "instant"
+    }
+}
 
 /// One window with a row of ordinary buttons for the fake driver.
 fn bench_window() -> WindowSnapshot {

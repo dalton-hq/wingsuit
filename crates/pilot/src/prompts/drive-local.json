@@ -297,11 +297,15 @@
                   "open"
                 ],
                 "type": "string"
+              },
+              "front": {
+                "type": "boolean"
               }
             },
             "required": [
               "app",
-              "do"
+              "do",
+              "front"
             ],
             "type": "object"
           },
@@ -314,12 +318,16 @@
                 ],
                 "type": "string"
               },
+              "front": {
+                "type": "boolean"
+              },
               "url": {
                 "type": "string"
               }
             },
             "required": [
               "do",
+              "front",
               "url"
             ],
             "type": "object"
@@ -331,7 +339,8 @@
                 "enum": [
                   "wait",
                   "look",
-                  "close"
+                  "close",
+                  "files"
                 ],
                 "type": "string"
               }

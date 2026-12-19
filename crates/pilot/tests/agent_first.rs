@@ -134,8 +134,10 @@ async fn a_request_that_names_no_app_starts_in_the_front_window_instead_of_askin
     assert_eq!(snapshots_of(&p.fake, VAULT), 0);
 }
 
+/// A blackout app in front is never read or worked in: the agent starts in the next window,
+/// told so, and says it can't when the request was about the one in front.
 #[tokio::test(start_paused = true)]
-async fn a_blackout_app_in_front_is_never_the_start_when_no_app_is_named() {
+async fn a_blackout_app_in_front_is_never_the_start() {
     let d = Arc::new(FakeDriver::default());
     let mut back = studio();
     back.info.focused = false;
@@ -143,19 +145,18 @@ async fn a_blackout_app_in_front_is_never_the_start_when_no_app_is_named() {
     let mut front = vault();
     front.info.focused = true;
     d.add_window(front);
-    let (p, brain) = harness(d, &[TYPE_OCEAN, DONE]);
+    let cant =
+        r#"{"note":"Can't","actions":[],"done":true,"answer":"I can't use the window in front."}"#;
+    let (p, brain) = harness(d, &[cant, DONE]);
     panel(&p, "Annotate the drawing").await;
     assert!(typed(&p.fake).is_empty(), "{:?}", status(&p));
     assert_eq!(snapshots_of(&p.fake, VAULT), 0);
+    let goal = input(&brain, 0);
     assert!(
-        brain.requests().is_empty(),
-        "nothing may reach a model while the vault has focus"
+        goal.contains(wingsuit_pilot::copy::FRONT_OFF_LIMITS),
+        "{goal}"
     );
-    assert!(
-        matches!(status(&p).outcomes.as_slice(), [(_, StepOutcome::Blocked(why))] if why.contains("Never look at")),
-        "{:?}",
-        status(&p)
-    );
+    assert!(goal.contains("App: Fresco"), "{goal}");
 }
 
 // ---------------------------------------------------------------- escalation
@@ -490,6 +491,7 @@ async fn a_font_size_request_reaches_the_loop_which_sizes_and_saves_with_its_own
     let (p, brain) = harness(
         d,
         &[
+            r#"{"note":"To the memo","actions":[{"do":"open","app":"TextEdit","front":false}],"done":false}"#,
             r#"{"note":"Sizing","actions":[{"do":"size","n":14},{"do":"key","keys":"cmd+s"}],"done":false}"#,
             DONE,
         ],
@@ -520,6 +522,22 @@ fn the_cloud_planner_is_offered_the_size_tool() {
     assert!(cloud.contains("\"size\""), "{cloud}");
     assert!(wingsuit_pilot::drive::DRIVE_PROMPT.contains(r#"{"do": "size""#));
     assert!(!include_str!("../src/prompts/drive-local.json").contains("\"size\""));
+}
+
+/// Nothing reaches Wingsuit's own file tools before the model: both planners are offered the
+/// handoff, so a request for them works on this Mac's model too.
+#[test]
+fn both_planners_are_offered_the_file_tools() {
+    use wingsuit_pilot::drive::{DRIVE_PROMPT, LOCAL_DRIVE_PROMPT, drive_schema};
+    let cloud = drive_schema().to_string();
+    let local = include_str!("../src/prompts/drive-local.json");
+    assert!(cloud.contains("\"files\""), "{cloud}");
+    assert!(local.contains("\"files\""), "{local}");
+    assert!(DRIVE_PROMPT.contains(r#"{"do": "files"}"#));
+    assert!(
+        LOCAL_DRIVE_PROMPT.contains(r#"{"do":"files"}"#),
+        "{LOCAL_DRIVE_PROMPT}"
+    );
 }
 
 /// Both planners can close what covers a page and leave a page that cannot do the request:
@@ -689,15 +707,14 @@ async fn a_sum_in_a_named_calculator_goes_to_the_planner_from_the_panel() {
     );
 }
 
-/// Spoken, the same words may be dictation, even a password for a field not yet in view: with
-/// nowhere to type them, no model hears them and the user is asked.
+/// Spoken, the same words go to the planner too: no rule decides they were dictation.
 #[tokio::test(start_paused = true)]
-async fn a_spoken_sum_with_nowhere_to_type_reaches_no_model() {
+async fn a_spoken_sum_goes_to_the_planner_too() {
     let (p, brain) = harness(abacus(), &[SUM, RESULT]);
     say(&p, 40, SUM_REQUEST).await;
     idle(&p).await;
-    assert!(brain.requests().is_empty(), "{:?}", status(&p));
-    assert!(clicks(&p.fake).is_empty(), "{:?}", status(&p));
+    assert!(!brain.requests().is_empty(), "{:?}", status(&p));
+    assert!(input(&brain, 0).contains(SUM_REQUEST));
 }
 
 /// <goal> of model request `i`.

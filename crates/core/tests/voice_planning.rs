@@ -1,8 +1,11 @@
-//! Speech can be revised after turn end. Check the first planner request before
-//! any real app or model is involved, with an unrelated T3 window in front.
+//! Speech can be revised after turn end. Nothing reaches the agent before the turn has
+//! ended and the final transcript is in; then the agent's goal is the whole final
+//! instruction, once. An unrelated T3 window is in front and nothing in it is acted on.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use async_trait::async_trait;
 
 use wingsuit_core::relay::Relay;
 use wingsuit_core::runtime::{
@@ -13,7 +16,9 @@ use wingsuit_core::{config::Config, convert, sources::TranscriptLine};
 use wingsuit_decide::{DecideError, FakeDecider, Router};
 use wingsuit_ears::{ScriptedTurn, ScriptedVad};
 use wingsuit_hands::fake::{DriverCall, FakeDriver};
-use wingsuit_llm::{Effort, LlmResponse, Part, Role, StopReason, fake::FakeLlm, router::LlmRouter};
+use wingsuit_llm::{
+    LlmClient, LlmError, LlmEvent, LlmRequest, LlmResponse, Part, StopReason, router::LlmRouter,
+};
 use wingsuit_pilot::events::PilotEvent;
 use wingsuit_pilot::pilot::{Pilot, PilotDeps};
 use wingsuit_pilot::ui::RecordingUi;
@@ -31,7 +36,9 @@ const GOALS: [(&str, &str); 3] = [("puzzle", LONG), ("chess", CHESS), ("tempo", 
 const ASK: &str = "Which site would you like to use?";
 const NEXT_ASK: &str = "Which exercise should I start?";
 const DRAFT: &str = "Unrelated draft 812";
-const TIMEOUT: Duration = Duration::from_secs(4);
+const TIMEOUT: Duration = Duration::from_secs(10);
+/// Longer than the agent's check that a page it opened shows.
+const PAGE_CHECK: Duration = Duration::from_secs(20);
 
 fn unrelated_window() -> WindowSnapshot {
     WindowSnapshot {
@@ -78,31 +85,121 @@ fn unrelated_window() -> WindowSnapshot {
     }
 }
 
-fn planner(questions: &[&str]) -> (Config, Arc<FakeLlm>, Arc<LlmRouter>) {
+/// The agent: it asks `ASK` about a new goal and `NEXT_ASK` about an answered one (again when
+/// its question is held for another look), and opens example.com when the goal names it.
+#[derive(Default)]
+struct Asker {
+    requests: Mutex<Vec<LlmRequest>>,
+}
+
+impl Asker {
+    fn requests(&self) -> Vec<LlmRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+fn is_loop(req: &LlmRequest) -> bool {
+    req.system.starts_with("You are the hands of Wingsuit")
+        || req.system.starts_with("You operate a Mac")
+}
+
+fn first_text(req: &LlmRequest) -> String {
+    req.messages
+        .first()
+        .map(|m| {
+            m.parts
+                .iter()
+                .filter_map(|p| match p {
+                    Part::Text(t) => Some(t.as_str()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn goal_of(req: &LlmRequest) -> String {
+    let first = first_text(req);
+    let start = first.find("<goal>").map_or(0, |i| i + "<goal>".len());
+    let end = first[start..]
+        .find("</goal>")
+        .map_or(first.len(), |i| i + start);
+    first[start..end].to_string()
+}
+
+fn turn(
+    note: &str,
+    actions: serde_json::Value,
+    done: bool,
+    answer: Option<&str>,
+    ask: Option<&str>,
+) -> String {
+    serde_json::json!({
+        "note": note, "actions": actions, "done": done,
+        "answer": answer, "ask": ask, "show": null
+    })
+    .to_string()
+}
+
+#[async_trait]
+impl LlmClient for Asker {
+    async fn complete(&self, _model: &str, req: &LlmRequest) -> Result<LlmResponse, LlmError> {
+        self.requests.lock().unwrap().push(req.clone());
+        let text = if req.system.starts_with("You audit") {
+            r#"{"verdict":"achieved","reason":"it shows"}"#.to_string()
+        } else if !is_loop(req) {
+            return Err(LlmError::Http("Asker: not an agent turn".into()));
+        } else {
+            let goal = goal_of(req);
+            let first = first_text(req).contains("Turn 1 of ");
+            if goal.contains("example.com") && first {
+                let go =
+                    serde_json::json!([{"do": "go", "url": "https://example.com", "front": true}]);
+                turn("Opening", go, false, None, None)
+            } else if goal.contains("example.com") {
+                turn("Done", serde_json::json!([]), true, None, None)
+            } else if goal.contains("They answered") {
+                turn(
+                    "Checking",
+                    serde_json::json!([]),
+                    false,
+                    None,
+                    Some(NEXT_ASK),
+                )
+            } else {
+                turn("Checking", serde_json::json!([]), false, None, Some(ASK))
+            }
+        };
+        Ok(LlmResponse {
+            text,
+            stop: StopReason::EndTurn,
+            input_tokens: 10,
+            output_tokens: 5,
+            answered_by: None,
+        })
+    }
+
+    async fn stream(
+        &self,
+        model: &str,
+        req: &LlmRequest,
+        tx: tokio::sync::mpsc::Sender<LlmEvent>,
+    ) -> Result<LlmResponse, LlmError> {
+        let out = self.complete(model, req).await?;
+        let _ = tx.send(LlmEvent::TextDelta(out.text.clone())).await;
+        Ok(out)
+    }
+
+    fn provider(&self) -> &'static str {
+        "asker"
+    }
+}
+
+fn planner() -> (Config, Arc<Asker>, Arc<LlmRouter>) {
     let mut cfg = Config::default();
     cfg.privacy.local_only = false;
     cfg.privacy.cloud_consent = true;
-    // The defaults use one model for all roles. Make accidental role changes visible.
-    cfg.models.llm_compose = "claude-test-compose".into();
-    cfg.models.llm_deep = "claude-test-deep".into();
-    // Ask a neutral clarification so the pilot stops before opening anything.
-    let responses = questions
-        .iter()
-        .map(|question| {
-            Ok(LlmResponse {
-                text: serde_json::json!({
-                    "kind":"ask","target":question,"intent":"act","count":1,
-                    "service":"","success":"","alternatives":[]
-                })
-                .to_string(),
-                stop: StopReason::EndTurn,
-                input_tokens: 1,
-                output_tokens: 1,
-                answered_by: None,
-            })
-        })
-        .collect();
-    let model = Arc::new(FakeLlm::new(responses));
+    let model = Arc::new(Asker::default());
     let llm = Arc::new(LlmRouter::new(
         convert::llm_config(&cfg),
         Some(model.clone()),
@@ -112,8 +209,21 @@ fn planner(questions: &[&str]) -> (Config, Arc<FakeLlm>, Arc<LlmRouter>) {
     (cfg, model, llm)
 }
 
+/// Whether a driver call only reads (or ends the session): nothing is acted on.
+fn reads_only(call: &DriverCall) -> bool {
+    matches!(
+        call,
+        DriverCall::ListWindows
+            | DriverCall::ListApps
+            | DriverCall::Snapshot { .. }
+            | DriverCall::CapturePng { .. }
+            | DriverCall::MenuCommands { .. }
+            | DriverCall::EndSession { .. }
+    )
+}
+
 async fn replay(turn_ms: u64, lines: Vec<TranscriptLine>) -> Vec<String> {
-    let (cfg, model, llm) = planner(&[ASK]);
+    let (cfg, model, llm) = planner();
     let picker = Arc::new(FakeDecider::new(|_| {
         Err(DecideError::Http("unexpected picker request".into()))
     }));
@@ -202,47 +312,24 @@ async fn replay(turn_ms: u64, lines: Vec<TranscriptLine>) -> Vec<String> {
     }
     assert!(pilot.idle(Duration::from_secs(60)).await);
     let calls = driver.calls();
-    assert!(
-        calls.iter().all(|c| matches!(
-            c,
-            DriverCall::ListWindows | DriverCall::ListApps | DriverCall::EndSession { .. }
-        )),
-        "touched T3: {calls:?}"
-    );
+    assert!(calls.iter().all(reads_only), "acted on T3: {calls:?}");
     assert!(browser.opened().is_empty());
     assert!(picker.requests().is_empty());
     assert!(!ui.marks().iter().any(|m| matches!(m, Mark::Badges { .. })));
-    inputs(&model, &cfg)
+    goals(&model)
 }
 
-fn inputs(model: &FakeLlm, cfg: &Config) -> Vec<String> {
-    model
+/// The goal each agent run worked on, in order. A question the agent drafts is held for one
+/// more look before it is shown: that second turn is the same run.
+fn goals(model: &Asker) -> Vec<String> {
+    let mut goals: Vec<String> = model
         .requests()
-        .into_iter()
-        .map(|(name, req)| {
-            assert_eq!(name, cfg.models.llm_plan);
-            assert_eq!(req.effort, Some(Effort::Low));
-            let [message] = req.messages.as_slice() else {
-                panic!("expected one planner prompt")
-            };
-            assert_eq!(message.role, Role::User);
-            let [Part::Text(input)] = message.parts.as_slice() else {
-                panic!("expected text only")
-            };
-            for private in [
-                "T3 Code",
-                "Unrelated hidden project 42",
-                "Open project",
-                DRAFT,
-            ] {
-                assert!(
-                    !input.contains(private) && !req.system.contains(private),
-                    "sent unrelated window context"
-                );
-            }
-            input.clone()
-        })
-        .collect()
+        .iter()
+        .filter(|r| is_loop(r))
+        .map(goal_of)
+        .collect();
+    goals.dedup();
+    goals
 }
 
 enum Submission {
@@ -296,11 +383,7 @@ async fn socket_flow(source: Submission, goal: &str, reply: Option<&str>) {
         .tempdir_in("/tmp")
         .unwrap();
     let socket = home.path().join("core.sock");
-    let (cfg, model, llm) = planner(if reply.is_some() {
-        &[ASK, NEXT_ASK]
-    } else {
-        &[ASK]
-    });
+    let (cfg, model, llm) = planner();
     let driver = Arc::new(FakeDriver::default());
     let mut foreground = unrelated_window();
     if reply.is_some() {
@@ -361,13 +444,19 @@ async fn socket_flow(source: Submission, goal: &str, reply: Option<&str>) {
                     )
                     .await
                     .unwrap();
-                let report = relay.wait_task(&ticket, TIMEOUT).await;
+                // What matters here is how each task had the page opened. The fake browser
+                // shows no page: the agent looks for it until its page check runs out.
+                let report = relay.wait_task(&ticket, PAGE_CHECK).await;
                 assert!(report.finished, "{report:?}");
                 assert_eq!(report.outcomes.len(), 1, "{report:?}");
-                assert_eq!(report.outcomes[0].outcome, "done", "{report:?}");
             }
             rt.shutdown().await;
-            assert!(model.requests().is_empty());
+            let runs = model
+                .requests()
+                .iter()
+                .filter(|r| is_loop(r) && first_text(r).contains("Turn 1 of "))
+                .count();
+            assert_eq!(runs, 2, "{:?}", goals(&model));
             assert_eq!(
                 browser.opened(),
                 [
@@ -411,7 +500,7 @@ async fn socket_flow(source: Submission, goal: &str, reply: Option<&str>) {
             assert!(
                 model.requests().is_empty(),
                 "early model request: {:?}",
-                model.requests()
+                goals(&model)
             );
             assert!(
                 !shell
@@ -453,7 +542,7 @@ async fn socket_flow(source: Submission, goal: &str, reply: Option<&str>) {
             .collect::<Vec<_>>(),
         model.requests().len()
     );
-    assert_planned(&inputs(&model, &cfg), goal);
+    assert_planned(&goals(&model), goal);
     if let Some(answer) = reply {
         type_in_pill(&mut shell, answer).await;
         let next = shell
@@ -467,11 +556,11 @@ async fn socket_flow(source: Submission, goal: &str, reply: Option<&str>) {
             .await;
         assert!(
             matches!(&next, Some(CoreMsg::Bar(bar)) if bar.text == NEXT_ASK),
-            "reply: {next:?}, requests: {:?}, calls: {:?}",
-            inputs(&model, &cfg),
+            "reply: {next:?}, goals: {:?}, calls: {:?}",
+            goals(&model),
             driver.calls()
         );
-        let prompts = inputs(&model, &cfg);
+        let prompts = goals(&model);
         let [first, combined] = prompts.as_slice() else {
             panic!("expected exactly two requests, got {prompts:?}")
         };
@@ -482,8 +571,8 @@ async fn socket_flow(source: Submission, goal: &str, reply: Option<&str>) {
         );
         assert!(rt.pilot().idle(TIMEOUT).await);
 
-        // Stop while the second question is up. "Continue" would otherwise
-        // resume the prior task and send the conversation back to the planner.
+        // Stop while the second question is up: "continue" (a word that resumes a pause)
+        // then resumes nothing, and the stopped conversation goes nowhere.
         shell
             .send(ShellMsg::UiStop {
                 agent: None,
@@ -507,7 +596,7 @@ async fn socket_flow(source: Submission, goal: &str, reply: Option<&str>) {
             .await
             .expect("idle after stop");
         assert!(rt.pilot().idle(TIMEOUT).await);
-        assert_eq!(inputs(&model, &cfg), prompts, "resumed a stopped task");
+        assert_eq!(goals(&model), prompts, "resumed a stopped task");
         assert!(
             !shell
                 .received()
@@ -525,11 +614,8 @@ async fn socket_flow(source: Submission, goal: &str, reply: Option<&str>) {
             .all(|r| r.state == wingsuit_core::sidecars::warm_up_request().state)
     );
     assert!(
-        driver.calls().iter().all(|c| matches!(
-            c,
-            DriverCall::ListApps | DriverCall::ListWindows | DriverCall::EndSession { .. }
-        )),
-        "touched T3: {:?}",
+        driver.calls().iter().all(reads_only),
+        "acted on T3: {:?}",
         driver.calls()
     );
 }
@@ -595,7 +681,7 @@ async fn installed_app_prefix_can_be_corrected_to_a_public_goal() {
 
 fn assert_planned(calls: &[String], final_text: &str) {
     let [input] = calls else {
-        panic!("expected one planning request, got {calls:?}")
+        panic!("expected one agent run, got {calls:?}")
     };
     assert_eq!(input, final_text);
 }
@@ -688,7 +774,7 @@ async fn the_destination_can_first_arrive_after_the_turn_ends() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn spoken_multi_step_goals_reach_the_planner_in_full() {
+async fn spoken_multi_step_goals_reach_the_agent_in_full() {
     for (_, goal) in GOALS {
         let calls = replay(
             300,

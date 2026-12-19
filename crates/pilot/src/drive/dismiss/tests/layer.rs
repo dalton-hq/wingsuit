@@ -259,28 +259,6 @@ fn foreign_or_ambiguous_viewport_controls_can_only_block() {
 }
 
 #[test]
-fn a_new_page_fragment_does_not_authorize_a_foreign_cover() {
-    let (mut snap, png, mut page) = sample("normal");
-    page.url.push_str("#notice");
-    snap.elements[0].value = Some(page.url.clone());
-    let icon = inspect(&snap, &png).unwrap().unwrap();
-    let prior = Target::new(page.clone(), &snap, icon);
-    assert!(prior.button(&snap, &snap.info).is_some());
-
-    // The same visible close control remains, but its owner changed. Check
-    // both the untrusted URL and the redacted form returned by the driver.
-    for value in [Some("https://other.example.org/frame#notice".into()), None] {
-        snap.elements[2].value = value;
-        assert!(has_layer(&snap));
-        assert!(matches!(probe(&snap, &png, None), Err(Blocked)));
-        assert!(close_icon(&snap, &png).is_none());
-        assert!(prior.button(&snap, &snap.info).is_none());
-        let rebound = Target::new(page.clone(), &snap, icon);
-        assert!(rebound.target(&snap, &snap.info).is_none());
-    }
-}
-
-#[test]
 fn the_parent_fragment_layer_and_material_are_bound_even_after_preview() {
     let (mut snap, png, mut page) = sample("normal");
     page.url.push_str("#overlay");

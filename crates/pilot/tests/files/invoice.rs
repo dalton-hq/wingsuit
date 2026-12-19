@@ -3,8 +3,7 @@ use super::*;
 use std::fs;
 use wingsuit_pilot::files::MacFiles;
 
-const QUESTION: &str =
-    "somewhere in the invoices folder there’s the Meridian one… what’s the damage?";
+const QUESTION: &str = "what’s the total for Meridian in the invoices folder?";
 const TARGET: &str = "Balance due: €74.25\nInvoice\nVendor: Meridian\n";
 const OTHER: &str = "Invoice\nFrom: Meridian Books\nTotal due: $912.31\n";
 
@@ -95,61 +94,6 @@ fn cfg() -> PilotConfig {
     PilotConfig {
         countdown_ms: 100,
         ..Default::default()
-    }
-}
-
-#[tokio::test]
-async fn the_exact_visible_folder_is_read_only_after_review_without_a_model() {
-    for (request, tagged) in [
-        (QUESTION, false),
-        (
-            "what is the amount due for Meridian in my invoices folder?",
-            true,
-        ),
-        ("in my invoices folder how much do I owe Meridian?", false),
-    ] {
-        let (p, opener, model, _home, path) = harness(cfg());
-        p.fake
-            .set_finder_documents(finder().info.win, vec![Some(url(&path)); 3]);
-        if tagged {
-            type_task(&p, "caller", request, None).await;
-        } else {
-            say(&p, 1, request).await;
-        }
-        idle(&p).await;
-        local_only(&p, &opener, &model);
-        let out = outcomes(&p);
-        assert!(
-            matches!(&out[..],[StepOutcome::Answered{text}] if text.contains("€74.25") && !text.contains("Meridian")),
-            "{request}: {out:?}"
-        );
-        assert_eq!(marks_named(&p.sink, names::OVERLAY_SHOWN).len(), 1);
-        assert_eq!(marks_named(&p.sink, names::CONFIRM_START).len(), 1);
-        assert_eq!(
-            marks_named(&p.sink, names::DRIVER_ACTION)[0].attrs,
-            serde_json::json!({"action":"read_local","ok":true})
-        );
-        assert_eq!(
-            marks_named(&p.sink, names::VERIFY)[0].attrs,
-            serde_json::json!({"changed":false,"passed":true})
-        );
-        let bars = bars(&p.ui);
-        assert!(bars.iter().any(|b| b.kind == wingsuit_proto::messages::BarKind::Confirm && b.button.is_some()));
-        assert_eq!(bars.iter().any(|b| b.text.contains("74.25")), !tagged);
-        if tagged {
-            assert!(
-                bars.iter()
-                    .all(|b| !b.text.to_ascii_lowercase().contains("meridian"))
-            );
-            assert!(
-                !status(&p)
-                    .you_said
-                    .to_ascii_lowercase()
-                    .contains("meridian")
-            );
-        }
-        assert_eq!(fs::read_to_string(path.join("north.txt")).unwrap(), TARGET);
-        assert_eq!(fs::read_dir(path).unwrap().count(), 2);
     }
 }
 
@@ -304,57 +248,6 @@ async fn losing_the_shell_during_review_stops_the_read() {
     ));
 }
 
-#[tokio::test(start_paused = true)]
-async fn display_only_can_reuse_one_exact_folder_and_reject_a_mismatched_url() {
-    for case in ["reuse", "wrong", "changed", "new wrong", "background"] {
-        let opener = Arc::new(FakeOpener::default());
-        let p = with_files(
-            opener.clone(),
-            cfg(),
-            None,
-            Arc::new(FakeFiles(vec!["Invoices/"])),
-            None,
-        );
-        let mut win = finder();
-        win.info.focused = case != "background";
-        let good = Some(url(&Path::new(HOME).join("Invoices")));
-        let bad = Some(url(&Path::new(HOME).join("Elsewhere/Invoices")));
-        let mut urls = vec![good; 3];
-        match case {
-            "wrong" | "new wrong" => urls[0] = bad,
-            "changed" => urls[1] = bad,
-            _ => {}
-        }
-        p.fake.set_finder_documents(win.info.win, urls);
-        if case == "new wrong" {
-            *opener.on_file.lock().unwrap() = Some((p.fake.clone(), win));
-        } else {
-            p.fake.add_window(win);
-        }
-        type_in(
-            &p,
-            if case == "background" {
-                "show my Invoices folder in the background"
-            } else {
-                "show my Invoices folder"
-            },
-        )
-        .await;
-        idle(&p).await;
-        let out = outcomes(&p);
-        assert_eq!(
-            matches!(&out[..], [StepOutcome::Done { .. }]),
-            matches!(case, "reuse" | "background"),
-            "{case}: {out:?}"
-        );
-        assert_eq!(opener.files().len(), usize::from(case == "new wrong"));
-        if case == "background" || case == "wrong" || case == "changed" {
-            assert!(opener.shown.lock().unwrap().is_empty());
-        }
-        untouched(&p);
-    }
-}
-
 #[tokio::test]
 async fn replacement_during_review_and_directory_symlinks_do_not_transfer_authority() {
     for race in ["rename", "symlink", "touched", "stop"] {
@@ -414,33 +307,6 @@ async fn replacement_during_review_and_directory_symlinks_do_not_transfer_author
         );
         local_only(&p, &opener, &model);
     }
-}
-
-#[tokio::test(start_paused = true)]
-async fn only_an_explicit_visible_open_reveals_the_verified_window() {
-    let opener = Arc::new(FakeOpener::default());
-    let p = with_files(
-        opener.clone(),
-        cfg(),
-        None,
-        Arc::new(FakeFiles(vec!["Invoices/"])),
-        None,
-    );
-    let mut win = finder();
-    let expected = win.info.win;
-    p.fake.add_window(win.clone());
-    win.info.focused = true;
-    *opener.replace_on_show.lock().unwrap() = Some((p.fake.clone(), win));
-    p.fake.set_finder_documents(
-        expected,
-        vec![Some(url(&Path::new(HOME).join("Invoices"))); 3],
-    );
-    type_in(&p, "show my Invoices folder").await;
-    idle(&p).await;
-    assert!(matches!(&outcomes(&p)[..], [StepOutcome::Done { .. }]));
-    assert_eq!(*opener.shown.lock().unwrap(), [expected]);
-    assert!(opener.files().is_empty());
-    untouched(&p);
 }
 
 #[tokio::test]

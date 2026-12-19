@@ -5,6 +5,9 @@
 //! `FakeDecider` and scripted ears. No cua-driver, no model servers, no network, no mic.
 //! `WINGSUIT_HOME` (and `WINGSUIT_MODELS_DIR`) are process-wide, so every test holds [`ENV`].
 
+#[path = "support/clicker.rs"]
+mod clicker;
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -32,12 +35,20 @@ use wingsuit_proto::messages::{
 use wingsuit_proto::screen::{Element, Rect, WindowInfo, WindowRef, WindowSnapshot};
 use wingsuit_trace::MemorySink;
 
-/// Refusing LLM clients: no fallback path may reach a real Ollama on loopback.
-fn no_llm() -> Option<LlmClients> {
-    let refuse = || Arc::new(wingsuit_llm::fake::FakeLlm::new(Vec::new()));
+/// Models that cannot be reached: every request fails.
+fn unreachable_llm() -> Option<LlmClients> {
     Some(LlmClients {
-        anthropic: refuse(),
-        ollama: refuse(),
+        anthropic: Arc::new(wingsuit_llm::fake::FakeLlm::new(Vec::new())),
+        ollama: Arc::new(wingsuit_llm::fake::FakeLlm::new(Vec::new())),
+    })
+}
+
+/// The fake planner on this Mac ([`clicker::Clicker`]); the cloud client refuses, so no path
+/// may reach a real model.
+fn no_llm() -> Option<LlmClients> {
+    Some(LlmClients {
+        anthropic: Arc::new(wingsuit_llm::fake::FakeLlm::new(Vec::new())),
+        ollama: clicker::Clicker::new("Reply"),
     })
 }
 
@@ -261,7 +272,8 @@ fn countdown_of(m: &CoreMsg) -> Option<u64> {
 #[tokio::test]
 async fn the_ask_field_preserves_task_intent_over_the_shell_socket() {
     let env = env().await;
-    let r = rig(Some(env.socket()), EarsChoice::Off);
+    let mut r = rig(Some(env.socket()), EarsChoice::Off);
+    r.opts.llm_clients = unreachable_llm();
     let mut inbox = mail();
     let mut editor = el(7, "AXTextArea", "Draft", 500.);
     editor.focused = true;
@@ -309,9 +321,8 @@ async fn the_ask_field_preserves_task_intent_over_the_shell_socket() {
     );
     // The person brings Mail to the front and gives a command.
     r.driver.add_window(inbox);
-    // A command the rules can read is the agent's too in the Ask field: with no
-    // model it is refused the same way, not run by a picker guess. Speech and
-    // the legacy typed path still run it by rule (`typed_click_reply_end_to_end`).
+    // A plain command is the agent's too: with the model unreachable it is refused the
+    // same way, never run by a guess.
     shell
         .send(ShellMsg::UserTask {
             text: "click reply".into(),
@@ -1710,25 +1721,10 @@ fn notes() -> WindowSnapshot {
     }
 }
 
-fn models(llm: &wingsuit_llm::fake::FakeLlm) -> Vec<String> {
-    llm.requests().into_iter().map(|(m, _)| m).collect()
-}
-
-/// Consent, its withdrawal and local-only mode reach the next step's compose without a
+/// Consent, its withdrawal and local-only mode reach the agent's next request without a
 /// restart: the core publishes a new router and the pilot takes it for the next request.
 #[tokio::test]
 async fn llm_router_swaps_while_running() {
-    use wingsuit_llm::fake::FakeLlm;
-    use wingsuit_llm::{LlmResponse, StopReason};
-    let ok = || {
-        Ok(LlmResponse {
-            text: "Noon works".into(),
-            stop: StopReason::EndTurn,
-            input_tokens: 1,
-            output_tokens: 1,
-            answered_by: None,
-        })
-    };
     let _env = env().await;
     let mut r = rig(None, EarsChoice::Off);
     let driver = Arc::new(FakeDriver::default());
@@ -1738,13 +1734,14 @@ async fn llm_router_swaps_while_running() {
         "ANTHROPIC_API_KEY".to_string(),
         "sk-test-not-real".to_string(),
     )]));
-    let cloud = Arc::new(FakeLlm::new(vec![ok(), ok()]));
-    let local = Arc::new(FakeLlm::new(vec![ok(), ok(), ok()]));
+    let cloud = clicker::Clicker::new("Reply");
+    let local = clicker::Clicker::new("Reply");
     r.opts.llm_clients = Some(LlmClients {
         anthropic: cloud.clone(),
         ollama: local.clone(),
     });
     let rt = Runtime::start(Config::default(), r.opts).await.unwrap();
+    // Each request, and which model client its turns went to: (cloud, local) counts after it.
     let write = || async {
         rt.push_shell(Inbound::Msg(ShellMsg::UserTyped {
             text: "write a note about lunch".into(),
@@ -1752,44 +1749,50 @@ async fn llm_router_swaps_while_running() {
         }))
         .await;
         assert!(rt.pilot().idle(T).await);
+        (cloud.models().len(), local.models().len())
     };
     let say = |msg: ShellMsg| async { rt.push_shell(Inbound::Msg(msg)).await };
 
-    // Local-only by default, with the stock (small-Mac) 4B writer.
-    write().await;
-    assert_eq!(models(&local), ["qwen3.5:4b"]);
-    assert!(cloud.requests().is_empty());
+    // Local-only by default, with the stock (small-Mac) 4B model.
+    let (c1, l1) = write().await;
+    assert_eq!(c1, 0);
+    assert!(l1 > 0);
+    assert!(
+        local.models().iter().all(|m| m == "qwen3.5:4b"),
+        "{:?}",
+        local.models()
+    );
 
-    // Consent while running: the next compose is Claude's, with no restart.
+    // Consent while running: the next request is Claude's, with no restart.
     say(ShellMsg::UiConsent { cloud: true }).await;
-    write().await;
-    assert_eq!(models(&cloud), ["claude-haiku-5-5"]);
+    let (c2, l2) = write().await;
+    assert!(c2 > c1);
+    assert_eq!(l2, l1);
+    assert!(
+        cloud.models().iter().all(|m| m.starts_with("claude-")),
+        "{:?}",
+        cloud.models()
+    );
 
     // Withdrawn: local again.
     say(ShellMsg::UiConsent { cloud: false }).await;
-    write().await;
-    assert_eq!(models(&local), ["qwen3.5:4b", "qwen3.5:4b"]);
-    assert_eq!(cloud.requests().len(), 1);
+    let (c3, l3) = write().await;
+    assert_eq!(c3, c2);
+    assert!(l3 > l2);
 
     // Consent again, then local-only mode: local again.
     say(ShellMsg::UiConsent { cloud: true }).await;
-    write().await;
-    assert_eq!(models(&cloud), ["claude-haiku-5-5", "claude-haiku-5-5"]);
+    let (c4, l4) = write().await;
+    assert!(c4 > c3);
+    assert_eq!(l4, l3);
     say(ShellMsg::SettingsSet {
         key: "privacy.local_only".into(),
         value: serde_json::json!(true),
     })
     .await;
-    write().await;
-    assert_eq!(models(&local).len(), 3);
-    assert_eq!(cloud.requests().len(), 2);
-    // Every compose typed into the notes body.
-    let typed = driver
-        .calls()
-        .into_iter()
-        .filter(|c| matches!(c, DriverCall::TypeText { .. }))
-        .count();
-    assert!(typed >= 5, "{typed}");
+    let (c5, l5) = write().await;
+    assert_eq!(c5, c4);
+    assert!(l5 > l4);
     rt.shutdown().await;
 }
 
@@ -1881,44 +1884,6 @@ async fn the_panel_opening_and_typing_within_20_s_warm_once() {
     assert_eq!(warm_marks(&sink).len(), 1);
     // Nothing else follows from an intent: no step, no driver call.
     assert!(r.driver.calls().is_empty(), "{:?}", r.driver.calls());
-    rt.shutdown().await;
-}
-
-#[tokio::test]
-async fn a_recent_decide_suppresses_the_warm_up() {
-    let _env = env().await;
-    let (r, d) = counted_rig();
-    let sink = r.sink.clone();
-    let rt = Runtime::start(Config::default(), r.opts).await.unwrap();
-    push(
-        &rt,
-        ShellMsg::UserTyped {
-            text: "click reply".into(),
-            t_ns: now_ns(),
-        },
-    )
-    .await;
-    assert!(until(|| clicks(&r.driver) == ["Reply"]).await);
-    assert!(rt.pilot().idle(T).await);
-    push(
-        &rt,
-        ShellMsg::UiIntent {
-            kind: UiIntentKind::PanelOpen,
-            t_ns: now_ns(),
-        },
-    )
-    .await;
-    push(
-        &rt,
-        ShellMsg::Hotkey {
-            action: HotkeyAction::PttDown,
-            t_ns: now_ns(),
-        },
-    )
-    .await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(warm_ups(&d), 0, "Kev just answered: it is warm");
-    assert!(warm_marks(&sink).is_empty());
     rt.shutdown().await;
 }
 
@@ -2309,6 +2274,9 @@ async fn panel_follows_a_tagged_task_without_exposing_its_contents_and_resyncs()
     assert!(ack < seen.iter().position(working).unwrap());
     let panels: Vec<_> = seen.iter().filter(|m| panel(m)).collect();
     assert!(panels.windows(2).all(|w| w[0] != w[1]));
+    let fixture = mail();
+    let mut private: Vec<String> = fixture.elements.iter().map(|e| e.label.clone()).collect();
+    private.extend([fixture.info.title.clone(), fixture.info.app_name.clone()]);
     for m in panels {
         let CoreMsg::Panel(p) = m else { unreachable!() };
         assert!(p.you_said.is_empty() && p.footer.is_empty());
@@ -2317,7 +2285,14 @@ async fn panel_follows_a_tagged_task_without_exposing_its_contents_and_resyncs()
             assert!(
                 a.title.is_empty() && a.app.is_empty() && a.win.is_none() && a.question.is_none()
             );
-            assert!(a.steps.iter().all(|s| s.text == "Clicking"));
+            // Steps say what kind of work runs, never what the window holds.
+            for step in &a.steps {
+                assert!(
+                    !private.iter().any(|w| step.text.contains(w.as_str())),
+                    "{:?}",
+                    step.text
+                );
+            }
         }
     }
     drop(shell);

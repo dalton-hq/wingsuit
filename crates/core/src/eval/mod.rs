@@ -1,15 +1,15 @@
-//! Eval runners: score the decision models and the segmenter against the data in `evals/`.
+//! Eval runners: score the decision models and the agent against the data in `evals/`.
 //!
 //! The runners are library functions. The `wingsuit eval` subcommand and `make eval` call them.
 //! The quick runner sends text to whatever [`Decider`](wingsuit_decide::Decider) it is given.
-//! The commands and tasks runners act through whatever driver they are given and run the data's
-//! own setup, check and teardown scripts; only their `live` entry points start the real driver,
-//! and only `wingsuit eval commands|tasks` calls those.
+//! The tasks runner acts through whatever driver it is given and runs the data's own setup,
+//! check and teardown scripts; only its `live` entry point starts the real driver, and only
+//! `wingsuit eval tasks` calls it. `commands` holds the command rows the live overlay check
+//! sends.
 
 pub mod commands;
 pub mod quick;
 pub mod score;
-pub mod spans;
 pub mod tasks;
 
 use anyhow::{Context, anyhow};

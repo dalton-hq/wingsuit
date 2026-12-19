@@ -378,47 +378,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_short_destination_must_remain_unique_through_review() {
-        let (root, files) = home();
-        let north = root.path().join("NorthReports");
-        let south = root.path().join("South-Reports");
-        fs::create_dir(&north).unwrap();
-        let pending = files.prepare_text("reports", "note.txt").await.unwrap();
-        assert_eq!(pending.folder(), "NorthReports");
-        fs::create_dir(&south).unwrap();
-        assert_eq!(
-            files.prepare_text("reports", "note.txt").await.unwrap_err(),
-            Invalid
-        );
-        assert_eq!(pending.create("draft").await, Err(Unverified));
-        assert!(files.home_folder("reports").await.is_none());
-
-        let exact = root.path().join("Reports");
-        fs::create_dir(&exact).unwrap();
-        let pending = files.prepare_text("reports", "note.txt").await.unwrap();
-        assert_eq!(pending.folder(), "Reports");
-        pending.create("final").await.unwrap();
-        assert_eq!(fs::read_to_string(exact.join("note.txt")).unwrap(), "final");
-        for dir in [north, south] {
-            assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
-        }
-    }
-
-    #[tokio::test]
-    async fn an_exact_symlink_cannot_redirect_a_short_name() {
-        let (root, files) = home();
-        let folder = root.path().join("RegionalLogs");
-        fs::create_dir(&folder).unwrap();
-        symlink(&folder, root.path().join("Logs")).unwrap();
-        assert_eq!(
-            files.prepare_text("logs", "note.txt").await.unwrap_err(),
-            Invalid
-        );
-        assert!(files.home_folder("logs").await.is_none());
-        assert_eq!(fs::read_dir(folder).unwrap().count(), 0);
-    }
-
-    #[tokio::test]
     async fn stopping_during_staging_removes_the_temporary_file_and_never_publishes() {
         let (root, files) = home();
         let folder = root.path().join("Work");

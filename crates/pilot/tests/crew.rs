@@ -1,7 +1,8 @@
-//! One request, several separate tasks: the planner says how to share the request among agents
-//! (`crew`), and each agent runs its own task with the task loop, in its own app, at the same
-//! time as the others. Parts that depend on each other stay with one agent. Requests are worded
-//! the way a teammate would say them, not as clean commands.
+//! One request, several separate tasks: the agent's first turn shares the request among
+//! agents (`agents`, in place of acting), and each agent runs its own task with the task loop,
+//! in its own app, at the same time as the others. Parts that depend on each other stay with
+//! one agent. No rule or word list decides it: the model does. Requests are worded the way a
+//! teammate would say them, not as clean commands.
 //!
 //! Paused tokio time and fakes only: no real app, mic or network.
 mod common;
@@ -12,17 +13,12 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use common::*;
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::sync::mpsc::Sender;
 use tokio::time::Instant;
 use wingsuit_hands::fake::{DriverCall, FakeDriver, OnOpen};
-use wingsuit_llm::{Effort, LlmClient, LlmError, LlmEvent, LlmRequest, LlmResponse, Part};
-use wingsuit_pilot::{
-    config::PilotConfig,
-    crew::{self, Share},
-    drive, plan, spans,
-    step::StepOutcome,
-};
+use wingsuit_llm::{LlmClient, LlmError, LlmEvent, LlmRequest, LlmResponse, Part};
+use wingsuit_pilot::{config::PilotConfig, copy, drive, step::StepOutcome};
 use wingsuit_proto::{
     clock::now_ns,
     messages::{AgentState, HotkeyAction},
@@ -87,9 +83,7 @@ fn desk() -> Arc<FakeDriver> {
 
 /// What kind of question a request to the model is.
 fn kind(req: &LlmRequest) -> &'static str {
-    if req.system.starts_with(crew::CREW_PROMPT) {
-        "crew"
-    } else if req.system.starts_with("You are the hands of Wingsuit") {
+    if req.system.starts_with("You are the hands of Wingsuit") {
         "loop"
     } else if req.system.starts_with("You audit a computer-use agent") {
         "audit"
@@ -115,14 +109,16 @@ fn goal_of(req: &LlmRequest) -> Option<String> {
     let text = text_of(req);
     let start = text.find("<goal>")? + "<goal>".len();
     let end = text[start..].find("</goal>")? + start;
-    Some(text[start..end].to_string())
+    Some(text[start..end].trim().to_string())
 }
 
-/// A model that answers by what it is asked: the crew question with the scripted shares (or
-/// an error), a loop goal by typing that goal's word into the Body and then saying done, and
-/// the done audit by agreeing. Every loop turn takes `think`.
+/// A model that answers by what it is asked. The loop for the whole request shares it with the
+/// scripted `agents` on its first turn (or on its second, when `late`); a loop for a share's
+/// goal types that goal's word into the Body and then says done; the done audit agrees. Every
+/// loop turn takes `think`.
 struct Brain {
-    crew: Mutex<Option<Result<String, String>>>,
+    split: Mutex<Option<Value>>,
+    late: bool,
     words: HashMap<String, String>,
     turns: Mutex<HashMap<String, usize>>,
     think: Duration,
@@ -132,7 +128,8 @@ struct Brain {
 impl Brain {
     fn new() -> Self {
         Self {
-            crew: Mutex::new(None),
+            split: Mutex::new(None),
+            late: false,
             words: HashMap::new(),
             turns: Mutex::new(HashMap::new()),
             think: ms(1000),
@@ -140,25 +137,19 @@ impl Brain {
         }
     }
 
-    /// The planner shares the request this way.
+    /// The agent shares the request this way.
     fn shares(self, shares: &[(Option<&str>, &str)]) -> Self {
         let agents: Vec<_> = shares
             .iter()
             .map(|(app, goal)| json!({"app": app, "goal": goal}))
             .collect();
-        *self.crew.lock().unwrap() = Some(Ok(json!({ "agents": agents }).to_string()));
+        *self.split.lock().unwrap() = Some(Value::Array(agents));
         self
     }
 
-    /// The planner's answer is this text.
-    fn crew_text(self, text: &str) -> Self {
-        *self.crew.lock().unwrap() = Some(Ok(text.into()));
-        self
-    }
-
-    /// The planner can't be reached.
-    fn crew_down(self) -> Self {
-        *self.crew.lock().unwrap() = Some(Err("down".into()));
+    /// The agent shares the request only after a turn of work.
+    fn late(mut self) -> Self {
+        self.late = true;
         self
     }
 
@@ -200,11 +191,6 @@ impl Brain {
             .unwrap()
             .push((Instant::now(), k, model.to_string(), req.clone()));
         let text = match k {
-            "crew" => match self.crew.lock().unwrap().clone() {
-                Some(Ok(text)) => text,
-                Some(Err(e)) => return Err(LlmError::Http(e)),
-                None => return Err(LlmError::Http("no crew answer scripted".into())),
-            },
             "loop" => {
                 tokio::time::sleep(self.think).await;
                 let goal = goal_of(req).unwrap_or_default();
@@ -214,10 +200,28 @@ impl Brain {
                     *t += 1;
                     *t
                 };
-                match (turn, self.words.get(&goal)) {
-                    (1, Some(word)) => json!({
+                let word = self.words.get(&goal);
+                let share_turn = if self.late { 2 } else { 1 };
+                let split = (word.is_none() && turn == share_turn)
+                    .then(|| self.split.lock().unwrap().take())
+                    .flatten();
+                match (turn, word, split) {
+                    (_, _, Some(agents)) => json!({
+                        "note": "Sharing",
+                        "actions": [],
+                        "done": false,
+                        "agents": agents
+                    })
+                    .to_string(),
+                    (1, Some(word), None) => json!({
                         "note": "Writing",
                         "actions": [{"do": "type", "n": 2, "text": word}],
+                        "done": false
+                    })
+                    .to_string(),
+                    (1, None, None) if self.late => json!({
+                        "note": "Looking",
+                        "actions": [{"do": "look"}],
                         "done": false
                     })
                     .to_string(),
@@ -320,19 +324,20 @@ async fn two_separate_tasks_in_two_apps_run_as_two_agents_at_once() {
     let start = Instant::now();
     ask(&p, said).await;
 
-    // The planner was asked once, with the words and the apps that are open.
-    let crew = brain.of("crew");
-    assert_eq!(crew.len(), 1, "{:?}", brain.requests());
-    let (model, req) = &crew[0];
-    assert_eq!(model, PLAN_MODEL);
-    let text = text_of(req);
-    assert!(
-        text.contains(&format!("<transcript>{said}</transcript>")),
-        "{text}"
+    // The agent itself shared it, on its first turn: one model call, with the whole request
+    // as its goal, and no other question before it.
+    let first = &brain.requests()[0];
+    assert_eq!(first.1, "loop");
+    assert_eq!(goal_of(&first.3).as_deref(), Some(said));
+    assert_eq!(
+        brain
+            .of("loop")
+            .iter()
+            .filter(|(_, r)| goal_of(r).as_deref() == Some(said))
+            .count(),
+        1,
+        "one turn shared it"
     );
-    for app in ["Mail", "Notes", "Safari"] {
-        assert!(text.contains(app), "{app} missing from {text}");
-    }
 
     // Each agent worked its own task, in its own app, with the task loop.
     let mut typed = typed_in(&p.fake);
@@ -346,7 +351,10 @@ async fn two_separate_tasks_in_two_apps_run_as_two_agents_at_once() {
     );
     let mut goals = brain.goals();
     goals.sort();
-    assert_eq!(goals, vec![FLIGHTS.to_string(), GROCERIES.to_string()]);
+    assert_eq!(
+        goals,
+        vec![FLIGHTS.to_string(), GROCERIES.to_string(), said.to_string()]
+    );
     assert_eq!(
         cards(&p),
         vec![
@@ -354,9 +362,10 @@ async fn two_separate_tasks_in_two_apps_run_as_two_agents_at_once() {
             card("B", "Safari", AgentState::Done)
         ]
     );
-    // Side by side: two loops of two one-second turns end in about two seconds, not four.
+    // Side by side: one turn to share, then two loops of two one-second turns end in about
+    // three seconds, not five.
     assert!(
-        start.elapsed() < Duration::from_millis(3500),
+        start.elapsed() < Duration::from_millis(4500),
         "took {:?}",
         start.elapsed()
     );
@@ -370,7 +379,7 @@ async fn two_separate_tasks_in_two_apps_run_as_two_agents_at_once() {
 #[tokio::test(start_paused = true)]
 async fn asking_for_agents_in_so_many_words_is_a_request_never_text_to_type() {
     let said = "have one agent check my mail and another one put on some jazz in spotify";
-    let (p, brain) = harness(
+    let (p, _) = harness(
         Brain::new()
             .shares(&[
                 (Some("Mail"), "check my mail"),
@@ -407,62 +416,39 @@ async fn asking_for_agents_in_so_many_words_is_a_request_never_text_to_type() {
             card("B", "Spotify", AgentState::Done)
         ]
     );
-    let mut goals = brain.goals();
-    goals.sort();
-    assert_eq!(goals, ["check my mail", "put on some jazz in spotify"]);
 }
 
+/// One share is no split: the second part needs what the first one finds, and the agent keeps
+/// the whole request.
 #[tokio::test(start_paused = true)]
-async fn the_rules_heard_dictation_but_the_planner_hears_one_task() {
-    // Read word by word this is text to type ("have…" is no command verb). The planner hears
-    // a request for one agent: it runs, and nothing of it is typed into the window in front.
-    let said = "have an agent jot down milk and eggs in notes";
-    let goal = "jot down milk and eggs in notes";
-    let (p, brain) = harness(
-        Brain::new()
-            .shares(&[(Some("Notes"), goal)])
-            .word(goal, "milk, eggs"),
-    );
-    ask(&p, said).await;
-    assert_eq!(typed_in(&p.fake), vec![(NOTES, "milk, eggs".to_string())]);
-    assert_eq!(brain.goals(), vec![goal.to_string()]);
-    assert_eq!(cards(&p), vec![card("A", "Notes", AgentState::Done)]);
-}
-
-#[tokio::test(start_paused = true)]
-async fn parts_that_depend_on_each_other_stay_with_one_agent() {
-    // The second part needs what the first one finds: the planner keeps it whole, and the
-    // request takes the road it always took, with the user's own words as the goal.
+async fn one_share_stays_with_the_agent_that_was_asked() {
     let said = "yo can you find the total in the Q4 sheet and put it in my budget note";
     let (p, brain) = harness(Brain::new().shares(&[(None, said)]));
     ask(&p, said).await;
-    assert_eq!(brain.of("crew").len(), 1);
+    assert_eq!(brain.goals(), vec![said.to_string()]);
+    assert_eq!(status(&p).agents.len(), 1, "{:?}", cards(&p));
+    let told = brain
+        .of("loop")
+        .iter()
+        .any(|(_, r)| text_of(r).contains(copy::DRIVE_NO_SPLIT));
+    assert!(told, "the agent is told to do it itself");
+}
+
+/// Sharing is for the first turn: after the agent acted, the request is its own to finish.
+#[tokio::test(start_paused = true)]
+async fn a_share_after_the_first_turn_is_refused() {
+    let said = "write a grocery list in Notes and look up flights to Denver in Safari";
+    let (p, brain) = harness(
+        Brain::new()
+            .shares(&[(Some("Notes"), GROCERIES), (Some("Safari"), FLIGHTS)])
+            .late(),
+    );
+    ask(&p, said).await;
     assert_eq!(brain.goals(), vec![said.to_string()]);
     assert_eq!(status(&p).agents.len(), 1, "{:?}", cards(&p));
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_planner_that_fails_leaves_the_request_to_one_agent() {
-    let said = "yo can you jot down milk in notes and also find me flights to denver in safari";
-    for brain in [
-        Brain::new().crew_down(),
-        Brain::new().crew_text("Sure! Two agents."),
-        Brain::new().crew_text(r#"{"agents": []}"#),
-        Brain::new().crew_text(r#"{"agents": [{"app": "Notes", "goal": "  "}]}"#),
-    ] {
-        let (p, brain) = harness(brain);
-        ask(&p, said).await;
-        assert_eq!(brain.of("crew").len(), 1);
-        assert_eq!(
-            brain.goals(),
-            vec![said.to_string()],
-            "the whole request, as said"
-        );
-        assert_eq!(status(&p).agents.len(), 1, "{:?}", cards(&p));
-    }
-}
-
-/// Two shares in one app are one agent's work, in the order said: one app's window can't be
+/// Two shares in one app are one agent's work, in the order given: one app's window can't be
 /// worked by two agents at once, and a second agent there only stands in the first one's way.
 #[tokio::test(start_paused = true)]
 async fn shares_in_the_same_app_go_to_one_agent_in_order() {
@@ -473,17 +459,16 @@ async fn shares_in_the_same_app_go_to_one_agent_in_order() {
             .word(GROCERIES, "milk")
             .word(EGGS, "eggs"),
     );
-    ask(
-        &p,
-        "write a grocery list in Notes and also add eggs to the list in notes",
-    )
-    .await;
-    assert_eq!(brain.of("crew").len(), 1);
+    let said = "write a grocery list in Notes and also add eggs to the list in notes";
+    ask(&p, said).await;
     assert_eq!(
         typed_in(&p.fake),
         vec![(NOTES, "milk".to_string()), (NOTES, "eggs".to_string())]
     );
-    assert_eq!(brain.goals(), vec![GROCERIES.to_string(), EGGS.to_string()]);
+    assert_eq!(
+        brain.goals(),
+        vec![said.to_string(), GROCERIES.to_string(), EGGS.to_string()]
+    );
     assert_eq!(status(&p).agents.len(), 1, "{:?}", cards(&p));
 }
 
@@ -499,11 +484,8 @@ async fn a_share_with_no_app_and_one_in_the_app_in_front_go_to_one_agent() {
             .word(REPLY, "I'm in")
             .word(SIGN, "Sam"),
     );
-    ask(
-        &p,
-        "reply to Dana that I'm in and also sign the reply with my name in Mail",
-    )
-    .await;
+    let said = "reply to Dana that I'm in and also sign the reply with my name in Mail";
+    ask(&p, said).await;
     assert_eq!(
         typed_in(&p.fake),
         vec![
@@ -511,68 +493,11 @@ async fn a_share_with_no_app_and_one_in_the_app_in_front_go_to_one_agent() {
             (MAILBOX, "Sam".to_string())
         ]
     );
-    assert_eq!(brain.goals(), vec![REPLY.to_string(), SIGN.to_string()]);
-    assert_eq!(status(&p).agents.len(), 1, "{:?}", cards(&p));
-}
-
-/// A request that names a document open in its app starts in that document, whichever app the
-/// work goes on to, and whichever road it takes (one loop, or the planner's share in Safari).
-/// Live 2026-12-19: "in the bot-chat document in TextEdit, open each link the bot sent in Safari
-/// and tell me the title of each page" started in Safari's front tab (an unrelated page), and
-/// the agent answered with that page's title.
-#[tokio::test(start_paused = true)]
-async fn a_share_that_names_an_open_document_starts_in_it() {
-    const BOT_CHAT: WindowRef = WindowRef {
-        pid: 35,
-        window_id: 350,
-    };
-    const LINKS: &str = "in the bot-chat document in TextEdit, open each link the bot sent in Safari and tell me the title of each page";
-    let d = desk();
-    let mut doc = window(BOT_CHAT, "TextEdit", "com.apple.TextEdit", false);
-    doc.info.title = "bot-chat.txt".into();
-    d.add_window(doc);
-    let brain = Arc::new(
-        Brain::new()
-            .shares(&[(Some("Safari"), LINKS)])
-            .word(LINKS, "links"),
-    );
-    let p = harness_with(d, brain.clone(), PilotConfig::default());
-    ask(&p, LINKS).await;
-    assert_eq!(typed_in(&p.fake), vec![(BOT_CHAT, "links".to_string())]);
-}
-
-/// A share the planner names an app for, whose own words name a document open in another app,
-/// starts in the document: the app is where its work goes on to.
-#[tokio::test(start_paused = true)]
-async fn a_share_in_one_app_that_names_a_document_in_another_starts_in_the_document() {
-    const BOT_CHAT: WindowRef = WindowRef {
-        pid: 35,
-        window_id: 350,
-    };
-    const LINKS: &str = "in the bot-chat document in TextEdit, open each link in Safari";
-    let d = desk();
-    let mut doc = window(BOT_CHAT, "TextEdit", "com.apple.TextEdit", false);
-    doc.info.title = "bot-chat.txt".into();
-    d.add_window(doc);
-    let brain = Arc::new(
-        Brain::new()
-            .shares(&[(Some("Notes"), GROCERIES), (Some("Safari"), LINKS)])
-            .word(GROCERIES, "milk")
-            .word(LINKS, "links"),
-    );
-    let p = harness_with(d, brain.clone(), PilotConfig::default());
-    ask(
-        &p,
-        "write a grocery list in Notes and look up flights to Denver in Safari",
-    )
-    .await;
-    assert_eq!(brain.of("crew").len(), 1);
-    let mut typed = typed_in(&p.fake);
-    typed.sort();
     assert_eq!(
-        typed,
-        vec![(NOTES, "milk".to_string()), (BOT_CHAT, "links".to_string())]
+        brain.goals(),
+        vec![said.to_string(), REPLY.to_string(), SIGN.to_string()]
     );
+    assert_eq!(status(&p).agents.len(), 1, "{:?}", cards(&p));
 }
 
 #[tokio::test(start_paused = true)]
@@ -629,8 +554,8 @@ async fn stop_all_stops_every_agent_of_the_request() {
         },
     )
     .await;
-    // Both loops are thinking about their first turn.
-    until(|| brain.of("loop").len() >= 2).await;
+    // The request was shared, and both loops are thinking about their first turn.
+    until(|| brain.of("loop").len() >= 3).await;
     send(
         &p,
         wingsuit_pilot::events::PilotEvent::Hotkey {
@@ -656,61 +581,46 @@ async fn a_task_in_a_blacked_out_app_is_refused_and_the_other_runs() {
     let brain = Arc::new(
         Brain::new()
             .shares(&[
-                (Some("1Password"), "copy the wifi password"),
+                (Some("1Password"), "open the travel vault in 1Password"),
                 (Some("Notes"), GROCERIES),
             ])
             .word(GROCERIES, "milk"),
     );
     let p = harness_with(d, brain.clone(), PilotConfig::default());
-    ask(
-        &p,
-        "copy the wifi password and also write a grocery list in Notes",
-    )
-    .await;
+    let said = "open the travel vault in 1Password and also write a grocery list in Notes";
+    ask(&p, said).await;
     assert_eq!(snapshots_of(&p.fake, VAULT), 0, "never looked at");
     assert_eq!(typed_in(&p.fake), vec![(NOTES, "milk".to_string())]);
-    // The planner never hears that a blacked-out app is open.
-    let (_, req) = &brain.of("crew")[0];
-    assert!(!text_of(req).contains("1Password"), "{}", text_of(req));
     // No loop ever ran for the blacked-out task.
-    assert_eq!(brain.goals(), vec![GROCERIES.to_string()]);
+    assert_eq!(brain.goals(), vec![said.to_string(), GROCERIES.to_string()]);
     let outcomes = status(&p).outcomes;
     assert!(
         outcomes
             .iter()
-            .any(|(t, o)| t == "copy the wifi password" && matches!(o, StepOutcome::Blocked(_))),
+            .any(|(t, o)| t == "open the travel vault in 1Password"
+                && matches!(o, StepOutcome::Blocked(_))),
         "{outcomes:?}"
     );
 }
 
-// ---------------------------------------------------------------- when the planner is not asked
+// ---------------------------------------------------------------- when it may not share
 
 #[tokio::test(start_paused = true)]
-async fn one_task_never_asks_the_planner_how_to_share_it() {
-    let (p, brain) = harness(Brain::new().word(GROCERIES, "milk"));
-    ask(&p, GROCERIES).await;
-    assert!(brain.of("crew").is_empty(), "{:?}", brain.requests());
-    assert_eq!(typed_in(&p.fake), vec![(NOTES, "milk".to_string())]);
-}
-
-#[tokio::test(start_paused = true)]
-async fn one_agent_allowed_never_asks_how_to_share() {
-    let brain = Arc::new(Brain::new().shares(&[(Some("Notes"), GROCERIES)]));
+async fn one_agent_allowed_keeps_the_request_whole() {
+    let brain = Arc::new(Brain::new().shares(&[(Some("Notes"), GROCERIES), (None, FLIGHTS)]));
     let cfg = PilotConfig {
         max_agents: 1,
         ..PilotConfig::default()
     };
     let p = harness_with(desk(), brain.clone(), cfg);
-    ask(
-        &p,
-        "yo can you jot down milk in notes and also find me flights to denver in safari",
-    )
-    .await;
-    assert!(brain.of("crew").is_empty(), "{:?}", brain.requests());
+    let said = "yo can you jot down milk in notes and also find me flights to denver in safari";
+    ask(&p, said).await;
+    assert_eq!(brain.goals(), vec![said.to_string()]);
+    assert_eq!(status(&p).agents.len(), 1, "{:?}", cards(&p));
 }
 
 #[tokio::test(start_paused = true)]
-async fn words_holding_a_password_never_reach_the_planner() {
+async fn words_holding_a_password_never_reach_the_model() {
     let (p, brain) = harness(Brain::new().shares(&[(Some("Notes"), GROCERIES)]));
     ask(
         &p,
@@ -720,166 +630,20 @@ async fn words_holding_a_password_never_reach_the_planner() {
     assert!(brain.requests().is_empty(), "{:?}", brain.requests());
 }
 
-// ---------------------------------------------------------------- when it is worth asking
-
-fn worth_asking(said: &str) -> bool {
-    let tasks = plan::split(&spans::segment(said));
-    let to_loop = drive::wants_loop(said, &tasks);
-    crew::may_share(said, &tasks, to_loop)
-}
+// ---------------------------------------------------------------- what the agent is told
 
 #[test]
-fn separate_tasks_however_they_are_said_are_worth_asking_about() {
-    let missed: Vec<&str> = [
-        "write a grocery list in Notes and look up flights to Denver in Safari",
-        "yo can you jot down milk and eggs in notes and also find me flights to denver in safari",
-        "in Safari search for pizza near me while you make a new note called groceries",
-        "have one agent check my mail and another one play music on spotify",
-        "use two agents: one opens notes and types hello, the other opens safari and goes to nytimes.com",
-        "message Sam on Slack that I'm late and add lunch with Dana to my calendar on Friday",
-        "reply to Dana in Mail, then update totals in Numbers",
-        "at the same time, open spotify and play some jazz, and in notes start a todo list",
-        "do these in parallel: search flights to denver in safari, write a grocery list in notes",
-        "open notes and type hello, and open safari and go to nytimes.com",
-        "search flights to denver in safari and in notes write a packing list",
-        "play some lofi on spotify plus start a packing list in notes",
-        "check the weather in safari; also add call mom to my reminders",
-        "meanwhile get the Q4 numbers from the sheet",
-        "get two agents on it: book the flight and draft the trip email",
-        "have an agent jot down milk and eggs in notes",
-    ]
-    .into_iter()
-    .filter(|s| !worth_asking(s))
-    .collect();
-    assert!(missed.is_empty(), "{missed:#?}");
-}
-
-#[test]
-fn one_task_or_words_to_type_are_not_worth_asking_about() {
-    let asked: Vec<&str> = [
-        "write a grocery list in Notes",
-        "open Calculator",
-        "click Add",
-        "reply to Dana",
-        "Annotate these swatches",
-        "finish the wordle",
-        "scroll down",
-        "copy the address at the top",
-        "find the invoice from March",
-        // Words the rules type as said, "and"s and commas included.
-        "Hi Dana, thanks for sending the report over this morning, and let's meet Thursday",
-        "Dear Sam, I updated the spreadsheet, and the totals look right",
-    ]
-    .into_iter()
-    .filter(|s| worth_asking(s))
-    .collect();
-    assert!(asked.is_empty(), "{asked:#?}");
-}
-
-// ---------------------------------------------------------------- the planner's question
-
-#[tokio::test(start_paused = true)]
-async fn the_planner_is_asked_with_the_words_and_the_open_apps_and_answers_shares() {
-    let brain =
-        Arc::new(Brain::new().shares(&[(Some("Notes"), GROCERIES), (Some("Safari"), FLIGHTS)]));
-    let router = llm_router(brain.clone(), brain.clone(), true);
-    let apps = vec!["Notes".to_string(), "Safari".to_string()];
-    let got = crew::shares(
-        &router,
-        "groceries in notes and flights in safari",
-        &apps,
-        "Be brief.",
+fn the_agent_is_told_how_to_share_and_answers_apps_and_goals() {
+    assert!(drive::DRIVE_PROMPT.contains("\n- agents: null, except on your first turn"));
+    let schema = drive::drive_schema();
+    let required = schema["required"].as_array().unwrap();
+    assert!(required.contains(&json!("agents")));
+    let share = &schema["properties"]["agents"]["anyOf"][1]["items"];
+    assert_eq!(share["required"], json!(["app", "goal"]));
+    assert_eq!(share["additionalProperties"], json!(false));
+    let turn = drive::parse_turn(
+        r#"{"note":"Sharing","actions":[],"done":false,"agents":[{"app":"Notes","goal":"a"},{"app":null,"goal":"b"}]}"#,
     )
-    .await;
-    assert_eq!(
-        got,
-        vec![
-            Share {
-                app: Some("Notes".into()),
-                goal: GROCERIES.into()
-            },
-            Share {
-                app: Some("Safari".into()),
-                goal: FLIGHTS.into()
-            },
-        ]
-    );
-    let (model, req) = &brain.of("crew")[0];
-    assert_eq!(model, PLAN_MODEL);
-    assert_eq!(req.effort, Some(Effort::Low));
-    assert_eq!(req.json_schema, Some(crew::schema()));
-    assert!(req.system.starts_with(crew::CREW_PROMPT));
-    assert!(
-        req.system.ends_with("Be brief."),
-        "the user's own instructions come last"
-    );
-    let text = text_of(req);
-    assert!(text.contains("<transcript>groceries in notes and flights in safari</transcript>"));
-    assert!(text.contains("<apps>Notes, Safari</apps>"), "{text}");
-}
-
-#[tokio::test(start_paused = true)]
-async fn an_answer_out_of_shape_is_no_share() {
-    for answer in [
-        "not json",
-        r#"{"agents": "two"}"#,
-        r#"{"agents": [{"app": "Notes"}]}"#,
-        r#"{"steps": []}"#,
-    ] {
-        let brain = Arc::new(Brain::new().crew_text(answer));
-        let router = llm_router(brain.clone(), brain.clone(), true);
-        assert!(
-            crew::shares(&router, "x and y", &[], "").await.is_empty(),
-            "{answer}"
-        );
-    }
-    // Blank goals are dropped; an app that is only spaces is no app.
-    let brain = Arc::new(Brain::new().crew_text(
-        r#"{"agents": [{"app": " ", "goal": "write a grocery list"}, {"app": "Safari", "goal": " "}]}"#,
-    ));
-    let router = llm_router(brain.clone(), brain.clone(), true);
-    assert_eq!(
-        crew::shares(&router, "x and y", &[], "").await,
-        vec![Share {
-            app: None,
-            goal: "write a grocery list".into()
-        }]
-    );
-}
-
-#[test]
-fn the_crew_prompt_is_long_and_stable_enough_to_cache() {
-    // ≥ 512 tokens to be cached: about 4 characters a token in English prose.
-    assert!(
-        crew::CREW_PROMPT.len() >= 2600,
-        "{}",
-        crew::CREW_PROMPT.len()
-    );
-    assert!(crew::CREW_PROMPT.split_whitespace().count() >= 400);
-}
-
-#[test]
-fn the_schema_asks_for_apps_and_goals_only() {
-    assert_eq!(
-        crew::schema(),
-        json!({
-            "type": "object",
-            "properties": {
-                "agents": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "app": {"anyOf": [{"type": "string"}, {"type": "null"}]},
-                            "goal": {"type": "string"}
-                        },
-                        "required": ["app", "goal"],
-                        "additionalProperties": false
-                    }
-                }
-            },
-            "required": ["agents"],
-            "additionalProperties": false
-        })
-    );
+    .unwrap();
+    assert_eq!(turn.agents.map(|a| a.len()), Some(2));
 }

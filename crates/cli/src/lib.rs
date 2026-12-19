@@ -211,38 +211,12 @@ pub enum EvalCmd {
         #[arg(long)]
         data: Option<PathBuf>,
     },
-    /// The span segmenter: exact span-sequence matches.
-    Spans {
-        /// Default: evals/spans/spans.jsonl in the checkout.
-        #[arg(long)]
-        data: Option<PathBuf>,
-    },
-    /// One pilot step per command in the real apps (decide only, unless --act).
-    Commands {
-        #[arg(long, value_enum, default_value_t = ModeArg::Text)]
-        mode: ModeArg,
-        /// Only this app (`mail`, `notes`, … or a bundle id).
-        #[arg(long)]
-        app: Option<String>,
-        /// Perform each action, then restore.
-        #[arg(long)]
-        act: bool,
-        /// Default: evals/commands/commands.jsonl in the checkout.
-        #[arg(long)]
-        data: Option<PathBuf>,
-    },
     /// The multi-step tasks, end to end in the real apps.
     Tasks {
         /// Only this task id.
         #[arg(long)]
         task: Option<String>,
     },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-pub enum ModeArg {
-    Text,
-    Voice,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -685,55 +659,6 @@ async fn eval_cmd(cmd: EvalCmd) -> Result<ExitCode> {
                 Some(line) => println!("{line}"),
                 None => println!("recommend: none (no endpoint answered)"),
             }
-        }
-        EvalCmd::Spans { data } => {
-            let rows = eval::spans::load(&data.unwrap_or_else(|| evals.join("spans/spans.jsonl")))?;
-            let report = eval::spans::run(&rows);
-            for f in &report.failures {
-                println!("miss  {}", f.text);
-            }
-            println!(
-                "spans exact {}/{} ({:.1}%)",
-                report.exact.correct,
-                report.exact.n,
-                report.exact.pct()
-            );
-            let path = eval::write_results(&results, "spans", &run, &report)?;
-            eprintln!("wrote {}", path.display());
-        }
-        EvalCmd::Commands {
-            mode,
-            app,
-            act,
-            data,
-        } => {
-            let cfg = load_config()?;
-            let rows = eval::commands::load(
-                &data.unwrap_or_else(|| evals.join("commands/commands.jsonl")),
-            )?;
-            let env = eval::EvalEnv {
-                evals_dir: evals.clone(),
-                mail_test_address: cfg.evals.mail_test_address.clone(),
-            };
-            let mode = match mode {
-                ModeArg::Text => eval::commands::InputMode::Text,
-                ModeArg::Voice => eval::commands::InputMode::Voice,
-            };
-            let report = eval::commands::run_live(&cfg, mode, app, act, env, &rows).await?;
-            for r in report.results.iter().filter(|r| !r.correct) {
-                println!(
-                    "miss  {:<14} {}: {}",
-                    r.id,
-                    r.utterance,
-                    r.reason.as_deref().unwrap_or("")
-                );
-            }
-            for s in &report.skipped {
-                println!("skip  {:<14} {}", s.id, s.reason);
-            }
-            print!("{}", eval::commands::render_table(&report));
-            let path = eval::write_results(&results, "commands", &run, &report)?;
-            eprintln!("wrote {}", path.display());
         }
         EvalCmd::Tasks { task } => {
             let cfg = load_config()?;

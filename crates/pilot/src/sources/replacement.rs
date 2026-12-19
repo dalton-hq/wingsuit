@@ -25,7 +25,7 @@ pub(crate) fn hidden_scope(request: &str) -> Option<&'static str> {
 
 pub(crate) fn possible(text: &str) -> bool {
     let lower = text.to_lowercase();
-    if !lower.contains(".txt") || crate::teach::is_how_to(text) {
+    if !lower.contains(".txt") || crate::sources::is_how_to(text) {
         return false;
     }
     // Invalid quoted operands still require clarification if the surrounding
@@ -981,7 +981,7 @@ pub(crate) fn resolve(
     windows: &[WindowInfo],
     cfg: &PilotConfig,
 ) -> Result<(Vec<Source>, Source), &'static str> {
-    if crate::teach::is_how_to(text)
+    if crate::sources::is_how_to(text)
         || confidential(text)
         || !cfg.blackout_list().allows("com.apple.TextEdit")
     {

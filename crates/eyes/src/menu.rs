@@ -75,132 +75,8 @@ pub fn score(cmd: &MenuCommand, said: &[String], hint: Option<ActionKind>) -> f3
     own + menu_bonus + prior
 }
 
-/// Teammate words that ask for less volume (pinned). Volume only: not a thesaurus.
-const QUIETER: [&str; 8] = [
-    "quieter",
-    "softer",
-    "lower it",
-    "turn it down",
-    "down a notch",
-    "knock it down",
-    "too loud",
-    "kinda loud",
-];
-/// Teammate words that ask for more volume (pinned).
-const LOUDER: [&str; 7] = [
-    "louder",
-    "turn it up",
-    "up a notch",
-    "bump it up",
-    "crank it",
-    "too quiet",
-    "can't hear",
-];
-/// With one of these said, "down a notch" and the like are about something else.
-const NOT_VOLUME: [&str; 7] = [
-    "scroll",
-    "zoom",
-    "brightness",
-    "font",
-    "text",
-    "size",
-    "page",
-];
-/// What a volume item's title may say for each way (pinned): "Volume Down", "Decrease Volume".
-const DOWN_TITLES: [&str; 2] = ["down", "decrease"];
-const UP_TITLES: [&str; 2] = ["up", "increase"];
-
-#[derive(Clone, Copy)]
-enum Volume {
-    Down,
-    Up,
-}
-
-impl Volume {
-    fn titles(self) -> [&'static str; 2] {
-        match self {
-            Volume::Down => DOWN_TITLES,
-            Volume::Up => UP_TITLES,
-        }
-    }
-
-    fn other(self) -> Volume {
-        match self {
-            Volume::Down => Volume::Up,
-            Volume::Up => Volume::Down,
-        }
-    }
-}
-
-/// Which way the words ask the volume to go. `None` when they say neither, or both.
-fn volume_asked(transcript: &str) -> Option<Volume> {
-    // Stopwords stay: "turn it down" is not "turn down".
-    let said: Vec<String> = transcript
-        .replace('\u{2019}', "'")
-        .split(|c: char| !(c.is_alphanumeric() || c == '\''))
-        .filter(|w| !w.is_empty())
-        .map(str::to_lowercase)
-        .collect();
-    if said.iter().any(|w| NOT_VOLUME.contains(&w.as_str())) {
-        return None;
-    }
-    // A literal menu title also excludes the opposite item if this one is disabled.
-    if let [what, way] = said.as_slice()
-        && what == "volume"
-    {
-        return match way.as_str() {
-            "down" => Some(Volume::Down),
-            "up" => Some(Volume::Up),
-            _ => None,
-        };
-    }
-    let says = |phrase: &&str| {
-        let p: Vec<&str> = phrase.split(' ').collect();
-        said.windows(p.len())
-            .any(|w| w.iter().zip(&p).all(|(a, b)| a == b))
-    };
-    match (QUIETER.iter().any(says), LOUDER.iter().any(says)) {
-        (true, false) => Some(Volume::Down),
-        (false, true) => Some(Volume::Up),
-        _ => None,
-    }
-}
-
-/// Whether `cmd` is the item that moves the volume `way`: "Volume Down", "Decrease Volume".
-fn moves(cmd: &MenuCommand, way: Volume) -> bool {
-    cmd.path.last().is_some_and(|title| {
-        let t = words(title);
-        t.iter().any(|w| w == "volume") && t.iter().any(|w| way.titles().contains(&w.as_str()))
-    })
-}
-
-/// The one enabled command that moves the volume the way the words ask ("knock it down a
-/// notch" → Volume Down), if exactly one does. The `menu_name` rule takes it with no model.
-pub fn volume_item<'a>(cmds: &'a [MenuCommand], transcript: &str) -> Option<&'a MenuCommand> {
-    let way = volume_asked(transcript)?;
-    let mut hits = cmds.iter().filter(|c| c.enabled && moves(c, way));
-    let first = hits.next()?;
-    hits.next().is_none().then_some(first)
-}
-
-/// The first greyed-out command whose whole title the words say ("flip shuffle" says
-/// "Shuffle"). A volume request also names the item that moves it that way.
-pub fn greyed_out<'a>(cmds: &'a [MenuCommand], transcript: &str) -> Option<&'a MenuCommand> {
-    let said = words(transcript);
-    let volume = volume_asked(transcript);
-    cmds.iter().filter(|c| !c.enabled).find(|c| {
-        volume.is_some_and(|way| moves(c, way))
-            || c.path.last().is_some_and(|title| {
-                let title = words(title);
-                !title.is_empty() && title.iter().all(|t| said.contains(t))
-            })
-    })
-}
-
 /// The enabled commands whose titles the words touch, best first, at most `max`. Ties keep the
-/// menu bar's order. Volume words ([`QUIETER`], [`LOUDER`]) count as the volume item's title:
-/// the item that goes the other way is left out, and where the app has the asked one it is the
-/// only command offered.
+/// menu bar's order.
 pub fn rank<'a>(
     cmds: &'a [MenuCommand],
     transcript: &str,
@@ -215,29 +91,13 @@ pub(crate) fn rank_hinted<'a>(
     hint: Option<ActionKind>,
     max: usize,
 ) -> Vec<(&'a MenuCommand, f32)> {
-    let mut said = words(transcript);
-    let asked = volume_asked(transcript);
-    if let Some(asked) = asked {
-        said.extend(
-            ["volume"]
-                .into_iter()
-                .chain(asked.titles())
-                .map(str::to_string),
-        );
-    }
+    let said = words(transcript);
     let mut scored: Vec<(&MenuCommand, f32)> = cmds
         .iter()
-        .filter(|c| c.enabled && !asked.is_some_and(|a| moves(c, a.other())))
+        .filter(|c| c.enabled)
         .map(|c| (c, score(c, &said, hint)))
         .filter(|(_, s)| *s > 0.0)
         .collect();
-    // Asked for volume, and the app has the item: offer that alone. The app's own name in the
-    // words must not put "Quit Spotify" beside it.
-    if let Some(asked) = asked
-        && scored.iter().any(|(c, _)| moves(c, asked))
-    {
-        scored.retain(|(c, _)| moves(c, asked));
-    }
     scored.sort_by(|a, b| b.1.total_cmp(&a.1));
     scored.truncate(max);
     scored

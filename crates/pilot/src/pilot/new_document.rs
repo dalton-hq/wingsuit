@@ -6,7 +6,6 @@ use crate::{
     sources::{
         self,
         new_document::{Body, Request},
-        year::Lookup,
     },
     ui::bar_confirm,
 };
@@ -19,7 +18,6 @@ struct Original<'a> {
 
 enum Origin<'a> {
     Document(&'a sources::Source),
-    Article(&'a Lookup, String),
 }
 
 type ResultOf<T> = Result<T, StepOutcome>;
@@ -72,7 +70,6 @@ fn action_items(body: &str) -> ResultOf<String> {
 
 impl Turn {
     pub(super) async fn new_document(&self, request: Result<Request, &'static str>) {
-        lock(&self.shared.fired).remove(&self.utterance);
         self.ctx.undo.lock().await.begin_task();
         lock(&self.shared.last_agents).clear();
         self.ctx.tracer.mark(
@@ -116,24 +113,6 @@ impl Turn {
     async fn prepare_content<'a>(&self, body: &'a Body) -> ResultOf<(String, Vec<Original<'a>>)> {
         let text = match body {
             Body::Literal(value) | Body::Number(value) => value.clone(),
-            Body::Year(query) => {
-                let source = self.lookup_year(query).await?;
-                return Ok((source.text.clone(), vec![source]));
-            }
-            Body::Version => {
-                let missing = || StepOutcome::Failed("I couldn't read this Mac's version.".into());
-                self.shared
-                    .facts
-                    .as_ref()
-                    .ok_or_else(missing)?
-                    .read()
-                    .await
-                    .os_version
-                    .filter(|v| {
-                        !v.is_empty() && v.split('.').all(|part| part.parse::<u32>().is_ok())
-                    })
-                    .ok_or_else(missing)?
-            }
             Body::Copy(name) | Body::Actions(name) => {
                 let docs = self
                     .source_documents(std::slice::from_ref(name), false)
@@ -232,78 +211,6 @@ impl Turn {
             };
         }
         Ok(docs)
-    }
-
-    async fn lookup_year<'a>(&self, query: &'a Lookup) -> ResultOf<Original<'a>> {
-        let missing = || question("Which browser should I use to check Wikipedia?");
-        let mut page = query.page.clone();
-        let browser = match page.browser {
-            Some(b) => b,
-            None => self
-                .shared
-                .opener
-                .as_ref()
-                .ok_or_else(missing)?
-                .default_browser()
-                .await
-                .ok_or_else(missing)?,
-        };
-        if !self.cfg.blackout_list().allows(browser.bundle_id()) {
-            return Err(StepOutcome::Blocked(copy::blackout(browser.name())));
-        }
-        if self.cfg.drive.max_actions < 2 {
-            return Err(StepOutcome::Blocked(copy::DRIVE_BUDGET.into()));
-        }
-        page.browser = Some(browser);
-        if self.cfg.dry_run {
-            return Err(StepOutcome::WouldDo {
-                action: ActionKind::Open,
-                label: copy::web_label("Wikipedia", page.browser),
-                n: 0,
-            });
-        }
-        let windows = list_windows(&self.shared, self.cancel())
-            .await
-            .map_err(|_| StepOutcome::Failed(copy::DRIVE_PAGE_CHANGED.into()))?;
-        let (win, _) = self.web_start(&page, &windows, Some(query)).await?;
-        self.shared.card(self.name(), &win, &self.cfg);
-        self.ui.send(CoreMsg::Bar(bar_driving(
-            self.name(),
-            "Checking the date on Wikipedia",
-        )));
-        let checked = tokio::select! {
-            biased;
-            () = self.cancel().cancelled() => return Err(StepOutcome::Cancelled),
-            result = tokio::time::timeout(Duration::from_secs(3),self.article_year(query,&win)) =>
-                result.ok().flatten(),
-        };
-        let (url, text) = checked.ok_or_else(|| {
-            question("I couldn't verify one year in the article. I left the file unsaved.")
-        })?;
-        Ok(Original {
-            origin: Origin::Article(query, url),
-            win,
-            text,
-        })
-    }
-
-    async fn article_year(&self, query: &Lookup, win: &WindowInfo) -> Option<(String, String)> {
-        let ctx = &self.ctx;
-        if !drive::edit::leased(ctx, win.win)
-            || ctx.gate.is_paused()
-            || !self.cfg.blackout_list().allows(&win.bundle_id)
-        {
-            return None;
-        }
-        let span = ctx
-            .tracer
-            .start(names::DRIVER_SNAPSHOT)
-            .utterance(self.utterance)
-            .agent(self.name());
-        let result = ctx.driver.article_snapshot(&ctx.session, win.win).await;
-        span.attr("ok", json!(result.is_ok())).end();
-        let snap = result.ok()?;
-        Some((query.address(&snap, win)?.to_owned(), query.year(&snap)?))
     }
 
     /// The observed documents and folders remain under the same review.
@@ -411,23 +318,12 @@ impl Turn {
             {
                 return Err(source_changed());
             }
-            let unique = match doc.origin {
-                Origin::Document(name) => {
-                    drive::edit::plain(win)
-                        && name.matches(win)
-                        && !list
-                            .iter()
-                            .any(|other| other.win != win.win && name.matches(other))
-                }
-                Origin::Article(query, _) => {
-                    query.title_matches(win)
-                        && !list.iter().any(|other| {
-                            other.win != win.win
-                                && other.bundle_id == win.bundle_id
-                                && query.title_matches(other)
-                        })
-                }
-            };
+            let Origin::Document(name) = doc.origin;
+            let unique = drive::edit::plain(win)
+                && name.matches(win)
+                && !list
+                    .iter()
+                    .any(|other| other.win != win.win && name.matches(other));
             if !unique {
                 return Err(source_changed());
             }
@@ -500,15 +396,7 @@ impl Turn {
                 // every original must be read again before publication.
                 for (doc, win) in originals.iter().zip(&windows) {
                     check()?;
-                    let current = async {
-                        match doc.origin {
-                            Origin::Document(_) => ctx.driver.read_only_document(win).await,
-                            Origin::Article(query, ref address) => {
-                                let (url, year) = self.article_year(query, win).await?;
-                                (url == *address).then_some(year)
-                            }
-                        }
-                    };
+                    let current = ctx.driver.read_only_document(win);
                     let text = tokio::time::timeout(Duration::from_secs(2), current).await;
                     check()?;
                     if text.ok().flatten().as_ref() != Some(&doc.text) {
@@ -605,8 +493,7 @@ impl Turn {
                 content.lines().count(),
                 job.description()
             ),
-            (Body::Year(_), Some(_)) => format!("{content} from Wikipedia to {label}"),
-            (Body::Number(_) | Body::Version, _) if self.task.is_none() => {
+            (Body::Number(_), _) if self.task.is_none() => {
                 format!("{content} to {label}")
             }
             (Body::Actions(_), Some(doc)) => format!(
@@ -716,12 +603,7 @@ impl Turn {
             json!({"changed":true,"passed":true}),
         );
         if self.open_mode == OpenMode::Visible
-            && self.cfg.drive.max_actions
-                > if matches!(req.body, Body::Year(_)) {
-                    2
-                } else {
-                    1
-                }
+            && self.cfg.drive.max_actions > 1
             && allowed()
             && let Some(opener) = &self.shared.opener
             && step::preview_open(

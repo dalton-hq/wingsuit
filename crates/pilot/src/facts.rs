@@ -619,37 +619,6 @@ fn topic(w: &[&str], said: &str, text: &str) -> Option<Ask> {
     None
 }
 
-/// The answer to `asked` from `facts`, in plain words. `None` when the fact is unknown.
-pub fn answer(asked: Ask, facts: &Facts) -> Option<String> {
-    Some(match asked {
-        Ask::Os => format!("You're on {}.", facts.os()?),
-        Ask::Name => format!("This Mac is called {}.", facts.computer_name.as_deref()?),
-        Ask::Model => format!("This Mac is a {}.", facts.model.as_deref()?),
-        Ask::Memory => format!("This Mac has {} GB of memory.", facts.memory_gb()?),
-        Ask::Space => format!("You have {} free.", facts.free_gb()?),
-        Ask::Appearance => {
-            format!(
-                "It's in {} mode.",
-                if facts.dark? { "dark" } else { "light" }
-            )
-        }
-        Ask::Time => {
-            let zone = facts
-                .zone
-                .as_deref()
-                .map(|z| format!(" {z}"))
-                .unwrap_or_default();
-            format!("It's {}{zone}.", facts.time.as_deref()?)
-        }
-        Ask::Date => format!("It's {}.", facts.date.as_deref()?),
-        Ask::Battery => match facts.battery {
-            Some(b) if b.charging => format!("The battery is at {}% and charging.", b.percent),
-            Some(b) => format!("The battery is at {}%.", b.percent),
-            None => "This Mac has no battery.".to_string(),
-        },
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -671,62 +640,6 @@ mod tests {
                 charging: true,
             }),
             default_browser: None,
-        }
-    }
-
-    /// Pinned: the teammate suite's wordings and close variants.
-    #[test]
-    fn questions_about_this_mac_are_answered_from_its_facts() {
-        let facts = fake();
-        let table = [
-            ("which macos am i even on", "You're on macOS Tahoe 26.5."),
-            (
-                "what version of macos is this",
-                "You're on macOS Tahoe 26.5.",
-            ),
-            ("what os am I running?", "You're on macOS Tahoe 26.5."),
-            (
-                "what is this computer called?",
-                "This Mac is called Test Mac.",
-            ),
-            ("what's this mac called", "This Mac is called Test Mac."),
-            (
-                "what's the name of this computer",
-                "This Mac is called Test Mac.",
-            ),
-            (
-                "how much ram has this thing got anyway",
-                "This Mac has 16 GB of memory.",
-            ),
-            ("how much ram", "This Mac has 16 GB of memory."),
-            (
-                "how much memory does this mac have",
-                "This Mac has 16 GB of memory.",
-            ),
-            (
-                "is this thing in light mode or dark mode rn",
-                "It's in dark mode.",
-            ),
-            ("am i in dark mode?", "It's in dark mode."),
-            ("what time is it", "It's 4:52 AM IST."),
-            ("what's the time", "It's 4:52 AM IST."),
-            ("what's the date", "It's Wednesday, December 16, 2026."),
-            ("what day is it today", "It's Wednesday, December 16, 2026."),
-            ("how much space is left", "You have 212 GB free."),
-            ("how much disk space do i have", "You have 212 GB free."),
-            (
-                "what's my battery at",
-                "The battery is at 85% and charging.",
-            ),
-            ("how's the battery", "The battery is at 85% and charging."),
-            ("what mac is this", "This Mac is a Mac15,6 (Apple M3 Pro)."),
-            ("how much ram do i have", "This Mac has 16 GB of memory."),
-            ("what's my computer called", "This Mac is called Test Mac."),
-            ("how's my battery", "The battery is at 85% and charging."),
-        ];
-        for (said, want) in table {
-            let asked = ask(said).unwrap_or_else(|| panic!("no fact for {said:?}"));
-            assert_eq!(answer(asked, &facts).as_deref(), Some(want), "{said}");
         }
     }
 
@@ -788,26 +701,6 @@ mod tests {
         for (said, want) in table {
             assert_eq!(ask(said), Some(want), "{said}");
         }
-    }
-
-    #[test]
-    fn a_fact_not_known_is_never_guessed() {
-        let none = Facts::default();
-        assert_eq!(answer(Ask::Os, &none), None);
-        assert_eq!(answer(Ask::Appearance, &none), None);
-        assert_eq!(
-            answer(Ask::Battery, &none).as_deref(),
-            Some("This Mac has no battery.")
-        );
-        let light = Facts {
-            dark: Some(false),
-            ..Facts::default()
-        };
-        assert_eq!(
-            answer(Ask::Appearance, &light).as_deref(),
-            Some("It's in light mode.")
-        );
-        assert_eq!(none.block(""), "");
     }
 
     /// Reads this Mac for real (commands that never prompt). The computer name is only checked
@@ -883,25 +776,6 @@ mod tests {
 
     const NO_KEY: &str = "2026-12-16 04:52:00.000 defaults[1:2] \nThe domain/default pair of \
                           (kCFPreferencesAnyApplication, AppleInterfaceStyle) does not exist";
-
-    /// Light mode is only the missing key: a command that timed out, or failed any other way,
-    /// says nothing about the appearance.
-    #[tokio::test]
-    async fn the_appearance_is_never_guessed() {
-        for (reply, dark) in [
-            (said("Dark"), Some(true)),
-            (failed(NO_KEY), Some(false)),
-            (None, None),
-            (failed("Could not connect to the preferences daemon"), None),
-            (said("Purple"), None),
-        ] {
-            let commands = std::sync::Arc::new(Scripted::default());
-            *commands.style.lock().unwrap() = reply.clone();
-            let f = SystemFacts::with_commands(commands).read().await;
-            assert_eq!(f.dark, dark, "{reply:?}");
-            assert_eq!(answer(Ask::Appearance, &f).is_some(), dark.is_some());
-        }
-    }
 
     /// The battery and the appearance change under the user's hand: kept for 5 s. The rest is
     /// kept for a minute.

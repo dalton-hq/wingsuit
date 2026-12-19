@@ -4,6 +4,9 @@
 //! Unix socket. The driver and deciders are fakes. No network, mic or real app is used.
 //! `WINGSUIT_HOME` is process-wide, so every test holds [`ENV`].
 
+#[path = "support/clicker.rs"]
+mod clicker;
+
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -28,12 +31,12 @@ use wingsuit_proto::messages::{BarKind, CoreMsg, Mark};
 use wingsuit_proto::screen::{Element, Rect, WindowInfo, WindowRef, WindowSnapshot};
 use wingsuit_trace::MemorySink;
 
-/// Refusing LLM clients: no fallback path may reach a real Ollama on loopback.
-fn no_llm() -> Option<LlmClients> {
-    let refuse = || Arc::new(wingsuit_llm::fake::FakeLlm::new(Vec::new()));
+/// The fake planner on this Mac ([`clicker::Clicker`]); the cloud client refuses, so no path
+/// may reach a real model.
+fn no_llm(target: &'static str) -> Option<LlmClients> {
     Some(LlmClients {
-        anthropic: refuse(),
-        ollama: refuse(),
+        anthropic: Arc::new(wingsuit_llm::fake::FakeLlm::new(Vec::new())),
+        ollama: clicker::Clicker::new(target),
     })
 }
 
@@ -221,7 +224,7 @@ async fn runtime(
             driver: DriverChoice::Fake(driver.clone()),
             deciders: Some((decider.clone(), decider)),
             llm: None,
-            llm_clients: no_llm(),
+            llm_clients: no_llm(target),
             trace: TraceChoice::Memory(Arc::new(MemorySink::new())),
             ears: EarsChoice::Off,
             credentials: CredentialChoice::Env(HashMap::new()),

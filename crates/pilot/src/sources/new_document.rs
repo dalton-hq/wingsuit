@@ -4,13 +4,11 @@ mod derived;
 mod sets;
 
 use super::Source;
-use crate::{calc, facts, spans::command_shape, text};
+use crate::{calc, spans::command_shape, text};
 
 pub(crate) enum Body {
     Literal(String),
     Number(String),
-    Version,
-    Year(super::year::Lookup),
     Copy(Source),
     Actions(Source),
     Set(sets::Comparison),
@@ -44,11 +42,7 @@ enum Missing {
     Folder { name: String },
 }
 
-const COPIES: &[&str] = &[
-    "keep a second copy of ",
-    "save a copy of ",
-    "make a copy of ",
-];
+const COPIES: &[&str] = &["save a copy of ", "make a copy of "];
 const DESTINATIONS: &[&str] = &[
     "and save it as ",
     "and save as ",
@@ -141,7 +135,7 @@ fn destination(tail: &str, body: Body) -> Option<Intent> {
     // A lookup may need its own permission. Only local payloads can wait.
     matches!(
         body,
-        Body::Literal(_) | Body::Number(_) | Body::Version | Body::Copy(_) | Body::Actions(_)
+        Body::Literal(_) | Body::Number(_) | Body::Copy(_) | Body::Actions(_)
     )
     .then_some(Intent::Ask(Pending { body, missing }))
 }
@@ -214,10 +208,6 @@ impl Pending {
 
 fn source(spec: &str) -> Option<Source> {
     let spec = spec.trim_end_matches([',', ' ', '.']);
-    let spec = spec
-        .strip_suffix(" i have up")
-        .or_else(|| spec.strip_suffix(" i have open"))
-        .unwrap_or(spec);
     let spec = without(spec, &["the ", "my ", "that "]).unwrap_or(spec);
     // A general question can drop “the first paragraph of” to locate a
     // document. Here every word must belong to the requested source.
@@ -323,35 +313,22 @@ fn body(prefix: &str, copy: bool, raw: &str) -> Option<Body> {
     let mut before = input
         .strip_suffix(" in a")
         .or_else(|| input.strip_suffix(" into a"))?;
-    if let Some(lookup) = super::year::Lookup::parse(before) {
-        return Some(Body::Year(lookup));
-    }
     if let Some(items) = without(
         before,
         &[
-            "pull the action items out of ",
             "extract action items from ",
             "extract the action items from ",
             "pull action items from ",
             "pull the action items from ",
         ],
     ) {
-        for suffix in [
-            " and put em",
-            " and put them",
-            " and save them",
-            " and write them",
-            " and put 'em",
-            "",
-        ] {
+        for suffix in [" and put them", " and save them", " and write them", ""] {
             if let Some(name) = items.strip_suffix(suffix) {
                 return source(name).map(Body::Actions);
             }
         }
     }
     for suffix in [
-        "save just the number",
-        "stick the number",
         "write the number",
         "save the number",
         "save the result",
@@ -367,13 +344,6 @@ fn body(prefix: &str, copy: bool, raw: &str) -> Option<Body> {
                 .or_else(|| before.strip_suffix(" and"))
                 .or_else(|| before.strip_suffix(" then"))
                 .unwrap_or(before);
-            let question = before.strip_prefix("find out ").unwrap_or(before);
-            if matches!(facts::ask(question), Some(facts::Ask::Os))
-                && question.contains("version")
-                && !query.contains("name")
-            {
-                return Some(Body::Version);
-            }
             let answer = calc::answer(before)?;
             let value = answer.rsplit_once(" is ")?.1;
             let n = value
@@ -401,7 +371,7 @@ pub(crate) fn parse(raw: &str) -> Option<Result<Intent, &'static str>> {
     }
     let text = text::unfilled(raw);
     let shape = command_shape(&text).to_ascii_lowercase();
-    if crate::teach::is_how_to(&shape) {
+    if crate::sources::is_how_to(&shape) {
         return None;
     }
     let copy = without(&shape, COPIES).is_some();

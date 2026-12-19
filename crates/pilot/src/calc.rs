@@ -1,9 +1,8 @@
-//! Arithmetic said like a teammate says it ("what's 18% of 245", "1299 x 3", "120 split three
-//! ways"), answered at once: no model, no window.
+//! Arithmetic in words ("18% of 245", "1299 x 3") for the new-document file tool, which saves
+//! a verified number. No model, no window.
 //!
-//! The whole request must be a calculation. One word that is not part of it ("type 3+4 in the
-//! doc", "what's 240 split 3 ways? stick it in a doc") and this answers nothing: the request
-//! goes on as before.
+//! The whole text must be a calculation. One word that is not part of it ("type 3+4 in the
+//! doc") and this answers nothing.
 
 /// Words said before a calculation: "hey, what's …", "how much is …".
 const LEADS: [&str; 18] = [
@@ -190,7 +189,7 @@ fn strip_ends(toks: &mut Vec<Tok>) {
     }
 }
 
-/// Percent of, a tip, and a split: the forms said in words.
+/// Percent of and a tip: the forms said in words.
 fn special(toks: &[Tok]) -> Option<String> {
     use Tok::{Num, Pct, Word};
     let w = |t: &Tok, any: &[&str]| matches!(t, Word(x) if any.contains(&x.as_str()));
@@ -215,37 +214,8 @@ fn special(toks: &[Tok]) -> Option<String> {
                 result(m + tip)?
             ))
         }
-        [Num(m), split, Num(n), ways] | [split, Num(m), Num(n), ways]
-            if w(split, &["split"]) && w(ways, &["ways", "way"]) =>
-        {
-            split_answer(*m, *n)
-        }
-        [split, Num(m), by, Num(n)] | [Num(m), split, by, Num(n)]
-            if w(split, &["split"]) && w(by, &["between", "among", "by"]) =>
-        {
-            split_answer(*m, *n)
-        }
-        [split, Num(m), by, Num(n), people] | [Num(m), split, by, Num(n), people]
-            if w(split, &["split"])
-                && w(by, &["between", "among", "by"])
-                && w(people, &["people", "ways", "of", "us", "friends"]) =>
-        {
-            split_answer(*m, *n)
-        }
         _ => None,
     }
-}
-
-fn split_answer(m: f64, n: f64) -> Option<String> {
-    if n < 1.0 || n.fract() != 0.0 {
-        return None;
-    }
-    Some(format!(
-        "{} split {} ways is {} each",
-        number(m, false),
-        number(n, false),
-        result(m / n)?
-    ))
 }
 
 /// A calculation with operators: at least one, and every token used.
@@ -442,7 +412,6 @@ fn number(v: f64, commas: bool) -> String {
 mod tests {
     use super::answer;
 
-    /// Pinned: the teammate suite's wordings and their close variants.
     #[test]
     fn calculations_answer_in_plain_words() {
         let table = [
@@ -452,10 +421,6 @@ mod tests {
             ("1299 x 3", "1299 × 3 is 3897"),
             ("what's 1,299 times 3", "1299 × 3 is 3897"),
             ("245 * 0.18", "245 × 0.18 is 44.1"),
-            ("what's 120 split three ways", "120 split 3 ways is 40 each"),
-            ("120 split 3 ways", "120 split 3 ways is 40 each"),
-            ("split 84.60 between 4", "84.6 split 4 ways is 21.15 each"),
-            ("split 100 three ways", "100 split 3 ways is 33.3333 each"),
             (
                 "15% tip on 62.40",
                 "A 15% tip on 62.4 is 9.36, so 71.76 in all",
@@ -511,7 +476,6 @@ mod tests {
             "0.00001% of 500",
             "what's 5% of 10000000000000000",
             "15% tip on 0.00002",
-            "split 10000000000000000 2 ways",
         ] {
             assert_eq!(answer(said), None, "{said}");
         }
@@ -533,7 +497,7 @@ mod tests {
     fn anything_more_than_a_calculation_is_left_alone() {
         for said in [
             "type 3+4 in the doc",
-            "whats 240 split 3 ways? stick the number in a new doc and save it as split.txt in tests",
+            "what's 240 split 3 ways",
             "open calculator",
             "what's the total on the acme invoice",
             "set the font to 14",

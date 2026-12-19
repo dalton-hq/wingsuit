@@ -1,5 +1,5 @@
 //! Local, single-step wheel commands. No guessing a direction, app or pane.
-use super::{AgentCtx, Target, app_names, browser_window, copy, sysprompt, verify};
+use super::{AgentCtx, Target, browser_window, sysprompt, verify};
 use crate::{files, text};
 use wingsuit_proto::screen::{Element, WindowInfo, WindowSnapshot};
 
@@ -197,50 +197,6 @@ pub(crate) fn parse(said: &str) -> Option<Request> {
         up: rest[dir].starts_with("up"),
         app,
     })
-}
-
-impl Request {
-    fn matches(&self, win: &WindowInfo) -> bool {
-        self.app.as_ref().is_none_or(|name| {
-            (win.app_name.eq_ignore_ascii_case(name) || app_names(&win.app_name).contains(name))
-                && files::bundle_id(name)
-                    .is_none_or(|bundle| bundle.eq_ignore_ascii_case(&win.bundle_id))
-        })
-    }
-
-    /// Adding the current app's name or polite words at the end of a partial
-    /// doesn't request another wheel event.
-    pub(crate) fn already_fired(&self, partial: &str, win: &WindowInfo) -> bool {
-        self.matches(win) && parse(partial).is_some_and(|earlier| earlier.up == self.up)
-    }
-
-    /// A named but missing, minimized or ambiguous app never falls through to another
-    /// window. The step checks blackout before it reads the selected window.
-    pub(crate) fn window<'a>(&self, windows: &'a [WindowInfo]) -> Result<&'a WindowInfo, String> {
-        let visible = || {
-            windows
-                .iter()
-                .filter(|w| self.matches(w) && sysprompt::usable(w))
-        };
-        if self.app.is_none() && windows.iter().any(|w| w.focused && sysprompt::is_prompt(w)) {
-            return Err(copy::MACOS_PROMPT.into());
-        }
-        let mut focused = visible().filter(|w| w.focused);
-        if let Some(w) = focused.next()
-            && focused.next().is_none()
-        {
-            return Ok(w);
-        }
-        let mut candidates = visible();
-        match (candidates.next(), candidates.next()) {
-            (Some(w), None) => Ok(w),
-            (None, _) => Err(self
-                .app
-                .as_deref()
-                .map_or_else(|| copy::WHICH_WINDOW.into(), copy::no_window)),
-            _ => Err(copy::WHICH_WINDOW.into()),
-        }
-    }
 }
 
 /// Scrollable content only. A toolbar, nested web frame or arbitrary button is

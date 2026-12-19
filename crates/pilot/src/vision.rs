@@ -14,17 +14,10 @@ use std::io::Cursor;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use serde_json::{Value, json};
-use wingsuit_llm::router::{LlmRole, LlmRouter};
-use wingsuit_llm::{LlmMessage, LlmRequest, Part, Role, StopReason};
+use serde_json::Value;
+use wingsuit_llm::{LlmMessage, Part, Role};
 use wingsuit_proto::messages::TextBox;
 use wingsuit_proto::screen::Rect;
-
-use crate::agent::AgentCtx;
-use crate::fallback::{parse_json, system_prompt};
-
-/// The Deep role's stable instructions (≥ 512 tokens, so the prompt cache applies).
-pub const DEEP_PROMPT: &str = include_str!("prompts/deep.md");
 
 /// Claude's high-resolution tier: at most this many pixels on the long edge…
 pub const CLAUDE_MAX_EDGE: u32 = 2576;
@@ -33,10 +26,6 @@ const CLAUDE_MAX_TOKENS: u64 = 4784;
 const CLAUDE_TILE: u64 = 28;
 /// Holo answers in thousandths of the image on each axis.
 const HOLO_SCALE: f64 = 1000.0;
-/// Output budget of a Holo point (it takes 14–17 tokens, `ollama-http.md` §6).
-const HOLO_MAX_TOKENS: u32 = 400;
-/// Output budget of a Claude deep call: room for adaptive thinking.
-const CLAUDE_MAX_TOKENS_OUT: u32 = 16000;
 
 /// Reads the text in a window's pixels. `origin` is the window's frame in global screen
 /// points; the boxes come back in global screen points too.
@@ -109,33 +98,6 @@ pub fn claude_point(px: (f64, f64), image_size: (u32, u32), frame: Rect) -> (f64
         f64::from(image_size.1.max(1)),
     );
     (frame.x + px.0 / w * frame.w, frame.y + px.1 / h * frame.h)
-}
-
-/// Holo's `format`: pins the answer to `{"point_2d": [x, y]}` (`ollama-http.md` §6).
-pub fn holo_schema() -> Value {
-    json!({
-        "type": "object",
-        "properties": {"point_2d": {
-            "type": "array",
-            "items": {"type": "integer"},
-            "minItems": 2,
-            "maxItems": 2
-        }},
-        "required": ["point_2d"]
-    })
-}
-
-/// Claude's structured answer for a point: absolute pixels, or nulls for "not found".
-fn claude_xy_schema() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "x": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
-            "y": {"anyOf": [{"type": "integer"}, {"type": "null"}]}
-        },
-        "required": ["x", "y"],
-        "additionalProperties": false
-    })
 }
 
 // ---------------------------------------------------------------- images
@@ -286,56 +248,4 @@ pub(crate) fn user(parts: Vec<Part>) -> Vec<LlmMessage> {
         role: Role::User,
         parts,
     }]
-}
-
-/// Where in `frame` (the window `png` shows) to click for `goal`, from the Deep role: Claude
-/// in the cloud (the screenshot fitted to its limits, absolute pixels back), Holo otherwise
-/// (`format` pinned to `point_2d`, 0–1000 back). `None` when the model finds nothing, fails,
-/// or answers something else. The caller has checked that this window may be captured.
-pub(crate) async fn deep_point(
-    ctx: &AgentCtx,
-    llm: &LlmRouter,
-    frame: Rect,
-    goal: &str,
-    png: &[u8],
-) -> Option<(f64, f64)> {
-    let (client, model) = llm.pick(LlmRole::Deep);
-    let system = system_prompt(DEEP_PROMPT, &ctx.cfg.instructions);
-    if let Some(effort) = llm.deep_effort() {
-        let (image, (w, h)) = fit_for_claude(png)?;
-        let req = LlmRequest {
-            system,
-            messages: user(vec![
-                Part::ImagePng(image),
-                Part::Text(format!(
-                    "<goal>{goal}</goal>\n<image_size>{w}x{h} px</image_size>"
-                )),
-            ]),
-            max_tokens: CLAUDE_MAX_TOKENS_OUT,
-            effort: Some(effort),
-            json_schema: Some(claude_xy_schema()),
-        };
-        let res = client.complete(&model, &req).await.ok()?;
-        if res.stop != StopReason::EndTurn {
-            return None;
-        }
-        let v = parse_json(&res.text)?;
-        let (x, y) = (v.get("x")?.as_f64()?, v.get("y")?.as_f64()?);
-        Some(claude_point((x, y), (w, h), frame))
-    } else {
-        let req = LlmRequest {
-            system,
-            messages: user(vec![
-                Part::ImagePng(png.to_vec()),
-                Part::Text(format!(
-                    "<goal>{goal}</goal>\nGive the click point as point_2d, 0-1000 on each axis."
-                )),
-            ]),
-            max_tokens: HOLO_MAX_TOKENS,
-            effort: None,
-            json_schema: Some(holo_schema()),
-        };
-        let res = client.complete(&model, &req).await.ok()?;
-        holo_point(&res.text, frame)
-    }
 }

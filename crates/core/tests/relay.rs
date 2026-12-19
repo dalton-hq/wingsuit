@@ -5,6 +5,9 @@
 //! `FakeDriver` and a `FakeDecider`. `WINGSUIT_HOME` is process-wide, so every test holds
 //! [`ENV`].
 
+#[path = "support/clicker.rs"]
+mod clicker;
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -26,12 +29,12 @@ use wingsuit_proto::messages::{CoreMsg, Mark, NoFields, ShellMsg, TaskOverrides,
 use wingsuit_proto::screen::{Element, Rect, WindowInfo, WindowRef, WindowSnapshot};
 use wingsuit_trace::{MemorySink, names};
 
-/// Refusing LLM clients: no fallback path may reach a real Ollama on loopback.
+/// The fake planner on this Mac ([`clicker::Clicker`]); the cloud client refuses, so no path
+/// may reach a real model.
 fn no_llm() -> Option<LlmClients> {
-    let refuse = || Arc::new(wingsuit_llm::fake::FakeLlm::new(Vec::new()));
     Some(LlmClients {
-        anthropic: refuse(),
-        ollama: refuse(),
+        anthropic: Arc::new(wingsuit_llm::fake::FakeLlm::new(Vec::new())),
+        ollama: clicker::Clicker::new("Reply"),
     })
 }
 

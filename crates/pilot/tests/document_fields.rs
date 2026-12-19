@@ -82,38 +82,6 @@ async fn a_title_prefix_matching_two_documents_falls_through() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn quotes_only_the_requested_field_without_a_model() {
-    let body = "Invoice\nShipping: $1,250 for the crate\nTax: $30\nPickup time: 9:30\n";
-    for (q, expected) in [
-        (
-            "how much was shipping in the order doc?",
-            "Shipping: $1,250 for the crate",
-        ),
-        (
-            "what did we say the shipping costs again? it's in the order doc i left up",
-            "Shipping: $1,250 for the crate",
-        ),
-        (
-            "how much did we budget for shipping in the order file that is open",
-            "Shipping: $1,250 for the crate",
-        ),
-        (
-            "what's the pickup time in the order summary document",
-            "Pickup time: 9:30",
-        ),
-    ] {
-        let (end, calls) = ask(doc(body), q).await;
-        assert_eq!(calls, 0, "{q}");
-        assert_eq!(
-            end,
-            DriveEnd::Done {
-                answer: Some(expected.into())
-            }
-        );
-    }
-}
-
-#[tokio::test(start_paused = true)]
 async fn no_guess_or_partial_answer_when_the_request_or_document_is_ambiguous() {
     let q = "how much was shipping in the order doc";
     let text = "Shipping: $50";
@@ -131,26 +99,6 @@ async fn no_guess_or_partial_answer_when_the_request_or_document_is_ambiguous() 
     ] {
         let (end, calls) = ask(doc(body), request).await;
         assert_eq!(calls, 1, "{body} {request}");
-        assert!(!matches!(end, DriveEnd::Done { .. }));
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn no_local_answer_from_a_private_field_or_a_typed_secret() {
-    let q = "what is shipping in the order document";
-    let mut secure = doc("Shipping: $80");
-    secure.elements[0].secure = true;
-    let mut secret = doc("Shipping: $80");
-    secret.elements[0].label = "Password".into();
-    for snap in [
-        secure,
-        secret,
-        doc("Shipping: $40…"),
-        doc("Shipping: do-not-repeat"),
-        doc("Shipping: API key 123"),
-    ] {
-        let (end, calls) = ask(snap, q).await;
-        assert_eq!(calls, 0);
         assert!(!matches!(end, DriveEnd::Done { .. }));
     }
 }

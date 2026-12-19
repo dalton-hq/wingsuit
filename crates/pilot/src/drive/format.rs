@@ -1,15 +1,13 @@
 //! One native formatting change and an explicit Save. The menu equivalents
 //! act on the application's main document, which we check again at commit.
-use super::{AgentCtx, Deadline, DriveEnd, DriveHost, Goal, WindowInfo, edit, said_words, unled};
-use crate::{plan, risk::RiskCategory};
+use super::{AgentCtx, Deadline, DriveEnd, DriveHost, Goal, WindowInfo, edit};
+use crate::plan;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Command {
     SelectAll,
     Bigger,
     Smaller,
-    Left,
-    Right,
     Save,
     /// The whole selection at one exact size, in points, through the app's scripting.
     Size(u32),
@@ -21,8 +19,6 @@ impl Command {
             Self::SelectAll => ("Select all text", "cmd+a"),
             Self::Bigger => ("Increase font size", "cmd++"),
             Self::Smaller => ("Decrease font size", "cmd+-"),
-            Self::Left => ("Rotate left", "cmd+l"),
-            Self::Right => ("Rotate right", "cmd+r"),
             Self::Save => ("Save the document", "cmd+s"),
             // No key does this: the driver sets it through the app's scripting interface.
             Self::Size(_) => ("Set the font size", ""),
@@ -47,136 +43,13 @@ impl Command {
     }
 }
 
-struct Request<'a> {
-    name: &'a [&'a str],
-    change: Command,
-    review: bool,
-}
-
 /// Sizes a person can mean; anything else is a slip of the tongue, not a request.
 const SIZES: std::ops::RangeInclusive<u32> = 6..=96;
 /// Steps Bigger or Smaller may take toward a size before the run gives up.
 const MAX_SIZE_STEPS: usize = 24;
 
-/// Consume the whole request so a qualifier like “the heading only” or
-/// “don't save” never becomes a whole-document change.
-fn parse<'a>(words: &'a [&'a str]) -> Option<Request<'a>> {
-    let words = words.strip_suffix(&["it"]).unwrap_or(words);
-    let w = words.strip_suffix(&["and", "save"])?;
-    let w = w.strip_suffix(&["a", "bit"]).unwrap_or(w);
-    let (name, change, review) = match w {
-        [name @ .., "turn" | "rotate", "it", "upright"] => {
-            (name.strip_suffix(&["is", "sideways"])?, Command::Left, true)
-        }
-        ["rotate" | "turn", name @ .., "left" | "counterclockwise"] => (name, Command::Left, false),
-        ["rotate" | "turn", name @ .., "right" | "clockwise"] => (name, Command::Right, false),
-        _ => {
-            let (intro, change) = match w {
-                [a @ .., "bump", "the", "font", "up"]
-                | [a @ .., "increase", "the", "font", "size"]
-                | [a @ .., "make", "the", "font", "bigger" | "larger"] => (a, Command::Bigger),
-                [a @ .., "decrease", "the", "font", "size"]
-                | [a @ .., "make", "the", "font", "smaller"] => (a, Command::Smaller),
-                _ => return None,
-            };
-            let name = match intro {
-                ["i", "can", "barely" | "hardly", "read", name @ ..] | ["in", name @ ..] => {
-                    name.strip_suffix(&["in", "textedit"]).unwrap_or(name)
-                }
-                [] => intro,
-                _ => return None,
-            };
-            (name, change, false)
-        }
-    };
-    let name = match name {
-        [n @ .., "image" | "picture" | "photo" | "pic"] => n,
-        ["it"] => &[],
-        other => other,
-    };
-    Some(Request {
-        name,
-        change,
-        review,
-    })
-}
-
-pub(super) fn target<'a>(words: &'a [&'a str]) -> Option<(&'static str, &'a [&'a str])> {
-    let request = parse(words)?;
-    Some((request.app(), request.name))
-}
-
 /// The one app whose font commands the pilot drives.
 const RICH_TEXT: &str = "com.apple.TextEdit";
-
-impl Request<'_> {
-    fn app(&self) -> &'static str {
-        if self.change.needs_selection() {
-            RICH_TEXT
-        } else {
-            "com.apple.Preview"
-        }
-    }
-}
-
-pub(super) async fn run(
-    ctx: &AgentCtx,
-    win: &WindowInfo,
-    goal: &Goal,
-    host: &dyn DriveHost,
-    actions: &mut super::ActionLog,
-    ends: &Deadline<'_>,
-) -> Option<DriveEnd> {
-    use Command::{Save, SelectAll};
-    let said = said_words(&goal.text);
-    let words: Vec<_> = unled(&said).iter().map(String::as_str).collect();
-    let request = parse(&words)?;
-    let font = request.change.needs_selection();
-    let ask = || {
-        DriveEnd::Asked(if font {
-            "Which rich text document should I format?".into()
-        } else {
-            "Which picture should I rotate?".into()
-        })
-    };
-    if win.bundle_id != request.app() {
-        return None;
-    }
-    if plan::names_secret(&goal.text) || !edit::leased(ctx, win.win) {
-        return Some(DriveEnd::Stopped(edit::CHANGED.into()));
-    }
-    let windows = ctx.driver.visible_windows().await.unwrap_or_default();
-    let mut matches = windows.iter().filter(|w| {
-        w.win.pid == win.win.pid
-            && w.on_screen
-            && !w.title.is_empty()
-            && (request.name.is_empty() || edit::named(&w.title, request.name))
-    });
-    if !matches
-        .next()
-        .is_some_and(|w| w.win == win.win && w.title == win.title)
-        || matches.next().is_some()
-        || !ctx.driver.format_target(win, false).await
-    {
-        return Some(ask());
-    }
-    let commands = font
-        .then_some(SelectAll)
-        .into_iter()
-        .chain([request.change, Save]);
-    let steps = commands.map(|command| {
-        let (title, keys) = command.chord();
-        edit::Step {
-            title,
-            aim: super::Aim::Format(command),
-            keys: Some(keys),
-            text: None,
-            count: 0,
-            risk: (request.review && command == request.change).then_some(RiskCategory::Other),
-        }
-    });
-    Some(edit::execute(ctx, win, goal, host, actions, ends, steps.collect()).await)
-}
 
 fn step(command: Command) -> edit::Step {
     let (title, keys) = command.chord();
@@ -316,36 +189,4 @@ pub(super) async fn set_size(
     DriveEnd::Stopped(format!(
         "I couldn't reach {size} pt in {MAX_SIZE_STEPS} steps."
     ))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_exact_size_is_never_read_from_the_sentence() {
-        // The loop's model chooses the size tool; no rule claims these words first.
-        for text in [
-            "set the font in that memo doc to 14 pt and save it",
-            "set the font size to 12 and save",
-            "make the font size in the memo document 14 and save",
-            "change the font in memo to 11pt and save",
-        ] {
-            let words: Vec<_> = text.split_whitespace().collect();
-            assert!(parse(&words).is_none(), "{text}");
-        }
-    }
-    #[test]
-    fn partial_instructions_do_not_expand_to_a_whole_document_edit() {
-        for text in [
-            "make the font bigger on the title and save",
-            "don't increase the font size and save",
-            "make the font bigger and don't save",
-            "rotate it clockwise and close it",
-            "turn it upright and save",
-        ] {
-            let words: Vec<_> = text.split_whitespace().collect();
-            assert!(parse(&words).is_none(), "{text}");
-        }
-    }
 }

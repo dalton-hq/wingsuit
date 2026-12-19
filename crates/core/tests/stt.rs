@@ -6,6 +6,9 @@
 //! LLM clients refuse. No model, no mic, no network. The environment is process-wide, so every
 //! test holds [`ENV`].
 
+#[path = "support/clicker.rs"]
+mod clicker;
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -253,7 +256,7 @@ fn rig(socket: &Path, voiced: usize) -> Rig {
         llm: None,
         llm_clients: Some(LlmClients {
             anthropic: refuse(),
-            ollama: refuse(),
+            ollama: clicker::Clicker::new("Reply"),
         }),
         trace: TraceChoice::Memory(sink.clone()),
         ears: EarsChoice::Scripted(

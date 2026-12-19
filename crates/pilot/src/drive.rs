@@ -62,7 +62,6 @@ pub(crate) mod append;
 pub(crate) mod destination;
 pub(crate) mod dismiss;
 pub(crate) mod edit;
-mod fields;
 pub(crate) mod format;
 mod layout;
 pub(crate) mod link;
@@ -265,6 +264,12 @@ pub trait DriveHost: Send + Sync {
         false
     }
 
+    /// Whether the loop's first turn may share the request among agents, each running its own
+    /// goal at the same time as the others ([`TurnAnswer::agents`], [`DriveEnd::Split`]).
+    fn splits(&self) -> bool {
+        false
+    }
+
     /// Words the user said to this loop while it worked, oldest first, each given once. The
     /// loop adds them to its goal before it next looks and plans.
     fn steer(&self) -> Vec<String> {
@@ -276,9 +281,17 @@ pub trait DriveHost: Send + Sync {
 
     /// The loop is about to work in `win`: whether it may (it holds the window's lease).
     async fn enter(&self, win: &WindowInfo) -> bool;
-    /// Opens `page` in the browser in the background, as the web rule does, and returns the
-    /// browser window that shows it with the address verified there.
-    async fn go(&self, _page: &WebRequest) -> Result<(WindowInfo, String), StepOutcome> {
+    /// The model opened `win`'s app for the person to see (`"front": true`): bring it to the
+    /// front, when the request is the person's own and in view.
+    async fn show(&self, _win: &WindowInfo) {}
+    /// Opens `page` in the browser, behind the person's work unless `front` (the model said
+    /// they asked to see it), and returns the browser window that shows it with the address
+    /// verified there.
+    async fn go(
+        &self,
+        _page: &WebRequest,
+        _front: bool,
+    ) -> Result<(WindowInfo, String), StepOutcome> {
         Err(StepOutcome::Failed(copy::web_failed(None)))
     }
     /// The page answers only the real mouse: asks the user once whether the loop may use it, and
@@ -353,6 +366,9 @@ pub enum DriveEnd {
     /// The model handed the request to Wingsuit's own file tools ([`DriveHost::file_tools`]):
     /// the caller runs the one that takes it.
     Handoff,
+    /// The model shared the request among agents on its first turn ([`DriveHost::splits`]):
+    /// the caller starts one agent per share.
+    Split(Vec<crate::crew::Share>),
     Cancelled,
     /// An action ended the loop with this outcome (a blackout window, a refused risky action).
     Ended(StepOutcome),
@@ -391,8 +407,8 @@ impl Driven {
             }
             DriveEnd::Cancelled => StepOutcome::Cancelled,
             DriveEnd::Ended(out) => out.clone(),
-            // The file tool the caller runs next says how it went.
-            DriveEnd::Handoff => StepOutcome::Deferred,
+            // The file tool, or the agents, the caller runs next say how it went.
+            DriveEnd::Handoff | DriveEnd::Split(_) => StepOutcome::Deferred,
         }
     }
 }
@@ -419,6 +435,11 @@ pub struct Act {
     /// For `go`: the web address to open.
     #[serde(default)]
     pub url: Option<String>,
+    /// For `open` and `go`: true when the person asked to see the app or page themselves
+    /// ("open Safari"), so it comes to the front once open ([`DriveHost::show`]). Otherwise it
+    /// opens behind their work.
+    #[serde(default)]
+    pub front: Option<bool>,
     /// For `click`: a spot in this turn's picture, in the picture's pixels, for what has no
     /// number (a cell of a drawn board, a point on a canvas).
     #[serde(default)]
@@ -521,6 +542,10 @@ pub struct TurnAnswer {
     /// Elements to mark on screen, by this turn's numbers, with a short caption.
     #[serde(default, deserialize_with = "show::lenient")]
     pub show: Option<show::Show>,
+    /// The request shared among agents, on the first turn only and in place of acting: each
+    /// share is one agent's whole goal ([`DriveHost::splits`]).
+    #[serde(default)]
+    pub agents: Option<Vec<crate::crew::Share>>,
 }
 
 /// Parses one model turn: the JSON object, with whitespace or a code fence around it
@@ -555,7 +580,10 @@ pub fn parse_turn(text: &str) -> Result<TurnAnswer, String> {
             .filter(|t| !t.is_empty());
         (!s.n.is_empty() || !s.t.is_empty()).then_some(s)
     });
-    if turn.actions.is_empty() && !turn.done && turn.ask.is_none() {
+    if turn.agents.as_ref().is_some_and(Vec::is_empty) {
+        turn.agents = None;
+    }
+    if turn.actions.is_empty() && !turn.done && turn.ask.is_none() && turn.agents.is_none() {
         return Err("actions is empty, and done is false with no ask".into());
     }
     turn.actions.truncate(MAX_BATCH);
@@ -614,6 +642,7 @@ pub fn drive_schema() -> Value {
     };
     let n = json!({"type": "integer"});
     let string = json!({"type": "string"});
+    let boolean = json!({"type": "boolean"});
     let spot = json!({"type": "array", "items": {"type": "number"}});
     json!({
         "type": "object",
@@ -640,8 +669,8 @@ pub fn drive_schema() -> Value {
                     kind(&["key"], json!({"keys": string})),
                     kind(&["menu"], json!({"path": {"type": "array", "items": {"type": "string"}}})),
                     kind(&["scroll"], json!({"n": int_or_null, "dir": {"type": "string", "enum": ["up", "down"]}})),
-                    kind(&["open"], json!({"app": string})),
-                    kind(&["go"], json!({"url": string, "app": str_or_null})),
+                    kind(&["open"], json!({"app": string, "front": boolean})),
+                    kind(&["go"], json!({"url": string, "app": str_or_null, "front": boolean})),
                     // A union holds at most 16 variants: kinds with the same fields share one.
                     kind(&["leave", "wait"], json!({"text": string})),
                     kind(&["wait"], json!({"gone": string})),
@@ -652,6 +681,15 @@ pub fn drive_schema() -> Value {
             "answer": str_or_null,
             "ask": str_or_null,
             "checklist": str_or_null,
+            "agents": {"anyOf": [
+                {"type": "null"},
+                {"type": "array", "items": {
+                    "type": "object",
+                    "properties": {"app": str_or_null, "goal": string},
+                    "required": ["app", "goal"],
+                    "additionalProperties": false
+                }}
+            ]},
             "show": {"anyOf": [
                 {"type": "null"},
                 {
@@ -666,7 +704,7 @@ pub fn drive_schema() -> Value {
                 }
             ]}
         },
-        "required": ["note", "actions", "done", "answer", "ask", "checklist", "show"],
+        "required": ["note", "actions", "done", "answer", "ask", "checklist", "agents", "show"],
         "additionalProperties": false
     })
 }
@@ -1365,10 +1403,6 @@ async fn observe(
             return Err(e);
         }
     };
-    let sources = crate::sources::references(&goal.text);
-    // The goal reads one named file: the window must show that file. Words that seem to name
-    // several (or a "file size") leave the agent to read the window like any other goal.
-    let reading_file = !page && sources.len() == 1 && crate::sources::read_only(&goal.text);
     // The same window ID can now show another tab or another document.
     // Verify identity before building a prompt, including the first turn.
     if snap.info.win != win.win
@@ -1377,11 +1411,26 @@ async fn observe(
         || sysprompt::is_chrome(&snap.info)
         || !ctx.cfg.blackout_list().allows(&snap.info.bundle_id)
         || web::private_browser_window(&snap.info)
-        || (reading_file
-            && (snap.info.title != win.title
-                || sources[0]
-                    .window(std::slice::from_ref(&snap.info), &ctx.cfg)
-                    .is_none()))
+    {
+        return Err(wingsuit_hands::DriverError::NotFound(
+            "I can no longer verify the requested window.".into(),
+        ));
+    }
+    let sources = crate::sources::references(&goal.text);
+    // The goal reads one named file and the loop was given that file's window: it reads that
+    // document alone, and the window must still show it. Started anywhere else, the agent works
+    // like on any goal: it opens the file, or hands the request to the file tools.
+    let reading_file = !page
+        && sources.len() == 1
+        && crate::sources::read_only(&goal.text)
+        && sources[0]
+            .window(std::slice::from_ref(win), &ctx.cfg)
+            .is_some();
+    if reading_file
+        && (snap.info.title != win.title
+            || sources[0]
+                .window(std::slice::from_ref(&snap.info), &ctx.cfg)
+                .is_none())
     {
         return Err(wingsuit_hands::DriverError::NotFound(
             "I can no longer verify the requested window.".into(),
@@ -2925,7 +2974,7 @@ impl Required {
                     "with" | "containing" | "saying" | "titled" | "called"
                 )
             }));
-        let after_save = launch_after_save(&goal.text).map(|job| job.name);
+        let after_save = launch_after_save(&goal.text);
         let write = write
             || (after_save.is_some()
                 && w.first()
@@ -3632,7 +3681,11 @@ fn describe(act: &Act, obs: &Observed) -> (String, String) {
 
 /// The window of `app` on screen: its focused one, else the first. Waits up to
 /// [`OPEN_WAIT`] for a just-opened app's first window.
-async fn app_window(ctx: &AgentCtx, app: &str, opened: Option<WindowInfo>) -> Option<WindowInfo> {
+pub(crate) async fn app_window(
+    ctx: &AgentCtx,
+    app: &str,
+    opened: Option<WindowInfo>,
+) -> Option<WindowInfo> {
     if let Some(w) = opened.filter(|w| w.on_screen) {
         return Some(w);
     }
@@ -3966,7 +4019,7 @@ const PRIVATE_APPS: [(&str, &str); 6] = [
 
 /// Whether `app` is on the blackout list: by a running window's bundle id, else by the
 /// built-in list's names.
-async fn private_app(ctx: &AgentCtx, app: &str) -> bool {
+pub(crate) async fn private_app(ctx: &AgentCtx, app: &str) -> bool {
     let blackout = ctx.cfg.blackout_list();
     let name = app.trim();
     let running = ctx.driver.list_windows().await.unwrap_or_default();
@@ -4037,7 +4090,7 @@ async fn go(
     {
         return Did::failed(copy::DRIVE_NO_PASSWORDS);
     }
-    let (next, address) = match host.go(&asked).await {
+    let (next, address) = match host.go(&asked, act.front == Some(true)).await {
         Ok(found) => found,
         Err(StepOutcome::Cancelled) => return Did::end(false, "stopped", DriveEnd::Cancelled),
         Err(out @ StepOutcome::WouldDo { .. }) => {
@@ -4959,6 +5012,9 @@ async fn act_one(
                 if !host.enter(&next).await {
                     return Did::end(false, "stopped", DriveEnd::Cancelled);
                 }
+                if act.front == Some(true) {
+                    host.show(&next).await;
+                }
                 *win = next;
                 return Did::ok(format!(
                     "done: now in {} — \"{}\"",
@@ -5149,6 +5205,9 @@ async fn act_one(
                 }
                 if !host.enter(&next).await {
                     return Did::end(false, "stopped", DriveEnd::Cancelled);
+                }
+                if act.front == Some(true) {
+                    host.show(&next).await;
                 }
                 *win = next;
                 if windowless(win) {
@@ -6378,7 +6437,8 @@ fn show_end(ctx: &AgentCtx, end: &DriveEnd) {
         DriveEnd::Done { answer: None }
         | DriveEnd::Cancelled
         | DriveEnd::Ended(_)
-        | DriveEnd::Handoff => {}
+        | DriveEnd::Handoff
+        | DriveEnd::Split(_) => {}
     }
 }
 
@@ -6461,14 +6521,10 @@ async fn run(
     // What the launch leaves to do, as the done check reads it. Words the user adds join it.
     let mut follow_up = launch.as_ref().map(|l| Launch {
         pending: l.pending,
-        page: None,
         follow_up: l.follow_up.clone(),
     });
     let mut required = Required::for_goal(goal, launch.as_ref());
     let mut pending = launch.as_ref().map(|l| l.pending);
-    if page.is_none() {
-        *page = launch.and_then(|l| l.page);
-    }
     let browser_controls = browser_navigation(goal);
     let mut navigated = false;
     // How many tabs the pinned page's window had when the last batch ran: one more after a step
@@ -6585,52 +6641,6 @@ async fn run(
         }
         if sysprompt::is_prompt(win) {
             return blocked_end(ctx, copy::MACOS_PROMPT);
-        }
-        let first = *turns == 0 && history.is_empty();
-        // A shortcut can do the whole goal on the first turn, without a model.
-        let mut shortcut = None;
-        if first && let Some(request) = link::Request::parse(&goal.text) {
-            let line = host.line("Click");
-            let end = request.run(ctx, win, goal, &mut actions.attempts).await;
-            host.line_end(
-                line,
-                matches!(
-                    end,
-                    DriveEnd::Ended(StepOutcome::Done { .. } | StepOutcome::WouldDo { .. })
-                ),
-            );
-            shortcut = Some(end);
-        } else if first && page.is_none() {
-            shortcut = fields::run(ctx, win, goal).await;
-            if shortcut.is_none() {
-                shortcut = edit::run(ctx, win, goal, host, actions, &ends).await;
-            }
-            if shortcut.is_none() {
-                shortcut = format::run(ctx, win, goal, host, actions, &ends).await;
-            }
-        }
-        if let Some(end) = shortcut {
-            // What the user said or typed while it worked changes the goal: with a model to
-            // plan with, the loop goes on with it rather than end on a goal they changed.
-            let added = if ctx.llm.is_some() {
-                added_before_done(&end, host)
-            } else {
-                None
-            };
-            let Some(added) = added else {
-                return end;
-            };
-            // The shortcut's steps are not in the history: the plan is told they did the goal.
-            history.push("The goal as it read before the user added to it is done.".into());
-            take_added(
-                &added,
-                &mut unheard,
-                &mut steered,
-                &mut follow_up,
-                &mut required,
-                &mut history,
-            );
-            continue;
         }
         let Some(llm) = ctx.llm.as_ref() else {
             return DriveEnd::Stopped(copy::DRIVE_NO_MODEL.into());
@@ -7011,6 +7021,22 @@ async fn run(
         };
         drafted = None;
         unheard.words.clear();
+        // The request shared among agents: on the first turn, before anything ran, and only
+        // where the host may start them. Anywhere else the agent is told to do it itself.
+        if let Some(shares) = plan.agents.as_deref() {
+            if turn == 1
+                && history.is_empty()
+                && host.splits()
+                && let Some(shares) = crate::crew::usable(shares)
+            {
+                span.attr("outcome", json!("split")).end();
+                return DriveEnd::Split(shares);
+            }
+            if plan.actions.is_empty() && !plan.done && plan.ask.is_none() {
+                history.push(copy::DRIVE_NO_SPLIT.into());
+                continue;
+            }
+        }
         let before = checklist.as_deref().map(Tally::of);
         if let Some(list) = &plan.checklist {
             // Line by line, as the model wrote it: only its length is cut.
@@ -7797,26 +7823,6 @@ const QUESTIONS: [&str; 21] = [
     "how much", "how long", "how's", "hows", "how is", "how are", "is", "are", "did i", "do i",
     "have i",
 ];
-/// Words for many things at once.
-const QUANTIFIERS: [&str; 17] = [
-    "all",
-    "every",
-    "each",
-    "both",
-    "everything",
-    "anything",
-    "everyone",
-    "two",
-    "three",
-    "four",
-    "five",
-    "six",
-    "seven",
-    "eight",
-    "nine",
-    "ten",
-    "few",
-];
 /// Verbs that open a request no rule knows, said with no command verb the rules know (the
 /// rules then hear the words as dictation). Pinned.
 const GOAL_VERBS: [&str; 34] = [
@@ -7867,20 +7873,6 @@ const OBJECT_STARTS: [&str; 18] = [
 ];
 /// Pronouns that make a later task depend on an earlier one: "… and save *it* as notes.txt".
 const PRONOUNS: [&str; 5] = ["it", "them", "that", "this", "those"];
-/// Words that carry no content, for the length rule.
-const STOP_WORDS: [&str; 40] = [
-    "the", "a", "an", "to", "of", "and", "or", "in", "on", "at", "for", "with", "from", "by", "my",
-    "me", "i", "it", "this", "that", "these", "those", "is", "are", "be", "so", "up", "down",
-    "out", "please", "just", "then", "now", "into", "onto", "your", "you", "its", "our", "we",
-];
-/// Content words that make a command a goal on their own.
-const LONG: usize = 9;
-/// Verbs that, opening a later clause ("the intro reads weird, swap the first two lines"), ask
-/// for a change to what is up, on top of [`GOAL_VERBS`].
-const CHANGE_VERBS: [&str; 14] = [
-    "fix", "swap", "replace", "change", "add", "write", "insert", "remove", "stick", "put", "move",
-    "fill", "update", "correct",
-];
 /// Words that join a clause to the one before ("… n save", "…, then save").
 const JOINS: [&str; 6] = ["and", "n", "&", "then", "also", "so"];
 /// Words after a closing "save" that change nothing ("save it pls").
@@ -7912,22 +7904,6 @@ fn plans_own(words: &[String]) -> bool {
         || words
             .windows(2)
             .any(|w| (w[0] == "i" || w[0] == "we") && w[1] == "will")
-}
-
-/// A clause after the first that asks for a change ("oh and butter, stick it at the bottom").
-fn later_clause_asks(text: &str) -> bool {
-    let text = text.replace("...", "…");
-    text.split([',', ';', '…']).skip(1).any(|clause| {
-        let words = said_words(clause);
-        let mut w = unfilled(&words);
-        while w.first().is_some_and(|x| JOINS.contains(&x.as_str())) {
-            w = unfilled(&w[1..]);
-        }
-        w.first().is_some_and(|first| {
-            GOAL_VERBS.contains(&first.as_str()) || CHANGE_VERBS.contains(&first.as_str())
-        }) && !says_you(w)
-            && !plans_own(w)
-    })
 }
 
 /// Lower-case words, apostrophes made straight.
@@ -8114,52 +8090,6 @@ fn is_request(words: &[String]) -> bool {
     crate::spans::COMMAND_VERBS.contains(&first.as_str()) || asks_for_something(w)
 }
 
-/// A named document must not silently become whichever app has focus while
-/// its window is opening. Use the same filename rules for routing and acting.
-pub(crate) struct LocalDocument {
-    app: &'static str,
-    name: Vec<String>,
-}
-
-impl LocalDocument {
-    pub(crate) fn named(&self) -> bool {
-        !self.name.is_empty()
-    }
-
-    pub(crate) fn matches(&self, w: &WindowInfo) -> bool {
-        self.app == w.bundle_id
-            && edit::named(
-                &w.title,
-                &self.name.iter().map(String::as_str).collect::<Vec<_>>(),
-            )
-    }
-}
-
-/// Keep edits and Save together even without a configured language model.
-pub(crate) fn local_document(text: &str) -> Option<LocalDocument> {
-    const TEXT: &str = "com.apple.TextEdit";
-    let said = said_words(text);
-    let words: Vec<_> = unled(&said).iter().map(String::as_str).collect();
-    let (app, name) = if let Some(target) = format::target(&words) {
-        target
-    } else if let Some(name) = fields::target(&words) {
-        (TEXT, name)
-    } else {
-        return local_edit(text);
-    };
-    Some(LocalDocument {
-        app,
-        name: name.iter().map(|s| (*s).to_owned()).collect(),
-    })
-}
-
-pub(crate) fn local_edit(text: &str) -> Option<LocalDocument> {
-    Some(LocalDocument {
-        app: "com.apple.TextEdit",
-        name: edit::target(text)?,
-    })
-}
-
 /// "Reconcile it" refers back to the first clause even if the splitter doesn't
 /// know "reconcile". Keep this test local to a request with a known first step.
 fn dependent_request(words: &[String]) -> bool {
@@ -8190,7 +8120,6 @@ enum FollowUp {
 
 struct Launch {
     pending: FollowUp,
-    page: Option<WebRequest>,
     follow_up: String,
 }
 
@@ -8216,16 +8145,9 @@ pub(crate) fn joined_clauses(text: &str) -> Option<(&str, &str)> {
     None
 }
 
-pub(crate) struct LaunchAfterSave {
-    pub edit: String,
-    pub launch: String,
-    pub name: String,
-    pub background: bool,
-}
-
-/// Split only the final independent launch, leaving earlier actions and
-/// operand spellings intact. This same boundary governs planner completion.
-pub(crate) fn launch_after_save(text: &str) -> Option<LaunchAfterSave> {
+/// The app a goal opens once its save is done: only the final independent launch, leaving
+/// earlier actions and operand spellings intact. The done check reads it.
+fn launch_after_save(text: &str) -> Option<String> {
     if !text.split_whitespace().any(|w| {
         w.trim_end_matches([',', ';', '.', '…', '!'])
             .eq_ignore_ascii_case("save")
@@ -8250,7 +8172,7 @@ pub(crate) fn launch_after_save(text: &str) -> Option<LaunchAfterSave> {
         || words
             .iter()
             .any(|w| matches!(w.as_str(), "don't" | "dont" | "never" | "not"))
-        || web::parse(tail).is_some()
+        || web::names_address(tail)
     {
         return None;
     }
@@ -8260,12 +8182,7 @@ pub(crate) fn launch_after_save(text: &str) -> Option<LaunchAfterSave> {
     if crate::files::explicit(&format!("open {name}")).is_some() {
         return None;
     }
-    Some(LaunchAfterSave {
-        edit: before.to_owned(),
-        launch: launch.to_owned(),
-        name,
-        background: quiet.is_some(),
-    })
+    Some(name)
 }
 
 /// Only an explicit first clause may authorize showing an application. A model's
@@ -8289,9 +8206,7 @@ pub(crate) fn background_open(text: &str) -> Option<String> {
     if !text.to_ascii_lowercase().contains("background") {
         return None;
     }
-    let opening = |s: &str| {
-        requested_app(s).is_some() || web::parse(s).is_some() || destination::needs_plan(s)
-    };
+    let opening = |s: &str| requested_app(s).is_some() || web::names_address(s);
     let first = joined_clauses(text).map_or(text, |(first, _)| first.trim_end());
     // Keep the user's follow-up verbatim, including case and any dictated spaces.
     for modifier in ["in the background", "in background"] {
@@ -8321,20 +8236,6 @@ pub(crate) fn background_open(text: &str) -> Option<String> {
         {
             return Some(format!("{command}{}", &text[first.len()..]));
         }
-        // A presentation preference may follow an entire web goal, but
-        // words after a dictation verb belong to the requested text.
-        if first.len() != text.len()
-            && let Some(goal) = strip(text)
-            && !said_words(&goal).iter().any(|w| {
-                matches!(
-                    w.as_str(),
-                    "type" | "write" | "dictate" | "paste" | "say" | "insert"
-                )
-            })
-            && (destination::needs_plan(&goal) || web_target(&goal).is_some())
-        {
-            return Some(goal);
-        }
     }
     None
 }
@@ -8343,7 +8244,7 @@ pub(crate) fn background_open(text: &str) -> Option<String> {
 /// leave the whole follow-up inside the app name, or in a dictation span.
 fn launch_follow_up(text: &str) -> Option<Launch> {
     let text = crate::text::unfilled(text);
-    let (target, mut rest) = joined_clauses(&text)?;
+    let (target, rest) = joined_clauses(&text)?;
     let said = said_words(target);
     let words = unled(&said);
     let opening = match words {
@@ -8355,19 +8256,7 @@ fn launch_follow_up(text: &str) -> Option<Launch> {
         }
         _ => false,
     };
-    let mut page = web::parse(target);
-    // "Open Safari and go to … then click …" and "In Safari, open …
-    // and click …" both specify a single destination in two clauses.
-    if (opening || matches!(words.first().map(String::as_str), Some("in" | "on")))
-        && page.is_none()
-        && let Some((navigation, tail)) = joined_clauses(rest)
-        && let Some(request) = web::parse(&format!("{target} and {navigation}"))
-        && request.browser.is_some()
-    {
-        page = Some(request);
-        rest = tail;
-    }
-    if !opening && page.is_none() {
+    if !opening {
         return None;
     }
     // Require a target before the join. Do not scan into dictated text looking
@@ -8389,22 +8278,12 @@ fn launch_follow_up(text: &str) -> Option<Launch> {
     if plans_own(next) {
         return None;
     }
-    // Literal dictation and concrete app steps are already executable. A URL
-    // needs its destination verified before even a simple click or scroll.
-    if page.is_none()
-        && (matches!(
-            verb,
-            "open"
-                | "launch"
-                | "switch"
-                | "type"
-                | "click"
-                | "press"
-                | "scroll"
-                | "paste"
-                | "select"
-        ) || starts_with(next, "write that")
-            || (verb == "write" && crate::spans::quoted_after(rest, verb)))
+    // Literal dictation and concrete app steps are already executable.
+    if (matches!(
+        verb,
+        "open" | "launch" | "switch" | "type" | "click" | "press" | "scroll" | "paste" | "select"
+    ) || starts_with(next, "write that")
+        || (verb == "write" && crate::spans::quoted_after(rest, verb)))
     {
         return None;
     }
@@ -8417,177 +8296,15 @@ fn launch_follow_up(text: &str) -> Option<Launch> {
         FollowUp::Answer
     } else if verb == "scroll" {
         FollowUp::Scroll
-    } else if page.is_some() || dependent_request(next) {
+    } else if dependent_request(next) {
         FollowUp::Act
     } else {
         return None;
     };
     Some(Launch {
         pending,
-        page,
         follow_up: rest.to_owned(),
     })
-}
-
-/// A dependent launch must not fall back to a single pick, even if the
-/// opening step fired mid-sentence or a planning model isn't configured.
-pub(crate) fn launch_goal(text: &str) -> bool {
-    !crate::plan::names_secret(text)
-        && !crate::teach::is_how_to(text)
-        && launch_follow_up(text).is_some()
-}
-
-pub(crate) fn web_target(text: &str) -> Option<WebRequest> {
-    if crate::plan::names_secret(text) || crate::teach::is_how_to(text) {
-        return None;
-    }
-    launch_follow_up(text)?.page
-}
-
-/// "Look at the example and do the same" needs the observation and the instruction
-/// together. "Look at" on its own is also common in dictation.
-fn inspect_then_act(words: &[String]) -> bool {
-    if says_you(words) {
-        return false;
-    }
-    let after = match words {
-        [first, ..] if matches!(first.as_str(), "find" | "search" | "read" | "check") => 2,
-        _ if starts_with(words, "look at") || starts_with(words, "look up") => 3,
-        _ => return false,
-    };
-    words.iter().enumerate().skip(after).any(|(i, word)| {
-        matches!(word.as_str(), "and" | "then") && dependent_request(unfilled(&words[i + 1..]))
-    })
-}
-
-/// Whether a request goes to the task loop instead of the fast path (rules, shortcuts, skills,
-/// the picker). A goal is: a request to a teammate ("can you …", "yo …"), a question for an
-/// answer ("what's the total …", "tell me …"), commands that depend on each other ("… and save
-/// it as notes.txt"), many things at once ("all",
-/// "every", "three"), words that ask for something no command verb names ("bump the font up",
-/// "get rid of that draft"), or a long command no rule matches. Never a request that names a
-/// secret field, and never a how-to question (teach mode shows those). Words dictated with no
-/// command stay dictation ("see you at five"). Two commands the rules could not split ("save
-/// the draft before you send it") are not a goal: the Plan role splits them into fast steps,
-/// and any of those that would ask hands off to the loop.
-pub fn wants_loop(text: &str, tasks: &[crate::plan::TaskSpec]) -> bool {
-    use crate::plan::{self, Secret};
-    if tasks.is_empty()
-        || plan::names_secret(text)
-        || tasks.iter().any(|t| t.secret != Secret::None)
-        || crate::teach::is_how_to(text)
-    {
-        return false;
-    }
-    // A phrase inside an explicit text value ("type tell me the total")
-    // is never a second instruction. Route on the commands alone in this case.
-    let commands;
-    let routing_text = if tasks.iter().any(|t| {
-        t.dictation
-            .as_deref()
-            .is_some_and(|d| d.trim() != t.text.trim())
-    }) {
-        commands = tasks
-            .iter()
-            .map(|t| t.text.as_str())
-            .collect::<Vec<_>>()
-            .join(" and ");
-        &commands
-    } else {
-        text
-    };
-    let all = said_words(&crate::spans::command_shape(routing_text));
-    let all = unfilled(&all);
-    let rest = unled(all);
-    let led = rest.len() < all.len();
-    // Words the rules heard as dictation only: a lead or a "tell me" sends them to the loop
-    // only when a request follows ("can you jot…"), not words dictated to someone ("can you
-    // pick up milk", "let me know when you land").
-    let dictated = tasks.iter().all(|t| {
-        t.dictation
-            .as_deref()
-            .is_some_and(|d| d.trim() == t.text.trim())
-    });
-    let tell_me = if dictated {
-        TELL_ME.iter().any(|p| starts_with(rest, p)) && !says_you(rest)
-    } else {
-        TELL_ME.iter().any(|p| holds(all, p))
-    };
-    if tell_me || is_question(rest) || (led && (!dictated || is_request(rest))) {
-        return true;
-    }
-    // A change and a save, or a change asked in a clause the rules heard as dictation, in one
-    // app: one goal. Two apps named go to agents side by side instead.
-    let mut apps: Vec<String> = tasks
-        .iter()
-        .filter_map(|t| t.app_hint.as_deref().map(str::to_lowercase))
-        .collect();
-    apps.sort();
-    apps.dedup();
-    if apps.len() <= 1 && !plans_own(all) {
-        let dictated_change = tasks.iter().any(|t| {
-            t.dictation
-                .as_deref()
-                .is_some_and(|d| d.trim() == t.text.trim())
-                && later_clause_asks(&crate::spans::command_shape(&t.text))
-        });
-        if dictated_change || ends_in_save(all) || inspect_then_act(rest) || launch_goal(text) {
-            return true;
-        }
-    }
-    for t in tasks {
-        let words = said_words(&crate::spans::command_shape(&t.text));
-        let dictation_only = t
-            .dictation
-            .as_deref()
-            .is_some_and(|d| d.trim() == t.text.trim());
-        if dictation_only {
-            if asks_for_something(&words) {
-                return true;
-            }
-            continue;
-        }
-        if plan::shortcut_for(&t.text).is_some() && words.len() <= 3 {
-            continue;
-        }
-        if asks_for_something(&words) || words.iter().any(|w| QUANTIFIERS.contains(&w.as_str())) {
-            return true;
-        }
-        let content = words
-            .iter()
-            .filter(|w| !STOP_WORDS.contains(&w.as_str()))
-            .count();
-        if content >= LONG {
-            return true;
-        }
-    }
-    // A later task that works on what an earlier one made: one goal, not two steps.
-    tasks.len() > 1
-        && tasks[1..].iter().any(|t| {
-            let w = said_words(&t.text);
-            w.get(1).is_some_and(|x| PRONOUNS.contains(&x.as_str()))
-        })
-}
-
-#[cfg(test)]
-mod destination_handoff_tests {
-    use super::*;
-
-    #[test]
-    fn an_indirect_goal_keeps_its_background_preference_and_follow_up() {
-        let goal = "open a way to play a tile puzzle and solve it";
-        assert!(destination::needs_plan(goal));
-        assert_eq!(
-            background_open(&format!("{goal} in the background")).as_deref(),
-            Some(goal)
-        );
-        assert_eq!(
-            background_open("open Notes and type in the background"),
-            None
-        );
-        let page = web_target("open https://example.org/Docs?x=1&y=2 and click Help").unwrap();
-        assert_eq!(page.url, "https://example.org/Docs?x=1&y=2");
-    }
 }
 
 #[cfg(test)]

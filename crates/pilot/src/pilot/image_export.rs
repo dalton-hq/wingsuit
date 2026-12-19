@@ -166,7 +166,6 @@ fn failed(why: &str) -> StepOutcome {
 
 impl Turn {
     pub(super) async fn export_image(&self, request: Result<Request, &'static str>) {
-        lock(&self.shared.fired).remove(&self.utterance);
         self.ctx.undo.lock().await.begin_task();
         lock(&self.shared.last_agents).clear();
         self.ctx.tracer.mark(

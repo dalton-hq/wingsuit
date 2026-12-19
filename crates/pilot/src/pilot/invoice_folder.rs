@@ -46,39 +46,21 @@ fn parse(query: &str) -> Option<Request> {
     } else {
         return None;
     };
-    let vendor = if let Some(subject) = question
-        .strip_prefix("there's ")
-        .or_else(|| question.strip_prefix("there is "))
-    {
-        let (subject, ask) = subject.split_once(" one ")?;
-        if !matches!(
-            ask,
-            "what's the damage"
-                | "what is the damage"
-                | "what's the total"
-                | "how much is it"
-                | "what's the amount due"
-        ) {
-            return None;
-        }
-        subject.strip_prefix("the ").unwrap_or(subject)
-    } else {
-        let phrase = question
-            .strip_prefix("what's ")
-            .or_else(|| question.strip_prefix("what is "))
-            .unwrap_or(question);
-        let phrase = phrase.strip_prefix("the ").unwrap_or(phrase);
-        [
-            "amount due for ",
-            "invoice total for ",
-            "total for ",
-            "total due for ",
-            "how much do i owe ",
-            "how much is the invoice from ",
-        ]
-        .into_iter()
-        .find_map(|p| phrase.strip_prefix(p))?
-    };
+    let phrase = question
+        .strip_prefix("what's ")
+        .or_else(|| question.strip_prefix("what is "))
+        .unwrap_or(question);
+    let phrase = phrase.strip_prefix("the ").unwrap_or(phrase);
+    let vendor = [
+        "amount due for ",
+        "invoice total for ",
+        "total for ",
+        "total due for ",
+        "how much do i owe ",
+        "how much is the invoice from ",
+    ]
+    .into_iter()
+    .find_map(|p| phrase.strip_prefix(p))?;
     if vendor.is_empty()
         || vendor.split_whitespace().count() > 5
         || folder.split_whitespace().count() > 4
@@ -116,7 +98,7 @@ fn parse(query: &str) -> Option<Request> {
 }
 
 pub(super) fn request(text: &str) -> Option<Option<Request>> {
-    if !mentions_folder(text) || files::folder_request(text).is_some() {
+    if !mentions_folder(text) {
         return None;
     }
     if text.contains(['/', '\\', '~', ':']) || text.split_whitespace().any(|s| s.starts_with('.')) {
@@ -127,7 +109,7 @@ pub(super) fn request(text: &str) -> Option<Option<Request>> {
     if !phrase.split_whitespace().any(|w| {
         matches!(
             w,
-            "what" | "what's" | "how" | "total" | "owe" | "damage" | "due" | "amount"
+            "what" | "what's" | "how" | "total" | "owe" | "due" | "amount"
         )
     }) {
         return None;
@@ -141,7 +123,6 @@ fn waiting(message: &str) -> StepOutcome {
 
 impl Turn {
     pub(super) async fn invoice_question(&self, request: Option<Request>) {
-        lock(&self.shared.fired).remove(&self.utterance);
         self.ctx.undo.lock().await.begin_task();
         lock(&self.shared.last_agents).clear();
         self.ctx.tracer.mark(

@@ -1,11 +1,11 @@
-//! Web requests by rule: "open example.com in safari", "look up octopus on wikipedia".
+//! Web pages the agent opens with its `go` action, and the checks around them.
 //!
-//! Opening a web page needs no model and no look at a window. [`parse`] reads the words (pure);
-//! [`Opener`] hands the address to the browser in the mode selected by the pilot.
+//! The agent loop picks the address; this module keeps it honest: https only, the page
+//! verified by its loaded address before anything acts on it, [`Opener`] handing the address
+//! to the browser in the background unless the person asked to see it.
 //!
-//! Local-only mode does not block this rule. An address or a Wikipedia lookup the user asks
-//! for is their own browsing, in their own browser: Wingsuit itself sends nothing off this Mac.
-//! Local only covers what Wingsuit sends; a page you ask it to open is your browser's request.
+//! An address the person asks for is their own browsing, in their own browser: Wingsuit itself
+//! sends nothing off this Mac. Local only covers what Wingsuit sends.
 
 use std::path::Path;
 use std::time::Duration;
@@ -16,7 +16,6 @@ use tokio::time::timeout;
 use wingsuit_proto::screen::{Element, Rect, WindowInfo, WindowSnapshot};
 use wingsuit_proto::secret;
 
-use crate::spans::COMMAND_VERBS;
 use crate::{agent::AgentCtx, copy, drive::edit, files, step::StepOutcome};
 
 /// A browser the user can name.
@@ -38,26 +37,6 @@ pub struct WebRequest {
     pub url: String,
     /// The browser the words named; `None` is the user's default.
     pub browser: Option<Browser>,
-}
-
-/// The web request these words are, when they are nothing else: an address to open, or
-/// something to look up on Wikipedia, with an optional browser. `None` for anything with more
-/// to it (a follow-up, typing, a file name, an app) and for words that name a secret field.
-/// It reads the words whatever the privacy mode: the page is the user's browsing, not
-/// something Wingsuit sends (see the module).
-pub fn parse(text: &str) -> Option<WebRequest> {
-    if secret::names_secret(text) {
-        return None;
-    }
-    let tokens: Vec<&str> = text.split_whitespace().map(bare).collect();
-    let mut said = Said::new(tokens.into_iter().filter(|t| !t.is_empty()).collect());
-    let browser = said.take_browser();
-    // A browser or a tab: the words are about the web.
-    let webby = browser.is_some() || text.to_lowercase().contains("new tab");
-    let url = wikipedia(&said)
-        .filter(|_| !asks_more_after_a_pause(text))
-        .or_else(|| address(&said, webby))?;
-    Some(WebRequest { url, browser })
 }
 
 /// Prefer the loaded top-level document URL. An unfocused browser toolbar
@@ -314,203 +293,6 @@ fn bare(token: &str) -> &str {
     }
 }
 
-/// The words as said, and in lower case for matching.
-struct Said<'a> {
-    words: Vec<&'a str>,
-    low: Vec<String>,
-}
-
-/// Words that lead a request and change nothing.
-const LEAD_IN: [&[&str]; 19] = [
-    &["hey"],
-    &["ok"],
-    &["okay"],
-    &["so"],
-    &["um"],
-    &["uh"],
-    &["alright"],
-    &["yeah"],
-    &["please"],
-    &["just"],
-    &["now"],
-    &["wingsuit"],
-    &["can", "you"],
-    &["could", "you"],
-    &["would", "you"],
-    &["let's"],
-    &["i", "want", "to"],
-    &["i", "wanna"],
-    &["i", "need", "to"],
-];
-/// Words that trail a request and change nothing.
-const TAIL: [&[&str]; 13] = [
-    &["please"],
-    &["thanks"],
-    &["thank", "you"],
-    &["for", "me"],
-    &["real", "quick"],
-    &["really", "quick"],
-    &["quickly"],
-    &["right", "now"],
-    &["for", "a", "sec"],
-    &["for", "a", "second"],
-    &["if", "you", "can"],
-    &["in", "a", "new", "tab"],
-    &["in", "a", "new", "window"],
-];
-const BROWSER_NAMES: [(&[&str], Browser); 10] = [
-    (&["dia"], Browser::Dia),
-    (&["google", "chrome"], Browser::Chrome),
-    (&["chrome"], Browser::Chrome),
-    (&["safari"], Browser::Safari),
-    (&["firefox"], Browser::Firefox),
-    (&["arc"], Browser::Arc),
-    (&["brave", "browser"], Browser::Brave),
-    (&["brave"], Browser::Brave),
-    (&["microsoft", "edge"], Browser::Edge),
-    (&["edge"], Browser::Edge),
-];
-
-impl<'a> Said<'a> {
-    fn new(words: Vec<&'a str>) -> Self {
-        let low = words
-            .iter()
-            .map(|w| w.to_lowercase().replace('’', "'"))
-            .collect();
-        let mut said = Said { words, low };
-        said.trim();
-        said
-    }
-
-    fn len(&self) -> usize {
-        self.words.len()
-    }
-
-    fn starts(&self, phrase: &[&str]) -> bool {
-        self.len() >= phrase.len() && self.low.iter().zip(phrase).all(|(a, b)| a == b)
-    }
-
-    fn ends(&self, phrase: &[&str]) -> bool {
-        self.len() >= phrase.len()
-            && self.low[self.len() - phrase.len()..]
-                .iter()
-                .zip(phrase)
-                .all(|(a, b)| a == b)
-    }
-
-    fn drop_front(&mut self, n: usize) {
-        self.words.drain(..n);
-        self.low.drain(..n);
-    }
-
-    fn drop_back(&mut self, n: usize) {
-        self.words.truncate(self.len() - n);
-        self.low.truncate(self.words.len());
-    }
-
-    /// Takes the first of `phrases` the words start with.
-    fn eat(&mut self, phrases: &[&[&str]]) -> bool {
-        match phrases.iter().find(|p| self.starts(p)) {
-            Some(p) => {
-                self.drop_front(p.len());
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// Drops the lead-in and trailing words that change nothing.
-    fn trim(&mut self) {
-        while self.eat(&LEAD_IN) {}
-        while let Some(p) = TAIL.iter().find(|p| self.ends(p)) {
-            self.drop_back(p.len());
-        }
-    }
-
-    /// The browser the words name ("… in safari", "in chrome, …", "open safari and …"), taken
-    /// out of them.
-    fn take_browser(&mut self) -> Option<Browser> {
-        let found = self.browser_at_end().or_else(|| self.browser_at_start());
-        self.trim();
-        found
-    }
-
-    fn browser_at_end(&mut self) -> Option<Browser> {
-        let noun = usize::from(self.ends(&["browser"]) && !self.ends(&["brave", "browser"]));
-        for (name, browser) in BROWSER_NAMES {
-            let after = name.len() + noun;
-            if self.len() <= after {
-                continue;
-            }
-            let at = self.len() - after;
-            if !self.low[at..at + name.len()].iter().eq(name.iter()) {
-                continue;
-            }
-            // "in the edge browser", never "living on the edge".
-            let article = usize::from(
-                noun == 1 && at > 0 && matches!(self.low[at - 1].as_str(), "the" | "my"),
-            );
-            let Some(prep) = at.checked_sub(article + 1) else {
-                continue;
-            };
-            if matches!(self.low[prep].as_str(), "in" | "on" | "with" | "using") {
-                let n = self.len() - prep;
-                self.drop_back(n);
-                return Some(browser);
-            }
-        }
-        None
-    }
-
-    fn browser_at_start(&mut self) -> Option<Browser> {
-        let lead = match self.low.first().map(String::as_str) {
-            Some("in" | "on") => false,
-            Some("open" | "launch") => true,
-            _ => return None,
-        };
-        for (name, browser) in BROWSER_NAMES {
-            let after = 1 + name.len();
-            if self.len() <= after || !self.low[1..after].iter().eq(name.iter()) {
-                continue;
-            }
-            // "Open Safari, go to …" can lose its comma in transcription.
-            // Still require a connector or an explicit navigation verb.
-            if lead
-                && !matches!(self.low[after].as_str(), "and" | "then")
-                && !GO_THERE
-                    .iter()
-                    .any(|p| self.low[after..].iter().take(p.len()).eq(p.iter()))
-            {
-                return None;
-            }
-            self.drop_front(after);
-            while self.eat(&[&["and"], &["then"]]) {}
-            return Some(browser);
-        }
-        None
-    }
-}
-
-/// An explicit browser can qualify the whole request or just its opening
-/// clause. Only strip it for routing. The planner receives the original words.
-pub(crate) fn browser_goal(text: &str) -> Option<(Browser, String)> {
-    fn extract(text: &str) -> Option<(Browser, String)> {
-        let mut said = Said::new(
-            text.split_whitespace()
-                .map(bare)
-                .filter(|w| !w.is_empty())
-                .collect(),
-        );
-        let browser = said.take_browser()?;
-        Some((browser, said.words.join(" ")))
-    }
-    extract(text).or_else(|| {
-        let (first, rest) = crate::drive::joined_clauses(text)?;
-        let (browser, first) = extract(first)?;
-        Some((browser, format!("{first} and {rest}")))
-    })
-}
-
 impl Browser {
     /// What the user reads.
     pub fn name(self) -> &'static str {
@@ -758,37 +540,22 @@ impl Worked {
 }
 
 /// A redirect is not blanket permission to act on another origin or path.
-/// Allow only known home-page redirects and a direct match for the exact
-/// Wikipedia article the user requested. An unknown alias or disambiguation
-/// stays unverified, as do changed queries, fragments and port numbers.
+/// Beyond the exact address, allow only a bare home page that lands on its
+/// `www.` twin or back. Changed paths, queries, fragments, ports and hosts
+/// stay unverified.
 pub(crate) fn matches_destination(expected: &str, loaded: &str) -> bool {
     if same_address(expected, loaded) {
         return true;
-    }
-    if let Some(topic) = expected.strip_prefix(SEARCH)
-        && !topic.is_empty()
-        && topic
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'_'))
-    {
-        let mut slug = topic.replace('+', "_");
-        slug[..1].make_ascii_uppercase();
-        return same_address(&format!("https://en.wikipedia.org/wiki/{slug}"), loaded);
     }
     let (Some((host, "")), Some((actual, ""))) = (https_parts(expected), https_parts(loaded))
     else {
         return false;
     };
-    matches!(
-        (host, actual),
-        ("apple.com", "www.apple.com")
-            | ("google.com", "www.google.com")
-            | ("youtube.com", "www.youtube.com")
-            | ("reddit.com", "www.reddit.com")
-            | ("wikipedia.org", "www.wikipedia.org")
-            | ("nytimes.com", "www.nytimes.com")
-            | ("www.github.com", "github.com")
-    )
+    let (host, actual) = (host.to_ascii_lowercase(), actual.to_ascii_lowercase());
+    host != actual
+        && !host.contains(['@', ':'])
+        && (actual.strip_prefix("www.") == Some(host.as_str())
+            || host.strip_prefix("www.") == Some(actual.as_str()))
 }
 
 // ---------------------------------------------------------------- opening
@@ -982,8 +749,14 @@ pub(crate) fn agent_address(url: &str) -> Option<WebRequest> {
         .then_some(WebRequest { url, browser: None })
 }
 
-/// Whether `url` is on a site the words name as an address ("example.com", a Wikipedia
-/// lookup): the same host, with or without "www.", or a page under it.
+/// Whether the words hold a web address ("example.com", "https://…"), by its shape alone.
+pub(crate) fn names_address(text: &str) -> bool {
+    text.split_whitespace()
+        .any(|word| url_of(bare(word), false).is_some())
+}
+
+/// Whether `url` is on a site the words name as an address ("example.com", "https://…"): the
+/// same host, with or without "www.", or a page under it.
 pub(crate) fn names_site(text: &str, url: &str) -> bool {
     fn site(host: &str) -> String {
         let host = host.to_ascii_lowercase();
@@ -996,7 +769,6 @@ pub(crate) fn names_site(text: &str, url: &str) -> bool {
     let host = site(host);
     text.split_whitespace()
         .filter_map(|word| url_of(bare(word), false))
-        .chain(parse(text).map(|page| page.url))
         .filter_map(|named| https_parts(&named).map(|(named, _)| site(named)))
         .any(|named| host == named || host.ends_with(&format!(".{named}")))
 }
@@ -1141,280 +913,8 @@ pub(crate) fn default_from_handlers(json: &str) -> Option<Browser> {
 
 // ---------------------------------------------------------------- wikipedia
 
-const SEARCH: &str = "https://en.wikipedia.org/wiki/Special:Search?search=";
-/// Verbs that ask to look something up or bring a page up.
-const LOOK: [&[&str]; 13] = [
-    &["look", "up"],
-    &["search", "up"],
-    &["search", "for"],
-    &["search"],
-    &["pull", "up"],
-    &["bring", "up"],
-    &["open", "up"],
-    &["open"],
-    &["show", "me"],
-    &["go", "to"],
-    &["find"],
-    &["load"],
-    &["check"],
-];
-/// What may stand between the verb and the topic: "the wikipedia page for …".
-const PAGE_OF: [&str; 5] = ["page", "article", "entry", "info", "information"];
-const OF: [&str; 3] = ["for", "on", "about"];
-/// First words that make "… on wikipedia" (with no verb to look) something else: an action on
-/// the page, or a question about it.
-const NOT_A_TOPIC_LEAD: [&str; 53] = [
-    "look",
-    "find",
-    "show",
-    "pull",
-    "bring",
-    "check",
-    "search",
-    "click",
-    "tap",
-    "hit",
-    "press",
-    "type",
-    "scroll",
-    "select",
-    "close",
-    "copy",
-    "paste",
-    "read",
-    "save",
-    "write",
-    "highlight",
-    "summarize",
-    "summarise",
-    "tell",
-    "what",
-    "what's",
-    "who",
-    "how",
-    "why",
-    "when",
-    "where",
-    "is",
-    "are",
-    "does",
-    "do",
-    "can",
-    "delete",
-    "remove",
-    "send",
-    "post",
-    "edit",
-    "add",
-    "drag",
-    "download",
-    "share",
-    "print",
-    "sign",
-    "make",
-    "create",
-    "switch",
-    "go",
-    "undo",
-    "stop",
-];
-/// Last words that name a thing on a page, not a topic.
-const ON_THE_PAGE: [&str; 7] = ["link", "button", "tab", "box", "field", "menu", "section"];
-/// Topics that need something seen or said before.
-const POINTING: [&str; 9] = [
-    "it",
-    "that",
-    "this",
-    "them",
-    "these",
-    "those",
-    "him",
-    "her",
-    "something",
-];
-/// The most words a topic has.
-const TOPIC_WORDS: usize = 12;
-
-/// Besides [`COMMAND_VERBS`], what may follow "and" when the request goes on: "… and tell me
-/// how many legs it has".
-const ASKS_MORE: [&str; 30] = [
-    "tell",
-    "summarize",
-    "summarise",
-    "read",
-    "explain",
-    "give",
-    "let",
-    "get",
-    "grab",
-    "see",
-    "check",
-    "figure",
-    "report",
-    "answer",
-    "translate",
-    "count",
-    "compare",
-    "say",
-    "email",
-    "message",
-    "put",
-    "jot",
-    "highlight",
-    "download",
-    "bookmark",
-    "what",
-    "what's",
-    "how",
-    "why",
-    "where",
-];
-/// Words between "and" and what it asks for.
-const AND_FILLERS: [&str; 8] = [
-    "also", "please", "just", "maybe", "can", "could", "would", "you",
-];
-/// Verbs that, straight after a pause, start a second request with no "and": "…, tell me".
-const ASKS_AFTER_A_PAUSE: [&str; 6] = ["tell", "summarize", "summarise", "explain", "read", "copy"];
-
-/// Whether a comma or the end of a sentence is followed by a request for more.
-fn asks_more_after_a_pause(text: &str) -> bool {
-    let words: Vec<&str> = text.split_whitespace().collect();
-    words.windows(2).any(|pair| {
-        pair[0].ends_with([',', '.', ';', '!', '?'])
-            && ASKS_AFTER_A_PAUSE.contains(&bare(pair[1]).to_lowercase().as_str())
-    })
-}
-
-/// Whether the words after a topic's "and" ask for something more.
-fn asks_more(after: &[String]) -> bool {
-    after
-        .iter()
-        .find(|w| !AND_FILLERS.contains(&w.as_str()))
-        .is_some_and(|w| COMMAND_VERBS.contains(&w.as_str()) || ASKS_MORE.contains(&w.as_str()))
-}
-
-/// The Wikipedia search address, when the words ask to look something up there.
-fn wikipedia(said: &Said<'_>) -> Option<String> {
-    let at = said.low.iter().position(|w| w == "wikipedia")?;
-    if said.low.iter().filter(|w| *w == "wikipedia").count() > 1 {
-        return None;
-    }
-    let n = said.len();
-    let mut topic = Said {
-        words: said.words.clone(),
-        low: said.low.clone(),
-    };
-    let verb = topic.eat(&LOOK);
-    // Where "wikipedia" now sits, after the verb.
-    let at = at.checked_sub(n - topic.len())?;
-    let bare_form =
-        if at + 1 == topic.len() && at > 0 && matches!(topic.low[at - 1].as_str(), "on" | "in") {
-            // "X on wikipedia"
-            topic.drop_back(2);
-            !verb
-        } else {
-            topic.eat(&[&["the"], &["a"], &["an"]]);
-            if !topic.starts(&["wikipedia"]) {
-                return None;
-            }
-            topic.drop_front(1);
-            if topic
-                .low
-                .first()
-                .is_some_and(|w| PAGE_OF.contains(&w.as_str()))
-                && topic.low.get(1).is_some_and(|w| OF.contains(&w.as_str()))
-            {
-                topic.drop_front(2);
-            } else if !topic.eat(&[&["for"]]) {
-                // "wikipedia X"
-                let first = topic.low.first()?;
-                if matches!(
-                    first.as_str(),
-                    "is" | "are"
-                        | "was"
-                        | "says"
-                        | "said"
-                        | "has"
-                        | "and"
-                        | "page"
-                        | "article"
-                        | "tab"
-                        | "window"
-                        | "link"
-                ) {
-                    return None;
-                }
-            }
-            false
-        };
-    if bare_form && NOT_A_TOPIC_LEAD.contains(&topic.low.first()?.as_str()) {
-        return None;
-    }
-    // "look up the page for X on wikipedia"
-    topic.eat(&[&["the"], &["a"], &["an"]]);
-    if topic
-        .low
-        .first()
-        .is_some_and(|w| PAGE_OF.contains(&w.as_str()))
-        && topic.low.get(1).is_some_and(|w| OF.contains(&w.as_str()))
-    {
-        topic.drop_front(2);
-    }
-    topic.eat(&[&["about"]]);
-    topic.eat(&[&["the"], &["a"], &["an"]]);
-    let last = topic.low.last()?;
-    let goes_on = topic
-        .low
-        .iter()
-        .enumerate()
-        .any(|(i, w)| w == "then" || (w == "and" && asks_more(&topic.low[i + 1..])));
-    if topic.len() > TOPIC_WORDS
-        || goes_on
-        || ON_THE_PAGE.contains(&last.as_str())
-        || (topic.len() == 1 && POINTING.contains(&last.as_str()))
-    {
-        return None;
-    }
-    Some(format!("{SEARCH}{}", encode(&topic.words.join(" "))))
-}
-
-/// Percent-encodes a query value; a space is `+`.
-fn encode(value: &str) -> String {
-    let mut out = String::new();
-    for b in value.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char);
-            }
-            b' ' => out.push('+'),
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
-}
-
 // ---------------------------------------------------------------- addresses
 
-/// Verbs that ask for an address.
-const GO: [&[&str]; 16] = [
-    &["go", "over", "to"],
-    &["go", "to"],
-    &["goto"],
-    &["head", "over", "to"],
-    &["head", "to"],
-    &["navigate", "to"],
-    &["browse", "to"],
-    &["take", "me", "to"],
-    &["pull", "up"],
-    &["bring", "up"],
-    &["load", "up"],
-    &["open", "up"],
-    &["open"],
-    &["load"],
-    &["visit"],
-    &["show", "me"],
-];
-const SITE_WORDS: [&str; 6] = ["website", "site", "page", "webpage", "url", "homepage"];
 /// Top-level domains read as a web address. Endings that are more often a file name (`md`,
 /// `rs`, `py`, `zip`, `mov`, …) are left out.
 const TLDS: [&str; 66] = [
@@ -1431,86 +931,6 @@ const FILE_LIKE: [&str; 4] = ["app", "sh", "so", "pl"];
 /// `www.` or a path, or when the words are about the web: a browser or a tab, "website", or
 /// a verb that goes somewhere ([`GO_THERE`]).
 const FILE_OR_SITE: [&str; 3] = ["ai", "info", "me"];
-/// The verbs of [`GO`] that nobody says about a file.
-const GO_THERE: [&[&str]; 9] = [
-    &["go", "over", "to"],
-    &["go", "to"],
-    &["goto"],
-    &["head", "over", "to"],
-    &["head", "to"],
-    &["navigate", "to"],
-    &["browse", "to"],
-    &["take", "me", "to"],
-    &["visit"],
-];
-
-/// The address to open, when the words are one, alone or after a verb that asks for it.
-/// `webby`: the words around it are already about the web.
-fn address(said: &Said<'_>, webby: bool) -> Option<String> {
-    let mut rest = Said {
-        words: said.words.clone(),
-        low: said.low.clone(),
-    };
-    let mut webby = webby || GO_THERE.iter().any(|p| rest.starts(p));
-    let requested = rest.eat(&GO);
-    rest.eat(&[&["the"]]);
-    if rest
-        .low
-        .first()
-        .is_some_and(|w| SITE_WORDS.contains(&w.as_str()))
-    {
-        rest.drop_front(1);
-        rest.eat(&[&["at"]]);
-        webby = true;
-    }
-    if rest.len() > 1
-        && rest
-            .low
-            .last()
-            .is_some_and(|w| SITE_WORDS.contains(&w.as_str()))
-    {
-        rest.drop_back(1);
-        webby = true;
-    }
-    // Only exact, well-known destinations with an explicit navigation
-    // request. Never manufacture a .com for an arbitrary app or file name.
-    if requested || webby {
-        let host = match rest.low.join(" ").as_str() {
-            "github" | "git hub" => Some("github.com"),
-            "hacker news" => Some("news.ycombinator.com"),
-            "youtube" | "you tube" => Some("www.youtube.com"),
-            "reddit" => Some("www.reddit.com"),
-            "google" => Some("www.google.com"),
-            "stack overflow" | "stackoverflow" => Some("stackoverflow.com"),
-            "google maps" => Some("maps.google.com"),
-            "nyt" | "new york times" => Some("www.nytimes.com"),
-            "apple" if webby => Some("www.apple.com"),
-            "openai" | "open ai" if webby => Some("openai.com"),
-            "anthropic" if webby => Some("www.anthropic.com"),
-            _ => None,
-        };
-        if let Some(host) = host {
-            return Some(format!("https://{host}"));
-        }
-    }
-    url_of(&spoken(&rest)?, webby)
-}
-
-/// One address: a single word, or one spelled out ("example dot com").
-fn spoken(said: &Said<'_>) -> Option<String> {
-    if said.len() == 1 {
-        return Some(said.words[0].to_string());
-    }
-    let dotted = said.len() % 2 == 1 && said.low.iter().skip(1).step_by(2).all(|w| w == "dot");
-    dotted.then(|| {
-        said.words
-            .iter()
-            .step_by(2)
-            .copied()
-            .collect::<Vec<_>>()
-            .join(".")
-    })
-}
 
 fn url_of(word: &str, webby: bool) -> Option<String> {
     let lower = word.to_ascii_lowercase();
@@ -1555,10 +975,8 @@ fn url_of(word: &str, webby: bool) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::Browser::{Arc, Brave, Chrome, Dia, Edge, Firefox, Safari};
+    use super::Browser::{Arc, Brave, Chrome, Dia, Edge, Safari};
     use super::*;
-
-    const WIKI: &str = "https://en.wikipedia.org/wiki/Special:Search?search=";
 
     #[test]
     fn a_browser_is_named_by_its_name_its_app_or_its_bundle_id() {
@@ -1570,6 +988,36 @@ mod tests {
         assert_eq!(Browser::named("DIA"), Some(Dia));
         assert_eq!(Browser::named("TextEdit"), None);
         assert_eq!(Browser::named(""), None);
+    }
+
+    #[test]
+    fn a_home_page_may_land_on_its_www_twin_and_nothing_else() {
+        // Any site, no list: a bare home page and its `www.` host are one page.
+        assert!(matches_destination(
+            "https://example.org",
+            "https://www.example.org/"
+        ));
+        assert!(matches_destination(
+            "https://www.example.org/",
+            "https://example.org"
+        ));
+        // A path, another host, another scheme or a search that became an article are not.
+        assert!(!matches_destination(
+            "https://example.org/a",
+            "https://www.example.org/a"
+        ));
+        assert!(!matches_destination(
+            "https://example.org",
+            "https://www.example.com"
+        ));
+        assert!(!matches_destination(
+            "https://example.org",
+            "http://www.example.org"
+        ));
+        assert!(!matches_destination(
+            "https://en.wikipedia.org/wiki/Special:Search?search=Owls",
+            "https://en.wikipedia.org/wiki/Owls"
+        ));
     }
 
     #[test]
@@ -1830,277 +1278,6 @@ mod tests {
     }
 
     #[test]
-    fn indirect_destinations_do_not_invent_a_url_or_drop_a_follow_up() {
-        for words in [
-            "Open the tile puzzle",
-            "Visit the puzzle website",
-            "Open example.org and click help",
-        ] {
-            assert_eq!(parse(words), None, "{words}");
-        }
-        let page = parse("Open https://example.org/Play?x=1&y=2 in Safari").unwrap();
-        assert_eq!(page.url, "https://example.org/Play?x=1&y=2");
-        assert_eq!(page.browser, Some(Safari));
-    }
-
-    #[test]
-    fn web_requests_are_read() {
-        let rows: &[(&str, &str, Option<Browser>)] = &[
-            (
-                "open example.com in safari",
-                "https://example.com",
-                Some(Safari),
-            ),
-            (
-                "Open Example.com in Safari.",
-                "https://example.com",
-                Some(Safari),
-            ),
-            ("example.com", "https://example.com", None),
-            (
-                "https://news.ycombinator.com",
-                "https://news.ycombinator.com",
-                None,
-            ),
-            (
-                "go to github.com/Foo/Bar",
-                "https://github.com/Foo/Bar",
-                None,
-            ),
-            (
-                "open http://example.com/a?q=1&b=2#top",
-                "http://example.com/a?q=1&b=2#top",
-                None,
-            ),
-            ("pull up apple.com", "https://apple.com", None),
-            ("load bbc.co.uk/news", "https://bbc.co.uk/news", None),
-            (
-                "visit www.rust-lang.org on firefox",
-                "https://www.rust-lang.org",
-                Some(Firefox),
-            ),
-            (
-                "bring up claude.ai in chrome",
-                "https://claude.ai",
-                Some(Chrome),
-            ),
-            ("open x.com in google chrome", "https://x.com", Some(Chrome)),
-            ("go to nytimes.com in arc", "https://nytimes.com", Some(Arc)),
-            (
-                "open nytimes.com in brave",
-                "https://nytimes.com",
-                Some(Brave),
-            ),
-            ("open nytimes.com in dia", "https://nytimes.com", Some(Dia)),
-            (
-                "open nytimes.com with microsoft edge",
-                "https://nytimes.com",
-                Some(Edge),
-            ),
-            (
-                "can you open example dot com for me",
-                "https://example.com",
-                None,
-            ),
-            (
-                "ok so go to the website example.com real quick",
-                "https://example.com",
-                None,
-            ),
-            (
-                "open the github.com website in a new tab",
-                "https://github.com",
-                None,
-            ),
-            ("open localhost:3000", "http://localhost:3000", None),
-            ("open wikipedia.org", "https://wikipedia.org", None),
-            (
-                "go to apple.com in the edge browser",
-                "https://apple.com",
-                Some(Edge),
-            ),
-            (
-                "go to 127.0.0.1:8080/health",
-                "http://127.0.0.1:8080/health",
-                None,
-            ),
-            (
-                "open safari and go to example.com",
-                "https://example.com",
-                Some(Safari),
-            ),
-            (
-                "in chrome, open example.com",
-                "https://example.com",
-                Some(Chrome),
-            ),
-        ];
-        for (said, url, browser) in rows {
-            assert_eq!(
-                parse(said),
-                Some(WebRequest {
-                    url: (*url).to_string(),
-                    browser: *browser,
-                }),
-                "{said:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn wikipedia_requests_search_wikipedia() {
-        let rows: &[(&str, &str, Option<Browser>)] = &[
-            ("look up octopus on wikipedia", "octopus", None),
-            ("look up octopus on wikipedia for me", "octopus", None),
-            (
-                "pull up the wikipedia page for the golden gate bridge",
-                "golden+gate+bridge",
-                None,
-            ),
-            (
-                "open the wikipedia article on Ada Lovelace",
-                "Ada+Lovelace",
-                None,
-            ),
-            ("wikipedia octopus", "octopus", None),
-            ("wikipedia living on the edge", "living+on+the+edge", None),
-            ("octopus on wikipedia", "octopus", None),
-            ("search wikipedia for tardigrades", "tardigrades", None),
-            (
-                "can you look up Zürich on wikipedia real quick",
-                "Z%C3%BCrich",
-                None,
-            ),
-            (
-                "look up AT&T on wikipedia in safari",
-                "AT%26T",
-                Some(Safari),
-            ),
-            (
-                "look up the page for romeo and juliet on wikipedia please",
-                "romeo+and+juliet",
-                None,
-            ),
-        ];
-        for (said, query, browser) in rows {
-            assert_eq!(
-                parse(said),
-                Some(WebRequest {
-                    url: format!("{WIKI}{query}"),
-                    browser: *browser,
-                }),
-                "{said:?}"
-            );
-        }
-    }
-
-    /// Review M4: ".ai", ".info" and ".me" name files too ("logo.ai"). Such a name is a page
-    /// only when the words make clear it is one.
-    #[test]
-    fn an_ending_that_also_names_files_needs_a_sign_of_the_web() {
-        for said in [
-            "open logo.ai",
-            "logo.ai",
-            "open claude.ai",
-            "claude.ai",
-            "pull up logo.ai",
-            "load logo.ai",
-            "show me logo.ai",
-            "open the logo.ai file",
-            "open setup.info",
-            "open read.me",
-            "open about.me",
-        ] {
-            assert_eq!(parse(said), None, "{said:?}");
-        }
-        for (said, url, browser) in [
-            ("go to claude.ai", "https://claude.ai", None),
-            ("go to claude dot ai", "https://claude.ai", None),
-            ("visit claude.ai", "https://claude.ai", None),
-            ("take me to claude.ai", "https://claude.ai", None),
-            ("open https://claude.ai", "https://claude.ai", None),
-            ("open www.claude.ai", "https://www.claude.ai", None),
-            ("open claude.ai/new", "https://claude.ai/new", None),
-            (
-                "open claude.ai in safari",
-                "https://claude.ai",
-                Some(Safari),
-            ),
-            (
-                "open safari and open claude.ai",
-                "https://claude.ai",
-                Some(Safari),
-            ),
-            ("open the claude.ai website", "https://claude.ai", None),
-            ("open claude.ai in a new tab", "https://claude.ai", None),
-            ("go to nasa.info", "https://nasa.info", None),
-            (
-                "open nasa.info in chrome",
-                "https://nasa.info",
-                Some(Chrome),
-            ),
-            ("go to about.me", "https://about.me", None),
-            ("open https://about.me", "https://about.me", None),
-        ] {
-            assert_eq!(
-                parse(said),
-                Some(WebRequest {
-                    url: url.to_string(),
-                    browser,
-                }),
-                "{said:?}"
-            );
-        }
-    }
-
-    /// Review M5: a lookup that goes on to ask for more is not only a page to open.
-    #[test]
-    fn a_lookup_with_a_follow_on_request_is_left_alone() {
-        for said in [
-            "look up wikipedia for octopus and tell me how many legs it has",
-            "look up octopus on wikipedia and summarize it",
-            "look up wikipedia for octopus and summarize it",
-            "search wikipedia for octopus and summarise the intro",
-            "wikipedia octopus and read me the first line",
-            "look up wikipedia for octopus and explain how it swims",
-            "look up wikipedia for octopus and copy the first paragraph",
-            "look up wikipedia for octopus then tell me its size",
-            "look up wikipedia for octopus and then read it out",
-            "look up wikipedia for octopus and also tell me its size",
-            "look up wikipedia for octopus and can you give me the gist",
-            "look up wikipedia for octopus and see how long they live",
-            "look up wikipedia for octopus and how many hearts does it have",
-            "look up wikipedia for octopus, tell me how many legs it has",
-            "look up wikipedia for octopus. Summarize it.",
-        ] {
-            assert_eq!(parse(said), None, "{said:?}");
-        }
-        for (said, query) in [
-            ("look up wikipedia for war and peace", "war+and+peace"),
-            (
-                "look up wikipedia for pride and prejudice",
-                "pride+and+prejudice",
-            ),
-            ("look up rock and roll on wikipedia", "rock+and+roll"),
-            ("look up wikipedia for Paris, Texas", "Paris+Texas"),
-        ] {
-            assert_eq!(
-                parse(said).map(|r| r.url),
-                Some(format!("{WIKI}{query}")),
-                "{said:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn the_host_is_what_the_user_said() {
-        let host = |said| parse(said).map(|r| r.host().to_string());
-        assert_eq!(host("open www.rust-lang.org"), Some("rust-lang.org".into()));
-        assert_eq!(host("open github.com/a/b"), Some("github.com".into()));
-        assert_eq!(host("open localhost:3000"), Some("localhost:3000".into()));
-    }
-
-    #[test]
     fn open_arguments_show_only_an_interactive_destination() {
         use OpenMode::{Background, Visible};
         assert_eq!(
@@ -2149,57 +1326,6 @@ mod tests {
         let other = r#"[{"LSHandlerURLScheme":"https","LSHandlerRoleAll":"com.example.other"}]"#;
         assert_eq!(default_from_handlers(other), None);
         assert_eq!(default_from_handlers("not json"), None);
-    }
-
-    #[test]
-    fn everything_else_is_not_a_web_request() {
-        let rows = [
-            "open Safari",
-            "open Notes",
-            "open a new tab in safari",
-            "go to wikipedia",
-            "open wingsuit.app",
-            "open notes.txt",
-            "open report.pdf",
-            "open the report.pdf file",
-            "open deploy.sh",
-            "open README.md",
-            "open tests/notes.txt",
-            "open ~/Downloads/page.html",
-            "open index.html",
-            "open file:///etc/hosts",
-            "open javascript:alert(1)",
-            "open https://bob:hunter2@example.com",
-            "type example.com into the address bar",
-            "write example.com",
-            "email bob@example.com",
-            "bob@example.com",
-            "set my password to example.com",
-            "open example.com and hit the learn more link",
-            "open example.com and tell me what it says",
-            "ok so on that example.com page, hit the learn more link thingy",
-            "how do I open example.com",
-            "don't open example.com",
-            "close example.com",
-            "send it",
-            "open version 3.5",
-            "look up when the golden gate bridge opened and drop the year into a new doc",
-            "look up octopus",
-            "look up octopus on wikipedia and copy the first paragraph",
-            "pull up the wikipedia page for cats then email it to Dana",
-            "look that up on wikipedia",
-            "on that wikipedia page, click references",
-            "open the link on wikipedia",
-            "click the link on wikipedia",
-            "scroll down on wikipedia",
-            "what does it say on wikipedia",
-            "wikipedia",
-            "wikipedia is wrong about this",
-            "",
-        ];
-        for said in rows {
-            assert_eq!(parse(said), None, "{said:?}");
-        }
     }
 
     fn dia_node(role: &str, label: &str, path: &str, value: Option<&str>) -> Element {
@@ -2355,14 +1481,15 @@ mod tests {
                 "what's on https://news.example.com/today",
                 "https://news.example.com/x",
             ),
+        ] {
+            assert!(names_site(said, url), "{said} {url}");
+        }
+        // A site said by name only is no address: no list of nicknames stands in for one.
+        for (said, url) in [
             (
                 "look up octopus on wikipedia",
                 "https://en.wikipedia.org/wiki/Octopus",
             ),
-        ] {
-            assert!(names_site(said, url), "{said} {url}");
-        }
-        for (said, url) in [
             (
                 "check the pro plan price on example.com",
                 "https://example.com.evil.org/",

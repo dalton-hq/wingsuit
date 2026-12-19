@@ -5,12 +5,10 @@ pub(crate) mod assembly;
 mod coverage;
 mod extraction;
 pub(crate) mod fields;
-pub(crate) mod handoff;
 pub(crate) mod new_document;
 pub(crate) mod reasoning;
 pub(crate) mod replacement;
 pub(crate) mod selection;
-pub(crate) mod year;
 
 use wingsuit_proto::screen::WindowInfo;
 
@@ -566,109 +564,6 @@ fn titled(words: &[&str], i: usize) -> bool {
         )
 }
 
-/// An explicit path or folder cannot be verified from a window title. This
-/// runs after the dedicated opener and before a planner could see the front app.
-pub(crate) fn unresolved_reference(request: &str) -> Option<&'static str> {
-    const FOLDER: &str = "Which folder should I use? Open it in Finder and tell me its exact name.";
-    const FILE: &str =
-        "Which document should I use? Open it on this desktop and give me its filename.";
-    if request.contains("://") && !request.contains("file://") {
-        return None;
-    }
-    let (tokens, clauses) = source_terms(request);
-    let words = tokens.iter().map(String::as_str).collect::<Vec<_>>();
-    // UI commands, dictation and web searches can mention a filename as text.
-    if matches!(
-        *words.first()?,
-        "type"
-            | "write"
-            | "dictate"
-            | "paste"
-            | "insert"
-            | "say"
-            | "reply"
-            | "email"
-            | "compose"
-            | "click"
-            | "press"
-            | "select"
-            | "google"
-            | "save"
-            | "create"
-            | "make"
-            | "set"
-            | "change"
-    ) || (words[0] == "send"
-        && !matches!(
-            words.as_slice(),
-            [
-                "send",
-                "me",
-                "a" | "the",
-                "summary" | "total" | "amount" | "price",
-                ..
-            ]
-        ))
-        || nonlocal(&words)
-    {
-        return None;
-    }
-    let named = |i: usize| {
-        matches!(words.get(i + 1), Some(&("named" | "called")))
-            || (i > 0 && title_word(words[i - 1]))
-    };
-    let folder = words.iter().enumerate().any(|(i, w)| {
-        // “Invoices” can itself be a folder name.
-        matches!(*w, "folder" | "directory")
-            && (named(i)
-                || i > 0 && kind(words[i - 1])
-                || i > 0
-                    && matches!(words[i - 1], "my" | "the" | "that")
-                    && (words.get(i + 1).is_some_and(|w| {
-                        title_word(w) && !matches!(*w, "i" | "you" | "for" | "am")
-                    }) || words[i + 1..]
-                        .iter()
-                        .any(|w| matches!(*w, "named" | "called"))))
-    });
-    let path = request.split_whitespace().any(|s| {
-        ["~/", "../", "./", "file://", "/"]
-            .iter()
-            .any(|p| s.starts_with(p) && s.len() > p.len())
-    });
-    if folder {
-        return Some(FOLDER);
-    }
-    if path {
-        return Some(FILE);
-    }
-    let filename = words.iter().any(|w| file_name(w).is_some());
-    let which = words[0] == "which"
-        && words
-            .iter()
-            .any(|w| matches!(*w, "has" | "shows" | "mentions" | "contains" | "lists"));
-    let document = words
-        .iter()
-        .enumerate()
-        .any(|(i, w)| kind(w) && (named(i) || which) || titled(&words, i));
-    if (!filename && !document)
-        || words[0] == "search"
-            && !words
-                .iter()
-                .any(|w| matches!(*w, "mac" | "finder" | "computer"))
-    {
-        return None;
-    }
-    // UI teaching otherwise probes the foreground before document binding.
-    if crate::teach::is_how_to(request) {
-        return (filename || words[0] == "where").then_some(FILE);
-    }
-    if crate::drive::local_document(request).is_some() {
-        return None;
-    }
-    (sources_for(request, &words, &clauses).is_empty() && handoff::parse(request).is_none())
-        .then_some(FILE)
-}
-
 pub(crate) fn references(request: &str) -> Vec<Source> {
     let (tokens, clauses) = source_terms(request);
     let words: Vec<_> = tokens.iter().map(String::as_str).collect();
@@ -841,43 +736,28 @@ fn sources_for(request: &str, words: &[&str], clauses: &[usize]) -> Vec<Source> 
     sources
 }
 
+/// The words a how-to question starts with: a question about how to do something is the
+/// agent's to answer, never a file tool's to run.
+const HOW_TO: [&str; 6] = [
+    "how do i",
+    "how to",
+    "how can i",
+    "where is",
+    "where do i",
+    "show me how",
+];
+
+/// A how-to question: it starts with one of [`HOW_TO`], followed by what it is about.
+pub(crate) fn is_how_to(text: &str) -> bool {
+    let w = crate::text::words(text);
+    HOW_TO
+        .iter()
+        .any(|p| w.strip_prefix(p).is_some_and(|rest| rest.starts_with(' ')))
+}
+
 #[cfg(test)]
 mod named_sources {
     use super::*;
-
-    #[test]
-    fn a_font_size_for_a_named_doc_goes_to_the_loop_not_to_a_which_document_question() {
-        for text in [
-            "set the font in that proposal doc to 14 pt and save it",
-            "make the font size in the memo document 14 and save",
-        ] {
-            assert!(unresolved_reference(text).is_none(), "{text}");
-        }
-    }
-
-    #[test]
-    fn later_source_sentences_do_not_join_the_question_to_a_filename() {
-        for text in [
-            "Which option gives us most capacity? Check forecast.txt and quotes.txt in TextEdit. I need the supplier, total and extra capacity, in that sequence. Leave both notes open and unchanged.",
-            "How much power can we get? Please consult forecast.txt and quotes.txt. Report the winner first.",
-            "Which design should we pick? Use forecast.txt and quotes.txt for the comparison.",
-            "Our funding is tight. Use forecast.txt and quotes.txt. Which supplier meets the deadline?",
-            "It's getting late. Which design can we ship? Check forecast.txt and quotes.txt. Return only the name and price in that order.",
-        ] {
-            let docs = references(text);
-            assert_eq!(
-                docs.iter().map(Source::full_name).collect::<Vec<_>>(),
-                ["forecast.txt", "quotes.txt"],
-                "{text}"
-            );
-            assert!(read_only(text) && !unfinished_list(text), "{text}");
-            assert!(
-                matches!(Query::parse(text, &docs), Ok(Query::Synthesize)),
-                "{text}"
-            );
-            assert!(unresolved_reference(text).is_none(), "{text}");
-        }
-    }
 
     #[test]
     fn sentence_boundaries_preserve_multiword_titles_and_other_referenced_sources() {
@@ -920,58 +800,6 @@ mod named_sources {
     }
 
     #[test]
-    fn app_labels_generic_questions_and_dictation_are_not_local_sources() {
-        for text in [
-            "how many notes do I have?",
-            "which folder am I in?",
-            "which document am I looking at?",
-            "summarize this document",
-            "what's in the current folder?",
-            "show me what's in Apple Notes",
-            "open Notes and rename the three notes by date",
-            "launch Notes",
-            "show Notes",
-            "switch to Notes and read the meeting notes",
-            "in Notes, summarize the project notes",
-            "how many unread notes do I have?",
-            "which notes did I change yesterday?",
-            "read the last 3 notes",
-            "how many files are selected?",
-            "how many files are in this folder?",
-            "show me the File menu",
-            "open the File menu in Numbers",
-            "where is the File menu?",
-            "how do I open a new folder?",
-            "how do I create a text file in TextEdit?",
-            "how do I save this document as a PDF?",
-            "which folder is selected?",
-            "is the current folder empty?",
-            "how do I make a PDF?",
-            "read the file that's open",
-            "send Dana a message that says report.txt",
-            "what's my plan for today?",
-            "what's the business plan?",
-            "read my notes in Notes",
-            "read the release notes on this page",
-            "look up the release notes on the web",
-            "open https://example.org/notes.pdf",
-            "search the web for report.pdf",
-            "search for the words travel folder on Google",
-            "type “open the Work folder and summarize travel.txt”",
-            "write “the total in east.txt and west.txt” in Notes",
-            "tell Dana that the file is called lunch.txt",
-            "click “Show in folder”",
-        ] {
-            assert!(unresolved_reference(text).is_none(), "{text}");
-            assert!(
-                references(text).is_empty(),
-                "{text}: {:?}",
-                references(text)
-            );
-        }
-    }
-
-    #[test]
     fn conversational_reads_recheck_the_requested_file_title() {
         for text in [
             "give me the venue cost from offsite-plan.txt",
@@ -982,17 +810,6 @@ mod named_sources {
             "fetch the venue price from the offsite file",
         ] {
             assert!(read_only(text), "{text}");
-        }
-    }
-
-    #[test]
-    fn explicit_document_edits_keep_their_dedicated_route() {
-        for text in [
-            "in the colors doc replace red with blue and save",
-            "oh and pears, stick it at the bottom of that fruit doc n save",
-            "what did we say the venue costs again? it's in the offsite doc i left up",
-        ] {
-            assert!(unresolved_reference(text).is_none(), "{text}");
         }
     }
 }
@@ -1034,11 +851,7 @@ pub(crate) fn unfinished_list(request: &str) -> bool {
 /// Additional instructions need interpretation instead of dumping the whole file.
 pub(crate) fn literal_read(request: &str, source: &Source, body: &str) -> Option<String> {
     let q = text::words(&text::unfilled(request)).replace('’', "'");
-    let q = q.strip_prefix("remind me ").unwrap_or(&q);
-    let q = [" i've got up", " i left up", " i left open", " to me"]
-        .iter()
-        .find_map(|suffix| q.strip_suffix(suffix))
-        .unwrap_or(q);
+    let q = q.strip_suffix(" to me").unwrap_or(&q);
     let file = ["what's on ", "what is on ", "read ", "read out "]
         .iter()
         .find_map(|prefix| q.strip_prefix(prefix))?;

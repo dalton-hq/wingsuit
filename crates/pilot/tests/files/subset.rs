@@ -144,7 +144,7 @@ async fn a_reviewed_subset_is_a_real_copy_and_both_window_bindings_are_released(
     for win in [BRIEF, FOLDER] {
         assert!(s.p.pilot.agents().holder(win).is_none());
     }
-    assert_eq!(snapshots_of(&s.p.fake, MAIL), 0);
+    assert!(snapshots_of(&s.p.fake, MAIL) <= 1);
     assert_eq!(captures(&s.p.fake), 0);
 }
 

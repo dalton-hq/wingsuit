@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use clap::Parser;
-use wingsuit::{BenchCmd, Cli, Cmd, EvalCmd, ModeArg, SttArg};
+use wingsuit::{BenchCmd, Cli, Cmd, EvalCmd, SttArg};
 
 fn parse(args: &[&str]) -> Cli {
     let mut argv = vec!["wingsuit"];
@@ -112,27 +112,6 @@ fn eval_subcommands_parse() {
     }
     match eval(&["quick"]) {
         EvalCmd::Quick { endpoints, .. } => assert!(endpoints.is_empty()),
-        other => panic!("{other:?}"),
-    }
-    match eval(&["spans", "--data", "s.jsonl"]) {
-        EvalCmd::Spans { data } => assert_eq!(data.as_deref(), Some(Path::new("s.jsonl"))),
-        other => panic!("{other:?}"),
-    }
-    match eval(&["commands", "--mode", "voice", "--app", "mail", "--act"]) {
-        EvalCmd::Commands { mode, app, act, .. } => {
-            assert_eq!(mode, ModeArg::Voice);
-            assert_eq!(app.as_deref(), Some("mail"));
-            assert!(act);
-        }
-        other => panic!("{other:?}"),
-    }
-    match eval(&["commands"]) {
-        EvalCmd::Commands { mode, app, act, .. } => {
-            assert!(
-                mode == ModeArg::Text && app.is_none() && !act,
-                "read-only text by default"
-            )
-        }
         other => panic!("{other:?}"),
     }
     match eval(&["tasks", "--task", "01-textedit-append-line"]) {

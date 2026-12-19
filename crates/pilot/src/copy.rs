@@ -6,43 +6,23 @@ use crate::spans::COMMAND_VERBS;
 use crate::web::Browser;
 
 pub const CONFIRM_SUBTITLE: &str = "Say stop to cancel";
-pub const STUCK_SUBTITLE: &str = "Point at it, or tell me where it is.";
-pub const DICTATION_NOTE: &str = "Typed from your words, not rewritten";
 pub const STOPPED: &str = "Stopped";
 pub const NO_SHORTCUT: &str = "I don't know the shortcut for that.";
 pub const WHICH_WINDOW: &str = "Which window?";
-pub const NO_MATCH: &str = "I couldn't find that here. Which app or website should I use?";
 /// A macOS prompt (a permission alert, a password sheet) is the user's to answer: never acted in.
 pub const MACOS_PROMPT: &str = "That's a macOS prompt. It's yours to answer.";
 /// The Mac is locked: nothing reaches any app until the person unlocks it.
 pub const SCREEN_LOCKED: &str =
     "Your Mac's screen is locked, so nothing reaches your apps. Unlock it and ask again.";
-/// The bar while vision looks at the window's pixels.
-pub const LOOKING_AT_SCREEN: &str = "Looking at the screen\u{2026}";
 
 /// macOS has not yet confirmed that Wingsuit may capture windows without its picker.
 pub const SCREEN_CONSENT: &str =
     "macOS is asking whether Wingsuit may see your screen. Choose Allow in its alert.";
-/// The bar while the Plan role picks from the list.
-pub const THINKING_IT_OVER: &str = "Thinking it over\u{2026}";
 /// A risky step with no shell attached to show its countdown (`wingsuit mcp` without the app).
 pub const HEADLESS_RISKY: &str = "Open Wingsuit to confirm a send, delete, pay or post.";
 pub const REVIEW_LOST: &str = "I lost the confirmation. Nothing went through. Please ask again.";
-/// A question ("Which one?") with no shell to show it or take the answer: the user is needed.
-pub const HEADLESS_ASK: &str = "Open Wingsuit to pick which one.";
 /// An agent's task that is only a stop or resume word: those are the user's to say.
 pub const SAY_IT_YOURSELF: &str = "Say that to Wingsuit yourself.";
-pub const NOTHING_TO_UNDO: &str = "Nothing to undo.";
-/// A password said inside a command in a way no rule could take out of its words: nothing of
-/// it ran or went anywhere.
-pub const SAY_SECRET_ALONE: &str = "Click the password field first, then say just the password.";
-/// What the Stuck card calls a field the user's own words were for: never the words, which
-/// may be a password.
-pub const THAT_FIELD: &str = "that field";
-/// Composing failed after some words went into a field whose value could not be read: nothing
-/// can put it back, so it is not tried again.
-pub const COMPOSE_PARTIAL: &str =
-    "I couldn't finish writing that. Some text was left in the field.";
 pub const CONSENT: &str = "Use cloud models for hard steps? Text and, for deep think, screenshots of the window an agent is working in will be sent to Claude or the provider you pick.";
 
 pub(crate) fn capitalize(s: &str) -> String {
@@ -132,30 +112,6 @@ pub fn step_text(action: ActionKind, label: &str) -> String {
     }
 }
 
-/// The question on a badge card; "Which one?" when there is none.
-pub fn which_one(question: Option<&str>) -> String {
-    match question.map(str::trim) {
-        Some(q) if !q.is_empty() => q.to_string(),
-        _ => "Which one?".to_string(),
-    }
-}
-
-pub(crate) fn target_question(n: usize, dictation: bool) -> String {
-    match (n, dictation) {
-        (1, true) => "Type here?".to_string(),
-        (1, false) => "Is this the one?".to_string(),
-        _ => which_one(None),
-    }
-}
-
-pub fn badges_hint(n: usize) -> String {
-    match n {
-        1 => "Say 1 or click it".to_string(),
-        2 => "Say 1 or 2, or click one".to_string(),
-        _ => "Say a number, or click one".to_string(),
-    }
-}
-
 /// The bar text while waiting on a numbered choice: "Which one? 1–4".
 pub fn waiting_bar(question: &str, n: usize) -> String {
     match n {
@@ -170,21 +126,6 @@ pub fn waiting_bar(question: &str, n: usize) -> String {
 /// the screen lent. "Waiting for A."
 pub fn waiting_for(holder: &str) -> String {
     format!("Waiting for {holder}.")
-}
-
-/// A step that would wait on an agent that waits on it: "Blocked by agent B, so I stopped."
-pub fn blocked_by(holder: &str) -> String {
-    format!("Blocked by agent {holder}, so I stopped.")
-}
-
-/// "undo that" after several agents worked, with none of them named: "Undo which one, A or B?".
-pub fn undo_which(agents: &[String]) -> String {
-    let list = match agents {
-        [] => String::new(),
-        [one] => one.clone(),
-        [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
-    };
-    format!("Undo which one, {list}?")
 }
 
 /// What an agent waiting for the user is doing, on the bar and its cursor.
@@ -206,18 +147,9 @@ pub fn paused(agent: &str, app: &str) -> String {
     format!("Agent {agent} paused in {app}")
 }
 
-pub fn stuck_title(label: &str) -> String {
-    format!("I tried twice and can't find {label}.")
-}
-
 /// The ghost cursor's line while a field is put back.
 pub fn undoing(label: &str) -> String {
     format!("Undoing {label}")
-}
-
-/// A panel line for a step rollback could not put back.
-pub fn couldnt_undo(label: &str) -> String {
-    format!("Couldn't undo: {label}")
 }
 
 /// A risky or confirmed step whose check could not tell whether it landed. It is never tried
@@ -226,52 +158,11 @@ pub fn cant_tell(label: &str) -> String {
     format!("I can't tell if {label} went through. Check it before trying again.")
 }
 
-/// A panel line for what a dry-run undo would put back.
-pub fn would_undo(label: &str) -> String {
-    format!("Would undo: {label}")
-}
-
-/// Teach mode was asked about an app on the blackout list: it never looks.
-pub fn cant_look(app: &str) -> String {
-    format!("I can't look at {app}. It's on your Never look at list.")
-}
-
-/// A named app is running but has no window on screen: "I can't find a Numbers window."
-pub fn no_window(app: &str) -> String {
-    format!("I can't find a {app} window.")
-}
-
-/// A step about an app that is not running: "Numbers isn't open. Say "open Numbers" first."
-pub fn not_open(app: &str) -> String {
-    format!("{app} isn't open. Say \"open {app}\" first.")
-}
-
-/// A teach step's note when the Plan role gave none: "Click Export".
-pub fn teach_click(label: &str) -> String {
-    format!("Click {label}")
-}
-
-/// A teach step whose element did not show up after the user's last click.
-pub fn look_for(label: &str) -> String {
-    format!("Look for {label}")
-}
-
-/// Teach mode found nothing on screen to point at.
-pub const NOTHING_TO_SHOW: &str = "I can't find anything here to show you.";
-
-/// The highlight's caption when a lesson is over.
-pub const TEACH_DONE: &str = "Done";
-
 /// The window in front (or the one the agent reached) is a private browsing window.
 pub const PRIVATE_WINDOW: &str = "That window is private, so I left it alone.";
 
 pub fn blackout(app: &str) -> String {
     format!("I don't look at {app}. It's on your Never look at list.")
-}
-
-/// A voice edit whose key the app did not take.
-pub fn keys_not_delivered(app: &str) -> String {
-    format!("{app} didn't take a key, so I stopped the edit.")
 }
 
 /// A menu command that was gone or greyed out when it was pressed ("Playback › Play").
@@ -299,11 +190,6 @@ pub fn picker_slow(name: &str) -> String {
     format!("{name} is slow to answer right now. Try again.")
 }
 
-/// The bar while a slow picker is still answering: past the decide timeout, inside the patience.
-pub fn picker_still_working(name: &str) -> String {
-    format!("{name} is slow right now. Still working on it.")
-}
-
 /// What follows the app's name in [`borrow`].
 const BORROW_TAIL: &str = " needs the screen for a moment. Say yes or tap Allow.";
 
@@ -324,34 +210,6 @@ pub fn borrow_pointer(app: &str) -> String {
 pub const DRIVE_POINTER: &str = "Clicking with your mouse";
 /// The same, for keys typed in front after that click.
 pub const DRIVE_KEYS: &str = "Typing with your keyboard";
-
-/// A borrow with nobody to say yes (headless, or the shell left): "Open Wingsuit to let Mail use
-/// the screen."
-pub fn borrow_headless(app: &str) -> String {
-    format!("Open Wingsuit to let {app} use the screen.")
-}
-
-/// The app refused the borrowed retry too: "Mail didn't take it, even in front."
-pub fn still_refused(app: &str) -> String {
-    format!("{app} didn't take it, even in front.")
-}
-
-/// `text` is a [`borrow`] ask.
-pub fn is_borrow(text: &str) -> bool {
-    text.ends_with(BORROW_TAIL)
-}
-
-/// Agent names run A, B, … Z, AA, AB, …
-pub fn agent_name(index: usize) -> String {
-    let mut n = index + 1;
-    let mut letters = Vec::new();
-    while n > 0 {
-        n -= 1;
-        letters.push(char::from(b'A' + (n % 26) as u8));
-        n /= 26;
-    }
-    letters.iter().rev().collect()
-}
 
 /// What the pilot says aloud before a risky action: "Sending to Dana. Say stop to cancel."
 pub fn spoken_confirm(verb: &str, object: Option<&str>) -> String {
@@ -424,15 +282,29 @@ pub const DRIVE_SLOW: &str = "The model took too long, so I stopped.";
 pub const DRIVE_TOO_LONG: &str = "That was taking too long, so I stopped.";
 /// The model's answer did not parse, twice.
 pub const DRIVE_CONFUSED: &str = "I couldn't make sense of the model's answer, so I stopped.";
+/// What a request that held a private value shows as, in place of its words.
+pub const PRIVATE_REQUEST: &str = "Private request";
+/// Words that hold a password or a code: they go to no model.
+pub const NO_SECRETS: &str = "I don't take passwords or codes. Type it into the field yourself.";
+/// Words that name a private value, with the model in the cloud: they go to no model.
+pub const PRIVATE_VALUES: &str = "Please ask without including private values.";
+/// Words said while a password field has focus: taken for a password, they go to no model.
+pub const SECURE_FOCUS: &str =
+    "A password field has focus, so I didn't use those words. Type the password yourself.";
+/// Told to the agent when the window in front is one it may not see: it starts in another.
+pub const FRONT_OFF_LIMITS: &str = "(The window in front is private: you can't see or use it, and you started in the next window. If the request is about the window in front, finish at once with done true and an answer saying you can't use that window.)";
+/// The loop's note when its model shared a request it may not share: one share, a later turn,
+/// or no room for more agents.
+pub const DRIVE_NO_SPLIT: &str =
+    "agents → refused: this work stays with you. Do it yourself, starting now.";
+/// The turn ended and its final transcript never came: a hypothesis is never acted on.
+pub const SAY_AGAIN: &str = "I didn't catch the full request. Please say it again.";
+/// No model is set up: nothing runs, since only the agent reads a request.
+pub const NO_MODEL: &str = "No model is set up. Open Settings › Models.";
 /// The model could not be reached or refused.
 pub const DRIVE_NO_MODEL: &str = "I couldn't reach the model, so I stopped.";
 /// The loop's model aimed at a password field: it never types one.
 pub const DRIVE_NO_PASSWORDS: &str = "I don't type passwords.";
-/// The menu command the words name is greyed out: a fact about the app, so nothing to retry.
-pub fn greyed_out(item: &str, app: &str) -> String {
-    let item = item.trim_end_matches(['…', '.']).trim_end();
-    format!("{item} is greyed out in {app} right now.")
-}
 
 /// The app's menus cannot be pressed in the background.
 pub const DRIVE_NO_MENUS: &str = "Its menus can't be used in the background.";
@@ -449,8 +321,6 @@ pub const GO_NAMED_SITES: &str =
 pub const GO_UNKNOWN_BROWSER: &str = "go opens pages in Safari, Chrome, Firefox, Arc, Brave, Edge or Dia. For another app, open it and type the address into its address bar.";
 /// The model named an element or menu that is not on screen.
 pub const DRIVE_NOT_THERE: &str = "That isn't on screen any more.";
-/// The goal is done and nothing more needs saying.
-pub const DRIVE_DONE: &str = "Done";
 
 /// A panel line for one of the loop's actions: "Click Save", "Type \"eggs, milk\"".
 pub fn drive_line(verb: &str, what: &str) -> String {
@@ -508,4 +378,16 @@ pub fn web_failed(browser: Option<Browser>) -> String {
         Some(b) => format!("Couldn't open that page in {}.", b.name()),
         None => "Couldn't open that page.".to_string(),
     }
+}
+
+/// Agent names run A, B, … Z, AA, AB, …
+pub fn agent_name(index: usize) -> String {
+    let mut n = index + 1;
+    let mut letters = Vec::new();
+    while n > 0 {
+        n -= 1;
+        letters.push(char::from(b'A' + (n % 26) as u8));
+        n /= 26;
+    }
+    letters.iter().rev().collect()
 }

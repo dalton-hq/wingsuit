@@ -17,7 +17,6 @@ use tokio::sync::mpsc::Sender;
 use wingsuit_hands::fake::{DriverCall, FakeDriver};
 use wingsuit_llm::{LlmClient, LlmError, LlmEvent, LlmRequest, LlmResponse, Part, StopReason};
 use wingsuit_pilot::config::{ListenMode, PilotConfig};
-use wingsuit_pilot::copy;
 use wingsuit_pilot::events::PilotEvent;
 use wingsuit_proto::clock::now_ns;
 use wingsuit_proto::messages::{ActivityKind, AgentState};
@@ -145,36 +144,6 @@ fn resize() -> Turn {
 fn finished() -> Turn {
     let text = turn("Done", vec![], true).to_string();
     Box::new(move |_| text.clone())
-}
-
-/// Done, with an answer: whatever the window.
-fn answered() -> Turn {
-    let mut done = turn("Checked", vec![], true);
-    done["answer"] = json!("Done.");
-    let done = done.to_string();
-    Box::new(move |_| done.clone())
-}
-
-/// Two loops, one per app, each still thinking for 5 s, then done.
-fn two_loops() -> Arc<ScriptLlm> {
-    ScriptLlm::slow(vec![
-        (Duration::from_secs(5), answered()),
-        (Duration::from_secs(5), answered()),
-        (Duration::ZERO, answered()),
-        (Duration::ZERO, answered()),
-    ])
-}
-
-/// A picker unsure of "click the thingy in Notes, then click the gizmo in Mail": each part runs
-/// as a loop.
-fn unsure() -> wingsuit_decide::FakeDecider {
-    unsure_picker(
-        &[
-            rule("thingy", "Bigger", "click"),
-            rule("gizmo", "Reply", "click"),
-        ],
-        0.01,
-    )
 }
 
 // ---------------------------------------------------------------- an editor
@@ -374,25 +343,6 @@ async fn words_the_loop_took_but_never_planned_with_run_as_their_own_request() {
     );
 }
 
-/// Breaks if the pilot's own words lose their meaning while a loop runs: "just do it" (for a
-/// lesson), an undo, or a how-to question said over the loop must never join its goal.
-#[tokio::test(start_paused = true)]
-async fn the_pilots_own_words_said_over_a_loop_keep_their_meaning() {
-    for said in ["just do it", "undo that", "how do I make it smaller"] {
-        let llm = script();
-        let p = pilot(llm.clone(), PilotConfig::default(), picker(&[]));
-        interrupt(&p, &llm).await;
-        say(&p, 2, said).await;
-        idle(&p).await;
-
-        let seen = llm.seen();
-        assert!(
-            seen.iter().all(|s| !s.contains(said)),
-            "{said:?} joined the loop's goal: {seen:#?}"
-        );
-    }
-}
-
 /// Starts "bump the font up a bit" with its first click still landing (3 s) on return.
 async fn clicking(p: &P) {
     p.fake.set_latency_for("click", Duration::from_secs(3));
@@ -512,32 +462,6 @@ async fn a_reply_to_the_loops_question_keeps_the_correction() {
     assert_eq!(clicked(&p.fake), vec![SMALLER]);
 }
 
-/// Breaks if words said over two loops at once (one per app) join either loop: which task
-/// they correct is unclear, so they run as a request of their own.
-#[tokio::test(start_paused = true)]
-async fn words_said_over_two_loops_at_once_join_neither() {
-    let llm = two_loops();
-    let p = pilot(llm.clone(), PilotConfig::default(), unsure());
-    type_in(
-        &p,
-        "click the thingy in Notes, then click the gizmo in Mail",
-    )
-    .await;
-    until(|| llm.seen().len() == 2).await;
-    send(&p, PilotEvent::BargeIn { t_ns: now_ns() }).await;
-    say(&p, 2, "actually make it smaller").await;
-    // Both loops reach their goals. The words then wait their turn as a request: with an
-    // unsure picker it asks which control, so the pilot never goes idle here.
-    until(|| status(&p).outcomes.len() == 2).await;
-
-    let seen = llm.seen();
-    assert_eq!(seen.len(), 4, "{seen:#?}");
-    assert!(
-        seen.iter().all(|s| !s.contains("They added:")),
-        "the words joined one of two loops: {seen:#?}"
-    );
-}
-
 // ---------------------------------------------------------------- typed corrections
 
 /// Text the user sends from the panel's field.
@@ -603,36 +527,6 @@ async fn text_typed_over_a_running_loop_joins_its_goal() {
             .iter()
             .all(|(said, _)| said != "actually make it smaller"),
         "the correction also ran as a request of its own: {outcomes:#?}"
-    );
-}
-
-/// Breaks if text typed over two loops at once (one per app) joins either loop: which task it
-/// corrects is unclear, so it waits its turn as a task of its own.
-#[tokio::test(start_paused = true)]
-async fn text_typed_over_two_loops_at_once_joins_neither() {
-    let llm = two_loops();
-    let p = pilot(llm.clone(), PilotConfig::default(), unsure());
-    type_in(
-        &p,
-        "click the thingy in Notes, then click the gizmo in Mail",
-    )
-    .await;
-    until(|| llm.seen().len() == 2).await;
-    panel_text(&p, "actually make it smaller").await;
-    // Both loops reach their goals, and then the text runs as a request of its own.
-    idle(&p).await;
-
-    let seen = llm.seen();
-    assert!(
-        seen.iter().all(|s| !s.contains("They added:")),
-        "the text joined one of two loops: {seen:#?}"
-    );
-    let outcomes = status(&p).outcomes;
-    assert!(
-        outcomes
-            .iter()
-            .any(|(said, _)| said == "actually make it smaller"),
-        "the text never ran as a request of its own: {outcomes:#?}"
     );
 }
 
@@ -768,36 +662,6 @@ async fn the_panel_says_typed_text_changes_the_users_running_task() {
     say(&p, 3, "keep going").await;
     idle(&p).await;
     assert!(!changes_task(&p), "the loop is done");
-}
-
-/// Breaks if the panel's field says typed text changes a task when it would run as a task of
-/// its own: over two loops at once, over a stopped loop still winding down, or over an agent's
-/// task.
-#[tokio::test(start_paused = true)]
-async fn the_panel_never_says_typed_text_changes_a_task_it_would_not() {
-    let llm = two_loops();
-    let p = pilot(llm.clone(), PilotConfig::default(), unsure());
-    type_in(
-        &p,
-        "click the thingy in Notes, then click the gizmo in Mail",
-    )
-    .await;
-    until(|| llm.seen().len() == 2).await;
-    assert!(!changes_task(&p), "two loops run");
-
-    let p = pilot(script(), PilotConfig::default(), picker(&[]));
-    clicking(&p).await;
-    assert!(changes_task(&p), "the loop runs");
-    say(&p, 2, "stop").await;
-    until(|| p.ui.rec.bars().iter().any(|b| b.text == copy::STOPPED)).await;
-    assert!(status(&p).busy, "the stopped loop is still winding down");
-    assert!(!changes_task(&p), "the loop was stopped");
-
-    let llm = script();
-    let p = pilot(llm.clone(), PilotConfig::default(), picker(&[]));
-    type_task(&p, "t1", "bump the font up a bit", None).await;
-    until(|| llm.seen().len() == 1).await;
-    assert!(!changes_task(&p), "an agent's task runs");
 }
 
 // ---------------------------------------------------------------- the trace

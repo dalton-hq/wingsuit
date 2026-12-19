@@ -47,13 +47,10 @@ impl SearchRoot {
                 request: req.clone(),
                 exact,
             };
-            let Some((path, identity)) = local.resolve().await? else {
+            let Some((path, _)) = local.resolve().await? else {
                 return Ok(None);
             };
-            return Ok(Some(Selection {
-                path,
-                check: Some(Box::new((local, identity))),
-            }));
+            return Ok(Some(Selection { path }));
         }
         let mut found = None;
         for entry in files.list(&self.path).await {
@@ -77,28 +74,14 @@ fn eligible(name: &str, req: &FileRequest, exact: bool) -> bool {
     }
 }
 
-/// Only a selection from a configured local folder carries a second check.
-/// Named folders and virtual listings retain their own verification paths.
+/// One file a search selected.
 pub(crate) struct Selection {
     pub(crate) path: PathBuf,
-    check: Option<Box<(Local, Stat)>>,
 }
 
 impl Selection {
     pub(super) fn listed(path: PathBuf) -> Self {
-        Self { path, check: None }
-    }
-
-    pub(crate) async fn ready(&self) -> bool {
-        let Some((local, before)) = self.check.as_deref() else {
-            return true;
-        };
-        matches!(local.resolve().await, Ok(Some((path, after)))
-            if path == self.path
-                && new_text::same(before, &after)
-                && before.st_size == after.st_size
-                && before.st_ctime == after.st_ctime
-                && before.st_ctime_nsec == after.st_ctime_nsec)
+        Self { path }
     }
 }
 
@@ -241,59 +224,5 @@ mod tests {
                 .await;
             assert!(files.search_roots().is_empty(), "{name}");
         }
-    }
-
-    #[tokio::test]
-    async fn no_inherited_authority_after_folder_or_file_replacement() {
-        let temp = tempfile::tempdir().unwrap();
-        let home = temp.path();
-        let dir = folder(home, "Drawings");
-        let files = MacFiles::at(home.to_owned())
-            .with_search_folder("Drawings".into())
-            .await;
-        let request = parse("open report.txt").unwrap();
-        let selection = locate(&files, &request, true).await.ok().unwrap();
-        assert!(selection.ready().await);
-        let name = dir.join("report.txt");
-        fs::rename(&name, dir.join("old.txt")).unwrap();
-        fs::write(&name, "draft").unwrap();
-        assert!(!selection.ready().await);
-
-        let current = locate(&files, &request, true).await.ok().unwrap();
-        fs::rename(&dir, home.join("Original")).unwrap();
-        folder(home, "Drawings");
-        assert!(!current.ready().await);
-        assert!(matches!(
-            locate(&files, &request, true).await,
-            Err(LookupError::NoScope)
-        ));
-    }
-
-    #[tokio::test]
-    async fn a_new_match_during_the_preview_blocks_open_and_links_are_never_followed() {
-        let temp = tempfile::tempdir().unwrap();
-        let home = temp.path();
-        let dir = folder(home, "Exhibits");
-        let elsewhere = folder(home, "Elsewhere");
-        let files = MacFiles::at(home.to_owned())
-            .with_search_folder("Exhibits".into())
-            .await;
-        let request = parse("open the report file").unwrap();
-        let selection = locate(&files, &request, false).await.ok().unwrap();
-        fs::write(dir.join("second-report.txt"), "other").unwrap();
-        assert!(!selection.ready().await);
-        symlink(elsewhere.join("report.txt"), dir.join("shortcut.txt")).unwrap();
-        assert!(
-            find(&files, &parse("open shortcut.txt").unwrap())
-                .await
-                .is_none()
-        );
-        folder(&dir, "Nested");
-        fs::write(dir.join("Nested/index.txt"), "contents").unwrap();
-        assert!(
-            find(&files, &parse("open index.txt").unwrap())
-                .await
-                .is_none()
-        );
     }
 }

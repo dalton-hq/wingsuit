@@ -35,10 +35,6 @@ use crate::step::glide_ms;
 /// Traced once per entry a rollback handled.
 pub const ROLLBACK_MARK: &str = "rollback.entry";
 
-/// The phrases that roll back, caught before anything is routed or decided.
-const LAST_STEP: [&str; 1] = ["undo that"];
-const WHOLE_TASK: [&str; 3] = ["undo everything", "roll back", "rollback"];
-
 #[derive(Debug, Clone, PartialEq)]
 pub enum UndoKind {
     /// A field whose value the agent changed, and the value it had before.
@@ -236,26 +232,6 @@ impl UndoLog {
             }
         }
         report
-    }
-}
-
-/// Which rollback the words ask for, if they are one of the rollback phrases.
-pub fn undo_scope(text: &str) -> Option<Scope> {
-    let said = text
-        .split_whitespace()
-        .map(|w| {
-            w.trim_matches(|c: char| !c.is_alphanumeric())
-                .to_lowercase()
-        })
-        .filter(|w| !w.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    if LAST_STEP.contains(&said.as_str()) {
-        Some(Scope::LastStep)
-    } else if WHOLE_TASK.contains(&said.as_str()) {
-        Some(Scope::Task)
-    } else {
-        None
     }
 }
 

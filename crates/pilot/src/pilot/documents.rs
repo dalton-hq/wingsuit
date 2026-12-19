@@ -6,169 +6,6 @@ use crate::sources::{self, Query, Source};
 use crate::ui::bar_driving;
 use futures::future::{select_all, try_join_all};
 
-/// Reject any additional launch before reading the user's documents.
-/// Running only the final command, or silently dropping all of them, would
-/// turn a partial answer into an apparent success.
-fn additional_launch(text: &str) -> bool {
-    let shape = crate::spans::command_shape(text);
-    let plain = crate::text::words(&shape);
-    let words = plain.split_whitespace().collect::<Vec<_>>();
-    words.iter().enumerate().any(|(i, word)| {
-        let next = words.get(i + 1).copied();
-        match *word {
-            "open" | "launch" => !matches!(
-                words[..i].last(),
-                Some(
-                    &("an"
-                        | "the"
-                        | "my"
-                        | "both"
-                        | "two"
-                        | "three"
-                        | "four"
-                        | "already"
-                        | "currently"
-                        | "still"
-                        | "left"
-                        | "is"
-                        | "are")
-                )
-            ),
-            "bring" | "pull" | "fire" | "boot" => next == Some("up"),
-            "switch" | "go" => next == Some("to"),
-            _ => false,
-        }
-    })
-}
-
-/// The launch must be a separate imperative in the user's original words.
-/// Neither the text we read nor a model is allowed to provide a target.
-fn follow_on(text: &str, docs: &[Source]) -> Option<(String, String, bool)> {
-    let shape = crate::spans::command_shape(text).to_ascii_lowercase();
-    // A final sentence can describe how to present the answer. Bind the
-    // launch separately and give the calculation the complete format. Do
-    // not mistake a second task or conditional for presentation.
-    let split = shape
-        .trim_end_matches(['.', '!', ' '])
-        .rfind(['.', '?', '!', ';'])
-        .map(|i| i + 1)
-        .filter(|&i| {
-            let tail = shape[i..].trim_start();
-            [
-                "reply with ",
-                "answer with ",
-                "report ",
-                "give me ",
-                "tell me ",
-            ]
-            .iter()
-            .any(|form| tail.starts_with(form))
-                && additional_launch(&shape[..i])
-        });
-    let (command, format) = text.split_at(split.unwrap_or(text.len()));
-    if !format.is_empty() {
-        let clean = crate::text::words(format);
-        let words = clean.split_whitespace().collect::<Vec<_>>();
-        if words.len() > 50
-            || sources::requests_change(&words)
-            || additional_launch(format)
-            || !sources::references(format).is_empty()
-            || words.iter().any(|w| {
-                matches!(
-                    *w,
-                    "then"
-                        | "cancel"
-                        | "close"
-                        | "run"
-                        | "move"
-                        | "rename"
-                        | "order"
-                        | "edit"
-                        | "stop"
-                        | "also"
-                        | "skip"
-                        | "except"
-                        | "copy"
-                        | "email"
-                )
-            })
-        {
-            return None;
-        }
-    }
-    let shape = &shape[..command.len()];
-    let (at, sep) = [
-        ". ",
-        "? ",
-        "! ",
-        "; ",
-        ", then ",
-        " and then ",
-        " then ",
-        " and ",
-    ]
-    .iter()
-    .filter_map(|s| shape.rfind(s).map(|i| (i, *s)))
-    .max_by_key(|(i, _)| *i)?;
-    let before = text[..at].trim_end_matches([',', ';']).trim();
-    let after = shape[at + sep.len()..].trim();
-    if !sources::read_only(before)
-        || additional_launch(before)
-        || sources::references(before) != docs
-        || crate::text::words(text).split_whitespace().any(|s| {
-            matches!(
-                s,
-                "if" | "unless"
-                    | "never"
-                    | "don't"
-                    | "don’t"
-                    | "dont"
-                    | "not"
-                    | "avoid"
-                    | "instead"
-            )
-        })
-    {
-        return None;
-    }
-    let after = after.strip_prefix("also ").unwrap_or(after);
-    let after = if let Some((command, purpose)) = after.split_once(" so i can ") {
-        let purpose = crate::text::words(purpose);
-        let words = purpose.split_whitespace().collect::<Vec<_>>();
-        if words.is_empty() || sources::requests_change(&words) || additional_launch(&purpose) {
-            return None;
-        }
-        command
-    } else {
-        after
-    };
-    let launch = after
-        .trim_end_matches(['.', '!'])
-        .trim_end_matches(" too")
-        .trim();
-    let quiet = drive::background_open(launch);
-    let launch = quiet.as_deref().unwrap_or(launch);
-    let command = launch
-        .strip_prefix("bring up ")
-        .map(|name| format!("open {name}"));
-    let requested = command.as_deref().unwrap_or(launch);
-    let app = native_launch::request(requested)?;
-    if app.contains(['/', ':', '.', ',', '?', ';'])
-        || app.is_empty()
-        || app.split_whitespace().count() > 6
-        || drive::joined_clauses(requested).is_some()
-        || crate::web::parse(requested).is_some()
-    {
-        return None;
-    }
-    let question = if format.is_empty() {
-        before.to_owned()
-    } else {
-        format!("{before}. {}", format.trim())
-    };
-    Some((question, app, quiet.is_some()))
-}
-
 type ResultText = Result<String, StepOutcome>;
 
 struct Evidence {
@@ -264,85 +101,6 @@ impl Turn {
                 .await
             }
             Err(q) => Err(StepOutcome::Question(q.into())),
-        };
-        self.show_documents(result);
-    }
-
-    pub(super) async fn compare_documents(&mut self, docs: &[Source], windows: &[WindowInfo]) {
-        let request = sources::without_preservation(&self.text);
-        if let Some((question, app, background)) = follow_on(request, docs) {
-            if let Some(reason) = native_launch::blocked(&app, windows, &self.cfg) {
-                self.show_documents(Err(StepOutcome::Blocked(reason)));
-                return;
-            }
-            let result = self.combine(&question, docs, windows, None).await;
-            let Ok(Completion::Answer(text)) = result else {
-                self.show_documents(result);
-                return;
-            };
-            let answer = StepOutcome::Answered { text };
-            self.shared
-                .push_outcome(self.task.as_deref(), &question, &answer);
-            if !self.checkpoint().await {
-                return;
-            }
-            if background {
-                self.open_mode = OpenMode::Background;
-            }
-            if self.open_mode == OpenMode::Visible {
-                *lock(&self.requested_app) = Some(app.clone());
-            }
-            let out = match list_windows(&self.shared, self.cancel()).await {
-                Ok(now) => match self.native_start(&app, &now, None, false).await {
-                    Ok(win) => {
-                        self.reveal_app(&win.app_name, Some(&win)).await;
-                        StepOutcome::Done {
-                            action: ActionKind::Open,
-                            label: win.app_name,
-                            n: 0,
-                            changed: true,
-                        }
-                    }
-                    Err(out) => out,
-                },
-                Err(None) => return,
-                Err(Some(e)) => StepOutcome::Failed(e.to_string()),
-            };
-            self.shared
-                .push_outcome(self.task.as_deref(), &format!("Open {app}"), &out);
-            self.finish(Some(if matches!(out, StepOutcome::Done { .. }) {
-                &answer
-            } else {
-                &out
-            }));
-            return;
-        }
-        if additional_launch(request) {
-            self.show_documents(Err(StepOutcome::Question(
-                "Which one app should I open after answering the question?".into(),
-            )));
-            return;
-        }
-        let result = self.combine(request, docs, windows, None).await;
-        self.show_documents(result);
-    }
-
-    pub(super) async fn handoff_documents(
-        &self,
-        request: Result<sources::handoff::Request, &'static str>,
-        windows: &[WindowInfo],
-    ) {
-        let result = match request {
-            Ok(req) => {
-                self.combine(
-                    &req.question,
-                    &req.docs,
-                    windows,
-                    Some((&req.destination, WriteMode::Append)),
-                )
-                .await
-            }
-            Err(why) => Err(StepOutcome::Question(why.into())),
         };
         self.show_documents(result);
     }
@@ -981,11 +739,11 @@ impl Output<'_> {
             lines: Mutex::new(Vec::new()),
             added: Mutex::new(Vec::new()),
             files: false,
+            splits: false,
         };
         let goal = drive::Goal {
             utterance: writer.utterance,
             text: match transfer.mode {
-                WriteMode::Append => "Append the verified result and save",
                 WriteMode::Replace => "Replace the document contents and save",
             }
             .into(),
@@ -1049,29 +807,5 @@ mod follow_on_tests {
             requested_filename("Save Secrets.txt", "secrets", "Secrets.txt", &[]),
             None
         );
-    }
-
-    #[test]
-    fn a_format_after_a_single_launch_belongs_to_the_verified_answer() {
-        let text = "Which sheet in sample.txt, mock.txt and print.txt has the least waste? Add 12 mm around each piece. Open Calendar so I can double-check. Reply with the label and value, without units. Leave the three TextEdit files unchanged.";
-        let docs = sources::references(text);
-        assert_eq!(docs.len(), 3);
-        let request = sources::without_preservation(text);
-        let (question, app, background) = follow_on(request, &docs).unwrap();
-        assert_eq!(app.to_lowercase(), "calendar");
-        assert!(!background && !question.contains("Calendar"));
-        assert!(question.contains("12 mm") && question.contains("without units"));
-        assert_eq!(Query::parse(&question, &docs), Ok(Query::Synthesize));
-        for (a, b) in [
-            ("Open Calendar", "Open Calendar and open Notes"),
-            ("the label", "the label from private.txt"),
-            ("Open Calendar", "Only if there is a winner, open Calendar"),
-            ("without units", "then open Maps"),
-            ("12 mm around each piece", "these figures to a note"),
-            ("without units", "and send it to management"),
-        ] {
-            let other = request.replace(a, b);
-            assert!(follow_on(&other, &docs).is_none(), "{other}");
-        }
     }
 }

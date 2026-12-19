@@ -257,7 +257,6 @@ fn unclear() -> StepOutcome {
 
 impl Turn {
     pub(super) async fn select_image(&self, request: Result<Request, &'static str>) {
-        lock(&self.requested_app).take();
         let line = self.begin_open(files::RULE).await;
         let result = match request {
             Ok(req) => self.inspect_selection(req).await.unwrap_or_else(|out| out),
@@ -425,7 +424,6 @@ impl Turn {
             .attr("ok", json!(opened.is_ok()))
             .end();
         opened.map_err(|_| StepOutcome::Failed(copy::file_failed(name)))?;
-        *lock(&self.shared.dictated) = None;
         let deadline = drive::Deadline::new(&self.ctx.gate, OPEN_WAIT);
         let halfway = drive::Deadline::new(&self.ctx.gate, OPEN_WAIT / 2);
         let mut attempts = 0;
