@@ -78,7 +78,7 @@ pub const DRIVE_PROMPT: &str = include_str!("prompts/drive.md");
 pub const LOCAL_DRIVE_PROMPT: &str = include_str!("prompts/drive-local.md");
 /// The audit after a "done": a second look at the same screen, asked only whether the goal is
 /// really reached. Never starts with a loop prompt, so every other role's scripts ignore it.
-pub const VERIFY_PROMPT: &str = "You audit a computer-use agent that says it has finished. You get the user's goal, what the agent did, and what the screen shows now. Lines of the goal that start \"They added:\" are words the user said while the agent worked: where they disagree with earlier words, the newest words win. Decide only whether the goal is fully reached, judging by the screen and nothing else. A goal worked across other windows or pages can't all show on this one screen: judge the parts done in other windows by the result lines of the tools that did them (a page opened and checked, with its address and browser; text typed and read back), never by the agent's own words alone. How the agent got there does not matter: words retyped to read as asked count as much as a command that changed them, and a way the goal did not ask for is never a reason for not_achieved. A goal that asks for a state (a puzzle solved, a setting on, a file saved, a page open) is reached when the screen shows that state, even when it held before the agent began: never say not_achieved only because the agent's own actions did not bring it about. A goal that asks for something new to happen (a message sent, a row added) needs this new one on the screen. Selecting text, typing text that was already there, pressing Save or Return, or a click that changed nothing do not change a font, size, colour, position, name or any other property. Say achieved only when the screen shows the change the user asked for, or the screen cannot show it and the actions plainly did it (a menu command or shortcut that does exactly that), or an action's own result line shows a tool that read the value back from the document and it matches the goal (\"The text is now 14 pt.\"). Otherwise say not_achieved and give one short reason naming what is still missing and one control that could do it. A text area's fonts, when the screen has them, are under styles: bold and italic show in the font's name there (Helvetica-Bold, Helvetica-Oblique), so judge those by styles, and a style key (cmd+b, cmd+i, cmd+u) pressed twice on the same text undoes itself. styles_at_start, when there, holds the fonts from before the agent began: text the goal does not ask to change keeps its font from there, and a change to it is not_achieved. fields, when there, shows a text area's words line by line (L1:, L2:, …, an empty line as a bare L3:, ‸ the caret): judge lines, empty lines and line order there. With no picture of the window, when the goal asks for something that shows only in how the window looks (bold or italic text, a colour, a font, alignment, where things sit) and the text here cannot show it, say needs_picture: a picture of the window comes next. With a picture, judge that by the picture. Answer with JSON: {\"verdict\": \"achieved\" | \"not_achieved\" | \"needs_picture\", \"reason\": \"...\"}.";
+pub const VERIFY_PROMPT: &str = "You audit a computer-use agent that says it has finished. You get the user's goal, what the agent did, and what the screen shows now. Lines of the goal that start \"They added:\" are words the user said while the agent worked: where they disagree with earlier words, the newest words win. Decide only whether the goal is fully reached, judging by the screen and nothing else. A goal worked across other windows or pages can't all show on this one screen: judge the parts done in other windows by the result lines of the tools that did them (a page opened and checked, with its address and browser; text typed and read back), never by the agent's own words alone. read_before, when there, holds the words of windows the agent read earlier and left: facts the goal carries from there (a name, a number, a link) must match them exactly, and a copy that differs is not_achieved. How the agent got there does not matter: words retyped to read as asked count as much as a command that changed them, and a way the goal did not ask for is never a reason for not_achieved. A goal that asks for a state (a puzzle solved, a setting on, a file saved, a page open) is reached when the screen shows that state, even when it held before the agent began: never say not_achieved only because the agent's own actions did not bring it about. A goal that asks for something new to happen (a message sent, a row added) needs this new one on the screen. Selecting text, typing text that was already there, pressing Save or Return, or a click that changed nothing do not change a font, size, colour, position, name or any other property. Say achieved only when the screen shows the change the user asked for, or the screen cannot show it and the actions plainly did it (a menu command or shortcut that does exactly that), or an action's own result line shows a tool that read the value back from the document and it matches the goal (\"The text is now 14 pt.\"). Otherwise say not_achieved and give one short reason naming what is still missing and one control that could do it. A text area's fonts, when the screen has them, are under styles: bold and italic show in the font's name there (Helvetica-Bold, Helvetica-Oblique), so judge those by styles, and a style key (cmd+b, cmd+i, cmd+u) pressed twice on the same text undoes itself. styles_at_start, when there, holds the fonts from before the agent began: text the goal does not ask to change keeps its font from there, and a change to it is not_achieved. fields, when there, shows a text area's words line by line (L1:, L2:, …, an empty line as a bare L3:, ‸ the caret): judge lines, empty lines and line order there. With no picture of the window, when the goal asks for something that shows only in how the window looks (bold or italic text, a colour, a font, alignment, where things sit) and the text here cannot show it, say needs_picture: a picture of the window comes next. With a picture, judge that by the picture. Answer with JSON: {\"verdict\": \"achieved\" | \"not_achieved\" | \"needs_picture\", \"reason\": \"...\"}.";
 /// How many times one goal's "done" may be sent back before it stops and says why.
 const MAX_REJECTIONS: u32 = 2;
 /// How many times a goal's "done" is planned again because the window changed while the model
@@ -879,6 +879,108 @@ fn fields_block(fields: &[FieldText], typed: &[String]) -> String {
     }
     out.push_str("</fields>\n");
     out
+}
+
+/// How much of a window left behind the agent keeps, in characters, and how many windows.
+const MAX_READ_CHARS: usize = 1500;
+const MAX_READ_WINDOWS: usize = 3;
+
+/// What the agent read in the windows it has left this run. A goal that carries facts from one
+/// window into another (a customer's details into a form) is done from what was read there, and
+/// the audit checks the copy against it.
+#[derive(Debug, Default)]
+struct ReadBefore {
+    /// The last turn's window and its words.
+    here: Option<(WindowRef, String)>,
+    /// The windows left, oldest first.
+    left: Vec<(WindowRef, String)>,
+}
+
+impl ReadBefore {
+    /// This turn's window and its observation. The last turn's window joins those left unless
+    /// it is this one. Returns this turn's `<read_before>` block, empty when none were left.
+    fn turn(&mut self, win: WindowRef, text: &str) -> String {
+        if let Some((w, words)) = self.here.take()
+            && w != win
+        {
+            self.left.retain(|(x, _)| *x != w);
+            self.left.push((w, words));
+            if self.left.len() > MAX_READ_WINDOWS {
+                self.left.remove(0);
+            }
+        }
+        self.left.retain(|(x, _)| *x != win);
+        self.here = read_words(text).map(|words| (win, words));
+        if self.left.is_empty() {
+            return String::new();
+        }
+        let mut out = format!("<read_before>\n{READ_BEFORE}\n");
+        for (_, words) in &self.left {
+            out.push_str(words);
+            out.push('\n');
+        }
+        out.push_str("</read_before>\n");
+        out
+    }
+}
+
+const READ_BEFORE: &str = "What you read in windows you have left this run, as they were when you left them. They are not on screen now: their numbers don't apply here. Carry facts from them exactly as written; open the window again to check one.";
+
+/// The rest of `line` after a number led by `lead` ("t12. ", "3. ").
+fn numbered<'a>(line: &'a str, lead: &str) -> Option<&'a str> {
+    let rest = line.strip_prefix(lead)?;
+    let (n, rest) = rest.split_once(". ")?;
+    (!n.is_empty() && n.chars().all(|c| c.is_ascii_digit())).then_some(rest)
+}
+
+/// The words an observation shows (its window's text, fields, screen text and look), without
+/// element numbers or carets, under the window's name. `None` when it shows no words.
+fn read_words(text: &str) -> Option<String> {
+    let block = |tag: &str| {
+        let open = format!("<{tag}>\n");
+        let from = text.find(&open)? + open.len();
+        let to = from + text[from..].find(&format!("</{tag}>"))?;
+        Some(&text[from..to])
+    };
+    let mut lines: Vec<String> = Vec::new();
+    for tag in ["text", "screen_text", "look"] {
+        for line in block(tag).into_iter().flat_map(str::lines) {
+            lines.push(numbered(line, "t").unwrap_or(line).to_string());
+        }
+    }
+    for line in block("fields").into_iter().flat_map(str::lines) {
+        if numbered(line, "").is_some() {
+            continue;
+        }
+        let line = match line.split_once(':') {
+            Some((l, rest)) if l.starts_with('L') && l[1..].chars().all(|c| c.is_ascii_digit()) => {
+                rest.trim_start()
+            }
+            _ => line,
+        };
+        lines.push(line.to_string());
+    }
+    let words = lines
+        .join("\n")
+        .replace(CARET, "")
+        .replace(SELECTION.0, "")
+        .replace(SELECTION.1, "")
+        .trim()
+        .to_string();
+    if words.is_empty() {
+        return None;
+    }
+    let window = text
+        .strip_prefix("<window>")
+        .and_then(|w| w.lines().next())
+        .map(|w| w.trim_end_matches("</window>"))
+        .map(|w| w.strip_prefix("App: ").unwrap_or(w))
+        .unwrap_or("a window");
+    let mut words: String = words.chars().take(MAX_READ_CHARS).collect();
+    if words.chars().count() == MAX_READ_CHARS {
+        words.push('…');
+    }
+    Some(format!("From {window}:\n{words}"))
 }
 
 /// Whether `act` is a key that moves the caret or edits where it is (an arrow, delete, return,
@@ -6113,6 +6215,8 @@ async fn run(
     let mut claimed: Option<TurnAnswer> = None;
     // Each window's `<styles>` block as the run first saw it.
     let mut styles_from: Vec<(wingsuit_proto::screen::WindowRef, String)> = Vec::new();
+    // What the agent read in the windows it left.
+    let mut read_before = ReadBefore::default();
     let mut reminded = false;
     let mut rejections = 0;
     // How many times a "done" was planned again because the window changed under it.
@@ -6492,6 +6596,8 @@ async fn run(
             None if !obs.styles.is_empty() => styles_from.push((win.win, obs.styles.clone())),
             None => {}
         }
+        let before = read_before.turn(win.win, &obs.text);
+        obs.text.push_str(&before);
         let keep = limits.history.max(1);
         let recent = &history[history.len().saturating_sub(keep)..];
         let text = turn_text(
@@ -8187,6 +8293,66 @@ mod destination_handoff_tests {
         );
         let page = web_target("open https://example.org/Docs?x=1&y=2 and click Help").unwrap();
         assert_eq!(page.url, "https://example.org/Docs?x=1&y=2");
+    }
+}
+
+#[cfg(test)]
+mod read_before_tests {
+    use super::*;
+
+    const CUSTOMER: &str = "<window>App: TextEdit — window \"customer.txt\"</window>\n<text>\nt4. Customer card\n</text>\n<elements>\n3. text area \"customer.txt\"\n</elements>\n<fields>\n3. \"customer.txt\"\nL1: Name: Dana Ruiz\nL2: Wants: 3 boxes‸\n</fields>\n<windows>\nTextEdit — \"form.txt\"\n</windows>\n";
+
+    #[test]
+    fn a_window_s_words_are_kept_without_its_numbers_or_caret() {
+        assert_eq!(
+            read_words(CUSTOMER).as_deref(),
+            Some(
+                "From TextEdit — window \"customer.txt\":\nCustomer card\nName: Dana Ruiz\nWants: 3 boxes"
+            )
+        );
+        assert_eq!(
+            read_words(
+                "<window>App: Mail — window \"x\"</window>\n<elements>\n1. button \"Send\"\n</elements>\n"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn only_windows_left_are_listed_the_last_three() {
+        let mut read = ReadBefore::default();
+        let win = |n: u32| WindowRef {
+            pid: 1,
+            window_id: n,
+        };
+        assert_eq!(read.turn(win(1), CUSTOMER), "");
+        assert_eq!(
+            read.turn(win(1), CUSTOMER),
+            "",
+            "the same window is not read before"
+        );
+        let block = read.turn(
+            win(2),
+            "<window>App: TextEdit — window \"form.txt\"</window>\n<text>\nOrder\n</text>\n",
+        );
+        assert!(block.starts_with("<read_before>\n"), "{block}");
+        assert!(block.contains("Wants: 3 boxes"), "{block}");
+        assert!(!block.contains("Order"), "{block}");
+        // Back in the first window: the second is what was read before.
+        let block = read.turn(win(1), CUSTOMER);
+        assert!(
+            block.contains("Order") && !block.contains("Wants"),
+            "{block}"
+        );
+        for n in 3..=6 {
+            read.turn(win(n), &CUSTOMER.replace("Dana", &format!("Name{n}")));
+        }
+        let block = read.turn(win(7), CUSTOMER);
+        assert_eq!(block.matches("From ").count(), MAX_READ_WINDOWS, "{block}");
+        assert!(
+            block.contains("Name6") && !block.contains("Name3"),
+            "{block}"
+        );
     }
 }
 

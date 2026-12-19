@@ -13321,3 +13321,73 @@ async fn a_batch_pressed_again_goes_by_the_mouse_after_one_ask() {
         "Writing a reply"
     );
 }
+
+/// What the agent read in a window it has left stays with it, and with the audit: a goal that
+/// carries facts from one window into another is done from what was read there. Live
+/// 2026-12-19: "fill in the order form document in TextEdit for the customer" read "Wants: 3
+/// boxes" in customer.txt, went back to the form and typed "Quantity: 5", and the audit, seeing
+/// only the form, called it done.
+#[tokio::test(start_paused = true)]
+async fn what_was_read_in_a_window_left_stays_with_the_agent_and_the_audit() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Reading the customer",
+            vec![act(
+                json!({"do": "open", "app": "Notes — \"customer.txt\""}),
+            )],
+            false,
+        )),
+        says(turn(
+            "Back to the form",
+            vec![act(json!({"do": "open", "app": "Notes — \"Notes\""}))],
+            false,
+        )),
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Note");
+            turn(
+                "Filling",
+                vec![act(json!({"do": "type", "n": n, "text": "Quantity: 3"}))],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Done", vec![], true)),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let h = cloud_harness(llm.clone());
+    let mut customer = second_note("customer.txt");
+    customer.elements[1].value = Some("Customer\nName: Dana Ruiz\nWants: 3 boxes".into());
+    h.s.fake.add_window(customer);
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("fill in the order in Notes for the customer"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(matches!(out.end, DriveEnd::Done { .. }), "{:?}", out.end);
+    // In the customer window, the window it left is remembered.
+    let there = llm.seen(1);
+    let read = there.split("<read_before>").nth(1).unwrap_or_default();
+    assert!(read.contains("Old note"), "{there}");
+    // Back in the form: the customer's words, and not the window it is in again.
+    let back = llm.seen(2);
+    let read = back
+        .split("<read_before>")
+        .nth(1)
+        .and_then(|r| r.split("</read_before>").next())
+        .unwrap_or_else(|| panic!("no read_before in:\n{back}"));
+    assert!(read.contains("customer.txt"), "{read}");
+    assert!(read.contains("Wants: 3 boxes"), "{read}");
+    assert!(!read.contains("Old note"), "{read}");
+    let audit = text_of(&llm.audits()[0], 0);
+    assert!(audit.contains("Wants: 3 boxes"), "{audit}");
+    // Both prompts say what read_before is for.
+    let verify = wingsuit_pilot::drive::VERIFY_PROMPT;
+    assert!(
+        verify.contains("read_before") && verify.contains("match them exactly"),
+        "{verify}"
+    );
+    let prompt = wingsuit_pilot::drive::DRIVE_PROMPT;
+    assert!(prompt.contains("- read_before:"), "{prompt}");
+}

@@ -20,6 +20,7 @@ What you receive each turn:
 - menus: the app's menu-bar commands, as Menu > Item, with the shortcut in brackets when there is one.
 - windows: the other windows on screen: App — "title", or a browser's app name alone. Use "open" with an app name to work in another app, or with a window's line as listed here to work in that window. A document listed here is already open: never look for it with File > Open.
 - screen_text or look: words read from the window's pixels, when its element list is thin or after you asked to look.
+- read_before: the words of windows you read earlier in this run and left, as they were when you left. Copy facts from there exactly (a name, a number, a link); open the window again only to check one.
 - this_mac: facts about this Mac: its macOS version, computer name, model, memory, free space, light or dark mode, the date and time, the battery, and the person's default browser.
 
 What you return: one JSON object, and nothing else:
