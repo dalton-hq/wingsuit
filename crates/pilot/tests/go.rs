@@ -210,6 +210,36 @@ async fn an_address_that_sends_the_tab_on_to_another_site_is_opened() {
     assert!(began.elapsed().as_secs() < 8, "{:?}", began.elapsed());
 }
 
+/// Live 2026-12-20: a page's "wants to know your location" bubble is a window of the browser
+/// too, with no title, in front of the one with the tabs. Taken for the window an address opens
+/// in, it made every address that sends the tab on wait out the whole launch and fail.
+#[tokio::test(start_paused = true)]
+async fn a_bubble_over_the_browser_is_not_where_a_page_opens() {
+    let go = format!(
+        r#"{{"note":"Opening the pricing page","actions":[{{"do":"go","url":"{PRICING}"}}],"done":false,"answer":null,"ask":null}}"#
+    );
+    let answer = r#"{"note":"Found it","actions":[],"done":true,"answer":"The Pro plan is $12 a month.","ask":null}"#;
+    let verdict = r#"{"verdict":"achieved","reason":"the page shows $12 a month"}"#;
+    let (p, browser, brain) = go_pilot(&[&go, answer, verdict]);
+    let mut bubble = page("https://example.org/");
+    // The window list is front to back.
+    bubble.info.win.window_id = 390;
+    bubble.info.title = String::new();
+    bubble.elements.clear();
+    let mut before = page("https://example.org/");
+    before.info.title = "Birds".into();
+    p.fake.add_window(bubble);
+    p.fake.add_window(before);
+    *browser.sends_to.lock().unwrap() = Some("https://plans.example.net/pro");
+    type_in(&p, "how much is the pro plan on their pricing page").await;
+    idle(&p).await;
+    let page = seen(&brain, 1);
+    assert!(
+        page.contains("done: https://plans.example.net/pro is open"),
+        "{page}"
+    );
+}
+
 /// Live 2026-12-20: asked for a page the browser's front tab already showed, the open made a new
 /// tab with the very same title, so no window seemed to change: 14.6 s, then "Couldn't open that
 /// page". Its exact address tells it. A page of that title at another address never counts.

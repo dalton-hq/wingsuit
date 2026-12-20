@@ -1015,6 +1015,10 @@ enum SnapshotKind {
 }
 
 const PAGE_NODES: u32 = 768;
+/// A second, larger read of a page and how long it may take: for controls or an address field
+/// the first didn't reach, and for a page scrolled past everything the first reached.
+const PAGE_AGAIN: (u32, u64) = (PAGE_NODES * 2, 1000);
+const PAGE_FURTHER: (u32, u64) = (PAGE_NODES * 8, 2000);
 
 /// Taken only from the loaded outer document, never from a toolbar draft,
 /// the window title or a child frame.
@@ -1024,7 +1028,8 @@ struct LoadedPage<'a> {
 }
 
 impl LoadedPage<'_> {
-    fn needs_more(&self, structured: &Value, snap: &WindowSnapshot) -> bool {
+    /// How much more of the page to read, when the first read was cut too early.
+    fn needs_more(&self, structured: &Value, snap: &WindowSnapshot) -> Option<(u32, u64)> {
         // elements_complete can be false on a tiny, untruncated tree. A
         // higher node cap won't fix a timed-out or degraded accessibility walk.
         let reason = &structured["truncation_reason"];
@@ -1032,26 +1037,60 @@ impl LoadedPage<'_> {
             || structured["degraded"] == true
             || (!reason.is_null() && reason != "max_elements")
         {
-            return false;
+            return None;
+        }
+        if scrolled_past(snap) {
+            return Some(PAGE_FURTHER);
         }
         // Disabled and private controls count as present. The caller
         // still decides which controls may be offered.
-        !self.toolbar
-            || !snap.elements.iter().any(|e| {
-                matches!(
-                    e.role.as_str(),
-                    "AXButton"
-                        | "AXLink"
-                        | "AXTextField"
-                        | "AXTextArea"
-                        | "AXSearchField"
-                        | "AXPopUpButton"
-                        | "AXCheckBox"
-                        | "AXRadioButton"
-                ) && e.path.starts_with("AXWindow/")
-                    && e.path.split('/').filter(|p| *p == "AXWebArea").count() == 1
-            })
+        let control = snap.elements.iter().any(|e| {
+            matches!(
+                e.role.as_str(),
+                "AXButton"
+                    | "AXLink"
+                    | "AXTextField"
+                    | "AXTextArea"
+                    | "AXSearchField"
+                    | "AXPopUpButton"
+                    | "AXCheckBox"
+                    | "AXRadioButton"
+            ) && e.path.starts_with("AXWindow/")
+                && own_page(e)
+        });
+        (!self.toolbar || !control).then_some(PAGE_AGAIN)
     }
+}
+
+/// In the window's outer web document, not one it embeds.
+fn own_page(e: &Element) -> bool {
+    e.path.split('/').filter(|p| *p == "AXWebArea").count() == 1
+}
+
+/// Whether the window shows a part of its page after everything in `snap`: most of it lies
+/// above the part that shows, and none below. A tree is read from the page's start, so one cut
+/// short can end before the part on screen. Safari gives what doesn't show its place beyond the
+/// window; Chromium puts it on the edge it is past, a point high.
+fn scrolled_past(snap: &WindowSnapshot) -> bool {
+    const EDGE: f64 = 2.0;
+    let window = snap.info.frame;
+    let Some(page) = snap
+        .elements
+        .iter()
+        .find(|e| e.role == "AXWebArea" && own_page(e))
+    else {
+        return false;
+    };
+    let top = window.y.max(page.frame.y);
+    let bottom = (window.y + window.h).min(page.frame.y + page.frame.h);
+    let read: Vec<Rect> = snap
+        .elements
+        .iter()
+        .filter(|e| e.role != "AXWebArea" && own_page(e) && e.frame.area() > 0.0)
+        .map(|e| e.frame)
+        .collect();
+    let above = read.iter().filter(|f| f.y + f.h <= top + EDGE).count();
+    bottom > top && above * 2 > read.len() && !read.iter().any(|f| f.y >= bottom - EDGE)
 }
 
 /// A collapsed toolbar can veto a stale document. It cannot supply a URL.
@@ -1284,19 +1323,20 @@ impl CuaMcpDriver {
             .await?;
         let structured = result.get("structuredContent").unwrap_or(&result);
         let (mut snap, loaded) = map_snapshot(structured, kind)?;
-        let retry = loaded.as_ref().filter(|page| {
-            kind == SnapshotKind::Page && snap.info.win == win && page.needs_more(structured, &snap)
-        });
-        if let Some(first) = retry {
+        let retry = loaded
+            .as_ref()
+            .filter(|_| kind == SnapshotKind::Page && snap.info.win == win)
+            .and_then(|page| Some((page, page.needs_more(structured, &snap)?)));
+        if let Some((first, (nodes, ms))) = retry {
             self.fill_app(&mut snap.info).await;
             if crate::driver::web_window(&snap.info) && self.opens_web(&snap.info.bundle_id) {
                 // One additional read in the same session. It invalidates every
                 // earlier token, so never splice observations or fall back.
                 let mut args = arguments();
-                args["max_elements"] = json!(PAGE_NODES * 2);
-                args["timeout_ms"] = json!(1000);
+                args["max_elements"] = json!(nodes);
+                args["timeout_ms"] = json!(ms);
                 let result = tokio::time::timeout(
-                    Duration::from_millis(1350),
+                    Duration::from_millis(ms + 350),
                     self.request(&mut slot, "get_window_state", args, None),
                 )
                 .await
@@ -2121,6 +2161,14 @@ impl Driver for CuaMcpDriver {
         }
         let (win, role, frame) = (win.clone(), el.role.clone(), el.frame);
         tokio::task::spawn_blocking(move || crate::ax::text_range::styles(&win, &role, frame))
+            .await
+            .ok()?
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn page_text(&self, win: WindowRef, url: &str) -> Option<String> {
+        let url = url.to_owned();
+        tokio::task::spawn_blocking(move || crate::ax::page_text::read(win, &url))
             .await
             .ok()?
     }

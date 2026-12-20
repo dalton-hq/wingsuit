@@ -73,7 +73,7 @@ impl Moves {
     pub(super) fn step(&mut self, verb: Verb) {
         if !matches!(
             verb,
-            Verb::Wait | Verb::Look | Verb::Think | Verb::Scroll | Verb::File
+            Verb::Wait | Verb::Look | Verb::Find | Verb::Think | Verb::Scroll | Verb::File
         ) {
             self.left = FOLLOW;
             self.keys |= verb == Verb::Key;

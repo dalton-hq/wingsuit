@@ -60,7 +60,7 @@ fn number_of(seen: &str, label: &str) -> u32 {
 }
 
 /// A harness whose agent works in the browser window `page`, with a model in the cloud.
-fn on_page(llm: &Arc<ScriptLlm>, page: &WindowSnapshot) -> Harness {
+pub(super) fn on_page(llm: &Arc<ScriptLlm>, page: &WindowSnapshot) -> Harness {
     let h = cloud_harness(llm.clone());
     h.s.fake.add_window(page.clone());
     h.s.ctx
@@ -72,7 +72,7 @@ fn on_page(llm: &Arc<ScriptLlm>, page: &WindowSnapshot) -> Harness {
     h
 }
 
-async fn run(h: &Harness, front: &WindowSnapshot, text: &str) -> DriveEnd {
+pub(super) async fn run(h: &Harness, front: &WindowSnapshot, text: &str) -> DriveEnd {
     drive(&h.s.ctx, &front.info, &goal(text), h.host.as_ref())
         .await
         .end

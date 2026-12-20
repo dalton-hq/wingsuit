@@ -8,12 +8,15 @@ use std::sync::Arc;
 use wingsuit_llm::router::LlmRouter;
 use wingsuit_proto::screen::ActionKind;
 
-use super::{Act, Did, DriveEnd, DriveHost, FileView, Flow, Goal, Scratch, clip};
+use super::{Act, Did, DriveEnd, DriveHost, Flow, Goal, ReadView, Scratch, clip};
 use crate::agent::AgentCtx;
 use crate::confirm;
 use crate::files::home::{self, HomePath};
 use crate::files::{Files, TextFailure};
 use crate::step::StepOutcome;
+
+/// Who found what a file view shows.
+const BY: &str = "What the file tool found";
 
 /// Said when a file's words may hold a secret and a cloud model plans: they stay on this Mac.
 pub(super) const ONLY_ON_DEVICE: &str =
@@ -87,7 +90,9 @@ async fn list(files: &dyn Files, name: &str, scratch: &mut Scratch) -> Did {
         lines.push("(empty)".into());
     }
     let count = listing.entries.len() + listing.more;
-    scratch.file_view = Some(FileView {
+    scratch.shown_next = Some(ReadView {
+        tag: "file",
+        by: BY,
         path: path.to_string(),
         heading: format!("{path}/ holds {count}"),
         body: lines.join("\n"),
@@ -119,7 +124,9 @@ async fn read(
     if secret && llm.uses_cloud() {
         return Did::failed(ONLY_ON_DEVICE);
     }
-    scratch.file_view = Some(FileView {
+    scratch.shown_next = Some(ReadView {
+        tag: "file",
+        by: BY,
         path: path.to_string(),
         heading: format!("{path} says"),
         body: text.trim_end().to_owned(),
@@ -174,7 +181,9 @@ async fn write(
             let said = match files.read_text(&path).await {
                 Ok(now) => {
                     let body = now.trim_end();
-                    scratch.file_view = Some(FileView {
+                    scratch.shown_next = Some(ReadView {
+                        tag: "file",
+                        by: BY,
                         path: label.clone(),
                         heading: format!("{label} now says"),
                         body: body.to_owned(),

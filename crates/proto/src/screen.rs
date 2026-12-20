@@ -28,6 +28,15 @@ impl Rect {
         self.w * self.h
     }
 
+    /// Whether enough of it to read lies in `window`. Chromium puts what is above or below the
+    /// part of a page that shows on that part's edge, a point high.
+    pub fn shows_in(&self, window: &Rect) -> bool {
+        const EDGE: f64 = 2.0;
+        let w = (self.x + self.w).min(window.x + window.w) - self.x.max(window.x);
+        let h = (self.y + self.h).min(window.y + window.h) - self.y.max(window.y);
+        w > EDGE && h > EDGE
+    }
+
     /// Half-open containment: left/top edges are inside, right/bottom are not.
     pub fn contains(&self, x: f64, y: f64) -> bool {
         x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
@@ -128,6 +137,16 @@ impl Fnv {
 }
 
 impl WindowSnapshot {
+    /// Which of its elements the window shows, as one number: it changes as the window
+    /// scrolls, though its words stay the same.
+    pub fn view(&self) -> u64 {
+        let mut h = Fnv(FNV_OFFSET);
+        for e in &self.elements {
+            h.byte(u8::from(e.frame.shows_in(&self.info.frame)));
+        }
+        h.0
+    }
+
     /// Stable FNV-1a digest of the window's *content*: the title and, per
     /// element in order, `role|label|value|enabled|focused`. Frames and `t_ns`
     /// are excluded so layout jitter and time don't read as a change.

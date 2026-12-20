@@ -241,6 +241,11 @@ pub(crate) fn progress_label(line: &str, status: StepStatus) -> &'static str {
             "Looked at the window",
             "Couldn’t see the window",
         ),
+        "find" => (
+            "Searching the window",
+            "Searched the window",
+            "Couldn’t search the window",
+        ),
         "think" => (
             "Thinking it through",
             "Thought it through",

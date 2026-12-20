@@ -44,7 +44,7 @@ fn checked_string(value: CFTypeRef) -> Option<String> {
     (text.encode_utf16().count() == units).then_some(text)
 }
 
-fn address(read: &viewport::Read, document: &Cf) -> Option<String> {
+pub(super) fn address(read: &viewport::Read, document: &Cf) -> Option<String> {
     let url = read.get(document, "AXURL")?;
     // SAFETY: retain the CFURL until its borrowed string has been copied.
     unsafe {

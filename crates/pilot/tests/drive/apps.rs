@@ -256,3 +256,24 @@ async fn part_of_a_blackout_apps_name_is_refused_unless_it_is_another_app() {
     assert!(!opening(&[locker, other], &blackout, "Locker").await.0);
     assert!(!opening(&[locker], &blackout, "Lock").await.0);
 }
+
+/// A bubble of the app's (a permission it asks for, a suggestion list) is a window too, with no
+/// title, in front of the one to work in, and it can hold the focus.
+#[tokio::test(start_paused = true)]
+async fn an_app_is_worked_in_its_window_and_not_in_a_bubble_over_it() {
+    for focused in [false, true] {
+        let llm = ScriptLlm::new(vec![opens("Notes"), says(answer_turn("Read."))]);
+        let h = harness(PilotConfig::default(), llm, vec![]);
+        let mut bubble = notes();
+        bubble.info.win.window_id = 29;
+        bubble.info.title = String::new();
+        bubble.info.focused = focused;
+        let mut note = notes();
+        note.info.focused = false;
+        h.s.fake.add_window(bubble);
+        h.s.fake.add_window(note);
+        let said = goal("what does my note say");
+        let out = drive(&h.s.ctx, &mail_win(), &said, h.host.as_ref()).await;
+        assert_eq!(out.win.win, NOTES, "{out:?}");
+    }
+}

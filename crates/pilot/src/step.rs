@@ -279,6 +279,8 @@ struct Landed {
     halt: Option<Halt>,
     /// The window as the attempt saw it before acting.
     before: Option<WindowSnapshot>,
+    /// What it says is the same, and the part of it that shows is not.
+    moved: bool,
     /// Hand a verified page observation to its bound caller, never to another turn.
     page_after: Option<WindowSnapshot>,
     /// The commit class of the action that landed.
@@ -502,9 +504,9 @@ async fn attempt(
             format!("{}:{}:{}", action_verb(action), target.role, target.label)
         };
         // The task loop sees its own history: coming back to a screen (another round)
-        // is its call. Only the same action on a screen it did not change is stuck.
+        // is its call. Only the same action on a screen it did not change, or scroll, is stuck.
         let mut loops = ctx.loops.lock().unwrap_or_else(|e| e.into_inner());
-        let verdict = loops.observe_in_a_row(snap.digest(), &key);
+        let verdict = loops.observe_in_a_row(snap.digest() ^ snap.view(), &key);
         drop(loops);
         if let LoopVerdict::Loop { .. } = verdict {
             landed.halt = Some(Halt::Looped);
@@ -836,6 +838,11 @@ async fn attempt(
             .await;
             landed.passed = passed;
             landed.mark = mark;
+            landed.moved = !changed
+                && seen
+                    .as_ref()
+                    .zip(after.as_ref())
+                    .is_some_and(|(before, after)| before.view() != after.view());
             landed.before_png = before_png;
             if action == ActionKind::Scroll && passed.is_none() {
                 return uncertain_scroll(ctx, cursor);
@@ -929,6 +936,8 @@ pub(crate) struct DriveActed {
     /// The driver says the click it sent probably did nothing (the control doesn't take a press,
     /// as Dia's page buttons often don't), and the window showed no change.
     pub noop: bool,
+    /// The window says the same as before and shows another part of it: it scrolled.
+    pub moved: bool,
     /// The window's pixels before the action, when they were taken.
     pub before_png: Option<Vec<u8>>,
     /// What a press the window's text does not show left in its pixels, right after it.
@@ -1022,6 +1031,7 @@ async fn drive_action_inner(
         looped,
         lost,
         noop,
+        moved: landed.moved,
         before_png: landed.before_png,
         mark: landed.mark,
     }

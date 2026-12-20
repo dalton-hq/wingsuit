@@ -320,6 +320,13 @@ pub trait Driver: Send + Sync {
         None
     }
 
+    /// All the words of the web page at `url` in window `win`, from its start to its end, also
+    /// those beyond the window. Read through Accessibility: nothing is focused, scrolled or
+    /// moved. None when the window shows no such page, or the browser does not tell.
+    async fn page_text(&self, _win: WindowRef, _url: &str) -> Option<String> {
+        None
+    }
+
     /// The fonts of text area `el`'s text, run by run in order, read through Accessibility
     /// without moving the focus, the selection or the pointer. None when the app does not tell
     /// them, or for a password field.

@@ -148,6 +148,7 @@ pub fn build_placed(
     let any_text = scored.iter().any(|(_, t)| *t > 0.0);
     let score = |e: &Element, text: f32| text + if e.focused { 0.05 } else { 0.0 };
     let front = |e: &Element| places.get(&e.idx) == Some(&Place::Front);
+    let shows = |e: &Element| e.frame.shows_in(&snap.info.frame);
     scored.sort_by(|(a, at), (b, bt)| {
         let by_score = if any_text {
             score(b, *bt).total_cmp(&score(a, *at))
@@ -167,6 +168,8 @@ pub fn build_placed(
             .cmp(&front(a))
             .then(by_score)
             .then(own)
+            // What the window shows now before what a page holds above or below that.
+            .then_with(|| shows(b).cmp(&shows(a)))
             .then_with(|| reading_order(&a.frame, &b.frame))
     });
     scored.truncate(max);

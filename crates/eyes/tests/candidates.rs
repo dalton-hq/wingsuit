@@ -161,6 +161,28 @@ fn no_match_reading_order() {
     );
 }
 
+/// What a page holds above the part on screen sits on that part's upper edge in Chromium, a
+/// point high: first in reading order, and not what anyone sees.
+#[test]
+fn what_shows_comes_before_what_is_scrolled_away() {
+    let above = |i: u32, label: &str| {
+        let mut e = el(i, "AXLink", label, None, r(20.0, 60.0));
+        e.frame.h = 1.0;
+        e
+    };
+    let s = snap(vec![
+        above(0, "Contents"),
+        above(1, "History"),
+        el(2, "AXLink", "Breeding", None, r(20.0, 300.0)),
+    ]);
+    assert_eq!(
+        labels(&s, "banana", 20),
+        vec!["Breeding", "Contents", "History"]
+    );
+    // One the words name comes first wherever it is: it can be pressed there.
+    assert_eq!(labels(&s, "open the history", 1), vec!["History"]);
+}
+
 #[test]
 fn line_format_exact() {
     let s = mail();

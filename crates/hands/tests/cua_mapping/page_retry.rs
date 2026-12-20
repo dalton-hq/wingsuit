@@ -102,6 +102,46 @@ async fn a_truncated_page_with_only_nested_controls_gets_one_more_read() {
     assert_eq!(fake.count("get_window_state"), 2);
 }
 
+/// The page with its button and one line of text at `y`s, in a window 800 tall at 40.
+fn scrolled(button: f64, line: f64) -> Value {
+    let mut state = page();
+    state["truncation_reason"] = json!("max_elements");
+    let at = |y: f64, h: f64| json!({"x": 0.0, "y": y, "w": 900.0, "h": h});
+    let elements = state["elements"].as_array_mut().unwrap();
+    elements[0]["frame"] = at(40.0, 800.0);
+    elements[1]["frame"] = at(120.0, 720.0);
+    elements[4]["frame"] = at(button, 24.0);
+    elements.push(json!({
+        "role":"AXStaticText","element_index":7,"parent_index":1,"label":"Chapter one",
+        "frame": at(line, if line > 800.0 { 1.0 } else { 18.0 })
+    }));
+    state
+}
+
+#[tokio::test]
+async fn a_page_scrolled_past_what_was_read_is_read_further() {
+    // Everything read lies above what the window shows: the part on screen was never reached.
+    let fake = browser(scrolled(-4000.0, -600.0), scrolled(300.0, 400.0));
+    let snap = fake.web_driver().page_snapshot("A", WIN).await.unwrap();
+    assert_eq!(snap.elements[4].frame.y, 300.0);
+    let calls = fake.tool_calls();
+    let further = calls
+        .iter()
+        .filter(|(_, name, _)| name == "get_window_state")
+        .nth(1)
+        .expect("a second read");
+    assert_eq!(further.2["max_elements"], 6144);
+    assert_eq!(further.2["timeout_ms"], 2000);
+
+    // A line below the window (Chromium puts it on the window's lower edge): what shows was
+    // read, however long the page goes on.
+    for below in [839.0, 5000.0] {
+        let fake = browser(scrolled(300.0, below), page());
+        fake.web_driver().page_snapshot("A", WIN).await.unwrap();
+        assert_eq!(fake.count("get_window_state"), 1, "{below}");
+    }
+}
+
 #[tokio::test]
 async fn incomplete_or_untrusted_pages_do_not_trigger_a_larger_walk() {
     let mut cases = vec![page()];

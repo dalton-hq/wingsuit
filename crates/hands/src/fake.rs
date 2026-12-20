@@ -165,6 +165,7 @@ impl DriverCall {
 }
 
 type ClickEffect = Arc<dyn Fn(&mut WindowSnapshot) + Send + Sync>;
+type ScrollEffect = Arc<dyn Fn(&mut WindowSnapshot, i32) + Send + Sync>;
 /// What pressing a menu item does: to the app's menus, and to the window it was pressed for.
 type MenuEffect = Arc<dyn Fn(&mut Vec<MenuCommand>, Option<&mut WindowSnapshot>) + Send + Sync>;
 
@@ -198,6 +199,7 @@ struct State {
     on_press_as: HashMap<(String, Press), ClickEffect>,
     on_drag: HashMap<WindowRef, ClickEffect>,
     on_keys: HashMap<(WindowRef, String), ClickEffect>,
+    on_scroll: HashMap<WindowRef, ScrollEffect>,
     key_effects: HashMap<(WindowRef, String), Effect>,
     /// The text selected in a field, by window: the field's token and the text.
     selections: HashMap<WindowRef, (String, String)>,
@@ -205,6 +207,8 @@ struct State {
     selection_fonts: HashMap<WindowRef, String>,
     /// The font runs a text area in a window reports ([`FakeDriver::set_text_styles`]).
     text_styles: HashMap<WindowRef, Vec<crate::driver::StyledRun>>,
+    /// The whole text of a window's page, by its address ([`FakeDriver::set_page_text`]).
+    page_text: HashMap<WindowRef, (String, String)>,
     /// Where the caret is in a window's text fields ([`FakeDriver::set_text_caret`]).
     text_caret: HashMap<WindowRef, (usize, usize)>,
     /// Where [`Driver::caret_at`] put the caret, in UTF-16 units: typing then goes in there, as
@@ -427,6 +431,16 @@ impl FakeDriver {
             .insert((win, keys.to_owned()), Arc::new(effect));
     }
 
+    /// When something in `win` is scrolled, `effect` changes its snapshot, given the lines
+    /// scrolled (negative is down).
+    pub fn on_scroll(
+        &self,
+        win: WindowRef,
+        effect: impl Fn(&mut WindowSnapshot, i32) + Send + Sync + 'static,
+    ) {
+        self.lock().on_scroll.insert(win, Arc::new(effect));
+    }
+
     /// Shows or hides every window of `app` (by name, any case), as if the user closed or
     /// minimised them: `list_windows` reports them with `on_screen` set to `on_screen`.
     pub fn set_on_screen(&self, app: &str, on_screen: bool) {
@@ -618,6 +632,12 @@ impl FakeDriver {
     /// test sees what the caller itself asks for.
     pub fn set_text_styles(&self, win: WindowRef, runs: Vec<crate::driver::StyledRun>) {
         self.lock().text_styles.insert(win, runs);
+    }
+
+    /// The page at `url` in `win` reads as `text` from its start to its end, whatever part of it
+    /// the snapshots show.
+    pub fn set_page_text(&self, win: WindowRef, url: &str, text: &str) {
+        self.lock().page_text.insert(win, (url.into(), text.into()));
     }
 
     /// Where the caret (location, length in UTF-16 units) is in `win`'s text fields from now
@@ -919,6 +939,12 @@ impl Driver for FakeDriver {
         _el: &Element,
     ) -> Option<Vec<crate::driver::StyledRun>> {
         self.lock().text_styles.get(&win.win).cloned()
+    }
+
+    async fn page_text(&self, win: WindowRef, url: &str) -> Option<String> {
+        let state = self.lock();
+        let (at, text) = state.page_text.get(&win)?;
+        (at == url).then(|| text.clone())
     }
 
     async fn text_caret(&self, win: &WindowInfo, el: &Element) -> Option<(usize, usize)> {
@@ -1251,7 +1277,12 @@ impl Driver for FakeDriver {
         {
             return Ok(refused());
         }
-        self.with_element(target, |_, _| ())?;
+        let moves = self.lock().on_scroll.get(&target.win).cloned();
+        self.with_element(target, |snap, _| {
+            if let Some(moves) = moves {
+                moves(snap, dy);
+            }
+        })?;
         Ok(outcome(Effect::Unverifiable, "scrolled"))
     }
 

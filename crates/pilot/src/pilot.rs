@@ -2742,10 +2742,13 @@ impl Turn {
             if prefer_focus {
                 candidates.sort_by_key(|w| !w.focused);
             }
+            // A window with no title is a bubble of the browser's (a permission it asks for, a
+            // saved password), never the one with the tabs.
+            let has_tabs = |w: &&WindowInfo| requested_browser(w) && !w.title.trim().is_empty();
             let front = before
                 .iter()
-                .find(|w| w.on_screen && requested_browser(w))
-                .or_else(|| before.iter().find(|w| reachable(w) && requested_browser(w)))
+                .find(|w| w.on_screen && has_tabs(w))
+                .or_else(|| before.iter().find(|w| reachable(w) && has_tabs(w)))
                 .map(|w| w.win);
             let opens_into = |win: &WindowInfo| {
                 landed(win)

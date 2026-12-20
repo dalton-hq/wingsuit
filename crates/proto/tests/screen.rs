@@ -74,6 +74,24 @@ fn digest_ignores_frames() {
     assert_eq!(a.digest(), b.digest());
 }
 
+/// A scroll leaves every word and changes which of them show: an element beyond the window, or
+/// on its edge a point high, as Chromium puts it, doesn't show.
+#[test]
+fn view_sees_a_scroll_and_not_a_small_shift() {
+    let a = snapshot();
+    let mut b = snapshot();
+    b.elements[0].frame.x += 5.0;
+    b.elements[1].frame.y += 10.0;
+    assert_eq!(a.view(), b.view());
+    let mut beyond = snapshot();
+    beyond.elements[0].frame.y = -400.0;
+    assert_ne!(a.view(), beyond.view());
+    let mut on_the_edge = snapshot();
+    on_the_edge.elements[0].frame.h = 1.0;
+    assert_ne!(a.view(), on_the_edge.view());
+    assert_eq!(a.digest(), beyond.digest());
+}
+
 #[test]
 fn digest_sees_value() {
     let a = snapshot();

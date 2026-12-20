@@ -12,6 +12,8 @@ mod desktops;
 mod file_tool;
 #[path = "drive/pages.rs"]
 mod pages;
+#[path = "drive/reading.rs"]
+mod reading;
 #[path = "drive/risky.rs"]
 mod risky;
 
@@ -455,6 +457,9 @@ impl Driver for Menus {
         after: bool,
     ) -> Result<ActionOutcome, DriverError> {
         self.fake.caret_at(win, el, text, after).await
+    }
+    async fn page_text(&self, win: WindowRef, url: &str) -> Option<String> {
+        self.fake.page_text(win, url).await
     }
     async fn text_caret(&self, win: &WindowInfo, el: &Element) -> Option<(usize, usize)> {
         self.fake.text_caret(win, el).await
@@ -8685,6 +8690,7 @@ fn each_kind_of_action_carries_only_its_fields() {
             "double_click",
             "drag",
             "file",
+            "find",
             "go",
             "key",
             "leave",
