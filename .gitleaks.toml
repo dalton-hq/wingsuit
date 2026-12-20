@@ -9,3 +9,8 @@ useDefault = true
 description = "Eval task ids in a Makefile comment (TASKS=\"a01-...\") look like a generic API key"
 regexTarget = "line"
 regexes = ['''TASKS="a01-tick-off-run''']
+
+[[allowlists]]
+description = "A made-up key in a test: a file that holds one is never read by a cloud model"
+regexTarget = "secret"
+regexes = ['''^abc123def456$''']

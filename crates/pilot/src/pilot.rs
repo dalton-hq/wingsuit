@@ -1975,9 +1975,10 @@ impl Controller {
     }
 
     /// The user's own mouse and keys. A click answers "Show me". Otherwise, in a window an
-    /// agent holds, they take it back (spec §7.4): a countdown there is cancelled, or the
+    /// agent works in, they take it back (spec §7.4): a countdown there is cancelled, or the
     /// agent pauses ("Agent B paused in Numbers") until Resume. The other agents go on. A
-    /// window no agent holds is the user's own business.
+    /// window no agent holds is the user's own business, and so is one an agent has only looked
+    /// at: the user goes on working where they asked from, and the agent reads it again.
     fn activity(&mut self, win: WindowRef, kind: ActivityKind) {
         // Wheel and momentum events are observation changes. Keep the lease,
         // refresh the target before input, and leave any manual hold intact.
@@ -2000,6 +2001,14 @@ impl Controller {
         };
         if self.shared.agents.touch(&holder, win) {
             return;
+        }
+        {
+            let leases = self.shared.agents.leases();
+            let mut leases = lock(&leases);
+            if !leases.worked(win) {
+                leases.scrolled(win);
+                return;
+            }
         }
         if !self.shared.agents.hold(&holder) {
             return;

@@ -15,6 +15,8 @@ struct Holder {
     agent: String,
     generation: u64,
     viewport: u64,
+    /// The agent acted in the window, not only looked at it.
+    worked: bool,
 }
 
 impl LeaseTable {
@@ -32,6 +34,7 @@ impl LeaseTable {
                         agent: agent.to_owned(),
                         generation: self.serial,
                         viewport: 0,
+                        worked: false,
                     },
                 );
                 Ok(())
@@ -54,6 +57,19 @@ impl LeaseTable {
         if let Some(holder) = self.holders.get_mut(&win) {
             holder.viewport = holder.viewport.wrapping_add(1);
         }
+    }
+
+    /// Its holder is about to act in `win`. From here on the user's hand there takes it back.
+    pub(crate) fn work(&mut self, win: WindowRef) {
+        if let Some(holder) = self.holders.get_mut(&win) {
+            holder.worked = true;
+        }
+    }
+
+    /// Whether `win`'s holder acted in it. A window it only looked at (the one in front when the
+    /// request came) is still the user's own.
+    pub(crate) fn worked(&self, win: WindowRef) -> bool {
+        self.holders.get(&win).is_some_and(|h| h.worked)
     }
 
     pub(crate) fn viewport(&self, win: WindowRef) -> u64 {

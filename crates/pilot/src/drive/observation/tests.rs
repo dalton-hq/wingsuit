@@ -236,6 +236,40 @@ async fn stale_answers_asks_actions_and_parse_retries_require_a_new_read() {
     }
 }
 
+/// A plan whose steps need nothing of the window (a file, an address) stands when the window
+/// scrolled while it was made: the person reads on, and the agent does not start over.
+#[tokio::test(start_paused = true)]
+async fn a_plan_that_needs_no_window_stands_when_the_view_moved() {
+    let file = r#"{"note":"Reading","actions":[{"do":"file","op":"read","name":"Work/plan.txt"}],"done":false}"#;
+    let w = Window::new(&[file, ANSWER, ANSWER]);
+    tokio::join!(w.run("What is in my plan?"), async {
+        until(|| w.calls() == 1).await;
+        w.wheel();
+    });
+    let second = format!("{:?}", w.model.0.requests()[1].1.messages);
+    assert!(second.contains("file read Work/plan.txt"), "{second}");
+}
+
+/// Looks the person's own scrolling spoiled are not turns the agent used up, and after one it
+/// waits until the window is left alone, so it never plans over and over for a moving view.
+#[tokio::test(start_paused = true)]
+async fn a_view_that_keeps_moving_uses_up_no_turns_and_is_waited_for() {
+    let mut w = Window::new(&[CLICK, CLICK, CLICK, ANSWER]);
+    Arc::make_mut(&mut w.ctx.cfg).drive.max_turns = 1;
+    let (end, ()) = tokio::join!(w.run("What is visible?"), async {
+        until(|| w.calls() == 1).await;
+        for _ in 0..40 {
+            w.wheel();
+            sleep(Duration::from_millis(250)).await;
+        }
+    });
+    assert!(w.calls() <= 3, "{} plans", w.calls());
+    assert!(
+        !matches!(&end, DriveEnd::Stopped(why) if why == crate::copy::DRIVE_BUDGET && w.clicks().is_empty()),
+        "{end:?}"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_lost_lease_is_terminal_even_when_the_same_agent_reacquires_it() {
     for next in [None, Some("A"), Some("B")] {

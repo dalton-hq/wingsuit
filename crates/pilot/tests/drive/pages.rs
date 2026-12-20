@@ -268,6 +268,63 @@ async fn a_link_to_another_site_is_followed() {
     );
 }
 
+/// What a page said stays with the agent when the same window goes on to another page: facts
+/// looked up on three sites in a row are all there when it writes them down.
+#[tokio::test(start_paused = true)]
+async fn what_a_page_said_is_kept_when_the_window_goes_on_to_the_next() {
+    let llm = ScriptLlm::new(vec![
+        clicks_the_link("More"),
+        Box::new(|seen: &str| {
+            let left = read_before(seen);
+            assert!(left.contains("The museum opens at nine"), "{seen}");
+            assert!(!left.contains("The cafe closes at six"), "{seen}");
+            turn(
+                "Going back",
+                vec![act(json!({"do": "click", "n": number_of(seen, "Back")}))],
+                false,
+            )
+            .to_string()
+        }),
+        Box::new(|seen: &str| {
+            let left = read_before(seen);
+            assert!(left.contains("The cafe closes at six"), "{seen}");
+            // It is on this page again: shown once, as the page it is.
+            assert!(!left.contains("The museum opens at nine"), "{seen}");
+            answer_turn("Museum at nine, cafe until six.").to_string()
+        }),
+    ]);
+    let page = tab(NEWS, "The museum opens at nine", "More", 1, 0);
+    let h = on_page(&llm, &page);
+    let there = AtomicBool::new(false);
+    h.s.fake.on_click("m:2", move |s| {
+        let next = if there.swap(true, Ordering::SeqCst) {
+            tab(NEWS, "The museum opens at nine", "More", 1, 0)
+        } else {
+            tab(
+                "https://news.example/cafe",
+                "The cafe closes at six",
+                "Back",
+                1,
+                0,
+            )
+        };
+        (s.info.title, s.elements) = (next.info.title, next.elements);
+    });
+    assert_eq!(
+        run(&h, &page, "when do the museum and the cafe open").await,
+        DriveEnd::Done {
+            answer: Some("Museum at nine, cafe until six.".into())
+        }
+    );
+}
+
+/// The `<read_before>` block of a turn, empty when there is none.
+fn read_before(seen: &str) -> &str {
+    seen.split_once("<read_before>")
+        .and_then(|(_, rest)| rest.split_once("</read_before>"))
+        .map_or("", |(block, _)| block)
+}
+
 /// The same when it opens a tab of its own, in front: the agent is told, and can close it with
 /// the browser's own key to go back. Nothing is closed for it.
 #[tokio::test(start_paused = true)]

@@ -95,8 +95,90 @@ async fn list_shows_a_home_folder_next_turn_only() {
     for hidden in [".hidden", "run.command", "shortcut.txt"] {
         assert!(!block.contains(hidden), "{hidden}: {block}");
     }
-    // Shown once: the turn after has only the history line.
+    // In full once: after that it is among what the agent read before.
     assert!(!llm.seen(2).contains("<file>"), "{}", llm.seen(2));
+}
+
+/// Two files read one after the other are both there when the agent writes from them, and the
+/// check at the end sees them too.
+#[tokio::test(start_paused = true)]
+async fn files_read_earlier_stay_with_the_agent_and_the_audit() {
+    let read = |name: &str| says(turn("Reading", vec![file("read", name, None, None)], false));
+    let llm = ScriptLlm::new(vec![
+        read("Work/people.csv"),
+        read("Work/rooms.txt"),
+        says(turn("Waiting", vec![act(json!({"do": "wait"}))], false)),
+        says(answer_turn("Dana is in room 12.")),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let (h, home) = home_harness(llm.clone(), true, PilotConfig::default());
+    let work = folder(home.path(), "Work");
+    fs::write(work.join("people.csv"), "Dana,team blue\nAri,team red").unwrap();
+    fs::write(
+        work.join("rooms.txt"),
+        format!("team blue: room 12\n{}THE END", "filler line\n".repeat(400)),
+    )
+    .unwrap();
+    run(&h, "which room is Dana in").await;
+    let before = |seen: &str| {
+        seen.split_once("<read_before>")
+            .and_then(|(_, rest)| rest.split_once("</read_before>"))
+            .map(|(block, _)| block.to_owned())
+            .unwrap_or_default()
+    };
+    // The first file is there with the second, and both after it, the long one cut short.
+    assert!(
+        before(&llm.seen(2)).contains("Dana,team blue"),
+        "{}",
+        llm.seen(2)
+    );
+    let later = before(&llm.seen(3));
+    for kept in [
+        "Work/people.csv",
+        "Dana,team blue",
+        "Work/rooms.txt",
+        "room 12",
+    ] {
+        assert!(later.contains(kept), "{kept}: {later}");
+    }
+    assert!(!later.contains("THE END"), "{later}");
+    let audit = text_of(&llm.audits()[0], 0);
+    assert!(before(&audit).contains("room 12"), "{audit}");
+}
+
+/// Live 2026-12-20: a list of admins was written to a new file, right, and the check at the end
+/// turned it down twice: nothing it saw said what the file holds, and a web page was in front.
+#[tokio::test(start_paused = true)]
+async fn a_new_file_is_read_back_for_the_agent_and_the_audit() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Writing the list",
+            vec![file("write", "Work/admins.txt", None, Some("Dana\nAri\n"))],
+            false,
+        )),
+        says(turn("It is saved.", vec![], true)),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let (h, home) = home_harness(llm.clone(), true, PilotConfig::default());
+    folder(home.path(), "Work");
+    let end = run(&h, "list the admins in a new file").await;
+    assert!(matches!(end, DriveEnd::Done { .. }), "{end:?}");
+    let audit = text_of(&llm.audits()[0], 0);
+    for seen in [llm.seen(1), audit] {
+        assert!(
+            history_of(&seen)
+                .contains("created Work/admins.txt and read it back (9 bytes): \"Dana Ari\""),
+            "{seen}"
+        );
+        let block = seen
+            .split_once("<file>")
+            .and_then(|(_, rest)| rest.split_once("</file>"))
+            .map_or("", |(block, _)| block);
+        assert!(block.contains("Work/admins.txt now says"), "{seen}");
+        assert!(block.contains("Dana\nAri"), "{seen}");
+    }
+    let verify = wingsuit_pilot::drive::VERIFY_PROMPT;
+    assert!(verify.contains("judge files by it"), "{verify}");
 }
 
 #[tokio::test(start_paused = true)]

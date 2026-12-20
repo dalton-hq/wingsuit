@@ -189,7 +189,7 @@ Speech-to-text is Apple's on-device transcriber, with Voxtral Realtime as an opt
 
 **Intel Mac, or an older macOS?** Not yet. Wingsuit needs Apple silicon and macOS 26 for its on-device speech and accessibility APIs.
 
-**Is it safe to let it drive my apps?** It shows each action before it lands, counts down before anything risky, pauses an agent the moment you click or type in its window, and stops everything on **Esc Esc**. Report safety bugs privately: see [SECURITY.md](SECURITY.md).
+**Is it safe to let it drive my apps?** It shows each action before it lands, counts down before anything risky, pauses an agent the moment you click or type in a window it is working in, and stops everything on **Esc Esc**. Report safety bugs privately: see [SECURITY.md](SECURITY.md).
 
 ## Contributing
 

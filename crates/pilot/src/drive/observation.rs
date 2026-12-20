@@ -1,7 +1,9 @@
 //! A plan belongs to the window and viewport the model was shown. A
 //! takeover may end before the reply arrives, even on an identical screen.
 use super::{AgentCtx, DriveEnd, WindowInfo};
+use std::time::Duration;
 use tokio::sync::watch;
+use tokio::time::{Instant, sleep};
 use wingsuit_proto::screen::WindowRef;
 
 #[derive(Clone)]
@@ -11,6 +13,23 @@ pub(crate) struct Ticket {
     viewport: u64,
     gate: watch::Receiver<bool>,
 }
+
+/// How a window stands to what the model was shown of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Standing {
+    /// As it was shown.
+    Current,
+    /// The person scrolled or worked in it meanwhile: a plan that needs nothing of the window
+    /// still stands.
+    Moved,
+    /// The agent is or was held: nothing planned before stands.
+    Held,
+}
+
+/// How long a window must be left alone before a view that kept moving is read again, and the
+/// longest the agent waits for that.
+const QUIET: Duration = Duration::from_millis(800);
+const QUIET_CAP: Duration = Duration::from_secs(20);
 
 fn lost() -> DriveEnd {
     DriveEnd::Stopped("I lost access to the window, so I stopped.".into())
@@ -70,15 +89,61 @@ impl Ticket {
     }
 
     pub(crate) fn current(&self, ctx: &AgentCtx) -> Result<bool, DriveEnd> {
+        Ok(self.standing(ctx)? == Standing::Current)
+    }
+
+    pub(crate) fn standing(&self, ctx: &AgentCtx) -> Result<Standing, DriveEnd> {
         let viewport = self.revision(ctx)?;
         let paused = self.gate.borrow();
-        Ok(self.generation.is_none()
-            || (viewport == self.viewport && !*paused && !paused.has_changed()))
+        Ok(if self.generation.is_none() {
+            Standing::Current
+        } else if *paused || paused.has_changed() {
+            Standing::Held
+        } else if viewport == self.viewport {
+            Standing::Current
+        } else {
+            Standing::Moved
+        })
+    }
+
+    /// The plan needs nothing of the window: it goes on from the view as it is now.
+    pub(super) fn rebase(&mut self, ctx: &AgentCtx) -> Result<(), DriveEnd> {
+        self.viewport = self.revision(ctx)?;
+        Ok(())
+    }
+
+    /// Waits, a bounded time, until the person leaves the window alone.
+    pub(super) async fn quiet(&self, ctx: &AgentCtx) -> Result<(), DriveEnd> {
+        let until = Instant::now() + QUIET_CAP;
+        let mut last = self.revision(ctx)?;
+        loop {
+            tokio::select! {
+                biased;
+                () = ctx.cancel.cancelled() => return Err(DriveEnd::Cancelled),
+                () = sleep(QUIET) => {}
+            }
+            let now = self.revision(ctx)?;
+            if now == last || Instant::now() >= until {
+                return Ok(());
+            }
+            last = now;
+        }
     }
 
     /// Never drop a driver action after dispatch. This races only reads and
     /// planning, and checks again in case the reply itself invalidated us.
     pub(super) async fn read_only<T>(
+        &self,
+        ctx: &AgentCtx,
+        work: impl Future<Output = T>,
+    ) -> Result<Option<T>, DriveEnd> {
+        let value = self.planning(ctx, work).await?;
+        Ok(if self.current(ctx)? { value } else { None })
+    }
+
+    /// [`Ticket::read_only`] for a model's plan: one made while the view moved is kept, for the
+    /// caller to ask whether it needs the window ([`Ticket::standing`]).
+    pub(super) async fn planning<T>(
         &self,
         ctx: &AgentCtx,
         work: impl Future<Output = T>,
@@ -93,7 +158,11 @@ impl Ticket {
             _ = gate.changed(), if self.generation.is_some() => None,
             result = work => Some(result),
         };
-        Ok(if self.current(ctx)? { value } else { None })
+        Ok(if self.standing(ctx)? == Standing::Held {
+            None
+        } else {
+            value
+        })
     }
 }
 
