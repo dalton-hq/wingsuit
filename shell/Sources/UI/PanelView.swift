@@ -858,7 +858,7 @@ enum PanelSamples {
                       ], question: PanelQuestion(id: 3, text: "Which column should I update?",
                                                  options: ["Revenue", "Costs"])),
         ],
-        footer: "Speech: Voxtral Realtime, on device · Picker: Kev on /v1/systemone · LLM: your choice")
+        footer: "1 request queued")
 
     static func views() -> [(String, AnyView)] {
         let progress = PanelState(youSaid: "", agents: [

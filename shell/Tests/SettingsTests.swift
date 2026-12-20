@@ -916,6 +916,8 @@ func settingsTests() {
         // The Models page from the Claude side, and with the consent prompt open.
         expect(names.contains("settings-models-claude"), "settings-models-claude: \(names)")
         expect(names.contains("settings-models-consent"), "settings-models-consent: \(names)")
+        // The panel sample's footer is one the core sends (wingsuit-pilot status.rs), not jargon.
+        expectEqual(PanelSamples.panel.footer, "1 request queued")
         // And with Advanced opened, since the page shows it folded.
         expect(names.contains("settings-models-advanced"), "settings-models-advanced: \(names)")
     }
