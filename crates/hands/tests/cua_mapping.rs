@@ -16,7 +16,7 @@ use wingsuit_hands::cua::{self, CuaMcpDriver};
 use wingsuit_hands::driver::{Driver, Effect, ElementRef, Press};
 use wingsuit_hands::error::DriverError;
 use wingsuit_hands::mcp::{McpClient, rpc_result};
-use wingsuit_proto::screen::{Rect, WindowRef};
+use wingsuit_proto::screen::{Rect, WindowRef, WindowSnapshot};
 
 fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/cua-driver-fixtures")
@@ -2426,6 +2426,8 @@ async fn browser_reads_include_the_address_bar_after_late_page_content() {
 
 #[path = "cua_mapping/page_retry.rs"]
 mod page_retry;
+#[path = "cua_mapping/tables.rs"]
+mod tables;
 
 #[tokio::test]
 async fn page_reads_use_the_outer_browser_document_and_omit_the_toolbar_draft() {

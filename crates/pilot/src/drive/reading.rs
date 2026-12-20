@@ -141,7 +141,10 @@ pub(super) async fn find(
                 Ok(snap) => snap,
                 Err(e) => return Did::failed(e.to_string()),
             };
-            let said: Vec<String> = snap.elements.iter().filter_map(said_by).collect();
+            let said: Vec<String> = lines::lines(&snap, &HashMap::new())
+                .into_iter()
+                .map(|line| line.text)
+                .collect();
             candidates::hide(&said.join("\n"), &ctx.typed_secrets())
         }
     };
@@ -260,15 +263,12 @@ fn lower(c: char) -> char {
     }
 }
 
-/// Where each of `asked` starts a word in `text`, in order, with which one it is. Chromium puts
-/// a heading and the paragraph after it together with nothing between them, so a capital right
-/// after a small letter starts a word too.
+/// Where each of `asked` starts a word in `text`, in order, with which one it is.
 fn hits(text: &[char], folded: &[char], asked: &[Vec<char>]) -> Vec<(usize, usize)> {
     let starts = |at: usize| {
         at == 0
             || !text[at - 1].is_ascii_alphanumeric()
             || !text[at].is_ascii_alphanumeric()
-            || (text[at - 1].is_lowercase() && text[at].is_uppercase())
             || text[at - 1].is_ascii_digit() != text[at].is_ascii_digit()
     };
     let mut hits: Vec<(usize, usize)> = asked
@@ -293,7 +293,7 @@ mod tests {
     #[test]
     fn words_are_found_where_they_start_a_word_whatever_their_case() {
         let text = format!(
-            "{}The bird is Alive. {}BehaviourThey live long. {}",
+            "{}The bird is Alive. {}Behaviour\nThey live long. {}",
             "x ".repeat(400),
             "y ".repeat(400),
             "z ".repeat(400)

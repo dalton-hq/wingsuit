@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use wingsuit_proto::messages::TextBox;
 use wingsuit_proto::screen::WindowSnapshot;
 
-use crate::candidates::actionable;
+use crate::candidates::{actionable, offered};
 
 /// Fewer actionable elements than this, and a window is sparse (pinned).
 pub const SPARSE_BELOW: usize = 25;
@@ -28,14 +28,14 @@ pub fn actionable_count(snap: &WindowSnapshot) -> usize {
 /// [`SPARSE_BELOW`] actionable elements, or most of them with neither a name nor a value.
 pub fn is_sparse(snap: &WindowSnapshot) -> bool {
     let (mut all, mut said) = (0usize, 0usize);
-    for e in snap.elements.iter().filter(|e| actionable(e)) {
+    for e in offered(snap) {
         all += 1;
         let says = |s: &str| !s.trim().is_empty();
         if says(&e.label) || e.value.as_deref().is_some_and(says) {
             said += 1;
         }
     }
-    all < SPARSE_BELOW || (said as f64) < all as f64 * NAMED_SHARE
+    actionable_count(snap) < SPARSE_BELOW || (said as f64) < all as f64 * NAMED_SHARE
 }
 
 /// The share of the words the OCR read on screen that no element says, in any app. `None` when

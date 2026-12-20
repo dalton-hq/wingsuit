@@ -19,7 +19,8 @@ use crate::menu::{self, ItemInfo, MenuRead, MenuSource};
 pub(crate) mod activation;
 mod location;
 pub mod open_menu;
-pub(crate) mod page_text;
+mod page_layout;
+mod page_text;
 mod reveal;
 pub(crate) mod text_range;
 pub(crate) mod viewport;
@@ -29,11 +30,15 @@ type CFIndex = isize;
 type CFTypeID = usize;
 type AXError = i32;
 
+pub use page_text::{LaidOut, read as page_text};
+
 const UTF8: u32 = 0x0800_0100;
+const NUMBER_SINT32: CFIndex = 3;
 const NUMBER_SINT64: CFIndex = 4;
 const NUMBER_DOUBLE: CFIndex = 13;
 const AX_VALUE_CGPOINT: u32 = 1;
 const AX_VALUE_CGSIZE: u32 = 2;
+const AX_VALUE_CGRECT: u32 = 3;
 const AX_VALUE_CF_RANGE: u32 = 4;
 /// The shortest wait given to one AX message near the end of a read's budget.
 const MIN_WAIT: Duration = Duration::from_millis(20);
@@ -57,6 +62,13 @@ struct CGPoint {
 struct CGSize {
     w: f64,
     h: f64,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct CGRect {
+    at: CGPoint,
+    size: CGSize,
 }
 
 #[repr(C)]
@@ -107,6 +119,20 @@ unsafe extern "C" {
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     static kCFTypeArrayCallBacks: Opaque;
+    static kCFTypeDictionaryKeyCallBacks: Opaque;
+    static kCFTypeDictionaryValueCallBacks: Opaque;
+    static kCFBooleanFalse: CFTypeRef;
+    fn CFEqual(a: CFTypeRef, b: CFTypeRef) -> bool;
+    fn CFHash(cf: CFTypeRef) -> usize;
+    fn CFNumberCreate(alloc: CFTypeRef, kind: CFIndex, value: *const c_void) -> CFTypeRef;
+    fn CFDictionaryCreate(
+        alloc: CFTypeRef,
+        keys: *const CFTypeRef,
+        values: *const CFTypeRef,
+        count: CFIndex,
+        key_callbacks: *const Opaque,
+        value_callbacks: *const Opaque,
+    ) -> CFTypeRef;
     fn CFRelease(cf: CFTypeRef);
     fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     fn CFGetTypeID(cf: CFTypeRef) -> CFTypeID;
@@ -363,7 +389,7 @@ fn borrowed_i64(r: CFTypeRef) -> Option<i64> {
 }
 
 fn borrowed_ax_value<T: Default>(r: CFTypeRef, kind: u32) -> Option<T> {
-    // SAFETY: type-checked before use; `T` matches `kind` (CGPoint, CGSize, or CFRange).
+    // SAFETY: type-checked before use; `T` matches `kind` (CGPoint, CGSize, CGRect or CFRange).
     unsafe {
         if r.is_null() || CFGetTypeID(r) != AXValueGetTypeID() {
             return None;

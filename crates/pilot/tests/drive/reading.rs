@@ -335,3 +335,100 @@ async fn a_long_page_on_another_desktop_is_read_and_never_scrolled_or_typed_into
         assert!(!h.s.fake.calls().iter().any(acted));
     }
 }
+
+/// A bakery's orders in a table: what each row's cells say, the last with a button to press.
+/// A row in `away` is scrolled off, so Chromium puts all of it on the window's edge.
+fn orders(rows: &[[&str; 3]], away: &[usize]) -> WindowSnapshot {
+    let mut page = browser_page(ARTICLE);
+    page.info.win = SAFARI;
+    page.elements.truncate(2);
+    let window = page.info.frame;
+    let mut add = |role: &str, label: &str, path: &str, x: f64, row: usize| {
+        let idx = page.elements.len() as u32;
+        let mut e = el(idx, role, label, r(x, window.y + 80. + 30. * row as f64));
+        if away.contains(&row) {
+            (e.frame.y, e.frame.h) = (window.y + window.h - 1., 1.);
+        }
+        e.path = format!("AXWindow/AXWebArea/AXTable{path}");
+        page.elements.push(e);
+    };
+    add("AXTable", "", "", 20., 0);
+    for (i, row) in rows.iter().enumerate() {
+        add("AXRow", "", "/AXRow", 20., i);
+        for (c, word) in row.iter().enumerate() {
+            let x = 20. + 90. * c as f64;
+            add("AXCell", word, "/AXRow/AXCell", x, i);
+            if !word.is_empty() {
+                add("AXStaticText", word, "/AXRow/AXCell/AXStaticText", x, i);
+            }
+        }
+        add("AXCell", "", "/AXRow/AXCell", 290., i);
+        add("AXButton", "Delete", "/AXRow/AXCell/AXButton", 290., i);
+    }
+    page
+}
+
+/// Live 2026-12-20: "how many rye loaves are ordered in total?" The second row for rye loaves
+/// had lost its words, because the first one had already said them.
+#[tokio::test(start_paused = true)]
+async fn a_table_is_read_row_by_row_with_every_cell_in_its_place() {
+    let llm = ScriptLlm::new(vec![says(answer_turn("Four."))]);
+    let page = orders(
+        &[
+            ["Ada Moss", "Rye loaf", "3"],
+            ["Cleo Park", "", "24"],
+            ["Dan Wills", "Rye loaf", "1"],
+            ["Eve Lund", "Rye loaf", "1"],
+        ],
+        &[2, 3],
+    );
+    let h = on_page(&llm, &page);
+    run(&h, &page, "how many rye loaves?").await;
+    let seen = llm.seen(0);
+    let button = |row: usize| {
+        let nth = seen.lines().filter(|l| l.ends_with("button \"Delete\""));
+        nth.map(|l| l.split('.').next().unwrap())
+            .nth(row)
+            .unwrap()
+            .to_owned()
+    };
+    let text = block(&seen, "text");
+    for line in [
+        format!("Ada Moss | Rye loaf | 3 | [{}]", button(0)),
+        format!("Cleo Park | | 24 | [{}]", button(1)),
+        "Dan Wills | Rye loaf | 1".to_owned(),
+        "Eve Lund | Rye loaf | 1".to_owned(),
+    ] {
+        assert!(text.contains(&line), "{line}\n{seen}");
+    }
+    // The cells' own words are nowhere a second time.
+    assert_eq!(text.matches("Ada Moss").count(), 1, "{text}");
+}
+
+/// Words that stand in two places are two things to read; a copy in the same place is one.
+#[tokio::test(start_paused = true)]
+async fn the_same_words_in_two_places_are_read_twice() {
+    let llm = ScriptLlm::new(vec![says(answer_turn("Two."))]);
+    let mut page = browser_page(ARTICLE);
+    page.info.win = SAFARI;
+    page.elements.truncate(2);
+    for (i, (role, y)) in [
+        ("AXHeading", 100.),
+        ("AXStaticText", 100.),
+        ("AXStaticText", 200.),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut e = el(2 + i as u32, role, "Payment due", r(20., y));
+        e.path = format!("AXWindow/AXWebArea/{role}");
+        page.elements.push(e);
+    }
+    let h = on_page(&llm, &page);
+    run(&h, &page, "how many payments are due?").await;
+    let seen = llm.seen(0);
+    let text = block(&seen, "text");
+    assert_eq!(text.matches("Payment due").count(), 2, "{text}");
+    // Either could be meant, so neither can be marked.
+    assert!(!text.contains("t2. Payment due"), "{text}");
+}

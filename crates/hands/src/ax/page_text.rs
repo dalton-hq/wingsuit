@@ -1,12 +1,26 @@
 //! A web page's words from its start to its end in one read, those beyond the window included.
 //! An element tree is read node by node and stops at a cap, long before a long page ends. The
 //! page's own text markers give all of it at once, in Safari and Chromium alike.
+//!
+//! Safari's text has its lines and its tables' cells apart. Chromium's has nothing between
+//! one block and the next, so there the page's pieces are read one by one and laid out
+//! ([`page_layout`]): a few thousand pieces take a fraction of a second.
 
+use std::hash::{Hash, Hasher};
+use std::sync::Mutex;
+
+use super::page_layout::{Holder, Piece, laid_out};
 use super::viewport::Read;
 use super::*;
 
 /// The whole read. An unresponsive browser must not hold the turn.
 const BUDGET: Duration = Duration::from_millis(600);
+/// Reading the pieces of a page that has not been laid out yet.
+const PIECES_BUDGET: Duration = Duration::from_millis(2500);
+/// How many paragraphs are looked at for what the browser puts between two.
+const PARAGRAPHS: usize = 8;
+/// The pages kept laid out: the same text again needs no second look at its pieces.
+const KEPT: usize = 4;
 /// Elements visited while looking for the document, so browser chrome can't hold the worker.
 const MAX_NODES: usize = 2000;
 
@@ -29,9 +43,44 @@ fn documents<T>(window: T, children: impl Fn(&T) -> Vec<(String, T)>) -> Vec<T> 
     found
 }
 
+/// Pages laid out before: their text as the browser gives it, and laid out.
+#[derive(Default)]
+pub struct LaidOut(Mutex<Vec<PageLayout>>);
+
+struct PageLayout {
+    win: WindowRef,
+    url: String,
+    plain: String,
+    text: String,
+}
+
+impl LaidOut {
+    fn get(&self, win: WindowRef, url: &str, plain: &str) -> Option<String> {
+        let kept = self.0.lock().ok()?;
+        kept.iter()
+            .find(|p| p.win == win && p.url == url && p.plain == plain)
+            .map(|p| p.text.clone())
+    }
+
+    fn keep(&self, win: WindowRef, url: &str, plain: String, text: &str) {
+        if let Ok(mut kept) = self.0.lock() {
+            kept.truncate(KEPT - 1);
+            kept.insert(
+                0,
+                PageLayout {
+                    win,
+                    url: url.to_owned(),
+                    plain,
+                    text: text.to_owned(),
+                },
+            );
+        }
+    }
+}
+
 /// All the text of the page at `url` in window `win`. None when the window shows no such page,
 /// or another one by the time its text is read. Nothing is activated, focused or moved.
-pub(crate) fn read(win: WindowRef, url: &str) -> Option<String> {
+pub fn read(win: WindowRef, url: &str, laid: &LaidOut) -> Option<String> {
     let deadline = Instant::now() + BUDGET;
     let read = Read(deadline);
     let app = AxMenus::new(win.pid, BUDGET).ok()?;
@@ -55,33 +104,292 @@ pub(crate) fn read(win: WindowRef, url: &str) -> Option<String> {
     if pages.next().is_some() {
         return None;
     }
-    let text = whole(&page, deadline)?;
-    shows(&page).then_some(text)
+    let markers = Markers {
+        page: &page,
+        deadline,
+    };
+    let start = markers.at("AXStartTextMarker")?;
+    let plain = markers.text(&start, &markers.at("AXEndTextMarker")?)?;
+    if let Some(text) = laid.get(win, url, &plain) {
+        return shows(&page).then_some(text);
+    }
+    if !markers.run_together(&start) {
+        return shows(&page).then_some(plain);
+    }
+    let deadline = Instant::now() + PIECES_BUDGET;
+    let text = in_pieces(&page, deadline)?;
+    if location::address(&Read(deadline), &page).as_deref() != Some(url) {
+        return None;
+    }
+    laid.keep(win, url, plain, &text);
+    Some(text)
 }
 
-/// The text between a document's first and last text marker.
-fn whole(page: &Cf, deadline: Instant) -> Option<String> {
-    let left = || {
-        let left = deadline.checked_duration_since(Instant::now())?;
-        (left >= Duration::from_millis(1)).then(|| set_timeout(page, left))
-    };
-    left()?;
-    let start = attr(page, "AXStartTextMarker").ok()??;
-    let end = attr(page, "AXEndTextMarker").ok()??;
-    let ends = [start.0, end.0];
-    // SAFETY: both markers are live, and the array retains them.
-    let ends = Cf::owned(unsafe {
+/// A document's text by its text markers: places between two characters.
+struct Markers<'a> {
+    page: &'a Cf,
+    deadline: Instant,
+}
+
+impl Markers<'_> {
+    fn in_time(&self) -> Option<()> {
+        let left = self.deadline.checked_duration_since(Instant::now())?;
+        (left >= Duration::from_millis(1)).then(|| set_timeout(self.page, left))
+    }
+
+    fn at(&self, name: &str) -> Option<Cf> {
+        self.in_time()?;
+        attr(self.page, name).ok()?
+    }
+
+    /// The text between two markers.
+    fn text(&self, from: &Cf, to: &Cf) -> Option<String> {
+        self.in_time()?;
+        let ends = array(&[from, to])?;
+        let range = asked(self.page, "AXTextMarkerRangeForUnorderedTextMarkers", &ends)?;
+        self.in_time()?;
+        borrowed_string(asked(self.page, "AXStringForTextMarkerRange", &range)?.0)
+    }
+
+    /// Whether the browser puts nothing between one paragraph and the next.
+    fn run_together(&self, start: &Cf) -> bool {
+        let next = |from: &Cf| {
+            self.in_time()?;
+            asked(self.page, "AXNextParagraphEndTextMarkerForTextMarker", from)
+        };
+        let mut before = String::new();
+        let mut at = next(start);
+        for _ in 0..PARAGRAPHS {
+            let Some(end) = at else { return false };
+            let Some(text) = self.text(start, &end) else {
+                return false;
+            };
+            if let Some(glued) = glued(&before, &text) {
+                return glued;
+            }
+            before = text;
+            at = next(&end).filter(|next| !same(next, &end));
+        }
+        false
+    }
+}
+
+/// Whether the paragraph that makes `before` into `text` follows with nothing between. None
+/// when the two don't tell.
+fn glued(before: &str, text: &str) -> Option<bool> {
+    let said = |s: &str| s.chars().any(char::is_alphanumeric);
+    let added = text.strip_prefix(before)?;
+    if !said(before) || !said(added) {
+        return None;
+    }
+    let apart = |c: Option<char>| c.is_some_and(char::is_whitespace);
+    Some(!apart(before.chars().next_back()) && !apart(added.chars().next()))
+}
+
+/// An element as the key of a map.
+#[derive(Clone)]
+struct Node(std::rc::Rc<Cf>);
+
+impl Node {
+    fn new(element: Cf) -> Self {
+        Self(std::rc::Rc::new(element))
+    }
+}
+
+impl PartialEq for Node {
+    fn eq(&self, other: &Self) -> bool {
+        same(&self.0, &other.0)
+    }
+}
+
+impl Eq for Node {}
+
+impl Hash for Node {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // SAFETY: a live CF object.
+        unsafe { CFHash(self.0.0) }.hash(state);
+    }
+}
+
+fn same(a: &Cf, b: &Cf) -> bool {
+    // SAFETY: both are live CF objects.
+    unsafe { CFEqual(a.0, b.0) }
+}
+
+fn array(items: &[&Cf]) -> Option<Cf> {
+    let items: Vec<CFTypeRef> = items.iter().map(|i| i.0).collect();
+    // SAFETY: the items are live, and the array retains them.
+    Cf::owned(unsafe {
         CFArrayCreate(
             std::ptr::null(),
-            ends.as_ptr(),
-            ends.len() as CFIndex,
+            items.as_ptr(),
+            items.len() as CFIndex,
             &kCFTypeArrayCallBacks,
         )
-    })?;
-    left()?;
-    let range = asked(page, "AXTextMarkerRangeForUnorderedTextMarkers", &ends)?;
-    left()?;
-    borrowed_string(asked(page, "AXStringForTextMarkerRange", &range)?.0)
+    })
+}
+
+fn names(names: &[&str]) -> Option<Cf> {
+    let names: Vec<Cf> = names.iter().map(|n| Cf::string(n)).collect();
+    array(&names.iter().collect::<Vec<_>>())
+}
+
+/// What a control shows is its value, and what it is for its name: only the name is the
+/// page's own words.
+const FILLED_IN: [&str; 4] = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"];
+
+/// The page's text from its pieces: every text, and every control by its name.
+fn in_pieces(page: &Cf, deadline: Instant) -> Option<String> {
+    let in_time = |el: &Cf| {
+        let left = deadline.checked_duration_since(Instant::now())?;
+        (left >= Duration::from_millis(1)).then(|| set_timeout(el, left))
+    };
+    let of_piece = names(&[
+        "AXRole",
+        "AXValue",
+        "AXTitle",
+        "AXDescription",
+        "AXParent",
+        "AXFrame",
+    ])?;
+    let of_holder = names(&["AXRole", "AXSubrole", "AXColumnIndexRange", "AXParent"])?;
+    in_time(page)?;
+    let found = asked(page, "AXUIElementsForSearchPredicate", &everything_said()?)?;
+    let pieces = array_items(found.0).into_iter().map(|el| {
+        in_time(&el)?;
+        // A piece that is gone by now says nothing.
+        let Some(v) = several(&el, &of_piece) else {
+            return Some(Piece {
+                node: Node::new(el),
+                text: String::new(),
+                control: false,
+                parent: None,
+                frame: None,
+            });
+        };
+        let role = v.string(0).unwrap_or_default();
+        let name = || {
+            [2, 3]
+                .into_iter()
+                .find_map(|i| v.string(i).filter(|s| !s.is_empty()))
+        };
+        let (text, control) = match role.as_str() {
+            "AXStaticText" | "AXListMarker" => (v.string(1).or_else(name), false),
+            _ if FILLED_IN.contains(&role.as_str()) => (None, false),
+            // A line break is a group named by it.
+            "AXGroup" => (name(), false),
+            // A pop-up without a name of its own says what is chosen.
+            _ => (name().or_else(|| v.string(1)), true),
+        };
+        Some(Piece {
+            node: Node::new(el),
+            text: text.unwrap_or_default(),
+            control,
+            parent: v.element(4).map(Node::new),
+            frame: v.frame(5),
+        })
+    });
+    laid_out(pieces, |node| {
+        in_time(&node.0)?;
+        let v = several(&node.0, &of_holder)?;
+        let role = v.string(0)?;
+        let inline = role == "AXLink" || v.string(1).is_some_and(|s| s.ends_with("StyleGroup"));
+        let column: Option<CFRange> = borrowed_ax_value(v.at(2), AX_VALUE_CF_RANGE);
+        Some(Holder {
+            inline,
+            column: column.and_then(|r| usize::try_from(r.location).ok()),
+            parent: v.element(3).map(Node::new),
+            role,
+        })
+    })
+}
+
+/// The search for all of a document's texts and controls, in order.
+fn everything_said() -> Option<Cf> {
+    let all: i32 = -1;
+    let keys = [
+        Cf::string("AXSearchKey"),
+        Cf::string("AXDirection"),
+        Cf::string("AXResultsLimit"),
+        Cf::string("AXImmediateDescendantsOnly"),
+    ];
+    // SAFETY: the number is copied out of a live i32, and the boolean is a constant.
+    let (limit, no) = unsafe {
+        (
+            Cf::owned(CFNumberCreate(
+                std::ptr::null(),
+                NUMBER_SINT32,
+                (&raw const all).cast(),
+            ))?,
+            Cf::retained(kCFBooleanFalse)?,
+        )
+    };
+    let values = [
+        names(&["AXStaticTextSearchKey", "AXControlSearchKey"])?,
+        Cf::string("AXDirectionNext"),
+        limit,
+        no,
+    ];
+    let (keys_, values_) = (keys.each_ref().map(|k| k.0), values.each_ref().map(|v| v.0));
+    // SAFETY: keys and values are live and as many as counted; the dictionary retains them.
+    Cf::owned(unsafe {
+        CFDictionaryCreate(
+            std::ptr::null(),
+            keys_.as_ptr(),
+            values_.as_ptr(),
+            keys_.len() as CFIndex,
+            &kCFTypeDictionaryKeyCallBacks,
+            &kCFTypeDictionaryValueCallBacks,
+        )
+    })
+}
+
+/// Several attributes of one element, read in one question.
+struct Values(Cf);
+
+fn several(el: &Cf, names: &Cf) -> Option<Values> {
+    let mut out: CFTypeRef = std::ptr::null();
+    // SAFETY: live element and attribute array; `out` receives a +1 array on success.
+    let code = unsafe { AXUIElementCopyMultipleAttributeValues(el.0, names.0, 0, &mut out) };
+    (code == AX_SUCCESS)
+        .then(|| Cf::owned(out).map(Values))
+        .flatten()
+}
+
+impl Values {
+    /// The value at `i`, borrowed. One that failed is an AXValue of the error type, which
+    /// every reader rejects by its type.
+    fn at(&self, i: usize) -> CFTypeRef {
+        // SAFETY: an array we own; the index is checked against its count.
+        unsafe {
+            if (i as CFIndex) < CFArrayGetCount(self.0.0) {
+                CFArrayGetValueAtIndex(self.0.0, i as CFIndex)
+            } else {
+                std::ptr::null()
+            }
+        }
+    }
+
+    fn string(&self, i: usize) -> Option<String> {
+        borrowed_string(self.at(i))
+    }
+
+    fn element(&self, i: usize) -> Option<Cf> {
+        let el = self.at(i);
+        // SAFETY: the value is borrowed from a live array; its type is checked.
+        let is = !el.is_null() && unsafe { CFGetTypeID(el) == AXUIElementGetTypeID() };
+        is.then(|| Cf::retained(el)).flatten()
+    }
+
+    fn frame(&self, i: usize) -> Option<Rect> {
+        let r: CGRect = borrowed_ax_value(self.at(i), AX_VALUE_CGRECT)?;
+        Some(Rect {
+            x: r.at.x,
+            y: r.at.y,
+            w: r.size.w,
+            h: r.size.h,
+        })
+    }
 }
 
 /// What `el` answers to parameterized attribute `name` for `about`.
@@ -109,6 +417,43 @@ mod tests {
             _ => panic!("looked inside a document"),
         });
         assert_eq!(found, [5, 6]);
+    }
+
+    /// Safari puts a line between two paragraphs, and Chromium nothing. A line break inside
+    /// one says nothing about that, and neither does a piece without words.
+    #[test]
+    fn two_paragraphs_tell_whether_the_text_runs_together() {
+        assert_eq!(glued("Orders", "Orders\n\nCustomer"), Some(false));
+        assert_eq!(glued("Orders", "OrdersCustomer"), Some(true));
+        assert_eq!(glued("One\nline", "One\nlineNext"), Some(true));
+        assert_eq!(glued("", "Orders"), None);
+        assert_eq!(glued("Orders", "Orders\u{fffc}"), None);
+        assert_eq!(glued("Orders", "Other words"), None);
+    }
+
+    #[test]
+    fn a_page_is_kept_laid_out_until_its_text_changes() {
+        let laid = LaidOut::default();
+        let win = WindowRef {
+            pid: 42,
+            window_id: 1,
+        };
+        let other = WindowRef {
+            window_id: 2,
+            ..win
+        };
+        let url = "https://example.com/a";
+        laid.keep(win, url, "123".into(), "1 | 23");
+        assert_eq!(laid.get(win, url, "123").as_deref(), Some("1 | 23"));
+        assert_eq!(laid.get(win, url, "124"), None);
+        // "12 | 3" on a different page has the very same raw text.
+        assert_eq!(laid.get(other, url, "123"), None);
+        assert_eq!(laid.get(win, "https://example.com/b", "123"), None);
+        for i in 0..KEPT {
+            laid.keep(win, url, format!("page {i}"), "text");
+        }
+        assert_eq!(laid.get(win, url, "123"), None);
+        assert!(laid.get(win, url, "page 0").is_some());
     }
 
     #[test]

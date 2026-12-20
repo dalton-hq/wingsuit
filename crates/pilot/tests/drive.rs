@@ -7858,7 +7858,8 @@ fn mail_with_text() -> WindowSnapshot {
     inv
 }
 
-/// A text line that comes from one element with a size gets a t-number the model can mark.
+/// A text line with a size gets a t-number the model can mark, unless the same words stand in
+/// another place too.
 #[tokio::test(start_paused = true)]
 async fn a_text_line_from_one_element_gets_a_t_number() {
     let llm = ScriptLlm::new(vec![says(answer_turn("It is $420.00."))]);
@@ -7890,7 +7891,11 @@ async fn a_text_line_from_one_element_gets_a_t_number() {
         .max()
         .expect(&seen);
     let total = format!("t{}. Total: $420.00", last_n + 1);
-    assert_eq!(text, [total.as_str(), "Pending", "Footnote"], "{seen}");
+    assert_eq!(
+        text,
+        [total.as_str(), "Pending", "Pending", "Footnote"],
+        "{seen}"
+    );
 }
 
 /// A model that clicks a t-number as if it were an element clicks nothing.

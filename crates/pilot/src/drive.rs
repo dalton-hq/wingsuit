@@ -64,6 +64,7 @@ pub(crate) mod edit;
 mod embedded;
 mod file_tool;
 mod layout;
+mod lines;
 pub(crate) mod link;
 pub(crate) mod observation;
 mod reading;
@@ -1363,10 +1364,10 @@ fn clip(s: &str, max: usize) -> String {
     }
 }
 
-/// Text the window shows that no candidate offers: static text, values of what is not
-/// actionable. Never a secure element's value. Each line comes with its element's frame when
-/// `show` may mark it: its words come from that one element alone, and it has a size. Also
-/// whether any of it was left out or cut short.
+/// Text the window shows that no candidate offers ([`lines`]): static text, table rows, values
+/// of what is not actionable. Never a secure element's value. Each line comes with its place
+/// when `show` may mark it: no other line has the same words, and it has a size. Also whether
+/// any of it was left out or cut short.
 fn other_text(
     snap: &WindowSnapshot,
     list: &CandidateList,
@@ -1374,18 +1375,11 @@ fn other_text(
     max_lines: usize,
     max_chars: usize,
 ) -> (Vec<(String, Option<Rect>)>, bool) {
-    let offered: HashSet<u32> = list.items.iter().map(|c| c.element_idx).collect();
+    let numbers: HashMap<u32, u32> = list.items.iter().map(|c| (c.element_idx, c.n)).collect();
+    let said = lines::lines(snap, &numbers);
     let mut copies: HashMap<String, usize> = HashMap::new();
-    let mut said: Vec<(String, &Element)> = Vec::new();
-    for el in snap.elements.iter().filter(|el| !offered.contains(&el.idx)) {
-        let Some(s) = reading::said_by(el) else {
-            continue;
-        };
-        let seen = copies.entry(s.clone()).or_default();
-        *seen += 1;
-        if *seen == 1 {
-            said.push((s, el));
-        }
+    for line in &said {
+        *copies.entry(line.text.clone()).or_default() += 1;
     }
     // With more than fits, what the window shows now comes before what its page or list holds
     // above and below that.
@@ -1393,8 +1387,8 @@ fn other_text(
     if said.len() > max_lines {
         let mut room = max_lines;
         for shows in [true, false] {
-            for (i, (_, el)) in said.iter().enumerate() {
-                if room > 0 && el.frame.shows_in(&snap.info.frame) == shows {
+            for (i, line) in said.iter().enumerate() {
+                if room > 0 && line.frame.shows_in(&snap.info.frame) == shows {
                     kept[i] = true;
                     room -= 1;
                 }
@@ -1402,22 +1396,23 @@ fn other_text(
         }
     }
     let mut cut = kept.contains(&false);
-    let lines: Vec<(String, &Element)> = said
+    let lines: Vec<lines::Line> = said
         .into_iter()
         .zip(kept)
         .filter_map(|(line, keep)| keep.then_some(line))
         .collect();
-    let lengths = lines.iter().map(|(s, _)| s.chars().count()).collect();
+    let lengths = lines.iter().map(|l| l.text.chars().count()).collect();
     let longest = line_room(lengths, max_chars);
     let out = lines
         .into_iter()
-        .map(|(s, el)| {
-            cut |= s.chars().count() > longest;
-            // Words on several elements could mean any of them: never a mark on the wrong copy.
-            let markable = copies[&s] == 1 && el.frame.w > 0.0 && el.frame.h > 0.0;
+        .map(|lines::Line { text, frame }| {
+            cut |= text.chars().count() > longest;
+            // Words that stand in several places could mean any of them: never a mark on the
+            // wrong one.
+            let markable = copies[&text] == 1 && frame.w > 0.0 && frame.h > 0.0;
             (
-                candidates::hide(&clip(&s, longest), typed),
-                markable.then_some(el.frame),
+                candidates::hide(&clip(&text, longest), typed),
+                markable.then_some(frame),
             )
         })
         .collect();

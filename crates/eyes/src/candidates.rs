@@ -52,6 +52,33 @@ pub fn actionable(el: &Element) -> bool {
     el.enabled && el.frame.area() > 0.0 && ACTIONABLE_ROLES.contains(&el.role.as_str())
 }
 
+/// A row or cell that says nothing about itself.
+fn nameless(el: &Element) -> bool {
+    matches!(el.role.as_str(), "AXRow" | "AXCell")
+        && el.label.trim().is_empty()
+        && el.value.as_deref().is_none_or(|v| v.trim().is_empty())
+}
+
+/// The elements worth offering of those the window shows: the actionable ones, but not a
+/// nameless row or cell that only holds others of them.
+pub fn offered(snap: &WindowSnapshot) -> Vec<&Element> {
+    let here = |e: &Element| actionable(e) && e.frame.intersects(&snap.info.frame);
+    let holds_more = |i: usize, e: &Element| {
+        // The order tells what is inside: paths name roles, not nodes.
+        let inside = format!("{}/", e.path);
+        snap.elements[i + 1..]
+            .iter()
+            .take_while(|x| x.path.starts_with(&inside))
+            .any(here)
+    };
+    snap.elements
+        .iter()
+        .enumerate()
+        .filter(|(i, e)| here(e) && !(nameless(e) && holds_more(*i, e)))
+        .map(|(_, e)| e)
+        .collect()
+}
+
 /// How well one on-screen token matches the spoken words (best over words).
 fn token_match(t: &str, said: &[String]) -> f32 {
     said.iter()
@@ -139,10 +166,8 @@ pub fn build_placed(
     places: &HashMap<u32, Place>,
 ) -> CandidateList {
     let said = words(transcript);
-    let (buttons, mut scored): (Vec<_>, Vec<_>) = snap
-        .elements
-        .iter()
-        .filter(|e| actionable(e) && e.frame.intersects(&snap.info.frame))
+    let (buttons, mut scored): (Vec<_>, Vec<_>) = offered(snap)
+        .into_iter()
         .map(|e| (e, text_score(e, &said)))
         .partition(|(e, _)| window_button(e));
     let any_text = scored.iter().any(|(_, t)| *t > 0.0);
@@ -168,6 +193,8 @@ pub fn build_placed(
             .cmp(&front(a))
             .then(by_score)
             .then(own)
+            // An empty cell can be one to fill in, and says nothing about itself.
+            .then_with(|| nameless(a).cmp(&nameless(b)))
             // What the window shows now before what a page holds above or below that.
             .then_with(|| shows(b).cmp(&shows(a)))
             .then_with(|| reading_order(&a.frame, &b.frame))

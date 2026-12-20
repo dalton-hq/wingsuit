@@ -27,6 +27,8 @@ use wingsuit_proto::clock::now_ns;
 use wingsuit_proto::screen::{Element, MenuCommand, Rect, WindowInfo, WindowRef, WindowSnapshot};
 use wingsuit_proto::secret::names_secret;
 
+mod tables;
+
 use crate::daemon::{self, ProcessTable, SystemProcesses};
 use crate::driver::{ActionOutcome, Driver, Effect, ElementRef, Press};
 use crate::error::DriverError;
@@ -575,7 +577,7 @@ fn named_secret(e: &Value) -> bool {
 
 /// `get_window_state`'s `structuredContent` (elements format) as a snapshot.
 /// `idx` is the document order. Observations (rows without a token) are not
-/// elements and are left out. Unknown fields are ignored.
+/// elements and are left out, and so is what a table's columns say again ([`tables`]). Unknown fields are ignored.
 pub fn parse_window_state(structured: &Value) -> Result<WindowSnapshot, DriverError> {
     let win = ids(structured, "pid", "window_id")?;
     // A locked screen reads as an empty window: it is the lock, not the window.
@@ -627,15 +629,17 @@ pub fn parse_window_state(structured: &Value) -> Result<WindowSnapshot, DriverEr
         .and_then(Value::as_array)
         .filter(|_| native)
         .unwrap_or(&empty);
+    let tables::Told { repeats, mut names } = tables::told(raw);
     let elements = raw
         .iter()
         .chain(shown)
         .enumerate()
+        .filter(|(i, _)| !repeats.contains(i))
         .map(|(i, e)| Element {
             idx: i as u32,
             token: s(e, "element_token"),
             role: s(e, "role"),
-            label: element_label(e),
+            label: names.remove(&i).unwrap_or_else(|| element_label(e)),
             value: element_value(e.get("value")),
             frame: frame(e.get("frame")),
             enabled: e.get("enabled").and_then(Value::as_bool).unwrap_or(true),
@@ -936,6 +940,9 @@ pub struct CuaMcpDriver {
     release: Release,
     /// Which apps open web links ([`Driver::opens_web`]).
     web_apps: crate::web_apps::WebApps,
+    /// Pages whose pieces were laid out ([`Driver::page_text`]).
+    #[cfg(target_os = "macos")]
+    laid_out: Arc<crate::ax::LaidOut>,
 }
 
 /// Which on-screen windows nobody can see: fully transparent, or with no area. Apps keep such
@@ -1482,6 +1489,8 @@ impl CuaMcpDriver {
             app_windows: Arc::new(|_| None),
             release: Arc::new(|_| {}),
             web_apps: crate::web_apps::WebApps::new(Arc::new(Vec::new)),
+            #[cfg(target_os = "macos")]
+            laid_out: Arc::default(),
         }
     }
 
@@ -2168,7 +2177,8 @@ impl Driver for CuaMcpDriver {
     #[cfg(target_os = "macos")]
     async fn page_text(&self, win: WindowRef, url: &str) -> Option<String> {
         let url = url.to_owned();
-        tokio::task::spawn_blocking(move || crate::ax::page_text::read(win, &url))
+        let laid = self.laid_out.clone();
+        tokio::task::spawn_blocking(move || crate::ax::page_text(win, &url, &laid))
             .await
             .ok()?
     }

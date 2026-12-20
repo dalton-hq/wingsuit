@@ -183,6 +183,41 @@ fn what_shows_comes_before_what_is_scrolled_away() {
     assert_eq!(labels(&s, "open the history", 1), vec!["History"]);
 }
 
+/// The table of a web page: a row of cells, one of them holding a button and one nothing.
+fn table() -> WindowSnapshot {
+    let at = |i: u32, role: &str, label: &str, x: f64, path: &str| {
+        let mut e = el(i, role, label, None, r(x, 100.0));
+        e.path = format!("AXWindow/AXTable/{path}");
+        e
+    };
+    snap(vec![
+        at(0, "AXRow", "", 20.0, "AXRow"),
+        at(1, "AXCell", "Ada Moss", 20.0, "AXRow/AXCell"),
+        at(
+            2,
+            "AXStaticText",
+            "Ada Moss",
+            20.0,
+            "AXRow/AXCell/AXStaticText",
+        ),
+        at(3, "AXCell", "", 110.0, "AXRow/AXCell"),
+        at(4, "AXButton", "Delete", 110.0, "AXRow/AXCell/AXButton"),
+        at(5, "AXCell", "", 200.0, "AXRow/AXCell"),
+        at(6, "AXRow", "", 20.0, "AXRow"),
+    ])
+}
+
+/// Live 2026-12-20: a table of five rows by four put 49 nameless rows and cells on the list.
+#[test]
+fn a_nameless_row_or_cell_gives_way_to_what_it_holds() {
+    // An empty cell can be one to fill in: it stays, after everything with a name.
+    assert_eq!(
+        labels(&table(), "banana", 20),
+        ["Ada Moss", "Delete", "", ""]
+    );
+    assert_eq!(labels(&table(), "banana", 2), ["Ada Moss", "Delete"]);
+}
+
 #[test]
 fn line_format_exact() {
     let s = mail();
