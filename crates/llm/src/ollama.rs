@@ -17,6 +17,9 @@ use tokio::sync::Notify;
 use tokio::sync::mpsc::Sender;
 use url::Url;
 
+/// The opt-in small download. Only this exact preset uses the compact planner instructions.
+pub const COMPACT_MODEL: &str = "qwen3.5:2b-q4_K_M";
+
 /// Every request pins the same context size. A different `num_ctx` than the loaded instance
 /// forces a full model reload (12.8 s measured), and 8K saves about 1.9 GB per model.
 pub const NUM_CTX: u32 = 8192;

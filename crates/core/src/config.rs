@@ -28,7 +28,7 @@ pub const KEV_SMALL: &str = "jaredpalmer/kev-0.8b";
 pub const KEV_LARGE: &str = "jaredpalmer/kev-4b";
 const DEFAULT_OLLAMA_URL: &str = "http://127.0.0.1:11434";
 /// The smaller download offered in setup, only by explicit choice.
-const LOCAL_WRITER_COMPACT: &str = "qwen3.5:2b-q4_K_M";
+const LOCAL_WRITER_COMPACT: &str = wingsuit_llm::ollama::COMPACT_MODEL;
 /// The local writer and planner below [`BIG_MAC_RAM`]: a 9B model (about 6.5 GB) does not fit
 /// beside macOS, the picker and the user's apps on a small Mac.
 pub const LOCAL_WRITER_SMALL: &str = "qwen3.5:4b";

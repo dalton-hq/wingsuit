@@ -1060,6 +1060,217 @@ fn append_list(label: Option<&'static str>) -> Turn {
     })
 }
 
+fn compact_harness(llm: Arc<ScriptLlm>) -> Harness {
+    use wingsuit_llm::router::{LlmConfig, LlmRouter};
+    let mut h = harness(
+        PilotConfig::default(),
+        llm.clone(),
+        vec![menu(&["File", "New Note"], Some("cmd+n"))],
+    );
+    let mut cfg = LlmConfig::default();
+    for slot in [&mut cfg.plan, &mut cfg.reason, &mut cfg.deep] {
+        slot.1.model = wingsuit_llm::ollama::COMPACT_MODEL.into();
+    }
+    Arc::get_mut(&mut h.s.ctx).unwrap().llm = Some(Arc::new(LlmRouter::new(cfg, None, llm, false)));
+    h
+}
+
+#[tokio::test(start_paused = true)]
+async fn compact_reconsiders_a_first_write_then_uses_the_new_blank_body() {
+    let llm = ScriptLlm::new(vec![
+        append_list(Some("Note")),
+        says(json!({"action_kind":"create_new_document",
+                    "actions":[{"do":"menu","path":["File","New Note"]}]})),
+        append_list(Some("Note")),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = compact_harness(llm.clone());
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("Make a list"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    assert_eq!(typed_texts(&h.s.fake), [LIST_TEXT]);
+    assert_eq!(
+        h.s.fake.snapshot_of(NOTES).unwrap().elements[1]
+            .value
+            .as_deref(),
+        Some(LIST_TEXT)
+    );
+    let reqs = llm.requests();
+    assert_eq!(reqs.len(), 4);
+    assert_eq!(llm.seen(0), llm.seen(1));
+    assert_eq!(reqs[1].1.messages.len(), 1);
+    assert_ne!(reqs[0].1.system, wingsuit_pilot::drive::LOCAL_DRIVE_PROMPT);
+    let schema = reqs[1].1.json_schema.as_ref().unwrap();
+    assert_eq!(schema["required"][0], "action_kind");
+    assert_eq!(
+        schema["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap(),
+        "action_kind"
+    );
+    assert_eq!(schema["properties"]["actions"]["maxItems"], 1);
+    let blank = llm.seen(2);
+    assert!(blank.contains(&format!("Its number is {}.", n_of(&blank, "Note"))));
+    assert!(!llm.seen(3).contains("body is empty"));
+    assert_eq!(reqs[0].1.json_schema, reqs[2].1.json_schema);
+}
+
+#[tokio::test(start_paused = true)]
+async fn compact_only_accepts_an_existing_document_write_confirmed_as_an_edit() {
+    for kind in [
+        "edit_current_document",
+        "create_new_document",
+        "answer_question",
+    ] {
+        let llm = ScriptLlm::new(vec![
+            append_list(Some("Note")),
+            Box::new(move |seen| {
+                json!({"action_kind":kind, "actions":[
+                    {"do":"type", "n":n_of(seen, "Note"), "text": LIST_TEXT}
+                ]})
+                .to_string()
+            }),
+            says(turn("Done", vec![], true)),
+        ]);
+        let h = compact_harness(llm.clone());
+        drive(
+            &h.s.ctx,
+            &notes_win(),
+            &goal("append the list here"),
+            h.host.as_ref(),
+        )
+        .await;
+        let expected = if kind == "edit_current_document" {
+            vec![LIST_TEXT]
+        } else {
+            vec![]
+        };
+        assert_eq!(typed_texts(&h.s.fake), expected, "{kind}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn compact_review_cannot_drop_prerequisites_or_claim_an_unmade_edit() {
+    for answer in [
+        json!({"action_kind":"edit_current_document",
+               "actions":[{"do":"type","text":LIST_TEXT}]}),
+        json!({"action_kind":"create_new_document","actions":[],"done":true,"answer":"Done"}),
+        json!({"action_kind":"create_new_document",
+               "actions":[{"do":"menu","path":["File","New Window"]}]}),
+        json!({"action_kind":"create_new_document","actions":[
+            {"do":"menu","path":["File","New Note"]},{"do":"type","text":LIST_TEXT}]}),
+    ] {
+        let llm = ScriptLlm::new(vec![
+            says(json!({"actions":[{"do":"menu","path":["File","New Note"]},
+                                   {"do":"type","text":LIST_TEXT}]})),
+            says(answer.clone()),
+            says(turn("Done", vec![], true)),
+        ]);
+        let h = compact_harness(llm.clone());
+        let out = drive(
+            &h.s.ctx,
+            &notes_win(),
+            &goal("make a list"),
+            h.host.as_ref(),
+        )
+        .await;
+        assert_eq!(out.actions, 0, "{answer}");
+        assert!(matches!(out.end, DriveEnd::Stopped(_)), "{answer}");
+        assert_eq!(llm.requests().len(), 2);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn compact_a_search_box_does_not_disable_the_document_check() {
+    for (focused, explicit) in [(true, false), (false, true), (false, false)] {
+        let write: Turn = if !focused && !explicit {
+            Box::new(|seen| {
+                json!({"actions":[
+                    {"do":"click","n":n_of(seen, "Note")}, {"do":"type","text":LIST_TEXT}
+                ]})
+                .to_string()
+            })
+        } else {
+            append_list(explicit.then_some("Note"))
+        };
+        let llm = ScriptLlm::new(vec![
+            write,
+            says(json!({"action_kind":"edit_current_document",
+                        "actions":[{"do":"set","n":2,"text":"different text"}]})),
+            says(turn("Done", vec![], true)),
+        ]);
+        let h = compact_harness(llm.clone());
+        let mut snap = notes();
+        snap.elements[1].focused = focused;
+        snap.elements
+            .push(el(2, "AXSearchField", "Search", r(10.0, 10.0)));
+        h.s.fake.add_window(snap);
+        let out = drive(
+            &h.s.ctx,
+            &notes_win(),
+            &goal("make a list"),
+            h.host.as_ref(),
+        )
+        .await;
+        assert_eq!(out.actions, 0);
+        assert_eq!(llm.requests().len(), 2);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn compact_grounds_memory_answers_without_retrying_a_question() {
+    let llm = ScriptLlm::new(vec![says(answer_turn("It has 16 GB."))]);
+    let mut h = compact_harness(llm.clone());
+    Arc::get_mut(&mut h.s.ctx).unwrap().facts = Some(test_mac());
+    drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("How much RAM?"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(llm.requests().len(), 1);
+    assert!(llm.seen(0).contains("Insufficient memory for 9B"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn compact_only_identifies_a_known_empty_unambiguous_document() {
+    for (value, extra, secure, hint) in [
+        (Some(""), false, false, true),
+        (None, false, false, false),
+        (Some(""), true, false, false),
+        (Some(""), false, true, false),
+    ] {
+        let llm = ScriptLlm::new(vec![says(answer_turn("Checked."))]);
+        let h = compact_harness(llm.clone());
+        let mut snap = notes();
+        snap.elements[1].value = value.map(str::to_owned);
+        snap.elements[1].secure = secure;
+        if extra {
+            snap.elements
+                .push(el(2, "AXTextField", "Title", r(10.0, 10.0)));
+        }
+        h.s.fake.add_window(snap);
+        drive(
+            &h.s.ctx,
+            &notes_win(),
+            &goal("Is this blank?"),
+            h.host.as_ref(),
+        )
+        .await;
+        assert_eq!(llm.seen(0).contains("document body is empty"), hint);
+        assert_eq!(llm.requests().len(), 1);
+    }
+}
+
 /// The local planner appended the same list for 40 turns. Every write changed the screen,
 /// so the usual check for a repeated action on an unchanged screen never fired.
 #[tokio::test(start_paused = true)]
@@ -4166,7 +4377,11 @@ async fn live_local_model_runs_two_goals() {
     }
     assert!(matches!(out.end, DriveEnd::Done { .. }), "{:?}", out.end);
     let note = note.unwrap_or_default().to_lowercase();
-    assert!(note.contains("eggs") && note.contains("milk"), "{note}");
+    for item in ["eggs", "milk", "oat"] {
+        assert_eq!(note.matches(item).count(), 1, "{note}");
+    }
+    // Replacing the old text would also remove "Old note". Require an actual new note.
+    assert_eq!(fake.snapshot_of(NOTES).unwrap().info.title, "New Note");
     assert!(
         !note.contains("old note"),
         "appended to unrelated content: {note}"

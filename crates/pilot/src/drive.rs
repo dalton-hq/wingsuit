@@ -36,6 +36,7 @@ use tokio::time::{Instant, sleep, timeout};
 use wingsuit_eyes::candidates::{self, CandidateList};
 use wingsuit_eyes::sparse;
 use wingsuit_hands::driver::{App, Press};
+use wingsuit_llm::ollama::COMPACT_MODEL;
 use wingsuit_llm::router::{LlmRole, LlmRouter};
 use wingsuit_llm::{Effort, LlmEvent, LlmMessage, LlmRequest, Part, Role, StopReason};
 use wingsuit_proto::messages::{AgentState, CoreMsg, Mark};
@@ -60,6 +61,7 @@ use crate::vision::{PressMark, press_mark};
 use crate::web::{self, WebRequest};
 use observation::Standing;
 
+mod compact;
 pub(crate) mod edit;
 mod embedded;
 mod file_tool;
@@ -588,6 +590,9 @@ impl Act {
 /// One model turn.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct TurnAnswer {
+    /// Requested only when double-checking a compact planner's first document write.
+    #[serde(default)]
+    action_kind: Option<String>,
     #[serde(default)]
     pub note: String,
     #[serde(default)]
@@ -1780,7 +1785,12 @@ async fn observe(
     }
     // What this Mac is: a question about it ends in one turn.
     if let Some(facts) = &ctx.facts {
-        text.push_str(&facts.read().await.block());
+        let compact = !cloud
+            && ctx
+                .llm
+                .as_ref()
+                .is_some_and(|llm| llm.pick(LlmRole::Plan).1 == COMPACT_MODEL);
+        text.push_str(&facts.read().await.planner_block(compact));
     }
     // A thin tree, or an escalated turn on this Mac: the pixels' words join it, read on this
     // Mac. On a page, only the document's own area is read, and nothing when it cannot be told
@@ -2828,13 +2838,14 @@ struct TurnCost {
     output_tokens: u64,
 }
 
-/// One model turn, with one retry when the answer does not parse.
+/// One model turn, with one retry for a malformed answer or a compact document check.
 #[allow(clippy::too_many_arguments)]
 async fn decide(
     ctx: &AgentCtx,
     host: &dyn DriveHost,
     llm: &LlmRouter,
-    text: String,
+    mut text: String,
+    untouched: Option<&Observed>,
     first: bool,
     (mind, careful): (Mind, bool),
     cost: &mut TurnCost,
@@ -2850,10 +2861,19 @@ async fn decide(
     };
     let (client, model) = llm.pick(role);
     let started = Instant::now();
-    let (prompt, schema) = if llm.uses_cloud_for(role) {
+    let cloud = llm.uses_cloud_for(role);
+    let compact = !cloud && model == COMPACT_MODEL;
+    let (prompt, schema) = if cloud {
         (DRIVE_PROMPT, drive_schema())
+    } else if compact {
+        (compact::PROMPT, LOCAL_SCHEMA.clone())
     } else {
         (LOCAL_DRIVE_PROMPT, LOCAL_SCHEMA.clone())
+    };
+    let occupied = if compact {
+        untouched.and_then(|obs| compact::document(obs, &mut text))
+    } else {
+        None
     };
     let schema = if image.is_some() {
         schema
@@ -2888,11 +2908,12 @@ async fn decide(
     };
     // The deadline is for the first words; a turn that keeps writing may go on.
     let gap = deadline(ctx, llm, first, role);
-    let expires = started + gap;
+    let mut expires = started + gap;
     let cap = started + TURN_CAP.max(gap);
     // A first answer that did not work: a retry that then runs out of time is a planner that
     // could not answer, not merely a slow one.
     let mut garbled = false;
+    let mut review = None;
     // A quick answer that came to nothing for its length goes to the reasoning model at once:
     // the same model asked again takes as long to say as little.
     let hands_over = mind == Mind::Quick && can_escalate(llm);
@@ -2944,7 +2965,26 @@ async fn decide(
             Err(end) => return (Err(NoPlan::End(end)), model, ms_since(started)),
         }
         match parsed {
-            Ok(turn) => return (Ok(turn), model, ms_since(started)),
+            Ok(turn) => {
+                if let Some(check) = review {
+                    if compact::confirmed(check, &turn) {
+                        return (Ok(turn), model, ms_since(started));
+                    }
+                    break;
+                }
+                let Some(check) = occupied.and_then(|doc| doc.proposed_write(&turn)) else {
+                    return (Ok(turn), model, ms_since(started));
+                };
+                if attempt != 0 {
+                    break;
+                }
+                // Ask from the original observation, without anchoring on the proposed write.
+                compact::reconsider(&mut req, &ctx.cfg.instructions);
+                review = Some(check);
+                // A valid first plan can stream past its first-token deadline.
+                // The original turn cap and overall goal deadline still apply.
+                expires = (Instant::now() + gap).min(cap);
+            }
             Err(why) if attempt == 0 => {
                 garbled = true;
                 host.progress(Progress::RetryPlan);
@@ -7156,7 +7196,8 @@ async fn run(
             Some(plan) => (Ok(plan), String::new(), 0),
             None => tokio::select! {
                 biased;
-                d = decide(ctx, host, llm, text, turn == 1, (mind, careful), &mut cost, &ticket, image) => d,
+                d = decide(ctx, host, llm, text, (!scratch.added_to.contains(&win.win)).then_some(&obs),
+                    turn == 1, (mind, careful), &mut cost, &ticket, image) => d,
                 () = ends.wait() => {
                     span.attr("outcome", json!("too long")).end();
                     return too_long();
