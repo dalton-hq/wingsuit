@@ -45,7 +45,7 @@ Wingsuit lives in the macOS menu bar. You can talk, type in the panel or use the
 **Apple silicon · macOS 26+ · No Homebrew or Terminal required.**
 
 1. Open **Wingsuit.dmg**. Drag **Wingsuit** onto **Applications**, then open it there.
-2. In **Setup**, click **Download** for the local model. A fresh install needs several GB. Already have the model? Wingsuit reuses it. You can also choose a provider in **Settings → Models**.
+2. In **Setup**, choose a local model and click **Download**. Keep the suggested model for everyday use, or try [Qwen 2B (experimental)](docs/research/2026-12-20-compact-model.md) for a smaller download of about 1.9 GB. It can miss steps or write in the wrong place. Wingsuit reuses installed models. You can switch models or providers in **Settings → Models**.
 3. Grant the [four permissions](docs/permissions.md) and relaunch when prompted. You can [pick a microphone](docs/guide.md#choose-a-microphone) just for Wingsuit.
 4. Hold <kbd>⌥ Space</kbd>, say **“Open example.com in Safari and tell me the page title”**, then release. You should hear or see **Example Domain**.
 

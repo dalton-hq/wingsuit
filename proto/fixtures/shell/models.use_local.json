@@ -1,0 +1,5 @@
+{
+  "type": "models.use_local",
+  "current": "qwen3.5:4b",
+  "model": "qwen3.5:2b-q4_K_M"
+}

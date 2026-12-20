@@ -348,6 +348,7 @@ final class AppController: NSObject {
         })
 
         configureUpdater()
+        LocalModels.shared.useModel = { [weak self] in self?.send($0) ?? false }
         LocalModels.shared.openSettings = { [weak self] in self?.showSettings(section: .models) }
         LocalModels.shared.onDownloadChange = { [weak self] in self?.updateRestartAvailability() }
         LocalModels.shared.onChange = { [weak self] in
