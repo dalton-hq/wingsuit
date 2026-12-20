@@ -3583,7 +3583,7 @@ pub(crate) async fn app_window(
 }
 
 /// An app that runs with no window open: the stand-in `open_app` returns for it (window 0).
-fn windowless(win: &WindowInfo) -> bool {
+pub(crate) fn windowless(win: &WindowInfo) -> bool {
     win.win.window_id == 0 && win.win.pid > 0
 }
 

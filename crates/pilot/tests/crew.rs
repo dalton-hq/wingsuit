@@ -376,6 +376,34 @@ async fn two_separate_tasks_in_two_apps_run_as_two_agents_at_once() {
     assert!(!outcomes.contains(&said.to_string()), "{outcomes:?}");
 }
 
+/// Live 2026-12-20: "… and in TextEdit write a haiku": TextEdit ran with no window open, and its
+/// agent gave up before its first turn ("TextEdit opened but has no window yet"). It starts with
+/// the app's menu bar, as an agent that opens the app itself does.
+#[tokio::test(start_paused = true)]
+async fn an_agent_starts_in_an_app_that_has_no_window_open() {
+    let brain = Arc::new(
+        Brain::new()
+            .shares(&[
+                (Some("Notes"), GROCERIES),
+                (Some("Calculator"), "add it up"),
+            ])
+            .word(GROCERIES, "milk"),
+    );
+    let d = desk();
+    d.on_open("Calculator", OnOpen::Never);
+    let p = harness_with(d, brain.clone(), PilotConfig::default());
+    ask(&p, "write a grocery list and add it up").await;
+    let loops = brain.of("loop");
+    let first = loops
+        .iter()
+        .find(|(_, r)| goal_of(r).as_deref() == Some("add it up"));
+    let seen = text_of(&first.expect("its agent never took a turn").1);
+    assert!(
+        seen.contains("App: Calculator — running with no window open"),
+        "{seen}"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn asking_for_agents_in_so_many_words_is_a_request_never_text_to_type() {
     let said = "have one agent check my mail and another one put on some jazz in spotify";

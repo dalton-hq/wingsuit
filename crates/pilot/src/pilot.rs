@@ -3355,7 +3355,11 @@ impl Turn {
             opened = self.ctx.driver.open_app(&self.ctx.session, app) => opened,
         };
         let opened = opened.map_err(|e| StepOutcome::Failed(e.to_string()))?;
-        match drive::app_window(&self.ctx, app, Some(opened)).await {
+        // Running with no window open: its menu bar is the way in.
+        match drive::app_window(&self.ctx, app, Some(opened.clone()))
+            .await
+            .or_else(|| Some(opened).filter(drive::windowless))
+        {
             Some(win) if blackout.allows(&win.bundle_id) => Ok(win),
             Some(win) => Err(StepOutcome::Blocked(copy::blackout(&win.app_name))),
             None => Err(StepOutcome::Failed(copy::opened_no_window(app))),
