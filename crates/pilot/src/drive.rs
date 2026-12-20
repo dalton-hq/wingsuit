@@ -170,6 +170,8 @@ pub struct Goal {
     pub text: String,
     /// The whole request this goal is one agent's share of ([`crate::crew`]).
     pub whole: Option<String>,
+    /// The shares of it that are not this goal, which this agent leaves alone.
+    pub others: Vec<String>,
 }
 
 impl Goal {
@@ -179,6 +181,7 @@ impl Goal {
             utterance: self.utterance,
             text: with_added(&self.text, words),
             whole: self.whole.clone(),
+            others: self.others.clone(),
         }
     }
 
@@ -2286,11 +2289,20 @@ fn turn_text(
     let whole = goal.whole.as_deref().map_or_else(String::new, |w| {
         format!("<whole_request>{w}</whole_request>\n")
     });
+    // Beside the goal on every turn: with only the whole request to go by, a quick model does
+    // all of it.
+    let others = match goal.others.as_slice() {
+        [] => String::new(),
+        others => format!(
+            "<others>\nThese parts are not yours. Other agents do them: never start one, and finish as soon as your own goal is reached.\n- {}\n</others>\n",
+            others.join("\n- ")
+        ),
+    };
     let checklist = checklist.map_or_else(String::new, |c| {
         format!("<checklist>\n{}\n</checklist>\n", c.trim())
     });
     format!(
-        "<goal>{}</goal>\n{whole}{checklist}{}<history>\n{history}\n</history>\nTurn {turn} of {max}. {TURN_TAIL}",
+        "<goal>{}</goal>\n{whole}{others}{checklist}{}<history>\n{history}\n</history>\nTurn {turn} of {max}. {TURN_TAIL}",
         goal.text, obs.text
     )
 }
@@ -3627,6 +3639,23 @@ async fn after_close(ctx: &AgentCtx, win: &WindowInfo) -> Option<WindowInfo> {
         .find(|w| w.on_screen && w.win.pid == win.win.pid && !w.title.trim().is_empty())
 }
 
+/// Why the loop could not enter `next`: a Stop, else another agent that works there and waits
+/// for a window this one holds, which is no reason to stop.
+fn not_entered(ctx: &AgentCtx, next: &WindowInfo) -> Did {
+    if ctx.cancel.is_cancelled() {
+        return Did::end(false, "stopped", DriveEnd::Cancelled);
+    }
+    Did::failed(copy::another_s_window(&next.app_name))
+}
+
+/// [`not_entered`], where the loop has no window to go on in.
+fn not_entered_end(ctx: &AgentCtx, next: &WindowInfo) -> DriveEnd {
+    if ctx.cancel.is_cancelled() {
+        return DriveEnd::Cancelled;
+    }
+    DriveEnd::Stopped(copy::agent_busy_in(&next.app_name))
+}
+
 /// The loop moves into `next`, a window of the app it drives, with the checks any window gets:
 /// a private app or a private browser window ends the run.
 async fn move_into(
@@ -3642,7 +3671,7 @@ async fn move_into(
         return Err(blocked_end(ctx, copy::PRIVATE_WINDOW));
     }
     if !host.enter(&next).await {
-        return Err(DriveEnd::Cancelled);
+        return Err(not_entered_end(ctx, &next));
     }
     *win = next;
     Ok(())
@@ -3694,7 +3723,7 @@ async fn windowless_menu(
         );
     }
     if !host.enter(&next).await {
-        return Did::end(false, "stopped", DriveEnd::Cancelled);
+        return not_entered(ctx, &next);
     }
     *win = next;
     Did {
@@ -3853,7 +3882,7 @@ async fn go(
         );
     }
     if !host.enter(&next).await {
-        return Did::end(false, "stopped", DriveEnd::Cancelled);
+        return not_entered(ctx, &next);
     }
     *win = next;
     // The tab is the agent's own: the person's click in its window takes it back.
@@ -4811,7 +4840,7 @@ async fn act_one(
             // agent works in it from the next turn, with no menu and no focus taken.
             if let Some(next) = listed_window(ctx, win, &app).await {
                 if !host.enter(&next).await {
-                    return Did::end(false, "stopped", DriveEnd::Cancelled);
+                    return not_entered(ctx, &next);
                 }
                 if act.front == Some(true) {
                     host.show(&next).await;
@@ -5007,7 +5036,7 @@ async fn act_one(
                     );
                 }
                 if !host.enter(&next).await {
-                    return Did::end(false, "stopped", DriveEnd::Cancelled);
+                    return not_entered(ctx, &next);
                 }
                 if act.front == Some(true) {
                     host.show(&next).await;
@@ -6502,7 +6531,7 @@ async fn run(
             .send(CoreMsg::Bar(bar_driving(&ctx.name, copy::DRIVE_START)));
     }
     if !host.enter(win).await {
-        return DriveEnd::Cancelled;
+        return not_entered_end(ctx, win);
     }
     let leased = host.manages_leases();
     let mut ticket = match observation::Ticket::new(ctx, win, leased) {

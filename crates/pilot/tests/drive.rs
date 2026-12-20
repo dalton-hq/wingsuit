@@ -553,13 +553,15 @@ struct RecHost {
     mouse_asks: std::sync::atomic::AtomicUsize,
     /// A mouse lent before this goal began (by an earlier goal, or another agent's ask).
     lent_before: std::sync::atomic::AtomicBool,
+    /// A window another agent works in, which waits for one this agent holds.
+    taken: Mutex<Option<WindowRef>>,
 }
 
 #[async_trait]
 impl DriveHost for RecHost {
     async fn enter(&self, win: &WindowInfo) -> bool {
         self.entered.lock().unwrap().push(win.win);
-        true
+        *self.taken.lock().unwrap() != Some(win.win)
     }
     async fn go(
         &self,
@@ -695,6 +697,7 @@ fn goal(text: &str) -> Goal {
         utterance: 7,
         text: text.into(),
         whole: None,
+        others: Vec::new(),
     }
 }
 
@@ -1779,6 +1782,31 @@ async fn open_switches_the_loop_to_that_apps_window() {
     assert_eq!(out.end, DriveEnd::Done { answer: None });
     assert_eq!(out.win.win, NOTES);
     assert_eq!(*h.host.entered.lock().unwrap(), vec![MAIL, NOTES]);
+}
+
+/// Live 2026-12-20: two agents each wanted the other's window. The one that would have waited
+/// for good was reported as stopped, as if the person had said so. It hears that the window is
+/// another agent's and finishes its own part.
+#[tokio::test(start_paused = true)]
+async fn a_window_another_agent_waits_in_is_no_stop() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Opening Notes",
+            vec![act(json!({"do": "open", "app": "Notes"}))],
+            false,
+        )),
+        Box::new(|seen: &str| {
+            assert!(seen.contains("another agent works in Notes"), "{seen}");
+            turn("Done", vec![], true).to_string()
+        }),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    *h.host.taken.lock().unwrap() = Some(NOTES);
+    let goal = goal("tidy up the draft");
+    let out = drive(&h.s.ctx, &mail_win(), &goal, h.host.as_ref()).await;
+    assert_ne!(out.end, DriveEnd::Cancelled);
+    assert!(llm.seen(1).contains("App: Mail"), "{}", llm.seen(1));
 }
 
 #[tokio::test(start_paused = true)]

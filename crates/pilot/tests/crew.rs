@@ -518,6 +518,15 @@ async fn each_agent_sees_the_whole_request_beside_its_share() {
         seen += usize::from(!alone);
     }
     assert!(seen >= 4, "{seen} turns of shares");
+    // And what the others do, named as theirs. Live 2026-12-20, with the whole request alone,
+    // each of two agents did both parts, and they got in each other's way.
+    for (mine, theirs) in [(GROCERIES, FLIGHTS), (FLIGHTS, GROCERIES)] {
+        for (_, req) in brain.of("loop") {
+            let text = text_of(&req);
+            let listed = text.contains(&format!("- {theirs}"));
+            assert_eq!(listed, goal_of(&req).as_deref() == Some(mine), "{text}");
+        }
+    }
     assert!(drive::DRIVE_PROMPT.contains("\n- whole_request:"));
     assert!(drive::VERIFY_PROMPT.contains("whole_request, when there"));
 }

@@ -52,6 +52,7 @@ fn goal(text: &str) -> Goal {
         utterance: 1,
         text: text.into(),
         whole: None,
+        others: Vec::new(),
     }
 }
 

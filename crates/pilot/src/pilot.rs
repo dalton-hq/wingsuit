@@ -2095,6 +2095,7 @@ impl Controller {
             seat: seat_id,
             split: Mutex::new(Split::Off),
             share_of: None,
+            others: Vec::new(),
         };
         self.launch(cancel, move |after| async move {
             turn.run(after).await;
@@ -2146,6 +2147,8 @@ struct Turn {
     split: Mutex<Split>,
     /// The whole request, while this agent works on its share of it.
     share_of: Option<String>,
+    /// The other shares of it, which other agents do.
+    others: Vec<String>,
 }
 
 /// Whether a request's loop may share it among agents ([`drive::DriveHost::splits`]).
@@ -3050,6 +3053,7 @@ impl Turn {
                     utterance: self.utterance,
                     text,
                     whole: self.share_of.clone(),
+                    others: self.others.clone(),
                 };
                 self.drive_in_on(&goal, &win, Vec::new(), page).await
             }
@@ -3193,14 +3197,19 @@ impl Turn {
         let group = self.start_group(&names);
         let mut mine = Vec::new();
         let mut joins = Vec::new();
-        for (name, shares) in names.iter().cloned().zip(grouped) {
+        let parts: Vec<Vec<String>> = grouped.iter().map(|g| crew::parts(g)).collect();
+        for (i, (name, shares)) in names.iter().cloned().zip(grouped).enumerate() {
+            let others = parts.iter().enumerate().filter(|(j, _)| *j != i);
+            let others = others.flat_map(|(_, part)| part.clone()).collect();
             if name == self.name() {
                 mine = shares;
+                self.others = others;
                 continue;
             }
             let Some(mut agent) = self.helper(&name, &group).await else {
                 break;
             };
+            agent.others = others;
             let seat = agent.seat;
             let windows = windows.to_vec();
             joins.push(tokio::spawn(async move {
@@ -3238,7 +3247,13 @@ impl Turn {
         let mut windows = windows.to_vec();
         let mut last = None;
         self.share_of = Some(self.text.clone());
+        let parts = crew::parts(&shares);
+        let others = std::mem::take(&mut self.others);
         for (i, share) in shares.into_iter().enumerate() {
+            // Its own shares come one at a time: the rest are not this goal either.
+            let own = parts.iter().enumerate().filter(|(j, _)| *j != i);
+            self.others = own.map(|(_, part)| part.clone()).collect();
+            self.others.extend(others.iter().cloned());
             if self.cancel().is_cancelled() {
                 break;
             }
@@ -3416,6 +3431,7 @@ impl Turn {
             seat: seat_id,
             split: Mutex::new(Split::Off),
             share_of: None,
+            others: Vec::new(),
         })
     }
 

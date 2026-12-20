@@ -10,7 +10,7 @@ How people ask:
 What you receive each turn:
 - checklist: your own checklist from your latest turn that wrote one, when the goal has several parts.
 - goal: what the person asked for, as said. Words they add while you work follow on lines that start "They added:". Where those disagree with what came before, the newest words win.
-- whole_request: there only when other agents work beside you: what the person asked of all of you. goal is your part, and the others do the rest. What it says about your part (which app or browser, which site, names, how to do it) holds for you even where goal leaves it out.
+- whole_request: there only when other agents work beside you: what the person asked of all of you. goal is your part, and the others do the rest, listed in others: never do a part of theirs. What it says about your part (which app or browser, which site, names, how to do it) holds for you even where goal leaves it out.
 - history: the last actions you took and what happened to each (done, failed, and why).
 - window: the app and window you are working in, and which element has focus.
 - elements: the numbered things you can act on in that window, best first, as role "label" with = "value" when the element holds text, · focused for the focused one, and · selected for a selected row, item or tab. Numbers are only valid for this turn: the list is rebuilt every turn. On a web page they are the page's own controls: buttons, links, fields, keys, tiles and cells, with their state in the label. A document the page embeds is part of it: what is in one beside the page's own content ends in · embedded (a form, a player, an ad), and what is in one that lies over the whole page ends in · in front and comes first.

@@ -161,6 +161,7 @@ impl Window {
                 utterance: 42,
                 text: text.into(),
                 whole: None,
+                others: Vec::new(),
             },
             &Host,
         )

@@ -60,6 +60,7 @@ async fn ask_with(
         utterance: 1,
         text: question.into(),
         whole: None,
+        others: Vec::new(),
     };
     let out = drive(&s.ctx, &win, &goal, &NoHost).await;
     assert_eq!(out.actions, 0);

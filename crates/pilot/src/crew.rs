@@ -41,6 +41,15 @@ pub fn usable(shares: &[Share]) -> Option<Vec<Share>> {
     (shares.len() > 1 && shares.iter().all(|s| s.needs.is_empty())).then_some(shares)
 }
 
+/// What each of `shares` is, for the agents that don't do it.
+pub fn parts(shares: &[Share]) -> Vec<String> {
+    let part = |s: &Share| match &s.app {
+        Some(app) => format!("{} (in {app})", s.goal),
+        None => s.goal.clone(),
+    };
+    shares.iter().map(part).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
