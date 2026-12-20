@@ -372,7 +372,9 @@ async fn a_key_the_agent_chooses_for_a_focused_editor_can_use_the_keyboard() {
     let id = ask_while_typing(&p, "Type a question and press Return to submit it").await;
     allow_keyboard(&p, id).await;
     assert!(observation(&llm, 1).contains("Look at café #3?"));
+    assert!(observation(&llm, 1).contains("Field 1 contains exactly what you typed"));
     assert_eq!(p.fake.snapshot_of(win).unwrap().elements[1].value, None);
+    assert!(!observation(&llm, 2).contains("contains exactly what you typed"));
     assert_eq!(foreground_calls(&p), [true, false, true, false]);
     assert_eq!(pressed(&p.fake), ["return"]);
 }
@@ -419,4 +421,158 @@ async fn an_unverified_key_on_the_lent_keyboard_is_never_replayed() {
             .text,
         "Couldn’t verify the result"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn replanning_cannot_duplicate_a_verified_draft_or_run_the_stale_send() {
+    let repeat = r#"{"note":"Trying again","actions":[{"do":"type","text":"Look at café #3?"},{"do":"key","keys":"return"}],"done":false}"#;
+    let (p, llm) = editor(&[
+        DRAFT,
+        repeat,
+        r#"{"note":"Checked","actions":[],"answer":"Draft ready.","done":true}"#,
+        r#"{"verdict":"achieved","reason":"draft visible"}"#,
+    ]);
+    let win = guide_page().info.win;
+    p.fake.fresh_tokens(win);
+    let id = keyboard_ask(&p).await;
+    allow_keyboard(&p, id).await;
+    assert_eq!(typed(&p.fake).len(), 2, "one refused, one accepted");
+    assert!(pressed(&p.fake).is_empty());
+    assert_eq!(
+        p.fake.snapshot_of(win).unwrap().elements[1]
+            .value
+            .as_deref(),
+        Some("Look at café #3?")
+    );
+    assert!(observation(&llm, 2).contains("already"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn side_by_side_editors_are_distinguishable_even_with_the_same_label() {
+    let (p, llm) = editor(&[r#"{"note":"Checked","actions":[],"answer":"Two.","done":true}"#]);
+    let mut page = p.fake.snapshot_of(guide_page().info.win).unwrap();
+    let mut right = page.elements[1].clone();
+    right.idx = 32;
+    right.token = "m:32".into();
+    right.frame.x = 500.;
+    page.elements.insert(1, right);
+    p.fake.add_window(page);
+    panel(&p, "how many editors are there?").await;
+    let shown = observation(&llm, 0);
+    let editors: Vec<_> = shown
+        .lines()
+        .filter(|l| l.contains("area \"Message Project\""))
+        .collect();
+    assert_eq!(editors.len(), 2);
+    assert!(
+        editors[0].contains("left") && editors[1].contains("right"),
+        "{editors:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_persistent_planner_stops_after_being_shown_the_verified_entry() {
+    let (p, llm) = editor(&[DRAFT, DRAFT, DRAFT, DRAFT]);
+    let id = keyboard_ask(&p).await;
+    allow_keyboard(&p, id).await;
+    assert_eq!(typed(&p.fake).len(), 2);
+    assert!(pressed(&p.fake).is_empty());
+    assert_eq!(turns(&llm).len(), 3);
+    let bar = bars(&p.ui).pop().unwrap().text;
+    assert!(bar.contains("already") && !bar.contains("café"), "{bar}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn editor_positions_follow_geometry_even_when_focus_changes_the_ranking() {
+    let (p, llm) = editor(&[r#"{"note":"Checked","actions":[],"answer":"Three.","done":true}"#]);
+    let mut page = p.fake.snapshot_of(guide_page().info.win).unwrap();
+    for (idx, x) in [(32, 360.), (33, 520.)] {
+        let mut next = page.elements[1].clone();
+        next.idx = idx;
+        next.token = format!("m:{idx}");
+        next.frame.x = x;
+        next.focused = idx == 33;
+        page.elements.push(next);
+    }
+    p.fake.add_window(page);
+    panel(&p, "which Message Project field has focus?").await;
+    let shown = observation(&llm, 0);
+    let editors: Vec<_> = shown
+        .lines()
+        .filter(|l| l.contains("area \"Message Project\"") && !l.contains("Focused:"))
+        .collect();
+    assert_eq!(editors.len(), 3);
+    assert!(
+        editors[0].contains("right")
+            && editors[1].contains("left")
+            && editors[2].contains("2 of 3"),
+        "{editors:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_editor_write_cannot_be_followed_by_blind_return() {
+    let (p, _) = editor(&[DRAFT, PRESS_RETURN]);
+    let id = keyboard_ask(&p).await;
+    p.fake.fail_on(
+        "type_text",
+        wingsuit_hands::DriverError::Protocol("target_focus_unconfirmed".into()),
+    );
+    allow_keyboard(&p, id).await;
+    assert!(pressed(&p.fake).is_empty());
+    assert!(bars(&p.ui).last().unwrap().text.contains("focus"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_editor_loan_does_not_upgrade_a_refused_window_shortcut() {
+    let (p, _) = editor(&[
+        DRAFT,
+        r#"{"note":"Finding","actions":[{"do":"key","keys":"cmd+f"}],"done":false}"#,
+        r#"{"note":"Checked","actions":[],"answer":"Draft ready.","done":true}"#,
+        r#"{"verdict":"achieved","reason":"draft visible"}"#,
+    ]);
+    p.fake
+        .on_read(guide_page().info.win, |s| s.elements[1].focused = true);
+    p.fake.needs_foreground("press_keys");
+    let id = keyboard_ask(&p).await;
+    allow_keyboard(&p, id).await;
+    assert_eq!(pressed(&p.fake), ["cmd+f"]);
+    assert_eq!(foreground_calls(&p), [true, false]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn navigation_can_be_verified_by_a_changed_caret_without_a_text_change() {
+    let (p, llm) = editor(&[
+        DRAFT,
+        r#"{"note":"Moving","actions":[{"do":"key","keys":"left"}],"done":false}"#,
+        r#"{"note":"Checked","actions":[],"answer":"Caret moved.","done":true}"#,
+        r#"{"verdict":"achieved","reason":"caret moved"}"#,
+    ]);
+    let win = guide_page().info.win;
+    p.fake.on_read(win, |s| s.elements[1].focused = true);
+    p.fake.set_text_caret(win, Some((16, 0)));
+    let id = keyboard_ask(&p).await;
+    tokio::join!(allow_keyboard(&p, id), async {
+        until(|| !pressed(&p.fake).is_empty()).await;
+        p.fake.set_text_caret(win, Some((15, 0)));
+    });
+    assert_eq!(pressed(&p.fake), ["left"]);
+    assert!(turns(&llm).len() >= 3);
+    assert!(observation(&llm, 2).contains("used the keyboard"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_direct_editor_click_reports_the_focus_that_the_new_observation_proves() {
+    let (p, llm) = editor(&[
+        r#"{"note":"Focusing","actions":[{"do":"click","n":1}],"done":false}"#,
+        r#"{"note":"Checked","actions":[],"answer":"Field focused.","done":true}"#,
+        r#"{"verdict":"achieved","reason":"focus visible"}"#,
+    ]);
+    let win = guide_page().info.win;
+    p.fake.on_read(win, |s| s.elements[1].focused = true);
+    p.fake.pointer_only(win);
+    panel(&p, "click the empty text area").await;
+    assert_eq!(clicks(&p.fake).len(), 1);
+    assert!(point_clicks(&p).is_empty());
+    assert!(observation(&llm, 1).contains("field has keyboard focus"));
 }

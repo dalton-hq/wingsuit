@@ -17,6 +17,7 @@ use crate::error::DriverError;
 use crate::menu::{self, ItemInfo, MenuRead, MenuSource};
 
 pub(crate) mod activation;
+pub(crate) mod focus;
 mod location;
 pub mod open_menu;
 mod page_layout;
@@ -89,6 +90,7 @@ unsafe extern "C" {
     static kAXFontSizeKey: CFTypeRef;
     fn AXIsProcessTrusted() -> bool;
     fn AXUIElementGetTypeID() -> CFTypeID;
+    fn AXUIElementGetPid(el: CFTypeRef, pid: *mut i32) -> AXError;
     fn AXUIElementCreateApplication(pid: i32) -> CFTypeRef;
     fn AXUIElementCopyAttributeValue(
         el: CFTypeRef,

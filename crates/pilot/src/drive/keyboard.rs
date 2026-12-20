@@ -3,6 +3,69 @@
 use super::*;
 use wingsuit_hands::{DriverError, ElementRef};
 
+pub(super) const FOCUSED: &str =
+    "the field has keyboard focus. Check the caret and value before editing";
+
+pub(super) fn has_focus(snap: &WindowSnapshot, selector: &Selector) -> bool {
+    selector.find_unique(snap).is_some_and(|e| {
+        e.focused
+            && e.enabled
+            && !verify::is_secure(e)
+            && snap.elements.iter().filter(|e| e.focused).count() == 1
+    })
+}
+
+/// A single goal's last verified text. A replan may use different element
+/// numbers or omit the number entirely, so compare the actual control.
+pub(super) struct Entry {
+    window: WindowRef,
+    field: Selector,
+    text: String,
+    pub(super) warned: bool,
+}
+
+impl Entry {
+    pub(super) fn new(snap: &WindowSnapshot, field: &Element, text: &str) -> Self {
+        Self {
+            window: snap.info.win,
+            field: Selector::within(snap, field),
+            text: text.into(),
+            warned: false,
+        }
+    }
+
+    /// Recheck the field on this turn. The user may have edited or sent
+    /// the draft since the initial readback.
+    pub(super) fn present(&self, snap: &WindowSnapshot) -> Option<u32> {
+        if self.window != snap.info.win {
+            return None;
+        }
+        let field = self.field.find_unique(snap)?;
+        (field.enabled && !verify::is_secure(field) && field.value.as_deref() == Some(&self.text))
+            .then_some(field.idx)
+    }
+
+    pub(super) fn repeated(&self, snap: &WindowSnapshot, field: &Element, text: &str) -> bool {
+        self.text == text && self.present(snap) == Some(field.idx)
+    }
+}
+
+/// A field loan covers typing and caret movements, never a window or app shortcut.
+pub(super) fn editor_key(keys: &str) -> bool {
+    is_bare_return(keys) || front_key(keys).is_some() || navigation(keys)
+}
+
+fn navigation(keys: &str) -> bool {
+    let lower = keys.to_ascii_lowercase();
+    let mut parts = lower.split('+').map(str::trim);
+    let key = parts.next_back().unwrap_or_default();
+    if key == "a" {
+        return matches!(parts.next(), Some("cmd" | "command")) && parts.next().is_none();
+    }
+    matches!(key, "left" | "right" | "up" | "down" | "home" | "end")
+        && parts.all(|m| matches!(m, "cmd" | "command" | "option" | "alt" | "shift"))
+}
+
 /// The host runs this once inside its exclusive foreground loan. Keep the
 /// observation and the actual write together, after any wait for another agent.
 pub struct FieldInput<'a> {
@@ -92,6 +155,11 @@ impl FieldInput<'_> {
             Some(_) => FieldResult::Unverified(copy::cant_tell(&intent.text)),
             None => FieldResult::Unverified(step::UNVERIFIED_TEXT.into()),
         };
+        let caret = if keys.is_some_and(navigation) {
+            ctx.driver.text_caret(self.win, el).await
+        } else {
+            None
+        };
         if ctx.cancel.is_cancelled() {
             return FieldResult::Cancelled;
         }
@@ -157,6 +225,15 @@ impl FieldInput<'_> {
                     Some(text) => verify::typed(Some(was), value, text, false) == Some(true),
                     None if keys.is_some_and(is_bare_return) => {
                         !was.is_empty() && value.is_none_or(str::is_empty)
+                    }
+                    None if keys.is_some_and(navigation) => {
+                        now.focused
+                            && caret.is_some()
+                            && ctx
+                                .driver
+                                .text_caret(self.win, now)
+                                .await
+                                .is_some_and(|c| Some(c) != caret)
                     }
                     None => value.is_some_and(|v| v != was),
                 };
@@ -228,7 +305,12 @@ pub(super) async fn input_in_front(
     }
     match out {
         FieldResult::Verified(action) => {
-            scratch.focus_refused = None;
+            if let Some(text) = &intent.dictation {
+                if scratch.focus_refused == Some(win.win) {
+                    scratch.focus_refused = None;
+                }
+                scratch.last_entry = Some(Entry::new(&obs.snap, field, text));
+            }
             scratch.keyboard_field = Some((win.win, Selector::within(&obs.snap, field)));
             scratch.delivered = Some(StepOutcome::Done {
                 action,
@@ -241,7 +323,7 @@ pub(super) async fn input_in_front(
                 said: if intent.keys.is_some() {
                     "used the keyboard in the focused field. Check the new view before deciding what to do next"
                 } else {
-                    "typed with the keyboard and read the text back. Check the new view before deciding what to do next"
+                    "typed with the keyboard and verified the text. Do not repeat the write"
                 }.into(),
                 flow: Flow::Look,
                 guided: false,

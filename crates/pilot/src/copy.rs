@@ -199,6 +199,8 @@ pub(crate) fn return_unverified(read: bool) -> &'static str {
     }
 }
 
+pub const ALREADY_TYPED: &str =
+    "The text is already in the field. I stopped before typing it twice.";
 pub const FOCUS_REFUSED: &str = "I couldn't confirm keyboard focus in that field, so I didn't type. Click in the field and try again.";
 pub const BACKGROUND_TYPING: &str =
     "The app blocked background keyboard input. Try again and tap Allow to lend your keyboard.";

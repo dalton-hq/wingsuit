@@ -200,6 +200,18 @@ pub fn build_placed(
             .then_with(|| reading_order(&a.frame, &b.frame))
     });
     scored.truncate(max);
+    // Ranking changes with focus and the request. Give the planner the actual
+    // positions of editors in the same row, independent of their numbers.
+    let editors: Vec<_> = scored
+        .iter()
+        .map(|(e, _)| *e)
+        .filter(|e| {
+            matches!(
+                e.role.as_str(),
+                "AXTextArea" | "AXTextField" | "AXSearchField"
+            ) && shows(e)
+        })
+        .collect();
     let items = scored
         .into_iter()
         .chain(buttons)
@@ -207,6 +219,29 @@ pub fn build_placed(
         .map(|(i, (e, _))| {
             let n = i as u32 + 1;
             let mut line = line_hiding(n, e, typed);
+            if editors.iter().any(|other| other.idx == e.idx) {
+                let f = e.frame;
+                let mut left = 0;
+                let mut right = 0;
+                for other in &editors {
+                    let g = other.frame;
+                    if other.role != e.role || g.y >= f.y + f.h || f.y >= g.y + g.h {
+                        continue;
+                    }
+                    left += usize::from(g.x + g.w <= f.x);
+                    right += usize::from(f.x + f.w <= g.x);
+                }
+                match (left, right) {
+                    (0, 0) => {}
+                    (0, _) => line.push_str(" · left editor"),
+                    (_, 0) => line.push_str(" · right editor"),
+                    _ => line.push_str(&format!(
+                        " · editor {} of {} from left",
+                        left + 1,
+                        left + right + 1
+                    )),
+                }
+            }
             match places.get(&e.idx) {
                 Some(Place::Front) => line.push_str(" · in front"),
                 Some(Place::Embedded) => line.push_str(" · embedded"),

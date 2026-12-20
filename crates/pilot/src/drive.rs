@@ -3288,6 +3288,9 @@ struct Scratch {
     pointer: Option<wingsuit_proto::screen::WindowRef>,
     /// The window the loop already asked about the mouse: it asks once per goal.
     pointer_asked: Option<wingsuit_proto::screen::WindowRef>,
+    /// A verified insertion from a previous turn, for catching a model
+    /// planning to type the same draft again after it appeared.
+    last_entry: Option<keyboard::Entry>,
     /// A field last edited through the lent keyboard. A new command at its
     /// caret can use that route only if the next observation proves its focus.
     keyboard_field: Option<(WindowRef, Selector)>,
@@ -4838,6 +4841,28 @@ async fn act_one(
                 return Did::failed(copy::DRIVE_NO_PASSWORDS);
             }
             if commit::is_text_role(&el.role) {
+                if !scratch.wrote
+                    && let Some(entry) = scratch.last_entry.as_mut()
+                    && entry.repeated(&obs.snap, el, &text)
+                {
+                    // The rest of the plan (possibly a send) was based on
+                    // a mistaken belief that the field was still empty.
+                    if entry.warned {
+                        return Did::end(
+                            false,
+                            "duplicate typing stopped",
+                            DriveEnd::Stopped(copy::ALREADY_TYPED.into()),
+                        );
+                    }
+                    entry.warned = true;
+                    scratch.keyboard_field = keyboard_field;
+                    return Did {
+                        flow: Flow::Look,
+                        ..Did::ok(
+                            "the field already contains exactly the text you typed. Nothing was repeated. Finish if the draft was the goal",
+                        )
+                    };
+                }
                 input_field = Some(el);
             }
             // A numbered field takes the words at the end of its text: a selection left in it
@@ -4892,6 +4917,13 @@ async fn act_one(
             let Some(keys) = act.keys.clone().filter(|k| !k.trim().is_empty()) else {
                 return Did::failed("it needs the keys to press");
             };
+            if scratch.focus_refused == Some(win.win) && is_bare_return(&keys) {
+                return Did::end(
+                    false,
+                    "no verified draft",
+                    DriveEnd::Stopped(copy::FOCUS_REFUSED.into()),
+                );
+            }
             if let Some(at) = after_mouse
                 && let Some(key) = front_key(&keys)
             {
@@ -4914,7 +4946,8 @@ async fn act_one(
             // A refused key can be re-targeted only to an observed, focused field.
             // A previously planned click is not evidence of keyboard focus.
             input_field = field.filter(|e| {
-                e.focused
+                keyboard::editor_key(&keys)
+                    && e.focused
                     && commit::is_text_role(&e.role)
                     && !verify::is_secure(e)
                     && !crate::secrets::names_secret(&e.label)
@@ -4933,8 +4966,7 @@ async fn act_one(
             i.keys = Some(keys);
             // The agent chose this key on the new view. A field that needed
             // the keyboard for text can silently drop background keys too.
-            let foreground = acts_at_caret(act)
-                && scratch.pointer == Some(win.win)
+            let foreground = scratch.pointer == Some(win.win)
                 && keyboard_field.as_ref().is_some_and(|(window, selector)| {
                     *window == win.win
                         && input_field.is_some_and(|field| {
@@ -5221,6 +5253,14 @@ async fn act_one(
     scratch.delivered = Some(acted.stepped.out.clone());
     match acted.stepped.out {
         StepOutcome::Done { changed, .. } => {
+            if acted.stepped.verified
+                && let (Some(field), Some(text)) = (input_field, intent.dictation.as_deref())
+            {
+                if scratch.focus_refused == Some(win.win) {
+                    scratch.focus_refused = None;
+                }
+                scratch.last_entry = Some(keyboard::Entry::new(&obs.snap, field, text));
+            }
             if act.verb == Verb::Open {
                 let app = act.app.clone().unwrap_or_default();
                 let opened = acted.stepped.opened.clone();
@@ -5342,21 +5382,29 @@ async fn act_one(
                 scratch.pictures = true;
                 return Did::ok(TOGGLE_PRESSED);
             }
-            // A click into a text field moves only the keyboard, which a page's read doesn't
-            // show: no change there says nothing, and a click at its point would show no more.
-            // One whose check passed is done; it never goes again by the pointer.
-            let into_field = matches!(act.verb, Verb::Click)
-                && act
-                    .n
-                    .and_then(|n| element(obs, n))
-                    .is_some_and(|el| commit::is_text_role(&el.role));
-            if !changed && into_field && acted.stepped.verified {
-                return Did::ok("done: what you type with no number goes into it now");
+            // An editor can already have focus. A fresh read of the same page
+            // proves where typing will go even when no words or pixels changed.
+            let editor = act
+                .n
+                .and_then(|n| element(obs, n))
+                .filter(|el| act.verb == Verb::Click && commit::is_text_role(&el.role));
+            if !changed
+                && !left_page
+                && let Some(el) = editor
+            {
+                if let Some(after) = &acted.page_after
+                    && keyboard::has_focus(after, &Selector::within(&obs.snap, el))
+                {
+                    return Did::ok(keyboard::FOCUSED);
+                }
+                if acted.stepped.verified {
+                    return Did::ok("done: what you type with no number goes into it now");
+                }
             }
             // A press planned on text alone that the page did not take: the next turn looks.
             let mut look_first = false;
             if !changed
-                && !into_field
+                && editor.is_none()
                 && let Some(request) = &again
                 && acted.stepped.class != Some(commit::ActionClass::Risky)
             {
@@ -6179,14 +6227,11 @@ async fn mouse_click(
             let focused = scratch
                 .after
                 .as_ref()
-                .and_then(|read| target.selector.find_unique(&read.snap))
-                .is_some_and(|e| e.focused && e.enabled && !verify::is_secure(e));
+                .is_some_and(|read| keyboard::has_focus(&read.snap, &target.selector));
             if focused {
                 Did {
                     flow: Flow::Look,
-                    ..Did::ok(
-                        "the field has keyboard focus. Check the caret and value before editing",
-                    )
+                    ..Did::ok(keyboard::FOCUSED)
                 }
             } else {
                 Did::guided(
@@ -7116,6 +7161,21 @@ async fn run(
         if let Some(view) = scratch.shown_next.take() {
             obs.text.push_str(&view.block());
             read_before.file(&view);
+        }
+        // Tie the receipt to the current element number. Only report what
+        // this view still proves, without repeating any of the field's text.
+        if !hidden
+            && !theirs
+            && let Some(idx) = scratch
+                .last_entry
+                .as_ref()
+                .and_then(|entry| entry.present(&obs.snap))
+            && let Some(field) = obs.list.items.iter().find(|c| c.element_idx == idx)
+        {
+            obs.text.push_str(&format!(
+                "<verified>Field {} contains exactly what you typed. Text entry is complete. If that fulfills the goal, finish now with done true and no actions.</verified>\n",
+                field.n
+            ));
         }
         let keep = limits.history.max(1);
         let recent = &history[history.len().saturating_sub(keep)..];
