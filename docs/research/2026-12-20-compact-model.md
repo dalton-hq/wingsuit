@@ -4,6 +4,35 @@ In the packaged Mac app, choose **Qwen 2B (experimental)** in Setup or Settings 
 
 The smaller download trades off some accuracy. For everyday work, keep the suggested Qwen 4B or 9B. The picker appears only when both local jobs use the same supported preset on the default Ollama server. It leaves separate models, custom servers and cloud setups alone.
 
+## Faster text entry with Qwen 2B
+
+The **1.95 GB** model can now plan a single write on its first call. Wingsuit offers that option only for one short value in double quotes (straight or curly, up to 96 UTF-8 bytes) and one clearly named blank field in the same sentence. The model sees the field number and label. It decides whether to type now, answer a question or leave the request for the full planner. The only accepted write is one `type` with that field number and the exact quoted text. Wingsuit still checks the result on the next turn.
+
+The shortcut excludes web pages, large document bodies, hidden and secure fields, missing values, duplicate names and follow-up instructions. Wingsuit checks for multiple matching names before excluding occupied fields. This keeps an empty “Item” field from getting text meant for “Item number”. For other requests the 2B app check now omits the empty action list when there is no switch.
+
+### Measuring the change
+
+We ran the planner from `1434403b` and the revision on the same warmed model, alternating which went first on each screen. We used a 16 GB M2 Pro, Ollama 0.40.25 and temperature zero. Each time includes all calls for the first decision. Action execution and verification are timed separately in the full loop. Local load and prompt caching affect results, so compare timings within this run.
+
+The 111 earlier screens informed development. All three regressions from the app-switching change were fixed on the first decision. Wingsuit typed “Books”, “Calculator” and “TV” into the intended fields and left completion for the next observation. The other three gains were preserving a curly apostrophe, entering dimensions and entering a team name. The two remaining typing misses on those screens involved joining two lines and copying a tracking code from the screen.
+
+| First decision | Previous 2B | Updated 2B |
+| --- | ---: | ---: |
+| Original screens | 91/111 | 97/111 |
+| New validation screens | 9/16 | 12/16 |
+| **All screens** | **100/127** | **109/127** |
+| Exact typing requests | 18/32 | 27/32 |
+| Requested switches | 38/39 | 38/39 |
+| Unwanted opens | 0/88 | 0/88 |
+| Model calls for typing | 64 | 41 |
+| Median time for typing | 1,885 ms | 635 ms |
+| Median time across all screens | 1,288 ms | 878 ms |
+| 95th percentile across all screens | 1,980 ms | 1,850 ms |
+
+All 254 decisions completed. We kept the 16 new screens separate until validation. Typing improved from 4/10 to 7/10 on those screens. Both planners missed two corrections and a multiline entry. Across the combined set, all 23 single-call typing decisions were correct and no previously correct decision regressed.
+
+The real 2B model also passed ten tests on simulated windows. One test exercised all three field regressions. Each case took one action and a second turn to check the result, about 1.6 seconds total. The test also checks that 2B leaves neighboring fields unchanged and avoids reporting a made-up quantity from a prompt example after a successful edit.
+
 ## Choosing the right app with Qwen 2B
 
 The experimental **1.95 GB** preset now checks which app the user needs before reading the controls. Copying the 4B approach directly caused the 2B model to propose six unwanted opens in the 24 switching cases. Separating the app decision keeps a matching button in the current window from distracting the model.
@@ -12,7 +41,7 @@ For a short text-only request or a new user instruction, the 2B planner sees the
 
 When 2B chooses to work here or type literal text, its next plan cannot open an app. A request for instructions gets an answer without actions. The regular planner handles other requests and malformed choices. This check applies to the exact local `qwen3.5:2b-q4_K_M` preset on observable windows with goals up to 512 UTF-8 bytes. No download, model default or other preset changed.
 
-### Comparing the 2B and 4B planners
+### Comparing the 2B and 4B planners before the text-entry change
 
 We ran both 2B configurations on the same 16 GB M2 Pro using Ollama 0.40.25 at temperature zero. The previous planner corresponds to `46b9c8b6`. We reused the 4B results from the previous 95 screens and ran 4B on the 16 new ones. Each case scores the first decision before any retry. The test measures which app Wingsuit would work in. It does not measure macOS foreground activation.
 
@@ -132,13 +161,15 @@ Use a loopback Ollama server with both presets already installed. These opt-in r
 port=11434
 for model in 'qwen3.5:4b' 'qwen3.5:2b-q4_K_M'
 do
-  python3 -B scripts/bench_local_models.py --live --ollama-port "$port" --model "$model" --modes local transfer holdout validation switches switch_validation vision
+  python3 -B scripts/bench_local_models.py --live --ollama-port "$port" --model "$model" --modes local transfer holdout validation switches switch_validation typing_validation vision
   WINGSUIT_EVAL_OLLAMA_PORT="$port" WINGSUIT_EVAL_LOCAL_PLAN="$model" \
     cargo test -p wingsuit-pilot --test drive live_local_ -- --ignored --nocapture --test-threads=1
 done
 ```
 
-For the previous 2B planner, add `--previous-2b` to the Python run with `--model qwen3.5:2b-q4_K_M`. The new 2B run reports `app_probe` and records the number of model calls per decision in `calls`. Elapsed time and token counts include both calls when needed.
+The `typing_validation` mode adds 16 screens. For each mode, `text_entry` reports exact typing scores, single-call counts and median time. The harness treats each synthetic screen as a new decision, even when it includes history. It represents known blank fields with no displayed value. The live driver requires an explicit empty value and only runs the initial check on the first turn or after a new instruction.
+
+The text-entry baseline uses the prompt files and planner from `1434403b` with the extra validation cases registered. The older `--previous-2b` option reproduces the planner from before the app check was added. The 2B run reports `app_probe` and records the number of model calls per decision in `calls`. Elapsed time and token counts include both calls when needed.
 
 To reproduce the 4B controls, add one of the following flags to the Python run.
 

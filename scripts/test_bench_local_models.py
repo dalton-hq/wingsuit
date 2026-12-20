@@ -43,6 +43,7 @@ class BenchTests(unittest.TestCase):
                 self.assertEqual(run["app_probe"], expected == compact)
 
     def test_extra_planning_cases_are_independent_opt_in_sets(self):
+        self.assertEqual(len(bench.MODES["typing_validation"]), 16)
         self.assertEqual(len(bench.MODES["transfer"]), 12)
         self.assertEqual(len(bench.MODES["holdout"]), 36)
         self.assertEqual(len(bench.MODES["validation"]), 18)
@@ -141,6 +142,45 @@ class BenchTests(unittest.TestCase):
                 row = bench.measure("local", case, bench.COMPACT, 1)
             self.assertEqual(row["correct"], accepted)
 
+    def test_2b_exact_form_entry_uses_one_call_and_rejects_changes(self):
+        case = ('Put "Green" in the color field.', "(nothing yet)",
+                '<window>App: Lab — window "Lot"</window>\n<elements>\n'
+                '1. text field "Name" = "Keep"\n2. text field "Color"\n3. button "Save"\n</elements>',
+                {"do": "type", "n": 2, "text": "Green"})
+        action = case[-1]
+        for candidate in [action, dict(action, n=1), dict(action, text="green"), dict(action, do="set"),
+                          dict(action, front=True), dict(action, n=True)]:
+            responses = [{"intent": "type_text", "actions": [candidate]}, {"actions": [], "done": True}]
+            with patch.object(bench, "request", side_effect=[{"message": {"content": json.dumps(r)}} for r in responses]) as send:
+                row = bench.measure("local", case, bench.COMPACT, 1)
+            self.assertEqual(row["correct"], candidate == action)
+            self.assertEqual(row["calls"], 1 if candidate == action else 2)
+            sent = send.call_args_list[0].args[2]["messages"][1]["content"]
+            self.assertIn('2. "Color"', sent)
+            self.assertNotIn("Keep", sent)
+            self.assertNotIn("Save", sent)
+            if candidate != action:
+                variants = send.call_args.args[2]["format"]["properties"]["actions"]["items"]["anyOf"]
+                self.assertFalse(any("open" in v["properties"]["do"]["enum"] for v in variants))
+
+    def test_typing_summary_counts_all_requests_and_times_both_calls(self):
+        rows = [{"correct": True, "ms": 12, "calls": 1}, {"correct": False, "ms": 65, "calls": 2},
+                {"correct": True, "ms": 32, "calls": 2}, {"correct": True, "ms": 34, "calls": 1},
+                {"correct": True, "ms": 35, "calls": 1}]
+        with patch.object(bench, "measure", side_effect=rows), patch("builtins.print") as report:
+            bench.main(["--live", "--modes", "local", "--model", bench.COMPACT])
+        self.assertEqual(json.loads(report.call_args.args[0])["text_entry"],
+                         {"requested": 1, "correct": 1, "single_call": 0, "p50_ms": 32})
+
+    def test_2b_requires_one_named_blank_in_the_same_sentence(self):
+        screen = ('<elements>\n1. text field "Item"\n2. text field "Item number" = "124"\n'
+                  '3. text area "Description"\n</elements>\n<fields>\n3. "Description"\nL1: Keep\n</fields>')
+        self.assertEqual(bench.literal_field('Type “café” in Item.', screen), (1, "Item", "café"))
+        for task in ['Put "Red" in Item number.', 'Put "Item" in the title.', 'Type "Red" in Description.',
+                     'Put "Red" in Color. Leave Item alone.', 'Type "Red" and "Blue" in Item.',
+                     'Type "Red” in Item.', 'Type "one\ntwo" in Item.', 'Type "Red" in Item.\nThey added: No.']:
+            self.assertIsNone(bench.literal_field(task, screen), task)
+
     def test_2b_in_window_guidance_and_cost_include_both_calls(self):
         case = ("Open Mail.\nThey added: Type blue sky instead.", *bench.PLANS[2][1:])
         for intent, actions, hint in [
@@ -148,7 +188,7 @@ class BenchTests(unittest.TestCase):
             ("switch_app", [{"do": "open", "app": "MAIL", "front": True}], False),
             ("switch_app", [{"do": "open", "app": "Clock", "front": False}], False),
         ]:
-            choice = {"intent": intent, "actions": actions}
+            choice = {"intent": intent, "actions": actions} if actions else {"intent": intent}
             steps = [{"message": {"content": json.dumps(choice)}, "eval_count": 3, "prompt_eval_count": 17},
                      {"message": {"content": json.dumps({"actions": [case[-1]], "done": False})},
                       "eval_count": 11, "prompt_eval_count": 41}]
@@ -167,7 +207,7 @@ class BenchTests(unittest.TestCase):
 
     def test_2b_instructions_cannot_take_an_action_even_if_the_model_ignores_the_schema(self):
         case = ("How can I open Notes?", *bench.PLANS[4][1:])
-        steps = [{"intent": "explain", "actions": []}, {"actions": [case[-1]], "done": False}]
+        steps = [{"intent": "explain"}, {"actions": [case[-1]], "done": False}]
         with patch.object(bench, "request", side_effect=[{"message": {"content": json.dumps(s)}} for s in steps]) as send:
             row = bench.measure("local", case, bench.COMPACT, 1)
         self.assertFalse(row["correct"])
@@ -180,7 +220,7 @@ class BenchTests(unittest.TestCase):
         here = {"do": "open", "app": "nOtes", "front": False}
         case = bench.PLANS[0]
         notes = {"actions": [case[-1]], "done": False}
-        steps = [{"intent": "switch_app", "actions": [here]}, notes, {"intent": "other", "actions": []}, notes]
+        steps = [{"intent": "switch_app", "actions": [here]}, notes, {"intent": "other"}, notes]
         with patch.object(bench, "request", side_effect=[{"message": {"content": json.dumps(s)}} for s in steps]) as send:
             for _ in range(2):
                 self.assertTrue(bench.measure("local", case, bench.COMPACT, 1)["correct"])

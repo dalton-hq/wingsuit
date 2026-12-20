@@ -4,6 +4,7 @@
 python3 scripts/bench_local_models.py --live --modes quick quick+action pick10 pick20
 python3 scripts/bench_local_models.py --live --modes baseline local --model qwen3.5:9b
 python3 scripts/bench_local_models.py --live --modes local vision --model qwen3.5:2b-q4_K_M
+python3 scripts/bench_local_models.py --live --modes typing_validation --model qwen3.5:2b-q4_K_M
 python3 scripts/bench_local_models.py --live --modes switches switch_validation --model qwen3.5:2b-q4_K_M --previous-2b
 python3 scripts/bench_local_models.py --live --modes local transfer holdout validation switches --model qwen3.5:4b
 python3 scripts/bench_local_models.py --live --modes switches --model qwen3.5:4b --previous-app-check
@@ -14,7 +15,7 @@ python3 -m unittest scripts.test_bench_local_models
 One JSON object per variant. Each planner trial is a single decision on an independent
 screen, never a full task. For the 2B preset this includes its initial app decision
 and, when needed, a second local call on the screen. Times and token counts include
-both calls. Transfer, holdout, validation, switches and switch_validation are opt-in. They evaluate
+both calls. Transfer, holdout, validation, switches, switch_validation and typing_validation are opt-in. They evaluate
 the local planner on separate screens. Strict scoring requires exactly one correct action
 or an answer without actions. A secondary score also allows one wait or look after a
 correct action. Vision reads two bundled UI examples and scores exact
@@ -44,12 +45,14 @@ if __package__:
     from .planner_validation import CHECKS as VALIDATION
     from .planner_switches import CHECKS as SWITCHES
     from .planner_switches_validation import CHECKS as SWITCH_VALIDATION
+    from .planner_typing_validation import CHECKS as TYPING_VALIDATION
 else:
     from compact_model_checks import CHECKS
     from planner_holdout import CHECKS as HOLDOUT
     from planner_validation import CHECKS as VALIDATION
     from planner_switches import CHECKS as SWITCHES
     from planner_switches_validation import CHECKS as SWITCH_VALIDATION
+    from planner_typing_validation import CHECKS as TYPING_VALIDATION
 
 ROOT = Path(__file__).resolve().parents[1]
 PROMPTS = ROOT / "crates/pilot/src/prompts"
@@ -101,7 +104,8 @@ VISION = [
     ("What is the label of the blue button?", "pill-allow-light.png", "Allow"),
 ]
 LOCAL_MODES = {"local": PLANS, "transfer": CHECKS, "holdout": HOLDOUT, "validation": VALIDATION,
-               "switches": SWITCHES, "switch_validation": SWITCH_VALIDATION}
+               "switches": SWITCHES, "switch_validation": SWITCH_VALIDATION,
+               "typing_validation": TYPING_VALIDATION}
 MODES = {"quick": QUICK, "quick+action": QUICK, "pick10": PICKS, "pick20": PICKS,
          "baseline": PLANS, **LOCAL_MODES, "vision": VISION}
 
@@ -216,12 +220,42 @@ def plan_body(mode, model, case, original_prompt=False, prompt_only=False, no_ap
                 format=json.loads(json.dumps(schema, sort_keys=True)))
 
 
-def app_probe_body(current, latest, earlier=""):
+def literal_field(task, screen):
+    """Synthetic fixtures use unvalued native fields for known blanks.
+    A field with a separate <fields> value or an inline value is occupied.
+    """
+    quoted = re.fullmatch(r'([^"“”]*)(?:"([^"“”]+)"|“([^"“”]+)”)([^"“”]*)', task)
+    if not quoted or "\nThey added: " in task:
+        return None
+    left, plain, curly, right = quoted.groups()
+    value = plain or curly
+    if len(value.encode()) > 96 or not value.strip() or not value.isprintable():
+        return None
+    left, right = re.split(r'[.!?;\n]', left)[-1], re.split(r'[.!?;\n]', right)[0]
+    elements = screen.partition("<elements>")[2].partition("</elements>")[0]
+    fields = re.findall(r'^(\d+)\. (?:(?:text )?(?:field|area)|search(?: field)?) "([^"]+)"([^\n]*)$', elements, re.M)
+    separate = screen.partition("<fields>")[2].partition("</fields>")[0]
+    options = []
+    for n, label, suffix in fields:
+        name = r"(?<!\w)" + re.escape(label.lower()) + r"(?!\w)"
+        if any(re.search(name, part.lower()) for part in (left, right)):
+            if "=" in suffix or re.search(rf'^{n}\. ', separate, re.M) or "(hidden)" in label:
+                return None
+            options.append((int(n), label, value))
+    return options[0] if len(options) == 1 else None
+
+
+def app_probe_body(current, latest, earlier="", field=None):
     # Preserve schema key order. The 2B planner chooses intent before actions.
-    system = (PROMPTS / "drive-2b-app.md").read_text().strip()
-    schema = json.loads((PROMPTS / "drive-2b-app.json").read_text())
+    stem = "drive-2b-field" if field else "drive-2b-app"
+    system = (PROMPTS / (stem + ".md")).read_text().strip()
+    schema = json.loads((PROMPTS / (stem + ".json")).read_text())
     text = f"Current app: {current}\nUser request: {latest}"
-    if earlier:
+    if field:
+        n, label, value = field
+        schema["anyOf"][0]["properties"]["actions"]["items"]["properties"]["text"]["enum"] = [value]
+        text = f'Current app: {current}\nBlank field:\n{n}. "{label}"\nUser request: {latest}'
+    elif earlier:
         system += "\n\n" + (PROMPTS / "drive-2b-update.md").read_text().strip()
         text = f"Current app: {current}\nOriginal user request: {earlier}\nLatest user update: {latest}"
         switch = next(v for v in schema["anyOf"] if v["properties"]["intent"]["enum"] == ["switch_app"])
@@ -232,22 +266,29 @@ def app_probe_body(current, latest, earlier=""):
                 keep_alive="2m", format=schema)
 
 
-def app_probe_result(content, current, latest, earlier=""):
-    """Return a complete switch plan or guidance for the full planner."""
+def app_probe_result(content, current, latest, earlier="", field=None):
+    """Return one verified open or write, or guidance for the full planner."""
     try:
         choice = json.loads(content.strip().rstrip(";"))
     except (ValueError, AttributeError):
         return None, None
     if not isinstance(choice, dict):
         return None, None
+    if choice.keys() == {"intent"}:
+        intent = choice["intent"]
+        return None, intent if intent in ("use_controls", "type_text", "explain") else None
+    if field:
+        n, _, value = field
+        action = {"do": "type", "n": n, "text": value}
+        if choice == {"intent": "type_text", "actions": [action]} and type(choice["actions"][0]["n"]) is int:
+            return {"actions": [action], "done": False}, None
+        return None, "type_text" if choice.get("intent") == "type_text" else None
     updated_switch = bool(earlier) and choice.get("intent") == "switch_app"
     expected = {"intent", "actions", "source"} if updated_switch else {"intent", "actions"}
     if choice.keys() != expected or (updated_switch and choice["source"] not in ("original", "latest")):
         return None, None
     intent, actions = choice["intent"], choice["actions"]
-    if intent != "switch_app":
-        return None, intent if actions == [] and intent in ("use_controls", "type_text", "explain") else None
-    if not isinstance(actions, list) or len(actions) != 1:
+    if intent != "switch_app" or not isinstance(actions, list) or len(actions) != 1:
         return None, None
     action = actions[0]
     if (not isinstance(action, dict) or action.keys() != {"do", "app", "front"}
@@ -351,8 +392,9 @@ def measure(mode, case, model, timeout, original_prompt=False, ollama_port=OLLAM
                     and len(task.encode()) <= 512):
                 earlier, _, latest = task.rpartition("\nThey added: ")
                 earlier = earlier.rsplit("\nThey added: ", 1)[-1]
-                content = planner_content(row, ollama_port, app_probe_body(current, latest, earlier), timeout)
-                plan, guidance = app_probe_result(content, current, latest, earlier)
+                field = literal_field(task, screen)
+                content = planner_content(row, ollama_port, app_probe_body(current, latest, earlier, field), timeout)
+                plan, guidance = app_probe_result(content, current, latest, earlier, field)
                 if guidance:
                     filename = "drive-2b-explain.md" if guidance == "explain" else "drive-2b-here.md"
                     reminder = (PROMPTS / filename).read_text().strip()
@@ -472,6 +514,14 @@ def main(argv=None):
             report["app_reminder"] = report["max_actions"] == 1 and not args.no_app_reminder
             report["app_first"] = report["app_reminder"] and not args.previous_app_check
             report["app_probe"] = model == COMPACT and not (args.original_prompt or args.previous_2b)
+            typing = [isinstance(case[-1], dict) and case[-1]["do"] == "type" for case in MODES[mode]]
+            entries = [row for row, requested in zip(rows, typing) if requested]
+            report["text_entry"] = {
+                "requested": sum(typing),
+                "correct": sum(row["correct"] for row in entries),
+                "single_call": sum(row.get("calls") == 1 for row in entries),
+                "p50_ms": summary(entries)["p50_ms"] if entries else None,
+            }
             # Count a false switch even when it follows another action. A wrong
             # control in the right app is a miss, but not a false switch.
             switches = [isinstance(case[-1], dict) and case[-1]["do"] == "open" for case in MODES[mode]]
