@@ -15,7 +15,7 @@ SHELL := /bin/bash
 SWIFTC    ?= swiftc
 REPO_ROOT := $(abspath ..)
 BUILD     := build
-APP       := $(CURDIR)/$(BUILD)/Wingsuit.app
+APP       := $(BUILD)/Wingsuit.app
 
 # The Rust core and ONNX Runtime bundled into the app when they exist.
 # The core is named wingsuit-core: MacOS/wingsuit would be the same file as MacOS/Wingsuit
@@ -34,10 +34,8 @@ SIGN         ?= $(REPO_ROOT)/shell/scripts/sign.sh
 # - audio-input: under the hardened runtime the mic is silently denied without it.
 # - disable-library-validation: the core dlopens Homebrew's libonnxruntime.dylib (ort
 #   load-dynamic). A self-signed identity has no Team ID, so library validation refuses it.
-# - automation.apple-events: under the hardened runtime macOS refuses Apple Events without it.
-#   The core sets text sizes in TextEdit through its scripting interface (one consent prompt).
 # No App Sandbox: it blocks event taps and AX.
-ENTITLEMENTS := $(CURDIR)/Resources/Wingsuit.entitlements
+ENTITLEMENTS := Resources/Wingsuit.entitlements
 APP_ID       := dev.wingsuit.app
 
 SWIFT_FLAGS := -swift-version 5 -O -target arm64-apple-macos26.0 -module-name Wingsuit
@@ -46,7 +44,7 @@ SWIFT_FLAGS := -swift-version 5 -O -target arm64-apple-macos26.0 -module-name Wi
 # Hide it with a VFS overlay only when it exists, so a fixed toolchain builds unchanged.
 STALE_MODULEMAP := /Library/Developer/CommandLineTools/usr/include/swift/module.modulemap
 ifneq ($(wildcard $(STALE_MODULEMAP)),)
-OVERLAY      := $(abspath $(BUILD))/overlay.yaml
+OVERLAY      := $(BUILD)/overlay.yaml
 OVERLAY_DEPS := $(OVERLAY)
 SWIFT_FLAGS  += -vfsoverlay $(OVERLAY) -Xcc -ivfsoverlay -Xcc $(OVERLAY)
 endif
@@ -72,7 +70,7 @@ $(BUILD)/shell-tests: $(TEST_SOURCES) $(OVERLAY_DEPS) Makefile
 
 # FILTER=<substring> runs only matching tests.
 test: $(BUILD)/shell-tests
-	SHELL_TEST_FILTER='$(FILTER)' $(BUILD)/shell-tests $(REPO_ROOT)
+	SHELL_TEST_FILTER='$(FILTER)' $(BUILD)/shell-tests "$(REPO_ROOT)"
 
 $(OVERLAY):
 	@mkdir -p $(BUILD)
@@ -157,7 +155,7 @@ $(BUILD)/tools-tests: $(TOOL_SUPPORT) Tests/Harness.swift $(TOOL_TESTS) $(OVERLA
 	$(SWIFTC) $(TOOL_FLAGS) -module-name ToolsTests -D TESTING $(TOOL_SUPPORT) Tests/Harness.swift $(TOOL_TESTS) -o $@
 
 tools-test: $(BUILD)/tools-tests
-	SHELL_TEST_FILTER='$(FILTER)' $(BUILD)/tools-tests $(REPO_ROOT)
+	SHELL_TEST_FILTER='$(FILTER)' $(BUILD)/tools-tests "$(REPO_ROOT)"
 
 # `make -C shell test` runs the tools' tests too.
 test: tools-test

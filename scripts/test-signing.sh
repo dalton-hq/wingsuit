@@ -141,8 +141,9 @@ helper_out="$("$APP/Contents/MacOS/helper" "$APP/Contents/Frameworks/libprobe.dy
 entitlements="$(codesign -d --entitlements - --xml "$APP" 2>/dev/null)"
 grep -q 'com.apple.security.device.audio-input' <<<"$entitlements" \
   || fail "app entitlements missing audio-input"
-grep -q 'com.apple.security.automation.apple-events' <<<"$entitlements" \
-  || fail "app entitlements missing apple-events"
+if grep -q 'com.apple.security.automation.apple-events' <<<"$entitlements"; then
+  fail "unused Apple Events permission is still present"
+fi
 dr_app="$(dr_of "$APP")"
 [[ "$dr_app" == *'identifier "dev.wingsuit.signing-probe" and certificate leaf = H"'* ]] || fail "bundle DR: $dr_app"
 ok "bundle, nested helper and dylib signed; hardened helper loads its library; deep verify passes"

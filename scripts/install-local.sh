@@ -211,7 +211,7 @@ if [[ $big == 0 && -z "$cli" ]]; then
 fi
 
 # --- 3. Kev ------------------------------------------------------------------
-step 3 "Kev (the picker: chooses what to click for each request)"
+step 3 "Kev (checks whether speech in Always listening mode is meant for Wingsuit)"
 if [[ $kev == 0 ]]; then
   say skipped "Kev (--no-kev)"
 elif [[ $tiny == 1 && $with_kev == 0 ]]; then

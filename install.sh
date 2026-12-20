@@ -7,7 +7,7 @@
 #
 #   ./install.sh                 do it (asks once about Kev, the picker; Enter means yes)
 #   ./install.sh --dry-run       print every step and what it would do; change nothing
-#   ./install.sh --no-kev        skip Kev: Wingsuit can then do little more than open apps
+#   ./install.sh --no-kev        skip Kev, the local model for Always listening
 #   ./install.sh --with-kev      set up Kev without asking
 #   ./install.sh --with-laya     also start Laya (quick questions) with docker compose
 #   ./install.sh --local         set up everything a local-only Wingsuit needs, models included:
@@ -87,8 +87,8 @@ if [[ $kev == ask ]]; then
   if [[ -d "${KEV_HOME:-$HOME/Library/Application Support/Wingsuit/kev}/.git" ]]; then
     kev=yes   # already set up on this Mac: nothing to ask
   else
-    say note "Kev is the picker: the small local model that chooses what to click for each request."
-    say note "Wingsuit needs it for more than opening apps. It runs on this Mac and takes $kev_size of disk."
+    say note "Kev helps Always listening decide when you are talking to Wingsuit."
+    say note "Hold and tap work without it. Kev runs on your Mac and uses $kev_size of disk."
     if ask_yes "Set up Kev?" "--no-kev skips it"; then kev=yes; else kev=no; fi
   fi
 fi
@@ -163,7 +163,7 @@ else
   say run "shell/scripts/make-dev-identity.sh"
   "$ident" 2>&1 | sed 's/^/    /' || die "could not set up the signing identity."
   say run "make   (only what changed is rebuilt)"
-  make -C "$ROOT" || die "make failed. See the output above."
+  make -C "$ROOT" CARGO="$(command -v cargo)" || die "make failed. See the output above."
 fi
 
 # --- 5. install the app ------------------------------------------------------
@@ -252,7 +252,7 @@ if [[ $local == 1 ]]; then
   fi
   with_laya=0; pull_models=0
 elif [[ $kev == no ]]; then
-  say skipped "Kev. Without the picker Wingsuit can do little more than open apps. Add it with: ./install.sh --with-kev"
+  say skipped "Kev for Always listening. Hold and tap still work. To add Kev, run ./install.sh --with-kev"
 elif [[ $dry == 1 ]]; then
   command -v uv >/dev/null 2>&1 || say would "run: brew install uv"
   say would "run: KEV_MODEL=$kev_model models/kev.sh   (clones Kev, uv sync, starts it on 127.0.0.1:8080; $kev_size the first time)"

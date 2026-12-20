@@ -16,6 +16,5 @@
     <key>NSHighResolutionCapable</key><true/>
     <key>NSMicrophoneUsageDescription</key><string>Wingsuit listens when you talk to it.</string>
     <key>NSSpeechRecognitionUsageDescription</key><string>Wingsuit turns your speech into text on this Mac.</string>
-    <key>NSAppleEventsUsageDescription</key><string>Wingsuit changes text formatting in apps like TextEdit through their scripting interface, without bringing them forward.</string>
 </dict>
 </plist>

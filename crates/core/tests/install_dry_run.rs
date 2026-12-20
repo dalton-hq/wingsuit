@@ -29,6 +29,8 @@ fn dry_run(home: &std::path::Path, extra: &[&str]) -> Output {
         .arg(install_sh())
         .arg("--dry-run")
         .args(extra)
+        // Exercise the install with Kev even on smaller CI runners.
+        .env("WINGSUIT_MEM_GIB", "16")
         .env("HOME", home)
         .env("RUSTUP_HOME", rustup_home)
         .env("CARGO_HOME", cargo_home)
@@ -244,7 +246,7 @@ fn no_kev_skips_the_picker_and_says_what_is_lost() {
     assert!(!all.contains("models/kev.sh"), "{all}");
     let step7 = &all[all.find("[7/9]").unwrap()..all.find("[8/9]").unwrap()];
     assert!(
-        step7.contains("open apps") && step7.contains("--with-kev"),
+        step7.contains("Always listening") && step7.contains("--with-kev"),
         "what is lost, and how to add it:\n{all}"
     );
 }
