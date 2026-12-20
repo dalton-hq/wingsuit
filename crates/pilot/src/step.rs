@@ -50,7 +50,6 @@ use crate::drive::{edit, format::Command as FormatCommand, link};
 use crate::loopdet::LoopVerdict;
 use crate::menu::menu_risky;
 use crate::risk::{self, RiskCategory};
-use crate::rollback::{UndoEntry, UndoKind};
 use crate::skills::{Selector, fingerprint};
 use crate::sysprompt;
 use crate::ui::{bar_confirm, bar_idle, bar_problem};
@@ -130,11 +129,6 @@ pub enum StepOutcome {
     /// Only a foreground "borrow the screen" could do it; the text is on the bar.
     NeedsForeground(String),
     Failed(String),
-    /// The step could not get it done and showed the Stuck card. `skipped` is false when the
-    /// user showed the element instead (their own click did it).
-    Stuck {
-        skipped: bool,
-    },
     /// A question was answered: `text` is the answer, in plain words. Nothing was pressed.
     Answered {
         text: String,
@@ -154,7 +148,6 @@ impl StepOutcome {
             StepOutcome::Blocked(_) => "blocked",
             StepOutcome::NeedsForeground(_) => "needs_foreground",
             StepOutcome::Failed(_) => "failed",
-            StepOutcome::Stuck { .. } => "stuck",
             StepOutcome::Answered { .. } => "answered",
         }
     }
@@ -332,8 +325,6 @@ struct Landed {
     /// The fingerprint of the window the attempt looked at first.
     fingerprint: Option<u64>,
     halt: Option<Halt>,
-    /// The label and frame of what the attempt aimed at, for the Stuck card.
-    aimed: Option<(String, Option<Rect>)>,
     /// The window as the attempt saw it before acting.
     before: Option<WindowSnapshot>,
     /// Hand a verified page observation to its bound caller, never to another turn.
@@ -590,7 +581,6 @@ async fn attempt(
         drop(loops);
         if let LoopVerdict::Loop { .. } = verdict {
             landed.halt = Some(Halt::Looped);
-            landed.aimed = Some((target.label.clone(), target.frame));
             landed.before = Some(snap.clone());
             return StepOutcome::Deferred;
         }
@@ -926,7 +916,6 @@ async fn attempt(
             landed.effect = Some(effect);
             landed.role = current.element.is_some().then(|| current.role.clone());
             landed.sel = current.selector();
-            landed.aimed = Some((current.label.clone(), current.frame));
             landed.before = seen.snapshot().cloned();
             // Never repeat what may already have landed for good: a risky action, or one the
             // user confirmed (a second Send behind a second countdown).
@@ -991,17 +980,6 @@ async fn attempt(
                 && (changed
                     || after.is_none()
                     || matches!(effect, Effect::Unconfirmed | Effect::Confirmed));
-            record_undo(
-                ctx,
-                win,
-                intent,
-                seen.snapshot(),
-                after.as_ref().filter(|_| !uncertain_write),
-                class,
-                action,
-                &current,
-            )
-            .await;
             if page_link {
                 landed.page_after = after;
             }
@@ -1087,7 +1065,7 @@ pub(crate) struct DriveActed {
 /// One action the task loop chose, through the step's own pipeline from the blackout check
 /// on: the commit rules (the risk floor and the countdown), the ghost cursor, background
 /// delivery, the check after it and the undo log. The model chose it, so it is taken at full
-/// confidence; it is never retried, composed or followed by the Stuck card: the loop looks
+/// confidence; it is never retried or composed: the loop looks
 /// again and decides. `risk` makes it risky in that category whatever its label says (a Return
 /// that may send).
 pub(crate) async fn drive_action(
@@ -1134,7 +1112,6 @@ async fn drive_action_inner(
     risk: Option<RiskCategory>,
     mut landed: Landed,
 ) -> DriveActed {
-    ctx.undo.lock().await.begin_step();
     let forced = Forced {
         action,
         aim,
@@ -2055,12 +2032,6 @@ fn confirm_words(
     label: &str,
     text: &str,
 ) -> (String, Option<String>) {
-    if action == ActionKind::Type && cat == RiskCategory::Other && label == edit::BODY {
-        return ("append".into(), Some(text.into()));
-    }
-    if action == ActionKind::Type && cat == RiskCategory::Delete && label == edit::BODY {
-        return ("replace".into(), Some(text.to_string()));
-    }
     let verb = match cat {
         RiskCategory::Send => "send",
         RiskCategory::Delete => "delete",
@@ -2794,61 +2765,6 @@ fn field_values<'a>(
         .and_then(|e| e.value.as_deref());
     (was, now)
 }
-
-/// Logs what the action changed, for rollback: typed text with the field's value from before
-/// and the value the agent left, both as read (never guessed: a value that could not be read,
-/// or a password field's, makes it something that cannot be undone); a state change or a risky
-/// action as something that cannot be undone. Safe actions (a scroll, a tab, a field focus) change nothing worth
-/// undoing.
-#[allow(clippy::too_many_arguments)]
-async fn record_undo(
-    ctx: &AgentCtx,
-    win: &WindowInfo,
-    intent: &Intent,
-    before: Option<&WindowSnapshot>,
-    after: Option<&WindowSnapshot>,
-    class: ActionClass,
-    action: ActionKind,
-    target: &Target,
-) {
-    let kind = match (action, &target.element, target.selector()) {
-        // A password field reads back bullets: its value is never read for undo, and never
-        // written back.
-        (ActionKind::Type, Some(_), _) if intent.dictation.is_some() && target.secure => {
-            UndoKind::Irreversible(target.label.clone())
-        }
-        (ActionKind::Type, Some(el), Some(sel)) if intent.dictation.is_some() => {
-            match before.map(|b| field_values(b, after, target)) {
-                Some((Some(was), Some(now))) => UndoKind::ValueChange {
-                    target: el.clone(),
-                    sel,
-                    before: was.to_string(),
-                    after: now.to_string(),
-                },
-                _ => UndoKind::Irreversible(target.label.clone()),
-            }
-        }
-        // Without words, typing only put the caret in the field.
-        (ActionKind::Type, ..) => return,
-        _ if class == ActionClass::Safe => return,
-        (ActionKind::Shortcut, ..) => UndoKind::Irreversible(
-            intent
-                .keys
-                .as_deref()
-                .map_or_else(|| target.label.clone(), copy::keys_label),
-        ),
-        _ => UndoKind::Irreversible(target.label.clone()),
-    };
-    let bundle_id = win.bundle_id.clone();
-    let win = target.element.as_ref().map_or(win.win, |e| e.win);
-    ctx.undo.lock().await.push(UndoEntry {
-        win,
-        bundle_id,
-        kind,
-    });
-}
-
-// ---------------------------------------------------------------- stuck
 
 // ---------------------------------------------------------------- LLM paths
 

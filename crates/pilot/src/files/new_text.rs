@@ -11,7 +11,7 @@ use rustix::fs::{self, AtFlags, Mode, OFlags, RenameFlags, Stat};
 use rustix::io::Errno;
 use tokio::task::spawn_blocking;
 
-use super::{FolderMatches, GUARDED, LIST_TIMEOUT, LookupError, SECRET_WORDS, squash};
+use super::{GUARDED, LIST_TIMEOUT, SECRET_WORDS};
 use TextFailure::*;
 
 #[cfg(target_os = "macos")]
@@ -95,6 +95,14 @@ pub(super) fn folder_allowed(s: &str) -> bool {
     !GUARDED.iter().any(|name| name.eq_ignore_ascii_case(&key)) && !SPECIAL.contains(&key.as_str())
 }
 
+/// A name as the special-folder check compares it: lower case, without `-`, `_` and spaces.
+fn squash(name: &str) -> String {
+    name.chars()
+        .filter(|c| !matches!(c, '-' | '_') && !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
 pub(super) fn same(a: &Stat, b: &Stat) -> bool {
     a.st_dev == b.st_dev && a.st_ino == b.st_ino
 }
@@ -124,30 +132,13 @@ fn open_home(home: &Path) -> Result<OwnedFd, TextFailure> {
     Ok(root)
 }
 
-/// A configured folder is a literal directory name. Never resolve it as a
-/// spoken abbreviation or enumerate the other entries in Home.
+/// A folder is a literal directory name, as a listing shows it. Never resolve it as an
+/// abbreviation or enumerate the other entries in Home.
 pub(super) fn bind_exact(home: &Path, name: &str) -> Result<Bound, TextFailure> {
     if !home.is_absolute() || home.file_name().is_none() || !folder_allowed(name) {
         return Err(Invalid);
     }
     open_child(open_home(home)?, name.to_owned())
-}
-
-pub(super) fn bind(home: &Path, requested: &str) -> Result<Bound, TextFailure> {
-    let root = open_home(home)?;
-    let mut candidates = FolderMatches::new(requested);
-    for entry in fs::Dir::read_from(&root).map_err(|_| Unverified)? {
-        let entry = entry.map_err(|_| Unverified)?;
-        let Ok(name) = entry.file_name().to_str() else {
-            continue;
-        };
-        candidates.consider(name, || name.to_owned());
-    }
-    let folder = candidates.unique().map_err(|e| match e {
-        LookupError::Missing => Missing,
-        LookupError::Ambiguous | LookupError::NoScope => Invalid,
-    })?;
-    open_child(root, folder)
 }
 
 pub(super) fn open_child(root: OwnedFd, folder: String) -> Result<Bound, TextFailure> {
@@ -215,7 +206,7 @@ pub(super) async fn prepare(
     }
     let (requested, name) = (folder.to_owned(), name.to_owned());
     let check = spawn_blocking(move || {
-        let bound = bind(&home, &requested)?;
+        let bound = bind_exact(&home, &requested)?;
         available(&bound.dir, &name)?;
         Ok(PreparedText {
             home,
@@ -266,7 +257,7 @@ impl PreparedText {
     }
 
     fn recheck(&self) -> Result<(), TextFailure> {
-        let current = bind(&self.home, &self.requested).map_err(|_| Unverified)?;
+        let current = bind_exact(&self.home, &self.requested).map_err(|_| Unverified)?;
         self.bound
             .unchanged(&current)
             .then_some(())
@@ -375,7 +366,7 @@ mod tests {
         let work = root.path().join("Work Stuff");
         fs::create_dir(&work).unwrap();
         let p = files
-            .prepare_text("work stuff", "Split 1.txt")
+            .prepare_text("Work Stuff", "Split 1.txt")
             .await
             .unwrap();
         assert_eq!(p.folder(), "Work Stuff");
@@ -392,7 +383,7 @@ mod tests {
         assert_eq!(fs::read_dir(&work).unwrap().count(), 1);
         assert_eq!(
             files
-                .prepare_text("work stuff", "Split 1.txt")
+                .prepare_text("Work Stuff", "Split 1.txt")
                 .await
                 .unwrap_err(),
             Conflict
@@ -446,7 +437,7 @@ mod tests {
         fs::create_dir(at.join("Other")).unwrap();
         fs::create_dir(at.join("Other/Work")).unwrap();
         assert_eq!(
-            files.prepare_text("work", "split.txt").await.unwrap_err(),
+            files.prepare_text("Work", "split.txt").await.unwrap_err(),
             Missing
         );
         fs::create_dir(at.join("Work")).unwrap();
@@ -468,23 +459,28 @@ mod tests {
                 "{folder}"
             );
         }
-        fs::create_dir(at.join("Wo-rk")).unwrap();
-        assert_eq!(
-            files.prepare_text("work", "split.txt").await.unwrap_err(),
-            Invalid
-        );
     }
 
+    /// The agent names a folder exactly as a listing shows it: no part of a name, no plural
+    /// or singular, no abbreviation stands for another folder.
     #[tokio::test]
-    async fn tests_alias_is_checked_again_after_the_review() {
+    async fn a_folder_is_named_exactly_as_listed_never_by_part_of_its_name() {
         let (root, files) = home();
-        let tests = root.path().join("WingsuitTests");
-        fs::create_dir(&tests).unwrap();
-        let p = files.prepare_text("tests", "split.txt").await.unwrap();
-        assert_eq!(p.folder(), "WingsuitTests");
-        fs::create_dir(root.path().join("Tests")).unwrap();
-        assert!(p.create("15").await.is_err());
-        assert_eq!(fs::read_dir(&tests).unwrap().count(), 0);
+        for folder in ["Meeting Notes", "Projects", "WingsuitTests"] {
+            fs::create_dir(root.path().join(folder)).unwrap();
+        }
+        for folder in ["Notes", "Project", "tests", "Meeting"] {
+            assert_eq!(
+                files.prepare_text(folder, "split.txt").await.unwrap_err(),
+                Missing,
+                "{folder}"
+            );
+        }
+        let p = files
+            .prepare_text("Meeting Notes", "split.txt")
+            .await
+            .unwrap();
+        assert_eq!(p.folder(), "Meeting Notes");
     }
 
     #[tokio::test]
@@ -493,8 +489,8 @@ mod tests {
         let at = root.path().join("home");
         fs::create_dir_all(at.join("Work")).unwrap();
         let files = MacFiles::at(at.clone());
-        let a = files.prepare_text("work", "split.txt").await.unwrap();
-        let b = files.prepare_text("work", "split.txt").await.unwrap();
+        let a = files.prepare_text("Work", "split.txt").await.unwrap();
+        let b = files.prepare_text("Work", "split.txt").await.unwrap();
         assert!(!format!("{a:?}").contains("split"));
         fs::set_permissions(&at, fs::Permissions::from_mode(0o777)).unwrap();
         assert_eq!(a.create("7").await, Err(Unverified));
@@ -525,7 +521,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                files.prepare_text("work", "split.txt").await.unwrap_err(),
+                files.prepare_text("Work", "split.txt").await.unwrap_err(),
                 Invalid
             );
         }
@@ -554,17 +550,17 @@ mod tests {
             "a\u{202e}txt.txt",
         ] {
             assert_eq!(
-                files.prepare_text("work", name).await.unwrap_err(),
+                files.prepare_text("Work", name).await.unwrap_err(),
                 Invalid,
                 "{name}"
             );
         }
         for text in ["x\0y", &"x".repeat(16_385), &"é".repeat(8193)] {
-            let p = files.prepare_text("work", "number.txt").await.unwrap();
+            let p = files.prepare_text("Work", "number.txt").await.unwrap();
             assert_eq!(p.create(text).await, Err(Invalid));
         }
         assert_eq!(fs::read_dir(&work).unwrap().count(), 0);
-        let p = files.prepare_text("work", "number.txt").await.unwrap();
+        let p = files.prepare_text("Work", "number.txt").await.unwrap();
         p.create(&"é".repeat(8192)).await.unwrap();
         assert_eq!(fs::metadata(work.join("number.txt")).unwrap().len(), 16_384);
     }
@@ -577,11 +573,11 @@ mod tests {
         let other = at.join("Other");
         fs::create_dir(&other).unwrap();
         symlink(&other, &work).unwrap();
-        assert!(files.prepare_text("work", "split.txt").await.is_err());
+        assert!(files.prepare_text("Work", "split.txt").await.is_err());
         fs::remove_file(&work).unwrap();
         fs::create_dir(&work).unwrap();
-        let a = files.prepare_text("work", "split.txt").await.unwrap();
-        let b = files.prepare_text("work", "split.txt").await.unwrap();
+        let a = files.prepare_text("Work", "split.txt").await.unwrap();
+        let b = files.prepare_text("Work", "split.txt").await.unwrap();
         fs::rename(&work, at.join("Old")).unwrap();
         symlink(&other, &work).unwrap();
         assert!(a.create("7").await.is_err());
@@ -599,8 +595,8 @@ mod tests {
         let work = root.path().join("Work");
         fs::create_dir(&work).unwrap();
         let name = work.join("split.txt");
-        let a = files.prepare_text("work", "split.txt").await.unwrap();
-        let b = files.prepare_text("work", "split.txt").await.unwrap();
+        let a = files.prepare_text("Work", "split.txt").await.unwrap();
+        let b = files.prepare_text("Work", "split.txt").await.unwrap();
         let (a, b) = tokio::join!(a.create("12"), b.create("13"));
         let text = fs::read_to_string(&name).unwrap();
         assert!(matches!(
@@ -608,7 +604,7 @@ mod tests {
             (Ok(()), Err(Conflict), "12") | (Err(Conflict), Ok(()), "13")
         ));
         fs::remove_file(&name).unwrap();
-        let p = files.prepare_text("work", "split.txt").await.unwrap();
+        let p = files.prepare_text("Work", "split.txt").await.unwrap();
         let target = root.path().join("elsewhere");
         symlink(&target, &name).unwrap();
         assert_eq!(p.create("9").await, Err(Conflict));

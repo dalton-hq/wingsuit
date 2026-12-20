@@ -192,9 +192,6 @@ impl OutcomeLine {
             StepOutcome::Asked { answered } => {
                 line.reason = Some(if *answered { "answered" } else { "skipped" }.into());
             }
-            StepOutcome::Stuck { skipped } => {
-                line.reason = Some(if *skipped { "skipped" } else { "shown" }.into());
-            }
             StepOutcome::Answered { text } => line.answer = Some(text.clone()),
             StepOutcome::Deferred | StepOutcome::Cancelled => {}
         }

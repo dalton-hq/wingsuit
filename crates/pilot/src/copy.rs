@@ -147,11 +147,6 @@ pub fn paused(agent: &str, app: &str) -> String {
     format!("Agent {agent} paused in {app}")
 }
 
-/// The ghost cursor's line while a field is put back.
-pub fn undoing(label: &str) -> String {
-    format!("Undoing {label}")
-}
-
 /// A risky or confirmed step whose check could not tell whether it landed. It is never tried
 /// again on its own.
 pub fn cant_tell(label: &str) -> String {
@@ -360,16 +355,6 @@ pub fn web_label(host: &str, browser: Option<Browser>) -> String {
         "{host} in {}",
         browser.map_or("your browser", Browser::name)
     )
-}
-
-/// What was opened by the file rule.
-pub fn file_label(name: &str, app: Option<&str>) -> String {
-    format!("{name} in {}", app.unwrap_or("its app"))
-}
-
-/// `open` refused a file.
-pub fn file_failed(name: &str) -> String {
-    format!("Couldn't open {name}.")
 }
 
 /// `open` refused: most often the browser isn't installed.

@@ -1,82 +1,15 @@
-//! Deterministic edits for a single, saved TextEdit plain-text document. A model can
-//! neither request this action nor supply its output. A display string is never enough
-//! to rewrite a field. We need the exact AX value before, at commit and on read-back.
+//! Native document commands (a format change, an exact size, Save) run one at a time on
+//! the guarded action path, each checked before the next.
 
 use super::{
     AgentCtx, Aim, Deadline, DriveEnd, DriveHost, Goal, Intent, Phase, StepOutcome, copy, step,
-    sysprompt,
 };
-use crate::{plan, risk::RiskCategory, verify};
+use crate::risk::RiskCategory;
 use serde_json::json;
-use wingsuit_hands::DriverError;
-use wingsuit_proto::screen::{ActionKind, Element, WindowInfo, WindowRef, WindowSnapshot};
+use wingsuit_proto::screen::{ActionKind, WindowInfo, WindowRef};
 use wingsuit_trace::names;
 
-pub(crate) const BODY: &str = "document text";
 pub(crate) const CHANGED: &str = "The document changed. I stopped before the next step.";
-
-pub(crate) fn plain(win: &WindowInfo) -> bool {
-    win.bundle_id == "com.apple.TextEdit" && win.title.to_ascii_lowercase().ends_with(".txt")
-}
-
-/// Require the only text area, not a search box or a field on a sheet.
-fn body(snap: &WindowSnapshot) -> Option<&Element> {
-    if !plain(&snap.info)
-        || !sysprompt::usable(&snap.info)
-        || sysprompt::asks_to_allow(snap)
-        || snap
-            .elements
-            .iter()
-            .any(|e| matches!(e.role.as_str(), "AXSheet" | "AXDialog"))
-    {
-        return None;
-    }
-    let mut docs = snap.elements.iter().filter(|e| e.role == "AXTextArea");
-    let el = docs.next()?;
-    (docs.next().is_none()
-        && el.enabled
-        && !verify::is_secure(el)
-        && !plan::names_secret(&el.label)
-        && !el.token.is_empty()
-        && el.frame.intersects(&snap.info.frame))
-    .then_some(el)
-}
-
-pub(crate) async fn read(ctx: &AgentCtx, win: WindowRef) -> Result<WindowSnapshot, DriverError> {
-    let mut snap = ctx.driver.snapshot(&ctx.session, win).await?;
-    let unavailable = || DriverError::NotFound("complete document".into());
-    let lost = unavailable;
-    if snap.info.win != win || !ctx.cfg.blackout_list().allows(&snap.info.bundle_id) {
-        return Err(lost());
-    }
-    let el = body(&snap).ok_or_else(lost)?;
-    let exact = ctx
-        .driver
-        .document_text(&snap.info)
-        .await
-        .ok_or_else(unavailable)?;
-    if exact.trim().is_empty()
-        || exact.encode_utf16().count() > 4096
-        || plan::names_secret(&exact)
-        || exact.contains(['\0', '\u{fffc}'])
-        || exact.trim_end().ends_with('…')
-        || el.value.as_deref().map(str::trim) != Some(exact.trim())
-        || ctx.typed_secrets().iter().any(|s| exact.contains(s))
-    {
-        return Err(lost());
-    }
-    let idx = el.idx;
-    let el = snap
-        .elements
-        .iter_mut()
-        .find(|e| e.idx == idx)
-        .ok_or_else(lost)?;
-    // TextEdit can use the text itself as the AX label. Never display it on the
-    // cursor or log it, and keep a stable selector across this edit and undo.
-    el.label = BODY.into();
-    el.value = Some(exact);
-    Ok(snap)
-}
 
 pub(crate) fn leased(ctx: &AgentCtx, win: WindowRef) -> bool {
     ctx.leases

@@ -108,5 +108,3 @@ async fn a_how_to_question_whose_quick_failed_types_nothing() {
     let sent = format!("{:?}", p.decider.requests());
     assert!(!sent.contains("type into the focused text field"), "{sent}");
 }
-
-// ---------------------------------------------------------------- the Stuck card's label

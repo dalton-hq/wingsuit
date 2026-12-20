@@ -929,8 +929,6 @@ async fn a_three_turn_goal_uses_a_menu_types_and_reports_done() {
     let t = &marks_named(&h.s.sink, "drive.turn")[0];
     assert!(t.attrs.get("model").is_some() && t.attrs.get("ms").is_some());
     assert_eq!(t.attrs["actions"], json!(1));
-    // The typed text is in the undo log like a step's.
-    assert!(!h.s.ctx.undo.lock().await.is_empty());
     // The request is byte-stable up front and asks for JSON.
     let req = &llm.requests()[0].1;
     assert!(
@@ -10881,7 +10879,7 @@ fn set_turn(label: &'static str, value: &'static str) -> Turn {
 
 /// "Sort these by date": a pop-up takes the option by its title in one call, never a click that
 /// would open its menu (in the background a menu over a covered window is refused). The next turn
-/// sees the new value, and "undo that" puts the old one back.
+/// sees the new value.
 #[tokio::test(start_paused = true)]
 async fn set_picks_popup_option_with_set_value() {
     let llm = ScriptLlm::new(vec![
@@ -10912,17 +10910,6 @@ async fn set_picks_popup_option_with_set_value() {
     assert!(second.contains("= \"Date\""), "{second}");
     assert!(second.contains("set 1 \"Sort by\""), "{second}");
     assert!(!second.contains("failed"), "{second}");
-    // The old value is in the undo log, and rolling back writes it again.
-    h.s.ctx
-        .undo
-        .lock()
-        .await
-        .rollback(&h.s.ctx, wingsuit_pilot::rollback::Scope::Task)
-        .await;
-    assert_eq!(
-        sets(&h.s.fake).last(),
-        Some(&("m:0".to_string(), "Name".to_string()))
-    );
 }
 
 /// A slider or a field takes the whole value: "70" is the volume, not "4070".

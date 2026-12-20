@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use wingsuit_proto::messages::{ActivityKind, HotkeyAction, StuckReply, TaskOverrides};
+use wingsuit_proto::messages::{ActivityKind, HotkeyAction, TaskOverrides};
 use wingsuit_proto::screen::WindowRef;
 
 use crate::config::PilotConfig;
@@ -92,10 +92,6 @@ pub enum PilotEvent {
     AllowForeground {
         agent: String,
         borrow_id: u64,
-    },
-    Stuck {
-        agent: String,
-        reply: StuckReply,
     },
     /// New settings for the steps that start from now on.
     Config(Arc<PilotConfig>),

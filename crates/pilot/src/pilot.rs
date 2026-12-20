@@ -23,10 +23,9 @@
 //! once the turn ends. Probes, automatic launches, parallel agents and tagged tasks use
 //! background input. Nothing moves the user's cursor.
 //!
-//! **Rollback and skills.** "undo that", "undo everything" and "roll back" are caught before
-//! anything is planned or decided, and put back what agent A changed (`rollback`). A request
-//! whose every step passed its check is stored as a skill; the same request on the same screen
-//! replays it without the decider, through the same commit rules, cursor, gate and stop.
+//! **Skills.** A request whose every step passed its check is stored as a skill; the same
+//! request on the same screen replays it without the decider, through the same commit rules,
+//! cursor, gate and stop.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,7 +42,7 @@ use wingsuit_hands::{Driver, DriverError};
 use wingsuit_llm::router::{LlmRole, LlmRouter};
 use wingsuit_proto::messages::{
     ActivityKind, AgentDot, AgentState, BarFeedback, BarKind, BarState, CoreMsg, HotkeyAction,
-    Mark, StepLine, StepStatus, StuckReply, TaskState,
+    Mark, StepLine, StepStatus, TaskState,
 };
 use wingsuit_proto::screen::{ActionKind, WindowInfo, WindowRef, WindowSnapshot};
 use wingsuit_trace::{Tracer, names};
@@ -251,7 +250,6 @@ impl Pilot {
             stop_unadopted: false,
             barged: false,
             stopping: 0,
-            show_me: None,
             busy: false,
         };
         let join = tokio::spawn(controller.run());
@@ -287,7 +285,7 @@ struct Shared {
     router: Arc<Router>,
     ui: Arc<dyn UiOut>,
     tracer: Tracer,
-    /// Who is working: sessions, tokens, pause gates, inboxes, undo logs and window leases.
+    /// Who is working: sessions, tokens, pause gates, inboxes and window leases.
     agents: Arc<AgentManager>,
     ids: Arc<MarkIds>,
     status: watch::Sender<PilotStatus>,
@@ -719,7 +717,7 @@ impl Group {
         });
     }
 
-    /// Agent `name` waits on the user (a question's badges, the Stuck card), unless it is held.
+    /// Agent `name` waits on the user (a question's badges), unless it is held.
     fn waiting(&self, name: &str) {
         self.with(name, GroupAgent::wait);
     }
@@ -1114,7 +1112,7 @@ fn session_of(name: &str) -> String {
 }
 
 /// A context of agent `name`, registered with the agent manager: its own session, gate,
-/// countdown, inbox (when `listens`) and undo log, the shared lease table and mark ids. Returns
+/// countdown and inbox (when `listens`), the shared lease table and mark ids. Returns
 /// the registration id to unregister when the context is done.
 fn seat(
     shared: &Arc<Shared>,
@@ -1145,7 +1143,6 @@ fn seat(
     ctx.cancel = cancel;
     ctx.gate = reg.gate;
     ctx.countdown = reg.countdown;
-    ctx.undo = reg.undo;
     ctx.leases = shared.agents.leases();
     ctx.ids = shared.ids.clone();
     ctx.ocr = shared.ocr.clone();
@@ -1262,8 +1259,6 @@ struct Controller {
     barged: bool,
     /// Stop-alls still waiting for their tasks to return.
     stopping: usize,
-    /// The agent whose "Show me" the user picked: their next click in its window is the answer.
-    show_me: Option<String>,
     busy: bool,
 }
 
@@ -1361,9 +1356,7 @@ impl Controller {
             } => self.stop(t_ns, None),
             // Push-to-talk drives the mic in the shell and the ears; nothing to do here.
             PilotEvent::Hotkey { .. } => {}
-            PilotEvent::Activity {
-                win, kind, x, y, ..
-            } => self.activity(win, kind, x, y),
+            PilotEvent::Activity { win, kind, .. } => self.activity(win, kind),
             PilotEvent::Answer { agent, choice, .. } => {
                 self.addressed(&agent);
                 self.to_agent(&agent, AgentInput::Answer(choice))
@@ -1406,10 +1399,6 @@ impl Controller {
                     self.to_agent(&agent, AgentInput::AllowForeground(borrow_id));
                 }
             }
-            PilotEvent::Stuck { agent, reply } => match reply {
-                StuckReply::Skip => self.to_agent(&agent, AgentInput::Skip),
-                StuckReply::ShowMe => self.show_me = Some(agent),
-            },
             PilotEvent::Config(cfg) => {
                 self.shared.agents.set_max_agents(cfg.max_agents);
                 self.cfg = cfg;
@@ -1998,7 +1987,7 @@ impl Controller {
     /// agent holds, they take it back (spec §7.4): a countdown there is cancelled, or the
     /// agent pauses ("Agent B paused in Numbers") until Resume. The other agents go on. A
     /// window no agent holds is the user's own business.
-    fn activity(&mut self, win: WindowRef, kind: ActivityKind, x: f64, y: f64) {
+    fn activity(&mut self, win: WindowRef, kind: ActivityKind) {
         // Wheel and momentum events are observation changes. Keep the lease,
         // refresh the target before input, and leave any manual hold intact.
         if kind == ActivityKind::Scroll {
@@ -2014,14 +2003,6 @@ impl Controller {
             if let Some(agent) = looked {
                 self.addressed(&agent);
             }
-        }
-        if kind == ActivityKind::MouseDown
-            && let Some(agent) = self.show_me.clone()
-            && self.shared.agent_win(&agent) == Some(win)
-        {
-            self.show_me = None;
-            self.to_agent(&agent, AgentInput::ShowMe { x, y });
-            return;
         }
         let Some(holder) = self.shared.agents.holder(win) else {
             return;
@@ -2283,7 +2264,6 @@ impl Turn {
                 return;
             }
             *lock(&self.shared.drive_ask) = None;
-            self.ctx.undo.lock().await.begin_task();
             let goal = format!(
                 "{}\nYou asked: {}\nThey answered: {}",
                 ask.goal,
@@ -2329,7 +2309,6 @@ impl Turn {
         if self.gated && !self.for_me().await {
             return;
         }
-        self.ctx.undo.lock().await.begin_task();
         lock(&self.shared.last_agents).clear();
         let windows = match list_windows(&self.shared, self.cancel()).await {
             Ok(w) => w,
@@ -2482,7 +2461,6 @@ impl Turn {
                         | StepOutcome::WouldDo { .. }
                         | StepOutcome::Asked { .. }
                         | StepOutcome::Cancelled
-                        | StepOutcome::Stuck { .. }
                         | StepOutcome::Answered { .. }
                 )
             );
@@ -2525,10 +2503,6 @@ impl Turn {
             }
             Some(StepOutcome::Asked { .. } | StepOutcome::Cancelled) => {
                 self.shared.agent_state(self.name(), AgentState::Done);
-            }
-            Some(StepOutcome::Stuck { .. }) => {
-                self.shared.agent_state(self.name(), AgentState::Done);
-                self.ui.send(CoreMsg::Bar(rest_bar(&self.cfg)));
             }
             // The step's own text is on the bar.
             Some(
@@ -3331,7 +3305,6 @@ impl Turn {
         ctx.capture = self.ctx.capture.clone();
         ctx.hand_off = ctx.llm.is_some();
         ctx.written = self.ctx.written;
-        ctx.undo.lock().await.begin_task();
         ui.join(group.clone());
         Some(Turn {
             shared: self.shared.clone(),

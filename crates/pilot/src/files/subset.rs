@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     GUARDED, LIST_TIMEOUT,
     TextFailure::{self, *},
-    new_text::{Bound, available, bind, component, folder_allowed, same},
+    new_text::{Bound, available, bind_exact, component, folder_allowed, same},
 };
 
 const MAX_FILES: usize = 64;
@@ -185,7 +185,7 @@ pub(super) async fn prepare(
     let (requested, source, destination) =
         (parent.to_owned(), source.to_owned(), destination.to_owned());
     let task = spawn_blocking(move || {
-        let parent = bind(&home, &requested)?;
+        let parent = bind_exact(&home, &requested)?;
         available(&parent.dir, &destination)?;
         let dir = directory(&parent.dir, &source)?;
         let names = listing(&dir, true)?;
@@ -228,7 +228,7 @@ impl PreparedSubset {
     }
 
     fn recheck(&self) -> Checked<()> {
-        let parent = bind(&self.home, &self.requested).map_err(|_| Unverified)?;
+        let parent = bind_exact(&self.home, &self.requested).map_err(|_| Unverified)?;
         if !self.parent.unchanged(&parent) {
             return Err(Unverified);
         }
@@ -508,7 +508,7 @@ mod tests {
 
     async fn ready(files: &MacFiles) -> PreparedSubset {
         files
-            .prepare_subset("studio", "Originals", "For print")
+            .prepare_subset("Studio", "Originals", "For print")
             .await
             .unwrap()
     }

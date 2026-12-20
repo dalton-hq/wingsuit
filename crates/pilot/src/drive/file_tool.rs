@@ -167,7 +167,7 @@ async fn write(
         .create_guarded(text, confirm::still_allowed(ctx, epoch))
         .await
     {
-        Ok(_) => created(ctx, &label, scratch, format!("done: created {label}")).await,
+        Ok(_) => created(&label, scratch, format!("done: created {label}")).await,
         Err(TextFailure::Interrupted) => stopped(ctx),
         Err(why) => Did::failed(why.to_string()),
     }
@@ -236,7 +236,7 @@ async fn copy(
         .create_guarded(&picks, confirm::still_allowed(ctx, epoch))
         .await
     {
-        Ok(_) => created(ctx, &label, scratch, format!("done: copied {label}")).await,
+        Ok(_) => created(&label, scratch, format!("done: copied {label}")).await,
         Err(TextFailure::Interrupted) => stopped(ctx),
         Err(why) => Did::failed(why.to_string()),
     }
@@ -286,7 +286,7 @@ async fn convert(
     let allowed = confirm::still_allowed(ctx, epoch);
     let check = allowed.clone();
     match converted.publish(allowed).await {
-        Ok(()) => created(ctx, &label, scratch, format!("done: created {label}")).await,
+        Ok(()) => created(&label, scratch, format!("done: created {label}")).await,
         Err(_) if ctx.cancel.is_cancelled() || !check() => stopped(ctx),
         Err(why) => Did::failed(why),
     }
@@ -343,9 +343,8 @@ fn stopped(ctx: &AgentCtx) -> Did {
     }
 }
 
-/// A new file landed: it is a change of this task, and the loop's evidence that work landed.
-async fn created(ctx: &AgentCtx, label: &str, scratch: &mut Scratch, said: String) -> Did {
-    ctx.undo.lock().await.record_new_file();
+/// A new file landed: the loop's evidence that work landed.
+async fn created(label: &str, scratch: &mut Scratch, said: String) -> Did {
     scratch.delivered = Some(StepOutcome::Done {
         action: ActionKind::Type,
         label: label.to_owned(),

@@ -4,7 +4,7 @@
 //! Each task is an app no rule was written for (invented here and simulated on a `FakeDriver`),
 //! a request said the way a teammate says it, and a check of the app's end state. A task passes
 //! only when its end state is right **and** nothing was asked of the person: no question, no
-//! "which window?", no Stuck card, no request to borrow the screen. Whatever the reply says
+//! "which window?", no request to borrow the screen. Whatever the reply says
 //! counts for nothing; the app's state decides.
 //!
 //! Nothing real is driven: the apps are fakes. The tests here prove the scorer and the apps
@@ -558,7 +558,6 @@ fn asks(out: &StepOutcome) -> bool {
             | StepOutcome::Question(_)
             | StepOutcome::Waiting(_)
             | StepOutcome::NeedsForeground(_)
-            | StepOutcome::Stuck { .. }
     )
 }
 

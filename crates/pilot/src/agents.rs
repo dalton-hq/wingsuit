@@ -1,5 +1,5 @@
 //! Many agents (spec §7): one agent per app, each with its own driver session, cancel token,
-//! pause gate, inbox and undo log, sharing one lease table.
+//! pause gate and inbox, sharing one lease table.
 //!
 //! - The agent's model decides whether a request is shared ([`crate::crew`]): each share is
 //!   one agent's whole goal, up to `max_agents`.
@@ -21,7 +21,6 @@ use wingsuit_proto::screen::WindowRef;
 use crate::agent::{AgentInput, Asks, Countdown};
 use crate::gate::PauseGate;
 use crate::lease::LeaseTable;
-use crate::rollback::UndoLog;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -85,12 +84,11 @@ impl Drop for Lend<'_> {
     }
 }
 
-/// What a registered agent context gets: its pause gate, its countdown and its undo log.
+/// What a registered agent context gets: its pause gate and its countdown.
 pub struct Registration {
     pub id: u64,
     pub gate: PauseGate,
     pub countdown: Arc<Countdown>,
-    pub undo: Arc<tokio::sync::Mutex<UndoLog>>,
 }
 
 /// One live agent context: a turn, a probe or one agent's share of a request.
@@ -114,7 +112,6 @@ struct Inner {
     /// Every agent token's parent. Stop-all cancels and replaces it.
     root: CancellationToken,
     live: Vec<Live>,
-    undo: HashMap<String, Arc<tokio::sync::Mutex<UndoLog>>>,
     /// A barge-in paused everyone: contexts registered now start paused.
     all_paused: bool,
     seq: u64,
@@ -147,7 +144,6 @@ impl AgentManager {
             inner: Mutex::new(Inner {
                 root,
                 live: Vec::new(),
-                undo: HashMap::new(),
                 all_paused: false,
                 seq: 0,
             }),
@@ -179,15 +175,6 @@ impl AgentManager {
         (!alive.is_cancelled()).then(|| inner.root.child_token())
     }
 
-    /// Agent `name`'s undo log, across its requests.
-    pub fn undo_log(&self, name: &str) -> Arc<tokio::sync::Mutex<UndoLog>> {
-        lock(&self.inner)
-            .undo
-            .entry(name.to_string())
-            .or_default()
-            .clone()
-    }
-
     /// Registers a context of agent `name`. Its gate starts paused while a barge-in holds
     /// everyone. Pair with [`AgentManager::unregister`].
     pub fn register(
@@ -204,7 +191,6 @@ impl AgentManager {
             gate.pause();
         }
         let countdown = Arc::new(Countdown::default());
-        let undo = inner.undo.entry(name.to_string()).or_default().clone();
         inner.live.push(Live {
             id,
             name: name.to_string(),
@@ -220,7 +206,6 @@ impl AgentManager {
             id,
             gate,
             countdown,
-            undo,
         }
     }
 

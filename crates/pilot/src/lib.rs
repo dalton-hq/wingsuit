@@ -23,7 +23,6 @@ pub mod notice;
 pub mod pilot;
 pub mod plan;
 pub mod risk;
-pub mod rollback;
 pub mod skills;
 mod sources;
 pub mod spans;

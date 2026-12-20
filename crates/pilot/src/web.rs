@@ -7,7 +7,6 @@
 //! An address the person asks for is their own browsing, in their own browser: Wingsuit itself
 //! sends nothing off this Mac. Local only covers what Wingsuit sends.
 
-use std::path::Path;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -16,7 +15,7 @@ use tokio::time::timeout;
 use wingsuit_proto::screen::{Element, Rect, WindowInfo, WindowSnapshot};
 use wingsuit_proto::secret;
 
-use crate::{agent::AgentCtx, copy, drive::edit, files, step::StepOutcome};
+use crate::{agent::AgentCtx, copy, drive::edit, step::StepOutcome};
 
 /// A browser the user can name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -630,16 +629,6 @@ pub trait Opener: Send + Sync {
         self.show_window(win).await
     }
 
-    /// Opens the file at `path` in `app` (or the default handler).
-    async fn open_file(
-        &self,
-        _path: &Path,
-        _app: Option<&str>,
-        _mode: OpenMode,
-    ) -> Result<(), String> {
-        Err("this opener opens no files".into())
-    }
-
     /// The user's default browser, when it is one of these.
     async fn default_browser(&self) -> Option<Browser> {
         None
@@ -701,16 +690,6 @@ impl Opener for MacOpener {
         .map_err(|e| e.to_string())
     }
 
-    async fn open_file(
-        &self,
-        path: &Path,
-        app: Option<&str>,
-        mode: OpenMode,
-    ) -> Result<(), String> {
-        let args = files::open_args(path, app, mode).ok_or("invalid file or application name")?;
-        run("/usr/bin/open", &args).await.map(drop)
-    }
-
     async fn default_browser(&self) -> Option<Browser> {
         let home = std::env::var("HOME").ok()?;
         let plist = format!(
@@ -747,12 +726,6 @@ pub(crate) fn agent_address(url: &str) -> Option<WebRequest> {
     };
     url.starts_with("https://")
         .then_some(WebRequest { url, browser: None })
-}
-
-/// Whether the words hold a web address ("example.com", "https://…"), by its shape alone.
-pub(crate) fn names_address(text: &str) -> bool {
-    text.split_whitespace()
-        .any(|word| url_of(bare(word), false).is_some())
 }
 
 /// Whether `url` is on a site the words name as an address ("example.com", "https://…"): the

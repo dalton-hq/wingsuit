@@ -108,38 +108,12 @@ fn web_opener(driver: &DriverChoice) -> Option<Arc<dyn Opener>> {
     }
 }
 
-/// The rule that opens a named file reads the user's folders only beside the real desktop.
+/// The agent's file tool reaches the user's folders only beside the real desktop.
 fn file_finder(driver: &DriverChoice) -> Option<MacFiles> {
     match driver {
         DriverChoice::Cua => MacFiles::new(),
         DriverChoice::Fake(_) => None,
     }
-}
-
-/// An isolated runtime's directory always replaces the process setting.
-/// The environment supplies a single literal name, never a path or a list.
-async fn configure_files(
-    files: MacFiles,
-    directory: Option<PathBuf>,
-    setting: impl FnOnce() -> Option<String>,
-) -> Result<MacFiles> {
-    let Some(path) = directory else {
-        return Ok(match setting() {
-            Some(name) => files.with_search_folder(name).await,
-            None => files,
-        });
-    };
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|_| path.parent() == Some(files.home().as_path()))
-        .context("Expected a folder directly under Home")?;
-    let files = files.with_search_folder(name.to_owned()).await;
-    anyhow::ensure!(
-        !files.search_roots().is_empty(),
-        "Could not verify the selected folder"
-    );
-    Ok(files)
 }
 
 /// Where spans go.
@@ -347,16 +321,7 @@ impl Runtime {
     /// Starts everything. Refuses a non-loopback picker or quick endpoint in local-only mode
     /// before anything is built.
     pub async fn start(cfg: Config, opts: RunOpts) -> Result<Runtime> {
-        Self::start_in(cfg, opts, paths::home(), None, None).await
-    }
-
-    /// Use only the caller's directory for unqualified file opens.
-    pub(crate) async fn start_with_search_folder(
-        cfg: Config,
-        opts: RunOpts,
-        directory: PathBuf,
-    ) -> Result<Runtime> {
-        Self::start_in(cfg, opts, paths::home(), None, Some(directory)).await
+        Self::start_in(cfg, opts, paths::home(), None).await
     }
 
     /// Exercise the shell and agent sockets with browser planning enabled on
@@ -369,7 +334,7 @@ impl Runtime {
     ) -> Result<Runtime> {
         anyhow::ensure!(matches!(opts.driver, DriverChoice::Fake(_)));
         anyhow::ensure!(matches!(opts.trace, TraceChoice::Memory(_)));
-        Self::start_in(cfg, opts, home, Some(browser), None).await
+        Self::start_in(cfg, opts, home, Some(browser)).await
     }
 
     async fn start_in(
@@ -377,25 +342,12 @@ impl Runtime {
         opts: RunOpts,
         home: PathBuf,
         fake_browser: Option<Arc<crate::testing::FakeBrowser>>,
-        directory: Option<PathBuf>,
     ) -> Result<Runtime> {
         check_endpoints(&cfg)?;
         cfg.validate().context("config")?;
         paths::ensure_dirs_in(&home).context("creating the Wingsuit directory")?;
 
-        let files = match file_finder(&opts.driver) {
-            Some(provider) => {
-                let provider = configure_files(provider, directory, || {
-                    std::env::var("WINGSUIT_FILE_FOLDER").ok()
-                })
-                .await?;
-                Some(Arc::new(provider) as Arc<dyn Files>)
-            }
-            None => {
-                anyhow::ensure!(directory.is_none(), "No local file provider");
-                None
-            }
-        };
+        let files = file_finder(&opts.driver).map(|f| Arc::new(f) as Arc<dyn Files>);
 
         // Skills persist alongside the traces: a run that keeps its traces in memory (tests, a
         // fake driver) learns nothing it would replay later.
@@ -1632,7 +1584,8 @@ impl Core {
             ShellMsg::UiAllowForeground { agent, borrow_id } => {
                 PilotEvent::AllowForeground { agent, borrow_id }
             }
-            ShellMsg::UiStuck { agent, reply } => PilotEvent::Stuck { agent, reply },
+            // Core never puts up a Stuck card, so a reply to one has nothing to answer.
+            ShellMsg::UiStuck { .. } => return,
             ShellMsg::UiConsent { cloud } => return self.consent(cloud).await,
             ShellMsg::SettingsSet { key, value } => return self.set(&key, value).await,
             // The server answers hello; OCR results have no reader yet.
@@ -2316,50 +2269,10 @@ mod tests {
     }
 
     #[test]
-    fn only_the_real_desktop_has_its_folders_searched() {
+    fn only_the_real_desktop_has_its_folders_reached() {
         assert!(file_finder(&DriverChoice::Cua).is_some());
         let fake = DriverChoice::Fake(Arc::new(FakeDriver::default()));
         assert!(file_finder(&fake).is_none());
-    }
-
-    #[tokio::test]
-    async fn an_isolated_file_search_never_adds_the_process_setting() {
-        use wingsuit_pilot::files::{find, parse};
-
-        let home = tempfile::tempdir().unwrap();
-        let provider = || MacFiles::at(home.path().to_path_buf());
-        let setting = || Some("Personal".to_owned());
-        let isolated = home.path().join("Scratch");
-        let personal = home.path().join("Personal");
-        for dir in [&isolated, &personal] {
-            std::fs::create_dir(dir).unwrap();
-            std::fs::write(dir.join("brief.txt"), b"summary").unwrap();
-        }
-        let request = parse("open brief.txt").unwrap();
-        let files = configure_files(provider(), None, setting).await.unwrap();
-        assert_eq!(
-            find(&files, &request).await,
-            Some(personal.join("brief.txt"))
-        );
-        let files = configure_files(provider(), Some(isolated.clone()), || {
-            panic!("read setting")
-        })
-        .await
-        .unwrap();
-        assert_eq!(
-            find(&files, &request).await,
-            Some(isolated.join("brief.txt"))
-        );
-        assert!(
-            configure_files(provider(), Some(isolated.join("Personal")), setting)
-                .await
-                .is_err()
-        );
-        assert!(
-            configure_files(provider(), Some(home.path().join("Missing")), setting)
-                .await
-                .is_err()
-        );
     }
 
     #[tokio::test]

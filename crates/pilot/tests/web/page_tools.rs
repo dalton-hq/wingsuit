@@ -1058,11 +1058,12 @@ async fn a_press_planned_from_a_picture_asks_for_the_mouse_at_once() {
     let asked = llm.requests();
     assert_eq!(asked.len(), 2, "asked on the turn that saw the board");
     assert!(pictured(&asked[1].1));
+    // The person says no by stopping from the pill.
     send(
         &p,
-        PilotEvent::Stuck {
-            agent: "A".into(),
-            reply: wingsuit_proto::messages::StuckReply::Skip,
+        PilotEvent::Stop {
+            agent: Some("A".into()),
+            t_ns: now_ns(),
         },
     )
     .await;

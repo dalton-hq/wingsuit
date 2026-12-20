@@ -253,7 +253,7 @@ pub async fn run_live(cfg: Config, opts: &TasksOpts, tasks: &[TaskDef]) -> Resul
     let directory = paths::tests_dir();
     super::copy_fixtures(&opts.env.fixtures_dir(), &directory)?;
     let sink = Arc::new(MemorySink::new());
-    let rt = Runtime::start_with_search_folder(
+    let rt = Runtime::start(
         cfg,
         RunOpts {
             socket: None,
@@ -261,7 +261,6 @@ pub async fn run_live(cfg: Config, opts: &TasksOpts, tasks: &[TaskDef]) -> Resul
             ears: EarsChoice::Off,
             ..RunOpts::default()
         },
-        directory,
     )
     .await?;
     let mut report = run(&rt, &sink, opts, tasks).await;

@@ -18,7 +18,6 @@ use crate::facts::MacFacts;
 use crate::gate::PauseGate;
 use crate::lease::LeaseTable;
 use crate::loopdet::LoopDetector;
-use crate::rollback::UndoLog;
 use crate::ui::{MarkIds, UiOut};
 use crate::verify::CaptureGate;
 use crate::vision::Ocr;
@@ -29,11 +28,6 @@ pub enum AgentInput {
     /// A numbered choice: "two", or a click on badge 2.
     Answer(u32),
     Skip,
-    /// The user pointed at the thing the agent could not find (global screen points).
-    ShowMe {
-        x: f64,
-        y: f64,
-    },
     Resume,
     AllowForeground(u64),
     /// "Just do it": teach mode stops showing and the agent acts on the steps left.
@@ -178,8 +172,6 @@ pub struct AgentCtx {
     /// Who holds which window. Pixels of a window are taken only while this agent holds it
     /// (`capture_only_leased`).
     pub leases: Arc<std::sync::Mutex<LeaseTable>>,
-    /// What this agent changed, for "undo that". Share it across contexts of one agent.
-    pub undo: Arc<Mutex<UndoLog>>,
     /// The same action on the same screen, again and again: a loop.
     pub loops: std::sync::Mutex<LoopDetector>,
     /// The LLM router this agent's step started with (`None`: no LLM paths). A router swapped
@@ -200,7 +192,7 @@ pub struct AgentCtx {
     /// The asks open now: this agent's own while it asks. Shared with the controller, which
     /// routes a spoken or typed number to the most recent one.
     pub asks: Arc<Asks>,
-    /// A step that would ask (or put up the Stuck card) hands its words to the task loop
+    /// A step that would ask hands its words to the task loop
     /// instead (`drive.rs`), when this agent has an LLM. Off unless the controller sets it.
     pub hand_off: bool,
     /// The request was written to Wingsuit (the Ask panel, `wingsuit do`, the MCP server), not
@@ -216,7 +208,7 @@ pub struct AgentCtx {
 
 impl AgentCtx {
     /// A new agent with a fresh cancel token, pause gate, mark-id counter, driver session, lease
-    /// table, undo log and loop detector, and no LLM or OCR.
+    /// table and loop detector, and no LLM or OCR.
     /// The fields are public: a controller that shares a gate, ids or a parent token across
     /// agents sets them after construction. Returns the sender for [`AgentInput`]s.
     pub fn new(
@@ -244,7 +236,6 @@ impl AgentCtx {
             ids: Arc::new(MarkIds::default()),
             inbox: Mutex::new(rx),
             leases: Arc::default(),
-            undo: Arc::default(),
             loops: std::sync::Mutex::new(LoopDetector::new(loop_limit)),
             llm: None,
             ocr: None,

@@ -179,7 +179,7 @@ impl PreparedImage {
             {
                 return Err(INVALID);
             }
-            let bound = bind(&home, &requested).map_err(|_| CHANGED)?;
+            let bound = bind_exact(&home, &requested).map_err(|_| CHANGED)?;
             if bound.folder != actual || home.join(&bound.folder).join(original) != path {
                 return Err(CHANGED);
             }
