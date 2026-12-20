@@ -236,3 +236,70 @@ fn the_agent_can_choose_an_input_method_when_the_goal_leaves_it_open() {
         assert!(!prompt.contains("Use type on the numbered field"));
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_rejected_edit_returns_to_the_agent_before_interrupting_the_user() {
+    for choose_keyboard in [false, true] {
+        let llm = ScriptLlm::new(vec![
+            write("Any news?"),
+            if choose_keyboard {
+                write("Any news?")
+            } else {
+                set_turn("Message Design review", "Any news?")
+            },
+            submit(),
+            says(answer_turn("Sent.")),
+        ]);
+        llm.reviews.lock().unwrap().extend([PROCEED; 3]);
+        let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+        h.s.fake.add_window(rooms());
+        h.s.fake.needs_foreground("type_text");
+        h.menus
+            .on_action_late("return", |s| s.elements[1].value = None);
+        drive(
+            &h.s.ctx,
+            &rooms().info,
+            &goal("ask Design review for news"),
+            h.host.as_ref(),
+        )
+        .await;
+        assert_eq!(mouse_asks(&h), usize::from(choose_keyboard));
+        assert!(llm.seen(1).contains("refused background typing"));
+        if choose_keyboard {
+            // The host kept the keyboard. No action may follow that refusal.
+            assert!(sets(&h.s.fake).is_empty());
+            assert!(pressed(&h.s.fake).is_empty());
+        } else {
+            assert_eq!(sets(&h.s.fake), [("m:1".into(), "Any news?".into())]);
+            assert_eq!(pressed(&h.s.fake), ["return"]);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rejected_edit_cannot_be_followed_by_a_stale_send_button() {
+    let llm = ScriptLlm::new(vec![
+        write("Any news?"),
+        Box::new(|seen| {
+            turn(
+                "Sending",
+                vec![act(json!({"do":"click","n":n_of(seen,"Send")}))],
+                false,
+            )
+            .to_string()
+        }),
+        says(answer_turn("No draft.")),
+    ]);
+    llm.reviews.lock().unwrap().extend([PROCEED; 2]);
+    let h = harness(PilotConfig::default(), llm, vec![]);
+    h.s.fake.add_window(rooms());
+    h.s.fake.needs_foreground("type_text");
+    drive(
+        &h.s.ctx,
+        &rooms().info,
+        &goal("ask Design review for news"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(clicks(&h.s.fake).is_empty());
+}

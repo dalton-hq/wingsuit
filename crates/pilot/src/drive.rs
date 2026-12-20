@@ -3323,6 +3323,9 @@ struct Scratch {
     /// A field last edited through the lent keyboard. A new command at its
     /// caret can use that route only if the next observation proves its focus.
     keyboard_field: Option<(WindowRef, Selector)>,
+    /// Windows where the agent has already learned that background typing
+    /// is unavailable. A further request can ask for the keyboard.
+    refused_typing: HashSet<WindowRef>,
     /// A refused write must not let a later Return submit whatever was there
     /// before. A verified write in the same window clears the reason.
     blocked_return: HashMap<WindowRef, &'static str>,
@@ -3610,13 +3613,17 @@ fn progress_action(act: &Act, obs: &Observed, on_page: bool) -> Option<&'static 
 }
 
 /// What a panel line and the history call an action.
-fn describe(act: &Act, obs: &Observed) -> (String, String) {
+fn describe(act: &Act, obs: &Observed, secrets: &[String]) -> (String, String) {
     let label = |n: Option<u32>| {
         n.and_then(|n| element(obs, n))
-            .map(|e| clip(&e.label, 40))
+            .map(|e| clip(&candidates::hide(&e.label, secrets), 40))
             .filter(|l| !l.is_empty())
     };
-    let typed = act.text.as_deref().map(copy::quoted).unwrap_or_default();
+    let typed = act
+        .text
+        .as_deref()
+        .map(|s| copy::quoted(&candidates::hide(s, secrets)))
+        .unwrap_or_default();
     let what = match act.verb {
         Verb::Click | Verb::Select => label(act.n).unwrap_or_default(),
         Verb::Type | Verb::Find => typed.clone(),
@@ -4532,6 +4539,14 @@ async fn act_one(
             }
         }
     }
+    // A failed draft cannot be submitted by switching from the keyboard
+    // to a button, a spot in the picture or a menu.
+    if let Some(why) = scratch.blocked_return.get(&win.win)
+        && ((act.verb == Verb::Key && act.keys.as_deref().is_some_and(is_bare_return))
+            || destination::submission(obs, act, marked, None, scratch.picture))
+    {
+        return Did::end(false, "no verified draft", DriveEnd::Stopped((*why).into()));
+    }
     // The screen this act was planned on, as a later one is compared with it.
     let screen = obs.screen(&scratch.worked);
     // Start with the model mark. The loop can add risk from a Return or a menu command.
@@ -4969,11 +4984,6 @@ async fn act_one(
             let Some(keys) = act.keys.clone().filter(|k| !k.trim().is_empty()) else {
                 return Did::failed("it needs the keys to press");
             };
-            if is_bare_return(&keys)
-                && let Some(why) = scratch.blocked_return.get(&win.win)
-            {
-                return Did::end(false, "no verified draft", DriveEnd::Stopped((*why).into()));
-            }
             if let Some(at) = after_mouse
                 && let Some(key) = front_key(&keys)
             {
@@ -5313,8 +5323,15 @@ async fn act_one(
     scratch.delivered = Some(acted.stepped.out.clone());
     let did = match acted.stepped.out {
         StepOutcome::Done { changed, .. } => {
+            let written = match act.verb {
+                Verb::Set => act
+                    .n
+                    .and_then(|n| element(obs, n))
+                    .filter(|e| commit::is_text_role(&e.role)),
+                _ => input_field,
+            };
             if acted.stepped.verified
-                && let (Some(field), Some(text)) = (input_field, intent.dictation.as_deref())
+                && let (Some(field), Some(text)) = (written, intent.dictation.as_deref())
             {
                 scratch.blocked_return.remove(&win.win);
                 scratch.last_entry = Some(keyboard::Entry::new(&obs.snap, field, text));
@@ -5568,6 +5585,24 @@ async fn act_one(
             DriveEnd::Ended(StepOutcome::Blocked(text)),
         ),
         StepOutcome::NeedsForeground(_) if let Some(field) = input_field => {
+            // The reviewed plan assumed it could type in the background.
+            // This explicit refusal guarantees nothing landed. Let the
+            // agent reconsider the cost before requesting a keyboard loan.
+            if act.verb == Verb::Type
+                && obs.has_context
+                && field.value.as_deref().is_none_or(str::is_empty)
+                && !mouse_lent(scratch, host, win)
+                && scratch.refused_typing.insert(win.win)
+            {
+                scratch.unsent = true;
+                scratch
+                    .blocked_return
+                    .entry(win.win)
+                    .or_insert(copy::BACKGROUND_TYPING);
+                return Did::guided(
+                    "the app refused background typing. Nothing was entered. The keyboard is not lent. Decide whether a background edit can meet the goal. Choosing typing again will ask the person for keyboard access. Verify the draft before submitting",
+                );
+            }
             keyboard::input_in_front(ctx, obs, field, &intent, page, host, scratch, ticket, goal)
                 .await
         }
@@ -7873,7 +7908,7 @@ async fn run(
                 return too_long();
             }
             actions.attempts += 1;
-            let (line_text, hist) = describe(act, &obs);
+            let (line_text, hist) = describe(act, &obs, &ctx.typed_secrets());
             let line = if local_progress {
                 host.line(progress_action(act, &obs, here.is_some()).unwrap_or(&line_text))
             } else {

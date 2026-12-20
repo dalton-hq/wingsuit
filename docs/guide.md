@@ -43,7 +43,7 @@ The agent follows its own clicks, to another site or into a new tab. If you swit
 
 On a page or canvas drawn without labels, such as a game board, the agent works from a picture and clicks the spots itself. If a control only responds to your mouse or keyboard, Wingsuit asks before borrowing them.
 
-When a field refuses background typing, Wingsuit can use your keyboard after you agree. It checks that the field and its contents still match, types into that field, then reads the result before deciding what to do next. If a key might already have gone through, Wingsuit checks the app instead of pressing it again. If it still can’t tell what happened, it says what to check.
+If an app explicitly rejects background typing in an empty field, the agent can reconsider the edit before asking for your keyboard. Wingsuit uses your keyboard only after you agree. It checks that the field and its contents still match, types into that field, then reads the result before deciding what to do next. If a key might already have gone through, Wingsuit checks the app instead of pressing it again. If it still can’t tell what happened, it says what to check.
 
 When a window shows several places you could write, Wingsuit can ask the model to check the proposed action against the open conversation, selected item and editor. It keeps track of possible sends during the request, even after the draft clears. If the destination changes during the check, the agent takes another look. If the check is unavailable, it pauses before that step.
 

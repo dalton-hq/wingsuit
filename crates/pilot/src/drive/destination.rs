@@ -9,7 +9,7 @@ Return {"decision":"proceed","reason":"brief evidence"} only if the actions fit 
 
 /// A receipt is evidence of an attempt, never proof of delivery. Include
 /// Return in a compact editor even when the planner missed its risk.
-fn submission(
+pub(super) fn submission(
     obs: &Observed,
     act: &Act,
     mark: Option<RiskCategory>,
