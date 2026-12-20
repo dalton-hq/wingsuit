@@ -50,9 +50,10 @@ for exe in Wingsuit.app/Contents/MacOS/{Wingsuit,wingsuit-core}; do
   if LC_ALL=C grep -aFq "$HOME/" "$exe"; then echo "Build path in $exe" >&2; exit 1; fi
 done
 # Exercise discovery through the same kind of symlink the installer creates.
-ln -s "$PWD/Wingsuit.app/Contents/MacOS/wingsuit-core" "$check/wingsuit"
-"$check/wingsuit" --version | grep -Fx "wingsuit $version"
-"$check/wingsuit" models install --dry-run > "$stage/model-plan.txt"
+mkdir "$check/bin"
+ln -s "$PWD/Wingsuit.app/Contents/MacOS/wingsuit-core" "$check/bin/wingsuit"
+"$check/bin/wingsuit" --version | grep -Fx "wingsuit $version"
+"$check/bin/wingsuit" models install --dry-run > "$stage/model-plan.txt"
 grep -q 'dry run' "$stage/model-plan.txt"
 ./install.sh --prebuilt --local --dry-run > "$stage/setup-plan.txt"
 grep -q 'dry run: nothing was changed' "$stage/setup-plan.txt"
