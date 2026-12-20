@@ -30,7 +30,7 @@
   .columns { color: var(--muted); font-size: 18px; letter-spacing: -.015em; font-weight: 600;
     min-height: clamp(44px, 7vh, 54px); border-bottom: 1px solid var(--rule) }
   ul { list-style: none }
-  li { display: grid; grid-template-columns: auto 1fr auto; align-items: center; column-gap: 16px;
+  li { display: grid; grid-template-columns: auto auto 1fr; align-items: center; column-gap: 16px;
     padding: 16px var(--gutter); min-height: clamp(108px, 18.5vh, 141px);
     border-bottom: 1px solid var(--rule); transition: background-color .2s, box-shadow .22s }
   .avatar { display: grid; place-items: center; font-size: 19px; font-weight: 650; border-radius: 50%;
@@ -43,7 +43,7 @@
   .subject { font-size: clamp(20px, 3.44vw, 26px); letter-spacing: -.029em; font-weight: 630; margin-top: 6px }
   .flag { display: none; gap: 6px; color: var(--red); font-size: 18px; font-weight: 650 }
   .flag::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: #de3e2d }
-  input { width: 29px; height: 29px; margin: 0 18px; accent-color: var(--red); cursor: pointer }
+  input { width: 29px; height: 29px; margin: 25px 14px 0 4px; accent-color: var(--red); cursor: pointer }
   input:focus-visible { outline: 3px solid #315be4; outline-offset: 4px }
   li:has(:checked) { background: #fff0ec; box-shadow: inset 5px 0 #e34532 }
   li:has(:checked) .flag { display: flex; animation: reveal .25s ease-out }
@@ -51,8 +51,8 @@
   @media (max-width: 575px) {
     .columns, time, .flag, output { font-size: 15px }
     .avatar { display: none }
-    li { grid-template-columns: 1fr auto }
-    input { margin: 0 4px }
+    li { grid-template-columns: auto 1fr }
+    input { margin: 25px 4px 0 0 }
     .sender { font-size: 17px; gap: 7px }
     output { padding: 6px 10px }
   }
@@ -71,39 +71,39 @@
     </h1>
     <output aria-live="polite">0 urgent</output>
   </header>
-  <div class="columns"><span>Launch morning</span><span>Mark urgent</span></div>
+  <div class="columns"><span>Mark urgent</span><span>Launch morning</span></div>
   <ul>
     <li>
+      <input type="checkbox" autocomplete="off" aria-label="Urgent — Every sign-in link expires">
       <span class="avatar" aria-hidden="true">AT</span>
       <div>
         <p class="sender">Alice Tan <time datetime="09:42">9:42 AM</time><span class="flag">Urgent</span></p>
-        <p class="subject">Sign-in link always says expired</p>
+        <p class="subject">Every sign-in link expires</p>
       </div>
-      <input type="checkbox" autocomplete="off" aria-label="Mark urgent — Sign-in link always says expired">
     </li>
     <li>
+      <input type="checkbox" autocomplete="off" aria-label="Urgent — Could you add a dark theme?">
       <span class="avatar" aria-hidden="true">LK</span>
       <div>
         <p class="sender">Leo Kim <time datetime="09:33">9:33 AM</time><span class="flag">Urgent</span></p>
         <p class="subject">Could you add a dark theme?</p>
       </div>
-      <input type="checkbox" autocomplete="off" aria-label="Mark urgent — Could you add a dark theme?">
     </li>
     <li>
+      <input type="checkbox" autocomplete="off" aria-label="Urgent — PDF export crashes">
       <span class="avatar" aria-hidden="true">IR</span>
       <div>
         <p class="sender">Ines Rossi <time datetime="09:18">9:18 AM</time><span class="flag">Urgent</span></p>
-        <p class="subject">Export crashes on every PDF</p>
+        <p class="subject">PDF export crashes</p>
       </div>
-      <input type="checkbox" autocomplete="off" aria-label="Mark urgent — Export crashes on every PDF">
     </li>
     <li>
+      <input type="checkbox" autocomplete="off" aria-label="Urgent — Let me sort projects by name">
       <span class="avatar" aria-hidden="true">SB</span>
       <div>
         <p class="sender">Sam Bell <time datetime="09:05">9:05 AM</time><span class="flag">Urgent</span></p>
         <p class="subject">Let me sort projects by name</p>
       </div>
-      <input type="checkbox" autocomplete="off" aria-label="Mark urgent — Let me sort projects by name">
     </li>
   </ul>
 </main>

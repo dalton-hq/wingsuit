@@ -32,7 +32,7 @@ open -a TextEdit "$demo/Launch notes.rtf"
 open -a Chromium inbox.html
 ```
 
-> It's launch morning. Have one agent in Chromium mark only the tickets about broken features urgent in the Support inbox. At the same time have another agent in TextEdit replace the rough notes in the open Launch notes document with a short customer status update. Keep the headings and mention the workaround. Don't promise a date or publish anything.
+> It's launch morning. Have one agent in Chromium mark only the tickets about broken features urgent in the Support inbox. In parallel, have another agent in TextEdit turn the rough notes in the open Launch notes document into a customer update under 35 words. Replace just the notes, keep the headings and give people the workaround. Don't promise a date or publish anything.
 
 **Check the result.** The inbox should show **2 urgent**. Alice can't sign in and Ines can't export a PDF. The dark theme and sorting requests should stay unchecked. The update should tell Mac users they can export a PNG while they wait for a fix, without giving a date.
 
