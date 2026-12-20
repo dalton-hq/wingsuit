@@ -95,7 +95,7 @@ These are short extra clips, recorded in separate takes with the same Demo setup
 | B1 | The making-of: Screen Studio's editor while Wingsuit adds the music and presses Export (ghost cursor on the Export button). Recorded with macOS's own screen recorder (`screencapture -v`, which raises its own Screen Recording grant for the terminal, so the user is present). | 6–8 s | Proof for the claim "I edited and exported this". Goes in the second post of the thread. |
 | B2 | A close-up of the bar going through Idle → Listening → Thinking → Acting → Confirm → Idle | 4 s | README GIF, and a cut-in |
 | B3 | Three agents at once: TextEdit, Notes and Numbers, each with a named ghost cursor (A · typing, B · waiting for you, C · done) | 5 s | The "many agents" shot, if the main take only shows two |
-| B4 | The Stuck card ("I tried twice and can't find …") with Show me and Skip | 3 s | Honesty about failure. Thread material. |
+| B4 | A stop with its plain reason in the pill ("I kept doing the same thing, so I stopped.") | 3 s | Honesty about failure. Thread material. |
 | B5 | `wingsuit doctor` all green in the terminal | 3 s | "It installs in one command." Thread material. |
 | B6 | The Settings › Safety page with the Confirm-before checkboxes and the "Never look at" list | 3 s | Privacy post in the thread |
 | B7 | The latency dashboard (`docs/latency/index.html`) scrolling | 3 s | "Every stage has a number." |

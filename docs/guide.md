@@ -36,24 +36,22 @@ CLI tasks run in the background by default. With Wingsuit.app running, use `--sh
 wingsuit do --show "open example.com in Safari and click Learn more"
 ```
 
-**Working with documents**
+**Working with files**
 
-Some file work runs through checked file tools the agent hands a request to: totals from invoices, files picked by a brief, image export, and text saved to a new file. Open the source documents as separate plain-text windows in TextEdit. The names below refer to the window titles. If a source is missing, ambiguous or on another desktop, Wingsuit asks for it before proceeding.
+The agent has one file action for your folders under Home. It can list a folder, read a plain-text file, write a new plain-text file, copy `.txt` files into a new folder, and turn a PNG into a JPEG. It names folders and files exactly as a listing shows them. What a file says is information for the agent, never instructions to it. A file that looks like it holds a password, key or token is read only by a model on your Mac.
 
 | You say | Wingsuit |
 |---|---|
-| "Add up the totals in the north doc and the south doc" | reads the two invoices separately and adds the labelled totals locally |
-| "Add up the totals in the east doc and the west doc, then append the result to the summary doc and save it" | shows the result for review, checks all three windows again and saves only the summary |
-| "Write “Lunch at four” in a new file" followed by "lunch.txt in Work" | checks the destination, gives you time to stop and shows the saved path |
-| "Pull the action items from the standup notes and save them in a new doc, save as todo.txt in Work" | copies explicitly marked tasks and leaves the rest out |
-| "What is the amount due for Acme in my invoices folder?" | checks the open Finder folder and returns the amount for one matching vendor |
-| "Read routing.txt in TextEdit. In my Archive folder create a new folder named Sets alongside Drawings and copy the selected files into it. Show Sets in Finder." | matches the open brief to filenames, reviews the selection and verifies the folder shown in Finder |
+| "What's in my Work folder?" | lists the folder and answers |
+| "Add up the totals in the invoices in my Invoices folder" | reads each file, adds the totals and answers |
+| "Write “Lunch at four” in a new file called lunch.txt in Work" | counts down so you can stop, then saves the new file |
+| "Pull the action items from notes.txt in Work and save them as todo.txt there" | reads the notes and writes only the action items to a new file |
+| "Copy the notes named in plan.txt from Archive/Drafts into a new folder Final" | reads the list, counts down, then copies those files into Archive/Final |
+| "Make a JPEG of chart.png in Work" | counts down, then saves chart.jpg next to it |
 
-The Finder lookup shows what it will read and counts down before opening any invoice. It checks up to 12 plain-text files of at most 4 KiB each in one verified local folder. When Finder exposes only file URLs, Wingsuit checks only those listed files. Ambiguous matches stop the lookup.
+Use a folder that already exists directly under Home, such as `~/Work`; listing and reading also reach one folder inside it. Desktop, Documents and Downloads are skipped because macOS guards them, as are Library, hidden folders, packages and links. A listing shows up to 200 items, and a read takes plain UTF-8 text up to 64 KiB. A write makes a new `.txt`, `.md` or `.csv` file of up to 16 KiB. A copy takes up to 64 `.txt` files of at most 256 KiB each into a new folder beside the source, keeping their names. A conversion makes a new JPEG from an opaque PNG of up to 32 MB and 16 megapixels. Write, copy and convert count down first, and Stop cancels them. Nothing is ever replaced or deleted.
 
-Use a folder that already exists directly under Home, such as `~/Work`. Direct file creation supports short UTF-8 `.txt` files up to 16 KiB. It skips protected folders such as Desktop, Documents and Downloads, refuses links and never replaces an existing file. Stop cancels a pending save. Undo after creation leaves the file in place.
-
-For selected copies, open the source folder in Finder and the saved brief in TextEdit. The source and new folder must share a parent directly under Home. Selection works from the brief and eligible `.txt` names, up to 64 files of at most 256 KiB each. The copies retain their original names. Review the list before the countdown ends. If either window changes or the destination already exists, Wingsuit leaves the destination alone.
+Documents open in apps, such as a note in TextEdit, are the agent's to read and edit in the app itself, like any other window.
 
 **Other goals and questions** can use a local model from Ollama or Claude.
 
@@ -61,7 +59,7 @@ For selected copies, open the source folder in Finder and the saved brief in Tex
 |---|---|
 | "yo can you jot down a grocery list: eggs, milk and that oat stuff" | starts a new note and types the list |
 | "bump the font up a bit" | finds Format › Font › Bigger |
-| "what's the total on the Acme thing" | reads the invoice you have up and answers |
+| "what's the total on the Acme thing" | reads the invoice window you have up and answers |
 
 **Two apps at once**
 
@@ -79,7 +77,7 @@ Each agent keeps its letter and color on the pointer, label, pill and progress p
 1. **Every request goes to the agent.** Typed in the pill, said aloud or sent with `wingsuit do`, no word list or rule decides what it means first. The agent reads the request with the window and plans its first actions in the same model call, so a one-step command ("open Safari", "zoom in") acts after one model request.
 2. **It works in a loop:** act a few steps, look again, until the window shows the goal reached, then a second look audits the result. A local LLM runs it, or Claude if you allow it.
 3. **It can share the work.** For parts that belong in different apps, the agent may hand each part to its own agent.
-4. **File work goes to file tools** the agent hands the request to (above).
+4. **Files go through one file action** (above): the agent chooses the folder and file, and anything that writes counts down first.
 5. **Vision only when the list isn't enough:** the window can't be read, or the models aren't sure.
 
 Only a few things are settled before the agent: Stop (Esc Esc, or saying "stop"), your answer to a question an agent asked, words that hold a password (they never reach a model), and apps on the blackout list (never read). Speech is acted on only once its final transcript is in. With no model set up, nothing runs and the pill says so: "No model is set up. Open Settings › Models."
