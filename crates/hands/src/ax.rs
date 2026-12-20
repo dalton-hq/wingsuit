@@ -732,14 +732,14 @@ pub fn press_menu(
 
 #[test]
 fn a_reveal_requires_one_exact_window_id_and_has_no_first_window_fallback() {
-    let windows = [(41, "News"), (42, "Wordle")];
+    let windows = [(41, "News"), (42, "Puzzle")];
     let identify = |w: &(u32, &str)| Some(w.0);
     assert_eq!(unique_window(&windows, 42, identify), Some(&windows[1]));
     assert_eq!(unique_window(&windows, 0, identify), None);
     assert_eq!(unique_window(&windows, 43, identify), None);
     assert_eq!(unique_window(&windows, 42, |_| None), None);
     assert_eq!(
-        unique_window(&[(42, "News"), (42, "Wordle")], 42, identify),
+        unique_window(&[(42, "News"), (42, "Puzzle")], 42, identify),
         None
     );
 }

@@ -1597,7 +1597,7 @@ async fn observe(
     }
     // What this Mac is: a question about it ends in one turn.
     if let Some(facts) = &ctx.facts {
-        text.push_str(&facts.read().await.block(&goal.text));
+        text.push_str(&facts.read().await.block());
     }
     // A thin tree, or an escalated turn on this Mac: the pixels' words join it, read on this
     // Mac. On a page, only the document's own area is read, and nothing when it cannot be told

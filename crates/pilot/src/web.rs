@@ -672,7 +672,7 @@ pub(crate) fn agent_address(url: &str) -> Option<WebRequest> {
     if url.is_empty() || url.contains(char::is_whitespace) || secret::names_secret(&words) {
         return None;
     }
-    let url = url_of(url, true)?;
+    let url = url_of(url)?;
     // A plain-http address is asked for over https, the only way a go opens a page; one on this
     // Mac or its network (localhost, a numeric host) stays out.
     let url = match url.strip_prefix("http://") {
@@ -703,7 +703,7 @@ pub(crate) fn names_site(text: &str, url: &str) -> bool {
     };
     let host = site(host);
     text.split_whitespace()
-        .filter_map(|word| url_of(bare(word), false))
+        .filter_map(|word| url_of(bare(word)))
         .filter_map(|named| https_parts(&named).map(|(named, _)| site(named)))
         .any(|named| host == named || host.ends_with(&format!(".{named}")))
 }
@@ -846,28 +846,11 @@ fn open_args(url: &str, browser: Option<&Browser>, mode: OpenMode) -> Option<Vec
     Some(args)
 }
 
-// ---------------------------------------------------------------- wikipedia
-
 // ---------------------------------------------------------------- addresses
 
-/// Top-level domains read as a web address. Endings that are more often a file name (`md`,
-/// `rs`, `py`, `zip`, `mov`, …) are left out.
-const TLDS: [&str; 66] = [
-    "com", "org", "net", "io", "ai", "app", "dev", "co", "edu", "gov", "mil", "info", "biz", "me",
-    "tv", "xyz", "tech", "so", "gg", "sh", "ly", "uk", "us", "ca", "de", "fr", "es", "it", "nl",
-    "se", "no", "fi", "dk", "ch", "at", "be", "pl", "pt", "ie", "il", "in", "jp", "cn", "kr", "au",
-    "nz", "br", "mx", "ar", "ru", "za", "eu", "asia", "news", "blog", "shop", "store", "online",
-    "site", "cloud", "page", "wiki", "design", "studio", "fyi", "to",
-];
-/// Endings that also name files ("wingsuit.app", "deploy.sh"): an address only with a scheme,
-/// `www.` or a path.
-const FILE_LIKE: [&str; 4] = ["app", "sh", "so", "pl"];
-/// Endings that name files as often as sites ("logo.ai", "read.me"): an address with a scheme,
-/// `www.` or a path, or when the words are about the web: a browser or a tab, "website", or
-/// a verb that goes somewhere ([`GO_THERE`]).
-const FILE_OR_SITE: [&str; 3] = ["ai", "info", "me"];
-
-fn url_of(word: &str, webby: bool) -> Option<String> {
+/// The address `word` spells, with a scheme: "example.com/a" is "https://example.com/a". Any
+/// host whose last part isn't a number will do, since which endings exist changes every year.
+fn url_of(word: &str) -> Option<String> {
     let lower = word.to_ascii_lowercase();
     let scheme = ["https://", "http://"]
         .into_iter()
@@ -895,12 +878,8 @@ fn url_of(word: &str, webby: bool) -> Option<String> {
     let numeric = labels.len() == 4 && labels.iter().all(|l| l.parse::<u8>().is_ok());
     let local = (host == "localhost" && (port || scheme.is_some())) || numeric;
     if !local {
-        let tld = *labels.last()?;
-        if labels.len() < 2 || (scheme.is_none() && !TLDS.contains(&tld)) {
-            return None;
-        }
-        let file = FILE_LIKE.contains(&tld) || (!webby && FILE_OR_SITE.contains(&tld));
-        if file && scheme.is_none() && labels[0] != "www" && tail.is_empty() {
+        let ending = labels.last()?;
+        if labels.len() < 2 || ending.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
     }
@@ -1411,6 +1390,10 @@ mod tests {
                 "https://httpbin.org/forms/post",
             ),
             ("HTTP://Example.com", "https://example.com"),
+            // Any site ending: there is no list of the ones that count.
+            ("docs.rs/serde", "https://docs.rs/serde"),
+            ("louvre.museum", "https://louvre.museum"),
+            ("wiki.corp.internal", "https://wiki.corp.internal"),
         ] {
             assert_eq!(
                 agent_address(asked),
@@ -1430,7 +1413,10 @@ mod tests {
             "https://example.com/a b",
             "javascript:alert(1)",
             "file:///etc/passwd",
-            "notes.txt",
+            // One word is no address, nor is a number.
+            "pricing",
+            "3.5",
+            "v1.2.3",
             "https://example.com/reset-password",
             "example.com and other.org",
         ] {
@@ -1456,6 +1442,11 @@ mod tests {
                 "what's on https://news.example.com/today",
                 "https://news.example.com/x",
             ),
+            ("read the serde page on docs.rs", "https://docs.rs/serde"),
+            (
+                "(louvre.museum) when is it open?",
+                "https://www.louvre.museum/",
+            ),
         ] {
             assert!(names_site(said, url), "{said} {url}");
         }
@@ -1474,7 +1465,8 @@ mod tests {
                 "https://other.org/",
             ),
             ("check the pro plan price", "https://example.com/pricing"),
-            ("open notes.txt", "https://notes.txt/"),
+            ("open notes.txt", "https://example.com/notes.txt"),
+            ("what's 3.5 times 4", "https://example.com/"),
             ("what does news.example.com say", "https://example.com/"),
             ("check example.com", "http://example.com/"),
         ] {

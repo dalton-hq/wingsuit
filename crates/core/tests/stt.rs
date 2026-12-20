@@ -669,7 +669,8 @@ async fn a_voxtral_that_hangs_falls_back_to_apple_as_stalled() {
         marks[0].attrs["dropped"].as_u64().is_some_and(|d| d > 0),
         "the dropped audio is counted in the mark: {marks:?}"
     );
-    assert_eq!(env.starts(), 1, "no retry");
+    // On a loaded machine the process may be given up on before its first line ran.
+    assert!(env.starts() <= 1, "no retry");
     rt.shutdown().await;
 }
 

@@ -4072,7 +4072,6 @@ fn test_mac() -> Arc<dyn MacFacts> {
     Arc::new(FakeFacts(Facts {
         os_name: Some("macOS".into()),
         os_version: Some("26.5".into()),
-        computer_name: Some("Test Mac".into()),
         model: Some("Mac15,6 (Apple M3 Pro)".into()),
         memory_bytes: Some(16 * (1 << 30)),
         free_bytes: Some(212_000_000_000),
@@ -4164,27 +4163,6 @@ async fn a_calculation_or_fact_never_fires_mid_sentence() {
     }
 }
 
-/// The computer's name is the user's: the loop's model reads it only when the goal asks about
-/// the name.
-#[tokio::test(start_paused = true)]
-async fn the_loop_reads_the_computer_name_only_when_the_goal_asks_for_it() {
-    for (said, named) in [
-        ("is there enough memory on here for a 9b model?", false),
-        ("yo rename the screenshots on my computer by name", false),
-        ("is there a surname in the computer name?", true),
-        ("can you check the hostname against the wiki", true),
-    ] {
-        let llm = ScriptLlm::new(vec![says(answer_turn("Checked the window."))]);
-        let (p, _) = pilot_with_facts(llm.clone(), vec![], picker(&[]), Some(test_mac()));
-        type_task(&p, "t1", said, None).await;
-        idle(&p).await;
-        assert_eq!(llm.requests().len(), 1, "{said}");
-        let seen = llm.seen(0);
-        assert!(seen.contains("Memory: 16 GB"), "{seen}");
-        assert_eq!(seen.contains("Test Mac"), named, "{said}: {seen}");
-    }
-}
-
 /// A sum inside a command that types is the command's, never an answer.
 #[tokio::test(start_paused = true)]
 async fn a_sum_to_type_is_not_answered() {
@@ -4233,8 +4211,6 @@ async fn the_loop_reads_this_mac_and_answers_in_one_turn() {
             }
         )]
     );
-    let traced = format!("{:?}", p.sink.spans());
-    assert!(!traced.contains("Test Mac"), "{traced}");
 }
 
 /// The local model answers a question about this Mac from `<this_mac>` in one turn, with fake

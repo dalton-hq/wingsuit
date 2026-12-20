@@ -2,11 +2,11 @@
 //! read locally and answered at once: no model, no window, no network, no prompt.
 //!
 //! [`MacFacts`] is the source; [`SystemFacts`] reads this Mac with commands that never prompt
-//! (`sw_vers`, `sysctl`, `scutil --get ComputerName`, `defaults read -g`, `pmset -g batt`,
-//! `df`), cached for a minute, the battery and the appearance for 5 s. Tests use a fake.
+//! (`sw_vers`, `sysctl`, `defaults read -g`, `pmset -g batt`, `df`), cached for a minute, the
+//! battery and the appearance for 5 s. Tests use a fake.
 //!
-//! The computer's name is the user's: it goes into an answer, or into the loop's `<this_mac>`
-//! block when the goal asks about the name, and never into a trace or a log.
+//! The computer's name is left out: it is most often the person's own name, and a model in the
+//! cloud reads these.
 
 use async_trait::async_trait;
 
@@ -18,7 +18,6 @@ pub struct Facts {
     pub os_name: Option<String>,
     /// "26.5".
     pub os_version: Option<String>,
-    pub computer_name: Option<String>,
     /// "Mac15,6 (Apple M3 Pro)".
     pub model: Option<String>,
     pub memory_bytes: Option<u64>,
@@ -89,18 +88,11 @@ impl Facts {
         })
     }
 
-    /// The facts as the task loop reads them for `goal`: a short `<this_mac>` block, one fact
-    /// a line. The computer's name (often the user's own) is in it only when the goal asks
-    /// about the name.
-    pub fn block(&self, goal: &str) -> String {
+    /// The facts as the task loop reads them: a short `<this_mac>` block, one fact a line.
+    pub fn block(&self) -> String {
         let mut lines = Vec::new();
         if let Some(os) = self.os() {
             lines.push(format!("System: {os}"));
-        }
-        if let Some(name) = &self.computer_name
-            && asks_name(goal)
-        {
-            lines.push(format!("Computer name: {name}"));
         }
         if let Some(model) = &self.model {
             lines.push(format!("Model: {model}"));
@@ -142,34 +134,6 @@ impl Facts {
         }
         format!("<this_mac>\n{}\n</this_mac>\n", lines.join("\n"))
     }
-}
-
-/// Whether `goal`'s words are about this Mac's name: "computer name", "what's this mac
-/// called", "the name of this computer", "hostname".
-fn asks_name(goal: &str) -> bool {
-    let said = crate::text::words(goal).replace(['’', '‘'], "'");
-    let w: Vec<&str> = said.split(' ').collect();
-    let at = |i: usize| w.get(i).copied().unwrap_or("");
-    let mac = |x: &str| {
-        matches!(
-            x.strip_suffix("'s").unwrap_or(x),
-            "mac" | "macbook" | "computer" | "machine" | "laptop"
-        )
-    };
-    let called = |x: &str| matches!(x, "name" | "called" | "named");
-    (0..w.len()).any(|i| {
-        at(i) == "hostname"
-            || (at(i) == "host" && at(i + 1) == "name")
-            // "computer name", "this mac called".
-            || (mac(at(i)) && called(at(i + 1)))
-            // "what this computer is called".
-            || (mac(at(i)) && at(i + 1) == "is" && called(at(i + 2)))
-            // "the name of this computer".
-            || (at(i) == "name"
-                && at(i + 1) == "of"
-                && matches!(at(i + 2), "this" | "the" | "my")
-                && mac(at(i + 3)))
-    })
 }
 
 // ---------------------------------------------------------------- this Mac
@@ -279,10 +243,9 @@ impl SystemFacts {
         let df_args = ["-k", home.as_str()];
         let read = self.browser.clone();
         let browser = tokio::task::spawn_blocking(move || read());
-        let (name, version, computer, hw, chip, mem, df, browser) = tokio::join!(
+        let (name, version, hw, chip, mem, df, browser) = tokio::join!(
             self.output("/usr/bin/sw_vers", &["-productName"]),
             self.output("/usr/bin/sw_vers", &["-productVersion"]),
-            self.output("/usr/sbin/scutil", &["--get", "ComputerName"]),
             self.output("/usr/sbin/sysctl", &["-n", "hw.model"]),
             self.output("/usr/sbin/sysctl", &["-n", "machdep.cpu.brand_string"]),
             self.output("/usr/sbin/sysctl", &["-n", "hw.memsize"]),
@@ -296,7 +259,6 @@ impl SystemFacts {
         Facts {
             os_name: name,
             os_version: version,
-            computer_name: computer,
             model,
             memory_bytes: mem.and_then(|m| m.parse().ok()),
             free_bytes: df.as_deref().and_then(parse_df),
@@ -396,7 +358,6 @@ mod tests {
         Facts {
             os_name: Some("macOS".into()),
             os_version: Some("26.5".into()),
-            computer_name: Some("Test Mac".into()),
             model: Some("Mac15,6 (Apple M3 Pro)".into()),
             memory_bytes: Some(16 * (1 << 30)),
             free_bytes: Some(212_400_000_000),
@@ -412,8 +373,7 @@ mod tests {
         }
     }
 
-    /// Reads this Mac for real (commands that never prompt). The computer name is only checked
-    /// for, never printed.
+    /// Reads this Mac for real (commands that never prompt).
     #[tokio::test]
     #[ignore = "reads this Mac: run by hand"]
     async fn system_facts_read_this_mac() {
@@ -425,7 +385,7 @@ mod tests {
         let again = facts.read().await;
         let warm = started.elapsed();
         println!(
-            "os {:?} {:?}, model {:?}, memory {:?}, free {:?}, dark {:?}, now {:?} {:?} {:?}, battery {:?}, name read: {}; cold {cold:?}, warm {warm:?}",
+            "os {:?} {:?}, model {:?}, memory {:?}, free {:?}, dark {:?}, now {:?} {:?} {:?}, battery {:?}; cold {cold:?}, warm {warm:?}",
             f.os_name,
             f.os_version,
             f.model,
@@ -435,11 +395,10 @@ mod tests {
             f.date,
             f.time,
             f.zone,
-            f.battery,
-            f.computer_name.is_some()
+            f.battery
         );
         assert!(f.os_version.is_some() && f.memory_bytes.is_some() && f.dark.is_some());
-        assert!(f.computer_name.is_some() && f.free_bytes.is_some() && f.time.is_some());
+        assert!(f.free_bytes.is_some() && f.time.is_some());
         assert_eq!(again.os_version, f.os_version);
     }
 
@@ -448,7 +407,7 @@ mod tests {
     struct Scripted {
         style: std::sync::Mutex<Option<Reply>>,
         battery: std::sync::Mutex<String>,
-        computer: std::sync::Mutex<String>,
+        version: std::sync::Mutex<String>,
     }
 
     fn said(out: &str) -> Option<Reply> {
@@ -473,8 +432,9 @@ mod tests {
             match cmd {
                 "/usr/bin/defaults" => self.style.lock().unwrap().clone(),
                 "/usr/bin/pmset" => said(&self.battery.lock().unwrap()),
-                "/usr/sbin/scutil" => said(&self.computer.lock().unwrap()),
-                "/usr/bin/sw_vers" if args == ["-productVersion"] => said("26.5"),
+                "/usr/bin/sw_vers" if args == ["-productVersion"] => {
+                    said(&self.version.lock().unwrap())
+                }
                 _ => None,
             }
         }
@@ -492,57 +452,25 @@ mod tests {
         let batt = |state: &str| format!(" -InternalBattery-0 (id=1)\t50%; {state}; x");
         *commands.style.lock().unwrap() = failed(NO_KEY);
         *commands.battery.lock().unwrap() = batt("discharging");
-        *commands.computer.lock().unwrap() = "Test Mac".into();
+        *commands.version.lock().unwrap() = "26.5".into();
         let facts = SystemFacts::with_commands(commands.clone());
         let charging = |f: &Facts| f.battery.map(|b| b.charging);
         let first = facts.read().await;
         assert_eq!((charging(&first), first.dark), (Some(false), Some(false)));
-        // Plugged in, dark mode on, the Mac renamed.
+        // Plugged in, dark mode on, macOS updated.
         *commands.style.lock().unwrap() = said("Dark");
         *commands.battery.lock().unwrap() = batt("charging");
-        *commands.computer.lock().unwrap() = "Other Mac".into();
+        *commands.version.lock().unwrap() = "26.6".into();
         tokio::time::advance(Duration::from_secs(4)).await;
         let soon = facts.read().await;
         assert_eq!((charging(&soon), soon.dark), (Some(false), Some(false)));
         tokio::time::advance(Duration::from_secs(2)).await;
         let later = facts.read().await;
         assert_eq!((charging(&later), later.dark), (Some(true), Some(true)));
-        assert_eq!(later.computer_name.as_deref(), Some("Test Mac"));
+        assert_eq!(later.os_version.as_deref(), Some("26.5"));
         tokio::time::advance(Duration::from_secs(60)).await;
         let much_later = facts.read().await;
-        assert_eq!(much_later.computer_name.as_deref(), Some("Other Mac"));
-    }
-
-    /// The loop's model reads the computer's name only when the goal is about the name.
-    #[test]
-    fn the_block_holds_the_computer_name_only_when_the_goal_asks() {
-        let facts = fake();
-        for goal in [
-            "write the computer name in a doc",
-            "put this computer's name at the top",
-            "what's this mac called, then email it to Sam",
-            "find out what my computer is called and note it",
-            "what is the name of this computer? save it",
-            "copy the hostname into the form",
-            "what's the host name here",
-        ] {
-            let block = facts.block(goal);
-            assert!(
-                block.contains("Computer name: Test Mac\n"),
-                "{goal}: {block}"
-            );
-        }
-        for goal in [
-            "which macos am i on",
-            "rename the three notes by date",
-            "name the file on my computer report.txt",
-            "call Dana from this mac",
-            "",
-        ] {
-            let block = facts.block(goal);
-            assert!(!block.contains("Test Mac"), "{goal}: {block}");
-            assert!(block.contains("Memory: 16 GB\n"), "{goal}: {block}");
-        }
+        assert_eq!(much_later.os_version.as_deref(), Some("26.6"));
     }
 
     /// The person's own browser is where their sign-ins are: the loop's model reads its name.
@@ -554,7 +482,7 @@ mod tests {
             .read()
             .await;
         assert_eq!(f.default_browser.as_deref(), Some("Kite"));
-        let block = f.block("apply to the job");
+        let block = f.block();
         assert!(block.contains("Default browser: Kite "), "{block}");
         // macOS not saying is no browser: none is assumed.
         let f = SystemFacts::with_commands(commands).read().await;
@@ -595,10 +523,9 @@ mod tests {
 
     #[test]
     fn the_block_lists_each_fact_on_a_line() {
-        let block = fake().block("what's this mac called");
+        let block = fake().block();
         assert!(block.starts_with("<this_mac>\n"), "{block}");
         assert!(block.contains("System: macOS Tahoe 26.5\n"), "{block}");
-        assert!(block.contains("Computer name: Test Mac\n"), "{block}");
         assert!(block.contains("Memory: 16 GB\n"), "{block}");
         assert!(block.contains("Appearance: dark\n"), "{block}");
         assert!(block.contains("Battery: 85%, charging\n"), "{block}");
