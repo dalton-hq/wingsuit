@@ -4,10 +4,12 @@
 python3 scripts/bench_local_models.py --live --modes quick quick+action pick10 pick20
 python3 scripts/bench_local_models.py --live --modes baseline local --model qwen3.5:9b
 python3 scripts/bench_local_models.py --live --modes local vision --model qwen3.5:2b-q4_K_M
+python3 scripts/bench_local_models.py --live --modes transfer --model qwen3.5:2b-q4_K_M --original-prompt
 python3 -m unittest scripts.test_bench_local_models
 
 One JSON object per variant. Each planner trial is a single decision on an independent
-screen, never a full task. Vision reads two bundled UI examples and scores exact
+screen, never a full task. Transfer runs only when requested and evaluates the local
+planner on a separate set of screens. Vision reads two bundled UI examples and scores exact
 one-word answers. Other variants score speech kind, exact target plus action, or
 the requested next move or answer. The pick variants use
 the synthetic unranked Mail fixture. Models must be installed and already served.
@@ -27,10 +29,16 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+if __package__:
+    from .compact_model_checks import CHECKS
+else:
+    from compact_model_checks import CHECKS
+
 ROOT = Path(__file__).resolve().parents[1]
 PROMPTS = ROOT / "crates/pilot/src/prompts"
 MAIL = ROOT / "docs/reference/systemone-fixtures/kev-0.8b/choice-20-optlist.request.json"
 KEV = "jaredpalmer/kev-0.8b"
+COMPACT = "qwen3.5:2b-q4_K_M"
 QUICK = [
     ("click the archive button", "command"),
     ("what time is it", "question"),
@@ -73,8 +81,9 @@ VISION = [
     ("Which app needs the screen?", "pill-allow-light.png", "Mail"),
     ("What is the label of the blue button?", "pill-allow-light.png", "Allow"),
 ]
+LOCAL_MODES = {"local": PLANS, "transfer": CHECKS}
 MODES = {"quick": QUICK, "quick+action": QUICK, "pick10": PICKS, "pick20": PICKS,
-         "baseline": PLANS, "local": PLANS, "vision": VISION}
+         "baseline": PLANS, **LOCAL_MODES, "vision": VISION}
 
 
 def request(port, path, body, timeout):
@@ -139,11 +148,23 @@ def baseline_schema():
     return obj(note=string, actions=dict(type="array", items=action), done={"type": "boolean"}, answer=opt, ask=opt)
 
 
-def plan_body(mode, model, case):
+def local_prompt(model, original_prompt):
+    return "compact" if model == COMPACT and not original_prompt else "original"
+
+
+def plan_body(mode, model, case, original_prompt=False):
     task, history, screen, _ = case
-    local = mode == "local"
+    local = mode in LOCAL_MODES
     prompt = (PROMPTS / ("drive-local.md" if local else "drive.md")).read_text()
-    schema = json.loads((PROMPTS / "drive-local.json").read_text()) if local else baseline_schema()
+    if local:
+        if local_prompt(model, original_prompt) == "compact":
+            prompt += "\n" + (PROMPTS / "drive-compact.md").read_text()
+        schema = json.loads((PROMPTS / "drive-local.json").read_text())
+        # Match drive.rs::without_spots for a turn with no screenshot.
+        variants = schema["properties"]["actions"]["items"]["anyOf"]
+        variants[:] = [kind for kind in variants if not {"at", "to_at"}.intersection(kind["properties"])]
+    else:
+        schema = baseline_schema()
     past = f"<history>\n{history}\n</history>\n"
     observation = screen + "\n"
     turn = 1 if history == "(nothing yet)" else 2
@@ -178,13 +199,13 @@ def correct(plan, want):
     return all(action.get(key) == value for key, value in want.items())
 
 
-def measure(mode, case, model, timeout):
+def measure(mode, case, model, timeout, original_prompt=False):
     row = {"task": case[0], "correct": False}
     clock = getattr(time, "CLOCK_UPTIME_RAW", time.CLOCK_MONOTONIC)
     start = time.clock_gettime_ns(clock)
     try:
-        if mode in ("baseline", "local"):
-            reply = request(11434, "/api/chat", plan_body(mode, model, case), timeout)
+        if mode == "baseline" or mode in LOCAL_MODES:
+            reply = request(11434, "/api/chat", plan_body(mode, model, case, original_prompt), timeout)
             for key in ("prompt_eval_count", "prompt_eval_cached_count", "eval_count", "load_duration"):
                 if key in reply:
                     row[key] = reply[key]
@@ -236,19 +257,24 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--live", required=True, action="store_true", help="Call the loopback-only model servers")
     parser.add_argument("--model", default="qwen3.5:9b",
-                        choices=["qwen3.5:9b", "qwen3.5:4b", "qwen3.5:2b-q4_K_M"])
-    parser.add_argument("--modes", nargs="+", choices=MODES, default=list(MODES))
+                        choices=["qwen3.5:9b", "qwen3.5:4b", COMPACT])
+    parser.add_argument("--modes", nargs="+", choices=MODES, default=[m for m in MODES if m != "transfer"])
+    parser.add_argument("--original-prompt", action="store_true",
+                        help="Skip extra 2B instructions for local and transfer comparisons")
     args = parser.parse_args(argv)
     for mode in args.modes:
-        ollama = mode in ("baseline", "local", "vision")
+        ollama = mode in ("baseline", "vision") or mode in LOCAL_MODES
         model = args.model if ollama else KEV
         rows = []
         for i, case in enumerate(MODES[mode]):
-            rows.append(measure(mode, case, model, (45 if i == 0 else 20) if ollama else 9))
+            timeout = (45 if i == 0 else 20) if ollama else 9
+            rows.append(measure(mode, case, model, timeout, original_prompt=args.original_prompt))
             if len(rows) >= 2 and all("error" in r for r in rows[-2:]):
                 break
-        print(json.dumps(dict(mode=mode, model=model, scheduled=len(MODES[mode]),
-                              **summary(rows), rows=rows)), flush=True)
+        report = dict(mode=mode, model=model, scheduled=len(MODES[mode]), **summary(rows), rows=rows)
+        if mode in LOCAL_MODES:
+            report["prompt"] = local_prompt(model, args.original_prompt)
+        print(json.dumps(report), flush=True)
 
 
 if __name__ == "__main__":

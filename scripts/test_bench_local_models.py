@@ -38,6 +38,50 @@ class BenchTests(unittest.TestCase):
                 self.assertEqual([c.args[2]["model"] for c in send.call_args_list], [expected] * len(bench.PLANS))
                 self.assertEqual(json.loads(report.call_args.args[0])["model"], expected)
 
+    def test_transfer_is_an_independent_opt_in_set(self):
+        checks = bench.MODES["transfer"]
+        self.assertEqual(len(checks), 12)
+        self.assertEqual(len({case[0] for case in bench.PLANS + checks}), len(bench.PLANS) + len(checks))
+        with patch.object(bench, "measure", return_value={"correct": True, "ms": 1}), patch("builtins.print") as report:
+            bench.main(["--live"])
+        self.assertEqual([json.loads(c.args[0])["mode"] for c in report.call_args_list],
+                         ["quick", "quick+action", "pick10", "pick20", "baseline", "local", "vision"])
+
+    def test_local_and_transfer_ab_runs_only_change_the_compact_prompt(self):
+        compact = "qwen3.5:2b-q4_K_M"
+        base = (bench.PROMPTS / "drive-local.md").read_text()
+        tuned = base + "\n" + (bench.PROMPTS / "drive-compact.md").read_text()
+        reply = {"message": {"content": '{"done":true,"actions":[]}'}}
+        for mode in ("local", "transfer"):
+            for args, label, prompt in [([], "compact", tuned), (["--original-prompt"], "original", base)]:
+                with patch.object(bench, "request", return_value=reply) as send, patch("builtins.print") as report:
+                    bench.main(["--live", "--modes", mode, "--model", compact, *args])
+                run = json.loads(report.call_args.args[0])
+                self.assertEqual((run["mode"], run["prompt"], run["trials"]), (mode, label, len(bench.MODES[mode])))
+                port, path, body, _ = send.call_args.args
+                self.assertEqual((port, path, body["model"]), (11434, "/api/chat", compact))
+                self.assertEqual(body["messages"][0]["content"], prompt)
+                self.assertEqual(body["options"]["temperature"], 0)
+                if not args:
+                    candidate = body
+                else:
+                    body["messages"][0]["content"] = tuned
+                    self.assertEqual(body, candidate)
+        for model in ("qwen3.5:4b", "qwen3.5:9b"):
+            self.assertEqual(bench.plan_body("transfer", model, bench.PLANS[0])["messages"][0]["content"], base)
+        self.assertEqual(bench.plan_body("baseline", compact, bench.PLANS[0])["messages"][0]["content"],
+                         (bench.PROMPTS / "drive.md").read_text())
+
+    def test_text_only_plans_omit_spot_actions_on_both_prompts(self):
+        schema = json.loads((bench.PROMPTS / "drive-local.json").read_text())
+        variants = schema["properties"]["actions"]["items"]["anyOf"]
+        allowed = [kind for kind in variants if not {"at", "to_at"}.intersection(kind["properties"])]
+        self.assertLess(len(allowed), len(variants))
+        for mode in ("local", "transfer"):
+            for original in (True, False):
+                body = bench.plan_body(mode, "qwen3.5:2b-q4_K_M", bench.PLANS[0], original_prompt=original)
+                self.assertEqual(body["format"]["properties"]["actions"]["items"]["anyOf"], allowed)
+
     def test_explicit_opt_in_and_loopback(self):
         with patch.object(bench, "request") as send:
             with self.assertRaises(SystemExit), patch("sys.stderr"):
@@ -124,15 +168,16 @@ class BenchTests(unittest.TestCase):
         self.assertEqual(target, {"do": "open", "app": "Notes"})
 
     def test_every_planner_case_can_be_scored_from_a_synthetic_response(self):
-        for case in bench.PLANS:
-            want = case[-1]
-            if isinstance(want, str):
-                reply = {"done": True, "answer": want, "actions": []}
-            else:
-                reply = {"done": False, "actions": [want]}
-            with patch.object(bench, "request", return_value={"message": {"content": json.dumps(reply)}}):
-                row = bench.measure("baseline", case, "qwen3.5:9b", 1)
-            self.assertTrue(row["correct"])
+        for mode in ("baseline", "transfer"):
+            for case in bench.MODES[mode]:
+                want = case[-1]
+                if isinstance(want, str):
+                    reply = {"done": True, "answer": want, "actions": []}
+                else:
+                    reply = {"done": False, "actions": [want]}
+                with patch.object(bench, "request", return_value={"message": {"content": json.dumps(reply)}}):
+                    row = bench.measure(mode, case, "qwen3.5:9b", 1)
+                self.assertTrue(row["correct"])
 
 
 if __name__ == "__main__":
