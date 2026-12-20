@@ -188,15 +188,16 @@ fn install_rejects_an_unknown_option() {
 
 /// With the pinned toolchain missing, a dry run must not run `cargo`: through the rustup shim,
 /// even `cargo --version` downloads and installs the pinned toolchain. Fake `rustup` and
-/// `cargo` go first on `PATH`; the fake `cargo` leaves a marker if anything runs it.
+/// `cargo` go in the installer’s first search directory, ahead of Homebrew on CI.
 #[test]
 fn dry_run_never_runs_the_cargo_shim_when_the_toolchain_is_missing() {
     use std::os::unix::fs::PermissionsExt;
     let home = tempfile::tempdir().expect("tempdir");
-    let bin = tempfile::tempdir().expect("bin tempdir");
-    let marker = bin.path().join("cargo-ran");
+    let bin = home.path().join(".cargo/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let marker = bin.join("cargo-ran");
     let write_exe = |name: &str, body: &str| {
-        let p = bin.path().join(name);
+        let p = bin.join(name);
         std::fs::write(&p, format!("#!/bin/bash\n{body}\n")).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
     };
@@ -209,17 +210,11 @@ fn dry_run_never_runs_the_cargo_shim_when_the_toolchain_is_missing() {
         "rustup",
         "case \"$1 $2\" in\n  'toolchain list') echo 'stable-aarch64-apple-darwin (default)' ;;\n  *) echo rustup 1.28.0 ;;\nesac",
     );
-    let path = format!(
-        "{}:{}",
-        bin.path().display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
     let (rustup_home, cargo_home) = toolchain_homes();
     let out = Command::new("bash")
         .arg(install_sh())
         .arg("--dry-run")
         .env("HOME", home.path())
-        .env("PATH", path)
         .env("RUSTUP_HOME", rustup_home)
         .env("CARGO_HOME", cargo_home)
         .env_remove("WINGSUIT_HOME")
