@@ -11,6 +11,8 @@ pub(crate) struct Ticket {
     win: WindowRef,
     generation: Option<u64>,
     viewport: u64,
+    /// The turn was shown nothing of the window: what moves in it changes nothing.
+    unseen: bool,
     gate: watch::Receiver<bool>,
 }
 
@@ -27,8 +29,9 @@ pub(crate) enum Standing {
 }
 
 /// How long a window must be left alone before a view that kept moving is read again, and the
-/// longest the agent waits for that.
+/// longest the agent waits for that: a moment, or longer once it said it needs that window.
 const QUIET: Duration = Duration::from_millis(800);
+const QUIET_SOON: Duration = Duration::from_millis(1500);
 const QUIET_CAP: Duration = Duration::from_secs(20);
 
 fn lost() -> DriveEnd {
@@ -51,6 +54,7 @@ impl Ticket {
             win: win.win,
             generation,
             viewport: leases.viewport(win.win),
+            unseen: false,
             gate,
         })
     }
@@ -85,7 +89,13 @@ impl Ticket {
             && (self.gate.has_changed().unwrap_or(true) || self.viewport != viewport);
         self.gate = next;
         self.viewport = viewport;
+        self.unseen = false;
         Ok(changed)
+    }
+
+    /// This turn is shown nothing of the window, so the person working in it spoils nothing.
+    pub(super) fn unseen(&mut self) {
+        self.unseen = true;
     }
 
     pub(crate) fn current(&self, ctx: &AgentCtx) -> Result<bool, DriveEnd> {
@@ -99,7 +109,7 @@ impl Ticket {
             Standing::Current
         } else if *paused || paused.has_changed() {
             Standing::Held
-        } else if viewport == self.viewport {
+        } else if self.unseen || viewport == self.viewport {
             Standing::Current
         } else {
             Standing::Moved
@@ -112,9 +122,10 @@ impl Ticket {
         Ok(())
     }
 
-    /// Waits, a bounded time, until the person leaves the window alone.
-    pub(super) async fn quiet(&self, ctx: &AgentCtx) -> Result<(), DriveEnd> {
-        let until = Instant::now() + QUIET_CAP;
+    /// Waits until the person leaves the window alone: `longer` when the agent needs it. False
+    /// when they never did.
+    pub(super) async fn quiet(&self, ctx: &AgentCtx, longer: bool) -> Result<bool, DriveEnd> {
+        let until = Instant::now() + if longer { QUIET_CAP } else { QUIET_SOON };
         let mut last = self.revision(ctx)?;
         loop {
             tokio::select! {
@@ -123,8 +134,11 @@ impl Ticket {
                 () = sleep(QUIET) => {}
             }
             let now = self.revision(ctx)?;
-            if now == last || Instant::now() >= until {
-                return Ok(());
+            if now == last {
+                return Ok(true);
+            }
+            if Instant::now() >= until {
+                return Ok(false);
             }
             last = now;
         }

@@ -691,14 +691,15 @@ fn shot(page: &WindowSnapshot, dark: Option<Rect>) -> Vec<u8> {
     png
 }
 
-/// Picks the large size, then types the name, in one turn.
+/// Types the name, picks the large size, then the session, in one turn.
 fn picks_large() -> Turn {
     Box::new(|seen: &str| {
         turn(
             "Picking the size",
             vec![
-                act(json!({"do": "click", "n": n_of(seen, "Large")})),
                 act(json!({"do": "type", "n": n_of(seen, "Full name"), "text": "Ari Cohen"})),
+                act(json!({"do": "click", "n": n_of(seen, "Large")})),
+                act(json!({"do": "set", "n": n_of(seen, "Session"), "text": "Evening"})),
             ],
             false,
         )
@@ -743,8 +744,19 @@ async fn a_button_that_only_changes_how_it_looks_is_pressed_once() {
         assert_eq!(h.host.mouse_asks.load(Ordering::SeqCst), 0, "{late}");
         let second = llm.seen(1);
         assert!(second.contains("looks different now"), "{late}: {second}");
-        // The batch went on: the name was typed in the same turn.
-        assert!(second.contains("Ari Cohen"), "{late}: {second}");
+        // The batch went on.
+        assert!(
+            second.contains("set 2 \"Evening\"") || second.contains("Evening"),
+            "{second}"
+        );
+        // Nothing in the text says which size is picked, so the last check sees a picture. Live,
+        // one that read only the text said it was M, and the form was sent a second time.
+        let audit = &llm.audits()[0];
+        let sees = |p: &Part| matches!(p, Part::ImagePng(_));
+        assert!(
+            audit.messages.iter().any(|m| m.parts.iter().any(sees)),
+            "{late}"
+        );
     }
 }
 

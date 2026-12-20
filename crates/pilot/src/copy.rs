@@ -245,6 +245,10 @@ pub const DRIVE_UNSUITABLE: &str = "This page can't do that, so I left it alone.
 pub const DRIVE_TAB_HIDDEN: &str = "The focused browser tab's page could not be verified, so it is hidden and nothing in it can be used. If the request needs a web page, go to its address; if it is about another window, open that app; a file needs neither. Otherwise ask.";
 /// A step aimed at a tab that is hidden from the agent.
 pub const DRIVE_HIDDEN_STEP: &str = "the tab is hidden, so nothing in it was used. Go to an address, open an app, use a file, or finish with what you have";
+/// What the agent is told of a window the person is working in.
+pub const DRIVE_THEIRS: &str = "the person is working in this window right now, so it isn't shown and nothing in it can be used yet. What the goal needs elsewhere goes on: open an app, go to an address, use a file. If it needs this very window, wait: it is shown once they pause";
+/// A step aimed at that window.
+pub const DRIVE_THEIRS_STEP: &str = "the person is working in that window right now, so nothing in it was used. Go on elsewhere, or wait for them to pause";
 /// The model did not answer within the loop's deadline.
 pub const DRIVE_SLOW: &str = "The model took too long, so I stopped.";
 /// The task loop ran past its time for one goal.

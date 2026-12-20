@@ -1881,6 +1881,57 @@ async fn a_cloud_turn_that_keeps_writing_is_never_cut_off() {
     );
 }
 
+/// Live 2026-12-20: the quick planner wrote the same few words over and over until it ran out of
+/// room, twice, and the turn took 12.5 s. An answer that only repeats itself is cut off, and one
+/// that ran out of room is not asked for again: the reasoning model takes the turn.
+#[tokio::test(start_paused = true)]
+async fn an_answer_that_only_repeats_itself_goes_to_the_reasoning_model_at_once() {
+    let good = answer_turn("Checked the window.").to_string();
+    let start = r#"{"note":"Filling in the form","actions":["#;
+    let filling = r#"{"do":"type","n":3,"text":"Dana"},"#;
+    for runaway in [
+        format!("{start}{}", filling.repeat(400)),
+        format!("{start}{}", " \n".repeat(6000)),
+        format!("{start}{{\"do\":\"type\",\"text\":\"cut"),
+    ] {
+        let mut first = streamed(&runaway, 40, Duration::from_millis(20));
+        first.end = Ok(StopReason::MaxTokens);
+        let (s, cloud) = cloud_streaming(vec![
+            first,
+            streamed(&good, good.len(), Duration::from_millis(1)),
+        ]);
+        let host = RecHost::default();
+        let started = tokio::time::Instant::now();
+        let out = drive(&s.ctx, &notes_win(), &goal("anything"), &host).await;
+        assert!(matches!(out.end, DriveEnd::Done { .. }), "{:?}", out.end);
+        let models: Vec<String> = cloud.requests().into_iter().map(|(m, _)| m).collect();
+        assert_eq!(models, [PLAN_MODEL, REASON_MODEL]);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+}
+
+/// A long batch of like steps is no runaway: thirty presses of the same key are what was asked.
+#[tokio::test(start_paused = true)]
+async fn a_long_batch_of_the_same_step_is_kept() {
+    let presses = vec![act(json!({"do": "key", "keys": "down"})); 30];
+    let long = turn("Going down the list", presses, false).to_string();
+    let good = answer_turn("At the end of the list.").to_string();
+    let (s, _) = cloud_streaming(vec![
+        streamed(&long, 40, Duration::from_millis(5)),
+        streamed(&good, good.len(), Duration::from_millis(1)),
+        streamed(&good, good.len(), Duration::from_millis(1)),
+        streamed(&good, good.len(), Duration::from_millis(1)),
+    ]);
+    let host = RecHost::default();
+    drive(&s.ctx, &notes_win(), &goal("go to the end"), &host).await;
+    let turns = marks_named(&s.sink, wingsuit_trace::names::DRIVE_TURN);
+    assert_eq!(turns[0].attrs["actions"], 30, "{:?}", turns[0].attrs);
+}
+
 /// Writes the start of an answer at once, then goes quiet for ten minutes.
 struct Stalls;
 

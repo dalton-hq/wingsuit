@@ -811,6 +811,8 @@ struct Observed {
     page: bool,
     /// A browser tab that may not be shown: nothing of it is here, and nothing in it is used.
     unread: bool,
+    /// Nothing of the window is shown because the person is working in it.
+    theirs: bool,
     /// Where the documents sit that the page's tree puts over the whole page.
     fronts: Vec<Rect>,
     /// Those of them the window's pixels showed nobody sees.
@@ -1048,6 +1050,19 @@ impl ReadBefore {
         }
         self.left.retain(|(x, _)| *x != place);
         self.here = read_words(text).map(|words| (place, words));
+        self.block()
+    }
+
+    /// The block for a turn shown nothing of its window: the last turn's place is among those
+    /// left.
+    fn unseen(&mut self) -> String {
+        if let Some((was, words)) = self.here.take() {
+            self.keep(was, words);
+        }
+        self.block()
+    }
+
+    fn block(&self) -> String {
         if self.left.is_empty() {
             return String::new();
         }
@@ -1410,6 +1425,8 @@ enum Scope {
     Page,
     /// A browser tab whose page cannot be verified: nothing of it, only the other windows.
     Hidden,
+    /// A window the person is working in right now: not read, only the other windows.
+    Theirs,
 }
 
 async fn observe(
@@ -1422,14 +1439,14 @@ async fn observe(
     read_screen: bool,
 ) -> Result<Observed, wingsuit_hands::DriverError> {
     let page = scope == Scope::Page;
-    let hidden = scope == Scope::Hidden;
+    let hidden = matches!(scope, Scope::Hidden | Scope::Theirs);
     let span = ctx
         .tracer
         .start(names::DRIVER_SNAPSHOT)
         .utterance(goal.utterance)
         .agent(&ctx.name);
     // An app with no window open shows nothing but its menu bar.
-    let read = if windowless(win) {
+    let read = if windowless(win) || scope == Scope::Theirs {
         Ok(WindowSnapshot {
             info: win.clone(),
             elements: Vec::new(),
@@ -1604,7 +1621,9 @@ async fn observe(
         tokio::join!(read_styles, read_rest);
 
     let info = &snap.info;
-    let mut text = if hidden {
+    let mut text = if scope == Scope::Theirs {
+        format!("<window>App: {} — {}", info.app_name, copy::DRIVE_THEIRS)
+    } else if hidden {
         format!(
             "<window>App: {} — a browser tab whose page cannot be verified; it is hidden",
             info.app_name
@@ -1728,6 +1747,7 @@ async fn observe(
         text_frames,
         page,
         unread: hidden,
+        theirs: scope == Scope::Theirs,
         fronts,
         hidden: unseen,
         styles,
@@ -1854,13 +1874,13 @@ async fn view_state(
     scope: Scope,
     worked: &[Rect],
 ) -> Result<Option<u64>, wingsuit_hands::DriverError> {
-    if windowless(win) {
+    if windowless(win) || scope == Scope::Theirs {
         return Ok(None);
     }
     let snap = read_window(ctx, win, scope == Scope::Page).await?;
     Ok(Some(match scope {
         Scope::Page => steady(&embedded::state(&snap, worked)),
-        Scope::Hidden => steady(&WindowSnapshot {
+        Scope::Hidden | Scope::Theirs => steady(&WindowSnapshot {
             elements: Vec::new(),
             ..snap
         }),
@@ -2430,6 +2450,8 @@ fn audit_refused(answer: Option<&str>, reason: &str) -> DriveEnd {
 struct Claim {
     state: String,
     seen: Option<Vec<u8>>,
+    /// A press showed only in how the window looks: the text alone can't judge this claim.
+    by_looks: bool,
     answer: Option<String>,
 }
 
@@ -2448,6 +2470,7 @@ async fn audit_claim(
     Claim {
         state,
         seen,
+        by_looks,
         answer,
     }: Claim,
 ) -> Option<Verdict> {
@@ -2473,6 +2496,9 @@ async fn audit_claim(
     // A "done" judged from a picture of the window is audited from that picture: the text alone
     // may not show what the agent saw (pieces on a board, a colour).
     let mut shown = seen.filter(|_| sees);
+    if shown.is_none() && by_looks && sees && verify::may_capture(ctx, win) {
+        shown = turn_image(ctx, win, obs, page).await.map(|(png, _)| png);
+    }
     let (mut judged, mut pictured) = match &shown {
         Some(png) => (
             audited(
@@ -2531,10 +2557,16 @@ async fn audit_claim(
         && by_reason
         && rechecks(llm, pictured)
     {
+        // A rejection read from text alone is weighed with the window in sight where it can be:
+        // what the text leaves out (which size is picked) is what such a rejection gets wrong,
+        // and acting on it does the work twice.
+        if shown.is_none() && llm.reason_sees() && verify::may_capture(ctx, win) {
+            shown = turn_image(ctx, win, obs, page).await.map(|(png, _)| png);
+        }
         let text = format!(
             "{state}\nThe agent says the goal is reached. A first audit said it is not: {reason}. That audit may be wrong: judge the screen yourself. Audit it."
         );
-        let text = if pictured {
+        let text = if shown.is_some() {
             format!("{text}\n{JUDGE_THE_IMAGE}")
         } else {
             text
@@ -2740,12 +2772,15 @@ async fn decide(
     // A first answer that did not work: a retry that then runs out of time is a planner that
     // could not answer, not merely a slow one.
     let mut garbled = false;
+    // A quick answer that came to nothing for its length goes to the reasoning model at once:
+    // the same model asked again takes as long to say as little.
+    let hands_over = mind == Mind::Quick && can_escalate(llm);
     for attempt in 0..2 {
         cost.attempts += 1;
         let res = match ticket
             .planning(
                 ctx,
-                while_writing(client.as_ref(), &model, &req, expires, gap, cap),
+                while_writing(client.as_ref(), &model, &req, expires, gap, cap, hands_over),
             )
             .await
         {
@@ -2754,8 +2789,10 @@ async fn decide(
             Err(end) => return (Err(NoPlan::End(end)), model, ms_since(started)),
         };
         let res = match res {
-            Err(()) if garbled => return (Err(NoPlan::Confused), model, ms_since(started)),
-            Err(()) => return (Err(NoPlan::Slow), model, ms_since(started)),
+            Err(Unanswered::Slow) if !garbled => {
+                return (Err(NoPlan::Slow), model, ms_since(started));
+            }
+            Err(_) => return (Err(NoPlan::Confused), model, ms_since(started)),
             Ok(Err(e)) => {
                 return (
                     Err(NoPlan::Unreachable(e.to_string())),
@@ -2771,6 +2808,9 @@ async fn decide(
         let model = res.answered_by.clone().unwrap_or_else(|| model.clone());
         let parsed = match res.stop {
             StopReason::EndTurn => parse_turn(&res.text),
+            StopReason::MaxTokens if hands_over => {
+                return (Err(NoPlan::Confused), model, ms_since(started));
+            }
             StopReason::MaxTokens => Err("the answer was cut off: keep it shorter".into()),
             _ => Err("no answer".into()),
         };
@@ -2812,9 +2852,33 @@ const TURN_CAP: Duration = Duration::from_secs(120);
 /// write nothing for several seconds; the quick deadline alone cut them off.
 const THINKING_GAP: Duration = Duration::from_secs(30);
 
-/// The model's answer, or `Err(())` when it was too slow: nothing came by `first`, the server went
+/// Why a model gave no answer.
+enum Unanswered {
+    Slow,
+    /// It wrote the same words over and over.
+    Runaway,
+}
+
+/// The longest stretch that repeats, and the shortest run of repeats, that count as a runaway.
+const REPEAT_MAX: usize = 120;
+const REPEAT_RUN: usize = 400;
+
+/// Whether `said` ends in the same few words over and over, more times than a batch has room for
+/// steps: no answer ever does.
+fn runs_away(said: &str) -> bool {
+    let b = said.as_bytes();
+    (1..=REPEAT_MAX).any(|p| {
+        let run = REPEAT_RUN.max(p * (MAX_BATCH + 1));
+        b.len() >= run + p && {
+            let tail = &b[b.len() - run - p..];
+            tail[p..].iter().zip(tail).all(|(a, b)| a == b)
+        }
+    })
+}
+
+/// The model's answer, or why there is none. `Slow`: nothing came by `first`, the server went
 /// silent for longer than `THINKING_GAP` (at least `gap`) while thinking or `gap` once writing, or
-/// it was still at it at `cap`.
+/// it was still at it at `cap`. `Runaway`, when `watched`: it only repeats itself.
 async fn while_writing(
     client: &dyn wingsuit_llm::LlmClient,
     model: &str,
@@ -2822,22 +2886,36 @@ async fn while_writing(
     first: Instant,
     gap: Duration,
     cap: Instant,
-) -> Result<Result<wingsuit_llm::LlmResponse, wingsuit_llm::LlmError>, ()> {
+    watched: bool,
+) -> Result<Result<wingsuit_llm::LlmResponse, wingsuit_llm::LlmError>, Unanswered> {
     let (tx, mut rx) = tokio::sync::mpsc::channel(256);
     let call = client.stream(model, req, tx);
     tokio::pin!(call);
     let mut by = first.min(cap);
     let mut open = true;
+    let mut said = String::new();
+    let mut checked = 0;
     loop {
         tokio::select! {
             biased;
             res = &mut call => return Ok(res),
             got = rx.recv(), if open => match got {
-                Some(LlmEvent::TextDelta(_)) => by = (Instant::now() + gap).min(cap),
+                Some(LlmEvent::TextDelta(words)) => {
+                    by = (Instant::now() + gap).min(cap);
+                    said.push_str(&words);
+                    if watched && said.len() >= checked + REPEAT_RUN / 2 {
+                        checked = said.len();
+                        if runs_away(&said) {
+                            return Err(Unanswered::Runaway);
+                        }
+                    }
+                }
                 Some(LlmEvent::Working) => by = (Instant::now() + gap.max(THINKING_GAP)).min(cap),
                 None => open = false,
             },
-            () = sleep(by.saturating_duration_since(Instant::now())) => return Err(()),
+            () = sleep(by.saturating_duration_since(Instant::now())) => {
+                return Err(Unanswered::Slow);
+            }
         }
     }
 }
@@ -3080,6 +3158,9 @@ struct Scratch {
     spots_land: Option<wingsuit_proto::screen::WindowRef>,
     /// More clicks at spots follow in this batch.
     more_spots: bool,
+    /// A press changed only how its control looks: the text can't tell whether the goal is
+    /// reached, so a "done" is audited with a picture.
+    by_looks: bool,
     /// The window's pixels before this batch's first click at a control's point (window, batch):
     /// what a click whose result the text does not show is held against.
     shot: Option<(wingsuit_proto::screen::WindowRef, usize, Vec<u8>)>,
@@ -4165,7 +4246,11 @@ async fn act_one(
             Verb::Open | Verb::Go | Verb::File | Verb::Wait | Verb::Think
         )
     {
-        return Did::failed(copy::DRIVE_HIDDEN_STEP);
+        return if obs.theirs {
+            Did::guided(copy::DRIVE_THEIRS_STEP)
+        } else {
+            Did::failed(copy::DRIVE_HIDDEN_STEP)
+        };
     }
     if act.verb.works_in_window() {
         let mut leases = ctx.leases.lock().unwrap_or_else(|e| e.into_inner());
@@ -4919,6 +5004,18 @@ async fn act_one(
                     guided: false,
                 };
             }
+            // The text says nothing of this press, whatever the steps before it changed, but the
+            // control looks different: it took it. On a page a mark only around it may be the
+            // keyboard's focus, so the next turn sees the window.
+            if press_of(act).is_none()
+                && matches!(act.verb, Verb::Click | Verb::Select)
+                && let Some(mark @ (PressMark::Inside | PressMark::Around)) = acted.mark
+                && !(acted.noop && mark == PressMark::Around)
+            {
+                scratch.by_looks = true;
+                scratch.pictures |= mark == PressMark::Around && page.is_some();
+                return Did::ok(LOOKS_DIFFERENT);
+            }
             // A right-click's menu is new: the rest of the batch was planned without its items,
             // so the next turn lists them first. A double-click that opened something reads like
             // any click, but never goes again by the pointer, as a plain click.
@@ -4978,18 +5075,6 @@ async fn act_one(
                     .is_some_and(|el| commit::is_text_role(&el.role));
             if !changed && into_field && acted.stepped.verified {
                 return Did::ok("done: what you type with no number goes into it now");
-            }
-            // The text says nothing, but the control looks different: it took the press. A mark
-            // only around it may be the keyboard's focus, so the next turn sees the window.
-            if !changed
-                && matches!(act.verb, Verb::Click | Verb::Select)
-                && let Some(mark @ (PressMark::Inside | PressMark::Around)) = acted.mark
-                && !(acted.noop && mark == PressMark::Around)
-            {
-                if mark == PressMark::Around {
-                    scratch.pictures = true;
-                }
-                return Did::ok(LOOKS_DIFFERENT);
             }
             // A press planned on text alone that the page did not take: the next turn looks.
             let mut look_first = false;
@@ -5956,7 +6041,7 @@ impl<'a> Earlier<'a> {
 }
 
 /// A press or a click that changed only how its control looks.
-const LOOKS_DIFFERENT: &str = "done: it looks different now, though the page's text doesn't say how. Never press it again unless a picture shows it did not take";
+const LOOKS_DIFFERENT: &str = "done: it looks different now, though no text says how. Never press it again unless a picture shows it did not take";
 
 /// How a control is clicked at its centre.
 #[derive(Debug, Clone, Copy)]
@@ -6055,9 +6140,12 @@ async fn by_pointer(
         && let Some((_, _, now)) = &scratch.shot
     {
         match press_mark(was, now, win.frame, el.frame) {
-            Some(PressMark::Inside) => return Ok(Pointed::Seen),
+            Some(PressMark::Inside) => {
+                scratch.by_looks = true;
+                return Ok(Pointed::Seen);
+            }
             Some(PressMark::Around) if !doubted => {
-                scratch.pictures = true;
+                (scratch.by_looks, scratch.pictures) = (true, true);
                 return Ok(Pointed::Seen);
             }
             _ => {}
@@ -6135,7 +6223,7 @@ async fn by_pointer(
         _ if moved => Pointed::Moved,
         Some(PressMark::Inside | PressMark::Around) => {
             // The pointer over a control can change how it looks by itself: the next turn sees.
-            scratch.pictures = true;
+            (scratch.by_looks, scratch.pictures) = (true, true);
             Pointed::Seen
         }
         _ => Pointed::Still,
@@ -6391,6 +6479,9 @@ async fn run(
     let mut failure_doubted = false;
     // The last look was spoiled before anything came of it.
     let mut spoiled = false;
+    // The last turn, planned without the person's window, only waited for it or tried to use it:
+    // the agent needs that window, so they are given longer to leave it alone.
+    let mut waits = false;
     // Turns in a row with the browser tab the agent is in hidden and nothing done elsewhere.
     let mut unread = 0;
     // The whole goal's time, turns and actions together. Checked between actions, never in
@@ -6414,15 +6505,17 @@ async fn run(
         words: Vec::new(),
     };
     loop {
-        // A look the person's own scrolling or clicking spoiled is taken again once they leave
-        // the window alone, and is no turn of the agent's.
-        if spoiled {
-            spoiled = false;
+        // A look the person's own scrolling, clicking or typing spoiled is no turn of the
+        // agent's. It is taken again once they leave the window alone. While they don't, the
+        // agent plans without it: what it needs may be somewhere else.
+        let mut theirs = false;
+        if std::mem::take(&mut spoiled) || waits {
             *turns = turns.saturating_sub(1);
-            if matches!(ticket.standing(ctx), Ok(Standing::Moved))
-                && let Err(end) = ticket.quiet(ctx).await
-            {
-                return end;
+            if waits || matches!(ticket.standing(ctx), Ok(Standing::Moved)) {
+                match ticket.quiet(ctx, std::mem::take(&mut waits)).await {
+                    Ok(quiet) => theirs = !quiet,
+                    Err(end) => return end,
+                }
             }
         }
         if *turns >= limits.max_turns {
@@ -6441,7 +6534,7 @@ async fn run(
                 scratch.looked = None;
                 moves.held();
                 retry_plan = true;
-                if *turns > 0 {
+                if *turns > 0 && !theirs {
                     history.push("The user changed the view. Read it again. Keep completed steps and never repeat an input that may have landed.".into());
                 }
             }
@@ -6486,13 +6579,18 @@ async fn run(
         if ctx.driver.screen_locked().await {
             return blocked_end(ctx, copy::SCREEN_LOCKED);
         }
-        let browser = web::Browser::of(ctx.driver.as_ref(), win);
+        if theirs {
+            ticket.unseen();
+        }
+        let browser = web::Browser::of(ctx.driver.as_ref(), win).filter(|_| !theirs);
         // After a setback the turn sees more, a bounded number of times per goal: in the cloud
         // a picture of the window, on this Mac the screen's words.
         let mut escalate = scratch.widen && escalations < MAX_ESCALATIONS;
         let mut deep =
             escalate && llm.uses_cloud_for(mind.role()) && llm.uses_cloud_for(LlmRole::Deep);
-        let scope = if browser.is_some() {
+        let scope = if theirs {
+            Scope::Theirs
+        } else if browser.is_some() {
             Scope::Page
         } else {
             Scope::Window
@@ -6557,7 +6655,7 @@ async fn run(
         // In a browser the turn works on the page its tab shows, when that page is the agent's:
         // the one the person had in front when the run began, or the one its steps led to. Any
         // other tab is hidden, and the agent goes on elsewhere, a bounded number of times.
-        let mut hidden = false;
+        let mut hidden = theirs;
         if let Some(browser) = browser {
             let looking = tab::Looking {
                 look,
@@ -6632,7 +6730,11 @@ async fn run(
         }
         obs.state = obs.screen(&scratch.worked);
         let shown = page.as_ref().filter(|_| !hidden).map(|p| p.url.as_str());
-        let before = read_before.turn(win.win, shown, &obs.text);
+        let before = if theirs {
+            read_before.unseen()
+        } else {
+            read_before.turn(win.win, shown, &obs.text)
+        };
         obs.text.push_str(&before);
         // What the file tool listed or read last batch: this turn only.
         if let Some(view) = scratch.file_view.take() {
@@ -6845,7 +6947,10 @@ async fn run(
         // filling in when it was read) stands on a view that is gone: it is planned again from
         // the window as it is now, a bounded number of times, never judged from the old view.
         if plan.done && plan.actions.is_empty() && plan.ask.is_none() && restaled < MAX_RESTALE {
-            let scope = if hidden { Scope::Hidden } else { scope };
+            let scope = match scope {
+                Scope::Page | Scope::Window if hidden => Scope::Hidden,
+                scope => scope,
+            };
             match ticket
                 .read_only(ctx, view_state(ctx, win, scope, &scratch.worked))
                 .await
@@ -6965,6 +7070,7 @@ async fn run(
                                 limits.max_turns,
                             ),
                             seen: seen.clone(),
+                            by_looks: scratch.by_looks,
                             answer: None,
                         },
                     )
@@ -6989,6 +7095,9 @@ async fn run(
                 }
             }
         }
+        waits = theirs
+            && !plan.actions.is_empty()
+            && !plan.actions.iter().any(|a| a.verb.needs_no_window());
         let note = clip(&plan.note, 60);
         if !local_progress && !note.is_empty() && !plan.done && plan.ask.is_none() {
             ctx.ui.send(CoreMsg::Bar(bar_driving(&ctx.name, &note)));
@@ -7053,6 +7162,7 @@ async fn run(
                             limits.max_turns,
                         ),
                         seen,
+                        by_looks: scratch.by_looks,
                         answer: plan.answer.clone(),
                     },
                 )

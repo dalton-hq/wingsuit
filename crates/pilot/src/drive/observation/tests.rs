@@ -204,7 +204,11 @@ impl Window {
 }
 
 async fn until(condition: impl Fn() -> bool) {
-    timeout(Duration::from_secs(2), async {
+    until_for(Duration::from_secs(2), condition).await;
+}
+
+async fn until_for(limit: Duration, condition: impl Fn() -> bool) {
+    timeout(limit, async {
         while !condition() {
             sleep(Duration::from_millis(1)).await;
         }
@@ -413,4 +417,62 @@ async fn a_changed_recipient_during_review_cannot_inherit_the_countdown() {
         assert!(matches!(end, DriveEnd::Asked(_)), "{end:?}");
         assert_eq!(w.clicks().len(), usize::from(!change));
     }
+}
+
+/// The person types or scrolls in the window in front all the while.
+async fn keeps_working(w: &Window, for_ms: u64) {
+    for _ in 0..for_ms / 50 {
+        w.wheel();
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Live 2026-12-20: "fill in the form at this address" stood still for 43 s, because the person
+/// was typing in another app and each look at it waited for them to stop. What is in a window
+/// they work in is not shown, and the agent goes on elsewhere.
+#[tokio::test(start_paused = true)]
+async fn the_person_working_in_front_does_not_hold_up_a_goal_elsewhere() {
+    let file = r#"{"note":"Reading","actions":[{"do":"file","op":"read","name":"Work/plan.txt"}],"done":false}"#;
+    let w = Window::new(&[file, ANSWER, ANSWER]);
+    w.driver
+        .set_latency_for("snapshot", Duration::from_millis(400));
+    let started = tokio::time::Instant::now();
+    let first = async {
+        until_for(Duration::from_secs(60), || w.calls() == 1).await;
+        started.elapsed()
+    };
+    let took = tokio::select! {
+        biased;
+        took = first => took,
+        end = w.run("What is in my plan?") => panic!("{end:?}"),
+        () = keeps_working(&w, 60_000) => panic!("nothing was planned in a minute"),
+    };
+    assert!(took < Duration::from_secs(4), "{took:?}");
+    let seen = format!("{:?}", w.model.0.requests()[0].1.messages);
+    assert!(seen.contains("working in this window right now"), "{seen}");
+    assert!(!seen.contains("Private draft"), "{seen}");
+    assert!(!seen.contains("Contours\\\""), "{seen}");
+}
+
+/// A goal in the very window they work in: the agent waits for them, sees the window once they
+/// pause, and presses nothing before that.
+#[tokio::test(start_paused = true)]
+async fn a_goal_in_the_window_the_person_works_in_waits_for_them() {
+    const WAIT: &str = r#"{"note":"Waiting","actions":[{"do":"wait"}],"done":false}"#;
+    let w = Window::new(&[CLICK, WAIT, CLICK, DONE, DONE, DONE]);
+    w.driver
+        .set_latency_for("snapshot", Duration::from_millis(400));
+    let (_, ()) = tokio::join!(w.run(TASK), async {
+        keeps_working(&w, 12_000).await;
+        assert!(
+            w.clicks().is_empty(),
+            "pressed in a window they were working in"
+        );
+        assert!(w.calls() <= 2, "{} plans", w.calls());
+    });
+    let turns = w.model.0.requests();
+    let said = |i: usize| format!("{:?}", turns[i].1.messages);
+    assert!(said(0).contains("working in this window"), "{}", said(0));
+    assert!(said(1).contains("Contours"), "{}", said(1));
+    assert_eq!(w.clicks(), ["z0"]);
 }
