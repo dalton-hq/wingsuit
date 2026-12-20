@@ -270,6 +270,8 @@ final class AppController: NSObject {
     private var hotkeyNotice = HotkeyNoticeShelf(registered: true)
 
     private let mic = MicCapture()
+    private var inputMonitor: MicInputMonitor?
+    private var microphoneUID = ""
     private let transcriber = Transcriber()
     /// Which engine transcribes (the core's `stt.engine`). Apple's runs only while it says apple.
     private var stt = SttSwitch()
@@ -344,6 +346,9 @@ final class AppController: NSObject {
         connection.onState = { [weak self] in self?.connectionChanged($0) }
         connection.onMessage = { [weak self] in self?.handle($0) }
 
+        inputMonitor = MicInputMonitor { [weak self] in self?.refreshInputs() }
+        settingsModel.inputs = MicInputs.current()
+        mic.onConfigurationChange = { [weak self] in self?.refreshInputs(force: true) }
         mic.onChunk = { [connection, transcriber, feedApple, meter = pill.model.micMeter] tNs, samples in
             meter.feed(samples, atNs: tNs)
             connection.sendAudio(tNs: tNs, samples: samples)
@@ -404,6 +409,7 @@ final class AppController: NSObject {
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         pill.model.micMeter.setEnabled(false)
         switchStt(stt.set(nil))
+        inputMonitor = nil
         mic.stop()
         hotkeys.stop()
         inputTap.stop()
@@ -590,9 +596,13 @@ final class AppController: NSObject {
             if state.settings["bar.orientation"] != nil {
                 pill.orientationChanged(PillOrientation(setting: state.settings["bar.orientation"]))
             }
+            let previousUID = microphoneUID
+            microphoneUID = state.settings[settingsKey(for: .microphone)]?.stringValue ?? ""
             let mode = ListenMode(setting: state.settings["general.listen_mode"])
             // Always on from a snapshot opens the mic only if it is already granted: no prompt here.
+            let wasOpen = session.micOpen
             if mode != session.mode { apply(session.setMode(mode), tNs: now, userInitiated: false) }
+            if previousUID != microphoneUID, wasOpen { refreshInputs(force: true) }
         default:
             break
         }
@@ -624,10 +634,29 @@ final class AppController: NSObject {
         // Queued behind the tail chunks `closeMic` just sent: one write queue, in order.
         micClosed: { [weak self] in self?.send(.micClosed(tNs: nowNs()), userInitiated: false) })
 
+    /// Switch only the audio source. Keep the current hold, hands-free session and transcriber.
+    private func refreshInputs(force: Bool = false) {
+        let inputs = MicInputs.current()
+        settingsModel.inputs = inputs
+        let route = inputs.route(microphoneUID)
+        guard session.micOpen,
+              force || !mic.isRunning || mic.deviceID != (route.preferredID ?? route.defaultID) else { return }
+        mic.stop()
+        openMic(userInitiated: false)
+        updateStatusTitle()
+    }
+
     private func openMic(userInitiated: Bool) {
         switch MicGate.decide(MicCapture.permission, userInitiated: userInitiated) {
         case .open:
-            do { try mic.start() } catch { log.error("mic failed to open: \(error)") }
+            let route = settingsModel.inputs.route(microphoneUID)
+            do {
+                try mic.start(route: route)
+                let fellBack = route.preferredID != nil && mic.deviceID != route.preferredID
+                settingsModel.failedInputUID = fellBack ? microphoneUID : nil
+            } catch {
+                log.error("mic failed to open: \(error)")
+            }
             if stt.appleActive, transcriber.currentStatus != .ready {
                 transcriber.prepare(on: sttJobs)
             }

@@ -10,7 +10,7 @@ import SwiftUI
 
 /// One settable thing in the window. Exactly one control per config key.
 enum SettingsControl: String, CaseIterable {
-    case listenMode, speakConfirms, trainingLog
+    case listenMode, microphone, speakConfirms, trainingLog
     case stt, endOfTurn, pickerEndpoint, pickerModel, quickEndpoint, quickModel, decideTimeout, ollamaURL
     case llmPlan, llmDeep, llmReason, localPlan, localDeep
     case countdown, confirmSend, confirmDelete, confirmPay, confirmPost, sensitiveApps, captureOnlyLeased, blackout
@@ -38,6 +38,7 @@ extension SettingsControl {
 func settingsKey(for control: SettingsControl) -> String {
     switch control {
     case .listenMode: return "general.listen_mode"
+    case .microphone: return "general.microphone_uid"
     case .speakConfirms: return "general.speak_confirms"
     case .trainingLog: return "general.training_log"
     case .stt: return "models.stt"
@@ -89,6 +90,7 @@ enum ControlKind: Equatable {
     case toggle
     /// A dropdown. A value that matches no option shows as itself.
     case choice([SettingsOption])
+    case microphone
     case segments([SettingsOption])
     case text(placeholder: String, monospaced: Bool)
     case stepper(min: Int, max: Int, step: Int, unit: String)
@@ -116,6 +118,8 @@ extension SettingsControl {
         switch self {
         case .listenMode:
             return .segments(options([("Hold", "hold"), ("Tap", "tap"), ("Always", "always")]))
+        case .microphone:
+            return .microphone
         case .speakConfirms, .trainingLog, .captureOnlyLeased:
             return .toggle
         case .localOnly:
@@ -278,6 +282,7 @@ enum SettingsSection: String, CaseIterable {
         case .voice:
             return [
                 SettingsGroup(heading: "Voice", rows: [
+                    row("Microphone", "Changes the input for Wingsuit only", .microphone),
                     row("Talk with ⌥ Space", "Hold to talk, tap to start and stop, or always listen", .listenMode),
                     row("Say confirms out loud", "Speaks the countdown before send, delete, pay, post", .speakConfirms),
                     row("Speech to text", "Streams words as you talk", .stt),
@@ -445,9 +450,53 @@ enum LatencyText {
 
 // MARK: - Model
 
+/// Keep a missing choice visible without exposing a hardware UID or overwriting it on unplug.
+struct MicrophoneMenu {
+    let options: [SettingsOption]
+    let label: String
+    let hint: String?
+
+    init(inputs: MicInputs, uid: String, failed: Bool) {
+        let counts = Dictionary(grouping: inputs.devices, by: \.name)
+        var seen: [String: Int] = [:]
+        var choices = [SettingsOption(label: "System Default", value: .string(""))]
+        for device in inputs.devices {
+            var name = device.name
+            if (counts[name]?.count ?? 0) > 1 {
+                seen[name, default: 0] += 1
+                name += " (\(seen[name, default: 0]))"
+            }
+            if device.id == inputs.defaultID { choices[0].label += " · \(name)" }
+            choices.append(SettingsOption(label: name, value: .string(device.uid)))
+        }
+        let selected = choices.first { $0.value == .string(uid) }
+        label = selected?.label ?? "Saved microphone unavailable"
+        if selected == nil {
+            choices.append(SettingsOption(label: label, value: .string(uid), enabled: false))
+        }
+        options = choices
+        if inputs.devices.isEmpty && inputs.defaultID == nil {
+            hint = "No microphone connected"
+        } else if uid.isEmpty && inputs.defaultID == nil {
+            hint = "No default input. Choose a microphone."
+        } else if selected == nil || failed {
+            hint = inputs.defaultID == nil ? "Choose an available microphone" : "Using \(choices[0].label)"
+        } else {
+            hint = nil
+        }
+    }
+}
+
 /// What the window shows: the core's settings, flattened to dotted keys, and the latency rows.
 /// A change shows at once and goes to the core as `settings.set`.
 final class SettingsModel: ObservableObject {
+    @Published var inputs = MicInputs()
+    @Published var failedInputUID: String?
+    var microphone: MicrophoneMenu {
+        let uid = value(.microphone)?.stringValue ?? ""
+        return MicrophoneMenu(inputs: inputs, uid: uid, failed: uid == failedInputUID)
+    }
+
     @Published var values: [String: JSONValue]
     @Published var latency: [LatencyRow]
     /// The page shown. Models and safety first, as on page 5; "Fix it" on a toast opens it too.
@@ -889,7 +938,8 @@ struct SettingsRowView: View {
 
     var body: some View {
         let shown = row.visible(model.values)
-        let hint = row.hint(model.values, report: model.ollamaReport)
+        let hint = row.controls == [.microphone] ? model.microphone.hint
+            : row.hint(model.values, report: model.ollamaReport)
         HStack(alignment: .top, spacing: 16) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(row.title).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.text)
@@ -943,6 +993,12 @@ struct SettingsControlView: View {
             }
         case let .choice(options):
             Dropdown(label: SettingsOptions.label(for: value, in: options), options: options) { model.set(control, $0) }
+        case .microphone:
+            let menu = model.microphone
+            Dropdown(label: menu.label, options: menu.options, selected: value ?? .string("")) { model.set(control, $0) }
+                .accessibilityLabel(title)
+                .accessibilityValue(menu.label)
+                .help(menu.label)
         case let .segments(options):
             Segmented(options: options, selected: value) { model.set(control, $0) }
         case let .text(placeholder, monospaced):
@@ -1660,11 +1716,12 @@ struct Segmented: View {
 struct Dropdown: View {
     var label: String
     var options: [SettingsOption]
+    var selected: JSONValue? = nil
     var onSelect: (JSONValue) -> Void
 
     var body: some View {
         Button {
-            ClosureMenu.popUp(MenuTree.build(options), onSelect: onSelect)
+            ClosureMenu.popUp(MenuTree.build(options), selected: selected, onSelect: onSelect)
         } label: {
             HStack {
                 Text(label).font(.system(size: 13)).foregroundStyle(Theme.text).lineLimit(1)
@@ -1706,20 +1763,21 @@ final class ClosureMenu: NSObject {
     @objc private func run(_ sender: NSMenuItem) { actions[sender.tag]() }
 
     /// A menu of `tree`, its groups as submenus; a pick runs `onSelect` with the item's value.
-    static func popUp(_ tree: [MenuTree], onSelect: @escaping (JSONValue) -> Void) {
+    static func popUp(_ tree: [MenuTree], selected: JSONValue? = nil, onSelect: @escaping (JSONValue) -> Void) {
         let target = ClosureMenu()
         let menu = NSMenu()
         menu.autoenablesItems = false
-        target.add(tree, to: menu, onSelect: onSelect)
+        target.add(tree, to: menu, selected: selected, onSelect: onSelect)
         withExtendedLifetime(target) {
             _ = menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
         }
     }
 
-    private func add(_ nodes: [MenuTree], to menu: NSMenu, onSelect: @escaping (JSONValue) -> Void) {
+    private func add(_ nodes: [MenuTree], to menu: NSMenu, selected: JSONValue?, onSelect: @escaping (JSONValue) -> Void) {
         for node in nodes {
             let mi = NSMenuItem(title: node.title, action: nil, keyEquivalent: "")
             if node.children.isEmpty {
+                if let selected, node.value == selected { mi.state = .on }
                 if let value = node.value, node.enabled {
                     mi.action = #selector(run(_:))
                     mi.target = self
@@ -1731,7 +1789,7 @@ final class ClosureMenu: NSObject {
             } else {
                 let sub = NSMenu(title: node.title)
                 sub.autoenablesItems = false
-                add(node.children, to: sub, onSelect: onSelect)
+                add(node.children, to: sub, selected: selected, onSelect: onSelect)
                 mi.submenu = sub
             }
             menu.addItem(mi)

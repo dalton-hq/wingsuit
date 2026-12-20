@@ -67,6 +67,7 @@ enum SettingsSamples {
     /// Page 5's settings: a big Mac whose user chose Voxtral.
     static let values: [String: JSONValue] = [
         "general.listen_mode": .string("hold"),
+        "general.microphone_uid": .string(""),
         "general.speak_confirms": .bool(false),
         "general.training_log": .bool(false),
         "models.stt": .string("voxtral"),
@@ -166,7 +167,13 @@ enum SettingsSamples {
         for key in ["models.llm_plan", "models.llm_deep", "models.llm_reason"] {
             one[key] = .string("openrouter:google/gemini-3.5-flash")
         }
+        var external = values
+        external["general.microphone_uid"] = .string("usb")
+        var unavailable = values
+        unavailable["general.microphone_uid"] = .string("headset")
         return SettingsSection.allCases.map { ("settings-\($0.rawValue)", page($0)) } + [
+            ("settings-voice-external", page(.voice, values: external)),
+            ("settings-voice-unavailable", page(.voice, values: unavailable)),
             ("settings-models-claude", page(.models, values: claude)),
             ("settings-models-advanced", page(.models, unfolded: ["Advanced"])),
             ("settings-models-consent", page(.models, prompt: .ask)),
@@ -195,6 +202,12 @@ enum SettingsSamples {
                              report: ModelsReport = report, prompt: ConsentPrompt? = nil,
                              adding: AddProvider? = nil, unfolded: Set<String> = []) -> AnyView {
         let model = SettingsModel(values: values, latency: latency)
+        if section == .voice {
+            model.inputs = MicInputs(devices: [
+                MicDevice(id: 1, uid: "built-in", name: "MacBook Pro Microphone"),
+                MicDevice(id: 2, uid: "usb", name: "USB Studio Microphone"),
+            ], defaultID: 1)
+        }
         model.section = section
         model.report = report
         model.prompt = prompt

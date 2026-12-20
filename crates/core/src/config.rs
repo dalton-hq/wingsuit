@@ -36,6 +36,7 @@ pub const COUNTDOWNS_MS: [u32; 3] = [2000, 3000, 5000];
 /// Every settable key, in the order of the settings table.
 pub const KEYS: &[&str] = &[
     "general.listen_mode",
+    "general.microphone_uid",
     "general.speak_confirms",
     "general.training_log",
     "models.stt",
@@ -153,6 +154,8 @@ pub enum Orientation {
 #[serde(default)]
 pub struct General {
     pub listen_mode: ListenMode,
+    /// Core Audio device UID. Empty follows the Mac's default input.
+    pub microphone_uid: String,
     pub speak_confirms: bool,
     pub training_log: bool,
 }
@@ -161,6 +164,7 @@ impl Default for General {
     fn default() -> Self {
         Self {
             listen_mode: ListenMode::Hold,
+            microphone_uid: String::new(),
             speak_confirms: false,
             training_log: false,
         }
