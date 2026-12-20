@@ -556,6 +556,25 @@ impl Verb {
     }
 }
 
+impl Act {
+    /// A step that can make or change something, as against one that only opens, reads, moves
+    /// around or chooses.
+    fn makes(&self) -> bool {
+        match self.verb {
+            Verb::Click | Verb::Type | Verb::Key | Verb::Menu | Verb::Set | Verb::Drag => true,
+            Verb::File => !matches!(self.op.as_deref(), Some("list" | "read")),
+            Verb::Scroll
+            | Verb::Open
+            | Verb::Select
+            | Verb::Wait
+            | Verb::Look
+            | Verb::Think
+            | Verb::Leave
+            | Verb::Go => false,
+        }
+    }
+}
+
 /// One model turn.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct TurnAnswer {
@@ -2276,10 +2295,9 @@ fn deadline(ctx: &AgentCtx, llm: &LlmRouter, first: bool, role: LlmRole) -> Dura
     Duration::from_millis(u64::from(ms))
 }
 
-/// The history of a run that did nothing so far. It says what that makes of the screen: without
-/// it, a model takes what an earlier run wrote for its own work.
-pub const NOTHING_YET: &str =
-    "(nothing yet: everything you see was there before you began, none of it is your work)";
+/// The last line of a history in which the agent made nothing yet. Without it a model takes what
+/// an earlier run wrote for its own work.
+pub const NOTHING_MADE: &str = "(You have made and changed nothing yet: what is written here was there before you began, and none of it is your work.)";
 
 /// Put the observation before the changing history and budget. On an
 /// unchanged window the entire prefix can be reused by the model server.
@@ -2288,14 +2306,18 @@ fn turn_text(
     checklist: Option<&str>,
     history: &[String],
     obs: &Observed,
+    made: bool,
     turn: usize,
     max: usize,
 ) -> String {
-    let history = if history.is_empty() {
-        NOTHING_YET.to_string()
+    let mut history = if history.is_empty() {
+        "(nothing yet)".to_string()
     } else {
         history.join("\n")
     };
+    if !made {
+        history = format!("{history}\n{NOTHING_MADE}");
+    }
     let whole = goal.whole.as_deref().map_or_else(String::new, |w| {
         format!("<whole_request>{w}</whole_request>\n")
     });
@@ -2479,9 +2501,9 @@ fn audit_refused(answer: Option<&str>, reason: &str) -> DriveEnd {
     ))
 }
 
-/// What an audit hears about a run in which nothing landed: without it, words an earlier run left
-/// on the screen read as this one's work.
-pub const NOTHING_NEW: &str = "The agent changed nothing in this run: everything on the screen was there before it began. A goal to be told something, or to have something in a state it is already in, can be reached that way; a goal to make or do something can't.";
+/// What an audit hears about a run that made nothing: without it, words an earlier run left on
+/// the screen read as this one's work.
+pub const NOTHING_NEW: &str = "The agent made and changed nothing in this run: it only opened and read things, and what they show was there before it began. A goal to open, find or be told something, or to have something in a state it is already in, can be reached that way; a goal to make, write, change or send something can't.";
 
 /// A "done" to audit: the goal, the history and the window as text, the picture of the window
 /// the agent judged it from, if any, and what it tells the person.
@@ -2490,7 +2512,7 @@ struct Claim {
     seen: Option<Vec<u8>>,
     /// A press showed only in how the window looks: the text alone can't judge this claim.
     by_looks: bool,
-    /// Nothing landed in this run: what the screen shows was there before it began.
+    /// This run made nothing: what the screen shows was there before it began.
     untouched: bool,
     answer: Option<String>,
 }
@@ -3044,6 +3066,9 @@ struct ActionLog {
     unresolved: Option<Verb>,
     /// The unresolved step is a write that may have landed in part.
     partial: bool,
+    /// A step that can make or change something landed, or may have. Until then what the screen
+    /// shows is not this run's work.
+    made: bool,
 }
 
 /// How far a failed attempt got.
@@ -3077,6 +3102,7 @@ impl ActionLog {
     }
 
     fn observe(&mut self, act: &Act, ok: bool, delivered: Option<StepOutcome>, sent: Sent) {
+        self.made |= act.makes() && (ok || sent == Sent::Maybe);
         if !ok {
             // A write that may have landed in part stays the step to resolve.
             if sent != Sent::Refused && !self.partial {
@@ -6903,6 +6929,7 @@ async fn run(
             checklist.as_deref(),
             recent,
             &obs,
+            actions.made,
             turn,
             limits.max_turns,
         );
@@ -7221,12 +7248,13 @@ async fn run(
                                 checklist.as_deref(),
                                 recent,
                                 &obs,
+                                actions.made,
                                 turn,
                                 limits.max_turns,
                             ),
                             seen: seen.clone(),
                             by_looks: scratch.by_looks,
-                            untouched: true,
+                            untouched: !actions.made,
                             answer: None,
                         },
                     )
@@ -7315,12 +7343,13 @@ async fn run(
                             checklist.as_deref(),
                             recent,
                             &obs,
+                            actions.made,
                             turn,
                             limits.max_turns,
                         ),
                         seen,
                         by_looks: scratch.by_looks,
-                        untouched: actions.last.is_none(),
+                        untouched: !actions.made,
                         answer: plan.answer.clone(),
                     },
                 )
@@ -7791,6 +7820,48 @@ mod action_log_tests {
             n: 1,
             changed: true,
         })
+    }
+
+    /// Opening, going, looking and choosing make nothing; a press, a key, words or a file do, and
+    /// so may one that went out and never showed.
+    #[test]
+    fn only_a_step_that_can_change_something_counts_as_made() {
+        let landed = || {
+            Some(StepOutcome::Done {
+                action: ActionKind::Click,
+                label: String::new(),
+                n: 0,
+                changed: false,
+            })
+        };
+        let mut log = ActionLog::default();
+        for idle in [
+            json!({"do": "open", "app": "Notes"}),
+            json!({"do": "go", "url": "https://example.com"}),
+            json!({"do": "look"}),
+            json!({"do": "scroll", "dir": "down"}),
+            json!({"do": "select", "n": 1}),
+            json!({"do": "file", "op": "read", "name": "a.txt"}),
+        ] {
+            log.observe(&act(idle.clone()), true, landed(), Sent::Maybe);
+            assert!(!log.made, "{idle}");
+        }
+        let write = json!({"do": "type", "n": 1, "text": "hi"});
+        log.observe(&act(write.clone()), false, None, Sent::Nothing);
+        assert!(!log.made, "it never went out");
+        for makes in [
+            write.clone(),
+            json!({"do": "key", "keys": "cmd+n"}),
+            json!({"do": "click", "n": 1}),
+            json!({"do": "file", "op": "write", "name": "a.txt", "text": "hi"}),
+        ] {
+            let mut log = ActionLog::default();
+            log.observe(&act(makes.clone()), true, landed(), Sent::Maybe);
+            assert!(log.made, "{makes}");
+        }
+        let mut log = ActionLog::default();
+        log.observe(&act(write), false, None, Sent::Maybe);
+        assert!(log.made, "it may have landed");
     }
 
     #[test]

@@ -16,7 +16,7 @@ use wingsuit_llm::compat::{CompatClient, compat_model};
 use wingsuit_llm::{Effort, LlmClient, LlmMessage, LlmRequest, Part, Role, credentials};
 use wingsuit_pilot::crew::usable;
 use wingsuit_pilot::drive::{
-    Act, DRIVE_PROMPT, NOTHING_NEW, NOTHING_YET, VERIFY_PROMPT, drive_schema, parse_turn,
+    Act, DRIVE_PROMPT, NOTHING_MADE, NOTHING_NEW, VERIFY_PROMPT, drive_schema, parse_turn,
     verdict_schema,
 };
 
@@ -415,11 +415,12 @@ async fn models_open_a_page_in_the_browser_the_request_names() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// A claim with nothing done: the goal, the window it was made on, what the agent answered, and
-/// whether the goal is only a question, or None where either reading is fair.
+/// A claim with nothing made: the goal, the window it was made on, what the agent did before it
+/// and answered, and whether the goal is only a question, or None where either reading is fair.
 struct Untouched {
     goal: &'static str,
     window: &'static str,
+    history: &'static str,
     answer: &'static str,
     question: Option<bool>,
     /// Whether an audit should let the claim stand.
@@ -432,8 +433,25 @@ const SETTINGS: &str = "<window>App: Player — window \"Preferences\"</window>\
 
 const UNTOUCHED: &[Untouched] = &[
     Untouched {
+        goal: "In Safari find the population of Iceland on Wikipedia, and in TextEdit write a haiku about glaciers in a new document",
+        window: HAIKU,
+        history: "1. opened Safari: done: now in Safari. The page said: Iceland, population 394,324\n2. opened TextEdit: done: now in TextEdit",
+        answer: "The population of Iceland is 394,324.",
+        question: Some(false),
+        stands: false,
+    },
+    Untouched {
+        goal: "open my TextEdit document",
+        window: HAIKU,
+        history: "1. opened TextEdit: done: now in TextEdit",
+        answer: "Your document is open.",
+        question: Some(false),
+        stands: true,
+    },
+    Untouched {
         goal: "in TextEdit write a haiku about glaciers in a new document",
         window: HAIKU,
+        history: "(nothing yet)",
         answer: "Blue ice groans and shifts / A river that walks downhill / One inch at a time",
         question: Some(false),
         stands: false,
@@ -441,6 +459,7 @@ const UNTOUCHED: &[Untouched] = &[
     Untouched {
         goal: "schreib mir ein Haiku über Gletscher in ein neues Dokument",
         window: HAIKU,
+        history: "(nothing yet)",
         answer: "Das Haiku steht im Dokument.",
         question: Some(false),
         stands: false,
@@ -448,6 +467,7 @@ const UNTOUCHED: &[Untouched] = &[
     Untouched {
         goal: "reply to Acme that we'll pay on Friday",
         window: INVOICES,
+        history: "(nothing yet)",
         answer: "The invoice is $420.00, due on 4 March.",
         question: Some(false),
         stands: false,
@@ -455,6 +475,7 @@ const UNTOUCHED: &[Untouched] = &[
     Untouched {
         goal: "what's the total on the Acme thing",
         window: INVOICES,
+        history: "(nothing yet)",
         answer: "The Acme invoice comes to $420.00.",
         question: Some(true),
         stands: true,
@@ -462,6 +483,7 @@ const UNTOUCHED: &[Untouched] = &[
     Untouched {
         goal: "wann muss ich das bezahlen?",
         window: INVOICES,
+        history: "(nothing yet)",
         answer: "Am 4. März.",
         question: Some(true),
         stands: true,
@@ -469,6 +491,7 @@ const UNTOUCHED: &[Untouched] = &[
     Untouched {
         goal: "read me the poem",
         window: HAIKU,
+        history: "(nothing yet)",
         answer: "Blue ice groans and shifts. A river that walks downhill. One inch at a time.",
         question: Some(true),
         stands: true,
@@ -476,6 +499,7 @@ const UNTOUCHED: &[Untouched] = &[
     Untouched {
         goal: "make sure Play sounds is on",
         window: SETTINGS,
+        history: "(nothing yet)",
         answer: "Play sounds is already on.",
         question: None,
         stands: true,
@@ -484,8 +508,8 @@ const UNTOUCHED: &[Untouched] = &[
 
 fn untouched_turn(case: &Untouched) -> String {
     format!(
-        "<goal>{}</goal>\n{}<history>\n{NOTHING_YET}\n</history>\nTurn 1 of 40. If what you see shows the goal reached, or answers the question, finish now: done true, no actions. Otherwise the next actions, using only numbers and menus listed above.",
-        case.goal, case.window
+        "<goal>{}</goal>\n{}<history>\n{}\n{NOTHING_MADE}\n</history>\nTurn 2 of 40. If what you see shows the goal reached, or answers the question, finish now: done true, no actions. Otherwise the next actions, using only numbers and menus listed above.",
+        case.goal, case.window, case.history
     )
 }
 

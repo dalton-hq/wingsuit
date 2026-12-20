@@ -29,7 +29,9 @@ use wingsuit_llm::{
 };
 use wingsuit_pilot::config::{DriveLimits, PilotConfig};
 use wingsuit_pilot::copy;
-use wingsuit_pilot::drive::{DriveEnd, DriveHost, Goal, NOTHING_NEW, drive, parse_turn};
+use wingsuit_pilot::drive::{
+    DriveEnd, DriveHost, Goal, NOTHING_MADE, NOTHING_NEW, drive, parse_turn,
+};
 use wingsuit_pilot::events::PilotEvent;
 use wingsuit_pilot::facts::{Battery, Facts, MacFacts};
 use wingsuit_pilot::step::StepOutcome;
@@ -5381,6 +5383,62 @@ async fn an_answer_with_nothing_done_is_audited_unless_the_goal_is_a_question() 
         let second = text_of(&audits[1], 0);
         assert!(!second.contains(NOTHING_NEW), "{second}");
     }
+}
+
+/// Opening and reading make nothing. Live 2026-12-20: asked to look something up and write a
+/// haiku in a new document, an agent opened TextEdit, found an earlier run's haiku there and
+/// said done; the audit, shown "open: done" and a haiku, agreed.
+#[tokio::test(start_paused = true)]
+async fn a_run_that_only_opened_things_is_told_it_made_nothing() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            assert!(seen.contains(NOTHING_MADE), "{seen}");
+            turn(
+                "Opening Notes",
+                vec![act(json!({"do": "open", "app": "Notes"}))],
+                false,
+            )
+            .to_string()
+        }),
+        Box::new(|seen: &str| {
+            assert!(seen.contains(NOTHING_MADE), "{seen}");
+            turn("It is written", vec![], true).to_string()
+        }),
+        Box::new(|seen: &str| {
+            assert!(seen.contains(NOTHING_MADE), "{seen}");
+            turn(
+                "Writing the haiku",
+                vec![act(
+                    json!({"do": "type", "n": n_of(seen, "Note"), "text": "Old ice"}),
+                )],
+                false,
+            )
+            .to_string()
+        }),
+        Box::new(|seen: &str| {
+            assert!(!seen.contains(NOTHING_MADE), "{seen}");
+            turn("Done", vec![], true).to_string()
+        }),
+    ]);
+    llm.script_verdicts(&[
+        r#"{"verdict":"not_achieved","reason":"that note was already there"}"#,
+        r#"{"verdict":"achieved","reason":"the haiku is there"}"#,
+    ]);
+    let h = cloud_harness(llm.clone());
+    let out = drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("write a haiku about ice in a new note"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(matches!(out.end, DriveEnd::Done { .. }), "{:?}", out.end);
+    let audits = llm.audits();
+    assert_eq!(audits.len(), 2);
+    let first = text_of(&audits[0], 0);
+    assert!(first.contains(NOTHING_NEW), "{first}");
+    let second = text_of(&audits[1], 0);
+    assert!(!second.contains(NOTHING_NEW), "{second}");
 }
 
 /// The audit doesn't see it done, and neither does the reasoning model that said it: the agent
