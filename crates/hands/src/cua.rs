@@ -230,6 +230,18 @@ fn check_refusal(result: &Value) -> Result<(), DriverError> {
 /// cua-driver's code for a call that threw: its text is the only account of why.
 const GENERIC_FAILURE: &str = "tool_invocation_failed";
 
+/// A double- or right-click goes by the element's own action (AXOpen, AXShowMenu). One the
+/// element lists but the app refuses comes back as a failed tool, in the driver's own words.
+/// What the agent has to know is that the press isn't taken in the background.
+fn press_refused(e: DriverError) -> DriverError {
+    match e {
+        DriverError::Protocol(why) if why.starts_with(GENERIC_FAILURE) => {
+            DriverError::BackgroundUnsupported(GENERIC_FAILURE.into())
+        }
+        e => e,
+    }
+}
+
 /// cua-driver's code for a value a pop-up or menu does not offer.
 const OPTION_NOT_FOUND: &str = "option_not_found";
 
@@ -2101,7 +2113,9 @@ impl Driver for CuaMcpDriver {
         if press.modifier().is_some() && !lent {
             return Err(DriverError::BackgroundUnsupported("modified_click".into()));
         }
-        self.act_on(&mut slot, target.win, tool, args).await
+        self.act_on(&mut slot, target.win, tool, args)
+            .await
+            .map_err(press_refused)
     }
 
     async fn click_point(

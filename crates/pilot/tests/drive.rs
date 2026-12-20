@@ -12395,9 +12395,188 @@ async fn a_spot_clicked_after_the_person_kept_their_mouse_is_not_sent_to_the_mou
     drive(&h.s.ctx, &mail_win(), &goal("flag it"), h.host.as_ref()).await;
     assert_eq!(mouse_asks(&h), 1);
     let after = llm.seen(4);
-    assert!(after.contains("done in the background"), "{after}");
+    assert!(after.contains("in the background"), "{after}");
     assert!(!after.contains("again with mouse_click"), "{after}");
     assert!(after.contains("kept their mouse"), "{after}");
+}
+
+/// Three spots of a board, planned as one batch.
+fn three_spots() -> Turn {
+    says(turn(
+        "Filling the board",
+        vec![
+            act(json!({"do": "click", "at": [20, 20]})),
+            act(json!({"do": "click", "at": [60, 20]})),
+            act(json!({"do": "click", "at": [100, 20]})),
+        ],
+        false,
+    ))
+}
+
+/// Live 2026-12-20: 48 spots of a board were clicked in the background of a page that takes only
+/// a real mouse. None landed, and the whole board was worked out a second time (45 s) to click
+/// it again. The first spot of a batch is checked in the window's pixels: when nothing near it
+/// changed, the mouse is asked for there and then, and the batch goes on with it.
+#[tokio::test(start_paused = true)]
+async fn a_board_the_background_cant_reach_goes_to_the_mouse_after_one_click() {
+    let llm = ScriptLlm::new(vec![
+        look(),
+        three_spots(),
+        says(turn("Filled", vec![], true)),
+    ]);
+    let h = mouse_harness(llm.clone());
+    let out = drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("finish the board"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(out.end, DriveEnd::Done { answer: None }, "{out:?}");
+    assert_eq!(mouse_asks(&h), 1);
+    let clicks = mouse_clicks(&h.s.fake);
+    let (front, background): (Vec<(f64, f64, bool)>, Vec<_>) =
+        clicks.iter().copied().partition(|c| c.2);
+    assert_eq!(background.len(), 1, "{clicks:?}");
+    assert_eq!(front.len(), 3, "{clicks:?}");
+    assert_eq!(
+        (front[0].0, front[0].1),
+        (background[0].0, background[0].1),
+        "the spot that did not land goes again"
+    );
+    assert_eq!(llm.requests().len(), 3, "planned once");
+}
+
+/// The person keeps their mouse: the rest of the batch would go to spots the background can't
+/// reach, so it stops, and the next turn is told.
+#[tokio::test(start_paused = true)]
+async fn a_board_the_background_cant_reach_stops_when_the_mouse_is_kept() {
+    let llm = ScriptLlm::new(vec![
+        look(),
+        three_spots(),
+        says(turn("Stopping", vec![], true)),
+    ]);
+    let h = mouse_harness(llm.clone());
+    *h.host.mouse.lock().unwrap() = None;
+    drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("finish the board"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(mouse_asks(&h), 1);
+    assert_eq!(mouse_clicks(&h.s.fake).len(), 1);
+    let next = llm.seen(2);
+    assert!(next.contains("kept their mouse"), "{next}");
+    assert!(!next.contains("again with mouse_click"), "{next}");
+}
+
+/// One spot alone may be one that shows nothing (a click to deselect): the next turn is told
+/// nothing changed there, and nobody is asked for their mouse yet.
+#[tokio::test(start_paused = true)]
+async fn one_spot_that_shows_nothing_is_the_next_turns_to_judge() {
+    let llm = ScriptLlm::new(vec![
+        look(),
+        says(turn(
+            "Clicking the spot",
+            vec![act(json!({"do": "click", "at": [20, 20]}))],
+            false,
+        )),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = mouse_harness(llm.clone());
+    drive(&h.s.ctx, &mail_win(), &goal("flag it"), h.host.as_ref()).await;
+    assert_eq!(mouse_asks(&h), 0);
+    assert_eq!(mouse_clicks(&h.s.fake).len(), 1);
+    let next = llm.seen(2);
+    assert!(next.contains("nothing near it changed"), "{next}");
+    assert!(
+        next.contains("click the spot again with mouse_click"),
+        "{next}"
+    );
+}
+
+/// Live 2026-12-20: 39 clicks with the person's mouse took 43 s, and half of each was a read of
+/// the window the click before it had just made. In a batch the read that shows one click landed
+/// is the read the next one is placed on.
+#[tokio::test(start_paused = true)]
+async fn a_batch_of_mouse_clicks_reads_the_window_once_a_click() {
+    let llm = ScriptLlm::new(vec![
+        look(),
+        Box::new(|seen: &str| {
+            let click = |label: &str| {
+                let n = n_of(seen, label);
+                act(json!({"do": "click", "n": n, "how": "mouse"}))
+            };
+            turn(
+                "Flagging",
+                vec![click("Flag"), click("Save"), click("Reply")],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = mouse_harness_on(llm.clone());
+    h.s.fake.on_click(&token_of("Save"), |s| {
+        if let Some(save) = s.elements.iter_mut().find(|e| e.label == "Save") {
+            save.label = "Saved".into();
+        }
+    });
+    drive(&h.s.ctx, &mail_win(), &goal("flag it"), h.host.as_ref()).await;
+    let calls = h.s.fake.calls();
+    let clicks: Vec<usize> = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| matches!(c, DriverCall::ClickPoint { .. }))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(clicks.len(), 3, "{calls:?}");
+    for pair in clicks.windows(2) {
+        let reads = calls[pair[0]..pair[1]]
+            .iter()
+            .filter(|c| matches!(c, DriverCall::Snapshot { win, .. } if *win == MAIL))
+            .count();
+        assert_eq!(reads, 1, "{:?}", &calls[pair[0]..=pair[1]]);
+    }
+}
+
+/// Live 2026-12-20: text typed into a web editor that draws its own words changed nothing the
+/// read shows, and the quick model typed it twice more, blind. After text that shows nothing,
+/// the next turn sees the window.
+#[tokio::test(start_paused = true)]
+async fn after_typing_that_shows_nothing_the_next_turn_sees_the_window() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Subject");
+            turn(
+                "Writing",
+                vec![act(json!({"do": "type", "n": n, "text": " see you there"}))],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = mouse_harness_on(llm.clone());
+    h.s.fake.drops_text(MAIL);
+    drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("add see you there"),
+        h.host.as_ref(),
+    )
+    .await;
+    let next = llm.seen(1);
+    assert!(next.contains("nothing visibly changed"), "{next}");
+    let pictured = llm.requests()[1]
+        .1
+        .messages
+        .iter()
+        .flat_map(|m| &m.parts)
+        .any(|part| matches!(part, Part::ImagePng(_)));
+    assert!(pictured, "the next turn has a picture");
 }
 
 /// The keys the loop pressed, and whether each went with the foreground allowed.

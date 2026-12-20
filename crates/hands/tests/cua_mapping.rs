@@ -1896,6 +1896,27 @@ async fn double_and_right_click_go_by_token_in_the_background() {
     }
 }
 
+/// Live 2026-12-20: a double-click on an item that lists AXOpen and refuses it failed with the
+/// driver's own words ("AXOpen returned -25205 for element [55]"), which tell the agent nothing.
+/// It is a press the app doesn't take in the background, like any other.
+#[tokio::test]
+async fn a_double_click_the_app_refuses_is_not_taken_in_the_background() {
+    let fake = FakeCua::new(&[]);
+    let d = fake.driver();
+    fake.reply_once(
+        "double_click",
+        json!({
+            "isError": true,
+            "content": [{"type": "text", "text": "double_click failed: AXOpen returned -25205 for element [55]"}],
+            "structuredContent": {"code": "tool_invocation_failed"}
+        }),
+    );
+    assert!(matches!(
+        d.press_as("A", &text_area(), Press::Double).await,
+        Err(DriverError::BackgroundUnsupported(_))
+    ));
+}
+
 /// A drag goes press, move and release in the window's own capture pixels, in the background,
 /// with no new-window wait. It names no capture (cua's drag takes none: it maps the points
 /// against the session's last screenshot of the window, which is the drag's own capture), holds

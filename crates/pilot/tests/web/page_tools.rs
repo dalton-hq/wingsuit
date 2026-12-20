@@ -333,7 +333,10 @@ fn drawn_board() -> (WindowSnapshot, Vec<u8>) {
     let mut delete = el(71, "AXButton", "Delete account", r(40., 200.));
     delete.path = "AXWindow/AXWebArea/AXGroup/AXButton".into();
     page.elements.extend([cell, delete]);
-    let pixels = vec![255u8; 800 * 600 * 3];
+    (page, board_png(&vec![255u8; 800 * 600 * 3]))
+}
+
+fn board_png(pixels: &[u8]) -> Vec<u8> {
     let mut png = Vec::new();
     let mut encoder = png::Encoder::new(&mut png, 800, 600);
     encoder.set_color(png::ColorType::Rgb);
@@ -341,9 +344,20 @@ fn drawn_board() -> (WindowSnapshot, Vec<u8>) {
     encoder
         .write_header()
         .unwrap()
-        .write_image_data(&pixels)
+        .write_image_data(pixels)
         .unwrap();
-    (page, png)
+    png
+}
+
+/// [`drawn_board`]'s window with a dark dot around (325, 325) on screen.
+fn board_with_a_dot() -> Vec<u8> {
+    let mut pixels = vec![255u8; 800 * 600 * 3];
+    for y in 318..332 {
+        for x in 318..332 {
+            pixels[(y * 800 + x) * 3..][..3].fill(20);
+        }
+    }
+    board_png(&pixels)
 }
 
 /// Text typed with no number after a click at a spot goes where the spot is, never into the
@@ -504,6 +518,38 @@ async fn a_spot_clicked_in_the_background_says_how_to_click_it_again() {
         after.contains("click the spot again with mouse_click"),
         "{after}"
     );
+}
+
+/// A board that takes background clicks: the first spot shows in the pixels, so the batch goes on
+/// in the background and nobody is asked for their mouse.
+#[tokio::test(start_paused = true)]
+async fn a_board_that_takes_background_clicks_never_asks_for_the_mouse() {
+    let look = r#"{"note":"Reading the board","actions":[{"do":"look"}],"answer":null,"ask":null,"done":false}"#;
+    let spots = r#"{"note":"Placing circles","actions":[{"do":"click","at":[325,245]},{"do":"click","at":[327,247]},{"do":"click","at":[329,249]}],"answer":null,"ask":null,"done":false}"#;
+    let (page, png) = drawn_board();
+    let win = page.info.win;
+    let cell = page.elements[2].token.clone();
+    let (p, _, llm) = page_pilot_on(page, &[look, spots, SOLVED, VERDICT]);
+    p.fake.set_capture(win, png);
+    p.fake.points_land(win);
+    // A dot where the click lands, in the window's pixels.
+    let fake = p.fake.clone();
+    p.fake
+        .on_click(&cell, move |_| fake.set_capture(win, board_with_a_dot()));
+    panel(&p, "nyt wordle is open in safari, finish the game").await;
+    let points = p
+        .fake
+        .calls()
+        .iter()
+        .filter(|c| matches!(c, DriverCall::ClickPoint { .. }))
+        .count();
+    assert_eq!(points, 3);
+    assert!(
+        marks_named(&p.sink, wingsuit_trace::names::DRIVE_MOUSE_ASK).is_empty(),
+        "nobody is asked for the mouse"
+    );
+    let after = shown(&llm.requests()[2].1);
+    assert!(after.contains("done in the background"), "{after}");
 }
 
 /// A think hands the next turn to the reasoning model with the window's picture: a board drawn

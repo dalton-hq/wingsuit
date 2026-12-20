@@ -2882,6 +2882,25 @@ impl ActionLog {
     }
 }
 
+/// A read of a window that shows what a click did.
+struct Reread {
+    at: Instant,
+    snap: WindowSnapshot,
+}
+
+impl Reread {
+    /// How old the read may be for the next click to be placed on it: the next action of a
+    /// batch starts at once.
+    const FRESH: Duration = Duration::from_millis(300);
+
+    /// The read in `slot`, when it is of `win` and fresh.
+    fn take(slot: &mut Option<Self>, win: &WindowInfo) -> Option<WindowSnapshot> {
+        slot.take()
+            .filter(|r| r.snap.info.win == win.win && r.at.elapsed() < Self::FRESH)
+            .map(|r| r.snap)
+    }
+}
+
 /// What a batch carries from one action to the next.
 #[derive(Default)]
 struct Scratch {
@@ -2949,6 +2968,14 @@ struct Scratch {
     /// The window whose page ignored a press and took a background click at the point: the rest
     /// of the goal clicks it there.
     point_lands: Option<wingsuit_proto::screen::WindowRef>,
+    /// The window where a background click at a spot showed in the pixels: the rest go unchecked.
+    spots_land: Option<wingsuit_proto::screen::WindowRef>,
+    /// More clicks at spots follow in this batch.
+    more_spots: bool,
+    /// The window as the last click at a point left it, read to see that the click landed.
+    after: Option<Reread>,
+    /// The same, from the action just before this one: where this click is placed.
+    before: Option<Reread>,
     /// The page controls this batch clicked (window, whole-point frame, batch): the batch has
     /// changed the page it planned on, so a control is found again where it was.
     touched: Vec<(wingsuit_proto::screen::WindowRef, [i64; 4], usize)>,
@@ -4414,7 +4441,9 @@ async fn act_one(
                     front: false,
                     wait: POINTER_SETTLE,
                 };
-                return match by_pointer(ctx, win, &request, None, host, ticket, how, goal).await {
+                return match by_pointer(ctx, win, &request, None, host, ticket, how, scratch, goal)
+                    .await
+                {
                     Ok(Pointed::Still) => Did::failed(POINTER_NO_CHANGE),
                     Ok(_) => {
                         // A click that landed is a real result, like a press's receipt.
@@ -4802,7 +4831,11 @@ async fn act_one(
                 front: false,
                 wait: COMMIT_SETTLE,
             };
-            match by_pointer(ctx, win, request, baseline, host, ticket, commit, goal).await {
+            match by_pointer(
+                ctx, win, request, baseline, host, ticket, commit, scratch, goal,
+            )
+            .await
+            {
                 Ok(Pointed::Moved | Pointed::Late) => {
                     return Did {
                         ok: true,
@@ -5041,6 +5074,11 @@ async fn act_one(
             } else if changed {
                 Did::ok("done")
             } else {
+                // Text that shows nowhere may be in a page that draws its own words, or nowhere
+                // at all: the next turn sees the window rather than typing it again.
+                if matches!(act.verb, Verb::Type | Verb::Set) {
+                    scratch.pictures = true;
+                }
                 Did::ok("done, but nothing visibly changed")
             }
         }
@@ -5219,6 +5257,14 @@ async fn click_at(
     if let Err(did) = count_down(ctx, win, goal, risk, what).await {
         return did;
     }
+    let mut front = mouse_lent(scratch, host, win);
+    // Some pages and apps take no background click at a point, and their text can't tell. The
+    // first one in a window is checked in its pixels, before a whole board goes the same way.
+    let before = if !front && risk.is_none() && scratch.spots_land != Some(win.win) {
+        verify::capture(ctx, win).await
+    } else {
+        None
+    };
     match ticket.current(ctx) {
         Ok(true) => {}
         Ok(false) => {
@@ -5233,27 +5279,38 @@ async fn click_at(
         Err(end) => return Did::end(false, "stopped", end),
     }
     scratch.refused = false;
-    let front = mouse_lent(scratch, host, win);
-    let clicked = if front {
-        host.click_in_front(&ctx.session, win.win, x, y).await
-    } else {
-        match ctx.driver.click_point(&ctx.session, win.win, x, y).await {
-            Err(wingsuit_hands::DriverError::ScreenLocked) => {
-                return Did::end(
-                    false,
-                    "stopped: the screen is locked",
-                    blocked_end(ctx, copy::SCREEN_LOCKED),
-                );
-            }
-            done => Some(done.map_err(|e| e.to_string())),
-        }
+    let mut clicked = match click_point(ctx, win, (x, y), front, host, goal).await {
+        Ok(clicked) => clicked,
+        Err(did) => return did,
     };
-    ctx.tracer.mark(
-        names::DRIVE_POINTER,
-        Some(goal.utterance),
-        Some(&ctx.name),
-        json!({"front": front, "spot": true, "ok": matches!(clicked, Some(Ok(_)))}),
-    );
+    let mut said = None;
+    if let (Some(before), Some(Ok(_))) = (&before, &clicked) {
+        match spot_shows(ctx, win, before, obs.snap.info.frame, (x, y)).await {
+            Err(did) => return did,
+            Ok(Some(true)) => scratch.spots_land = Some(win.win),
+            Ok(Some(false)) if scratch.more_spots => {
+                match borrow_mouse(ctx, win, host, scratch, goal, MouseCause::Spots).await {
+                    Err(did) => return did,
+                    Ok(false) => {
+                        scratch.pictures = true;
+                        return Did::failed(SPOT_UNREACHED);
+                    }
+                    Ok(true) => {
+                        front = true;
+                        clicked = match click_point(ctx, win, (x, y), front, host, goal).await {
+                            Ok(clicked) => clicked,
+                            Err(did) => return did,
+                        };
+                    }
+                }
+            }
+            Ok(Some(false)) if scratch.pointer_asked == Some(win.win) => {
+                said = Some(SPOT_UNREACHED);
+            }
+            Ok(Some(false)) => said = Some(SPOT_STILL),
+            Ok(None) => {}
+        }
+    }
     match clicked {
         None => Did::end(false, "stopped", DriveEnd::Cancelled),
         Some(Err(why)) => Did::failed(why),
@@ -5276,13 +5333,78 @@ async fn click_at(
                 changed: true,
             });
             scratch.front_keys = front.then_some((win.win, (x, y)));
-            Did::ok(if front {
-                MOUSE_SPOT
-            } else if scratch.pointer_asked == Some(win.win) {
-                SPOT_KEPT
-            } else {
-                SPOT_IN_BACKGROUND
+            Did::ok(match said {
+                Some(said) => said,
+                None if front => MOUSE_SPOT,
+                None if scratch.pointer_asked == Some(win.win) => SPOT_KEPT,
+                None => SPOT_IN_BACKGROUND,
             })
+        }
+    }
+}
+
+/// One click at a point of `win`, with the person's mouse (lent) or in the background. `None`
+/// when the run was stopped.
+async fn click_point(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    (x, y): (f64, f64),
+    front: bool,
+    host: &dyn DriveHost,
+    goal: &Goal,
+) -> Result<Option<Result<(), String>>, Did> {
+    let clicked = if front {
+        host.click_in_front(&ctx.session, win.win, x, y)
+            .await
+            .map(|done| done.map(drop))
+    } else {
+        match ctx.driver.click_point(&ctx.session, win.win, x, y).await {
+            Err(wingsuit_hands::DriverError::ScreenLocked) => {
+                return Err(Did::end(
+                    false,
+                    "stopped: the screen is locked",
+                    blocked_end(ctx, copy::SCREEN_LOCKED),
+                ));
+            }
+            done => Some(done.map(drop).map_err(|e| e.to_string())),
+        }
+    };
+    ctx.tracer.mark(
+        names::DRIVE_POINTER,
+        Some(goal.utterance),
+        Some(&ctx.name),
+        json!({"front": front, "spot": true, "ok": matches!(clicked, Some(Ok(())))}),
+    );
+    Ok(clicked)
+}
+
+/// How long a spot gets to show a click in the window's pixels.
+const SPOT_SETTLE: Duration = Duration::from_millis(700);
+/// How long after a click, or after a capture that shows nothing yet, the next capture is taken.
+const SPOT_POLL: Duration = Duration::from_millis(150);
+
+/// Whether a click at `at` shows in the window's pixels, against `before`, the window as it was.
+/// `None` when it can't be told (no capture, another size).
+async fn spot_shows(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    before: &[u8],
+    frame: Rect,
+    at: (f64, f64),
+) -> Result<Option<bool>, Did> {
+    let started = Instant::now();
+    loop {
+        tokio::select! {
+            biased;
+            () = ctx.cancel.cancelled() => return Err(Did::end(false, "stopped", DriveEnd::Cancelled)),
+            () = sleep(SPOT_POLL) => {}
+        }
+        let Some(after) = verify::capture(ctx, win).await else {
+            return Ok(None);
+        };
+        let shows = crate::vision::click_shows(before, &after, frame, at);
+        if shows != Some(false) || started.elapsed() >= SPOT_SETTLE {
+            return Ok(shows);
         }
     }
 }
@@ -5307,7 +5429,11 @@ async fn pointer_ladder(
         front: false,
         wait: POINTER_SETTLE,
     };
-    match by_pointer(ctx, win, request, baseline, host, ticket, background, goal).await? {
+    match by_pointer(
+        ctx, win, request, baseline, host, ticket, background, scratch, goal,
+    )
+    .await?
+    {
         Pointed::Late => return Ok(true),
         Pointed::Moved => {
             scratch.point_lands = Some(win.win);
@@ -5334,7 +5460,9 @@ async fn pointer_ladder(
         front: true,
         wait: POINTER_SETTLE,
     };
-    if by_pointer(ctx, win, request, None, host, ticket, mouse, goal).await? == Pointed::Still {
+    if by_pointer(ctx, win, request, None, host, ticket, mouse, scratch, goal).await?
+        == Pointed::Still
+    {
         Err(Did::failed(POINTER_NO_CHANGE))
     } else {
         Ok(true)
@@ -5352,6 +5480,8 @@ enum MouseCause {
     Lent,
     /// A page press and a background click at its point both changed nothing.
     Ladder,
+    /// The first of several spots clicked in the background showed nothing in the pixels.
+    Spots,
 }
 
 impl MouseCause {
@@ -5361,6 +5491,7 @@ impl MouseCause {
             Self::Repeat => "repeat",
             Self::Lent => "lent",
             Self::Ladder => "ladder",
+            Self::Spots => "spots",
         }
     }
 }
@@ -5409,6 +5540,10 @@ async fn changed_elsewhere(ctx: &AgentCtx, win: &WindowInfo, scratch: &mut Scrat
     now != before
 }
 
+/// A spot clicked in the background that showed nothing in the window's pixels.
+const SPOT_STILL: &str = "clicked in the background, but nothing near it changed in the window's picture: the background may not reach it. If the next picture shows nothing there either, click the spot again with mouse_click";
+/// The same, when the person kept their mouse.
+const SPOT_UNREACHED: &str = "clicked in the background, but nothing near it changed, and the person kept their mouse for this window: the background can't reach that spot, so never click it again. Go another way, or finish the rest and end by asking them to do that part";
 /// A spot clicked in the background, and what to do when the picture shows it did nothing.
 const SPOT_IN_BACKGROUND: &str = "done in the background: the next picture shows what it did. If it shows nothing changed, click the spot again with mouse_click";
 /// The same, in a window where the person kept their mouse.
@@ -5654,9 +5789,9 @@ async fn mouse_click(
     let pointed = match page {
         Some(page) => {
             let request = on_page(page, target.selector.clone(), obs, scratch);
-            by_pointer(ctx, win, &request, None, host, ticket, how, goal).await
+            by_pointer(ctx, win, &request, None, host, ticket, how, scratch, goal).await
         }
-        None => in_window_by_mouse(ctx, win, &target.selector, host, ticket, goal).await,
+        None => in_window_by_mouse(ctx, win, &target.selector, host, ticket, scratch, goal).await,
     };
     // Whatever it did, the next turn sees the window.
     scratch.pictures = true;
@@ -5693,6 +5828,7 @@ async fn in_window_by_mouse(
     selector: &Selector,
     host: &dyn DriveHost,
     ticket: &observation::Ticket,
+    scratch: &mut Scratch,
     goal: &Goal,
 ) -> Result<Pointed, Did> {
     let changed = || Did {
@@ -5712,7 +5848,10 @@ async fn in_window_by_mouse(
             Err(end) => Err(Did::end(false, "stopped", end)),
         }
     };
-    let before = read().await?;
+    let before = match Reread::take(&mut scratch.before, win) {
+        Some(snap) => snap,
+        None => read().await?,
+    };
     let before_state = steady(&before);
     let Some((x, y)) = selector
         .find_unique(&before)
@@ -5748,11 +5887,13 @@ async fn in_window_by_mouse(
             () = sleep(POINTER_POLL) => {}
         }
         let after = read().await?;
-        if steady(&after) != before_state {
-            break true;
-        }
-        if started.elapsed() >= POINTER_SETTLE {
-            break false;
+        let moved = steady(&after) != before_state;
+        if moved || started.elapsed() >= POINTER_SETTLE {
+            scratch.after = Some(Reread {
+                at: Instant::now(),
+                snap: after,
+            });
+            break moved;
         }
     };
     ctx.tracer.mark(
@@ -5811,6 +5952,7 @@ async fn by_pointer(
     host: &dyn DriveHost,
     ticket: &observation::Ticket,
     how: Pointing,
+    scratch: &mut Scratch,
     goal: &Goal,
 ) -> Result<Pointed, Did> {
     let front = how.front;
@@ -5841,7 +5983,10 @@ async fn by_pointer(
     if baseline.is_some() {
         settle().await?;
     }
-    let before = read().await?;
+    let before = match Reread::take(&mut scratch.before, win).filter(|_| baseline.is_none()) {
+        Some(snap) => snap,
+        None => read().await?,
+    };
     let before_state = request.state(&before);
     if baseline.is_some_and(|b| b != before_state) {
         return Ok(Pointed::Late);
@@ -5905,11 +6050,13 @@ async fn by_pointer(
             () = sleep(POINTER_POLL) => {}
         }
         let after = read().await?;
-        if request.state(&after) != before_state {
-            break true;
-        }
-        if started.elapsed() >= how.wait {
-            break false;
+        let moved = request.state(&after) != before_state;
+        if moved || started.elapsed() >= how.wait {
+            scratch.after = Some(Reread {
+                at: Instant::now(),
+                snap: after,
+            });
+            break moved;
         }
     };
     ctx.tracer.mark(
@@ -7046,6 +7193,11 @@ async fn run(
             let was = win.win;
             let marked = risky::of_turn(&plan.risky, i, plan.actions.len());
             let (marked, entering) = entering(ctx, win, act, marked, &scratch).await;
+            // Only the action right after a click can be placed on the read that checked it.
+            scratch.before = scratch.after.take();
+            scratch.more_spots = plan.actions[i + 1..]
+                .iter()
+                .any(|next| next.verb == Verb::Click && next.at.is_some());
             let did = act_one(
                 ctx,
                 llm,

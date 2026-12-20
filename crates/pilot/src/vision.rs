@@ -162,6 +162,51 @@ pub(crate) fn encode_rgba(rgba: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// How far from a click its result most often shows, in points.
+const NEAR: f64 = 24.0;
+
+/// Whether a click at `(x, y)` (screen points) shows in two captures of `window`, taken before
+/// and after it: something near the point changed, or much of the window did (the click opened
+/// something elsewhere). A clock or a caret far from it is too little to count. `None` when the
+/// two can't be compared.
+pub(crate) fn click_shows(
+    before: &[u8],
+    after: &[u8],
+    window: Rect,
+    (x, y): (f64, f64),
+) -> Option<bool> {
+    let size = png_size(before)?;
+    if png_size(after)? != size || window.w <= 0.0 || window.h <= 0.0 {
+        return None;
+    }
+    if before == after {
+        return Some(false);
+    }
+    let (a, b) = (decode_rgba(before)?, decode_rgba(after)?);
+    let (w, h) = (size.0 as usize, size.1 as usize);
+    let (sx, sy) = (w as f64 / window.w, h as f64 / window.h);
+    let (cx, cy) = ((x - window.x) * sx, (y - window.y) * sy);
+    let (rx, ry) = (NEAR * sx, NEAR * sy);
+    let (mut near, mut near_all, mut far) = (0usize, 0usize, 0usize);
+    for (i, (p, q)) in a
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<4>().0)
+        .enumerate()
+    {
+        let differs = p[..3].iter().zip(&q[..3]).any(|(p, q)| p.abs_diff(*q) > 16);
+        let (px, py) = ((i % w) as f64, (i / w) as f64);
+        if (px - cx).abs() <= rx && (py - cy).abs() <= ry {
+            near_all += 1;
+            near += usize::from(differs);
+        }
+        far += usize::from(differs);
+    }
+    // A thin ring or a tick is about a hundredth of what is near.
+    Some(near * 200 > near_all || far * 50 > w * h)
+}
+
 /// The part of a screenshot of `window` that shows `area` (both in screen points), cut to the
 /// window. `None` when the area is not inside the window, when the image's shape no longer
 /// matches the window's (it moved or resized between the read and the shot, so no pixel can be
@@ -204,4 +249,46 @@ pub(crate) fn user(parts: Vec<Part>) -> Vec<LlmMessage> {
         role: Role::User,
         parts,
     }]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const W: usize = 400;
+    const H: usize = 300;
+    /// A window at (100, 50) of 200 × 150 points, captured at two pixels a point.
+    const WINDOW: Rect = Rect {
+        x: 100.0,
+        y: 50.0,
+        w: 200.0,
+        h: 150.0,
+    };
+
+    fn shot(dark: &[(usize, usize, usize, usize)]) -> Vec<u8> {
+        let mut rgba = vec![240u8; W * H * 4];
+        for &(x0, y0, w, h) in dark {
+            for y in y0..y0 + h {
+                for x in x0..x0 + w {
+                    rgba[(y * W + x) * 4..][..3].fill(10);
+                }
+            }
+        }
+        encode_rgba(&rgba, W as u32, H as u32).unwrap()
+    }
+
+    #[test]
+    fn a_click_shows_when_something_near_it_or_much_of_the_window_changed() {
+        let plain = shot(&[]);
+        // (150, 100) on screen is (100, 100) in the window's pixels.
+        let at = (150.0, 100.0);
+        let shows = |after: &[u8]| click_shows(&plain, after, WINDOW, at);
+        assert_eq!(shows(&plain), Some(false), "the same picture");
+        assert_eq!(shows(&shot(&[(95, 95, 10, 10)])), Some(true), "a dot there");
+        assert_eq!(shows(&shot(&[(350, 10, 20, 12)])), Some(false), "a clock");
+        assert_eq!(shows(&shot(&[(250, 150, 120, 120)])), Some(true), "a panel");
+        let other = encode_rgba(&[0; 4 * 4 * 4], 4, 4).unwrap();
+        assert_eq!(shows(&other), None, "another size can't be compared");
+        assert_eq!(shows(b"not a picture"), None);
+    }
 }

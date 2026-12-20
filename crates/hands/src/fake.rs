@@ -234,6 +234,7 @@ struct State {
     pointer_only: HashSet<WindowRef>,
     /// Pointer-only windows that also take a background point click (LinkedIn Tango in Dia).
     points_land: HashSet<WindowRef>,
+    drops_text: HashSet<WindowRef>,
     /// Pointer-only windows whose presses the driver says probably did nothing.
     presses_noop: HashSet<WindowRef>,
     /// What changes in a window on its own each time it is read (a game's clock).
@@ -523,6 +524,12 @@ impl FakeDriver {
     /// Accessibility press still takes a synthetic mouse event at the point.
     pub fn points_land(&self, win: WindowRef) {
         self.lock().points_land.insert(win);
+    }
+
+    /// `win` takes typed text and shows none of it, like a web editor that draws its own words
+    /// and answers only real keys.
+    pub fn drops_text(&self, win: WindowRef) {
+        self.lock().drops_text.insert(win);
     }
 
     /// A press in pointer-only `win` comes back as the driver's `suspected_noop`
@@ -1060,6 +1067,10 @@ impl Driver for FakeDriver {
             .await?
         {
             return Ok(refused());
+        }
+        if self.lock().drops_text.contains(&target.win) {
+            self.require_window(target.win)?;
+            return Ok(outcome(Effect::Unverifiable, "typed"));
         }
         let at = self.lock().typing_at.get(&target.win).copied();
         let moved = self.with_element(target, |snap, i| {
