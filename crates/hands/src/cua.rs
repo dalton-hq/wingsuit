@@ -217,6 +217,15 @@ fn check_refusal(result: &Value) -> Result<(), DriverError> {
                 .and_then(Value::as_str)
                 .and_then(|t| t.lines().map(str::trim).find(|l| !l.is_empty()))
         {
+            // "set_value failed: automation_consent_required: …": the reason has a code of its
+            // own, and the caller can tell it from a call that broke.
+            let named = text.split(": ").map(map_error_code);
+            if let Some(reason) = named
+                .into_iter()
+                .find(|e| !matches!(e, DriverError::Protocol(_)))
+            {
+                return Err(reason);
+            }
             let text: String = text.chars().take(300).collect();
             return Err(DriverError::Protocol(format!("{GENERIC_FAILURE}: {text}")));
         }
@@ -226,6 +235,11 @@ fn check_refusal(result: &Value) -> Result<(), DriverError> {
     }
     Ok(())
 }
+
+/// The pause between keys for a control that reads them one at a time. Measured 2026-12-20 on a
+/// local form in Safari and Chromium, in the background: 40 ms landed every key, no pause only
+/// the first.
+const SLOW_KEY_MS: u64 = 60;
 
 /// cua-driver's code for a call that threw: its text is the only account of why.
 const GENERIC_FAILURE: &str = "tool_invocation_failed";
@@ -2253,6 +2267,20 @@ impl Driver for CuaMcpDriver {
             json!({"element_token": target.token, "text": text}),
         )
         .await
+    }
+
+    async fn type_slowly(
+        &self,
+        session: &str,
+        target: &ElementRef,
+        text: &str,
+    ) -> Result<ActionOutcome, DriverError> {
+        let args = json!({
+            "element_token": target.token,
+            "text": text,
+            "delay_ms": SLOW_KEY_MS,
+        });
+        self.act(session, target.win, "type_text", args).await
     }
 
     async fn press_keys(

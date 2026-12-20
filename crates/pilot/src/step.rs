@@ -1654,8 +1654,21 @@ async fn act(
         }
         // With no words to type, typing means "put the caret there": the user dictates next.
         (ActionKind::Type, Some(el)) => match intent.dictation.as_deref() {
+            // One part of a page's date or time takes its number typed, and no value.
+            Some(text) if on_a_page(aim) && target.role == "AXIncrementor" => {
+                d.type_slowly(s, el, text).await.map(Some)
+            }
             Some(text) if matches!(aim, Some(Aim::Value(_))) => {
-                d.set_value(s, el, text).await.map(Some)
+                match d.set_value(s, el, text).await {
+                    // The browser hands over a drop-down only by a script the person never
+                    // allowed: the option's name is typed into it, closed, as by hand.
+                    Err(DriverError::Permission(_))
+                        if on_a_page(aim) && target.role == "AXPopUpButton" =>
+                    {
+                        d.type_slowly(s, el, text).await.map(Some)
+                    }
+                    done => done.map(Some),
+                }
             }
             Some(text) => d.type_text(s, el, text).await.map(Some),
             None => d.click(s, el).await.map(Some),
@@ -1690,6 +1703,16 @@ async fn act(
     }
     span.end();
     res.map(|effect| (opened, effect))
+}
+
+/// How long typed text may take to show in its field, and how often the field is read for it.
+const PAGE_TEXT_WAIT: Duration = Duration::from_millis(800);
+const NATIVE_TEXT_WAIT: Duration = Duration::ZERO;
+const TEXT_POLL: Duration = Duration::from_millis(60);
+
+/// Whether the action is aimed at a control of a verified web page.
+fn on_a_page(aim: Option<&Aim>) -> bool {
+    aim.is_some_and(|a| matches!(a.target(), Aim::Link(_)))
 }
 
 /// What the check after an action compares.
@@ -1923,6 +1946,13 @@ async fn check_action(
             // once more on a mismatch. Changes elsewhere in the window (e.g.
             // focus) prove nothing about this field. A lost window is no proof
             // either, unless the driver itself read the text back.
+            // A page shows typed text a moment after the keys went out.
+            let until = Instant::now()
+                + if acted.page {
+                    PAGE_TEXT_WAIT
+                } else {
+                    NATIVE_TEXT_WAIT
+                };
             let mut changed = false;
             let mut first = true;
             loop {
@@ -1930,9 +1960,10 @@ async fn check_action(
                 let (was, now) = field_values(before, seen_after.as_ref(), acted.target);
                 changed |= was.zip(now).is_some_and(|(a, b)| a != b);
                 let typed = verify::typed(was, now, text, acted.target.secure);
-                if first && typed == Some(false) && !acted.target.secure {
+                if typed == Some(false) && !acted.target.secure && (first || Instant::now() < until)
+                {
                     first = false;
-                    sleep(Duration::from_millis(60)).await;
+                    sleep(TEXT_POLL).await;
                     continue;
                 }
                 let confirmed = first && acted.effect == Effect::Confirmed;

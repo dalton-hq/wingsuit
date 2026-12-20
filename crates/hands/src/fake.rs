@@ -36,6 +36,11 @@ pub enum DriverCall {
         target: ElementRef,
         text: String,
     },
+    TypeSlowly {
+        session: String,
+        target: ElementRef,
+        text: String,
+    },
     PressKeys {
         session: String,
         win: WindowRef,
@@ -113,6 +118,7 @@ impl DriverCall {
             Self::Click { .. } => "click",
             Self::ClickPoint { .. } => "click_point",
             Self::TypeText { .. } => "type_text",
+            Self::TypeSlowly { .. } => "type_slowly",
             Self::PressKeys { .. } => "press_keys",
             Self::Scroll { .. } => "scroll",
             Self::SetValue { .. } => "set_value",
@@ -143,6 +149,7 @@ impl DriverCall {
             | Self::Click { session, .. }
             | Self::ClickPoint { session, .. }
             | Self::TypeText { session, .. }
+            | Self::TypeSlowly { session, .. }
             | Self::PressKeys { session, .. }
             | Self::Scroll { session, .. }
             | Self::SetValue { session, .. }
@@ -1192,6 +1199,28 @@ impl Driver for FakeDriver {
         }
         self.with_element(target, |_, _| ())?;
         Ok(outcome(Effect::Unverifiable, "scrolled"))
+    }
+
+    async fn type_slowly(
+        &self,
+        session: &str,
+        target: &ElementRef,
+        text: &str,
+    ) -> Result<ActionOutcome, DriverError> {
+        if !self
+            .enter(DriverCall::TypeSlowly {
+                session: session.into(),
+                target: target.clone(),
+                text: text.into(),
+            })
+            .await?
+        {
+            return Ok(refused());
+        }
+        self.with_element(target, |snap, i| {
+            snap.elements[i].value = Some(text.to_string());
+        })?;
+        Ok(outcome(Effect::Unverifiable, "typed"))
     }
 
     async fn set_value(

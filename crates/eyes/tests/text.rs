@@ -36,6 +36,7 @@ fn value_controls_are_offered() {
         ("AXSlider", "slider"),
         ("AXIncrementor", "stepper"),
         ("AXDateField", "date"),
+        ("AXDateTimeArea", "date"),
         ("AXTimeField", "time"),
     ] {
         assert!(ACTIONABLE_ROLES.contains(&role), "{role}");

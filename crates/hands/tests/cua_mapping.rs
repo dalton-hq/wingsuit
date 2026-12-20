@@ -1861,6 +1861,43 @@ async fn set_value_on_an_unknown_option_lists_the_choices() {
     );
 }
 
+/// Safari takes a page's drop-down by script only, and a Mac that never allowed that refuses
+/// inside a failed call. The code it names is the reason, so the caller can go another way.
+#[tokio::test]
+async fn a_refusal_named_inside_a_failed_call_keeps_its_reason() {
+    let fake = FakeCua::new(&[]);
+    let d = fake.driver();
+    fake.reply_once(
+        "set_value",
+        json!({
+            "isError": true,
+            "content": [{"type": "text", "text": "set_value failed: automation_consent_required: Automation permission for Safari (com.apple.Safari) is not granted. No scripting action was sent."}],
+            "structuredContent": {"code": "tool_invocation_failed"}
+        }),
+    );
+    assert_eq!(
+        d.set_value("A", &text_area(), "Evening").await,
+        Err(DriverError::Permission(
+            "automation_consent_required".into()
+        ))
+    );
+}
+
+/// A control that reads keys one at a time (a page's drop-down, one part of a date) loses all
+/// but the first of keys sent at once: they go with a pause between them, in the background.
+#[tokio::test]
+async fn slow_typing_pauses_between_keys() {
+    let fake = FakeCua::new(&[]);
+    let d = fake.driver();
+    d.type_slowly("A", &text_area(), "2027").await.unwrap();
+    let typed = fake.last_args("type_text");
+    assert_background_no_wait(&typed, "type_text");
+    assert_eq!(typed["text"], "2027");
+    assert!(typed["delay_ms"].as_u64().unwrap() >= 40, "{typed}");
+    d.type_text("A", &text_area(), "hi").await.unwrap();
+    assert!(fake.last_args("type_text").get("delay_ms").is_none());
+}
+
 /// A double-click opens an item and a right-click shows its menu: both go by the element's
 /// token, in the background, without the new-window wait, never as a plain click. A context
 /// menu over a covered window is refused, because it would raise the window.

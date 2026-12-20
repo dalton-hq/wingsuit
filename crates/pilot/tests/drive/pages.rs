@@ -525,3 +525,129 @@ async fn a_local_address_is_opened_only_when_the_person_named_it() {
     assert!(h.host.went.lock().unwrap().is_empty());
     assert!(llm.seen(1).contains("only when"), "{}", llm.seen(1));
 }
+
+/// A sign-up form with a drop-down, a date in three parts and a name field.
+fn form() -> WindowSnapshot {
+    let mut page = tab("http://localhost:8123/", "Sign up", "Help", 1, 0);
+    let mut part = |idx: u32, role: &str, label: &str, value: Option<&str>| {
+        let mut e = el(idx, role, label, r(20. + 40. * f64::from(idx), 300.));
+        e.path = format!("AXWindow/AXWebArea/{role}/{idx}");
+        e.value = value.map(str::to_owned);
+        page.elements.push(e);
+    };
+    part(5, "AXPopUpButton", "Session", Some("Choose"));
+    part(6, "AXDateTimeArea", "Date", None);
+    part(7, "AXIncrementor", "day", Some("0"));
+    part(8, "AXIncrementor", "month", Some("0"));
+    part(9, "AXIncrementor", "year", Some("0"));
+    part(10, "AXTextField", "Full name", Some(""));
+    page
+}
+
+fn typed_slowly(fake: &FakeDriver) -> Vec<(String, String)> {
+    fake.calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::TypeSlowly { target, text, .. } => Some((target.token, text)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Live 2026-12-20: a sign-up form in Safari took 103 s and the person's mouse, because the
+/// drop-down and the date had no way in from the background. Both take keys there, sent one at
+/// a time: the option's name into the closed drop-down, the number into each part of the date.
+#[tokio::test(start_paused = true)]
+async fn a_page_s_drop_down_and_date_are_filled_in_the_background() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            let set = |label: &str, text: &str| {
+                act(json!({"do": "set", "n": n_of(seen, label), "text": text}))
+            };
+            turn(
+                "Filling the form",
+                vec![
+                    set("Session", "Evening"),
+                    set("day", "14"),
+                    set("month", "01"),
+                    set("year", "2027"),
+                ],
+                false,
+            )
+            .to_string()
+        }),
+        says(answer_turn("Filled in.")),
+    ]);
+    let page = form();
+    let h = on_page(&llm, &page);
+    h.s.fake.fail_on(
+        "set_value",
+        wingsuit_hands::DriverError::Permission("automation_consent_required".into()),
+    );
+    let end = run(
+        &h,
+        &page,
+        "sign me up for the evening session on 14 January 2027",
+    )
+    .await;
+    assert!(matches!(end, DriveEnd::Done { .. }), "{end:?}");
+    let second = llm.seen(1);
+    assert_eq!(second.matches("→ done").count(), 4, "{second}");
+    assert_eq!(
+        typed_slowly(&h.s.fake),
+        [
+            ("m:5", "Evening"),
+            ("m:7", "14"),
+            ("m:8", "01"),
+            ("m:9", "2027")
+        ]
+        .map(|(t, v)| (t.to_string(), v.to_string()))
+    );
+    assert!(!second.contains("nothing visibly changed"), "{second}");
+    // A part of a date takes no value from outside: none is tried first.
+    assert_eq!(sets(&h.s.fake).len(), 1, "{:?}", sets(&h.s.fake));
+    let prompt = wingsuit_pilot::drive::DRIVE_PROMPT;
+    assert!(prompt.contains("Set each part"), "{prompt}");
+    assert!(
+        !prompt.contains("take no background click or typing"),
+        "{prompt}"
+    );
+}
+
+/// A page shows typed text a moment after the keys went out. A check that read too soon said
+/// "nothing visibly changed" of a name that was there, and the next turn doubted it.
+#[tokio::test(start_paused = true)]
+async fn text_a_page_shows_a_moment_later_is_seen() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            turn(
+                "Typing the name",
+                vec![act(
+                    json!({"do": "type", "n": n_of(seen, "Full name"), "text": "Dana Ruiz"}),
+                )],
+                false,
+            )
+            .to_string()
+        }),
+        says(answer_turn("Typed.")),
+    ]);
+    let page = form();
+    let h = on_page(&llm, &page);
+    h.s.fake.drops_text(page.info.win);
+    let fake = h.s.fake.clone();
+    let (end, ()) = tokio::join!(run(&h, &page, "sign up Dana Ruiz"), async move {
+        let sent = |c: &DriverCall| matches!(c, DriverCall::TypeText { .. });
+        while !fake.calls().iter().any(sent) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let mut now = fake.snapshot_of(SAFARI).unwrap();
+        let field = now.elements.iter_mut().find(|e| e.label == "Full name");
+        field.unwrap().value = Some("Dana Ruiz".into());
+        fake.add_window(now);
+    });
+    assert!(matches!(end, DriveEnd::Done { .. }), "{end:?}");
+    let second = llm.seen(1);
+    assert!(second.contains("→ done"), "{second}");
+    assert!(!second.contains("nothing visibly changed"), "{second}");
+}

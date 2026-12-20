@@ -332,6 +332,18 @@ pub trait Driver: Send + Sync {
         text: &str,
     ) -> Result<ActionOutcome, DriverError>;
 
+    /// Types `text` with a pause between keys, for a control that reads them one at a time: a
+    /// page's closed drop-down (the option's name picks it) or one part of its date or time (the
+    /// number replaces it). Sent at once, all but the first key are lost there.
+    async fn type_slowly(
+        &self,
+        session: &str,
+        target: &ElementRef,
+        text: &str,
+    ) -> Result<ActionOutcome, DriverError> {
+        self.type_text(session, target, text).await
+    }
+
     /// One key (`return`) or a chord (`cmd+z`), sent to `win`.
     async fn press_keys(
         &self,

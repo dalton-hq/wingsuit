@@ -403,7 +403,8 @@ async fn text_after_a_spot_goes_where_the_spot_is() {
         .calls()
         .into_iter()
         .filter_map(|c| match c {
-            DriverCall::TypeText { target, text, .. } => Some((target.token, text)),
+            DriverCall::TypeText { target, text, .. }
+            | DriverCall::TypeSlowly { target, text, .. } => Some((target.token, text)),
             _ => None,
         })
         .collect();

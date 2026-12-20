@@ -366,6 +366,15 @@ impl Driver for Menus {
     ) -> Result<ActionOutcome, DriverError> {
         self.fake.type_text(session, target, text).await
     }
+
+    async fn type_slowly(
+        &self,
+        session: &str,
+        target: &ElementRef,
+        text: &str,
+    ) -> Result<ActionOutcome, DriverError> {
+        self.fake.type_slowly(session, target, text).await
+    }
     async fn press_keys(
         &self,
         session: &str,
@@ -13276,25 +13285,18 @@ async fn a_type_turned_down_before_sending_never_blocks_a_later_done() {
     assert!(matches!(out.end, DriveEnd::Done { .. }), "{:?}", out.end);
 }
 
-/// A time field in parts takes typed digits. Live 2026-12-19: filling a form's delivery time,
-/// the agent stepped the minutes with about thirty arrow presses over eight turns. A page's
-/// parts take no background click or typing (measured in Dia and Safari), so its first part is
-/// clicked with the person's mouse, and with the mouse kept the field is left to them: a later
-/// run spent twelve turns on background ways that can't reach it.
+/// A time field in parts is set part by part. Live 2026-12-19: filling a form's delivery time,
+/// the agent stepped the minutes with about thirty arrow presses over eight turns. Each part
+/// takes its number typed, in the background (`pages.rs` fills a date that way).
 #[test]
-fn a_time_field_in_parts_takes_typed_digits() {
+fn a_time_field_in_parts_is_set_part_by_part() {
     let prompt = wingsuit_pilot::drive::DRIVE_PROMPT;
-    assert!(prompt.contains("takes typed digits"), "{prompt}");
     assert!(
-        prompt.contains("Never step a part with arrow keys"),
+        prompt.contains("Set each part to its own value"),
         "{prompt}"
     );
     assert!(
-        prompt.contains("click its first part with mouse_click"),
-        "{prompt}"
-    );
-    assert!(
-        prompt.contains("If the person keeps their mouse, leave that field"),
+        prompt.contains("never step a part with arrow keys"),
         "{prompt}"
     );
 }
