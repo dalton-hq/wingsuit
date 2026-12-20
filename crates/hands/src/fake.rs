@@ -244,6 +244,9 @@ struct State {
     drops_text: HashSet<WindowRef>,
     /// Windows that give every control a new token each time they are read, as the driver does.
     fresh_tokens: HashSet<WindowRef>,
+    /// The field with the focus in a window where a value set from outside also lands in that
+    /// field, as in Safari's pages: `None` until one has it.
+    set_spills: HashMap<WindowRef, Option<String>>,
     /// The menu a window opens when one of its controls is clicked in front.
     menus_open: HashMap<WindowRef, Vec<String>>,
     /// Pointer-only windows whose presses the driver says probably did nothing.
@@ -542,6 +545,11 @@ impl FakeDriver {
     /// Every read of `win` gives its controls new tokens: one from an earlier read is stale.
     pub fn fresh_tokens(&self, win: WindowRef) {
         self.lock().fresh_tokens.insert(win);
+    }
+
+    /// A value set on a field of `win` also replaces the one in the field that has the focus.
+    pub fn set_spills(&self, win: WindowRef) {
+        self.lock().set_spills.insert(win, None);
     }
 
     /// A click in front in `win` opens a menu of `titles`, which only [`Driver::take_open_menu`]
@@ -924,6 +932,9 @@ impl Driver for FakeDriver {
         {
             return Ok(refused());
         }
+        if let Some(focus) = self.lock().set_spills.get_mut(&target.win) {
+            *focus = Some(target.token.clone());
+        }
         // The effect runs on a copy, outside the lock, so it may call back
         // into the fake (open a sheet, read `calls()`) without deadlocking.
         // Its result replaces the clicked window afterwards.
@@ -1278,6 +1289,14 @@ impl Driver for FakeDriver {
         self.with_element(target, |snap, i| {
             snap.elements[i].value = Some(value.to_string());
         })?;
+        let mut s = self.lock();
+        if let Some(focus) = s.set_spills.get_mut(&target.win)
+            && let Some(had) = focus.replace(target.token.clone())
+            && let Some(snap) = s.windows.get_mut(&target.win)
+            && let Some(e) = snap.elements.iter_mut().find(|e| e.token == had)
+        {
+            e.value = Some(value.to_string());
+        }
         Ok(outcome(Effect::Confirmed, "set value"))
     }
 

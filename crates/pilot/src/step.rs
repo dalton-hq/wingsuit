@@ -1672,6 +1672,11 @@ async fn act(
                 d.type_slowly(s, el, text).await.map(Some)
             }
             Some(text) if matches!(aim, Some(Aim::Value(_))) => {
+                // A page in Safari puts a value set from outside into the field that has the focus
+                // too, which is the last one filled in. Pressed first, the field meant has it.
+                if in_a_page(aim, target) && commit::is_text_role(&target.role) {
+                    let _ = d.click(s, el).await;
+                }
                 let set = d.set_value(s, el, text).await;
                 if !on_a_page(aim) || target.role != "AXPopUpButton" {
                     set.map(Some)
@@ -1732,6 +1737,12 @@ const TEXT_POLL: Duration = Duration::from_millis(60);
 /// Whether the action is aimed at a control of a verified web page.
 fn on_a_page(aim: Option<&Aim>) -> bool {
     aim.is_some_and(|a| matches!(a.target(), Aim::Link(_)))
+}
+
+/// Whether `target` is in a web page: the one worked on, or one an app shows in its window.
+fn in_a_page(aim: Option<&Aim>, target: &Target) -> bool {
+    let path = target.path.as_deref().unwrap_or_default();
+    on_a_page(aim) || path.split('/').any(|part| part == "AXWebArea")
 }
 
 /// What the check after an action compares.

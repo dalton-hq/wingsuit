@@ -541,6 +541,7 @@ fn form() -> WindowSnapshot {
     part(8, "AXIncrementor", "month", Some("0"));
     part(9, "AXIncrementor", "year", Some("0"));
     part(10, "AXTextField", "Full name", Some(""));
+    part(11, "AXTextField", "Email", Some(""));
     page
 }
 
@@ -615,6 +616,35 @@ async fn a_page_s_drop_down_and_date_are_filled_in_the_background() {
         !prompt.contains("take no background click or typing"),
         "{prompt}"
     );
+}
+
+/// Live 2026-12-20: setting the last name of a form in Safari also replaced the first name, the
+/// field set before it: the page puts a value set from outside into the field that has the focus
+/// too. The field is pressed first, so that is the one meant.
+#[tokio::test(start_paused = true)]
+async fn setting_one_field_of_a_page_leaves_the_last_one_alone() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            let set = |label: &str, text: &str| {
+                act(json!({"do": "set", "n": n_of(seen, label), "text": text}))
+            };
+            let fields = vec![
+                set("Full name", "Robin Vale"),
+                set("Email", "robin@example.com"),
+            ];
+            turn("Filling the form", fields, false).to_string()
+        }),
+        says(answer_turn("Filled in.")),
+        says(answer_turn("Filled in.")),
+    ]);
+    let page = form();
+    let h = on_page(&llm, &page);
+    h.s.fake.set_spills(SAFARI);
+    run(&h, &page, "my name is Robin Vale, robin@example.com").await;
+    let second = llm.seen(1);
+    let holds = "field \"Full name\" = \"Robin Vale\"";
+    assert!(second.contains(holds), "{second}");
+    assert_eq!(second.matches("→ done").count(), 2, "{second}");
 }
 
 /// Live 2026-12-20: a closed drop-down told only the option it showed (Chromium) or nothing at all
