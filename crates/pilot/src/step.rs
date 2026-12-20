@@ -39,6 +39,7 @@ use crate::agent::AgentCtx;
 use crate::commit::{self, ActionClass};
 use crate::confirm::{ConfirmOutcome, countdown};
 use crate::copy;
+use crate::drive::observation::Standing;
 use crate::drive::{edit, link};
 use crate::loopdet::LoopVerdict;
 use crate::risk::{self, RiskCategory};
@@ -290,6 +291,18 @@ struct Landed {
     effect: Option<Effect>,
 }
 
+impl Landed {
+    /// The window is not as the plan saw it any more, for an action that needs it to be.
+    /// Opening an app uses nothing of the window in front: only a hold stops it.
+    fn outdated(&self, ctx: &AgentCtx, action: ActionKind) -> bool {
+        self.ticket.as_ref().is_some_and(|t| match t.standing(ctx) {
+            Ok(Standing::Current) => false,
+            Ok(Standing::Moved) => action != ActionKind::Open,
+            Ok(Standing::Held) | Err(_) => true,
+        })
+    }
+}
+
 /// How long the ghost cursor glides before the action: the cursor speed, or a brief flash.
 pub(crate) fn glide_ms(cursor_speed_ms: u32) -> u64 {
     match cursor_speed_ms {
@@ -379,9 +392,7 @@ async fn attempt(
             Err(e) => return StepOutcome::Failed(e.to_string()),
         },
     };
-    if let Some(ticket) = &landed.ticket
-        && !matches!(ticket.current(ctx), Ok(true))
-    {
+    if landed.outdated(ctx, forced.action) {
         landed.halt = Some(Halt::Lost);
         return StepOutcome::Deferred;
     }
@@ -550,11 +561,7 @@ async fn attempt(
             }
             () = ctx.gate.wait() => {}
         }
-        if landed
-            .ticket
-            .as_ref()
-            .is_some_and(|t| !matches!(t.current(ctx), Ok(true)))
-        {
+        if landed.outdated(ctx, action) {
             let ids = [Some(cursor), confirm_id]
                 .into_iter()
                 .flatten()
@@ -720,11 +727,7 @@ async fn attempt(
     let mut current = target;
     let mut lost_scroll = None;
     let acted = loop {
-        if landed
-            .ticket
-            .as_ref()
-            .is_some_and(|t| !matches!(t.current(ctx), Ok(true)))
-        {
+        if landed.outdated(ctx, action) {
             clear(ctx, &[cursor]);
             landed.halt = Some(Halt::Lost);
             return StepOutcome::Deferred;

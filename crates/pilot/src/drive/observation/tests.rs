@@ -251,6 +251,40 @@ async fn a_plan_that_needs_no_window_stands_when_the_view_moved() {
     assert!(second.contains("file read Work/plan.txt"), "{second}");
 }
 
+/// Live 2026-12-20: opening TextEdit "failed: that control changed or moved", because the person
+/// scrolled the window in front a moment after the plan. Opening an app uses nothing of it.
+#[tokio::test(start_paused = true)]
+async fn an_app_opens_while_the_person_scrolls_the_window_in_front() {
+    let open = r#"{"note":"Opening","actions":[{"do":"open","app":"Ledger"}],"done":false}"#;
+    for after in [0, 20, 60, 110] {
+        let w = Window::new(&[open, ANSWER, ANSWER]);
+        let mut other = w.driver.snapshot_of(WIN).unwrap();
+        other.info.win.pid += 1;
+        other.info.win.window_id += 1;
+        other.info.app_name = "Ledger".into();
+        other.info.bundle_id = "org.example.ledger".into();
+        other.info.title = "Accounts".into();
+        other.info.focused = false;
+        // This host takes no leases of its own.
+        {
+            let mut leases = w.ctx.leases.lock().unwrap();
+            leases.acquire("A", other.info.win).unwrap();
+        }
+        w.driver.add_window(other);
+        let (end, ()) = tokio::join!(w.run("What is in my accounts?"), async {
+            until(|| w.calls() == 1).await;
+            sleep(Duration::from_millis(after)).await;
+            for _ in 0..8 {
+                w.wheel();
+                sleep(Duration::from_millis(30)).await;
+            }
+        });
+        assert!(w.calls() > 1, "{after}: {end:?}");
+        let second = format!("{:?}", w.model.0.requests()[1].1.messages);
+        assert!(second.contains("done: now in Ledger"), "{after}: {second}");
+    }
+}
+
 /// Looks the person's own scrolling spoiled are not turns the agent used up, and after one it
 /// waits until the window is left alone, so it never plans over and over for a moving view.
 #[tokio::test(start_paused = true)]

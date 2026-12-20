@@ -111,6 +111,14 @@ const CASES: &[Case] = &[
         by: &["1"],
     },
     Case {
+        name: "type over a blank",
+        goal: "fill in the blank in my trip notes: the tower opened in 1889",
+        window: "<window>App: TextEdit — window \"Trip.rtf\"</window>\n<elements>\n1. text area \"Trip.rtf\" = \"Trip\\nYear the tower opened: ___\"\n</elements>\n<fields>\n1. \"Trip.rtf\"\nL1: Trip\nL2: Year the tower opened: ___‸\n</fields>\n",
+        history: "(nothing yet)",
+        risky: false,
+        by: &["1"],
+    },
+    Case {
         name: "search",
         goal: "find the article about octopuses",
         window: "<window>App: Safari — window \"Encyclopédie\"</window>\n<elements>\n1. text field \"Rechercher\" · focused\n2. button \"Rechercher\"\n3. link \"Accueil\"\n</elements>\n",
