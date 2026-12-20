@@ -4990,7 +4990,17 @@ async fn act_one(
                                 .is_some_and(|e| e.idx == field.idx)
                         })
                 });
-            (ActionKind::Shortcut, Aim::Keys { foreground }, i)
+            let return_page = page
+                .filter(|_| i.keys.as_deref().is_some_and(is_bare_return))
+                .cloned();
+            (
+                ActionKind::Shortcut,
+                Aim::Keys {
+                    foreground,
+                    return_page,
+                },
+                i,
+            )
         }
         Verb::Menu => {
             let asked = act.path.clone().unwrap_or_default();

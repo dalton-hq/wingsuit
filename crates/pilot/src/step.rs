@@ -226,7 +226,12 @@ pub(crate) enum Aim {
     Point(f64, f64, Option<String>),
     /// Keys chosen for this window. A focused field that needed the lent
     /// keyboard keeps that route through the same checks as any other key.
-    Keys { foreground: bool },
+    Keys {
+        foreground: bool,
+        /// Return must read the same page as the draft. The shorter window
+        /// snapshot can omit an editor near the end of the document.
+        return_page: Option<crate::web::WebRequest>,
+    },
     /// A menu-bar command of the window's app, by its path.
     Menu(Vec<String>),
     /// An app, by name: opened (or found running) without activating it.
@@ -372,7 +377,7 @@ async fn attempt(
     }
 
     // 3. The window as it is now.
-    let page_link = matches!(forced.aim.target(), Aim::Link(_));
+    let page_link = on_a_page(Some(&forced.aim));
     // A value written whole (`set`), not typed in.
     let value = matches!(forced.aim, Aim::Value(_));
     let changed = if page_link {
@@ -673,7 +678,13 @@ async fn attempt(
     }
     // A newly planned key in a field that explicitly required the keyboard
     // goes through the host's loan once, with a fresh focus check there.
-    if matches!(forced.aim, Aim::Keys { foreground: true }) {
+    if matches!(
+        forced.aim,
+        Aim::Keys {
+            foreground: true,
+            ..
+        }
+    ) {
         clear(ctx, &[cursor]);
         return StepOutcome::NeedsForeground(copy::borrow(&win.app_name));
     }
@@ -1540,7 +1551,16 @@ pub(crate) const TEXT_POLL: Duration = Duration::from_millis(60);
 
 /// Whether the action is aimed at a control of a verified web page.
 fn on_a_page(aim: Option<&Aim>) -> bool {
-    aim.is_some_and(|a| matches!(a.target(), Aim::Link(_)))
+    aim.is_some_and(|a| {
+        matches!(
+            a.target(),
+            Aim::Link(_)
+                | Aim::Keys {
+                    return_page: Some(_),
+                    ..
+                }
+        )
+    })
 }
 
 /// Whether `target` is in a web page: the one worked on, or one an app shows in its window.
@@ -1684,7 +1704,13 @@ async fn draft_cleared(
     before: &WindowSnapshot,
     intent: &Intent,
     ticket: &crate::drive::observation::Ticket,
+    page: bool,
 ) -> Option<WindowSnapshot> {
+    let address = if page {
+        Some(crate::web::page_address(before, &before.info)?)
+    } else {
+        None
+    };
     let field = before.elements.iter().find(|e| e.focused)?;
     if !commit::is_text_role(&field.role)
         || verify::is_secure(field)
@@ -1699,7 +1725,7 @@ async fn draft_cleared(
             if ctx.gate.is_paused() || ticket.current(ctx) != Ok(true) {
                 return None;
             }
-            let after = read_snapshot(ctx, before.info.win, intent, false)
+            let after = read_snapshot(ctx, before.info.win, intent, page)
                 .await
                 .ok()?;
             if ctx.gate.is_paused()
@@ -1707,6 +1733,8 @@ async fn draft_cleared(
                 || after.info.win != before.info.win
                 || after.info.bundle_id != before.info.bundle_id
                 || after.info.title != before.info.title
+                || address
+                    .is_some_and(|url| crate::web::page_address(&after, &after.info) != Some(url))
                 || !sysprompt::usable(&after.info)
             {
                 return None;
@@ -1889,7 +1917,7 @@ async fn check_action(
                 if !v.ok
                     && !confirmed
                     && let Some(ticket) = acted.return_ticket
-                    && let Some(late) = draft_cleared(ctx, before, intent, ticket).await
+                    && let Some(late) = draft_cleared(ctx, before, intent, ticket, acted.page).await
                 {
                     seen_after = Some(late);
                     v.ok = true;
@@ -2094,7 +2122,12 @@ fn forced_target(
         Aim::Point(x, y, under) => {
             Some(Target::point(*x, *y, under.as_deref(), intent.text.trim()))
         }
-        Aim::Keys { .. } => {
+        Aim::Keys { return_page, .. } => {
+            if let Some(page) = return_page
+                && !page.matches_exactly(seen?, win)
+            {
+                return None;
+            }
             let label = intent
                 .keys
                 .as_deref()

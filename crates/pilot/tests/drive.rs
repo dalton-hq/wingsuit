@@ -258,6 +258,8 @@ struct Menus {
     unsupported: bool,
     /// Clicks land but nothing can confirm them (an AXPress), so a step's check fails.
     unverified: std::sync::atomic::AtomicBool,
+    /// A compact window read can omit an editor near the end of a long page.
+    window_limit: std::sync::atomic::AtomicUsize,
     /// Per token: what a click on it changes, shown from the second read after it.
     late: Mutex<std::collections::HashMap<String, Late>>,
     /// The pending late change and the reads still to skip before it shows.
@@ -279,6 +281,7 @@ impl Menus {
             on_press: Box::new(on_press),
             unsupported: false,
             unverified: std::sync::atomic::AtomicBool::new(false),
+            window_limit: std::sync::atomic::AtomicUsize::new(usize::MAX),
             late: Mutex::new(Default::default()),
             pending: Mutex::new(None),
             screen: Mutex::new(None),
@@ -322,6 +325,16 @@ impl Driver for Menus {
         self.fake.opens_web(bundle)
     }
     async fn snapshot(&self, session: &str, win: WindowRef) -> Result<WindowSnapshot, DriverError> {
+        let mut snap = self.page_snapshot(session, win).await?;
+        snap.elements
+            .truncate(self.window_limit.load(std::sync::atomic::Ordering::Relaxed));
+        Ok(snap)
+    }
+    async fn page_snapshot(
+        &self,
+        session: &str,
+        win: WindowRef,
+    ) -> Result<WindowSnapshot, DriverError> {
         let due = {
             let mut pending = self.pending.lock().unwrap();
             match pending.as_mut() {
@@ -4712,6 +4725,40 @@ async fn a_late_return_is_checked_in_the_same_field_without_repeating_the_key() 
         assert_eq!(out.cant_tell.is_none(), landed, "{out:?}");
         assert_eq!(pressed(&h.s.fake), ["return"]);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn return_keeps_the_page_editor_in_view_until_the_draft_clears() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Sending",
+            vec![act(json!({"do":"key","keys":"return"}))],
+            false,
+        )),
+        says(turn("Checked", vec![], true)),
+    ]);
+    let mut page = pricing();
+    let mut field = el(3, "AXTextArea", "Message", r(100., 500.));
+    field.path = "AXWindow/AXWebArea/AXTextArea".into();
+    field.focused = true;
+    field.value = Some("draft".into());
+    page.elements.push(field);
+    let h = go_harness(&llm, false, &page);
+    h.menus
+        .window_limit
+        .store(3, std::sync::atomic::Ordering::Relaxed);
+    h.menus
+        .on_action_late("return", |s| s.elements[3].value = None);
+    let out = drive(
+        &h.s.ctx,
+        &page.info,
+        &goal("send my draft with Return"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(pressed(&h.s.fake), ["return"]);
+    assert_eq!(out.cant_tell, None, "{out:?}");
+    assert!(matches!(out.end, DriveEnd::Done { .. }), "{out:?}");
 }
 
 #[tokio::test(start_paused = true)]
