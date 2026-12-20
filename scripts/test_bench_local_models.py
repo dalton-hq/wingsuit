@@ -38,46 +38,83 @@ class BenchTests(unittest.TestCase):
                 self.assertEqual([c.args[2]["model"] for c in send.call_args_list], [expected] * len(bench.PLANS))
                 self.assertEqual(json.loads(report.call_args.args[0])["model"], expected)
 
-    def test_transfer_is_an_independent_opt_in_set(self):
-        checks = bench.MODES["transfer"]
-        self.assertEqual(len(checks), 12)
-        self.assertEqual(len({case[0] for case in bench.PLANS + checks}), len(bench.PLANS) + len(checks))
+    def test_extra_planning_cases_are_independent_opt_in_sets(self):
+        self.assertEqual(len(bench.MODES["transfer"]), 12)
+        self.assertEqual(len(bench.MODES["holdout"]), 36)
+        self.assertEqual(len(bench.MODES["validation"]), 18)
+        tasks = [case[0] for mode in ("local", "transfer", "holdout", "validation") for case in bench.MODES[mode]]
+        self.assertEqual(len(set(tasks)), len(tasks))
         with patch.object(bench, "measure", return_value={"correct": True, "ms": 1}), patch("builtins.print") as report:
             bench.main(["--live"])
         self.assertEqual([json.loads(c.args[0])["mode"] for c in report.call_args_list],
                          ["quick", "quick+action", "pick10", "pick20", "baseline", "local", "vision"])
 
-    def test_local_and_transfer_ab_runs_only_change_the_compact_prompt(self):
-        compact = "qwen3.5:2b-q4_K_M"
+    def test_ab_runs_select_the_runtime_prompt_and_action_limit(self):
         base = (bench.PROMPTS / "drive-local.md").read_text()
         tuned = base + "\n" + (bench.PROMPTS / "drive-compact.md").read_text()
         reply = {"message": {"content": '{"done":true,"actions":[]}'}}
-        for mode in ("local", "transfer"):
-            for args, label, prompt in [([], "compact", tuned), (["--original-prompt"], "original", base)]:
+        for model in ("qwen3.5:2b-q4_K_M", "qwen3.5:4b"):
+            variants = [([], "compact", tuned, 1 if model == "qwen3.5:4b" else 12),
+                        (["--original-prompt"], "original", base, 12)]
+            if model == "qwen3.5:4b":
+                variants.append((["--prompt-only"], "compact", tuned, 12))
+                variants.append((["--no-app-reminder"], "compact", tuned, 1))
+            for args, label, prompt, limit in variants:
                 with patch.object(bench, "request", return_value=reply) as send, patch("builtins.print") as report:
-                    bench.main(["--live", "--modes", mode, "--model", compact, *args])
-                run = json.loads(report.call_args.args[0])
-                self.assertEqual((run["mode"], run["prompt"], run["trials"]), (mode, label, len(bench.MODES[mode])))
-                port, path, body, _ = send.call_args.args
-                self.assertEqual((port, path, body["model"]), (11434, "/api/chat", compact))
-                self.assertEqual(body["messages"][0]["content"], prompt)
-                self.assertEqual(body["options"]["temperature"], 0)
+                    bench.main(["--live", "--modes", "local", "transfer", "holdout", "validation", "--model", model, *args])
+                runs = [json.loads(c.args[0]) for c in report.call_args_list]
+                self.assertEqual([(r["mode"], r["prompt"], r["trials"]) for r in runs],
+                                 [("local", label, 5), ("transfer", label, 12), ("holdout", label, 36),
+                                  ("validation", label, 18)])
+                self.assertTrue(all(r["max_actions"] == limit and r["complete"] for r in runs))
+                reminder = limit == 1 and not args
+                self.assertTrue(all(r["app_reminder"] == reminder for r in runs))
+                for call in send.call_args_list:
+                    port, path, body, _ = call.args
+                    self.assertEqual((port, path, body["model"]), (11434, "/api/chat", model))
+                    self.assertEqual(body["messages"][0]["content"], prompt)
+                    self.assertEqual(body["options"]["temperature"], 0)
+                    self.assertEqual(body["format"]["properties"]["actions"]["maxItems"], limit)
+                    message = body["messages"][1]
+                    first_goal = message["content"].split("\n", 1)[0]
+                    shown = reminder and "<fields>" not in message["content"]
+                    self.assertEqual(message["content"].endswith(first_goal), shown)
+                    if shown:
+                        hint = (bench.PROMPTS / "drive-app-check.md").read_text().strip()
+                        message["content"] = message["content"].removesuffix(f"\n{hint}\n{first_goal}")
+                    body["messages"][0]["content"] = base
+                    body["format"]["properties"]["actions"]["maxItems"] = 12
                 if not args:
-                    candidate = body
+                    candidate = send.call_args_list
                 else:
-                    body["messages"][0]["content"] = tuned
-                    self.assertEqual(body, candidate)
-        for model in ("qwen3.5:4b", "qwen3.5:9b"):
-            self.assertEqual(bench.plan_body("transfer", model, bench.PLANS[0])["messages"][0]["content"], base)
-        self.assertEqual(bench.plan_body("baseline", compact, bench.PLANS[0])["messages"][0]["content"],
-                         (bench.PROMPTS / "drive.md").read_text())
+                    self.assertEqual(send.call_args_list, candidate)
+            baseline = bench.plan_body("baseline", model, bench.PLANS[0])
+            self.assertEqual(baseline["messages"][0]["content"], (bench.PROMPTS / "drive.md").read_text())
+            self.assertNotIn("maxItems", baseline["format"]["properties"]["actions"])
+        for model in ("qwen3.5:9b", "qwen3.5:4b-custom", "qwen3.5:2b"):
+            body = bench.plan_body("transfer", model, bench.PLANS[0])
+            self.assertEqual(body["messages"][0]["content"], base)
+            self.assertEqual(body["format"]["properties"]["actions"]["maxItems"], 12)
+
+    def test_reminder_budget_counts_utf8_bytes_like_the_runtime(self):
+        for size, count in [(256, 2), (257, 1)]:
+            case = ("é" * size, *bench.PLANS[0][1:])
+            body = bench.plan_body("local", bench.SMALL, case)
+            self.assertEqual(body["messages"][1]["content"].count(case[0]), count)
+
+    def test_prompt_only_requires_4b_and_cannot_combine_with_original(self):
+        with patch.object(bench, "request") as send, patch("sys.stderr"):
+            for args in [[], ["--model", "qwen3.5:4b", "--original-prompt"]]:
+                with self.assertRaises(SystemExit):
+                    bench.main(["--live", "--modes", "local", "--prompt-only", *args])
+            send.assert_not_called()
 
     def test_text_only_plans_omit_spot_actions_on_both_prompts(self):
         schema = json.loads((bench.PROMPTS / "drive-local.json").read_text())
         variants = schema["properties"]["actions"]["items"]["anyOf"]
         allowed = [kind for kind in variants if not {"at", "to_at"}.intersection(kind["properties"])]
         self.assertLess(len(allowed), len(variants))
-        for mode in ("local", "transfer"):
+        for mode in ("local", "transfer", "holdout", "validation"):
             for original in (True, False):
                 body = bench.plan_body(mode, "qwen3.5:2b-q4_K_M", bench.PLANS[0], original_prompt=original)
                 self.assertEqual(body["format"]["properties"]["actions"]["items"]["anyOf"], allowed)
@@ -93,6 +130,17 @@ class BenchTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bench.request(8080, "/v1/systemone", {}, 1)
             conn.assert_called_once_with("127.0.0.1", 8080, timeout=1)
+
+    def test_ollama_port_only_changes_ollama_and_rejects_non_ports(self):
+        with patch.object(bench, "request") as send, patch("sys.stderr"):
+            for port in ["0", "-1", "65536", "example.com:8080"]:
+                with self.assertRaises(SystemExit):
+                    bench.main(["--live", "--ollama-port", port])
+            send.assert_not_called()
+        for port in (1, 65535):
+            with patch.object(bench, "request", side_effect=TimeoutError) as send, patch("builtins.print"):
+                bench.main(["--live", "--ollama-port", str(port), "--modes", "local", "vision", "quick"])
+            self.assertEqual([c.args[0] for c in send.call_args_list], [port, port, port, port, 8080, 8080])
 
     def test_pick_keeps_numeric_order_and_places_options_only_in_the_question(self):
         msg = bench.pick_body("click archive", 10)
@@ -119,6 +167,49 @@ class BenchTests(unittest.TestCase):
         amount = {"done": True, "answer": "It is $93.20.", "actions": []}
         self.assertTrue(bench.correct(amount, "93.20"))
         self.assertFalse(bench.correct(dict(amount, answer="$193.20"), "93.20"))
+
+    def test_only_a_single_observation_after_the_correct_action_gets_secondary_credit(self):
+        click = {"do": "click", "n": 2}
+        wait, look = {"do": "wait"}, {"do": "look"}
+        cases = [([click, wait], "wait"), ([click, look], "look"),
+                 ([click, wait, look], None), ([click, click], None),
+                 ([click, dict(look, n=2)], None), ([look, click], None),
+                 ([dict(click, n=1), wait], None), ([click, {"do": "type", "text": "secret"}], None)]
+        for actions, followup in cases:
+            for flags in [{}, {"ask": "Which one?"}, {"done": True}]:
+                plan = {"done": False, "actions": actions, **flags}
+                with patch.object(bench, "request", return_value={"message": {"content": json.dumps(plan)}}):
+                    row = bench.measure("local", bench.PLANS[0], "qwen3.5:4b", 1)
+                self.assertFalse(row["correct"])
+                self.assertEqual(row.get("followup"), followup if not flags else None)
+        question = {"done": True, "answer": "93.20", "actions": [click, look]}
+        with patch.object(bench, "request", return_value={"message": {"content": json.dumps(question)}}):
+            row = bench.measure("local", bench.PLANS[1], "qwen3.5:4b", 1)
+        self.assertFalse(row["correct"])
+        self.assertNotIn("followup", row)
+
+    def test_early_stop_uses_all_scheduled_trials_for_both_scores(self):
+        rows = [{"correct": True, "ms": 1}, {"correct": False, "followup": "look", "ms": 2},
+                {"correct": False, "error": "TypeError", "ms": 3},
+                {"correct": False, "error": "TimeoutError", "ms": 4}]
+        with patch.object(bench, "measure", side_effect=rows), patch("builtins.print") as report:
+            bench.main(["--live", "--modes", "transfer"])
+        run = json.loads(report.call_args.args[0])
+        self.assertEqual((run["trials"], run["scheduled"], run["errors"]), (4, 12, 2))
+        self.assertFalse(run["complete"])
+        self.assertEqual(run["accuracy"], 1 / 12)
+        self.assertEqual(run["accuracy_with_followup"], 2 / 12)
+        self.assertEqual(run["p95_ms"], 2)
+
+    def test_planner_failure_reasons_do_not_echo_generated_text(self):
+        for action, failure in [({"do": "type", "n": 3, "text": "secret"}, "wrong_text"),
+                                ({"do": "type", "n": 2, "text": "blue sky"}, "wrong_target"),
+                                ({"do": "secret", "n": "secret", "dir": "secret"}, "wrong_action")]:
+            plan = {"done": False, "actions": [action], "note": "secret", "answer": "secret"}
+            with patch.object(bench, "request", return_value={"message": {"content": json.dumps(plan)}}):
+                row = bench.measure("local", bench.PLANS[2], "qwen3.5:4b", 1)
+            self.assertEqual(row["failure"], failure)
+            self.assertNotIn("secret", json.dumps(row))
 
     def test_different_planner_cases_with_matching_request_envelopes(self):
         self.assertEqual(len({case[0] for case in bench.PLANS}), len(bench.PLANS))
@@ -168,7 +259,7 @@ class BenchTests(unittest.TestCase):
         self.assertEqual(target, {"do": "open", "app": "Notes"})
 
     def test_every_planner_case_can_be_scored_from_a_synthetic_response(self):
-        for mode in ("baseline", "transfer"):
+        for mode in ("baseline", "transfer", "holdout", "validation"):
             for case in bench.MODES[mode]:
                 want = case[-1]
                 if isinstance(want, str):

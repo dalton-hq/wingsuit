@@ -4,6 +4,36 @@ In the packaged Mac app, choose **Qwen 2B (experimental)** in Setup or Settings 
 
 The smaller download trades off some accuracy. For everyday work, keep the suggested Qwen 4B or 9B. The picker appears only when both local jobs use the same supported preset on the default Ollama server. It leaves separate models, custom servers and cloud setups alone.
 
+## Improving the 4B planner
+
+The same **3.97 GB** 4B download now uses the smaller planner's document checks and memory guidance. On a text-only turn, it can take one action before reading the window again. Wingsuit tells it when a document write was verified and checks the current field and caret before trimming a redundant newline. A short reminder asks the model to check which app the user requested. Wingsuit omits it when the observation already shows editable field contents or a caret, after a verified write, or when the goal exceeds 512 UTF-8 bytes.
+
+One action per turn can cost extra calls on multi-step tasks. The planner may still struggle with repeated actions, especially identical writes split across turns. The duplicate-write guard stays enabled. The one-action limit applies only to the exact local `qwen3.5:4b` preset on turns without an image. No weights, downloads or model defaults changed.
+
+### Results on the expanded benchmark
+
+We ran the same synthetic cases with the original 4B planner from `66eb88dd`, the revised 4B planner and the current 2B planner. Each case used one temperature-zero run on the same 16 GB M2 Pro with Wingsuit's Ollama 0.40.25. There were no model errors or skipped cases. The final 18 cases were written independently and kept separate through tuning. The other 53 were used during development.
+
+| Correct decisions or tasks | Original 4B | Revised 4B | Current 2B |
+| --- | ---: | ---: | ---: |
+| Previous 17 decisions | 12/17 | 17/17 | 13/17 |
+| 36 new development cases | 23/36 | 29/36 | 14/36 |
+| 18 unseen validation cases | 9/18 | 15/18 | 10/18 |
+| **All planning decisions** | **44/71** | **61/71** | **37/71** |
+| Allow one extra wait or look | 52/71 | 61/71 | 37/71 |
+| Complete tasks on simulated windows | 3/6 | 6/6 | 4/6 |
+| Screenshot questions on two images | 4/4 | 4/4 | 4/4 |
+
+Strict scoring requires exactly one correct next action, including the requested target and typed text, or a completed answer with the correct numeric value and no actions. The second score allows a single bare wait or look after an otherwise correct action. Eight original 4B misses came from those extra observations. The screenshot questions and complete tasks are scored separately. The original screenshot score comes from the earlier run with the same weights and image test.
+
+Compared with original 4B, the revision corrected 19 decisions and lost two. It clicked a replacement field instead of typing the requested filename, and clicked History instead of choosing Edit → Redo. Five of its ten misses involved switching apps.
+
+On the first 53 decisions, changing instructions alone moved 4B from 35 to 36 correct. Requiring one action raised that to 44. Adding the app reminder brought it to 46. The reminder helped on four app switches and a numeric question, but introduced three extra clicks in place of typing or using a menu. We also tried having the model declare its intent before acting. It reopened apps that were already active, so we left that version out.
+
+On the last 18 decisions, revised 4B passed all six requests to stay in the current app, plus six other tasks covering navigation, typing and reading numbers. It switched to the correct app on three of six requests, up from zero. It still chose controls in the current window when asked to open Home, Shortcuts or Books. These small synthetic samples do not establish real-world reliability.
+
+The six complete tasks use real local inference with fake windows. Revised 4B created a separate grocery note, appended exactly one period to an existing note, wrote a draft without sending, read an invoice total, reported the macOS version and correctly advised that a 16 GB Mac falls below Wingsuit's budget for 9B. Original 4B failed the two note tasks and the memory recommendation. The 2B planner skipped the period and the draft. The tests check the resulting text and action count, and require the memory recommendation as well as the RAM figure.
+
 ## Download size and original results
 
 On a 16 GB M2 Pro with Wingsuit's Ollama 0.40.25, the [specific 2B quantization](https://ollama.com/library/qwen3.5:2b-q4_K_M) saved **2.03 GB (51%)** compared with the local 4B model. The plain `2b` tag can select a different build. These are decimal model sizes reported by Ollama, including vision, before any reuse of cached layers. The app and its updates ship separately.
@@ -19,7 +49,7 @@ In the original simulated Notes task, both models appended the grocery list to a
 
 ## Improving the 2B planner
 
-Wingsuit now gives this exact 2B preset shorter steps to follow when answering from the screen, switching apps and entering text. It includes the model sizes that fit the Mac according to Wingsuit’s memory check. The model download stays at **1,945,781,358 bytes**. The larger presets and cloud planners retain their original instructions.
+Wingsuit now gives this exact 2B preset shorter steps to follow when answering from the screen, switching apps and entering text. It includes the model sizes that fit the Mac according to Wingsuit’s memory check. The model download stays at **1,945,781,358 bytes**. The 4B preset now shares these instructions. The 9B and cloud planners keep their own instructions.
 
 We compared the original and revised instructions on the same 2B model, using the same text-only action schema, temperature zero and synthetic screens. The 12 additional cases were set aside during prompt development. We ran both versions twice, reversing the order on the second pass. Each pass gave the same scores.
 
@@ -41,11 +71,25 @@ With the actual 2B model, the Notes task opened a new note, typed the three item
 
 ## Repeat the comparison
 
-Use a loopback Ollama server on port 11434 with the model already installed. These opt-in runs use synthetic windows and repository images. They don't operate the desktop or change your saved preferences. The Python comparison isolates the instructions. The Rust tests run the complete task loop, including the document check.
+Use a loopback Ollama server with both presets already installed. These opt-in runs use synthetic windows and repository images. They leave the desktop and saved preferences alone. The Python runner measures the first decision. The Rust tests run the full task loop, including document checks. Each Rust scenario runs independently, so a failed note no longer skips the invoice.
 
 ```sh
-model='qwen3.5:2b-q4_K_M'
-python3 -B scripts/bench_local_models.py --live --modes local transfer --model "$model" --original-prompt
-python3 -B scripts/bench_local_models.py --live --modes local transfer vision --model "$model"
-WINGSUIT_EVAL_LOCAL_PLAN="$model" cargo test -p wingsuit-pilot --test drive live_local_ -- --ignored --nocapture --test-threads=1
+port=11434
+for model in 'qwen3.5:4b' 'qwen3.5:2b-q4_K_M'
+do
+  python3 -B scripts/bench_local_models.py --live --ollama-port "$port" --model "$model" --modes local transfer holdout validation vision
+  WINGSUIT_EVAL_OLLAMA_PORT="$port" WINGSUIT_EVAL_LOCAL_PLAN="$model" \
+    cargo test -p wingsuit-pilot --test drive live_local_ -- --ignored --nocapture --test-threads=1
+done
 ```
+
+To reproduce the 4B controls, add one of the following flags to the Python run.
+
+| Flag | Instructions | Text actions per turn | App reminder |
+| --- | --- | ---: | --- |
+| `--original-prompt` | Original | 12 | Off |
+| `--prompt-only` | Compact | 12 | Off |
+| `--no-app-reminder` | Compact | 1 | Off |
+| None | Compact | 1 | On for eligible requests |
+
+Each mode emits a JSON line. Check `complete` and `errors` before comparing. Two consecutive errors stop a mode. Unattempted cases count as misses. The planner report includes the synthetic task, action types, target numbers and failure categories. It omits generated text and image data. Run `python3 -B -m unittest scripts.test_bench_local_models` for offline tests of the harness.

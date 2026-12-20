@@ -4,20 +4,25 @@
 python3 scripts/bench_local_models.py --live --modes quick quick+action pick10 pick20
 python3 scripts/bench_local_models.py --live --modes baseline local --model qwen3.5:9b
 python3 scripts/bench_local_models.py --live --modes local vision --model qwen3.5:2b-q4_K_M
-python3 scripts/bench_local_models.py --live --modes transfer --model qwen3.5:2b-q4_K_M --original-prompt
+python3 scripts/bench_local_models.py --live --modes local transfer holdout validation --model qwen3.5:4b
+python3 scripts/bench_local_models.py --live --modes holdout --model qwen3.5:4b --prompt-only
+python3 scripts/bench_local_models.py --live --modes holdout --model qwen3.5:4b --original-prompt
 python3 -m unittest scripts.test_bench_local_models
 
 One JSON object per variant. Each planner trial is a single decision on an independent
-screen, never a full task. Transfer runs only when requested and evaluates the local
-planner on a separate set of screens. Vision reads two bundled UI examples and scores exact
+screen, never a full task. Transfer, holdout and validation run only when requested. They evaluate
+the local planner on separate screens. Strict scoring requires exactly one correct action
+or an answer without actions. A secondary score also allows one wait or look after a
+correct action. Vision reads two bundled UI examples and scores exact
 one-word answers. Other variants score speech kind, exact target plus action, or
 the requested next move or answer. The pick variants use
 the synthetic unranked Mail fixture. Models must be installed and already served.
 
 No explicit prewarm, unloading, configuration changes, downloads or writes. The
 first request can include a model load. Nearest-rank latency percentiles include
-wrong answers but exclude errors. Errors count against accuracy. Two consecutive
-errors end a variant early. Each output row records elapsed time including failures.
+wrong answers but exclude errors. Two consecutive errors end a variant early.
+Both scores count errors and unattempted trials against accuracy. Each output row
+records elapsed time including failures.
 """
 import argparse
 import base64
@@ -31,14 +36,20 @@ from pathlib import Path
 
 if __package__:
     from .compact_model_checks import CHECKS
+    from .planner_holdout import CHECKS as HOLDOUT
+    from .planner_validation import CHECKS as VALIDATION
 else:
     from compact_model_checks import CHECKS
+    from planner_holdout import CHECKS as HOLDOUT
+    from planner_validation import CHECKS as VALIDATION
 
 ROOT = Path(__file__).resolve().parents[1]
 PROMPTS = ROOT / "crates/pilot/src/prompts"
 MAIL = ROOT / "docs/reference/systemone-fixtures/kev-0.8b/choice-20-optlist.request.json"
 KEV = "jaredpalmer/kev-0.8b"
 COMPACT = "qwen3.5:2b-q4_K_M"
+SMALL = "qwen3.5:4b"
+OLLAMA_PORT = 11434
 QUICK = [
     ("click the archive button", "command"),
     ("what time is it", "question"),
@@ -81,7 +92,7 @@ VISION = [
     ("Which app needs the screen?", "pill-allow-light.png", "Mail"),
     ("What is the label of the blue button?", "pill-allow-light.png", "Allow"),
 ]
-LOCAL_MODES = {"local": PLANS, "transfer": CHECKS}
+LOCAL_MODES = {"local": PLANS, "transfer": CHECKS, "holdout": HOLDOUT, "validation": VALIDATION}
 MODES = {"quick": QUICK, "quick+action": QUICK, "pick10": PICKS, "pick20": PICKS,
          "baseline": PLANS, **LOCAL_MODES, "vision": VISION}
 
@@ -149,20 +160,28 @@ def baseline_schema():
 
 
 def local_prompt(model, original_prompt):
-    return "compact" if model == COMPACT and not original_prompt else "original"
+    return "compact" if model in (COMPACT, SMALL) and not original_prompt else "original"
 
 
-def plan_body(mode, model, case, original_prompt=False):
+def local_schema(model, original_prompt, prompt_only):
+    schema = json.loads((PROMPTS / "drive-local.json").read_text())
+    # Match drive.rs::without_spots for a turn with no screenshot.
+    actions = schema["properties"]["actions"]
+    variants = actions["items"]["anyOf"]
+    variants[:] = [kind for kind in variants if not {"at", "to_at"}.intersection(kind["properties"])]
+    if model == SMALL and not (original_prompt or prompt_only):
+        actions["maxItems"] = 1
+    return schema
+
+
+def plan_body(mode, model, case, original_prompt=False, prompt_only=False, no_app_reminder=False):
     task, history, screen, _ = case
     local = mode in LOCAL_MODES
     prompt = (PROMPTS / ("drive-local.md" if local else "drive.md")).read_text()
     if local:
         if local_prompt(model, original_prompt) == "compact":
             prompt += "\n" + (PROMPTS / "drive-compact.md").read_text()
-        schema = json.loads((PROMPTS / "drive-local.json").read_text())
-        # Match drive.rs::without_spots for a turn with no screenshot.
-        variants = schema["properties"]["actions"]["items"]["anyOf"]
-        variants[:] = [kind for kind in variants if not {"at", "to_at"}.intersection(kind["properties"])]
+        schema = local_schema(model, original_prompt, prompt_only)
     else:
         schema = baseline_schema()
     past = f"<history>\n{history}\n</history>\n"
@@ -171,6 +190,10 @@ def plan_body(mode, model, case, original_prompt=False):
     text = f"<goal>{task}</goal>\n" + (observation + past if local else past + observation)
     text += (f"Turn {turn} of 15. If what you see shows the goal reached, or answers the question, finish now: "
              "done true, no actions. Otherwise the next actions, using only numbers and menus listed above.")
+    if (local and model == SMALL and not (original_prompt or prompt_only or no_app_reminder)
+            and "<fields>" not in screen and len(task.encode()) <= 512):
+        reminder = (PROMPTS / "drive-app-check.md").read_text().strip()
+        text += f"\n{reminder}\n<goal>{task}</goal>"
     options = dict(num_ctx=8192, num_predict=2048)
     if local:
         options["temperature"] = 0
@@ -179,41 +202,81 @@ def plan_body(mode, model, case, original_prompt=False):
                 format=json.loads(json.dumps(schema, sort_keys=True)))
 
 
-def correct(plan, want):
+def failure_reason(plan, want):
+    """None for an exact hit. Report only the mismatch category on a miss."""
     if plan.get("ask"):
-        return False
-    if isinstance(want, str):
-        answer = plan.get("answer") or ""
-        return (plan.get("done") is True and plan.get("actions") == []
-                and re.findall(r"\d+(?:\.\d+)?", answer) == [want])
+        return "asked"
     actions = plan["actions"]
-    if plan.get("done") is not False or len(actions) != 1:
-        return False
+    if isinstance(want, str):
+        if actions != []:
+            return "unexpected_actions"
+        if plan.get("done") is not True:
+            return "not_done"
+        answer = plan.get("answer") or ""
+        return None if re.findall(r"\d+(?:\.\d+)?", answer) == [want] else "wrong_answer"
+    if plan.get("done") is not False:
+        return "premature_done"
+    if len(actions) != 1:
+        return "extra_actions" if actions else "missing_action"
     action = actions[0]
     if want["do"] == "scroll":
         if action.get("n") not in (1, None):
-            return False
+            return "wrong_target"
         # The compact prompt combines the verb and direction, as in drive.rs.
         if action["do"] in ("scroll_up", "scroll_down"):
-            return action["do"] == "scroll_" + want["dir"]
-    return all(action.get(key) == value for key, value in want.items())
+            return None if action["do"] == "scroll_" + want["dir"] else "wrong_direction"
+    if action.get("do") != want["do"]:
+        return "wrong_action"
+    for key, value in want.items():
+        if action.get(key) != value:
+            return {"text": "wrong_text", "dir": "wrong_direction"}.get(key, "wrong_target")
+    return None
 
 
-def measure(mode, case, model, timeout, original_prompt=False):
+def correct(plan, want):
+    return failure_reason(plan, want) is None
+
+
+def action_summary(action):
+    # Do not copy arbitrary strings from the model, even for malformed actions.
+    verbs = ("click", "double_click", "right_click", "mouse_click", "drag", "type", "set", "select",
+             "caret_before", "caret_after", "key", "menu", "open", "go", "leave", "file", "wait",
+             "look", "scroll", "scroll_up", "scroll_down")
+    result = {}
+    if action.get("do") in verbs:
+        result["do"] = action["do"]
+    if type(action.get("n")) is int:
+        result["n"] = action["n"]
+    if action.get("dir") in ("up", "down"):
+        result["dir"] = action["dir"]
+    return result
+
+
+def measure(mode, case, model, timeout, original_prompt=False, ollama_port=OLLAMA_PORT,
+            prompt_only=False, no_app_reminder=False):
     row = {"task": case[0], "correct": False}
     clock = getattr(time, "CLOCK_UPTIME_RAW", time.CLOCK_MONOTONIC)
     start = time.clock_gettime_ns(clock)
     try:
         if mode == "baseline" or mode in LOCAL_MODES:
-            reply = request(11434, "/api/chat", plan_body(mode, model, case, original_prompt), timeout)
+            body = plan_body(mode, model, case, original_prompt, prompt_only, no_app_reminder)
+            reply = request(ollama_port, "/api/chat", body, timeout)
             for key in ("prompt_eval_count", "prompt_eval_cached_count", "eval_count", "load_duration"):
                 if key in reply:
                     row[key] = reply[key]
             plan = json.loads(reply["message"]["content"].strip().rstrip(";"))
-            row["correct"] = correct(plan, case[-1])
+            want = case[-1]
+            failure = failure_reason(plan, want)
             row["answered"] = bool(plan.get("answer"))
-            row["actions"] = [{key: act[key] for key in ("do", "n", "dir") if key in act}
-                              for act in plan["actions"]]
+            actions = plan["actions"]
+            row["actions"] = [action_summary(act) for act in actions]
+            row["correct"] = failure is None
+            if failure:
+                row["failure"] = failure
+            if (failure == "extra_actions" and len(actions) == 2
+                    and actions[1] in ({"do": "wait"}, {"do": "look"})
+                    and correct(dict(plan, actions=actions[:1]), want)):
+                row["followup"] = actions[1]["do"]
         elif mode == "vision":
             question, filename, expected = case
             png = (ROOT / "docs/media" / filename).read_bytes()
@@ -221,7 +284,7 @@ def measure(mode, case, model, timeout, original_prompt=False):
                            images=[base64.b64encode(png).decode("ascii")])
             body = dict(model=model, messages=[message], stream=False, think=False,
                         options=dict(temperature=0, num_ctx=8192, num_predict=32))
-            reply = request(11434, "/api/chat", body, timeout)
+            reply = request(ollama_port, "/api/chat", body, timeout)
             row["correct"] = reply["message"]["content"].strip().casefold() == expected.casefold()
         elif mode.startswith("pick"):
             msg = pick_body(case[0], int(mode[4:]))
@@ -242,12 +305,13 @@ def measure(mode, case, model, timeout, original_prompt=False):
     return row
 
 
-def summary(rows):
+def summary(rows, scheduled=None):
     def percentile(sample, p):
         times = sorted(r["ms"] for r in sample if "error" not in r)
         return times[math.ceil(len(times) * p) - 1] if times else None
 
-    return dict(trials=len(rows), accuracy=sum(r["correct"] for r in rows) / len(rows),
+    total = len(rows) if scheduled is None else scheduled
+    return dict(trials=len(rows), complete=len(rows) == total, accuracy=sum(r["correct"] for r in rows) / total,
                 errors=sum("error" in r for r in rows), first_ms=rows[0]["ms"],
                 p50_ms=percentile(rows, .50), p95_ms=percentile(rows, .95),
                 after_first_p50_ms=percentile(rows[1:], .50))
@@ -257,23 +321,43 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--live", required=True, action="store_true", help="Call the loopback-only model servers")
     parser.add_argument("--model", default="qwen3.5:9b",
-                        choices=["qwen3.5:9b", "qwen3.5:4b", COMPACT])
-    parser.add_argument("--modes", nargs="+", choices=MODES, default=[m for m in MODES if m != "transfer"])
-    parser.add_argument("--original-prompt", action="store_true",
-                        help="Skip extra 2B instructions for local and transfer comparisons")
+                        choices=["qwen3.5:9b", SMALL, COMPACT])
+    parser.add_argument("--modes", nargs="+", choices=MODES,
+                        default=[m for m in MODES if m not in ("transfer", "holdout", "validation")])
+    parser.add_argument("--ollama-port", type=int, default=OLLAMA_PORT,
+                        help="Ollama port on 127.0.0.1 (default 11434)")
+    variants = parser.add_mutually_exclusive_group()
+    variants.add_argument("--original-prompt", action="store_true",
+                          help="Restore the original instructions and action limit on all local planning sets")
+    variants.add_argument("--prompt-only", action="store_true",
+                          help="Use revised 4B instructions with the original action limit")
+    variants.add_argument("--no-app-reminder", action="store_true",
+                          help="Use the single-action 4B planner without its app reminder")
     args = parser.parse_args(argv)
+    if not 1 <= args.ollama_port <= 65535:
+        parser.error("--ollama-port must be between 1 and 65535")
+    if (args.prompt_only or args.no_app_reminder) and args.model != SMALL:
+        parser.error("The 4B controls require --model " + SMALL)
     for mode in args.modes:
         ollama = mode in ("baseline", "vision") or mode in LOCAL_MODES
         model = args.model if ollama else KEV
         rows = []
         for i, case in enumerate(MODES[mode]):
             timeout = (45 if i == 0 else 20) if ollama else 9
-            rows.append(measure(mode, case, model, timeout, original_prompt=args.original_prompt))
+            rows.append(measure(mode, case, model, timeout, original_prompt=args.original_prompt,
+                                ollama_port=args.ollama_port, prompt_only=args.prompt_only,
+                                no_app_reminder=args.no_app_reminder))
             if len(rows) >= 2 and all("error" in r for r in rows[-2:]):
                 break
-        report = dict(mode=mode, model=model, scheduled=len(MODES[mode]), **summary(rows), rows=rows)
+        scheduled = len(MODES[mode])
+        report = dict(mode=mode, model=model, scheduled=scheduled, **summary(rows, scheduled), rows=rows)
+        if mode == "baseline" or mode in LOCAL_MODES:
+            report["accuracy_with_followup"] = sum(r["correct"] or "followup" in r for r in rows) / scheduled
         if mode in LOCAL_MODES:
             report["prompt"] = local_prompt(model, args.original_prompt)
+            schema = local_schema(model, args.original_prompt, args.prompt_only)
+            report["max_actions"] = schema["properties"]["actions"]["maxItems"]
+            report["app_reminder"] = report["max_actions"] == 1 and not args.no_app_reminder
         print(json.dumps(report), flush=True)
 
 
