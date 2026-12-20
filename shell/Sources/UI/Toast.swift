@@ -1,9 +1,9 @@
 import SwiftUI
 
 // Toasts (glass doc § Sizes): a 30 pt glass capsule with a dot, the message and an optional action
-// link. They open from the pill (the first card in its stack) and follow it. The only one today is the picker being down: the core's
-// `copy::missing` waiting bar ("Kev isn't running. Run wingsuit models up."). Its "Fix it" opens
-// Settings at the Models section; it never starts a process.
+// link. They open from the pill (the first card in its stack) and follow it. The only one today is
+// Always listening being down: the core's `copy::ALWAYS_DOWN` waiting bar. Its "Fix it" opens
+// Settings › Voice, where Hold or Tap work without it; it never starts a process.
 
 enum ToastMetrics {
     static let height: CGFloat = 30
@@ -19,7 +19,8 @@ enum ShellAction: Equatable {
 }
 
 enum ToastAction: Equatable {
-    case fixIt
+    /// Opens Settings at the page with the fix.
+    case fixIt(SettingsSection)
 
     var title: String {
         switch self {
@@ -29,7 +30,7 @@ enum ToastAction: Equatable {
 
     var effect: ShellAction {
         switch self {
-        case .fixIt: return .openSettings(.models)
+        case let .fixIt(section): return .openSettings(section)
         }
     }
 }
@@ -43,14 +44,14 @@ struct Toast: Equatable {
 }
 
 enum ToastRules {
-    /// The tail of the core's picker-down note (`copy::missing(name, MODELS_UP)`).
-    static let pickerDown = " isn't running. Run wingsuit models up."
+    /// The core's words when Always listening can't check whether words are for Wingsuit
+    /// (wingsuit-pilot `copy::ALWAYS_DOWN`).
+    static let alwaysDown =
+        "Always listening isn't working right now, so I let that go. Switch to Hold or Tap in Settings \u{203a} Voice."
 
     static func from(bar: BarState) -> Toast? {
-        guard bar.kind == .waiting, bar.text.hasSuffix(pickerDown) else { return nil }
-        let name = String(bar.text.dropLast(pickerDown.count))
-        guard !name.isEmpty else { return nil }
-        return Toast(message: "\(name) isn't running", level: .warning, action: .fixIt)
+        guard bar.kind == .waiting, bar.text == alwaysDown else { return nil }
+        return Toast(message: "Always listening isn't working", level: .warning, action: .fixIt(.voice))
     }
 }
 

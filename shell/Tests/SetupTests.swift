@@ -540,7 +540,14 @@ func setupTests() {
         // A report with neither cua check.
         _ = reduce(&s, .doctor([signedIn], nowNs: 2))
         expectEqual(row(s, .cuaDriver).detail, SetupCopy.cuaFallback)
-        expect(SetupCopy.cuaFallback.contains("wingsuit doctor"), "the fallback points somewhere useful")
+        expect(SetupCopy.cuaFallback.contains("Check again"), "the fallback points at the row's button")
+        expect(!SetupCopy.cuaFallback.contains("Terminal"), "no Terminal command for a person")
+    }
+
+    test("a core that isn't running says so plainly, with the fix a person can do") {
+        expectEqual(SetupCopy.coreDown, "Wingsuit isn't working right now. Quit it from its menu bar icon, then open it again.")
+        expectEqual(SetupCopy.cuaFallback,
+                    "Background control didn't pass its check. Check again, and if it still fails, reinstall Wingsuit.")
     }
 
     test("a core that isn't running says so instead of Checking… forever") {
@@ -551,7 +558,7 @@ func setupTests() {
         expectEqual(row(s, .cuaDriver).detail, "Checking…")
         _ = reduce(&s, .polled(none, nowNs: 6_000_000_000))
         expectEqual(row(s, .cuaDriver).dot, .red)
-        expectEqual(row(s, .cuaDriver).detail, "Wingsuit's core isn't running.")
+        expectEqual(row(s, .cuaDriver).detail, SetupCopy.coreDown)
         expectEqual(row(s, .cuaDriver).button, nil)
         _ = reduce(&s, .doctor(cuaGood, nowNs: 7_000_000_000))
         expectEqual(row(s, .cuaDriver).dot, .green)
@@ -559,7 +566,7 @@ func setupTests() {
         // The connection drops: the row says so at once, and the doctor is asked when it is back.
         expectEqual(reduce(&s, .link(up: false, nowNs: 8_000_000_000)), [])
         expectEqual(row(s, .cuaDriver).dot, .red)
-        expectEqual(row(s, .cuaDriver).detail, "Wingsuit's core isn't running.")
+        expectEqual(row(s, .cuaDriver).detail, SetupCopy.coreDown)
         expectEqual(reduce(&s, .link(up: true, nowNs: 9_000_000_000)), [.sendDoctorRequest])
         expectEqual(row(s, .cuaDriver).dot, .green)
         expectEqual(reduce(&s, .link(up: true, nowNs: 9_000_000_000)), [], "already up: nothing to ask")
@@ -568,7 +575,7 @@ func setupTests() {
         var fresh = SetupState()
         _ = reduce(&fresh, .opened(nowNs: 1_000_000_000))
         _ = reduce(&fresh, .polled(none, nowNs: 7_000_000_000))
-        expectEqual(row(fresh, .cuaDriver).detail, "Wingsuit's core isn't running.")
+        expectEqual(row(fresh, .cuaDriver).detail, SetupCopy.coreDown)
         expectEqual(reduce(&fresh, .link(up: true, nowNs: 9_000_000_000)), [.sendDoctorRequest])
         // The core is up, so the row waits for its report however long the doctor takes.
         expectEqual(row(fresh, .cuaDriver).detail, "Checking…")

@@ -30,8 +30,9 @@ struct LinkWatch: Equatable {
     /// After a drop the launcher relaunches within a couple of seconds.
     static let dropGraceNs: UInt64 = 4_000_000_000
 
-    /// The pill's words for a core that isn't there.
-    static let downBar = BarState(kind: .waiting, text: "Wingsuit's core isn't running.", detail: "Run wingsuit doctor")
+    /// The pill's words for a core that isn't there: what the person loses, and the fix they can do.
+    static let downBar = BarState(kind: .waiting, text: "Wingsuit isn't working right now.",
+                                  detail: "Quit it from its menu bar icon, then open it again", feedback: .problem)
 
     private(set) var status: LinkStatus = .starting
     /// When `status` last changed.
@@ -80,7 +81,7 @@ struct LinkWatch: Equatable {
 
     /// The panel header's status after "Wingsuit": "· ready", the agents, or what is wrong.
     func panelStatus(agents n: Int, nowNs: UInt64) -> String {
-        if isOverdue(nowNs) { return "· core not running" }
+        if isOverdue(nowNs) { return "· not working" }
         switch status {
         case .up: return n > 0 ? "· \(PanelText.agentsChip(n))" : "· ready"
         case .starting: return "· starting"
@@ -97,9 +98,6 @@ enum PillTone: Equatable {
     case normal
     case problem
 
-    /// Fix-it lines name a command ("Run wingsuit models up", "Run wingsuit doctor").
-    static let fixItMarker = "Run wingsuit"
-
     /// `failedAgents`: the panel's agents whose state is failed.
     static func of(_ bar: BarState, failedAgents: Set<String>) -> PillTone {
         guard bar.kind == .waiting else { return .normal }
@@ -108,7 +106,6 @@ enum PillTone: Equatable {
         if let feedback = bar.feedback {
             return feedback == .problem || bar.agents.contains(where: { $0.state == .failed }) ? .problem : .normal
         }
-        if bar.text.contains(fixItMarker) || (bar.detail ?? "").contains(fixItMarker) { return .problem }
         if bar.text.hasPrefix("Blocked: ") { return .problem }
         if ConnectionNotice.isNotice(bar) { return .problem }
         if bar.agents.contains(where: { $0.state == .failed || failedAgents.contains($0.agent) }) { return .problem }

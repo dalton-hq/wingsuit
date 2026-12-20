@@ -221,15 +221,17 @@ func glassTests() {
 
     // MARK: Toast
 
-    test("the picker-down note becomes a toast whose Fix it opens Settings › Models") {
-        let bar = BarState(kind: .waiting, text: "Kev isn't running. Run wingsuit models up.",
-                           agents: [AgentDot(agent: "A", state: .waiting)])
+    test("Always listening being down becomes a toast whose Fix it opens Settings › Voice") {
+        let bar = BarState(kind: .waiting, text: ToastRules.alwaysDown,
+                           agents: [AgentDot(agent: "A", state: .failed)], feedback: .problem)
         let toast = ToastRules.from(bar: bar)
-        expectEqual(toast, Toast(message: "Kev isn't running", level: .warning, action: .fixIt))
-        expectEqual(ToastAction.fixIt.title, "Fix it")
-        expectEqual(ToastAction.fixIt.effect, .openSettings(.models))
-        let laya = ToastRules.from(bar: BarState(kind: .waiting, text: "Laya isn't running. Run wingsuit models up."))
-        expectEqual(laya?.message, "Laya isn't running")
+        expectEqual(toast, Toast(message: "Always listening isn't working", level: .warning, action: .fixIt(.voice)))
+        expectEqual(ToastAction.fixIt(.voice).title, "Fix it")
+        expectEqual(ToastAction.fixIt(.voice).effect, .openSettings(.voice))
+        // The core's words, wingsuit-pilot's copy::ALWAYS_DOWN.
+        let rust = try String(contentsOf: repoRoot.appendingPathComponent("crates/pilot/src/copy.rs"), encoding: .utf8)
+        let escaped = ToastRules.alwaysDown.replacingOccurrences(of: "\u{203a}", with: "\\u{203a}")
+        expect(rust.contains("pub const ALWAYS_DOWN: &str = \"\(escaped)\";"), "copy::ALWAYS_DOWN is \(ToastRules.alwaysDown)")
     }
 
     test("other bars make no toast") {
@@ -237,7 +239,9 @@ func glassTests() {
         expectEqual(ToastRules.from(bar: BarState(kind: .waiting, text: "Which column?", detail: "1 or 2")), nil)
         expectEqual(ToastRules.from(bar: BarState(kind: .waiting, text: "Kev is slow to answer right now. Try again.")), nil)
         expectEqual(ToastRules.from(bar: BarState(kind: .waiting, text: "Numbers isn't open. Say \"open Numbers\" first.")), nil)
-        expectEqual(ToastRules.from(bar: BarState(kind: .thinking, text: "Kev isn't running. Run wingsuit models up.")), nil)
+        expectEqual(ToastRules.from(bar: BarState(kind: .thinking, text: ToastRules.alwaysDown)), nil)
+        // The old picker-down note is gone from the core; nothing reads it as a toast.
+        expectEqual(ToastRules.from(bar: BarState(kind: .waiting, text: "Kev isn't running. Run wingsuit models up.")), nil)
     }
 
     // MARK: Settings

@@ -885,7 +885,7 @@ enum PanelSamples {
 // MARK: - Snapshots: the pill with the mic open, the toast, and cards attached to the pill
 
 enum PillSamples {
-    static let toast = ToastRules.from(bar: BarState(kind: .waiting, text: "Kev isn't running. Run wingsuit models up."))!
+    static let toast = ToastRules.from(bar: BarState(kind: .waiting, text: ToastRules.alwaysDown))!
     /// A small screen for the attached scenes: no menu bar or Dock, the visible frame is all of it.
     static let screen = CGRect(x: 0, y: 0, width: 980, height: 640)
 

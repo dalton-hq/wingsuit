@@ -135,11 +135,7 @@ impl Check {
     /// A check that did not finish within its time: a failure when it is required, else a
     /// warning.
     fn timed_out(id: &str) -> Self {
-        let c = Self::fail(
-            id,
-            "did not answer in time",
-            "Run wingsuit doctor in Terminal to see why.",
-        );
+        let c = Self::fail(id, "did not answer in time", "Try again in a moment.");
         Self {
             ok: !c.required,
             ..c
@@ -1163,6 +1159,8 @@ mod tests {
         assert!(!c.ok && c.fix.is_some(), "{c:?}");
         let q = Check::timed_out("quick");
         assert!(q.ok && q.is_warning(), "{q:?}");
+        // Setup shows the fix too: no Terminal command for a person there.
+        assert_eq!(c.fix.as_deref(), Some("Try again in a moment."));
     }
 
     // ------------------------------------------------------------ the app's own grants

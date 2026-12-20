@@ -123,9 +123,9 @@ enum SetupCopy {
     static let usingClaude = "Using Claude for hard steps"
     static let stayingLocal = "Staying local"
     static let relaunch = "Relaunch Wingsuit"
-    static let coreDown = "Wingsuit's core isn't running."
+    static let coreDown = "Wingsuit isn't working right now. Quit it from its menu bar icon, then open it again."
     /// A red background-control row whose check gave no fix.
-    static let cuaFallback = "Background control didn't pass its check. Run wingsuit doctor in Terminal to see why."
+    static let cuaFallback = "Background control didn't pass its check. Check again, and if it still fails, reinstall Wingsuit."
 
     /// A notice under the intro, when something outside the list stops Wingsuit from hearing you.
     static func notice(_ s: SetupState) -> String? {

@@ -20,7 +20,7 @@ func linkStatusTests() {
         expectEqual(w.panelStatus(agents: 0, nowNs: 11 * s), "· starting")
         expectEqual(w.notice(nowNs: 11 * s), nil, "no flash while the core starts")
         let late = 10 * s + LinkWatch.startGraceNs
-        expectEqual(w.panelStatus(agents: 0, nowNs: late), "· core not running")
+        expectEqual(w.panelStatus(agents: 0, nowNs: late), "· not working")
         expectEqual(w.notice(nowNs: late), LinkWatch.downBar)
         expectEqual(w.noticeDueNs(nowNs: 11 * s), late)
         expectEqual(w.noticeDueNs(nowNs: late), nil, "already showing")
@@ -44,7 +44,7 @@ func linkStatusTests() {
         expectEqual(w.notice(nowNs: 21 * s), nil)
         let late = 20 * s + LinkWatch.dropGraceNs
         expectEqual(w.notice(nowNs: late), LinkWatch.downBar)
-        expectEqual(w.panelStatus(agents: 3, nowNs: late), "· core not running", "the agents it had are gone")
+        expectEqual(w.panelStatus(agents: 3, nowNs: late), "· not working", "the agents it had are gone")
         w.changed(.connected, nowNs: late + s)
         expectEqual(w.notice(nowNs: late + 2 * s), nil, "back: the notice goes")
         expectEqual(w.panelStatus(agents: 0, nowNs: late + 2 * s), "· ready")
@@ -70,8 +70,17 @@ func linkStatusTests() {
 
     test("the core-down words are short, plain and point at the one fix") {
         expectEqual(LinkWatch.downBar.kind, .waiting)
-        expectEqual(LinkWatch.downBar.text, "Wingsuit's core isn't running.")
-        expectEqual(LinkWatch.downBar.detail, "Run wingsuit doctor")
+        expectEqual(LinkWatch.downBar.text, "Wingsuit isn't working right now.")
+        expectEqual(LinkWatch.downBar.detail, "Quit it from its menu bar icon, then open it again")
+        expectEqual(LinkWatch.downBar.feedback, .problem)
         expect(PillTone.of(LinkWatch.downBar, failedAgents: []) == .problem, "drawn as a problem, not a question")
+    }
+
+    test("a problem is told by the bar's feedback or a failed agent, never by a command in its words") {
+        let named = BarState(kind: .waiting, text: "Something broke.", detail: "Run wingsuit doctor")
+        expectEqual(PillTone.of(named, failedAgents: []), .normal)
+        var flagged = named
+        flagged.feedback = .problem
+        expectEqual(PillTone.of(flagged, failedAgents: []), .problem)
     }
 }

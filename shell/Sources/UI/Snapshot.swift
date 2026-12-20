@@ -19,9 +19,6 @@ enum SnapshotSamples {
         SnapshotSample(name: "pill-idle", state: BarState(kind: .idle, text: "")),
         SnapshotSample(name: "pill-listening", state: BarState(kind: .listening, text: "open the Q4 sheet and")),
         SnapshotSample(name: "pill-thinking", state: BarState(kind: .thinking, text: "Finding Q4 totals")),
-        // `copy::picker_still_working`: a slow model never leaves the pill silent.
-        SnapshotSample(name: "pill-thinking-slow", state: BarState(
-            kind: .thinking, text: "Kev is slow right now. Still working on it.")),
         SnapshotSample(name: "pill-acting", state: BarState(
             kind: .acting, text: "Opening Q4 totals", detail: "1 / 3",
             agents: [AgentDot(agent: "A", state: .working)], button: .stop)),
