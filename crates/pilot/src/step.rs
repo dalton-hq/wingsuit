@@ -181,8 +181,6 @@ const APP_VENDORS: [&str; 6] = [
 ];
 /// How often the countdown checks in.
 const COUNTDOWN_TICK: Duration = Duration::from_millis(100);
-/// The fix shown when the picker does not answer.
-pub(crate) const MODELS_UP: &str = "Run wingsuit models up.";
 
 /// How many decide timeouts a step waits for a slow picker before it gives up. The HTTP
 /// client's own timeout is longer (see `wingsuit_core::runtime::http_decider_for`).

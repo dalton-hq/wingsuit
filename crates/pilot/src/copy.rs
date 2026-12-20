@@ -23,7 +23,14 @@ pub const HEADLESS_RISKY: &str = "Open Wingsuit to confirm a send, delete, pay o
 pub const REVIEW_LOST: &str = "I lost the confirmation. Nothing went through. Please ask again.";
 /// An agent's task that is only a stop or resume word: those are the user's to say.
 pub const SAY_IT_YOURSELF: &str = "Say that to Wingsuit yourself.";
-pub const CONSENT: &str = "Use cloud models for hard steps? Text and, for deep think, screenshots of the window an agent is working in will be sent to Claude or the provider you pick.";
+/// The cloud consent question. With the cloud on, every step's request and window text go to the
+/// provider, and a picture of the window when the Sees the screen model is used.
+pub const CONSENT: &str = "Use cloud models? Your requests and the text of the window an agent works in go to the provider you pick, and a picture of that window when an agent needs to see it. Apps on your Never look at list are never sent.";
+/// Always listening could not ask whether words were for Wingsuit (its local model server is
+/// down): the words are dropped, and the other listen modes work without it.
+pub const ALWAYS_DOWN: &str = "Always listening isn't working right now, so I let that go. Switch to Hold or Tap in Settings \u{203a} Voice.";
+/// The same check answered too late: the words are dropped.
+pub const ALWAYS_SLOW: &str = "Always listening took too long to catch that. Please say it again.";
 
 pub(crate) fn capitalize(s: &str) -> String {
     let mut chars = s.chars();
@@ -175,16 +182,6 @@ pub fn opened_no_window(app: &str) -> String {
     format!("{app} opened but has no window yet.")
 }
 
-pub fn missing(what: &str, fix: &str) -> String {
-    format!("{what} isn't running. {fix}")
-}
-
-/// The picker is up but did not answer in time (a timeout, or a pick that failed while the
-/// quick answers came back): "Kev is slow to answer right now. Try again."
-pub fn picker_slow(name: &str) -> String {
-    format!("{name} is slow to answer right now. Try again.")
-}
-
 /// What follows the app's name in [`borrow`].
 const BORROW_TAIL: &str = " needs the screen for a moment. Say yes or tap Allow.";
 
@@ -214,10 +211,6 @@ pub fn spoken_confirm(verb: &str, object: Option<&str>) -> String {
         }
         _ => format!("{}. Say stop to cancel.", gerund(verb)),
     }
-}
-
-pub fn footer(speech: &str, picker: &str, llm: &str) -> String {
-    format!("Speech: {speech}, on device · Picker: {picker} on /v1/systemone · LLM: {llm}")
 }
 
 /// A shortcut as the Mac menus show it: `cmd+t` → `⌘T`, `ctrl+cmd+f` → `⌃⌘F`. Modifiers

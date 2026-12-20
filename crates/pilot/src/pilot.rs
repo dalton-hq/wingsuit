@@ -62,7 +62,7 @@ use crate::notice::NoticeUi;
 use crate::plan::{self};
 use crate::skills::SkillStore;
 use crate::status::{AgentStatus, PilotStatus, Progress, TASK_HISTORY, TaskRecord};
-use crate::step::{self, MODELS_UP, StepOutcome};
+use crate::step::{self, StepOutcome};
 use crate::sysprompt;
 use crate::text::words;
 use crate::ui::{
@@ -2423,12 +2423,11 @@ impl Turn {
             }
             Err(None) => false,
             Err(Some(e)) => {
-                let name = &self.cfg.picker_name;
                 let text = match e {
-                    DecideError::Timeout => copy::picker_slow(name),
-                    _ => copy::missing(name, MODELS_UP),
+                    DecideError::Timeout => copy::ALWAYS_SLOW,
+                    _ => copy::ALWAYS_DOWN,
                 };
-                self.ui.send(CoreMsg::Bar(bar_problem(self.name(), &text)));
+                self.ui.send(CoreMsg::Bar(bar_problem(self.name(), text)));
                 false
             }
         }

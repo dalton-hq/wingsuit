@@ -35,7 +35,6 @@ fn config_defaults_match_brief() {
     assert_eq!(c.blackout, wingsuit_eyes::blackout::Blackout::default_ids());
     assert_eq!(c.listen_mode, ListenMode::Hold);
     assert!(!c.dry_run);
-    assert_eq!(c.picker_name, "Kev");
     assert!(!c.speak_confirms);
     assert_eq!(c.training_log, None);
     assert!(

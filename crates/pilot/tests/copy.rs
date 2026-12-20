@@ -99,14 +99,6 @@ fn status_lines() {
         "I don't look at 1Password. It's on your Never look at list."
     );
     assert_eq!(
-        missing("Kev", "Run wingsuit models up."),
-        "Kev isn't running. Run wingsuit models up."
-    );
-    assert_eq!(
-        picker_slow("Kev"),
-        "Kev is slow to answer right now. Try again."
-    );
-    assert_eq!(
         borrow("Mail"),
         "Mail needs the screen for a moment. Say yes or tap Allow."
     );
@@ -135,16 +127,33 @@ fn spoken_confirm_text() {
     assert_eq!(spoken_confirm("send", None), "Sending. Say stop to cancel.");
 }
 
+/// With the cloud on, every step's request and window text go to the provider, and a picture of
+/// the window when an agent needs to see it. The question says so, not "hard steps".
 #[test]
-fn footer_and_consent() {
-    assert_eq!(
-        footer("Apple Speech", "Kev 0.8B", "Claude"),
-        "Speech: Apple Speech, on device · Picker: Kev 0.8B on /v1/systemone · LLM: Claude"
-    );
+fn consent_says_what_is_sent() {
     assert_eq!(
         CONSENT,
-        "Use cloud models for hard steps? Text and, for deep think, screenshots of the window an agent is working in will be sent to Claude or the provider you pick."
+        "Use cloud models? Your requests and the text of the window an agent works in go to the provider you pick, and a picture of that window when an agent needs to see it. Apps on your Never look at list are never sent."
     );
+}
+
+/// Always listening's check for "is this for me?" is down or slow: the pill says what was lost
+/// and where to fix it, never the server's name or a Terminal command.
+#[test]
+fn always_listening_problems_are_plain() {
+    assert_eq!(
+        ALWAYS_DOWN,
+        "Always listening isn't working right now, so I let that go. Switch to Hold or Tap in Settings › Voice."
+    );
+    assert_eq!(
+        ALWAYS_SLOW,
+        "Always listening took too long to catch that. Please say it again."
+    );
+    for text in [ALWAYS_DOWN, ALWAYS_SLOW] {
+        for jargon in ["Kev", "picker", "systemone", "wingsuit "] {
+            assert!(!text.contains(jargon), "{text}");
+        }
+    }
 }
 
 #[test]

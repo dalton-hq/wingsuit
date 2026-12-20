@@ -179,29 +179,6 @@ impl PilotStatus {
             changes_task: self.changes_task,
         }
     }
-
-    /// The panel: "You said", one card per agent, and the footer the caller knows (speech,
-    /// picker and LLM names).
-    pub fn to_panel(&self, footer: &str) -> PanelState {
-        PanelState {
-            you_said: self.you_said.clone(),
-            agents: self
-                .agents
-                .iter()
-                .map(|a| AgentCard {
-                    agent: a.name.clone(),
-                    app: a.app.clone(),
-                    win: a.win,
-                    title: a.title.clone(),
-                    state: a.state,
-                    steps: a.steps.clone(),
-                    question: None,
-                })
-                .collect(),
-            footer: footer.to_string(),
-            changes_task: self.changes_task,
-        }
-    }
 }
 
 /// Both the initial command and the later action description are free text.

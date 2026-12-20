@@ -7,14 +7,13 @@ use serde::Serialize;
 use wingsuit_llm::router::{LlmConfig, ModelRef, Provider};
 use wingsuit_pilot::commit::Thresholds;
 use wingsuit_pilot::config::{ListenMode as PilotListenMode, PilotConfig};
-use wingsuit_pilot::copy;
 use wingsuit_pilot::risk::RiskCategory;
 use wingsuit_pilot::status::{PilotStatus, TaskRecord};
 use wingsuit_pilot::step::StepOutcome;
 use wingsuit_proto::messages::{self as proto, AgentSummary, StatusReport};
 use wingsuit_proto::screen::ActionKind;
 
-use crate::config::{Config, ListenMode, SttEngine};
+use crate::config::{Config, ListenMode};
 use crate::paths;
 
 /// The training log's file name in [`paths::logs_dir`].
@@ -58,11 +57,6 @@ pub fn pilot_config(cfg: &Config) -> PilotConfig {
             ListenMode::Always => PilotListenMode::Always,
         },
         dry_run: false,
-        picker_name: model_name(&cfg.models.picker_model)
-            .split(' ')
-            .next()
-            .unwrap_or("Kev")
-            .to_string(),
         speak_confirms: cfg.general.speak_confirms,
         training_log: cfg
             .general
@@ -98,40 +92,6 @@ pub fn llm_config(cfg: &Config) -> LlmConfig {
 /// True when the LLM router may use the cloud: the user consented and local-only is off.
 pub fn cloud_allowed(cfg: &Config) -> bool {
     cfg.privacy.cloud_consent && !cfg.privacy.local_only
-}
-
-/// The panel footer: "Speech: Apple Speech, on device · Picker: Kev 0.8B on /v1/systemone ·
-/// LLM: Claude".
-pub fn footer(cfg: &Config) -> String {
-    let speech = match cfg.models.stt {
-        SttEngine::Apple => "Apple Speech",
-        SttEngine::Voxtral => "Voxtral",
-    };
-    let llm = if cloud_allowed(cfg) {
-        "Claude".to_string()
-    } else {
-        format!("{}, local", cfg.models.local_compose)
-    };
-    copy::footer(speech, &model_name(&cfg.models.picker_model), &llm)
-}
-
-/// "jaredpalmer/kev-0.8b" → "Kev 0.8B"; "laya" → "Laya". The last path segment, its name
-/// capitalized and a size suffix upper-cased.
-pub fn model_name(model: &str) -> String {
-    let leaf = model.rsplit('/').next().unwrap_or(model);
-    let (name, size) = match leaf.split_once('-') {
-        Some((n, s)) => (n, Some(s)),
-        None => (leaf, None),
-    };
-    let mut chars = name.chars();
-    let name: String = match chars.next() {
-        Some(c) => c.to_uppercase().chain(chars).collect(),
-        None => String::new(),
-    };
-    match size {
-        Some(s) if !s.is_empty() => format!("{name} {}", s.to_uppercase()),
-        _ => name,
-    }
 }
 
 /// One line of `wingsuit do --json`: `task`, `outcome` and, when the outcome has them,
@@ -369,6 +329,7 @@ fn action_name(a: ActionKind) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wingsuit_pilot::copy;
 
     #[test]
     fn pilot_config_follows_the_settings() {
@@ -393,7 +354,6 @@ mod tests {
         cfg.agents.max_agents = 2;
         assert_eq!(pilot_config(&cfg).max_agents, 2);
         assert_eq!(p.blackout, cfg.safety.blackout);
-        assert_eq!(p.picker_name, "Kev");
         assert!(!p.dry_run);
         assert_eq!(p.training_log, None, "off unless the user opts in");
 
@@ -443,24 +403,6 @@ mod tests {
         assert_eq!(l.reason.0.provider, Provider::Anthropic);
         assert_eq!(l.reason.1.model, "llama4:8b");
         assert_eq!(l.reason.1.provider, Provider::Ollama);
-    }
-
-    #[test]
-    fn footer_names_the_stack() {
-        let mut cfg = Config::default();
-        assert_eq!(
-            footer(&cfg),
-            "Speech: Apple Speech, on device · Picker: Kev 0.8B on /v1/systemone · LLM: qwen3.5:4b, local"
-        );
-        cfg.privacy.cloud_consent = true;
-        cfg.privacy.local_only = false;
-        cfg.models.stt = SttEngine::Voxtral;
-        cfg.models.picker_model = "jaredpalmer/kev-4b".into();
-        assert_eq!(
-            footer(&cfg),
-            "Speech: Voxtral, on device · Picker: Kev 4B on /v1/systemone · LLM: Claude"
-        );
-        assert_eq!(model_name("laya"), "Laya");
     }
 
     #[test]

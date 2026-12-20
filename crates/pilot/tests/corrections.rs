@@ -288,6 +288,34 @@ async fn always_listening_words_for_someone_else_never_reach_the_loop() {
     );
 }
 
+/// Breaks if Always listening, unable to tell whether words were for it, names its model server
+/// or a Terminal command on the pill instead of saying what was lost, plainly.
+#[tokio::test(start_paused = true)]
+async fn always_listening_that_cannot_check_words_says_so_plainly() {
+    use wingsuit_decide::{DecideError, FakeDecider};
+    use wingsuit_pilot::copy::{ALWAYS_DOWN, ALWAYS_SLOW};
+    for (err, want) in [
+        (
+            DecideError::Unavailable("connection refused".into()),
+            ALWAYS_DOWN,
+        ),
+        (DecideError::Timeout, ALWAYS_SLOW),
+    ] {
+        let cfg = PilotConfig {
+            listen_mode: ListenMode::Always,
+            ..PilotConfig::default()
+        };
+        let down = FakeDecider::new(move |_| Err(err.clone()));
+        let llm = script();
+        let p = pilot(llm.clone(), cfg, down);
+        say(&p, 1, "make the font bigger").await;
+        idle(&p).await;
+        let texts: Vec<String> = bars(&p.ui).into_iter().map(|b| b.text).collect();
+        assert!(texts.iter().any(|t| t == want), "{texts:#?}");
+        assert!(llm.seen().is_empty(), "unchecked words reached the loop");
+    }
+}
+
 /// Breaks if words the loop took but never read (it ran out of turns while the user spoke)
 /// are dropped instead of running as a request of their own, as they did before.
 #[tokio::test(start_paused = true)]

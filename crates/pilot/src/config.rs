@@ -103,8 +103,6 @@ pub struct PilotConfig {
     pub listen_mode: ListenMode,
     /// Decide, but never show or act: the step returns `WouldDo` before the ghost cursor.
     pub dry_run: bool,
-    /// The picker's name, as the user sees it ("Kev isn't running").
-    pub picker_name: String,
     /// Also say the confirm aloud.
     pub speak_confirms: bool,
     /// Opt-in training log: one JSON line per step. Nothing is written when `None`.
@@ -140,7 +138,6 @@ impl Default for PilotConfig {
             blackout: Blackout::default_ids(),
             listen_mode: ListenMode::Hold,
             dry_run: false,
-            picker_name: "Kev".to_string(),
             speak_confirms: false,
             training_log: None,
             headless: false,
