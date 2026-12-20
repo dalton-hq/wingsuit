@@ -164,6 +164,7 @@ enum SettingsSamples {
         }
         return SettingsSection.allCases.map { ("settings-\($0.rawValue)", page($0)) } + [
             ("settings-models-claude", page(.models, values: claude)),
+            ("settings-models-advanced", page(.models, unfolded: ["Advanced"])),
             ("settings-models-consent", page(.models, prompt: .ask)),
             ("settings-models-signed-out", page(.models, values: claude, report: signedOut)),
             ("settings-models-no-models", page(.models, report: empty)),
@@ -188,12 +189,13 @@ enum SettingsSamples {
 
     private static func page(_ section: SettingsSection, values: [String: JSONValue] = values,
                              report: ModelsReport = report, prompt: ConsentPrompt? = nil,
-                             adding: AddProvider? = nil) -> AnyView {
+                             adding: AddProvider? = nil, unfolded: Set<String> = []) -> AnyView {
         let model = SettingsModel(values: values, latency: latency)
         model.section = section
         model.report = report
         model.prompt = prompt
         model.adding = adding
+        model.unfolded = unfolded
         return AnyView(SettingsSnapshotFrame { SettingsView(model: model) })
     }
 }

@@ -268,11 +268,11 @@ func modelChoiceTests() {
         expectEqual(SettingsSection.allCases.map(\.title),
                     ["General", "Voice", "Models", "Safety", "Bar and overlay", "Custom instructions", "Latency"])
         let models = SettingsSection.models.groups
-        expectEqual(models.map(\.heading), ["Model", "Providers", "Speech and picker", "Advanced"])
-        expectEqual(models.map(\.kind), [.model, .providers, .rows, .rows])
+        expectEqual(models.map(\.heading), ["Model", "Providers", "Advanced"])
+        expectEqual(models.map(\.kind), [.model, .providers, .rows])
         expectEqual(models[0].rows.map(\.title), ["Runs on", "Fast", "Think", "Sees the screen", "Backup"])
         expectEqual(models[1].rows, [])
-        expectEqual(models[3].rows.map(\.title), ["Picker model", "Quick questions model", "Picker timeout", "Ollama address"])
+        expectEqual(models[2].rows.map(\.title), ["Quick questions", "Quick questions model", "Picker server", "Picker model", "Picker timeout", "Ollama address"])
         let safety = SettingsSection.safety.groups
         expectEqual(safety.map(\.heading), ["Confirm and privacy", "Confidence"])
         expectEqual(safety[0].rows.map(\.title),

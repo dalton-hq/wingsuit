@@ -164,10 +164,19 @@ func settingsTests() {
         expectEqual(first?.subtitle, "On this Mac, nothing leaves it. Cloud asks you first")
     }
 
-    test("Advanced keeps the picker's knobs and the Ollama address, not the model ids") {
+    test("Advanced keeps the picker's knobs and the Ollama address, folded until opened") {
         let advanced = SettingsSection.models.groups.first { $0.heading == "Advanced" }
         let titles = advanced?.rows.map(\.title) ?? []
-        expectEqual(titles, ["Picker model", "Quick questions model", "Picker timeout", "Ollama address"])
+        expectEqual(titles, ["Quick questions", "Quick questions model", "Picker server", "Picker model", "Picker timeout", "Ollama address"])
+        expectEqual(advanced?.folded, true)
+        expect(SettingsSection.allCases.allSatisfy { $0.groups.filter(\.folded).map(\.heading) == ($0 == .models ? ["Advanced"] : []) },
+               "only Advanced folds")
+        let picker = advanced?.rows.first { $0.controls == [.pickerEndpoint] }
+        expectEqual(picker?.subtitle, "A /v1/systemone server on this Mac, such as Kev or Laya")
+        let quick = advanced?.rows.first { $0.controls == [.quickEndpoint] }
+        expectEqual(quick?.subtitle, "Always listening asks it whether words are for Wingsuit")
+        let timeout = advanced?.rows.first { $0.controls == [.decideTimeout] }
+        expectEqual(timeout?.subtitle, "How long Wingsuit waits for its answer")
         for gone in ["Writing", "Deep think", "Local writing", "Local deep think", "Hard steps", "Ollama"] {
             expect(!titles.contains(gone), "\(gone) left Advanced")
         }
@@ -190,7 +199,7 @@ func settingsTests() {
         values["models.local_plan"] = .string("qwen3.5:4b")
         values["privacy.local_only"] = .bool(false)
         expectEqual(plans?.hint(values, report: running), nil)  // on Claude, Ollama's models don't matter
-        let speech = SettingsSection.models.rows.first { $0.title == "Speech to text" }
+        let speech = SettingsSection.voice.rows.first { $0.title == "Speech to text" }
         expectEqual(speech?.hint(values, report: running), nil)
     }
 
@@ -302,6 +311,39 @@ func settingsTests() {
         expectEqual(line.map(String.init), "pub const CONSENT: &str = \"\(ConsentCopy.text)\";")
     }
 
+    test("Voice holds how you talk and how Wingsuit hears you") {
+        expectEqual(SettingsSection.voice.rows.map(\.title),
+                    ["Talk with ⌥ Space", "Say confirms out loud", "Speech to text", "End of turn"])
+        expectEqual(SettingsSection.voice.rows.flatMap(\.controls), [.listenMode, .speakConfirms, .stt, .endOfTurn])
+    }
+
+    test("what Settings shows unfolded names no internal servers or protocols") {
+        for section in SettingsSection.allCases {
+            for group in section.groups where !group.folded {
+                for row in group.rows {
+                    let words = (row.title + " " + row.subtitle).lowercased()
+                    for jargon in ["kev", "laya", "jev", "picker", "systemone", "/v1/"] {
+                        expect(!words.contains(jargon), "\(section) › \(row.title): \(jargon)")
+                    }
+                }
+            }
+        }
+    }
+
+    test("Advanced opens and closes on its heading, and stays as left across snapshots") {
+        let model = SettingsModel(values: [:]) { _ in }
+        let advanced = SettingsSection.models.groups.first { $0.heading == "Advanced" }!
+        let providers = SettingsSection.models.groups.first { $0.heading == "Providers" }!
+        expect(!model.isOpen(advanced), "folded at first")
+        expect(model.isOpen(providers), "other groups are always open")
+        model.toggleFold(advanced)
+        expect(model.isOpen(advanced), "opened")
+        model.update(from: UIState())
+        expect(model.isOpen(advanced), "a snapshot leaves it open")
+        model.toggleFold(advanced)
+        expect(!model.isOpen(advanced), "closed again")
+    }
+
     test("Settings shows no developer-only rows") {
         let titles = SettingsSection.allCases.flatMap { $0.rows.map(\.title) }
         expect(!titles.contains("Mail test address"), "the live mail evals' address stays in config.toml")
@@ -338,11 +380,10 @@ func settingsTests() {
     test("settings pages: Models splits from Safety") {
         expectEqual(SettingsSection.allCases.map(\.title),
                     ["General", "Voice", "Models", "Safety", "Bar and overlay", "Custom instructions", "Latency"])
-        // One provider switch, then a row per LLM job, then speech and the picker as before.
+        // One provider switch, then a row per model slot, then the folded Advanced knobs.
         let rows = SettingsSection.models.rows.map(\.title)
-        expectEqual(Array(rows.prefix(9)), [
-            "Runs on", "Fast", "Think", "Sees the screen", "Backup",
-            "Speech to text", "End of turn", "Quick questions", "Picker endpoint",
+        expectEqual(Array(rows.prefix(7)), [
+            "Runs on", "Fast", "Think", "Sees the screen", "Backup", "Quick questions", "Quick questions model",
         ])
         expectEqual(SettingsSection.models.rows.first?.subtitle, "On this Mac, nothing leaves it. Cloud asks you first")
         expectEqual(SettingsSection.modelsAndSafety, .models)
@@ -875,6 +916,8 @@ func settingsTests() {
         // The Models page from the Claude side, and with the consent prompt open.
         expect(names.contains("settings-models-claude"), "settings-models-claude: \(names)")
         expect(names.contains("settings-models-consent"), "settings-models-consent: \(names)")
+        // And with Advanced opened, since the page shows it folded.
+        expect(names.contains("settings-models-advanced"), "settings-models-advanced: \(names)")
     }
 }
 

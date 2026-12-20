@@ -235,6 +235,8 @@ struct SettingsGroup: Equatable {
     var heading: String
     var rows: [SettingsRow]
     var kind: Kind = .rows
+    /// Closed until its heading is clicked: knobs most people never need.
+    var folded = false
 
     enum Kind: Equatable {
         /// Its rows, one under the other.
@@ -291,6 +293,8 @@ enum SettingsSection: String, CaseIterable {
                 SettingsGroup(heading: "Voice", rows: [
                     row("Talk with ⌥ Space", "Hold to talk, tap to start and stop, or always listen", .listenMode),
                     row("Say confirms out loud", "Speaks the countdown before send, delete, pay, post", .speakConfirms),
+                    row("Speech to text", "Streams words as you talk", .stt),
+                    row("End of turn", "Knows a pause from a finish", .endOfTurn),
                 ]),
             ]
         case .models:
@@ -299,18 +303,14 @@ enum SettingsSection: String, CaseIterable {
                     row("Runs on", "On this Mac, nothing leaves it. Cloud asks you first", .localOnly),
                 ] + ModelSlot.allCases.map(slotRow), kind: .model),
                 SettingsGroup(heading: "Providers", rows: [], kind: .providers),
-                SettingsGroup(heading: "Speech and picker", rows: [
-                    row("Speech to text", "Streams words as you talk", .stt),
-                    row("End of turn", "Knows a pause from a finish", .endOfTurn),
-                    row("Quick questions", "For me? Still talking? Risky?", .quickEndpoint),
-                    row("Picker endpoint", "Any /v1/systemone server: Kev, Laya, Jev", .pickerEndpoint),
-                ]),
                 SettingsGroup(heading: "Advanced", rows: [
-                    row("Picker model", "What the picker endpoint serves", .pickerModel),
-                    row("Quick questions model", "What the quick questions endpoint serves", .quickModel),
-                    row("Picker timeout", "The LLM takes over after this", .decideTimeout),
+                    row("Quick questions", "Always listening asks it whether words are for Wingsuit", .quickEndpoint),
+                    row("Quick questions model", "What that server runs", .quickModel),
+                    row("Picker server", "A /v1/systemone server on this Mac, such as Kev or Laya", .pickerEndpoint),
+                    row("Picker model", "What the picker server runs", .pickerModel),
+                    row("Picker timeout", "How long Wingsuit waits for its answer", .decideTimeout),
                     row("Ollama address", "Where local models run, on this Mac", .ollamaURL),
-                ]),
+                ], folded: true),
             ]
         case .safety:
             return [
@@ -484,6 +484,8 @@ final class SettingsModel: ObservableObject {
     @Published var editing: SettingsControl?
     /// Adding a provider: picking which, then pasting its key.
     @Published var adding: AddProvider?
+    /// The folded groups opened by their heading, by heading. Kept while the window lives.
+    @Published var unfolded: Set<String> = []
     /// The window is on screen (the window says so). Only then does the page ask the core anything.
     var visible = false
     var send: (ShellMsg) -> Void
@@ -513,6 +515,15 @@ final class SettingsModel: ObservableObject {
     }
 
     func value(_ c: SettingsControl) -> JSONValue? { values[settingsKey(for: c)] }
+
+    /// Whether a group's rows show: always, unless it folds and hasn't been opened.
+    func isOpen(_ g: SettingsGroup) -> Bool { !g.folded || unfolded.contains(g.heading) }
+
+    /// A click on a folded group's heading.
+    func toggleFold(_ g: SettingsGroup) {
+        guard g.folded else { return }
+        if unfolded.contains(g.heading) { unfolded.remove(g.heading) } else { unfolded.insert(g.heading) }
+    }
 
     func set(_ c: SettingsControl, _ v: JSONValue) {
         let key = settingsKey(for: c)
@@ -853,17 +864,35 @@ struct SettingsView: View {
             } else {
                 ForEach(Array(section.groups.enumerated()), id: \.offset) { i, group in
                     if i > 0 { Rectangle().fill(Theme.fieldBorder).frame(height: 1).padding(.vertical, 24) }
-                    Text(group.heading).font(.system(size: Ramp.title, weight: .semibold)).foregroundStyle(Theme.text)
-                        .padding(.bottom, 16)
-                    switch group.kind {
-                    case .model:
-                        ModelGroupView(group: group, model: model, pickApp: pickApp)
-                    case .providers:
-                        ProvidersView(model: model)
-                    case .rows:
-                        VStack(alignment: .leading, spacing: 18) {
-                            ForEach(group.rows, id: \.title) { row in
-                                SettingsRowView(row: row, model: model, pickApp: pickApp)
+                    let open = model.isOpen(group)
+                    if group.folded {
+                        Button { model.toggleFold(group) } label: {
+                            HStack(spacing: 8) {
+                                Text(group.heading).font(.system(size: Ramp.title, weight: .semibold))
+                                    .foregroundStyle(Theme.text)
+                                Image(systemName: open ? "chevron.down" : "chevron.right")
+                                    .font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.secondary)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityValue(open ? "Expanded" : "Collapsed")
+                        .padding(.bottom, open ? 16 : 0)
+                    } else {
+                        Text(group.heading).font(.system(size: Ramp.title, weight: .semibold)).foregroundStyle(Theme.text)
+                            .padding(.bottom, 16)
+                    }
+                    if open {
+                        switch group.kind {
+                        case .model:
+                            ModelGroupView(group: group, model: model, pickApp: pickApp)
+                        case .providers:
+                            ProvidersView(model: model)
+                        case .rows:
+                            VStack(alignment: .leading, spacing: 18) {
+                                ForEach(group.rows, id: \.title) { row in
+                                    SettingsRowView(row: row, model: model, pickApp: pickApp)
+                                }
                             }
                         }
                     }
