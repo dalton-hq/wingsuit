@@ -33,7 +33,7 @@ struct Literal<'a> {
 }
 
 impl<'a> Literal<'a> {
-    fn candidate(goal: &'a str, obs: &'a Observed) -> Option<Self> {
+    fn candidate(goal: &'a str, obs: &'a Observed, written: Option<u32>) -> Option<Self> {
         if obs.page || goal.contains(super::ADDITION) {
             return None;
         }
@@ -66,7 +66,8 @@ impl<'a> Literal<'a> {
         let candidate = obs.list.items.iter().find(|c| c.element_idx == el.idx)?;
         if fields.next().is_some()
             || !el.enabled
-            || el.value.as_deref() != Some("")
+            || written.is_some_and(|n| n != candidate.n)
+            || el.value.as_deref() != Some(if written.is_some() { value } else { "" })
             || is_document_body(&obs.snap.info, el)
             || verify::is_secure(el)
             || secrets::names_secret(&el.label)
@@ -83,52 +84,96 @@ impl<'a> Literal<'a> {
         })
     }
 
-    fn schema(&self) -> serde_json::Value {
+    fn schema(&self, four_b: bool) -> serde_json::Value {
         static SCHEMA: std::sync::LazyLock<serde_json::Value> = std::sync::LazyLock::new(|| {
             serde_json::from_str(include_str!("../prompts/drive-2b-field.json")).unwrap()
         });
         let mut schema = SCHEMA.clone();
         // Preserve punctuation and case even if the model would normalize it.
-        schema["anyOf"][0]["properties"]["actions"]["items"]["properties"]["text"]["enum"] =
-            json!([self.value]);
+        let write = &mut schema["anyOf"][0];
+        write["properties"]["actions"]["items"]["properties"]["text"]["enum"] = json!([self.value]);
+        if four_b {
+            // Keep 4B's app decision ahead of the action, after intent.
+            write["properties"].as_object_mut().unwrap().shift_insert(
+                1,
+                "action_app".into(),
+                json!({"type":"string"}),
+            );
+            write["required"]
+                .as_array_mut()
+                .unwrap()
+                .insert(1, json!("action_app"));
+        }
         schema
     }
 }
 
-/// The only complete plans accepted here are one background open or one
-/// exact write to a known blank field. Both still use the usual action loop.
+/// Only one background open or one exact write to a known blank field can
+/// act directly. A verified write can also finish without another action.
 pub(super) struct AppProbe<'a> {
     pub request: LlmRequest,
     latest: &'a str,
     earlier: Option<&'a str>,
     current: &'a str,
-    literal: Option<Literal<'a>>,
+    kind: ProbeKind<'a>,
+    four_b: bool,
+}
+
+enum ProbeKind<'a> {
+    App,
+    Question,
+    Write(Literal<'a>),
+    Confirm,
 }
 
 impl<'a> AppProbe<'a> {
-    pub(super) fn new(goal: &'a str, obs: &'a Observed, instructions: &str) -> Self {
+    pub(super) fn new(
+        goal: &'a str,
+        obs: &'a Observed,
+        instructions: &str,
+        model: &str,
+    ) -> Option<Self> {
         static SCHEMA: std::sync::LazyLock<serde_json::Value> = std::sync::LazyLock::new(|| {
             serde_json::from_str(include_str!("../prompts/drive-2b-app.json")).unwrap()
         });
         let current = &obs.snap.info.app_name;
         let latest = latest_words(goal);
-        let literal = Literal::candidate(goal, obs);
+        let literal = Literal::candidate(goal, obs, None);
+        let four_b = model == SMALL_MODEL;
         // Only the immediately preceding instruction can supply a destination.
         // The window planner still sees the full goal, including older updates.
         let earlier = goal
             .rsplit_once(super::ADDITION)
             .map(|(prior, _)| latest_words(prior))
             .filter(|s| !s.is_empty());
-        let (mut schema, mut prompt, text) = if let Some(field) = &literal {
-            (
-                field.schema(),
+        let (mut schema, mut prompt, text, kind) = if let Some(field) = literal {
+            let field_prompt = if four_b {
+                include_str!("../prompts/drive-4b-field.md")
+            } else {
                 include_str!("../prompts/drive-2b-field.md")
-                    .trim()
-                    .to_owned(),
+            };
+            (
+                field.schema(four_b),
+                field_prompt.trim().to_owned(),
                 format!(
                     "Current app: {current}\nBlank field:\n{}. \"{}\"\nUser request: {latest}",
                     field.n, field.label
                 ),
+                ProbeKind::Write(field),
+            )
+        } else if four_b {
+            // A question mark can also end a polite request to act. Ask the
+            // model to distinguish the two before it sees tempting controls.
+            if earlier.is_some() || !latest.trim_end().ends_with('?') {
+                return None;
+            }
+            (
+                serde_json::from_str(include_str!("../prompts/drive-4b-question.json")).unwrap(),
+                include_str!("../prompts/drive-4b-question.md")
+                    .trim()
+                    .to_owned(),
+                format!("Current app: {current}\nUser request: {latest}"),
+                ProbeKind::Question,
             )
         } else {
             let text = match earlier {
@@ -141,6 +186,7 @@ impl<'a> AppProbe<'a> {
                 SCHEMA.clone(),
                 include_str!("../prompts/drive-2b-app.md").trim().to_owned(),
                 text,
+                ProbeKind::App,
             )
         };
         if earlier.is_some() {
@@ -168,17 +214,65 @@ impl<'a> AppProbe<'a> {
             effort: Some(Effort::Low),
             json_schema: Some(schema),
         };
-        Self {
+        Some(Self {
             request,
             latest,
             earlier,
             current,
-            literal,
-        }
+            kind,
+            four_b,
+        })
+    }
+
+    /// Re-identify the same numbered field by name and read its exact value
+    /// on the new observation. The model only decides whether more work is
+    /// needed. No neighboring values are needed to make that decision.
+    pub(super) fn confirm(
+        goal: &'a str,
+        obs: &'a Observed,
+        instructions: &str,
+        n: u32,
+    ) -> Option<Self> {
+        Literal::candidate(goal, obs, Some(n))?;
+        let current = &obs.snap.info.app_name;
+        let request = LlmRequest {
+            system: system_prompt(
+                include_str!("../prompts/drive-4b-confirm.md").trim(),
+                instructions,
+            ),
+            messages: vec![LlmMessage {
+                role: Role::User,
+                parts: vec![Part::Text(format!(
+                    "Current app: {current}\nUser request: {goal}"
+                ))],
+            }],
+            max_tokens: 32,
+            effort: Some(Effort::Low),
+            json_schema: Some(json!({
+                "type":"object",
+                "properties":{"remaining":{"type":"string","enum":["submit","switch","answer","more","nothing"]}},
+                "required":["remaining"], "additionalProperties":false
+            })),
+        };
+        Some(Self {
+            request,
+            latest: goal,
+            earlier: None,
+            current,
+            kind: ProbeKind::Confirm,
+            four_b: true,
+        })
     }
 
     /// Invalid responses fall back to planning with the full window.
-    pub(super) fn resolve(self, text: &str, plan: &mut LlmRequest) -> AppDecision {
+    pub(super) fn resolve(self, text: &mut String, plan: &mut LlmRequest) -> AppDecision {
+        if matches!(self.kind, ProbeKind::Confirm) {
+            if parse_json(text) == Some(json!({"remaining":"nothing"})) {
+                *text = r#"{"done":true}"#.into();
+                return AppDecision::Ready;
+            }
+            return AppDecision::Observe;
+        }
         let decision = self.decision(text).unwrap_or(AppDecision::Observe);
         let schema = plan.json_schema.as_mut().expect("local planner schema");
         let actions = &mut schema["properties"]["actions"];
@@ -189,7 +283,11 @@ impl<'a> AppProbe<'a> {
                 schema["properties"]["answer"] = json!({"type":"string"});
                 schema["properties"]["ask"] = json!({"type":"null"});
                 schema["properties"]["done"] = json!({"const":true});
-                include_str!("../prompts/drive-2b-explain.md")
+                if self.four_b {
+                    include_str!("../prompts/drive-4b-explain.md")
+                } else {
+                    include_str!("../prompts/drive-2b-explain.md")
+                }
             }
             AppDecision::Here => {
                 // Don't reopen the current app or launch words in a draft.
@@ -208,16 +306,23 @@ impl<'a> AppProbe<'a> {
     }
 
     fn decision(&self, text: &str) -> Option<AppDecision> {
-        let choice = parse_json(text)?;
+        let mut choice = parse_json(text)?;
         if choice.as_object()?.len() == 1 {
             return match choice["intent"].as_str()? {
-                "use_controls" | "type_text" => Some(AppDecision::Here),
+                "use_controls" | "type_text" if !self.four_b => Some(AppDecision::Here),
                 "explain" => Some(AppDecision::Explain),
                 _ => None,
             };
         }
-        if let Some(field) = &self.literal {
+        if let ProbeKind::Write(field) = &self.kind {
             // Check the whole object even if a server ignored the schema.
+            if self.four_b {
+                let app = choice.as_object_mut()?.remove("action_app")?;
+                if !same_app(app.as_str()?, self.current) {
+                    // Let the window planner reconsider the destination too.
+                    return None;
+                }
+            }
             let expected = json!({"intent":"type_text","actions":[
                 {"do":"type","n":field.n,"text":field.value}
             ]});
@@ -227,6 +332,11 @@ impl<'a> AppProbe<'a> {
                 // A rejected draft is still literal text, never an app launch.
                 (choice["intent"] == "type_text").then_some(AppDecision::Here)
             };
+        }
+        // A question check cannot authorize an action, even on servers
+        // that ignore the schema. 4B names the app in the window plan.
+        if !matches!(self.kind, ProbeKind::App) {
+            return None;
         }
         let updated_switch = self.earlier.is_some() && choice["intent"] == "switch_app";
         if choice.as_object()?.len() != 2 + usize::from(updated_switch)
@@ -297,13 +407,25 @@ pub(super) fn name_app(schema: &mut serde_json::Value, text: &mut String, goal: 
     // The full goal stays above the observation. Avoid repeating a superseded
     // app request next to the action when the user has since changed course.
     let latest = latest_words(goal);
-    text.push_str(&format!("\n{reminder}\n<goal>{latest}</goal>"));
+    text.push_str(&format!("\n{reminder}"));
+    if let Some((prior, _)) = goal.rsplit_once(super::ADDITION)
+        && prior.contains(['"', '“'])
+    {
+        text.push(' ');
+        text.push_str(include_str!("../prompts/drive-4b-update.md").trim());
+    }
+    text.push_str(&format!("\n<goal>{latest}</goal>"));
     schema["properties"]["action_app"] = json!({"type":"string"});
     schema["properties"].as_object_mut().unwrap().sort_keys();
     schema["required"]
         .as_array_mut()
         .unwrap()
         .insert(0, json!("action_app"));
+}
+
+fn same_app(name: &str, current: &str) -> bool {
+    let name = name.trim();
+    !name.is_empty() && name.to_lowercase() == current.to_lowercase()
 }
 
 /// An app name is a consistency check, never a command. In particular, do
@@ -323,10 +445,10 @@ pub(super) fn matches_app(turn: &TurnAnswer, current: &str) -> bool {
     else {
         return false;
     };
-    let app = app.to_lowercase();
     if act.verb != Verb::Open {
-        return current.to_lowercase() == app;
+        return same_app(app, current);
     }
+    let app = app.to_lowercase();
     // Open may name a particular document in the app's list of windows.
     let Some(target) = act.app.as_deref() else {
         return false;

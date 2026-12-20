@@ -592,6 +592,9 @@ impl Act {
 /// One model turn.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct TurnAnswer {
+    /// Set by the planner after validating an exact 4B write. Never taken from model output.
+    #[serde(skip)]
+    literal_field: Option<u32>,
     /// The app the 4B expects to act in. This never opens or selects a window.
     #[serde(default)]
     action_app: Option<String>,
@@ -2860,6 +2863,10 @@ struct PlanInput<'a> {
     check_goal: Option<&'a str>,
     /// New instructions that have not been seen by the planner yet.
     steered: bool,
+    /// The only step so far was a successful click in this window.
+    after_click: bool,
+    /// A verified plan for a blank field ran on the preceding turn.
+    confirm_field: Option<(&'a str, u32)>,
 }
 
 /// One model turn, with one retry for a malformed answer or a compact document check.
@@ -2895,14 +2902,27 @@ async fn decide(
         untouched,
         check_goal,
         steered,
+        after_click,
+        confirm_field,
     } = input;
     let check_goal =
         check_goal.filter(|_| compact && image.is_none() && !obs.theirs && !obs.unread);
-    // Keep distracting buttons out of 2B's first decision. Only a named
-    // blank field can be offered alongside the user's quoted words.
-    let mut app_probe = check_goal
-        .filter(|_| model == COMPACT_MODEL && (first || steered))
-        .map(|goal| compact::AppProbe::new(goal, obs, &ctx.cfg.instructions));
+    // Both presets can plan a quoted write to a named blank field here.
+    // Only 2B needs a separate app decision for other requests or updates.
+    let mut app_probe = if let Some((goal, n)) = confirm_field
+        && single_step
+        && !steered
+        && !obs.theirs
+        && !obs.unread
+    {
+        compact::AppProbe::confirm(goal, obs, &ctx.cfg.instructions, n)
+    } else {
+        check_goal
+            .filter(|_| {
+                first || (model == COMPACT_MODEL && steered) || (single_step && after_click)
+            })
+            .and_then(|goal| compact::AppProbe::new(goal, obs, &ctx.cfg.instructions, &model))
+    };
     let check_goal = check_goal.filter(|_| single_step);
     let occupied = if compact && untouched {
         compact::document(obs, &mut text)
@@ -2982,7 +3002,7 @@ async fn decide(
             Ok(None) => return (Err(NoPlan::Stale), model, ms_since(started)),
             Err(end) => return (Err(NoPlan::End(end)), model, ms_since(started)),
         };
-        let res = match res {
+        let mut res = match res {
             Err(Unanswered::Slow) if !garbled => {
                 return (Err(NoPlan::Slow), model, ms_since(started));
             }
@@ -3002,7 +3022,7 @@ async fn decide(
         let model = res.answered_by.clone().unwrap_or_else(|| model.clone());
         if let Some(probe) = app_probe.take() {
             if res.stop == StopReason::EndTurn {
-                app_decision = probe.resolve(&res.text, &mut req);
+                app_decision = probe.resolve(&mut res.text, &mut req);
             }
             if app_decision != compact::AppDecision::Ready {
                 // The full window plan still has its normal document check or
@@ -3012,7 +3032,7 @@ async fn decide(
             }
         }
         let parsed = match res.stop {
-            StopReason::EndTurn => parse_turn(&res.text).and_then(|turn| {
+            StopReason::EndTurn => parse_turn(&res.text).and_then(|mut turn| {
                 if !app_decision.allows(&turn) {
                     Err("follow the current app decision and use only the allowed actions".into())
                 } else if single_step && turn.actions.len() > 1 {
@@ -3020,6 +3040,9 @@ async fn decide(
                 } else if check_goal.is_some() && !compact::matches_app(&turn, &obs.snap.info.app_name) {
                     Err("name the app for this action in action_app. Use the current app for its controls, or open the named app first".into())
                 } else {
+                    if single_step && app_decision == compact::AppDecision::Ready {
+                        turn.literal_field = turn.actions.first().and_then(|a| a.n);
+                    }
                     Ok(turn)
                 }
             }),
@@ -7254,12 +7277,16 @@ async fn run(
             obs.text.push_str(&facts.read().await.planner_block(guided));
         }
         let mut planner_history = std::borrow::Cow::Borrowed(recent);
+        let mut confirm_field = None;
         let follow_up = match last_success {
-            Some((n, window, verb))
+            Some((n, window, verb, field))
                 if n == history.len()
                     && window == win.win
                     && local.as_deref().is_some_and(compact::supports) =>
             {
+                if let Some(number) = field {
+                    confirm_field = Some((goal.text.as_str(), number));
+                }
                 compact::follow_up(
                     verb,
                     scratch.last_append.is_some(),
@@ -7315,6 +7342,9 @@ async fn run(
                     untouched: !scratch.added_to.contains(&win.win),
                     check_goal: (follow_up.is_none() && goal.text.len() <= 512).then_some(&goal.text),
                     steered: !unheard.words.is_empty(),
+                    after_click: history.len() == 1
+                        && matches!(last_success, Some((1, window, Verb::Click, _)) if window == win.win),
+                    confirm_field,
                 }, turn == 1, (mind, careful, role), &mut cost, &ticket, image) => d,
                 () = ends.wait() => {
                     span.attr("outcome", json!("too long")).end();
@@ -8013,7 +8043,9 @@ async fn run(
                 rejected = None;
             }
             history.push(format!("{hist} → {}", did.said));
-            last_success = did.ok.then_some((history.len(), win.win, act.verb));
+            last_success = did
+                .ok
+                .then_some((history.len(), win.win, act.verb, plan.literal_field));
             // Any step that acted can take the page elsewhere (a click, a return in a search
             // field, a spot in the picture), not only the batch's last one.
             if did.ok {
