@@ -36,7 +36,7 @@ use tokio::time::{Instant, sleep, timeout};
 use wingsuit_eyes::candidates::{self, CandidateList};
 use wingsuit_eyes::sparse;
 use wingsuit_hands::driver::{App, Press};
-use wingsuit_llm::ollama::COMPACT_MODEL;
+use wingsuit_llm::ollama::SMALL_MODEL;
 use wingsuit_llm::router::{LlmRole, LlmRouter};
 use wingsuit_llm::{Effort, LlmEvent, LlmMessage, LlmRequest, Part, Role, StopReason};
 use wingsuit_proto::messages::{AgentState, CoreMsg, Mark};
@@ -876,6 +876,8 @@ struct Observed {
     styles: String,
     /// Where `<fields>` showed the caret (or selection) in each field, by element number.
     carets: Vec<(u32, (usize, usize))>,
+    /// The observation includes editable text or a caret, even if no caret was drawn.
+    has_fields: bool,
     /// The observation as the model reads it.
     text: String,
     /// Other apps' windows on screen as this turn read them ([`elsewhere`]), for an app's own
@@ -892,6 +894,17 @@ impl Observed {
         } else {
             self.state
         }
+    }
+
+    /// A caret placed on an earlier turn may have moved or lost its field.
+    /// Only carry over a line break the current observation still shows.
+    fn recheck_break(&self, field: Selector) -> Option<(u32, Selector)> {
+        let el = field.find_unique(&self.snap)?;
+        let (_, caret) = self
+            .carets
+            .iter()
+            .find(|(n, _)| element(self, *n).is_some_and(|e| e.idx == el.idx))?;
+        before_line_break(el.value.as_deref()?, Some(*caret)).then_some((el.idx, field))
     }
 }
 
@@ -954,6 +967,13 @@ fn byte_at_utf16(s: &str, units: usize) -> Option<usize> {
         count += ch.len_utf16();
     }
     (count >= units).then_some(s.len())
+}
+
+fn before_line_break(value: &str, caret: Option<(usize, usize)>) -> bool {
+    caret
+        .filter(|(_, len)| *len == 0)
+        .and_then(|(at, _)| byte_at_utf16(value, at))
+        .is_some_and(|b| value[b..].starts_with(['\n', '\r']))
 }
 
 /// `value` with the caret drawn in it, or the selection marked, when `caret` lands in it.
@@ -1783,15 +1803,6 @@ async fn observe(
     if !others.is_empty() {
         text.push_str(&format!("<windows>\n{}\n</windows>\n", others.join("\n")));
     }
-    // What this Mac is: a question about it ends in one turn.
-    if let Some(facts) = &ctx.facts {
-        let compact = !cloud
-            && ctx
-                .llm
-                .as_ref()
-                .is_some_and(|llm| llm.pick(LlmRole::Plan).1 == COMPACT_MODEL);
-        text.push_str(&facts.read().await.planner_block(compact));
-    }
     // A thin tree, or an escalated turn on this Mac: the pixels' words join it, read on this
     // Mac. On a page, only the document's own area is read, and nothing when it cannot be told
     // apart from the browser's.
@@ -1840,6 +1851,7 @@ async fn observe(
         hidden: unseen,
         styles,
         carets,
+        has_fields: !fields.is_empty(),
         text,
         elsewhere: seen_elsewhere,
     })
@@ -2847,22 +2859,18 @@ async fn decide(
     mut text: String,
     untouched: Option<&Observed>,
     first: bool,
-    (mind, careful): (Mind, bool),
+    (mind, careful, role): (Mind, bool, LlmRole),
     cost: &mut TurnCost,
     ticket: &observation::Ticket,
     image: Option<(Vec<u8>, Picture)>,
 ) -> (Result<TurnAnswer, NoPlan>, String, u64) {
-    // A picture of the window goes to the thinking model when it can see; one that reads only
-    // text hands that turn to the model that sees the screen.
-    let role = if image.is_some() && !(mind.role() == LlmRole::Reason && llm.reason_sees()) {
-        LlmRole::Deep
-    } else {
-        mind.role()
-    };
     let (client, model) = llm.pick(role);
     let started = Instant::now();
     let cloud = llm.uses_cloud_for(role);
-    let compact = !cloud && model == COMPACT_MODEL;
+    let compact = !cloud && compact::supports(&model);
+    // The 4B often chooses the right command, then types into a document it
+    // hasn't seen yet. Give it a fresh observation after each text-only step.
+    let single_step = !cloud && model == SMALL_MODEL && image.is_none();
     let (prompt, schema) = if cloud {
         (DRIVE_PROMPT, drive_schema())
     } else if compact {
@@ -2878,7 +2886,11 @@ async fn decide(
     let schema = if image.is_some() {
         schema
     } else {
-        without_spots(schema)
+        let mut schema = without_spots(schema);
+        if single_step {
+            schema["properties"]["actions"]["maxItems"] = json!(1);
+        }
+        schema
     };
     let (effort, max_tokens) = match mind {
         Mind::Quick => (Effort::Low, TURN_MAX_TOKENS),
@@ -2949,7 +2961,13 @@ async fn decide(
         // A backup's answer is traced as its own.
         let model = res.answered_by.clone().unwrap_or_else(|| model.clone());
         let parsed = match res.stop {
-            StopReason::EndTurn => parse_turn(&res.text),
+            StopReason::EndTurn => parse_turn(&res.text).and_then(|turn| {
+                if single_step && turn.actions.len() > 1 {
+                    Err("choose only the next action, then observe its result".into())
+                } else {
+                    Ok(turn)
+                }
+            }),
             StopReason::MaxTokens if hands_over => {
                 return (Err(NoPlan::Confused), model, ms_since(started));
             }
@@ -3355,9 +3373,9 @@ struct Scratch {
     /// A step of this batch wrote text (type, set, a key): the turn's field values are out of
     /// date.
     wrote: bool,
-    /// The field (snapshot index) whose caret this batch put right before a line break: text
-    /// typed there needs no new line of its own at its end.
-    break_after: Option<u32>,
+    /// The field whose caret we put right before a line break. The index is valid
+    /// in this batch only. A separate typing turn must find the field again.
+    break_after: Option<(u32, Selector)>,
     /// This attempt reached the step that acts on the app. One turned down before it (no field
     /// with the focus, a password, a number not in the list) sent nothing. Consumed with
     /// `delivered`.
@@ -4343,11 +4361,8 @@ async fn select_text(
             }
             .unwrap_or_else(|| el.value.clone().unwrap_or_default());
             let caret = ctx.driver.text_caret(win, el).await;
-            scratch.break_after = caret
-                .filter(|(_, len)| *len == 0)
-                .and_then(|(at, _)| byte_at_utf16(&value, at))
-                .filter(|&b| value[b..].starts_with(['\n', '\r']))
-                .map(|_| el.idx);
+            scratch.break_after =
+                before_line_break(&value, caret).then(|| (el.idx, Selector::within(&obs.snap, el)));
             let at = caret_said(&value, caret, &ctx.typed_secrets());
             Did::ok(format!("done: {at}; a key or typing with no n acts there"))
         }
@@ -4917,7 +4932,12 @@ async fn act_one(
             // At a caret already before a line break, a new line at the text's end would only
             // leave an empty line under the one filled in.
             let mut text = text;
-            if act.n.is_none() && scratch.break_after.take() == Some(el.idx) {
+            if act.n.is_none()
+                && scratch
+                    .break_after
+                    .take()
+                    .is_some_and(|(idx, _)| idx == el.idx)
+            {
                 let line = text.trim_end_matches(['\n', '\r']);
                 if !line.is_empty() && line.len() < text.len() {
                     text = line.to_owned();
@@ -7125,15 +7145,6 @@ async fn run(
         }
         let keep = limits.history.max(1);
         let recent = &history[history.len().saturating_sub(keep)..];
-        let text = turn_text(
-            goal,
-            checklist.as_deref(),
-            recent,
-            &obs,
-            actions.made,
-            turn,
-            limits.max_turns,
-        );
         let span = ctx
             .tracer
             .start(names::DRIVE_TURN)
@@ -7169,6 +7180,45 @@ async fn run(
         } else {
             None
         };
+        // A picture of the window goes to the thinking model when it can see; one that reads only
+        // text hands that turn to the model that sees the screen.
+        let role = if image.is_some() && !(mind.role() == LlmRole::Reason && llm.reason_sees()) {
+            LlmRole::Deep
+        } else {
+            mind.role()
+        };
+        // Choose hints for the model receiving this observation, including after
+        // escalation. Keep the history used by audits and other models unchanged.
+        let local = (!llm.uses_cloud_for(role)).then(|| llm.pick(role).1);
+        if let Some(facts) = &ctx.facts {
+            let guided = local.as_deref().is_some_and(compact::supports);
+            obs.text.push_str(&facts.read().await.planner_block(guided));
+        }
+        let mut planner_history = std::borrow::Cow::Borrowed(recent);
+        if local.as_deref() == Some(SMALL_MODEL)
+            && scratch.last_append.is_some()
+            && let Some(last) = planner_history.to_mut().last_mut()
+        {
+            last.push_str(" The document write was verified. Check the result against the goal. If complete, finish with no actions. Do not repeat this write unless explicitly asked.");
+        }
+        let mut text = turn_text(
+            goal,
+            checklist.as_deref(),
+            &planner_history,
+            &obs,
+            actions.made,
+            turn,
+            limits.max_turns,
+        );
+        // When already editing, an app-switch reminder can prompt an extra
+        // click in the old document instead of using the New command.
+        if local.as_deref() == Some(SMALL_MODEL)
+            && image.is_none()
+            && !obs.has_fields
+            && scratch.last_append.is_none()
+        {
+            compact::remind_app(&mut text, &goal.text);
+        }
         scratch.picture = image.as_ref().map(|(_, picture)| *picture);
         if let Some((png, picture)) = &image {
             measure_tree(ctx, win, &obs, png, picture.area);
@@ -7197,7 +7247,7 @@ async fn run(
             None => tokio::select! {
                 biased;
                 d = decide(ctx, host, llm, text, (!scratch.added_to.contains(&win.win)).then_some(&obs),
-                    turn == 1, (mind, careful), &mut cost, &ticket, image) => d,
+                    turn == 1, (mind, careful, role), &mut cost, &ticket, image) => d,
                 () = ends.wait() => {
                     span.attr("outcome", json!("too long")).end();
                     return too_long();
@@ -7628,7 +7678,20 @@ async fn run(
         scratch.field = None;
         scratch.spot = None;
         scratch.wrote = false;
-        scratch.break_after = None;
+        // A single-step plan separates caret placement and typing.
+        scratch.break_after = match plan.actions.first() {
+            Some(act)
+                if local.as_deref() == Some(SMALL_MODEL)
+                    && act.verb == Verb::Type
+                    && act.n.is_none() =>
+            {
+                scratch
+                    .break_after
+                    .take()
+                    .and_then(|(_, field)| obs.recheck_break(field))
+            }
+            _ => None,
+        };
         scratch.batch += 1;
         scratch.elsewhere = obs.elsewhere;
         quiet_press = None;

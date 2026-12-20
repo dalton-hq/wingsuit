@@ -31,7 +31,7 @@ const DEFAULT_OLLAMA_URL: &str = "http://127.0.0.1:11434";
 const LOCAL_WRITER_COMPACT: &str = wingsuit_llm::ollama::COMPACT_MODEL;
 /// The local writer and planner below [`BIG_MAC_RAM`]: a 9B model (about 6.5 GB) does not fit
 /// beside macOS, the picker and the user's apps on a small Mac.
-pub const LOCAL_WRITER_SMALL: &str = "qwen3.5:4b";
+pub const LOCAL_WRITER_SMALL: &str = wingsuit_llm::ollama::SMALL_MODEL;
 /// The local writer and planner from [`BIG_MAC_RAM`] up.
 pub const LOCAL_WRITER_LARGE: &str = "qwen3.5:9b";
 /// Kev's `/v1/systemone` server. Quick questions go here too unless the user opts into

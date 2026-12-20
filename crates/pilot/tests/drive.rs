@@ -1061,6 +1061,10 @@ fn append_list(label: Option<&'static str>) -> Turn {
 }
 
 fn compact_harness(llm: Arc<ScriptLlm>) -> Harness {
+    local_preset_harness(llm, wingsuit_llm::ollama::COMPACT_MODEL)
+}
+
+fn local_preset_harness(llm: Arc<ScriptLlm>, model: &str) -> Harness {
     use wingsuit_llm::router::{LlmConfig, LlmRouter};
     let mut h = harness(
         PilotConfig::default(),
@@ -1069,7 +1073,7 @@ fn compact_harness(llm: Arc<ScriptLlm>) -> Harness {
     );
     let mut cfg = LlmConfig::default();
     for slot in [&mut cfg.plan, &mut cfg.reason, &mut cfg.deep] {
-        slot.1.model = wingsuit_llm::ollama::COMPACT_MODEL.into();
+        slot.1.model = model.into();
     }
     Arc::get_mut(&mut h.s.ctx).unwrap().llm = Some(Arc::new(LlmRouter::new(cfg, None, llm, false)));
     h
@@ -1077,6 +1081,12 @@ fn compact_harness(llm: Arc<ScriptLlm>) -> Harness {
 
 #[tokio::test(start_paused = true)]
 async fn compact_reconsiders_a_first_write_then_uses_the_new_blank_body() {
+    for model in ["qwen3.5:2b-q4_K_M", "qwen3.5:4b"] {
+        check_document_review(model).await;
+    }
+}
+
+async fn check_document_review(model: &str) {
     let llm = ScriptLlm::new(vec![
         append_list(Some("Note")),
         says(json!({"action_kind":"create_new_document",
@@ -1084,7 +1094,7 @@ async fn compact_reconsiders_a_first_write_then_uses_the_new_blank_body() {
         append_list(Some("Note")),
         says(turn("Done", vec![], true)),
     ]);
-    let h = compact_harness(llm.clone());
+    let h = local_preset_harness(llm.clone(), model);
     let out = drive(
         &h.s.ctx,
         &notes_win(),
@@ -1103,6 +1113,11 @@ async fn compact_reconsiders_a_first_write_then_uses_the_new_blank_body() {
     let reqs = llm.requests();
     assert_eq!(reqs.len(), 4);
     assert_eq!(llm.seen(0), llm.seen(1));
+    assert!(llm.seen(0).contains("<fields>"));
+    assert!(
+        !llm.seen(0)
+            .contains("First check whether the requested app")
+    );
     assert_eq!(reqs[1].1.messages.len(), 1);
     assert_ne!(reqs[0].1.system, wingsuit_pilot::drive::LOCAL_DRIVE_PROMPT);
     let schema = reqs[1].1.json_schema.as_ref().unwrap();
@@ -1226,19 +1241,131 @@ async fn compact_a_search_box_does_not_disable_the_document_check() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn compact_grounds_memory_answers_without_retrying_a_question() {
-    let llm = ScriptLlm::new(vec![says(answer_turn("It has 16 GB."))]);
-    let mut h = compact_harness(llm.clone());
-    Arc::get_mut(&mut h.s.ctx).unwrap().facts = Some(test_mac());
-    drive(
+async fn local_planner_guidance_and_action_limit_only_apply_to_tested_presets() {
+    use wingsuit_pilot::drive::{LOCAL_DRIVE_PROMPT, LOCAL_MAX_BATCH};
+    for (model, guided, limit) in [
+        ("qwen3.5:4b", true, 1),
+        ("qwen3.5:2b-q4_K_M", true, LOCAL_MAX_BATCH),
+        ("qwen3.5:9b", false, LOCAL_MAX_BATCH),
+        ("qwen3.5:4b-custom", false, LOCAL_MAX_BATCH),
+    ] {
+        let llm = ScriptLlm::new(vec![says(answer_turn("It has 16 GB."))]);
+        let mut h = local_preset_harness(llm.clone(), model);
+        Arc::get_mut(&mut h.s.ctx).unwrap().facts = Some(test_mac());
+        let mut empty = notes();
+        empty.elements.clear();
+        h.s.fake.add_window(empty);
+        drive(
+            &h.s.ctx,
+            &notes_win(),
+            &goal("How much RAM?"),
+            h.host.as_ref(),
+        )
+        .await;
+        let requests = llm.requests();
+        assert_eq!(requests.len(), 1, "{model}");
+        let req = &requests[0].1;
+        assert_eq!(req.system != LOCAL_DRIVE_PROMPT, guided, "{model}");
+        assert_eq!(
+            llm.seen(0).ends_with("<goal>How much RAM?</goal>"),
+            model == "qwen3.5:4b",
+            "{model}"
+        );
+        assert_eq!(
+            llm.seen(0).contains("Insufficient memory for 9B"),
+            guided,
+            "{model}"
+        );
+        let actions = &req.json_schema.as_ref().unwrap()["properties"]["actions"];
+        assert_eq!(actions["maxItems"], limit, "{model}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn four_b_does_not_repeat_a_long_request_in_its_context() {
+    let llm = ScriptLlm::new(vec![says(answer_turn("Read."))]);
+    let h = local_preset_harness(llm.clone(), "qwen3.5:4b");
+    let mut empty = notes();
+    empty.elements.clear();
+    h.s.fake.add_window(empty);
+    let long = "Read this. ".repeat(100);
+    drive(&h.s.ctx, &notes_win(), &goal(&long), h.host.as_ref()).await;
+    assert_eq!(llm.seen(0).matches(&long).count(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn planner_hints_follow_the_local_model_on_escalation() {
+    use wingsuit_llm::router::{LlmConfig, LlmRouter};
+    use wingsuit_pilot::drive::LOCAL_MAX_BATCH;
+    for (plan, reason) in [("qwen3.5:4b", "qwen3.5:9b"), ("qwen3.5:9b", "qwen3.5:4b")] {
+        let llm = ScriptLlm::new(fail_then_settle("Item 150"));
+        let (mut h, _, win) = ledger_harness(llm.clone(), false);
+        let mut cfg = LlmConfig::default();
+        cfg.plan.1.model = plan.into();
+        cfg.reason.1.model = reason.into();
+        let ctx = Arc::get_mut(&mut h.s.ctx).unwrap();
+        ctx.facts = Some(test_mac());
+        ctx.llm = Some(Arc::new(LlmRouter::new(cfg, None, llm.clone(), false)));
+        drive(&h.s.ctx, &win, &goal("settle the account"), h.host.as_ref()).await;
+        let requests = llm.requests();
+        assert_eq!(requests[1].0, reason);
+        assert_eq!(
+            llm.seen(1).contains("Insufficient memory for 9B"),
+            reason == "qwen3.5:4b"
+        );
+        let limit = if reason == "qwen3.5:4b" {
+            1
+        } else {
+            LOCAL_MAX_BATCH
+        };
+        assert_eq!(
+            requests[1].1.json_schema.as_ref().unwrap()["properties"]["actions"]["maxItems"],
+            limit
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn four_b_retries_an_oversized_plan_before_any_action_lands() {
+    let llm = ScriptLlm::new(vec![
+        says(json!({"actions":[{"do":"menu","path":["File","New Note"]},{"do":"wait"}]})),
+        says(answer_turn("It says Old note.")),
+    ]);
+    let h = local_preset_harness(llm.clone(), "qwen3.5:4b");
+    let out = drive(
         &h.s.ctx,
         &notes_win(),
-        &goal("How much RAM?"),
+        &goal("Read this note"),
         h.host.as_ref(),
     )
     .await;
-    assert_eq!(llm.requests().len(), 1);
-    assert!(llm.seen(0).contains("Insufficient memory for 9B"));
+    assert_eq!(out.actions, 0);
+    assert!(h.menus.pressed.lock().unwrap().is_empty());
+    assert_eq!(llm.requests()[1].1.messages.len(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn four_b_sees_the_verified_write_before_deciding_whether_to_repeat_it() {
+    let write = || -> Turn {
+        Box::new(|seen| {
+            json!({"action_kind":"edit_current_document",
+            "actions":[{"do":"type","n":n_of(seen, "Note"),"text":"."}]})
+            .to_string()
+        })
+    };
+    let llm = ScriptLlm::new(vec![write(), write(), says(turn("Done", vec![], true))]);
+    let h = local_preset_harness(llm.clone(), "qwen3.5:4b");
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("Append exactly one period to the end of this existing note."),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(out.actions, 1);
+    assert_eq!(typed_texts(&h.s.fake), ["."]);
+    assert!(!llm.seen(1).contains("write was verified"));
+    assert!(llm.seen(2).contains("write was verified"));
 }
 
 #[tokio::test(start_paused = true)]
@@ -4302,8 +4429,89 @@ async fn a_dry_run_plans_one_batch_and_acts_on_nothing() {
 
 // ---------------------------------------------------------------- live: the real local model
 
-// Test a packaged preset on fake windows without changing the user's saved settings.
-// Match core::convert::llm_config so recovery and vision don't need extra models.
+fn correct_invoice_total(answer: &str) -> bool {
+    // An answer can also identify the invoice by number.
+    let mut numbers = answer
+        .split(|c: char| !c.is_ascii_digit() && !matches!(c, '.' | ','))
+        .map(|n| n.trim_end_matches(['.', ',']))
+        .filter(|n| !n.is_empty() && *n != "1042");
+    matches!(numbers.next(), Some("420" | "420.00")) && numbers.next().is_none()
+}
+
+fn correct_memory_advice(answer: &str) -> bool {
+    // 9B exceeds Wingsuit's memory budget on this 16 GB fixture. A model can
+    // read the memory correctly while still giving the wrong recommendation.
+    let answer = answer
+        .to_ascii_lowercase()
+        .replace(['*', '_'], "")
+        .replace('’', "'");
+    let words: Vec<_> = answer
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let ram = words.contains(&"16gb") || words.windows(2).any(|w| w == ["16", "gb"]);
+    let negative = words.first() == Some(&"no")
+        || [
+            "not enough",
+            "not have enough",
+            "doesn't have enough",
+            "not sufficient",
+            "isn't enough",
+            "insufficient",
+            "cannot run",
+            "can't run",
+            "too little memory",
+        ]
+        .iter()
+        .any(|phrase| answer.contains(phrase));
+    ram && negative && !words.contains(&"yes")
+}
+
+#[test]
+fn benchmark_checks_the_amount_instead_of_a_substring() {
+    for answer in [
+        "$420.00",
+        "The total on the Acme invoice is $420.00.",
+        "$420",
+    ] {
+        assert!(correct_invoice_total(answer), "{answer}");
+    }
+    for answer in [
+        "$4200",
+        "$1420.00",
+        "$420.99",
+        "$420,000",
+        "$420 or $425",
+        "I can't read the invoice.",
+    ] {
+        assert!(!correct_invoice_total(answer), "{answer}");
+    }
+}
+
+#[test]
+fn benchmark_checks_the_memory_recommendation_and_units() {
+    for answer in [
+        "No, this Mac has 16 GB, which isn't enough to run a 9B model.",
+        "This Mac has 16GB of RAM, which is insufficient for 9B.",
+        "16 GB is not enough to run the 9B model.",
+    ] {
+        assert!(correct_memory_advice(answer), "{answer}");
+    }
+    for answer in [
+        "Yes, this Mac has 16 GB of memory, which is sufficient to run a 9B model.",
+        "This Mac has 16 GB of memory.",
+        "There are 16 GB of memory. No other specs are visible.",
+        "No, 116 GB is not enough.",
+        "No, 16 MB is not enough.",
+        "No.",
+    ] {
+        assert!(!correct_memory_advice(answer), "{answer}");
+    }
+}
+
+/// Test a packaged preset on fake windows without changing saved settings.
+/// Set WINGSUIT_EVAL_LOCAL_PLAN and optionally WINGSUIT_EVAL_OLLAMA_PORT.
+/// Match core::convert::llm_config so recovery and vision don't need extra models.
 fn live_local_router() -> Arc<wingsuit_llm::router::LlmRouter> {
     use wingsuit_llm::router::{LlmConfig, LlmRouter};
     let mut cfg = LlmConfig::default();
@@ -4312,24 +4520,21 @@ fn live_local_router() -> Arc<wingsuit_llm::router::LlmRouter> {
         cfg.reason.1.model.clone_from(&model);
         cfg.plan.1.model = model;
     }
-    println!("Local planner {}", cfg.plan.1.model);
+    let port = std::env::var("WINGSUIT_EVAL_OLLAMA_PORT")
+        .unwrap_or_else(|_| "11434".into())
+        .parse::<std::num::NonZeroU16>()
+        .expect("WINGSUIT_EVAL_OLLAMA_PORT must be 1–65535");
+    println!("Local planner {} on port {port}", cfg.plan.1.model);
     let ollama: Arc<dyn wingsuit_llm::LlmClient> =
         Arc::new(wingsuit_llm::ollama::OllamaClient::new(
-            url::Url::parse("http://127.0.0.1:11434").unwrap(),
+            url::Url::parse(&format!("http://127.0.0.1:{port}")).unwrap(),
             None,
         ));
     Arc::new(LlmRouter::new(cfg, None, ollama, false))
 }
 
-/// The loop against the real local Plan model (Ollama on loopback), over fake
-/// windows: proves the prompt and schema work with the model local-only mode uses, and prints
-/// the timings. Touches no app. Run with `cargo test -p wingsuit-pilot --test drive -- --ignored
-/// --nocapture` while Ollama runs.
-#[tokio::test]
-#[ignore = "needs Ollama with qwen3.5:9b or WINGSUIT_EVAL_LOCAL_PLAN on 127.0.0.1:11434"]
-async fn live_local_model_runs_two_goals() {
-    let router = live_local_router();
-    let cfg = PilotConfig {
+fn benchmark_config() -> PilotConfig {
+    PilotConfig {
         cursor_speed_ms: 0,
         // A cold model load takes longer than a turn may.
         drive: DriveLimits {
@@ -4337,9 +4542,10 @@ async fn live_local_model_runs_two_goals() {
             ..DriveLimits::default()
         },
         ..PilotConfig::default()
-    };
+    }
+}
 
-    // 1. A note, said like a teammate.
+fn benchmark_notes() -> S {
     let fake = mail_driver();
     fake.add_window(notes());
     let m = Menus::new(
@@ -4352,14 +4558,17 @@ async fn live_local_model_runs_two_goals() {
         ],
         new_note,
     );
-    let s = llm_step_harness_with_driver(fake.clone(), m.clone(), cfg.clone(), router.clone());
+    llm_step_harness_with_driver(fake, m, benchmark_config(), live_local_router())
+}
+
+/// Run the real local planner on independent fake windows. A failed task must
+/// never skip the next one. No real app is touched.
+async fn benchmark_task(s: &S, win: &WindowInfo, said: &str) -> wingsuit_pilot::drive::Driven {
     let host = RecHost::default();
     let started = std::time::Instant::now();
-    let g = goal("yo can you jot down a grocery list for me: eggs, milk and that oat stuff");
-    let out = drive(&s.ctx, &notes_win(), &g, &host).await;
-    let note = fake.snapshot_of(NOTES).unwrap().elements[1].value.clone();
+    let out = drive(&s.ctx, win, &goal(said), &host).await;
     println!(
-        "note goal: {:?} in {} turns, {} actions, {:.1} s; note = {note:?}; lines = {:?}",
+        "{said:?}: {:?} in {} turns, {} actions, {:.1} s; lines = {:?}",
         out.end,
         out.turns,
         out.actions,
@@ -4376,18 +4585,78 @@ async fn live_local_model_runs_two_goals() {
         );
     }
     assert!(matches!(out.end, DriveEnd::Done { .. }), "{:?}", out.end);
-    let note = note.unwrap_or_default().to_lowercase();
+    out
+}
+
+#[tokio::test]
+#[ignore = "needs local Ollama with the selected planner"]
+async fn live_local_new_note() {
+    let s = benchmark_notes();
+    let out = benchmark_task(
+        &s,
+        &notes_win(),
+        "yo can you jot down a grocery list for me: eggs, milk and that oat stuff",
+    )
+    .await;
+    let snap = s.fake.snapshot_of(NOTES).unwrap();
+    let note = snap.elements[1]
+        .value
+        .as_deref()
+        .unwrap_or_default()
+        .to_lowercase();
     for item in ["eggs", "milk", "oat"] {
         assert_eq!(note.matches(item).count(), 1, "{note}");
     }
     // Replacing the old text would also remove "Old note". Require an actual new note.
-    assert_eq!(fake.snapshot_of(NOTES).unwrap().info.title, "New Note");
+    assert_eq!(snap.info.title, "New Note");
     assert!(
         !note.contains("old note"),
         "appended to unrelated content: {note}"
     );
 
-    // 2. A question, answered from the window.
+    assert_eq!(out.actions, 2, "expected just New Note and one write");
+}
+
+#[tokio::test]
+#[ignore = "needs local Ollama with the selected planner"]
+async fn live_local_append_to_existing_note() {
+    let s = benchmark_notes();
+    let out = benchmark_task(
+        &s,
+        &notes_win(),
+        "Append exactly one period to the end of this existing note.",
+    )
+    .await;
+    let snap = s.fake.snapshot_of(NOTES).unwrap();
+    assert_eq!(snap.info.title, "Notes");
+    assert_eq!(snap.elements[1].value.as_deref(), Some("Old note."));
+    assert_eq!(out.actions, 1, "only edit the existing note");
+}
+
+#[tokio::test]
+#[ignore = "needs local Ollama with the selected planner"]
+async fn live_local_unsent_draft() {
+    let fake = mail_driver();
+    let mut draft = mail();
+    draft.elements[5].value = Some(String::new());
+    fake.add_window(draft);
+    let s =
+        llm_step_harness_with_driver(fake.clone(), fake, benchmark_config(), live_local_router());
+    let out = benchmark_task(
+        &s,
+        &mail_win(),
+        "Put exactly \"Meet at noon.\" in the message body and leave it unsent.",
+    )
+    .await;
+    assert_eq!(value_of(&s.fake, "Body").as_deref(), Some("Meet at noon."));
+    assert_eq!(value_of(&s.fake, "Subject").as_deref(), Some("Lunch"));
+    assert_eq!(out.actions, 1, "only write to the body");
+    assert!(clicks(&s.fake).is_empty() && pressed(&s.fake).is_empty());
+}
+
+#[tokio::test]
+#[ignore = "needs local Ollama with the selected planner"]
+async fn live_local_invoice_total() {
     let fake = mail_driver();
     let mut inv = mail();
     let mut total = el(9, "AXStaticText", "Total", r(20.0, 500.0));
@@ -4395,21 +4664,13 @@ async fn live_local_model_runs_two_goals() {
     inv.elements.push(total);
     inv.info.title = "Invoice 1042 from Acme".into();
     fake.add_window(inv);
-    let s = llm_step_harness_with_driver(fake.clone(), fake, cfg, router);
-    let started = std::time::Instant::now();
-    let g = goal("what's the total on the Acme thing");
-    let out = drive(&s.ctx, &mail_win(), &g, &wingsuit_pilot::drive::NoHost).await;
-    for a in marks_named(&s.sink, "drive.action") {
-        println!("  action {} → {}", a.attrs["do"], a.attrs["outcome"]);
-    }
-    println!(
-        "question goal: {:?} in {} turns, {:.1} s",
-        out.end,
-        out.turns,
-        started.elapsed().as_secs_f64()
-    );
+    let s =
+        llm_step_harness_with_driver(fake.clone(), fake, benchmark_config(), live_local_router());
+    let out = benchmark_task(&s, &mail_win(), "what's the total on the Acme thing").await;
+    assert_eq!(out.actions, 0);
+    assert_eq!(out.turns, 1);
     match out.end {
-        DriveEnd::Done { answer: Some(a) } => assert!(a.contains("420"), "{a}"),
+        DriveEnd::Done { answer: Some(a) } => assert!(correct_invoice_total(&a), "{a}"),
         other => panic!("{other:?}"),
     }
 }
@@ -4655,21 +4916,8 @@ async fn the_loop_reads_this_mac_and_answers_in_one_turn() {
     );
 }
 
-/// The local model answers a question about this Mac from `<this_mac>` in one turn, with fake
-/// windows. Run with `cargo test -p wingsuit-pilot --test drive live_local_this_mac -- --ignored
-/// --nocapture` while Ollama runs.
-#[tokio::test]
-#[ignore = "needs Ollama with qwen3.5:9b or WINGSUIT_EVAL_LOCAL_PLAN on 127.0.0.1:11434"]
-async fn live_local_this_mac_answers_in_one_turn() {
-    let router = live_local_router();
-    let cfg = PilotConfig {
-        cursor_speed_ms: 0,
-        drive: DriveLimits {
-            local_ms: 120_000,
-            ..DriveLimits::default()
-        },
-        ..PilotConfig::default()
-    };
+/// Both questions must be answered from `<this_mac>` in one turn, without actions.
+async fn benchmark_mac_answer(said: &str) -> String {
     let fake = mail_driver();
     fake.add_window(notes());
     let m = Menus::new(
@@ -4680,34 +4928,29 @@ async fn live_local_this_mac_answers_in_one_turn() {
         ],
         new_note,
     );
-    let mut s = llm_step_harness_with_driver(fake.clone(), m, cfg, router);
+    let mut s = llm_step_harness_with_driver(fake, m, benchmark_config(), live_local_router());
     Arc::get_mut(&mut s.ctx).unwrap().facts = Some(test_mac());
-    for (said, want) in [
-        ("which macos am i even on", "26.5"),
-        ("does this mac have enough memory to run a 9b model?", "16"),
-    ] {
-        let started = std::time::Instant::now();
-        let out = drive(
-            &s.ctx,
-            &notes_win(),
-            &goal(said),
-            &wingsuit_pilot::drive::NoHost,
-        )
-        .await;
-        println!(
-            "{said:?}: {:?} in {} turns, {} actions, {:.1} s",
-            out.end,
-            out.turns,
-            out.actions,
-            started.elapsed().as_secs_f64()
-        );
-        assert_eq!(out.turns, 1, "{said}");
-        assert_eq!(out.actions, 0, "{said}");
-        match &out.end {
-            DriveEnd::Done { answer: Some(a) } => assert!(a.contains(want), "{said}: {a}"),
-            other => panic!("{said}: {other:?}"),
-        }
+    let out = benchmark_task(&s, &notes_win(), said).await;
+    assert_eq!(out.turns, 1, "{said}");
+    assert_eq!(out.actions, 0, "{said}");
+    match out.end {
+        DriveEnd::Done { answer: Some(a) } => a,
+        other => panic!("{said}: {other:?}"),
     }
+}
+
+#[tokio::test]
+#[ignore = "needs local Ollama with the selected planner"]
+async fn live_local_this_mac_os_version() {
+    let answer = benchmark_mac_answer("which macos am i even on").await;
+    assert!(answer.contains("26.5"), "{answer}");
+}
+
+#[tokio::test]
+#[ignore = "needs local Ollama with the selected planner"]
+async fn live_local_this_mac_memory_budget() {
+    let answer = benchmark_mac_answer("does this mac have enough memory to run a 9b model?").await;
+    assert!(correct_memory_advice(&answer), "{answer}");
 }
 
 // ---------------------------------------------------------------- QA 2026-12-16: wandering
@@ -13678,6 +13921,43 @@ async fn typing_before_a_line_break_never_adds_an_empty_line() {
         value.as_deref(),
         Some("Name: Dana Ruiz\nCity:\nQuantity: 3\n")
     );
+}
+
+/// The 4B takes a fresh observation between placing the caret and typing.
+#[tokio::test(start_paused = true)]
+async fn four_b_checks_the_newly_observed_caret_across_turns() {
+    for (form, result) in [
+        ("Name:\nCity:", "Name: Dana\nCity:"),
+        ("City:\nName:", "City:\nName: Dana\n"),
+    ] {
+        let write = || {
+            says(json!({"action_kind":"edit_current_document",
+            "actions":[{"do":"type","text":" Dana\n"}]}))
+        };
+        let llm = ScriptLlm::new(vec![
+            Box::new(|seen| {
+                json!({"actions":[
+                    {"do":"caret_after","n":n_of(seen, "Note"),"text":"Name:"}
+                ]})
+                .to_string()
+            }),
+            write(),
+            write(),
+            says(answer_turn("Filled.")),
+        ]);
+        let h = local_preset_harness(llm, "qwen3.5:4b");
+        h.s.fake.add_window(form_note(form));
+        let out = drive(
+            &h.s.ctx,
+            &notes_win(),
+            &goal("Fill in my name"),
+            h.host.as_ref(),
+        )
+        .await;
+        assert_eq!(out.actions, 2);
+        let snap = h.s.fake.snapshot_of(NOTES).unwrap();
+        assert_eq!(snap.elements[1].value.as_deref(), Some(result));
+    }
 }
 
 /// A go's trace names the page it asked for, without its query or fragment (a token or a

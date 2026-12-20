@@ -1,4 +1,4 @@
-//! Extra grounding for the opt-in 2B planner. A document check consumes the same
+//! Extra grounding for the local 2B and 4B planners. A document check consumes the same
 //! retry and observation ticket as a malformed plan. No action runs during the check.
 
 use super::{
@@ -6,12 +6,27 @@ use super::{
 };
 use crate::{commit, secrets, verify};
 use serde_json::json;
+use wingsuit_llm::ollama::{COMPACT_MODEL, SMALL_MODEL};
+
+/// Use the tested preset tags only. A custom tag can have different weights or instructions.
+pub(super) fn supports(model: &str) -> bool {
+    matches!(model, COMPACT_MODEL | SMALL_MODEL)
+}
 
 pub(super) const PROMPT: &str = concat!(
     include_str!("../prompts/drive-local.md"),
     "\n",
     include_str!("../prompts/drive-compact.md"),
 );
+
+/// A similar control in the current window can distract the 4B from the app
+/// requested. Keep short goals beside the decision without duplicating long dictation.
+pub(super) fn remind_app(text: &mut String, goal: &str) {
+    if goal.len() <= 512 {
+        let reminder = include_str!("../prompts/drive-app-check.md").trim();
+        text.push_str(&format!("\n{reminder}\n<goal>{goal}</goal>"));
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Occupied<'a> {
