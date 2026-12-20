@@ -15,6 +15,7 @@
   <a href="docs/demo/">Try both demos</a> ·
   <a href="#controls">Controls</a> ·
   <a href="#models-and-privacy">Privacy</a> ·
+  <a href="benchmarks/">Benchmarks</a> ·
   <a href="docs/guide.md">Guide</a>
 </p>
 
@@ -140,6 +141,10 @@ Some controls only respond to a real mouse. Wingsuit asks before borrowing yours
   <img src="docs/media/settings-models-dark.jpg" width="700" alt="Settings for Fast, Think, Sees the screen, Backup and connected providers">
 </picture>
 </details>
+
+## Benchmarks
+
+[Explore 531 benchmark cases](benchmarks/) across speech, intent, interface actions and multi-step Mac tasks. [Download the JSONL index](benchmarks/cases.jsonl?raw=1) or [run the evaluation suites](evals/README.md).
 
 ## How it works
 
