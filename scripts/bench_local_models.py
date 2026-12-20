@@ -4,6 +4,7 @@
 python3 scripts/bench_local_models.py --live --modes quick quick+action pick10 pick20
 python3 scripts/bench_local_models.py --live --modes baseline local --model qwen3.5:9b
 python3 scripts/bench_local_models.py --live --modes local vision --model qwen3.5:2b-q4_K_M
+python3 scripts/bench_local_models.py --live --modes switches switch_validation --model qwen3.5:2b-q4_K_M --previous-2b
 python3 scripts/bench_local_models.py --live --modes local transfer holdout validation switches --model qwen3.5:4b
 python3 scripts/bench_local_models.py --live --modes switches --model qwen3.5:4b --previous-app-check
 python3 scripts/bench_local_models.py --live --modes holdout --model qwen3.5:4b --prompt-only
@@ -11,7 +12,9 @@ python3 scripts/bench_local_models.py --live --modes holdout --model qwen3.5:4b 
 python3 -m unittest scripts.test_bench_local_models
 
 One JSON object per variant. Each planner trial is a single decision on an independent
-screen, never a full task. Transfer, holdout, validation and switches are opt-in. They evaluate
+screen, never a full task. For the 2B preset this includes its initial app decision
+and, when needed, a second local call on the screen. Times and token counts include
+both calls. Transfer, holdout, validation, switches and switch_validation are opt-in. They evaluate
 the local planner on separate screens. Strict scoring requires exactly one correct action
 or an answer without actions. A secondary score also allows one wait or look after a
 correct action. Vision reads two bundled UI examples and scores exact
@@ -40,11 +43,13 @@ if __package__:
     from .planner_holdout import CHECKS as HOLDOUT
     from .planner_validation import CHECKS as VALIDATION
     from .planner_switches import CHECKS as SWITCHES
+    from .planner_switches_validation import CHECKS as SWITCH_VALIDATION
 else:
     from compact_model_checks import CHECKS
     from planner_holdout import CHECKS as HOLDOUT
     from planner_validation import CHECKS as VALIDATION
     from planner_switches import CHECKS as SWITCHES
+    from planner_switches_validation import CHECKS as SWITCH_VALIDATION
 
 ROOT = Path(__file__).resolve().parents[1]
 PROMPTS = ROOT / "crates/pilot/src/prompts"
@@ -96,7 +101,7 @@ VISION = [
     ("What is the label of the blue button?", "pill-allow-light.png", "Allow"),
 ]
 LOCAL_MODES = {"local": PLANS, "transfer": CHECKS, "holdout": HOLDOUT, "validation": VALIDATION,
-               "switches": SWITCHES}
+               "switches": SWITCHES, "switch_validation": SWITCH_VALIDATION}
 MODES = {"quick": QUICK, "quick+action": QUICK, "pick10": PICKS, "pick20": PICKS,
          "baseline": PLANS, **LOCAL_MODES, "vision": VISION}
 
@@ -211,6 +216,62 @@ def plan_body(mode, model, case, original_prompt=False, prompt_only=False, no_ap
                 format=json.loads(json.dumps(schema, sort_keys=True)))
 
 
+def app_probe_body(current, latest, earlier=""):
+    # Preserve schema key order. The 2B planner chooses intent before actions.
+    system = (PROMPTS / "drive-2b-app.md").read_text().strip()
+    schema = json.loads((PROMPTS / "drive-2b-app.json").read_text())
+    text = f"Current app: {current}\nUser request: {latest}"
+    if earlier:
+        system += "\n\n" + (PROMPTS / "drive-2b-update.md").read_text().strip()
+        text = f"Current app: {current}\nOriginal user request: {earlier}\nLatest user update: {latest}"
+        switch = next(v for v in schema["anyOf"] if v["properties"]["intent"]["enum"] == ["switch_app"])
+        switch["properties"]["source"] = {"type": "string", "enum": ["original", "latest"]}
+        switch["required"].append("source")
+    return dict(model=COMPACT, messages=[dict(role="system", content=system), dict(role="user", content=text)],
+                options=dict(num_ctx=8192, num_predict=128, temperature=0), stream=False, think=False,
+                keep_alive="2m", format=schema)
+
+
+def app_probe_result(content, current, latest, earlier=""):
+    """Return a complete switch plan or guidance for the full planner."""
+    try:
+        choice = json.loads(content.strip().rstrip(";"))
+    except (ValueError, AttributeError):
+        return None, None
+    if not isinstance(choice, dict):
+        return None, None
+    updated_switch = bool(earlier) and choice.get("intent") == "switch_app"
+    expected = {"intent", "actions", "source"} if updated_switch else {"intent", "actions"}
+    if choice.keys() != expected or (updated_switch and choice["source"] not in ("original", "latest")):
+        return None, None
+    intent, actions = choice["intent"], choice["actions"]
+    if intent != "switch_app":
+        return None, intent if actions == [] and intent in ("use_controls", "type_text", "explain") else None
+    if not isinstance(actions, list) or len(actions) != 1:
+        return None, None
+    action = actions[0]
+    if (not isinstance(action, dict) or action.keys() != {"do", "app", "front"}
+            or action["do"] != "open" or action["front"] is not False or not isinstance(action["app"], str)):
+        return None, None
+    target = action["app"].strip().lower()
+    if target and target == current.lower():
+        return None, "already_here"
+    name = r"(?<!\w)" + re.escape(target) + r"(?!\w)"
+    confirmed = choice.get("source") == "original" and re.search(name, earlier.lower())
+    if not target or not (confirmed or re.search(name, latest.lower())):
+        return None, None
+    return {"actions": actions, "done": False}, None
+
+
+def planner_content(row, port, body, timeout):
+    row["calls"] = row.get("calls", 0) + 1
+    reply = request(port, "/api/chat", body, timeout)
+    for key in ("prompt_eval_count", "prompt_eval_cached_count", "eval_count", "load_duration"):
+        if key in reply:
+            row[key] = row.get(key, 0) + reply[key]
+    return reply["message"]["content"]
+
+
 def failure_reason(plan, want, current_app=None):
     """None for an exact hit. Report only the mismatch category on a miss."""
     if plan.get("ask"):
@@ -276,23 +337,41 @@ def action_summary(action):
 
 
 def measure(mode, case, model, timeout, original_prompt=False, ollama_port=OLLAMA_PORT,
-            prompt_only=False, no_app_reminder=False, previous_app_check=False):
+            prompt_only=False, no_app_reminder=False, previous_app_check=False, previous_2b=False):
     row = {"task": case[0], "correct": False}
     clock = getattr(time, "CLOCK_UPTIME_RAW", time.CLOCK_MONOTONIC)
     start = time.clock_gettime_ns(clock)
     try:
         if mode == "baseline" or mode in LOCAL_MODES:
             body = plan_body(mode, model, case, original_prompt, prompt_only, no_app_reminder, previous_app_check)
-            reply = request(ollama_port, "/api/chat", body, timeout)
-            for key in ("prompt_eval_count", "prompt_eval_cached_count", "eval_count", "load_duration"):
-                if key in reply:
-                    row[key] = reply[key]
-            plan = json.loads(reply["message"]["content"].strip().rstrip(";"))
-            want = case[-1]
-            current_app = None
-            if "action_app" in body["format"]["properties"]:
-                current_app = case[2].partition("<window>App: ")[2].partition(" — ")[0]
-            failure = failure_reason(plan, want, current_app)
+            task, _, screen, want = case
+            current = screen.partition("<window>App: ")[2].partition(" — ")[0]
+            plan = guidance = None
+            if (mode in LOCAL_MODES and model == COMPACT and not (original_prompt or previous_2b)
+                    and len(task.encode()) <= 512):
+                earlier, _, latest = task.rpartition("\nThey added: ")
+                earlier = earlier.rsplit("\nThey added: ", 1)[-1]
+                content = planner_content(row, ollama_port, app_probe_body(current, latest, earlier), timeout)
+                plan, guidance = app_probe_result(content, current, latest, earlier)
+                if guidance:
+                    filename = "drive-2b-explain.md" if guidance == "explain" else "drive-2b-here.md"
+                    reminder = (PROMPTS / filename).read_text().strip()
+                    body["messages"][1]["content"] += f"\n{reminder}\n<goal>{latest}</goal>"
+                if guidance == "explain":
+                    body["format"]["properties"].update(actions={"const": []}, answer={"type": "string"},
+                                                         ask={"type": "null"}, done={"const": True})
+                elif guidance:
+                    variants = body["format"]["properties"]["actions"]["items"]["anyOf"]
+                    variants[:] = [kind for kind in variants if "open" not in kind["properties"]["do"]["enum"]]
+            if plan is None:
+                content = planner_content(row, ollama_port, body, timeout)
+                plan = json.loads(content.strip().rstrip(";"))
+            check_app = "action_app" in body["format"]["properties"]
+            failure = failure_reason(plan, want, current if check_app else None)
+            if guidance == "explain" and plan["actions"]:
+                failure = "unexpected_actions"
+            elif guidance and any(act.get("do") == "open" for act in plan["actions"]):
+                failure = "wrong_app"
             row["answered"] = bool(plan.get("answer"))
             actions = plan["actions"]
             row["actions"] = [action_summary(act) for act in actions]
@@ -349,7 +428,7 @@ def main(argv=None):
     parser.add_argument("--model", default="qwen3.5:9b",
                         choices=["qwen3.5:9b", SMALL, COMPACT])
     parser.add_argument("--modes", nargs="+", choices=MODES,
-                        default=[m for m in MODES if m not in ("transfer", "holdout", "validation", "switches")])
+                        default=[m for m in MODES if m not in LOCAL_MODES or m == "local"])
     parser.add_argument("--ollama-port", type=int, default=OLLAMA_PORT,
                         help="Ollama port on 127.0.0.1 (default 11434)")
     variants = parser.add_mutually_exclusive_group()
@@ -361,11 +440,15 @@ def main(argv=None):
                           help="Use the single-action 4B planner without its app reminder")
     variants.add_argument("--previous-app-check", action="store_true",
                           help="Use the previous 4B reminder without asking for the target app first")
+    variants.add_argument("--previous-2b", action="store_true",
+                          help="Use the previous 2B planner without its initial app decision")
     args = parser.parse_args(argv)
     if not 1 <= args.ollama_port <= 65535:
         parser.error("--ollama-port must be between 1 and 65535")
     if (args.prompt_only or args.no_app_reminder or args.previous_app_check) and args.model != SMALL:
         parser.error("The 4B controls require --model " + SMALL)
+    if args.previous_2b and args.model != COMPACT:
+        parser.error("--previous-2b requires --model " + COMPACT)
     for mode in args.modes:
         ollama = mode in ("baseline", "vision") or mode in LOCAL_MODES
         model = args.model if ollama else KEV
@@ -374,7 +457,8 @@ def main(argv=None):
             timeout = (45 if i == 0 else 20) if ollama else 9
             rows.append(measure(mode, case, model, timeout, original_prompt=args.original_prompt,
                                 ollama_port=args.ollama_port, prompt_only=args.prompt_only,
-                                no_app_reminder=args.no_app_reminder, previous_app_check=args.previous_app_check))
+                                no_app_reminder=args.no_app_reminder, previous_app_check=args.previous_app_check,
+                                previous_2b=args.previous_2b))
             if len(rows) >= 2 and all("error" in r for r in rows[-2:]):
                 break
         scheduled = len(MODES[mode])
@@ -387,6 +471,7 @@ def main(argv=None):
             report["max_actions"] = schema["properties"]["actions"]["maxItems"]
             report["app_reminder"] = report["max_actions"] == 1 and not args.no_app_reminder
             report["app_first"] = report["app_reminder"] and not args.previous_app_check
+            report["app_probe"] = model == COMPACT and not (args.original_prompt or args.previous_2b)
             # Count a false switch even when it follows another action. A wrong
             # control in the right app is a miss, but not a false switch.
             switches = [isinstance(case[-1], dict) and case[-1]["do"] == "open" for case in MODES[mode]]

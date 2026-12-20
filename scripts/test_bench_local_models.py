@@ -35,16 +35,21 @@ class BenchTests(unittest.TestCase):
             with self.subTest(model=expected), patch.object(bench, "request", return_value=reply) as send:
                 with patch("builtins.print") as report:
                     bench.main(["--live", "--modes", "local", *args])
-                self.assertEqual([c.args[2]["model"] for c in send.call_args_list], [expected] * len(bench.PLANS))
-                self.assertEqual(json.loads(report.call_args.args[0])["model"], expected)
+                calls = 2 if expected == compact else 1
+                self.assertEqual([c.args[2]["model"] for c in send.call_args_list],
+                                 [expected] * (len(bench.PLANS) * calls))
+                run = json.loads(report.call_args.args[0])
+                self.assertEqual(run["model"], expected)
+                self.assertEqual(run["app_probe"], expected == compact)
 
     def test_extra_planning_cases_are_independent_opt_in_sets(self):
         self.assertEqual(len(bench.MODES["transfer"]), 12)
         self.assertEqual(len(bench.MODES["holdout"]), 36)
         self.assertEqual(len(bench.MODES["validation"]), 18)
-        self.assertEqual(len(bench.MODES["switches"]), 24)
-        self.assertEqual(sum(isinstance(c[-1], dict) and c[-1]["do"] == "open"
-                             for c in bench.MODES["switches"]), 12)
+        for mode, count in [("switches", 24), ("switch_validation", 16)]:
+            self.assertEqual(len(bench.MODES[mode]), count)
+            self.assertEqual(sum(isinstance(c[-1], dict) and c[-1]["do"] == "open"
+                                 for c in bench.MODES[mode]), count // 2)
         tasks = [case[0] for cases in bench.LOCAL_MODES.values() for case in cases]
         self.assertEqual(len(set(tasks)), len(tasks))
         with patch.object(bench, "measure", return_value={"correct": True, "ms": 1}), patch("builtins.print") as report:
@@ -57,7 +62,8 @@ class BenchTests(unittest.TestCase):
         tuned = base + "\n" + (bench.PROMPTS / "drive-compact.md").read_text()
         reply = {"message": {"content": '{"done":true,"actions":[]}'}}
         for model in ("qwen3.5:2b-q4_K_M", "qwen3.5:4b"):
-            variants = [([], "compact", tuned, 1 if model == "qwen3.5:4b" else 12),
+            variants = [(["--previous-2b"] if model == bench.COMPACT else [], "compact", tuned,
+                         1 if model == bench.SMALL else 12),
                         (["--original-prompt"], "original", base, 12)]
             if model == "qwen3.5:4b":
                 variants.append((["--prompt-only"], "compact", tuned, 12))
@@ -97,7 +103,7 @@ class BenchTests(unittest.TestCase):
                         message["content"] = message["content"].removesuffix(f"\n{hint}\n{first_goal}")
                     body["messages"][0]["content"] = base
                     body["format"]["properties"]["actions"]["maxItems"] = 12
-                if not args:
+                if not args or args == ["--previous-2b"]:
                     candidate = send.call_args_list
                 else:
                     self.assertEqual(send.call_args_list, candidate)
@@ -108,6 +114,119 @@ class BenchTests(unittest.TestCase):
             body = bench.plan_body("transfer", model, bench.PLANS[0])
             self.assertEqual(body["messages"][0]["content"], base)
             self.assertEqual(body["format"]["properties"]["actions"]["maxItems"], 12)
+
+    def test_2b_switch_is_a_single_call_on_the_latest_request_without_controls(self):
+        case = ("Open Clock.\nThey added: Bring up Voice Memos.", *bench.PLANS[4][1:3],
+                {"do": "open", "app": "Voice Memos"})
+        choice = {"intent": "switch_app", "actions": [dict(case[-1], front=False)], "source": "latest"}
+        with patch.object(bench, "request", return_value={"message": {"content": json.dumps(choice)}}) as send:
+            row = bench.measure("local", case, bench.COMPACT, 1, ollama_port=17890)
+        self.assertTrue(row["correct"])
+        self.assertEqual(row["calls"], 1)
+        send.assert_called_once()
+        port, path, body, timeout = send.call_args.args
+        self.assertEqual((port, path, timeout), (17890, "/api/chat", 1))
+        self.assertEqual(body["options"], {"num_ctx": 8192, "num_predict": 128, "temperature": 0})
+        self.assertTrue(body["messages"][0]["content"].startswith((bench.PROMPTS / "drive-2b-app.md").read_text().strip()))
+        self.assertEqual(body["messages"][1]["content"],
+                         "Current app: Mail\nOriginal user request: Open Clock.\nLatest user update: Bring up Voice Memos.")
+        self.assertIn("source", body["format"]["anyOf"][1]["required"])
+
+    def test_2b_original_destination_needs_confirmation_after_an_update(self):
+        case = ("Open Notes.\nThey added: Leave the note unchanged.", *bench.PLANS[4][1:])
+        for source, accepted in [("latest", False), ("original", True)]:
+            choice = {"intent": "switch_app", "actions": [dict(case[-1], front=False)], "source": source}
+            with patch.object(bench, "request", side_effect=[{"message": {"content": json.dumps(choice)}},
+                                                            {"message": {"content": '{"actions":[],"done":true}'}}]):
+                row = bench.measure("local", case, bench.COMPACT, 1)
+            self.assertEqual(row["correct"], accepted)
+
+    def test_2b_in_window_guidance_and_cost_include_both_calls(self):
+        case = ("Open Mail.\nThey added: Type blue sky instead.", *bench.PLANS[2][1:])
+        for intent, actions, hint in [
+            ("type_text", [], True), ("use_controls", [], True), ("other", [], False),
+            ("switch_app", [{"do": "open", "app": "MAIL", "front": True}], False),
+            ("switch_app", [{"do": "open", "app": "Clock", "front": False}], False),
+        ]:
+            choice = {"intent": intent, "actions": actions}
+            steps = [{"message": {"content": json.dumps(choice)}, "eval_count": 3, "prompt_eval_count": 17},
+                     {"message": {"content": json.dumps({"actions": [case[-1]], "done": False})},
+                      "eval_count": 11, "prompt_eval_count": 41}]
+            with patch.object(bench, "request", side_effect=steps) as send:
+                row = bench.measure("local", case, bench.COMPACT, 1)
+            self.assertTrue(row["correct"])
+            self.assertNotIn("Clock", json.dumps(row))
+            self.assertEqual((row["calls"], row["eval_count"], row["prompt_eval_count"]), (2, 14, 58))
+            expected = bench.plan_body("local", bench.COMPACT, case)
+            if hint:
+                reminder = (bench.PROMPTS / "drive-2b-here.md").read_text().strip()
+                expected["messages"][1]["content"] += f"\n{reminder}\n<goal>Type blue sky instead.</goal>"
+                variants = expected["format"]["properties"]["actions"]["items"]["anyOf"]
+                variants[:] = [v for v in variants if "open" not in v["properties"]["do"]["enum"]]
+            self.assertEqual(send.call_args.args[2], expected)
+
+    def test_2b_instructions_cannot_take_an_action_even_if_the_model_ignores_the_schema(self):
+        case = ("How can I open Notes?", *bench.PLANS[4][1:])
+        steps = [{"intent": "explain", "actions": []}, {"actions": [case[-1]], "done": False}]
+        with patch.object(bench, "request", side_effect=[{"message": {"content": json.dumps(s)}} for s in steps]) as send:
+            row = bench.measure("local", case, bench.COMPACT, 1)
+        self.assertFalse(row["correct"])
+        self.assertEqual(row["failure"], "unexpected_actions")
+        body = send.call_args.args[2]
+        self.assertEqual(body["format"]["properties"]["actions"], {"const": []})
+        self.assertIn("Explain", body["messages"][1]["content"])
+
+    def test_2b_already_in_destination_omits_open_for_this_decision_only(self):
+        here = {"do": "open", "app": "nOtes", "front": False}
+        case = bench.PLANS[0]
+        notes = {"actions": [case[-1]], "done": False}
+        steps = [{"intent": "switch_app", "actions": [here]}, notes, {"intent": "other", "actions": []}, notes]
+        with patch.object(bench, "request", side_effect=[{"message": {"content": json.dumps(s)}} for s in steps]) as send:
+            for _ in range(2):
+                self.assertTrue(bench.measure("local", case, bench.COMPACT, 1)["correct"])
+        reminder = (bench.PROMPTS / "drive-2b-here.md").read_text().strip()
+        for call, allow_open in [(send.call_args_list[1], False), (send.call_args_list[3], True)]:
+            body = call.args[2]
+            self.assertEqual(body["messages"][1]["content"].endswith(f"{reminder}\n<goal>{case[0]}</goal>"), not allow_open)
+            variants = body["format"]["properties"]["actions"]["items"]["anyOf"]
+            self.assertEqual(any("open" in k["properties"]["do"]["enum"] for k in variants), allow_open)
+
+    def test_2b_requires_one_explicit_background_open_named_in_the_latest_request(self):
+        action = {"do": "open", "app": "Notes", "front": False}
+        for actions in [[action, action], [dict(action, front=True)], [dict(action, front=0)],
+                        [{"do": "open", "app": "Notes"}], [dict(action, do="click")],
+                        [dict(action, app="")], [dict(action, app="Note")], [dict(action, app="secret")],
+                        [dict(action, n=3)], [None], "bad"]:
+            steps = [{"intent": "switch_app", "actions": actions}, {"done": True, "actions": []}]
+            with patch.object(bench, "request", side_effect=[{"message": {"content": json.dumps(s)}} for s in steps]):
+                row = bench.measure("local", bench.PLANS[4], bench.COMPACT, 1)
+            self.assertFalse(row["correct"])
+            self.assertEqual(row["calls"], 2)
+            self.assertNotIn("secret", json.dumps(row))
+
+    def test_2b_malformed_probe_defers_to_the_planner(self):
+        action = {"do": "open", "app": "Notes", "front": False}
+        for content in ["invalid", "null", "[]", "{}", json.dumps({"intent": "switch_app", "actions": [action],
+                                                                   "extra": "secret"})]:
+            replies = [{"message": {"content": content}}, {"message": {"content": '{"done":true,"actions":[]}'}}]
+            with patch.object(bench, "request", side_effect=replies) as send:
+                row = bench.measure("local", bench.PLANS[4], bench.COMPACT, 1)
+            self.assertEqual(row["failure"], "premature_done")
+            self.assertEqual(send.call_args.args[2], bench.plan_body("local", bench.COMPACT, bench.PLANS[4]))
+            self.assertNotIn("secret", json.dumps(row))
+
+    def test_2b_probe_is_preset_specific_and_counts_utf8_bytes(self):
+        reply = {"message": {"content": '{"done":true,"actions":[]}'}}
+        for mode, model, size, calls in [("local", bench.COMPACT, 256, 2), ("local", bench.COMPACT, 257, 1),
+                                        ("baseline", bench.COMPACT, 256, 1), ("local", "qwen3.5:2b", 256, 1)]:
+            with patch.object(bench, "request", return_value=reply) as send:
+                bench.measure(mode, ("é" * size, *bench.PLANS[0][1:]), model, 1)
+            self.assertEqual(send.call_count, calls)
+        with patch.object(bench, "request") as send, patch("sys.stderr"):
+            for args in [[], ["--model", bench.SMALL], ["--model", bench.COMPACT, "--original-prompt"]]:
+                with self.assertRaises(SystemExit):
+                    bench.main(["--live", "--modes", "local", "--previous-2b", *args])
+            send.assert_not_called()
 
     def test_app_reminder_keeps_the_full_goal_but_repeats_only_the_last_update(self):
         task = "Open Clock.\nThey added: Use Timer.\nThey added: Actually stay here."
@@ -310,7 +429,7 @@ class BenchTests(unittest.TestCase):
         self.assertEqual(target, {"do": "open", "app": "Notes"})
 
     def test_every_planner_case_can_be_scored_from_a_synthetic_response(self):
-        for mode in ("baseline", "transfer", "holdout", "validation", "switches"):
+        for mode in ("baseline", *bench.LOCAL_MODES):
             for case in bench.MODES[mode]:
                 want = case[-1]
                 if isinstance(want, str):

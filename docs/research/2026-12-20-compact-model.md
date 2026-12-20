@@ -4,11 +4,42 @@ In the packaged Mac app, choose **Qwen 2B (experimental)** in Setup or Settings 
 
 The smaller download trades off some accuracy. For everyday work, keep the suggested Qwen 4B or 9B. The picker appears only when both local jobs use the same supported preset on the default Ollama server. It leaves separate models, custom servers and cloud setups alone.
 
+## Choosing the right app with Qwen 2B
+
+The experimental **1.95 GB** preset now checks which app the user needs before reading the controls. Copying the 4B approach directly caused the 2B model to propose six unwanted opens in the 24 switching cases. Separating the app decision keeps a matching button in the current window from distracting the model.
+
+For a short text-only request or a new user instruction, the 2B planner sees the current app name and the user's words. A single explicit background `open` can go through the usual privacy, access and focus checks. Wingsuit verifies that the model copied the destination from the request. On an update, it can use the immediately preceding instruction's app name only when the model explicitly keeps it. The full planner still gets the entire goal.
+
+When 2B chooses to work here or type literal text, its next plan cannot open an app. A request for instructions gets an answer without actions. The regular planner handles other requests and malformed choices. This check applies to the exact local `qwen3.5:2b-q4_K_M` preset on observable windows with goals up to 512 UTF-8 bytes. No download, model default or other preset changed.
+
+### Comparing the 2B and 4B planners
+
+We ran both 2B configurations on the same 16 GB M2 Pro using Ollama 0.40.25 at temperature zero. The previous planner corresponds to `46b9c8b6`. We reused the 4B results from the previous 95 screens and ran 4B on the 16 new ones. Each case scores the first decision before any retry. The test measures which app Wingsuit would work in. It does not measure macOS foreground activation.
+
+On the first independent run of the 16 new cases, the updated 2B planner scored **14/16**, up from **9/16**. It missed a switch to Stocks after the user added a constraint and proposed opening Keynote after the user changed their mind. We then showed 2B the previous instruction alongside the update and required it to identify the source of the app name.
+
+The updated 2B column below includes a **16/16 retest** after those fixes. The one-switch lead over 4B includes examples used during tuning. More independent cases would be needed to establish a lead.
+
+| First decision | Previous 2B | Updated 2B | 4B |
+| --- | ---: | ---: | ---: |
+| Correct switches on the original 95 screens | 11/27 | 26/27 | 26/27 |
+| Correct switches on the 16 new screens | 3/8 | 8/8 | 7/8 |
+| **All correct switches** | **14/35** | **34/35** | **33/35** |
+| Unrequested opens | 1/76 | 0/76 | 1/76 |
+| Correct actions or answers in the current app | 48/76 | 57/76 | 68/76 |
+| **All correct decisions** | **62/111** | **91/111** | **101/111** |
+
+The remaining 2B switch miss was System Settings, where Wingsuit asked for clarification. Three previously correct text entries regressed. It selected a field instead of typing “Calculator” or “TV” and reported completion too early for “Books”.
+
+The updated 2B planner took one model call for 34 of the 35 switch requests. All 76 in-app requests needed two calls. Median time for an in-app decision rose from 0.74 to 1.43 seconds on this Mac. Local load varied during testing.
+
+The full loop uses real model responses on simulated windows. 2B improved from **4/8 to 8/8** on the existing tasks. It switched to Notes once, read the room number there and preserved the Mail draft. It also typed “Open Notes” as literal text without sending the draft. In a ninth task, 2B answered “How do I open Notes?” without leaving Mail. The current 4B planner opened Notes on that question.
+
 ## Choosing the right app with Qwen 4B
 
 The local 4B planner now names the app it intends to work in before choosing a control. The model makes both decisions in one response. If it names a different app and proposes a click or a write here, Wingsuit rejects the plan before execution and uses the existing retry. A switch still needs an explicit `open` action. The usual privacy, permission and background-window rules still apply.
 
-This check applies to short text-only requests (up to 512 UTF-8 bytes) on an observable window, including windows with editable text. After a successful switch or typing step, Wingsuit asks the planner to check the result. The model download and the 2B, 9B and cloud prompts are unchanged.
+This check applies to short text-only requests (up to 512 UTF-8 bytes) on an observable window, including windows with editable text. After a successful switch or typing step, Wingsuit asks the planner to check the result. The 4B change left the model download and the 2B, 9B and cloud prompts unchanged.
 
 ### App switching results
 
@@ -101,11 +132,13 @@ Use a loopback Ollama server with both presets already installed. These opt-in r
 port=11434
 for model in 'qwen3.5:4b' 'qwen3.5:2b-q4_K_M'
 do
-  python3 -B scripts/bench_local_models.py --live --ollama-port "$port" --model "$model" --modes local transfer holdout validation switches vision
+  python3 -B scripts/bench_local_models.py --live --ollama-port "$port" --model "$model" --modes local transfer holdout validation switches switch_validation vision
   WINGSUIT_EVAL_OLLAMA_PORT="$port" WINGSUIT_EVAL_LOCAL_PLAN="$model" \
     cargo test -p wingsuit-pilot --test drive live_local_ -- --ignored --nocapture --test-threads=1
 done
 ```
+
+For the previous 2B planner, add `--previous-2b` to the Python run with `--model qwen3.5:2b-q4_K_M`. The new 2B run reports `app_probe` and records the number of model calls per decision in `calls`. Elapsed time and token counts include both calls when needed.
 
 To reproduce the 4B controls, add one of the following flags to the Python run.
 
@@ -117,4 +150,4 @@ To reproduce the 4B controls, add one of the following flags to the Python run.
 | `--previous-app-check` | Compact | 1 | Previous reminder from `84c84a8f` |
 | None | Compact | 1 | Name the intended app first |
 
-The `switches` mode covers the newest 24 cases. Each mode emits a JSON line. For local decisions, `app_switches` reports how many switches were requested, how many were correct and how often the model proposed an unrequested switch. Check `complete` and `errors` before comparing. Two consecutive errors stop a mode. Unattempted cases count as misses. The planner report includes the synthetic task, action types, target numbers and failure categories. It omits generated text and image data. Run `python3 -B -m unittest scripts.test_bench_local_models` for offline tests of the harness.
+The `switches` mode covers 24 cases. The `switch_validation` mode adds 16 more. Each mode emits a JSON line. For local decisions, `app_switches` reports how many switches were requested, how many were correct and how often the model proposed an unrequested switch. Check `complete` and `errors` before comparing. Two consecutive errors stop a mode. Unattempted cases count as misses. The planner report includes the synthetic task, action types, target numbers and failure categories. It omits generated text and image data. Run `python3 -B -m unittest scripts.test_bench_local_models` for offline tests of the harness.
