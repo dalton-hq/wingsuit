@@ -38,7 +38,7 @@ open -a Chromium inbox.html
 
 ## How we recorded these
 
-Each example was one request sent through `wingsuit do` to a development build on macOS, with Gemini and Claude enabled. The browser pages contain ordinary HTML controls. Wingsuit moved both agent pointers and edited the documents. We added titles, cropped to the two windows and cut waiting time. The clips show the work in the apps, so you won't see the separate approval panel. No messages were sent.
+Each example was one request sent through `wingsuit do` to a development build on macOS, with Gemini and Claude enabled. The browser pages contain ordinary HTML controls. Wingsuit moved both agent pointers and edited the documents. We added titles, cropped to the two windows and cut waiting time. The colored pointers and Stop buttons are part of Wingsuit. No messages were sent.
 
 A model can choose different wording, do the steps in a different order or keep work with a single agent. To try again, close the document, reload the page and make another copy of the RTF file.
 
