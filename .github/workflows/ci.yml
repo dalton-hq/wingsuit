@@ -47,7 +47,7 @@ jobs:
         with:
           key: test
       - name: Cache the speech models
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/Library/Caches/Wingsuit/models
           key: models-${{ hashFiles('scripts/fetch-models.sh') }}
