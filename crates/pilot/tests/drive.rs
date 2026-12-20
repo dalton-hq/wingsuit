@@ -29,7 +29,7 @@ use wingsuit_llm::{
 };
 use wingsuit_pilot::config::{DriveLimits, PilotConfig};
 use wingsuit_pilot::copy;
-use wingsuit_pilot::drive::{DriveEnd, DriveHost, Goal, drive, parse_turn};
+use wingsuit_pilot::drive::{DriveEnd, DriveHost, Goal, NOTHING_NEW, drive, parse_turn};
 use wingsuit_pilot::events::PilotEvent;
 use wingsuit_pilot::facts::{Battery, Facts, MacFacts};
 use wingsuit_pilot::step::StepOutcome;
@@ -210,6 +210,7 @@ fn act(fields: serde_json::Value) -> serde_json::Value {
 // of an observation, an edit or a successful action.
 fn answer_turn(answer: &str) -> serde_json::Value {
     let mut done = turn("Checked", vec![], true);
+    done["question"] = json!(true);
     done["answer"] = json!(answer);
     done
 }
@@ -5299,29 +5300,87 @@ async fn a_finish_the_audit_rejects_hears_why_and_goes_on() {
     assert_eq!(words, ["hello"]);
 }
 
-/// An answer read off the screen with nothing to do is the whole run: one model call, no audit,
-/// whatever the request's words ask for.
+/// An answer read off the screen is the whole run of a question: one model call, no audit.
 #[tokio::test(start_paused = true)]
-async fn an_answer_with_nothing_to_do_stands_in_one_call() {
+async fn an_answer_to_a_question_stands_in_one_call() {
     let llm = ScriptLlm::new(vec![says(answer_turn(
-        "It already says hello, and below it: eggs, bread",
+        "It says hello, and below it: eggs, bread",
     ))]);
     let h = cloud_harness(llm.clone());
     let out = drive(
         &h.s.ctx,
         &notes_win(),
-        &goal("check the note and then write hello if it's missing"),
+        &goal("what does the note say"),
         h.host.as_ref(),
     )
     .await;
     assert_eq!(
         out.end,
         DriveEnd::Done {
-            answer: Some("It already says hello, and below it: eggs, bread".into())
+            answer: Some("It says hello, and below it: eggs, bread".into())
         }
     );
     assert_eq!(llm.requests().len(), 1);
     assert!(llm.audits().is_empty());
+}
+
+/// A goal that asks for something made is never reached by telling it: with nothing done, the
+/// audit judges the claim, told that all it sees was there before. Live 2026-12-20: asked for a
+/// haiku in a new document, an agent read back the haiku an earlier run had left open and said
+/// done, and nothing looked.
+#[tokio::test(start_paused = true)]
+async fn an_answer_with_nothing_done_is_audited_unless_the_goal_is_a_question() {
+    for question in [json!(false), json!(null)] {
+        let mut claim = answer_turn("Ice moves without feet");
+        claim["question"] = question.clone();
+        let llm = ScriptLlm::new(vec![
+            says(claim),
+            Box::new(|seen: &str| {
+                assert!(
+                    seen.contains("Not done yet: that note was already there"),
+                    "{seen}"
+                );
+                turn(
+                    "Writing the haiku",
+                    vec![act(
+                        json!({"do": "type", "n": n_of(seen, "Note"), "text": "Old ice"}),
+                    )],
+                    false,
+                )
+                .to_string()
+            }),
+            says(turn("Done", vec![], true)),
+        ]);
+        // The reasoning model made the second claim's turn harder: its own "done" is checked by
+        // the same audits.
+        llm.script_verdicts(&[
+            r#"{"verdict":"not_achieved","reason":"that note was already there"}"#,
+            r#"{"verdict":"achieved","reason":"the haiku is there"}"#,
+        ]);
+        let h = cloud_harness(llm.clone());
+        let out = drive(
+            &h.s.ctx,
+            &notes_win(),
+            &goal("write a haiku about ice in a new note"),
+            h.host.as_ref(),
+        )
+        .await;
+        assert!(
+            matches!(out.end, DriveEnd::Done { .. }),
+            "{question}: {:?}",
+            out.end
+        );
+        let audits = llm.audits();
+        assert_eq!(audits.len(), 2, "{question}");
+        let first = text_of(&audits[0], 0);
+        assert!(
+            first.contains("<answer>Ice moves without feet</answer>"),
+            "{first}"
+        );
+        assert!(first.contains(NOTHING_NEW), "{first}");
+        let second = text_of(&audits[1], 0);
+        assert!(!second.contains(NOTHING_NEW), "{second}");
+    }
 }
 
 /// The audit doesn't see it done, and neither does the reasoning model that said it: the agent
@@ -9022,7 +9081,7 @@ fn the_audit_counts_a_state_that_held_before_the_agent_began() {
         prompt.contains("even when it held before the agent began"),
         "{prompt}"
     );
-    assert!(prompt.contains("something new to happen"), "{prompt}");
+    assert!(prompt.contains("needs a new one from this run"), "{prompt}");
 }
 
 /// A batch the model said finishes the goal, run in full, is checked by the audit on the next

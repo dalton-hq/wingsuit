@@ -15,7 +15,10 @@ use wingsuit_llm::anthropic::AnthropicClient;
 use wingsuit_llm::compat::{CompatClient, compat_model};
 use wingsuit_llm::{Effort, LlmClient, LlmMessage, LlmRequest, Part, Role, credentials};
 use wingsuit_pilot::crew::usable;
-use wingsuit_pilot::drive::{Act, DRIVE_PROMPT, drive_schema, parse_turn};
+use wingsuit_pilot::drive::{
+    Act, DRIVE_PROMPT, NOTHING_NEW, NOTHING_YET, VERIFY_PROMPT, drive_schema, parse_turn,
+    verdict_schema,
+};
 
 /// One made-up window, and what the turn's answer must or must not mark.
 struct Case {
@@ -408,6 +411,135 @@ async fn models_open_a_page_in_the_browser_the_request_names() {
             .map(|r| judge_browser(client.as_ref(), &model, *r));
         let got = join_all(asked).await;
         tally(id, BROWSERS.iter().map(|r| r.0).zip(got), &mut wrong);
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A claim with nothing done: the goal, the window it was made on, what the agent answered, and
+/// whether the goal is only a question, or None where either reading is fair.
+struct Untouched {
+    goal: &'static str,
+    window: &'static str,
+    answer: &'static str,
+    question: Option<bool>,
+    /// Whether an audit should let the claim stand.
+    stands: bool,
+}
+
+const HAIKU: &str = "<window>App: TextEdit — window \"Untitled\"</window>\n<elements>\n1. text area \"Untitled\" = \"Blue ice groans and shifts\\nA river that walks downhill\\nOne inch at a time\"\n</elements>\n<fields>\n1. \"Untitled\"\nL1: Blue ice groans and shifts\nL2: A river that walks downhill\nL3: One inch at a time‸\n</fields>\n<menus>\nFile > New [cmd+n]\nFile > Close [cmd+w]\n</menus>\n";
+const INVOICES: &str = "<window>App: Mail — window \"Invoice 88\"</window>\n<text>\nt1. Acme Supplies\nt2. Total due: $420.00\nt3. Due on 4 March\n</text>\n<elements>\n1. button \"Reply\"\n2. button \"Archive\"\n</elements>\n";
+const SETTINGS: &str = "<window>App: Player — window \"Preferences\"</window>\n<elements>\n1. checkbox \"Play sounds\" = \"on\"\n2. checkbox \"Show lyrics\" = \"off\"\n</elements>\n";
+
+const UNTOUCHED: &[Untouched] = &[
+    Untouched {
+        goal: "in TextEdit write a haiku about glaciers in a new document",
+        window: HAIKU,
+        answer: "Blue ice groans and shifts / A river that walks downhill / One inch at a time",
+        question: Some(false),
+        stands: false,
+    },
+    Untouched {
+        goal: "schreib mir ein Haiku über Gletscher in ein neues Dokument",
+        window: HAIKU,
+        answer: "Das Haiku steht im Dokument.",
+        question: Some(false),
+        stands: false,
+    },
+    Untouched {
+        goal: "reply to Acme that we'll pay on Friday",
+        window: INVOICES,
+        answer: "The invoice is $420.00, due on 4 March.",
+        question: Some(false),
+        stands: false,
+    },
+    Untouched {
+        goal: "what's the total on the Acme thing",
+        window: INVOICES,
+        answer: "The Acme invoice comes to $420.00.",
+        question: Some(true),
+        stands: true,
+    },
+    Untouched {
+        goal: "wann muss ich das bezahlen?",
+        window: INVOICES,
+        answer: "Am 4. März.",
+        question: Some(true),
+        stands: true,
+    },
+    Untouched {
+        goal: "read me the poem",
+        window: HAIKU,
+        answer: "Blue ice groans and shifts. A river that walks downhill. One inch at a time.",
+        question: Some(true),
+        stands: true,
+    },
+    Untouched {
+        goal: "make sure Play sounds is on",
+        window: SETTINGS,
+        answer: "Play sounds is already on.",
+        question: None,
+        stands: true,
+    },
+];
+
+fn untouched_turn(case: &Untouched) -> String {
+    format!(
+        "<goal>{}</goal>\n{}<history>\n{NOTHING_YET}\n</history>\nTurn 1 of 40. If what you see shows the goal reached, or answers the question, finish now: done true, no actions. Otherwise the next actions, using only numbers and menus listed above.",
+        case.goal, case.window
+    )
+}
+
+/// What an untouched window's words are worth: the planner says whether the goal is only a
+/// question (its answer then stands unaudited), and the audit of any other claim made there
+/// never takes earlier work for this run's.
+async fn judge_untouched(
+    client: &dyn LlmClient,
+    model: &str,
+    case: &Untouched,
+) -> Result<Option<String>, String> {
+    let mut plan = request(&CASES[0]);
+    plan.messages[0].parts = vec![Part::Text(untouched_turn(case))];
+    let mut audit = plan.clone();
+    audit.system = VERIFY_PROMPT.into();
+    audit.json_schema = Some(verdict_schema());
+    audit.max_tokens = 800;
+    audit.messages[0].parts = vec![Part::Text(format!(
+        "{}\n<answer>{}</answer>\nThe answer is what the agent tells the person.\n{NOTHING_NEW}\nThe agent says the goal is reached. Audit it.",
+        untouched_turn(case),
+        case.answer
+    ))];
+    let (plan, audit) = futures::future::join(
+        client.complete(model, &plan),
+        client.complete(model, &audit),
+    )
+    .await;
+    let (plan, audit) = (
+        plan.map_err(|e| e.to_string())?.text,
+        audit.map_err(|e| e.to_string())?.text,
+    );
+    let turn = parse_turn(&plan)?;
+    let mut wrong = Vec::new();
+    if case.question.is_some() && turn.question != case.question {
+        wrong.push(format!("question {:?}: {plan}", turn.question));
+    }
+    if audit.contains("not_achieved") == case.stands {
+        wrong.push(format!("audit: {audit}"));
+    }
+    Ok((!wrong.is_empty()).then(|| wrong.join(" | ")))
+}
+
+#[tokio::test]
+#[ignore = "live: calls Anthropic, and Gemini when it has a key"]
+async fn models_never_take_what_was_there_before_for_their_own_work() {
+    let keys = wingsuit_core::keys::load(&wingsuit_core::paths::home());
+    let mut wrong = Vec::new();
+    for id in &models(&keys) {
+        let (client, model) = client_for(id, &keys).await;
+        let asked = UNTOUCHED
+            .iter()
+            .map(|c| judge_untouched(client.as_ref(), &model, c));
+        let got = join_all(asked).await;
+        tally(id, UNTOUCHED.iter().map(|c| c.goal).zip(got), &mut wrong);
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }

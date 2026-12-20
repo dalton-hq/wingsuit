@@ -146,7 +146,6 @@ pub fn didnt_open(app: &str) -> String {
     format!("{app} didn't open.")
 }
 
-/// An app a step opened that shows no window to work in.
 /// Two agents each need the other's window, and this one has none left to work in.
 pub fn agent_busy_in(app: &str) -> String {
     format!("Another agent is working in {app}, so I left it alone.")
@@ -159,6 +158,7 @@ pub fn another_s_window(app: &str) -> String {
     )
 }
 
+/// An app a step opened that shows no window to work in.
 pub fn opened_no_window(app: &str) -> String {
     format!("{app} opened but has no window yet.")
 }

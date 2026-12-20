@@ -77,7 +77,7 @@ pub const DRIVE_PROMPT: &str = include_str!("prompts/drive.md");
 pub const LOCAL_DRIVE_PROMPT: &str = include_str!("prompts/drive-local.md");
 /// The audit after a "done": a second look at the same screen, asked only whether the goal is
 /// really reached. Never starts with a loop prompt, so every other role's scripts ignore it.
-pub const VERIFY_PROMPT: &str = "You audit a computer-use agent that says it has finished. You get the user's goal, what the agent did, and what the screen shows now. Lines of the goal that start \"They added:\" are words the user said while the agent worked: where they disagree with earlier words, the newest words win. whole_request, when there, is what the goal is one part of: other agents do the rest, so judge only the goal. Decide only whether the goal is fully reached, judging by the screen and nothing else. A goal worked across other windows or pages can't all show on this one screen: judge the parts done in other windows by the result lines of the tools that did them (a page opened and checked, with its address and browser; text typed and read back), never by the agent's own words alone. file, when there, holds what the file tool found in a file or read back from one it made: judge files by it and by the file tool's result lines, never by the window in front, which need not show them. read_before, when there, holds the words of windows, web pages and files the agent read earlier and left: facts the goal carries from there (a name, a number, a link) must match them: a different name, number or link there is not_achieved, while a letter misread from the screen is not. How the agent got there does not matter: words retyped to read as asked count as much as a command that changed them, and a way the goal did not ask for is never a reason for not_achieved. A goal that asks for a state (a puzzle solved, a setting on, a file saved, a page open) is reached when the screen shows that state, even when it held before the agent began: never say not_achieved only because the agent's own actions did not bring it about. A goal that asks for something new to happen (a message sent, a row added) needs this new one on the screen. Selecting text, typing text that was already there, pressing Save or Return, or a click that changed nothing do not change a font, size, colour, position, name or any other property. Say achieved only when the screen shows the change the user asked for, or the screen cannot show it and the actions plainly did it (a menu command or shortcut that does exactly that), or an action's own result line shows a tool that read the value back from the document and it matches the goal. Otherwise say not_achieved and give one short reason naming what is still missing and one control that could do it. A text area's fonts, when the screen has them, are under styles: bold and italic show in the font's name there (Helvetica-Bold, Helvetica-Oblique), so judge those by styles, and a style key (cmd+b, cmd+i, cmd+u) pressed twice on the same text undoes itself. styles_at_start, when there, holds the fonts from before the agent began: text the goal does not ask to change keeps its font from there, and a change to it is not_achieved. fields, when there, shows a text area's words line by line (L1:, L2:, …, an empty line as a bare L3:, ‸ the caret): judge lines, empty lines and line order there. With no picture of the window, when the goal asks for something that shows only in how the window looks (bold or italic text, a colour, a font, alignment, where things sit) and the text here cannot show it, say needs_picture: a picture of the window comes next. With a picture, judge that by the picture. A goal that asks to be told something (a question, a total, what a window says) is reached only when the agent's answer, under answer, tells it and agrees with what the screen, read_before or the tools' result lines show. Answer with JSON: {\"verdict\": \"achieved\" | \"not_achieved\" | \"needs_picture\", \"reason\": \"...\"}.";
+pub const VERIFY_PROMPT: &str = "You audit a computer-use agent that says it has finished. You get the user's goal, what the agent did, and what the screen shows now. Lines of the goal that start \"They added:\" are words the user said while the agent worked: where they disagree with earlier words, the newest words win. whole_request, when there, is what the goal is one part of: other agents do the rest, so judge only the goal. Decide only whether the goal is fully reached, judging by the screen and nothing else. A goal worked across other windows or pages can't all show on this one screen: judge the parts done in other windows by the result lines of the tools that did them (a page opened and checked, with its address and browser; text typed and read back), never by the agent's own words alone. file, when there, holds what the file tool found in a file or read back from one it made: judge files by it and by the file tool's result lines, never by the window in front, which need not show them. read_before, when there, holds the words of windows, web pages and files the agent read earlier and left: facts the goal carries from there (a name, a number, a link) must match them: a different name, number or link there is not_achieved, while a letter misread from the screen is not. How the agent got there does not matter: words retyped to read as asked count as much as a command that changed them, and a way the goal did not ask for is never a reason for not_achieved. A goal that asks for a state (a puzzle solved, a setting on, a file saved, a page open) is reached when the screen shows that state, even when it held before the agent began: never say not_achieved only because the agent's own actions did not bring it about. A goal that asks for something to be made or done (a text written, a document created, a message sent, a row added) needs a new one from this run: when the agent changed nothing, it is not_achieved, however well what was already there fits. Selecting text, typing text that was already there, pressing Save or Return, or a click that changed nothing do not change a font, size, colour, position, name or any other property. Say achieved only when the screen shows the change the user asked for, or the screen cannot show it and the actions plainly did it (a menu command or shortcut that does exactly that), or an action's own result line shows a tool that read the value back from the document and it matches the goal. Otherwise say not_achieved and give one short reason naming what is still missing and one control that could do it. A text area's fonts, when the screen has them, are under styles: bold and italic show in the font's name there (Helvetica-Bold, Helvetica-Oblique), so judge those by styles, and a style key (cmd+b, cmd+i, cmd+u) pressed twice on the same text undoes itself. styles_at_start, when there, holds the fonts from before the agent began: text the goal does not ask to change keeps its font from there, and a change to it is not_achieved. fields, when there, shows a text area's words line by line (L1:, L2:, …, an empty line as a bare L3:, ‸ the caret): judge lines, empty lines and line order there. With no picture of the window, when the goal asks for something that shows only in how the window looks (bold or italic text, a colour, a font, alignment, where things sit) and the text here cannot show it, say needs_picture: a picture of the window comes next. With a picture, judge that by the picture. A goal that asks to be told something (a question, a total, what a window says) is reached only when the agent's answer, under answer, tells it and agrees with what the screen, read_before or the tools' result lines show. Answer with JSON: {\"verdict\": \"achieved\" | \"not_achieved\" | \"needs_picture\", \"reason\": \"...\"}.";
 /// How many times one goal's "done" may be sent back before it stops and says why.
 const MAX_REJECTIONS: u32 = 2;
 /// How many turns in a row the agent may stay in a browser tab that is hidden from it.
@@ -565,6 +565,10 @@ pub struct TurnAnswer {
     pub actions: Vec<Act>,
     #[serde(default)]
     pub done: bool,
+    /// All the goal asks for is to be told something. Not said counts as no: a "done" with
+    /// nothing done is then audited.
+    #[serde(default)]
+    pub question: Option<bool>,
     #[serde(default)]
     pub answer: Option<String>,
     #[serde(default)]
@@ -718,6 +722,7 @@ pub fn drive_schema() -> Value {
         "type": "object",
         "properties": {
             "note": {"type": "string"},
+            "question": {"type": "boolean"},
             "actions": {
                 "type": "array",
                 "items": {"anyOf": [
@@ -785,7 +790,7 @@ pub fn drive_schema() -> Value {
                 }
             ]}
         },
-        "required": ["note", "actions", "risky", "done", "answer", "ask", "checklist", "agents", "show"],
+        "required": ["note", "question", "actions", "risky", "done", "answer", "ask", "checklist", "agents", "show"],
         "additionalProperties": false
     })
 }
@@ -2271,6 +2276,11 @@ fn deadline(ctx: &AgentCtx, llm: &LlmRouter, first: bool, role: LlmRole) -> Dura
     Duration::from_millis(u64::from(ms))
 }
 
+/// The history of a run that did nothing so far. It says what that makes of the screen: without
+/// it, a model takes what an earlier run wrote for its own work.
+pub const NOTHING_YET: &str =
+    "(nothing yet: everything you see was there before you began, none of it is your work)";
+
 /// Put the observation before the changing history and budget. On an
 /// unchanged window the entire prefix can be reused by the model server.
 fn turn_text(
@@ -2282,7 +2292,7 @@ fn turn_text(
     max: usize,
 ) -> String {
     let history = if history.is_empty() {
-        "(nothing yet)".to_string()
+        NOTHING_YET.to_string()
     } else {
         history.join("\n")
     };
@@ -2446,7 +2456,8 @@ fn parse_verdict(text: &str) -> Option<Verdict> {
     }
 }
 
-fn verdict_schema() -> Value {
+/// The schema of an audit's answer.
+pub fn verdict_schema() -> Value {
     json!({
         "type": "object",
         "additionalProperties": false,
@@ -2468,6 +2479,10 @@ fn audit_refused(answer: Option<&str>, reason: &str) -> DriveEnd {
     ))
 }
 
+/// What an audit hears about a run in which nothing landed: without it, words an earlier run left
+/// on the screen read as this one's work.
+pub const NOTHING_NEW: &str = "The agent changed nothing in this run: everything on the screen was there before it began. A goal to be told something, or to have something in a state it is already in, can be reached that way; a goal to make or do something can't.";
+
 /// A "done" to audit: the goal, the history and the window as text, the picture of the window
 /// the agent judged it from, if any, and what it tells the person.
 struct Claim {
@@ -2475,6 +2490,8 @@ struct Claim {
     seen: Option<Vec<u8>>,
     /// A press showed only in how the window looks: the text alone can't judge this claim.
     by_looks: bool,
+    /// Nothing landed in this run: what the screen shows was there before it began.
+    untouched: bool,
     answer: Option<String>,
 }
 
@@ -2494,6 +2511,7 @@ async fn audit_claim(
         state,
         seen,
         by_looks,
+        untouched,
         answer,
     }: Claim,
 ) -> Option<Verdict> {
@@ -2510,6 +2528,11 @@ async fn audit_claim(
             clip(answer, MAX_ANSWER)
         ),
         None => state,
+    };
+    let state = if untouched {
+        format!("{state}\n{NOTHING_NEW}")
+    } else {
+        state
     };
     let audit = format!("{state}\nThe agent says the goal is reached. Audit it.");
     let pictured_audit = format!("{audit}\n{JUDGE_THE_IMAGE}");
@@ -7203,6 +7226,7 @@ async fn run(
                             ),
                             seen: seen.clone(),
                             by_looks: scratch.by_looks,
+                            untouched: true,
                             answer: None,
                         },
                     )
@@ -7267,9 +7291,10 @@ async fn run(
         // run and the next turn checks.
         if plan.done && plan.actions.is_empty() {
             // A "done" after changes has to be true: a second look at the same screen, with the
-            // answer the agent gives, if any, judged with it. Local models skip it (a second call
-            // would cost more than the turn).
-            if actions.attempts > 0
+            // answer the agent gives, if any, judged with it. So does one with nothing done on a
+            // goal that asks for more than an answer: what it found may be an earlier run's work.
+            // Local models skip it (a second call would cost more than the turn).
+            if (actions.attempts > 0 || plan.question != Some(true))
                 && !settled
                 && !ctx.cfg.dry_run
                 && llm.uses_cloud_for(LlmRole::Plan)
@@ -7295,6 +7320,7 @@ async fn run(
                         ),
                         seen,
                         by_looks: scratch.by_looks,
+                        untouched: actions.last.is_none(),
                         answer: plan.answer.clone(),
                     },
                 )

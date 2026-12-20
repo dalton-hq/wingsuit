@@ -565,7 +565,7 @@ async fn a_think_turn_sees_the_window() {
     let (p, _, llm) = page_pilot_on(page, &[think, SOLVED]);
     p.fake.set_capture(win, png);
     panel(&p, "nyt wordle is open in safari, finish the game").await;
-    let asked = llm.requests();
+    let asked = turns(&llm);
     assert_eq!(asked.len(), 2);
     let pictured = |r: &wingsuit_llm::LlmRequest| {
         r.messages.iter().any(|m| {
@@ -1378,7 +1378,7 @@ async fn a_blind_press_of_a_box_whose_state_is_hidden_is_planned_again_seeing() 
     let (p, _, llm) = page_pilot_on(page, &[&blind, SOLVED]);
     p.fake.set_capture(win, drawn_board().1);
     panel(&p, "make sure bacon is ticked").await;
-    let asked = llm.requests();
+    let asked = turns(&llm);
     assert_eq!(asked.len(), 2);
     assert!(!pictured(&asked[0].1), "the quick turn reads text");
     assert!(pictured(&asked[1].1), "the press is planned again seeing");
