@@ -47,7 +47,9 @@ pub fn repo_root() -> PathBuf {
         return PathBuf::from(dir);
     }
     if option_env!("WINGSUIT_PACKAGED").is_some() {
+        // macOS can report the path used to launch the process, including the link.
         return std::env::current_exe()
+            .and_then(std::fs::canonicalize)
             .ok()
             .as_deref()
             .and_then(bundle_resources)
