@@ -3164,6 +3164,8 @@ impl Turn {
             *lock(&self.cant_tell) = Some(bar_answer(self.name(), answer));
         }
         if let Some(text) = &driven.cant_tell {
+            // The driver accepted the action. Only the result check failed.
+            self.progress(Progress::CheckResult);
             *lock(&self.cant_tell) = Some(bar_problem(self.name(), text));
         }
         let added = texts(&lock(&host.added));
@@ -3834,6 +3836,14 @@ impl drive::DriveHost for PanelHost<'_> {
             Ok((Ok(_), menu)) => Some(Ok(menu)),
             Ok((Err(e), _)) => Some(Err(e.to_string())),
             Err(why) => Some(Err(why)),
+        }
+    }
+
+    async fn input_in_front(&self, input: drive::FieldInput<'_>) -> drive::FieldResult {
+        match self.turn.in_front(copy::DRIVE_KEYS, input.deliver()).await {
+            Some(Ok(out)) => out,
+            Some(Err(_)) => drive::FieldResult::Failed(copy::BACKGROUND_TYPING),
+            None => drive::FieldResult::Cancelled,
         }
     }
 

@@ -121,7 +121,7 @@ wingsuit do "Read the current Safari page and put its three main points in a new
 
 **Wingsuit approves timed actions immediately.** Sending, deleting, paying and posting can happen without a countdown or spoken warning. Check the recipient, amount or file before asking. **Stop** cancels pending work and cannot undo an action already sent to an app. See [automatic approval](docs/guide.md#automatic-approval-on-this-branch) for details.
 
-Some controls only respond to a real mouse. Wingsuit asks before borrowing yours. You can decline.
+Some apps only respond to your mouse or keyboard. Wingsuit asks before borrowing them. You can decline.
 
 ## Models and privacy
 

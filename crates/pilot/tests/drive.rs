@@ -285,9 +285,9 @@ impl Menus {
         })
     }
 
-    /// A click on `token` changes the window, but the first read after it
+    /// A click or key changes the window, but the first read after it
     /// still shows the old page (a web view that updates a frame later).
-    fn on_click_late(
+    fn on_action_late(
         &self,
         token: &str,
         effect: impl Fn(&mut WindowSnapshot) + Send + Sync + 'static,
@@ -388,6 +388,9 @@ impl Driver for Menus {
         win: WindowRef,
         keys: &str,
     ) -> Result<ActionOutcome, DriverError> {
+        if let Some(effect) = self.late.lock().unwrap().get(keys).cloned() {
+            *self.pending.lock().unwrap() = Some((win, 1, effect));
+        }
         let out = self.fake.press_keys(session, win, keys).await?;
         // A menu's shortcut does what the menu does, as in a real app.
         if let Some(m) = self
@@ -2474,7 +2477,7 @@ async fn an_unconfirmed_page_press_is_a_fact_for_the_next_turn_not_a_stop() {
         .unwrap();
     for (key, letter) in [("c", "C"), ("a", "A"), ("t", "T")] {
         h.menus
-            .on_click_late(&format!("m:{}", 5 + "cat".find(key).unwrap()), move |s| {
+            .on_action_late(&format!("m:{}", 5 + "cat".find(key).unwrap()), move |s| {
                 if let Some(cell) = s
                     .elements
                     .iter_mut()
@@ -4673,6 +4676,42 @@ async fn a_request_naming_the_file_in_front_gets_the_usual_loop() {
         }
     );
     assert_eq!(llm.requests().len(), 2);
+}
+
+/// A delayed update in the field can confirm Return. Updates in an
+/// unrelated part of a streaming window cannot. Neither permits a retry.
+#[tokio::test(start_paused = true)]
+async fn a_late_return_is_checked_in_the_same_field_without_repeating_the_key() {
+    for landed in [true, false] {
+        let llm = ScriptLlm::new(vec![
+            says(turn(
+                "Sending",
+                vec![act(json!({"do":"key","keys":"return"}))],
+                false,
+            )),
+            says(turn("Checked", vec![], true)),
+        ]);
+        let h = harness(PilotConfig::default(), llm, vec![]);
+        let mut window = chat();
+        window.elements[1].value = Some("draft".into());
+        h.s.fake.add_window(window.clone());
+        h.menus.on_action_late("return", move |s| {
+            if landed {
+                s.elements[1].value = None;
+            } else {
+                s.elements[0].label = "Updated elsewhere".into();
+            }
+        });
+        let out = drive(
+            &h.s.ctx,
+            &window.info,
+            &goal("send my draft"),
+            h.host.as_ref(),
+        )
+        .await;
+        assert_eq!(out.cant_tell.is_none(), landed, "{out:?}");
+        assert_eq!(pressed(&h.s.fake), ["return"]);
+    }
 }
 
 #[tokio::test(start_paused = true)]

@@ -1936,3 +1936,6 @@ async fn the_mouse_lent_for_a_window_serves_the_next_request_until_a_stop() {
         "the mouse was used after the Stop"
     );
 }
+
+#[path = "keyboard.rs"]
+mod keyboard;

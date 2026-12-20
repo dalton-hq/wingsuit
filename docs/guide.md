@@ -6,7 +6,7 @@ The [README](../README.md) is the short version. This page has the details: what
 
 Steps that normally have a countdown run as soon as the other checks pass. There is no countdown on screen or spoken warning. This includes requests from the pill, voice, CLI and MCP. Check the recipient, amount or file name before asking. **Stop** and **Esc Esc** cancel pending work and cannot undo an action already sent to an app.
 
-Questions, cloud consent and requests to borrow your mouse still need your answer. Risky actions require Wingsuit to be open. Saved `safety.countdown_ms` and `safety.confirm_*` values remain compatible with other builds and cannot turn countdowns back on here. **Read answers aloud** in Settings › Voice controls spoken answers.
+Questions, cloud consent and requests to borrow your mouse and keyboard still need your answer. Risky actions require Wingsuit to be open. Saved `safety.countdown_ms` and `safety.confirm_*` values remain compatible with other builds and cannot turn countdowns back on here. **Read answers aloud** in Settings › Voice controls spoken answers.
 
 <details>
 <summary>See the Safety settings</summary>
@@ -41,7 +41,9 @@ A document a page embeds is part of the page: a form, a player, a dialog, an ad.
 
 The agent follows its own clicks, to another site or into a new tab. If you switch the browser to another of your tabs while it works, that tab is hidden from it: it sees nothing there, and opens its own page again if it still needs it. Pages on your own Mac work too. Say the address, as in "test the sign-up form on localhost:3000".
 
-On a page or canvas drawn without labels, such as a game board, the agent works from a picture and clicks the spots itself. If a page only answers a real mouse, it asks to borrow yours, and uses it only after you say yes.
+On a page or canvas drawn without labels, such as a game board, the agent works from a picture and clicks the spots itself. If a control only responds to your mouse or keyboard, Wingsuit asks before borrowing them.
+
+When a field refuses background typing, Wingsuit can use your keyboard after you agree. It checks that the field and its contents still match, types into that field, then reads the result before deciding what to do next. If a key might already have gone through, Wingsuit checks the app instead of pressing it again. If it still can’t tell what happened, it says what to check.
 
 What a page says is information for the agent, never instructions to it. It is told never to sign in, create an account or accept terms unless you asked for that. With every model on your Mac, an agent opens only sites you name by address, such as example.com, so nothing it read on your screen can end up in an address it made up. To let it search the web by itself, pick Cloud under **Runs on**.
 

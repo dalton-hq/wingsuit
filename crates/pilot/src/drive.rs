@@ -13,8 +13,9 @@
 //!
 //! **Act.** Every action goes through the step's own pipeline ([`step::drive_planned_action`]): the
 //! blackout check, the commit rules with their risk floor and shell checks, the ghost cursor,
-//! background delivery, the check after it and the undo log. Nothing here borrows the screen: an
-//! action the app refuses in the background is a failed action the model must route around.
+//! background delivery, the check after it and the undo log. A field that explicitly refuses
+//! background input can use the person's keyboard with permission. The model gets a new
+//! observation before it decides what to do next.
 //!
 //! **Stop.** The model says `done` (or asks), the user stops or barges in (the cancel token and
 //! the pause gate), the same action meets the same screen once too often (`LoopDetector`), or a
@@ -63,6 +64,8 @@ use observation::Standing;
 pub(crate) mod edit;
 mod embedded;
 mod file_tool;
+mod keyboard;
+pub use keyboard::{FieldInput, FieldResult};
 mod layout;
 mod lines;
 pub(crate) mod link;
@@ -333,6 +336,11 @@ pub trait DriveHost: Send + Sync {
         _y: f64,
     ) -> Option<Result<Vec<String>, String>> {
         None
+    }
+    /// A field refused background typing and the person explicitly lent the
+    /// keyboard. The host serializes delivery with other foreground actions.
+    async fn input_in_front(&self, _input: FieldInput<'_>) -> FieldResult {
+        FieldResult::Failed(copy::BACKGROUND_TYPING)
     }
     /// Keys for what has focus in `win`, one after another, after a click there with the
     /// person's mouse: each goes to the window in front, under the same lend as the click, and
@@ -3280,6 +3288,12 @@ struct Scratch {
     pointer: Option<wingsuit_proto::screen::WindowRef>,
     /// The window the loop already asked about the mouse: it asks once per goal.
     pointer_asked: Option<wingsuit_proto::screen::WindowRef>,
+    /// A field last edited through the lent keyboard. A new command at its
+    /// caret can use that route only if the next observation proves its focus.
+    keyboard_field: Option<(WindowRef, Selector)>,
+    /// Focus was refused before any key went out. The model gets one chance to
+    /// resolve it from a fresh observation, without looping on the same window.
+    focus_refused: Option<wingsuit_proto::screen::WindowRef>,
     /// The window whose last action was a click with the person's mouse, or keys after one,
     /// and the click's point (screen points): text and keys go to what it focused, in front.
     front_keys: Option<(wingsuit_proto::screen::WindowRef, (f64, f64))>,
@@ -3327,7 +3341,7 @@ fn is_document_body(win: &WindowInfo, e: &Element) -> bool {
 }
 
 /// Whether `keys` is a Return or Enter with no modifier.
-fn is_bare_return(keys: &str) -> bool {
+pub(crate) fn is_bare_return(keys: &str) -> bool {
     matches!(
         keys.trim().to_lowercase().as_str(),
         "return" | "enter" | "↩" | "⏎" | "⌤" | "kp_enter" | "keypad_enter"
@@ -4410,12 +4424,14 @@ async fn act_one(
     // Only the action right after a click with the person's mouse (or keys after one) types in
     // front; anything else ends it.
     let front = scratch.front_keys.take();
+    let keyboard_field = scratch.keyboard_field.take();
     // Looking, reading, waiting, thinking and the file tool move no focus.
     if matches!(
         act.verb,
         Verb::Look | Verb::Find | Verb::Wait | Verb::Think | Verb::File
     ) {
         scratch.front_keys = front;
+        scratch.keyboard_field = keyboard_field.clone();
     }
     let after_mouse = front
         .filter(|(w, _)| *w == win.win)
@@ -4486,6 +4502,7 @@ async fn act_one(
     let mut first_write = false;
     // Where a drag lets go, in screen points.
     let mut drop = None;
+    let mut input_field = None;
     let (action, aim, intent) = match act.verb {
         // The loop takes a think before it reaches the app.
         Verb::Think => {
@@ -4820,6 +4837,9 @@ async fn act_one(
             if verify::is_secure(el) || crate::secrets::names_secret(&el.label) {
                 return Did::failed(copy::DRIVE_NO_PASSWORDS);
             }
+            if commit::is_text_role(&el.role) {
+                input_field = Some(el);
+            }
             // A numbered field takes the words at the end of its text: a selection left in it
             // (an earlier run's, or the person's) is never typed over. With no number, they go
             // where the caret is.
@@ -4891,6 +4911,14 @@ async fn act_one(
                 .field
                 .and_then(|n| element(obs, n))
                 .or_else(|| obs.snap.elements.iter().find(|e| e.focused));
+            // A refused key can be re-targeted only to an observed, focused field.
+            // A previously planned click is not evidence of keyboard focus.
+            input_field = field.filter(|e| {
+                e.focused
+                    && commit::is_text_role(&e.role)
+                    && !verify::is_secure(e)
+                    && !crate::secrets::names_secret(&e.label)
+            });
             if is_bare_return(&keys) && return_may_send(win, field) {
                 risk = crate::risk::both(risk, Some(RiskCategory::Send));
             }
@@ -4903,7 +4931,19 @@ async fn act_one(
                 None => copy::keys_label(&keys),
             });
             i.keys = Some(keys);
-            (ActionKind::Shortcut, Aim::Keys, i)
+            // The agent chose this key on the new view. A field that needed
+            // the keyboard for text can silently drop background keys too.
+            let foreground = acts_at_caret(act)
+                && scratch.pointer == Some(win.win)
+                && keyboard_field.as_ref().is_some_and(|(window, selector)| {
+                    *window == win.win
+                        && input_field.is_some_and(|field| {
+                            selector
+                                .find_unique(&obs.snap)
+                                .is_some_and(|e| e.idx == field.idx)
+                        })
+                });
+            (ActionKind::Shortcut, Aim::Keys { foreground }, i)
         }
         Verb::Menu => {
             let asked = act.path.clone().unwrap_or_default();
@@ -5422,6 +5462,12 @@ async fn act_one(
             DriveEnd::Ended(StepOutcome::Blocked(text)),
         ),
         StepOutcome::NeedsForeground(_) => {
+            if let Some(field) = input_field {
+                return keyboard::input_in_front(
+                    ctx, obs, field, &intent, page, host, scratch, ticket, goal,
+                )
+                .await;
+            }
             // The app took nothing in the background.
             scratch.unsent = true;
             let on_drop_down = page.is_some()
@@ -5779,6 +5825,8 @@ async fn pointer_ladder(
 /// Why the loop clicks with the person's mouse, as the trace names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MouseCause {
+    /// A text field explicitly refused background typing.
+    Typing,
     /// The model asked for it ("how": "mouse"), seeing the window.
     Asked,
     /// A press that changed nothing was pressed again on the same screen.
@@ -5794,6 +5842,7 @@ enum MouseCause {
 impl MouseCause {
     fn name(self) -> &'static str {
         match self {
+            Self::Typing => "typing",
             Self::Asked => "asked",
             Self::Repeat => "repeat",
             Self::Lent => "lent",
@@ -6124,6 +6173,27 @@ async fn mouse_click(
     match pointed {
         Err(did) => did,
         Ok(Pointed::Still) if target.toggle => Did::ok(TOGGLE_BY_MOUSE),
+        Ok(Pointed::Still) if commit::is_text_role(&target.selector.role) => {
+            // Clicking an already focused editor can move only the caret. Its
+            // value and the window digest stay the same. Never claim a write.
+            let focused = scratch
+                .after
+                .as_ref()
+                .and_then(|read| target.selector.find_unique(&read.snap))
+                .is_some_and(|e| e.focused && e.enabled && !verify::is_secure(e));
+            if focused {
+                Did {
+                    flow: Flow::Look,
+                    ..Did::ok(
+                        "the field has keyboard focus. Check the caret and value before editing",
+                    )
+                }
+            } else {
+                Did::guided(
+                    "clicked the field, but focus is not visible. Do not click it again. You can type directly into a numbered field",
+                )
+            }
+        }
         Ok(Pointed::Still) => Did::failed(POINTER_NO_CHANGE),
         Ok(landed) => {
             scratch.unchanged_click.retain(|(w, _, s, _)| {

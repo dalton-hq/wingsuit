@@ -224,8 +224,9 @@ pub(crate) enum Aim {
     Element(Selector),
     /// A point in global screen points, with the OCR text under it when there is any.
     Point(f64, f64, Option<String>),
-    /// The window itself: a shortcut, whose keys are the intent's.
-    Keys,
+    /// Keys chosen for this window. A focused field that needed the lent
+    /// keyboard keeps that route through the same checks as any other key.
+    Keys { foreground: bool },
     /// A menu-bar command of the window's app, by its path.
     Menu(Vec<String>),
     /// An app, by name: opened (or found running) without activating it.
@@ -670,6 +671,12 @@ async fn attempt(
     if review.is_some_and(|epoch| !review_intact(ctx, epoch)) {
         return review_lost(ctx, &[cursor]);
     }
+    // A newly planned key in a field that explicitly required the keyboard
+    // goes through the host's loan once, with a fresh focus check there.
+    if matches!(forced.aim, Aim::Keys { foreground: true }) {
+        clear(ctx, &[cursor]);
+        return StepOutcome::NeedsForeground(copy::borrow(&win.app_name));
+    }
     // From here on nothing waits on the pause gate. Scroll can abandon the
     // receipt, but must still remember the attempt if speech changes.
 
@@ -767,6 +774,10 @@ async fn attempt(
                 check,
                 Acted {
                     action,
+                    return_ticket: landed
+                        .ticket
+                        .as_ref()
+                        .filter(|_| risky && keys.is_some_and(crate::drive::is_bare_return)),
                     value,
                     page: page_link,
                     viewport,
@@ -947,7 +958,16 @@ async fn drive_action_inner(
                 && landed.passed != Some(true)
                 && landed.class == Some(ActionClass::Risky) =>
         {
-            Some(copy::cant_tell(label))
+            if *action == ActionKind::Shortcut
+                && intent
+                    .keys
+                    .as_deref()
+                    .is_some_and(crate::drive::is_bare_return)
+            {
+                Some(copy::return_unverified(landed.passed.is_some()).into())
+            } else {
+                Some(copy::cant_tell(label))
+            }
         }
         _ => None,
     };
@@ -1514,9 +1534,9 @@ async fn act(
 }
 
 /// How long typed text may take to show in its field, and how often the field is read for it.
-const PAGE_TEXT_WAIT: Duration = Duration::from_millis(800);
+pub(crate) const PAGE_TEXT_WAIT: Duration = Duration::from_millis(800);
 const NATIVE_TEXT_WAIT: Duration = Duration::ZERO;
-const TEXT_POLL: Duration = Duration::from_millis(60);
+pub(crate) const TEXT_POLL: Duration = Duration::from_millis(60);
 
 /// Whether the action is aimed at a control of a verified web page.
 fn on_a_page(aim: Option<&Aim>) -> bool {
@@ -1544,6 +1564,8 @@ enum Check<'a> {
 /// What landed, for the check.
 struct Acted<'a> {
     action: ActionKind,
+    /// Binds any delayed check of a possible send to this observation.
+    return_ticket: Option<&'a crate::drive::observation::Ticket>,
     /// A whole value written with `set_value` (`set`): the check reads the value back.
     value: bool,
     page: bool,
@@ -1653,6 +1675,55 @@ async fn changed_in_place(
         && crate::web::page_address(&after, &after.info) == Some(old)
         && verify::check(before, &after, None).ok)
         .then_some(after)
+}
+
+/// Editors can clear a draft a few frames after Return. Recheck the field
+/// that held it, never treating unrelated updates as a late acknowledgement.
+async fn draft_cleared(
+    ctx: &AgentCtx,
+    before: &WindowSnapshot,
+    intent: &Intent,
+    ticket: &crate::drive::observation::Ticket,
+) -> Option<WindowSnapshot> {
+    let field = before.elements.iter().find(|e| e.focused)?;
+    if !commit::is_text_role(&field.role)
+        || verify::is_secure(field)
+        || field.value.as_deref().is_none_or(|v| v.trim().is_empty())
+    {
+        return None;
+    }
+    let selector = Selector::within(before, field);
+    let poll = async {
+        loop {
+            sleep(TEXT_POLL).await;
+            if ctx.gate.is_paused() || ticket.current(ctx) != Ok(true) {
+                return None;
+            }
+            let after = read_snapshot(ctx, before.info.win, intent, false)
+                .await
+                .ok()?;
+            if ctx.gate.is_paused()
+                || ticket.current(ctx) != Ok(true)
+                || after.info.win != before.info.win
+                || after.info.bundle_id != before.info.bundle_id
+                || after.info.title != before.info.title
+                || !sysprompt::usable(&after.info)
+            {
+                return None;
+            }
+            let now = selector.find_unique(&after)?;
+            if verify::is_secure(now) || now.label != field.label || !now.enabled {
+                return None;
+            }
+            if now.value.as_deref().is_none_or(str::is_empty) {
+                return Some(after);
+            }
+        }
+    };
+    tokio::time::timeout(PAGE_TEXT_WAIT, poll)
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Whether anything meaningful changed, whether the check passed (`None` when there is
@@ -1815,6 +1886,14 @@ async fn check_action(
                 }
                 let confirmed = acted.effect == Effect::Confirmed;
                 seen_after = Some(after);
+                if !v.ok
+                    && !confirmed
+                    && let Some(ticket) = acted.return_ticket
+                    && let Some(late) = draft_cleared(ctx, before, intent, ticket).await
+                {
+                    seen_after = Some(late);
+                    v.ok = true;
+                }
                 match &acted.menu {
                     // A menu command: its window or its app changed, or nothing shows it (done,
                     // unverified: never pressed again).
@@ -2015,7 +2094,7 @@ fn forced_target(
         Aim::Point(x, y, under) => {
             Some(Target::point(*x, *y, under.as_deref(), intent.text.trim()))
         }
-        Aim::Keys => {
+        Aim::Keys { .. } => {
             let label = intent
                 .keys
                 .as_deref()

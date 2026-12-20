@@ -191,6 +191,22 @@ pub fn borrow_pointer(app: &str) -> String {
     )
 }
 
+pub(crate) fn return_unverified(read: bool) -> &'static str {
+    if read {
+        "I pressed Return, but the app showed no change. Check the result before trying again."
+    } else {
+        "I pressed Return, but I couldn't read the result. Check the app before trying again."
+    }
+}
+
+pub const FOCUS_REFUSED: &str = "I couldn't confirm keyboard focus in that field, so I didn't type. Click in the field and try again.";
+pub const BACKGROUND_TYPING: &str =
+    "The app blocked background keyboard input. Try again and tap Allow to lend your keyboard.";
+pub const FIELD_CHANGED: &str =
+    "The field changed while I waited for the keyboard. I stopped before typing.";
+pub const KEYBOARD_REFUSED: &str =
+    "The app refused keyboard input even with access. Please check the field and try again.";
+
 /// The task loop's line while it waits for its turn with the user's mouse.
 pub const DRIVE_POINTER: &str = "Clicking with your mouse";
 /// The same, for keys typed in front after that click.

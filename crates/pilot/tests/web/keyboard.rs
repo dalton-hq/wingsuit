@@ -1,0 +1,422 @@
+//! Desktop web views can require foreground access for text entry.
+use super::*;
+use wingsuit_proto::screen::Rect;
+
+/// A desktop app registered to open web links. Its editor lives in its own
+/// document, with no browser toolbar. Background typing is explicitly refused.
+fn editor(replies: &[&str]) -> (P, Arc<FakeLlm>) {
+    let mut page = guide_page();
+    page.info = info(
+        page.info.win,
+        "Workbench",
+        "test.workbench",
+        "Project",
+        true,
+    );
+    page.elements.truncate(1);
+    page.elements[0].frame = page.info.frame;
+    page.elements[0].value = Some("workbench://app/project".into());
+    let mut field = el(31, "AXTextArea", "Message Project", r(200., 500.));
+    field.path = "AXWindow/AXWebArea/AXTextArea".into();
+    page.elements.push(field);
+    let (p, _, llm) = page_pilot_on(page, replies);
+    p.fake.set_web_apps(&[("Workbench", "test.workbench")]);
+    p.fake.needs_foreground("type_text");
+    (p, llm)
+}
+
+const DRAFT: &str = r#"{"note":"Drafting","actions":[{"do":"type","n":1,"text":"Look at café #3?"},{"do":"key","keys":"return"}],"done":false}"#;
+
+async fn keyboard_ask(p: &P) -> u64 {
+    ask_while_typing(p, "prepare a question about the café").await
+}
+
+async fn ask_while_typing(p: &P, request: &str) -> u64 {
+    type_in(p, request).await;
+    until(|| bars(&p.ui).iter().any(|b| b.borrow_id.is_some())).await;
+    assert!(foreground_calls(p).is_empty());
+    assert_eq!(typed(&p.fake).len(), 1);
+    let ask = bars(&p.ui)
+        .into_iter()
+        .find(|b| b.borrow_id.is_some())
+        .unwrap();
+    assert!(ask.text.contains("Workbench") && ask.text.contains("keyboard"));
+    ask.borrow_id.unwrap()
+}
+
+async fn allow_keyboard(p: &P, borrow_id: u64) {
+    send(
+        p,
+        PilotEvent::AllowForeground {
+            agent: "A".into(),
+            borrow_id,
+        },
+    )
+    .await;
+    idle(p).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn refused_typing_asks_then_rebinds_the_editor_and_returns_control_to_the_planner() {
+    let (p, llm) = editor(&[
+        DRAFT,
+        r#"{"note":"Checked","actions":[],"answer":"Draft ready.","done":true}"#,
+        r#"{"verdict":"achieved","reason":"draft visible"}"#,
+    ]);
+    let win = guide_page().info.win;
+    p.fake.fresh_tokens(win);
+    let id = keyboard_ask(&p).await;
+    allow_keyboard(&p, id).await;
+    let writes = typed(&p.fake);
+    assert_eq!(writes.len(), 2);
+    assert_ne!(writes[0].0, writes[1].0);
+    assert_eq!(writes[1].1, "Look at café #3?");
+    assert_eq!(foreground_calls(&p), [true, false]);
+    assert!(pressed(&p.fake).is_empty());
+    assert!(point_clicks(&p).is_empty());
+    assert!(observation(&llm, 1).contains("Look at café #3?"));
+    assert_eq!(
+        p.fake.snapshot_of(win).unwrap().elements[1]
+            .value
+            .as_deref(),
+        Some("Look at café #3?")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn refused_typing_without_permission_explains_the_block_and_never_sends() {
+    let (p, _) = editor(&[DRAFT]);
+    keyboard_ask(&p).await;
+    idle(&p).await;
+    assert_eq!(typed(&p.fake).len(), 1);
+    assert!(foreground_calls(&p).is_empty() && pressed(&p.fake).is_empty());
+    let bar = bars(&p.ui).pop().unwrap().text;
+    assert!(
+        bar.contains("background") && bar.contains("keyboard"),
+        "{bar}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn refused_typing_cannot_follow_a_replacement_draft_or_document() {
+    for idx in [0, 1] {
+        let (p, _) = editor(&[DRAFT]);
+        let id = keyboard_ask(&p).await;
+        let mut next = p.fake.snapshot_of(guide_page().info.win).unwrap();
+        next.elements[idx].value = Some(
+            if idx == 0 {
+                "workbench://app/elsewhere"
+            } else {
+                "private draft"
+            }
+            .into(),
+        );
+        p.fake.add_window(next);
+        allow_keyboard(&p, id).await;
+        assert_eq!(typed(&p.fake).len(), 1);
+        assert!(pressed(&p.fake).is_empty());
+        assert!(!bars(&p.ui).pop().unwrap().text.contains("private draft"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn refused_typing_needs_readback_before_any_dependent_action() {
+    let (p, llm) = editor(&[
+        DRAFT,
+        r#"{"note":"Sending","actions":[{"do":"key","keys":"return"}],"done":false}"#,
+    ]);
+    p.fake.drops_text(guide_page().info.win);
+    let id = keyboard_ask(&p).await;
+    allow_keyboard(&p, id).await;
+    assert_eq!(typed(&p.fake).len(), 2);
+    assert_eq!(foreground_calls(&p), [true, false]);
+    assert!(pressed(&p.fake).is_empty());
+    assert_eq!(turns(&llm).len(), 1);
+    let bar = bars(&p.ui).pop().unwrap().text;
+    assert!(bar.contains("verify") && bar.contains("text"), "{bar}");
+}
+
+const PRESS_RETURN: &str =
+    r#"{"note":"Confirming","actions":[{"do":"key","keys":"return"}],"done":false}"#;
+
+#[tokio::test(start_paused = true)]
+async fn an_unverified_return_explains_the_missing_evidence_and_is_never_replayed() {
+    let (p, llm) = editor(&[PRESS_RETURN, PRESS_RETURN]);
+    panel(&p, "press return once").await;
+    assert_eq!(pressed(&p.fake), ["return"]);
+    assert_eq!(turns(&llm).len(), 1);
+    let bar = bars(&p.ui).pop().unwrap().text;
+    assert!(
+        bar.contains("Return") && bar.contains("no change") && bar.contains("Check"),
+        "{bar}"
+    );
+    let panel = status(&p).progress_panel();
+    assert_eq!(
+        panel.agents[0].steps.last().unwrap().text,
+        "Couldn’t verify the result"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_a_refused_write_the_agent_can_read_the_result_and_choose_a_new_control() {
+    let open =
+        r#"{"note":"Finding the app","actions":[{"do":"open","app":"Workbench"}],"done":false}"#;
+    let inspect =
+        r#"{"note":"Checking the new options","actions":[{"do":"click","n":1}],"done":false}"#;
+    let (p, llm) = editor(&[
+        open,
+        DRAFT,
+        inspect,
+        r#"{"note":"Checked","actions":[],"answer":"Preview is open.","done":true}"#,
+        r#"{"verdict":"achieved","reason":"checked"}"#,
+    ]);
+    let win = guide_page().info.win;
+    p.fake.add_window(mail());
+    let mut background = p.fake.snapshot_of(win).unwrap();
+    background.info.focused = false;
+    p.fake.add_window(background);
+    p.fake.set_front(MAIL);
+    p.fake.on_read(win, |snap| {
+        if snap.elements.len() == 2 && snap.elements[1].value.is_some() {
+            let mut btn = el(32, "AXButton", "Preview", r(400., 520.));
+            btn.path = "AXWindow/AXWebArea/AXButton".into();
+            snap.elements.push(btn);
+        }
+    });
+    p.fake.on_click("m:32", |snap| {
+        snap.elements[2].label = "Close preview".into()
+    });
+    let id = ask_while_typing(&p, "Open Workbench and preview a question about the café").await;
+    allow_keyboard(&p, id).await;
+    assert!(observation(&llm, 0).contains("Mail"));
+    assert!(observation(&llm, 1).contains("Message Project"));
+    assert!(observation(&llm, 2).contains(r#"1. button "Preview""#));
+    assert_eq!(point_clicks(&p), [(440., 532., true)]);
+    assert_eq!(
+        p.fake.snapshot_of(win).unwrap().elements[2].label,
+        "Close preview"
+    );
+    assert!(pressed(&p.fake).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn foreground_typing_reports_an_unconfirmed_focus_without_exposing_driver_text() {
+    let (p, _) = editor(&[DRAFT, DRAFT]);
+    let id = keyboard_ask(&p).await;
+    let error = wingsuit_hands::DriverError::Protocol("target_focus_unconfirmed".into());
+    p.fake.fail_on("type_text", error);
+    p.fake.fail_on(
+        "type_text",
+        wingsuit_hands::DriverError::BackgroundUnsupported("type_text".into()),
+    );
+    p.fake.fail_on(
+        "type_text",
+        wingsuit_hands::DriverError::Protocol("target_focus_unconfirmed".into()),
+    );
+    allow_keyboard(&p, id).await;
+    let bar = bars(&p.ui).pop().unwrap().text;
+    assert!(
+        bar.contains("focus") && !bar.contains("target_focus_unconfirmed"),
+        "{bar}"
+    );
+    assert!(pressed(&p.fake).is_empty());
+    assert_eq!(foreground_calls(&p), [true, false, true, false]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_focus_refusal_lets_the_planner_decide_how_to_reach_the_field() {
+    let (p, llm) = editor(&[
+        DRAFT,
+        r#"{"note":"Focusing","actions":[{"do":"mouse_click","n":1}],"done":false}"#,
+        DRAFT,
+        r#"{"note":"Checked","actions":[],"answer":"Draft ready.","done":true}"#,
+        r#"{"verdict":"achieved","reason":"draft visible"}"#,
+    ]);
+    let id = keyboard_ask(&p).await;
+    p.fake.fail_on(
+        "type_text",
+        wingsuit_hands::DriverError::Protocol("target_focus_unconfirmed".into()),
+    );
+    allow_keyboard(&p, id).await;
+    assert!(turns(&llm).len() >= 4, "{:?}", outcomes(&p));
+    let seen = observation(&llm, 1);
+    assert!(
+        seen.contains("focus") && seen.contains("nothing was typed"),
+        "{seen}"
+    );
+    assert_eq!(point_clicks(&p).len(), 1);
+    assert!(point_clicks(&p)[0].2);
+    assert!(observation(&llm, 3).contains("Look at café #3?"));
+    assert!(pressed(&p.fake).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn stopping_with_the_keyboard_question_open_invalidates_a_late_yes() {
+    let (p, _) = editor(&[DRAFT]);
+    let id = keyboard_ask(&p).await;
+    send(
+        &p,
+        PilotEvent::Stop {
+            agent: Some("A".into()),
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    allow_keyboard(&p, id).await;
+    assert!(foreground_calls(&p).is_empty() && pressed(&p.fake).is_empty());
+    assert_eq!(typed(&p.fake).len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_native_editor_can_use_the_same_keyboard_loan() {
+    let (p, llm) = editor(&[
+        DRAFT,
+        r#"{"note":"Checked","actions":[],"answer":"Draft ready.","done":true}"#,
+        r#"{"verdict":"achieved","reason":"draft visible"}"#,
+    ]);
+    let win = guide_page().info.win;
+    let mut native = p.fake.snapshot_of(win).unwrap();
+    native.elements.remove(0);
+    native.elements[0].path = "AXWindow/AXTextArea".into();
+    native.elements[0].label = "Notes".into();
+    p.fake.set_web_apps(&[]);
+    p.fake.add_window(native);
+    p.fake.fresh_tokens(win);
+    let id = keyboard_ask(&p).await;
+    allow_keyboard(&p, id).await;
+    assert_eq!(foreground_calls(&p), [true, false]);
+    assert!(pressed(&p.fake).is_empty());
+    assert_eq!(
+        p.fake.snapshot_of(win).unwrap().elements[0]
+            .value
+            .as_deref(),
+        Some("Look at café #3?")
+    );
+    assert!(observation(&llm, 1).contains("Look at café #3?"));
+}
+
+/// A click in the cropped image must land on the corresponding screen point,
+/// even when the app paints its content behind the native window controls.
+#[tokio::test(start_paused = true)]
+async fn the_agent_sees_the_document_and_can_click_and_type_where_it_looks() {
+    let (p, llm) = editor(&[
+        r#"{"note":"Inspecting","actions":[{"do":"look"}],"done":false}"#,
+        r#"{"note":"Choosing a field","actions":[{"do":"click","at":[325,287]}],"done":false}"#,
+        DRAFT,
+        r#"{"note":"Checked","actions":[],"answer":"Draft ready.","done":true}"#,
+        r#"{"verdict":"achieved","reason":"draft visible"}"#,
+    ]);
+    let win = guide_page().info.win;
+    let mut page = p.fake.snapshot_of(win).unwrap();
+    page.elements[1].frame = r(285., 313.);
+    let mut close = el(
+        33,
+        "AXButton",
+        "close window",
+        Rect {
+            x: 15.,
+            y: 20.,
+            w: 16.,
+            h: 16.,
+        },
+    );
+    close.path = "AXWindow/AXButton".into();
+    page.elements.push(close);
+    p.fake.add_window(page);
+    p.fake.set_capture(win, board_with_a_dot());
+    p.fake.points_land(win);
+    p.fake
+        .on_click("m:31", |snap| snap.elements[1].focused = true);
+    let id = keyboard_ask(&p).await;
+    allow_keyboard(&p, id).await;
+    assert!(pictured(&turns(&llm)[1].1));
+    assert_eq!(point_clicks(&p), [(325., 325., false)]);
+    let after = p.fake.snapshot_of(win).unwrap();
+    assert!(after.elements[1].focused);
+    assert_eq!(after.elements[1].value.as_deref(), Some("Look at café #3?"));
+    assert!(pressed(&p.fake).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_focused_field_click_does_not_need_to_change_the_text_to_have_worked() {
+    let (p, llm) = editor(&[
+        DRAFT,
+        r#"{"note":"Positioning","actions":[{"do":"mouse_click","n":1}],"done":false}"#,
+        r#"{"note":"Checked","actions":[],"answer":"Field focused.","done":true}"#,
+        r#"{"verdict":"achieved","reason":"focus visible"}"#,
+    ]);
+    let win = guide_page().info.win;
+    p.fake.on_read(win, |s| s.elements[1].focused = true);
+    let id = keyboard_ask(&p).await;
+    allow_keyboard(&p, id).await;
+    assert_eq!(point_clicks(&p), [(240., 512., true)]);
+    let after = observation(&llm, 2);
+    assert!(after.contains("field has keyboard focus"), "{after}");
+    assert!(pressed(&p.fake).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_key_the_agent_chooses_for_a_focused_editor_can_use_the_keyboard() {
+    let (p, llm) = editor(&[
+        DRAFT,
+        PRESS_RETURN,
+        r#"{"note":"Checked","actions":[],"answer":"Submitted.","done":true}"#,
+        r#"{"verdict":"achieved","reason":"question appeared"}"#,
+    ]);
+    let win = guide_page().info.win;
+    p.fake.on_read(win, |s| s.elements[1].focused = true);
+    p.fake.on_keys(win, "return", |s| {
+        assert_eq!(s.elements[1].value.as_deref(), Some("Look at café #3?"));
+        s.elements[1].value = None;
+    });
+    let id = ask_while_typing(&p, "Type a question and press Return to submit it").await;
+    allow_keyboard(&p, id).await;
+    assert!(observation(&llm, 1).contains("Look at café #3?"));
+    assert_eq!(p.fake.snapshot_of(win).unwrap().elements[1].value, None);
+    assert_eq!(foreground_calls(&p), [true, false, true, false]);
+    assert_eq!(pressed(&p.fake), ["return"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_keyboard_cannot_follow_focus_to_another_control_during_permission() {
+    let (p, _) = editor(&[PRESS_RETURN]);
+    let win = guide_page().info.win;
+    let mut page = p.fake.snapshot_of(win).unwrap();
+    page.elements[1].focused = true;
+    page.elements[1].value = Some("a draft".into());
+    p.fake.add_window(page.clone());
+    p.fake.needs_foreground("press_keys");
+    type_in(&p, "Press Return to submit my draft").await;
+    until(|| bars(&p.ui).iter().any(|b| b.borrow_id.is_some())).await;
+    let id = bars(&p.ui).iter().find_map(|b| b.borrow_id).unwrap();
+    page.elements[1].focused = false;
+    p.fake.add_window(page);
+    allow_keyboard(&p, id).await;
+    assert_eq!(
+        pressed(&p.fake),
+        ["return"],
+        "only the explicitly refused background call"
+    );
+    assert!(bars(&p.ui).last().unwrap().text.contains("changed"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unverified_key_on_the_lent_keyboard_is_never_replayed() {
+    let (p, llm) = editor(&[DRAFT, PRESS_RETURN, PRESS_RETURN]);
+    let win = guide_page().info.win;
+    p.fake.on_read(win, |s| s.elements[1].focused = true);
+    let id = ask_while_typing(&p, "Type a question and submit it").await;
+    allow_keyboard(&p, id).await;
+    assert_eq!(foreground_calls(&p), [true, false, true, false]);
+    assert_eq!(pressed(&p.fake), ["return"]);
+    assert_eq!(turns(&llm).len(), 2);
+    assert!(bars(&p.ui).last().unwrap().text.contains("no change"));
+    assert_eq!(
+        status(&p).progress_panel().agents[0]
+            .steps
+            .last()
+            .unwrap()
+            .text,
+        "Couldn’t verify the result"
+    );
+}
