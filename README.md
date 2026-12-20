@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/dalton-hq/wingsuit/releases/download/v0.1.0/Wingsuit-0.1.0-macOS-arm64.zip"><strong>Download for Mac ↓</strong></a> ·
+  <a href="https://github.com/dalton-hq/wingsuit/releases/download/v0.1.1/Wingsuit-0.1.1-macOS-arm64.zip"><strong>Download for Mac ↓</strong></a> ·
   <a href="#quick-start">Install</a> ·
   <a href="docs/demo/">Try both demos</a> ·
   <a href="#controls">Controls</a> ·
@@ -40,7 +40,7 @@ Both clips are screen recordings of a development build using Gemini and Claude.
 
 Wingsuit lives in the macOS menu bar. You can talk, type in the panel or use the CLI. Speech and models run locally by default. **No API key required.**
 
-**[Download Wingsuit v0.1.0 for Apple silicon ↓](https://github.com/dalton-hq/wingsuit/releases/download/v0.1.0/Wingsuit-0.1.0-macOS-arm64.zip)** · [Release notes and checksum](https://github.com/dalton-hq/wingsuit/releases/tag/v0.1.0)
+**[Download Wingsuit v0.1.1 for Apple silicon ↓](https://github.com/dalton-hq/wingsuit/releases/download/v0.1.1/Wingsuit-0.1.1-macOS-arm64.zip)** · [Release notes and checksum](https://github.com/dalton-hq/wingsuit/releases/tag/v0.1.1)
 
 You’ll need **macOS 26 or later** and [Homebrew](https://brew.sh). The ZIP includes the app, CLI and both demos. Setup downloads the driver, speech tools and local models separately. Allow several gigabytes of free space. On larger Macs the download can exceed 20 GB.
 
@@ -68,7 +68,7 @@ The installer builds and signs Wingsuit on your Mac. Preview the steps with `./i
 
 If setup stalls, run `~/.local/bin/wingsuit doctor` with the app open. See [installer options](docs/guide.md#quick-start) and [permission troubleshooting](docs/onboarding.md#if-something-asks-again).
 
-**Updates.** In builds with the updater, choose **Check GitHub for Updates…** in the Wingsuit menu, then **Update and Restart**. If you’re on 0.1.0, install the first [newer release](https://github.com/dalton-hq/wingsuit/releases/latest) manually. [How updates work](docs/guide.md#update-wingsuit)
+**Updates.** If you’re on 0.1.0, [install 0.1.1](https://github.com/dalton-hq/wingsuit/releases/tag/v0.1.1) manually once. For future releases, choose **Check GitHub for Updates…** in the Wingsuit menu, then **Update and Restart**. [How updates work](docs/guide.md#update-wingsuit)
 
 ## What to ask for
 
