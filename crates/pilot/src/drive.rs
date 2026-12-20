@@ -2266,8 +2266,6 @@ fn verdict_schema() -> Value {
     })
 }
 
-/// The reminder for an "open X and …" whose action after opening is not yet done.
-
 /// A run whose "done" the audit rejected once too often: what the agent found stays the
 /// person's to read, ahead of the objection.
 fn audit_refused(answer: Option<&str>, reason: &str) -> DriveEnd {
