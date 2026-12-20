@@ -1,15 +1,16 @@
 import AppKit
 import SwiftUI
 
-// The one-time cloud consent (spec §7.8). A fresh install is local-only; cloud LLM roles turn on only
-// after the user says yes here. Shown on `consent.request`; the answer goes back as `ui.consent`.
+// The cloud consent (spec §7.8). A fresh install is local-only; cloud models turn on only after the
+// user says yes here, in Setup or under Settings › Models › Runs on. Shown on `consent.request`; the
+// answer goes back as `ui.consent`. The words are wingsuit-pilot's `copy::CONSENT`.
 
 enum ConsentCopy {
-    static let text = "Use cloud models for hard steps? Text and, for deep think, screenshots of the window an agent is working in will be sent to Claude or the provider you pick."
+    static let text = "Use cloud models? Your requests and the text of the window an agent works in go to the provider you pick, and a picture of that window when an agent needs to see it. Apps on your Never look at list are never sent."
     static let useClaude = "Use cloud"
     static let stayLocal = "Stay local"
 
-    /// The question and its details, as the card shows them and the General checkbox reads them.
+    /// The question and its details, as the card shows them.
     static var question: String { BarText.waitingParts(text).question }
     static var details: String { BarText.waitingParts(text).choices }
 

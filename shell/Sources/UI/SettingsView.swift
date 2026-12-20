@@ -15,17 +15,20 @@ enum SettingsControl: String, CaseIterable {
     case llmCompose, llmPlan, llmDeep, llmReason, localCompose, localPlan, localDeep
     case safeThreshold, stateThreshold, askThreshold, riskyScore, countdown
     case confirmSend, confirmDelete, confirmPay, confirmPost, captureOnlyLeased, blackout
-    case localOnly, cloudConsent
+    case localOnly
     case barCorner, barOrientation, cursorSpeed, markTtl, maxAgents, loopLimit
-    case mailTestAddress, customInstructions
+    case customInstructions
 }
 
 extension SettingsControl {
-    /// Core config keys with no control. `privacy.cloud_consent_asked` records that the consent
-    /// question was answered; the consent card, Setup and the General checkbox set it through the core.
-    /// The two model deadlines are tuning knobs, set in config.toml.
+    /// Core config keys with no control. Consent, and the record that it was answered, are set
+    /// through the core by the consent card, Setup and the Runs on switch (`ui.consent`): one control.
+    /// The two model deadlines are tuning knobs, and the mail evals' address a developer's, set in
+    /// config.toml.
     static let coreOnlyKeys: Set<String> = [
+        "privacy.cloud_consent",
         "privacy.cloud_consent_asked",
+        "evals.mail_test_address",
         "models.llm_pick_timeout_ms",
         "models.vision_timeout_ms",
         // Set with Think's model, from whether it sees.
@@ -68,14 +71,12 @@ func settingsKey(for control: SettingsControl) -> String {
     case .captureOnlyLeased: return "safety.capture_only_leased"
     case .blackout: return "safety.blackout"
     case .localOnly: return "privacy.local_only"
-    case .cloudConsent: return "privacy.cloud_consent"
     case .barCorner: return "bar.corner"
     case .barOrientation: return "bar.orientation"
     case .cursorSpeed: return "bar.cursor_speed_ms"
     case .markTtl: return "bar.mark_ttl_ms"
     case .maxAgents: return "agents.max_agents"
     case .loopLimit: return "agents.loop_limit"
-    case .mailTestAddress: return "evals.mail_test_address"
     case .customInstructions: return "instructions.custom"
     }
 }
@@ -126,7 +127,7 @@ extension SettingsControl {
         switch self {
         case .listenMode:
             return .segments(options([("Hold", "hold"), ("Tap", "tap"), ("Always", "always")]))
-        case .speakConfirms, .trainingLog, .captureOnlyLeased, .cloudConsent:
+        case .speakConfirms, .trainingLog, .captureOnlyLeased:
             return .toggle
         case .localOnly:
             return .provider
@@ -167,8 +168,6 @@ extension SettingsControl {
             return .text(placeholder: SettingsOptions.ollamaURL, monospaced: true)
         case .pickerModel, .quickModel:
             return .text(placeholder: "jaredpalmer/kev-0.8b", monospaced: false)
-        case .mailTestAddress:
-            return .text(placeholder: "you+wingsuit@example.com", monospaced: false)
         case .decideTimeout:
             return .stepper(min: 250, max: 10000, step: 250, unit: "ms")
         case .maxAgents:
@@ -287,13 +286,6 @@ enum SettingsSection: String, CaseIterable {
                     row("Tries before asking", "It stops and asks after this many loops", .loopLimit),
                     row("Training log", "Keeps your sessions on this Mac to improve Wingsuit", .trainingLog),
                 ]),
-                SettingsGroup(heading: "Privacy", rows: [
-                    // Local only is the provider switch on Models; consent is withdrawn here.
-                    row("Cloud help for hard steps", ConsentCopy.details, .cloudConsent),
-                ]),
-                SettingsGroup(heading: "Evals", rows: [
-                    row("Mail test address", "Where the live mail evals send. Stays in your config", .mailTestAddress),
-                ]),
             ]
         case .voice:
             return [
@@ -305,7 +297,7 @@ enum SettingsSection: String, CaseIterable {
         case .models:
             return [
                 SettingsGroup(heading: "Model", rows: [
-                    row("Runs on", "This Mac keeps it all private. Cloud is faster and smarter", .localOnly),
+                    row("Runs on", "On this Mac, nothing leaves it. Cloud asks you first", .localOnly),
                 ] + ModelJob.allCases.map(jobRow), kind: .model),
                 SettingsGroup(heading: "Providers", rows: [], kind: .providers),
                 SettingsGroup(heading: "Speech and picker", rows: [
@@ -392,7 +384,7 @@ enum SettingsOptions {
 
     /// The core keeps local-only mode on until the user has consented to the cloud.
     static func canTurnOffLocalOnly(_ values: [String: JSONValue]) -> Bool {
-        values[settingsKey(for: .cloudConsent)]?.boolValue == true
+        values["privacy.cloud_consent"]?.boolValue == true
     }
 
     static func label(for value: JSONValue?, in options: [SettingsOption]) -> String {
@@ -698,14 +690,16 @@ final class SettingsModel: ObservableObject {
     }
 
     /// The user picked a provider. The switch shows what the core saved, so nothing changes here
-    /// until its snapshot: this only asks for the change, or opens the consent prompt.
+    /// until its snapshot: this only asks for the change, or opens the consent prompt. It is the one
+    /// cloud control: this Mac withdraws consent (the core turns local only on and points nothing off
+    /// the Mac), so the cloud asks again before anything leaves.
     func choose(_ p: Provider) {
         guard p != Provider.current(values) else {
             guard p == .local else { return }
             if prompt == .checking {
-                // "Use cloud" is on its way and may still turn Claude on: ask for this Mac after it.
+                // "Use cloud" is on its way and may still turn the cloud on: withdraw it after.
                 consentRequest = nil
-                send(.settingsSet(key: settingsKey(for: .localOnly), value: .bool(true)))
+                send(.uiConsent(cloud: false))
             }
             prompt = nil  // back to this Mac: the prompt closes, unanswered
             return
@@ -713,7 +707,7 @@ final class SettingsModel: ObservableObject {
         switch p {
         case .local:
             prompt = nil
-            send(.settingsSet(key: settingsKey(for: .localOnly), value: .bool(true)))
+            send(.uiConsent(cloud: false))
         case .claude:
             if SettingsOptions.canTurnOffLocalOnly(values) {
                 send(.settingsSet(key: settingsKey(for: .localOnly), value: .bool(false)))

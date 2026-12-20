@@ -107,7 +107,7 @@ func cloudProviderTests() {
     test("cloud: the switch says Cloud, and consent names the providers") {
         expectEqual(ProviderControl.options.map(\.label), ["On this Mac", "Cloud"])
         expectEqual(ConsentCopy.text,
-                    "Use cloud models for hard steps? Text and, for deep think, screenshots of the window an agent is working in will be sent to Claude or the provider you pick.")
+                    "Use cloud models? Your requests and the text of the window an agent works in go to the provider you pick, and a picture of that window when an agent needs to see it. Apps on your Never look at list are never sent.")
         expectEqual(ConsentCopy.useClaude, "Use cloud")
         expectEqual(ConsentPrompt.signIn.text,
                     "Sign in to Claude first (run ant auth login in Terminal), or connect a provider below.")

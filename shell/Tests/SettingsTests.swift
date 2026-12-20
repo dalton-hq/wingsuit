@@ -82,13 +82,14 @@ func settingsTests() {
 
     test("every control maps to a config key") {
         let keys = SettingsControl.allCases.map { settingsKey(for: $0) }
-        // The core's record that consent was answered has no control: the consent card, Setup and
-        // the General checkbox set it through the core. The model deadlines are config.toml knobs.
-        // Whether Think's model sees is saved with Think's pick.
+        // Consent and the record that it was answered have no control: the consent card, Setup and
+        // the Runs on switch answer it through the core. The model deadlines and the mail evals'
+        // address are config.toml knobs. Whether Think's model sees is saved with Think's pick.
         expectEqual(
             SettingsControl.coreOnlyKeys,
-            ["privacy.cloud_consent_asked", "models.llm_pick_timeout_ms", "models.vision_timeout_ms",
-             "models.llm_reason_sees", "models.llm_backup"])
+            ["privacy.cloud_consent", "privacy.cloud_consent_asked", "models.llm_pick_timeout_ms",
+             "models.vision_timeout_ms", "models.llm_reason_sees", "models.llm_backup",
+             "evals.mail_test_address"])
         expectEqual(Set(keys).union(SettingsControl.coreOnlyKeys), Set(coreConfigKeys))
         expectEqual(keys.count + SettingsControl.coreOnlyKeys.count, coreConfigKeys.count)  // none twice
         // Every control is on some page, once.
@@ -118,7 +119,7 @@ func settingsTests() {
         expectEqual(messages, [.settingsSet(key: "models.llm_plan", value: .string(fast))])
         expectEqual(model.value(.localPlan), SettingsSamples.values["models.local_plan"])
         expectEqual(model.value(.localOnly), .bool(true))
-        expectEqual(model.value(.cloudConsent), .bool(false))
+        expectEqual(model.values["privacy.cloud_consent"], .bool(false))
     }
 
     test("job rows show the active provider's control") {
@@ -156,9 +157,12 @@ func settingsTests() {
         expectEqual(first?.title, "Runs on")
         expectEqual(first?.controls, [.localOnly])
         expect(!SettingsSection.general.rows.contains { $0.controls.contains(.localOnly) }, "General has no Local only")
-        // General › Privacy keeps the consent row: the place to withdraw consent.
-        expectEqual(SettingsSection.general.groups.first { $0.heading == "Privacy" }?.rows.map(\.controls),
-                    [[.cloudConsent]])
+        // It is the one cloud control: no second switch for consent anywhere. On this Mac withdraws
+        // consent; Cloud asks for it again.
+        expect(!SettingsSection.general.groups.contains { $0.heading == "Privacy" }, "no Privacy group on General")
+        expect(!SettingsControl.allCases.contains { settingsKey(for: $0) == "privacy.cloud_consent" },
+               "no control of its own for consent")
+        expectEqual(first?.subtitle, "On this Mac, nothing leaves it. Cloud asks you first")
     }
 
     test("Advanced keeps the picker's knobs and the Ollama address, not the model ids") {
@@ -290,12 +294,19 @@ func settingsTests() {
         expectEqual(defaults.map(\.value), [.string(SettingsOptions.layaEndpoint), .string(SettingsOptions.kevEndpoint)])
     }
 
-    test("the General consent row is a plain name, with the consent card's details under it") {
-        let rowForConsent = SettingsSection.general.rows.first { $0.controls == [.cloudConsent] }
-        expectEqual(rowForConsent?.title, "Cloud help for hard steps")
-        expectEqual(rowForConsent?.subtitle,
-                    "Text and, for deep think, screenshots of the window an agent is working in will be sent to Claude or the provider you pick.")
+    test("the consent card asks, then says what is sent, as the core's copy does") {
+        expectEqual(ConsentCopy.question, "Use cloud models?")
         expectEqual(ConsentCopy.question + " " + ConsentCopy.details, ConsentCopy.text)
+        // The core sends its own text; the card's fallback must be the same words.
+        let rust = try String(contentsOf: repoRoot.appendingPathComponent("crates/pilot/src/copy.rs"), encoding: .utf8)
+        let line = rust.split(separator: "\n").first { $0.hasPrefix("pub const CONSENT: &str = ") }
+        expectEqual(line.map(String.init), "pub const CONSENT: &str = \"\(ConsentCopy.text)\";")
+    }
+
+    test("Settings shows no developer-only rows") {
+        let titles = SettingsSection.allCases.flatMap { $0.rows.map(\.title) }
+        expect(!titles.contains("Mail test address"), "the live mail evals' address stays in config.toml")
+        expect(!SettingsSection.general.groups.contains { $0.heading == "Evals" }, "no Evals group")
     }
 
     test("blackout names are looked up once per bundle id") {
@@ -334,8 +345,7 @@ func settingsTests() {
             "Runs on", "Writing", "Plans", "Deep think", "Hard steps",
             "Speech to text", "End of turn", "Quick questions", "Picker endpoint",
         ])
-        expectEqual(SettingsSection.models.rows.first?.subtitle,
-                    "This Mac keeps it all private. Cloud is faster and smarter")
+        expectEqual(SettingsSection.models.rows.first?.subtitle, "On this Mac, nothing leaves it. Cloud asks you first")
         expectEqual(SettingsSection.modelsAndSafety, .models)
     }
 
@@ -848,7 +858,7 @@ func settingsTests() {
     test("consent buttons send ui.consent and the copy is the spec's") {
         expectEqual(ConsentCopy.useClaude, "Use cloud")
         expectEqual(ConsentCopy.stayLocal, "Stay local")
-        expectEqual(ConsentCopy.text, "Use cloud models for hard steps? Text and, for deep think, screenshots of the window an agent is working in will be sent to Claude or the provider you pick.")
+        expectEqual(ConsentCopy.text, "Use cloud models? Your requests and the text of the window an agent works in go to the provider you pick, and a picture of that window when an agent needs to see it. Apps on your Never look at list are never sent.")
         expectEqual(ConsentActions.answer(useClaude: true), .uiConsent(cloud: true))
         expectEqual(ConsentActions.answer(useClaude: false), .uiConsent(cloud: false))
         // The core's text wins; an empty one falls back to the spec's copy.

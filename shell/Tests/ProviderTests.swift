@@ -49,6 +49,8 @@ private final class Recorder {
 }
 
 private func localOnly(_ on: Bool) -> ShellMsg { .settingsSet(key: "privacy.local_only", value: .bool(on)) }
+/// On this Mac withdraws consent: the core turns local only on and keeps nothing pointed off the Mac.
+private let withdraw = ShellMsg.uiConsent(cloud: false)
 
 func providerTests() {
     test("provider: the switch shows the saved local-only setting") {
@@ -151,10 +153,10 @@ func providerTests() {
     }
 
     test("provider: the switch asks the core and moves only with its snapshot") {
-        // Claude → this Mac.
+        // Cloud → this Mac withdraws consent, so Cloud asks again next time.
         let claude = Recorder(saved(localOnly: false, consent: true))
         claude.model.choose(.local)
-        expectEqual(claude.take(), [localOnly(true)])
+        expectEqual(claude.take(), [withdraw])
         expectEqual(claude.model.values, saved(localOnly: false, consent: true))
         // This Mac → Claude, with consent.
         let consented = Recorder(saved(localOnly: true, consent: true))
@@ -262,9 +264,9 @@ func providerTests() {
         r.model.press(.useClaude)
         expectEqual(r.model.prompt, .checking)
         _ = r.take()
-        // The consent already sent may still turn Claude on: ask for this Mac after it.
+        // The consent already sent may still turn the cloud on: withdraw it after.
         r.model.choose(.local)
-        expectEqual(r.take(), [localOnly(true)])
+        expectEqual(r.take(), [withdraw])
         expectEqual(r.model.prompt, nil)
     }
 
