@@ -715,7 +715,10 @@ final class SettingsModel: ObservableObject {
             adding = nil
         }
         section = s
-        if visible, s == .models { requestModels() }
+        if visible, s == .models {
+            LocalModels.shared.checkAgain()
+            requestModels()
+        }
     }
 
     /// The user picked a provider. The switch shows what the core saved, so nothing changes here
@@ -766,6 +769,7 @@ final class SettingsModel: ObservableObject {
                 prompt = .away  // nothing will answer
             }
         case .checkAgain:
+            LocalModels.shared.checkAgain()
             requestModels()
         }
     }
@@ -1177,6 +1181,7 @@ struct ModelGroupView: View {
                     }
                 }
             } else {
+                LocalModelCard()
                 ForEach(Array(group.rows.dropFirst()), id: \.title) {
                     SettingsRowView(row: $0, model: model, pickApp: pickApp)
                 }

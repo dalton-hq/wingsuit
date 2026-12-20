@@ -16,6 +16,7 @@ let suites: [() -> Void] = [
     updaterFlowTests,
     editMenuTests,
     providerTests,
+    localModelTests,
     cloudProviderTests,
     modelChoiceTests,
     hotkeyTests,

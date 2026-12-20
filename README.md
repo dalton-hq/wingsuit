@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/dalton-hq/wingsuit/releases/download/v0.1.1/Wingsuit-0.1.1-macOS-arm64.zip"><strong>Download for Mac ↓</strong></a> ·
+  <a href="https://github.com/dalton-hq/wingsuit/releases/download/v0.1.2/Wingsuit-0.1.2-macOS-arm64.zip"><strong>Download for Mac ↓</strong></a> ·
   <a href="#quick-start">Install</a> ·
   <a href="docs/demo/">Try both demos</a> ·
   <a href="#controls">Controls</a> ·
@@ -40,23 +40,23 @@ Both clips are screen recordings of a development build using Gemini and Claude.
 
 Wingsuit lives in the macOS menu bar. You can talk, type in the panel or use the CLI. Speech and models run locally by default. **No API key required.**
 
-The v0.1.1 download and the recorded demos use countdowns. Builds from `main` use [automatic approval](docs/guide.md#automatic-approval-on-this-branch).
+**[Download Wingsuit v0.1.2 for Mac ↓](https://github.com/dalton-hq/wingsuit/releases/download/v0.1.2/Wingsuit-0.1.2-macOS-arm64.zip)** · [Release notes and checksum](https://github.com/dalton-hq/wingsuit/releases/tag/v0.1.2)
 
-**[Download Wingsuit v0.1.1 for Apple silicon ↓](https://github.com/dalton-hq/wingsuit/releases/download/v0.1.1/Wingsuit-0.1.1-macOS-arm64.zip)** · [Release notes and checksum](https://github.com/dalton-hq/wingsuit/releases/tag/v0.1.1)
+**Apple silicon · macOS 26+ · No Homebrew or Terminal required.** The ZIP includes Wingsuit, its desktop driver, speech tools, Ollama and both examples.
 
-You’ll need **macOS 26 or later** and [Homebrew](https://brew.sh). The ZIP includes the app, CLI and both demos. Setup downloads the driver, speech tools and local models separately. Allow several gigabytes of free space. On larger Macs the download can exceed 20 GB.
-
-1. Unzip the download. Quit any running copy of Wingsuit.
-2. Double-click **Install Wingsuit.command**, review the plan and type **y**. Keep Terminal open until setup finishes.
-3. Open **Wingsuit** from Applications. Grant [the four permissions](docs/permissions.md) in Setup, then quit and reopen Wingsuit. Choose your input under [Settings → Voice → Microphone](docs/guide.md#choose-a-microphone).
+1. Unzip the download. Quit any running copy, drag **Wingsuit.app** to **Applications** and open it.
+2. In **Setup**, click **Download** for the local model. A fresh install needs several GB. Already have the model? Wingsuit reuses it. You can also choose a provider in **Settings → Models**.
+3. Grant the [four permissions](docs/permissions.md) and relaunch when prompted. You can [pick a microphone](docs/guide.md#choose-a-microphone) just for Wingsuit.
 4. Hold <kbd>⌥ Space</kbd>, say **“Open example.com in Safari and tell me the page title”**, then release. You should hear or see **Example Domain**.
 
-**First launch.** The app is ad-hoc signed and hasn’t been notarized by Apple. macOS may block the installer or the app. Review [Apple’s guidance](https://support.apple.com/en-us/102445) before deciding whether to open it. You can also build it yourself.
+**Before your first task** · Unlike the recorded demos and [v0.1.1](https://github.com/dalton-hq/wingsuit/releases/tag/v0.1.1), this version [acts without a countdown](docs/guide.md#automatic-approval-on-this-branch), including sends, purchases and deletes. Try the **Examples** folder first. Press **Esc twice** to stop pending work.
+
+**Apple signing** · The app is ad-hoc signed and hasn’t been notarized by Apple. macOS may block it. Review [Apple’s guidance](https://support.apple.com/en-us/102445) before deciding whether to open it. You can also build it yourself.
 
 <details>
 <summary><strong>Build from source</strong></summary>
 
-Install Apple’s Command Line Tools with `xcode-select --install`. The commands below build `main`. To build the same version as the download, run `git switch --detach v0.1.1` after `cd wingsuit`.
+Source builds use [Homebrew](https://brew.sh) and Apple’s Command Line Tools (`xcode-select --install`). To build the release source, run `git switch --detach v0.1.2` after `cd wingsuit`.
 
 ```sh
 git clone https://github.com/dalton-hq/wingsuit.git
@@ -68,9 +68,9 @@ The installer builds and signs Wingsuit on your Mac. Preview the steps with `./i
 
 </details>
 
-If setup stalls, run `~/.local/bin/wingsuit doctor` with the app open. See [installer options](docs/guide.md#quick-start) and [permission troubleshooting](docs/onboarding.md#if-something-asks-again).
+If setup stalls, reopen **Setup…** in the menu bar. See [model setup](docs/guide.md#quick-start) and [permission troubleshooting](docs/onboarding.md#if-something-asks-again).
 
-**Updates.** If you’re on 0.1.0, [install 0.1.1](https://github.com/dalton-hq/wingsuit/releases/tag/v0.1.1) manually once. For future releases, choose **Check GitHub for Updates…** in the Wingsuit menu, then **Update and Restart**. [How updates work](docs/guide.md#update-wingsuit)
+**Updates.** If you’re on 0.1.0, install the download above manually once. On 0.1.1 or later, choose **Check GitHub for Updates…** in the Wingsuit menu, then **Update and Restart**. [How updates work](docs/guide.md#update-wingsuit)
 
 ## What to ask for
 
@@ -119,13 +119,13 @@ wingsuit do "Read the current Safari page and put its three main points in a new
 | Stop one agent | Click **Stop** on its row |
 | Stop all agents | Press <kbd>Esc</kbd> twice quickly |
 
-**This branch approves timed actions immediately.** Sending, deleting, paying and posting can happen without a countdown or spoken warning. Check the recipient, amount or file before asking. **Stop** cancels pending work and cannot undo an action already sent to an app. See [automatic approval](docs/guide.md#automatic-approval-on-this-branch) for details.
+**Wingsuit approves timed actions immediately.** Sending, deleting, paying and posting can happen without a countdown or spoken warning. Check the recipient, amount or file before asking. **Stop** cancels pending work and cannot undo an action already sent to an app. See [automatic approval](docs/guide.md#automatic-approval-on-this-branch) for details.
 
 Some controls only respond to a real mouse. Wingsuit asks before borrowing yours. You can decline.
 
 ## Models and privacy
 
-**On this Mac** is the default under **Settings → Models → Runs on**. Apple transcribes speech on device. Ollama runs Qwen for planning and writing. The installer skips models that would use too much memory. For a canvas or unlabeled controls, check that **Sees the screen** has a vision model installed.
+**On this Mac** is the default under **Settings → Models → Runs on**. Apple transcribes speech on device. The downloaded app uses a single Qwen vision model for planning, writing and reading the screen on a fresh install. It preserves existing model choices. Hold-to-talk, tap-to-talk and typing work without extra services. **Always** listening needs a [separate picker](docs/guide.md#build-from-source).
 
 - **Web access.** In local mode, give Wingsuit the site address when asking it to open a page. Your browser still connects to that site using your existing session.
 - **Window access.** By default, each agent captures only the window it's working in. **Settings → Safety → Never look at** excludes 1Password, Bitwarden, Keychain Access and Passwords. You can add other apps.

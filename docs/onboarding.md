@@ -1,8 +1,12 @@
-# Onboarding: everything you do once
+# Set up Wingsuit
 
-Wingsuit needs a few things from you exactly once. Do them in one sitting, in the order below, in about ten minutes. After that, building, rebuilding and running Wingsuit should never show you a macOS prompt.
+## Downloaded the Mac app?
 
-If a prompt ever repeats, it's a bug. See [If something asks again](#if-something-asks-again).
+Drag **Wingsuit.app** to Applications and open it. In Setup, download the local model or choose a provider in Settings → Models. Grant [the four permissions](permissions.md), then relaunch when prompted. The download includes the desktop driver and speech tools. You can skip the Terminal steps below. See [first launch](../README.md#quick-start) for details.
+
+macOS can ask for permissions again when you replace an ad-hoc signed app. If that happens, reopen **Setup…** from the Wingsuit menu. See [If something asks again](#if-something-asks-again).
+
+## Building from source
 
 ## At a glance
 

@@ -1,6 +1,6 @@
 # Permissions
 
-Wingsuit.app asks macOS for four permissions. It asks once, from its Setup window, and rebuilds signed with the same "Wingsuit Dev" identity keep them. This page says what each one is for and what Wingsuit does not do with it. For how to grant them, in what order, and what to do if a prompt ever repeats, see [onboarding.md](onboarding.md), which this page does not repeat.
+Use **Setup…** in the Wingsuit menu to grant the four permissions below. macOS may ask again after an update to an ad-hoc signed build. See [onboarding](onboarding.md#if-something-asks-again) for help with repeated prompts.
 
 All four are granted to **Wingsuit.app**. Wingsuit runs cua-driver embedded inside it, so macOS charges cua-driver's use of Accessibility and Screen Recording to Wingsuit.app too. You never grant anything to "Cua Driver" separately.
 

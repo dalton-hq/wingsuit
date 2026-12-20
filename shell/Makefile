@@ -25,6 +25,7 @@ CORE_NAME := wingsuit-core
 ORT_DYLIB ?= /opt/homebrew/opt/onnxruntime/lib/libonnxruntime.dylib
 # The download carries its model helpers inside the signature.
 EXTRA_RESOURCES ?=
+EXTRA_CONTENTS ?=
 
 # Signing goes through scripts/sign.sh only. It signs with the "Wingsuit Dev" identity in a
 # dedicated keychain that never prompts (make setup), or ad-hoc when that identity is missing.
@@ -87,6 +88,7 @@ $(OVERLAY):
 app: $(BUILD)/Wingsuit $(BUILD)/AppIcon.icns Resources/Info.plist Resources/UpdateKey.pub $(ENTITLEMENTS)
 	rm -rf $(APP)
 	mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Frameworks $(APP)/Contents/Resources
+	if [[ -n "$(EXTRA_CONTENTS)" ]]; then ditto "$(EXTRA_CONTENTS)" "$(APP)/Contents"; fi
 	cp Resources/Info.plist $(APP)/Contents/Info.plist
 	cp $(BUILD)/AppIcon.icns $(APP)/Contents/Resources/AppIcon.icns
 	if [[ -n "$(EXTRA_RESOURCES)" ]]; then ditto "$(EXTRA_RESOURCES)" "$(APP)/Contents/Resources"; fi
@@ -108,7 +110,7 @@ app: $(BUILD)/Wingsuit $(BUILD)/AppIcon.icns Resources/Info.plist Resources/Upda
 	if [[ -f "$(ORT_DYLIB)" ]]; then \
 	  cp -L "$(ORT_DYLIB)" $(APP)/Contents/Frameworks/libonnxruntime.dylib; \
 	  chmod u+w $(APP)/Contents/Frameworks/libonnxruntime.dylib; \
-	else \
+	elif [[ ! -f "$(APP)/Contents/Frameworks/libonnxruntime.dylib" ]]; then \
 	  echo "note: $(ORT_DYLIB) missing; app has no bundled ONNX Runtime"; \
 	fi
 	"$(SIGN)" $(APP) $(APP_ID) $(ENTITLEMENTS)

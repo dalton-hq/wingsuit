@@ -16,29 +16,59 @@ pub const SMART_TURN_FILE: &str = "smart-turn-v3.2-cpu.onnx";
 /// Smart Turn v3.2 fp32 file name (`scripts/fetch-models.sh --fp32`).
 pub const SMART_TURN_FP32_FILE: &str = "smart-turn-v3.2-gpu.onnx";
 
-/// Homebrew's ONNX Runtime, used when `ORT_DYLIB_PATH` is not set.
+/// Homebrew's ONNX Runtime for source builds.
 pub const HOMEBREW_ORT_DYLIB: &str = "/opt/homebrew/opt/onnxruntime/lib/libonnxruntime.dylib";
+
+// Resolve the CLI symlink before looking beside Contents/MacOS/wingsuit-core.
+fn app_contents(exe: &Path) -> Option<PathBuf> {
+    let exe = exe.canonicalize().ok()?;
+    let macos = exe.parent()?;
+    if !macos.ends_with("Contents/MacOS") {
+        return None;
+    }
+    Some(macos.parent()?.to_owned())
+}
+
+fn packaged_asset(relative: &str) -> Option<PathBuf> {
+    option_env!("WINGSUIT_PACKAGED")?;
+    Some(app_contents(&std::env::current_exe().ok()?)?.join(relative))
+}
+
+fn path_override(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key)
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+}
 
 /// The models cache: `$WINGSUIT_MODELS_DIR` if set (as `fetch-models.sh`
 /// honors it), else `~/Library/Caches/Wingsuit/models`.
 pub fn model_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("WINGSUIT_MODELS_DIR").filter(|d| !d.is_empty()) {
-        return PathBuf::from(dir);
-    }
+    path_override("WINGSUIT_MODELS_DIR").unwrap_or_else(default_cache)
+}
+
+fn default_cache() -> PathBuf {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_default();
     home.join("Library/Caches/Wingsuit/models")
 }
 
+/// Only the two required ONNX models ship in the download. Optional Voxtral
+/// and fp32 files still live in the writable models cache.
+pub fn speech_model_dir() -> PathBuf {
+    path_override("WINGSUIT_MODELS_DIR")
+        .or_else(|| packaged_asset("Resources/Speech"))
+        .unwrap_or_else(default_cache)
+}
+
 /// Path of the Silero VAD model.
 pub fn silero_path() -> PathBuf {
-    model_dir().join(SILERO_FILE)
+    speech_model_dir().join(SILERO_FILE)
 }
 
 /// Path of the Smart Turn int8 model.
 pub fn smart_turn_path() -> PathBuf {
-    model_dir().join(SMART_TURN_FILE)
+    speech_model_dir().join(SMART_TURN_FILE)
 }
 
 /// Path of the Smart Turn fp32 model (only present after `fetch-models.sh --fp32`).
@@ -102,11 +132,10 @@ fn is_executable(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
-/// The ONNX Runtime dylib: `$ORT_DYLIB_PATH` if set, else Homebrew's.
+/// An explicit override wins over the bundled runtime or Homebrew's source-build runtime.
 pub fn ort_dylib_path() -> PathBuf {
-    std::env::var_os("ORT_DYLIB_PATH")
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from)
+    path_override("ORT_DYLIB_PATH")
+        .or_else(|| packaged_asset("Frameworks/libonnxruntime.dylib"))
         .unwrap_or_else(|| PathBuf::from(HOMEBREW_ORT_DYLIB))
 }
 
@@ -119,6 +148,7 @@ pub(crate) fn ort_env() -> Result<&'static Environment, EarsError> {
         ort::init_from(&path)
             .map_err(|e| e.to_string())?
             .with_name("wingsuit-ears")
+            .with_telemetry(false)
             .build()
             .map_err(|e| e.to_string())
     })
@@ -146,6 +176,21 @@ pub(crate) fn cpu_session(path: &Path) -> Result<Session, EarsError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speech_assets_follow_the_cli_symlink_into_the_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let contents = dir.path().join("With spaces/Wingsuit.app/Contents");
+        let core = contents.join("MacOS/wingsuit-core");
+        std::fs::create_dir_all(core.parent().unwrap()).unwrap();
+        std::fs::write(&core, []).unwrap();
+        let cli = dir.path().join("wingsuit");
+        std::os::unix::fs::symlink(&core, &cli).unwrap();
+        assert_eq!(app_contents(&cli), Some(contents.canonicalize().unwrap()));
+        let source = dir.path().join("wingsuit-dev");
+        std::fs::write(&source, []).unwrap();
+        assert_eq!(app_contents(&source), None);
+    }
 
     #[test]
     fn model_paths_use_fetch_script_names() {

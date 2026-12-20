@@ -282,7 +282,7 @@ pub async fn down(cfg: &Config) -> Result<Vec<String>> {
 /// Health of the picker, the quick server and Ollama.
 pub async fn status(cfg: &Config) -> Vec<Check> {
     let picker = doctor::picker_check(cfg).await;
-    let picker_ok = picker.ok;
+    let picker_ok = picker.ok && !picker.is_warning();
     vec![
         picker,
         doctor::quick_check(cfg, picker_ok).await,

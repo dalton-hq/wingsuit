@@ -14,6 +14,11 @@ const GIB: u64 = 1 << 30;
 
 /// Every default except the RAM-dependent ones, verbatim from the brief.
 fn expected_json(picker_model: &str, writer: &str, stt: &str) -> Value {
+    let vision = if option_env!("WINGSUIT_PACKAGED") == Some("1") {
+        writer
+    } else {
+        "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M"
+    };
     json!({
         "general": {
             "listen_mode": "hold",
@@ -36,7 +41,7 @@ fn expected_json(picker_model: &str, writer: &str, stt: &str) -> Value {
             "llm_reason_sees": true,
             "llm_backup": "claude-haiku-5-5",
             "local_plan": writer,
-            "local_deep": "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M",
+            "local_deep": vision,
         },
         "safety": {
             "countdown_ms": 3000,
@@ -119,8 +124,12 @@ fn defaults_16gb_pick_kev_08b_and_apple() {
     // A small Mac writes and plans with the 4B model: a 9B one does not fit beside the rest.
     assert_eq!(under.models.local_plan, "qwen3.5:4b");
 
-    // `Default` is the small-Mac set: safe on any machine.
-    assert_eq!(Config::default(), c);
+    // Only the download chooses one model for both roles at first launch.
+    let mut expected = Config::default();
+    if option_env!("WINGSUIT_PACKAGED") == Some("1") {
+        expected.models.local_deep = "qwen3.5:4b".into();
+    }
+    assert_eq!(expected, c);
 }
 
 #[test]
@@ -138,6 +147,20 @@ fn defaults_32gb_pick_kev_4b_and_keep_apple_speech() {
             expected_json("jaredpalmer/kev-4b", "qwen3.5:9b", "apple")
         );
     }
+}
+
+#[test]
+fn installed_local_model_choices_survive_new_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let text = "[models]\nlocal_plan = 'writer:4b'\nlocal_deep = 'vision:7b'\n";
+    std::fs::write(&path, text).unwrap();
+    for ram in [16 * GIB, 32 * GIB] {
+        let c = Config::load_or(&path, Config::defaults_for_ram(ram)).unwrap();
+        assert_eq!(c.models.local_plan, "writer:4b");
+        assert_eq!(c.models.local_deep, "vision:7b");
+    }
+    assert_eq!(std::fs::read_to_string(path).unwrap(), text);
 }
 
 #[test]

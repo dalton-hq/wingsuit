@@ -347,6 +347,11 @@ final class AppController: NSObject {
         })
 
         configureUpdater()
+        LocalModels.shared.openSettings = { [weak self] in self?.showSettings(section: .models) }
+        LocalModels.shared.onDownloadChange = { [weak self] in self?.updateRestartAvailability() }
+        LocalModels.shared.onChange = { [weak self] in
+            if let model = self?.settingsModel, model.visible { model.requestModels() }
+        }
         connection.onState = { [weak self] in self?.connectionChanged($0) }
         connection.onMessage = { [weak self] in self?.handle($0) }
 
@@ -410,6 +415,7 @@ final class AppController: NSObject {
     }
 
     func stop() {
+        LocalModels.shared.stop()
         settingsModel.updater.stop()
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         pill.model.micMeter.setEnabled(false)
@@ -592,6 +598,7 @@ final class AppController: NSObject {
         case let .sttEngine(engine):
             switchStt(stt.set(engine))
         case .settings:
+            LocalModels.shared.configure(settings: state.settings)
             settingsModel.updater.configure(settings: state.settings)
             // The socket may connect before the driver starts. The initial settings
             // snapshot arrives after startup, including on a core restart.
@@ -841,7 +848,9 @@ final class AppController: NSObject {
     }
 
     private func updateRestartAvailability() {
-        let reason = AppUpdater.restartBlocker(state, session: session, hasDraft: hasDraft)
+        let reason = LocalModels.shared.downloading
+            ? "Finish or cancel the model download before restarting."
+            : AppUpdater.restartBlocker(state, session: session, hasDraft: hasDraft)
         if settingsModel.updater.blocker != reason { settingsModel.updater.blocker = reason }
     }
 

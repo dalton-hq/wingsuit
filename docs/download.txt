@@ -1,31 +1,23 @@
-Wingsuit for Apple silicon
-==========================
+Wingsuit for Apple silicon · macOS 26 or later
 
-You need macOS 26 or later, Homebrew (https://brew.sh), an internet
-connection and space for local models. The downloads can exceed 20 GB.
-
-1. Extract the whole ZIP and quit any running copy of Wingsuit.
-2. Double-click Install Wingsuit.command. Review the setup and type y.
-   Leave Terminal open while it installs the app, CLI, driver and models.
-3. Open Wingsuit from Applications. Follow Setup, then quit and reopen
-   Wingsuit once so it can use the permissions you granted.
+1. Quit any running copy. Drag Wingsuit.app to Applications and open it.
+2. In Setup, choose Download for a local model or select a provider in
+   Settings → Models. The app reuses models you already have. A fresh
+   local setup downloads several GB. You can cancel and retry later.
+3. Follow the macOS permission prompts. Relaunch when Setup asks.
 4. Hold Option-Space, say “Open example.com in Safari and tell me the
    page title”, then release. Press Escape twice to stop all agents.
 
-For the next release, choose Check GitHub for Updates… in the Wingsuit
-menu, then Update and Restart. Your settings and models stay in place.
+This version acts immediately, including when a request sends a message,
+deletes a file or makes a purchase. There is no countdown. Stopping an
+agent can’t undo actions it has already taken. Try the sample files in
+Examples first. Work on copies of the TextEdit documents.
 
-The prebuilt app is ad-hoc signed and has not been notarized by Apple.
-macOS may block the installer or the app. Check that your download came
-from https://github.com/dalton-hq/wingsuit/releases and review Apple's
-guidance at https://support.apple.com/en-us/102445 before deciding
-whether to open it. You can also build from the source on GitHub.
+No Homebrew, Terminal or separate Ollama install is needed for normal
+use. The optional Always listening mode needs a separate picker service.
 
-The docs/demo folder has two exercises with fictional data. Open its
-README.md to try both agents together. No email account is needed.
+To update, choose Check GitHub for Updates… from the Wingsuit menu,
+then Update and Restart. Your settings and models stay in place.
 
-If you need help, open Terminal and run ~/.local/bin/wingsuit doctor.
-To preview model downloads later, run ~/.local/bin/wingsuit models install --dry-run.
-
-Guide and source code
+Guide, permissions and source code
 https://github.com/dalton-hq/wingsuit

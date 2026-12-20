@@ -24,14 +24,14 @@ use serde_json::{Value, json};
 use url::Url;
 use wingsuit_decide::{DecideError, HttpDecider};
 use wingsuit_ears::models::{
-    model_dir, ort_dylib_path, silero_path, smart_turn_path, voxtral_binary_in, voxtral_model_in,
-    voxtral_model_missing,
+    model_dir, ort_dylib_path, silero_path, smart_turn_path, speech_model_dir, voxtral_binary_in,
+    voxtral_model_in, voxtral_model_missing,
 };
 use wingsuit_hands::cua::{CuaMcpDriver, PINNED_VERSION, find_binary};
 use wingsuit_llm::credentials::{Credential, locate_ant};
 use wingsuit_proto::messages::DoctorCheckMsg;
 
-use crate::config::{Config, KEV_ENDPOINT, SttEngine, is_loopback_url};
+use crate::config::{Config, KEV_ENDPOINT, PACKAGED, SttEngine, is_loopback_url};
 use crate::ollama_tags::{self, TagsError};
 use crate::relay::Relay;
 use crate::runtime::CredentialChoice;
@@ -55,7 +55,7 @@ pub const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 pub const CHECKS: [(&str, &str, bool); 12] = [
     ("cua_driver", "cua-driver", true),
     ("cua_permissions", "permissions", true),
-    ("picker", "picker", true),
+    ("picker", "picker", !PACKAGED),
     ("picker_model", "picker model", false),
     ("quick", "quick", false),
     ("ollama", "ollama", true),
@@ -69,8 +69,17 @@ pub const CHECKS: [(&str, &str, bool); 12] = [
 
 /// For a direct capture macOS has not confirmed.
 const FIX_CAPTURE_CONSENT: &str = "Allow Wingsuit in the macOS alert, or in System Settings \u{203a} Privacy & Security \u{203a} Screen & System Audio Recording";
-pub const FIX_INSTALL_CUA: &str = "Run ./install.sh to install cua-driver 0.76.3.";
+pub const FIX_INSTALL_CUA: &str = if PACKAGED {
+    "Download a fresh copy of Wingsuit.app and replace the one in Applications."
+} else {
+    "Run ./install.sh to install cua-driver 0.76.3."
+};
 pub const FIX_MODELS_UP: &str = "Run wingsuit models up to start Kev.";
+const OPTIONAL_KEV: &str = "Kev is optional. You can type a request or hold ⌥ Space to talk.";
+const FIX_QUICK: &str =
+    "For Always listening, check Quick questions in Wingsuit Settings > Models > Advanced.";
+const FIX_LOCAL_MODELS: &str =
+    "Open Wingsuit Settings > Models to download and set up local models.";
 pub const FIX_FETCH: &str = "Run wingsuit models fetch.";
 pub const FIX_VOXTRAL: &str =
     "Run scripts/fetch-voxtral.sh to build voxtral.c and download the model (about 9 GB).";
@@ -397,7 +406,7 @@ fn from_the_app(mut c: Check) -> Check {
 async fn other_checks(cfg: &Config, creds: &CredentialChoice, home: &Path) -> Vec<Check> {
     let mut checks = Vec::new();
     let picker = bounded("picker", picker_check(cfg)).await;
-    let picker_ok = picker.ok;
+    let picker_ok = picker.ok && !picker.is_warning();
     checks.push(picker);
     checks.push(picker_model_check(cfg));
     checks.push(bounded("quick", quick_check(cfg, picker_ok)).await);
@@ -542,7 +551,7 @@ pub fn permissions_check(v: &Value) -> Check {
         return Check::fail(
             "cua_permissions",
             detail,
-            "cua-driver is not running embedded, so these are not Wingsuit.app's grants. Reinstall with ./install.sh.",
+            format!("cua-driver is not running embedded. {FIX_INSTALL_CUA}"),
         );
     }
     // Run from a terminal, the grants checked are the terminal's: they say nothing about
@@ -633,11 +642,12 @@ pub async fn picker_check(cfg: &Config) -> Check {
     let at = where_(&m.picker_endpoint);
     match systemone_health(cfg, &m.picker_endpoint, &m.picker_model).await {
         Ok(()) => Check::pass("picker", format!("{} answers at {at}", m.picker_model)),
+        Err(why) if PACKAGED => Check::warn("picker", format!("{at} {why}"), OPTIONAL_KEV),
         Err(why) => Check::fail("picker", format!("{at} {why}"), FIX_MODELS_UP),
     }
 }
 
-/// Ruling: the picker should be Kev on its default port. Anything else warns.
+/// Source installs manage Kev on its default port. The app allows an optional custom picker.
 fn picker_model_check(cfg: &Config) -> Check {
     let m = &cfg.models;
     let kev_default = KEV_ENDPOINT.trim_end_matches("/v1/systemone");
@@ -645,6 +655,11 @@ fn picker_model_check(cfg: &Config) -> Check {
         Check::pass(
             "picker_model",
             format!("Kev ({}) on {}", m.picker_model, where_(KEV_ENDPOINT)),
+        )
+    } else if PACKAGED {
+        Check::pass(
+            "picker_model",
+            format!("{} on {}", m.picker_model, where_(&m.picker_endpoint)),
         )
     } else {
         Check::warn(
@@ -669,13 +684,14 @@ pub async fn quick_check(cfg: &Config, picker_ok: bool) -> Check {
             Check::warn(
                 "quick",
                 "same server as the picker, which is not answering",
-                FIX_MODELS_UP,
+                if PACKAGED { FIX_QUICK } else { FIX_MODELS_UP },
             )
         };
     }
     let at = where_(&m.quick_endpoint);
     match systemone_health(cfg, &m.quick_endpoint, &m.quick_model).await {
         Ok(()) => Check::pass("quick", format!("{} answers at {at}", m.quick_model)),
+        Err(why) if PACKAGED => Check::warn("quick", format!("{at} {why}"), FIX_QUICK),
         Err(why) => Check::warn(
             "quick",
             format!("{at} {why}; the picker will answer quick questions"),
@@ -712,8 +728,17 @@ pub fn ollama_has(tags: &Value, model: &str) -> bool {
 pub async fn ollama_check(cfg: &Config) -> Check {
     let raw = &cfg.models.ollama_url;
     let at = where_(raw);
-    let local = "Set models.ollama_url to http://127.0.0.1:11434.";
-    let start = "Start Ollama (ollama serve), or install it from ollama.com.";
+    let (local, start) = if PACKAGED {
+        (
+            "Set Ollama address to http://127.0.0.1:11434 in Wingsuit Settings > Models > Advanced.",
+            FIX_LOCAL_MODELS,
+        )
+    } else {
+        (
+            "Set models.ollama_url to http://127.0.0.1:11434.",
+            "Start Ollama (ollama serve), or install it from ollama.com.",
+        )
+    };
     // Ollama is always local, whatever the privacy mode.
     let tags = match ollama_tags::fetch(raw).await {
         Ok(tags) => tags,
@@ -752,11 +777,16 @@ pub async fn ollama_check(cfg: &Config) -> Check {
             format!("{at} has {}", local_models(cfg).join(", ")),
         )
     } else {
-        let pulls: Vec<String> = missing.iter().map(|m| format!("ollama pull {m}")).collect();
+        let fix = if PACKAGED {
+            FIX_LOCAL_MODELS.to_string()
+        } else {
+            let pulls: Vec<String> = missing.iter().map(|m| format!("ollama pull {m}")).collect();
+            format!("Run: {}", pulls.join("; "))
+        };
         Check::fail(
             "ollama",
             format!("{at} is missing {}", missing.join(", ")),
-            format!("Run: {}", pulls.join("; ")),
+            fix,
         )
     }
 }
@@ -771,7 +801,11 @@ fn onnx_check() -> Check {
         Check::fail(
             "onnxruntime",
             format!("not found at {}", dylib.display()),
-            "Run brew install onnxruntime (or make setup), or set ORT_DYLIB_PATH.",
+            if option_env!("WINGSUIT_PACKAGED").is_some() {
+                "Reinstall Wingsuit or check ORT_DYLIB_PATH."
+            } else {
+                "Run brew install onnxruntime (or make setup), or set ORT_DYLIB_PATH."
+            },
         )
     }
 }
@@ -787,7 +821,7 @@ fn speech_models_check() -> Check {
                 .unwrap_or_default()
         })
         .collect();
-    let dir = paths::models_cache();
+    let dir = speech_model_dir();
     if missing.is_empty() {
         Check::pass(
             "ears_models",
@@ -797,7 +831,11 @@ fn speech_models_check() -> Check {
         Check::fail(
             "ears_models",
             format!("missing {} in {}", missing.join(", "), dir.display()),
-            FIX_FETCH,
+            if option_env!("WINGSUIT_PACKAGED").is_some() {
+                "Reinstall Wingsuit or check WINGSUIT_MODELS_DIR."
+            } else {
+                FIX_FETCH
+            },
         )
     }
 }
@@ -933,7 +971,11 @@ fn app_check() -> Check {
         None => Check::fail(
             "app_location",
             "not in /Applications or ~/Applications",
-            "Run ./install.sh to build and install Wingsuit.app.",
+            if PACKAGED {
+                "Drag Wingsuit.app to Applications and open it from there."
+            } else {
+                "Run ./install.sh to build and install Wingsuit.app."
+            },
         ),
     }
 }
@@ -1155,7 +1197,7 @@ mod tests {
 
     #[test]
     fn a_timed_out_check_fails_only_when_required() {
-        let c = Check::timed_out("picker");
+        let c = Check::timed_out("ollama");
         assert!(!c.ok && c.fix.is_some(), "{c:?}");
         let q = Check::timed_out("quick");
         assert!(q.ok && q.is_warning(), "{q:?}");
@@ -1346,7 +1388,11 @@ mod tests {
     async fn ollama_check_says_what_went_wrong() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
-        let start = Some("Start Ollama (ollama serve), or install it from ollama.com.".to_string());
+        let start = Some(if PACKAGED {
+            FIX_LOCAL_MODELS.to_string()
+        } else {
+            "Start Ollama (ollama serve), or install it from ollama.com.".to_string()
+        });
 
         let check = ollama_check(&ollama_at("http://192.0.2.1:11434")).await;
         assert_eq!(
@@ -1355,7 +1401,11 @@ mod tests {
         );
         assert_eq!(
             check.fix.as_deref(),
-            Some("Set models.ollama_url to http://127.0.0.1:11434.")
+            Some(if PACKAGED {
+                "Set Ollama address to http://127.0.0.1:11434 in Wingsuit Settings > Models > Advanced."
+            } else {
+                "Set models.ollama_url to http://127.0.0.1:11434."
+            })
         );
 
         let port = closed_port();
@@ -1407,7 +1457,11 @@ mod tests {
         let check = ollama_check(&cfg).await;
         assert!(!check.ok);
         assert_eq!(check.detail, format!("{at} is missing holo"));
-        assert_eq!(check.fix.as_deref(), Some("Run: ollama pull holo"));
+        if PACKAGED {
+            assert_eq!(check.fix, start);
+        } else {
+            assert_eq!(check.fix.as_deref(), Some("Run: ollama pull holo"));
+        }
     }
 
     #[tokio::test]

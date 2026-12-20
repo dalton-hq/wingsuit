@@ -54,6 +54,7 @@ enum ModelOptions {
     /// the status line speaks for a missing Ollama, not every row.
     static func pullHint(_ current: String, report: ModelsReport?) -> String? {
         guard let report, report.ollamaRunning, !current.isEmpty, !installed(current, in: report) else { return nil }
+        if LocalModels.shared.isBundled { return "\(current) isn’t installed on the selected server." }
         return "Run ollama pull \(current)"
     }
 
@@ -171,6 +172,10 @@ enum ProviderStatus {
         switch p {
         case .local:
             guard let report else { return StatusLine(tone: .plain, text: "Checking Ollama…", checkAgain: false) }
+            if LocalModels.shared.isBundled, ollamaURL == LocalPlan.endpoint,
+               !report.ollamaRunning || report.ollamaModels.isEmpty {
+                return StatusLine(tone: .plain, text: "Manage local models below.", checkAgain: true)
+            }
             guard report.ollamaRunning else {
                 return StatusLine(
                     tone: .warn,

@@ -111,13 +111,25 @@ A few things are settled without asking a model, because they must be instant or
 
 Speech is acted on only once its final transcript is in. With no model set up, nothing runs and the pill says so: "No model is set up. Open Settings › Models."
 
-Local-only is the default: **Runs on** in Settings › Models reads On this Mac. On a 16 GB Mac, install `qwen3.5:4b` with `ollama pull qwen3.5:4b`, then pick it for **Fast** on the same page. The first request can still take several seconds while Ollama loads the model. See the [planner timings and test plan](research/2026-12-16-speed-and-accuracy.md).
+Local-only is the default: **Runs on** in Settings › Models reads On this Mac. In the downloaded app, click **Download** under **Local models** if your model is missing. The first request can still take several seconds while Ollama loads the model. See the [planner timings and test plan](research/2026-12-16-speed-and-accuracy.md).
 
 ## Quick start
 
-For the [prebuilt download](https://github.com/dalton-hq/wingsuit/releases/latest), follow [the install steps](../README.md#quick-start). You can preview setup from the extracted folder with `./install.sh --prebuilt --local --dry-run`. The downloaded app contains its own model scripts. After setup, `wingsuit models install --dry-run` previews the model downloads.
+Unzip the [Mac download](https://github.com/dalton-hq/wingsuit/releases/latest), drag **Wingsuit.app** to Applications and open it. See [first launch](../README.md#quick-start) for signing and permissions. Homebrew and Terminal are only part of the source setup below.
+
+**Local models.** In Setup or **Settings → Models**, click **Download**. A clean install uses the same Qwen 3.5 vision model for **Fast** and **Sees the screen**. Macs with less than 32 GB of memory get the 4B model. Others get 9B. Downloads take several GB. You can cancel, retry or select a cloud provider instead. Existing choices are preserved. Model weights are separate from the app.
+
+Wingsuit reuses Ollama at `http://127.0.0.1:11434` or starts its bundled copy for local use. It stops only its own copy on quit. A custom Ollama address points at a server you manage yourself. **Always** listening needs the optional picker described below. Holding or tapping **⌥ Space** uses the included speech tools.
+
+**Optional command line.** Dragging the app to Applications leaves your shell alone. For the commands in this guide, run the bundled CLI directly or add this function to your shell profile.
+
+```sh
+wingsuit() { /Applications/Wingsuit.app/Contents/MacOS/wingsuit-core "$@"; }
+```
 
 ### Build from source
+
+Maintainers can [build and notarize the Mac download](distribution.md).
 
 You need macOS 26 or later on Apple silicon, the Command Line Tools (`xcode-select --install`) and [Homebrew](https://brew.sh).
 
@@ -156,7 +168,6 @@ Options:
 
 | Option | What it does |
 |---|---|
-| `--prebuilt` | Install the verified app in the extracted release folder without compiling |
 | `--local` | Set up Ollama, local models, speech models and Kev where memory allows |
 | `--no-kev` | Skip the picker. Add it later with `./install.sh --with-kev` |
 | `--with-kev` | Set up the picker without asking |
@@ -196,7 +207,7 @@ Open the Wingsuit menu and choose **Check GitHub for Updates…**. If a newer st
 
 Wingsuit checks the publisher’s signature before unpacking the download. It replaces the app and its bundled CLI together, without rerunning setup or downloading your models again. Settings, models and traces stay in place. macOS may ask for permissions again after updating an ad-hoc signed download. If that happens, open **Setup…**.
 
-Finish any active tasks and send or clear your panel draft before updating. If work starts during the download, Wingsuit stays open. Click **Update and Restart** again when you’re ready.
+Finish any active tasks and model downloads, then send or clear your panel draft before updating. If work starts during the download, Wingsuit stays open. Click **Update and Restart** again when you’re ready.
 
 Under **Settings → General → Software updates**, **Check automatically** checks GitHub at launch and daily while Wingsuit is running. It’s off by default and pauses in **On this Mac** mode. Only an explicit click checks GitHub or downloads an update in that mode. These requests contain no voice, screen content, prompts or credentials. A background check never installs anything.
 
