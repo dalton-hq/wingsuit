@@ -14,10 +14,15 @@ pub struct Share {
     #[serde(default)]
     pub app: Option<String>,
     pub goal: String,
+    /// The other shares whose result this one needs, by their place in the list (1 is the
+    /// first).
+    #[serde(default)]
+    pub needs: Vec<u32>,
 }
 
 /// The shares worth starting agents for: each with a goal, its app trimmed (a blank app is
-/// none). `None` unless at least two are left: one share is the agent's own work.
+/// none). `None` unless at least two are left, none of which needs another's result: agents
+/// work side by side, so work that hangs together is one agent's own.
 pub fn usable(shares: &[Share]) -> Option<Vec<Share>> {
     let shares: Vec<Share> = shares
         .iter()
@@ -30,9 +35,10 @@ pub fn usable(shares: &[Share]) -> Option<Vec<Share>> {
                 .filter(|a| !a.is_empty())
                 .map(str::to_owned),
             goal: s.goal.trim().to_owned(),
+            needs: s.needs.clone(),
         })
         .collect();
-    (shares.len() > 1).then_some(shares)
+    (shares.len() > 1 && shares.iter().all(|s| s.needs.is_empty())).then_some(shares)
 }
 
 #[cfg(test)]
@@ -43,6 +49,7 @@ mod tests {
         Share {
             app: app.map(str::to_owned),
             goal: goal.to_owned(),
+            needs: Vec::new(),
         }
     }
 
@@ -59,5 +66,10 @@ mod tests {
             None
         );
         assert_eq!(usable(&[]), None);
+        let waits = Share {
+            needs: vec![1],
+            ..share(Some("Safari"), "b")
+        };
+        assert_eq!(usable(&[share(Some("Notes"), "a"), waits]), None);
     }
 }

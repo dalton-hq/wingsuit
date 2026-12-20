@@ -59,6 +59,7 @@ async fn ask_with(
     let goal = Goal {
         utterance: 1,
         text: question.into(),
+        whole: None,
     };
     let out = drive(&s.ctx, &win, &goal, &NoHost).await;
     assert_eq!(out.actions, 0);

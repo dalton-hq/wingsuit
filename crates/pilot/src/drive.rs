@@ -76,7 +76,7 @@ pub const DRIVE_PROMPT: &str = include_str!("prompts/drive.md");
 pub const LOCAL_DRIVE_PROMPT: &str = include_str!("prompts/drive-local.md");
 /// The audit after a "done": a second look at the same screen, asked only whether the goal is
 /// really reached. Never starts with a loop prompt, so every other role's scripts ignore it.
-pub const VERIFY_PROMPT: &str = "You audit a computer-use agent that says it has finished. You get the user's goal, what the agent did, and what the screen shows now. Lines of the goal that start \"They added:\" are words the user said while the agent worked: where they disagree with earlier words, the newest words win. Decide only whether the goal is fully reached, judging by the screen and nothing else. A goal worked across other windows or pages can't all show on this one screen: judge the parts done in other windows by the result lines of the tools that did them (a page opened and checked, with its address and browser; text typed and read back), never by the agent's own words alone. file, when there, holds what the file tool found in a file or read back from one it made: judge files by it and by the file tool's result lines, never by the window in front, which need not show them. read_before, when there, holds the words of windows, web pages and files the agent read earlier and left: facts the goal carries from there (a name, a number, a link) must match them: a different name, number or link there is not_achieved, while a letter misread from the screen is not. How the agent got there does not matter: words retyped to read as asked count as much as a command that changed them, and a way the goal did not ask for is never a reason for not_achieved. A goal that asks for a state (a puzzle solved, a setting on, a file saved, a page open) is reached when the screen shows that state, even when it held before the agent began: never say not_achieved only because the agent's own actions did not bring it about. A goal that asks for something new to happen (a message sent, a row added) needs this new one on the screen. Selecting text, typing text that was already there, pressing Save or Return, or a click that changed nothing do not change a font, size, colour, position, name or any other property. Say achieved only when the screen shows the change the user asked for, or the screen cannot show it and the actions plainly did it (a menu command or shortcut that does exactly that), or an action's own result line shows a tool that read the value back from the document and it matches the goal. Otherwise say not_achieved and give one short reason naming what is still missing and one control that could do it. A text area's fonts, when the screen has them, are under styles: bold and italic show in the font's name there (Helvetica-Bold, Helvetica-Oblique), so judge those by styles, and a style key (cmd+b, cmd+i, cmd+u) pressed twice on the same text undoes itself. styles_at_start, when there, holds the fonts from before the agent began: text the goal does not ask to change keeps its font from there, and a change to it is not_achieved. fields, when there, shows a text area's words line by line (L1:, L2:, …, an empty line as a bare L3:, ‸ the caret): judge lines, empty lines and line order there. With no picture of the window, when the goal asks for something that shows only in how the window looks (bold or italic text, a colour, a font, alignment, where things sit) and the text here cannot show it, say needs_picture: a picture of the window comes next. With a picture, judge that by the picture. A goal that asks to be told something (a question, a total, what a window says) is reached only when the agent's answer, under answer, tells it and agrees with what the screen, read_before or the tools' result lines show. Answer with JSON: {\"verdict\": \"achieved\" | \"not_achieved\" | \"needs_picture\", \"reason\": \"...\"}.";
+pub const VERIFY_PROMPT: &str = "You audit a computer-use agent that says it has finished. You get the user's goal, what the agent did, and what the screen shows now. Lines of the goal that start \"They added:\" are words the user said while the agent worked: where they disagree with earlier words, the newest words win. whole_request, when there, is what the goal is one part of: other agents do the rest, so judge only the goal. Decide only whether the goal is fully reached, judging by the screen and nothing else. A goal worked across other windows or pages can't all show on this one screen: judge the parts done in other windows by the result lines of the tools that did them (a page opened and checked, with its address and browser; text typed and read back), never by the agent's own words alone. file, when there, holds what the file tool found in a file or read back from one it made: judge files by it and by the file tool's result lines, never by the window in front, which need not show them. read_before, when there, holds the words of windows, web pages and files the agent read earlier and left: facts the goal carries from there (a name, a number, a link) must match them: a different name, number or link there is not_achieved, while a letter misread from the screen is not. How the agent got there does not matter: words retyped to read as asked count as much as a command that changed them, and a way the goal did not ask for is never a reason for not_achieved. A goal that asks for a state (a puzzle solved, a setting on, a file saved, a page open) is reached when the screen shows that state, even when it held before the agent began: never say not_achieved only because the agent's own actions did not bring it about. A goal that asks for something new to happen (a message sent, a row added) needs this new one on the screen. Selecting text, typing text that was already there, pressing Save or Return, or a click that changed nothing do not change a font, size, colour, position, name or any other property. Say achieved only when the screen shows the change the user asked for, or the screen cannot show it and the actions plainly did it (a menu command or shortcut that does exactly that), or an action's own result line shows a tool that read the value back from the document and it matches the goal. Otherwise say not_achieved and give one short reason naming what is still missing and one control that could do it. A text area's fonts, when the screen has them, are under styles: bold and italic show in the font's name there (Helvetica-Bold, Helvetica-Oblique), so judge those by styles, and a style key (cmd+b, cmd+i, cmd+u) pressed twice on the same text undoes itself. styles_at_start, when there, holds the fonts from before the agent began: text the goal does not ask to change keeps its font from there, and a change to it is not_achieved. fields, when there, shows a text area's words line by line (L1:, L2:, …, an empty line as a bare L3:, ‸ the caret): judge lines, empty lines and line order there. With no picture of the window, when the goal asks for something that shows only in how the window looks (bold or italic text, a colour, a font, alignment, where things sit) and the text here cannot show it, say needs_picture: a picture of the window comes next. With a picture, judge that by the picture. A goal that asks to be told something (a question, a total, what a window says) is reached only when the agent's answer, under answer, tells it and agrees with what the screen, read_before or the tools' result lines show. Answer with JSON: {\"verdict\": \"achieved\" | \"not_achieved\" | \"needs_picture\", \"reason\": \"...\"}.";
 /// How many times one goal's "done" may be sent back before it stops and says why.
 const MAX_REJECTIONS: u32 = 2;
 /// How many turns in a row the agent may stay in a browser tab that is hidden from it.
@@ -167,6 +167,8 @@ pub struct Goal {
     pub utterance: u64,
     /// The request, as said or typed.
     pub text: String,
+    /// The whole request this goal is one agent's share of ([`crate::crew`]).
+    pub whole: Option<String>,
 }
 
 impl Goal {
@@ -175,7 +177,14 @@ impl Goal {
         Self {
             utterance: self.utterance,
             text: with_added(&self.text, words),
+            whole: self.whole.clone(),
         }
+    }
+
+    /// Whether the person's own words name the site `url` is on.
+    fn names(&self, url: &str) -> bool {
+        let said = std::iter::once(self.text.as_str()).chain(self.whole.as_deref());
+        said.into_iter().any(|text| web::names_site(text, url))
     }
 }
 
@@ -742,8 +751,8 @@ pub fn drive_schema() -> Value {
                 {"type": "null"},
                 {"type": "array", "items": {
                     "type": "object",
-                    "properties": {"app": str_or_null, "goal": string},
-                    "required": ["app", "goal"],
+                    "properties": {"app": str_or_null, "goal": string, "needs": {"type": "array", "items": {"type": "integer"}}},
+                    "required": ["app", "goal", "needs"],
                     "additionalProperties": false
                 }}
             ]},
@@ -2242,11 +2251,14 @@ fn turn_text(
     } else {
         history.join("\n")
     };
+    let whole = goal.whole.as_deref().map_or_else(String::new, |w| {
+        format!("<whole_request>{w}</whole_request>\n")
+    });
     let checklist = checklist.map_or_else(String::new, |c| {
         format!("<checklist>\n{}\n</checklist>\n", c.trim())
     });
     format!(
-        "<goal>{}</goal>\n{checklist}{}<history>\n{history}\n</history>\nTurn {turn} of {max}. {TURN_TAIL}",
+        "<goal>{}</goal>\n{whole}{checklist}{}<history>\n{history}\n</history>\nTurn {turn} of {max}. {TURN_TAIL}",
         goal.text, obs.text
     )
 }
@@ -3700,12 +3712,12 @@ async fn go(
     asked.browser = model.or_else(|| again.as_ref()?.browser.clone());
     // On this Mac alone, an address of the agent's own choosing could carry what it read on
     // screen to a site the person never named.
-    if !llm.uses_cloud() && !web::names_site(&goal.text, &asked.url) {
+    if !llm.uses_cloud() && !goal.names(&asked.url) {
         return Did::failed(copy::GO_NAMED_SITES);
     }
     // Nor does a page on this Mac or its network (a router, a server at home) open on a word
     // from the screen.
-    if web::on_this_network(&asked.url) && !web::names_site(&goal.text, &asked.url) {
+    if web::on_this_network(&asked.url) && !goal.names(&asked.url) {
         return Did::failed(copy::GO_NAMED_LOCAL);
     }
     if let Some(again) = again {

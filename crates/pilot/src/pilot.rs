@@ -2094,6 +2094,7 @@ impl Controller {
             cant_tell: Mutex::new(None),
             seat: seat_id,
             split: Mutex::new(Split::Off),
+            share_of: None,
         };
         self.launch(cancel, move |after| async move {
             turn.run(after).await;
@@ -2143,6 +2144,8 @@ struct Turn {
     /// Whether the loop's first turn may share the request among agents, and the shares it
     /// gave ([`drive::DriveEnd::Split`]).
     split: Mutex<Split>,
+    /// The whole request, while this agent works on its share of it.
+    share_of: Option<String>,
 }
 
 /// Whether a request's loop may share it among agents ([`drive::DriveHost::splits`]).
@@ -3021,6 +3024,7 @@ impl Turn {
                 let goal = drive::Goal {
                     utterance: self.utterance,
                     text,
+                    whole: self.share_of.clone(),
                 };
                 self.drive_in_on(&goal, &win, Vec::new(), page).await
             }
@@ -3208,6 +3212,7 @@ impl Turn {
     async fn run_shares(&mut self, shares: Vec<crew::Share>, windows: &[WindowInfo]) -> AgentEnd {
         let mut windows = windows.to_vec();
         let mut last = None;
+        self.share_of = Some(self.text.clone());
         for (i, share) in shares.into_iter().enumerate() {
             if self.cancel().is_cancelled() {
                 break;
@@ -3381,6 +3386,7 @@ impl Turn {
             cant_tell: Mutex::new(None),
             seat: seat_id,
             split: Mutex::new(Split::Off),
+            share_of: None,
         })
     }
 

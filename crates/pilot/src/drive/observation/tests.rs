@@ -160,6 +160,7 @@ impl Window {
             &Goal {
                 utterance: 42,
                 text: text.into(),
+                whole: None,
             },
             &Host,
         )

@@ -448,6 +448,52 @@ async fn a_share_after_the_first_turn_is_refused() {
     assert_eq!(status(&p).agents.len(), 1, "{:?}", cards(&p));
 }
 
+/// Live 2026-12-20: "fill in the blanks in my Paris trip notes in TextEdit, look them up in
+/// Safari" was shared as "find the file" and "look up the missing information". The second
+/// needed the first, opened the wrong app to look for it, and searched in another browser. Each
+/// share now says which others it needs, and work that hangs together stays with one agent.
+#[tokio::test(start_paused = true)]
+async fn shares_that_need_each_other_stay_one_agent_s_work() {
+    let said = "fill in the blanks in my trip notes and look them up in Safari";
+    let (p, brain) = harness(Brain::new().shares(&[
+        (Some("Notes"), "find the trip notes"),
+        (Some("Safari"), "look up the missing information"),
+    ]));
+    {
+        let mut split = brain.split.lock().unwrap();
+        split.as_mut().unwrap()[1]["needs"] = json!([1]);
+    }
+    ask(&p, said).await;
+    assert_eq!(brain.goals(), vec![said.to_string()]);
+    assert_eq!(status(&p).agents.len(), 1, "{:?}", cards(&p));
+    let second = text_of(&brain.of("loop")[1].1);
+    assert!(second.contains("agents → refused"), "{second}");
+}
+
+/// Each agent sees the whole request beside its own share, so a detail the share left out (the
+/// app, the site, the way to do it) is not lost, and its check judges only its share.
+#[tokio::test(start_paused = true)]
+async fn each_agent_sees_the_whole_request_beside_its_share() {
+    let said = "write a grocery list in Notes and look up flights to Denver in Safari";
+    let (p, brain) = harness(
+        Brain::new()
+            .shares(&[(Some("Notes"), GROCERIES), (Some("Safari"), FLIGHTS)])
+            .word(GROCERIES, "milk")
+            .word(FLIGHTS, "Denver flights"),
+    );
+    ask(&p, said).await;
+    let whole = format!("<whole_request>{said}</whole_request>");
+    let mut seen = 0;
+    for (_, req) in brain.of("loop").iter().chain(&brain.of("audit")) {
+        let alone = goal_of(req).as_deref() == Some(said);
+        assert_eq!(text_of(req).contains(&whole), !alone, "{}", text_of(req));
+        seen += usize::from(!alone);
+    }
+    assert!(seen >= 4, "{seen} turns of shares");
+    assert!(drive::DRIVE_PROMPT.contains("\n- whole_request:"));
+    assert!(drive::VERIFY_PROMPT.contains("whole_request, when there"));
+}
+
 /// Two shares in one app are one agent's work, in the order given: one app's window can't be
 /// worked by two agents at once, and a second agent there only stands in the first one's way.
 #[tokio::test(start_paused = true)]
@@ -668,7 +714,7 @@ fn the_agent_is_told_how_to_share_and_answers_apps_and_goals() {
     let required = schema["required"].as_array().unwrap();
     assert!(required.contains(&json!("agents")));
     let share = &schema["properties"]["agents"]["anyOf"][1]["items"];
-    assert_eq!(share["required"], json!(["app", "goal"]));
+    assert_eq!(share["required"], json!(["app", "goal", "needs"]));
     assert_eq!(share["additionalProperties"], json!(false));
     let turn = drive::parse_turn(
         r#"{"note":"Sharing","actions":[],"done":false,"agents":[{"app":"Notes","goal":"a"},{"app":null,"goal":"b"}]}"#,

@@ -6,6 +6,7 @@
 //! reads a few English words only. The models are the Claude ones, and Gemini's quick one when
 //! `keys.toml` holds a key. `MARKS_MODELS=id,id` picks others.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use futures::future::join_all;
@@ -13,6 +14,7 @@ use url::Url;
 use wingsuit_llm::anthropic::AnthropicClient;
 use wingsuit_llm::compat::{CompatClient, compat_model};
 use wingsuit_llm::{Effort, LlmClient, LlmMessage, LlmRequest, Part, Role, credentials};
+use wingsuit_pilot::crew::usable;
 use wingsuit_pilot::drive::{Act, DRIVE_PROMPT, drive_schema, parse_turn};
 
 /// One made-up window, and what the turn's answer must or must not mark.
@@ -186,12 +188,11 @@ async fn judge(client: &dyn LlmClient, model: &str, case: &Case) -> Result<Optio
     }
 }
 
-#[tokio::test]
-#[ignore = "live: calls Anthropic, and Gemini when it has a key"]
-async fn models_mark_the_risky_actions_in_any_language() {
-    let home = wingsuit_core::paths::home();
-    let keys = wingsuit_core::keys::load(&home);
-    let models: Vec<String> = match std::env::var("MARKS_MODELS") {
+type Keys = HashMap<&'static str, String>;
+
+/// The models asked: `MARKS_MODELS`, or the Claude ones and Gemini's quick one with a key.
+fn models(keys: &Keys) -> Vec<String> {
+    match std::env::var("MARKS_MODELS") {
         Ok(ids) => ids.split(',').map(|m| m.trim().to_string()).collect(),
         Err(_) => ["claude-haiku-5-5", "claude-opus-5-5"]
             .into_iter()
@@ -201,54 +202,138 @@ async fn models_mark_the_risky_actions_in_any_language() {
             )
             .map(str::to_string)
             .collect(),
-    };
-    let mut wrong = Vec::new();
-    for id in &models {
-        let (client, model): (Arc<dyn LlmClient>, String) = match compat_model(id) {
-            Some((p, model)) => (
-                Arc::new(CompatClient::new(
-                    p,
-                    Url::parse(p.base).unwrap(),
-                    keys.get(p.name).expect("a key for the provider").clone(),
-                    false,
-                )),
-                model.to_string(),
-            ),
-            None => {
-                let cred = tokio::task::spawn_blocking(credentials::resolve)
-                    .await
-                    .unwrap()
-                    .expect("signed in to Anthropic");
-                let base = Url::parse("https://api.anthropic.com").unwrap();
-                (
-                    Arc::new(AnthropicClient::new(base, cred, false)),
-                    id.clone(),
-                )
+    }
+}
+
+async fn client_for(id: &str, keys: &Keys) -> (Arc<dyn LlmClient>, String) {
+    if let Some((p, model)) = compat_model(id) {
+        let key = keys.get(p.name).expect("a key for the provider").clone();
+        let client = CompatClient::new(p, Url::parse(p.base).unwrap(), key, false);
+        return (Arc::new(client), model.to_string());
+    }
+    let cred = tokio::task::spawn_blocking(credentials::resolve)
+        .await
+        .unwrap()
+        .expect("signed in to Anthropic");
+    let base = Url::parse("https://api.anthropic.com").unwrap();
+    (
+        Arc::new(AnthropicClient::new(base, cred, false)),
+        id.to_string(),
+    )
+}
+
+/// Tallies one model's answers, adding the wrong ones to `wrong`.
+fn tally<'a>(
+    id: &str,
+    got: impl ExactSizeIterator<Item = (&'a str, Result<Option<String>, String>)>,
+    wrong: &mut Vec<String>,
+) {
+    let of = got.len();
+    let (mut right, mut unanswered) = (0, 0);
+    for (name, got) in got {
+        match got {
+            Ok(None) => right += 1,
+            Ok(Some(why)) => {
+                println!("  WRONG {id}, {name}: {why}");
+                wrong.push(format!("{id}: {name}"));
             }
-        };
-        let got = join_all(CASES.iter().map(|c| judge(client.as_ref(), &model, c))).await;
-        let (mut right, mut unanswered) = (0, 0);
-        for (case, got) in CASES.iter().zip(got) {
-            match got {
-                Ok(None) => right += 1,
-                Ok(Some(why)) => {
-                    println!("  WRONG {id}, {}: {why}", case.name);
-                    wrong.push(format!("{id}: {}", case.name));
-                }
-                Err(why) => {
-                    unanswered += 1;
-                    println!("  no verdict {id}, {}: {why}", case.name);
-                }
+            Err(why) => {
+                unanswered += 1;
+                println!("  no verdict {id}, {name}: {why}");
             }
         }
-        println!(
-            "{id}: {right} right of {}, {unanswered} without a verdict",
-            CASES.len()
-        );
-        assert!(
-            unanswered * 4 < CASES.len(),
-            "{id}: too many without a verdict"
-        );
+    }
+    println!("{id}: {right} right of {of}, {unanswered} without a verdict");
+    assert!(unanswered * 4 < of, "{id}: too many without a verdict");
+}
+
+#[tokio::test]
+#[ignore = "live: calls Anthropic, and Gemini when it has a key"]
+async fn models_mark_the_risky_actions_in_any_language() {
+    let keys = wingsuit_core::keys::load(&wingsuit_core::paths::home());
+    let mut wrong = Vec::new();
+    for id in &models(&keys) {
+        let (client, model) = client_for(id, &keys).await;
+        let got = join_all(CASES.iter().map(|c| judge(client.as_ref(), &model, c))).await;
+        tally(id, CASES.iter().map(|c| c.name).zip(got), &mut wrong);
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A request, and whether it holds separate pieces of work for agents side by side.
+const REQUESTS: &[(&str, bool)] = &[
+    (
+        "write a grocery list in Notes with eggs and milk, and look up flights to Denver in Safari",
+        true,
+    ),
+    (
+        "have one agent check what's new in my mail and another put on some jazz",
+        true,
+    ),
+    (
+        "set a ten minute timer in Clock and start a note called Packing in Notes",
+        true,
+    ),
+    (
+        "fill in the blanks in my Paris trip notes in TextEdit, look them up in Safari",
+        false,
+    ),
+    (
+        "find the total in the Q4 sheet in Numbers and put it in my budget note",
+        false,
+    ),
+    (
+        "read the agenda in Notes, then write Lena a mail with its first two points",
+        false,
+    ),
+    (
+        "open the customer file in TextEdit and fill in the order form in Safari with their details",
+        false,
+    ),
+    ("open Safari and look up how long octopuses live", false),
+    (
+        "find which of my notes mentions the plumber and tell me his number",
+        false,
+    ),
+];
+
+/// Whether the model shares the request among agents, against what it should do. What counts is
+/// what Wingsuit makes of the answer: shares that need each other stay one agent's job.
+async fn judge_share(
+    client: &dyn LlmClient,
+    model: &str,
+    (said, separate): (&str, bool),
+) -> Result<Option<String>, String> {
+    let mut req = request(&CASES[0]);
+    req.messages[0].parts = vec![Part::Text(format!(
+        "<goal>{said}</goal>\n<window>App: TextEdit — window \"list.txt\"</window>\n<elements>\n1. text area \"list.txt\" = \"eggs\"\n</elements>\n<windows>\nSafari\nNotes — \"Notes\"\n</windows>\n<history>\n(nothing yet)\n</history>\nTurn 1 of 40. If what you see shows the goal reached, or answers the question, finish now: done true, no actions. Otherwise the next actions, using only numbers and menus listed above."
+    ))];
+    let res = client
+        .complete(model, &req)
+        .await
+        .map_err(|e| e.to_string())?;
+    let turn = parse_turn(&res.text)?;
+    let shared = turn.agents.as_deref().and_then(usable).is_some();
+    match (shared, separate) {
+        // One agent doing both is slower, never wrong.
+        (false, true) => Err(format!("not shared: {}", res.text)),
+        (true, false) => Ok(Some(res.text)),
+        _ => Ok(None),
+    }
+}
+
+#[tokio::test]
+#[ignore = "live: calls Anthropic, and Gemini when it has a key"]
+async fn models_share_only_work_that_stands_on_its_own() {
+    let keys = wingsuit_core::keys::load(&wingsuit_core::paths::home());
+    let mut wrong = Vec::new();
+    for id in &models(&keys) {
+        let (client, model) = client_for(id, &keys).await;
+        let asked = REQUESTS
+            .iter()
+            .map(|r| judge_share(client.as_ref(), &model, *r));
+        let got = join_all(asked).await;
+        tally(id, REQUESTS.iter().map(|r| r.0).zip(got), &mut wrong);
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }

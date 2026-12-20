@@ -51,6 +51,7 @@ fn goal(text: &str) -> Goal {
     Goal {
         utterance: 1,
         text: text.into(),
+        whole: None,
     }
 }
 
