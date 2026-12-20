@@ -43,6 +43,7 @@ class BenchTests(unittest.TestCase):
                 self.assertEqual(run["app_probe"], expected == compact)
 
     def test_extra_planning_cases_are_independent_opt_in_sets(self):
+        self.assertEqual(len(bench.MODES["field_checks"]), 12)
         self.assertEqual(len(bench.MODES["typing_validation"]), 16)
         self.assertEqual(len(bench.MODES["transfer"]), 12)
         self.assertEqual(len(bench.MODES["holdout"]), 36)
@@ -63,7 +64,7 @@ class BenchTests(unittest.TestCase):
         tuned = base + "\n" + (bench.PROMPTS / "drive-compact.md").read_text()
         reply = {"message": {"content": '{"done":true,"actions":[]}'}}
         for model in ("qwen3.5:2b-q4_K_M", "qwen3.5:4b"):
-            variants = [(["--previous-2b"] if model == bench.COMPACT else [], "compact", tuned,
+            variants = [(["--previous-2b"] if model == bench.COMPACT else ["--previous-4b"], "compact", tuned,
                          1 if model == bench.SMALL else 12),
                         (["--original-prompt"], "original", base, 12)]
             if model == "qwen3.5:4b":
@@ -104,7 +105,7 @@ class BenchTests(unittest.TestCase):
                         message["content"] = message["content"].removesuffix(f"\n{hint}\n{first_goal}")
                     body["messages"][0]["content"] = base
                     body["format"]["properties"]["actions"]["maxItems"] = 12
-                if not args or args == ["--previous-2b"]:
+                if args in (["--previous-2b"], ["--previous-4b"]):
                     candidate = send.call_args_list
                 else:
                     self.assertEqual(send.call_args_list, candidate)
@@ -162,6 +163,75 @@ class BenchTests(unittest.TestCase):
             if candidate != action:
                 variants = send.call_args.args[2]["format"]["properties"]["actions"]["items"]["anyOf"]
                 self.assertFalse(any("open" in v["properties"]["do"]["enum"] for v in variants))
+
+    def test_4b_field_requires_the_current_app_and_exact_action(self):
+        case = ('Enter “Zoë” in Name.', "(nothing yet)",
+                '<window>App: Cards — window "Card"</window>\n<elements>\n'
+                '1. text field "Name"\n2. text field "Team" = "Private"\n</elements>',
+                {"do": "type", "n": 1, "text": "Zoë"})
+        choice = {"intent": "type_text", "action_app": "Cards", "actions": [case[-1]]}
+        for proposed in [choice, dict(choice, action_app="Mail"), dict(choice, action_app=None),
+                         {k: v for k, v in choice.items() if k != "action_app"},
+                         dict(choice, actions=[dict(case[-1], text="Zoe")])]:
+            replies = [proposed, {"actions": [], "done": True}]
+            with patch.object(bench, "request", side_effect=[{"message": {"content": json.dumps(r)}} for r in replies]) as send:
+                row = bench.measure("local", case, bench.SMALL, 1)
+            self.assertEqual(row["correct"], proposed == choice)
+            self.assertEqual(row["calls"], 1 if proposed == choice else 2)
+            body = send.call_args_list[0].args[2]
+            self.assertEqual(body["model"], bench.SMALL)
+            self.assertNotIn("Private", body["messages"][1]["content"])
+            write = body["format"]["anyOf"][0]
+            self.assertEqual(write["required"], ["intent", "action_app", "actions"])
+            self.assertEqual(list(write["properties"]), write["required"])
+            self.assertEqual(write["properties"]["actions"]["items"]["properties"]["text"]["enum"], ["Zoë"])
+            if proposed != choice:
+                full = send.call_args.args[2]["format"]
+                self.assertIn("action_app", full["required"])
+                variants = full["properties"]["actions"]["items"]["anyOf"]
+                self.assertEqual(any("open" in v["properties"]["do"]["enum"] for v in variants),
+                                 proposed.get("action_app") != "Cards")
+
+    def test_4b_only_offers_the_field_first_or_after_one_successful_click(self):
+        screen = '<window>App: Forms — window "New"</window>\n<elements>\n1. text field "City"\n</elements>'
+        action = {"do": "type", "n": 1, "text": "Lima"}
+        for history in ["(nothing yet)", "click Add → done", "open Forms → done", "click Add → failed",
+                        "click Add → done\nclick Edit → done", 'type 2 "Other" → done']:
+            case = ('Enter "Lima" in City.', history, screen, action)
+            reply = {"message": {"content": '{"intent":"explain"}'}}
+            with patch.object(bench, "request", return_value=reply) as send:
+                bench.measure("local", case, bench.SMALL, 1)
+            body = send.call_args_list[0].args[2]
+            self.assertEqual("Blank field:" in body["messages"][1]["content"],
+                             history in ["(nothing yet)", "click Add → done"])
+            if len(send.call_args_list) == 2:
+                full = send.call_args.args[2]
+                self.assertEqual(full["format"]["properties"]["actions"], {"const": []})
+                self.assertIn("answer from the window", full["messages"][1]["content"])
+
+    def test_4b_quoted_correction_keeps_the_previous_planner_reproducible(self):
+        task = 'Put "Blue" in Name.\nThey added: Use Color instead.'
+        case = (task, *bench.PLANS[2][1:])
+        for previous in [False, True]:
+            reply = {"message": {"content": '{"done":true,"actions":[]}'}}
+            with patch.object(bench, "request", return_value=reply) as send:
+                bench.measure("local", case, bench.SMALL, 1, previous_4b=previous)
+            send.assert_called_once()
+            text = send.call_args.args[2]["messages"][1]["content"]
+            self.assertEqual("keep the exact text from the original request" in text, not previous)
+            self.assertTrue(text.endswith("<goal>Use Color instead.</goal>"))
+
+    def test_4b_question_check_cannot_authorize_an_action(self):
+        case = ("Could you open Notes?", *bench.PLANS[4][1:])
+        switch = {"do": "open", "app": "Notes", "front": False}
+        for reply in [{"intent": "other"}, {"intent": "explain"}, {"intent": "switch_app", "actions": [switch]}]:
+            steps = [reply, {"action_app": "Notes", "actions": [switch], "done": False}]
+            with patch.object(bench, "request", side_effect=[{"message": {"content": json.dumps(r)}} for r in steps]) as send:
+                row = bench.measure("local", case, bench.SMALL, 1)
+            self.assertEqual(row["calls"], 2)
+            self.assertEqual(row["correct"], reply["intent"] != "explain")
+            self.assertEqual(send.call_args_list[0].args[2]["format"]["required"], ["intent"])
+            self.assertEqual(send.call_args.args[2]["format"]["required"][0], "action_app")
 
     def test_typing_summary_counts_all_requests_and_times_both_calls(self):
         rows = [{"correct": True, "ms": 12, "calls": 1}, {"correct": False, "ms": 65, "calls": 2},
